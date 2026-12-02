@@ -1,0 +1,42 @@
+id: "reviewer"
+name: "异构代码对抗审查官"
+kind: "specialist"
+description: "使用与编码方不同的模型/CLI 对 Worktree Diff 进行只读对抗审查，输出结构化评审报告"
+
+runtime:
+  driver: "acp"
+  cli_preset: "codex"                # 与 coder.yaml 保持异构；也可切 dsh (--profile acp)
+  model_profile: "magpie/review-reasoning"
+  node_selector:
+    preferred_tags: ["mac-local"]
+    fallback_any: true
+
+prompt:
+  system_file: "prompts/reviewer.md"
+  inherit_repo_rules: true
+
+skills:
+  - "code-review-strict"
+
+mcps:
+  - id: "_hitch_blackboard"
+    required: true
+
+workspace:
+  isolation: "readonly"
+  auto_cleanup_on_pass: false
+
+permissions:
+  sandbox_mode: "read_only"
+  auto_approve:
+    - "read_file:*"
+    - "shell:git diff*"
+    - "shell:git status*"
+    - "shell:pnpm verify*"
+    - "mcp:_hitch_blackboard:*"
+  require_approval:
+    - "write_file:*"
+  limits:
+    max_turns: 20
+    timeout_sec: 600
+    max_cost_usd: 2.0
