@@ -52,6 +52,15 @@ importers:
         specifier: ^7.6.0
         version: 7.6.13
 
+  packages/core-drivers:
+    dependencies:
+      '@hitch/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^4.0.0
+        version: 4.6.7
+
   packages/seed:
     dependencies:
       '@earendil-works/pi-agent-core':
