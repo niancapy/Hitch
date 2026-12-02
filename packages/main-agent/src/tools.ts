@@ -15,6 +15,19 @@ export interface MainAgentToolsOptions {
   toolApprovalHandler?: MainToolApprovalHandler
 }
 
+async function waitForApproval<T>(request: () => Promise<T>, signal: AbortSignal) {
+  let abort!: () => void
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+  })
+  try {
+    return await Promise.race([cancelled, request()])
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+}
+
 export function createMainAgentTools(options: MainAgentToolsOptions) {
   const { role, memory, approvalController, dispatcher, toolApprovalHandler } = options
   function board() {
@@ -29,7 +42,8 @@ export function createMainAgentTools(options: MainAgentToolsOptions) {
         const payload = schema.parse(args)
         if (evaluatePermission(role.permissions, action).decision !== 'auto_approve') {
           if (!toolApprovalHandler) throw new Error(action + ': approval handler is required')
-          const decision = await toolApprovalHandler.requestApproval({ actionSummary: action, payload })
+          const request = () => toolApprovalHandler.requestApproval({ actionSummary: action, payload })
+          const decision = signal ? await waitForApproval(request, signal) : await request()
           if (decision.status !== 'approved') throw new Error([action, decision.status, decision.decisionNote].filter(Boolean).join(': '))
           signal?.throwIfAborted()
         }

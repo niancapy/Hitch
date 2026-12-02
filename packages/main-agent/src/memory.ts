@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, constants as F, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+  readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 
 class UnsafePath extends Error {}
@@ -11,6 +11,28 @@ function validate(path: string) {
 }
 function missing(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT'
+}
+
+// Control characters are excluded from user paths and from list/search results.
+const pause = new Int32Array(new SharedArrayBuffer(4))
+function publish(target: string, parent: string, fill: (fd: number) => void) {
+  const lock = join(parent, '\x01memory-write-lock')
+  const deadline = performance.now() + 5000
+  for (;;) {
+    try { mkdirSync(lock); break } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      if (performance.now() >= deadline) throw new Error('Timed out waiting for memory write lock')
+      Atomics.wait(pause, 0, 0, 5)
+    }
+  }
+  try {
+    const temp = join(parent, '\x01' + randomUUID() + '.tmp')
+    const fd = openSync(temp, 'wx', 0o600)
+    try {
+      try { fill(fd) } finally { closeSync(fd) }
+      renameSync(temp, target)
+    } catch (error) { unlinkSync(temp); throw error }
+  } finally { rmdirSync(lock) }
 }
 
 export class MemoryStore {
@@ -63,26 +85,28 @@ export class MemoryStore {
   write(path: string, content: string) {
     validate(path)
     return this.access(path, true, (target, parent) => {
-      const temp = join(parent, randomUUID() + '.tmp')
-      const fd = openSync(temp, 'wx', 0o600)
-      try {
-        try { writeFileSync(fd, content) } finally { closeSync(fd) }
-        renameSync(temp, target)
-      } catch (error) { unlinkSync(temp); throw error }
+      publish(target, parent, fd => writeFileSync(fd, content))
       return { path, bytes: Buffer.byteLength(content) }
     })
   }
   append(path: string, entry: string) {
     validate(path)
-    return this.access(path, true, target => {
-      const fd = openSync(target, F.O_APPEND | F.O_CREAT | F.O_WRONLY | F.O_NOFOLLOW | F.O_NONBLOCK, 0o600)
-      try {
-        const stat = fstatSync(fd)
-        if (!stat.isFile() || stat.nlink !== 1) throw new Error('Expected private memory file: ' + path)
-        const bytes = writeSync(fd, entry)
-        if (bytes !== Buffer.byteLength(entry)) throw new Error('Incomplete memory append')
-        return { path, bytes }
-      } finally { closeSync(fd) }
+    return this.access(path, true, (target, parent) => {
+      const bytes = Buffer.byteLength(entry)
+      publish(target, parent, output => {
+        let input: number | undefined
+        try { input = openSync(target, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK) }
+        catch (error) { if (!missing(error)) throw error }
+        if (input !== undefined) {
+          try {
+            const stat = fstatSync(input)
+            if (!stat.isFile() || stat.nlink !== 1) throw new Error('Expected private memory file: ' + path)
+            writeFileSync(output, readFileSync(input))
+          } finally { closeSync(input) }
+        }
+        if (writeSync(output, entry) !== bytes) throw new Error('Incomplete memory append')
+      })
+      return { path, bytes }
     })
   }
   list(prefix?: string) {

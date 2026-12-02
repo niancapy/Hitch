@@ -1,4 +1,7 @@
-import { symlinkSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import ts from 'typescript'
+import { readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { memory, root } from './fixture.js'
@@ -44,4 +47,38 @@ it('rejects a linked memory root even for a missing context file', () => {
   symlinkSync(root, join(root, 'memory'))
   expect(() => memory.loadContext()).toThrow('Linked memory root')
   expect(() => memory.append('note', 'x')).toThrow('Linked memory root')
+})
+
+// Child processes need the current source even on a clean checkout before build.
+function appendWorker() {
+  const source = readFileSync(new URL('../src/memory.ts', import.meta.url), 'utf8')
+  const module = ts.transpile(source, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext })
+  const file = join(root, 'append.mjs')
+  writeFileSync(file, module + `
+    const store = new MemoryStore(process.argv[2])
+    for (let i = 0; i < Number(process.argv[4]); i++) store.append('note', process.argv[3])
+  `)
+  return file
+}
+const run = promisify(execFile)
+it('preserves the original bytes on a short write and permits a clean retry', async () => {
+  memory.write('note', 'base')
+  const entry = 'x'.repeat(8192)
+  await expect(run('bash', ['-c', 'ulimit -f 4 && trap "" XFSZ && exec "$@"', 'append',
+    process.execPath, appendWorker(), root, entry, '1'], { timeout: 5000 })).rejects.toMatchObject({
+    code: 1, stderr: expect.stringContaining('Incomplete memory append'),
+  })
+  expect(memory.read('note')).toBe('base')
+  expect(readdirSync(join(root, 'memory'))).toEqual(['note'])
+  memory.append('note', entry)
+  expect(memory.read('note')).toBe('base' + entry)
+})
+it('preserves all entries from concurrent processes', async () => {
+  const file = appendWorker()
+  const entries = ['alpha', 'beta', 'gamma', 'delta']
+  const writes = await Promise.allSettled(entries.map(entry =>
+    run(process.execPath, [file, root, entry + '\n', '50'], { timeout: 5000 })))
+  for (const write of writes) expect(write.status).toBe('fulfilled')
+  expect(memory.read('note').trimEnd().split('\n').sort()).toEqual(entries.flatMap(entry => Array<string>(50).fill(entry)).sort())
+  expect(readdirSync(join(root, 'memory'))).toEqual(['note'])
 })

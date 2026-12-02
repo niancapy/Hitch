@@ -58,3 +58,25 @@ it('releases prompt listeners after cancellation and accepts the next prompt', a
   expect(await agent.prompt('next')).toEqual({ text: 'second' })
   expect(onTextDelta).toHaveBeenCalledTimes(calls)
 })
+
+it('releases the prompt while approval is pending and ignores a late approval', async () => {
+  const faux = createFauxCore({})
+  faux.setResponses([fauxAssistantMessage(fauxToolCall('squad_dispatch_playbook',
+    { playbookId: 'build', title: 'Build', goalMd: 'Ship' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('next reply')])
+  let started!: () => void, approve!: (result: { status: 'approved' }) => void
+  const requested = new Promise<void>(resolve => { started = resolve })
+  const decision = new Promise<{ status: 'approved' }>(resolve => { approve = resolve })
+  const dispatchPlaybook = vi.fn(async () => ({ taskId: 't', status: 'running', currentStage: 'plan' }))
+  const agent = createMainAgent({ vault, vaultDir: root, model: faux.getModel(), streamFn: faux.streamSimple,
+    dispatcher: { dispatchPlaybook }, toolApprovalHandler: { requestApproval() { started(); return decision } } })
+  const controller = new AbortController()
+  const first = agent.prompt('dispatch', { signal: controller.signal })
+  await requested
+  controller.abort()
+  await first
+  expect(await agent.prompt('next')).toEqual({ text: 'next reply' })
+  approve({ status: 'approved' })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(dispatchPlaybook).not.toHaveBeenCalled()
+})

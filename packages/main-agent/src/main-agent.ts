@@ -35,6 +35,7 @@ export class MainAgent {
     const memory = new MemoryStore(options.vaultDir)
     const systemPrompt = [compiled.snapshot.systemPrompt, memory.loadContext(options.memoryContextFiles)].filter(Boolean).join('\n\n')
     this.agent = new Agent({ getApiKey, streamFn: streamFn ?? streamSimple, toolExecution: 'sequential',
+      async transformContext(messages, signal) { signal?.throwIfAborted(); return messages },
       initialState: { model, systemPrompt, tools: createMainAgentTools({ ...options, role, memory }) } })
   }
 
