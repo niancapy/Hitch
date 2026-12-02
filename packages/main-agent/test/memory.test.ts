@@ -82,3 +82,20 @@ it('preserves all entries from concurrent processes', async () => {
   expect(memory.read('note').trimEnd().split('\n').sort()).toEqual(entries.flatMap(entry => Array<string>(50).fill(entry)).sort())
   expect(readdirSync(join(root, 'memory'))).toEqual(['note'])
 })
+it('recovers a crashed publisher and discards its unpublished append', async () => {
+  memory.write('note', 'base')
+  const worker = appendWorker()
+  const hook = join(root, 'crash-before-publish.mjs')
+  writeFileSync(hook, `
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    fs.renameSync = () => process.exit(86)
+    syncBuiltinESMExports()
+  `)
+  await expect(run(process.execPath, ['--import', hook, worker, root, 'lost', '1'], { timeout: 5000 }))
+    .rejects.toMatchObject({ code: 86 })
+  expect(memory.read('note')).toBe('base')
+  await run(process.execPath, [worker, root, 'recovered', '1'], { timeout: 5000 })
+  expect(memory.read('note')).toBe('baserecovered')
+  expect(readdirSync(join(root, 'memory'))).toEqual(['note'])
+})

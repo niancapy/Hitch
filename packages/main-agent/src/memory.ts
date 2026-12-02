@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, constants as F, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+  readdirSync, realpathSync, renameSync, rmSync, readSync, writeFileSync, writeSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 
 class UnsafePath extends Error {}
@@ -15,24 +15,71 @@ function missing(error: unknown) {
 
 // Control characters are excluded from user paths and from list/search results.
 const pause = new Int32Array(new SharedArrayBuffer(4))
+// Fields 1, 3 and 22 of Linux proc stat identify a live thread incarnation.
+function ownerIdentity(tid: string) {
+  const stat = readFileSync('/proc/' + tid + '/stat', 'utf8')
+  const [state, ...fields] = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+  if (state === 'Z' || state === 'X') return undefined
+  return stat.slice(0, stat.indexOf(' ')) + '-' + fields[18]
+}
+
+function readTicket(parent: string, name: string, boot: string) {
+  const match = /^\x01claim-([\da-f-]{36})-(\d+)-(\d+)-([\da-f-]{36})$/.exec(name)
+  if (!match) return undefined
+  const [, bootId, tid, start] = match
+  const path = join(parent, name)
+  let owner: string | undefined
+  if (boot === bootId) {
+    try { owner = ownerIdentity(tid!) }
+    catch (error) { if (!missing(error)) throw error }
+  }
+  if (owner !== tid + '-' + start) {
+    // Each name belongs to a single acquisition, even after PID reuse.
+    rmSync(path + '.tmp', { force: true })
+    rmSync(path, { force: true })
+    return undefined
+  }
+  let input: number
+  try { input = openSync(path, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK) }
+  catch (error) { if (missing(error)) return undefined; throw error }
+  try {
+    if (!fstatSync(input).isFile()) throw new UnsafePath('Invalid memory claim')
+    const buf = Buffer.alloc(8)
+    return readSync(input, buf) === 8 ? buf.readDoubleBE() : 0
+  } finally { closeSync(input) }
+}
+
 function publish(target: string, parent: string, fill: (fd: number) => void) {
-  const lock = join(parent, '\x01memory-write-lock')
+  const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+  const claim = '\x01claim-' + boot + '-' + ownerIdentity('thread-self') + '-' + randomUUID()
+  const path = join(parent, claim)
+  const temp = path + '.tmp'
   const deadline = performance.now() + 5000
-  for (;;) {
-    try { mkdirSync(lock); break } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  const contenders = () => readdirSync(parent).filter(name => name.startsWith('\x01claim-') && name !== claim && !name.endsWith('.tmp'))
+  // Lamport bakery lock. Publish intent before reading tickets. An empty
+  // claim means its owner is choosing; equal tickets sort by claim name.
+  const ticket = openSync(path, 'wx', 0o600)
+  try {
+    let rank = 1
+    for (const name of contenders()) rank = Math.max(rank, (readTicket(parent, name, boot) ?? 0) + 1)
+    const buf = Buffer.alloc(8)
+    buf.writeDoubleBE(rank)
+    if (writeSync(ticket, buf) !== buf.length) throw new Error('Incomplete memory ticket')
+    while (contenders().some(name => {
+      const other = readTicket(parent, name, boot)
+      return other !== undefined && (other < rank || (other === rank && name < claim))
+    })) {
       if (performance.now() >= deadline) throw new Error('Timed out waiting for memory write lock')
       Atomics.wait(pause, 0, 0, 5)
     }
-  }
-  try {
-    const temp = join(parent, '\x01' + randomUUID() + '.tmp')
     const fd = openSync(temp, 'wx', 0o600)
-    try {
-      try { fill(fd) } finally { closeSync(fd) }
-      renameSync(temp, target)
-    } catch (error) { unlinkSync(temp); throw error }
-  } finally { rmdirSync(lock) }
+    try { fill(fd) } finally { closeSync(fd) }
+    renameSync(temp, target)
+  } finally {
+    closeSync(ticket)
+    rmSync(temp, { force: true })
+    rmSync(path, { force: true })
+  }
 }
 
 export class MemoryStore {
