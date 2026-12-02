@@ -15,7 +15,37 @@ const frameSchema = z.union([
   z.strictObject({ ...rpc, id, error: z.object({ code: z.number().int(), message: z.string() }) }),
   z.strictObject({ ...rpc, method: z.string(), id: id.optional(), params: object.optional() }),
 ])
-const updateSchema = z.looseObject({ sessionUpdate: z.string() })
+const string = z.string()
+const content = z.discriminatedUnion('type', [
+  z.looseObject({ type: z.literal('text'), text: string }),
+  z.looseObject({ type: z.literal('image'), data: string, mimeType: string }),
+  z.looseObject({ type: z.literal('audio'), data: string, mimeType: string }),
+  z.looseObject({ type: z.literal('resource_link'), name: string, uri: string }),
+  z.looseObject({ type: z.literal('resource'), resource: z.union([
+    z.looseObject({ uri: string, text: string }), z.looseObject({ uri: string, blob: string }),
+  ]) }),
+])
+const updateFields = {
+  agent_message_chunk: { content },
+  agent_thought_chunk: { content },
+  user_message_chunk: { content },
+  tool_call: { toolCallId: string, title: string },
+  tool_call_update: { toolCallId: string },
+  plan: { entries: z.array(z.looseObject({ content: string, priority: z.enum(['high', 'medium', 'low']),
+    status: z.enum(['pending', 'in_progress', 'completed']) })) },
+  available_commands_update: { availableCommands: z.array(z.looseObject({ name: string, description: string })) },
+  current_mode_update: { currentModeId: string },
+  config_option_update: { configOptions: z.array(z.looseObject({ id: string, name: string, type: string })) },
+  session_info_update: {},
+  usage_update: { used: z.number(), size: z.number() },
+}
+const knownUpdates = new Map(Object.entries(updateFields).map(([name, fields]) => [name, z.looseObject(fields)]))
+const updateSchema = z.looseObject({ sessionUpdate: string.min(1) }).superRefine((update, ctx) => {
+  const result = knownUpdates.get(update.sessionUpdate)?.safeParse(update)
+  if (result && !result.success) {
+    for (const issue of result.error.issues) ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message })
+  }
+})
 const permissionSchema = z.object({
   sessionId: z.string(),
   toolCall: z.looseObject({ toolCallId: z.string() }),
@@ -30,6 +60,9 @@ const rawServer = z.union([
 const pairs = (values: Record<string, string> = {}) => Object.entries(values).map(([name, value]) => ({ name, value }))
 const servers = z.record(z.string().min(1), McpServerSchema).transform(mapping =>
   Object.entries(mapping).map(([name, server]) => {
+    if (server.tool_filter?.allow !== undefined || server.tool_filter?.deny?.length) {
+      throw new Error('ACP cannot enforce tool_filter for MCP server ' + name)
+    }
     if (server.transport === 'stdio') return { name, command: server.command, args: server.args ?? [], env: pairs(server.env) }
     if ('builtin' in server) throw new Error('Builtin MCP requires a resolved URL: ' + name)
     return { name, type: 'http', url: server.url, headers: pairs(server.headers) }

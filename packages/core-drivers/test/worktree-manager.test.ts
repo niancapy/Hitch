@@ -121,3 +121,36 @@ it('rejects symlinks at the worktree boundary', async () => {
   await expect(manager.createWorktree({ repoRoot, taskId: 'redirect', worktreesRoot: root })).rejects.toThrow(/Symlink/)
   await expect(manager.removeWorktree(repoRoot, 'redirect', { worktreesRoot: root, force: true })).rejects.toThrow(/Symlink/)
 })
+
+it('shows both index and working tree edits when their net change is empty', async () => {
+  const { worktreePath } = await create('index')
+  const path = join(worktreePath, 'tracked')
+  await writeFile(path, 'index only\n')
+  await git(['add', '--', 'tracked'], worktreePath)
+  await writeFile(path, 'base\n')
+  const result = await manager.getWorktreeDiff(worktreePath)
+  expect(result.statusShort).toBe('MM tracked')
+  expect(result.changedFiles).toEqual(['tracked'])
+  expect(result.diff).toContain('-base\n+index only')
+  expect(result.diff).toContain('-index only\n+base')
+})
+
+it('reads the contents of an untracked file named dash', async () => {
+  const { worktreePath } = await create('dash')
+  await writeFile(join(worktreePath, '-'), 'dash contents\n')
+  const result = await manager.getWorktreeDiff(worktreePath)
+  expect(result.changedFiles).toEqual(['-'])
+  expect(result.diff).toContain('+dash contents')
+})
+
+it('uses the local branch for creation and diff when a tag shares its name', async () => {
+  await git(['tag', 'main'])
+  await writeFile(join(repoRoot, 'tracked'), 'branch tip\n')
+  await git(['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '-am', 'advance'])
+  const branchTip = await git(['rev-parse', 'refs/heads/main'])
+  const tree = await create('branch')
+  expect(tree.baseCommit).toBe(branchTip)
+  expect(await git(['rev-parse', 'HEAD'], tree.worktreePath)).toBe(branchTip)
+  expect(await manager.getWorktreeDiff(tree.worktreePath)).toMatchObject({ changedFiles: [], diff: '' })
+})

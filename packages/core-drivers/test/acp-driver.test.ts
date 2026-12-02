@@ -27,7 +27,7 @@ it.each([['yes', 'end_turn'], ['no', 'refusal']])('streams split UTF-8 and selec
       return optionId!
     },
   })).resolves.toMatchObject({ stopReason })
-  expect(updates).toEqual([{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '你好' } }])
+  expect(updates).toEqual([{ sessionUpdate: 'agent_message_chunk', _meta: { sequence: 1 }, content: { type: 'text', text: '你好' } }])
 })
 
 it('returns an RPC error when the permission handler throws', async () => {
@@ -101,4 +101,27 @@ it('converts configured MCP servers and accepts the raw ACP list', async () => {
   const pending = acp.prompt('turn')
   await expect(acp.prompt('turn')).rejects.toThrow(/in progress/)
   await pending
+})
+
+it('rejects unenforceable tool filters before sending session/new', async () => {
+  acp = driver()
+  await acp.start()
+  const scope = ['squad' as const]
+  for (const server of [
+    { transport: 'stdio' as const, command: 'mock', tool_filter: { allow: [] } },
+    { transport: 'streamable_http' as const, url: 'https://example.invalid', tool_filter: { deny: ['edit'] } },
+  ]) {
+    await expect(acp.createSession({ cwd: tmpdir(), mcpServers: {
+      limited: { ...server, scope, acp_passthrough: true },
+    } })).rejects.toThrow(/tool_filter.*limited/)
+  }
+  // The mock accepts only an empty server list and is still available for this request.
+  await expect(acp.createSession({ cwd: tmpdir() })).resolves.toBeTruthy()
+})
+
+it('rejects incomplete message chunks before calling onUpdate', async () => {
+  await session()
+  const updates: unknown[] = []
+  await expect(acp.prompt('missing-content', { onUpdate: update => updates.push(update) })).rejects.toThrow(/content/)
+  expect(updates).toEqual([])
 })

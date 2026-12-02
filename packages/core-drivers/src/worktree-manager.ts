@@ -15,7 +15,7 @@ async function git(cwd: string, args: string[], append?: (chunk: string) => void
 async function baseCommit(cwd: string, ref: string) {
   if (!ref || /^-|[\s\x00-\x1f\x7f]/u.test(ref)) throw new Error('Invalid baseBranch')
   await git(cwd, ['check-ref-format', 'refs/heads/' + ref])
-  return (await git(cwd, ['rev-parse', '--verify', '--end-of-options', ref + '^{commit}'])).trim()
+  return (await git(cwd, ['rev-parse', '--verify', '--end-of-options', 'refs/heads/' + ref + '^{commit}'])).trim()
 }
 
 async function location(repoRoot: string, taskId: string, worktreesRoot?: string, create = false) {
@@ -59,10 +59,16 @@ export class WorktreeManager {
     if (!Number.isSafeInteger(maxChars) || maxChars < 0) throw new Error('Invalid maxChars')
     const base = await baseCommit(worktreePath, baseBranch)
     const statusShort = (await git(worktreePath, ['status', '--porcelain=v1', '-uall'])).trimEnd()
-    const files = await git(worktreePath, ['diff', '--name-only', '--no-renames', '-z', base, '--'])
+    // Keep base-to-index and index-to-worktree changes visible even when they cancel.
+    const comparisons = [['--cached', base], []]
+    const changed = new Set<string>()
+    for (const args of comparisons) {
+      const names = await git(worktreePath, ['diff', '--name-only', '--no-renames', '-z', ...args, '--'])
+      for (const file of names.split('\0').filter(Boolean)) changed.add(file)
+    }
     const others = await git(worktreePath, ['ls-files', '--others', '--exclude-standard', '-z'])
     const untracked = others.split('\0').filter(Boolean)
-    const changedFiles = [...new Set([...files.split('\0').filter(Boolean), ...untracked])]
+    const changedFiles = [...new Set([...changed, ...untracked])]
     let diff = ''
     let truncated = false
     const append = (chunk: string) => {
@@ -70,11 +76,13 @@ export class WorktreeManager {
       if (chunk.length > remaining) truncated = true
       diff += chunk.slice(0, remaining)
     }
-    await git(worktreePath, ['diff', '--no-ext-diff', base, '--'], append)
+    for (const args of comparisons) {
+      await git(worktreePath, ['diff', '--no-ext-diff', ...args, '--'], append)
+    }
     for (const file of untracked) {
       if (truncated) break
       // --no-index exits 1 when the inputs differ, including a new empty file.
-      await git(worktreePath, ['diff', '--no-index', '--no-ext-diff', '--', '/dev/null', file], append, 1)
+      await git(worktreePath, ['diff', '--no-index', '--no-ext-diff', '--', '/dev/null', file === '-' ? './-' : file], append, 1)
     }
     return { statusShort, diff, truncated, changedFiles }
   }

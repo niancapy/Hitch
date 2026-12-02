@@ -26,6 +26,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       process.stderr.write('mock diagnostic\n')
       process.exit(17)
     }
+    if (text === 'missing-content') {
+      send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk' } } })
+      await new Promise(resolve => setImmediate(resolve))
+      send({ id, result: { stopReason: 'end_turn' } })
+      continue
+    }
     if (text === 'invalid') process.stdout.write('{oops}\n')
     if (text === 'bad-envelope') send({ id, error: 'oops' })
     if (text === 'eof') process.stdout.end()
@@ -34,7 +40,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       setInterval(() => {}, 10000)
     }
     if (text !== 'turn' && text !== 'hang') continue
-    const update = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '你好' } }
+    const update = { sessionUpdate: 'agent_message_chunk', _meta: { sequence: 1 }, content: { type: 'text', text: '你好' } }
     const frame = Buffer.from(JSON.stringify({ jsonrpc, method: 'session/update', params: { sessionId, update } }) + '\n')
     const split = frame.indexOf('你') + 1
     process.stdout.write(frame.subarray(0, split))
