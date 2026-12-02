@@ -26,6 +26,9 @@ importers:
       '@hitch/shared':
         specifier: workspace:*
         version: link:../shared
+      zod:
+        specifier: ^4.0.0
+        version: 4.6.7
 
   packages/shared:
     dependencies:
