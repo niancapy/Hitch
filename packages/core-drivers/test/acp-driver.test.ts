@@ -125,3 +125,36 @@ it('rejects incomplete message chunks before calling onUpdate', async () => {
   await expect(acp.prompt('missing-content', { onUpdate: update => updates.push(update) })).rejects.toThrow(/content/)
   expect(updates).toEqual([])
 })
+
+const configUpdate = (option: object) => ({
+  sessionUpdate: 'config_option_update', configOptions: [{ id: 'setting', name: 'Setting', ...option }],
+})
+it.each([
+  [configUpdate({ type: 'select', options: [] }), /currentValue/],
+  [configUpdate({ type: 'select', currentValue: 'a' }), /options/],
+  [configUpdate({ type: 'boolean' }), /currentValue/],
+  [configUpdate({ type: 'boolean', currentValue: 'false' }), /currentValue/],
+  [{ sessionUpdate: 'plan_removed' }, /planId/],
+  [{ sessionUpdate: 'plan_removed', planId: '' }, /planId/],
+] as const)('rejects invalid update %j before dispatch', async (update, field) => {
+  await session()
+  const updates: unknown[] = []
+  await expect(acp.prompt('notify:' + JSON.stringify(update), { onUpdate: u => updates.push(u) })).rejects.toThrow(field)
+  expect(updates).toEqual([])
+})
+
+it('delivers valid config and plan removal updates with extensions intact', async () => {
+  await session()
+  const choice = { value: 'a', name: 'A', _meta: { rank: 1 } }
+  const notifications = [
+    configUpdate({ type: 'select', currentValue: 'a', options: [choice] }),
+    configUpdate({ type: 'select', currentValue: 'a', options: [{ group: 'modes', name: 'Modes', options: [choice] }] }),
+    configUpdate({ type: 'boolean', currentValue: false, _meta: { source: 'mock' } }),
+    { sessionUpdate: 'plan_removed', planId: 'plan-1', _meta: { sequence: 2 } },
+  ]
+  const updates: unknown[] = []
+  for (const update of notifications) {
+    await acp.prompt('notify:' + JSON.stringify(update), { onUpdate: u => updates.push(u) })
+  }
+  expect(updates).toEqual(notifications)
+})

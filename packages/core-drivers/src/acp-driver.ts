@@ -25,6 +25,13 @@ const content = z.discriminatedUnion('type', [
     z.looseObject({ uri: string, text: string }), z.looseObject({ uri: string, blob: string }),
   ]) }),
 ])
+const configFields = { id: string, name: string }
+const choices = z.array(z.looseObject({ value: string, name: string }))
+const configOption = z.discriminatedUnion('type', [
+  z.looseObject({ ...configFields, type: z.literal('select'), currentValue: string,
+    options: z.union([choices, z.array(z.looseObject({ group: string, name: string, options: choices }))]) }),
+  z.looseObject({ ...configFields, type: z.literal('boolean'), currentValue: z.boolean() }),
+])
 const updateFields = {
   agent_message_chunk: { content },
   agent_thought_chunk: { content },
@@ -33,9 +40,10 @@ const updateFields = {
   tool_call_update: { toolCallId: string },
   plan: { entries: z.array(z.looseObject({ content: string, priority: z.enum(['high', 'medium', 'low']),
     status: z.enum(['pending', 'in_progress', 'completed']) })) },
+  plan_removed: { planId: string.min(1) },
   available_commands_update: { availableCommands: z.array(z.looseObject({ name: string, description: string })) },
   current_mode_update: { currentModeId: string },
-  config_option_update: { configOptions: z.array(z.looseObject({ id: string, name: string, type: string })) },
+  config_option_update: { configOptions: z.array(configOption) },
   session_info_update: {},
   usage_update: { used: z.number(), size: z.number() },
 }

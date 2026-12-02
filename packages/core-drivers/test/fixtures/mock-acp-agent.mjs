@@ -26,6 +26,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       process.stderr.write('mock diagnostic\n')
       process.exit(17)
     }
+    if (text.startsWith('notify:')) {
+      send({ method: 'session/update', params: { sessionId, update: JSON.parse(text.slice(7)) } })
+      send({ id, result: { stopReason: 'end_turn' } })
+      continue
+    }
     if (text === 'missing-content') {
       send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk' } } })
       await new Promise(resolve => setImmediate(resolve))
