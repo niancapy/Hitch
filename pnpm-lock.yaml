@@ -61,6 +61,27 @@ importers:
         specifier: ^4.0.0
         version: 4.6.7
 
+  packages/core-orchestrator:
+    dependencies:
+      '@hitch/core-assets':
+        specifier: workspace:*
+        version: link:../core-assets
+      '@hitch/core-blackboard':
+        specifier: workspace:*
+        version: link:../core-blackboard
+      '@hitch/core-drivers':
+        specifier: workspace:*
+        version: link:../core-drivers
+      '@hitch/shared':
+        specifier: workspace:*
+        version: link:../shared
+      yaml:
+        specifier: ^2.8.0
+        version: 2.9.1
+      zod:
+        specifier: ^4.0.0
+        version: 4.6.7
+
   packages/seed:
     dependencies:
       '@earendil-works/pi-agent-core':

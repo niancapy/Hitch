@@ -103,3 +103,16 @@ it('rejects pre-existing external symlinks at .hitch and .hitch/artifacts withou
   expect(readdirSync(external).sort()).toEqual(['artifacts', 'plan.md'])
   expect(readFileSync(join(external, 'plan.md'), 'utf8')).toBe('outside-direct')
 })
+
+it('patches task and live run fields and rejects unknown columns and ended runs', () => {
+  const task = board.tasks.create({ title: 'T', goal_md: '', created_by: 'owner' })
+  const patch = { current_stage: 'plan', assigned_role_id: 'planner', branch_name: 'branch', worktree_path: root }
+  expect(board.tasks.update(task.id, patch)).toMatchObject({ ...patch, title: 'T' })
+  expect(() => board.tasks.update('missing', patch)).toThrow('Task not found')
+  expect(() => board.tasks.update(task.id, { ...patch, id: 'other' } as typeof patch)).toThrow()
+  const run = board.runs.start({ task_id: task.id, role_id: 'planner', node_id: 'local', driver_type: 'acp', compiled_config_hash: 'hash' })
+  expect(board.runs.update(run.id, { external_session_id: 'session', status: 'paused' })).toMatchObject({ external_session_id: 'session', status: 'paused' })
+  expect(board.runs.update(run.id, { status: 'running' }).external_session_id).toBe('session')
+  board.runs.finish(run.id, { status: 'succeeded' })
+  expect(() => board.runs.update(run.id, { status: 'paused' })).toThrow('already ended')
+})
