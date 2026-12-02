@@ -1,0 +1,132 @@
+import { execFileSync } from 'node:child_process'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai'
+import { loadVault } from '@hitch/core-assets'
+import { createBlackboard } from '@hitch/core-blackboard'
+import { AcpSessionDriver } from '@hitch/core-drivers'
+import { createDaemon, DaemonConfigSchema, type HitchDaemon } from '../src/index.js'
+
+let root: string, vaultDir: string, daemon: HitchDaemon, url: string
+const headers = { Authorization: 'Bearer offline-fixture' }
+const get = (path: string) => fetch(url + path, { headers })
+const post = (path: string, input: unknown) => fetch(url + path, { headers, method: 'POST', body: JSON.stringify(input) })
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'hitch-daemon-'))
+  vaultDir = join(root, 'vault')
+  cpSync(fileURLToPath(new URL('../../../vault/', import.meta.url)), vaultDir, { recursive: true, filter: p => !p.endsWith('/.git') })
+})
+function writePlaybook() {
+  mkdirSync(join(vaultDir, 'playbooks'), { recursive: true })
+  writeFileSync(join(vaultDir, 'playbooks/dev.yaml'), JSON.stringify({ id: 'dev', name: 'Develop', initial_stage: 'plan',
+    stages: [{ kind: 'role', id: 'plan', role_id: 'coder', transitions: { ready_for_next: 'gate' } },
+      { kind: 'approval_gate', id: 'gate', action_summary: 'Review', on_reject: 'plan', on_approve: 'completed' }] }))
+}
+afterEach(async () => {
+  try { await daemon?.close() } finally { rmSync(root, { recursive: true, force: true }) }
+})
+const config = () => ({ repoRoot: root, vaultDir, port: 0, authToken: 'offline-fixture' })
+
+it('serves health with the stock vault on an ephemeral port', async () => {
+  const paths = { repoRoot: root, vaultDir }
+  expect(() => createDaemon({ config: { ...paths, playbooksDir: join(vaultDir, 'missing') } })).toThrow(/ENOENT/)
+  daemon = createDaemon({ config: { ...paths, port: 0 } })
+  url = (await daemon.start()).url
+  expect(await (await get('/health')).json()).toMatchObject({ status: 'ok' })
+  writePlaybook()
+  writeFileSync(join(vaultDir, 'playbooks/dev.yaml'), 'invalid: [')
+  expect(() => createDaemon({ config: paths })).toThrow()
+})
+it('serves health, validates HTTP inputs and registers nodes', async () => {
+  const defaults = { repoRoot: root, vaultDir }
+  expect(DaemonConfigSchema.parse(defaults).port).toBe(7421)
+  expect(DaemonConfigSchema.parse({ ...defaults, mode: 'prod' }).port).toBe(7420)
+  daemon = createDaemon({ config: config() })
+  const address = await daemon.start()
+  url = address.url
+  expect(await (await fetch(url + '/health')).json()).toMatchObject({ status: 'ok', mode: 'dev', port: address.port })
+  expect((await fetch(url + '/api/tasks')).status).toBe(401)
+  expect((await get('/api/tasks')).status).toBe(200)
+  expect((await get('/api/tasks/absent')).status).toBe(404)
+  expect((await post('/api/tasks', {})).status).toBe(405)
+  expect((await post('/api/main-agent/prompt', { text: 'hello' })).status).toBe(503)
+  expect((await post('/api/nodes/register', { id: 'x' })).status).toBe(400)
+  expect((await post('/api/main-agent/prompt', { text: 'x'.repeat(1024 * 1024) })).status).toBe(413)
+  expect((await get('/api/events?afterSeq=-1')).status).toBe(400)
+  const worker = '办公机%41'
+  expect((await post('/api/nodes/register', { id: worker, tags: ['remote'] })).status).toBe(200)
+  expect(await (await post('/api/nodes/' + encodeURIComponent(worker) + '/heartbeat', { activeRuns: 1 })).json()).toMatchObject({ activeRuns: 1 })
+  expect(await (await get('/api/nodes')).json()).toMatchObject([{ id: 'local' }, { id: worker, activeRuns: 1, status: 'online' }])
+  expect((await post('/api/nodes/%xx/heartbeat', {})).status).toBe(400)
+})
+it('resumes SSE and tails external writes once in SQLite order', async () => {
+  const board = createBlackboard(join(root, 'board.sqlite'))
+  daemon = createDaemon({ config: config(), board })
+  url = (await daemon.start()).url
+  const append = () => board.events.append({ event_type: 'tick', payload_json: '{}' })
+  append(); append(); append()
+  const stream = await fetch(url + '/api/events/stream?afterSeq=1', { headers: { ...headers, 'Last-Event-ID': '2' } })
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader()
+  append()
+  let data = ''
+  while (!data.includes('id: 4')) data += (await reader.read()).value
+  expect([...data.matchAll(/^id: (\d+)/gm)].map(m => m[1])).toEqual(['3', '4'])
+  expect(await (await get('/api/events?afterSeq=3&limit=1')).json()).toMatchObject([{ seq: 4 }])
+  await Promise.all([daemon.close(), daemon.close()])
+  expect((await reader.read()).done).toBe(true)
+  await expect(get('/health')).rejects.toThrow()
+})
+it('dispatches a Pi tool turn, revises the plan and records both ACP runs', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 10000, stdio: 'pipe' })
+  git('init', '-b', 'main')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture')
+  const vault = loadVault(vaultDir)
+  writePlaybook()
+  const coder = vault.roles.get('coder')!
+  coder.mcps = [{ id: '_hitch_blackboard', required: true }]
+  const faux = createFauxCore({})
+  const dispatch = fauxAssistantMessage(fauxToolCall('squad_dispatch_playbook', { playbookId: 'dev', title: 'Build', goalMd: 'Ship' }),
+    { stopReason: 'toolUse' })
+  faux.setResponses([dispatch, fauxAssistantMessage('Declined'), dispatch, fauxAssistantMessage('Scheduled')])
+  daemon = createDaemon({ config: config(), vault, model: faux.getModel(), streamFn: faux.streamSimple,
+    driverFactory: () => new AcpSessionDriver({ command: process.execPath,
+      args: [fileURLToPath(new URL('../../core-orchestrator/test/mock-acp.mjs', import.meta.url))] }) })
+  url = (await daemon.start()).url
+  for (const status of ['rejected', 'approved']) {
+    const prompt = post('/api/main-agent/prompt', { text: 'Dispatch' })
+    const pending = await vi.waitFor(async () => {
+      const [row] = await (await get('/api/approvals')).json()
+      expect(row).toMatchObject({ source: 'main_agent_tool', task_id: null, action_summary: 'squad:dispatch_playbook' })
+      return row
+    })
+    expect(await (await get('/api/tasks')).json()).toHaveLength(0)
+    expect((await post('/api/approvals/' + pending.id + '/decide', { status })).status).toBe(200)
+    expect(await (await prompt).json()).toEqual({ text: status === 'approved' ? 'Scheduled' : 'Declined' })
+    expect(await (await get('/api/tasks')).json()).toHaveLength(status === 'approved' ? 1 : 0)
+    const events: { event_type: string; payload_json: string }[] = await (await get('/api/events')).json()
+    expect(events.filter(e => JSON.parse(e.payload_json).approval_id === pending.id).map(e => e.event_type))
+      .toEqual(['approval_requested', 'approval_decided'])
+  }
+  const [task] = await (await get('/api/tasks')).json()
+  expect(task).toMatchObject({ created_by: 'main-agent', playbook_id: 'dev' })
+  for (const status of ['rejected', 'approved']) {
+    const approval = await vi.waitFor(async () => {
+      const [pending] = await (await get('/api/approvals')).json()
+      expect(pending?.task_id).toBe(task.id)
+      return pending
+    }, { timeout: 8000 })
+    const path = '/api/approvals/' + approval.id + '/decide'
+    expect((await post(path, { status, decision_note: 'add tests' })).status).toBe(200)
+    expect((await post(path, { status })).status).toBe(409)
+  }
+  await vi.waitFor(async () => {
+    const detail = await (await get('/api/tasks/' + task.id)).json()
+    expect(detail.task.status).toBe('completed')
+    expect(detail.runs).toMatchObject([{ status: 'succeeded' }, { status: 'succeeded' }])
+    expect(detail.artifacts.map((a: { version: number }) => a.version).sort()).toEqual([1, 2])
+  })
+  expect((await post('/api/playbooks/dev/run', { title: 'Second', goal_md: 'Ship' })).status).toBe(202)
+}, 20000)
