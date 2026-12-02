@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { openDatabase } from '../src/db.js'
@@ -73,4 +73,33 @@ it('restores mirrors after SQLite rejects COMMIT and permits the next write', ()
   expect(board.artifacts.write({ ...data, content_md: 'two' }).version).toBe(2)
   expect(readFileSync(join(dir, 'plan-v2.md'), 'utf8')).toBe('two')
   expect(readFileSync(join(dir, 'plan.md'), 'utf8')).toBe('two')
+})
+
+it('rejects pre-existing external symlinks at .hitch and .hitch/artifacts without touching targets', () => {
+  const external = join(root, 'external')
+  mkdirSync(join(external, 'artifacts'), { recursive: true })
+  writeFileSync(join(external, 'plan.md'), 'outside-direct')
+  writeFileSync(join(external, 'artifacts', 'plan.md'), 'outside-nested')
+
+  const wtHitch = join(root, 'wt-hitch')
+  mkdirSync(wtHitch)
+  symlinkSync(external, join(wtHitch, '.hitch'))
+  const hitchTask = board.tasks.create({ title: 'T1', goal_md: '', created_by: 'owner', worktree_path: wtHitch })
+  expect(() => board.artifacts.write({
+    task_id: hitchTask.id, kind: 'plan', title: 'P', content_md: 'blocked', created_by_role: 'planner',
+  })).toThrow('Artifact mirror directory must stay inside the worktree')
+  expect(board.artifacts.listByTask(hitchTask.id)).toEqual([])
+  expect(readdirSync(join(external, 'artifacts'))).toEqual(['plan.md'])
+  expect(readFileSync(join(external, 'artifacts', 'plan.md'), 'utf8')).toBe('outside-nested')
+
+  const wtArtifacts = join(root, 'wt-artifacts')
+  mkdirSync(join(wtArtifacts, '.hitch'), { recursive: true })
+  symlinkSync(external, join(wtArtifacts, '.hitch', 'artifacts'))
+  const artifactsTask = board.tasks.create({ title: 'T2', goal_md: '', created_by: 'owner', worktree_path: wtArtifacts })
+  expect(() => board.artifacts.write({
+    task_id: artifactsTask.id, kind: 'plan', title: 'P', content_md: 'blocked', created_by_role: 'planner',
+  })).toThrow('Artifact mirror directory must stay inside the worktree')
+  expect(board.artifacts.listByTask(artifactsTask.id)).toEqual([])
+  expect(readdirSync(external).sort()).toEqual(['artifacts', 'plan.md'])
+  expect(readFileSync(join(external, 'plan.md'), 'utf8')).toBe('outside-direct')
 })
