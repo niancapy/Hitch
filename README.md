@@ -11,7 +11,7 @@ Hitch is a personal Multiharness designed around `@earendil-works/pi-agent-core`
 | Layer | Responsibility |
 | --- | --- |
 | 1 · Clients | The CLI, web app and chat bridges connect to the daemon over HTTP or WebSocket. |
-| 2 · Control plane | The daemon coordinates the main agent, playbook stages and approvals. |
+| 2 · Control plane | The orchestrator runs the playbook state machine and enforces approval gates. The daemon handles cursor-based WebSocket synchronization and node registration. |
 | 3 · Assets | A compiler turns vault roles, skills and prompts into configuration for each agent. |
 | 4 · Execution | ACP drivers launch agents in isolated Git worktrees. Node workers run tasks on other devices. |
 | 5 · State and models | A SQLite blackboard records tasks and handoffs. Magpie handles model routing. |

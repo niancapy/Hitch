@@ -11,7 +11,7 @@ Hitch 是基于 `@earendil-works/pi-agent-core` 设计的个人 Multiharness。�
 | 层级 | 职责 |
 | --- | --- |
 | 1 · 客户端 | CLI、Web 应用和即时通信桥接通过 HTTP 或 WebSocket 连接中心守护进程。 |
-| 2 · 控制面 | 守护进程协调主 Agent、Playbook 阶段流转与人工审批。 |
+| 2 · 控制面 | Orchestrator 负责 Playbook 状态机与审批门控。Daemon 负责 WebSocket 游标同步与节点注册。 |
 | 3 · 资产 | 编译器将资产库中的角色、技能和提示词转换为各 Agent 的原生配置。 |
 | 4 · 执行 | ACP 驱动在隔离的 Git 工作树中启动 Agent，节点执行器在其他设备上运行任务。 |
 | 5 · 状态与模型 | SQLite 黑板记录任务与交接产物，Magpie 负责模型路由。 |
