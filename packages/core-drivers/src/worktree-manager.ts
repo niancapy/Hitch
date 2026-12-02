@@ -1,0 +1,109 @@
+import { lstat, mkdir, realpath } from 'node:fs/promises'
+import { isAbsolute, join, resolve } from 'node:path'
+import { PtyFallbackDriver } from './pty-fallback-driver.js'
+
+const runner = new PtyFallbackDriver()
+async function git(cwd: string, args: string[], append?: (chunk: string) => void, expected = 0) {
+  const result = await runner.run({ command: 'git', cwd, args, timeoutMs: 30000,
+    onOutput: ({ stream, chunk }) => { if (stream === 'stdout') append?.(chunk) },
+    maxOutputChars: append ? 4096 : 16 * 1024 * 1024 })
+  if (result.exitCode !== expected || result.timedOut) throw new Error('git ' + args[0] + ' failed: ' + result.stderr)
+  if (!append && result.truncated) throw new Error('Git metadata exceeds output limit')
+  return result.stdout
+}
+
+async function baseCommit(cwd: string, ref: string) {
+  if (!ref || /^-|[\s\x00-\x1f\x7f]/u.test(ref)) throw new Error('Invalid baseBranch')
+  await git(cwd, ['check-ref-format', 'refs/heads/' + ref])
+  return (await git(cwd, ['rev-parse', '--verify', '--end-of-options', 'refs/heads/' + ref + '^{commit}'])).trim()
+}
+
+async function location(repoRoot: string, taskId: string, worktreesRoot?: string, create = false) {
+  if (typeof taskId !== 'string' || !taskId || /[^a-zA-Z0-9_-]/.test(taskId)) throw new Error('Invalid taskId')
+  if (!isAbsolute(repoRoot) || (worktreesRoot !== undefined && !isAbsolute(worktreesRoot))) {
+    throw new Error('Worktree roots must be absolute')
+  }
+  const root = resolve(worktreesRoot ?? join(await realpath(repoRoot), '.runtime/worktrees'))
+  // Inspect existing ancestors before creating anything below them.
+  for (let path = root; path !== resolve(path, '..'); path = resolve(path, '..')) {
+    const stat = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error })
+    if (stat?.isSymbolicLink()) throw new Error('Symlink in worktreesRoot: ' + path)
+  }
+  const worktreePath = join(root, taskId)
+  if ((await lstat(worktreePath).catch(error => { if (error.code !== 'ENOENT') throw error }))?.isSymbolicLink()) {
+    throw new Error('Symlink at worktreePath')
+  }
+  if (create) await mkdir(root, { recursive: true })
+  return { taskId, branch: 'hitch-dev/' + taskId, worktreePath }
+}
+
+export class WorktreeManager {
+  async createWorktree({ repoRoot, taskId, baseBranch = 'main', worktreesRoot }: {
+    repoRoot: string, taskId: string, baseBranch?: string, worktreesRoot?: string
+  }) {
+    const commit = await baseCommit(repoRoot, baseBranch)
+    const target = await location(repoRoot, taskId, worktreesRoot, true)
+    await git(repoRoot, ['worktree', 'add', '-b', target.branch, '--', target.worktreePath, commit])
+    return { ...target, baseCommit: commit }
+  }
+
+  async listWorktrees(repoRoot: string) {
+    const output = await git(repoRoot, ['worktree', 'list', '--porcelain', '-z'])
+    return output.split('\0\0').filter(Boolean).map(record => {
+      const fields = record.split('\0')
+      return { path: fields[0]!.slice('worktree '.length), head: fields.find(f => f.startsWith('HEAD '))?.slice(5),
+        branch: fields.find(f => f.startsWith('branch '))?.slice(7), bare: fields.includes('bare'), detached: fields.includes('detached') }
+    })
+  }
+  async getWorktreeDiff(worktreePath: string, { baseBranch = 'main', maxChars = 12000 } = {}) {
+    if (!Number.isSafeInteger(maxChars) || maxChars < 0) throw new Error('Invalid maxChars')
+    const base = await baseCommit(worktreePath, baseBranch)
+    const statusShort = (await git(worktreePath, ['status', '--porcelain=v1', '-uall'])).trimEnd()
+    // Keep base-to-index and index-to-worktree changes visible even when they cancel.
+    const comparisons = [['--cached', base], []]
+    const changed = new Set<string>()
+    for (const args of comparisons) {
+      const names = await git(worktreePath, ['diff', '--name-only', '--no-renames', '-z', ...args, '--'])
+      for (const file of names.split('\0').filter(Boolean)) changed.add(file)
+    }
+    const others = await git(worktreePath, ['ls-files', '--others', '--exclude-standard', '-z'])
+    const untracked = others.split('\0').filter(Boolean)
+    const changedFiles = [...new Set([...changed, ...untracked])]
+    let diff = ''
+    let truncated = false
+    const append = (chunk: string) => {
+      const remaining = maxChars - diff.length
+      if (chunk.length > remaining) truncated = true
+      diff += chunk.slice(0, remaining)
+    }
+    for (const args of comparisons) {
+      await git(worktreePath, ['diff', '--no-ext-diff', ...args, '--'], append)
+    }
+    for (const file of untracked) {
+      if (truncated) break
+      // --no-index exits 1 when the inputs differ, including a new empty file.
+      await git(worktreePath, ['diff', '--no-index', '--no-ext-diff', '--', '/dev/null', file === '-' ? './-' : file], append, 1)
+    }
+    return { statusShort, diff, truncated, changedFiles }
+  }
+
+  async runVerify(worktreePath: string, { command = 'pnpm', args = ['verify'], timeoutMs = 180000,
+    maxOutputChars = 8000, env }: { command?: string, args?: string[], timeoutMs?: number,
+      maxOutputChars?: number, env?: Record<string, string> } = {}) {
+    let output = ''
+    let truncated = false
+    const result = await runner.run({ command, args, cwd: worktreePath, env, timeoutMs, maxOutputChars,
+      onOutput({ chunk }) {
+        truncated ||= output.length + chunk.length > maxOutputChars
+        output += chunk.slice(0, maxOutputChars - output.length)
+      } })
+    return { ok: result.ok, exitCode: result.exitCode, signal: result.signal, durationMs: result.durationMs, output, truncated }
+  }
+
+  async removeWorktree(repoRoot: string, taskId: string, { force = false, deleteBranch = false, worktreesRoot }:
+    { force?: boolean, deleteBranch?: boolean, worktreesRoot?: string } = {}) {
+    const target = await location(repoRoot, taskId, worktreesRoot)
+    await git(repoRoot, ['worktree', 'remove', ...(force ? ['--force'] : []), '--', target.worktreePath])
+    if (deleteBranch) await git(repoRoot, ['branch', force ? '-D' : '-d', '--', target.branch])
+  }
+}
