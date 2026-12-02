@@ -77,19 +77,25 @@ it('reports success, nonzero exit and the final 4000 characters', async () => {
   })
 })
 
-it('terminates the verification process and its child on timeout', async () => {
-  const { worktreePath } = await create('timeout')
+it.each(['nonzero exit', 'timeout'])('terminates same-group descendants on %s', async failure => {
+  const { worktreePath } = await create('cleanup')
+  const timeout = failure === 'timeout'
   const script = `const { spawn } = require('node:child_process')
-    spawn(process.execPath, ['-e', "setTimeout(() => require('node:fs').writeFileSync('leak', 'alive'), 900)"], { stdio: 'inherit' })
-    console.log(process.pid)
-    setInterval(() => {}, 1000)`
+    const child = spawn(process.execPath, ['-e', "setTimeout(() => require('node:fs').writeFileSync('leak', 'alive'), 900)"], { stdio: 'ignore' })
+    child.unref()
+    console.log(process.pid, child.pid)
+    ${timeout ? 'setInterval(() => {}, 1000)' : 'process.exitCode = 7'}`
   const result = await manager.runVerify(worktreePath, {
-    command: process.execPath, args: ['-e', script], timeoutMs: 500,
+    command: process.execPath, args: ['-e', script], timeoutMs: timeout ? 500 : 5000,
   })
-  expect(result).toMatchObject({ ok: false, exitCode: null })
-  expect(result.output).toContain('timed out')
-  const pid = Number(result.output.split('\n')[0])
-  expect(pid).toBeGreaterThan(0)
-  expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+  expect(result).toMatchObject({ ok: false, exitCode: timeout ? null : 7 })
+  if (timeout) expect(result.output).toContain('timed out')
+  const pids = result.output.trimStart().split('\n', 1).flatMap(line => line.split(' ').map(Number))
+  expect(pids).toHaveLength(2)
+  await new Promise(resolve => setTimeout(resolve, 1100))
   await expect(access(join(worktreePath, 'leak'))).rejects.toMatchObject({ code: 'ENOENT' })
+  for (const pid of pids) {
+    expect(pid).toBeGreaterThan(0)
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+  }
 })

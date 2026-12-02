@@ -9,15 +9,14 @@ function worktreeLocation(repoRoot: string, taskId: string) {
 }
 
 function run(command: string, args: string[], cwd: string, timeoutMs: number,
-  stdout: (chunk: string) => void, stderr: (chunk: string) => void) {
+  stdout: (chunk: string) => void, stderr: (chunk: string) => void, expectedCode = 0) {
   return new Promise<{ exitCode: number | null, error?: string }>((done, reject) => {
     const child = spawn(command, args, { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
     child.stdout.setEncoding('utf8').on('data', stdout)
     child.stderr.setEncoding('utf8').on('data', stderr)
     let error: string | undefined
     child.once('error', cause => { error = cause.message })
-    const timer = setTimeout(() => {
-      error = command + ' timed out after ' + timeoutMs + 'ms'
+    const killGroup = () => {
       // The leader may have exited while a descendant still holds the output pipes.
       if (child.pid !== undefined) {
         try {
@@ -26,7 +25,14 @@ function run(command: string, args: string[], cwd: string, timeoutMs: number,
           if ((cause as NodeJS.ErrnoException).code !== 'ESRCH') reject(cause)
         }
       }
+    }
+    const timer = setTimeout(() => {
+      error = command + ' timed out after ' + timeoutMs + 'ms'
+      killGroup()
     }, timeoutMs)
+    child.once('exit', exitCode => {
+      if (exitCode !== expectedCode && !error) killGroup()
+    })
     child.once('close', (exitCode, signal) => {
       clearTimeout(timer)
       done({ exitCode, error: error ?? (signal ? command + ' terminated by ' + signal : undefined) })
@@ -38,7 +44,7 @@ async function git(cwd: string, args: string[], onOutput?: (chunk: string) => vo
   let output = ''
   let stderr = ''
   const result = await run('git', args, cwd, 30000,
-    onOutput ?? (chunk => { output += chunk }), chunk => { stderr = (stderr + chunk).slice(-4000) })
+    onOutput ?? (chunk => { output += chunk }), chunk => { stderr = (stderr + chunk).slice(-4000) }, expectedCode)
   if (result.error || result.exitCode !== expectedCode) {
     throw new Error(result.error ?? ('git ' + args[0] + ' exited ' + result.exitCode + ': ' + stderr.trim()))
   }
