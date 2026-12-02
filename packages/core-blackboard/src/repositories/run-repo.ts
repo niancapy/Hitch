@@ -10,6 +10,9 @@ const finish = RunSchema.pick({ status: true, usage_json: true, cost_usd: true, 
   .partial({ usage_json: true, cost_usd: true, error_summary: true })
   .extend({ status: RunStatusSchema.extract(['succeeded', 'failed', 'aborted']) })
 
+const patch = RunSchema.pick({ external_session_id: true })
+  .extend({ status: RunStatusSchema.extract(['running', 'paused']) }).partial().refine(value => Object.values(value).some(v => v !== undefined), 'Empty patch')
+
 export class RunRepo {
   constructor(private db: Database.Database) {}
   start(data: z.input<typeof input>) {
@@ -25,6 +28,14 @@ export class RunRepo {
       .get({ usage_json: null, cost_usd: 0, error_summary: null, ...finish.parse(data),
         id: z.string().parse(id), ended_at: Date.now() })
     if (!row) throw new Error('Run not found')
+    return RunSchema.parse(row)
+  }
+  update(id: string, data: z.input<typeof patch>) {
+    const values = Object.fromEntries(Object.entries(patch.parse(data)).filter(([, value]) => value !== undefined))
+    const assignments = Object.keys(values).map(key => key + ' = @' + key)
+    const row = this.db.prepare(`UPDATE runs SET ${assignments.join(', ')} WHERE id = @id AND ended_at IS NULL RETURNING *`)
+      .get({ ...values, id: z.string().parse(id) })
+    if (!row) throw new Error('Run not found or already ended')
     return RunSchema.parse(row)
   }
   getById(id: string) { return RunSchema.optional().parse(byId(this.db, 'runs', id)) }
