@@ -69,7 +69,8 @@ export class Orchestrator {
         signal?.throwIfAborted()
         const stage = book.stages.find(stage => stage.id === current)
         if (!stage) throw new Error('Unknown persisted stage: ' + current)
-        const row = board.tasks.update(task.id, { current_stage: current, status: 'running',
+        const row = board.tasks.update(task.id, { current_stage: current,
+          ...(stage.kind === 'role' && { status: 'running' as const }),
           assigned_role_id: stage.kind === 'role' ? stage.role_id : null })
         let step
         if (stage.kind === 'role') {
@@ -78,6 +79,7 @@ export class Orchestrator {
         } else {
           const approval = await this.approvalGate.requestApproval({ taskId: task.id, source: 'playbook_gate',
             actionSummary: stage.action_summary, payload: { stage: current }, signal }).waitForDecision()
+          signal?.throwIfAborted()
           step = nextStage(book, stage, z.enum(['approved','rejected','expired']).parse(approval.status), count,
             approval.decision_note ?? undefined)
         }
@@ -136,6 +138,7 @@ export class Orchestrator {
     active.addEventListener('abort', closeOnAbort, { once: true })
     let mcp = this.options.blackboardMcp
     let cost = 0, turns = 0
+    let warnedMissingCost = false
     let status: 'failed' | 'aborted' | 'succeeded' = 'failed'
     let errorSummary: string | undefined
     try {
@@ -169,17 +172,21 @@ export class Orchestrator {
             cost: z.object({ amount: z.number().nonnegative(), currency: z.literal('USD') }).optional() }).parse(item)
           const delta = this.options.estimateCost?.(item) ?? usage.cost_usd ?? usage.cost?.amount
           if (delta !== undefined) cost += z.number().nonnegative().parse(delta)
+          else if (!warnedMissingCost) {
+            event('cost_warning', { message: 'Usage update has no USD cost or estimator' })
+            warnedMissingCost = true
+          }
           if (cost > limits.max_cost_usd) abort.abort(new Error('Exceeded max_cost_usd'))
         }
       }
       active.throwIfAborted()
       if (acp) {
         driver = this.options.driverFactory?.(role) ?? new AcpSessionDriver(role.runtime.cli_preset!)
-        await driver.start({ timeoutMs: 2147483647 })
+        await driver.start({ timeoutMs: remaining() })
         active.throwIfAborted()
-        const session = await driver.createSession({ cwd, mcpServers: servers, timeoutMs: 2147483647 })
+        const session = await driver.createSession({ cwd, mcpServers: servers, timeoutMs: remaining() })
         board.runs.update(run.id, { external_session_id: session })
-        await driver.prompt(prompt, { timeoutMs: 2147483647, signal: active, onUpdate: update,
+        await driver.prompt(prompt, { timeoutMs: remaining(), signal: active, onUpdate: update,
           onPermission: request => this.approvalGate.permission(role, task.id, run.id, request, active) })
       } else if (role.runtime.driver === 'pty_fallback') {
         const command = z.string().min(1).parse(role.runtime.cli_preset)
@@ -214,7 +221,13 @@ export class Orchestrator {
       if (!latest) throw new Error('Run ended without stage_signal')
       const outcome = signalData.parse(JSON.parse(latest.payload_json))
       if (stage.verify_after && outcome.outcome === 'ready_for_next') {
+        mcp.revokeToken(token)
+        token = undefined
+        await driver?.close()
+        driver = undefined
+        active.throwIfAborted()
         const result = await this.worktrees.runVerify(cwd, { timeoutMs: remaining() })
+        active.throwIfAborted()
         board.artifacts.write({ task_id: task.id, run_id: run.id, created_by_role: role.id,
           kind: 'test_log', title: 'verify', content_md: result.output })
         if (!result.ok) throw new Error('Worktree verification failed')
@@ -223,6 +236,9 @@ export class Orchestrator {
       status = 'succeeded'
       return outcome
     } catch (error) {
+      // The driver's request timer can fire just before the shared Run timer.
+      if (error instanceof Error && /^(initialize|session\/new|session\/prompt) timed out$/.test(error.message))
+        abort.abort(new Error('Exceeded timeout_sec'))
       const cause: unknown = active.aborted ? active.reason : error
       status = active.aborted ? 'aborted' : 'failed'
       errorSummary = cause instanceof Error ? cause.message : String(cause)

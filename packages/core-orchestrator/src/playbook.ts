@@ -49,6 +49,7 @@ export function loadPlaybooks(dir: string) {
   const directory = openSync(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
   try {
     const bound = '/proc/self/fd/' + directory
+    if (realpathSync(bound) !== root) throw new Error('Unsafe playbook directory')
     for (const name of readdirSync(bound).filter(name => name.endsWith('.yaml')).sort()) {
       const fd = openSync(join(bound, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
       try {

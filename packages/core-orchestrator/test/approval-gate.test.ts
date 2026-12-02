@@ -1,3 +1,5 @@
+import { loadVault } from '@hitch/core-assets'
+import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { createBlackboard, type Blackboard } from '@hitch/core-blackboard'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -43,4 +45,18 @@ it.each(['approved', 'rejected', 'expired'] as const)('bridges %s ACP decisions 
 it('expires a timed request and releases its waiter', async () => {
   const result = gate.requestApproval({ taskId, source: 'playbook_gate', actionSummary: 'review', payload: {}, timeoutMs: 10 })
   expect((await result.waitForDecision()).status).toBe('expired')
+})
+
+it.each(['completed', 'failed', 'cancelled'] as const)('preserves a %s task when deciding its last approval', status => {
+  const { approval } = gate.requestApproval({ taskId, source: 'playbook_gate', actionSummary: 'review', payload: {} })
+  board.tasks.updateStatus(taskId, status)
+  gate.resolveApproval(approval.id, { status: 'rejected' })
+  expect(board.tasks.getById(taskId)?.status).toBe(status)
+})
+
+it('applies the shipped reviewer policy to diff and Blackboard permissions', async () => {
+  const reviewer = loadVault(fileURLToPath(new URL('../../../vault/', import.meta.url))).roles.get('reviewer')!
+  for (const action of ['shell:git diff', 'mcp:_hitch_blackboard:blackboard_get_context'])
+    expect(await gate.permission(reviewer, taskId, runId, request(action))).toBe('yes')
+  expect(board.approvals.listPending()).toEqual([])
 })

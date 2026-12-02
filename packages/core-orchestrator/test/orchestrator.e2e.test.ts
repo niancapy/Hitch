@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
-import { AcpSessionDriver } from '@hitch/core-drivers'
+import { AcpSessionDriver, WorktreeManager } from '@hitch/core-drivers'
 import { computeConfigHash } from '@hitch/shared'
 import { Orchestrator, type OrchestratorOptions } from '../src/index.js'
 import { book, vaultFixture } from './fixtures.js'
@@ -137,4 +137,60 @@ it.each(['max_turns', 'max_cost_usd'])('enforces %s on streamed noninteractive C
     expect(run).toMatchObject({ status: 'aborted', driver_type: 'pty_fallback' })
     await checkTokens()
   } finally { vi.unstubAllEnvs() }
+})
+
+const gateBook = { ...book, initial_stage: 'gate', stages: [{ kind: 'approval_gate' as const, id: 'gate',
+  action_summary: 'accept', on_approve: 'completed', on_reject: 'cancelled' }] }
+
+it('resumes the persisted stage approval with its original ID', async () => {
+  const row = board.tasks.create({ ...task, playbook_id: book.id, current_stage: 'gate', status: 'awaiting_approval' })
+  const pending = board.approvals.createPending({ task_id: row.id, source: 'playbook_gate',
+    action_summary: 'accept', payload_json: JSON.stringify({ stage: 'gate' }) })
+  const engine = new Orchestrator(options)
+  const done = engine.runPlaybook(gateBook, { taskId: row.id })
+  expect(board.tasks.getById(row.id)?.status).toBe('awaiting_approval')
+  expect(board.approvals.listPending()).toEqual([pending])
+  engine.approvalGate.resolveApproval(pending.id, { status: 'approved' })
+  expect((await done).status).toBe('completed')
+  expect(board.events.listAfterSeq({ taskId: row.id, afterSeq: 0 }).map(e => e.event_type))
+    .toEqual(['approval_decided', 'stage_transition'])
+})
+
+it('expires the gate and persists cancellation before choosing a transition', async () => {
+  const abort = new AbortController()
+  const done = new Orchestrator(options).runPlaybook(gateBook, task, abort.signal)
+  const [pending] = board.approvals.listPending()
+  abort.abort(new Error('cancel gate'))
+  await expect(done).rejects.toThrow('cancel gate')
+  expect(board.approvals.getById(pending!.id)?.status).toBe('expired')
+  expect(board.tasks.getById(pending!.task_id)?.status).toBe('cancelled')
+  expect(board.events.listAfterSeq({ taskId: pending!.task_id, afterSeq: 0 }).map(e => e.event_type))
+    .toEqual(['approval_requested', 'approval_decided'])
+})
+
+it('closes the session and revokes credentials before verify, warning once on unpriced usage', async () => {
+  const manager = new WorktreeManager()
+  let closed = false
+  const factory = options.driverFactory!
+  options.driverFactory = role => {
+    const driver = factory(role)
+    const close = driver.close.bind(driver), prompt = driver.prompt.bind(driver)
+    driver.close = async () => { await close(); closed = true }
+    driver.prompt = (text, handlers) => {
+      for (const used of [1, 2]) handlers?.onUpdate?.({ sessionUpdate: 'usage_update', used, size: 100 })
+      return prompt(text, handlers)
+    }
+    return driver
+  }
+  options.worktreeManager = { createWorktree: manager.createWorktree.bind(manager), async runVerify(cwd, opts) {
+    expect(closed).toBe(true)
+    expect(tokens).toHaveLength(1)
+    await checkTokens()
+    return manager.runVerify(cwd, opts)
+  } }
+  const single = { ...book, stages: [{ kind: 'role' as const, id: 'plan', role_id: 'planner',
+    verify_after: true, transitions: { ready_for_next: 'completed' } }] }
+  const done = await new Orchestrator(options).runPlaybook(single, task)
+  expect(done.status).toBe('completed')
+  expect(board.events.listAfterSeq({ taskId: done.id, afterSeq: 0 }).filter(e => e.event_type === 'cost_warning')).toHaveLength(1)
 })
