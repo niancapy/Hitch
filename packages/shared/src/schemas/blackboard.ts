@@ -67,7 +67,7 @@ export const ApprovalSchema = z.strictObject({
   run_id: nullableText,
   source: ApprovalSourceSchema,
   action_summary: text,
-  payload_json: nullableText,
+  payload_json: text,
   status: ApprovalStatusSchema,
   decision_note: nullableText,
   decided_via: nullableText,

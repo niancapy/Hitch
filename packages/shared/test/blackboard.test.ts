@@ -26,8 +26,9 @@ it('parses versioned artifacts and checks their kind', () => {
 
 it('parses approval decisions and checks both source and status', () => {
   const approval = { id: 'p', task_id: 't', run_id: null, source: 'playbook_gate', action_summary: 'Review',
-    payload_json: null, status: 'rejected', decision_note: 'Revise', decided_via: 'cli', created_at: 1, decided_at: 2 }
+    payload_json: '{}', status: 'rejected', decision_note: 'Revise', decided_via: 'cli', created_at: 1, decided_at: 2 }
   expect(ApprovalSchema.parse(approval)).toEqual(approval)
+  expect(ApprovalSchema.safeParse({ ...approval, payload_json: null }).success).toBe(false)
   expect(ApprovalSchema.safeParse({ ...approval, source: 'user' }).success).toBe(false)
   expect(ApprovalSchema.safeParse({ ...approval, status: 'queued' }).success).toBe(false)
 })
