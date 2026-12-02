@@ -156,6 +156,20 @@ it('resumes the persisted stage approval with its original ID', async () => {
     .toEqual(['approval_decided', 'stage_transition'])
 })
 
+it('returns the externally cancelled task when its pending gate is later approved', async () => {
+  const engine = new Orchestrator(options)
+  const done = engine.runPlaybook(gateBook, task)
+  const [pending] = board.approvals.listPending()
+  const cancelled = board.tasks.updateStatus(pending!.task_id, 'cancelled')
+  engine.approvalGate.resolveApproval(pending!.id, { status: 'approved' })
+
+  expect(await done).toEqual(cancelled)
+  expect(board.tasks.getById(cancelled.id)).toEqual(cancelled)
+  expect(board.approvals.getById(pending!.id)?.status).toBe('approved')
+  expect(board.events.listAfterSeq({ taskId: cancelled.id, afterSeq: 0 }).map(e => e.event_type))
+    .toEqual(['approval_requested', 'approval_decided'])
+})
+
 it('expires the gate and persists cancellation before choosing a transition', async () => {
   const abort = new AbortController()
   const done = new Orchestrator(options).runPlaybook(gateBook, task, abort.signal)

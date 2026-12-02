@@ -80,6 +80,8 @@ export class Orchestrator {
           const approval = await this.approvalGate.requestApproval({ taskId: task.id, source: 'playbook_gate',
             actionSummary: stage.action_summary, payload: { stage: current }, signal }).waitForDecision()
           signal?.throwIfAborted()
+          const latest = board.tasks.getById(task.id)!
+          if (terminal.safeParse(latest.status).success) return latest
           step = nextStage(book, stage, z.enum(['approved','rejected','expired']).parse(approval.status), count,
             approval.decision_note ?? undefined)
         }
