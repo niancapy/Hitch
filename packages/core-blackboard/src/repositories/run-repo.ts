@@ -1,0 +1,34 @@
+import { RunSchema, RunStatusSchema, generateId } from '@hitch/shared'
+import type Database from 'better-sqlite3'
+import { z } from 'zod'
+import { byId, insert } from './rows.js'
+
+const input = RunSchema.pick({ task_id: true, role_id: true, node_id: true, driver_type: true,
+  cli_preset: true, compiled_config_hash: true, external_session_id: true })
+  .partial({ cli_preset: true, external_session_id: true })
+const finish = RunSchema.pick({ status: true, usage_json: true, cost_usd: true, error_summary: true })
+  .partial({ usage_json: true, cost_usd: true, error_summary: true })
+  .extend({ status: RunStatusSchema.extract(['succeeded', 'failed', 'aborted']) })
+
+export class RunRepo {
+  constructor(private db: Database.Database) {}
+  start(data: z.input<typeof input>) {
+    const row = RunSchema.parse({ cli_preset: null, external_session_id: null, ...input.parse(data),
+      id: generateId(), status: 'running', started_at: Date.now(), ended_at: null,
+      cost_usd: 0, usage_json: null, error_summary: null })
+    insert(this.db, 'runs', row)
+    return row
+  }
+  finish(id: string, data: z.input<typeof finish>) {
+    const row = this.db.prepare(`UPDATE runs SET status = @status, ended_at = @ended_at,
+      usage_json = @usage_json, cost_usd = @cost_usd, error_summary = @error_summary WHERE id = @id RETURNING *`)
+      .get({ usage_json: null, cost_usd: 0, error_summary: null, ...finish.parse(data),
+        id: z.string().parse(id), ended_at: Date.now() })
+    if (!row) throw new Error('Run not found')
+    return RunSchema.parse(row)
+  }
+  getById(id: string) { return RunSchema.optional().parse(byId(this.db, 'runs', id)) }
+  listByTask(id: string) {
+    return RunSchema.array().parse(this.db.prepare('SELECT * FROM runs WHERE task_id = ? ORDER BY started_at, id').all(z.string().parse(id)))
+  }
+}
