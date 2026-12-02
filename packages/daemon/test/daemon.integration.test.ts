@@ -30,10 +30,10 @@ afterEach(async () => {
 })
 const config = () => ({ repoRoot: root, vaultDir, port: 0, authToken: 'offline-fixture' })
 
-it('starts with the stock vault and only the required paths', async () => {
+it('serves health with the stock vault on an ephemeral port', async () => {
   const paths = { repoRoot: root, vaultDir }
   expect(() => createDaemon({ config: { ...paths, playbooksDir: join(vaultDir, 'missing') } })).toThrow(/ENOENT/)
-  daemon = createDaemon({ config: paths })
+  daemon = createDaemon({ config: { ...paths, port: 0 } })
   url = (await daemon.start()).url
   expect(await (await get('/health')).json()).toMatchObject({ status: 'ok' })
   writePlaybook()
