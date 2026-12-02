@@ -1,11 +1,67 @@
 import { ArtifactKindSchema, ArtifactSchema, generateId, type ArtifactKind } from '@hitch/shared'
 import type Database from 'better-sqlite3'
-import { closeSync, constants, copyFileSync, linkSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { closeSync, constants, linkSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { z } from 'zod'
 import { byId, insert } from './rows.js'
 
 const input = ArtifactSchema.omit({ id: true, version: true, created_at: true }).partial({ run_id: true, metadata_json: true })
+const DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY
+const CHILD_DIR_FLAGS = DIR_FLAGS | constants.O_NOFOLLOW
+const CREATE_FILE_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW
+
+function hasCode(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && error.code === code
+}
+
+function fdPath(dirFd: number, name: string): string {
+  return `/proc/self/fd/${dirFd}/${name}`
+}
+
+function openMirrorDir(worktreePath: string): number {
+  if (process.platform !== 'linux') {
+    throw new Error('Artifact mirror directory handle binding requires Linux /proc/self/fd')
+  }
+  let dirFd = openSync(worktreePath, DIR_FLAGS)
+  for (const part of ['.hitch', 'artifacts']) {
+    let nextFd: number
+    try {
+      const child = fdPath(dirFd, part)
+      try {
+        mkdirSync(child)
+      } catch (error) {
+        if (!hasCode(error, 'EEXIST')) throw error
+      }
+      try {
+        nextFd = openSync(child, CHILD_DIR_FLAGS)
+      } catch (error) {
+        if (hasCode(error, 'ELOOP') || hasCode(error, 'ENOTDIR')) {
+          throw new Error('Artifact mirror directory must stay inside the worktree', { cause: error })
+        }
+        throw error
+      }
+    } catch (error) {
+      closeSync(dirFd)
+      throw error
+    }
+    closeSync(dirFd)
+    dirFd = nextFd
+  }
+  return dirFd
+}
+
+function writeNewFile(path: string, content: string, onCreated: () => void): void {
+  const fd = openSync(path, CREATE_FILE_FLAGS, 0o666)
+  onCreated()
+  try { writeFileSync(fd, content) } finally { closeSync(fd) }
+}
+
+function unlinkIfPresent(path: string): void {
+  try {
+    unlinkSync(path)
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT')) throw error
+  }
+}
 
 export class ArtifactRepo {
   constructor(private db: Database.Database) {}
@@ -13,34 +69,28 @@ export class ArtifactRepo {
     const fields = input.parse(data)
     const undo: (() => void)[] = []
     let backup: string | undefined
+    let dirFd: number | undefined
     const publish = this.db.transaction(() => {
       const path = this.db.prepare('SELECT worktree_path FROM tasks WHERE id = ?').pluck().get(fields.task_id)
       if (typeof path !== 'string' || !path) throw new Error('Artifact requires a task with a worktree')
-      let dir = realpathSync(path)
-      for (const part of ['.hitch', 'artifacts']) {
-        dir = join(dir, part)
-        mkdirSync(dir, { recursive: true })
-        if (realpathSync(dir) !== dir) throw new Error('Artifact mirror directory must stay inside the worktree')
-      }
+      const mirrorFd = openMirrorDir(path)
+      dirFd = mirrorFd
       const previous = this.getLatestByKind(fields.task_id, fields.kind)
       const row = ArtifactSchema.parse({ run_id: null, metadata_json: null, ...fields,
         id: generateId(), version: (previous?.version ?? 0) + 1, created_at: Date.now() })
       insert(this.db, 'artifacts', row)
-      const temporary = join(dir, row.id + '.tmp')
-      const archive = join(dir, `${row.kind}-v${row.version}.md`)
-      const latest = join(dir, row.kind + '.md')
-      const saved = join(dir, row.id + '.bak')
-      const fd = openSync(temporary, 'wx')
-      undo.push(() => rmSync(temporary, { force: true }))
-      try { writeFileSync(fd, row.content_md) } finally { closeSync(fd) }
-      copyFileSync(temporary, archive, constants.COPYFILE_EXCL)
-      undo.push(() => rmSync(archive))
+      const temporary = fdPath(mirrorFd, row.id + '.tmp')
+      const archive = fdPath(mirrorFd, `${row.kind}-v${row.version}.md`)
+      const latest = fdPath(mirrorFd, row.kind + '.md')
+      const saved = fdPath(mirrorFd, row.id + '.bak')
+      writeNewFile(temporary, row.content_md, () => undo.push(() => unlinkIfPresent(temporary)))
+      writeNewFile(archive, row.content_md, () => undo.push(() => unlinkSync(archive)))
       try {
         linkSync(latest, saved)
         backup = saved
-        undo.push(() => rmSync(saved, { force: true }))
+        undo.push(() => unlinkIfPresent(saved))
       } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+        if (!hasCode(error, 'ENOENT')) throw error
       }
       renameSync(temporary, latest)
       // Keep the old inode until the transaction wrapper has completed COMMIT.
@@ -49,25 +99,29 @@ export class ArtifactRepo {
         undo.pop()
         undo.push(() => renameSync(saved, latest))
       } else {
-        undo.push(() => rmSync(latest))
+        undo.push(() => unlinkSync(latest))
       }
       return row
     })
-    let row
     try {
-      row = publish.immediate()
-    } catch (error) {
-      const failures: unknown[] = []
-      for (const action of undo.reverse()) {
-        try { action() } catch (cleanupError) { failures.push(cleanupError) }
+      let row
+      try {
+        row = publish.immediate()
+      } catch (error) {
+        const failures: unknown[] = []
+        for (const action of undo.reverse()) {
+          try { action() } catch (cleanupError) { failures.push(cleanupError) }
+        }
+        if (failures.length) {
+          throw new AggregateError([error, ...failures], 'Artifact write and mirror rollback failed', { cause: error })
+        }
+        throw error
       }
-      if (failures.length) {
-        throw new AggregateError([error, ...failures], 'Artifact write and mirror rollback failed', { cause: error })
-      }
-      throw error
+      if (backup) unlinkSync(backup)
+      return row
+    } finally {
+      if (dirFd !== undefined) closeSync(dirFd)
     }
-    if (backup) rmSync(backup)
-    return row
   }
   getById(id: string) { return ArtifactSchema.optional().parse(byId(this.db, 'artifacts', id)) }
   listByTask(id: string) {
