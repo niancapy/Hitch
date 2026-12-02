@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createBlackboard, type Blackboard } from '../src/index.js'
+import { openDatabase } from '../src/db.js'
+import { ArtifactRepo, createBlackboard, type Blackboard } from '../src/index.js'
 
 let root: string, board: Blackboard
 beforeEach(() => {
@@ -52,4 +53,24 @@ it('keeps versions and reports a failed mirror publication without committing th
   expect(() => board.artifacts.write(data)).toThrow(/EEXIST/)
   expect(board.artifacts.listByTask(task.id)).toEqual([first, second])
   expect(readFileSync(join(dir, 'plan.md'), 'utf8')).toBe('second')
+})
+
+it('restores mirrors after SQLite rejects COMMIT and permits the next write', () => {
+  const task = board.tasks.create({ title: 'T', goal_md: '', created_by: 'owner', worktree_path: root })
+  const data = { task_id: task.id, kind: 'plan' as const, title: 'P', content_md: 'one', created_by_role: 'planner' }
+  const first = board.artifacts.write(data)
+  const connection = openDatabase(join(root, 'board.sqlite'))
+  try {
+    connection.pragma('defer_foreign_keys = ON')
+    expect(() => new ArtifactRepo(connection).write({ ...data, content_md: 'two', run_id: 'missing' }))
+      .toThrow(/FOREIGN KEY constraint failed/)
+  } finally { connection.close() }
+  expect(board.artifacts.listByTask(task.id)).toEqual([first])
+  const dir = join(root, '.hitch/artifacts')
+  expect(readdirSync(dir).sort()).toEqual(['plan-v1.md', 'plan.md'])
+  expect(readFileSync(join(dir, 'plan.md'), 'utf8')).toBe('one')
+  expect(readFileSync(join(dir, 'plan-v1.md'), 'utf8')).toBe('one')
+  expect(board.artifacts.write({ ...data, content_md: 'two' }).version).toBe(2)
+  expect(readFileSync(join(dir, 'plan-v2.md'), 'utf8')).toBe('two')
+  expect(readFileSync(join(dir, 'plan.md'), 'utf8')).toBe('two')
 })
