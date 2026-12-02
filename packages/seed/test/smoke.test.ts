@@ -1,0 +1,81 @@
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { validateToolCall } from '@earendil-works/pi-ai'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createTools } from '../src/tools.js'
+
+let root: string
+beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'hitch-seed-')) })
+afterEach(async () => { await rm(root, { recursive: true, force: true }) })
+
+function setup() {
+  const cwd = join(root, '.runtime/worktrees/example')
+  const onPermission = vi.fn(() => 'yes')
+  const tools = createTools({
+    repoRoot: root, vaultDir: join(root, 'vault'), onPermission,
+    preset: () => ({
+      command: process.execPath,
+      args: [fileURLToPath(new URL('./fixtures/mock-acp-agent.mjs', import.meta.url))],
+      env: { HITCH_TEST_CWD: cwd },
+    }),
+  })
+  return { tools, cwd, onPermission }
+}
+
+it('registers five tools with required arguments validated by Pi', () => {
+  const { tools } = setup()
+  expect(tools.map(tool => tool.name)).toEqual([
+    'memory_read', 'memory_write', 'dispatch_coder', 'verify_worktree', 'inspect_diff',
+  ])
+  for (const { name } of tools) {
+    expect(() => validateToolCall([...tools], { type: 'toolCall', id: 'call', name, arguments: {} })).toThrow()
+  }
+})
+
+it('round-trips nested memory and confines reads and writes to memory', async () => {
+  const { tools: [read, write] } = setup()
+  await write.execute('w', { path: 'notes/log', content: 'first' })
+  expect((await read.execute('r', { path: 'notes/log' })).content).toEqual([{ type: 'text', text: 'first' }])
+  const memory = join(root, 'vault/memory')
+  await writeFile(join(root, 'outside'), 'original')
+  await symlink(root, join(memory, 'link'))
+  await symlink(join(root, 'missing'), join(memory, 'dangling'))
+  for (const path of ['../outside', join(root, 'outside'), 'link/outside', 'link/new/nested', 'dangling']) {
+    await expect(read.execute('r', { path })).rejects.toThrow()
+    await expect(write.execute('w', { path, content: 'changed' })).rejects.toThrow()
+  }
+  expect(await readFile(join(root, 'outside'), 'utf8')).toBe('original')
+  await expect(readFile(join(root, 'missing'))).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('dispatches twice in the same worktree, streams, requests permission, inspects and verifies', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 10000 })
+  git('init', '-qb', 'main')
+  await writeFile(join(root, 'package.json'), JSON.stringify({ scripts: { verify: 'node --version' } }))
+  await mkdir(join(root, 'migrations'))
+  await writeFile(join(root, 'migrations/001.sql'), '-- baseline')
+  git('add', 'package.json', 'migrations')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
+  const { tools: [, , dispatch, verify, inspect], cwd, onPermission } = setup()
+  const update = vi.fn()
+  const task = { taskId: 'example' }
+  for (const stopReason of ['end_turn', 'refusal']) {
+    if (stopReason === 'refusal') onPermission.mockReturnValue('no')
+    const result = await dispatch.execute('call', { ...task, prompt: 'turn' }, undefined, update)
+    const { sessionId } = result.details as { sessionId: string }
+    expect(() => process.kill(Number(sessionId), 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }))
+    expect(result.details).toMatchObject({ stopReason, output: '你好', branch: 'hitch-dev/example' })
+  }
+  expect(update).toHaveBeenCalledWith(expect.objectContaining({ content: [{ type: 'text', text: '你好' }] }))
+  expect(onPermission).toHaveBeenCalledTimes(2)
+  for (const file of ['AGENTS.md', 'notes.md', 'migrations/001.sql', 'migrations/002.sql']) {
+    await writeFile(join(cwd, file), 'changed')
+  }
+  expect((await inspect.execute('call', task)).details).toMatchObject({
+    touchedProtectedPaths: ['migrations/001.sql', 'AGENTS.md'],
+  })
+  expect((await verify.execute('call', task)).details).toMatchObject({ ok: true, exitCode: 0 })
+})
