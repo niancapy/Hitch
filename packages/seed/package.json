@@ -3,12 +3,15 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "exports": { ".": { "types": "./dist/worktree.d.ts", "import": "./dist/worktree.js" } },
+  "exports": {
+    ".": { "types": "./dist/worktree.d.ts", "import": "./dist/worktree.js" },
+    "./acp-driver": { "types": "./dist/acp-driver.d.ts", "import": "./dist/acp-driver.js" }
+  },
   "bin": { "hitch": "./dist/main.js" },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsup src/worktree.ts --format esm --dts --clean",
+    "build": "tsup src/worktree.ts src/acp-driver.ts --format esm --dts --clean",
     "test": "vitest run --root ."
   },
-  "dependencies": { "@hitch/shared": "workspace:*" }
+  "dependencies": { "@hitch/shared": "workspace:*", "zod": "^4.0.0" }
 }
