@@ -1,0 +1,23 @@
+{
+  "name": "@hitch/daemon",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "typecheck": "pnpm --filter @hitch/shared --filter @hitch/core-assets --filter @hitch/core-blackboard --filter @hitch/core-drivers --filter @hitch/core-orchestrator --filter @hitch/main-agent build && tsc --noEmit",
+    "build": "tsup src/index.ts --format esm --dts --clean",
+    "test": "vitest run --root ."
+  },
+  "dependencies": {
+    "@hitch/shared": "workspace:*",
+    "zod": "^4.0.0",
+    "@hitch/core-assets": "workspace:*",
+    "@hitch/core-blackboard": "workspace:*",
+    "@hitch/core-drivers": "workspace:*",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@hitch/core-orchestrator": "workspace:*",
+    "@hitch/main-agent": "workspace:*"
+  }
+}
