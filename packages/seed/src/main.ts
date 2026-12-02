@@ -38,23 +38,28 @@ async function main() {
   const lines = terminal[Symbol.asyncIterator]()
   const closed = new AbortController()
   terminal.once('close', () => closed.abort())
+  let permissionQueue = Promise.resolve<string | null>(null)
   const agent = new Agent({
     streamFn: (_model, context, options) => streamSimple(model, context, options),
     getApiKey: () => apiKey, toolExecution: 'sequential',
     initialState: { model, systemPrompt, tools: [...createTools({
       repoRoot: process.cwd(), vaultDir, preset: () => selected,
-      async onPermission({ toolCall, options }, dispatchSignal) {
-        const allow = options.find(option => option.kind === 'allow_once')
-        const deny = options.find(option => option.kind === 'reject_once')
-        const signal = AbortSignal.any([dispatchSignal, closed.signal])
-        if (!allow || signal.aborted) return null
-        try {
-          const answer = await terminal.question('\n' + JSON.stringify(toolCall) + ' Allow once? [y/n] ', { signal })
-          return answer.trim().toLowerCase() === 'y' ? allow.optionId : deny?.optionId ?? null
-        } catch (error) {
-          if (signal.aborted) return null
-          throw error
+      onPermission({ toolCall, options }, dispatchSignal) {
+        const ask = async () => {
+          const allow = options.find(option => option.kind === 'allow_once')
+          const deny = options.find(option => option.kind === 'reject_once')
+          const signal = AbortSignal.any([dispatchSignal, closed.signal])
+          if (!allow || signal.aborted) return null
+          try {
+            const answer = await terminal.question('\n' + JSON.stringify(toolCall) + ' Allow once? [y/n] ', { signal })
+            return answer.trim().toLowerCase() === 'y' ? allow.optionId : deny?.optionId ?? null
+          } catch (error) {
+            if (signal.aborted) return null
+            throw error
+          }
         }
+        permissionQueue = permissionQueue.then(ask, ask)
+        return permissionQueue
       },
     })] },
   })

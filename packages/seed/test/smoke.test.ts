@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { createInterface } from 'node:readline/promises'
 import { PassThrough } from 'node:stream'
 import { Agent } from '@earendil-works/pi-agent-core'
-import { ACP_PRESETS, AcpSessionDriver } from '../src/acp-driver.js'
+import type { AcpSessionDriver } from '../src/acp-driver.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -85,15 +85,17 @@ it('dispatches twice in the same worktree, streams, requests permission, inspect
   expect((await verify.execute('call', task)).details).toMatchObject({ ok: true, exitCode: 0 })
 })
 
-it('returns the first /exit to the REPL after an unanswered ACP permission times out', async () => {
+it.each(['timeout', 'allow A and reject B'])('routes overlapping ACP requests and a single /exit: %s', async scenario => {
+  vi.resetModules()
+  const { ACP_PRESETS, AcpSessionDriver: Driver } = await import('../src/acp-driver.js')
   const cwd = process.cwd()
   const input = new PassThrough()
   const output = new PassThrough()
   const terminal = createInterface({ input, output })
   const timeoutError = vi.fn()
-  const prompt = AcpSessionDriver.prototype.prompt
-  vi.spyOn(AcpSessionDriver.prototype, 'prompt').mockImplementation(function (this: AcpSessionDriver, text, handlers) {
-    return prompt.call(this, text, { ...handlers, timeoutMs: 300 })
+  const prompt = Driver.prototype.prompt
+  vi.spyOn(Driver.prototype, 'prompt').mockImplementation(function (this: AcpSessionDriver, text, handlers) {
+    return prompt.call(this, text, { ...handlers, timeoutMs: scenario === 'timeout' ? 300 : 1000 })
   })
   vi.spyOn(Agent.prototype, 'prompt').mockImplementation(async function (this: Agent) {
     const dispatch = this.state.tools.find(tool => tool.name === 'dispatch_coder')!
@@ -101,8 +103,13 @@ it('returns the first /exit to the REPL after an unanswered ACP permission times
   })
   vi.doMock('node:readline/promises', () => ({ createInterface: () => terminal }))
   let commands = 0
-  let asked = false
-  output.on('data', chunk => { if (String(chunk).includes('[y/n]')) asked = true })
+  const questions: string[] = []
+  output.on('data', chunk => {
+    const match = /"toolCallId":"([AB])"/.exec(String(chunk))
+    if (!match) return
+    questions.push(match[1]!)
+    if (scenario !== 'timeout') setImmediate(() => input.write(match[1] === 'A' ? 'y\n' : 'n\n'))
+  })
   vi.spyOn(process.stdout, 'write').mockImplementation(chunk => {
     if (chunk === 'hitch> ') {
       commands++
@@ -112,12 +119,33 @@ it('returns the first /exit to the REPL after an unanswered ACP permission times
     return true
   })
   try {
-    const fixture = fileURLToPath(new URL('./fixtures/mock-acp-agent.mjs', import.meta.url))
     const launcher = join(root, 'mock-cli.mjs')
-    await writeFile(launcher, '#!/usr/bin/env node\n' + await readFile(fixture, 'utf8'), { mode: 0o755 })
+    await writeFile(launcher, `#!/usr/bin/env node
+import assert from 'node:assert/strict'
+import { createInterface } from 'node:readline'
+const encode = frame => JSON.stringify({ jsonrpc: '2.0', ...frame })
+const send = frame => console.log(encode(frame))
+let promptId
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, result } = JSON.parse(line)
+  if (method === 'initialize') send({ id, result: { protocolVersion: 1 } })
+  else if (method === 'session/new') send({ id, result: { sessionId: 'session' } })
+  else if (method === 'session/prompt') {
+    promptId = id
+    const requests = ['A', 'B'].map(key => encode({ id: key, method: 'session/request_permission',
+      params: { sessionId: 'session', toolCall: { toolCallId: key }, options: [
+        { kind: 'allow_once', name: 'Allow', optionId: key + '-yes' },
+        { kind: 'reject_once', name: 'Reject', optionId: key + '-no' },
+      ] } }))
+    console.log(requests.join('\\n'))
+  } else {
+    assert.deepEqual(result.outcome, { outcome: 'selected', optionId: id === 'A' ? 'A-yes' : 'B-no' })
+    if (id === 'B') send({ id: promptId, result: { stopReason: 'end_turn' } })
+  }
+}
+`, { mode: 0o755 })
     vi.spyOn(ACP_PRESETS.codex, 'command', 'get').mockReturnValue(launcher)
     vi.stubEnv('HITCH_DEFAULT_ACP_PRESET', 'codex')
-    vi.stubEnv('HITCH_TEST_CWD', join(root, '.runtime/worktrees/example'))
     vi.stubEnv('HITCH_MODEL_BASE_URL', 'http://localhost.invalid')
     vi.stubEnv('HITCH_MODEL_API_KEY', 'offline')
     vi.stubEnv('HITCH_MODEL_ID', 'offline')
@@ -131,8 +159,13 @@ it('returns the first /exit to the REPL after an unanswered ACP permission times
     try {
       await import('../src/main.js')
       expect(input.writableEnded).toBe(false)
-      expect(asked).toBe(true)
-      expect(timeoutError).toHaveBeenCalledWith(expect.objectContaining({ message: 'session/prompt timed out' }))
+      if (scenario === 'timeout') {
+        expect(questions).toEqual(['A'])
+        expect(timeoutError).toHaveBeenCalledWith(expect.objectContaining({ message: 'session/prompt timed out' }))
+      } else {
+        expect(questions).toEqual(['A', 'B'])
+        expect(timeoutError).not.toHaveBeenCalled()
+      }
       expect(commands).toBe(2)
     } finally {
       clearTimeout(deadline)
