@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { McpServerSchema } from '@hitch/shared'
 import { compileRole, createMapSecretProvider, loadVault, materializeWorkspaceFiles, writeConfigSnapshot } from '../src/index.js'
 import { tempDir, vaultDir } from './fixture.js'
 
@@ -60,6 +61,7 @@ it('isolates runtime credentials from the hash, preview and persisted snapshot',
   expect(compiled.compiledConfigHash).toBe(preview.compiledConfigHash)
   expect(compiled.runtime!.mcpServers.github).toMatchObject({ env: { GITHUB_PERSONAL_ACCESS_TOKEN: 'fixture-github' } })
   expect(compiled.runtime!.mcpServers._hitch_blackboard).toMatchObject({ url: options.builtinBlackboard.url, headers: { Authorization: 'Bearer fixture-board' } })
+  expect(McpServerSchema.safeParse(compiled.runtime!.mcpServers._hitch_blackboard).success).toBe(true)
   const dir = join(tempDir(), 'snapshots')
   const path = writeConfigSnapshot(dir, compiled)
   expect(path).toBe(join(dir, preview.compiledConfigHash + '.json'))
@@ -92,4 +94,20 @@ it.each(['../outside', '/absolute', 'a//b', 'linked/file', 'link-file'])('reject
   expect(() => materializeWorkspaceFiles(worktree, [{ relativePath, content: 'fixture' }])).toThrow()
   expect(existsSync(join(root, 'outside'))).toBe(false)
   expect(existsSync(join(root, 'file'))).toBe(false)
+})
+
+it('reports both skills that target the same workspace file', () => {
+  const vault = loadVault(vaultDir)
+  vault.roles.get('coder')!.skills.push('code-review-strict')
+  const target = '.claude/skills/tdd-self-dev/SKILL.md'
+  vault.skills.get('code-review-strict')!.meta.driver_overrides = { 'claude-code': { target_path: target } }
+  const compile = () => compileRole(vault, { roleId: 'coder' })
+  expect(compile).toThrow(target)
+  expect(compile).toThrow(/tdd-self-dev and code-review-strict/)
+})
+
+it('requires an ACP role preset even when the caller selects another preset', () => {
+  const vault = loadVault(vaultDir)
+  delete vault.roles.get('coder')!.runtime.cli_preset
+  expect(() => compileRole(vault, { roleId: 'coder', cliPresetOverride: 'codex' })).toThrow('ACP requires cli_preset')
 })

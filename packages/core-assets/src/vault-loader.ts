@@ -1,13 +1,19 @@
 import { readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { parseDocument } from 'yaml'
 import { z } from 'zod'
-import { McpRegistrySchema, RoleSchema, SkillFrontmatterSchema, type Role, type SkillFrontmatter } from '@hitch/shared'
+import { isSecretRef, McpRegistrySchema, RoleSchema, SkillFrontmatterSchema, type Role, type SkillFrontmatter } from '@hitch/shared'
 import { vaultPath } from './files.js'
 
 function parseAsset<T>(path: string, source: string, schema: z.ZodType<T>) {
   const doc = parseDocument(source, { prettyErrors: false })
   if (doc.errors.length) throw new Error(path + ': YAML ' + doc.errors[0]!.code)
-  const result = schema.safeParse(doc.toJS())
+  let value: unknown
+  try {
+    value = doc.toJS()
+  } catch (error) {
+    throw new Error(path + ': YAML ' + (error instanceof Error ? error.message : String(error)))
+  }
+  const result = schema.safeParse(value)
   if (!result.success) {
     const issue = result.error.issues[0]!
     throw new Error(path + ': ' + issue.path.join('.') + ' ' + issue.code)
@@ -49,6 +55,22 @@ export function loadVault(vaultDir: string) {
 export type Vault = ReturnType<typeof loadVault>
 export interface VaultValidationError { path: string; message: string }
 
+const authHeaders = new Set(['authorization', 'proxy-authorization', 'x-api-key', 'api-key'])
+
+export function headerErrors(vault: Vault, ids: string[]) {
+  const errors: VaultValidationError[] = []
+  for (const id of ids) {
+    const server = vault.registry.servers[id]
+    if (!server || !Object.hasOwn(vault.registry.servers, id) || !('headers' in server)) continue
+    for (const [key, value] of Object.entries(server.headers ?? {})) {
+      if (authHeaders.has(key.toLowerCase()) && !isSecretRef(value.replace(/^[A-Za-z][A-Za-z0-9+.-]* +/, ''))) {
+        errors.push({ path: 'mcps.yaml', message: id + ': ' + key + ' requires a secret reference' })
+      }
+    }
+  }
+  return errors
+}
+
 export function roleErrors(vault: Vault, role: Role) {
   const errors: VaultValidationError[] = []
   const fail = (message: string) => errors.push({ path: 'roles/' + role.id + '.yaml', message })
@@ -80,5 +102,6 @@ export function roleErrors(vault: Vault, role: Role) {
 
 export function validateVault(vault: Vault) {
   const errors = Array.from(vault.roles.values()).flatMap(role => roleErrors(vault, role))
+  errors.push(...headerErrors(vault, Object.keys(vault.registry.servers)))
   return { ok: errors.length === 0, errors }
 }

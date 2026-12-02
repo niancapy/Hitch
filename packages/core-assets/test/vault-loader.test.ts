@@ -13,6 +13,7 @@ it('loads the real vault and validates every configured role', () => {
 
 it.each([
   ['mcps.yaml', '[', 'YAML'],
+  ['roles/main.yaml', 'name: *missing_name', 'Unresolved alias'],
   ['roles/coder.yaml', '{}', 'invalid'],
   ['skills/tdd-self-dev/SKILL.md', 'missing delimiters', 'frontmatter'],
   ['roles/coder.yaml', 'rename', 'id mismatch'],
@@ -52,4 +53,25 @@ it.each(['scope squad', 'scope main', 'acp_passthrough', 'requires MCP', 'cli_pr
   }
   expect(validateVault(vault).errors).toContainEqual({ path: 'roles/' + role.id + '.yaml', message: expect.stringContaining(reason) })
   expect(() => compileRole(vault, { roleId: role.id })).toThrow(reason)
+})
+
+it.each(['Authorization', 'PROXY-AUTHORIZATION', 'x-Api-Key', 'api-key'])('requires a secret reference for %s', key => {
+  const vault = loadVault(vaultDir)
+  const server = vault.registry.servers['personal-notes']!
+  if (!('headers' in server)) throw new Error('Expected HTTP fixture')
+  server.headers = { [key]: 'Bearer fixture-literal' }
+  const message = 'personal-notes: ' + key + ' requires a secret reference'
+  expect(validateVault(vault)).toEqual({ ok: false, errors: [{ path: 'mcps.yaml', message }] })
+  expect(() => compileRole(vault, { roleId: 'main' })).toThrow(new Error('mcps.yaml: ' + message))
+  vault.roles.get('main')!.mcps = []
+  expect(validateVault(vault).ok).toBe(false)
+})
+
+it.each(['secret://notes', 'Bearer secret://notes', 'Basic secret://notes'])('preserves allowed headers with %s', value => {
+  const vault = loadVault(vaultDir)
+  const server = vault.registry.servers['personal-notes']!
+  if (!('headers' in server)) throw new Error('Expected HTTP fixture')
+  server.headers = { Authorization: value, Accept: 'application/json' }
+  expect(validateVault(vault).ok).toBe(true)
+  expect(compileRole(vault, { roleId: 'main' }).snapshot.mcpServers['personal-notes']).toMatchObject({ headers: server.headers })
 })
