@@ -18,16 +18,28 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'hitch-daemon-'))
   vaultDir = join(root, 'vault')
   cpSync(fileURLToPath(new URL('../../../vault/', import.meta.url)), vaultDir, { recursive: true, filter: p => !p.endsWith('/.git') })
+})
+function writePlaybook() {
   mkdirSync(join(vaultDir, 'playbooks'), { recursive: true })
   writeFileSync(join(vaultDir, 'playbooks/dev.yaml'), JSON.stringify({ id: 'dev', name: 'Develop', initial_stage: 'plan',
     stages: [{ kind: 'role', id: 'plan', role_id: 'coder', transitions: { ready_for_next: 'gate' } },
       { kind: 'approval_gate', id: 'gate', action_summary: 'Review', on_reject: 'plan', on_approve: 'completed' }] }))
-})
+}
 afterEach(async () => {
   try { await daemon?.close() } finally { rmSync(root, { recursive: true, force: true }) }
 })
 const config = () => ({ repoRoot: root, vaultDir, port: 0, authToken: 'offline-fixture' })
 
+it('starts with the stock vault and only the required paths', async () => {
+  const paths = { repoRoot: root, vaultDir }
+  expect(() => createDaemon({ config: { ...paths, playbooksDir: join(vaultDir, 'missing') } })).toThrow(/ENOENT/)
+  daemon = createDaemon({ config: paths })
+  url = (await daemon.start()).url
+  expect(await (await get('/health')).json()).toMatchObject({ status: 'ok' })
+  writePlaybook()
+  writeFileSync(join(vaultDir, 'playbooks/dev.yaml'), 'invalid: [')
+  expect(() => createDaemon({ config: paths })).toThrow()
+})
 it('serves health, validates HTTP inputs and registers nodes', async () => {
   const defaults = { repoRoot: root, vaultDir }
   expect(DaemonConfigSchema.parse(defaults).port).toBe(7421)
@@ -44,9 +56,11 @@ it('serves health, validates HTTP inputs and registers nodes', async () => {
   expect((await post('/api/nodes/register', { id: 'x' })).status).toBe(400)
   expect((await post('/api/main-agent/prompt', { text: 'x'.repeat(1024 * 1024) })).status).toBe(413)
   expect((await get('/api/events?afterSeq=-1')).status).toBe(400)
-  expect((await post('/api/nodes/register', { id: 'worker', tags: ['remote'] })).status).toBe(200)
-  expect(await (await post('/api/nodes/worker/heartbeat', { activeRuns: 1 })).json()).toMatchObject({ activeRuns: 1 })
-  expect(await (await get('/api/nodes')).json()).toMatchObject([{ id: 'local' }, { id: 'worker' }])
+  const worker = '办公机%41'
+  expect((await post('/api/nodes/register', { id: worker, tags: ['remote'] })).status).toBe(200)
+  expect(await (await post('/api/nodes/' + encodeURIComponent(worker) + '/heartbeat', { activeRuns: 1 })).json()).toMatchObject({ activeRuns: 1 })
+  expect(await (await get('/api/nodes')).json()).toMatchObject([{ id: 'local' }, { id: worker, activeRuns: 1, status: 'online' }])
+  expect((await post('/api/nodes/%xx/heartbeat', {})).status).toBe(400)
 })
 it('resumes SSE and tails external writes once in SQLite order', async () => {
   const board = createBlackboard(join(root, 'board.sqlite'))
@@ -70,17 +84,32 @@ it('dispatches a Pi tool turn, revises the plan and records both ACP runs', asyn
   git('init', '-b', 'main')
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture')
   const vault = loadVault(vaultDir)
-  vault.roles.get('main')!.permissions.auto_approve.push('squad:dispatch_playbook')
+  writePlaybook()
   const coder = vault.roles.get('coder')!
   coder.mcps = [{ id: '_hitch_blackboard', required: true }]
   const faux = createFauxCore({})
-  faux.setResponses([fauxAssistantMessage(fauxToolCall('squad_dispatch_playbook', { playbookId: 'dev', title: 'Build', goalMd: 'Ship' }),
-    { stopReason: 'toolUse' }), fauxAssistantMessage('Scheduled')])
+  const dispatch = fauxAssistantMessage(fauxToolCall('squad_dispatch_playbook', { playbookId: 'dev', title: 'Build', goalMd: 'Ship' }),
+    { stopReason: 'toolUse' })
+  faux.setResponses([dispatch, fauxAssistantMessage('Declined'), dispatch, fauxAssistantMessage('Scheduled')])
   daemon = createDaemon({ config: config(), vault, model: faux.getModel(), streamFn: faux.streamSimple,
     driverFactory: () => new AcpSessionDriver({ command: process.execPath,
       args: [fileURLToPath(new URL('../../core-orchestrator/test/mock-acp.mjs', import.meta.url))] }) })
   url = (await daemon.start()).url
-  expect(await (await post('/api/main-agent/prompt', { text: 'Dispatch' })).json()).toEqual({ text: 'Scheduled' })
+  for (const status of ['rejected', 'approved']) {
+    const prompt = post('/api/main-agent/prompt', { text: 'Dispatch' })
+    const pending = await vi.waitFor(async () => {
+      const [row] = await (await get('/api/approvals')).json()
+      expect(row).toMatchObject({ source: 'main_agent_tool', task_id: null, action_summary: 'squad:dispatch_playbook' })
+      return row
+    })
+    expect(await (await get('/api/tasks')).json()).toHaveLength(0)
+    expect((await post('/api/approvals/' + pending.id + '/decide', { status })).status).toBe(200)
+    expect(await (await prompt).json()).toEqual({ text: status === 'approved' ? 'Scheduled' : 'Declined' })
+    expect(await (await get('/api/tasks')).json()).toHaveLength(status === 'approved' ? 1 : 0)
+    const events: { event_type: string; payload_json: string }[] = await (await get('/api/events')).json()
+    expect(events.filter(e => JSON.parse(e.payload_json).approval_id === pending.id).map(e => e.event_type))
+      .toEqual(['approval_requested', 'approval_decided'])
+  }
   const [task] = await (await get('/api/tasks')).json()
   expect(task).toMatchObject({ created_by: 'main-agent', playbook_id: 'dev' })
   for (const status of ['rejected', 'approved']) {

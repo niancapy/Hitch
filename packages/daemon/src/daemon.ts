@@ -1,13 +1,15 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
+import { lstatSync } from 'node:fs'
 import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { generateId, type Approval } from '@hitch/shared'
 import { loadVault } from '@hitch/core-assets'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { loadPlaybooks, Orchestrator, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
-import { MainAgent, type MainAgentOptions, type SquadApprovalController } from '@hitch/main-agent'
+import { MainAgent, type MainAgentOptions, type MainToolApprovalHandler, type SquadApprovalController } from '@hitch/main-agent'
 import { DaemonConfigSchema } from './config.js'
 import { EventStreamHub, seq } from './event-stream.js'
 import { NodeRegistry, heartbeat, registration } from './node-registry.js'
@@ -30,6 +32,11 @@ const cursor = z.strictObject({ afterSeq: seq.optional(), taskId: nonempty.optio
 const decision = z.strictObject({ status: z.enum(['approved', 'rejected']), decision_note: z.string().optional(),
   decided_via: nonempty.optional() })
 const digest = (s: string) => createHash('sha256').update(s).digest()
+
+function pathId(match: RegExpExecArray) {
+  try { return decodeURIComponent(match[1]!) }
+  catch { throw new HttpError(400, 'Invalid path parameter encoding') }
+}
 
 async function body(req: IncomingMessage) {
   let size = 0
@@ -57,6 +64,9 @@ export class HitchDaemon {
   private mcp?: Awaited<ReturnType<typeof startBlackboardMcpServer>>
   private engine!: Orchestrator
   private agent?: DaemonOptions['mainAgent']
+  // Pi executes one tool at a time. A dispatch approval precedes creation of its task.
+  private toolApproval?: { row: Omit<Approval, 'task_id'> & { task_id: string | null }
+    finish(status: 'approved' | 'rejected' | 'expired', note?: string, via?: string): void }
   private stop = new AbortController()
   private requests = new Set<Promise<void>>()
   private server = createServer((req, res) => {
@@ -74,7 +84,9 @@ export class HitchDaemon {
   constructor(private options: DaemonOptions) {
     this.config = DaemonConfigSchema.parse(options.config)
     this.vault = options.vault ?? loadVault(this.config.vaultDir)
-    this.books = options.playbooks ?? loadPlaybooks(this.config.playbooksDir)
+    const dir = this.config.playbooksDir
+    this.books = options.playbooks ?? (options.config.playbooksDir === undefined && !lstatSync(dir, { throwIfNoEntry: false })
+      ? new Map<string, ReturnType<typeof validatePlaybook>>() : loadPlaybooks(dir))
     for (const book of this.books.values()) validatePlaybook(book, this.vault)
     this.board = options.board ?? createBlackboard(join(this.config.runtimeDir, 'blackboard.sqlite'))
     this.scheduler = new TaskScheduler(this.config.maxConcurrentPlaybooks)
@@ -100,6 +112,7 @@ export class HitchDaemon {
       model, streamFn, getApiKey, secretProvider: this.options.secretProvider,
       dispatcher: { dispatchPlaybook: async p => this.dispatch(p.playbookId,
         { title: p.title, goal_md: p.goalMd, created_by: p.createdBy ?? 'main-agent' }) },
+      toolApprovalHandler: { requestApproval: this.requestToolApproval.bind(this) },
       approvalController: { listPending: () => this.board.approvals.listPending(), decide: this.decide.bind(this) } }))
     this.server.listen(this.config.port, host)
     await once(this.server, 'listening')
@@ -121,6 +134,27 @@ export class HitchDaemon {
     this.events.notify()
     return { taskId: task.id, status: task.status, currentStage: task.current_stage }
   }
+  private requestToolApproval({ taskId, actionSummary, payload }: Parameters<MainToolApprovalHandler['requestApproval']>[0])
+    : ReturnType<MainToolApprovalHandler['requestApproval']> {
+    this.stop.signal.throwIfAborted()
+    const id = generateId()
+    const row = { id, task_id: taskId ?? null, run_id: null, source: 'main_agent_tool' as const,
+      action_summary: actionSummary, payload_json: JSON.stringify(payload), status: 'pending' as const,
+      created_at: Date.now(), decided_at: null, decision_note: null, decided_via: null }
+    this.board.events.append({ task_id: row.task_id, event_type: 'approval_requested',
+      payload_json: JSON.stringify({ approval_id: id, source: row.source, action_summary: actionSummary }) })
+    return new Promise(resolve => {
+      this.toolApproval = { row, finish: (status, note, via) => {
+        this.board.events.append({ task_id: row.task_id, event_type: 'approval_decided',
+          payload_json: JSON.stringify({ approval_id: id, status, decision_note: note, decided_via: via }) })
+        this.toolApproval = undefined
+        resolve({ status, decisionNote: note })
+        this.events.notify()
+      } }
+      this.events.notify()
+    })
+  }
+
   private decide(id: string, input: Parameters<SquadApprovalController['decide']>[1]) {
     const approval = this.board.approvals.getById(id)
     if (!approval) throw new HttpError(404, 'Unknown approval')
@@ -150,19 +184,27 @@ export class HitchDaemon {
     if (!path.startsWith('/api/events')) z.strictObject({}).parse(queries)
     const input = method === 'POST' ? await body(req) : undefined
     if (task) {
-      const row = this.board.tasks.getById(task[1]!)
+      const row = this.board.tasks.getById(pathId(task))
       if (!row) throw new HttpError(404, 'Unknown task')
       return json(res, { task: row, runs: this.board.runs.listByTask(row.id), artifacts: this.board.artifacts.listByTask(row.id) })
     }
-    if (run) return json(res, this.dispatch(run[1]!, goal.parse(input)), 202)
+    if (run) return json(res, this.dispatch(pathId(run), goal.parse(input)), 202)
     if (decide) {
       const d = decision.parse(input)
-      return json(res, this.decide(decide[1]!, { status: d.status, decisionNote: d.decision_note, decidedVia: d.decided_via }))
+      const id = pathId(decide)
+      if (this.toolApproval?.row.id === id) {
+        const { row, finish } = this.toolApproval
+        finish(d.status, d.decision_note, d.decided_via)
+        return json(res, { ...row, status: d.status, decided_at: Date.now(),
+          decision_note: d.decision_note ?? null, decided_via: d.decided_via ?? null })
+      }
+      return json(res, this.decide(id, { status: d.status, decisionNote: d.decision_note, decidedVia: d.decided_via }))
     }
     if (beat) {
+      const id = pathId(beat)
       const data = heartbeat.parse(input)
-      if (!this.nodes.list().some(n => n.id === beat[1])) throw new HttpError(404, 'Unknown node')
-      return json(res, this.nodes.heartbeat(beat[1]!, data))
+      if (!this.nodes.list().some(n => n.id === id)) throw new HttpError(404, 'Unknown node')
+      return json(res, this.nodes.heartbeat(id, data))
     }
     switch (path) {
       case '/health':
@@ -172,10 +214,10 @@ export class HitchDaemon {
         const nodes = this.nodes.list()
         return json(res, path === '/api/nodes' ? nodes : { status: 'ok', mode: this.config.mode,
           port: (this.server.address() as AddressInfo).port, uptimeMs: Date.now() - this.startedAt,
-          nodes, scheduler: stats, pendingApprovals: this.board.approvals.listPending().length })
+          nodes, scheduler: stats, pendingApprovals: this.board.approvals.listPending().length + Number(!!this.toolApproval) })
       }
       case '/api/tasks': return json(res, this.board.tasks.list())
-      case '/api/approvals': return json(res, this.board.approvals.listPending())
+      case '/api/approvals': return json(res, [...this.board.approvals.listPending(), ...(this.toolApproval ? [this.toolApproval.row] : [])])
       case '/api/nodes/register': return json(res, this.nodes.register(registration.parse(input)))
       case '/api/events': {
         const q = cursor.extend({ limit: seq.pipe(z.int().positive()).optional() }).parse(queries)
@@ -203,6 +245,7 @@ export class HitchDaemon {
   }
   private async release() {
     this.stop.abort()
+    this.toolApproval?.finish('expired')
     const closed = this.server.listening ? new Promise<void>((ok, fail) => this.server.close(e => e ? fail(e) : ok())) : undefined
     this.events.close()
     this.server.closeAllConnections()
