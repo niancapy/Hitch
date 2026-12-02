@@ -21,6 +21,12 @@ importers:
         specifier: ^3.2.6
         version: 3.2.7(@types/node@22.20.7)
 
+  packages/seed:
+    dependencies:
+      '@hitch/shared':
+        specifier: workspace:*
+        version: link:../shared
+
   packages/shared:
     dependencies:
       ulid:
