@@ -17,11 +17,12 @@ export function missing(error: unknown) {
 }
 
 async function memoryPath(vaultDir: string, path: string, writing: boolean) {
-  if (win32.isAbsolute(path) || path.split(/[/\\]/).includes('..')) throw new Error('Invalid memory path')
+  const parts = path.split(/[/\\]/)
+  if (win32.isAbsolute(path) || parts.includes('..')) throw new Error('Invalid memory path')
   if (writing) await mkdir(vaultDir, { recursive: true })
   const root = join(await realpath(vaultDir), 'memory')
   let current = root
-  for (const part of ['', ...path.split(sep)]) {
+  for (const part of ['', ...parts]) {
     current = join(current, part)
     try {
       await lstat(current)
@@ -55,7 +56,9 @@ function tool<S extends z.ZodObject>(
 }
 
 export function createTools(options: {
-  repoRoot: string, vaultDir: string, preset: () => AcpPreset, onPermission: PromptHandlers['onPermission']
+  repoRoot: string, vaultDir: string, preset: () => AcpPreset, onPermission?: (
+    request: Parameters<NonNullable<PromptHandlers['onPermission']>>[0], signal: AbortSignal
+  ) => ReturnType<NonNullable<PromptHandlers['onPermission']>>
 }) {
   const { repoRoot, vaultDir } = options
   const manager = new WorktreeManager()
@@ -85,12 +88,13 @@ export function createTools(options: {
       async ({ taskId, prompt }, signal, update) => {
         const location = await locate(taskId, true)
         const driver = new AcpSessionDriver(options.preset())
+        const permissions = new AbortController()
         try {
           await driver.start()
           const sessionId = await driver.createSession({ cwd: location.worktreePath })
           let output = ''
           const response = await driver.prompt(prompt, {
-            signal, onPermission: options.onPermission,
+            signal, onPermission: request => options.onPermission?.(request, permissions.signal) ?? null,
             onUpdate(event) {
               const chunk = z.object({ type: z.literal('text'), text: z.string() }).safeParse(event.content)
               if (chunk.success && event.sessionUpdate === 'agent_message_chunk') output += chunk.data.text
@@ -99,6 +103,7 @@ export function createTools(options: {
           })
           return result({ ...location, sessionId, output, ...response })
         } finally {
+          permissions.abort()
           await driver.close()
         }
       }),

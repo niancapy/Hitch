@@ -1,5 +1,9 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { createInterface } from 'node:readline/promises'
+import { PassThrough } from 'node:stream'
+import { Agent } from '@earendil-works/pi-agent-core'
+import { ACP_PRESETS, AcpSessionDriver } from '../src/acp-driver.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -37,17 +41,18 @@ it('registers five tools with required arguments validated by Pi', () => {
 
 it('round-trips nested memory and confines reads and writes to memory', async () => {
   const { tools: [read, write] } = setup()
-  await write.execute('w', { path: 'notes/log', content: 'first' })
+  await write.execute('w', { path: 'notes\\log', content: 'first' })
   expect((await read.execute('r', { path: 'notes/log' })).content).toEqual([{ type: 'text', text: 'first' }])
   const memory = join(root, 'vault/memory')
   await writeFile(join(root, 'outside'), 'original')
   await symlink(root, join(memory, 'link'))
   await symlink(join(root, 'missing'), join(memory, 'dangling'))
-  for (const path of ['../outside', join(root, 'outside'), 'link/outside', 'link/new/nested', 'dangling']) {
+  for (const path of ['../outside', join(root, 'outside'), 'link/outside', 'link/new/nested', 'link\\new/nested', 'dangling']) {
     await expect(read.execute('r', { path })).rejects.toThrow()
     await expect(write.execute('w', { path, content: 'changed' })).rejects.toThrow()
   }
   expect(await readFile(join(root, 'outside'), 'utf8')).toBe('original')
+  await expect(readFile(join(root, 'new/nested'))).rejects.toMatchObject({ code: 'ENOENT' })
   await expect(readFile(join(root, 'missing'))).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
@@ -78,4 +83,67 @@ it('dispatches twice in the same worktree, streams, requests permission, inspect
     touchedProtectedPaths: ['migrations/001.sql', 'AGENTS.md'],
   })
   expect((await verify.execute('call', task)).details).toMatchObject({ ok: true, exitCode: 0 })
+})
+
+it('returns the first /exit to the REPL after an unanswered ACP permission times out', async () => {
+  const cwd = process.cwd()
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const terminal = createInterface({ input, output })
+  const timeoutError = vi.fn()
+  const prompt = AcpSessionDriver.prototype.prompt
+  vi.spyOn(AcpSessionDriver.prototype, 'prompt').mockImplementation(function (this: AcpSessionDriver, text, handlers) {
+    return prompt.call(this, text, { ...handlers, timeoutMs: 300 })
+  })
+  vi.spyOn(Agent.prototype, 'prompt').mockImplementation(async function (this: Agent) {
+    const dispatch = this.state.tools.find(tool => tool.name === 'dispatch_coder')!
+    await dispatch.execute('call', { taskId: 'example', prompt: 'turn' }).catch(timeoutError)
+  })
+  vi.doMock('node:readline/promises', () => ({ createInterface: () => terminal }))
+  let commands = 0
+  let asked = false
+  output.on('data', chunk => { if (String(chunk).includes('[y/n]')) asked = true })
+  vi.spyOn(process.stdout, 'write').mockImplementation(chunk => {
+    if (chunk === 'hitch> ') {
+      commands++
+      if (commands === 1) input.write('dispatch\n')
+      if (commands === 2) input.write('/exit\n')
+    }
+    return true
+  })
+  try {
+    const fixture = fileURLToPath(new URL('./fixtures/mock-acp-agent.mjs', import.meta.url))
+    const launcher = join(root, 'mock-cli.mjs')
+    await writeFile(launcher, '#!/usr/bin/env node\n' + await readFile(fixture, 'utf8'), { mode: 0o755 })
+    vi.spyOn(ACP_PRESETS.codex, 'command', 'get').mockReturnValue(launcher)
+    vi.stubEnv('HITCH_DEFAULT_ACP_PRESET', 'codex')
+    vi.stubEnv('HITCH_TEST_CWD', join(root, '.runtime/worktrees/example'))
+    vi.stubEnv('HITCH_MODEL_BASE_URL', 'http://localhost.invalid')
+    vi.stubEnv('HITCH_MODEL_API_KEY', 'offline')
+    vi.stubEnv('HITCH_MODEL_ID', 'offline')
+    vi.stubEnv('HITCH_VAULT_DIR', join(root, 'vault'))
+    process.chdir(root)
+    execFileSync('git', ['init', '-qb', 'main'], { timeout: 10000 })
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+      'commit', '--allow-empty', '-qm', 'base'], { timeout: 10000 })
+    // Bound a regression that would consume /exit and leave stdin waiting forever.
+    const deadline = setTimeout(() => input.end(), 3000)
+    try {
+      await import('../src/main.js')
+      expect(input.writableEnded).toBe(false)
+      expect(asked).toBe(true)
+      expect(timeoutError).toHaveBeenCalledWith(expect.objectContaining({ message: 'session/prompt timed out' }))
+      expect(commands).toBe(2)
+    } finally {
+      clearTimeout(deadline)
+    }
+  } finally {
+    process.chdir(cwd)
+    terminal.close()
+    input.destroy()
+    output.destroy()
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+    vi.doUnmock('node:readline/promises')
+  }
 })

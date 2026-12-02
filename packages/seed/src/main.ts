@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createInterface } from 'node:readline'
+import { createInterface } from 'node:readline/promises'
 import { Agent } from '@earendil-works/pi-agent-core'
 import type { Model } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
@@ -34,19 +34,27 @@ async function main() {
   }
   let selected = preset(env.HITCH_DEFAULT_ACP_PRESET ?? 'claude-code')
   const terminal = createInterface({ input: process.stdin, output: process.stdout })
+  // readline routes a line to its active question, otherwise to the command iterator.
   const lines = terminal[Symbol.asyncIterator]()
+  const closed = new AbortController()
+  terminal.once('close', () => closed.abort())
   const agent = new Agent({
     streamFn: (_model, context, options) => streamSimple(model, context, options),
     getApiKey: () => apiKey, toolExecution: 'sequential',
     initialState: { model, systemPrompt, tools: [...createTools({
       repoRoot: process.cwd(), vaultDir, preset: () => selected,
-      async onPermission({ toolCall, options }) {
+      async onPermission({ toolCall, options }, dispatchSignal) {
         const allow = options.find(option => option.kind === 'allow_once')
         const deny = options.find(option => option.kind === 'reject_once')
-        if (!allow) return null
-        process.stdout.write('\n' + JSON.stringify(toolCall) + ' Allow once? [y/n] ')
-        const answer = await lines.next()
-        return answer.value?.trim().toLowerCase() === 'y' ? allow.optionId : deny?.optionId ?? null
+        const signal = AbortSignal.any([dispatchSignal, closed.signal])
+        if (!allow || signal.aborted) return null
+        try {
+          const answer = await terminal.question('\n' + JSON.stringify(toolCall) + ' Allow once? [y/n] ', { signal })
+          return answer.trim().toLowerCase() === 'y' ? allow.optionId : deny?.optionId ?? null
+        } catch (error) {
+          if (signal.aborted) return null
+          throw error
+        }
       },
     })] },
   })
@@ -85,7 +93,7 @@ async function main() {
   }
 }
 
-main().catch((error: unknown) => {
+await main().catch((error: unknown) => {
   console.error(error instanceof Error ? error.message : String(error))
   process.exitCode = 1
 })
