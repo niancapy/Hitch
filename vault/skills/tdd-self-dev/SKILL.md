@@ -12,6 +12,8 @@ injection_mode: "workspace_file"
 driver_overrides:
   claude-code:
     target_path: ".claude/skills/tdd-self-dev/SKILL.md"
+  antigravity:
+    target_path: ".agents/skills/tdd-self-dev/SKILL.md"
   codex:
     target_path: ".agents/skills/tdd-self-dev/SKILL.md"
   dsh:

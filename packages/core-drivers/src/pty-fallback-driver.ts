@@ -5,7 +5,7 @@ import { signalGroup } from './process-group.js'
 
 interface RunOptions {
   command: string
-  args?: string[]
+  args?: readonly string[]
   cwd: string
   env?: Record<string, string>
   stdin?: string

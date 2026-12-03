@@ -15,6 +15,8 @@ injection_mode: "workspace_file"
 driver_overrides:
   claude-code:
     target_path: ".claude/skills/code-review-strict/SKILL.md"
+  antigravity:
+    target_path: ".agents/skills/code-review-strict/SKILL.md"
   codex:
     target_path: ".agents/skills/code-review-strict/SKILL.md"
   dsh:
