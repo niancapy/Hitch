@@ -108,12 +108,17 @@ export class RemoteJobs {
       job.published++
     }
     this.board.runs.finish(runId, { status: data.status, error_summary: data.errorSummary, cost_usd: data.costUsd ?? null })
-    this.board.tasks.updateStatus(job.taskId, data.status === 'succeeded' ? 'completed' : data.status === 'aborted' ? 'cancelled' : 'failed')
-    this.board.events.append({ task_id: job.taskId, run_id: runId, event_type: 'remote_completed',
-      payload_json: JSON.stringify({ jobId: job.jobId, status: data.status, outcome: data.outcome, summary: data.summary, errorSummary: data.errorSummary }) })
+    this.recordCompletion(job, runId, data)
     if (job.lease!.token) this.mcp!.revokeToken(job.lease!.token)
     this.jobs.delete(job.jobId)
     this.notify()
+  }
+
+  private recordCompletion(job: Job, runId: string, data: z.output<typeof result>, taskFinished = false) {
+    if (!taskFinished) this.board.tasks.updateStatus(job.taskId,
+      data.status === 'succeeded' ? 'completed' : data.status === 'aborted' ? 'cancelled' : 'failed')
+    this.board.events.append({ task_id: job.taskId, run_id: runId, event_type: 'remote_completed',
+      payload_json: JSON.stringify({ jobId: job.jobId, status: data.status, outcome: data.outcome, summary: data.summary, errorSummary: data.errorSummary, costUsd: data.costUsd }) })
   }
 
   private *history() {
@@ -156,7 +161,12 @@ export class RemoteJobs {
         this.board.runs.listByTask(taskId).find(r => r.status === 'running')
       const job: Job = { ...dispatch, jobId, taskId, goal_md: task.goal_md,
         roleId: task.assigned_role_id!, published: 0 }
-      if (run) {
+      if (run && run.status !== 'running') {
+        const status = result.shape.status.parse(run.status)
+        const taskFinished = ['completed', 'cancelled', 'failed'].includes(task.status)
+        this.recordCompletion(job, run.id, { status, costUsd: run.cost_usd ?? undefined,
+          errorSummary: run.error_summary ?? undefined }, taskFinished)
+      } else if (run) {
         job.lease = { nodeId: run.node_id, runId: run.id }
         this.finish(job, { status: 'failed', errorSummary: 'Daemon restarted before completion' })
       } else if (task.status === 'queued' && dispatch) {

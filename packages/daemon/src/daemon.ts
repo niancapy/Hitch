@@ -188,13 +188,18 @@ export class HitchDaemon {
     const action = /^\/api\/nodes\/([^/]+)\/(unregister|jobs\/claim)$/.exec(path)
     const report = /^\/api\/nodes\/([^/]+)\/jobs\/([a-zA-Z0-9_-]+)\/(events|complete)$/.exec(path)
     const remoteJob = /^\/api\/nodes\/jobs\/([^/]+)$/.exec(path)
-    const method = remoteJob || task || get.includes(path) ? 'GET' :
-      run || roleRun || decide || beat || action || report || path === '/api/nodes/jobs' || ['/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path) ? 'POST' : undefined
-    if (!method) throw new HttpError(404, 'Unknown route')
-    if (req.method !== method) { res.setHeader('Allow', method); throw new HttpError(405, 'Expected ' + method) }
+    const acceptsGet = remoteJob || task || get.includes(path)
+    const acceptsPost = run || roleRun || decide || beat || action || report ||
+      ['/api/nodes/jobs', '/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path)
+    if (!acceptsGet && !acceptsPost) throw new HttpError(404, 'Unknown route')
+    if (!(req.method === 'GET' && acceptsGet || req.method === 'POST' && acceptsPost)) {
+      const allow = [acceptsGet && 'GET', acceptsPost && 'POST'].filter(Boolean).join(', ')
+      res.setHeader('Allow', allow)
+      throw new HttpError(405, 'Expected ' + allow)
+    }
     if (!path.startsWith('/api/events')) z.strictObject({}).parse(queries)
-    const input = method === 'POST' ? await body(req) : undefined
-    if (remoteJob) return json(res, this.remoteJobs.get(pathId(remoteJob)))
+    const input = req.method === 'POST' ? await body(req) : undefined
+    if (remoteJob && req.method === 'GET') return json(res, this.remoteJobs.get(pathId(remoteJob)))
     if (task) {
       const row = this.board.tasks.getById(pathId(task))
       if (!row) throw new HttpError(404, 'Unknown task')

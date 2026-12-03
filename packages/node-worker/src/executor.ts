@@ -127,10 +127,17 @@ export async function execute(config: WorkerConfig, job: Job, client: DaemonClie
     }
     signal.throwIfAborted()
     const changes = ephemeral ? undefined : await trees.getWorktreeDiff(cwd, { signal })
-    const diffSummary = changes && [changes.changedFiles.join('\n'), changes.statusShort, changes.diff].filter(Boolean).join('\n\n')
+    let diffSummary = changes && [changes.changedFiles.join('\n'), changes.statusShort, changes.diff].filter(Boolean).join('\n\n')
     signal.throwIfAborted()
+    const maxSummaryChars = 32000
+    if (changes && diffSummary && (diffSummary.length > maxSummaryChars || changes.truncated)) {
+      const suffix = '\n' + changes.changedFiles.length + ' changed files ... (truncated)'
+      diffSummary = diffSummary.slice(0, maxSummaryChars - suffix.length) + suffix
+    }
     return { status: 'succeeded', artifacts, diffSummary, costUsd: cost }
   } catch (error) {
+    if (error instanceof Error && /^(initialize|session\/new|session\/prompt) timed out$/.test(error.message))
+      abort.abort(new Error('Exceeded timeoutSec'))
     const cause: unknown = signal.aborted ? signal.reason : error
     return { status: signal.aborted ? 'aborted' : 'failed', artifacts, costUsd: cost,
       errorSummary: cause instanceof Error ? cause.message : String(cause) }

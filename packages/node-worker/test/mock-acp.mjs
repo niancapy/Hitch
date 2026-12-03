@@ -5,6 +5,7 @@ import { writeFileSync } from 'node:fs'
 const send = fields => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...fields }) + '\n')
 for await (const line of createInterface({ input: process.stdin })) {
   const { method, id, params } = JSON.parse(line)
+  if (method === process.env.HITCH_TEST_ACP_STALL) continue
   if (method === 'initialize') send({ id, result: { protocolVersion: 1 } })
   if (method === 'session/new') {
     process.chdir(params.cwd)
@@ -13,6 +14,9 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (method === 'session/prompt') {
     writeFileSync('process-id', String(process.pid))
     const text = params.prompt[0].text
+    if (text.includes('fixture-large-diff')) {
+      for (let i = 0; i < 5000; i++) writeFileSync('change-' + 'x'.repeat(110) + '-' + i, 'example')
+    }
     const missingUsd = text.includes('unknown-cost')
     const update = { sessionUpdate: 'usage_update', used: 1, size: 10, ...(!missingUsd && { cost_usd: 0.2 }) }
     const usage = () => send({ method: 'session/update', params: { sessionId: 'fixture', update } })

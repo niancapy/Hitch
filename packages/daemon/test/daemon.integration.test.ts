@@ -303,3 +303,37 @@ it('binds daemon and scoped Blackboard MCP on the configured host', async () => 
   const response = await fetch('http://127.0.0.2:' + job.blackboard.port + '/mcp')
   expect(response.status).toBe(401)
 })
+
+it.each(['running', 'completed'] as const)('recovers a finished Run when its Task is %s and completion event is missing', async state => {
+  const live = join(root, 'live'), backup = join(root, 'backup')
+  const board = createBlackboard(join(live, 'blackboard.sqlite'))
+  daemon = createDaemon({ config: { ...config(), runtimeDir: live }, board })
+  url = (await daemon.start()).url
+  const { jobId, taskId } = await (await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build' })).json()
+  await post('/api/nodes/register', { id: 'worker', tags: [] })
+  await post('/api/nodes/worker/jobs/claim', {})
+  const [run] = board.runs.listByTask(taskId)
+  const finished = board.runs.finish(run!.id, { status: 'succeeded', cost_usd: 0.25 })
+  if (state === 'completed') board.tasks.updateStatus(taskId, state)
+  cpSync(live, backup, { recursive: true })
+  await daemon.close()
+  daemon = createDaemon({ config: { ...config(), runtimeDir: backup } })
+  url = (await daemon.start()).url
+  expect(await (await get('/api/tasks/' + taskId)).json()).toMatchObject({ task: { status: 'completed' }, runs: [finished] })
+  expect(await (await get('/api/nodes/jobs/' + jobId)).json()).toMatchObject({ jobId, taskId, status: 'succeeded', costUsd: 0.25 })
+})
+
+it('routes a node named jobs by method and persists a bounded large summary', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  expect((await post('/api/nodes/register', { id: 'jobs', tags: [] })).status).toBe(200)
+  expect((await post('/api/nodes/jobs/heartbeat', { activeRuns: 0 })).status).toBe(200)
+  const { jobId, taskId } = await (await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build' })).json()
+  expect(await (await post('/api/nodes/jobs/jobs/claim', {})).json()).toMatchObject({ job: { jobId } })
+  const diffSummary = '文'.repeat(31985) + '... (truncated)'
+  expect((await post('/api/nodes/jobs/jobs/' + jobId + '/complete', { status: 'succeeded', diffSummary })).status).toBe(200)
+  expect(await (await get('/api/tasks/' + taskId)).json()).toMatchObject({ artifacts: [{ kind: 'diff_summary', content_md: diffSummary }] })
+  expect(await (await get('/api/nodes/jobs/' + jobId)).json()).toMatchObject({ jobId, status: 'succeeded' })
+  expect((await post('/api/nodes/jobs/' + jobId, {})).status).toBe(405)
+  expect((await post('/api/nodes/jobs/unregister', {})).status).toBe(200)
+})

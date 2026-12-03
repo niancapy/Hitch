@@ -62,12 +62,23 @@ afterEach(async () => {
     rmSync(root, { recursive: true, force: true })
   }
 })
-function start() {
+function start(stall?: string) {
   worker = new NodeWorker({ nodeId: 'worker', authToken: 'offline', daemonUrl: url,
     repoRoot: root, runtimeDir: join(root, '.runtime'), vaultDir, tags: ['remote'],
     heartbeatIntervalMs: 20, pollIntervalMs: 10, reconnectBaseDelayMs: 25, reconnectMaxDelayMs: 100 },
-  { driverFactory: () => new AcpSessionDriver({ command: process.execPath,
-    args: [fileURLToPath(new URL('./mock-acp.mjs', import.meta.url))] }) })
+  { driverFactory: () => {
+    const driver = new AcpSessionDriver({ command: process.execPath,
+      args: [fileURLToPath(new URL('./mock-acp.mjs', import.meta.url))],
+      env: stall ? { HITCH_TEST_ACP_STALL: stall } : {} })
+    if (!stall) return driver
+    // Shorten just the stalled RPC deadline so the real driver wins the timer race deterministically.
+    return {
+      start: opts => driver.start(stall === 'initialize' ? { timeoutMs: 100 } : opts),
+      createSession: opts => driver.createSession(stall === 'session/new' ? { ...opts, timeoutMs: 100 } : opts),
+      prompt: (text, opts) => driver.prompt(text, stall === 'session/prompt' ? { ...opts, timeoutMs: 100 } : opts),
+      close: () => driver.close(),
+    }
+  } })
   void worker.start()
 }
 function queue(overrides: Partial<Job> = {}, repoRulesMd?: string) {
@@ -191,3 +202,21 @@ it.each(['worktree', 'diff'])('cancels a live Git process during %s', async stag
   expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }))
   expect(completions[0]).toMatchObject({ status: 'aborted' })
 })
+
+it.each(['initialize', 'session/new', 'session/prompt'])('reports aborted when the %s deadline fires first', async stage => {
+  for (let i = 0; i < 3; i++) queue({ jobId: 'job-' + i, taskId: 'task-' + i, timeoutSec: 20 })
+  start(stage)
+  await vi.waitFor(() => expect(completions).toHaveLength(3), { timeout: 5000 })
+  for (const completion of completions)
+    expect(completion).toMatchObject({ status: 'aborted', errorSummary: 'Exceeded timeoutSec' })
+}, 8000)
+
+it('bounds the encoded completion for a worktree with thousands of changed paths', async () => {
+  queue({ prompt: 'fixture-large-diff' })
+  start()
+  await vi.waitFor(() => expect(completions[0]?.status).toBe('succeeded'), { timeout: 15000 })
+  const summary = completions[0]!.diffSummary!
+  expect(summary.length).toBeLessThanOrEqual(32000)
+  expect(summary).toMatch(/\d+ changed files \.\.\. \(truncated\)$/)
+  expect(Buffer.byteLength(JSON.stringify(completions[0]))).toBeLessThan(1024 * 1024)
+}, 20000)
