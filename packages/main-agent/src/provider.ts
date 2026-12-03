@@ -10,19 +10,24 @@ const providerTransports = {
   'anthropic-messages': anthropicMessagesApi(),
 } as const
 
-const AUTH_HEADERS = new Set(['authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'cf-aig-authorization'])
+const SENSITIVE_HEADERS = new Set(['authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'cf-aig-authorization'])
+const ENDPOINT_AUTH_HEADERS = {
+  'openai-completions': new Set(['authorization', 'cf-aig-authorization']),
+  'anthropic-messages': new Set(['authorization', 'x-api-key', 'cf-aig-authorization']),
+} as const
 
-function hasAuthHeader(headers?: Record<string, string | null>) {
+function hasEndpointAuthHeader(api: keyof typeof ENDPOINT_AUTH_HEADERS, headers?: Record<string, string | null>) {
   if (!headers) return false
+  const allowed = ENDPOINT_AUTH_HEADERS[api]
   return Object.entries(headers).some(([key, value]) =>
-    AUTH_HEADERS.has(key.toLowerCase()) && typeof value === 'string' && value.trim().length > 0)
+    allowed.has(key.toLowerCase()) && typeof value === 'string' && value.trim().length > 0)
 }
 
 function extractHeaderSecrets(headers?: Record<string, string>) {
   const secrets: string[] = []
   if (!headers) return secrets
   for (const [key, value] of Object.entries(headers)) {
-    if (!AUTH_HEADERS.has(key.toLowerCase())) continue
+    if (!SENSITIVE_HEADERS.has(key.toLowerCase())) continue
     const trimmed = value.trim()
     if (!trimmed) continue
     secrets.push(trimmed)
@@ -62,7 +67,7 @@ const providerStreamFn: AgentOptions['streamFn'] = (model, context, options) => 
   if (!api) throw new Error('Unsupported provider API: ' + model.api)
   const transport = providerTransports[api]
   const headers = model.headers ? { ...model.headers, ...options?.headers } : options?.headers
-  if (!options?.apiKey && !hasAuthHeader(headers)) {
+  if (!options?.apiKey && !hasEndpointAuthHeader(api, headers)) {
     return lazyStream(model, async () => { throw new Error('No API key configured for provider: ' + model.provider) }, undefined, options?.signal)
   }
   const configured = new Map<string, string>()
@@ -79,7 +84,7 @@ const providerStreamFn: AgentOptions['streamFn'] = (model, context, options) => 
   const isolatedFetch: typeof fetch = (input, init) => {
     const nextHeaders = new Headers(input instanceof Request ? input.headers : undefined)
     if (init?.headers) new Headers(init.headers).forEach((value, key) => nextHeaders.set(key, value))
-    for (const [name, envValue] of injected) {
+    for (const name of injected.keys()) {
       if (configured.has(name)) {
         nextHeaders.set(name, configured.get(name)!)
         continue
@@ -88,7 +93,12 @@ const providerStreamFn: AgentOptions['streamFn'] = (model, context, options) => 
         nextHeaders.set(name, apiKeyAuth.value)
         continue
       }
-      if ((name === 'content-type' || name === 'accept') && envValue !== undefined && nextHeaders.get(name) !== envValue) continue
+      if (name === 'content-type' || name === 'accept') {
+        if (name === 'accept' || init?.body !== undefined || nextHeaders.has('content-type')) {
+          nextHeaders.set(name, 'application/json')
+        }
+        continue
+      }
       nextHeaders.delete(name)
     }
     return baseFetch(input, { ...init, headers: nextHeaders })

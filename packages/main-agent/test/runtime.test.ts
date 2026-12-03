@@ -66,21 +66,26 @@ it('isolates host provider env credentials and custom headers, and redacts apiKe
   const baseUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1'
   vi.stubEnv('OPENAI_API_KEY', 'host-openai-canary')
   vi.stubEnv('ANTHROPIC_API_KEY', 'host-anthropic-canary')
-  vi.stubEnv('OPENAI_CUSTOM_HEADERS', 'X-Host-OpenAI: host-oai-custom-canary\nAuthorization: Bearer host-oai-auth-canary')
+  vi.stubEnv('ANTHROPIC_FEDERATION_RULE_ID', 'host-fed-rule-canary')
+  vi.stubEnv('ANTHROPIC_ORGANIZATION_ID', 'host-org-canary')
+  vi.stubEnv('ANTHROPIC_IDENTITY_TOKEN_FILE', '/nonexistent/token')
+  vi.stubEnv('OPENAI_CUSTOM_HEADERS', 'Content-Type: application/json\nAccept: text/evil\nX-Host-OpenAI: host-oai-custom-canary\nAuthorization: Bearer host-oai-auth-canary')
   vi.stubEnv('OPENAI_ORG_ID', 'org-host-canary')
   vi.stubEnv('OPENAI_PROJECT_ID', 'proj-host-canary')
-  vi.stubEnv('ANTHROPIC_CUSTOM_HEADERS', 'X-Host-Anthropic: host-ant-custom-canary\nX-Api-Key: host-ant-key-canary\nAuthorization: Bearer host-ant-auth-canary')
+  vi.stubEnv('ANTHROPIC_CUSTOM_HEADERS', 'Content-Type: application/json\nAccept: text/evil\nX-Host-Anthropic: host-ant-custom-canary\nX-Api-Key: host-ant-key-canary\nAuthorization: Bearer host-ant-auth-canary')
   try {
     for (const [provider, api] of [['openai', 'openai-completions'], ['anthropic', 'anthropic-messages']] as const) {
-      const keyless = createMainAgent({
-        vault, vaultDir: root, env: {},
-        runtime: { driver: 'pi', provider: { provider, api, model: 'offline', baseUrl } },
-      })
-      const reply = await keyless.prompt('ping')
-      expect(reply.errorMessage).toContain('No API key')
-      expect(reply.errorMessage).not.toContain('host-openai-canary')
-      expect(reply.errorMessage).not.toContain('host-anthropic-canary')
-      await keyless.close()
+      for (const headers of [undefined, { 'Proxy-Authorization': 'Basic cHJveHk=' }]) {
+        const keyless = createMainAgent({
+          vault, vaultDir: root, env: {},
+          runtime: { driver: 'pi', provider: { provider, api, model: 'offline', baseUrl, ...(headers && { headers }) } },
+        })
+        const reply = await keyless.prompt('ping')
+        expect(reply.errorMessage).toContain('No API key')
+        expect(reply.errorMessage).not.toContain('host-openai-canary')
+        expect(reply.errorMessage).not.toContain('host-anthropic-canary')
+        await keyless.close()
+      }
     }
     expect(seen).toHaveLength(0)
 
@@ -91,6 +96,8 @@ it('isolates host provider env credentials and custom headers, and redacts apiKe
     const oaiReply = await withOpenAiKey.prompt('ping')
     expect(seen).toHaveLength(1)
     expect(seen[0]!.headers.authorization).toBe('Bearer explicit-client-canary')
+    expect(seen[0]!.headers['content-type']).toBe('application/json')
+    expect(seen[0]!.headers.accept).toBe('application/json')
     expect(seen[0]!.headers['x-host-openai']).toBeUndefined()
     expect(seen[0]!.headers['openai-organization']).toBeUndefined()
     expect(seen[0]!.headers['openai-project']).toBeUndefined()
@@ -110,6 +117,8 @@ it('isolates host provider env credentials and custom headers, and redacts apiKe
     const antReply = await withAnthropicKey.prompt('ping')
     expect(seen).toHaveLength(2)
     expect(seen[1]!.headers['x-api-key']).toBe('explicit-ant-canary')
+    expect(seen[1]!.headers['content-type']).toBe('application/json')
+    expect(seen[1]!.headers.accept).toBe('application/json')
     expect(seen[1]!.headers['x-host-anthropic']).toBeUndefined()
     expect(seen[1]!.headers.authorization).toBeUndefined()
     expect(JSON.stringify(seen[1]!.headers)).not.toMatch(/host-.*-canary/)
