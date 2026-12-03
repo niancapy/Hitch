@@ -6,7 +6,7 @@ import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { run } from '../src/commands.js'
 import { Client } from '../src/client.js'
@@ -184,7 +184,7 @@ it.runIf(process.platform === 'linux')('cleans an unreaped daemon PID before att
   expect(existsSync(path)).toBe(false)
 })
 
-it('restores the pre-merge HEAD when promotion times out in verification', async () => {
+it.each(['verification', 'merge'])('restores HEAD, index and working tree when promotion times out during %s', async phase => {
   const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', timeout: 5000, stdio: 'pipe' }).trim()
   mkdirSync(join(root, 'scripts'))
   copyFileSync(new URL('../../../scripts/promote.sh', import.meta.url), join(root, 'scripts/promote.sh'))
@@ -194,22 +194,32 @@ it('restores the pre-merge HEAD when promotion times out in verification', async
   git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid')
   git('add', '.'); git('commit', '-m', 'base')
   const base = git('rev-parse', 'HEAD')
-  git('switch', '-c', 'feature'); git('commit', '--allow-empty', '-m', 'feature'); git('switch', 'main')
+  git('switch', '-c', 'feature')
+  writeFileSync(join(root, 'feature'), 'new file')
+  writeFileSync(join(root, '.gitattributes'), 'feature filter=slow\n')
+  git('add', '.'); git('commit', '-m', 'feature'); git('switch', 'main')
+  if (phase === 'merge') git('config', 'filter.slow.smudge', 'touch .git/merging && sleep 15 && cat')
+  const marker = phase === 'merge' ? '.git/merging' : '.git/verifying'
   vi.useFakeTimers({ toFake: ['setTimeout'] })
   try {
     const promotion = expect(cli('promote', 'feature')).rejects.toThrow('timed out')
     const until = Date.now() + 3000
-    while (!existsSync(join(root, '.git/verifying'))) {
-      if (Date.now() >= until) throw new Error('Verification did not start')
+    while (!existsSync(join(root, marker))) {
+      if (Date.now() >= until) throw new Error(phase + ' did not start')
       await delay(10)
     }
-    expect(git('rev-parse', 'HEAD')).not.toBe(base)
+    if (phase === 'merge') expect(existsSync(join(root, '.git/index.lock'))).toBe(true)
+    else expect(git('rev-parse', 'HEAD')).not.toBe(base)
     vi.advanceTimersByTime(600000)
     await promotion
     expect(git('rev-parse', 'HEAD')).toBe(base)
     expect(git('status', '--porcelain')).toBe('')
-    const pid = Number(readFileSync(join(root, '.git/verifying'), 'utf8'))
-    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+    expect(existsSync(join(root, '.git/index.lock'))).toBe(false)
+    expect(git('write-tree')).toBe(git('rev-parse', 'HEAD^{tree}'))
+    if (phase === 'verification') {
+      const pid = Number(readFileSync(join(root, marker), 'utf8'))
+      expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+    }
   } finally { vi.useRealTimers() }
 })
 
@@ -221,3 +231,55 @@ it('keeps ask and chat connected across a human approval longer than 30 seconds'
   expect(console.log).toHaveBeenCalledWith('Approved')
   expect(console.log).toHaveBeenCalledWith('{"text":"Approved"}')
 }, 40000)
+
+it('cancels an in-flight chat request on terminal Ctrl-C and drops queued input', async () => {
+  const input = Object.assign(new PassThrough(), { isTTY: true })
+  const received = new Promise<ServerResponse>(resolve => { stream = resolve })
+  const chat = run(['chat', '--url', url], root, input)
+  try {
+    input.write('waiting\rqueued\r')
+    const response = await received
+    const closed = once(response, 'close')
+    input.write('\x03')
+    expect(await chat).toBe(0)
+    await closed
+    expect(requests).toHaveLength(1)
+    expect(console.log).not.toHaveBeenCalled()
+  } finally { input.end() }
+})
+
+it('serializes a replacement start behind a stop in progress', async () => {
+  const port = String((server.address() as AddressInfo).port)
+  await new Promise<void>(resolve => server.close(() => resolve()))
+  mkdirSync(join(root, 'packages/daemon/dist'), { recursive: true })
+  writeFileSync(join(root, 'packages/daemon/dist/cli.js'), `
+    const fs = require('node:fs')
+    const server = require('node:http').createServer((req, res) => {
+      res.end(JSON.stringify({ pid: process.pid }))
+    }).listen(Number(process.env.HITCH_PORT), '127.0.0.1')
+    process.once('SIGTERM', () => {
+      fs.writeFileSync('stopping', '')
+      const timer = setInterval(() => {
+        if (fs.existsSync('release')) { clearInterval(timer); server.close() }
+      }, 10)
+    })
+  `)
+  const path = join(root, '.runtime/daemon.pid')
+  const pid = () => JSON.parse(readFileSync(path, 'utf8')).pid as number
+  await run(['daemon', 'start', '--port', port], root)
+  try {
+    const old = pid()
+    const stopping = run(['daemon', 'stop'], root)
+    await vi.waitFor(() => expect(existsSync(join(root, 'stopping'))).toBe(true))
+    const replacing = run(['daemon', 'start', '--port', port], root)
+    writeFileSync(join(root, 'release'), '')
+    await Promise.all([stopping, replacing])
+    expect(pid()).not.toBe(old)
+    await run(['daemon', 'status', '--json'], root)
+    expect(console.log).toHaveBeenCalledWith(JSON.stringify({ pid: pid(), localPid: pid() }))
+    await run(['daemon', 'stop'], root)
+    expect(existsSync(path)).toBe(false)
+  } finally {
+    if (existsSync(path)) process.kill(pid(), 'SIGKILL')
+  }
+})

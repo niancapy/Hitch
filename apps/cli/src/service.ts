@@ -27,6 +27,26 @@ function record(path: string): RecordFile | undefined {
 export async function service(action: string, root: string, mode: string, port: number, client: Client, token?: string,
   explicitUrl = false) {
   const dir = join(root, '.runtime')
+  mkdirSync(dir, { recursive: true })
+  // SQLite releases the exclusive file lock even if the owning CLI exits abruptly.
+  const { DatabaseSync } = await import('node:sqlite')
+  const lock = new DatabaseSync(join(dir, 'daemon.lock'))
+  try {
+    const until = Date.now() + 30000
+    for (;;) {
+      try { lock.exec('BEGIN EXCLUSIVE'); break }
+      catch (error) {
+        if ((error as { errcode?: number }).errcode !== 5) throw error
+        if (Date.now() >= until) throw new Error('Timed out waiting for daemon lifecycle lock')
+        await delay(50)
+      }
+    }
+    return await lockedService(action, root, dir, mode, port, client, token, explicitUrl)
+  } finally { lock.close() }
+}
+
+async function lockedService(action: string, root: string, dir: string, mode: string, port: number, client: Client,
+  token: string | undefined, explicitUrl: boolean) {
   const path = join(dir, 'daemon.pid')
   let current = record(path)
   if (current && !alive(current.pid)) {
@@ -53,7 +73,6 @@ export async function service(action: string, root: string, mode: string, port: 
     return { status: 'stopped' }
   }
   if (current) throw new Error('daemon.pid exists; run daemon stop before starting')
-  mkdirSync(dir, { recursive: true })
   const fd = openSync(path, 'wx', 0o600)
   try {
     const log = openSync(join(dir, 'daemon.log'), 'a', 0o600)

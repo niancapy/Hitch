@@ -28,7 +28,15 @@ cancelled=0
 active=
 cancel_step() {
   cancelled=1
-  if [[ -n $active ]]; then kill -KILL -- "-$active" 2>/dev/null || true; fi
+  if [[ -n $active ]] && kill -TERM -- "-$active" 2>/dev/null; then
+    local tick
+    for ((tick=0; tick<20; tick++)); do
+      kill -0 -- "-$active" 2>/dev/null || break
+      sleep 0.05
+    done
+    if kill -0 -- "-$active" 2>/dev/null; then kill -KILL -- "-$active" 2>/dev/null || true; fi
+    wait "$active" || true
+  fi
 }
 trap cancel_step TERM
 step() {
@@ -44,7 +52,22 @@ step() {
   (( cancelled == 0 )) || return 124
   return "$rc"
 }
-git() { if [[ $1 == merge ]]; then step git "$@"; else command git "$@"; fi; }
+git() {
+  if [[ $1 != merge ]]; then command git "$@"; return; fi
+  local path rc=0
+  local -a missing=()
+  # A cancelled checkout may have created files before committing the new index.
+  while IFS= read -r -d '' path; do
+    if [[ ! -e $path && ! -L $path ]]; then missing+=("$path"); fi
+  done < <(command git diff --no-renames --diff-filter=A --name-only -z HEAD "\${!#}" --)
+  step git "$@" || rc=$?
+  if (( cancelled )); then
+    for path in "\${missing[@]}"; do
+      if [[ -f $path || -L $path ]]; then command git --literal-pathspecs clean -f -- "$path" || return; fi
+    done
+  fi
+  return "$rc"
+}
 pnpm() { step pnpm "$@"; }
 script=$1
 shift
@@ -120,27 +143,31 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
   }
   const [first = '', second] = positionals
   const id = encodeURIComponent(first)
-  const ask = async (text: string) => {
-    const stop = new AbortController()
+  const ask = async (text: string, stop = new AbortController()) => {
     const abort = () => stop.abort()
     process.once('SIGINT', abort)
     try {
       const reply = await client.request<{ text: string; errorMessage?: string }>('/api/main-agent/prompt', { text }, stop.signal)
+      stop.signal.throwIfAborted()
       if (reply.errorMessage) throw new Error(reply.errorMessage)
       show(v.json ? reply : reply.text)
     } finally { process.off('SIGINT', abort) }
   }
   switch (cmd) {
     case 'chat': {
-      const terminal = input === process.stdin && !!process.stdin.isTTY
+      const terminal = 'isTTY' in input && input.isTTY === true
       const rl = createInterface({ input, output: process.stdout, terminal, prompt: 'hitch> ' })
+      const stop = new AbortController()
+      rl.once('SIGINT', () => { stop.abort(); rl.close() })
       try {
         if (terminal) rl.prompt()
         for await (const line of rl) {
-          if (['/exit', '/quit'].includes(line.trim())) break
-          if (line.trim()) await ask(line.trim())
+          if (stop.signal.aborted || ['/exit', '/quit'].includes(line.trim())) break
+          if (line.trim()) await ask(line.trim(), stop)
           if (terminal) rl.prompt()
         }
+      } catch (error) {
+        if (error !== stop.signal.reason) throw error
       } finally { rl.close() }
       break
     }
