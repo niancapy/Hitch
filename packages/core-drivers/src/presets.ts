@@ -2,9 +2,10 @@ import { z } from 'zod'
 import type { CliPreset } from '@hitch/shared'
 
 export type CliPresetName = CliPreset
+const processString = z.string().refine(value => !value.includes('\0'), 'NUL is invalid in a process argument')
 export const AcpPresetSchema = z.strictObject({
-  command: z.string().refine(value => value.trim().length > 0),
-  args: z.array(z.string()).readonly().optional(),
+  command: processString.refine(value => value.trim().length > 0),
+  args: z.array(processString).readonly().optional(),
   env: z.record(z.string(), z.string()).readonly().optional(),
 }).readonly()
 export type AcpPreset = z.infer<typeof AcpPresetSchema>
@@ -21,13 +22,18 @@ export const PTY_FALLBACK_PRESETS = Object.freeze({
   antigravity: AcpPresetSchema.parse({ command: 'agy', args: ['-p'] }),
 })
 
-const environmentArgs = z.array(z.string().refine(arg => arg.trim().length > 0 && !arg.includes('\0')))
+const environmentArgs = z.array(processString.refine(arg => arg.trim().length > 0))
 function readArgs(env: NodeJS.ProcessEnv, key: string) {
   const raw = env[key]
   if (raw === undefined) return undefined
+  const value = raw.trim()
   let parsed: unknown
-  try { parsed = JSON.parse(raw) }
-  catch { throw new Error(`${key} must be a JSON string array`) }
+  if (value.startsWith('[')) {
+    try { parsed = JSON.parse(value) }
+    catch { throw new Error(`${key} must be a JSON string array`) }
+  } else {
+    parsed = value.split(/\s+/)
+  }
   const result = environmentArgs.safeParse(parsed)
   if (!result.success) throw new Error(`${key} must contain nonblank string arguments`)
   return result.data

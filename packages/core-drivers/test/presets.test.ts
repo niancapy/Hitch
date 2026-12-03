@@ -33,9 +33,20 @@ it.each(['antigravity', 'codex'] as const)('resolves independent ACP and PTY ove
     ? { command: 'codex', args: ['exec'] } : { command: 'agy', args: ['-p'] })
 })
 
-it.each([' ', '[', '{}', '[1]', '[" "]', 'null'])('rejects invalid environment argv %j', args => {
-  expect(() => resolveAcpPreset('codex', {}, { HITCH_ACP_CODEX_ARGS: args })).toThrow('HITCH_ACP_CODEX_ARGS')
-})
+it.each([['ACP', resolveAcpPreset, 'acp'], ['PTY', resolvePtyFallbackPreset, 'exec']] as const)(
+  'parses both %s argv formats and rejects invalid inputs before launch', (namespace, resolve, first) => {
+    const key = `HITCH_${namespace}_CODEX_ARGS`
+    const args = (raw: string) => resolve('codex', {}, { [key]: raw }).args
+    expect(args(`  ${first}\t--flag `)).toEqual([first, '--flag'])
+    expect(args(' ["a b", "--flag"]')).toEqual(['a b', '--flag'])
+    expect(args('[]')).toEqual([])
+    for (const raw of ['', ' ', '[', '[1]', '[" "]', '[{}]', '["a\\u0000b"]', 'a\0b']) {
+      expect(() => args(raw)).toThrow(key)
+    }
+    for (const invalid of [{ command: 'tool\0' }, { args: ['a\0b'] }]) {
+      expect(() => resolve('codex', invalid, {})).toThrow(/NUL/)
+    }
+  })
 it('rejects blank environment commands', () => {
   expect(() => resolveAcpPreset('antigravity', {}, { HITCH_ACP_ANTIGRAVITY_CMD: '  ' })).toThrow()
 })
