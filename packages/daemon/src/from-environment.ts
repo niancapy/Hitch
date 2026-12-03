@@ -21,6 +21,6 @@ export function daemonFromEnvironment(repoRoot: string, env: NodeJS.ProcessEnv) 
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
   return createDaemon({ model, repoRulesMd, getApiKey: () => key.resolved || undefined,
     config: { repoRoot, vaultDir: resolve(repoRoot, env.HITCH_VAULT_DIR ?? 'vault'),
-      runtimeDir: resolve(repoRoot, env.HITCH_RUNTIME_DIR ?? '.runtime'), mode, authToken: env.HITCH_AUTH_TOKEN,
+      runtimeDir: resolve(repoRoot, env.HITCH_RUNTIME_DIR ?? '.runtime'), mode, host: env.HITCH_HOST, authToken: env.HITCH_AUTH_TOKEN,
       port: env.HITCH_PORT === undefined ? undefined : Number(env.HITCH_PORT) } })
 }

@@ -13,6 +13,7 @@ import { MainAgent, type MainAgentOptions, type MainToolApprovalHandler, type Sq
 import { DaemonConfigSchema } from './config.js'
 import { EventStreamHub, seq } from './event-stream.js'
 import { NodeRegistry, heartbeat, registration } from './node-registry.js'
+import { HttpError, RemoteJobs } from './remote-jobs.js'
 import { TaskScheduler } from './scheduler.js'
 
 export interface DaemonOptions extends Partial<Pick<OrchestratorOptions,
@@ -22,9 +23,6 @@ export interface DaemonOptions extends Partial<Pick<OrchestratorOptions,
   board?: Blackboard
   playbooks?: ReturnType<typeof loadPlaybooks>
   mainAgent?: Pick<MainAgent, 'prompt'>
-}
-class HttpError extends Error {
-  constructor(readonly status: number, message: string) { super(message) }
 }
 const nonempty = z.string().min(1)
 const goal = z.strictObject({ title: nonempty, goal_md: nonempty, created_by: nonempty.optional() })
@@ -59,6 +57,8 @@ export class HitchDaemon {
   private books
   private board
   private nodes
+  private remoteJobs
+  private leaseTimer?: NodeJS.Timeout
   private scheduler
   private events
   private mcp?: Awaited<ReturnType<typeof startBlackboardMcpServer>>
@@ -91,6 +91,8 @@ export class HitchDaemon {
     this.nodes = new NodeRegistry(this.config.nodeHeartbeatTimeoutMs)
     this.nodes.register({ id: 'local', tags: ['primary-hub', 'mac-local'], maxConcurrency: this.config.maxConcurrentPlaybooks })
     this.events = new EventStreamHub(this.board.events)
+    this.remoteJobs = new RemoteJobs(this.board, this.vault, this.nodes, this.config.runtimeDir, () => this.events.notify(),
+      this.scheduler, options.repoRulesMd)
   }
 
   private readBooks() {
@@ -107,7 +109,9 @@ export class HitchDaemon {
   }
   private async listen() {
     const { host, repoRoot, vaultDir } = this.config
-    this.mcp = await startBlackboardMcpServer(this.board)
+    this.mcp = await startBlackboardMcpServer(this.board, { host })
+    this.remoteJobs.mcp = this.mcp
+    this.remoteJobs.recover()
     this.engine = new Orchestrator({ ...this.options, vault: this.vault, board: this.board, repoRoot,
       blackboardMcp: this.mcp, snapshotsDir: join(this.config.runtimeDir, 'snapshots') })
     const { model, streamFn, getApiKey } = this.options
@@ -119,6 +123,7 @@ export class HitchDaemon {
       approvalController: { listPending: () => this.board.approvals.listPending(), decide: this.decide.bind(this) } }))
     this.server.listen(this.config.port, host)
     await once(this.server, 'listening')
+    this.leaseTimer = setInterval(() => this.remoteJobs.expire(), this.config.nodeHeartbeatTimeoutMs)
     this.startedAt = Date.now()
     const { address, port, family } = this.server.address() as AddressInfo
     return { host, port, url: 'http://' + (family === 'IPv6' ? '[' + address + ']' : address) + ':' + port }
@@ -180,12 +185,21 @@ export class HitchDaemon {
     const roleRun = /^\/api\/roles\/([^/]+)\/run$/.exec(path)
     const decide = /^\/api\/approvals\/([^/]+)\/decide$/.exec(path)
     const beat = /^\/api\/nodes\/([^/]+)\/heartbeat$/.exec(path)
-    const method = task || get.includes(path) ? 'GET' :
-      run || roleRun || decide || beat || ['/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path) ? 'POST' : undefined
-    if (!method) throw new HttpError(404, 'Unknown route')
-    if (req.method !== method) { res.setHeader('Allow', method); throw new HttpError(405, 'Expected ' + method) }
+    const action = /^\/api\/nodes\/([^/]+)\/(unregister|jobs\/claim)$/.exec(path)
+    const report = /^\/api\/nodes\/([^/]+)\/jobs\/([a-zA-Z0-9_-]+)\/(events|complete)$/.exec(path)
+    const remoteJob = /^\/api\/nodes\/jobs\/([^/]+)$/.exec(path)
+    const acceptsGet = remoteJob || task || get.includes(path)
+    const acceptsPost = run || roleRun || decide || beat || action || report ||
+      ['/api/nodes/jobs', '/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path)
+    if (!acceptsGet && !acceptsPost) throw new HttpError(404, 'Unknown route')
+    if (!(req.method === 'GET' && acceptsGet || req.method === 'POST' && acceptsPost)) {
+      const allow = [acceptsGet && 'GET', acceptsPost && 'POST'].filter(Boolean).join(', ')
+      res.setHeader('Allow', allow)
+      throw new HttpError(405, 'Expected ' + allow)
+    }
     if (!path.startsWith('/api/events')) z.strictObject({}).parse(queries)
-    const input = method === 'POST' ? await body(req) : undefined
+    const input = req.method === 'POST' ? await body(req) : undefined
+    if (remoteJob && req.method === 'GET') return json(res, this.remoteJobs.get(pathId(remoteJob)))
     if (task) {
       const row = this.board.tasks.getById(pathId(task))
       if (!row) throw new HttpError(404, 'Unknown task')
@@ -214,10 +228,23 @@ export class HitchDaemon {
       }
       return json(res, this.decide(id, { status: d.status, decisionNote: d.decision_note, decidedVia: d.decided_via }))
     }
+    if (beat || action || report || path === '/api/nodes/register') this.remoteJobs.expire()
+    if (report) return json(res, this.remoteJobs.report(pathId(report), report[2]!, report[3]!, input))
+    if (action) {
+      z.strictObject({}).parse(input)
+      const id = pathId(action)
+      if (action[2] === 'jobs/claim') return json(res, this.remoteJobs.claim(id))
+      if (id === 'local') throw new HttpError(409, 'Local node is managed by daemon')
+      if (!this.nodes.unregister(id)) throw new HttpError(404, 'Unknown node')
+      this.remoteJobs.offline(id)
+      return json(res, { ok: true })
+    }
+    if (path === '/api/nodes/jobs') return json(res, this.remoteJobs.enqueue(input), 202)
     if (beat) {
       const id = pathId(beat)
       const data = heartbeat.parse(input)
       if (!this.nodes.list().some(n => n.id === id)) throw new HttpError(404, 'Unknown node')
+      if (data.activeJobIds) this.remoteJobs.reconcile(id, data.activeJobIds)
       return json(res, this.nodes.heartbeat(id, data))
     }
     switch (path) {
@@ -284,12 +311,15 @@ export class HitchDaemon {
     })()
   }
   private async release() {
+    clearInterval(this.leaseTimer)
     this.stop.abort()
     this.toolApproval?.finish('expired')
     const closed = this.server.listening ? new Promise<void>((ok, fail) => this.server.close(e => e ? fail(e) : ok())) : undefined
     this.events.close()
     this.server.closeAllConnections()
-    try { await Promise.all([closed, this.scheduler.shutdown(), Promise.allSettled(this.requests)]) }
+    try { await Promise.all([closed, this.scheduler.shutdown(), Promise.allSettled(this.requests)])
+      this.remoteJobs.shutdown()
+    }
     finally { try { await this.mcp?.close() } finally { this.board.close() } }
   }
 }

@@ -17,3 +17,12 @@ it('selects live nodes by tags, load and fallback', () => {
   expect(nodes.list(11).map(n => n.status)).toEqual(['online', 'offline'])
   expect(() => nodes.heartbeat('missing')).toThrow('Unknown node')
 })
+
+it('retains the last reported health summary across load-only heartbeats', () => {
+  const nodes = new NodeRegistry()
+  nodes.register({ id: 'worker', tags: [] })
+  nodes.heartbeat('worker', { health: { uptimeMs: 125, memoryFreeMb: 32 } })
+  expect(nodes.heartbeat('worker', { activeRuns: 1 })).toMatchObject({
+    activeRuns: 1, health: { uptimeMs: 125, memoryFreeMb: 32 },
+  })
+})

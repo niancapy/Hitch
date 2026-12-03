@@ -8,7 +8,7 @@ export class TaskScheduler {
   constructor(private maxConcurrent: number) { z.int().positive().parse(maxConcurrent) }
   enqueue<T>(taskId: string, runFn: (signal: AbortSignal) => Promise<T>) {
     if (this.closed) throw new Error('Scheduler closed')
-    if (this.running.has(taskId) || this.queued.has(taskId)) throw new Error('Duplicate taskId')
+    if (this.has(taskId)) throw new Error('Duplicate taskId')
     const controller = new AbortController()
     let resolve!: (value: T) => void, reject!: (reason: unknown) => void
     const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail })
@@ -33,6 +33,7 @@ export class TaskScheduler {
     this.running.set(id, job)
     job.start()
   }
+  has(id: string) { return this.queued.has(id) || this.running.has(id) }
   cancel(id: string) { (this.queued.get(id) ?? this.running.get(id))?.cancel() }
   getStats() { return { active: this.running.size, queued: this.queued.size, maxConcurrent: this.maxConcurrent } }
   async shutdown() {

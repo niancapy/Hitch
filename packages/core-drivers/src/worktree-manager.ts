@@ -3,8 +3,8 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { PtyFallbackDriver } from './pty-fallback-driver.js'
 
 const runner = new PtyFallbackDriver()
-async function git(cwd: string, args: string[], append?: (chunk: string) => void, expected = 0) {
-  const result = await runner.run({ command: 'git', cwd, args, timeoutMs: 30000,
+async function git(cwd: string, args: string[], signal?: AbortSignal, append?: (chunk: string) => void, expected = 0) {
+  const result = await runner.run({ command: 'git', cwd, args, signal, timeoutMs: 30000,
     onOutput: ({ stream, chunk }) => { if (stream === 'stdout') append?.(chunk) },
     maxOutputChars: append ? 4096 : 16 * 1024 * 1024 })
   if (result.exitCode !== expected || result.timedOut) throw new Error('git ' + args[0] + ' failed: ' + result.stderr)
@@ -12,10 +12,10 @@ async function git(cwd: string, args: string[], append?: (chunk: string) => void
   return result.stdout
 }
 
-async function baseCommit(cwd: string, ref: string) {
+async function baseCommit(cwd: string, ref: string, signal?: AbortSignal) {
   if (!ref || /^-|[\s\x00-\x1f\x7f]/u.test(ref)) throw new Error('Invalid baseBranch')
-  await git(cwd, ['check-ref-format', 'refs/heads/' + ref])
-  return (await git(cwd, ['rev-parse', '--verify', '--end-of-options', 'refs/heads/' + ref + '^{commit}'])).trim()
+  await git(cwd, ['check-ref-format', 'refs/heads/' + ref], signal)
+  return (await git(cwd, ['rev-parse', '--verify', '--end-of-options', 'refs/heads/' + ref + '^{commit}'], signal)).trim()
 }
 
 async function location(repoRoot: string, taskId: string, worktreesRoot?: string, create = false) {
@@ -38,12 +38,12 @@ async function location(repoRoot: string, taskId: string, worktreesRoot?: string
 }
 
 export class WorktreeManager {
-  async createWorktree({ repoRoot, taskId, baseBranch = 'main', worktreesRoot }: {
-    repoRoot: string, taskId: string, baseBranch?: string, worktreesRoot?: string
+  async createWorktree({ repoRoot, taskId, baseBranch = 'main', worktreesRoot, signal }: {
+    repoRoot: string, taskId: string, baseBranch?: string, worktreesRoot?: string, signal?: AbortSignal
   }) {
-    const commit = await baseCommit(repoRoot, baseBranch)
+    const commit = await baseCommit(repoRoot, baseBranch, signal)
     const target = await location(repoRoot, taskId, worktreesRoot, true)
-    await git(repoRoot, ['worktree', 'add', '-b', target.branch, '--', target.worktreePath, commit])
+    await git(repoRoot, ['worktree', 'add', '-b', target.branch, '--', target.worktreePath, commit], signal)
     return { ...target, baseCommit: commit }
   }
 
@@ -55,18 +55,18 @@ export class WorktreeManager {
         branch: fields.find(f => f.startsWith('branch '))?.slice(7), bare: fields.includes('bare'), detached: fields.includes('detached') }
     })
   }
-  async getWorktreeDiff(worktreePath: string, { baseBranch = 'main', maxChars = 12000 } = {}) {
+  async getWorktreeDiff(worktreePath: string, { baseBranch = 'main', maxChars = 12000, signal }: { baseBranch?: string; maxChars?: number; signal?: AbortSignal } = {}) {
     if (!Number.isSafeInteger(maxChars) || maxChars < 0) throw new Error('Invalid maxChars')
-    const base = await baseCommit(worktreePath, baseBranch)
-    const statusShort = (await git(worktreePath, ['status', '--porcelain=v1', '-uall'])).trimEnd()
+    const base = await baseCommit(worktreePath, baseBranch, signal)
+    const statusShort = (await git(worktreePath, ['status', '--porcelain=v1', '-uall'], signal)).trimEnd()
     // Keep base-to-index and index-to-worktree changes visible even when they cancel.
     const comparisons = [['--cached', base], []]
     const changed = new Set<string>()
     for (const args of comparisons) {
-      const names = await git(worktreePath, ['diff', '--name-only', '--no-renames', '-z', ...args, '--'])
+      const names = await git(worktreePath, ['diff', '--name-only', '--no-renames', '-z', ...args, '--'], signal)
       for (const file of names.split('\0').filter(Boolean)) changed.add(file)
     }
-    const others = await git(worktreePath, ['ls-files', '--others', '--exclude-standard', '-z'])
+    const others = await git(worktreePath, ['ls-files', '--others', '--exclude-standard', '-z'], signal)
     const untracked = others.split('\0').filter(Boolean)
     const changedFiles = [...new Set([...changed, ...untracked])]
     let diff = ''
@@ -77,22 +77,22 @@ export class WorktreeManager {
       diff += chunk.slice(0, remaining)
     }
     for (const args of comparisons) {
-      await git(worktreePath, ['diff', '--no-ext-diff', ...args, '--'], append)
+      await git(worktreePath, ['diff', '--no-ext-diff', ...args, '--'], signal, append)
     }
     for (const file of untracked) {
       if (truncated) break
       // --no-index exits 1 when the inputs differ, including a new empty file.
-      await git(worktreePath, ['diff', '--no-index', '--no-ext-diff', '--', '/dev/null', file === '-' ? './-' : file], append, 1)
+      await git(worktreePath, ['diff', '--no-index', '--no-ext-diff', '--', '/dev/null', file === '-' ? './-' : file], signal, append, 1)
     }
     return { statusShort, diff, truncated, changedFiles }
   }
 
   async runVerify(worktreePath: string, { command = 'pnpm', args = ['verify'], timeoutMs = 180000,
-    maxOutputChars = 8000, env }: { command?: string, args?: string[], timeoutMs?: number,
-      maxOutputChars?: number, env?: Record<string, string> } = {}) {
+    maxOutputChars = 8000, env, signal }: { command?: string, args?: string[], timeoutMs?: number,
+      maxOutputChars?: number, env?: Record<string, string>, signal?: AbortSignal } = {}) {
     let output = ''
     let truncated = false
-    const result = await runner.run({ command, args, cwd: worktreePath, env, timeoutMs, maxOutputChars,
+    const result = await runner.run({ command, args, cwd: worktreePath, env, timeoutMs, maxOutputChars, signal,
       onOutput({ chunk }) {
         truncated ||= output.length + chunk.length > maxOutputChars
         output += chunk.slice(0, maxOutputChars - output.length)

@@ -188,3 +188,152 @@ it('dispatches a role whose ID contains a dot without changing its stage binding
   expect(task.playbook_id).toMatch(/^[a-zA-Z0-9_-]+$/)
   expect(task.assigned_role_id).toBe('code.review')
 })
+
+it('dispatches tagged jobs, enforces active leases and publishes remote results', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  const base = '/api/nodes'
+  const claim = async (id: string) => (await post(base + '/' + id + '/jobs/claim', {})).json()
+  for (const id of ['cpu', 'gpu']) await post(base + '/register', { id, tags: [id] })
+  const payload = { roleId: 'coder', goal_md: 'Compile', nodeSelector: { preferred_tags: ['gpu'], fallback_any: false } }
+  const { taskId, jobId } = await (await post(base + '/jobs', payload)).json()
+  const endpoint = (node: string, action: string) => base + '/' + node + '/jobs/' + jobId + '/' + action
+  expect((await post(endpoint('gpu', 'complete'), {})).status).toBe(409)
+  expect(await claim('cpu')).toEqual({ job: null })
+  expect(await claim('gpu')).toMatchObject({ job: { taskId, jobId } })
+  await post(base + '/jobs', payload)
+  expect(await claim('gpu')).toEqual({ job: null })
+  const item = { type: 'driver_update', payload: { text: 'hello' } }
+  expect((await post(endpoint('cpu', 'events'), item)).status).toBe(403)
+  expect((await post(endpoint('cpu', 'complete'), { status: 'failed' })).status).toBe(403)
+  expect((await post(endpoint('missing', 'events'), item)).status).toBe(404)
+  expect((await post(base + '/gpu/jobs/missing/complete', {})).status).toBe(404)
+  expect((await fetch(url + endpoint('gpu', 'events'), { method: 'POST' })).status).toBe(401)
+  const stream = await get('/api/events/stream?taskId=' + taskId)
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader()
+  try {
+    expect((await post(endpoint('gpu', 'events'), item)).status).toBe(200)
+    let data = ''
+    while (!data.includes('event: driver_update')) data += (await reader.read()).value
+    expect(data).toContain('hello')
+  } finally { await reader.cancel() }
+  expect((await post(endpoint('gpu', 'complete'), { status: 'succeeded', diffSummary: 'file.ts', costUsd: 0.25 })).status).toBe(200)
+  expect((await post(endpoint('gpu', 'complete'), { status: 'failed' })).status).toBe(409)
+  expect(await (await get('/api/tasks/' + taskId)).json()).toMatchObject({ task: { status: 'completed' },
+    runs: [{ status: 'succeeded', cost_usd: 0.25 }], artifacts: [{ kind: 'diff_summary', content_md: 'file.ts' }] })
+  const next = await claim('gpu')
+  expect((await post(base + '/gpu/unregister', {})).status).toBe(200)
+  expect(await (await get('/api/tasks/' + next.job.taskId)).json()).toMatchObject({ runs: [{ status: 'failed' }] })
+})
+
+it('expires an abandoned lease without waiting for another worker request', async () => {
+  daemon = createDaemon({ config: { ...config(), nodeHeartbeatTimeoutMs: 100 } })
+  url = (await daemon.start()).url
+  await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Example' })
+  await post('/api/nodes/register', { id: 'worker', tags: [] })
+  const { job } = await (await post('/api/nodes/worker/jobs/claim', {})).json()
+  await vi.waitFor(async () => expect(await (await get('/api/tasks/' + job.taskId)).json()).toMatchObject({
+    task: { status: 'failed' }, runs: [{ error_summary: 'Node offline' }] }))
+})
+
+it.each(['shutdown', 'interrupted'])('recovers claimed and queued jobs after %s', async mode => {
+  const start = async (runtimeDir: string) => {
+    daemon = createDaemon({ config: { ...config(), runtimeDir }, repoRulesMd: 'Remote repository rules' })
+    url = (await daemon.start()).url
+    await post('/api/nodes/register', { id: 'worker', tags: [] })
+  }
+  const live = join(root, 'live'), backup = join(root, 'checkpoint')
+  await start(live)
+  const enqueue = async (prompt: string) => (await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build', prompt })).json()
+  const a = await enqueue('first'), b = await enqueue('next')
+  const claim = async () => (await post('/api/nodes/worker/jobs/claim', {})).json()
+  const first = (await claim()).job
+  expect(first.jobId).toBe(a.jobId)
+  const snapshot = JSON.parse(readFileSync(join(live, 'snapshots', first.compiledConfigHash + '.json'), 'utf8'))
+  expect(snapshot.systemPrompt).toContain('Remote repository rules')
+  // No writes occur while copying the database and its WAL. Reopen exactly the pre-shutdown state.
+  if (mode === 'interrupted') cpSync(live, backup, { recursive: true })
+  await daemon.close()
+  await start(mode === 'interrupted' ? backup : live)
+  expect(await (await get('/api/nodes/jobs/' + a.jobId)).json()).toMatchObject({ status: 'failed',
+    errorSummary: mode === 'interrupted' ? 'Daemon restarted before completion' : 'Daemon shut down' })
+  expect(await (await get('/api/tasks/' + a.taskId)).json()).toMatchObject({
+    task: { status: 'failed' }, runs: [{ status: 'failed', cost_usd: null }] })
+  expect((await post('/api/nodes/worker/jobs/' + a.jobId + '/complete', { status: 'succeeded' })).status).toBe(409)
+  expect(await claim()).toMatchObject({ job: { jobId: b.jobId, taskId: b.taskId, prompt: 'next' } })
+  expect((await post('/api/nodes/worker/jobs/' + b.jobId + '/events', {
+    type: 'cost_warning', payload: { message: 'Usage update has no USD cost' },
+  })).status).toBe(200)
+  expect((await post('/api/nodes/worker/jobs/' + b.jobId + '/complete', { status: 'succeeded' })).status).toBe(200)
+  expect(await (await get('/api/tasks/' + b.taskId)).json()).toMatchObject({ runs: [{ status: 'succeeded', cost_usd: null }] })
+})
+
+it('reconciles a lost claim response and releases capacity on the next heartbeat', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  await post('/api/nodes/register', { id: 'worker', tags: [] })
+  const enqueue = async () => (await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build' })).json()
+  const first = await enqueue(), second = await enqueue()
+  const claim = () => post('/api/nodes/worker/jobs/claim', {})
+  // Discard the claim body as a worker that lost its response would.
+  await (await claim()).body!.cancel()
+  await post('/api/nodes/worker/heartbeat', { activeRuns: 0 })
+  expect(await (await claim()).json()).toEqual({ job: null })
+  await post('/api/nodes/worker/heartbeat', { activeRuns: 0, activeJobIds: [] })
+  expect(await (await get('/api/nodes/jobs/' + first.jobId)).json()).toMatchObject({ status: 'failed', errorSummary: 'Lease lost on worker' })
+  expect(await (await claim()).json()).toMatchObject({ job: { jobId: second.jobId } })
+})
+
+it('rejects a queued local playbook task submitted for remote execution', async () => {
+  const board = createBlackboard(join(root, 'board.sqlite'))
+  const task = board.tasks.create({ title: 'Local', goal_md: 'Build', created_by: 'api', playbook_id: 'dev' })
+  daemon = createDaemon({ board, config: config() })
+  url = (await daemon.start()).url
+  expect((await post('/api/nodes/jobs', { taskId: task.id, roleId: 'coder' })).status).toBe(409)
+})
+
+it('binds daemon and scoped Blackboard MCP on the configured host', async () => {
+  daemon = daemonFromEnvironment(root, { HITCH_HOST: '127.0.0.2', HITCH_PORT: '0' })
+  const address = await daemon.start()
+  url = address.url
+  expect(address.host).toBe('127.0.0.2')
+  await post('/api/nodes/register', { id: 'worker', tags: [] })
+  await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build' })
+  const { job } = await (await post('/api/nodes/worker/jobs/claim', {})).json()
+  const response = await fetch('http://127.0.0.2:' + job.blackboard.port + '/mcp')
+  expect(response.status).toBe(401)
+})
+
+it.each(['running', 'completed'] as const)('recovers a finished Run when its Task is %s and completion event is missing', async state => {
+  const live = join(root, 'live'), backup = join(root, 'backup')
+  const board = createBlackboard(join(live, 'blackboard.sqlite'))
+  daemon = createDaemon({ config: { ...config(), runtimeDir: live }, board })
+  url = (await daemon.start()).url
+  const { jobId, taskId } = await (await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build' })).json()
+  await post('/api/nodes/register', { id: 'worker', tags: [] })
+  await post('/api/nodes/worker/jobs/claim', {})
+  const [run] = board.runs.listByTask(taskId)
+  const finished = board.runs.finish(run!.id, { status: 'succeeded', cost_usd: 0.25 })
+  if (state === 'completed') board.tasks.updateStatus(taskId, state)
+  cpSync(live, backup, { recursive: true })
+  await daemon.close()
+  daemon = createDaemon({ config: { ...config(), runtimeDir: backup } })
+  url = (await daemon.start()).url
+  expect(await (await get('/api/tasks/' + taskId)).json()).toMatchObject({ task: { status: 'completed' }, runs: [finished] })
+  expect(await (await get('/api/nodes/jobs/' + jobId)).json()).toMatchObject({ jobId, taskId, status: 'succeeded', costUsd: 0.25 })
+})
+
+it('routes a node named jobs by method and persists a bounded large summary', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  expect((await post('/api/nodes/register', { id: 'jobs', tags: [] })).status).toBe(200)
+  expect((await post('/api/nodes/jobs/heartbeat', { activeRuns: 0 })).status).toBe(200)
+  const { jobId, taskId } = await (await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build' })).json()
+  expect(await (await post('/api/nodes/jobs/jobs/claim', {})).json()).toMatchObject({ job: { jobId } })
+  const diffSummary = '文'.repeat(31985) + '... (truncated)'
+  expect((await post('/api/nodes/jobs/jobs/' + jobId + '/complete', { status: 'succeeded', diffSummary })).status).toBe(200)
+  expect(await (await get('/api/tasks/' + taskId)).json()).toMatchObject({ artifacts: [{ kind: 'diff_summary', content_md: diffSummary }] })
+  expect(await (await get('/api/nodes/jobs/' + jobId)).json()).toMatchObject({ jobId, status: 'succeeded' })
+  expect((await post('/api/nodes/jobs/' + jobId, {})).status).toBe(405)
+  expect((await post('/api/nodes/jobs/unregister', {})).status).toBe(200)
+})
