@@ -13,6 +13,8 @@ const finish = RunSchema.pick({ status: true, usage_json: true, cost_usd: true, 
 const patch = RunSchema.pick({ external_session_id: true })
   .extend({ status: RunStatusSchema.extract(['running', 'paused']) }).partial().refine(value => Object.values(value).some(v => v !== undefined), 'Empty patch')
 
+const filters = z.strictObject({ since: z.int().nonnegative().optional(), statuses: RunStatusSchema.array().optional(), limit: z.int().nonnegative().optional() })
+
 export class RunRepo {
   constructor(private db: Database.Database) {}
   start(data: z.input<typeof input>) {
@@ -37,6 +39,13 @@ export class RunRepo {
       .get({ ...values, id: z.string().parse(id) })
     if (!row) throw new Error('Run not found or already ended')
     return RunSchema.parse(row)
+  }
+  list(data: z.input<typeof filters> = {}) {
+    const filter = filters.parse(data)
+    const status = (filter.statuses && JSON.stringify(filter.statuses)) ?? null
+    const rows = this.db.prepare(`SELECT * FROM runs WHERE started_at >= ? AND (? IS NULL OR status IN (SELECT value FROM json_each(?)))
+      ORDER BY started_at DESC, id DESC LIMIT ?`).all(filter.since ?? 0, status, status, filter.limit ?? -1)
+    return RunSchema.array().parse(rows)
   }
   getById(id: string) { return RunSchema.optional().parse(byId(this.db, 'runs', id)) }
   listByTask(id: string) {

@@ -337,3 +337,73 @@ it('routes a node named jobs by method and persists a bounded large summary', as
   expect((await post('/api/nodes/jobs/' + jobId, {})).status).toBe(405)
   expect((await post('/api/nodes/jobs/unregister', {})).status).toBe(200)
 })
+
+it('exposes authenticated reflector run and report listing routes end to end', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 10000, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git('init', '-b', 'main')
+  git('add', 'vault')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'init vault')
+  const mainCommit = git('rev-parse', 'HEAD')
+
+  const board = createBlackboard(join(root, 'board.sqlite'))
+  const task = board.tasks.create({ title: 'Reflect test', goal_md: 'Fix timeout', created_by: 'api' })
+  const failed = board.runs.start({
+    task_id: task.id, role_id: 'coder', node_id: 'local', driver_type: 'acp', compiled_config_hash: 'h-before',
+  })
+  board.runs.finish(failed.id, { status: 'failed', cost_usd: 2.5, error_summary: 'Command timed out' })
+  const pending = board.approvals.createPending({
+    task_id: task.id, run_id: failed.id, source: 'playbook_gate', action_summary: 'Merge', payload_json: '{}',
+  })
+  board.approvals.decide(pending.id, { status: 'rejected', decision_note: 'Tighten coder prompt rules' })
+
+  const updatedPrompt = readFileSync(join(vaultDir, 'prompts/coder.md'), 'utf8') + '\n- 严格控制命令超时并优先跑通边界验证。\n'
+  let proposeDisallowed = false
+  daemon = createDaemon({
+    config: config(),
+    board,
+    reflectorAnalyzer: async () => proposeDisallowed
+      ? [{ targetPath: 'AGENTS.md', content: 'forbidden', summary: 'bad', rationale: 'test' }]
+      : [{
+          targetPath: 'vault/prompts/coder.md',
+          content: updatedPrompt,
+          summary: 'Tighten timeout rules',
+          rationale: 'Address timeout failure and rejection feedback',
+        }],
+  })
+  url = (await daemon.start()).url
+
+  // Auth, method, and payload boundary checks
+  expect((await fetch(url + '/api/reflector/reports')).status).toBe(401)
+  expect((await fetch(url + '/api/reflector/run', { method: 'POST' })).status).toBe(401)
+  expect((await post('/api/reflector/reports', {})).status).toBe(405)
+  expect((await get('/api/reflector/run')).status).toBe(405)
+  expect((await post('/api/reflector/run', { unknownField: 1 })).status).toBe(400)
+  expect(await (await get('/api/reflector/reports')).json()).toEqual([])
+
+  // Empty-body POST runs reflection with defaults and commits to hitch-dev/reflect-<id>
+  const runResponse = await fetch(url + '/api/reflector/run', { headers, method: 'POST' })
+  expect(runResponse.status).toBe(200)
+  const report = await runResponse.json()
+  expect(report.error).toBeNull()
+  expect(report.signals.runs).toHaveLength(1)
+  expect(report.signals.rejections).toHaveLength(1)
+  expect(report.changes.branch).toBe('hitch-dev/reflect-' + report.id)
+  expect(report.changes.hashes.find((h: { roleId: string }) => h.roleId === 'coder')?.changed).toBe(true)
+  expect(git('rev-parse', 'refs/heads/main')).toBe(mainCommit)
+
+  const reports = await (await get('/api/reflector/reports')).json()
+  expect(reports).toMatchObject([{ id: report.id, branch: 'hitch-dev/reflect-' + report.id, error: null }])
+
+  const events: { event_type: string; payload_json: string }[] = await (await get('/api/events')).json()
+  expect(events.some(e => e.event_type === 'reflection_completed' && JSON.parse(e.payload_json).id === report.id)).toBe(true)
+
+  // Disallowed path proposal returns 422 and creates no extra branch
+  proposeDisallowed = true
+  const rejectedResponse = await post('/api/reflector/run', { costThresholdUsd: 1 })
+  expect(rejectedResponse.status).toBe(422)
+  const rejectedReport = await rejectedResponse.json()
+  expect(rejectedReport.error).toContain('Disallowed proposal path')
+  expect(rejectedReport.changes).toBeNull()
+  expect(git('for-each-ref', '--format=%(refname:short)', 'refs/heads/').split('\n').sort())
+    .toEqual(['hitch-dev/reflect-' + report.id, 'main'].sort())
+})

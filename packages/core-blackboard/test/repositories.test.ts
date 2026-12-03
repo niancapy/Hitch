@@ -116,3 +116,41 @@ it('patches task and live run fields and rejects unknown columns and ended runs'
   board.runs.finish(run.id, { status: 'succeeded' })
   expect(() => board.runs.update(run.id, { status: 'paused' })).toThrow('already ended')
 })
+
+it('lists runs and approvals with since, status, and limit filters in descending order', () => {
+  const task = board.tasks.create({ title: 'Scan', goal_md: 'Goal', created_by: 'owner' })
+  const baseRun = { task_id: task.id, role_id: 'coder', node_id: 'local', driver_type: 'acp', compiled_config_hash: 'h1' }
+  const first = board.runs.finish(board.runs.start(baseRun).id, { status: 'succeeded', cost_usd: 0.1 })
+  const second = board.runs.finish(board.runs.start({ ...baseRun, role_id: 'reviewer' }).id, {
+    status: 'failed', cost_usd: 2.5, error_summary: 'boom',
+  })
+  const third = board.runs.finish(board.runs.start(baseRun).id, { status: 'aborted', error_summary: 'timeout' })
+
+  const allRuns = board.runs.list()
+  expect(allRuns).toHaveLength(3)
+  expect(allRuns.map(r => r.id)).toEqual(
+    [first, second, third].sort((a, b) => b.started_at - a.started_at || b.id.localeCompare(a.id)).map(r => r.id),
+  )
+  expect(board.runs.list({ statuses: ['failed', 'aborted'] }).map(r => r.id).sort()).toEqual([second.id, third.id].sort())
+  expect(board.runs.list({ statuses: [] })).toEqual([])
+  expect(board.runs.list({ limit: 1 })).toHaveLength(1)
+  expect(board.runs.list({ since: third.started_at + 10000 })).toEqual([])
+
+  const a1 = board.approvals.createPending({
+    task_id: task.id, run_id: second.id, source: 'playbook_gate', action_summary: 'deploy', payload_json: '{}',
+  })
+  const rejected = board.approvals.decide(a1.id, { status: 'rejected', decision_note: 'missing tests' })
+  const a2 = board.approvals.createPending({
+    task_id: task.id, run_id: third.id, source: 'acp_permission', action_summary: 'rm', payload_json: '{}',
+  })
+  const approved = board.approvals.decide(a2.id, { status: 'approved', decision_note: 'ok' })
+  const pending = board.approvals.createPending({
+    task_id: task.id, source: 'main_agent_tool', action_summary: 'wait', payload_json: '{}',
+  })
+
+  expect(board.approvals.list({ status: 'rejected' })).toEqual([rejected])
+  expect(board.approvals.list({ status: 'approved' })).toEqual([approved])
+  expect(board.approvals.list({ status: 'pending' })).toEqual([pending])
+  expect(board.approvals.list({ limit: 2 })).toHaveLength(2)
+  expect(board.approvals.list({ since: pending.created_at + 10000 })).toEqual([])
+})
