@@ -38,22 +38,38 @@ it('configures Pi mode from ProviderConfig and exposes a redacted runtime summar
   await agent.close()
 })
 
-it('isolates host provider env credentials and redacts echoed keys from prompt() and getMessages()', async () => {
-  const seen: { url: string; auth?: string; apiKey?: string }[] = []
+it('preserves Pi message protocol fields when redacting with a placeholder key like "text"', async () => {
+  const faux = createFauxCore({})
+  faux.setResponses([fauxAssistantMessage('expected reply')])
+  const agent = createMainAgent({
+    vault, vaultDir: root, streamFn: faux.streamSimple,
+    runtime: { driver: 'pi', provider: { api: 'openai-completions', baseUrl: 'https://model.test/v1', model: 'proxy-model', provider: 'custom', apiKey: 'text' } },
+  })
+  const reply = await agent.prompt('hello')
+  expect(reply).toEqual({ text: 'expected reply' })
+  const last = agent.getMessages().at(-1)
+  expect(last).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'expected reply' }] })
+  await agent.close()
+})
+
+it('isolates host provider env credentials and custom headers, and redacts apiKey and header auth across all exits', async () => {
+  const seen: { url: string; headers: Record<string, string | string[] | undefined> }[] = []
   const server = createServer((req, res) => {
-    seen.push({
-      url: req.url ?? '',
-      auth: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
-      apiKey: typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : undefined,
-    })
+    seen.push({ url: req.url ?? '', headers: { ...req.headers } })
+    const echoed = typeof req.headers.authorization === 'string' ? req.headers.authorization
+      : typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : 'none'
     res.writeHead(401, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'Authentication failed for explicit-client-canary' } }))
+    res.end(JSON.stringify({ error: { message: 'Authentication failed for ' + echoed } }))
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const baseUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1'
   vi.stubEnv('OPENAI_API_KEY', 'host-openai-canary')
   vi.stubEnv('ANTHROPIC_API_KEY', 'host-anthropic-canary')
+  vi.stubEnv('OPENAI_CUSTOM_HEADERS', 'X-Host-OpenAI: host-oai-custom-canary\nAuthorization: Bearer host-oai-auth-canary')
+  vi.stubEnv('OPENAI_ORG_ID', 'org-host-canary')
+  vi.stubEnv('OPENAI_PROJECT_ID', 'proj-host-canary')
+  vi.stubEnv('ANTHROPIC_CUSTOM_HEADERS', 'X-Host-Anthropic: host-ant-custom-canary\nX-Api-Key: host-ant-key-canary\nAuthorization: Bearer host-ant-auth-canary')
   try {
     for (const [provider, api] of [['openai', 'openai-completions'], ['anthropic', 'anthropic-messages']] as const) {
       const keyless = createMainAgent({
@@ -68,20 +84,61 @@ it('isolates host provider env credentials and redacts echoed keys from prompt()
     }
     expect(seen).toHaveLength(0)
 
-    const withKey = createMainAgent({
+    const withOpenAiKey = createMainAgent({
       vault, vaultDir: root, board, env: {},
       runtime: { driver: 'pi', provider: { provider: 'openai', api: 'openai-completions', model: 'offline', baseUrl, apiKey: 'explicit-client-canary' } },
     })
-    const reply = await withKey.prompt('ping')
+    const oaiReply = await withOpenAiKey.prompt('ping')
     expect(seen).toHaveLength(1)
-    expect(seen[0]!.auth).toBe('Bearer explicit-client-canary')
-    expect(reply.errorMessage).toContain('[REDACTED]')
-    expect(reply.errorMessage).not.toContain('explicit-client-canary')
-    const historyJson = JSON.stringify(withKey.getMessages())
-    expect(historyJson).toContain('[REDACTED]')
-    expect(historyJson).not.toContain('explicit-client-canary')
+    expect(seen[0]!.headers.authorization).toBe('Bearer explicit-client-canary')
+    expect(seen[0]!.headers['x-host-openai']).toBeUndefined()
+    expect(seen[0]!.headers['openai-organization']).toBeUndefined()
+    expect(seen[0]!.headers['openai-project']).toBeUndefined()
+    expect(JSON.stringify(seen[0]!.headers)).not.toMatch(/host-.*-canary/)
+    expect(oaiReply.errorMessage).toContain('[REDACTED]')
+    expect(oaiReply.errorMessage).not.toContain('explicit-client-canary')
+    const oaiHistory = JSON.stringify(withOpenAiKey.getMessages())
+    expect(oaiHistory).toContain('[REDACTED]')
+    expect(oaiHistory).not.toContain('explicit-client-canary')
     expect(JSON.stringify(board.events.listAfterSeq({ afterSeq: 0 }))).not.toContain('explicit-client-canary')
-    await withKey.close()
+    await withOpenAiKey.close()
+
+    const withAnthropicKey = createMainAgent({
+      vault, vaultDir: root, env: {},
+      runtime: { driver: 'pi', provider: { provider: 'anthropic', api: 'anthropic-messages', model: 'offline', baseUrl, apiKey: 'explicit-ant-canary' } },
+    })
+    const antReply = await withAnthropicKey.prompt('ping')
+    expect(seen).toHaveLength(2)
+    expect(seen[1]!.headers['x-api-key']).toBe('explicit-ant-canary')
+    expect(seen[1]!.headers['x-host-anthropic']).toBeUndefined()
+    expect(seen[1]!.headers.authorization).toBeUndefined()
+    expect(JSON.stringify(seen[1]!.headers)).not.toMatch(/host-.*-canary/)
+    expect(antReply.errorMessage).toContain('[REDACTED]')
+    expect(antReply.errorMessage).not.toContain('explicit-ant-canary')
+    expect(JSON.stringify(withAnthropicKey.getMessages())).not.toContain('explicit-ant-canary')
+    await withAnthropicKey.close()
+
+    const withHeaderAuth = createMainAgent({
+      vault, vaultDir: root, board, env: {},
+      runtime: {
+        driver: 'pi',
+        provider: {
+          provider: 'openai', api: 'openai-completions', model: 'offline', baseUrl,
+          headers: { Authorization: 'Bearer header-only-token-canary' },
+        },
+      },
+    })
+    const hdrReply = await withHeaderAuth.prompt('ping')
+    expect(seen).toHaveLength(3)
+    expect(seen[2]!.headers.authorization).toBe('Bearer header-only-token-canary')
+    expect(seen[2]!.headers['x-host-openai']).toBeUndefined()
+    expect(hdrReply.errorMessage).toContain('[REDACTED]')
+    expect(hdrReply.errorMessage).not.toContain('header-only-token-canary')
+    const hdrHistory = JSON.stringify(withHeaderAuth.getMessages())
+    expect(hdrHistory).toContain('[REDACTED]')
+    expect(hdrHistory).not.toContain('header-only-token-canary')
+    expect(JSON.stringify(board.events.listAfterSeq({ afterSeq: 0 }))).not.toContain('header-only-token-canary')
+    await withHeaderAuth.close()
   } finally {
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))
@@ -103,6 +160,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
  else if(f.method==='session/prompt') {turn=f.id; text=f.params.prompt[0].text
  if(text==='wait') return
  const toolCall = text === 'noaction' ? {toolCallId:'opaque',title:'Opaque operation'}
+   : text === 'ctrl_auto' ? {toolCallId:'ctrl1',action:'memory:read\\x07'}
+   : text === 'ctrl_read' ? {toolCallId:'ctrl2',action:'read:file\\x07'}
    : {toolCallId:'t',title:'Dispatch build',action: text.endsWith('auto') ? 'memory:read' : 'squad:dispatch'}
  send({id:91,method:'session/request_permission',params:{sessionId:'s',toolCall,options:['allow_once','reject_once'].map(kind=>({kind,optionId:kind,name:kind}))}})
  } else if(f.id===91) reply(JSON.stringify({pid:process.pid,text,mcps,choice:f.result.outcome.optionId}))
@@ -120,6 +179,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     expect(first.mcps).toEqual(['passthrough'])
     expect(first.choice).toBe('allow_once'); expect(delta).toHaveBeenCalledTimes(1); expect(approve).not.toHaveBeenCalled()
     expect(JSON.parse((await agent.prompt('noaction')).text).choice).toBe('reject_once')
+    expect(JSON.parse((await agent.prompt('ctrl_auto')).text).choice).toBe('reject_once')
+    expect(JSON.parse((await agent.prompt('ctrl_read')).text).choice).toBe('reject_once')
     expect(approve).not.toHaveBeenCalled()
     const next = JSON.parse((await agent.prompt('ask')).text)
     expect(next).toMatchObject({pid:first.pid,text:'ask',choice:withHandler?'allow_once':'reject_once'})

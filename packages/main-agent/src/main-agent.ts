@@ -1,4 +1,4 @@
-import { Agent, type AgentOptions, type AgentEvent } from '@earendil-works/pi-agent-core'
+import { Agent, type AgentMessage, type AgentOptions, type AgentEvent } from '@earendil-works/pi-agent-core'
 import { streamSimple } from '@earendil-works/pi-ai/compat'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import { compileRole, type SecretProvider, type Vault } from '@hitch/core-assets'
@@ -43,7 +43,7 @@ export class MainAgent {
   private role
   private memory
   private board
-  private providerKey?: string
+  private redactedSecrets: string[] = []
   private factory?: () => NonNullable<MainAgent['driver']>
   constructor(private options: MainAgentOptions) {
     const { vault, roleId = 'main' } = options
@@ -76,7 +76,7 @@ export class MainAgent {
       return
     }
     const provider = runtime.provider && resolveProviderModel(runtime.provider, options.env, options.secretProvider)
-    this.providerKey = provider?.getApiKey()
+    this.redactedSecrets = provider?.redactedSecrets ?? []
     const model = provider?.model ?? options.model
     if (!model) throw new Error('Pi requires a configured model')
     this.info = { driver: 'pi', modelProfile, provider: provider?.summary }
@@ -119,7 +119,8 @@ export class MainAgent {
         onPermission: async request => {
           const reject = () => request.options.find(item => item.kind === 'reject_once')?.optionId ?? null
           const rawAction = request.toolCall.action
-          if (typeof rawAction !== 'string' || !/^[a-z][a-z0-9_-]*:[^\x00-\x1f]*\S[^\x00-\x1f]*$/.test(rawAction)) return reject()
+          if (typeof rawAction !== 'string' || /[\x00-\x1f\x7f]/.test(rawAction)
+            || !/^[a-z][a-z0-9_-]*:.*\S.*$/.test(rawAction)) return reject()
           let allowed = evaluatePermission(this.role.permissions, rawAction).decision === 'auto_approve'
           if (!allowed && this.options.toolApprovalHandler) {
             const title = typeof request.toolCall.title === 'string' && request.toolCall.title.trim() ? request.toolCall.title.trim() : undefined
@@ -150,26 +151,37 @@ export class MainAgent {
     signal?.addEventListener('abort', abort, { once: true })
     try {
       await agent.prompt(text)
-      if (this.providerKey) agent.state.messages = agent.state.messages.map(m => m.role === 'assistant' ? this.redact(m) : m)
+      if (this.redactedSecrets.length) agent.state.messages = agent.state.messages.map(m => this.redactMessage(m))
       const message = agent.state.messages.at(-1)
       const reply = { text: message?.role === 'assistant' ? message.content.filter(c => c.type === 'text').map(c => c.text).join('') : '',
-        ...(agent.state.errorMessage && { errorMessage: this.redact(agent.state.errorMessage) }) }
+        ...(agent.state.errorMessage && { errorMessage: this.redactText(agent.state.errorMessage) }) }
       this.board?.events.append({ event_type: 'main_agent_reply', payload_json: JSON.stringify(reply) })
       return reply
     } finally {
-      if (this.providerKey) agent.state.messages = agent.state.messages.map(m => m.role === 'assistant' ? this.redact(m) : m)
+      if (this.redactedSecrets.length) agent.state.messages = agent.state.messages.map(m => this.redactMessage(m))
       signal?.removeEventListener('abort', abort)
       unsubscribe()
     }
   }
-  private redact<T>(value: T): T {
-    if (!this.providerKey) return value
-    if (typeof value === 'string') return value.replaceAll(this.providerKey, '[REDACTED]') as T
-    if (Array.isArray(value)) return value.map(item => this.redact(item)) as T
-    if (value && typeof value === 'object') {
-      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, this.redact(v)])) as T
+  private redactText(value: string) {
+    return this.redactedSecrets.reduce((text, secret) => text.replaceAll(secret, '[REDACTED]'), value)
+  }
+  private redactMessage(message: AgentMessage): AgentMessage {
+    if (!this.redactedSecrets.length || message.role !== 'assistant') return message
+    const content = message.content.map(block =>
+      block.type === 'text' ? { ...block, text: this.redactText(block.text) }
+        : block.type === 'thinking' ? { ...block, thinking: this.redactText(block.thinking) }
+          : block)
+    const diagnostics = message.diagnostics?.map(item => ({
+      ...item,
+      ...(item.error && { error: { ...item.error, message: this.redactText(item.error.message) } }),
+    }))
+    return {
+      ...message,
+      content,
+      ...(diagnostics && { diagnostics }),
+      ...(message.errorMessage !== undefined && { errorMessage: this.redactText(message.errorMessage) }),
     }
-    return value
   }
   private async dropSession() {
     const driver = this.driver
@@ -186,7 +198,7 @@ export class MainAgent {
   abort() { this.controller?.abort(); this.agent?.abort() }
   async close() { this.closed = true; this.abort(); await this.dropSession(); await this.agent?.waitForIdle() }
   isRunning() { return !!this.controller }
-  getMessages() { return this.agent ? this.agent.state.messages.map(m => m.role === 'assistant' ? this.redact(m) : m) : [...this.history] }
+  getMessages() { return this.agent ? this.agent.state.messages.map(m => this.redactMessage(m)) : [...this.history] }
   getCompiledConfigHash() { return this.compiled.compiledConfigHash }
   getRuntimeInfo() { return this.info }
 }
