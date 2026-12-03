@@ -1,43 +1,66 @@
 import { execFile } from 'node:child_process'
 import { stat } from 'node:fs/promises'
 import { promisify } from 'node:util'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Box, Text } from 'ink'
 import type { Artifact, Run, Task } from '@hitch/shared'
 
 export type Detail = { task: Task; artifacts: Artifact[]; runs: Run[] }
 
-export function TaskPane({ detail, height }: { detail: Detail; height: number }) {
+async function readLocalDiff(cwd: string, signal: AbortSignal) {
+  try {
+    await stat(cwd)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+  const { stdout } = await promisify(execFile)('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', 'main...HEAD', '--'], {
+    cwd, timeout: 5000, killSignal: 'SIGKILL', signal,
+  })
+  return stdout.trim() || '暂无 Diff'
+}
+
+type PaneProps = { detail: Detail; height: number }
+
+export function TaskPane(props: PaneProps) {
+  const { id, worktree_path } = props.detail.task
+  return <TaskPreview key={JSON.stringify([id, worktree_path])} {...props}/>
+}
+
+function TaskPreview({ detail, height }: PaneProps) {
   const { task, artifacts, runs } = detail
-  const [local, setLocal] = useState<{ detail: Detail; text: string }>()
-  const summary = artifacts.filter(a => a.kind === 'diff_summary').sort((a, b) => b.version - a.version)[0]
-  const fallback = summary?.content_md || '暂无 Diff'
+  const cwd = task.worktree_path
+  const [local, setLocal] = useState<string | null>()
+  const refresh = useRef<() => void>(undefined)
   useEffect(() => {
-    const cwd = task.worktree_path
     if (!cwd) return
     const stop = new AbortController()
-    async function preview(cwd: string) {
-      try {
-        await stat(cwd)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fallback
-        throw error
-      }
-      const { stdout } = await promisify(execFile)('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', 'main...HEAD', '--'], {
-        cwd, timeout: 5000, killSignal: 'SIGKILL', signal: stop.signal,
-      })
-      return stdout.trim() || '暂无 Diff'
+    let running = false
+    let pending = false
+    refresh.current = async () => {
+      if (running) { pending = true; return }
+      running = true
+      do {
+        pending = false
+        try {
+          const result = await readLocalDiff(cwd, stop.signal)
+          if (!stop.signal.aborted) setLocal(result)
+        } catch (error) {
+          if (stop.signal.aborted) return
+          const failure = error as Error & { stderr?: string; killed?: boolean }
+          const cause = failure.stderr?.trim() || (failure.killed ? 'git diff timed out' : failure.message)
+          setLocal('Git Diff 错误 · ' + cause)
+        }
+      } while (pending && !stop.signal.aborted)
+      running = false
     }
-    void preview(cwd).then(text => {
-      if (!stop.signal.aborted) setLocal({ detail, text })
-    }, (error: Error & { stderr?: string; killed?: boolean }) => {
-      const cause = error.stderr?.trim() || (error.killed ? 'git diff timed out' : error.message)
-      if (!stop.signal.aborted) setLocal({ detail, text: 'Git Diff 错误 · ' + cause })
-    })
-    return () => stop.abort()
-  }, [detail, task.worktree_path, fallback])
-  const preview = local?.detail === detail ? local.text : '加载 Diff…'
-  const diff = (task.worktree_path ? preview : fallback).split('\n')
+    return () => { stop.abort(); refresh.current = undefined }
+  }, [cwd])
+  useEffect(() => { refresh.current?.() }, [detail])
+  const summary = artifacts.filter(a => a.kind === 'diff_summary').sort((a, b) => b.version - a.version)[0]
+  const fallback = summary?.content_md || '暂无 Diff'
+  const preview = local === undefined ? '加载 Diff…' : local ?? fallback
+  const diff = (cwd ? preview : fallback).split('\n')
   const count = Math.min(5, Math.max(1, Math.floor((height - 6) / 3)))
   const diffLines = Math.max(1, Math.min(10, height - 4 - Math.min(count, runs.length) - Math.min(count, artifacts.length)))
   return <Box flexDirection="column">

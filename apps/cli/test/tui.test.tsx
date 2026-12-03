@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer, type ServerResponse } from 'node:http'
@@ -61,6 +61,7 @@ beforeEach(async () => {
 afterEach(async () => {
   hold = undefined
   cleanup()
+  vi.unstubAllEnvs()
   if (repo) rmSync(repo, { recursive: true, force: true })
   repo = worktree = undefined
   server.closeAllConnections()
@@ -258,4 +259,53 @@ it.each(['clean', 'missing main', 'remote'])('selects the correct Diff source fo
     await ui.see('main...HEAD')
   }
   expect(ui.frames.join('\n')).not.toContain('diff-one')
+})
+
+it('renders local changes during SSE refreshes and cancels Git on task switch and exit', async () => {
+  repo = worktree = mkdtempSync(join(tmpdir(), 'hitch-tui-live-diff-'))
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe', timeout: 5000 })
+  git('init', '-b', 'main')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'base')
+  git('switch', '-c', 'feature')
+  writeFileSync(join(repo, 'live-change.txt'), 'change\n')
+  git('add', 'live-change.txt')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'change')
+
+  // Hold each Git invocation at the process boundary, then exec the real binary in the same PID.
+  const pidFile = join(repo, 'pids')
+  writeFileSync(join(repo, 'git'), [
+    '#!/bin/sh', 'echo "$$" >> pids', 'while [ ! -f "release-$$" ]; do sleep 0.02; done',
+    'PATH="${PATH#*:}" exec git "$@"', '',
+  ].join('\n'), { mode: 0o755 })
+  vi.stubEnv('PATH', repo + ':' + process.env.PATH)
+  const pids = () => existsSync(pidFile) ? readFileSync(pidFile, 'utf8').trim().split('\n').map(Number) : []
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('\t')
+  await vi.waitFor(() => expect(pids()).toHaveLength(1))
+  const [first] = pids()
+  let seq = 0
+  const push = setInterval(() => {
+    const event = { seq: ++seq, created_at: 1, task_id: 'one', run_id: null, event_type: 'updated', payload_json: '{}' }
+    feed!.write('data: ' + JSON.stringify(event) + '\n\n')
+  }, 30)
+  const details = () => calls.filter(call => call.path === '/api/tasks/one').length
+  try {
+    await vi.waitFor(() => expect(details()).toBeGreaterThanOrEqual(4))
+    expect(pids()).toEqual([first])
+    writeFileSync(join(repo, 'release-' + first), '')
+    await ui.see('live-change.txt')
+    const visible = ui.frames.findIndex(frame => frame.includes('live-change.txt'))
+    const before = details()
+    await vi.waitFor(() => expect(details()).toBeGreaterThan(before + 1))
+    expect(ui.frames.slice(visible).every(frame => frame.includes('live-change.txt'))).toBe(true)
+    expect(pids()).toHaveLength(2)
+    const inFlight = pids()[1]!
+    await ui.key('j')
+    await vi.waitFor(() => expect(pids()).toHaveLength(3))
+    await vi.waitFor(() => expect(() => process.kill(inFlight, 0)).toThrow(/ESRCH/))
+    const next = pids()[2]!
+    await ui.key('q')
+    await vi.waitFor(() => expect(() => process.kill(next, 0)).toThrow(/ESRCH/))
+  } finally { clearInterval(push) }
 })
