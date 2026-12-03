@@ -40,7 +40,7 @@ beforeEach(async () => {
       res.flushHeaders()
       feed = res
     } else if (path === '/api/main-agent/runtime') {
-      if (raw && status !== 200) return json({error: 'cannot switch'},status)
+      if (raw && status !== 200) return json({error: status === 400 ? 'Error: Missing configured model key' : 'cannot switch'},status)
       if (raw) {
         const target = JSON.parse(raw)
         if (target.driver === 'pi') { const {apiKey,...summary} = target.provider; runtime = {driver:'pi',provider:{...summary,hasApiKey:!!apiKey}} }
@@ -329,7 +329,7 @@ it('switches from the picker and masks Pi credentials in drafts and history', as
   expect(ui.frames.join('')).not.toContain('offline-sensitive'); expect(calls.some(c => c.path.endsWith('/prompt'))).toBe(false)
 })
 
-it.each([[409,'主 Agent 正在运行'],[400,'参数非法']] as const)('keeps navigation available after a switch returns %s', async (code,hint) => {
+it.each([[409,'主 Agent 正在运行'],[400,'参数非法：Missing configured model key']] as const)('keeps navigation available after a switch returns %s', async (code,hint) => {
   const ui = open(); await ui.see('ACP · codex'); status = code
   await ui.key('/agent acp antigravity'); await ui.key('\r'); await ui.see(hint)
   await ui.key('\t'); await ui.see('Task one')

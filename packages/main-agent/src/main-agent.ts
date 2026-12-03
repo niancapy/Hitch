@@ -13,6 +13,7 @@ import { createMainAgentTools, type MainAgentToolsOptions } from './tools.js'
 export interface MainAgentOptions extends Omit<MainAgentToolsOptions, 'role' | 'memory'> {
   vault: Vault
   vaultDir: string
+  repoRoot?: string
   roleId?: string
   model?: Model<Api>
   provider?: ProviderConfig
@@ -79,14 +80,14 @@ export class MainAgent {
     const model = provider?.model ?? options.model
     if (!model) throw new Error('Pi requires a configured model')
     this.info = { driver: 'pi', modelProfile, provider: provider?.summary }
-    this.agent = new Agent({ getApiKey: provider?.getApiKey ?? options.getApiKey, streamFn: options.streamFn ?? streamSimple, toolExecution: 'sequential',
+    this.agent = new Agent({ getApiKey: provider?.getApiKey ?? options.getApiKey, streamFn: options.streamFn ?? provider?.streamFn ?? streamSimple, toolExecution: 'sequential',
       async transformContext(messages, signal) { signal?.throwIfAborted(); return messages },
       initialState: { model, systemPrompt: this.context(), tools: createMainAgentTools({ ...options, role: this.role, memory: this.memory }) } })
   }
   private context() {
     return [this.compiled.snapshot.systemPrompt, this.memory.loadContext(this.options.memoryContextFiles)].filter(Boolean).join('\n\n')
   }
-  async prompt(text: string, options: PromptOptions = {}) {
+  async prompt(text: string, options: PromptOptions = {}): Promise<{ text: string; errorMessage?: string }> {
     if (this.closed) throw new Error('Main agent closed')
     options.signal?.throwIfAborted()
     if (this.controller) throw new Error('A prompt is already running')
@@ -103,7 +104,7 @@ export class MainAgent {
         try {
           await driver.start()
           signal.throwIfAborted()
-          await driver.createSession({ cwd: resolve(this.options.vaultDir, '..'), mcpServers: this.compiled.runtime!.mcpServers })
+          await driver.createSession({ cwd: resolve(this.options.repoRoot ?? resolve(this.options.vaultDir, '..')), mcpServers: this.compiled.runtime!.mcpServers })
           this.sessionReady = true
         } finally { signal.removeEventListener('abort', cancelStart) }
       }
@@ -116,15 +117,19 @@ export class MainAgent {
           if (chunk.success) { reply += chunk.data.text; options.onTextDelta?.(chunk.data.text) }
         },
         onPermission: async request => {
-          const action = request.toolCall.action
-          let allowed = typeof action === 'string' && !/[\x00-\x1f]/.test(action)
-            && evaluatePermission(this.role.permissions, action).decision === 'auto_approve'
+          const reject = () => request.options.find(item => item.kind === 'reject_once')?.optionId ?? null
+          const rawAction = request.toolCall.action
+          if (typeof rawAction !== 'string' || !/^[a-z][a-z0-9_-]*:[^\x00-\x1f]*\S[^\x00-\x1f]*$/.test(rawAction)) return reject()
+          let allowed = evaluatePermission(this.role.permissions, rawAction).decision === 'auto_approve'
           if (!allowed && this.options.toolApprovalHandler) {
-            const result = await this.options.toolApprovalHandler.requestApproval({ actionSummary: typeof action === 'string' ? action : 'ACP tool request',
-              payload: { toolCallId: request.toolCall.toolCallId } })
+            const title = typeof request.toolCall.title === 'string' && request.toolCall.title.trim() ? request.toolCall.title.trim() : undefined
+            const result = await this.options.toolApprovalHandler.requestApproval({
+              actionSummary: rawAction,
+              payload: { toolCallId: request.toolCall.toolCallId, action: rawAction, ...(title && { title }) },
+            })
             allowed = result.status === 'approved' && !signal.aborted
           }
-          return request.options.find(item => item.kind === (allowed ? 'allow_once' : 'reject_once'))?.optionId ?? null
+          return allowed ? request.options.find(item => item.kind === 'allow_once')?.optionId ?? null : reject()
         } })
       this.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply })
       const result = { text: reply }
@@ -145,15 +150,26 @@ export class MainAgent {
     signal?.addEventListener('abort', abort, { once: true })
     try {
       await agent.prompt(text)
+      if (this.providerKey) agent.state.messages = agent.state.messages.map(m => m.role === 'assistant' ? this.redact(m) : m)
       const message = agent.state.messages.at(-1)
       const reply = { text: message?.role === 'assistant' ? message.content.filter(c => c.type === 'text').map(c => c.text).join('') : '',
-        ...(agent.state.errorMessage && { errorMessage: this.providerKey ? agent.state.errorMessage.replaceAll(this.providerKey, '[REDACTED]') : agent.state.errorMessage }) }
+        ...(agent.state.errorMessage && { errorMessage: this.redact(agent.state.errorMessage) }) }
       this.board?.events.append({ event_type: 'main_agent_reply', payload_json: JSON.stringify(reply) })
       return reply
     } finally {
+      if (this.providerKey) agent.state.messages = agent.state.messages.map(m => m.role === 'assistant' ? this.redact(m) : m)
       signal?.removeEventListener('abort', abort)
       unsubscribe()
     }
+  }
+  private redact<T>(value: T): T {
+    if (!this.providerKey) return value
+    if (typeof value === 'string') return value.replaceAll(this.providerKey, '[REDACTED]') as T
+    if (Array.isArray(value)) return value.map(item => this.redact(item)) as T
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, this.redact(v)])) as T
+    }
+    return value
   }
   private async dropSession() {
     const driver = this.driver
@@ -170,7 +186,7 @@ export class MainAgent {
   abort() { this.controller?.abort(); this.agent?.abort() }
   async close() { this.closed = true; this.abort(); await this.dropSession(); await this.agent?.waitForIdle() }
   isRunning() { return !!this.controller }
-  getMessages() { return this.agent ? [...this.agent.state.messages] : [...this.history] }
+  getMessages() { return this.agent ? this.agent.state.messages.map(m => m.role === 'assistant' ? this.redact(m) : m) : [...this.history] }
   getCompiledConfigHash() { return this.compiled.compiledConfigHash }
   getRuntimeInfo() { return this.info }
 }

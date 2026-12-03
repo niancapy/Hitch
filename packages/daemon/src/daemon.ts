@@ -128,10 +128,11 @@ export class HitchDaemon {
       blackboardMcp: this.mcp, snapshotsDir: join(this.config.runtimeDir, 'snapshots') })
     const { env, model, provider } = this.options
     const role = this.vault.roles.get('main')
-    const driver = env?.HITCH_MAIN_DRIVER ?? role?.runtime.driver
+    const hasDriverEnv = env !== undefined && Object.hasOwn(env, 'HITCH_MAIN_DRIVER') && env.HITCH_MAIN_DRIVER !== undefined
+    const driver = hasDriverEnv ? env.HITCH_MAIN_DRIVER : role?.runtime.driver
     const runtime = driver === 'acp' ? { driver, cliPreset: env?.HITCH_MAIN_CLI_PRESET ?? role?.runtime.cli_preset }
       : { driver, provider }
-    this.agent = this.options.mainAgent ?? (!driver || (driver === 'pi' && !model && !provider) ? undefined :
+    this.agent = this.options.mainAgent ?? ((!hasDriverEnv && !role) || (driver === 'pi' && !model && !provider) ? undefined :
       this.makeAgent(MainAgentRuntimeSwitchRequestSchema.parse(runtime)))
     this.server.listen(this.config.port, host)
     await once(this.server, 'listening')
@@ -147,7 +148,7 @@ export class HitchDaemon {
       if ((!model && !provider) || (runtime.modelProfile && runtime.modelProfile !== profile)) throw new HttpError(400, 'Unknown Pi model profile')
       runtime = { ...runtime, provider }
     }
-    return new MainAgent({ vault: this.vault, vaultDir: this.config.vaultDir, board: this.board,
+    return new MainAgent({ vault: this.vault, vaultDir: this.config.vaultDir, repoRoot: this.config.repoRoot, board: this.board,
       model, streamFn, getApiKey, runtime, secretProvider, driverFactory, env: runtime.driver === 'pi' ? {} : env,
       dispatcher: { dispatchPlaybook: async p => this.dispatch(p.playbookId,
         { title: p.title, goal_md: p.goalMd, created_by: p.createdBy ?? 'main-agent' }) },

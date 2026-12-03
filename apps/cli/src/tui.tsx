@@ -80,8 +80,9 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       reload()
     } catch (error) {
       const detail = message(error)
+      const reason = detail.replace(/^HTTP 400\s*/, '').replace(/^Error:\s*/, '').trim()
       setEngineError(detail.startsWith('HTTP 409') ? '主 Agent 正在运行或存在待审批操作，请等待结束后重试' :
-        detail.startsWith('HTTP 400') ? '参数非法，请检查预设名、Base URL 或 API 类型' : detail)
+        detail.startsWith('HTTP 400') ? '参数非法：' + (reason || '请检查预设名、Base URL 或 API 类型') : detail)
     } finally { setSwitching(false) }
   }
   async function send() {
