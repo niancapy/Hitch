@@ -1,0 +1,273 @@
+import { useState } from 'react'
+import type { Task, Run, Artifact } from '@hitch/shared'
+import { Plus, Activity } from 'lucide-react'
+import { Client } from '../lib/client'
+import { useResource } from '../lib/resource'
+import { label, taskLabels } from '../lib/format'
+import { Input } from '../components/ui/input'
+import { Textarea } from '../components/ui/textarea'
+import { Button } from '../components/ui/button'
+import { Alert } from '../components/ui/alert'
+import { Badge } from '../components/ui/badge'
+import { Dialog, DialogContent, DialogTitle } from '../components/ui/dialog'
+import { Sheet, SheetContent, SheetTitle } from '../components/ui/sheet'
+import { Tabs, TabsList, TabsContent, TabsTrigger } from '../components/ui/tabs'
+import { Diff } from '../components/diff'
+
+export type Detail = { task: Task; runs: Run[]; artifacts: Artifact[] }
+export function QuickRun({ client, created }: { client: Client; created: (id: string) => void }) {
+  const [open, setOpen] = useState(false),
+    [kind, setKind] = useState('playbooks'),
+    [id, setId] = useState('')
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState('')
+  const historyKey = 'hitch.recent.' + client.base.origin + '.' + kind
+  const recent: string[] = JSON.parse(localStorage.getItem(historyKey) || '[]')
+  async function submit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const form = new FormData(e.currentTarget)
+    const title = String(form.get('title')).trim(),
+      goal_md = String(form.get('goal')).trim()
+    if (!title || !goal_md || !id.trim()) {
+      setError('请填写 ID、标题和目标')
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      const result = await client.request<{ taskId: string }>(
+        '/api/' + kind + '/' + encodeURIComponent(id.trim()) + '/run',
+        { title, goal_md, created_by: 'web' },
+      )
+      localStorage.setItem(
+        historyKey,
+        JSON.stringify([id.trim(), ...recent.filter((v) => v !== id.trim())].slice(0, 5)),
+      )
+      setOpen(false)
+      created(result.taskId)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <Button
+        onClick={() => {
+          setError('')
+          setOpen(true)
+        }}
+      >
+        <Plus />
+        发起任务
+      </Button>
+      {open && (
+        <DialogContent>
+          <DialogTitle>发起任务</DialogTitle>
+          <Tabs
+            value={kind}
+            onValueChange={(v) => {
+              setKind(v)
+              setId('')
+            }}
+          >
+            <TabsList>
+              <TabsTrigger value="playbooks">Playbook</TabsTrigger>
+              <TabsTrigger value="roles">Role</TabsTrigger>
+            </TabsList>
+          </Tabs>
+          <form className="stack" onSubmit={submit}>
+            <label>
+              {kind === 'roles' ? 'Role ID' : 'Playbook ID'}
+              <Input required value={id} onChange={(e) => setId(e.target.value)} />
+            </label>
+            {recent.length > 0 && (
+              <div className="row">
+                {recent.map((v) => (
+                  <Button key={v} variant="secondary" onClick={() => setId(v)}>
+                    {v}
+                  </Button>
+                ))}
+              </div>
+            )}
+            <label>
+              任务标题
+              <Input required name="title" />
+            </label>
+            <label>
+              目标描述
+              <Textarea required name="goal" />
+            </label>
+            <Alert>{error}</Alert>
+            <Button type="submit" disabled={busy}>
+              创建任务
+            </Button>
+          </form>
+        </DialogContent>
+      )}
+    </Dialog>
+  )
+}
+
+function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) => void }) {
+  const { task, runs, artifacts } = data
+  return (
+    <div className="stack">
+      <Badge tone={task.status}>{label(task.status)}</Badge>
+      <h2>{task.title}</h2>
+      <code>{task.id}</code>
+      <dl>
+        {Object.entries({
+          当前阶段: task.current_stage,
+          Playbook: task.playbook_id,
+          Role: task.assigned_role_id,
+          分支: task.branch_name,
+          工作目录: task.worktree_path,
+          创建人: task.created_by,
+          创建时间: new Date(task.created_at).toLocaleString(),
+          更新时间: new Date(task.updated_at).toLocaleString(),
+        }).map(([k, v]) => (
+          <div key={k}>
+            <dt>{k}</dt>
+            <dd>{v || '—'}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="whitespace-pre-wrap">{task.goal_md}</p>
+      <Button variant="outline" onClick={() => logs(task.id)}>
+        <Activity />
+        查看实时日志
+      </Button>
+      <Tabs defaultValue="runs">
+        <TabsList>
+          <TabsTrigger value="runs">Runs · {runs.length}</TabsTrigger>
+          <TabsTrigger value="artifacts">Artifacts · {artifacts.length}</TabsTrigger>
+        </TabsList>
+        <TabsContent value="runs">
+          {!runs.length && <small>暂无运行记录</small>}
+          {runs.map((r) => (
+            <article key={r.id}>
+              <b>{r.role_id}</b> <Badge tone={r.status}>{label(r.status)}</Badge>
+              <p>
+                {r.driver_type} · {r.cli_preset} · {r.node_id}
+              </p>
+              <small>
+                {Math.round(((r.ended_at ?? Date.now()) - r.started_at) / 1000)} s · USD {r.cost_usd ?? '—'}
+              </small>
+              <Alert>{r.error_summary}</Alert>
+            </article>
+          ))}
+        </TabsContent>
+        <TabsContent value="artifacts">
+          {!artifacts.length && <small>暂无产物</small>}
+          {artifacts.map((a) => (
+            <article key={a.id}>
+              <Badge tone={a.kind}>{a.kind}</Badge>
+              <h3>{a.title}</h3>
+              <small>
+                v{a.version} · {a.created_by_role}
+              </small>
+              {a.kind === 'diff_summary' ? <Diff content={a.content_md} /> : <pre>{a.content_md}</pre>}
+            </article>
+          ))}
+        </TabsContent>
+      </Tabs>
+    </div>
+  )
+}
+
+export function Tasks({ client, logs }: { client: Client; logs: (id: string) => void }) {
+  const [revision, refresh] = useState(0),
+    [id, select] = useState(''),
+    [mobile, setMobile] = useState(false)
+  const [query, search] = useState(''),
+    [status, filter] = useState('')
+  const list = useResource<Task[]>(client, '/api/tasks', revision)
+  const detail = useResource<Detail>(client, id ? '/api/tasks/' + encodeURIComponent(id) : null, revision)
+  const rows = list.data?.filter(
+    (t) =>
+      (!status || status === t.status) &&
+      [t.id, t.title, t.current_stage, t.assigned_role_id, t.playbook_id]
+        .join(' ')
+        .toLowerCase()
+        .includes(query.trim().toLowerCase()),
+  )
+  function choose(value: string) {
+    select(value)
+    setMobile(window.innerWidth < 1024)
+  }
+  const content = (
+    <>
+      <Alert>{detail.error}</Alert>
+      {detail.data ? (
+        <TaskDetail data={detail.data} logs={logs} />
+      ) : (
+        <small>{id ? '正在读取任务…' : '选择任务查看详情'}</small>
+      )}
+    </>
+  )
+  return (
+    <div className="split">
+      <section className="queue">
+        <div className="row">
+          <h2>小队任务</h2>
+          <QuickRun
+            client={client}
+            created={(v) => {
+              refresh((n) => n + 1)
+              choose(v)
+              filter('')
+              search('')
+            }}
+          />
+        </div>
+        <Input
+          aria-label="检索任务"
+          placeholder="搜索标题、ID 或阶段…"
+          value={query}
+          onChange={(e) => search(e.target.value)}
+        />
+        <div className="filters">
+          {['', ...Object.keys(taskLabels)].map((s) => (
+            <button key={s} aria-pressed={s === status} onClick={() => filter(s)}>
+              {s ? label(s) : '全部'} {list.data?.filter((t) => !s || s === t.status).length ?? 0}
+            </button>
+          ))}
+        </div>
+        <Alert>{list.error}</Alert>
+        {rows?.map((t) => (
+          <button key={t.id} className="item" aria-pressed={id === t.id} onClick={() => choose(t.id)}>
+            <b>{t.title}</b>
+            <span>
+              <Badge tone={t.status}>{label(t.status)}</Badge> <code>{t.current_stage}</code>
+            </span>
+          </button>
+        ))}
+        {rows?.length === 0 && (
+          <p>
+            暂无匹配任务{' '}
+            <button
+              onClick={() => {
+                filter('')
+                search('')
+              }}
+            >
+              重置筛选
+            </button>
+          </p>
+        )}
+        {!list.data && !list.error && <small>正在加载任务…</small>}
+      </section>
+      <section className="detail desktop">{!mobile && content}</section>
+      <Sheet open={mobile} onOpenChange={setMobile}>
+        {mobile && (
+          <SheetContent>
+            <SheetTitle>任务详情</SheetTitle>
+            {content}
+          </SheetContent>
+        )}
+      </Sheet>
+    </div>
+  )
+}
