@@ -2,7 +2,8 @@ import { z } from 'zod'
 
 const text = z.string().min(1)
 const list = z.array(text)
-const presets = z.enum(['claude-code', 'codex', 'gemini-cli', 'dsh'])
+export const CliPresetSchema = z.enum(['claude-code', 'codex', 'gemini-cli', 'dsh', 'antigravity'])
+export type CliPreset = z.infer<typeof CliPresetSchema>
 const toolFilter = z.strictObject({ allow: list.optional(), deny: list.optional() })
 
 export const SkillFrontmatterSchema = z.strictObject({
@@ -13,7 +14,7 @@ export const SkillFrontmatterSchema = z.strictObject({
   tags: list,
   requires: z.strictObject({ mcps: list, bins: list, env: list }),
   injection_mode: z.enum(['inline_system', 'workspace_file', 'on_demand']),
-  driver_overrides: z.partialRecord(presets, z.strictObject({ target_path: text })).optional(),
+  driver_overrides: z.partialRecord(CliPresetSchema, z.strictObject({ target_path: text })).optional(),
 })
 
 const serverFields = {
@@ -55,7 +56,7 @@ export const RoleSchema = z.strictObject({
   description: text,
   runtime: z.strictObject({
     driver: z.enum(['pi', 'acp', 'pty_fallback']),
-    cli_preset: presets.optional(),
+    cli_preset: CliPresetSchema.optional(),
     model_profile: text,
     node_selector: z.strictObject({ preferred_tags: list, fallback_any: z.boolean() }),
   }),

@@ -75,3 +75,35 @@ it.each(['secret://notes', 'Bearer secret://notes', 'Basic secret://notes'])('pr
   expect(validateVault(vault).ok).toBe(true)
   expect(compileRole(vault, { roleId: 'main' }).snapshot.mcpServers['personal-notes']).toMatchObject({ headers: server.headers })
 })
+
+it.each(['antigravity', 'codex'] as const)('loads and compiles an ACP main role for %s', preset => {
+  const root = tempDir()
+  cpSync(vaultDir, root, { recursive: true })
+  const main = loadVault(root).roles.get('main')!
+  main.runtime = { ...main.runtime, driver: 'acp', cli_preset: preset }
+  main.prompt.inherit_repo_rules = true
+  main.mcps = [{ id: '_hitch_blackboard' }]
+  main.skills = ['tdd-self-dev', 'code-review-strict']
+  writeFileSync(join(root, 'roles/main.yaml'), JSON.stringify(main))
+  const vault = loadVault(root)
+  const board = vault.registry.servers._hitch_blackboard!
+  const compile = () => compileRole(vault, { roleId: 'main', repoRulesMd: 'fixture rules' }).snapshot
+  expect(() => compile()).toThrow('missing scope main')
+  board.scope.push('main')
+  board.acp_passthrough = false
+  expect(() => compile()).toThrow('requires acp_passthrough')
+  board.acp_passthrough = true
+  for (const id of main.skills) {
+    const overrides = vault.skills.get(id)!.meta.driver_overrides!
+    expect(overrides[preset]?.target_path).toBe(`.agents/skills/${id}/SKILL.md`)
+    delete overrides[preset] // Exercise the default discovery root as well.
+  }
+  expect(validateVault(vault)).toEqual({ ok: true, errors: [] })
+  const snapshot = compile()
+  expect(snapshot.systemPrompt).toBe(vault.prompts.get(main.prompt.system_file) + '\n\nfixture rules')
+  expect(snapshot.workspaceFiles.map(file => file.relativePath)).toEqual(main.skills.map(id => `.agents/skills/${id}/SKILL.md`))
+  expect(snapshot.mcpServers._hitch_blackboard).toMatchObject({ acp_passthrough: true, scope: expect.arrayContaining(['main']) })
+  delete vault.roles.get('main')!.runtime.cli_preset
+  expect(validateVault(vault).ok).toBe(false)
+  expect(() => compile()).toThrow('ACP requires cli_preset')
+})

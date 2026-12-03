@@ -25,7 +25,7 @@ function mergeFilters(server: Filter, role: Filter) {
   return allow ? { deny, allow: [...new Set(allow.filter(tool => !deny.includes(tool)))].sort() } : { deny }
 }
 
-const skillRoots = { 'claude-code': '.claude', codex: '.agents', 'gemini-cli': '.gemini', dsh: '.hitch' }
+const skillRoots = { 'claude-code': '.claude', codex: '.agents', antigravity: '.agents', 'gemini-cli': '.gemini', dsh: '.hitch' }
 
 export function compileRole(vault: Vault, options: CompileOptions) {
   const base = vault.roles.get(options.roleId)

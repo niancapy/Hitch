@@ -4,7 +4,7 @@ import { getEventListeners } from 'node:events'
 import { afterEach, expect, it } from 'vitest'
 import { AcpSessionDriver } from '../src/acp-driver.js'
 
-const driver = () => new AcpSessionDriver('codex', {
+const driver = (preset: 'codex' | 'antigravity' = 'codex') => new AcpSessionDriver(preset, {
   command: process.execPath,
   args: [fileURLToPath(new URL('./fixtures/mock-acp-agent.mjs', import.meta.url))],
   env: { HITCH_TEST_CWD: tmpdir() },
@@ -157,4 +157,13 @@ it('delivers valid config and plan removal updates with extensions intact', asyn
     await acp.prompt('notify:' + JSON.stringify(update), { onUpdate: u => updates.push(u) })
   }
   expect(updates).toEqual(notifications)
+})
+
+it.each(['antigravity', 'codex'] as const)('opens a mock %s session and reaps its process', async preset => {
+  acp = driver(preset)
+  await acp.start()
+  const pid = Number(await acp.createSession({ cwd: tmpdir() }))
+  await expect(acp.prompt('turn', { onPermission: () => 'yes' })).resolves.toMatchObject({ stopReason: 'end_turn' })
+  await acp.close()
+  expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
 })

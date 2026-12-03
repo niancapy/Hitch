@@ -1,11 +1,12 @@
 import { expect, it } from 'vitest'
-import { resolveAcpPreset } from '../src/presets.js'
+import { resolveAcpPreset, resolvePtyFallbackPreset } from '../src/index.js'
 
 it.each([
   ['claude-code', 'claude-agent-acp', undefined], ['codex', 'codex-acp', undefined],
+  ['antigravity', 'agy', ['acp']],
   ['gemini-cli', 'gemini', ['--experimental-acp']], ['dsh', 'dsh', ['--profile', 'acp']],
 ] as const)('resolves %s', (name, command, args) => {
-  const preset = resolveAcpPreset(name)
+  const preset = resolveAcpPreset(name, {}, {})
   expect(preset.command).toBe(command)
   expect(preset.args).toEqual(args)
 })
@@ -17,4 +18,24 @@ it('validates and freezes independent overrides', () => {
   expect(preset).toEqual({ command: 'mock', args: ['one'], env: { A: 'a', B: 'b' } })
   expect(Object.isFrozen(preset.args)).toBe(true)
   expect(() => resolveAcpPreset('codex', { command: ' ' })).toThrow()
+})
+
+it.each(['antigravity', 'codex'] as const)('resolves independent ACP and PTY overrides for %s', name => {
+  const key = name.toUpperCase()
+  const env = { [`HITCH_ACP_${key}_CMD`]: 'wrapper', [`HITCH_ACP_${key}_ARGS`]: '["a b","--flag"]',
+    [`HITCH_PTY_${key}_CMD`]: 'pty-wrapper', [`HITCH_PTY_${key}_ARGS`]: '[]' }
+  expect(resolveAcpPreset(name, {}, env)).toMatchObject({ command: 'wrapper', args: ['a b', '--flag'] })
+  expect(resolvePtyFallbackPreset(name, {}, env)).toMatchObject({ command: 'pty-wrapper', args: [] })
+  expect(resolveAcpPreset(name, { args: [] }, { ...env, [`HITCH_ACP_${key}_ARGS`]: '[' }))
+    .toMatchObject({ command: 'wrapper', args: [] })
+  expect(resolveAcpPreset(name, { command: 'explicit' }, env)).toMatchObject({ command: 'explicit', args: ['a b', '--flag'] })
+  expect(resolvePtyFallbackPreset(name, {}, {})).toEqual(name === 'codex'
+    ? { command: 'codex', args: ['exec'] } : { command: 'agy', args: ['-p'] })
+})
+
+it.each([' ', '[', '{}', '[1]', '[" "]', 'null'])('rejects invalid environment argv %j', args => {
+  expect(() => resolveAcpPreset('codex', {}, { HITCH_ACP_CODEX_ARGS: args })).toThrow('HITCH_ACP_CODEX_ARGS')
+})
+it('rejects blank environment commands', () => {
+  expect(() => resolveAcpPreset('antigravity', {}, { HITCH_ACP_ANTIGRAVITY_CMD: '  ' })).toThrow()
 })
