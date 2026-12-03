@@ -3,7 +3,7 @@ import { z } from 'zod'
 
 export const registration = z.strictObject({ id: z.string().min(1), tags: z.array(z.string().min(1)),
   maxConcurrency: z.int().positive().default(1), metadata: z.record(z.string(), z.json()).optional() })
-export const heartbeat = z.strictObject({ activeRuns: z.int().nonnegative().optional(),
+export const heartbeat = z.strictObject({ activeRuns: z.int().nonnegative().optional(), activeJobIds: z.array(z.string().min(1)).optional(),
   health: z.strictObject({ uptimeMs: z.number().nonnegative().optional(), memoryFreeMb: z.number().nonnegative().optional(),
     loadAvg1m: z.number().nonnegative().optional() }).optional() })
 type NodeRecord = z.output<typeof registration> & { lastHeartbeat: number; activeRuns: number; health?: z.output<typeof heartbeat>['health'] }

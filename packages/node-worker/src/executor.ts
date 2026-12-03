@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -10,6 +10,7 @@ import type { DaemonClient, Completion, Job } from './client.js'
 import type { WorkerConfig } from './config.js'
 
 export interface ExecutorOptions {
+  repoRulesMd?: string
   secretProvider?: SecretProvider
   driverFactory?(role: Role): Pick<AcpSessionDriver, 'start' | 'createSession' | 'prompt' | 'close'>
 }
@@ -29,7 +30,8 @@ export async function execute(config: WorkerConfig, job: Job, client: DaemonClie
   let driver: ReturnType<NonNullable<ExecutorOptions['driverFactory']>> | undefined
   let ephemeral: string | undefined
   let events = Promise.resolve()
-  let turns = 0, cost = 0
+  let turns = 0, warnedCost = false
+  let cost: number | undefined
   const artifacts: NonNullable<Completion['artifacts']> = []
   const emit = (type: string, payload: unknown) => {
     events = events.then(async () => { signal.throwIfAborted(); await client.event(job.jobId, type, payload, signal) })
@@ -41,8 +43,14 @@ export async function execute(config: WorkerConfig, job: Job, client: DaemonClie
       abort.abort(new Error('Exceeded maxTurns'))
     if (item.sessionUpdate === 'usage_update') {
       const usage = z.object({ cost_usd: z.number().nonnegative().optional(),
-        cost: z.object({ amount: z.number().nonnegative(), currency: z.literal('USD') }).optional() }).parse(item)
-      cost += usage.cost_usd ?? usage.cost?.amount ?? 0
+        cost: z.object({ amount: z.number().nonnegative(), currency: z.string() }).optional() }).parse(item)
+      const usd = usage.cost_usd ?? (usage.cost?.currency === 'USD' ? usage.cost.amount : undefined)
+      if (usd === undefined) {
+        if (!warnedCost) emit('cost_warning', { message: 'Usage update has no USD cost' })
+        warnedCost = true
+        return
+      }
+      cost = (cost ?? 0) + usd
       if (cost > Math.min(job.maxCostUsd ?? Infinity, limits.max_cost_usd)) abort.abort(new Error('Exceeded maxCostUsd'))
     }
   }
@@ -53,13 +61,17 @@ export async function execute(config: WorkerConfig, job: Job, client: DaemonClie
     const url = new URL('/mcp', config.daemonUrl)
     url.protocol = 'http:'
     url.port = String(job.blackboard.port)
-    const compiled = compileRole(vault, { roleId: role.id, secretProvider: options.secretProvider, resolveSecrets: true,
+    const repoRulesMd = options.repoRulesMd ?? await readFile(join(config.repoRoot, 'AGENTS.md'), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
+    })
+    const compiled = compileRole(vault, { roleId: role.id, repoRulesMd, secretProvider: options.secretProvider, resolveSecrets: true,
       builtinBlackboard: { url: url.href, token: job.blackboard.token } })
     if (compiled.compiledConfigHash !== job.compiledConfigHash) throw new Error('Worker role differs from dispatch snapshot')
     writeConfigSnapshot(join(config.runtimeDir, 'snapshots'), compiled)
     let cwd = config.repoRoot
     if (role.workspace.isolation === 'git_worktree')
-      cwd = (await trees.createWorktree({ repoRoot: cwd, taskId: job.taskId, worktreesRoot: join(config.runtimeDir, 'worktrees') })).worktreePath
+      cwd = (await trees.createWorktree({ repoRoot: cwd, taskId: job.taskId, signal, worktreesRoot: join(config.runtimeDir, 'worktrees') })).worktreePath
     if (role.workspace.isolation === 'ephemeral_tmp') cwd = ephemeral = await mkdtemp(join(tmpdir(), 'hitch-job-'))
     if (role.workspace.isolation !== 'readonly') materializeWorkspaceFiles(cwd, compiled.snapshot.workspaceFiles)
     const prompt = [compiled.snapshot.systemPrompt, job.goal_md, job.prompt].filter(Boolean).join('\n\n')
@@ -79,9 +91,11 @@ export async function execute(config: WorkerConfig, job: Job, client: DaemonClie
       await driver.start({ timeoutMs: remaining() })
       signal.throwIfAborted()
       await driver.createSession({ cwd, mcpServers: servers, timeoutMs: remaining() })
-      await driver.prompt(prompt, { signal, timeoutMs: remaining(), onUpdate: update,
+      const { stopReason } = await driver.prompt(prompt, { signal, timeoutMs: remaining(), onUpdate: update,
         onPermission: req => typeof req.toolCall.action === 'string'
           ? selectPermissionOption(evaluatePermission(role.permissions, req.toolCall.action), req) : null })
+      if (stopReason === 'refusal') throw new Error('ACP refusal')
+      if (stopReason === 'cancelled') abort.abort(new Error('ACP cancelled'))
       await driver.close()
     } else if (role.runtime.driver === 'pty_fallback') {
       let partial = ''
@@ -112,7 +126,8 @@ export async function execute(config: WorkerConfig, job: Job, client: DaemonClie
       if (!res.ok) throw new Error('Worktree verification failed')
     }
     signal.throwIfAborted()
-    const diffSummary = ephemeral ? undefined : (await trees.getWorktreeDiff(cwd)).statusShort
+    const changes = ephemeral ? undefined : await trees.getWorktreeDiff(cwd, { signal })
+    const diffSummary = changes && [changes.changedFiles.join('\n'), changes.statusShort, changes.diff].filter(Boolean).join('\n\n')
     signal.throwIfAborted()
     return { status: 'succeeded', artifacts, diffSummary, costUsd: cost }
   } catch (error) {

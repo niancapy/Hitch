@@ -9,7 +9,7 @@ export class NodeWorker {
   readonly config
   private client
   private controller = new AbortController()
-  private active = new Set<Promise<void>>()
+  private active = new Map<string, Promise<void>>()
   private running?: Promise<void>
   constructor(config: z.input<typeof WorkerConfig>, private options: ExecutorOptions = {}) {
     this.config = WorkerConfig.parse(config)
@@ -49,15 +49,15 @@ export class NodeWorker {
             nextHeartbeat = 0
           }
           if (Date.now() >= nextHeartbeat) {
-            await this.client.heartbeat(this.active.size, { uptimeMs: uptime() * 1000, memoryFreeMb: freemem() / 1048576 }, signal)
+            await this.client.heartbeat([...this.active.keys()], { uptimeMs: uptime() * 1000, memoryFreeMb: freemem() / 1048576 }, signal)
             nextHeartbeat = Date.now() + c.heartbeatIntervalMs
           }
           while (this.active.size < c.maxConcurrency && !signal.aborted) {
             const job = await this.client.claim(signal)
             if (!job) break
             const work = this.work(job).catch(error => console.error('Remote result delivery failed:', String(error)))
-              .finally(() => this.active.delete(work))
-            this.active.add(work)
+              .finally(() => this.active.delete(job.jobId))
+            this.active.set(job.jobId, work)
           }
           backoff = c.reconnectBaseDelayMs
           await delay(Math.min(c.pollIntervalMs, Math.max(1, nextHeartbeat - Date.now())), undefined, { signal })
@@ -73,7 +73,7 @@ export class NodeWorker {
       if (!signal.aborted) throw error
     } finally {
       this.controller.abort()
-      await Promise.all(this.active)
+      await Promise.all(this.active.values())
       if (registered) {
         try { await this.client.unregister() }
         catch (error) { console.error('Unregister failed:', String(error)) }

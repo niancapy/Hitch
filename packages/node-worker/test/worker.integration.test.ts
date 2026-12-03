@@ -70,8 +70,8 @@ function start() {
     args: [fileURLToPath(new URL('./mock-acp.mjs', import.meta.url))] }) })
   void worker.start()
 }
-function queue(overrides: Partial<Job> = {}) {
-  const hash = compileRole(loadVault(vaultDir), { roleId: 'coder' }).compiledConfigHash
+function queue(overrides: Partial<Job> = {}, repoRulesMd?: string) {
+  const hash = compileRole(loadVault(vaultDir), { roleId: 'coder', repoRulesMd }).compiledConfigHash
   const job = { jobId: 'job', taskId: 'task', roleId: 'coder', goal_md: 'Create file', compiledConfigHash: hash,
     blackboard: { port: 7421, token: 'mock-run' }, ...overrides }
   jobs.push(job)
@@ -115,7 +115,7 @@ it.each(['stop', 'timeout', 'cost'])('aborts the process group on %s and observe
   const pid = await vi.waitFor(() => Number(readFileSync(path, 'utf8')), { timeout: 3000 })
   if (mode === 'stop') {
     queue({ taskId: 'second', jobId: 'second' })
-    await vi.waitFor(() => expect(beats).toContainEqual(expect.objectContaining({ activeRuns: 1 })))
+    await vi.waitFor(() => expect(beats).toContainEqual(expect.objectContaining({ activeRuns: 1, activeJobIds: ['job'] })))
     await worker.stop()
     expect(jobs).toHaveLength(1)
   }
@@ -144,4 +144,50 @@ it('stops a running verifyAfter process before its deadline and unregisters', as
   expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }))
   expect(completions).toMatchObject([{ status: 'aborted', errorSummary: 'Worker stopped' }])
   expect(unregisters).toBe(1)
+})
+
+it.each([['refusal', 'failed'], ['cancelled', 'aborted']])('reports ACP %s as %s', async (reason, status) => {
+  queue({ prompt: 'fixture-' + reason })
+  start()
+  await vi.waitFor(() => expect(completions[0]).toMatchObject({ status, errorSummary: 'ACP ' + reason }))
+})
+
+it('inherits repository rules, captures committed changes and reports unmeasured cost once', async () => {
+  const rules = 'Repository rule marker for remote compile'
+  writeFileSync(join(root, 'AGENTS.md'), rules)
+  queue({ prompt: 'fixture-commit unknown-cost' }, rules)
+  start()
+  await vi.waitFor(() => expect(completions[0]?.status).toBe('succeeded'), { timeout: 3000 })
+  const cwd = join(root, '.runtime/worktrees/task')
+  expect(execFileSync('git', ['status', '--porcelain'], { cwd, timeout: 5000 }).toString()).toBe('')
+  expect(readFileSync(join(cwd, 'prompt.txt'), 'utf8')).toContain(rules)
+  expect(completions[0]?.diffSummary).toContain('diff --git a/prompt.txt b/prompt.txt')
+  expect(completions[0]).not.toHaveProperty('costUsd')
+  expect(events.filter(item => (item as { type: string }).type === 'cost_warning')).toHaveLength(1)
+})
+
+it.each(['worktree', 'diff'])('cancels a live Git process during %s', async stage => {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8', timeout: 5000 }).trim()
+  const bin = join(root, 'bin'), pidFile = join(root, 'git.pid')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'git'), [
+    '#!/bin/sh',
+    'if [ "$1" = "$HITCH_TEST_GIT_STAGE" ]; then',
+    '  echo $$ > "$HITCH_TEST_GIT_PID"',
+    '  exec sleep 10',
+    'fi',
+    'exec "$HITCH_TEST_REAL_GIT" "$@"',
+  ].join('\n'), { mode: 0o755 })
+  vi.stubEnv('HITCH_TEST_GIT_STAGE', stage)
+  vi.stubEnv('HITCH_TEST_GIT_PID', pidFile)
+  vi.stubEnv('HITCH_TEST_REAL_GIT', realGit)
+  vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  queue()
+  start()
+  const pid = await vi.waitFor(() => Number(readFileSync(pidFile, 'utf8')), { timeout: 3000 })
+  const started = performance.now()
+  await worker.stop()
+  expect(performance.now() - started).toBeLessThan(2000)
+  expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }))
+  expect(completions[0]).toMatchObject({ status: 'aborted' })
 })

@@ -41,8 +41,8 @@ export class DaemonClient {
     return this.post('/api/nodes/register', { id: this.config.nodeId, tags: this.config.tags,
       maxConcurrency: this.config.maxConcurrency, metadata: { platform: process.platform } }, online, signal)
   }
-  heartbeat(activeRuns: number, health: { uptimeMs: number; memoryFreeMb: number }, signal: AbortSignal) {
-    return this.post(this.path + '/heartbeat', { activeRuns, health }, online, signal)
+  heartbeat(activeJobIds: string[], health: { uptimeMs: number; memoryFreeMb: number }, signal: AbortSignal) {
+    return this.post(this.path + '/heartbeat', { activeRuns: activeJobIds.length, activeJobIds, health }, online, signal)
   }
   async claim(signal: AbortSignal) { return (await this.post(this.path + '/jobs/claim', {}, claimed, signal)).job }
   event(jobId: string, type: string, payload: unknown, signal: AbortSignal) {

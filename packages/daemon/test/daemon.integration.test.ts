@@ -235,3 +235,71 @@ it('expires an abandoned lease without waiting for another worker request', asyn
   await vi.waitFor(async () => expect(await (await get('/api/tasks/' + job.taskId)).json()).toMatchObject({
     task: { status: 'failed' }, runs: [{ error_summary: 'Node offline' }] }))
 })
+
+it.each(['shutdown', 'interrupted'])('recovers claimed and queued jobs after %s', async mode => {
+  const start = async (runtimeDir: string) => {
+    daemon = createDaemon({ config: { ...config(), runtimeDir }, repoRulesMd: 'Remote repository rules' })
+    url = (await daemon.start()).url
+    await post('/api/nodes/register', { id: 'worker', tags: [] })
+  }
+  const live = join(root, 'live'), backup = join(root, 'checkpoint')
+  await start(live)
+  const enqueue = async (prompt: string) => (await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build', prompt })).json()
+  const a = await enqueue('first'), b = await enqueue('next')
+  const claim = async () => (await post('/api/nodes/worker/jobs/claim', {})).json()
+  const first = (await claim()).job
+  expect(first.jobId).toBe(a.jobId)
+  const snapshot = JSON.parse(readFileSync(join(live, 'snapshots', first.compiledConfigHash + '.json'), 'utf8'))
+  expect(snapshot.systemPrompt).toContain('Remote repository rules')
+  // No writes occur while copying the database and its WAL. Reopen exactly the pre-shutdown state.
+  if (mode === 'interrupted') cpSync(live, backup, { recursive: true })
+  await daemon.close()
+  await start(mode === 'interrupted' ? backup : live)
+  expect(await (await get('/api/nodes/jobs/' + a.jobId)).json()).toMatchObject({ status: 'failed',
+    errorSummary: mode === 'interrupted' ? 'Daemon restarted before completion' : 'Daemon shut down' })
+  expect(await (await get('/api/tasks/' + a.taskId)).json()).toMatchObject({
+    task: { status: 'failed' }, runs: [{ status: 'failed', cost_usd: null }] })
+  expect((await post('/api/nodes/worker/jobs/' + a.jobId + '/complete', { status: 'succeeded' })).status).toBe(409)
+  expect(await claim()).toMatchObject({ job: { jobId: b.jobId, taskId: b.taskId, prompt: 'next' } })
+  expect((await post('/api/nodes/worker/jobs/' + b.jobId + '/events', {
+    type: 'cost_warning', payload: { message: 'Usage update has no USD cost' },
+  })).status).toBe(200)
+  expect((await post('/api/nodes/worker/jobs/' + b.jobId + '/complete', { status: 'succeeded' })).status).toBe(200)
+  expect(await (await get('/api/tasks/' + b.taskId)).json()).toMatchObject({ runs: [{ status: 'succeeded', cost_usd: null }] })
+})
+
+it('reconciles a lost claim response and releases capacity on the next heartbeat', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  await post('/api/nodes/register', { id: 'worker', tags: [] })
+  const enqueue = async () => (await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build' })).json()
+  const first = await enqueue(), second = await enqueue()
+  const claim = () => post('/api/nodes/worker/jobs/claim', {})
+  // Discard the claim body as a worker that lost its response would.
+  await (await claim()).body!.cancel()
+  await post('/api/nodes/worker/heartbeat', { activeRuns: 0 })
+  expect(await (await claim()).json()).toEqual({ job: null })
+  await post('/api/nodes/worker/heartbeat', { activeRuns: 0, activeJobIds: [] })
+  expect(await (await get('/api/nodes/jobs/' + first.jobId)).json()).toMatchObject({ status: 'failed', errorSummary: 'Lease lost on worker' })
+  expect(await (await claim()).json()).toMatchObject({ job: { jobId: second.jobId } })
+})
+
+it('rejects a queued local playbook task submitted for remote execution', async () => {
+  const board = createBlackboard(join(root, 'board.sqlite'))
+  const task = board.tasks.create({ title: 'Local', goal_md: 'Build', created_by: 'api', playbook_id: 'dev' })
+  daemon = createDaemon({ board, config: config() })
+  url = (await daemon.start()).url
+  expect((await post('/api/nodes/jobs', { taskId: task.id, roleId: 'coder' })).status).toBe(409)
+})
+
+it('binds daemon and scoped Blackboard MCP on the configured host', async () => {
+  daemon = daemonFromEnvironment(root, { HITCH_HOST: '127.0.0.2', HITCH_PORT: '0' })
+  const address = await daemon.start()
+  url = address.url
+  expect(address.host).toBe('127.0.0.2')
+  await post('/api/nodes/register', { id: 'worker', tags: [] })
+  await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Build' })
+  const { job } = await (await post('/api/nodes/worker/jobs/claim', {})).json()
+  const response = await fetch('http://127.0.0.2:' + job.blackboard.port + '/mcp')
+  expect(response.status).toBe(401)
+})

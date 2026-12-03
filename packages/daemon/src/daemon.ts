@@ -91,7 +91,8 @@ export class HitchDaemon {
     this.nodes = new NodeRegistry(this.config.nodeHeartbeatTimeoutMs)
     this.nodes.register({ id: 'local', tags: ['primary-hub', 'mac-local'], maxConcurrency: this.config.maxConcurrentPlaybooks })
     this.events = new EventStreamHub(this.board.events)
-    this.remoteJobs = new RemoteJobs(this.board, this.vault, this.nodes, this.config.runtimeDir, () => this.events.notify())
+    this.remoteJobs = new RemoteJobs(this.board, this.vault, this.nodes, this.config.runtimeDir, () => this.events.notify(),
+      this.scheduler, options.repoRulesMd)
   }
 
   private readBooks() {
@@ -110,6 +111,7 @@ export class HitchDaemon {
     const { host, repoRoot, vaultDir } = this.config
     this.mcp = await startBlackboardMcpServer(this.board, { host })
     this.remoteJobs.mcp = this.mcp
+    this.remoteJobs.recover()
     this.engine = new Orchestrator({ ...this.options, vault: this.vault, board: this.board, repoRoot,
       blackboardMcp: this.mcp, snapshotsDir: join(this.config.runtimeDir, 'snapshots') })
     const { model, streamFn, getApiKey } = this.options
@@ -185,12 +187,14 @@ export class HitchDaemon {
     const beat = /^\/api\/nodes\/([^/]+)\/heartbeat$/.exec(path)
     const action = /^\/api\/nodes\/([^/]+)\/(unregister|jobs\/claim)$/.exec(path)
     const report = /^\/api\/nodes\/([^/]+)\/jobs\/([a-zA-Z0-9_-]+)\/(events|complete)$/.exec(path)
-    const method = task || get.includes(path) ? 'GET' :
+    const remoteJob = /^\/api\/nodes\/jobs\/([^/]+)$/.exec(path)
+    const method = remoteJob || task || get.includes(path) ? 'GET' :
       run || roleRun || decide || beat || action || report || path === '/api/nodes/jobs' || ['/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path) ? 'POST' : undefined
     if (!method) throw new HttpError(404, 'Unknown route')
     if (req.method !== method) { res.setHeader('Allow', method); throw new HttpError(405, 'Expected ' + method) }
     if (!path.startsWith('/api/events')) z.strictObject({}).parse(queries)
     const input = method === 'POST' ? await body(req) : undefined
+    if (remoteJob) return json(res, this.remoteJobs.get(pathId(remoteJob)))
     if (task) {
       const row = this.board.tasks.getById(pathId(task))
       if (!row) throw new HttpError(404, 'Unknown task')
@@ -235,6 +239,7 @@ export class HitchDaemon {
       const id = pathId(beat)
       const data = heartbeat.parse(input)
       if (!this.nodes.list().some(n => n.id === id)) throw new HttpError(404, 'Unknown node')
+      if (data.activeJobIds) this.remoteJobs.reconcile(id, data.activeJobIds)
       return json(res, this.nodes.heartbeat(id, data))
     }
     switch (path) {
@@ -307,7 +312,9 @@ export class HitchDaemon {
     const closed = this.server.listening ? new Promise<void>((ok, fail) => this.server.close(e => e ? fail(e) : ok())) : undefined
     this.events.close()
     this.server.closeAllConnections()
-    try { await Promise.all([closed, this.scheduler.shutdown(), Promise.allSettled(this.requests)]) }
+    try { await Promise.all([closed, this.scheduler.shutdown(), Promise.allSettled(this.requests)])
+      this.remoteJobs.shutdown()
+    }
     finally { try { await this.mcp?.close() } finally { this.board.close() } }
   }
 }
