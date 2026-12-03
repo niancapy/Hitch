@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { stat } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { useEffect, useState } from 'react'
 import { Box, Text } from 'ink'
@@ -8,19 +9,35 @@ export type Detail = { task: Task; artifacts: Artifact[]; runs: Run[] }
 
 export function TaskPane({ detail, height }: { detail: Detail; height: number }) {
   const { task, artifacts, runs } = detail
-  const [local, setLocal] = useState<{ detail: Detail; stat: string }>()
-  useEffect(() => {
-    if (!task.worktree_path) return
-    const stop = new AbortController()
-    void promisify(execFile)('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', 'main...HEAD', '--'], {
-      cwd: task.worktree_path, timeout: 5000, killSignal: 'SIGKILL', signal: stop.signal,
-    }).then(({ stdout }) => {
-      if (!stop.signal.aborted) setLocal({ detail, stat: stdout.trim() })
-    }, () => { /* A remote or unavailable worktree uses the daemon's artifact. */ })
-    return () => stop.abort()
-  }, [detail, task.worktree_path])
+  const [local, setLocal] = useState<{ detail: Detail; text: string }>()
   const summary = artifacts.filter(a => a.kind === 'diff_summary').sort((a, b) => b.version - a.version)[0]
-  const diff = ((local?.detail === detail && local.stat) || summary?.content_md || '暂无 Diff').split('\n')
+  const fallback = summary?.content_md || '暂无 Diff'
+  useEffect(() => {
+    const cwd = task.worktree_path
+    if (!cwd) return
+    const stop = new AbortController()
+    async function preview(cwd: string) {
+      try {
+        await stat(cwd)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fallback
+        throw error
+      }
+      const { stdout } = await promisify(execFile)('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', 'main...HEAD', '--'], {
+        cwd, timeout: 5000, killSignal: 'SIGKILL', signal: stop.signal,
+      })
+      return stdout.trim() || '暂无 Diff'
+    }
+    void preview(cwd).then(text => {
+      if (!stop.signal.aborted) setLocal({ detail, text })
+    }, (error: Error & { stderr?: string; killed?: boolean }) => {
+      const cause = error.stderr?.trim() || (error.killed ? 'git diff timed out' : error.message)
+      if (!stop.signal.aborted) setLocal({ detail, text: 'Git Diff 错误 · ' + cause })
+    })
+    return () => stop.abort()
+  }, [detail, task.worktree_path, fallback])
+  const preview = local?.detail === detail ? local.text : '加载 Diff…'
+  const diff = (task.worktree_path ? preview : fallback).split('\n')
   const count = Math.min(5, Math.max(1, Math.floor((height - 6) / 3)))
   const diffLines = Math.max(1, Math.min(10, height - 4 - Math.min(count, runs.length) - Math.min(count, artifacts.length)))
   return <Box flexDirection="column">

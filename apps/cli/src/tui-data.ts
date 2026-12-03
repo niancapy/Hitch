@@ -6,17 +6,30 @@ export const message = (error: unknown) => error instanceof Error ? error.messag
 
 export function useResource<T>(client: Client, path: string | undefined, revision: number) {
   const [result, setResult] = useState<{ path: string; data?: T; error?: string }>()
+  const refresh = useRef<() => void>(undefined)
   useEffect(() => {
     if (!path) return
     const stop = new AbortController()
-    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(client.timeout)])
-    void client.request<T>(path, undefined, signal).then(data => {
-      if (!stop.signal.aborted) setResult({ path, data })
-    }, error => {
-      if (!stop.signal.aborted) setResult({ path, error: message(error) })
-    })
-    return () => stop.abort()
-  }, [client, path, revision])
+    let loading = false
+    let pending = false
+    refresh.current = async () => {
+      if (loading) { pending = true; return }
+      loading = true
+      do {
+        pending = false
+        const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(client.timeout)])
+        try {
+          const data = await client.request<T>(path, undefined, signal)
+          if (!stop.signal.aborted) setResult({ path, data })
+        } catch (error) {
+          if (!stop.signal.aborted) setResult({ path, error: message(error) })
+        }
+      } while (pending && !stop.signal.aborted)
+      loading = false
+    }
+    return () => { refresh.current = undefined; stop.abort() }
+  }, [client, path])
+  useEffect(() => { refresh.current?.() }, [client, path, revision])
   return result?.path === path ? result : undefined
 }
 

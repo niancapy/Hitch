@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createServer, type ServerResponse } from 'node:http'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { once } from 'node:events'
@@ -11,6 +15,8 @@ import { Tui } from '../src/tui.js'
 let server: ReturnType<typeof createServer>, client: Client
 let feed: ServerResponse | undefined
 let ids: string[], status: number, auth: boolean
+let hold: ((path: string, res: ServerResponse) => boolean) | undefined
+let repo: string | undefined, worktree: string | undefined
 const calls: { path: string; body: unknown }[] = []
 const task = (id: string) => ({ id, title: 'Task ' + id, status: 'running', current_stage: 'build', assigned_role_id: 'coder', updated_at: 1 })
 beforeEach(async () => {
@@ -24,6 +30,7 @@ beforeEach(async () => {
     for await (const part of req) raw += part
     const path = req.url!
     calls.push({ path, body: raw && JSON.parse(raw) })
+    if (hold?.(path, res)) return
     const json = (value: unknown, code = 200) => res.writeHead(code).end(JSON.stringify(value))
     if (path === '/health') return json({ pid: 123, uptimeMs: 3000, scheduler: { active: 1, queued: 0, maxConcurrent: 4 } })
     if (!auth) return json({ error: 'token required' }, 401)
@@ -34,7 +41,7 @@ beforeEach(async () => {
     } else if (path === '/api/tasks') json(['one', 'two'].map(task))
     else if (path.startsWith('/api/tasks/')) {
       const id = path.split('/').pop()!
-      json({ task: task(id), runs: [{ id: 'r', role_id: 'author', node_id: 'local', status: 'running' }],
+      json({ task: { ...task(id), worktree_path: worktree }, runs: [{ id: 'r', role_id: 'author', node_id: 'local', status: 'running' }],
         artifacts: [{ id: 'd', kind: 'diff_summary', title: 'patch', version: 1, content_md: 'diff-' + id }] })
     } else if (path === '/api/approvals') json(ids.map(id => ({ id, source: 'main_agent_tool', task_id: null,
       action_summary: 'Action ' + id, payload_json: '{}', created_at: Date.now() })))
@@ -52,14 +59,17 @@ beforeEach(async () => {
   client = new Client('http://127.0.0.1:' + (server.address() as AddressInfo).port)
 })
 afterEach(async () => {
+  hold = undefined
   cleanup()
+  if (repo) rmSync(repo, { recursive: true, force: true })
+  repo = worktree = undefined
   server.closeAllConnections()
   await new Promise<void>(resolve => server.close(() => resolve()))
 })
 
 function open() {
   const ui = render(<Tui client={client} mode="dev"/>)
-  return { async key(input: string) {
+  return { frames: ui.frames, async key(input: string) {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     try {
       await act(async () => {
@@ -177,4 +187,75 @@ it('bounds the live feed, refreshes the badge, resumes from seq and aborts on qu
   expect(calls.filter(c => c.path.startsWith('/api/events/stream')).map(c => c.path)).toEqual([
     '/api/events/stream?afterSeq=0', '/api/events/stream?afterSeq=204',
   ])
+})
+
+it('finishes an in-flight task list and coalesces SSE refreshes into one follow-up', async () => {
+  const lists: ServerResponse[] = []
+  hold = (path, res) => {
+    if (path !== '/api/tasks') return false
+    lists.push(res)
+    return true
+  }
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('\t')
+  await vi.waitFor(() => expect(lists).toHaveLength(1))
+  // Each badge change proves a new refresh reached the UI while the same list was pending.
+  for (const seq of [1, 2, 3]) {
+    ids.push(String(seq))
+    const event = { seq, created_at: 1, task_id: null, run_id: null, event_type: 'updated', payload_json: '{}' }
+    feed!.write('data: ' + JSON.stringify(event) + '\n\n')
+    await ui.see('待审批: ' + ids.length)
+  }
+  expect(lists).toHaveLength(1)
+  lists[0]!.end(JSON.stringify([task('initial')]))
+  await ui.see('Task initial')
+  await vi.waitFor(() => expect(lists).toHaveLength(2))
+  lists[1]!.end(JSON.stringify([task('updated')]))
+  await ui.see('Task updated')
+  expect(lists).toHaveLength(2)
+})
+
+it.each([200, 409])('preserves active chat input after a delayed approval returns %d', async code => {
+  let reply: ServerResponse | undefined
+  hold = (path, res) => {
+    if (!path.endsWith('/decide')) return false
+    reply = res
+    return true
+  }
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('\x1b')
+  await ui.key('3')
+  await ui.key('a')
+  await vi.waitFor(() => expect(reply).toBeDefined())
+  await ui.key('1')
+  await ui.key('i')
+  await ui.key('draft')
+  await ui.see('draft█')
+  ids.shift()
+  reply!.writeHead(code).end(JSON.stringify(code === 409 ? { error: 'already decided' } : {}))
+  await ui.see('待审批: 1')
+  await ui.key('q')
+  await ui.see('draftq█')
+})
+
+it.each(['clean', 'missing main', 'remote'])('selects the correct Diff source for a %s worktree', async scenario => {
+  repo = mkdtempSync(join(tmpdir(), 'hitch-tui-diff-'))
+  worktree = scenario === 'remote' ? join(repo, 'absent') : repo
+  if (scenario !== 'remote') {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe', timeout: 5000 })
+    git('init', '-b', scenario === 'clean' ? 'main' : 'feature')
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'base')
+  }
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('\t')
+  if (scenario === 'remote') return ui.see('diff-one')
+  if (scenario === 'clean') await ui.see('暂无 Diff')
+  else {
+    await ui.see('Git Diff 错误')
+    await ui.see('main...HEAD')
+  }
+  expect(ui.frames.join('\n')).not.toContain('diff-one')
 })

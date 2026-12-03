@@ -87,15 +87,16 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       await client.request('/api/approvals/' + encodeURIComponent(id) + '/decide', {
         status, decided_via: 'cli', ...(status === 'rejected' && { decision_note: reason.trim() }),
       }, AbortSignal.any([stop.signal, AbortSignal.timeout(client.timeout)]))
-      setFocus('nav')
-      setReason('')
-      reload()
     } catch (error) {
-      if (!stop.signal.aborted) {
-        setDecisionError(message(error))
-        if (message(error).startsWith('HTTP 409')) { setFocus('nav'); reload() }
-      }
+      if (stop.signal.aborted) return
+      setDecisionError(message(error))
+      if (!message(error).startsWith('HTTP 409')) return
     } finally { decision.current = null; setDeciding(false) }
+    if (status === 'rejected') {
+      setFocus(current => current === 'reject_input' ? 'nav' : current)
+      setReason('')
+    }
+    reload()
   }
 
   const height = stdout.rows || 24, width = stdout.columns || 100
