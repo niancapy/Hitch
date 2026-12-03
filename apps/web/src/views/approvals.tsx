@@ -4,6 +4,7 @@ import { Check } from 'lucide-react'
 import { Client, HttpError } from '../lib/client'
 import { useResource } from '../lib/resource'
 import { label, pretty } from '../lib/format'
+import { Card } from '../components/ui/card'
 import { Button } from '../components/ui/button'
 import { Badge } from '../components/ui/badge'
 import { Alert } from '../components/ui/alert'
@@ -52,7 +53,7 @@ function Decision({ client, row, done }: { client: Client; row: Pending; done: (
         </Button>
       </div>
       {reject && (
-        <div className="card stack">
+        <Card className="stack">
           <label>
             修改意见
             <Textarea
@@ -79,7 +80,7 @@ function Decision({ client, row, done }: { client: Client; row: Pending; done: (
           >
             取消
           </Button>
-        </div>
+        </Card>
       )}
       <Alert>{error}</Alert>
       <h2>{row.action_summary}</h2>

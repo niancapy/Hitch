@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Client } from '../src/lib/client'
 import { App } from '../src/app'
 import { Alert } from '../src/components/ui/alert'
@@ -300,4 +300,95 @@ it('merges utility overrides and distinguishes all alert variants', () => {
   const alerts = screen.getAllByRole('alert')
   expect(new Set(alerts.map((el) => el.className)).size).toBe(3)
   expect(alerts.every((el) => el.classList.contains('px-8'))).toBe(true)
+})
+
+it('ignores a delayed health probe after leaving settings and clearing the token', async () => {
+  const origin = 'https://daemon.test'
+  localStorage.setItem('hitch.connection', JSON.stringify({ url: origin, token: 'fixture-A' }))
+  let release!: (response: Response) => void
+  const delayed = new Promise<Response>((resolve) => {
+    release = resolve
+  })
+  let hold = false
+  const fetch = vi.fn((url: URL, init: RequestInit) => {
+    if (url.pathname === '/health') return hold ? delayed : Response.json(health)
+    return Response.json([])
+  })
+  vi.stubGlobal('fetch', fetch)
+  settings()
+  hold = true
+  fireEvent.click(screen.getByText('保存并检测'))
+  expect(fetch.mock.lastCall?.[0].pathname).toBe('/health')
+  hold = false
+  fireEvent.click(screen.getByRole('button', { name: '对话' }))
+  fireEvent.click(screen.getByRole('button', { name: '节点与配置' }))
+  fireEvent.click(screen.getByText('清除'))
+  fetch.mockClear()
+  await act(async () => release(Response.json(health)))
+  fireEvent.click(screen.getByLabelText('刷新'))
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.pathname === '/api/tasks')).toBe(true))
+  expect(localStorage.getItem('hitch.token.' + origin)).toBeNull()
+  expect(fetch.mock.calls.every(([, init]) => !new Headers(init.headers).has('Authorization'))).toBe(true)
+})
+
+it('clears only the origin in the URL field while keeping the active connection', async () => {
+  localStorage.setItem('hitch.connection', JSON.stringify({ url: 'https://a.test' }))
+  localStorage.setItem('hitch.token.https://a.test', 'fixture-A')
+  localStorage.setItem('hitch.token.https://b.test', 'fixture-B')
+  const fetch = vi.fn((url: URL, init: RequestInit) =>
+    Response.json(url.pathname === '/health' ? health : []),
+  )
+  vi.stubGlobal('fetch', fetch)
+  settings()
+  fireEvent.change(screen.getByLabelText('Daemon Base URL'), {
+    target: { value: 'https://B.test:443/gateway' },
+  })
+  fireEvent.click(screen.getByText('清除'))
+  expect(localStorage.getItem('hitch.token.https://b.test')).toBeNull()
+  expect(localStorage.getItem('hitch.token.https://a.test')).toBe('fixture-A')
+  fetch.mockClear()
+  fireEvent.click(screen.getByLabelText('刷新'))
+  await waitFor(() =>
+    expect(
+      fetch.mock.calls.some(
+        ([url, init]) =>
+          url.href === 'https://a.test/api/tasks' &&
+          new Headers(init.headers).get('Authorization') === 'Bearer fixture-A',
+      ),
+    ).toBe(true),
+  )
+})
+
+it('isolates chat history, drafts and pending replies across same-origin daemon prefixes', async () => {
+  localStorage.setItem('hitch.connection', JSON.stringify({ url: '/dev/' }))
+  let release!: (response: Response) => void
+  const delayed = new Promise<Response>((resolve) => {
+    release = resolve
+  })
+  let sent = 0
+  const fetch = vi.fn((url: URL) => {
+    if (url.pathname === '/dev/api/main-agent/prompt')
+      return ++sent === 1 ? Response.json({ text: '开发历史' }) : delayed
+    return Response.json(url.pathname.endsWith('/health') ? health : [])
+  })
+  vi.stubGlobal('fetch', fetch)
+  render(<App />)
+  const draft = screen.getByLabelText('消息')
+  fireEvent.change(draft, { target: { value: '第一条' } })
+  fireEvent.click(screen.getByLabelText('发送'))
+  await screen.findByText('开发历史')
+  fireEvent.change(draft, { target: { value: '开发草稿' } })
+  fireEvent.click(screen.getByLabelText('发送'))
+  expect(sent).toBe(2)
+  fireEvent.click(screen.getByRole('button', { name: '节点与配置' }))
+  fireEvent.change(screen.getByLabelText('Daemon Base URL'), { target: { value: '/prod/' } })
+  fireEvent.click(screen.getByText('保存并检测'))
+  await waitFor(() => expect(JSON.parse(localStorage.getItem('hitch.connection')!).url).toBe('/prod'))
+  fireEvent.click(screen.getByRole('button', { name: '对话' }))
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('')
+  expect(screen.queryByText('开发历史')).toBeNull()
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '生产草稿' } })
+  await act(async () => release(Response.json({ text: '延迟的开发回复' })))
+  expect(screen.queryByText('延迟的开发回复')).toBeNull()
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('生产草稿')
 })

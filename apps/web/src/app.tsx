@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, ListTodo, MessageSquare, Moon, RefreshCw, ServerCog, ShieldCheck, Sun } from 'lucide-react'
 import { Client, HttpError } from './lib/client'
 import { useResource } from './lib/resource'
@@ -73,18 +73,28 @@ function Settings({
     [show, toggle] = useState(false),
     [message, setMessage] = useState(''),
     [busy, setBusy] = useState(false)
+  const pending = useRef<AbortController | null>(null)
+  useEffect(() => () => pending.current?.abort(), [])
+  const targetOrigin = originOf(url)
   async function connect(e: React.FormEvent) {
     e.preventDefault()
+    pending.current?.abort()
+    const controller = new AbortController()
+    pending.current = controller
     setBusy(true)
     setMessage('')
     try {
       const next = { url: url.trim().replace(/\/+$/, ''), token: token.trim() }
       const probe = new Client(next.url, next.token)
-      await probe.request('/health')
-      await probe.request('/api/tasks')
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(probe.timeout)])
+      await probe.request('/health', undefined, signal)
+      signal.throwIfAborted()
+      await probe.request('/api/tasks', undefined, signal)
+      signal.throwIfAborted()
       save(next)
       setMessage('连接成功')
     } catch (e) {
+      if (controller.signal.aborted) return
       setMessage(
         e instanceof HttpError
           ? e.message
@@ -92,7 +102,7 @@ function Settings({
               String(e),
       )
     } finally {
-      setBusy(false)
+      if (!controller.signal.aborted) setBusy(false)
     }
   }
   return (
@@ -168,11 +178,15 @@ function Settings({
             </Button>
             <Button
               variant="ghost"
-              disabled={busy}
+              title="清除输入地址的 Bearer Token"
+              disabled={!targetOrigin}
               onClick={() => {
+                pending.current?.abort()
+                setBusy(false)
+                setMessage('')
                 setToken('')
-                localStorage.removeItem('hitch.token.' + originOf(url))
-                save({ ...connection, token: '' })
+                if (targetOrigin === client.base.origin) save({ ...connection, token: '' })
+                else localStorage.removeItem('hitch.token.' + targetOrigin)
               }}
             >
               清除
@@ -270,7 +284,7 @@ export function App() {
             </>
           )}
         </Alert>
-        <div className="workspace" key={client.base.origin}>
+        <div className="workspace" key={client.base.origin + client.base.pathname.replace(/\/+$/, '')}>
           <div hidden={view !== 0} className="chat-wrap">
             <Chat client={client} />
           </div>
