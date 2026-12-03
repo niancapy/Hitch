@@ -188,3 +188,50 @@ it('dispatches a role whose ID contains a dot without changing its stage binding
   expect(task.playbook_id).toMatch(/^[a-zA-Z0-9_-]+$/)
   expect(task.assigned_role_id).toBe('code.review')
 })
+
+it('dispatches tagged jobs, enforces active leases and publishes remote results', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  const base = '/api/nodes'
+  const claim = async (id: string) => (await post(base + '/' + id + '/jobs/claim', {})).json()
+  for (const id of ['cpu', 'gpu']) await post(base + '/register', { id, tags: [id] })
+  const payload = { roleId: 'coder', goal_md: 'Compile', nodeSelector: { preferred_tags: ['gpu'], fallback_any: false } }
+  const { taskId, jobId } = await (await post(base + '/jobs', payload)).json()
+  const endpoint = (node: string, action: string) => base + '/' + node + '/jobs/' + jobId + '/' + action
+  expect((await post(endpoint('gpu', 'complete'), {})).status).toBe(409)
+  expect(await claim('cpu')).toEqual({ job: null })
+  expect(await claim('gpu')).toMatchObject({ job: { taskId, jobId } })
+  await post(base + '/jobs', payload)
+  expect(await claim('gpu')).toEqual({ job: null })
+  const item = { type: 'driver_update', payload: { text: 'hello' } }
+  expect((await post(endpoint('cpu', 'events'), item)).status).toBe(403)
+  expect((await post(endpoint('cpu', 'complete'), { status: 'failed' })).status).toBe(403)
+  expect((await post(endpoint('missing', 'events'), item)).status).toBe(404)
+  expect((await post(base + '/gpu/jobs/missing/complete', {})).status).toBe(404)
+  expect((await fetch(url + endpoint('gpu', 'events'), { method: 'POST' })).status).toBe(401)
+  const stream = await get('/api/events/stream?taskId=' + taskId)
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader()
+  try {
+    expect((await post(endpoint('gpu', 'events'), item)).status).toBe(200)
+    let data = ''
+    while (!data.includes('event: driver_update')) data += (await reader.read()).value
+    expect(data).toContain('hello')
+  } finally { await reader.cancel() }
+  expect((await post(endpoint('gpu', 'complete'), { status: 'succeeded', diffSummary: 'file.ts', costUsd: 0.25 })).status).toBe(200)
+  expect((await post(endpoint('gpu', 'complete'), { status: 'failed' })).status).toBe(409)
+  expect(await (await get('/api/tasks/' + taskId)).json()).toMatchObject({ task: { status: 'completed' },
+    runs: [{ status: 'succeeded', cost_usd: 0.25 }], artifacts: [{ kind: 'diff_summary', content_md: 'file.ts' }] })
+  const next = await claim('gpu')
+  expect((await post(base + '/gpu/unregister', {})).status).toBe(200)
+  expect(await (await get('/api/tasks/' + next.job.taskId)).json()).toMatchObject({ runs: [{ status: 'failed' }] })
+})
+
+it('expires an abandoned lease without waiting for another worker request', async () => {
+  daemon = createDaemon({ config: { ...config(), nodeHeartbeatTimeoutMs: 100 } })
+  url = (await daemon.start()).url
+  await post('/api/nodes/jobs', { roleId: 'coder', goal_md: 'Example' })
+  await post('/api/nodes/register', { id: 'worker', tags: [] })
+  const { job } = await (await post('/api/nodes/worker/jobs/claim', {})).json()
+  await vi.waitFor(async () => expect(await (await get('/api/tasks/' + job.taskId)).json()).toMatchObject({
+    task: { status: 'failed' }, runs: [{ error_summary: 'Node offline' }] }))
+})
