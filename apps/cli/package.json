@@ -9,5 +9,6 @@
     "build": "tsup src/bin.ts --format esm --clean",
     "test": "vitest run --root ."
   },
-  "dependencies": { "@hitch/shared": "workspace:*" }
+  "dependencies": { "@hitch/shared": "workspace:*", "ink": "^6.0.0", "react": "^19.1.0" },
+  "devDependencies": { "@types/react": "^19.0.0", "ink-testing-library": "^4.0.0" }
 }

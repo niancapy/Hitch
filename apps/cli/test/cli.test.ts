@@ -296,3 +296,38 @@ it('serializes a replacement start behind a stop in progress', async () => {
     if (existsSync(path)) process.kill(pid(), 'SIGKILL')
   }
 })
+
+it.each([{ args: [] }, { args: ['tui'] }])('opens and restores the terminal for $args', async ({ args }) => {
+  const input = Object.assign(new PassThrough(), { isTTY: true, ref() {}, unref() {}, setRawMode() {} })
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100, rows: 24 })
+  let screen = ''
+  output.on('data', chunk => { screen += chunk })
+  stream = res => res.end(JSON.stringify([]))
+  const done = run(['--url', url, ...args], root, input, output as unknown as NodeJS.WriteStream)
+  try {
+    await vi.waitFor(() => expect(screen).toContain('Hitch [dev]'))
+    input.write('\x03')
+    expect(await done).toBe(0)
+    expect(screen).toContain('\x1b[?1049l')
+  } finally { input.end(); output.end() }
+})
+it('requires a TTY for explicit tui and documents the command', async () => {
+  await expect(run(['tui'], root, Readable.from([]))).rejects.toThrow('requires an interactive TTY')
+  await cli('--help')
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining('hitch tui'))
+})
+
+it('keeps chat in readline when both streams are terminals', async () => {
+  const input = Object.assign(new PassThrough(), { isTTY: true })
+  const output = Object.assign(new PassThrough(), { isTTY: true })
+  let screen = ''
+  output.on('data', chunk => { screen += chunk })
+  reply = { text: 'from readline' }
+  const done = run(['chat', '--url', url], root, input, output as unknown as NodeJS.WriteStream)
+  input.end('hello\r/exit\r')
+  expect(await done).toBe(0)
+  expect(screen).toContain('hitch> ')
+  expect(console.log).toHaveBeenCalledWith('from readline')
+  expect(requests.map(r => r.path)).toEqual(['/api/main-agent/prompt'])
+  output.end()
+})
