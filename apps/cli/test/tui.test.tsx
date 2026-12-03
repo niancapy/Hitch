@@ -24,6 +24,7 @@ beforeEach(async () => {
   feed = undefined
   status = 200
   auth = true
+  let runtime: unknown = {driver:'acp',cliPreset:'codex'}
   calls.length = 0
   server = createServer(async (req, res) => {
     let raw = ''
@@ -38,7 +39,16 @@ beforeEach(async () => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' })
       res.flushHeaders()
       feed = res
-    } else if (path === '/api/tasks') json(['one', 'two'].map(task))
+    } else if (path === '/api/main-agent/runtime') {
+      if (raw && status !== 200) return json({error: status === 400 ? 'Error: Missing configured model key' : 'cannot switch'},status)
+      if (raw) {
+        const target = JSON.parse(raw)
+        if (target.driver === 'pi') { const {apiKey,...summary} = target.provider; runtime = {driver:'pi',provider:{...summary,hasApiKey:!!apiKey}} }
+        else runtime = target
+      }
+      json({available:true,running:false,runtime,presets:['antigravity','codex'],providerApis:['openai-completions']})
+    }
+    else if (path === '/api/tasks') json(['one', 'two'].map(task))
     else if (path.startsWith('/api/tasks/')) {
       const id = path.split('/').pop()!
       json({ task: { ...task(id), worktree_path: worktree }, runs: [{ id: 'r', role_id: 'author', node_id: 'local', status: 'running' }],
@@ -308,4 +318,19 @@ it('renders local changes during SSE refreshes and cancels Git on task switch an
     await ui.key('q')
     await vi.waitFor(() => expect(() => process.kill(next, 0)).toThrow(/ESRCH/))
   } finally { clearInterval(push) }
+})
+it('switches from the picker and masks Pi credentials in drafts and history', async () => {
+  const ui = open(); await ui.see('ACP · codex')
+  await ui.key('/agent'); await ui.key('\r'); await ui.see('/agent acp <preset>')
+  await ui.key('\x1b'); await ui.key('m'); await ui.see('▸ antigravity'); await ui.key('\r'); await ui.see('已切换 ACP · antigravity')
+  await ui.key('i'); await ui.key('/agent pi --model m --base-url https://model.test --api-key offline-sensitive'); await ui.see('***'); await ui.key('\r')
+  await vi.waitFor(() => expect(calls.some(c => JSON.stringify(c.body).includes('offline-sensitive'))).toBe(true))
+  await ui.see('Pi · m'); await ui.key('/agent acp codex'); await ui.key('\r'); await ui.see('已切换 ACP · codex')
+  expect(ui.frames.join('')).not.toContain('offline-sensitive'); expect(calls.some(c => c.path.endsWith('/prompt'))).toBe(false)
+})
+
+it.each([[409,'主 Agent 正在运行'],[400,'参数非法：Missing configured model key']] as const)('keeps navigation available after a switch returns %s', async (code,hint) => {
+  const ui = open(); await ui.see('ACP · codex'); status = code
+  await ui.key('/agent acp antigravity'); await ui.key('\r'); await ui.see(hint)
+  await ui.key('\t'); await ui.see('Task one')
 })

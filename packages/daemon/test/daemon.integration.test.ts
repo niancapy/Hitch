@@ -1,5 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { cpSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,6 +30,7 @@ function writePlaybook() {
       { kind: 'approval_gate', id: 'gate', action_summary: 'Review', on_reject: 'plan', on_approve: 'completed' }] }))
 }
 afterEach(async () => {
+  vi.unstubAllEnvs()
   try { await daemon?.close() } finally { rmSync(root, { recursive: true, force: true }) }
 })
 const config = () => ({ repoRoot: root, vaultDir, port: 0, authToken: 'offline-fixture' })
@@ -103,6 +107,7 @@ it('dispatches a Pi tool turn, revises the plan and records both ACP runs', asyn
       expect(row).toMatchObject({ source: 'main_agent_tool', task_id: null, action_summary: 'squad:dispatch_playbook' })
       return row
     })
+    expect((await post("/api/main-agent/runtime", {driver:"acp",cliPreset:"codex"})).status).toBe(409)
     expect(await (await get('/api/tasks')).json()).toHaveLength(0)
     expect((await post('/api/approvals/' + pending.id + '/decide', { status })).status).toBe(200)
     expect(await (await prompt).json()).toEqual({ text: status === 'approved' ? 'Scheduled' : 'Declined' })
@@ -406,4 +411,124 @@ it('exposes authenticated reflector run and report listing routes end to end', a
   expect(rejectedReport.changes).toBeNull()
   expect(git('for-each-ref', '--format=%(refname:short)', 'refs/heads/').split('\n').sort())
     .toEqual(['hitch-dev/reflect-' + report.id, 'main'].sort())
+})
+
+it('switches engines, rejects HTTP process overrides before starting a driver, and closes active sessions', async () => {
+  const path = '/api/main-agent/runtime'
+  const close = vi.fn(async () => {})
+  let holdPrompt: (() => void) | undefined
+  let releasePrompt: (() => void) | undefined
+  const factory = vi.fn(() => ({
+    close, start: async () => {}, createSession: async () => 's',
+    prompt: async (text: string) => {
+      if (text.endsWith('hold')) {
+        holdPrompt?.()
+        await new Promise<void>(resolve => { releasePrompt = resolve })
+      }
+      return { stopReason: 'end_turn' }
+    },
+  }))
+  daemon = createDaemon({config:config(),driverFactory:factory})
+  url = (await daemon.start()).url
+  expect(await (await get(path)).json()).toMatchObject({runtime:null,available:false})
+  for (const bad of [{command:'local-only'}, {args:[]}, {cliPreset:'unknown'}, {cliPreset:undefined}])
+    expect((await post(path,{driver:'acp',cliPreset:'codex',...bad})).status).toBe(400)
+  expect(factory).not.toHaveBeenCalled()
+  const provider = {api:'anthropic-messages', model:'offline',baseUrl:'https://model.test',apiKey:'fixture-sensitive-value'}
+  for (const bad of [{api:'bad'}, {baseUrl:'bad'}, {apiKey:'secret://missing_ref'}])
+    expect((await post(path,{driver:'pi',provider:{...provider,...bad}})).status).toBe(400)
+  for (const cliPreset of ['antigravity','codex']) {
+    expect(await (await post(path,{driver:'acp',cliPreset})).json()).toMatchObject({available:true,runtime:{driver:'acp',cliPreset}})
+    expect((await post('/api/main-agent/prompt',{text:'test'})).status).toBe(200)
+    expect(await (await post(path,{driver:'pi',provider})).json()).toMatchObject({runtime:{provider:{hasApiKey:true}}})
+    expect(await (await get(path)).text()).not.toContain(provider.apiKey)
+    expect(await (await get('/api/events')).text()).not.toContain(provider.apiKey)
+  }
+  await post(path,{driver:'acp',cliPreset:'codex'})
+  const started = new Promise<void>(resolve => { holdPrompt = resolve })
+  const inFlight = post('/api/main-agent/prompt', { text: 'hold' })
+  await started
+  expect((await post(path, { driver: 'acp', cliPreset: 'antigravity' })).status).toBe(409)
+  releasePrompt!()
+  expect((await inFlight).status).toBe(200)
+  await daemon.close(); expect(close).toHaveBeenCalledTimes(3)
+})
+it.each(['codex','antigravity'])('starts %s from the environment without a Pi model', async preset => {
+  daemon = daemonFromEnvironment(root,{HITCH_PORT:'0', HITCH_MAIN_DRIVER:'acp',HITCH_MAIN_CLI_PRESET:preset}); url=(await daemon.start()).url
+  expect(await (await get('/api/main-agent/runtime')).json()).toMatchObject({runtime:{driver:'acp',cliPreset:preset}})
+})
+it.each([true,false])('loads Pi environment (legacy=%s)', async legacy => {
+  const env = legacy ? {HITCH_MODEL_ID:'m',HITCH_MODEL_BASE_URL:'https://model.test',HITCH_MODEL_API_KEY:'secret://key'} :
+    {HITCH_PROVIDER_MODEL:'m',HITCH_PROVIDER_BASE_URL:'https://model.test',HITCH_PROVIDER_API:'anthropic-messages',HITCH_PROVIDER_API_KEY:'secret://key'}
+  daemon = daemonFromEnvironment(root,{...env,HITCH_PORT:'0',HITCH_SECRET_KEY:'fixture-value'}); url=(await daemon.start()).url
+  expect(await (await get('/api/main-agent/runtime')).json()).toMatchObject({runtime:{driver:'pi',provider:{model:'m',hasApiKey:true,api:legacy?'openai-completions':'anthropic-messages'}}})
+})
+
+it('does not leak host provider credentials after hot-switching Pi to a new endpoint without apiKey', async () => {
+  const hits: { headers: Record<string, unknown> }[] = []
+  const providerServer = createServer((req, res) => {
+    hits.push({ headers: { ...req.headers } })
+    res.writeHead(401, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: { message: 'unauthorized' } }))
+  })
+  providerServer.listen(0, '127.0.0.1')
+  await once(providerServer, 'listening')
+  const baseUrl = 'http://127.0.0.1:' + (providerServer.address() as AddressInfo).port + '/v1'
+  vi.stubEnv('OPENAI_API_KEY', 'host-daemon-openai-canary')
+  try {
+    daemon = createDaemon({ config: config() })
+    url = (await daemon.start()).url
+    const switched = await post('/api/main-agent/runtime', {
+      driver: 'pi', provider: { provider: 'openai', api: 'openai-completions', model: 'offline', baseUrl },
+    })
+    expect(switched.status).toBe(200)
+    expect(await switched.json()).toMatchObject({ runtime: { provider: { hasApiKey: false } } })
+    const prompted = await (await post('/api/main-agent/prompt', { text: 'hello' })).json()
+    expect(prompted.errorMessage).toContain('No API key')
+    expect(JSON.stringify(prompted)).not.toContain('host-daemon-openai-canary')
+    expect(hits).toHaveLength(0)
+  } finally {
+    providerServer.closeAllConnections()
+    await new Promise<void>(resolve => providerServer.close(() => resolve()))
+  }
+})
+
+it('uses daemon repoRoot as ACP session cwd even when vaultDir is separate', async () => {
+  const separateVault = mkdtempSync(join(tmpdir(), 'hitch-separate-vault-'))
+  const mockAcp = join(root, 'cwd-acp.cjs')
+  writeFileSync(mockAcp, `const send = frame => console.log(JSON.stringify({jsonrpc:'2.0',...frame}))
+let cwd = ''
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const f = JSON.parse(line)
+  if (f.method === 'initialize') send({id:f.id,result:{protocolVersion:1}})
+  else if (f.method === 'session/new') { cwd = f.params.cwd; send({id:f.id,result:{sessionId:'s'}}) }
+  else if (f.method === 'session/prompt') {
+    send({method:'session/update',params:{sessionId:'s',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:cwd}}}})
+    send({id:f.id,result:{stopReason:'end_turn'}})
+  }
+})`)
+  try {
+    cpSync(vaultDir, separateVault, { recursive: true })
+    daemon = daemonFromEnvironment(root, {
+      HITCH_PORT: '0', HITCH_VAULT_DIR: separateVault, HITCH_MAIN_DRIVER: 'acp', HITCH_MAIN_CLI_PRESET: 'codex',
+      HITCH_ACP_CODEX_CMD: process.execPath, HITCH_ACP_CODEX_ARGS: JSON.stringify([mockAcp]),
+    })
+    url = (await daemon.start()).url
+    const reply = await (await post('/api/main-agent/prompt', { text: 'where' })).json()
+    expect(reply).toEqual({ text: root })
+  } finally {
+    await daemon?.close()
+    rmSync(separateVault, { recursive: true, force: true })
+  }
+})
+
+it.each(['', '   ', 'invalid'])('fails fast on explicit invalid HITCH_MAIN_DRIVER=%j at startup', async badDriver => {
+  daemon = daemonFromEnvironment(root, { HITCH_PORT: '0', HITCH_MAIN_DRIVER: badDriver })
+  await expect(daemon.start()).rejects.toThrow()
+})
+
+it('starts unconfigured when main role is absent and HITCH_MAIN_DRIVER is unset', async () => {
+  rmSync(join(vaultDir, 'roles/main.yaml'))
+  daemon = daemonFromEnvironment(root, { HITCH_PORT: '0' })
+  url = (await daemon.start()).url
+  expect(await (await get('/api/main-agent/runtime')).json()).toMatchObject({ available: false, runtime: null })
 })

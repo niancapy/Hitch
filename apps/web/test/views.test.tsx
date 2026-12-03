@@ -392,3 +392,37 @@ it('isolates chat history, drafts and pending replies across same-origin daemon 
   expect(screen.queryByText('延迟的开发回复')).toBeNull()
   expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('生产草稿')
 })
+
+it('switches from the chat header and keeps Pi inputs on a conflict', async () => {
+  let piAttempts = 0
+  let runtime: unknown = {driver:'acp',cliPreset:'codex'}
+  const sent: unknown[] = []
+  mockDaemon((url,body) => {
+    if (!url.pathname.endsWith('/runtime')) return Response.json(url.pathname.endsWith('/tasks') ? [] : {})
+    if (body) {
+      sent.push(body)
+      if ((body as {driver:string}).driver === 'pi') {
+        piAttempts++
+        if (piAttempts <= 2) return Response.json({error: piAttempts === 1 ? 'busy' : 'invalid model'}, {status: piAttempts === 1 ? 409 : 400})
+        runtime = {driver:'pi',provider:{model:'offline',provider:'custom',api:'openai-completions',baseUrl:'https://model.test',hasApiKey:true}}
+      } else runtime = body
+    }
+    return Response.json({available:true,running:false,runtime,presets:['antigravity','codex'],providerApis:['openai-completions']})
+  })
+  render(<App />); await screen.findByText('ACP · codex'); const trigger = screen.getByLabelText('切换主 Agent 引擎')
+  fireEvent.click(trigger); fireEvent.click(screen.getByRole('button',{name:'antigravity'})); await screen.findByText('ACP · antigravity')
+  fireEvent.click(trigger); fireEvent.mouseDown(screen.getByRole('tab',{name:'Pi 代理商核心'}),{button:0})
+  fireEvent.change(screen.getByLabelText('模型 ID'),{target:{value:'offline'}})
+  fireEvent.change(screen.getByLabelText('接口地址 (Base URL)'),{target:{value:'https://model.test'}})
+  const key = screen.getByLabelText('API Key（可选）') as HTMLInputElement; expect(key.type).toBe('password')
+  fireEvent.click(screen.getByText('切换至 Pi')); await screen.findByText(/无法切换/)
+  expect(sent.at(-1)).toEqual({driver:'pi',provider:{model:'offline',provider:'custom',baseUrl:'https://model.test',api:'openai-completions'}})
+  fireEvent.change(key,{target:{value:'offline-sensitive'}})
+  fireEvent.click(screen.getByText('切换至 Pi')); await screen.findByText(/参数非法.*invalid model/)
+  expect(key.value).toBe('offline-sensitive')
+  fireEvent.click(screen.getByText('切换至 Pi')); await screen.findByText('Pi · offline')
+  fireEvent.click(trigger); await screen.findByText(/Key: 已配置/)
+  fireEvent.mouseDown(screen.getByRole('tab',{name:'Pi 代理商核心'}),{button:0})
+  expect((screen.getByLabelText('API Key（可选）') as HTMLInputElement).value).toBe('')
+  expect(JSON.stringify(localStorage)).not.toContain('offline-sensitive')
+})
