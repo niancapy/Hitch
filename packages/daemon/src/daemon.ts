@@ -196,7 +196,9 @@ export class HitchDaemon {
       const role = this.vault.roles.get(pathId(roleRun))
       if (!role) throw new HttpError(404, 'Unknown role')
       if (role.kind !== 'specialist') throw new HttpError(400, 'Expected specialist role')
-      const book = validatePlaybook({ id: 'role-' + role.id, name: role.name, initial_stage: 'run',
+      const bookId = /^[a-zA-Z0-9_-]+$/.test(role.id) ? 'role-' + role.id :
+        'encoded-role-' + Buffer.from(role.id).toString('base64url')
+      const book = validatePlaybook({ id: bookId, name: role.name, initial_stage: 'run',
         stages: [{ kind: 'role', id: 'run', role_id: role.id, transitions: { ready_for_next: 'completed' } }] })
       return json(res, this.dispatch(book.id, data, book), 202)
     }
@@ -234,6 +236,10 @@ export class HitchDaemon {
         const vault = this.options.vault ?? loadVault(this.config.vaultDir)
         if (!vault.roles.has(role)) throw new HttpError(404, 'Unknown role')
         const compiled = compileRole(vault, { roleId: role, repoRulesMd: this.options.repoRulesMd })
+        for (const server of Object.values(compiled.snapshot.mcpServers)) {
+          if (server.transport === 'streamable_http' && !server.url.startsWith('secret://'))
+            server.url = new URL(server.url).origin
+        }
         const preview = JSON.stringify(compiled, (key, value: unknown) => {
           if ((key === 'env' || key === 'headers') && value && typeof value === 'object' && !Array.isArray(value))
             return Object.fromEntries(Object.keys(value).map(name => [name, '[REDACTED]']))

@@ -18,8 +18,8 @@ export class Client {
     return res
   }
 
-  async request<T = unknown>(path: string, body?: unknown): Promise<T> {
-    const res = await this.fetch(path, { signal: AbortSignal.timeout(this.timeout),
+  async request<T = unknown>(path: string, body?: unknown, signal = AbortSignal.timeout(this.timeout)): Promise<T> {
+    const res = await this.fetch(path, { signal,
       ...(body !== undefined && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) })
     return res.json() as Promise<T>
   }

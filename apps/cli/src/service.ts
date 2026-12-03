@@ -5,8 +5,13 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Client } from './client.js'
 
 function alive(pid: number) {
-  try { process.kill(pid, 0); return true }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error }
+  try {
+    process.kill(pid, 0)
+    if (process.platform !== 'linux') return true
+    const stat = readFileSync('/proc/' + pid + '/stat', 'utf8')
+    return stat[stat.lastIndexOf(')') + 2] !== 'Z'
+  }
+  catch (error) { if (['ESRCH', 'ENOENT'].includes((error as NodeJS.ErrnoException).code!)) return false; throw error }
 }
 interface RecordFile { pid: number; port: number }
 function record(path: string): RecordFile | undefined {
@@ -23,28 +28,26 @@ export async function service(action: string, root: string, mode: string, port: 
   explicitUrl = false) {
   const dir = join(root, '.runtime')
   const path = join(dir, 'daemon.pid')
-  const current = record(path)
-  const local = (p: number) => new Client('http://127.0.0.1:' + p, token, 800)
+  let current = record(path)
+  if (current && !alive(current.pid)) {
+    unlinkSync(path)
+    current = undefined
+    if (action === 'stop') return { status: 'stopped' }
+  }
+  const local = (p: number) => new Client('http://127.0.0.1:' + p, undefined, 800)
   if (action === 'status') {
-    const health = await (current && !explicitUrl ? local(current.port) : client).request<object>('/health')
-    return { ...health, localPid: current && alive(current.pid) ? current.pid : null }
+    const health = await (current && !explicitUrl ? local(current.port) : new Client(client.base.href)).request<object>('/health')
+    return { ...health, localPid: current?.pid ?? null }
   }
   if (action === 'stop') {
     if (!current) throw new Error('Missing daemon.pid')
-    if (alive(current.pid)) {
-      const health = await local(current.port).request<{ pid: number }>('/health')
-      if (health.pid !== current.pid) throw new Error('Daemon PID does not match health response')
-      process.kill(current.pid, 'SIGTERM')
-      const until = Date.now() + 10000
-      while (alive(current.pid)) {
-        // In a container an exited orphan may await reaping by PID 1.
-        if (process.platform === 'linux') {
-          try { if (/\) Z /.test(readFileSync('/proc/' + current.pid + '/stat', 'utf8'))) break }
-          catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') break; throw error }
-        }
-        if (Date.now() >= until) throw new Error('Daemon shutdown timed out')
-        await delay(50)
-      }
+    const health = await local(current.port).request<{ pid: number }>('/health')
+    if (health.pid !== current.pid) throw new Error('Daemon PID does not match health response')
+    process.kill(current.pid, 'SIGTERM')
+    const until = Date.now() + 10000
+    while (alive(current.pid)) {
+      if (Date.now() >= until) throw new Error('Daemon shutdown timed out')
+      await delay(50)
     }
     unlinkSync(path)
     return { status: 'stopped' }

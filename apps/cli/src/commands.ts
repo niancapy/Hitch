@@ -22,7 +22,36 @@ function integer(value: string, name: string, min: number, max: number) {
   return n
 }
 
-function execute(cmd: string, args: string[], cwd: string, timeout: number) {
+// Keep the promotion shell alive to run its own reset when a transaction step is interrupted.
+const promotionShell = `
+cancelled=0
+active=
+cancel_step() {
+  cancelled=1
+  if [[ -n $active ]]; then kill -KILL -- "-$active" 2>/dev/null || true; fi
+}
+trap cancel_step TERM
+step() {
+  (( cancelled == 0 )) || return 124
+  set -m
+  command "$@" &
+  active=$!
+  set +m
+  if (( cancelled )); then cancel_step; fi
+  local rc=0
+  wait "$active" || rc=$?
+  active=
+  (( cancelled == 0 )) || return 124
+  return "$rc"
+}
+git() { if [[ $1 == merge ]]; then step git "$@"; else command git "$@"; fi; }
+pnpm() { step pnpm "$@"; }
+script=$1
+shift
+source "$script"
+`
+
+function execute(cmd: string, args: string[], cwd: string, timeout: number, promoting = false) {
   // Scripts can start builds of their own. Bound the whole process group on POSIX.
   return new Promise<string>((resolve, reject) => {
     const grouped = process.platform !== 'win32'
@@ -31,7 +60,7 @@ function execute(cmd: string, args: string[], cwd: string, timeout: number) {
     let size = 0
     const collect = (chunks: Buffer[]) => (chunk: Buffer) => {
       size += chunk.length
-      if (size > 32 * 1024 * 1024) terminate()
+      if (size > 32 * 1024 * 1024) interrupt()
       else chunks.push(chunk)
     }
     child.stdout.on('data', collect(stdout))
@@ -39,6 +68,7 @@ function execute(cmd: string, args: string[], cwd: string, timeout: number) {
     child.once('error', reject)
     child.once('close', (code, signal) => {
       clearTimeout(timer)
+      clearTimeout(grace)
       if (code === 0 && !timedOut && size <= 32 * 1024 * 1024) return resolve(Buffer.concat(stdout).toString())
       terminate()
       const message = timedOut ? cmd + ' timed out' : size > 32 * 1024 * 1024 ? cmd + ' output limit exceeded' :
@@ -50,8 +80,15 @@ function execute(cmd: string, args: string[], cwd: string, timeout: number) {
       try { process.kill(grouped ? -child.pid : child.pid, 'SIGKILL') }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
     }
+    let grace: NodeJS.Timeout | undefined
+    function interrupt() {
+      if (!promoting) return terminate()
+      if (grace) return
+      child.kill('SIGTERM')
+      grace = setTimeout(terminate, 30000)
+    }
     let timedOut = false
-    const timer = setTimeout(() => { timedOut = true; terminate() }, timeout)
+    const timer = setTimeout(() => { timedOut = true; interrupt() }, timeout)
   })
 }
 
@@ -84,9 +121,14 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
   const [first = '', second] = positionals
   const id = encodeURIComponent(first)
   const ask = async (text: string) => {
-    const reply = await client.request<{ text: string; errorMessage?: string }>('/api/main-agent/prompt', { text })
-    if (reply.errorMessage) throw new Error(reply.errorMessage)
-    show(v.json ? reply : reply.text)
+    const stop = new AbortController()
+    const abort = () => stop.abort()
+    process.once('SIGINT', abort)
+    try {
+      const reply = await client.request<{ text: string; errorMessage?: string }>('/api/main-agent/prompt', { text }, stop.signal)
+      if (reply.errorMessage) throw new Error(reply.errorMessage)
+      show(v.json ? reply : reply.text)
+    } finally { process.off('SIGINT', abort) }
   }
   switch (cmd) {
     case 'chat': {
@@ -158,6 +200,8 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     case 'daemon stop':
     case 'daemon status': show(await service(cmd.slice(7), root, mode, port, client, token, !!url)); break
     case 'promote':
+      show(await execute('bash', ['-c', promotionShell, 'hitch-promote', join(root, 'scripts/promote.sh'), first], root, 600000, true))
+      break
     case 'rollback': show(await execute('bash', [join(root, 'scripts', cmd + '.sh'), ...positionals], root, 600000)); break
   }
   return 0

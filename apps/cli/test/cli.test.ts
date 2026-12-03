@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
+import { execFileSync, spawn } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -114,16 +115,21 @@ it('passes literal arguments and script exit status', async () => {
   await expect(cli('rollback')).rejects.toMatchObject({ exitCode: 9, message: 'refused' })
 })
 it('starts, probes and stops a daemon using its recorded custom port', async () => {
+  vi.stubEnv('HITCH_AUTH_TOKEN', 'fixture')
   const port = (server.address() as AddressInfo).port
   await new Promise<void>(resolve => server.close(() => resolve()))
   mkdirSync(join(root, 'packages/daemon/dist'), { recursive: true })
   writeFileSync(join(root, 'packages/daemon/dist/cli.js'), `
     const server = require('node:http').createServer((req,res) => res.end(JSON.stringify({
-      pid:process.pid, mode:process.env.HITCH_MODE, port:Number(process.env.HITCH_PORT)
+      pid:req.headers.authorization ? -1 : process.pid, mode:process.env.HITCH_MODE, port:Number(process.env.HITCH_PORT)
     }))).listen(Number(process.env.HITCH_PORT),'127.0.0.1')
     process.once('SIGTERM', () => server.close())
   `)
   const path = join(root, '.runtime/daemon.pid')
+  mkdirSync(join(root, '.runtime'))
+  const exited = spawn(process.execPath, ['-e', ''], { cwd: root })
+  await once(exited, 'exit')
+  writeFileSync(path, JSON.stringify({ pid: exited.pid, port }))
   try {
     await run(['daemon', 'start', '--mode', 'prod', '--port', String(port)], root)
     await expect(run(['daemon', 'start'], root)).rejects.toThrow('daemon.pid')
@@ -144,9 +150,74 @@ it('removes the PID file and terminates an unresponsive startup', async () => {
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'cli.js'), "require('node:fs').writeFileSync('started', String(process.pid)); setInterval(() => {}, 1000)")
   // Reserve the port so that an unrelated daemon cannot answer this probe.
+  vi.stubEnv('HITCH_AUTH_TOKEN', 'fixture')
   stream = res => { res.end(JSON.stringify({ pid: process.pid })) }
   await expect(run(['daemon', 'start', '--port', String((server.address() as AddressInfo).port)], root)).rejects.toThrow('timed out')
   expect(existsSync(join(root, '.runtime/daemon.pid'))).toBe(false)
+  expect(requests.length).toBeGreaterThan(0)
+  expect(requests.every(r => r.auth === undefined)).toBe(true)
   const pid = Number(readFileSync(join(root, 'started'), 'utf8'))
   expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
 }, 15000)
+
+it('probes an explicit public health URL without credentials', async () => {
+  await cli('daemon', 'status')
+  expect(requests).toMatchObject([{ path: '/health', auth: undefined }])
+})
+
+it.runIf(process.platform === 'linux')('cleans an unreaped daemon PID before attempting health', async () => {
+  const child = spawn(process.execPath, ['-e', ''], { cwd: root })
+  const reaped = once(child, 'exit')
+  const pid = child.pid!
+  // Keep libuv from reaping this fixture until the synchronous PID check has run.
+  const until = Date.now() + 2000
+  while (!readFileSync('/proc/' + pid + '/stat', 'utf8').includes(') Z ')) {
+    if (Date.now() >= until) throw new Error('Fixture did not exit')
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+  }
+  const path = join(root, '.runtime/daemon.pid')
+  mkdirSync(join(root, '.runtime'))
+  writeFileSync(path, JSON.stringify({ pid, port: (server.address() as AddressInfo).port }))
+  await cli('daemon', 'stop')
+  await reaped
+  expect(requests).toHaveLength(0)
+  expect(existsSync(path)).toBe(false)
+})
+
+it('restores the pre-merge HEAD when promotion times out in verification', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', timeout: 5000, stdio: 'pipe' }).trim()
+  mkdirSync(join(root, 'scripts'))
+  copyFileSync(new URL('../../../scripts/promote.sh', import.meta.url), join(root, 'scripts/promote.sh'))
+  writeFileSync(join(root, 'pnpm'), '#!/bin/sh\necho "$$" > .git/verifying\nexec sleep 15\n', { mode: 0o755 })
+  vi.stubEnv('PATH', root + ':' + process.env.PATH)
+  git('init', '-b', 'main')
+  git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid')
+  git('add', '.'); git('commit', '-m', 'base')
+  const base = git('rev-parse', 'HEAD')
+  git('switch', '-c', 'feature'); git('commit', '--allow-empty', '-m', 'feature'); git('switch', 'main')
+  vi.useFakeTimers({ toFake: ['setTimeout'] })
+  try {
+    const promotion = expect(cli('promote', 'feature')).rejects.toThrow('timed out')
+    const until = Date.now() + 3000
+    while (!existsSync(join(root, '.git/verifying'))) {
+      if (Date.now() >= until) throw new Error('Verification did not start')
+      await delay(10)
+    }
+    expect(git('rev-parse', 'HEAD')).not.toBe(base)
+    vi.advanceTimersByTime(600000)
+    await promotion
+    expect(git('rev-parse', 'HEAD')).toBe(base)
+    expect(git('status', '--porcelain')).toBe('')
+    const pid = Number(readFileSync(join(root, '.git/verifying'), 'utf8'))
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+  } finally { vi.useRealTimers() }
+})
+
+it('keeps ask and chat connected across a human approval longer than 30 seconds', async () => {
+  stream = res => { setTimeout(() => res.end(JSON.stringify({ text: 'Approved' })), 30500) }
+  await Promise.all([cli('ask', 'dispatch'),
+    run(['--url', url, 'chat'], root, Readable.from(['dispatch\n/exit\n']))])
+  expect(requests.map(r => r.path)).toEqual(['/api/main-agent/prompt', '/api/main-agent/prompt'])
+  expect(console.log).toHaveBeenCalledWith('Approved')
+  expect(console.log).toHaveBeenCalledWith('{"text":"Approved"}')
+}, 40000)
