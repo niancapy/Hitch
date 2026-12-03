@@ -41,6 +41,7 @@ export class Bridge {
     this.feishu = new FeishuClient(this.config, now)
   }
   start() {
+    if (this.stop.signal.aborted) this.stop = new AbortController()
     this.daemon.start(async event => {
       if (event.event_type !== 'approval_requested') return
       const { approval_id } = z.object({ approval_id: id }).parse(JSON.parse(event.payload_json))
@@ -80,6 +81,7 @@ export class Bridge {
       if (this.seen.size > 8192) this.seen.delete(this.seen.keys().next().value!)
     }
     const run = async () => {
+      const { signal } = this.stop
       if (checkMention) {
         let bot: string
         try { bot = await this.feishu.getBotOpenId() }
@@ -89,9 +91,9 @@ export class Bridge {
       if (message.chat_type === 'group') text = text.replace(/@_user_\d+/g, '').trim()
       if (!text.trim()) return
       let reply: string
-      try { reply = await this.daemon.prompt(text, this.stop.signal) }
+      try { reply = await this.daemon.prompt(text, signal) }
       catch (error) {
-        if (this.stop.signal.aborted) return
+        if (signal.aborted) return
         if (error instanceof Error && error.name === 'TimeoutError') reply = '请求可能仍在后台等待审批，结果尚未确定，请勿重复提交。'
         else reply = error instanceof DaemonError && error.status === 409 ? '主 Agent 正忙，请稍后重试。' : '主 Agent 请求失败，请稍后重试。'
       }

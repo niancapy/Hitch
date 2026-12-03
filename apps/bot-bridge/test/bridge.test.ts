@@ -26,7 +26,7 @@ async function mock(handler: (req: IncomingMessage, res: ServerResponse, body: s
 }
 const row = { id: 'approval', task_id: null, run_id: null, source: 'main_agent_tool', action_summary: '检查任务',
   payload_json: '{"tool":"read"}', status: 'pending', decision_note: null, decided_via: null, created_at: 10, decided_at: null }
-async function fixture(options: Partial<Config> = {}) {
+async function mockServices() {
   const prompts: string[] = [], decisions: string[] = [], deliveries: { path: string, body: string }[] = []
   const streams: { res: ServerResponse, path: string, cursor: string | string[] | undefined }[] = []
   const waiting: ServerResponse[] = []
@@ -56,13 +56,17 @@ async function fixture(options: Partial<Config> = {}) {
       res.end(JSON.stringify({ code: state.cardCode }))
     }
   })
-  const server = await startServer({ ...loadConfig(env), apiBaseUrl, daemonUrl, ...options }, () => now)
+  return { apiBaseUrl, daemonUrl, prompts, decisions, deliveries, streams, state, waiting }
+}
+async function fixture(options: Partial<Config> = {}) {
+  const services = await mockServices()
+  const server = await startServer({ ...loadConfig(env), apiBaseUrl: services.apiBaseUrl, daemonUrl: services.daemonUrl, ...options }, () => now)
   let closed = false
   const close = async () => { if (!closed) { closed = true; await server.close() } }
   cleanup.push(close)
   const url = 'http://127.0.0.1:' + server.port
   const post = (body: string, headers = {}, path = 'events') => fetch(url + '/feishu/' + path, { method: 'POST', headers, body })
-  return { url, post, prompts, decisions, deliveries, streams, state, waiting, close }
+  return { ...services, url, post, close }
 }
 const challenge = { type: 'url_verification', token, challenge: 'challenge' }
 function signed(body: string, seconds = now / 1000) {
@@ -276,4 +280,23 @@ it('reports uncertainty on configured prompt timeout and cancels pending prompts
   await ongoing.close()
   await vi.waitFor(() => expect(ongoing.waiting[0]!.destroyed).toBe(true))
   expect(ongoing.deliveries).toEqual([])
+})
+
+it('receives and replies to private messages across two starts of the same bridge', async () => {
+  const { apiBaseUrl, daemonUrl, streams, prompts, deliveries } = await mockServices()
+  const bridge = new Bridge({ ...loadConfig(env), apiBaseUrl, daemonUrl })
+  for (const round of [1, 2]) {
+    const id = 'private-' + round
+    bridge.start()
+    try {
+      await vi.waitFor(() => expect(streams).toHaveLength(round))
+      bridge.message(message(id, 'p2p', id))
+      await vi.waitFor(() => expect(deliveries).toHaveLength(round))
+      expect(prompts).toHaveLength(round)
+      expect(JSON.parse(prompts[round - 1]!)).toEqual({ text: id })
+      const reply = deliveries[round - 1]!
+      expect(reply.path).toBe('/open-apis/im/v1/messages/' + id + '/reply')
+      expect(JSON.parse(reply.body).content).toBe('{"text":"回复"}')
+    } finally { await bridge.close() }
+  }
 })
