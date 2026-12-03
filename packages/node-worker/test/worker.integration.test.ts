@@ -122,3 +122,26 @@ it.each(['stop', 'timeout', 'cost'])('aborts the process group on %s and observe
   await vi.waitFor(() => expect(completions[0]).toMatchObject({ status: 'aborted' }), { timeout: 3000 })
   expect(() => process.kill(pid, 0)).toThrow()
 })
+
+it('stops a running verifyAfter process before its deadline and unregisters', async () => {
+  const bin = join(root, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'pnpm'), [
+    '#!/usr/bin/env node',
+    "if (process.argv[2] !== 'verify') process.exit(2)",
+    "process.on('SIGTERM', () => {})",
+    "require('node:fs').writeFileSync('verify.pid', String(process.pid))",
+    'setTimeout(() => {}, 10000)',
+  ].join('\n'), { mode: 0o755 })
+  vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  queue({ verifyAfter: true, timeoutSec: 15 })
+  start()
+  const pidFile = join(root, '.runtime/worktrees/task/verify.pid')
+  const pid = await vi.waitFor(() => Number(readFileSync(pidFile, 'utf8')), { timeout: 3000 })
+  const started = performance.now()
+  await worker.stop()
+  expect(performance.now() - started).toBeLessThan(2000)
+  expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }))
+  expect(completions).toMatchObject([{ status: 'aborted', errorSummary: 'Worker stopped' }])
+  expect(unregisters).toBe(1)
+})

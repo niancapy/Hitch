@@ -88,11 +88,11 @@ export class WorktreeManager {
   }
 
   async runVerify(worktreePath: string, { command = 'pnpm', args = ['verify'], timeoutMs = 180000,
-    maxOutputChars = 8000, env }: { command?: string, args?: string[], timeoutMs?: number,
-      maxOutputChars?: number, env?: Record<string, string> } = {}) {
+    maxOutputChars = 8000, env, signal }: { command?: string, args?: string[], timeoutMs?: number,
+      maxOutputChars?: number, env?: Record<string, string>, signal?: AbortSignal } = {}) {
     let output = ''
     let truncated = false
-    const result = await runner.run({ command, args, cwd: worktreePath, env, timeoutMs, maxOutputChars,
+    const result = await runner.run({ command, args, cwd: worktreePath, env, timeoutMs, maxOutputChars, signal,
       onOutput({ chunk }) {
         truncated ||= output.length + chunk.length > maxOutputChars
         output += chunk.slice(0, maxOutputChars - output.length)

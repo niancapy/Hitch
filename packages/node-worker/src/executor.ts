@@ -107,7 +107,7 @@ export async function execute(config: WorkerConfig, job: Job, client: DaemonClie
     await events
     signal.throwIfAborted()
     if (job.verifyAfter) {
-      const res = await trees.runVerify(cwd, { timeoutMs: remaining() })
+      const res = await trees.runVerify(cwd, { timeoutMs: remaining(), signal })
       artifacts.push({ kind: 'test_log', title: 'verify', content_md: res.output })
       if (!res.ok) throw new Error('Worktree verification failed')
     }
