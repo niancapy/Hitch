@@ -122,8 +122,11 @@ export class AcpSessionDriver {
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-4096) })
     for (const emitter of [child, child.stdin, child.stdout, child.stderr]) emitter.on('error', fail)
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    let frameQueue = Promise.resolve()
     lines.on('line', (line: string) => {
-      if (!this.closing) this.receive(line).catch(fail)
+      frameQueue = frameQueue.then(() => {
+        if (!this.closing) return this.receive(line)
+      }).catch(fail)
     })
     // Pipe EOF may precede the exit event. Allow the exit code and stderr to arrive.
     let eofTimer: NodeJS.Timeout
