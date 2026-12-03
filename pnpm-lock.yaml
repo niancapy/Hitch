@@ -21,6 +21,12 @@ importers:
         specifier: ^3.2.6
         version: 3.2.7(@types/node@22.20.7)(yaml@2.9.1)
 
+  apps/cli:
+    dependencies:
+      '@hitch/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+
   packages/core-assets:
     dependencies:
       '@hitch/shared':

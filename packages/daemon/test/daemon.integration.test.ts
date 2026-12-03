@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,6 +8,7 @@ import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-wo
 import { loadVault } from '@hitch/core-assets'
 import { createBlackboard } from '@hitch/core-blackboard'
 import { AcpSessionDriver } from '@hitch/core-drivers'
+import { daemonFromEnvironment } from '../src/from-environment.js'
 import { createDaemon, DaemonConfigSchema, type HitchDaemon } from '../src/index.js'
 
 let root: string, vaultDir: string, daemon: HitchDaemon, url: string
@@ -130,3 +131,60 @@ it('dispatches a Pi tool turn, revises the plan and records both ACP runs', asyn
   })
   expect((await post('/api/playbooks/dev/run', { title: 'Second', goal_md: 'Ship' })).status).toBe(202)
 }, 20000)
+
+it('validates and dispatches single-role tasks through the scheduler', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  const goal = { title: 'Review', goal_md: 'Review changes' }
+  expect((await post('/api/roles/coder/run', {})).status).toBe(400)
+  expect((await post('/api/roles/missing/run', goal)).status).toBe(404)
+  expect((await post('/api/roles/main/run', goal)).status).toBe(400)
+  const response = await post('/api/roles/coder/run', goal)
+  expect(response.status).toBe(202)
+  const { taskId } = await response.json()
+  expect(await (await get('/api/tasks/' + taskId)).json()).toMatchObject({
+    task: { title: 'Review', playbook_id: 'role-coder' },
+  })
+})
+
+it('checks current files and previews compiled assets without resolving or returning secrets', async () => {
+  const registryPath = join(vaultDir, 'mcps.yaml')
+  writeFileSync(registryPath, readFileSync(registryPath, 'utf8').replace('http://127.0.0.1:8787/mcp',
+    'https://preview-user:preview-password@notes.invalid/mcp?sig=preview-signature#private-fragment'))
+  const secretProvider = { get: vi.fn(() => 'offline-canary') }
+  daemon = createDaemon({ config: config(), secretProvider })
+  url = (await daemon.start()).url
+  expect(await (await get('/api/vault/check')).json()).toEqual({ ok: true, errors: [] })
+  expect((await post('/api/vault/compile', {})).status).toBe(400)
+  expect((await post('/api/vault/compile', { role: 'missing' })).status).toBe(404)
+  const preview = await (await post('/api/vault/compile', { role: 'main' })).json()
+  expect(preview.snapshot.mcpServers.github.env.GITHUB_PERSONAL_ACCESS_TOKEN).toBe('[REDACTED]')
+  expect(preview.snapshot.mcpServers['personal-notes'].headers.Authorization).toBe('[REDACTED]')
+  expect(preview.snapshot.mcpServers['personal-notes'].url).toBe('https://notes.invalid')
+  expect(JSON.stringify(preview)).not.toMatch(/preview-user|preview-password|preview-signature|private-fragment|offline-canary|secret:\/\//)
+  expect(secretProvider.get).not.toHaveBeenCalled()
+  writePlaybook()
+  writeFileSync(join(vaultDir, 'playbooks/dev.yaml'), 'invalid: [')
+  expect(await (await get('/api/vault/check')).json()).toMatchObject({ ok: false, errors: [expect.any(Object)] })
+})
+
+it('passes repository rules from the daemon entry into role compilation', async () => {
+  writeFileSync(join(root, 'AGENTS.md'), 'fixture repository instruction')
+  daemon = daemonFromEnvironment(root, { HITCH_PORT: '0' })
+  url = (await daemon.start()).url
+  const preview = await (await post('/api/vault/compile', { role: 'coder' })).json()
+  expect(preview.snapshot.systemPrompt).toContain('fixture repository instruction')
+})
+
+it('dispatches a role whose ID contains a dot without changing its stage binding', async () => {
+  const roles = join(vaultDir, 'roles')
+  writeFileSync(join(roles, 'code.review.yaml'), readFileSync(join(roles, 'coder.yaml'), 'utf8').replace('id: "coder"', 'id: "code.review"'))
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  const res = await post('/api/roles/code.review/run', { title: 'Review', goal_md: 'Inspect' })
+  expect(res.status).toBe(202)
+  const { taskId } = await res.json()
+  const { task } = await (await get('/api/tasks/' + taskId)).json()
+  expect(task.playbook_id).toMatch(/^[a-zA-Z0-9_-]+$/)
+  expect(task.assigned_role_id).toBe('code.review')
+})

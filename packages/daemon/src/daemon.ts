@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { generateId, type Approval } from '@hitch/shared'
-import { loadVault } from '@hitch/core-assets'
+import { compileRole, loadVault, validateVault } from '@hitch/core-assets'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { loadPlaybooks, Orchestrator, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
 import { MainAgent, type MainAgentOptions, type MainToolApprovalHandler, type SquadApprovalController } from '@hitch/main-agent'
@@ -84,9 +84,7 @@ export class HitchDaemon {
   constructor(private options: DaemonOptions) {
     this.config = DaemonConfigSchema.parse(options.config)
     this.vault = options.vault ?? loadVault(this.config.vaultDir)
-    const dir = this.config.playbooksDir
-    this.books = options.playbooks ?? (options.config.playbooksDir === undefined && !lstatSync(dir, { throwIfNoEntry: false })
-      ? new Map<string, ReturnType<typeof validatePlaybook>>() : loadPlaybooks(dir))
+    this.books = this.readBooks()
     for (const book of this.books.values()) validatePlaybook(book, this.vault)
     this.board = options.board ?? createBlackboard(join(this.config.runtimeDir, 'blackboard.sqlite'))
     this.scheduler = new TaskScheduler(this.config.maxConcurrentPlaybooks)
@@ -95,6 +93,11 @@ export class HitchDaemon {
     this.events = new EventStreamHub(this.board.events)
   }
 
+  private readBooks() {
+    const dir = this.config.playbooksDir
+    return this.options.playbooks ?? (this.options.config.playbooksDir === undefined && !lstatSync(dir, { throwIfNoEntry: false })
+      ? new Map<string, ReturnType<typeof validatePlaybook>>() : loadPlaybooks(dir))
+  }
   start() {
     if (this.stop.signal.aborted) throw new Error('Daemon closed')
     return this.starting ??= this.listen().catch(async error => {
@@ -120,9 +123,8 @@ export class HitchDaemon {
     const { address, port, family } = this.server.address() as AddressInfo
     return { host, port, url: 'http://' + (family === 'IPv6' ? '[' + address + ']' : address) + ':' + port }
   }
-  private dispatch(id: string, data: z.output<typeof goal>) {
+  private dispatch(id: string, data: z.output<typeof goal>, book = this.books.get(id)) {
     this.stop.signal.throwIfAborted()
-    const book = this.books.get(id)
     if (!book) throw new HttpError(404, 'Unknown playbook')
     const task = this.board.tasks.create({ ...data, created_by: data.created_by ?? 'api', playbook_id: id,
       current_stage: book.initial_stage, repo_path: this.config.repoRoot })
@@ -172,13 +174,14 @@ export class HitchDaemon {
       throw new HttpError(401, 'Bearer authentication required')
     }
     const queries = Object.fromEntries(url.searchParams)
-    const get = ['/health', '/api/tasks', '/api/approvals', '/api/events', '/api/events/stream', '/api/nodes']
+    const get = ['/health', '/api/vault/check', '/api/tasks', '/api/approvals', '/api/events', '/api/events/stream', '/api/nodes']
     const task = /^\/api\/tasks\/([^/]+)$/.exec(path)
     const run = /^\/api\/playbooks\/([^/]+)\/run$/.exec(path)
+    const roleRun = /^\/api\/roles\/([^/]+)\/run$/.exec(path)
     const decide = /^\/api\/approvals\/([^/]+)\/decide$/.exec(path)
     const beat = /^\/api\/nodes\/([^/]+)\/heartbeat$/.exec(path)
     const method = task || get.includes(path) ? 'GET' :
-      run || decide || beat || ['/api/nodes/register', '/api/main-agent/prompt'].includes(path) ? 'POST' : undefined
+      run || roleRun || decide || beat || ['/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path) ? 'POST' : undefined
     if (!method) throw new HttpError(404, 'Unknown route')
     if (req.method !== method) { res.setHeader('Allow', method); throw new HttpError(405, 'Expected ' + method) }
     if (!path.startsWith('/api/events')) z.strictObject({}).parse(queries)
@@ -187,6 +190,17 @@ export class HitchDaemon {
       const row = this.board.tasks.getById(pathId(task))
       if (!row) throw new HttpError(404, 'Unknown task')
       return json(res, { task: row, runs: this.board.runs.listByTask(row.id), artifacts: this.board.artifacts.listByTask(row.id) })
+    }
+    if (roleRun) {
+      const data = goal.parse(input)
+      const role = this.vault.roles.get(pathId(roleRun))
+      if (!role) throw new HttpError(404, 'Unknown role')
+      if (role.kind !== 'specialist') throw new HttpError(400, 'Expected specialist role')
+      const bookId = /^[a-zA-Z0-9_-]+$/.test(role.id) ? 'role-' + role.id :
+        'encoded-role-' + Buffer.from(role.id).toString('base64url')
+      const book = validatePlaybook({ id: bookId, name: role.name, initial_stage: 'run',
+        stages: [{ kind: 'role', id: 'run', role_id: role.id, transitions: { ready_for_next: 'completed' } }] })
+      return json(res, this.dispatch(book.id, data, book), 202)
     }
     if (run) return json(res, this.dispatch(pathId(run), goal.parse(input)), 202)
     if (decide) {
@@ -207,12 +221,38 @@ export class HitchDaemon {
       return json(res, this.nodes.heartbeat(id, data))
     }
     switch (path) {
+      case '/api/vault/check': {
+        try {
+          const vault = this.options.vault ?? loadVault(this.config.vaultDir)
+          const result = validateVault(vault)
+          for (const book of this.readBooks().values()) validatePlaybook(book, vault)
+          return json(res, result)
+        } catch (error) {
+          return json(res, { ok: false, errors: [{ path: this.config.vaultDir, message: String(error) }] })
+        }
+      }
+      case '/api/vault/compile': {
+        const { role } = z.strictObject({ role: nonempty }).parse(input)
+        const vault = this.options.vault ?? loadVault(this.config.vaultDir)
+        if (!vault.roles.has(role)) throw new HttpError(404, 'Unknown role')
+        const compiled = compileRole(vault, { roleId: role, repoRulesMd: this.options.repoRulesMd })
+        for (const server of Object.values(compiled.snapshot.mcpServers)) {
+          if (server.transport === 'streamable_http' && !server.url.startsWith('secret://'))
+            server.url = new URL(server.url).origin
+        }
+        const preview = JSON.stringify(compiled, (key, value: unknown) => {
+          if ((key === 'env' || key === 'headers') && value && typeof value === 'object' && !Array.isArray(value))
+            return Object.fromEntries(Object.keys(value).map(name => [name, '[REDACTED]']))
+          return typeof value === 'string' ? value.replace(/secret:\/\/[A-Za-z0-9_-]+/g, '[REDACTED]') : value
+        })
+        return json(res, JSON.parse(preview))
+      }
       case '/health':
       case '/api/nodes': {
         const stats = this.scheduler.getStats()
         this.nodes.heartbeat('local', { activeRuns: stats.active })
         const nodes = this.nodes.list()
-        return json(res, path === '/api/nodes' ? nodes : { status: 'ok', mode: this.config.mode,
+        return json(res, path === '/api/nodes' ? nodes : { status: 'ok', pid: process.pid, mode: this.config.mode,
           port: (this.server.address() as AddressInfo).port, uptimeMs: Date.now() - this.startedAt,
           nodes, scheduler: stats, pendingApprovals: this.board.approvals.listPending().length + Number(!!this.toolApproval) })
       }
