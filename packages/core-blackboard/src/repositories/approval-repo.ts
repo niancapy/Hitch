@@ -8,6 +8,8 @@ const input = ApprovalSchema.pick({ task_id: true, run_id: true, source: true, a
 const decision = ApprovalSchema.pick({ decision_note: true, decided_via: true }).partial()
   .extend({ status: ApprovalStatusSchema.exclude(['pending']) })
 
+const filters = z.strictObject({ since: z.int().nonnegative().optional(), status: ApprovalStatusSchema.optional(), limit: z.int().nonnegative().optional() })
+
 export class ApprovalRepo {
   constructor(private db: Database.Database) {}
   createPending(data: z.input<typeof input>) {
@@ -18,6 +20,13 @@ export class ApprovalRepo {
   }
   listPending() {
     return ApprovalSchema.array().parse(this.db.prepare("SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at, id").all())
+  }
+  list(data: z.input<typeof filters> = {}) {
+    const filter = filters.parse(data)
+    const status = (filter.status) ?? null
+    const rows = this.db.prepare(`SELECT * FROM approvals WHERE COALESCE(decided_at, created_at) >= ? AND (? IS NULL OR status = ?)
+      ORDER BY COALESCE(decided_at, created_at) DESC, id DESC LIMIT ?`).all(filter.since ?? 0, status, status, filter.limit ?? -1)
+    return ApprovalSchema.array().parse(rows)
   }
   getById(id: string) { return ApprovalSchema.optional().parse(byId(this.db, 'approvals', id)) }
   decide(id: string, data: z.input<typeof decision>) {

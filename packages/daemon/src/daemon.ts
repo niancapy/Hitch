@@ -8,7 +8,7 @@ import { z } from 'zod'
 import { generateId, type Approval } from '@hitch/shared'
 import { compileRole, loadVault, validateVault } from '@hitch/core-assets'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
-import { loadPlaybooks, Orchestrator, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
+import { loadPlaybooks, Orchestrator, Reflector, ReflectorScanOptionsSchema, type ReflectorAnalyzer, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
 import { MainAgent, type MainAgentOptions, type MainToolApprovalHandler, type SquadApprovalController } from '@hitch/main-agent'
 import { DaemonConfigSchema } from './config.js'
 import { EventStreamHub, seq } from './event-stream.js'
@@ -20,6 +20,7 @@ export interface DaemonOptions extends Partial<Pick<OrchestratorOptions,
   'vault' | 'worktreeManager' | 'driverFactory' | 'secretProvider' | 'repoRulesMd'>>,
   Partial<Pick<MainAgentOptions, 'model' | 'streamFn' | 'getApiKey'>> {
   config: z.input<typeof DaemonConfigSchema>
+  reflectorAnalyzer?: ReflectorAnalyzer
   board?: Blackboard
   playbooks?: ReturnType<typeof loadPlaybooks>
   mainAgent?: Pick<MainAgent, 'prompt'>
@@ -36,7 +37,7 @@ function pathId(match: RegExpExecArray) {
   catch { throw new HttpError(400, 'Invalid path parameter encoding') }
 }
 
-async function body(req: IncomingMessage) {
+async function body(req: IncomingMessage, optional = false) {
   let size = 0
   const chunks: Buffer[] = []
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -44,6 +45,7 @@ async function body(req: IncomingMessage) {
     if (size > 1024 * 1024) { req.resume(); throw new HttpError(413, 'Request body exceeds 1 MiB') }
     chunks.push(chunk)
   }
+  if (optional && !size) return {}
   try { return JSON.parse(Buffer.concat(chunks).toString()) as unknown }
   catch { throw new HttpError(400, 'Invalid JSON') }
 }
@@ -57,6 +59,7 @@ export class HitchDaemon {
   private books
   private board
   private nodes
+  private reflector
   private remoteJobs
   private leaseTimer?: NodeJS.Timeout
   private scheduler
@@ -87,6 +90,13 @@ export class HitchDaemon {
     this.books = this.readBooks()
     for (const book of this.books.values()) validatePlaybook(book, this.vault)
     this.board = options.board ?? createBlackboard(join(this.config.runtimeDir, 'blackboard.sqlite'))
+    this.reflector = new Reflector({
+      repoRoot: this.config.repoRoot,
+      vaultDir: this.config.vaultDir,
+      board: this.board,
+      analyzer: options.reflectorAnalyzer,
+      reportsDir: join(this.config.runtimeDir, 'reflections'),
+    })
     this.scheduler = new TaskScheduler(this.config.maxConcurrentPlaybooks)
     this.nodes = new NodeRegistry(this.config.nodeHeartbeatTimeoutMs)
     this.nodes.register({ id: 'local', tags: ['primary-hub', 'mac-local'], maxConcurrency: this.config.maxConcurrentPlaybooks })
@@ -179,7 +189,7 @@ export class HitchDaemon {
       throw new HttpError(401, 'Bearer authentication required')
     }
     const queries = Object.fromEntries(url.searchParams)
-    const get = ['/health', '/api/vault/check', '/api/tasks', '/api/approvals', '/api/events', '/api/events/stream', '/api/nodes']
+    const get = ['/api/reflector/reports', '/health', '/api/vault/check', '/api/tasks', '/api/approvals', '/api/events', '/api/events/stream', '/api/nodes']
     const task = /^\/api\/tasks\/([^/]+)$/.exec(path)
     const run = /^\/api\/playbooks\/([^/]+)\/run$/.exec(path)
     const roleRun = /^\/api\/roles\/([^/]+)\/run$/.exec(path)
@@ -190,7 +200,7 @@ export class HitchDaemon {
     const remoteJob = /^\/api\/nodes\/jobs\/([^/]+)$/.exec(path)
     const acceptsGet = remoteJob || task || get.includes(path)
     const acceptsPost = run || roleRun || decide || beat || action || report ||
-      ['/api/nodes/jobs', '/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path)
+      ['/api/reflector/run', '/api/nodes/jobs', '/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path)
     if (!acceptsGet && !acceptsPost) throw new HttpError(404, 'Unknown route')
     if (!(req.method === 'GET' && acceptsGet || req.method === 'POST' && acceptsPost)) {
       const allow = [acceptsGet && 'GET', acceptsPost && 'POST'].filter(Boolean).join(', ')
@@ -198,7 +208,13 @@ export class HitchDaemon {
       throw new HttpError(405, 'Expected ' + allow)
     }
     if (!path.startsWith('/api/events')) z.strictObject({}).parse(queries)
-    const input = req.method === 'POST' ? await body(req) : undefined
+    const input = req.method === 'POST' ? await body(req, path === '/api/reflector/run') : undefined
+    if (path === '/api/reflector/reports') return json(res, this.reflector.listReports())
+    if (path === '/api/reflector/run') {
+      const reflection = await this.reflector.reflect(ReflectorScanOptionsSchema.parse(input))
+      this.events.notify()
+      return json(res, reflection, reflection.error ? 422 : 200)
+    }
     if (remoteJob && req.method === 'GET') return json(res, this.remoteJobs.get(pathId(remoteJob)))
     if (task) {
       const row = this.board.tasks.getById(pathId(task))
