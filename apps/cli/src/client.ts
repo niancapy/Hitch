@@ -1,9 +1,13 @@
+import { MainAgentRuntimeResponseSchema, type MainAgentRuntime } from '@hitch/shared'
 export class Client {
   readonly base: URL
   constructor(url: string, private token?: string, readonly timeout = 30000) {
     this.base = new URL(url)
     if (!['http:', 'https:'].includes(this.base.protocol)) throw new Error('Expected HTTP(S) daemon URL')
   }
+
+  async getMainAgentRuntime() { return MainAgentRuntimeResponseSchema.parse(await this.request('/api/main-agent/runtime')) }
+  async setMainAgentRuntime(payload: MainAgentRuntime) { return MainAgentRuntimeResponseSchema.parse(await this.request('/api/main-agent/runtime', payload)) }
 
   private async fetch(path: string, init: RequestInit) {
     const headers = new Headers(init.headers)

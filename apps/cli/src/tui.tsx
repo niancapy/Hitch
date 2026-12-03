@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { Box, Text, render, useApp, useInput, useStdout, type Key } from 'ink'
-import type { Approval, Task } from '@hitch/shared'
+import type { Approval, Task, MainAgentRuntimeResponse, MainAgentRuntime } from '@hitch/shared'
 import type { Client } from './client.js'
 import { TaskPane, type Detail } from './task-pane.js'
 import { message, useEvents, useResource } from './tui-data.js'
 
-type Focus = 'chat_input' | 'reject_input' | 'help_overlay' | 'nav'
+import { parseArgs } from 'node:util'
+import { agentFlags, agentTarget, engineLabel, engineSummary } from './agent.js'
+
+type Focus = 'agent_picker' | 'chat_input' | 'reject_input' | 'help_overlay' | 'nav'
 type Pending = Omit<Approval, 'task_id'> & { task_id: string | null }
 type Worker = { id: string; status: string; tags: string[]; lastHeartbeat: number; activeRuns: number; maxConcurrency: number }
 type Health = { pid: number; uptimeMs: number; scheduler: { active: number; queued: number; maxConcurrent: number } }
@@ -60,9 +63,50 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
     }
   }, [stdout])
 
+  const runtime = useResource<MainAgentRuntimeResponse>(client, '/api/main-agent/runtime', revision)
+  const [cursor, setCursor] = useState(0)
+  const [switching, setSwitching] = useState(false)
+  const [engineError, setEngineError] = useState('')
+  const presets = runtime?.data?.presets ?? []
+  const masked = (text: string) => /^\s*\/agent(?:\s|$)/.test(text) ? text.replace(/(--api-key(?:=|\s+))\S+/g, '$1***') : text
+  async function switchEngine(target: MainAgentRuntime) {
+    if (switching) return
+    setSwitching(true)
+    setEngineError('')
+    try {
+      const next = await client.setMainAgentRuntime(target)
+      setChat(lines => [...lines, { who: 'Hitch', text: '已切换 ' + engineLabel(next) }])
+      setFocus(current => current === 'agent_picker' ? 'nav' : current)
+      reload()
+    } catch (error) {
+      const detail = message(error)
+      setEngineError(detail.startsWith('HTTP 409') ? '主 Agent 正在运行或存在待审批操作，请等待结束后重试' :
+        detail.startsWith('HTTP 400') ? '参数非法，请检查预设名、Base URL 或 API 类型' : detail)
+    } finally { setSwitching(false) }
+  }
   async function send() {
-    if (!draft.trim() || prompt.current) return
     const text = draft.trim()
+    if (!text) return
+    if (/^\/agent(?:\s|$)/.test(text)) {
+      if (switching) return
+      setDraft('')
+      setEngineError('')
+      setChat(lines => [...lines, { who: '你', text: masked(text) }])
+      const [, driver, ...args] = text.split(/\s+/)
+      try {
+        if (!driver) {
+          const state = await client.getMainAgentRuntime()
+          setChat(lines => [...lines, { who: 'Hitch', text: engineSummary(state) + ' · ' + state.presets.join(', ') + ' · /agent acp <preset> | /agent pi --model ID --base-url URL' }])
+        } else {
+          let values: Partial<Record<keyof typeof agentFlags, string>>
+          try { values = parseArgs({ args: driver === 'acp' ? ['--preset', ...args] : args, options: agentFlags }).values }
+          catch { throw new Error('参数非法，请检查预设名、Base URL 或 API 类型') }
+          await switchEngine(agentTarget({ ...values, driver })!)
+        }
+      } catch (error) { setEngineError(message(error)) }
+      return
+    }
+    if (prompt.current) return
     const stop = new AbortController()
     prompt.current = stop
     setSending(true)
@@ -111,6 +155,14 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   }
   function handleKey(input: string, key: Key) {
     if (key.ctrl && input === 'c') return exit()
+    if (focus === 'agent_picker') {
+      if (key.tab) return page(tab + 1)
+      if (key.escape || input === 'm') { setEngineError(''); setFocus('nav') }
+      else if (key.upArrow || input === 'k') setCursor(clamp(cursor - 1, presets.length - 1))
+      else if (key.downArrow || input === 'j') setCursor(clamp(cursor + 1, presets.length - 1))
+      else if (key.return && presets[cursor]) void switchEngine({ driver: 'acp', cliPreset: presets[cursor]! })
+      return
+    }
     if (focus === 'help_overlay') {
       if (key.escape || input === '?') setFocus('nav')
       if (input === 'q') exit()
@@ -138,6 +190,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
     }
     if (/^[1-5]$/.test(input)) page(Number(input) - 1)
     else if (input === 'q') exit()
+    else if (input === 'm') { setCursor(0); setEngineError(''); setFocus('agent_picker') }
     else if (input === '?') setFocus('help_overlay')
     else if (input === 'r') { reload(); if (stream.status !== '已连接') reconnect() }
     else if (tab === 0 && (input === 'i' || key.return)) setFocus('chat_input')
@@ -160,24 +213,26 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   useLayoutEffect(() => { handler.current = handleKey })
   useInput(useCallback((input, key) => handler.current(input, key), []))
 
-  const errors = [health?.error, approvals?.error, tasks?.error, detail?.error, nodes?.error, stream.error].filter(Boolean)
+  const errors = [engineError, runtime?.error, health?.error, approvals?.error, tasks?.error, detail?.error, nodes?.error, stream.error].filter(Boolean)
   const connection = errors.some(e => e?.startsWith('HTTP 401')) ? '鉴权失败' : health?.error ? '离线' :
     health?.data && stream.status === '已连接' ? '在线' : '重连中'
   const listLimit = wide ? limit : Math.min(6, Math.ceil(limit / 3))
   const listStart = Math.max(0, ti - listLimit + 1)
   const navHint = ['Enter/i 输入对话 · ↑↓/jk 滚动', '↑↓/jk 选任务', '↑↓/jk 选审批 · a 批准 · x 驳回', '↑↓/jk 滚动', '↑↓/jk 滚动'][tab]
-  const hints = { chat_input: 'Enter 发送 · Esc 返回导航 · Tab 切页 · Ctrl+C 退出',
+  const hints = { agent_picker: '↑↓/jk 选预设 · Enter 切换 · Esc 退出', chat_input: 'Enter 发送 · Esc 返回导航 · Tab 切页 · Ctrl+C 退出',
     reject_input: 'Enter 提交驳回 · Esc 取消 · Ctrl+C 退出', help_overlay: '?/Esc 关闭帮助 · q/Ctrl+C 退出',
-    nav: navHint + ' · 1-5/Tab 切页 · r 刷新 · ? 帮助 · q 退出' }
+    nav: navHint + ' · 1-5/Tab 切页 · m 切引擎 · r 刷新 · ? 帮助 · q 退出' }
+  const engineColor = !runtime?.data ? undefined : !runtime.data.available || !runtime.data.runtime ? 'yellow' :
+    runtime.data.runtime.driver === 'pi' ? 'green' : 'cyan'
   return <Box flexDirection="column" height={height}>
     <Text wrap="truncate-end"><Text bold color="cyan">Hitch [{mode}] </Text>
       <Text color={connection === '在线' ? 'green' : connection === '重连中' ? 'yellow' : 'red'}>{connection}</Text>
-      {'  '}{client.base.origin}  <Text bold={!!pending.length} color={pending.length ? 'yellow' : undefined}>待审批: {approvals?.data ? pending.length : '…'}</Text></Text>
+      {'  '}<Text color={engineColor} dimColor={!runtime?.data}>{engineLabel(runtime?.data)}</Text>{(switching || runtime?.data?.running) && <Text color="yellow"> {switching ? '切换中…' : '运行中'}</Text>}  {client.base.origin}  <Text bold={!!pending.length} color={pending.length ? 'yellow' : undefined}>待审批: {approvals?.data ? pending.length : '…'}</Text></Text>
     <Text wrap="truncate-end">{tabs.map((name, i) => <Text key={name} bold={i === tab} color={i === tab ? 'cyan' : undefined} dimColor={i !== tab}>
       {i === tab ? '▸' : ' '}[{i + 1}] {name} </Text>)}</Text>
     <Box borderStyle="single" borderLeft={false} borderRight={false} flexDirection="column" flexGrow={1} overflow="hidden">
       {errors.length > 0 && <Text color="red" wrap="truncate-end">{[...new Set(errors)].join(' · ')} · 按 r 重试</Text>}
-      {focus === 'help_overlay' ? <Text>快捷键帮助{'\n'}1–5 / Tab / Shift+Tab 切页 · r 刷新 · q / Ctrl+C 退出{'\n'}Enter/i 对话 · Esc 返回导航 · ↑↓/jk 选择或滚动{'\n'}a 批准 · x 输入驳回理由 · Enter 提交</Text> :
+      {focus === 'agent_picker' ? <Text>{runtime?.data && engineSummary(runtime.data)}{'\n'}{presets.map((p,i) => (i === cursor ? '▸ ' : '  ') + p + (runtime?.data?.runtime?.driver === 'acp' && runtime.data.runtime.cliPreset === p ? ' ✓' : '')).join('\n')}</Text> : focus === 'help_overlay' ? <Text>快捷键帮助 · m 切换 ACP 预设 · /agent 查看或切换 ACP/Pi{'\n'}1–5 / Tab / Shift+Tab 切页 · r 刷新 · q / Ctrl+C 退出{'\n'}Enter/i 对话 · Esc 返回导航 · ↑↓/jk 选择或滚动{'\n'}a 批准 · x 输入驳回理由 · Enter 提交</Text> :
         tab === 0 ? <>
           <Box flexDirection="column" flexGrow={1}>
             {!history.length && <Text dimColor>输入消息并按 Enter 发送给 Main Agent（按 Esc 切回全局导航）</Text>}
@@ -185,7 +240,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
               <Text bold color={line.who === '错误' ? 'red' : line.who === '你' ? 'cyan' : 'green'}>{line.who} </Text>{line.text}</Text>)}
             {sending && <Text color="yellow">Hitch 正在思考...</Text>}
           </Box>
-          <Text wrap="truncate-end" color={focus === 'chat_input' ? 'cyan' : undefined}>{focus === 'chat_input' ? '[输入态]' : '[按 Enter/i 输入]'} › {draft}{focus === 'chat_input' && '█'}</Text>
+          <Text wrap="truncate-end" color={focus === 'chat_input' ? 'cyan' : undefined}>{focus === 'chat_input' ? '[输入态]' : '[按 Enter/i 输入]'} › {masked(draft)}{focus === 'chat_input' && '█'}</Text>
         </> : tab === 1 ? <Box flexDirection={wide ? 'row' : 'column'}>
           <Box flexDirection="column" width={wide ? '38%' : '100%'}>
             {!task && <Text dimColor>{tasks?.data ? '暂无任务' : '加载任务…'}</Text>}

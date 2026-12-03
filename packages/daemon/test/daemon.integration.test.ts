@@ -103,6 +103,7 @@ it('dispatches a Pi tool turn, revises the plan and records both ACP runs', asyn
       expect(row).toMatchObject({ source: 'main_agent_tool', task_id: null, action_summary: 'squad:dispatch_playbook' })
       return row
     })
+    expect((await post("/api/main-agent/runtime", {driver:"acp",cliPreset:"codex"})).status).toBe(409)
     expect(await (await get('/api/tasks')).json()).toHaveLength(0)
     expect((await post('/api/approvals/' + pending.id + '/decide', { status })).status).toBe(200)
     expect(await (await prompt).json()).toEqual({ text: status === 'approved' ? 'Scheduled' : 'Declined' })
@@ -406,4 +407,55 @@ it('exposes authenticated reflector run and report listing routes end to end', a
   expect(rejectedReport.changes).toBeNull()
   expect(git('for-each-ref', '--format=%(refname:short)', 'refs/heads/').split('\n').sort())
     .toEqual(['hitch-dev/reflect-' + report.id, 'main'].sort())
+})
+
+it('switches engines, rejects HTTP process overrides before starting a driver, and closes active sessions', async () => {
+  const path = '/api/main-agent/runtime'
+  const close = vi.fn(async () => {})
+  let holdPrompt: (() => void) | undefined
+  let releasePrompt: (() => void) | undefined
+  const factory = vi.fn(() => ({
+    close, start: async () => {}, createSession: async () => 's',
+    prompt: async (text: string) => {
+      if (text.endsWith('hold')) {
+        holdPrompt?.()
+        await new Promise<void>(resolve => { releasePrompt = resolve })
+      }
+      return { stopReason: 'end_turn' }
+    },
+  }))
+  daemon = createDaemon({config:config(),driverFactory:factory})
+  url = (await daemon.start()).url
+  expect(await (await get(path)).json()).toMatchObject({runtime:null,available:false})
+  for (const bad of [{command:'local-only'}, {args:[]}, {cliPreset:'unknown'}, {cliPreset:undefined}])
+    expect((await post(path,{driver:'acp',cliPreset:'codex',...bad})).status).toBe(400)
+  expect(factory).not.toHaveBeenCalled()
+  const provider = {api:'anthropic-messages', model:'offline',baseUrl:'https://model.test',apiKey:'fixture-sensitive-value'}
+  for (const bad of [{api:'bad'}, {baseUrl:'bad'}, {apiKey:'secret://missing_ref'}])
+    expect((await post(path,{driver:'pi',provider:{...provider,...bad}})).status).toBe(400)
+  for (const cliPreset of ['antigravity','codex']) {
+    expect(await (await post(path,{driver:'acp',cliPreset})).json()).toMatchObject({available:true,runtime:{driver:'acp',cliPreset}})
+    expect((await post('/api/main-agent/prompt',{text:'test'})).status).toBe(200)
+    expect(await (await post(path,{driver:'pi',provider})).json()).toMatchObject({runtime:{provider:{hasApiKey:true}}})
+    expect(await (await get(path)).text()).not.toContain(provider.apiKey)
+    expect(await (await get('/api/events')).text()).not.toContain(provider.apiKey)
+  }
+  await post(path,{driver:'acp',cliPreset:'codex'})
+  const started = new Promise<void>(resolve => { holdPrompt = resolve })
+  const inFlight = post('/api/main-agent/prompt', { text: 'hold' })
+  await started
+  expect((await post(path, { driver: 'acp', cliPreset: 'antigravity' })).status).toBe(409)
+  releasePrompt!()
+  expect((await inFlight).status).toBe(200)
+  await daemon.close(); expect(close).toHaveBeenCalledTimes(3)
+})
+it.each(['codex','antigravity'])('starts %s from the environment without a Pi model', async preset => {
+  daemon = daemonFromEnvironment(root,{HITCH_PORT:'0', HITCH_MAIN_DRIVER:'acp',HITCH_MAIN_CLI_PRESET:preset}); url=(await daemon.start()).url
+  expect(await (await get('/api/main-agent/runtime')).json()).toMatchObject({runtime:{driver:'acp',cliPreset:preset}})
+})
+it.each([true,false])('loads Pi environment (legacy=%s)', async legacy => {
+  const env = legacy ? {HITCH_MODEL_ID:'m',HITCH_MODEL_BASE_URL:'https://model.test',HITCH_MODEL_API_KEY:'secret://key'} :
+    {HITCH_PROVIDER_MODEL:'m',HITCH_PROVIDER_BASE_URL:'https://model.test',HITCH_PROVIDER_API:'anthropic-messages',HITCH_PROVIDER_API_KEY:'secret://key'}
+  daemon = daemonFromEnvironment(root,{...env,HITCH_PORT:'0',HITCH_SECRET_KEY:'fixture-value'}); url=(await daemon.start()).url
+  expect(await (await get('/api/main-agent/runtime')).json()).toMatchObject({runtime:{driver:'pi',provider:{model:'m',hasApiKey:true,api:legacy?'openai-completions':'anthropic-messages'}}})
 })

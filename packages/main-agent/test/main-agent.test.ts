@@ -4,12 +4,12 @@ import { expect, it, vi } from 'vitest'
 import { createMainAgent } from '../src/index.js'
 import { board, vault, memory, root } from './fixture.js'
 
-it('requires an existing main role with the pi driver', () => {
+it('requires an existing main role and ACP preset', () => {
   const options = { vault, vaultDir: root, model: createFauxCore({}).getModel() }
   expect(() => createMainAgent({ ...options, roleId: 'absent' })).toThrow('Unknown role')
   expect(() => createMainAgent({ ...options, roleId: 'coder' })).toThrow('expected main role')
   vault.roles.get('main')!.runtime.driver = 'acp'
-  expect(() => createMainAgent(options)).toThrow('pi driver')
+  expect(() => createMainAgent(options)).toThrow('cliPreset')
 })
 it('runs a sequential Pi tool turn, audits the reply and resets the conversation', async () => {
   const faux = createFauxCore({})

@@ -7,7 +7,10 @@ import type { Artifact, Task } from '@hitch/shared'
 import { Client } from './client.js'
 import { service } from './service.js'
 
+import { agentFlags, agentTarget, engineSummary } from './agent.js'
+
 const usage = {
+  agent: '[--driver acp --preset NAME | --driver pi --model ID --base-url URL [--api API] [--api-key KEY] [--provider NAME]]',
   tui: '(interactive terminal)', chat: '', ask: '"message"', run: '<role> "goal"', play: '<playbook> "goal"', tasks: '',
   logs: '<taskId> [--no-follow] [--after-seq N]', diff: '<taskId>', approvals: '', approve: '<id>',
   reject: '<id> -m "message"', 'vault check': '', 'vault compile': '<role>', nodes: '',
@@ -117,7 +120,7 @@ function execute(cmd: string, args: string[], cwd: string, timeout: number, prom
 
 export async function run(argv: string[], root = process.cwd(), input: NodeJS.ReadableStream = process.stdin, output = process.stdout as NodeJS.WriteStream) {
   const { values: v, positionals } = parseArgs({ args: argv, allowPositionals: true, options: {
-    help: { type: 'boolean', short: 'h' }, json: { type: 'boolean' }, url: { type: 'string' },
+    ...agentFlags, help: { type: 'boolean', short: 'h' }, json: { type: 'boolean' }, url: { type: 'string' },
     token: { type: 'string' }, mode: { type: 'string' }, port: { type: 'string' },
     'no-follow': { type: 'boolean' }, 'after-seq': { type: 'string' }, message: { type: 'string', short: 'm' },
   } })
@@ -132,6 +135,7 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
   if (positionals.length !== count || positionals.some(arg => !arg.trim())) throw new Error('Usage: hitch ' + cmd + ' ' + syntax)
   for (const [flag, context] of Object.entries({ port: 'daemon start', 'after-seq': 'logs', 'no-follow': 'logs', message: 'reject' }))
     if (Object.hasOwn(v, flag) && cmd !== context) throw new Error('--' + flag + ' requires ' + context)
+  if (cmd !== 'agent' && Object.keys(agentFlags).some(key => Object.hasOwn(v, key))) throw new Error('Engine flags require agent')
   const mode = v.mode ?? 'dev'
   if (mode !== 'dev' && mode !== 'prod') throw new Error('Expected --mode dev|prod')
   const port = integer(v.port ?? process.env.HITCH_PORT ?? (mode === 'prod' ? '7420' : '7421'), 'port', 1, 65535)
@@ -155,6 +159,12 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     } finally { process.off('SIGINT', abort) }
   }
   switch (cmd) {
+    case 'agent': {
+      const target = agentTarget(v)
+      const state = target ? await client.setMainAgentRuntime(target) : await client.getMainAgentRuntime()
+      show(v.json ? state : engineSummary(state))
+      break
+    }
     case 'tui': {
       if (!interactive) throw new Error("hitch tui requires an interactive TTY (use 'hitch chat' for non-TTY REPL)")
       const { startTui } = await import('./tui.js')

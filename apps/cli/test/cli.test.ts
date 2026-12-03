@@ -331,3 +331,13 @@ it('keeps chat in readline when both streams are terminals', async () => {
   expect(requests.map(r => r.path)).toEqual(['/api/main-agent/prompt'])
   output.end()
 })
+it('gets and switches the engine through hitch agent', async () => {
+  reply = {available:true,running:false,runtime:{driver:'acp',cliPreset:'codex'},presets:['antigravity','codex'],providerApis:['openai-completions']}
+  await run(['--url', url, 'agent'], root)
+  expect(console.log).toHaveBeenCalledWith('ACP · codex')
+  await cli('agent'); await cli('agent','--driver','acp','--preset','antigravity')
+  await cli('agent','--driver','pi','--base-url','https://model.test','--model','offline','--api-key','secret://test')
+  expect(requests.map(r=>r.body)).toEqual(['','',{driver:'acp',cliPreset:'antigravity'}, {driver:'pi',provider:{provider:'custom',api:'openai-completions',baseUrl:'https://model.test',model:'offline',apiKey:'secret://test'}}])
+  await expect(cli('agent', '--driver', 'acp', '--preset', 'codex', '--model', '')).rejects.toThrow('参数非法')
+  await expect(cli('tasks', '--driver', 'acp')).rejects.toThrow('Engine flags require agent')
+})

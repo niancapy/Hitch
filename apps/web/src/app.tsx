@@ -4,6 +4,7 @@ import { Client, HttpError } from './lib/client'
 import { useResource } from './lib/resource'
 import { label } from './lib/format'
 import { Chat } from './views/chat'
+import { Engine } from './views/engine'
 import { Tasks } from './views/tasks'
 import { Events } from './views/events'
 import { Approvals } from './views/approvals'
@@ -262,6 +263,7 @@ export function App() {
         <header className="bar">
           <img className="mobile" src="/icon.svg" width="20" alt="Hitch" />
           <h1>{nav[view]![0]}</h1>
+          {view === 0 && <Engine client={client} revision={rev} />}
           <Button
             className="ml-auto"
             size="icon"
