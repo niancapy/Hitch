@@ -24,17 +24,18 @@ export class Client {
     return res.json() as Promise<T>
   }
 
-  async *events(taskId: string, afterSeq: number, signal: AbortSignal, lastEventId?: string) {
+  async *events(taskId: string | undefined, afterSeq: number, signal: AbortSignal, lastEventId?: string, onOpen?: () => void) {
     const controller = new AbortController()
     const deadline = setTimeout(() => controller.abort(new Error('SSE connection timed out')), this.timeout)
     try {
-      const query = new URLSearchParams({ taskId, afterSeq: String(afterSeq) })
+      const query = new URLSearchParams({ ...(taskId !== undefined && { taskId }), afterSeq: String(afterSeq) })
       const res = await this.fetch('/api/events/stream?' + query, {
         signal: AbortSignal.any([signal, controller.signal]),
         headers: { Accept: 'text/event-stream', ...(lastEventId && { 'Last-Event-ID': lastEventId }) },
       })
       clearTimeout(deadline)
       if (res.headers.get('content-type')?.split(';')[0] !== 'text/event-stream') throw new Error('Expected event stream')
+      onOpen?.()
       const reader = res.body!.getReader()
       const decoder = new TextDecoder()
       let buffer = '', id = lastEventId ?? '', event = '', skipLF = false

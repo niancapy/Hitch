@@ -1,0 +1,180 @@
+import { createServer, type ServerResponse } from 'node:http'
+import { setImmediate as nextTurn } from 'node:timers/promises'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
+import { act } from 'react'
+import { render, cleanup } from 'ink-testing-library'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { Client } from '../src/client.js'
+import { Tui } from '../src/tui.js'
+
+let server: ReturnType<typeof createServer>, client: Client
+let feed: ServerResponse | undefined
+let ids: string[], status: number, auth: boolean
+const calls: { path: string; body: unknown }[] = []
+const task = (id: string) => ({ id, title: 'Task ' + id, status: 'running', current_stage: 'build', assigned_role_id: 'coder', updated_at: 1 })
+beforeEach(async () => {
+  ids = ['first', 'second']
+  feed = undefined
+  status = 200
+  auth = true
+  calls.length = 0
+  server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const part of req) raw += part
+    const path = req.url!
+    calls.push({ path, body: raw && JSON.parse(raw) })
+    const json = (value: unknown, code = 200) => res.writeHead(code).end(JSON.stringify(value))
+    if (path === '/health') return json({ pid: 123, uptimeMs: 3000, scheduler: { active: 1, queued: 0, maxConcurrent: 4 } })
+    if (!auth) return json({ error: 'token required' }, 401)
+    if (path.startsWith('/api/events/stream?')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.flushHeaders()
+      feed = res
+    } else if (path === '/api/tasks') json(['one', 'two'].map(task))
+    else if (path.startsWith('/api/tasks/')) {
+      const id = path.split('/').pop()!
+      json({ task: task(id), runs: [{ id: 'r', role_id: 'author', node_id: 'local', status: 'running' }],
+        artifacts: [{ id: 'd', kind: 'diff_summary', title: 'patch', version: 1, content_md: 'diff-' + id }] })
+    } else if (path === '/api/approvals') json(ids.map(id => ({ id, source: 'main_agent_tool', task_id: null,
+      action_summary: 'Action ' + id, payload_json: '{}', created_at: Date.now() })))
+    else if (path.endsWith('/decide')) {
+      const id = path.split('/')[3]
+      ids = ids.filter(item => item !== id)
+      json(status === 409 ? { error: 'already decided' } : {}, status)
+    } else if (path === '/api/main-agent/prompt') json(status === 200 ? { text: 'agent reply' } :
+      status === 201 ? { errorMessage: 'tool unavailable' } : { error: 'prompt unavailable' }, status === 201 ? 200 : status)
+    else if (path === '/api/nodes') json([{ id: 'local', status: 'online', tags: ['linux'], activeRuns: 1, maxConcurrency: 4, lastHeartbeat: 100 }])
+    else json({ error: 'unknown' }, 404)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  client = new Client('http://127.0.0.1:' + (server.address() as AddressInfo).port)
+})
+afterEach(async () => {
+  cleanup()
+  server.closeAllConnections()
+  await new Promise<void>(resolve => server.close(() => resolve()))
+})
+
+function open() {
+  const ui = render(<Tui client={client} mode="dev"/>)
+  return { async key(input: string) {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    try {
+      await act(async () => {
+        ui.stdin.write(input)
+        // Ink disambiguates standalone Escape on the next event-loop turn.
+        await nextTurn()
+      })
+    } finally { vi.unstubAllGlobals() }
+  }, see: (text: string) => vi.waitFor(() => expect(ui.lastFrame()).toContain(text)) }
+}
+it('preserves drafts across navigation and sends literal shortcuts and edited text', async () => {
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('1rq?x')
+  await ui.see('1rq?x█')
+  await ui.key('\x7f')
+  await ui.key('\x1b')
+  await ui.see('[按 Enter/i 输入]')
+  await ui.key('?')
+  await ui.see('快捷键帮助')
+  await ui.key('?')
+  await ui.key('i')
+  await ui.see('1rq?█')
+  await ui.key('\r')
+  await ui.see('agent reply')
+  expect(calls.find(c => c.path.endsWith('/prompt'))?.body).toEqual({ text: '1rq?' })
+})
+it.each([[409, 'HTTP 409'], [503, 'HTTP 503'], [201, 'tool unavailable']] as const)('shows prompt failure %d', async (code, text) => {
+  status = code
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('hello')
+  await ui.key('\r')
+  await ui.see(text)
+})
+it('loads selected task details and artifacts, switches both directions and refreshes nodes', async () => {
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('\t')
+  await ui.see('diff-one')
+  await ui.key('j')
+  await ui.see('diff-two')
+  await ui.see('author@local')
+  await ui.see('[diff_summary] patch')
+  await ui.key('\x1b[A')
+  await ui.see('diff-one')
+  await ui.key('1')
+  await ui.key('\x1b[Z')
+  await ui.see('online local linux 1/4')
+  await ui.see('PID 123')
+  await ui.key('r')
+  await vi.waitFor(() => expect(calls.filter(c => c.path === '/api/nodes')).toHaveLength(2))
+})
+it('approves and rejects the selected IDs with a non-empty reason', async () => {
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('\x1b')
+  await ui.key('3')
+  await ui.see('task: main-agent')
+  await ui.key('j')
+  await ui.key('a')
+  await ui.see('待审批: 1')
+  await ui.key('x')
+  await ui.key('\r')
+  await ui.see('驳回理由不能为空')
+  await ui.key('\t')
+  await ui.key('q1?')
+  await ui.see('q1?█')
+  await ui.key('\x1b')
+  await ui.key('x')
+  await ui.key('revise')
+  await ui.key('\r')
+  await ui.see('当前无待审批项')
+  expect(calls.filter(c => c.path.endsWith('/decide'))).toEqual([
+    { path: '/api/approvals/second/decide', body: { status: 'approved', decided_via: 'cli' } },
+    { path: '/api/approvals/first/decide', body: { status: 'rejected', decision_note: 'revise', decided_via: 'cli' } },
+  ])
+})
+it('distinguishes authentication failure and refreshes an approval conflict', async () => {
+  auth = false
+  const ui = open()
+  await ui.see('鉴权失败')
+  await ui.see('HTTP 401 token required')
+  auth = true
+  await ui.key('\x1b')
+  await ui.key('r')
+  await ui.key('3')
+  await ui.see('待审批: 2')
+  status = 409
+  await ui.key('a')
+  await ui.see('HTTP 409 already decided')
+  await ui.see('待审批: 1')
+})
+it('bounds the live feed, refreshes the badge, resumes from seq and aborts on quit', async () => {
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('\x1b')
+  await ui.key('4')
+  await ui.see('已连接')
+  ids = []
+  for (let seq = 1; seq <= 204; seq++) {
+    const row = { seq, created_at: 10, task_id: null, run_id: null, event_type: 'updated', payload_json: '{}' }
+    feed!.write('data: ' + JSON.stringify(row) + '\n\n')
+  }
+  await ui.see('#204')
+  await ui.see('200/200')
+  await ui.see('待审批: 0')
+  feed!.end()
+  await vi.waitFor(() => expect(calls.map(c => c.path)).toContain('/api/events/stream?afterSeq=204'), { timeout: 3000 })
+  const resumed = feed!
+  const disconnected = once(resumed, 'close')
+  await ui.key('q')
+  await disconnected
+  expect(resumed.destroyed).toBe(true)
+  expect(calls.filter(c => c.path.startsWith('/api/events/stream')).map(c => c.path)).toEqual([
+    '/api/events/stream?afterSeq=0', '/api/events/stream?afterSeq=204',
+  ])
+})

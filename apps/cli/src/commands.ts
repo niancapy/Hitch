@@ -8,7 +8,7 @@ import { Client } from './client.js'
 import { service } from './service.js'
 
 const usage = {
-  chat: '', ask: '"message"', run: '<role> "goal"', play: '<playbook> "goal"', tasks: '',
+  tui: '(interactive terminal)', chat: '', ask: '"message"', run: '<role> "goal"', play: '<playbook> "goal"', tasks: '',
   logs: '<taskId> [--no-follow] [--after-seq N]', diff: '<taskId>', approvals: '', approve: '<id>',
   reject: '<id> -m "message"', 'vault check': '', 'vault compile': '<role>', nodes: '',
   'daemon start': '[--port N]', 'daemon stop': '', 'daemon status': '', promote: '<branch>', rollback: '',
@@ -115,14 +115,15 @@ function execute(cmd: string, args: string[], cwd: string, timeout: number, prom
   })
 }
 
-export async function run(argv: string[], root = process.cwd(), input: NodeJS.ReadableStream = process.stdin) {
+export async function run(argv: string[], root = process.cwd(), input: NodeJS.ReadableStream = process.stdin, output = process.stdout as NodeJS.WriteStream) {
   const { values: v, positionals } = parseArgs({ args: argv, allowPositionals: true, options: {
     help: { type: 'boolean', short: 'h' }, json: { type: 'boolean' }, url: { type: 'string' },
     token: { type: 'string' }, mode: { type: 'string' }, port: { type: 'string' },
     'no-follow': { type: 'boolean' }, 'after-seq': { type: 'string' }, message: { type: 'string', short: 'm' },
   } })
   if (v.help) { console.log(help); return 0 }
-  let cmd = positionals.shift() ?? 'chat'
+  const interactive = 'isTTY' in input && input.isTTY === true && output.isTTY === true
+  let cmd = positionals.shift() ?? (interactive && !v.json ? 'tui' : 'chat')
   if (cmd === 'daemon' || cmd === 'vault') cmd += ' ' + (positionals.shift() ?? '')
   if (!Object.hasOwn(usage, cmd)) throw new Error('Unknown command: ' + cmd + ' (see --help)')
   const syntax = usage[cmd as keyof typeof usage]
@@ -154,17 +155,25 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     } finally { process.off('SIGINT', abort) }
   }
   switch (cmd) {
+    case 'tui': {
+      if (!interactive) throw new Error("hitch tui requires an interactive TTY (use 'hitch chat' for non-TTY REPL)")
+      const { startTui } = await import('./tui.js')
+      await startTui(client, mode, input as NodeJS.ReadStream, output)
+      break
+    }
     case 'chat': {
       const terminal = 'isTTY' in input && input.isTTY === true
-      const rl = createInterface({ input, output: process.stdout, terminal, prompt: 'hitch> ' })
+      const rl = createInterface({ input, output, terminal, prompt: 'hitch> ' })
       const stop = new AbortController()
+      let closed = false
+      rl.once('close', () => { closed = true })
       rl.once('SIGINT', () => { stop.abort(); rl.close() })
       try {
         if (terminal) rl.prompt()
         for await (const line of rl) {
           if (stop.signal.aborted || ['/exit', '/quit'].includes(line.trim())) break
           if (line.trim()) await ask(line.trim(), stop)
-          if (terminal) rl.prompt()
+          if (terminal && !closed) rl.prompt()
         }
       } catch (error) {
         if (error !== stop.signal.reason) throw error
