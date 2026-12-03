@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { Activity, ListTodo, MessageSquare, Moon, RefreshCw, ServerCog, ShieldCheck, Sun } from 'lucide-react'
-import { Client } from './lib/client'
+import { Client, HttpError } from './lib/client'
 import { useResource } from './lib/resource'
 import { label } from './lib/format'
 import { Chat } from './views/chat'
@@ -25,6 +25,27 @@ type Health = {
   nodes: NodeInfo[]
 }
 type Connection = { url: string; token: string }
+function originOf(url: string) {
+  try {
+    return new Client(url).base.origin
+  } catch {
+    return null
+  }
+}
+function persist(connection: Connection) {
+  const key = 'hitch.token.' + new Client(connection.url).base.origin
+  if (connection.token) localStorage.setItem(key, connection.token)
+  else localStorage.removeItem(key)
+  localStorage.setItem('hitch.connection', JSON.stringify({ url: connection.url }))
+}
+function readConnection(): Connection {
+  const saved = JSON.parse(localStorage.getItem('hitch.connection') || '{"url":""}') as {
+    url: string
+    token?: string
+  }
+  if (saved.token !== undefined) persist({ url: saved.url, token: saved.token })
+  return { url: saved.url, token: localStorage.getItem('hitch.token.' + originOf(saved.url)) ?? '' }
+}
 const nav = [
   ['对话', MessageSquare],
   ['任务看板', ListTodo],
@@ -64,7 +85,12 @@ function Settings({
       save(next)
       setMessage('连接成功')
     } catch (e) {
-      setMessage(String(e))
+      setMessage(
+        e instanceof HttpError
+          ? e.message
+          : '连接探测失败，请检查地址、网络与服务状态；跨源网关须允许当前页面来源和 Authorization 请求头。' +
+              String(e),
+      )
     } finally {
       setBusy(false)
     }
@@ -113,17 +139,25 @@ function Settings({
           <label>
             Daemon Base URL
             <Input
-              type="url"
+              type="text"
+              disabled={busy}
               placeholder="留空使用同源代理"
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => {
+                if (originOf(url) !== originOf(e.target.value)) setToken('')
+                setUrl(e.target.value)
+              }}
             />
           </label>
+          <small>
+            默认留空走同源代理（VITE_DAEMON_URL）。可填写同源路径前缀；跨源地址需目标反代或网关已放行 CORS。
+          </small>
           <label>
             Bearer Token（可选）
             <Input
               type={show ? 'text' : 'password'}
               autoComplete="off"
+              disabled={busy || !originOf(url)}
               value={token}
               onChange={(e) => setToken(e.target.value)}
             />
@@ -132,7 +166,15 @@ function Settings({
             <Button variant="outline" onClick={() => toggle(!show)}>
               {show ? '隐藏' : '显示'}
             </Button>
-            <Button variant="ghost" onClick={() => setToken('')}>
+            <Button
+              variant="ghost"
+              disabled={busy}
+              onClick={() => {
+                setToken('')
+                localStorage.removeItem('hitch.token.' + originOf(url))
+                save({ ...connection, token: '' })
+              }}
+            >
               清除
             </Button>
             <Button type="submit" disabled={busy}>
@@ -147,9 +189,7 @@ function Settings({
 }
 
 export function App() {
-  const [connection, configure] = useState<Connection>(() =>
-    JSON.parse(localStorage.getItem('hitch.connection') || '{"url":"","token":""}'),
-  )
+  const [connection, configure] = useState<Connection>(readConnection)
   const client = useMemo(() => new Client(connection.url, connection.token), [connection])
   const [view, go] = useState(0),
     [rev, refresh] = useState(0),
@@ -167,6 +207,9 @@ export function App() {
       onClick={() => {
         document.documentElement.classList.toggle('dark', !dark)
         localStorage.setItem('hitch.theme', dark ? 'light' : 'dark')
+        document
+          .querySelector('meta[name="theme-color"]')
+          ?.setAttribute('content', dark ? '#fafafa' : '#09090b')
         setDark(!dark)
       }}
     >
@@ -257,7 +300,7 @@ export function App() {
               rev={rev}
               connection={connection}
               save={(next) => {
-                localStorage.setItem('hitch.connection', JSON.stringify(next))
+                persist(next)
                 configure(next)
               }}
             />

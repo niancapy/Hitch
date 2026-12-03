@@ -1,1 +1,1 @@
-{"name":"Hitch 个人工作台","short_name":"Hitch","lang":"zh-CN","start_url":"/","display":"standalone","theme_color":"#fafafa","background_color":"#ffffff","icons":[{"src":"/icon.svg","type":"image/svg+xml","sizes":"any","purpose":"any"}]}
+{"name":"Hitch 个人工作台","short_name":"Hitch","lang":"zh-CN","start_url":"/","display":"standalone","theme_color":"#fafafa","background_color":"#ffffff","icons":[{"src":"/icon.svg","type":"image/svg+xml","sizes":"any","purpose":"any maskable"}]}

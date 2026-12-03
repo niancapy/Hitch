@@ -36,29 +36,34 @@ export function pretty(raw: string) {
 export function diffLines(raw: string) {
   let oldLine = 0,
     newLine = 0,
-    inHunk = false
+    oldRemaining = 0,
+    newRemaining = 0
   return raw.split(/\r?\n/).map((text) => {
     let kind = 'context',
       before: number | undefined,
       after: number | undefined
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text)
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text)
     if (hunk) {
       oldLine = Number(hunk[1])
-      newLine = Number(hunk[2])
-      inHunk = true
+      newLine = Number(hunk[3])
+      oldRemaining = Number(hunk[2] ?? 1)
+      newRemaining = Number(hunk[4] ?? 1)
       kind = 'hunk'
-    } else if (/^(diff --git|--- |\+\+\+ )/.test(text)) {
-      inHunk = false
-      kind = 'file'
-    } else if (inHunk && text.startsWith('+')) {
+    } else if (!oldRemaining && !newRemaining) {
+      if (/^(diff --git|--- |\+\+\+ )/.test(text)) kind = 'file'
+    } else if (newRemaining && text.startsWith('+')) {
       kind = 'add'
       after = newLine++
-    } else if (inHunk && text.startsWith('-')) {
+      newRemaining--
+    } else if (oldRemaining && text.startsWith('-')) {
       kind = 'del'
       before = oldLine++
-    } else if (inHunk && text.startsWith(' ')) {
+      oldRemaining--
+    } else if (oldRemaining && newRemaining && text.startsWith(' ')) {
       before = oldLine++
+      oldRemaining--
       after = newLine++
+      newRemaining--
     }
     return { text, kind, before, after }
   })

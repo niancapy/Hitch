@@ -2,6 +2,10 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Client } from '../src/lib/client'
+import { App } from '../src/app'
+import { Alert } from '../src/components/ui/alert'
+import { Button } from '../src/components/ui/button'
+import { Diff } from '../src/components/diff'
 import { Chat } from '../src/views/chat'
 import { Tasks } from '../src/views/tasks'
 import { Approvals } from '../src/views/approvals'
@@ -80,43 +84,49 @@ it.each(['Playbook', 'Role'])('filters locally and dispatches a %s task', async 
   await screen.findByText('查看实时日志')
   expect(posts).toBe(1)
 })
-it.each(['approve', 'reject', 'conflict'])('refreshes the nullable-task approval after %s', async (mode) => {
-  let decided = false
-  mockDaemon((url, body) => {
-    if (url.pathname === '/api/approvals')
-      return Response.json(
-        decided
-          ? []
-          : [
-              {
-                id: 'a',
-                task_id: null,
-                source: 'main_agent_tool',
-                created_at: 10,
-                payload_json: '{}',
-                action_summary: '调用工具',
-              },
-            ],
+it.each(['approve', 'reject', 'conflict', 'missing'])(
+  'refreshes the nullable-task approval after %s',
+  async (mode) => {
+    let decided = false
+    mockDaemon((url, body) => {
+      if (url.pathname === '/api/approvals')
+        return Response.json(
+          decided
+            ? []
+            : [
+                {
+                  id: 'a',
+                  task_id: null,
+                  source: 'main_agent_tool',
+                  created_at: 10,
+                  payload_json: '{}',
+                  action_summary: '调用工具',
+                },
+              ],
+        )
+      expect(url.pathname).toBe('/api/approvals/a/decide')
+      expect(body).toEqual(
+        mode === 'reject'
+          ? { status: 'rejected', decided_via: 'web', decision_note: '补充说明' }
+          : { status: 'approved', decided_via: 'web' },
       )
-    expect(url.pathname).toBe('/api/approvals/a/decide')
-    expect(body).toEqual(
-      mode === 'reject'
-        ? { status: 'rejected', decided_via: 'web', decision_note: '补充说明' }
-        : { status: 'approved', decided_via: 'web' },
-    )
-    decided = true
-    return Response.json({}, { status: mode === 'conflict' ? 409 : 200 })
-  })
-  render(<Approvals client={client} changed={() => {}} />)
-  await screen.findByText('无关联任务')
-  if (mode === 'reject') {
-    fireEvent.click(screen.getByText('驳回'))
-    fireEvent.change(screen.getByLabelText('修改意见'), { target: { value: '补充说明' } })
-    fireEvent.click(screen.getByText('确认驳回'))
-  } else fireEvent.click(screen.getByText('批准'))
-  await screen.findByText('当前没有待审批事项')
-  if (mode === 'conflict') expect(screen.getByRole('status').textContent).toContain('已由其他人处理')
-})
+      decided = true
+      return Response.json({}, { status: mode === 'missing' ? 404 : mode === 'conflict' ? 409 : 200 })
+    })
+    const changed = vi.fn()
+    render(<Approvals client={client} changed={changed} />)
+    await screen.findByText('无关联任务')
+    if (mode === 'reject') {
+      fireEvent.click(screen.getByText('驳回'))
+      fireEvent.change(screen.getByLabelText('修改意见'), { target: { value: '补充说明' } })
+      fireEvent.click(screen.getByText('确认驳回'))
+    } else fireEvent.click(screen.getByText('批准'))
+    await screen.findByText('当前没有待审批事项')
+    expect(changed).toHaveBeenCalledOnce()
+    if (mode === 'conflict' || mode === 'missing')
+      expect(screen.getByRole('status').textContent).toContain('已由其他人处理')
+  },
+)
 it('renders a live frame and resumes from the last rendered sequence', async () => {
   const event = {
     seq: 4,
@@ -146,4 +156,148 @@ it('renders a live frame and resumes from the last rendered sequence', async () 
   await screen.findByText('已暂停')
   fireEvent.click(screen.getByText('恢复'))
   await waitFor(() => expect(cursors).toEqual(['0', '4']))
+})
+
+it('retains the draft on 503 and shows distinct user and agent turns on retry', async () => {
+  let configured = false
+  mockDaemon(() =>
+    configured ? Response.json({ text: '已处理' }) : Response.json({ error: 'unavailable' }, { status: 503 }),
+  )
+  render(<Chat client={client} />)
+  const draft = screen.getByLabelText('消息') as HTMLTextAreaElement
+  fireEvent.change(draft, { target: { value: '请检查任务' } })
+  fireEvent.click(screen.getByLabelText('发送'))
+  await screen.findByText(/请检查模型配置/)
+  expect(draft.value).toBe('请检查任务')
+  configured = true
+  fireEvent.click(screen.getByText('重试'))
+  await screen.findByText('已处理')
+  expect(screen.getByText('请检查任务').closest('article')?.classList.contains('bg-muted/60')).toBe(true)
+  expect(screen.getByText('已处理').closest('article')?.classList.contains('bg-muted/60')).toBe(false)
+})
+const health = {
+  scheduler: { active: 0, maxConcurrent: 1, queued: 0 },
+  nodes: [],
+  uptimeMs: 1000,
+  pendingApprovals: 0,
+}
+function settings() {
+  render(<App />)
+  fireEvent.click(screen.getByText('节点与配置'))
+  return screen.getByLabelText('Bearer Token（可选）') as HTMLInputElement
+}
+it('immediately clears the active and persisted credential across 401 and reload', async () => {
+  localStorage.setItem('hitch.connection', JSON.stringify({ url: 'https://daemon.test', token: 'fixture-A' }))
+  const fetch = vi.fn((url: URL, init: RequestInit) => {
+    if (url.pathname === '/health') return Response.json(health)
+    return new Headers(init.headers).has('Authorization')
+      ? Response.json([])
+      : Response.json({ error: 'required' }, { status: 401 })
+  })
+  vi.stubGlobal('fetch', fetch)
+  const token = settings()
+  expect(token.value).toBe('fixture-A')
+  fetch.mockClear()
+  fireEvent.click(screen.getByText('清除'))
+  expect(token.value).toBe('')
+  await waitFor(() => expect(fetch.mock.calls.some(([u]) => u.pathname === '/api/tasks')).toBe(true))
+  fireEvent.click(screen.getByText('保存并检测'))
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('401'))
+  cleanup()
+  expect(settings().value).toBe('')
+  expect(fetch.mock.calls.every(([, init]) => !new Headers(init.headers).has('Authorization'))).toBe(true)
+})
+it('isolates origin credentials and preserves the configured gateway prefix', async () => {
+  localStorage.setItem('hitch.connection', JSON.stringify({ url: 'https://a.test', token: 'fixture-A' }))
+  const fetch = vi.fn((url: URL, init: RequestInit) => {
+    if (url.pathname.endsWith('/health')) return Response.json(health)
+    if (url.origin === 'https://b.test' && !new Headers(init.headers).has('Authorization'))
+      return Response.json({ error: 'required' }, { status: 401 })
+    return Response.json([])
+  })
+  vi.stubGlobal('fetch', fetch)
+  const token = settings()
+  fireEvent.change(screen.getByLabelText('Daemon Base URL'), { target: { value: 'https://b.test/gateway/' } })
+  expect(token.value).toBe('')
+  fireEvent.click(screen.getByText('保存并检测'))
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('401'))
+  const calls = fetch.mock.calls.filter(([url]) => url.origin === 'https://b.test')
+  expect(calls.map(([u]) => u.pathname)).toEqual(['/gateway/health', '/gateway/api/tasks'])
+  expect(calls.every(([, init]) => !new Headers(init.headers).has('Authorization'))).toBe(true)
+  fireEvent.change(token, { target: { value: 'fixture-B' } })
+  fireEvent.click(screen.getByText('保存并检测'))
+  await waitFor(() => expect(localStorage.getItem('hitch.token.https://b.test')).toBe('fixture-B'))
+  expect(localStorage.getItem('hitch.token.https://a.test')).toBe('fixture-A')
+})
+it('cancels a mobile rejection and submits without a note via keyboard', async () => {
+  vi.stubGlobal('innerWidth', 390)
+  let decision: unknown
+  mockDaemon((u, body) => {
+    if (u.pathname === '/api/approvals')
+      return Response.json(
+        decision
+          ? []
+          : [
+              {
+                id: 'a',
+                source: 'main_agent_tool',
+                task_id: null,
+                action_summary: '检查任务',
+                payload_json: '{}',
+                created_at: 0,
+              },
+            ],
+      )
+    decision = body
+    return Response.json({})
+  })
+  render(<Approvals client={client} changed={() => {}} />)
+  fireEvent.click(await screen.findByRole('button', { name: /检查任务/ }))
+  await screen.findByRole('dialog', { name: '审批详情' })
+  fireEvent.click(screen.getByText('驳回'))
+  fireEvent.change(screen.getByLabelText('修改意见'), { target: { value: '草稿' } })
+  fireEvent.click(screen.getByText('取消'))
+  expect(decision).toBeUndefined()
+  fireEvent.click(screen.getByText('驳回'))
+  fireEvent.keyDown(screen.getByLabelText('修改意见'), { key: 'Enter', ctrlKey: true })
+  await screen.findByText('当前没有待审批事项')
+  expect(decision).toEqual({ status: 'rejected', decided_via: 'web' })
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+it('copies the original diff with protected line numbers and counts', async () => {
+  const raw = '@@ -1 +1 @@\n-old\n+new\n'
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
+  render(<Diff content={raw} />)
+  expect(screen.getByText('+1')).toBeTruthy()
+  expect(screen.getByText('−1')).toBeTruthy()
+  expect(
+    screen
+      .getAllByText('1')
+      .every((el) => el.classList.contains('select-none') && el.classList.contains('shrink-0')),
+  ).toBe(true)
+  fireEvent.click(screen.getByText('复制 Diff'))
+  await screen.findByText('已复制')
+  expect(writeText).toHaveBeenCalledWith(raw)
+})
+it('merges utility overrides and distinguishes all alert variants', () => {
+  render(
+    <>
+      <Button variant="outline" className="h-12">
+        操作
+      </Button>
+      {(['default', 'warning', 'destructive'] as const).map((v) => (
+        <Alert key={v} variant={v} className="px-8">
+          {v}
+        </Alert>
+      ))}
+    </>,
+  )
+  const classes = screen.getByText('操作').classList
+  expect(classes.contains('h-12')).toBe(true)
+  expect(classes.contains('h-9')).toBe(false)
+  expect(classes.contains('outline')).toBe(false)
+  const alerts = screen.getAllByRole('alert')
+  expect(new Set(alerts.map((el) => el.className)).size).toBe(3)
+  expect(alerts.every((el) => el.classList.contains('px-8'))).toBe(true)
 })

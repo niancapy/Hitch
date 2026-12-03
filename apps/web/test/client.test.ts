@@ -1,3 +1,7 @@
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Client } from '../src/lib/client'
 import { diffLines, label } from '../src/lib/format'
@@ -52,4 +56,28 @@ it('maps diff colors and separate source/destination line numbers', () => {
     [6, 10],
   ])
   expect(label('awaiting_approval')).toBe('待审批')
+})
+
+let diffDir: string | undefined
+afterEach(() => {
+  if (diffDir) {
+    rmSync(diffDir, { recursive: true, force: true })
+    diffDir = undefined
+  }
+})
+it('numbers header-like content in real Git output', () => {
+  diffDir = mkdtempSync(join(tmpdir(), 'hitch-web-diff-'))
+  writeFileSync(join(diffDir, 'old'), '-- old\nkeep\n')
+  writeFileSync(join(diffDir, 'new'), '++ new\nkeep\n')
+  const git = spawnSync('git', ['diff', '--no-index', '--no-color', '--no-ext-diff', 'old', 'new'], {
+    cwd: diffDir,
+    encoding: 'utf8',
+    timeout: 5000,
+  })
+  expect(git.error).toBeUndefined()
+  expect(git.status, git.stderr).toBe(1)
+  const lines = diffLines(git.stdout)
+  expect(lines.find((l) => l.text === '--- old')).toMatchObject({ kind: 'del', before: 1, after: undefined })
+  expect(lines.find((l) => l.text === '+++ new')).toMatchObject({ kind: 'add', before: undefined, after: 1 })
+  expect(lines.find((l) => l.text === ' keep')).toMatchObject({ kind: 'context', before: 2, after: 2 })
 })

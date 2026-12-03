@@ -8,6 +8,7 @@ import { Button } from '../components/ui/button'
 import { Badge } from '../components/ui/badge'
 import { Alert } from '../components/ui/alert'
 import { Textarea } from '../components/ui/textarea'
+import { Sheet, SheetContent, SheetTitle } from '../components/ui/sheet'
 import { Diff } from '../components/diff'
 import type { Detail } from './tasks'
 type Pending = Omit<Approval, 'task_id'> & { task_id: string | null }
@@ -28,11 +29,11 @@ function Decision({ client, row, done }: { client: Client; row: Pending; done: (
       await client.request('/api/approvals/' + encodeURIComponent(row.id) + '/decide', {
         status,
         decided_via: 'web',
-        ...(status === 'rejected' && { decision_note: note.trim() }),
+        ...(status === 'rejected' && { decision_note: note.trim() || undefined }),
       })
       done(label(status))
     } catch (e) {
-      if (e instanceof HttpError && e.status === 409) done('审批已由其他人处理，队列已刷新')
+      if (e instanceof HttpError && [404, 409].includes(e.status)) done('审批已由其他人处理，队列已刷新')
       else setError(String(e))
     } finally {
       setBusy(false)
@@ -54,10 +55,29 @@ function Decision({ client, row, done }: { client: Client; row: Pending; done: (
         <div className="card stack">
           <label>
             修改意见
-            <Textarea value={note} onChange={(e) => setNote(e.target.value)} />
+            <Textarea
+              onKeyDown={(e) => {
+                if (!busy && !e.nativeEvent.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault()
+                  void decide('rejected')
+                }
+              }}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+            />
           </label>
-          <Button variant="destructive" disabled={busy || !note.trim()} onClick={() => decide('rejected')}>
+          <Button variant="destructive" disabled={busy} onClick={() => decide('rejected')}>
             确认驳回
+          </Button>
+          <Button
+            variant="ghost"
+            disabled={busy}
+            onClick={() => {
+              setReject(false)
+              setNote('')
+            }}
+          >
+            取消
           </Button>
         </div>
       )}
@@ -89,9 +109,23 @@ export function Approvals({
 }) {
   const [rev, refresh] = useState(0),
     [id, select] = useState(''),
+    [mobile, setMobile] = useState(false),
     [notice, setNotice] = useState('')
   const list = useResource<Pending[]>(client, '/api/approvals', rev + revision)
   const row = list.data?.find((r) => r.id === id) ?? list.data?.[0]
+  const decision = row && (
+    <Decision
+      key={row.id}
+      client={client}
+      row={row}
+      done={(s) => {
+        setMobile(false)
+        setNotice(s)
+        refresh((v) => v + 1)
+        changed()
+      }}
+    />
+  )
   return (
     <div className="split">
       <section className="queue">
@@ -101,7 +135,15 @@ export function Approvals({
         <p role="status">{notice}</p>
         <Alert>{list.error}</Alert>
         {list.data?.map((r) => (
-          <button key={r.id} className="item" aria-pressed={row?.id === r.id} onClick={() => select(r.id)}>
+          <button
+            key={r.id}
+            className="item"
+            aria-pressed={row?.id === r.id}
+            onClick={() => {
+              select(r.id)
+              setMobile(window.innerWidth < 1024)
+            }}
+          >
             <Badge tone={r.source}>{label(r.source)}</Badge>
             <b>{r.action_summary}</b>
             <small>{new Date(r.created_at).toLocaleString()}</small>
@@ -109,20 +151,15 @@ export function Approvals({
         ))}
         {list.data?.length === 0 && <small>当前没有待审批事项</small>}
       </section>
-      <section className="detail">
-        {row && (
-          <Decision
-            key={row.id}
-            client={client}
-            row={row}
-            done={(s) => {
-              setNotice(s)
-              refresh((v) => v + 1)
-              changed()
-            }}
-          />
+      <section className="detail desktop">{!mobile && decision}</section>
+      <Sheet open={mobile} onOpenChange={setMobile}>
+        {mobile && (
+          <SheetContent>
+            <SheetTitle>审批详情</SheetTitle>
+            {decision}
+          </SheetContent>
         )}
-      </section>
+      </Sheet>
     </div>
   )
 }

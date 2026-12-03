@@ -9,6 +9,8 @@
     <title>Hitch 工作台</title>
     <script>
       document.documentElement.classList.toggle('dark', localStorage.getItem('hitch.theme') === 'dark')
+      if (document.documentElement.classList.contains('dark'))
+        document.querySelector('meta[name="theme-color"]').content = '#09090b'
     </script>
   </head>
   <body>

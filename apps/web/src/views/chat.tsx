@@ -5,6 +5,7 @@ import { Button } from '../components/ui/button'
 import { Textarea } from '../components/ui/textarea'
 import { Alert } from '../components/ui/alert'
 
+const userMessage = 'bg-muted/60 rounded-xl px-4 py-2.5'
 type Message = { role: string; text: string; time: number; errorMessage?: string }
 export function Chat({ client }: { client: Client }) {
   const [draft, setDraft] = useState(''),
@@ -57,7 +58,7 @@ export function Chat({ client }: { client: Client }) {
           </div>
         )}
         {messages.map((m, i) => (
-          <article key={i}>
+          <article key={i} className={m.role === '你' ? userMessage : undefined}>
             <small>
               {m.role} · <time>{new Date(m.time).toLocaleTimeString()}</time>
             </small>
@@ -67,8 +68,10 @@ export function Chat({ client }: { client: Client }) {
         ))}
         {busy && (
           <article>
-            <small>你</small>
-            <p>{draft}</p>
+            <div className={userMessage}>
+              <small>你</small>
+              <p>{draft}</p>
+            </div>
             <small>Hitch 思考中…</small>
           </article>
         )}

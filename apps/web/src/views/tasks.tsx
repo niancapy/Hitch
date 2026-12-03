@@ -111,12 +111,29 @@ export function QuickRun({ client, created }: { client: Client; created: (id: st
 }
 
 function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) => void }) {
+  const [copyStatus, setCopyStatus] = useState('')
   const { task, runs, artifacts } = data
   return (
     <div className="stack">
       <Badge tone={task.status}>{label(task.status)}</Badge>
       <h2>{task.title}</h2>
-      <code>{task.id}</code>
+      <div className="row">
+        <code>{task.id}</code>
+        <Button
+          variant="ghost"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(task.id)
+              setCopyStatus('已复制')
+            } catch {
+              setCopyStatus('复制失败')
+            }
+          }}
+        >
+          复制 ID
+        </Button>
+        <small role="status">{copyStatus}</small>
+      </div>
       <dl>
         {Object.entries({
           当前阶段: task.current_stage,
@@ -244,7 +261,8 @@ export function Tasks({ client, logs }: { client: Client; logs: (id: string) => 
             </span>
           </button>
         ))}
-        {rows?.length === 0 && (
+        {list.data?.length === 0 && <p>暂无任务，点击「发起任务」创建。</p>}
+        {!!list.data?.length && rows?.length === 0 && (
           <p>
             暂无匹配任务{' '}
             <button

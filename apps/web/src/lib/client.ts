@@ -13,14 +13,18 @@ export class Client {
     private token?: string,
     readonly timeout = 30000,
   ) {
-    this.base = new URL(url || window.location.origin)
+    this.base = new URL(url || '/', typeof window === 'undefined' ? undefined : window.location.origin)
     if (!['http:', 'https:'].includes(this.base.protocol)) throw new Error('Expected HTTP(S) daemon URL')
   }
 
   private async fetch(path: string, init: RequestInit) {
     const headers = new Headers(init.headers)
     if (this.token && path !== '/health') headers.set('Authorization', 'Bearer ' + this.token)
-    const res = await fetch(new URL(path, this.base), { ...init, headers, redirect: 'error' })
+    const res = await fetch(new URL(this.base.origin + this.base.pathname.replace(/\/+$/, '') + path), {
+      ...init,
+      headers,
+      redirect: 'error',
+    })
     if (!res.ok) {
       const body = await res.text()
       let detail = body

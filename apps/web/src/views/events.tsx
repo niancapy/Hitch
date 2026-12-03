@@ -93,7 +93,21 @@ export function Events({
   return (
     <section className="events stack">
       <div className="row wrap">
-        <Badge tone={status === '实时跟踪' ? 'online' : 'paused'}>{status}</Badge>
+        <Badge
+          tone={
+            (
+              {
+                实时跟踪: 'online',
+                连接中: 'starting',
+                重连中: 'blocked',
+                已暂停: 'paused',
+                鉴权失败: 'failed',
+              } as Record<string, string>
+            )[status]
+          }
+        >
+          {status}
+        </Badge>
         <Input
           aria-label="过滤任务 ID"
           placeholder="按任务 ID 过滤"
