@@ -1,0 +1,152 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type Server, type ServerResponse } from 'node:http'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { run } from '../src/commands.js'
+import { Client } from '../src/client.js'
+
+let root: string, url: string, server: Server
+let reply: unknown
+let stream: ((res: ServerResponse) => void) | undefined
+const requests: { path: string; auth?: string; last?: string | string[]; body: unknown }[] = []
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), 'hitch-cli-'))
+  requests.length = 0
+  reply = { ok: true }; stream = undefined
+  server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    requests.push({ path: req.url!, auth: req.headers.authorization, last: req.headers['last-event-id'], body: raw && JSON.parse(raw) })
+    if (stream) return stream(res)
+    res.end(JSON.stringify(reply))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
+  vi.spyOn(console, 'log').mockImplementation(() => {})
+})
+afterEach(async () => {
+  server.closeAllConnections()
+  await new Promise<void>(resolve => server.close(() => resolve()))
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+  rmSync(root, { recursive: true, force: true })
+})
+const cli = (...args: string[]) => run(['--url', url, '--json', '--token', 'fixture', ...args], root)
+it.each([
+  [['ask', 'hello'], '/api/main-agent/prompt', { text: 'hello' }],
+  [['run', 'a/b', 'goal'], '/api/roles/a%2Fb/run', { title: 'goal', goal_md: 'goal', created_by: 'cli' }],
+  [['play', 'dev', 'goal'], '/api/playbooks/dev/run', { title: 'goal', goal_md: 'goal', created_by: 'cli' }],
+  [['approve', 'one'], '/api/approvals/one/decide', { status: 'approved', decided_via: 'cli' }],
+  [['reject', 'one', '-m', 'revise'], '/api/approvals/one/decide', { status: 'rejected', decided_via: 'cli', decision_note: 'revise' }],
+  [['tasks'], '/api/tasks', ''], [['nodes'], '/api/nodes', ''], [['approvals'], '/api/approvals', ''],
+  [['logs', 't', '--after-seq', '2', '--no-follow'], '/api/events?taskId=t&afterSeq=2', ''],
+  [['vault', 'compile', 'coder'], '/api/vault/compile', { role: 'coder' }],
+] as [string[], string, unknown][])('sends %j to the daemon', async (args, path, body) => {
+  reply = args[0] === 'ask' ? { text: 'reply' } : []
+  expect(await cli(...args)).toBe(0)
+  expect(requests).toMatchObject([{ path, body, auth: 'Bearer fixture' }])
+  expect(console.log).toHaveBeenCalledWith(JSON.stringify(reply))
+})
+it.each([['chat', '/exit'], ['', '/quit'], ['chat', '']])('handles REPL %s %s', async (cmd, end) => {
+  reply = { text: 'reply' }
+  vi.stubEnv('HITCH_DAEMON_URL', url)
+  await run(cmd ? [cmd] : [], root, Readable.from(['hello\n' + end + '\n']))
+  expect(console.log).toHaveBeenCalledWith('reply')
+  expect(requests).toHaveLength(1)
+})
+it('reports check failures, usage and structured HTTP errors', async () => {
+  expect(await cli('-h')).toBe(0)
+  expect(await cli('vault', 'check')).toBe(0)
+  reply = { ok: false, errors: ['missing prompt'] }
+  expect(await cli('vault', 'check')).toBe(1)
+  for (const args of [['invalid'], ['ask'], ['rollback', 'extra'], ['reject', 'a'], ['logs', 't', '--after-seq', '-2'],
+    ['tasks', '--no-follow'], ['daemon', 'start', '--port', '0'], ['--mode', 'x'], ['--unknown']])
+    await expect(cli(...args)).rejects.toThrow()
+  stream = res => { res.writeHead(401); res.end(JSON.stringify({ error: 'token required' })) }
+  await expect(cli('tasks')).rejects.toThrow('HTTP 401 token required')
+})
+it('consumes logs until EOF and resumes and aborts an open SSE stream', async () => {
+  const event = 'id: 8\r\nevent: tick\r\ndata: {"seq":8}\r\n\r\n'
+  stream = res => { res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(event) }
+  await cli('logs', 't')
+  expect(console.log).toHaveBeenCalledWith('{"seq":8}')
+  stream = res => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.write(': comment\r\nid: 9\revent: tick\r')
+    setImmediate(() => res.write('\ndata: first\ndata: second\n\n'))
+  }
+  const stop = new AbortController()
+  const events = new Client(url).events('a/b', 7, stop.signal, '8')
+  expect((await events.next()).value).toEqual({ event: 'tick', id: '9', data: 'first\nsecond' })
+  expect(requests.at(-1)).toMatchObject({ path: '/api/events/stream?taskId=a%2Fb&afterSeq=7', last: '8' })
+  stop.abort()
+  expect((await events.next()).done).toBe(true)
+})
+it('reads local committed diffs and remote summaries', async () => {
+  reply = { task: { worktree_path: null }, artifacts: [] }
+  await cli('diff', 't')
+  expect(console.log).toHaveBeenCalledWith(JSON.stringify('暂无 Diff'))
+  reply = { task: { worktree_path: join(root, 'absent') }, artifacts: [{ kind: 'diff_summary', version: 1, content_md: 'changes' }] }
+  await cli('diff', 't')
+  expect(console.log).toHaveBeenCalledWith(JSON.stringify('changes'))
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', ...args],
+    { cwd: root, timeout: 5000, stdio: 'pipe' })
+  git('init', '-b', 'main'); git('commit', '--allow-empty', '-m', 'base'); git('switch', '-c', 'change')
+  writeFileSync(join(root, 'file'), 'fixture\n'); git('add', 'file'); git('commit', '-m', 'edit')
+  reply = { task: { worktree_path: root }, artifacts: [] }
+  await cli('diff', 't')
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining('+fixture'))
+})
+it('passes literal arguments and script exit status', async () => {
+  mkdirSync(join(root, 'scripts'))
+  writeFileSync(join(root, 'scripts/promote.sh'), 'echo "$1"')
+  writeFileSync(join(root, 'scripts/rollback.sh'), 'exit 0')
+  await cli('promote', 'branch;echo other')
+  expect(console.log).toHaveBeenCalledWith(JSON.stringify('branch;echo other\n'))
+  expect(await cli('rollback')).toBe(0)
+  writeFileSync(join(root, 'scripts/rollback.sh'), 'echo refused >&2; exit 9')
+  await expect(cli('rollback')).rejects.toMatchObject({ exitCode: 9, message: 'refused' })
+})
+it('starts, probes and stops a daemon using its recorded custom port', async () => {
+  const port = (server.address() as AddressInfo).port
+  await new Promise<void>(resolve => server.close(() => resolve()))
+  mkdirSync(join(root, 'packages/daemon/dist'), { recursive: true })
+  writeFileSync(join(root, 'packages/daemon/dist/cli.js'), `
+    const server = require('node:http').createServer((req,res) => res.end(JSON.stringify({
+      pid:process.pid, mode:process.env.HITCH_MODE, port:Number(process.env.HITCH_PORT)
+    }))).listen(Number(process.env.HITCH_PORT),'127.0.0.1')
+    process.once('SIGTERM', () => server.close())
+  `)
+  const path = join(root, '.runtime/daemon.pid')
+  try {
+    await run(['daemon', 'start', '--mode', 'prod', '--port', String(port)], root)
+    await expect(run(['daemon', 'start'], root)).rejects.toThrow('daemon.pid')
+    await run(['daemon', 'status'], root)
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('"mode": "prod"'))
+    await run(['daemon', 'stop'], root)
+    expect(existsSync(path)).toBe(false)
+  } finally {
+    if (existsSync(path)) process.kill(JSON.parse(readFileSync(path, 'utf8')).pid, 'SIGKILL')
+  }
+  writeFileSync(join(root, 'packages/daemon/dist/cli.js'), 'process.exit(1)')
+  await expect(run(['daemon', 'start'], root)).rejects.toThrow('exited')
+  expect(existsSync(path)).toBe(false)
+})
+
+it('removes the PID file and terminates an unresponsive startup', async () => {
+  const dir = join(root, 'packages/daemon/dist')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'cli.js'), "require('node:fs').writeFileSync('started', String(process.pid)); setInterval(() => {}, 1000)")
+  // Reserve the port so that an unrelated daemon cannot answer this probe.
+  stream = res => { res.end(JSON.stringify({ pid: process.pid })) }
+  await expect(run(['daemon', 'start', '--port', String((server.address() as AddressInfo).port)], root)).rejects.toThrow('timed out')
+  expect(existsSync(join(root, '.runtime/daemon.pid'))).toBe(false)
+  const pid = Number(readFileSync(join(root, 'started'), 'utf8'))
+  expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+}, 15000)

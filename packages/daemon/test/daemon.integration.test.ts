@@ -130,3 +130,35 @@ it('dispatches a Pi tool turn, revises the plan and records both ACP runs', asyn
   })
   expect((await post('/api/playbooks/dev/run', { title: 'Second', goal_md: 'Ship' })).status).toBe(202)
 }, 20000)
+
+it('validates and dispatches single-role tasks through the scheduler', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  const goal = { title: 'Review', goal_md: 'Review changes' }
+  expect((await post('/api/roles/coder/run', {})).status).toBe(400)
+  expect((await post('/api/roles/missing/run', goal)).status).toBe(404)
+  expect((await post('/api/roles/main/run', goal)).status).toBe(400)
+  const response = await post('/api/roles/coder/run', goal)
+  expect(response.status).toBe(202)
+  const { taskId } = await response.json()
+  expect(await (await get('/api/tasks/' + taskId)).json()).toMatchObject({
+    task: { title: 'Review', playbook_id: 'role-coder' },
+  })
+})
+
+it('checks current files and previews compiled assets without resolving or returning secrets', async () => {
+  const secretProvider = { get: vi.fn(() => 'offline-canary') }
+  daemon = createDaemon({ config: config(), secretProvider })
+  url = (await daemon.start()).url
+  expect(await (await get('/api/vault/check')).json()).toEqual({ ok: true, errors: [] })
+  expect((await post('/api/vault/compile', {})).status).toBe(400)
+  expect((await post('/api/vault/compile', { role: 'missing' })).status).toBe(404)
+  const preview = await (await post('/api/vault/compile', { role: 'main' })).json()
+  expect(preview.snapshot.mcpServers.github.env.GITHUB_PERSONAL_ACCESS_TOKEN).toBe('[REDACTED]')
+  expect(preview.snapshot.mcpServers['personal-notes'].headers.Authorization).toBe('[REDACTED]')
+  expect(JSON.stringify(preview)).not.toMatch(/offline-canary|secret:\/\//)
+  expect(secretProvider.get).not.toHaveBeenCalled()
+  writePlaybook()
+  writeFileSync(join(vaultDir, 'playbooks/dev.yaml'), 'invalid: [')
+  expect(await (await get('/api/vault/check')).json()).toMatchObject({ ok: false, errors: [expect.any(Object)] })
+})
