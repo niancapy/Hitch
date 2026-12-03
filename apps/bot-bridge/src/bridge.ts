@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { approvalCard, updatedCard } from './approval-cards.js'
 import { DaemonClient, DaemonError } from './daemon-client.js'
 import { FeishuClient } from './feishu-client.js'
-import type { Config } from './config.js'
+import { resolveConfig, type Config, type SecretResolver } from './config.js'
 
 const id = z.string().min(1)
 const messageSchema = z.object({
@@ -33,19 +34,28 @@ export class Bridge {
   readonly feishu: FeishuClient
   private seen = new Map<string, number>()
   private jobs = new Set<Promise<void>>()
-  constructor(private config: Config, private now = Date.now) {
-    this.daemon = new DaemonClient(config)
-    this.feishu = new FeishuClient(config, now)
+  private stop = new AbortController()
+  constructor(private config: Config, private now = Date.now, resolver?: SecretResolver) {
+    this.config = resolveConfig(config, resolver)
+    this.daemon = new DaemonClient(this.config)
+    this.feishu = new FeishuClient(this.config, now)
   }
   start() {
     this.daemon.start(async event => {
       if (event.event_type !== 'approval_requested') return
       const { approval_id } = z.object({ approval_id: id }).parse(JSON.parse(event.payload_json))
       const row = (await this.daemon.approvals()).find(row => row.id === approval_id)
-      if (row) await this.feishu.sendInteractiveCard(this.config.approvalChatId, approvalCard(row))
+      if (row) {
+        const chat = this.config.approvalChatId
+        const uuid = createHash('sha256').update(JSON.stringify([chat, approval_id])).digest('base64url')
+        await this.feishu.sendInteractiveCard(chat, approvalCard(row), uuid)
+      }
     })
   }
-  async close() { await Promise.all([this.daemon.close(), ...this.jobs]) }
+  async close() {
+    this.stop.abort()
+    await Promise.all([this.daemon.close(), ...this.jobs])
+  }
   private authorize(chat: string, user?: string) {
     if ((this.config.chats && !this.config.chats.includes(chat)) ||
         (this.config.users && (!user || !this.config.users.includes(user)))) throw new WebhookError(403)
@@ -70,17 +80,20 @@ export class Bridge {
       if (this.seen.size > 8192) this.seen.delete(this.seen.keys().next().value!)
     }
     const run = async () => {
+      if (checkMention) {
+        let bot: string
+        try { bot = await this.feishu.getBotOpenId() }
+        catch { console.error('Feishu bot identity lookup failed'); return }
+        if (!mentions.some(m => m.id.open_id === bot && text.match(/@_user_\d+/g)?.includes(m.key))) return
+      }
+      if (message.chat_type === 'group') text = text.replace(/@_user_\d+/g, '').trim()
+      if (!text.trim()) return
       let reply: string
-      try {
-        if (checkMention) {
-          const bot = await this.feishu.getBotOpenId()
-          if (!mentions.some(m => m.id.open_id === bot && text.match(/@_user_\d+/g)?.includes(m.key))) return
-        }
-        if (message.chat_type === 'group') text = text.replace(/@_user_\d+/g, '').trim()
-        if (!text.trim()) return
-        reply = await this.daemon.prompt(text)
-      } catch (error) {
-        reply = error instanceof DaemonError && error.status === 409 ? '主 Agent 正忙，请稍后重试。' : '主 Agent 请求失败，请稍后重试。'
+      try { reply = await this.daemon.prompt(text, this.stop.signal) }
+      catch (error) {
+        if (this.stop.signal.aborted) return
+        if (error instanceof Error && error.name === 'TimeoutError') reply = '请求可能仍在后台等待审批，结果尚未确定，请勿重复提交。'
+        else reply = error instanceof DaemonError && error.status === 409 ? '主 Agent 正忙，请稍后重试。' : '主 Agent 请求失败，请稍后重试。'
       }
       await this.feishu.replyTextMessage(message.message_id, reply)
     }

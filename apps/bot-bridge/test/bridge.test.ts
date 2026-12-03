@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, expect, it, vi } from 'vitest'
-import { encryptEvent, FeishuClient, loadConfig, startServer, type Config } from '../src/index.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Bridge, DaemonClient, encryptEvent, FeishuClient, loadConfig, startServer, type Config } from '../src/index.js'
 
 const env = { HITCH_FEISHU_APP_ID: 'fixture-app', HITCH_FEISHU_APP_SECRET: 'fixture-secret',
   HITCH_FEISHU_VERIFICATION_TOKEN: 'fixture-verification', HITCH_AUTH_TOKEN: 'fixture-auth',
@@ -28,7 +29,8 @@ const row = { id: 'approval', task_id: null, run_id: null, source: 'main_agent_t
 async function fixture(options: Partial<Config> = {}) {
   const prompts: string[] = [], decisions: string[] = [], deliveries: { path: string, body: string }[] = []
   const streams: { res: ServerResponse, path: string, cursor: string | string[] | undefined }[] = []
-  const state = { promptStatus: 200, decideStatus: 200 }
+  const waiting: ServerResponse[] = []
+  const state = { promptStatus: 200, decideStatus: 200, holdPrompt: false, identityStatus: 200, dropCardResponse: false, cardCode: 0 }
   const daemonUrl = await mock((req, res, body) => {
     if (req.headers.authorization !== 'Bearer ' + env.HITCH_AUTH_TOKEN) { res.writeHead(401).end(); return }
     if (req.url?.startsWith('/api/events/stream')) {
@@ -36,6 +38,7 @@ async function fixture(options: Partial<Config> = {}) {
       streams.push({ res, path: req.url, cursor: req.headers['last-event-id'] })
     } else if (req.url === '/api/main-agent/prompt') {
       prompts.push(body)
+      if (state.holdPrompt) { waiting.push(res); return }
       res.writeHead(state.promptStatus).end(JSON.stringify({ text: '回复' }))
     } else if (req.url === '/api/approvals') res.end(JSON.stringify([row]))
     else if (req.url === '/api/approvals/approval/decide') {
@@ -46,17 +49,20 @@ async function fixture(options: Partial<Config> = {}) {
   const apiBaseUrl = await mock((req, res, body) => {
     if (req.url?.includes('/tenant_access_token/')) { res.end(JSON.stringify({ code: 0, expire: 3600, tenant_access_token: 'fixture-tenant' })); return }
     if (req.headers.authorization !== 'Bearer fixture-tenant') { res.writeHead(401).end(); return }
-    if (req.url === '/open-apis/bot/v3/info') res.end(JSON.stringify({ code: 0, bot: { open_id: 'bot' } }))
+    if (req.url === '/open-apis/bot/v3/info') res.writeHead(state.identityStatus).end(JSON.stringify({ code: 0, bot: { open_id: 'bot' } }))
     else {
       deliveries.push({ path: req.url!, body })
-      res.end('{"code":0}')
+      if (state.dropCardResponse) { state.dropCardResponse = false; res.destroy(); return }
+      res.end(JSON.stringify({ code: state.cardCode }))
     }
   })
   const server = await startServer({ ...loadConfig(env), apiBaseUrl, daemonUrl, ...options }, () => now)
-  cleanup.push(server.close)
+  let closed = false
+  const close = async () => { if (!closed) { closed = true; await server.close() } }
+  cleanup.push(close)
   const url = 'http://127.0.0.1:' + server.port
   const post = (body: string, headers = {}, path = 'events') => fetch(url + '/feishu/' + path, { method: 'POST', headers, body })
-  return { url, post, prompts, decisions, deliveries, streams, state }
+  return { url, post, prompts, decisions, deliveries, streams, state, waiting, close }
 }
 const challenge = { type: 'url_verification', token, challenge: 'challenge' }
 function signed(body: string, seconds = now / 1000) {
@@ -143,11 +149,13 @@ it('refreshes tenant token early, shares concurrent requests and recovers after 
   clock += 3540000
   expect(await client.getTenantAccessToken()).toBe('fixture-3')
 })
+const approvalFrame = 'id: 7\nevent: approval_requested\ndata: ' + JSON.stringify({ seq: 7, task_id: null, run_id: null,
+    event_type: 'approval_requested', payload_json: '{"approval_id":"approval"}', created_at: 10 }) + '\n\n'
+
 it('delivers pending approval once and resumes SSE after its acknowledged sequence', async () => {
   const f = await fixture()
   await vi.waitFor(() => expect(f.streams).toHaveLength(1))
-  const frame = 'id: 7\nevent: approval_requested\ndata: ' + JSON.stringify({ seq: 7, task_id: null, run_id: null,
-    event_type: 'approval_requested', payload_json: '{"approval_id":"approval"}', created_at: 10 }) + '\n\n'
+  const frame = approvalFrame
   f.streams[0]!.res.write(frame.slice(0, 20))
   f.streams[0]!.res.end(frame.slice(20))
   await vi.waitFor(() => expect(f.streams).toHaveLength(2), { timeout: 3000 })
@@ -181,4 +189,91 @@ it('authenticates card actions, records both decision note inputs and renders te
   expect(await (await send(action('approved'))).text()).toContain('审批已处理')
   f.state.decideStatus = 404
   expect(await (await send(action('approved'))).text()).toContain('已失效')
+})
+
+it('retries lost card responses with the same Feishu uuid before acknowledging the event', async () => {
+  const f = await fixture()
+  f.state.dropCardResponse = true
+  await vi.waitFor(() => expect(f.streams).toHaveLength(1))
+  f.streams[0]!.res.write(approvalFrame)
+  await vi.waitFor(() => expect(f.streams).toHaveLength(2), { timeout: 3000 })
+  expect(f.streams[1]!.cursor).toBe('0')
+  f.streams[1]!.res.end(approvalFrame)
+  await vi.waitFor(() => expect(f.streams).toHaveLength(3), { timeout: 3000 })
+  expect(f.streams[2]!.cursor).toBe('7')
+  const ids = f.deliveries.map(d => JSON.parse(d.body).uuid)
+  expect(ids).toHaveLength(2)
+  expect(ids[0]).toMatch(/^[A-Za-z0-9_-]{1,50}$/)
+  expect(ids[1]).toEqual(ids[0])
+})
+it('drops group messages when bot identity lookup fails', async () => {
+  const log = vi.spyOn(console, 'error')
+  try {
+    const f = await fixture()
+    f.state.identityStatus = 503
+    await f.post(JSON.stringify(message('mentioned-other', 'group', '@_user_1 hello', 'other')))
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('Feishu bot identity lookup failed'))
+    await f.close()
+    expect(f.prompts).toEqual([])
+    expect(f.deliveries).toEqual([])
+  } finally { log.mockRestore() }
+})
+it('validates direct configuration for each public entry before startup and resolves webhook credentials', async () => {
+  for (const field of ['appSecret', 'apiBaseUrl', 'authToken'] as const) {
+    const config = { ...loadConfig(env), [field]: { appSecret: 'secret://unresolved', apiBaseUrl: 'file:///fixture', authToken: ' ' }[field] }
+    for (const create of [() => new Bridge(config), () => new DaemonClient(config), () => new FeishuClient(config)])
+      expect(create).toThrow(new Error('Invalid ' + field))
+    await expect(startServer(config)).rejects.toThrow(new Error('Invalid ' + field))
+  }
+  const daemonUrl = await mock((_req, res) => res.writeHead(200, { 'Content-Type': 'text/event-stream' }).flushHeaders())
+  const server = await startServer({ ...loadConfig(env), daemonUrl, verificationToken: 'secret://verification' },
+    Date.now, name => name === 'verification' ? token : undefined)
+  cleanup.push(server.close)
+  const res = await fetch('http://127.0.0.1:' + server.port + '/feishu/events', { method: 'POST', body: JSON.stringify(challenge) })
+  expect(await res.json()).toEqual({ challenge: 'challenge' })
+})
+it('stops on persistent SSE authentication errors and retries temporary HTTP failures', async () => {
+  let calls = 0
+  const daemonUrl = await mock((_req, res) => { calls++; res.writeHead(calls === 1 ? 503 : 401).end(token) })
+  const f = await fixture({ daemonUrl })
+  const health = async () => (await fetch(f.url + '/health')).json()
+  await vi.waitFor(async () => expect(await health()).toMatchObject({ sse: 'retrying', lastSseFailure: { stage: 'connect', status: 503 } }))
+  await vi.waitFor(async () => expect(await health()).toEqual({ status: 'error', sse: 'error', encrypted: false,
+    lastSseFailure: { stage: 'connect', status: 401 } }), { timeout: 3000 })
+  await delay(650)
+  expect(calls).toBe(2)
+})
+it('exposes only safe diagnostic fields for malformed SSE data and Feishu delivery errors', async () => {
+  const f = await fixture()
+  const health = async () => (await fetch(f.url + '/health')).json()
+  await vi.waitFor(() => expect(f.streams).toHaveLength(1))
+  f.streams[0]!.res.write('data: ' + token + '\n\n')
+  await vi.waitFor(async () => expect((await health()).lastSseFailure).toEqual({ stage: 'parse' }))
+  await vi.waitFor(() => expect(f.streams).toHaveLength(2), { timeout: 3000 })
+  f.state.cardCode = 999
+  f.streams[1]!.res.write(approvalFrame)
+  await vi.waitFor(async () => expect((await health()).lastSseFailure).toEqual({ stage: 'deliver', status: 200, apiCode: 999 }))
+})
+it('returns the final result after a human approval wait beyond two minutes', async () => {
+  const f = await fixture()
+  f.state.holdPrompt = true
+  await f.post(JSON.stringify(message('approval-wait')))
+  await vi.waitFor(() => expect(f.waiting).toHaveLength(1))
+  await delay(120100)
+  expect(f.deliveries).toEqual([])
+  f.waiting[0]!.end(JSON.stringify({ text: '审批后完成' }))
+  await vi.waitFor(() => expect(f.deliveries[0]?.body).toContain('审批后完成'))
+}, 135000)
+it('reports uncertainty on configured prompt timeout and cancels pending prompts on shutdown', async () => {
+  const f = await fixture({ promptTimeoutMs: 100 })
+  f.state.holdPrompt = true
+  await f.post(JSON.stringify(message('timeout')))
+  await vi.waitFor(() => expect(f.deliveries[0]?.body).toContain('结果尚未确定，请勿重复提交'))
+  const ongoing = await fixture()
+  ongoing.state.holdPrompt = true
+  await ongoing.post(JSON.stringify(message('shutdown')))
+  await vi.waitFor(() => expect(ongoing.waiting).toHaveLength(1))
+  await ongoing.close()
+  await vi.waitFor(() => expect(ongoing.waiting[0]!.destroyed).toBe(true))
+  expect(ongoing.deliveries).toEqual([])
 })

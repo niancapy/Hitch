@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { z } from 'zod'
 import { Bridge, WebhookError } from './bridge.js'
-import type { Config } from './config.js'
+import { resolveConfig, type Config, type SecretResolver } from './config.js'
 import { decryptEvent, tokenMatches, verifySignature } from './feishu-crypto.js'
 
 async function body(req: IncomingMessage) {
@@ -19,11 +19,12 @@ const envelope = z.object({
   type: z.string().optional(), token: z.string().optional(),
   header: z.object({ token: z.string(), event_type: z.string() }).optional(),
 })
-export async function startServer(config: Config, now = Date.now) {
+export async function startServer(input: Config, now = Date.now, resolver?: SecretResolver) {
+  const config = resolveConfig(input, resolver)
   const bridge = new Bridge(config, now)
   async function route(req: IncomingMessage) {
     if (req.method === 'GET' && req.url === '/health')
-      return { status: 'ok', sse: bridge.daemon.streamState, encrypted: Boolean(config.encryptKey) }
+      return { status: bridge.daemon.streamState === 'error' ? 'error' : 'ok', sse: bridge.daemon.streamState, lastSseFailure: bridge.daemon.lastFailure, encrypted: Boolean(config.encryptKey) }
     if (req.method !== 'POST' || !['/feishu/events', '/feishu/card-actions'].includes(req.url ?? '')) throw new WebhookError(404)
     const raw = await body(req)
     if (config.encryptKey && !verifySignature(req.headers, raw, config.encryptKey, now())) throw new WebhookError(403)

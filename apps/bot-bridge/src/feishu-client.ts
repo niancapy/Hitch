@@ -1,21 +1,28 @@
 import { z } from 'zod'
-import type { Config } from './config.js'
+import { resolveConfig, type Config, type SecretResolver } from './config.js'
 
+export class FeishuError extends Error {
+  constructor(readonly status: number, readonly apiCode?: number) {
+    super(apiCode === undefined ? 'Feishu HTTP ' + status : 'Feishu API code ' + apiCode)
+  }
+}
 export class FeishuClient {
   private cached?: { token: string, until: number }
   private pending?: Promise<string>
   private botId?: string
-  constructor(private config: Config, private now = Date.now) {}
+  constructor(private config: Config, private now = Date.now, resolver?: SecretResolver) {
+    this.config = resolveConfig(config, resolver)
+  }
 
   private async request(path: string, body?: object, token?: string): Promise<unknown> {
     const response = await fetch(new URL('/open-apis/' + path, this.config.apiBaseUrl), {
       method: body ? 'POST' : 'GET', body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) },
     })
-    if (!response.ok) { await response.body?.cancel(); throw new Error('Feishu HTTP ' + response.status) }
+    if (!response.ok) { await response.body?.cancel(); throw new FeishuError(response.status) }
     const data: unknown = await response.json()
     const { code } = z.object({ code: z.int() }).parse(data)
-    if (code !== 0) throw new Error('Feishu API code ' + code)
+    if (code !== 0) throw new FeishuError(response.status, code)
     return data
   }
   async getTenantAccessToken(): Promise<string> {
@@ -43,7 +50,7 @@ export class FeishuClient {
   replyTextMessage(id: string, text: string) {
     return this.message('im/v1/messages/' + encodeURIComponent(id) + '/reply', { msg_type: 'text', content: JSON.stringify({ text }) })
   }
-  sendInteractiveCard(chat: string, card: object) {
-    return this.message('im/v1/messages?receive_id_type=chat_id', { receive_id: chat, msg_type: 'interactive', content: JSON.stringify(card) })
+  sendInteractiveCard(chat: string, card: object, uuid?: string) {
+    return this.message('im/v1/messages?receive_id_type=chat_id', { receive_id: chat, uuid, msg_type: 'interactive', content: JSON.stringify(card) })
   }
 }
