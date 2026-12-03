@@ -26,6 +26,10 @@ function record(path: string): RecordFile | undefined {
 
 export async function service(action: string, root: string, mode: string, port: number, client: Client, token?: string,
   explicitUrl = false) {
+  if (action === 'status' && explicitUrl) {
+    const health = await new Client(client.base.href).request<object>('/health')
+    return { ...health, localPid: null }
+  }
   const dir = join(root, '.runtime')
   mkdirSync(dir, { recursive: true })
   // SQLite releases the exclusive file lock even if the owning CLI exits abruptly.
@@ -41,12 +45,12 @@ export async function service(action: string, root: string, mode: string, port: 
         await delay(50)
       }
     }
-    return await lockedService(action, root, dir, mode, port, client, token, explicitUrl)
+    return await lockedService(action, root, dir, mode, port, client, token)
   } finally { lock.close() }
 }
 
 async function lockedService(action: string, root: string, dir: string, mode: string, port: number, client: Client,
-  token: string | undefined, explicitUrl: boolean) {
+  token: string | undefined) {
   const path = join(dir, 'daemon.pid')
   let current = record(path)
   if (current && !alive(current.pid)) {
@@ -56,7 +60,7 @@ async function lockedService(action: string, root: string, dir: string, mode: st
   }
   const local = (p: number) => new Client('http://127.0.0.1:' + p, undefined, 800)
   if (action === 'status') {
-    const health = await (current && !explicitUrl ? local(current.port) : new Client(client.base.href)).request<object>('/health')
+    const health = await (current ? local(current.port) : new Client(client.base.href)).request<object>('/health')
     return { ...health, localPid: current?.pid ?? null }
   }
   if (action === 'stop') {

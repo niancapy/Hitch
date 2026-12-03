@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { execFileSync, spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -165,6 +165,16 @@ it('probes an explicit public health URL without credentials', async () => {
   expect(requests).toMatchObject([{ path: '/health', auth: undefined }])
 })
 
+it('queries an explicit daemon URL from a read-only directory', async () => {
+  chmodSync(root, 0o555)
+  try {
+    expect(await cli('daemon', 'status')).toBe(0)
+    expect(requests).toMatchObject([{ path: '/health', auth: undefined }])
+    expect(console.log).toHaveBeenCalledWith(JSON.stringify({ ok: true, localPid: null }))
+    expect(existsSync(join(root, '.runtime'))).toBe(false)
+  } finally { chmodSync(root, 0o700) }
+})
+
 it.runIf(process.platform === 'linux')('cleans an unreaped daemon PID before attempting health', async () => {
   const child = spawn(process.execPath, ['-e', ''], { cwd: root })
   const reaped = once(child, 'exit')
@@ -192,12 +202,13 @@ it.each(['verification', 'merge'])('restores HEAD, index and working tree when p
   vi.stubEnv('PATH', root + ':' + process.env.PATH)
   git('init', '-b', 'main')
   git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid')
+  writeFileSync(join(root, '.gitignore'), '.gitattributes\n')
   git('add', '.'); git('commit', '-m', 'base')
   const base = git('rev-parse', 'HEAD')
   git('switch', '-c', 'feature')
   writeFileSync(join(root, 'feature'), 'new file')
   writeFileSync(join(root, '.gitattributes'), 'feature filter=slow\n')
-  git('add', '.'); git('commit', '-m', 'feature'); git('switch', 'main')
+  git('add', '-f', '.gitattributes', 'feature'); git('commit', '-m', 'feature'); git('switch', 'main')
   if (phase === 'merge') git('config', 'filter.slow.smudge', 'touch .git/merging && sleep 15 && cat')
   const marker = phase === 'merge' ? '.git/merging' : '.git/verifying'
   vi.useFakeTimers({ toFake: ['setTimeout'] })
@@ -210,8 +221,10 @@ it.each(['verification', 'merge'])('restores HEAD, index and working tree when p
     }
     if (phase === 'merge') expect(existsSync(join(root, '.git/index.lock'))).toBe(true)
     else expect(git('rev-parse', 'HEAD')).not.toBe(base)
+    expect(existsSync(join(root, '.gitattributes'))).toBe(true)
     vi.advanceTimersByTime(600000)
     await promotion
+    expect(existsSync(join(root, '.gitattributes'))).toBe(false)
     expect(git('rev-parse', 'HEAD')).toBe(base)
     expect(git('status', '--porcelain')).toBe('')
     expect(existsSync(join(root, '.git/index.lock'))).toBe(false)

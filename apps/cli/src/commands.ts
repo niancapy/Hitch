@@ -63,7 +63,7 @@ git() {
   step git "$@" || rc=$?
   if (( cancelled )); then
     for path in "\${missing[@]}"; do
-      if [[ -f $path || -L $path ]]; then command git --literal-pathspecs clean -f -- "$path" || return; fi
+      if [[ -f $path || -L $path ]]; then command git --literal-pathspecs clean -fx -- "$path" || return; fi
     done
   fi
   return "$rc"
