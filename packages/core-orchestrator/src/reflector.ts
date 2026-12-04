@@ -151,7 +151,11 @@ function validateProposalSet(raw: unknown): ReflectionProposal[] {
   return normalized
 }
 
-function assertSafeWorktreeTarget(worktreePath: string, normalizedTarget: string): void {
+function linkKey(path: string): string {
+  return process.platform === 'linux' ? path : path.toLowerCase()
+}
+
+function assertSafeWorktreeTarget(worktreePath: string, normalizedTarget: string, trackedLinks: Set<string>): void {
   const realRoot = realpathSync(worktreePath)
   const vaultRoot = join(realRoot, 'vault')
   const vaultStat = lstatSync(vaultRoot, { throwIfNoEntry: false })
@@ -167,6 +171,9 @@ function assertSafeWorktreeTarget(worktreePath: string, normalizedTarget: string
   let current = realRoot
   for (let i = 0; i < parts.length; i++) {
     current = join(current, parts[i]!)
+    if (trackedLinks.has(linkKey(parts.slice(0, i + 1).join('/')))) {
+      throw new Error('Disallowed symlink in proposal path: ' + normalizedTarget)
+    }
     const stat = lstatSync(current, { throwIfNoEntry: false })
     if (!stat) continue
     if (stat.isSymbolicLink()) {
@@ -306,8 +313,14 @@ export class Reflector {
     let keepBranch = false
     let retainWorktree = false
     try {
+      // Git can check out mode 120000 as a regular file when core.symlinks is false.
+      const { stdout } = await execFileAsync('git', ['ls-files', '--stage', '-z', '--', 'vault'], {
+        cwd: worktreePath, timeout: 30000,
+      })
+      const trackedLinks = new Set(stdout.split('\0').filter(entry => entry.startsWith('120000 '))
+        .map(entry => linkKey(entry.slice(entry.indexOf('\t') + 1))))
       for (const item of proposals) {
-        assertSafeWorktreeTarget(worktreePath, item.targetPath)
+        assertSafeWorktreeTarget(worktreePath, item.targetPath, trackedLinks)
       }
       const dir = join(realpathSync(worktreePath), 'vault')
       const before = loadVault(dir)

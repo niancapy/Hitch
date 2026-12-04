@@ -140,6 +140,7 @@ setInterval(() => {}, 1000)`)
   await expect(new Orchestrator(options).runPlaybook(book, task)).rejects.toThrow(limit)
   const aborted = board.runs.listByTask(board.tasks.list()[0]!.id)[0]!
   expect(aborted).toMatchObject({ status: 'aborted', driver_type: 'pty_fallback' })
+  expect(tokens).toHaveLength(1)
   await checkTokens()
 })
 

@@ -181,11 +181,12 @@ describe('Reflector (L2 asset optimization and security boundaries)', () => {
 
   it('applies valid skill and prompt proposals on isolated hitch-dev/reflect-<id> branch with vault check and hash diff while leaving main untouched', async () => {
     seedAbnormalSignals(board)
+    writeFileSync(join(repoRoot, '.git/info/attributes'), 'vault/prompts/coder.md text\n')
     const baselineVault = loadVault(vaultDir)
     const beforeCoderHash = compileRole(baselineVault, { roleId: 'coder', resolveSecrets: false }).compiledConfigHash
     const beforeReviewerHash = compileRole(baselineVault, { roleId: 'reviewer', resolveSecrets: false }).compiledConfigHash
 
-    const updatedPrompt = readFileSync(join(vaultDir, 'prompts/coder.md'), 'utf8') + '\n- 运行边界安全测试并核对回滚清理。\n'
+    const updatedPrompt = readFileSync(join(vaultDir, 'prompts/coder.md'), 'utf8') + '\r\n- 运行边界安全测试并核对回滚清理。\r\n'
     const updatedSkill = readFileSync(join(vaultDir, 'skills/tdd-self-dev/SKILL.md'), 'utf8') + '\n5. 严格验证路径白名单与符号链接隔离。\n'
 
     const analyzer: ReflectorAnalyzer = vi.fn(async (history, assets) => {
@@ -240,8 +241,12 @@ describe('Reflector (L2 asset optimization and security boundaries)', () => {
     expect(listBranches(repoRoot)).toEqual([expectedBranch, 'main'].sort())
 
     // Verify committed files on the reflection branch pass vault validation and match proposals.
-    expect(git(repoRoot, 'show', expectedBranch + ':vault/prompts/coder.md')).toBe(updatedPrompt.trimEnd())
-    expect(git(repoRoot, 'show', expectedBranch + ':vault/skills/tdd-self-dev/SKILL.md')).toBe(updatedSkill.trimEnd())
+    for (const [path, proposal] of [['vault/prompts/coder.md', updatedPrompt], ['vault/skills/tdd-self-dev/SKILL.md', updatedSkill]] as const) {
+      const expectedBlob = execFileSync('git', ['hash-object', '--path', path, '--stdin'], {
+        cwd: repoRoot, input: proposal, timeout: 15000, encoding: 'utf8',
+      }).trim()
+      expect(git(repoRoot, 'rev-parse', `${expectedBranch}:${path}`)).toBe(expectedBlob)
+    }
     expect(validateVault(loadVault(vaultDir)).ok).toBe(true)
 
     // Verify temporary worktree was cleaned up (only primary worktree remains).
@@ -292,12 +297,17 @@ describe('Reflector (L2 asset optimization and security boundaries)', () => {
     const outsideTarget = join(root, 'outside-secret.txt')
     writeFileSync(outsideTarget, 'outside-original')
 
-    // Commit four distinct symlink traps inside vault/prompts/ on main.
-    symlinkSync('../../AGENTS.md', join(vaultDir, 'prompts/escape-agents.md'))
-    symlinkSync('../mcps.yaml', join(vaultDir, 'prompts/escape-mcps.md'))
-    symlinkSync('../..', join(vaultDir, 'prompts/escape-dir'))
-    symlinkSync(join(root, 'dangling-outside.txt'), join(vaultDir, 'prompts/escape-dangling.md'))
-    git(repoRoot, 'add', 'vault/prompts')
+    // Exercise the Windows checkout representation even on systems with native symlinks.
+    git(repoRoot, 'config', 'core.symlinks', 'false')
+    for (const [name, target] of [
+      ['escape-agents.md', '../../AGENTS.md'], ['escape-mcps.md', '../mcps.yaml'],
+      ['escape-dir', '../..'], ['escape-dangling.md', join(root, 'dangling-outside.txt')],
+    ] as const) {
+      const path = 'vault/prompts/' + name
+      writeFileSync(join(repoRoot, path), target)
+      const blob = git(repoRoot, 'hash-object', '-w', '--no-filters', path)
+      git(repoRoot, 'update-index', '--add', '--cacheinfo', `120000,${blob},${path}`)
+    }
     git(repoRoot, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@hitch.invalid', 'commit', '-m', 'add symlink traps')
     const trapCommit = git(repoRoot, 'rev-parse', 'HEAD')
 
@@ -330,6 +340,30 @@ describe('Reflector (L2 asset optimization and security boundaries)', () => {
     expect(readFileSync(join(repoRoot, 'scripts/promote.sh'), 'utf8')).toBe('#!/bin/sh\necho promote\n')
     expect(existsSync(join(root, 'dangling-outside.txt'))).toBe(false)
     expect(readFileSync(outsideTarget, 'utf8')).toBe('outside-original')
+  })
+
+  it('rejects a live directory junction in the proposal worktree', async () => {
+    seedAbnormalSignals(board)
+    const manager = new WorktreeManager()
+    const target = 'vault/prompts/alias/note.md'
+    const reflector = new Reflector({ board, repoRoot, vaultDir, reportsDir,
+      worktreeManager: {
+        async createWorktree(options) {
+          const tree = await manager.createWorktree(options)
+          symlinkSync(reportsDir, join(tree.worktreePath, 'vault/prompts/alias'), 'junction')
+          return tree
+        },
+        removeWorktree: manager.removeWorktree.bind(manager),
+      },
+      analyzer: async () => [{ targetPath: target, content: 'note', summary: 'note', rationale: 'test' }],
+    })
+    mkdirSync(reportsDir, { recursive: true })
+    const report = await reflector.reflect()
+    expect(report.error).toBe('Disallowed symlink in proposal path: ' + target)
+    expect(report.changes).toBeNull()
+    expect(existsSync(join(reportsDir, 'note.md'))).toBe(false)
+    expect(listBranches(repoRoot)).toEqual(['main'])
+    expect(await manager.listWorktrees(repoRoot)).toHaveLength(1)
   })
 
   it('rolls back worktree and branch cleanly when a proposal breaks Skill frontmatter or Vault schema validation', async () => {
