@@ -10,6 +10,7 @@ import { compileRole, loadVault, validateVault } from '@hitch/core-assets'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { loadPlaybooks, Orchestrator, Reflector, ReflectorScanOptionsSchema, type ReflectorAnalyzer, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
 import { MainAgent, type MainAgentOptions, type MainToolApprovalHandler, type SquadApprovalController } from '@hitch/main-agent'
+import { serveWeb } from './web.js'
 import { DaemonConfigSchema } from './config.js'
 import { EventStreamHub, seq } from './event-stream.js'
 import { NodeRegistry, heartbeat, registration } from './node-registry.js'
@@ -204,14 +205,16 @@ export class HitchDaemon {
     return result
   }
   private async route(req: IncomingMessage, res: ServerResponse) {
-    const url = new URL(req.url!, 'http://localhost')
-    const path = url.pathname
+    const path = req.url!.split('?', 1)[0]!
+    if (path !== '/health' && path !== '/api' && !path.startsWith('/api/')) {
+      return serveWeb(this.config.webDistDir, path, req.method, res)
+    }
     const token = this.config.authToken
     if (token && path !== '/health' && !timingSafeEqual(digest(req.headers.authorization ?? ''), digest('Bearer ' + token))) {
       res.setHeader('WWW-Authenticate', 'Bearer')
       throw new HttpError(401, 'Bearer authentication required')
     }
-    const queries = Object.fromEntries(url.searchParams)
+    const queries = Object.fromEntries(new URL(req.url!, 'http://localhost').searchParams)
     const get = ['/api/main-agent/runtime', '/api/reflector/reports', '/health', '/api/vault/check', '/api/tasks', '/api/approvals', '/api/events', '/api/events/stream', '/api/nodes']
     const task = /^\/api\/tasks\/([^/]+)$/.exec(path)
     const run = /^\/api\/playbooks\/([^/]+)\/run$/.exec(path)

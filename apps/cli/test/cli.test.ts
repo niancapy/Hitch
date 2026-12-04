@@ -341,3 +341,44 @@ it('gets and switches the engine through hitch agent', async () => {
   await expect(cli('agent', '--driver', 'acp', '--preset', 'codex', '--model', '')).rejects.toThrow('参数非法')
   await expect(cli('tasks', '--driver', 'acp')).rejects.toThrow('Engine flags require agent')
 })
+
+it('reports local doctor checks and distinguishes optional warnings from required failures', async () => {
+  vi.stubEnv('HITCH_VAULT_DIR', 'fixtures')
+  vi.stubEnv('HITCH_WEB_DIST_DIR', 'site')
+  vi.stubEnv('PATH', root)
+  vi.stubEnv('HITCH_ACP_CODEX_CMD', 'wrapper')
+  vi.stubEnv('HITCH_PTY_ANTIGRAVITY_CMD', join(root, 'wrapper'))
+  writeFileSync(join(root, 'wrapper'), '', { mode: 0o700 })
+  writeFileSync(join(root, 'gemini'), '', { mode: 0o600 })
+  for (const dir of ['fixtures/roles', 'fixtures/playbooks', 'site']) mkdirSync(join(root, dir), { recursive: true })
+  for (const file of ['roles/main.yaml', 'roles/coder.yaml', 'roles/reviewer.yaml', 'mcps.yaml',
+    'playbooks/feature-delivery.yaml', 'playbooks/quick-review.yaml']) writeFileSync(join(root, 'fixtures', file), 'id: fixture')
+  reply = { status: 'ok', ok: true }
+  expect(await cli('doctor')).toBe(0)
+  const { checks } = JSON.parse(vi.mocked(console.log).mock.lastCall![0])
+  expect(checks).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: 'ACP codex', status: 'pass', detail: 'wrapper' }),
+    expect.objectContaining({ name: 'PTY antigravity', status: 'pass' }),
+    expect.objectContaining({ name: 'ACP gemini-cli', status: 'warn' }),
+    expect.objectContaining({ name: 'web/index.html', status: 'warn', detail: expect.stringContaining('pnpm build') }),
+    expect.objectContaining({ name: 'daemon vault', status: 'pass' }),
+  ]))
+  expect(requests.map(r => [r.path, r.auth])).toEqual([['/health', 'Bearer fixture'], ['/api/vault/check', 'Bearer fixture']])
+  writeFileSync(join(root, 'site/index.html'), '<main/>')
+  reply = { status: 'ok', ok: false, errors: ['invalid role'] }
+  expect(await cli('doctor')).toBe(1)
+  expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('invalid role'))
+  const offline = ['--url', 'http://127.0.0.1:1', 'doctor']
+  expect(await run(offline, root)).toBe(0)
+  expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[warn] daemon:'))
+  expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[pass] web/index.html:'))
+  const original = Object.getOwnPropertyDescriptor(process.versions, 'node')!
+  try {
+    Object.defineProperty(process.versions, 'node', { ...original, value: '21.7.0' })
+    expect(await run(offline, root)).toBe(1)
+    expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[fail] Node.js: 21.7.0'))
+  } finally { Object.defineProperty(process.versions, 'node', original) }
+  writeFileSync(join(root, 'fixtures/mcps.yaml'), ' ')
+  expect(await run(offline, root)).toBe(1)
+  expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[fail] vault/mcps.yaml:'))
+})
