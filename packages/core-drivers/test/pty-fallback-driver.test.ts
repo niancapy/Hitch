@@ -26,7 +26,7 @@ it.each(['timeout', 'abort'])('reaps TERM-resistant descendants on %s', async mo
       output += chunk
       if (mode === 'abort' && output.split('\n').length === 3) controller.abort()
     } })
-  expect(result).toMatchObject({ timedOut: mode === 'timeout', aborted: mode === 'abort', ...(process.platform === 'win32' ? { signal: null, exitCode: 1 } : { signal: 'SIGKILL' }) })
+  expect(result).toMatchObject({ timedOut: mode === 'timeout', aborted: mode === 'abort', signal: 'SIGKILL' })
   const pids = result.stdout.trim().split(/\s+/).map(Number)
   expect(pids).toHaveLength(2)
   for (const pid of pids) await expect.poll(() => {

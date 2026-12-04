@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { killWindowsTree, signalGroup } from './process-group.js'
+import { processGroup, signalGroup } from './process-group.js'
 
 interface RunOptions {
   command: string
@@ -29,7 +29,8 @@ export class PtyFallbackDriver {
     let aborted = signal?.aborted ?? false
     if (aborted) return { ok: false, exitCode: null, signal: null, timedOut, aborted, durationMs: 0, ...output, truncated }
 
-    const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, shell: false,
+    const group = processGroup(command, args)
+    const child = spawn(group.command, group.args, { cwd, env: { ...process.env, ...env }, shell: false,
       detached: process.platform !== 'win32', stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] })
     let failure: Error | undefined
     let killTimer: NodeJS.Timeout | undefined
@@ -41,8 +42,8 @@ export class PtyFallbackDriver {
     let treeKilled: Promise<void> | undefined
     const stop = () => {
       if (killTimer || treeKilled) return
-      if (process.platform === 'win32') {
-        treeKilled = killWindowsTree(child)
+      if (group.stop) {
+        treeKilled = group.stop(child)
         void treeKilled.catch(rejectCleanup)
         return
       }
@@ -75,7 +76,8 @@ export class PtyFallbackDriver {
       clearTimeout(timer)
       clearTimeout(killTimer)
       signal?.removeEventListener('abort', abort)
-      if (process.platform !== 'win32') signalGroup(child, 'SIGKILL')
+      if (group.stop) await group.stop(child)
+      else signalGroup(child, 'SIGKILL')
     }
   }
 }

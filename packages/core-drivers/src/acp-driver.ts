@@ -5,7 +5,7 @@ import { z } from 'zod'
 
 import { McpServerSchema } from '@hitch/shared'
 import { resolveAcpPreset, type AcpPreset, type CliPresetName } from './presets.js'
-import { killWindowsTree, signalGroup } from './process-group.js'
+import { processGroup, signalGroup } from './process-group.js'
 
 const object = z.record(z.string(), z.unknown())
 const id = z.union([z.string(), z.number().int()])
@@ -98,6 +98,7 @@ interface Pending {
 export class AcpSessionDriver {
   private readonly preset: AcpPreset
   private child?: ChildProcessWithoutNullStreams
+  private stopWindowsTree?: (child: ChildProcessWithoutNullStreams) => Promise<void>
   private exited?: Promise<void>
   private closing?: Promise<void>
   private ready = false
@@ -113,7 +114,9 @@ export class AcpSessionDriver {
     if (this.closing) throw new Error('ACP driver closed')
     if (this.child) throw new Error('ACP driver already started')
     const { command, args, env } = this.preset
-    const child = spawn(command, args ?? [], {
+    const group = processGroup(command, args ?? [])
+    this.stopWindowsTree = group.stop
+    const child = spawn(group.command, group.args, {
       env: { ...process.env, ...env }, shell: false, detached: process.platform !== 'win32', stdio: 'pipe',
     })
     this.child = child
@@ -233,8 +236,8 @@ export class AcpSessionDriver {
     const child = this.child
     this.closing = (async () => {
       if (!child) return
-      if (process.platform === 'win32') {
-        await killWindowsTree(child)
+      if (this.stopWindowsTree) {
+        await this.stopWindowsTree(child)
         child.stdin.end()
         await this.exited
         return
