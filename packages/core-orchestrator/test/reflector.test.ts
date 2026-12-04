@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -341,6 +341,51 @@ describe('Reflector (L2 asset optimization and security boundaries)', () => {
     expect(existsSync(join(root, 'dangling-outside.txt'))).toBe(false)
     expect(readFileSync(outsideTarget, 'utf8')).toBe('outside-original')
   })
+
+  it('recognizes equivalent Unicode spellings of an indexed link placeholder', async () => {
+    seedAbnormalSignals(board)
+    git(repoRoot, 'config', 'core.symlinks', 'false')
+    const path = 'vault/prompts/café.md'
+    const alternate = path.normalize('NFD')
+    const blob = git(repoRoot, 'rev-parse', 'HEAD:vault/prompts/coder.md')
+    git(repoRoot, 'update-index', '--add', '--cacheinfo', `120000,${blob},${path}`)
+    git(repoRoot, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@hitch.invalid', 'commit', '-m', 'indexed link')
+    const manager = new WorktreeManager()
+    const reflector = new Reflector({ board, repoRoot, vaultDir, reportsDir,
+      worktreeManager: {
+        async createWorktree(options) {
+          const tree = await manager.createWorktree(options)
+          const alias = join(tree.worktreePath, alternate)
+          // Give both spellings the same file identity on normalization-sensitive volumes too.
+          if (!existsSync(alias)) linkSync(join(tree.worktreePath, path), alias)
+          return tree
+        },
+        removeWorktree: manager.removeWorktree.bind(manager),
+      },
+      analyzer: async () => [{ targetPath: alternate, content: 'note', summary: 'note', rationale: 'test' }],
+    })
+    const report = await reflector.reflect()
+    expect(report.error).toBe('Disallowed symlink in proposal path: ' + alternate)
+    expect(report.changes).toBeNull()
+  })
+
+  it('commits a single proposal with over one MiB of staged index records', async () => {
+    seedAbnormalSignals(board)
+    const blob = git(repoRoot, 'rev-parse', 'HEAD:vault/prompts/coder.md')
+    const prefix = 'vault/data/' + '測'.repeat(67)
+    const entries = Array.from({ length: 4096 }, (_, i) => `100644 ${blob}\t${prefix}${i}\0`).join('')
+    expect(Buffer.byteLength(entries)).toBeGreaterThan(1024 * 1024)
+    execFileSync('git', ['update-index', '-z', '--index-info'], { cwd: repoRoot, input: entries, timeout: 15000 })
+    git(repoRoot, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@hitch.invalid', 'commit', '--quiet', '-m', 'large vault')
+    const target = 'vault/prompts/note.md'
+    const reflector = new Reflector({ board, repoRoot, vaultDir, reportsDir,
+      analyzer: async () => [{ targetPath: target, content: 'note', summary: 'note', rationale: 'test' }],
+    })
+    const report = await reflector.reflect()
+    expect(report.error).toBeNull()
+    expect(git(repoRoot, 'show', '--format=', '--name-only', report.changes!.commit)).toBe(target)
+    expect(git(repoRoot, 'show', `${report.changes!.commit}:${target}`)).toBe('note')
+  }, 60000)
 
   it('rejects a live directory junction in the proposal worktree', async () => {
     seedAbnormalSignals(board)

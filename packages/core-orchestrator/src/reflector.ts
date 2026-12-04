@@ -5,7 +5,7 @@ import { isAbsolute, join, posix, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { compileRole, loadVault, materializeWorkspaceFiles, validateVault } from '@hitch/core-assets'
 import type { Blackboard } from '@hitch/core-blackboard'
-import { WorktreeManager } from '@hitch/core-drivers'
+import { PtyFallbackDriver, WorktreeManager } from '@hitch/core-drivers'
 import { ApprovalSchema, RunSchema } from '@hitch/shared'
 import { z } from 'zod'
 import { loadPlaybooks, validatePlaybook } from './playbook.js'
@@ -152,10 +152,37 @@ function validateProposalSet(raw: unknown): ReflectionProposal[] {
 }
 
 function linkKey(path: string): string {
+  if (process.platform === 'darwin') return path.toLowerCase().normalize('NFC')
   return process.platform === 'linux' ? path : path.toLowerCase()
 }
 
-function assertSafeWorktreeTarget(worktreePath: string, normalizedTarget: string, trackedLinks: Set<string>): void {
+async function readTrackedLinks(worktreePath: string) {
+  const paths = new Set<string>()
+  const identities = new Set<string>()
+  let pending = ''
+  const result = await new PtyFallbackDriver().run({
+    command: 'git', args: ['ls-files', '--stage', '-z', '--', 'vault'], cwd: worktreePath,
+    timeoutMs: 30000, maxOutputChars: 4096,
+    onOutput({ stream, chunk }) {
+      if (stream !== 'stdout') return
+      const entries = (pending + chunk).split('\0')
+      pending = entries.pop()!
+      for (const entry of entries) {
+        if (!entry.startsWith('120000 ')) continue
+        const path = entry.slice(entry.indexOf('\t') + 1)
+        paths.add(linkKey(path))
+        // A volume can resolve different spellings to the same link placeholder.
+        const stat = lstatSync(join(worktreePath, path), { bigint: true, throwIfNoEntry: false })
+        if (stat) identities.add(`${stat.dev}:${stat.ino}`)
+      }
+    },
+  })
+  if (result.timedOut) throw new Error('git ls-files timed out')
+  if (!result.ok) throw new Error(`git ls-files failed (${result.exitCode}): ${result.stderr}`)
+  return { paths, identities }
+}
+
+function assertSafeWorktreeTarget(worktreePath: string, normalizedTarget: string, trackedLinks: Awaited<ReturnType<typeof readTrackedLinks>>): void {
   const realRoot = realpathSync(worktreePath)
   const vaultRoot = join(realRoot, 'vault')
   const vaultStat = lstatSync(vaultRoot, { throwIfNoEntry: false })
@@ -171,12 +198,12 @@ function assertSafeWorktreeTarget(worktreePath: string, normalizedTarget: string
   let current = realRoot
   for (let i = 0; i < parts.length; i++) {
     current = join(current, parts[i]!)
-    if (trackedLinks.has(linkKey(parts.slice(0, i + 1).join('/')))) {
+    if (trackedLinks.paths.has(linkKey(parts.slice(0, i + 1).join('/')))) {
       throw new Error('Disallowed symlink in proposal path: ' + normalizedTarget)
     }
-    const stat = lstatSync(current, { throwIfNoEntry: false })
+    const stat = lstatSync(current, { bigint: true, throwIfNoEntry: false })
     if (!stat) continue
-    if (stat.isSymbolicLink()) {
+    if (stat.isSymbolicLink() || trackedLinks.identities.has(`${stat.dev}:${stat.ino}`)) {
       throw new Error('Disallowed symlink in proposal path: ' + normalizedTarget)
     }
     const isLast = i === parts.length - 1
@@ -314,11 +341,7 @@ export class Reflector {
     let retainWorktree = false
     try {
       // Git can check out mode 120000 as a regular file when core.symlinks is false.
-      const { stdout } = await execFileAsync('git', ['ls-files', '--stage', '-z', '--', 'vault'], {
-        cwd: worktreePath, timeout: 30000,
-      })
-      const trackedLinks = new Set(stdout.split('\0').filter(entry => entry.startsWith('120000 '))
-        .map(entry => linkKey(entry.slice(entry.indexOf('\t') + 1))))
+      const trackedLinks = await readTrackedLinks(worktreePath)
       for (const item of proposals) {
         assertSafeWorktreeTarget(worktreePath, item.targetPath, trackedLinks)
       }
