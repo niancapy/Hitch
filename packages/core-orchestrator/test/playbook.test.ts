@@ -1,6 +1,8 @@
 import { afterEach, expect, it } from 'vitest'
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { loadVault } from '@hitch/core-assets'
 import { join } from 'node:path'
 import { loadPlaybooks, parsePlaybook, validatePlaybook } from '../src/index.js'
 import { book, vaultFixture } from './fixtures.js'
@@ -27,4 +29,10 @@ it('checks graph references, stage uniqueness and specialist roles', () => {
   expect(() => validatePlaybook(book, vault)).toThrow('specialist')
   vault.roles.delete('coder')
   expect(() => validatePlaybook(book, vault)).toThrow('specialist')
+})
+
+it.each(['feature-delivery', 'quick-review'])('loads shipped %s with its specialist roles', id => {
+  const dir = fileURLToPath(new URL('../../../vault/', import.meta.url))
+  const book = loadPlaybooks(join(dir, 'playbooks')).get(id)
+  expect(validatePlaybook(book, loadVault(dir)).id).toBe(id)
 })

@@ -1,0 +1,29 @@
+id: feature-delivery
+name: 功能交付
+initial_stage: plan
+stages:
+  - id: plan
+    kind: role
+    role_id: coder
+    prompt_template: 根据任务目标编写实现方案与验收步骤，保存为黑板 plan 产物并发送 ready_for_next。等待人工批准后再编码。
+    transitions:
+      ready_for_next: approve_plan
+  - id: approve_plan
+    kind: approval_gate
+    action_summary: 请审阅黑板上的实现方案，批准后开始编码，驳回将取消任务。
+    on_approve: implement
+    on_reject: cancelled
+  - id: implement
+    kind: role
+    role_id: coder
+    prompt_template: 阅读任务目标与黑板上的最新方案、评审意见，在工作树中实现并测试改动。记录 diff_summary 后发送 ready_for_next。
+    verify_after: true
+    transitions:
+      ready_for_next: review
+  - id: review
+    kind: role
+    role_id: reviewer
+    prompt_template: 审查工作树改动与验证结果，在 review_report 中写明结论。通过时发送 ready_for_next，需要编码方修改时列出修改项并发送 blocked，需要人工判断时发送 needs_human_input。
+    transitions:
+      ready_for_next: completed
+      blocked: implement

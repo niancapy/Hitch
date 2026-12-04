@@ -34,7 +34,7 @@ async function receive({ method, id, result, params }) {
     return
   }
   const { task, artifacts } = await tool('blackboard_get_context', {})
-  const kind = { plan: 'plan', code: 'diff_summary', review: 'review_report' }[task.current_stage]
+  const kind = { plan: 'plan', code: 'diff_summary', implement: 'diff_summary', review: 'review_report' }[task.current_stage]
   const previous = artifacts.find(item => item.kind === 'plan')
   if (previous) await tool('blackboard_read_artifact', { artifact_id: previous.id })
   if (task.current_stage === 'plan' && previous && !params.prompt[0].text.includes('add tests'))
@@ -47,8 +47,10 @@ async function receive({ method, id, result, params }) {
     if (await permission !== 'once') throw new Error('Permission rejected')
     writeFileSync('code.txt', 'implementation')
   }
+  if (task.current_stage === 'implement') writeFileSync('implementation.js', 'export const implemented = true')
+  const revise = mode === 'revise_once' && task.current_stage === 'review' && !artifacts.some(a => a.kind === 'review_report')
   await tool('blackboard_write_artifact', { kind, title: kind, content_md: kind + ' content' })
-  await tool('blackboard_signal_stage', { outcome: 'ready_for_next', summary: kind })
+  await tool('blackboard_signal_stage', { outcome: revise ? 'blocked' : 'ready_for_next', summary: kind })
   send({ id, result: { stopReason: 'end_turn' } })
 }
 createInterface({ input: process.stdin }).on('line', line => receive(JSON.parse(line)).catch(error => {
