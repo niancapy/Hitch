@@ -532,3 +532,50 @@ it('starts unconfigured when main role is absent and HITCH_MAIN_DRIVER is unset'
   url = (await daemon.start()).url
   expect(await (await get('/api/main-agent/runtime')).json()).toMatchObject({ available: false, runtime: null })
 })
+
+it.each([
+  { book: 'feature-delivery', decision: 'approved', stages: ['plan', 'approve_plan', 'implement', 'review', 'implement', 'review', 'completed'] },
+  { book: 'feature-delivery', decision: 'rejected', stages: ['plan', 'approve_plan', 'cancelled'] },
+  { book: 'quick-review', decision: null, stages: ['implement', 'review', 'completed'] },
+])('runs stock $book (decision=$decision) through the daemon', async ({ book, decision, stages }) => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 10000, stdio: 'pipe' })
+  git('init', '-b', 'main')
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { verify: 'node --check implementation.js' } }))
+  git('add', 'package.json')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixture')
+  daemon = createDaemon({ config: config(), secretProvider: { get: () => undefined },
+    driverFactory: () => new AcpSessionDriver({ command: process.execPath,
+      args: [fileURLToPath(new URL('../../core-orchestrator/test/mock-acp.mjs', import.meta.url))],
+      env: { HITCH_TEST_MODE: decision === 'approved' ? 'revise_once' : 'normal' } }) })
+  url = (await daemon.start()).url
+  expect(await (await get('/api/vault/check')).json()).toEqual({ ok: true, errors: [] })
+  const response = await post(`/api/playbooks/${book}/run`, { title: 'Smoke', goal_md: 'Implement the change' })
+  expect(response.status).toBe(202)
+  const { taskId } = await response.json()
+  const detail = async () => (await get('/api/tasks/' + taskId)).json()
+  if (decision) {
+    const approval = await vi.waitFor(async () => {
+      const [row] = await (await get('/api/approvals')).json()
+      expect(row).toMatchObject({ task_id: taskId, source: 'playbook_gate' })
+      return row
+    }, { timeout: 8000 })
+    expect(await detail()).toMatchObject({ task: { current_stage: 'approve_plan', status: 'awaiting_approval' },
+      artifacts: [{ kind: 'plan' }] })
+    expect((await post(`/api/approvals/${approval.id}/decide`, { status: decision })).status).toBe(200)
+  }
+  const result = await vi.waitFor(async () => {
+    const result = await detail()
+    expect(result.task.status).toBe(stages.at(-1))
+    return result
+  }, { timeout: 10000 })
+  const events: { event_type: string; payload_json: string }[] = await (await get('/api/events?taskId=' + taskId)).json()
+  expect(events.filter(e => e.event_type === 'stage_transition').map(e => JSON.parse(e.payload_json)))
+    .toEqual(stages.slice(1).map((to, i) => ({ from: stages[i], to })))
+  expect(events.filter(e => e.event_type === 'approval_requested')).toHaveLength(decision ? 1 : 0)
+  const roleStages = stages.filter(stage => ['plan', 'implement', 'review'].includes(stage))
+  expect(result.runs).toMatchObject(roleStages.map(stage => ({
+    role_id: stage === 'review' ? 'reviewer' : 'coder', status: 'succeeded',
+  })))
+  expect(result.artifacts.filter((a: { kind: string }) => a.kind === 'test_log'))
+    .toHaveLength(stages.filter(stage => stage === 'implement').length)
+}, 25000)
