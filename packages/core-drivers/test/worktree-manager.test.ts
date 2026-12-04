@@ -16,6 +16,7 @@ const create = (taskId: string) => manager.createWorktree({ repoRoot, taskId })
 beforeEach(async () => {
   repoRoot = await mkdtemp(join(tmpdir(), 'hitch-drivers-'))
   await git(['init', '-b', 'main'])
+  await git(['config', 'core.autocrlf', 'false'])
   await writeFile(join(repoRoot, 'tracked'), 'base\n')
   await git(['add', '--', 'tracked'])
   await git(['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
@@ -97,7 +98,7 @@ it.each(['nonzero exit', 'timeout'])('terminates same-group descendants on %s', 
     command: process.execPath, args: ['-e', script], timeoutMs: timeout ? 500 : 5000,
   })
   expect(result).toMatchObject({ ok: false, exitCode: timeout ? null : 7 })
-  if (timeout) expect(result.signal).toBe('SIGTERM')
+  if (timeout) expect(result.signal).toBe(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM')
   const pids = result.output.trimStart().split('\n', 1).flatMap(line => line.split(' ').map(Number))
   expect(pids).toHaveLength(2)
   await new Promise(resolve => setTimeout(resolve, 1100))

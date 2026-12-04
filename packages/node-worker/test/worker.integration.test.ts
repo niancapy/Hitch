@@ -1,9 +1,9 @@
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { AddressInfo } from 'node:net'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -18,7 +18,7 @@ let failures: number, loseRegistration: boolean, unregisters: number
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'hitch-worker-'))
   vaultDir = join(root, 'vault')
-  cpSync(fileURLToPath(new URL('../../../vault/', import.meta.url)), vaultDir, { recursive: true, filter: p => !p.endsWith('/.git') })
+  cpSync(fileURLToPath(new URL('../../../vault/', import.meta.url)), vaultDir, { recursive: true, filter: p => basename(p) !== '.git' })
   const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 5000, stdio: 'pipe' })
   git('init', '-b', 'main')
   writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { verify: 'node -e "console.log(12345)"' } }))
@@ -62,6 +62,11 @@ afterEach(async () => {
     rmSync(root, { recursive: true, force: true })
   }
 })
+function commitFixture(...files: string[]) {
+  execFileSync('git', ['add', '--', ...files], { cwd: root, timeout: 5000 })
+  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '-m', 'configure fixture'], { cwd: root, timeout: 5000 })
+}
 function start(stall?: string) {
   worker = new NodeWorker({ nodeId: 'worker', authToken: 'offline', daemonUrl: url,
     repoRoot: root, runtimeDir: join(root, '.runtime'), vaultDir, tags: ['remote'],
@@ -103,12 +108,11 @@ it('backs off on registration failures and registers again after daemon restart'
 it.each(['acp', 'pty_fallback'])('executes %s in a real worktree, posts updates and verifies', async driver => {
   if (driver === 'pty_fallback') {
     const path = join(vaultDir, 'roles/coder.yaml')
-    writeFileSync(path, readFileSync(path, 'utf8').replace('driver: "acp"', 'driver: "pty_fallback"'))
-    const bin = join(root, 'bin')
-    mkdirSync(bin)
-    writeFileSync(join(bin, 'claude-code'), '#!/bin/sh\ncat >/dev/null\necho success > process-id\necho finished\n')
-    chmodSync(join(bin, 'claude-code'), 0o755)
-    vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+    writeFileSync(path, readFileSync(path, 'utf8').replace('driver: "acp"', 'driver: "pty_fallback"')
+      .replace('cli_preset: "claude-code"', 'cli_preset: "codex"'))
+    vi.stubEnv('HITCH_PTY_CODEX_CMD', process.execPath)
+    vi.stubEnv('HITCH_PTY_CODEX_ARGS', JSON.stringify(['-e',
+      "process.stdin.resume().on('end', () => { require('node:fs').writeFileSync('process-id', 'success'); console.log('finished') })"]))
   }
   const job = queue({ verifyAfter: true })
   start()
@@ -135,16 +139,13 @@ it.each(['stop', 'timeout', 'cost'])('aborts the process group on %s and observe
 })
 
 it('stops a running verifyAfter process before its deadline and unregisters', async () => {
-  const bin = join(root, 'bin')
-  mkdirSync(bin)
-  writeFileSync(join(bin, 'pnpm'), [
-    '#!/usr/bin/env node',
-    "if (process.argv[2] !== 'verify') process.exit(2)",
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { verify: 'node verify.cjs' } }))
+  writeFileSync(join(root, 'verify.cjs'), [
     "process.on('SIGTERM', () => {})",
     "require('node:fs').writeFileSync('verify.pid', String(process.pid))",
     'setTimeout(() => {}, 10000)',
-  ].join('\n'), { mode: 0o755 })
-  vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  ].join('\n'))
+  commitFixture('package.json', 'verify.cjs')
   queue({ verifyAfter: true, timeoutSec: 15 })
   start()
   const pidFile = join(root, '.runtime/worktrees/task/verify.pid')
@@ -178,21 +179,19 @@ it('inherits repository rules, captures committed changes and reports unmeasured
 })
 
 it.each(['worktree', 'diff'])('cancels a live Git process during %s', async stage => {
-  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8', timeout: 5000 }).trim()
-  const bin = join(root, 'bin'), pidFile = join(root, 'git.pid')
-  mkdirSync(bin)
-  writeFileSync(join(bin, 'git'), [
-    '#!/bin/sh',
-    'if [ "$1" = "$HITCH_TEST_GIT_STAGE" ]; then',
-    '  echo $$ > "$HITCH_TEST_GIT_PID"',
-    '  exec sleep 10',
-    'fi',
-    'exec "$HITCH_TEST_REAL_GIT" "$@"',
-  ].join('\n'), { mode: 0o755 })
-  vi.stubEnv('HITCH_TEST_GIT_STAGE', stage)
+  // Block real Git while checking out the worktree or comparing its updated process-id.
+  const pidFile = join(root, 'git.pid')
+  writeFileSync(join(root, 'process-id'), 'base')
+  writeFileSync(join(root, '.gitattributes'), 'process-id filter=stall\n')
+  commitFixture('process-id', '.gitattributes')
+  writeFileSync(join(root, 'stall.cjs'), [
+    "require('node:fs').writeFileSync(process.env.HITCH_TEST_GIT_PID, String(process.pid))",
+    'setTimeout(() => {}, 10000)',
+  ].join('\n'))
   vi.stubEnv('HITCH_TEST_GIT_PID', pidFile)
-  vi.stubEnv('HITCH_TEST_REAL_GIT', realGit)
-  vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  vi.stubEnv('HITCH_TEST_GIT_FILTER', join(root, 'stall.cjs'))
+  execFileSync('git', ['config', 'filter.stall.' + (stage === 'worktree' ? 'smudge' : 'clean'),
+    'node "$HITCH_TEST_GIT_FILTER"'], { cwd: root, timeout: 5000 })
   queue()
   start()
   const pid = await vi.waitFor(() => Number(readFileSync(pidFile, 'utf8')), { timeout: 3000 })

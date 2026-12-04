@@ -1,5 +1,5 @@
 import { lstat, mkdir, realpath } from 'node:fs/promises'
-import { isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, normalize, resolve } from 'node:path'
 import { PtyFallbackDriver } from './pty-fallback-driver.js'
 
 const runner = new PtyFallbackDriver()
@@ -51,7 +51,7 @@ export class WorktreeManager {
     const output = await git(repoRoot, ['worktree', 'list', '--porcelain', '-z'])
     return output.split('\0\0').filter(Boolean).map(record => {
       const fields = record.split('\0')
-      return { path: fields[0]!.slice('worktree '.length), head: fields.find(f => f.startsWith('HEAD '))?.slice(5),
+      return { path: normalize(fields[0]!.slice('worktree '.length)), head: fields.find(f => f.startsWith('HEAD '))?.slice(5),
         branch: fields.find(f => f.startsWith('branch '))?.slice(7), bare: fields.includes('bare'), detached: fields.includes('detached') }
     })
   }
@@ -92,7 +92,11 @@ export class WorktreeManager {
       maxOutputChars?: number, env?: Record<string, string>, signal?: AbortSignal } = {}) {
     let output = ''
     let truncated = false
-    const result = await runner.run({ command, args, cwd: worktreePath, env, timeoutMs, maxOutputChars, signal,
+    // Windows package-manager installs commonly expose pnpm.cmd. Only this fixed
+    // invocation goes through cmd.exe; caller-supplied arguments stay literal.
+    const defaultVerify = process.platform === 'win32' && command === 'pnpm' && args.length === 1 && args[0] === 'verify'
+    const result = await runner.run({ command: defaultVerify ? join(process.env.SystemRoot!, 'System32', 'cmd.exe') : command,
+      args: defaultVerify ? ['/d', '/c', 'pnpm verify'] : args, cwd: worktreePath, env, timeoutMs, maxOutputChars, signal,
       onOutput({ chunk }) {
         truncated ||= output.length + chunk.length > maxOutputChars
         output += chunk.slice(0, maxOutputChars - output.length)

@@ -5,7 +5,7 @@ import { z } from 'zod'
 
 import { McpServerSchema } from '@hitch/shared'
 import { resolveAcpPreset, type AcpPreset, type CliPresetName } from './presets.js'
-import { signalGroup } from './process-group.js'
+import { processGroup, signalGroup } from './process-group.js'
 
 const object = z.record(z.string(), z.unknown())
 const id = z.union([z.string(), z.number().int()])
@@ -98,6 +98,7 @@ interface Pending {
 export class AcpSessionDriver {
   private readonly preset: AcpPreset
   private child?: ChildProcessWithoutNullStreams
+  private stopWindowsTree?: (child: ChildProcessWithoutNullStreams) => Promise<void>
   private exited?: Promise<void>
   private closing?: Promise<void>
   private ready = false
@@ -113,7 +114,9 @@ export class AcpSessionDriver {
     if (this.closing) throw new Error('ACP driver closed')
     if (this.child) throw new Error('ACP driver already started')
     const { command, args, env } = this.preset
-    const child = spawn(command, args ?? [], {
+    const group = processGroup(command, args ?? [])
+    this.stopWindowsTree = group.stop
+    const child = spawn(group.command, group.args, {
       env: { ...process.env, ...env }, shell: false, detached: process.platform !== 'win32', stdio: 'pipe',
     })
     this.child = child
@@ -232,8 +235,14 @@ export class AcpSessionDriver {
     this.pending?.reject(reason)
     const child = this.child
     this.closing = (async () => {
-      child?.stdin.end()
       if (!child) return
+      if (this.stopWindowsTree) {
+        await this.stopWindowsTree(child)
+        child.stdin.end()
+        await this.exited
+        return
+      }
+      child.stdin.end()
       signalGroup(child, 'SIGTERM')
       const timer = setTimeout(() => signalGroup(child, 'SIGKILL'), 250)
       try {
@@ -241,9 +250,12 @@ export class AcpSessionDriver {
       } finally {
         clearTimeout(timer)
         // A descendant may have closed its inherited pipes and outlived the leader.
-        if (process.platform !== 'win32') signalGroup(child, 'SIGKILL')
+        signalGroup(child, 'SIGKILL')
       }
     })()
+    // Transport events initiate shutdown without a caller. close() returns the
+    // original promise, including any process-tree cleanup error.
+    void this.closing.catch(error => this.pending?.reject(error))
     return this.closing
   }
 }

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { signalGroup } from './process-group.js'
+import { processGroup, signalGroup } from './process-group.js'
 
 interface RunOptions {
   command: string
@@ -29,12 +29,24 @@ export class PtyFallbackDriver {
     let aborted = signal?.aborted ?? false
     if (aborted) return { ok: false, exitCode: null, signal: null, timedOut, aborted, durationMs: 0, ...output, truncated }
 
-    const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, shell: false,
+    const group = processGroup(command, args)
+    const child = spawn(group.command, group.args, { cwd, env: { ...process.env, ...env }, shell: false,
       detached: process.platform !== 'win32', stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] })
     let failure: Error | undefined
     let killTimer: NodeJS.Timeout | undefined
+    let rejectCleanup: (error: unknown) => void
+    const closed = new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
+      rejectCleanup = reject
+      child.once('close', (code, name) => resolve([code, name]))
+    })
+    let treeKilled: Promise<void> | undefined
     const stop = () => {
-      if (killTimer) return
+      if (killTimer || treeKilled) return
+      if (group.stop) {
+        treeKilled = group.stop(child)
+        void treeKilled.catch(rejectCleanup)
+        return
+      }
       signalGroup(child, 'SIGTERM')
       killTimer = setTimeout(() => signalGroup(child, 'SIGKILL'), 250)
     }
@@ -55,8 +67,8 @@ export class PtyFallbackDriver {
     }
     child.stdin?.end(stdin)
     try {
-      const [exitCode, exitSignal] = await new Promise<[number | null, NodeJS.Signals | null]>(resolve =>
-        child.once('close', (code, name) => resolve([code, name])))
+      const [exitCode, exitSignal] = await closed
+      await treeKilled
       if (failure) throw failure
       return { ok: exitCode === 0 && !timedOut && !aborted, exitCode, signal: exitSignal,
         timedOut, aborted, durationMs: Date.now() - start, ...output, truncated }
@@ -64,7 +76,8 @@ export class PtyFallbackDriver {
       clearTimeout(timer)
       clearTimeout(killTimer)
       signal?.removeEventListener('abort', abort)
-      if (process.platform !== 'win32') signalGroup(child, 'SIGKILL')
+      if (group.stop) await group.stop(child)
+      else signalGroup(child, 'SIGKILL')
     }
   }
 }

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { compileRole, loadVault, materializeWorkspaceFiles, writeConfigSnapshot, type SecretProvider } from '@hitch/core-assets'
-import { AcpSessionDriver, evaluatePermission, selectPermissionOption, PtyFallbackDriver, WorktreeManager,
+import { AcpSessionDriver, evaluatePermission, selectPermissionOption, PtyFallbackDriver, resolvePtyFallbackPreset, WorktreeManager,
   type PromptHandlers } from '@hitch/core-drivers'
 import type { Role } from '@hitch/shared'
 import type { DaemonClient, Completion, Job } from './client.js'
@@ -106,7 +106,9 @@ export async function execute(config: WorkerConfig, job: Job, client: DaemonClie
         const parsed = z.looseObject({ sessionUpdate: z.string() }).safeParse(json)
         if (parsed.success) update(parsed.data)
       }
-      const res = await new PtyFallbackDriver().run({ command: role.runtime.cli_preset!, cwd, stdin: prompt,
+      const name = role.runtime.cli_preset!
+      const preset = resolvePtyFallbackPreset(name === 'codex' || name === 'antigravity' ? name : { command: name })
+      const res = await new PtyFallbackDriver().run({ ...preset, cwd, stdin: prompt,
         env: { HITCH_MCP_SERVERS: JSON.stringify(servers) }, signal, timeoutMs: remaining(), onOutput: out => {
           emit('driver_output', out)
           if (out.stream !== 'stdout') return
