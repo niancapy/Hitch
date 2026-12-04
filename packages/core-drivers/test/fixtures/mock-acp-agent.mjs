@@ -40,7 +40,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     if (text === 'invalid') writeSync(1, '{oops}\n')
     if (text === 'bad-envelope') send({ id, error: 'oops' })
-    if (text === 'eof') closeSync(1)
+    if (text === 'eof') {
+      if (process.platform === 'win32') process.stdout._handle.close()
+      else closeSync(1)
+    }
     if (text === 'hang') {
       process.on('SIGTERM', () => {})
       setInterval(() => {}, 10000)
