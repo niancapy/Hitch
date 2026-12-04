@@ -55,6 +55,13 @@ it('keeps versions and reports a failed mirror publication without committing th
   expect(readFileSync(join(dir, 'plan.md'), 'utf8')).toBe('second')
 })
 
+it.each(['nested/../mirror', 'mirror\0suffix'])('rejects unsafe worktree path %j before publishing', suffix => {
+  const task = board.tasks.create({ title: 'T', goal_md: '', created_by: 'owner', worktree_path: `${root}/${suffix}` })
+  expect(() => board.artifacts.write({ task_id: task.id, kind: 'plan', title: 'P', content_md: 'test', created_by_role: 'planner' }))
+    .toThrow('Unsafe artifact worktree path')
+  expect(board.artifacts.listByTask(task.id)).toEqual([])
+})
+
 it('restores mirrors after SQLite rejects COMMIT and permits the next write', () => {
   const task = board.tasks.create({ title: 'T', goal_md: '', created_by: 'owner', worktree_path: root })
   const data = { task_id: task.id, kind: 'plan' as const, title: 'P', content_md: 'one', created_by_role: 'planner' }
@@ -83,7 +90,7 @@ it('rejects pre-existing external symlinks at .hitch and .hitch/artifacts withou
 
   const wtHitch = join(root, 'wt-hitch')
   mkdirSync(wtHitch)
-  symlinkSync(external, join(wtHitch, '.hitch'))
+  symlinkSync(external, join(wtHitch, '.hitch'), 'junction')
   const hitchTask = board.tasks.create({ title: 'T1', goal_md: '', created_by: 'owner', worktree_path: wtHitch })
   expect(() => board.artifacts.write({
     task_id: hitchTask.id, kind: 'plan', title: 'P', content_md: 'blocked', created_by_role: 'planner',
@@ -94,7 +101,7 @@ it('rejects pre-existing external symlinks at .hitch and .hitch/artifacts withou
 
   const wtArtifacts = join(root, 'wt-artifacts')
   mkdirSync(join(wtArtifacts, '.hitch'), { recursive: true })
-  symlinkSync(external, join(wtArtifacts, '.hitch', 'artifacts'))
+  symlinkSync(external, join(wtArtifacts, '.hitch', 'artifacts'), 'junction')
   const artifactsTask = board.tasks.create({ title: 'T2', goal_md: '', created_by: 'owner', worktree_path: wtArtifacts })
   expect(() => board.artifacts.write({
     task_id: artifactsTask.id, kind: 'plan', title: 'P', content_md: 'blocked', created_by_role: 'planner',

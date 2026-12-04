@@ -1,5 +1,5 @@
-import { constants, closeSync, fstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
 import type { Vault } from '@hitch/core-assets'
 import { parse } from 'yaml'
 import { z } from 'zod'
@@ -42,23 +42,46 @@ export function validatePlaybook(value: unknown, vault?: Vault) {
 export function parsePlaybook(value: unknown) {
   return validatePlaybook(typeof value === 'string' ? parse(value) : value)
 }
+function checkPlaybookDirectory(path: string): void {
+  const parent = dirname(path)
+  if (parent !== path) checkPlaybookDirectory(parent)
+  if (!lstatSync(path).isDirectory() || relative(path, realpathSync.native(path)) !== '') {
+    throw new Error('Unsafe playbook directory')
+  }
+}
+
 export function loadPlaybooks(dir: string) {
+  if (dir.includes('\0') || dir.split(/[\\/]/).includes('..')) throw new Error('Unsafe playbook directory')
   const root = resolve(dir)
-  if (dir.split(/[\\/]/).includes('..') || realpathSync(root) !== root) throw new Error('Unsafe playbook directory')
+  const linux = process.platform === 'linux'
+  if (linux) {
+    if (realpathSync(root) !== root) throw new Error('Unsafe playbook directory')
+  } else {
+    checkPlaybookDirectory(root)
+  }
   const books = new Map<string, Playbook>()
-  const directory = openSync(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+  const directory = linux ? openSync(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW) : undefined
   try {
-    const bound = '/proc/self/fd/' + directory
-    if (realpathSync(bound) !== root) throw new Error('Unsafe playbook directory')
+    const bound = directory === undefined ? root : '/proc/self/fd/' + directory
+    if (directory !== undefined && realpathSync(bound) !== root) throw new Error('Unsafe playbook directory')
     for (const name of readdirSync(bound).filter(name => name.endsWith('.yaml')).sort()) {
-      const fd = openSync(join(bound, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      const file = join(bound, name)
+      // Without directory-relative open, recheck the parent and compare the opened file identity.
+      if (!linux) checkPlaybookDirectory(root)
+      const expected = linux ? undefined : lstatSync(file, { bigint: true })
+      if (expected && (!expected.isFile() || relative(file, realpathSync.native(file)) !== '')) {
+        throw new Error('Unsafe playbook file: ' + name)
+      }
+      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
       try {
-        if (!fstatSync(fd).isFile()) throw new Error('Expected playbook file: ' + name)
+        const opened = fstatSync(fd, { bigint: true })
+        if (!opened.isFile()) throw new Error('Expected playbook file: ' + name)
+        if (expected && (opened.dev !== expected.dev || opened.ino !== expected.ino)) throw new Error('Playbook changed: ' + name)
         const book = parsePlaybook(readFileSync(fd, 'utf8'))
         if (book.id + '.yaml' !== name) throw new Error('Playbook id mismatch: ' + name)
         books.set(book.id, book)
       } finally { closeSync(fd) }
     }
-  } finally { closeSync(directory) }
+  } finally { if (directory !== undefined) closeSync(directory) }
   return books
 }
