@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { accessSync, constants, statSync } from 'node:fs'
-import { join, win32 } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 import type { Artifact, Task } from '@hitch/shared'
@@ -57,8 +57,10 @@ cancel_step() {
 }
 trap cancel_step TERM
 if [[ $OSTYPE == msys || $OSTYPE == cygwin ]]; then
-  ( IFS= read -r _ >/dev/null 2>&1; kill -TERM $$ 2>/dev/null || true ) >/dev/null 2>&1 &
+  exec 3<&0
+  ( IFS= read -r _ <&3 >/dev/null 2>&1; kill -TERM $$ 2>/dev/null || true ) >/dev/null 2>&1 &
   watcher=$!
+  exec 3<&-
 fi
 step() {
   (( cancelled == 0 )) || return 124
@@ -122,7 +124,7 @@ export function resolveBash(
   if (platform !== 'win32') {
     for (const dir of pathEnv.split(':')) {
       if (!dir) continue
-      const candidate = join(dir, 'bash')
+      const candidate = posix.join(dir, 'bash')
       if (checkFile(candidate)) return candidate
     }
     throw new Error(`Cannot run hitch ${command}: bash was not found in PATH. Install bash and ensure it is available in PATH.`)

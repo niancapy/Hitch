@@ -95,7 +95,7 @@ afterEach(async () => {
   gitMock.wrapper = undefined
   cleanup()
   vi.unstubAllEnvs()
-  if (repo) rmSync(repo, { recursive: true, force: true })
+  if (repo) rmSync(repo, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   repo = worktree = undefined
   server.closeAllConnections()
   await new Promise<void>(resolve => server.close(() => resolve()))

@@ -35,9 +35,10 @@ beforeEach(async () => {
 afterEach(async () => {
   server.closeAllConnections()
   await new Promise<void>(resolve => server.close(() => resolve()))
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
 })
 const cli = (...args: string[]) => run(['--url', url, '--json', '--token', 'fixture', ...args], root)
 it.each([
@@ -240,17 +241,32 @@ it.each(['verification', 'merge'])('restores HEAD, index and working tree when p
   const marker = phase === 'merge' ? '.git/merging' : '.git/verifying'
   vi.useFakeTimers({ toFake: ['setTimeout'] })
   try {
-    const promotion = expect(cli('promote', 'feature')).rejects.toThrow('timed out')
-    const until = Date.now() + 10000
-    while (!existsSync(join(root, marker))) {
-      if (Date.now() >= until) throw new Error(phase + ' did not start')
-      await delay(10)
+    let earlyError: unknown
+    const runPromise = cli('promote', 'feature')
+    const settled = runPromise.then(
+      value => { earlyError = new Error('promote resolved unexpectedly: ' + String(value)) },
+      error => { earlyError = error },
+    )
+    const until = Date.now() + 8000
+    try {
+      while (!existsSync(join(root, marker))) {
+        if (earlyError !== undefined) throw earlyError
+        if (Date.now() >= until) throw new Error(phase + ' did not start')
+        await delay(10)
+      }
+    } catch (error) {
+      if (earlyError === undefined) {
+        vi.advanceTimersByTime(600000)
+        await settled
+      }
+      throw error
     }
     if (phase === 'merge') expect(existsSync(join(root, '.git/index.lock'))).toBe(true)
     else expect(git('rev-parse', 'HEAD')).not.toBe(base)
     expect(existsSync(join(root, '.gitattributes'))).toBe(true)
     vi.advanceTimersByTime(600000)
-    await promotion
+    await settled
+    await expect(runPromise).rejects.toThrow('timed out')
     expect(existsSync(join(root, '.gitattributes'))).toBe(false)
     expect(git('rev-parse', 'HEAD')).toBe(base)
     expect(git('status', '--porcelain')).toBe('')
@@ -261,7 +277,7 @@ it.each(['verification', 'merge'])('restores HEAD, index and working tree when p
       expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
     }
   } finally { vi.useRealTimers() }
-})
+}, 15000)
 
 it('keeps ask and chat connected across a human approval longer than 30 seconds', async () => {
   stream = res => { setTimeout(() => res.end(JSON.stringify({ text: 'Approved' })), 30500) }
