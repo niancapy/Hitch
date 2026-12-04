@@ -9,11 +9,29 @@ const required = ['roles/main.yaml', 'roles/coder.yaml', 'roles/reviewer.yaml', 
   'playbooks/feature-delivery.yaml', 'playbooks/quick-review.yaml']
 
 function executable(command: string) {
-  const paths = command.includes('/') ? [command] : (process.env.PATH ?? '').split(delimiter).map(dir => join(dir, command))
-  return paths.some(path => {
-    try { accessSync(path, constants.X_OK); return statSync(path).isFile() }
-    catch (error) {
-      if (['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) return false
+  if (!command.trim()) return false
+  const isWin = process.platform === 'win32'
+  const hasPath = command.includes('/') || (isWin && (command.includes('\\') || /^[a-zA-Z]:/.test(command)))
+  const basePaths = hasPath
+    ? [command]
+    : (process.env.PATH ?? process.env.Path ?? '')
+      .split(delimiter)
+      .map(dir => isWin ? dir.trim().replace(/^"(.*)"$/, '$1') : dir)
+      .filter(Boolean)
+      .map(dir => join(dir, command))
+  const exts = isWin
+    ? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').map(ext => ext.trim()).filter(Boolean)
+    : []
+  const hasKnownExt = isWin && exts.some(ext => command.toLowerCase().endsWith(ext.toLowerCase()))
+  const candidates = isWin && !hasKnownExt
+    ? basePaths.flatMap(base => exts.map(ext => base + ext))
+    : basePaths
+  return candidates.some(path => {
+    try {
+      if (!isWin) accessSync(path, constants.X_OK)
+      return statSync(path).isFile()
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) return false
       throw error
     }
   })

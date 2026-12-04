@@ -60,7 +60,7 @@ function TaskPreview({ detail, height }: PaneProps) {
   const summary = artifacts.filter(a => a.kind === 'diff_summary').sort((a, b) => b.version - a.version)[0]
   const fallback = summary?.content_md || '暂无 Diff'
   const preview = local === undefined ? '加载 Diff…' : local ?? fallback
-  const diff = (cwd ? preview : fallback).split('\n')
+  const diff = (cwd ? preview : fallback).split(/\r?\n/)
   const count = Math.min(5, Math.max(1, Math.floor((height - 6) / 3)))
   const diffLines = Math.max(1, Math.min(10, height - 4 - Math.min(count, runs.length) - Math.min(count, artifacts.length)))
   return <Box flexDirection="column">

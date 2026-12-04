@@ -5,10 +5,10 @@ import { createServer, type Server, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { run } from '../src/commands.js'
+import { resolveBash, run } from '../src/commands.js'
 import * as lifecycle from '../src/service.js'
 import { Client } from '../src/client.js'
 
@@ -35,9 +35,10 @@ beforeEach(async () => {
 afterEach(async () => {
   server.closeAllConnections()
   await new Promise<void>(resolve => server.close(() => resolve()))
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
 })
 const cli = (...args: string[]) => run(['--url', url, '--json', '--token', 'fixture', ...args], root)
 it.each([
@@ -106,14 +107,38 @@ it('reads local committed diffs and remote summaries', async () => {
   expect(console.log).toHaveBeenCalledWith(expect.stringContaining('+fixture'))
 })
 it('passes literal arguments and script exit status', async () => {
+  const eol = process.platform === 'win32' ? '\r\n' : '\n'
   mkdirSync(join(root, 'scripts'))
-  writeFileSync(join(root, 'scripts/promote.sh'), 'echo "$1"')
-  writeFileSync(join(root, 'scripts/rollback.sh'), 'exit 0')
+  writeFileSync(join(root, 'scripts/promote.sh'), 'echo "$1"' + eol)
+  writeFileSync(join(root, 'scripts/rollback.sh'), 'exit 0' + eol)
   await cli('promote', 'branch;echo other')
   expect(console.log).toHaveBeenCalledWith(JSON.stringify('branch;echo other\n'))
   expect(await cli('rollback')).toBe(0)
-  writeFileSync(join(root, 'scripts/rollback.sh'), 'echo refused >&2; exit 9')
+  writeFileSync(join(root, 'scripts/rollback.sh'), 'echo refused >&2; exit 9' + eol)
   await expect(cli('rollback')).rejects.toMatchObject({ exitCode: 9, message: 'refused' })
+})
+
+it('resolves usable bash across platforms and reports actionable diagnostics when missing', () => {
+  const posixFiles = new Set(['/usr/bin/bash'])
+  expect(resolveBash('promote', { PATH: '/empty:/usr/bin' }, 'linux', p => posixFiles.has(p))).toBe('/usr/bin/bash')
+  expect(() => resolveBash('promote', { PATH: '/empty' }, 'linux', p => posixFiles.has(p)))
+    .toThrow(/Cannot run hitch promote: bash was not found in PATH/)
+
+  const gitFiles = new Set([
+    'C:\\Windows\\System32\\bash.exe',
+    'C:\\Program Files\\Git\\cmd\\git.exe',
+    'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+  ])
+  expect(resolveBash('promote', { PATH: 'C:\\Windows\\System32;C:\\Program Files\\Git\\cmd' }, 'win32', p => gitFiles.has(p)))
+    .toBe('C:\\Program Files\\Git\\usr\\bin\\bash.exe')
+
+  const defaultFiles = new Set(['C:\\Program Files\\Git\\bin\\bash.exe'])
+  expect(resolveBash('rollback', { PATH: '', ProgramFiles: 'C:\\Program Files' }, 'win32', p => defaultFiles.has(p)))
+    .toBe('C:\\Program Files\\Git\\bin\\bash.exe')
+
+  const wslOnly = new Set(['C:\\Windows\\System32\\bash.exe'])
+  expect(() => resolveBash('promote', { PATH: 'C:\\Windows\\System32' }, 'win32', p => wslOnly.has(p)))
+    .toThrow(/WSL System32\\bash\.exe is not supported.*Git for Windows/)
 })
 it('starts, probes and stops a daemon using its recorded custom port', async () => {
   vi.stubEnv('HITCH_AUTH_TOKEN', 'fixture')
@@ -199,8 +224,10 @@ it.each(['verification', 'merge'])('restores HEAD, index and working tree when p
   const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', timeout: 5000, stdio: 'pipe' }).trim()
   mkdirSync(join(root, 'scripts'))
   copyFileSync(new URL('../../../scripts/promote.sh', import.meta.url), join(root, 'scripts/promote.sh'))
-  writeFileSync(join(root, 'pnpm'), '#!/bin/sh\necho "$$" > .git/verifying\nexec sleep 15\n', { mode: 0o755 })
-  vi.stubEnv('PATH', root + ':' + process.env.PATH)
+  const helper = join(root, 'verify-stall.cjs')
+  writeFileSync(helper, "require('node:fs').writeFileSync('.git/verifying', String(process.pid)); setTimeout(() => {}, 15000)\n")
+  writeFileSync(join(root, 'pnpm'), `#!/bin/sh\nexec "${process.execPath.replaceAll('\\', '/')}" "${helper.replaceAll('\\', '/')}"\n`, { mode: 0o755 })
+  vi.stubEnv('PATH', root + delimiter + (process.env.PATH ?? ''))
   git('init', '-b', 'main')
   git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid')
   writeFileSync(join(root, '.gitignore'), '.gitattributes\n')
@@ -214,17 +241,32 @@ it.each(['verification', 'merge'])('restores HEAD, index and working tree when p
   const marker = phase === 'merge' ? '.git/merging' : '.git/verifying'
   vi.useFakeTimers({ toFake: ['setTimeout'] })
   try {
-    const promotion = expect(cli('promote', 'feature')).rejects.toThrow('timed out')
-    const until = Date.now() + 3000
-    while (!existsSync(join(root, marker))) {
-      if (Date.now() >= until) throw new Error(phase + ' did not start')
-      await delay(10)
+    let earlyError: unknown
+    const runPromise = cli('promote', 'feature')
+    const settled = runPromise.then(
+      value => { earlyError = new Error('promote resolved unexpectedly: ' + String(value)) },
+      error => { earlyError = error },
+    )
+    const until = Date.now() + 8000
+    try {
+      while (!existsSync(join(root, marker))) {
+        if (earlyError !== undefined) throw earlyError
+        if (Date.now() >= until) throw new Error(phase + ' did not start')
+        await delay(10)
+      }
+    } catch (error) {
+      if (earlyError === undefined) {
+        vi.advanceTimersByTime(600000)
+        await settled
+      }
+      throw error
     }
     if (phase === 'merge') expect(existsSync(join(root, '.git/index.lock'))).toBe(true)
     else expect(git('rev-parse', 'HEAD')).not.toBe(base)
     expect(existsSync(join(root, '.gitattributes'))).toBe(true)
     vi.advanceTimersByTime(600000)
-    await promotion
+    await settled
+    await expect(runPromise).rejects.toThrow('timed out')
     expect(existsSync(join(root, '.gitattributes'))).toBe(false)
     expect(git('rev-parse', 'HEAD')).toBe(base)
     expect(git('status', '--porcelain')).toBe('')
@@ -235,7 +277,7 @@ it.each(['verification', 'merge'])('restores HEAD, index and working tree when p
       expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
     }
   } finally { vi.useRealTimers() }
-})
+}, 15000)
 
 it('keeps ask and chat connected across a human approval longer than 30 seconds', async () => {
   stream = res => { setTimeout(() => res.end(JSON.stringify({ text: 'Approved' })), 30500) }
@@ -269,6 +311,13 @@ it('serializes a replacement start behind a stop in progress', async () => {
   writeFileSync(join(root, 'packages/daemon/dist/cli.js'), `
     const fs = require('node:fs')
     const server = require('node:http').createServer((req, res) => {
+      if (process.platform === 'win32' && fs.existsSync('hold-stop')) {
+        fs.writeFileSync('stopping', '')
+        const timer = setInterval(() => {
+          if (fs.existsSync('release')) { clearInterval(timer); res.end(JSON.stringify({ pid: process.pid })) }
+        }, 10)
+        return
+      }
       res.end(JSON.stringify({ pid: process.pid }))
     }).listen(Number(process.env.HITCH_PORT), '127.0.0.1')
     process.once('SIGTERM', () => {
@@ -283,9 +332,14 @@ it('serializes a replacement start behind a stop in progress', async () => {
   await run(['daemon', 'start', '--port', port], root)
   try {
     const old = pid()
+    if (process.platform === 'win32') writeFileSync(join(root, 'hold-stop'), '')
     const stopping = run(['daemon', 'stop'], root)
     await vi.waitFor(() => expect(existsSync(join(root, 'stopping'))).toBe(true))
     const replacing = run(['daemon', 'start', '--port', port], root)
+    if (process.platform === 'win32') {
+      await delay(50)
+      rmSync(join(root, 'hold-stop'), { force: true })
+    }
     writeFileSync(join(root, 'release'), '')
     await Promise.all([stopping, replacing])
     expect(pid()).not.toBe(old)
@@ -347,12 +401,13 @@ it('reports local doctor checks and distinguishes optional warnings from require
   vi.stubEnv('HITCH_VAULT_DIR', 'fixtures')
   vi.stubEnv('HITCH_WEB_DIST_DIR', 'site')
   const first = join(root, 'first')
+  const wrapperName = process.platform === 'win32' ? 'wrapper.cmd' : 'wrapper'
   mkdirSync(first)
-  symlinkSync('wrapper', join(first, 'wrapper'))
-  vi.stubEnv('PATH', first + ':' + root)
+  symlinkSync(wrapperName, join(first, wrapperName))
+  vi.stubEnv('PATH', first + delimiter + root)
   vi.stubEnv('HITCH_ACP_CODEX_CMD', 'wrapper')
   vi.stubEnv('HITCH_PTY_ANTIGRAVITY_CMD', join(root, 'wrapper'))
-  writeFileSync(join(root, 'wrapper'), '', { mode: 0o700 })
+  writeFileSync(join(root, wrapperName), '', { mode: 0o700 })
   writeFileSync(join(root, 'gemini'), '', { mode: 0o600 })
   for (const dir of ['fixtures/roles', 'fixtures/playbooks', 'site']) mkdirSync(join(root, dir), { recursive: true })
   for (const file of ['roles/main.yaml', 'roles/coder.yaml', 'roles/reviewer.yaml', 'mcps.yaml',

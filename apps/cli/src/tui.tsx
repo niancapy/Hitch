@@ -146,7 +146,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
 
   const height = stdout.rows || 24, width = stdout.columns || 100
   const limit = Math.max(6, height - 10), wide = width >= 100
-  const history = chat.flatMap(line => line.text.split('\n').map(text => ({ who: line.who, text })))
+  const history = chat.flatMap(line => line.text.split(/\r?\n/).map(text => ({ who: line.who, text })))
   const total = tab === 0 ? history.length : tab === 3 ? stream.rows.length : nodes?.data?.length ?? 0
   const start = clamp(scroll ?? (tab === 4 ? 0 : total), total - limit)
   function page(next: number) {
