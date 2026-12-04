@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { open, realpath, stat } from 'node:fs/promises'
+import { open, realpath } from 'node:fs/promises'
 import type { ServerResponse } from 'node:http'
 import { extname, isAbsolute, join, relative, sep } from 'node:path'
 import { HttpError } from './remote-jobs.js'
@@ -18,16 +18,15 @@ function checkInside(root: string, target: string) {
 async function openFile(root: string, path: string) {
   const target = await realpath(join(root, path))
   checkInside(root, target)
+  if (process.platform !== 'linux') throw new HttpError(503, 'Static hosting requires Linux file descriptor verification')
   const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
-    if (process.platform === 'linux') checkInside(root, await realpath('/proc/self/fd/' + file.fd))
+    const bound = await realpath('/proc/self/fd/' + file.fd).catch((error: unknown) => {
+      if (missing(error)) throw new HttpError(503, 'Static file descriptor verification unavailable')
+      throw error
+    })
+    checkInside(root, bound)
     const opened = await file.stat()
-    if (process.platform !== 'linux') {
-      const current = await realpath(target)
-      checkInside(root, current)
-      const expected = await stat(current)
-      if (opened.dev !== expected.dev || opened.ino !== expected.ino) throw new HttpError(403, 'File changed')
-    }
     if (!opened.isFile()) throw new HttpError(404, 'Expected a regular file')
     return { file, size: opened.size }
   } catch (error) { await file.close(); throw error }

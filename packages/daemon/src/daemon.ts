@@ -205,7 +205,9 @@ export class HitchDaemon {
     return result
   }
   private async route(req: IncomingMessage, res: ServerResponse) {
-    const path = req.url!.split('?', 1)[0]!
+    // Strip the absolute-form authority without normalizing path segments before static validation.
+    const rawPath = req.url!.split('?', 1)[0]!
+    const path = rawPath.replace(/^https?:\/\/[^/]+/i, '') || '/'
     if (path !== '/health' && path !== '/api' && !path.startsWith('/api/')) {
       return serveWeb(this.config.webDistDir, path, req.method, res)
     }

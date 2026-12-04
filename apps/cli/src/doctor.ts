@@ -13,7 +13,7 @@ function executable(command: string) {
   return paths.some(path => {
     try { accessSync(path, constants.X_OK); return statSync(path).isFile() }
     catch (error) {
-      if (['ENOENT', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) return false
+      if (['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) return false
       throw error
     }
   })

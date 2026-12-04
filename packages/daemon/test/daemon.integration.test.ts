@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { cpSync, symlinkSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createServer, get as httpGet } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -619,5 +619,25 @@ it('serves the built web app on the daemon port and keeps API routing independen
   for (const [path, status] of [['/link/mcps.yaml', 403], ['/.private', 403], ['/a/..%2fplaceholder', 403],
     ['/a/%2e%2e%2fplaceholder', 403], ['/name%00', 403], ['/name%zz', 400]] as const) {
     expect((await fetch(url + path)).status, path).toBe(status)
+  }
+})
+
+it('accepts HTTP absolute-form targets while preserving raw static path segments', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  const dist = join(root, 'apps/web/dist')
+  mkdirSync(dist, { recursive: true })
+  writeFileSync(join(dist, 'index.html'), 'web home')
+  for (const [path, auth, status, content] of [
+    ['/health', false, 200, '"status":"ok"'], ['/api/tasks', false, 401, 'Bearer'],
+    ['/api/tasks', true, 200, '[]'], ['/tasks/123?view=overview', false, 200, 'web home'],
+    ['/tasks/../index.html', false, 403, 'Forbidden path'],
+  ] as const) {
+    const request = httpGet(url, { path: url + path, headers: auth ? headers : {} })
+    const [response] = await once(request, 'response') as [import('node:http').IncomingMessage]
+    let text = ''
+    for await (const chunk of response) text += chunk
+    expect(response.statusCode, path).toBe(status)
+    expect(text).toContain(content)
   }
 })

@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { run } from '../src/commands.js'
+import * as lifecycle from '../src/service.js'
 import { Client } from '../src/client.js'
 
 let root: string, url: string, server: Server
@@ -345,7 +346,10 @@ it('gets and switches the engine through hitch agent', async () => {
 it('reports local doctor checks and distinguishes optional warnings from required failures', async () => {
   vi.stubEnv('HITCH_VAULT_DIR', 'fixtures')
   vi.stubEnv('HITCH_WEB_DIST_DIR', 'site')
-  vi.stubEnv('PATH', root)
+  const first = join(root, 'first')
+  mkdirSync(first)
+  symlinkSync('wrapper', join(first, 'wrapper'))
+  vi.stubEnv('PATH', first + ':' + root)
   vi.stubEnv('HITCH_ACP_CODEX_CMD', 'wrapper')
   vi.stubEnv('HITCH_PTY_ANTIGRAVITY_CMD', join(root, 'wrapper'))
   writeFileSync(join(root, 'wrapper'), '', { mode: 0o700 })
@@ -381,4 +385,39 @@ it('reports local doctor checks and distinguishes optional warnings from require
   writeFileSync(join(root, 'fixtures/mcps.yaml'), ' ')
   expect(await run(offline, root)).toBe(1)
   expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[fail] vault/mcps.yaml:'))
+})
+
+it('uses the same default production port for daemon start and doctor', async () => {
+  vi.stubEnv('HITCH_MODE', 'prod')
+  vi.stubEnv('HITCH_PORT', undefined)
+  vi.stubEnv('HITCH_DAEMON_URL', undefined)
+  const start = vi.spyOn(lifecycle, 'service').mockResolvedValue({ status: 'started' })
+  await run(['daemon', 'start'], root)
+  expect(start.mock.calls[0]?.slice(2, 4)).toEqual(['prod', 7420])
+  const health = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'))
+  await run(['doctor'], root)
+  expect(String(health.mock.calls[0]?.[0])).toBe('http://127.0.0.1:7420/health')
+})
+
+it.each(['unauthorized vault', 'non-loopback URL', 'unhealthy daemon'])('reports %s as an optional warning', async scenario => {
+  cpSync(new URL('../../../vault', import.meta.url), join(root, 'vault'), { recursive: true, filter: path => !path.endsWith('/.git') })
+  stream = res => {
+    if (res.req.url === '/health') res.end(JSON.stringify({ status: scenario === 'unhealthy daemon' ? 'starting' : 'ok' }))
+    else res.writeHead(401).end('Unauthorized')
+  }
+  const target = scenario === 'non-loopback URL' ? 'http://daemon.invalid' : url
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+  if (scenario === 'non-loopback URL') fetchSpy.mockRejectedValue(new Error('Unexpected network request'))
+  expect(await run(['doctor', '--json', '--url', target], root)).toBe(0)
+  const { checks } = JSON.parse(vi.mocked(console.log).mock.lastCall![0])
+  if (scenario === 'unauthorized vault') {
+    expect(requests.map(r => r.path)).toEqual(['/health', '/api/vault/check'])
+    expect(checks).toContainEqual(expect.objectContaining({ name: 'daemon vault', status: 'warn', detail: expect.stringContaining('401') }))
+  } else {
+    const local = scenario === 'unhealthy daemon'
+    expect(fetchSpy).toHaveBeenCalledTimes(local ? 1 : 0)
+    expect(requests.map(r => r.path)).toEqual(local ? ['/health'] : [])
+    expect(checks).toContainEqual(expect.objectContaining({ name: 'daemon', status: 'warn',
+      detail: expect.stringContaining(local ? 'Unexpected health response' : 'loopback') }))
+  }
 })
