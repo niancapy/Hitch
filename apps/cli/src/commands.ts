@@ -33,6 +33,8 @@ set -o igncr 2>/dev/null || true
 cancelled=0
 active=
 active_winpid=
+active_step=
+step_seq=0
 watcher=
 cleanup_watcher() {
   if [[ -n $watcher ]]; then
@@ -44,6 +46,31 @@ cleanup_watcher() {
   fi
 }
 trap cleanup_watcher EXIT
+kill_step_orphans() {
+  local tag=$1 pass found p mpid entry matched w
+  [[ -n $tag ]] || return 0
+  for ((pass=0; pass<3; pass++)); do
+    found=0
+    for p in /proc/[0-9]*; do
+      mpid=\${p#/proc/}
+      [[ $mpid == "$$" || $mpid == "$watcher" ]] && continue
+      [[ -r $p/environ ]] || continue
+      matched=0
+      { while IFS= read -r -d '' entry; do
+          if [[ $entry == "HITCH_PROMOTE_STEP=$tag" ]]; then matched=1; break; fi
+        done < "$p/environ"; } 2>/dev/null || true
+      if (( matched )); then
+        found=1
+        if [[ -r $p/winpid ]]; then
+          w=$(cat "$p/winpid" 2>/dev/null || true)
+          if [[ -n $w ]]; then taskkill.exe /T /F /PID "$w" >/dev/null 2>&1 || true; fi
+        fi
+        kill -KILL "$mpid" 2>/dev/null || true
+      fi
+    done
+    (( found )) || break
+  done
+}
 cancel_step() {
   cancelled=1
   if [[ -n $active ]]; then
@@ -55,6 +82,7 @@ cancel_step() {
       if [[ -n $winpid ]]; then
         taskkill.exe /T /F /PID "$winpid" >/dev/null 2>&1 || true
       fi
+      kill_step_orphans "$active_step"
     fi
     kill -TERM -- "-$active" "$active" 2>/dev/null || true
     local tick
@@ -77,8 +105,10 @@ if [[ $OSTYPE == msys || $OSTYPE == cygwin ]]; then
 fi
 step() {
   (( cancelled == 0 )) || return 124
+  step_seq=$((step_seq + 1))
+  active_step="$$-\${step_seq}"
   set -m
-  command "$@" &
+  HITCH_PROMOTE_STEP="$active_step" command "$@" &
   active=$!
   set +m
   active_winpid=
@@ -90,6 +120,7 @@ step() {
   wait "$active" || rc=$?
   active=
   active_winpid=
+  active_step=
   (( cancelled == 0 )) || return 124
   return "$rc"
 }
