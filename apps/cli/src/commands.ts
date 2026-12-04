@@ -32,18 +32,31 @@ const promotionShell = `
 set -o igncr 2>/dev/null || true
 cancelled=0
 active=
+active_winpid=
 watcher=
 cleanup_watcher() {
-  if [[ -n $watcher ]]; then kill "$watcher" 2>/dev/null || true; fi
+  if [[ -n $watcher ]]; then
+    if [[ -r /proc/$watcher/winpid ]]; then
+      taskkill.exe /T /F /PID "$(cat "/proc/$watcher/winpid")" >/dev/null 2>&1 || true
+    fi
+    kill -KILL "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+  fi
 }
 trap cleanup_watcher EXIT
 cancel_step() {
   cancelled=1
   if [[ -n $active ]]; then
-    kill -TERM -- "-$active" "$active" 2>/dev/null || true
-    if [[ -r /proc/$active/winpid ]]; then
-      taskkill.exe /T /F /PID "$(cat "/proc/$active/winpid")" >/dev/null 2>&1 || true
+    if [[ $OSTYPE == msys || $OSTYPE == cygwin ]]; then
+      local winpid=$active_winpid
+      if [[ -z $winpid && -r /proc/$active/winpid ]]; then
+        winpid=$(cat "/proc/$active/winpid" 2>/dev/null || true)
+      fi
+      if [[ -n $winpid ]]; then
+        taskkill.exe /T /F /PID "$winpid" >/dev/null 2>&1 || true
+      fi
     fi
+    kill -TERM -- "-$active" "$active" 2>/dev/null || true
     local tick
     for ((tick=0; tick<20; tick++)); do
       kill -0 -- "-$active" 2>/dev/null || kill -0 -- "$active" 2>/dev/null || break
@@ -68,10 +81,15 @@ step() {
   command "$@" &
   active=$!
   set +m
+  active_winpid=
+  if [[ $OSTYPE == msys || $OSTYPE == cygwin ]] && [[ -r /proc/$active/winpid ]]; then
+    active_winpid=$(cat "/proc/$active/winpid" 2>/dev/null || true)
+  fi
   if (( cancelled )); then cancel_step; fi
   local rc=0
   wait "$active" || rc=$?
   active=
+  active_winpid=
   (( cancelled == 0 )) || return 124
   return "$rc"
 }
@@ -182,6 +200,7 @@ function execute(cmd: string, args: string[], cwd: string, timeout: number, prom
     child.once('close', (code, signal) => {
       clearTimeout(timer)
       clearTimeout(grace)
+      child.stdin?.destroy()
       if (code === 0 && !timedOut && size <= 32 * 1024 * 1024) return resolve(Buffer.concat(stdout).toString())
       terminate()
       const message = timedOut ? cmd + ' timed out' : size > 32 * 1024 * 1024 ? cmd + ' output limit exceeded' :
@@ -360,7 +379,7 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
       const bash = resolveBash('promote')
       const script = join(root, 'scripts/promote.sh')
       const bashScript = process.platform === 'win32' ? script.replaceAll('\\', '/') : script
-      const env = process.platform === 'win32' ? { ...process.env, MSYS_NO_PATHCONV: '1' } : undefined
+      const env = process.platform === 'win32' ? { ...process.env, MSYS_NO_PATHCONV: '1', MSYS2_ARG_CONV_EXCL: '*' } : undefined
       show(await execute(bash, ['-c', promotionShell, 'hitch-promote', bashScript, first], root, 600000, true, env))
       break
     }
@@ -370,7 +389,7 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
       if (process.platform === 'win32') {
         const bashScript = script.replaceAll('\\', '/')
         const args = ['-c', 'set -o igncr 2>/dev/null || true\nscript=$1\nshift\nsource "$script"', 'hitch-rollback', bashScript, ...positionals]
-        show(await execute(bash, args, root, 600000, false, { ...process.env, MSYS_NO_PATHCONV: '1' }))
+        show(await execute(bash, args, root, 600000, false, { ...process.env, MSYS_NO_PATHCONV: '1', MSYS2_ARG_CONV_EXCL: '*' }))
       } else {
         show(await execute(bash, [script, ...positionals], root, 600000))
       }
