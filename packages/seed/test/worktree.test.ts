@@ -39,7 +39,7 @@ it('isolates simultaneous worktrees and removes only the requested branches', as
     expect(await git(['branch', '--show-current'], tree.worktreePath)).toBe(tree.branch)
   }
   await writeFile(join(a.worktreePath, 'tracked'), 'edited')
-  expect(await readFile(join(b.worktreePath, 'tracked'), 'utf8')).toBe('base\n')
+  expect((await readFile(join(b.worktreePath, 'tracked'), 'utf8')).replace(/\r\n/g, '\n')).toBe('base\n')
   await git(['restore', '--', 'tracked'], a.worktreePath)
   await manager.removeWorktree(repoRoot, a.taskId)
   await manager.removeWorktree(repoRoot, b.taskId, { deleteBranch: true })
@@ -81,7 +81,9 @@ it.each(['nonzero exit', 'timeout'])('terminates same-group descendants on %s', 
   const { worktreePath } = await create('cleanup')
   const timeout = failure === 'timeout'
   const script = `const { spawn } = require('node:child_process')
-    const child = spawn(process.execPath, ['-e', "setTimeout(() => require('node:fs').writeFileSync('leak', 'alive'), 900)"], { stdio: 'ignore' })
+    const child = spawn(process.execPath, ['-e', "setTimeout(() => require('node:fs').writeFileSync('leak', 'alive'), 900)"], {
+      detached: process.platform === 'win32', windowsHide: true, stdio: 'ignore',
+    })
     child.unref()
     console.log(process.pid, child.pid)
     ${timeout ? 'setInterval(() => {}, 1000)' : 'process.exitCode = 7'}`
@@ -90,7 +92,7 @@ it.each(['nonzero exit', 'timeout'])('terminates same-group descendants on %s', 
   })
   expect(result).toMatchObject({ ok: false, exitCode: timeout ? null : 7 })
   if (timeout) expect(result.output).toContain('timed out')
-  const pids = result.output.trimStart().split('\n', 1).flatMap(line => line.split(' ').map(Number))
+  const pids = result.output.trimStart().split(/\r?\n/, 1).flatMap(line => line.split(' ').map(Number))
   expect(pids).toHaveLength(2)
   await new Promise(resolve => setTimeout(resolve, 1100))
   await expect(access(join(worktreePath, 'leak'))).rejects.toMatchObject({ code: 'ENOENT' })

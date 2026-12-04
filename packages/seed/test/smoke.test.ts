@@ -120,8 +120,7 @@ it.each(['timeout', 'allow A and reject B'])('routes overlapping ACP requests an
   })
   try {
     const launcher = join(root, 'mock-cli.mjs')
-    await writeFile(launcher, `#!/usr/bin/env node
-import assert from 'node:assert/strict'
+    await writeFile(launcher, `import assert from 'node:assert/strict'
 import { createInterface } from 'node:readline'
 const encode = frame => JSON.stringify({ jsonrpc: '2.0', ...frame })
 const send = frame => console.log(encode(frame))
@@ -143,9 +142,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (id === 'B') send({ id: promptId, result: { stopReason: 'end_turn' } })
   }
 }
-`, { mode: 0o755 })
-    vi.spyOn(ACP_PRESETS.codex, 'command', 'get').mockReturnValue(launcher)
-    vi.stubEnv('HITCH_DEFAULT_ACP_PRESET', 'codex')
+`)
+    vi.spyOn(ACP_PRESETS, 'dsh', 'get').mockReturnValue({ command: process.execPath, args: [launcher] })
+    vi.stubEnv('HITCH_DEFAULT_ACP_PRESET', 'dsh')
     vi.stubEnv('HITCH_MODEL_BASE_URL', 'http://localhost.invalid')
     vi.stubEnv('HITCH_MODEL_API_KEY', 'offline')
     vi.stubEnv('HITCH_MODEL_ID', 'offline')

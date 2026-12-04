@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
+import { processGroup, signalGroup } from './process-group.js'
 
 function worktreeLocation(repoRoot: string, taskId: string) {
   if (typeof taskId !== 'string' || !taskId || /[^a-zA-Z0-9_-]/.test(taskId)) {
@@ -11,22 +12,31 @@ function worktreeLocation(repoRoot: string, taskId: string) {
 function run(command: string, args: string[], cwd: string, timeoutMs: number,
   stdout: (chunk: string) => void, stderr: (chunk: string) => void, expectedCode = 0) {
   return new Promise<{ exitCode: number | null, error?: string }>((done, reject) => {
-    const child = spawn(command, args, { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const group = processGroup(command, args)
+    const child = spawn(group.command, group.args, {
+      cwd, detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    })
     child.stdout.setEncoding('utf8').on('data', stdout)
     child.stderr.setEncoding('utf8').on('data', stderr)
     let error: string | undefined
+    let timedOut = false
     child.once('error', cause => { error = cause.message })
+    let treeKilled: Promise<void> | undefined
     const killGroup = () => {
       // The leader may have exited while a descendant still holds the output pipes.
-      if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, 'SIGKILL')
-        } catch (cause) {
-          if ((cause as NodeJS.ErrnoException).code !== 'ESRCH') reject(cause)
-        }
+      if (group.stop) {
+        treeKilled = group.stop(child)
+        void treeKilled.catch(reject)
+        return
+      }
+      try {
+        signalGroup(child, 'SIGKILL')
+      } catch (cause) {
+        reject(cause)
       }
     }
     const timer = setTimeout(() => {
+      timedOut = true
       error = command + ' timed out after ' + timeoutMs + 'ms'
       killGroup()
     }, timeoutMs)
@@ -35,7 +45,15 @@ function run(command: string, args: string[], cwd: string, timeoutMs: number,
     })
     child.once('close', (exitCode, signal) => {
       clearTimeout(timer)
-      done({ exitCode, error: error ?? (signal ? command + ' terminated by ' + signal : undefined) })
+      const finish = async () => {
+        if (group.stop) await group.stop(child)
+        await treeKilled
+        done({
+          exitCode: timedOut ? null : exitCode,
+          error: error ?? (signal ? command + ' terminated by ' + signal : undefined),
+        })
+      }
+      void finish().catch(reject)
     })
   })
 }
@@ -88,7 +106,12 @@ export class WorktreeManager {
     const start = Date.now()
     let output = ''
     const append = (chunk: string) => { output = (output + chunk).slice(-4000) }
-    const { exitCode, error } = await run(command, args, worktreePath, timeoutMs, append, append)
+    // Windows package-manager installs commonly expose pnpm.cmd. Only this fixed
+    // invocation goes through cmd.exe; caller-supplied arguments stay literal.
+    const defaultVerify = process.platform === 'win32' && command === 'pnpm' && args.length === 1 && args[0] === 'verify'
+    const runCommand = defaultVerify ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe') : command
+    const runArgs = defaultVerify ? ['/d', '/c', 'pnpm verify'] : args
+    const { exitCode, error } = await run(runCommand, runArgs, worktreePath, timeoutMs, append, append)
     if (error) append('\n' + error)
     return { ok: !error && exitCode === 0, exitCode, durationMs: Date.now() - start, output }
   }

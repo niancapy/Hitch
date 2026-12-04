@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
+import { processGroup, signalGroup } from './process-group.js'
 
 const presetSchema = z.object({
   command: z.string().min(1),
@@ -52,6 +53,7 @@ interface Pending {
 export class AcpSessionDriver {
   private readonly preset: AcpPreset
   private child?: ChildProcessWithoutNullStreams
+  private stopWindowsTree?: (child: ChildProcessWithoutNullStreams) => Promise<void>
   private exited?: Promise<void>
   private closing?: Promise<void>
   private ready = false
@@ -67,8 +69,10 @@ export class AcpSessionDriver {
     if (this.closing) throw new Error('ACP driver closed')
     if (this.child) throw new Error('ACP driver already started')
     const { command, args, env } = this.preset
-    const child = spawn(command, args ?? [], {
-      env: { ...process.env, ...env }, detached: process.platform !== 'win32', stdio: 'pipe',
+    const group = processGroup(command, args ?? [])
+    this.stopWindowsTree = group.stop
+    const child = spawn(group.command, group.args, {
+      env: { ...process.env, ...env }, detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
     })
     this.child = child
     const fail = (error: Error) => { void this.shutdown(error) }
@@ -181,25 +185,23 @@ export class AcpSessionDriver {
     if (this.closing) return this.closing
     this.pending?.reject(reason)
     const child = this.child
-    const signal = (name: NodeJS.Signals) => {
-      if (!child?.pid) return
-      if (process.platform === 'win32') { child.kill(name); return }
-      try {
-        process.kill(-child.pid, name)
-      } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error
-      }
-    }
     this.closing = (async () => {
-      child?.stdin.end()
-      signal('SIGTERM')
-      const timer = setTimeout(() => signal('SIGKILL'), 250)
+      if (!child) return
+      if (this.stopWindowsTree) {
+        await this.stopWindowsTree(child)
+        child.stdin.end()
+        await this.exited
+        return
+      }
+      child.stdin.end()
+      signalGroup(child, 'SIGTERM')
+      const timer = setTimeout(() => signalGroup(child, 'SIGKILL'), 250)
       try {
         await this.exited
       } finally {
         clearTimeout(timer)
         // A descendant may have closed its inherited pipes and outlived the leader.
-        if (process.platform !== 'win32') signal('SIGKILL')
+        signalGroup(child, 'SIGKILL')
       }
     })()
     return this.closing
