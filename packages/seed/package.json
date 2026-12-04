@@ -18,7 +18,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsup src/worktree.ts src/acp-driver.ts src/tools.ts src/main.ts --format esm --dts --clean",
+    "build": "tsup src/worktree.ts src/acp-driver.ts src/tools.ts src/main.ts --format esm --dts --clean && node windows/build.mjs",
     "test": "vitest run --root ."
   },
   "dependencies": {

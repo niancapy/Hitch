@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve, sep, win32 } from 'node:path'
+import { dirname, join, normalize, resolve, sep, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import type { AgentTool, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core'
 import { z } from 'zod'
@@ -11,6 +11,10 @@ const git = promisify(execFile)
 const task = z.object({ taskId: z.string().regex(/^[a-zA-Z0-9_-]+$/) })
 const memory = z.object({ path: z.string().min(1) })
 const protectedFiles = new Set(['AGENTS.md', 'CLAUDE.md', 'scripts/promote.sh', 'scripts/rollback.sh'])
+const samePath = (left: string, right: string) =>
+  process.platform === 'win32'
+    ? normalize(left).toLowerCase() === normalize(right).toLowerCase()
+    : normalize(left) === normalize(right)
 
 export function missing(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT'
@@ -64,13 +68,17 @@ export function createTools(options: {
   const manager = new WorktreeManager()
   async function locate(taskId: string, create = false) {
     const worktreePath = resolve(repoRoot, '.runtime/worktrees', taskId)
+    const expectedRealPath = resolve(await realpath(repoRoot), '.runtime/worktrees', taskId)
     const branch = 'hitch-dev/' + taskId
     const { stdout } = await git('git', ['worktree', 'list', '--porcelain', '-z'], { cwd: repoRoot, timeout: 30000 })
     const registered = stdout.split('\0\0').some(entry => {
       const fields = entry.split('\0')
-      return fields.includes('worktree ' + worktreePath) && fields.includes('branch refs/heads/' + branch)
+      const entryPath = fields.find(field => field.startsWith('worktree '))?.slice('worktree '.length)
+      return entryPath !== undefined
+        && (samePath(entryPath, worktreePath) || samePath(entryPath, expectedRealPath))
+        && fields.includes('branch refs/heads/' + branch)
     })
-    if (registered && await realpath(worktreePath) === worktreePath) return { taskId, worktreePath, branch }
+    if (registered && samePath(await realpath(worktreePath), expectedRealPath)) return { taskId, worktreePath, branch }
     if (create) return manager.createWorktree({ repoRoot, taskId })
     throw new Error('Missing task worktree: ' + taskId)
   }
