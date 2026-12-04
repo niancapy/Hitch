@@ -36,13 +36,22 @@ it('returns an RPC error when the permission handler throws', async () => {
     .rejects.toThrow('decision failed')
 })
 
-it.each([['crash', /17.*mock diagnostic/s], ['invalid', /JSON/i], ['bad-envelope', /invalid/i], ['eof', /stdout/i]] as const)(
+it.each([['crash', /17.*mock diagnostic/s], ['invalid', /JSON/i], ['bad-envelope', /invalid/i]] as const)(
   'rejects the pending prompt on %s and reaps the child', async (mode, message) => {
     const pid = await session()
     await expect(acp.prompt(mode)).rejects.toThrow(message)
     await acp.close()
     expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
   })
+
+// Windows does not deliver parent stdout EOF when a live child closes its own stdout handle;
+// crash, protocol errors, timeout/abort/close and exited-launcher cover Windows ACP cleanup.
+it.skipIf(process.platform === 'win32')('rejects the pending prompt on eof and reaps the child', async () => {
+  const pid = await session()
+  await expect(acp.prompt('eof')).rejects.toThrow(/stdout/i)
+  await acp.close()
+  expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+})
 
 it.each(['timeout', 'abort', 'close'])('clears timers, listeners and a TERM-resistant agent on %s', async mode => {
   const pid = await session()

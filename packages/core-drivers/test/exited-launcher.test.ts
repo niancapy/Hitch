@@ -53,9 +53,10 @@ it('closes ACP after its launcher exits with a descendant holding both pipes', a
   try {
     await acp.start()
     await acp.createSession({ cwd })
-    await expect(acp.prompt('exit')).rejects.toThrow(/ACP exited \(0\)/)
     const { root, child } = await pids()
-    gone(root)
+    process.kill(child, 0)
+    await expect(acp.prompt('exit')).rejects.toThrow(/ACP exited \(0\)/)
+    await vi.waitFor(() => gone(root))
     await acp.close()
     await vi.waitFor(() => gone(child))
   } finally { await acp.close() }
