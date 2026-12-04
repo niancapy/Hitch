@@ -10,7 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai'
 import { loadVault } from '@hitch/core-assets'
 import { createBlackboard } from '@hitch/core-blackboard'
-import { AcpSessionDriver } from '@hitch/core-drivers'
+import { AcpSessionDriver, WorktreeManager } from '@hitch/core-drivers'
 import { daemonFromEnvironment } from '../src/from-environment.js'
 import { createDaemon, DaemonConfigSchema, type HitchDaemon } from '../src/index.js'
 
@@ -546,7 +546,12 @@ it.each([
   writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { verify: 'node --check implementation.js' } }))
   git('add', 'package.json')
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixture')
+  const manager = new WorktreeManager()
   daemon = createDaemon({ config: config(), secretProvider: { get: () => undefined },
+    worktreeManager: {
+      createWorktree: manager.createWorktree.bind(manager),
+      runVerify: (cwd, opts) => manager.runVerify(cwd, { ...opts, command: process.execPath, args: ['--run', 'verify'] }),
+    },
     driverFactory: () => new AcpSessionDriver({ command: process.execPath,
       args: [fileURLToPath(new URL('../../core-orchestrator/test/mock-acp.mjs', import.meta.url))],
       env: { HITCH_TEST_MODE: decision === 'approved' ? 'revise_once' : 'normal' } }) })
@@ -568,7 +573,7 @@ it.each([
   }
   const result = await vi.waitFor(async () => {
     const result = await detail()
-    expect(result.task.status).toBe(stages.at(-1))
+    expect(result.task.status, JSON.stringify(result.runs)).toBe(stages.at(-1))
     return result
   }, { timeout: 10000 })
   const events: { event_type: string; payload_json: string }[] = await (await get('/api/events?taskId=' + taskId)).json()
