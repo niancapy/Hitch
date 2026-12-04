@@ -395,4 +395,7 @@ export class HitchDaemon {
     finally { try { await this.mcp?.close() } finally { this.board.close() } }
   }
 }
-export function createDaemon(options: DaemonOptions) { return new HitchDaemon(options) }
+export function createDaemon(options: DaemonOptions) {
+  try { return new HitchDaemon(options) }
+  catch (error) { options.board?.close(); throw error }
+}

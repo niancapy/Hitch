@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, symlinkSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, symlinkSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, get as httpGet } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai'
@@ -19,9 +19,9 @@ const headers = { Authorization: 'Bearer offline-fixture' }
 const get = (path: string) => fetch(url + path, { headers })
 const post = (path: string, input: unknown) => fetch(url + path, { headers, method: 'POST', body: JSON.stringify(input) })
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'hitch-daemon-'))
+  root = mkdtempSync(join(realpathSync.native(tmpdir()), 'hitch-daemon-'))
   vaultDir = join(root, 'vault')
-  cpSync(fileURLToPath(new URL('../../../vault/', import.meta.url)), vaultDir, { recursive: true, filter: p => !p.endsWith('/.git') })
+  cpSync(fileURLToPath(new URL('../../../vault/', import.meta.url)), vaultDir, { recursive: true, filter: p => basename(p) !== '.git' })
 })
 function writePlaybook() {
   mkdirSync(join(vaultDir, 'playbooks'), { recursive: true })
@@ -37,7 +37,10 @@ const config = () => ({ repoRoot: root, vaultDir, port: 0, authToken: 'offline-f
 
 it('serves health with the stock vault on an ephemeral port', async () => {
   const paths = { repoRoot: root, vaultDir }
-  expect(() => createDaemon({ config: { ...paths, playbooksDir: join(vaultDir, 'missing') } })).toThrow(/ENOENT/)
+  const board = createBlackboard(join(root, 'injected.sqlite'))
+  const close = vi.spyOn(board, 'close')
+  expect(() => createDaemon({ board, config: { ...paths, playbooksDir: join(vaultDir, 'missing') } })).toThrow(/ENOENT/)
+  expect(close).toHaveBeenCalledOnce()
   daemon = createDaemon({ config: { ...paths, port: 0 } })
   url = (await daemon.start()).url
   expect(await (await get('/health')).json()).toMatchObject({ status: 'ok' })
@@ -493,7 +496,7 @@ it('does not leak host provider credentials after hot-switching Pi to a new endp
 })
 
 it('uses daemon repoRoot as ACP session cwd even when vaultDir is separate', async () => {
-  const separateVault = mkdtempSync(join(tmpdir(), 'hitch-separate-vault-'))
+  const separateVault = mkdtempSync(join(realpathSync.native(tmpdir()), 'hitch-separate-vault-'))
   const mockAcp = join(root, 'cwd-acp.cjs')
   writeFileSync(mockAcp, `const send = frame => console.log(JSON.stringify({jsonrpc:'2.0',...frame}))
 let cwd = ''
@@ -615,7 +618,7 @@ it('serves the built web app on the daemon port and keeps API routing independen
     expect(unknown.status).toBe(404)
     expect(await unknown.json()).toHaveProperty('error')
   }
-  symlinkSync(vaultDir, join(dir, 'link'))
+  symlinkSync(vaultDir, join(dir, 'link'), 'junction')
   for (const [path, status] of [['/link/mcps.yaml', 403], ['/.private', 403], ['/a/..%2fplaceholder', 403],
     ['/a/%2e%2e%2fplaceholder', 403], ['/name%00', 403], ['/name%zz', 400]] as const) {
     expect((await fetch(url + path)).status, path).toBe(status)

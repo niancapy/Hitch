@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import ts from 'typescript'
 import { readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { memory, root } from './fixture.js'
@@ -29,22 +30,27 @@ it('validates relative names before file operations', () => {
     expect(() => memory.list(path)).toThrow('Invalid memory path')
   }
 })
-it('rejects external and dangling links and preserves internal links', () => {
+it('enforces platform link rules for external, dangling and internal links', () => {
   memory.write('note', 'one')
   const dir = join(root, 'memory')
-  symlinkSync(root, join(dir, 'external'))
-  symlinkSync('missing', join(dir, 'dangling'))
-  symlinkSync('note', join(dir, 'alias'))
-  expect(memory.read('alias')).toBe('one')
+  symlinkSync(root, join(dir, 'external'), 'junction')
+  symlinkSync(join(dir, 'missing'), join(dir, 'dangling'), 'junction')
+  if (process.platform === 'linux') {
+    symlinkSync('note', join(dir, 'alias'))
+    expect(memory.read('alias')).toBe('one')
+  } else {
+    symlinkSync(dir, join(dir, 'alias'), 'junction')
+    expect(() => memory.read('alias/note')).toThrow(/memory/i)
+  }
   for (const path of ['external/board.sqlite', 'dangling']) {
     expect(() => memory.loadContext([path])).toThrow(/memory/i)
     expect(() => memory.write(path, 'changed')).toThrow(/memory/i)
     expect(() => memory.append(path, 'changed')).toThrow(/memory/i)
   }
-  expect(memory.list()).toEqual(['alias', 'note'])
+  expect(memory.list()).toEqual(process.platform === 'linux' ? ['alias', 'note'] : ['note'])
 })
 it('rejects a linked memory root even for a missing context file', () => {
-  symlinkSync(root, join(root, 'memory'))
+  symlinkSync(root, join(root, 'memory'), 'junction')
   expect(() => memory.loadContext()).toThrow('Linked memory root')
   expect(() => memory.append('note', 'x')).toThrow('Linked memory root')
 })
@@ -61,7 +67,8 @@ function appendWorker() {
   return file
 }
 const run = promisify(execFile)
-it('preserves the original bytes on a short write and permits a clean retry', async () => {
+// RLIMIT_FSIZE and SIGXFSZ require a POSIX kernel.
+it.skipIf(process.platform === 'win32')('preserves the original bytes on a short write and permits a clean retry', async () => {
   memory.write('note', 'base')
   const entry = 'x'.repeat(8192)
   await expect(run('bash', ['-c', 'ulimit -f 4 && trap "" XFSZ && exec "$@"', 'append',
@@ -92,10 +99,12 @@ it('recovers a crashed publisher and discards its unpublished append', async () 
     fs.renameSync = () => process.exit(86)
     syncBuiltinESMExports()
   `)
-  await expect(run(process.execPath, ['--import', hook, worker, root, 'lost', '1'], { timeout: 5000 }))
+  await expect(run(process.execPath, ['--import', pathToFileURL(hook).href, worker, root, 'lost', '1'], { timeout: 5000 }))
     .rejects.toMatchObject({ code: 86 })
   expect(memory.read('note')).toBe('base')
   await run(process.execPath, [worker, root, 'recovered', '1'], { timeout: 5000 })
   expect(memory.read('note')).toBe('baserecovered')
+  expect(memory.list()).toEqual(['note'])
+  if (process.platform !== 'linux') expect(readdirSync(join(root, '.hitch-memory'))).toEqual(['writer.sqlite'])
   expect(readdirSync(join(root, 'memory'))).toEqual(['note'])
 })
