@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { signalGroup } from './process-group.js'
+import { killWindowsTree, signalGroup } from './process-group.js'
 
 interface RunOptions {
   command: string
@@ -33,8 +33,19 @@ export class PtyFallbackDriver {
       detached: process.platform !== 'win32', stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] })
     let failure: Error | undefined
     let killTimer: NodeJS.Timeout | undefined
+    let rejectCleanup: (error: unknown) => void
+    const closed = new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
+      rejectCleanup = reject
+      child.once('close', (code, name) => resolve([code, name]))
+    })
+    let treeKilled: Promise<void> | undefined
     const stop = () => {
-      if (killTimer) return
+      if (killTimer || treeKilled) return
+      if (process.platform === 'win32') {
+        treeKilled = killWindowsTree(child)
+        void treeKilled.catch(rejectCleanup)
+        return
+      }
       signalGroup(child, 'SIGTERM')
       killTimer = setTimeout(() => signalGroup(child, 'SIGKILL'), 250)
     }
@@ -55,8 +66,8 @@ export class PtyFallbackDriver {
     }
     child.stdin?.end(stdin)
     try {
-      const [exitCode, exitSignal] = await new Promise<[number | null, NodeJS.Signals | null]>(resolve =>
-        child.once('close', (code, name) => resolve([code, name])))
+      const [exitCode, exitSignal] = await closed
+      await treeKilled
       if (failure) throw failure
       return { ok: exitCode === 0 && !timedOut && !aborted, exitCode, signal: exitSignal,
         timedOut, aborted, durationMs: Date.now() - start, ...output, truncated }

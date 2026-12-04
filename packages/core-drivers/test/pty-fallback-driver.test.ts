@@ -16,16 +16,17 @@ it('streams both pipes, closes stdin and reports bounded output and exit status'
 
 it.each(['timeout', 'abort'])('reaps TERM-resistant descendants on %s', async mode => {
   const controller = new AbortController()
-  let lines = 0
+  let output = ''
   const args = ['-e', `process.on('SIGTERM', () => {});
     const child = require('node:child_process').spawn(process.execPath, ['-e',
       "process.on('SIGTERM', () => {}); console.log(process.pid); setInterval(() => {}, 1000)"], {stdio:'inherit'});
     console.log(process.pid)`]
   const result = await driver.run({ ...base, args, signal: controller.signal,
     timeoutMs: mode === 'timeout' ? 700 : 5000, onOutput({ chunk }) {
-      if (mode === 'abort' && chunk.trim() && ++lines === 2) controller.abort()
+      output += chunk
+      if (mode === 'abort' && output.split('\n').length === 3) controller.abort()
     } })
-  expect(result).toMatchObject({ timedOut: mode === 'timeout', aborted: mode === 'abort', signal: 'SIGKILL' })
+  expect(result).toMatchObject({ timedOut: mode === 'timeout', aborted: mode === 'abort', ...(process.platform === 'win32' ? { signal: null, exitCode: 1 } : { signal: 'SIGKILL' }) })
   const pids = result.stdout.trim().split(/\s+/).map(Number)
   expect(pids).toHaveLength(2)
   for (const pid of pids) await expect.poll(() => {

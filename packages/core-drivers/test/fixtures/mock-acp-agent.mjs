@@ -1,7 +1,8 @@
+import { closeSync, writeSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { createInterface } from 'node:readline'
 
-const send = fields => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...fields }) + '\n')
+const send = fields => writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...fields }) + '\n')
 const sessionId = String(process.pid)
 let promptId
 let initialized = false
@@ -37,9 +38,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ id, result: { stopReason: 'end_turn' } })
       continue
     }
-    if (text === 'invalid') process.stdout.write('{oops}\n')
+    if (text === 'invalid') writeSync(1, '{oops}\n')
     if (text === 'bad-envelope') send({ id, error: 'oops' })
-    if (text === 'eof') process.stdout.end()
+    if (text === 'eof') closeSync(1)
     if (text === 'hang') {
       process.on('SIGTERM', () => {})
       setInterval(() => {}, 10000)
@@ -48,9 +49,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     const update = { sessionUpdate: 'agent_message_chunk', _meta: { sequence: 1 }, content: { type: 'text', text: '你好' } }
     const frame = Buffer.from(JSON.stringify({ jsonrpc, method: 'session/update', params: { sessionId, update } }) + '\n')
     const split = frame.indexOf('你') + 1
-    process.stdout.write(frame.subarray(0, split))
+    writeSync(1, frame.subarray(0, split))
     await new Promise(resolve => setTimeout(resolve, 5))
-    process.stdout.write(frame.subarray(split))
+    writeSync(1, frame.subarray(split))
     if (text === 'hang') continue
     send({ id: 'permission', method: 'session/request_permission', params: { sessionId,
       toolCall: { toolCallId: 'tool' }, options: [

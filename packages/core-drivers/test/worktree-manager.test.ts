@@ -16,6 +16,7 @@ const create = (taskId: string) => manager.createWorktree({ repoRoot, taskId })
 beforeEach(async () => {
   repoRoot = await mkdtemp(join(tmpdir(), 'hitch-drivers-'))
   await git(['init', '-b', 'main'])
+  await git(['config', 'core.autocrlf', 'false'])
   await writeFile(join(repoRoot, 'tracked'), 'base\n')
   await git(['add', '--', 'tracked'])
   await git(['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
