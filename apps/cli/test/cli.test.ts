@@ -400,7 +400,11 @@ it('uses the same default production port for daemon start and doctor', async ()
 })
 
 it.each(['unauthorized vault', 'non-loopback URL', 'unhealthy daemon'])('reports %s as an optional warning', async scenario => {
-  cpSync(new URL('../../../vault', import.meta.url), join(root, 'vault'), { recursive: true, filter: path => !path.endsWith('/.git') })
+  const vault = join(root, 'vault')
+  vi.stubEnv('HITCH_VAULT_DIR', vault)
+  vi.stubEnv('HITCH_WEB_DIST_DIR', join(root, 'web'))
+  vi.stubEnv('HITCH_AUTH_TOKEN', 'doctor-fixture')
+  cpSync(new URL('../../../vault', import.meta.url), vault, { recursive: true, filter: path => !path.endsWith('/.git') })
   stream = res => {
     if (res.req.url === '/health') res.end(JSON.stringify({ status: scenario === 'unhealthy daemon' ? 'starting' : 'ok' }))
     else res.writeHead(401).end('Unauthorized')
@@ -410,6 +414,7 @@ it.each(['unauthorized vault', 'non-loopback URL', 'unhealthy daemon'])('reports
   if (scenario === 'non-loopback URL') fetchSpy.mockRejectedValue(new Error('Unexpected network request'))
   expect(await run(['doctor', '--json', '--url', target], root)).toBe(0)
   const { checks } = JSON.parse(vi.mocked(console.log).mock.lastCall![0])
+  for (const request of requests) expect(request.auth).toBe('Bearer doctor-fixture')
   if (scenario === 'unauthorized vault') {
     expect(requests.map(r => r.path)).toEqual(['/health', '/api/vault/check'])
     expect(checks).toContainEqual(expect.objectContaining({ name: 'daemon vault', status: 'warn', detail: expect.stringContaining('401') }))
