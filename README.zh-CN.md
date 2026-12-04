@@ -2,55 +2,88 @@
 
 # Hitch
 
-Hitch 是基于 `@earendil-works/pi-agent-core` 设计的个人 Multiharness。按规划，主 Agent 将通过长期记忆保留跨会话偏好，并通过 Agent Client Protocol（ACP）将编码任务派给使用不同 CLI 的小队成员。角色、技能、提示词和 MCP 配置保存在 Git 资产库中。后续还将支持多设备调度，并以独立种子 Agent 配合蓝绿升级与回滚脚本，为自举开发保留恢复通道。
+Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Daemon 在同一端口提供 Web Console 和任务 API。CLI、终端界面与远程 Worker 共享任务记录和审批结果。
 
-**当前处于 Phase 0，已完成 Ticket 0.1。** 仓库已具备工作区配置、示例资产和本地发布脚本。Agent 运行时和面向用户的命令仍待开发。
+## 首次启动
 
-## 五层中心辐射架构规划
-
-| 层级 | 职责 |
-| --- | --- |
-| 1 · 客户端 | CLI、Web 应用和即时通信桥接通过 HTTP 或 WebSocket 连接中心守护进程。 |
-| 2 · 控制面 | Orchestrator 负责 Playbook 状态机与审批门控。Daemon 负责 WebSocket 游标同步与节点注册。 |
-| 3 · 资产 | 编译器将资产库中的角色、技能和提示词转换为各 Agent 的原生配置。 |
-| 4 · 执行 | ACP 驱动在隔离的 Git 工作树中启动 Agent，节点执行器在其他设备上运行任务。 |
-| 5 · 状态与模型 | SQLite 黑板记录任务与交接产物，Magpie 负责模型路由。 |
-
-## 仓库结构
-
-- `docs/tickets/` 存放切片施工单。
-- `vault/` 提供角色、提示词、技能和 MCP 注册表示例。
-- `scripts/` 包含本地升级和回滚脚本。
-- 根目录包含 pnpm 工作区、TypeScript 和 Vitest 配置。规划中的 `packages/` 将存放运行时组件，`apps/` 将存放客户端。
-
-## 本地开发
-
-准备 Node.js 22 或更高版本及 pnpm，在仓库根目录运行以下命令。
+准备支持 `node:sqlite` 的 Node.js 22+、pnpm 和 Git。在仓库根目录打开 POSIX shell。下面的 `hitch` 函数调用当前仓库构建出的 CLI。
 
 ```sh
-pnpm install
-pnpm verify
-pnpm build
+pnpm install && pnpm build && pnpm verify
+hitch() { node apps/cli/dist/bin.js "$@"; }
+hitch doctor
+hitch daemon start
 ```
 
-`verify` 运行各工作区包已定义的类型检查与测试脚本，`build` 运行各包的构建脚本。Ticket 0.1 阶段尚无可检查或构建的业务包。
+浏览器打开 `http://127.0.0.1:7421`，或在交互式终端运行 `hitch` 进入 Ink TUI。`hitch doctor --json` 可查看 Node、Vault、Web 构建、CLI 预设及本地 Daemon 的检查结果。首次启动前 Daemon 未运行或缺少可选 CLI 时会显示警告。完整命令与参数见 `hitch --help`。
 
-本地升级时，在工作区干净的 `main` 分支运行 `pnpm promote <branch>`。脚本先将当前提交标记为 `stable/last-good`，再合并目标分支并执行验证与构建。如果合并、验证或构建失败，脚本会恢复到该标签。`pnpm rollback` 会切换到 `main`，硬重置到该标签并重新构建，丢弃已跟踪文件的工作区改动。
+使用生产模式时，先运行 `hitch daemon stop` 停止开发实例，执行 `export HITCH_MODE=prod` 后重新启动，再打开 `http://127.0.0.1:7420`。Daemon 在同一端口托管 `apps/web/dist` 与 API。启用 `HITCH_AUTH_TOKEN` 时，在 Web 连接设置和客户端填写相同的 Bearer Token。各进程启动前按需导出环境变量。[配置模板](./.env.example)
 
-## 路线图
+## 选择主 Agent 引擎
 
-| 阶段 | 交付目标 |
+内置主角色使用 Pi。尚未配置模型或选择 ACP 预设时，仍可启动 Daemon 并在控制台配置引擎。使用 ACP 前，先在本机安装对应 CLI 并完成登录。要让 Daemon 启动时选择 ACP，可提前导出 `HITCH_MAIN_DRIVER=acp` 和 `HITCH_MAIN_CLI_PRESET=antigravity`（也可选 `codex`）。
+
+使用 Pi 时，设置 `HITCH_MAIN_DRIVER=pi`，将 `HITCH_PROVIDER_MODEL` 和 `HITCH_PROVIDER_BASE_URL` 指向实际模型与服务端点。`HITCH_PROVIDER_API` 可选 `openai-completions` 或 `anthropic-messages`。设置 `HITCH_PROVIDER_API_KEY=secret://provider_key`，并通过 Daemon 环境中的 `HITCH_SECRET_PROVIDER_KEY` 注入实际密钥。
+
+用 `hitch agent` 查看当前引擎，也可在运行期间切换：
+
+```sh
+hitch agent
+hitch agent --driver acp --preset antigravity
+hitch agent --driver acp --preset codex
+hitch agent --driver pi --model example-model --base-url https://provider.example/v1 --api-key secret://provider_key
+```
+
+使用 Pi 示例时请替换模型 ID 与端点。在 TUI 聊天框输入 `/agent` 查看引擎，输入 `/agent acp codex` 切换。Web Console 提供主 Agent 引擎选择器。主 Agent 有运行中的回合或待处理审批时，先结束回合、处理审批，再切换。
+
+## 运行默认 Playbook
+
+内置 `coder` 使用 `claude-code`，`reviewer` 使用 `codex`。在执行机器上准备两者的 ACP 命令，默认分别为 `claude-agent-acp` 和 `codex-acp`。`feature-delivery` 先生成方案并等待人工审批，通过后进入实现、验证和评审，驳回则取消任务。`quick-review` 直接从实现开始。两条流程都允许评审将任务退回修改。
+
+```sh
+hitch vault check
+hitch play feature-delivery "补充使用示例"
+hitch approvals
+hitch approve <approval-id>
+hitch reject <approval-id> -m "请缩小范围"
+hitch play quick-review "修正使用示例"
+hitch tasks
+hitch logs <task-id>
+hitch diff <task-id>
+```
+
+将占位 ID 换成 `approvals` 和 `tasks` 返回的值，对每条审批选择批准或驳回。`logs` 默认持续跟踪事件，加 `--no-follow` 可只查看已有记录。
+
+## 已实现的模块与数据流
+
+```mermaid
+flowchart LR
+    CLI[CLI / Ink TUI] --> D[Daemon]
+    Web[Web Console] --> D
+    Feishu --> Bridge[bot-bridge] --> D
+    Worker[node-worker] <--> D
+    D --> Agent[Main agent: ACP / Pi]
+    D --> P[Playbook orchestrator]
+    P --> Drivers[Agent drivers]
+    P --> B[SQLite blackboard]
+```
+
+| 位置 | 职责 |
 | --- | --- |
-| 0 · 地基 | Ticket 0.1 已完成。共享 Schema、工作树管理、ACP 驱动和 Pi 种子 Agent 待开发。 |
-| 1 · 规划中 | 以 SQLite 黑板和 MCP 工具支持跨 Agent 交接。 |
-| 2 · 规划中 | 实现资产编译器，让编码与审查角色可切换 CLI 驱动。 |
-| 3 · 规划中 | 实现主 Agent、守护进程及含人工审批的 Playbook。 |
-| 4 · 规划中 | 提供 CLI、Web 看板与即时通信桥接。 |
-| 5 · 规划中 | 支持远程节点调度，复盘失败任务以改进技能和提示词。 |
+| `apps/cli`、`apps/web` | 命令行与 Ink TUI，以及支持聊天、任务查看和审批的 Web Console |
+| `apps/bot-bridge` | 飞书消息与审批卡片通道 |
+| `packages/daemon` | HTTP API、事件流、Web 静态托管与 Worker 注册 |
+| `packages/main-agent`、`packages/core-orchestrator` | ACP/Pi 主 Agent、Playbook 阶段流转、审批门与复盘 |
+| `packages/core-assets`、`packages/core-drivers` | 编译 Vault 资产，在任务工作树中运行 Agent 进程 |
+| `packages/core-blackboard`、`packages/shared` | SQLite 任务与产物记录、黑板 MCP 及共享协议 Schema |
+| `packages/node-worker`、`packages/seed` | 远程任务执行器与独立 Pi 逃生核 |
+| `vault/` | 可编辑的角色、提示词、技能、MCP 注册表与 Playbook |
 
-## 文档索引
+## 远程执行、飞书与发布
 
-- [系统架构、Schema 与 CLI 设计](./ARCHITECTURE.md)
-- [里程碑与自举条件](./ROADMAP.md)
-- [贡献者与 Agent 工程规范](./AGENTS.md)
-- [切片施工单](./docs/tickets/)
+- **远程 Worker**：在第二台设备上构建仓库并准备角色 CLI。设置 `HITCH_NODE_ID`、`HITCH_DAEMON_URL` 和 Daemon 使用的 Bearer Token。确认 Daemon 监听地址可从该设备访问，在仓库根运行 `node packages/node-worker/dist/cli.js`，在控制端用 `hitch nodes` 查看注册结果。
+- **飞书桥接**：按模板配置应用 ID、应用密钥、验证 Token 和审批群 ID，运行 `node apps/bot-bridge/dist/cli.js`。将飞书事件与卡片回调分别转发到桥接服务的 `/feishu/events` 与 `/feishu/card-actions`，默认本地端口为 7425。
+- **Reflector 复盘**：向 `POST /api/reflector/run` 提交 `{}`，扫描近期失败、超时和费用信号。用 `GET /api/reflector/reports` 查看报告；若生成 Vault 改进分支，可审阅后再发布。
+- **本地发布**：在干净的 `main` 上执行 `hitch promote <branch>`，为当前提交打 `stable/last-good` 标签，再合并、验证与构建。失败会恢复到标签。`hitch rollback` 会切至 `main`，硬重置到该标签并重新构建；请先保存本地工作。
+
+[系统架构](./ARCHITECTURE.md) · [路线图](./ROADMAP.md) · [工程约定](./AGENTS.md) · [施工单](./docs/tickets/)

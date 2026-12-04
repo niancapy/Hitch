@@ -2,55 +2,88 @@
 
 # Hitch
 
-Hitch is a personal Multiharness designed around `@earendil-works/pi-agent-core`. The planned main agent will remember preferences across conversations and delegate coding tasks to different command-line agents through the Agent Client Protocol (ACP). Roles, skills, prompts and MCP configuration live in a Git-backed asset vault. The design extends execution to multiple devices and pairs an independent seed agent with a blue-green promotion and rollback workflow.
+Hitch runs a personal main agent and coordinates coding agents through playbooks. A local daemon serves the browser console and keeps CLI, terminal and remote workers on the same task and approval history.
 
-**Phase 0 · Ticket 0.1 complete.** This checkout contains the workspace foundation, example assets and local release scripts. The agent runtime and user-facing commands are planned.
+## First run
 
-## Planned hub-and-spoke architecture
-
-| Layer | Responsibility |
-| --- | --- |
-| 1 · Clients | The CLI, web app and chat bridges connect to the daemon over HTTP or WebSocket. |
-| 2 · Control plane | The orchestrator runs the playbook state machine and enforces approval gates. The daemon handles cursor-based WebSocket synchronization and node registration. |
-| 3 · Assets | A compiler turns vault roles, skills and prompts into configuration for each agent. |
-| 4 · Execution | ACP drivers launch agents in isolated Git worktrees. Node workers run tasks on other devices. |
-| 5 · State and models | A SQLite blackboard records tasks and handoffs. Magpie handles model routing. |
-
-## Repository layout
-
-- `docs/tickets/` contains implementation specifications.
-- `vault/` contains example roles, prompts, skills and an MCP registry.
-- `scripts/` contains the promotion and rollback scripts.
-- The root contains pnpm workspace, TypeScript and Vitest configuration. The roadmap reserves `packages/` for runtime components and `apps/` for clients.
-
-## Local development
-
-Use Node.js 22 or later and pnpm. From the repository root, run:
+Use Node.js 22+ with `node:sqlite` support, pnpm and Git. Run from the repository root in a POSIX shell. The shell function below invokes the CLI built from this checkout.
 
 ```sh
-pnpm install
-pnpm verify
-pnpm build
+pnpm install && pnpm build && pnpm verify
+hitch() { node apps/cli/dist/bin.js "$@"; }
+hitch doctor
+hitch daemon start
 ```
 
-`verify` runs workspace packages’ typecheck and test scripts where present. `build` runs their build scripts. Ticket 0.1 has no application packages to check or build.
+Open `http://127.0.0.1:7421`, or run `hitch` in an interactive terminal for the Ink TUI. `hitch doctor --json` reports Node, vault, Web build, CLI presets and local daemon health. A stopped daemon or missing optional agent CLI produces a warning. `hitch --help` lists commands and options.
 
-For a local release, `pnpm promote <branch>` requires a clean checkout of `main`. It tags the current commit as `stable/last-good`, merges the branch, verifies and builds. A failed merge, check or build restores the tag. `pnpm rollback` checks out `main`, hard-resets it to that tag and rebuilds, discarding tracked working changes.
+For production, stop the dev daemon with `hitch daemon stop`, export `HITCH_MODE=prod` and start it again. Open `http://127.0.0.1:7420`. The daemon serves `apps/web/dist` and the API on the same port. If you configure `HITCH_AUTH_TOKEN`, supply the matching bearer token in Web connection settings and to clients. Export settings in the process environment before launch. [Configuration template](./.env.example)
 
-## Roadmap
+## Choose the main agent
 
-| Phase | Deliverable |
+The shipped main role selects Pi. Until a provider is configured or an ACP preset is selected, the daemon can serve the console with the main agent unconfigured. For ACP, install and authenticate the target CLI locally. To select it at startup, export `HITCH_MAIN_DRIVER=acp` and `HITCH_MAIN_CLI_PRESET=antigravity` (or `codex`) before starting the daemon.
+
+For Pi, set `HITCH_MAIN_DRIVER=pi`, `HITCH_PROVIDER_MODEL` and `HITCH_PROVIDER_BASE_URL` to your provider's model ID and endpoint. Choose `openai-completions` or `anthropic-messages` with `HITCH_PROVIDER_API`. Set `HITCH_PROVIDER_API_KEY=secret://provider_key` and inject the actual key through `HITCH_SECRET_PROVIDER_KEY` in the daemon environment.
+
+Inspect or switch the running engine with `hitch agent`:
+
+```sh
+hitch agent
+hitch agent --driver acp --preset antigravity
+hitch agent --driver acp --preset codex
+hitch agent --driver pi --model example-model --base-url https://provider.example/v1 --api-key secret://provider_key
+```
+
+Replace the Pi example model and endpoint before use. In TUI chat, `/agent` shows the engine and `/agent acp codex` switches it. In the Web Console, open the main-agent engine selector. Finish the current turn and resolve pending agent approvals before switching.
+
+## Run a playbook
+
+The bundled `coder` uses `claude-code` and `reviewer` uses `codex`. Set up their ACP commands on the execution host (`claude-agent-acp` and `codex-acp` by default). `feature-delivery` creates a plan and waits for approval. Approval starts implementation, verification and review. Rejection cancels the task. `quick-review` starts at implementation. Either reviewer can send work back for changes.
+
+```sh
+hitch vault check
+hitch play feature-delivery "Add a usage example"
+hitch approvals
+hitch approve <approval-id>
+hitch reject <approval-id> -m "Revise the scope"
+hitch play quick-review "Correct the usage example"
+hitch tasks
+hitch logs <task-id>
+hitch diff <task-id>
+```
+
+Substitute the IDs returned by `approvals` and `tasks`. Choose one decision per approval. `logs` follows events by default, and `--no-follow` prints the available history.
+
+## Packages and data flow
+
+```mermaid
+flowchart LR
+    CLI[CLI / Ink TUI] --> D[Daemon]
+    Web[Web Console] --> D
+    Feishu --> Bridge[bot-bridge] --> D
+    Worker[node-worker] <--> D
+    D --> Agent[Main agent: ACP / Pi]
+    D --> P[Playbook orchestrator]
+    P --> Drivers[Agent drivers]
+    P --> B[SQLite blackboard]
+```
+
+| Location | Implemented responsibility |
 | --- | --- |
-| 0 · Foundation | Ticket 0.1 complete. Shared schemas, worktree management, an ACP driver and the Pi seed agent are next. |
-| 1 · Planned | SQLite blackboard and MCP tools for cross-agent handoffs. |
-| 2 · Planned | Asset compiler and interchangeable CLI drivers for coding and review. |
-| 3 · Planned | Main agent, daemon and playbooks with human approval stages. |
-| 4 · Planned | CLI, web dashboard and messaging bridges. |
-| 5 · Planned | Remote node scheduling and review of failed tasks to improve skills and prompts. |
+| `apps/cli`, `apps/web` | Command line and Ink TUI, browser console for chat, task inspection and approvals |
+| `apps/bot-bridge` | Feishu channel adapter for messages and approval cards |
+| `packages/daemon` | HTTP API, event stream, Web hosting and worker registration |
+| `packages/main-agent`, `packages/core-orchestrator` | ACP/Pi main agent, playbook stages, approval gates and reflector |
+| `packages/core-assets`, `packages/core-drivers` | Compile vault assets and launch agent processes in task worktrees |
+| `packages/core-blackboard`, `packages/shared` | SQLite task and artifact records, blackboard MCP and shared protocol schemas |
+| `packages/node-worker`, `packages/seed` | Remote job executor and standalone Pi recovery agent |
+| `vault/` | Editable roles, prompts, skills, MCP registry and playbooks |
 
-## Documentation
+## Other entry points
 
-- [Architecture, schemas and CLI design](./ARCHITECTURE.md)
-- [Milestones and self-hosting criteria](./ROADMAP.md)
-- [Repository rules for contributors and agents](./AGENTS.md)
-- [Implementation tickets](./docs/tickets/)
+- **Remote worker.** On another device with a built checkout and the role CLIs, set `HITCH_NODE_ID`, `HITCH_DAEMON_URL` and the daemon's bearer token. Ensure the daemon listens on a reachable address. Run `node packages/node-worker/dist/cli.js` from the checkout. Inspect registration with `hitch nodes`.
+- **Feishu.** Set the app ID, app secret, verification token and approval chat ID from the template. Run `node apps/bot-bridge/dist/cli.js`. Route the Feishu event and card-action callbacks to `/feishu/events` and `/feishu/card-actions` on the bridge (default local port 7425).
+- **Reflector.** `POST /api/reflector/run` with `{}` to scan recent run history for failures, timeouts and cost signals. `GET /api/reflector/reports` lists reports. Review proposed vault changes on their branch before promotion.
+- **Local release.** From clean `main`, `hitch promote <branch>` tags `stable/last-good`, merges, verifies and builds. Failure restores the tag. `hitch rollback` checks out `main`, hard-resets it to that tag and rebuilds. Save local work before rollback.
+
+[Architecture](./ARCHITECTURE.md) · [Roadmap](./ROADMAP.md) · [Contributor rules](./AGENTS.md) · [Implementation tickets](./docs/tickets/)
