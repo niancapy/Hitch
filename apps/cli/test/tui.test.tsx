@@ -12,6 +12,28 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Client } from '../src/client.js'
 import { Tui } from '../src/tui.js'
 
+const gitMock = vi.hoisted(() => ({ wrapper: undefined as string | undefined }))
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  const { promisify } = await import('node:util')
+  const realExecFileAsync = promisify(actual.execFile)
+  const execFile = ((file: string, args?: readonly string[] | null, ...rest: unknown[]) => {
+    if (gitMock.wrapper && file === 'git') {
+      return (actual.execFile as (...params: unknown[]) => unknown)(process.execPath, [gitMock.wrapper, ...(args ?? [])], ...rest)
+    }
+    return (actual.execFile as (...params: unknown[]) => unknown)(file, args, ...rest)
+  }) as typeof actual.execFile
+  Object.defineProperty(execFile, promisify.custom, {
+    value: (file: string, args?: readonly string[] | null, options?: Parameters<typeof realExecFileAsync>[2]) => {
+      if (gitMock.wrapper && file === 'git') {
+        return realExecFileAsync(process.execPath, [gitMock.wrapper, ...(args ?? [])], options)
+      }
+      return realExecFileAsync(file, args, options)
+    },
+  })
+  return { ...actual, execFile }
+})
+
 let server: ReturnType<typeof createServer>, client: Client
 let feed: ServerResponse | undefined
 let ids: string[], status: number, auth: boolean
@@ -70,6 +92,7 @@ beforeEach(async () => {
 })
 afterEach(async () => {
   hold = undefined
+  gitMock.wrapper = undefined
   cleanup()
   vi.unstubAllEnvs()
   if (repo) rmSync(repo, { recursive: true, force: true })
@@ -281,14 +304,22 @@ it('renders local changes during SSE refreshes and cancels Git on task switch an
   git('add', 'live-change.txt')
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'change')
 
-  // Hold each Git invocation at the process boundary, then exec the real binary in the same PID.
+  // Hold each Git invocation at the process boundary, then run the real binary in a cross-platform wrapper.
   const pidFile = join(repo, 'pids')
-  writeFileSync(join(repo, 'git'), [
-    '#!/bin/sh', 'echo "$$" >> pids', 'while [ ! -f "release-$$" ]; do sleep 0.02; done',
-    'PATH="${PATH#*:}" exec git "$@"', '',
-  ].join('\n'), { mode: 0o755 })
-  vi.stubEnv('PATH', repo + ':' + process.env.PATH)
-  const pids = () => existsSync(pidFile) ? readFileSync(pidFile, 'utf8').trim().split('\n').map(Number) : []
+  const wrapper = join(repo, 'git-wrapper.cjs')
+  writeFileSync(wrapper, [
+    "const fs = require('node:fs')",
+    "const { execFileSync } = require('node:child_process')",
+    "fs.appendFileSync('pids', process.pid + '\\n')",
+    'const timer = setInterval(() => {',
+    "  if (!fs.existsSync('release-' + process.pid)) return",
+    '  clearInterval(timer)',
+    "  execFileSync('git', process.argv.slice(2), { stdio: 'inherit' })",
+    '}, 20)',
+    '',
+  ].join('\n'))
+  gitMock.wrapper = wrapper
+  const pids = () => existsSync(pidFile) ? readFileSync(pidFile, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(Number) : []
   const ui = open()
   await ui.see('待审批: 2')
   await ui.key('\t')

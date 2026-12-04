@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
-import { statSync } from 'node:fs'
-import { join } from 'node:path'
+import { accessSync, constants, statSync } from 'node:fs'
+import { join, win32 } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 import type { Artifact, Task } from '@hitch/shared'
@@ -29,21 +29,37 @@ function integer(value: string, name: string, min: number, max: number) {
 
 // Keep the promotion shell alive to run its own reset when a transaction step is interrupted.
 const promotionShell = `
+set -o igncr 2>/dev/null || true
 cancelled=0
 active=
+watcher=
+cleanup_watcher() {
+  if [[ -n $watcher ]]; then kill "$watcher" 2>/dev/null || true; fi
+}
+trap cleanup_watcher EXIT
 cancel_step() {
   cancelled=1
-  if [[ -n $active ]] && kill -TERM -- "-$active" 2>/dev/null; then
+  if [[ -n $active ]]; then
+    kill -TERM -- "-$active" "$active" 2>/dev/null || true
+    if [[ -r /proc/$active/winpid ]]; then
+      taskkill.exe /T /F /PID "$(cat "/proc/$active/winpid")" >/dev/null 2>&1 || true
+    fi
     local tick
     for ((tick=0; tick<20; tick++)); do
-      kill -0 -- "-$active" 2>/dev/null || break
+      kill -0 -- "-$active" 2>/dev/null || kill -0 -- "$active" 2>/dev/null || break
       sleep 0.05
     done
-    if kill -0 -- "-$active" 2>/dev/null; then kill -KILL -- "-$active" 2>/dev/null || true; fi
+    if kill -0 -- "-$active" 2>/dev/null || kill -0 -- "$active" 2>/dev/null; then
+      kill -KILL -- "-$active" "$active" 2>/dev/null || true
+    fi
     wait "$active" || true
   fi
 }
 trap cancel_step TERM
+if [[ $OSTYPE == msys || $OSTYPE == cygwin ]]; then
+  ( IFS= read -r _ >/dev/null 2>&1; kill -TERM $$ 2>/dev/null || true ) >/dev/null 2>&1 &
+  watcher=$!
+fi
 step() {
   (( cancelled == 0 )) || return 124
   set -m
@@ -67,6 +83,11 @@ git() {
   done < <(command git diff --no-renames --diff-filter=A --name-only -z HEAD "\${!#}" --)
   step git "$@" || rc=$?
   if (( cancelled )); then
+    if [[ $OSTYPE == msys || $OSTYPE == cygwin ]]; then
+      local lock
+      lock=$(command git rev-parse --git-path index.lock 2>/dev/null || true)
+      if [[ -n $lock && -f $lock ]]; then rm -f -- "$lock"; fi
+    fi
     for path in "\${missing[@]}"; do
       if [[ -f $path || -L $path ]]; then command git --literal-pathspecs clean -fx -- "$path" || return; fi
     done
@@ -79,11 +100,73 @@ shift
 source "$script"
 `
 
-function execute(cmd: string, args: string[], cwd: string, timeout: number, promoting = false) {
+const wslBashPattern = /\\(?:system32|sysnative|syswow64|windowsapps)\\bash\.exe$/i
+
+function isExecutableFile(path: string, platform: NodeJS.Platform) {
+  try {
+    if (platform !== 'win32') accessSync(path, constants.X_OK)
+    return statSync(path).isFile()
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) return false
+    throw error
+  }
+}
+
+export function resolveBash(
+  command: 'promote' | 'rollback',
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  checkFile: (path: string) => boolean = path => isExecutableFile(path, platform),
+): string {
+  const pathEnv = env.PATH ?? env.Path ?? ''
+  if (platform !== 'win32') {
+    for (const dir of pathEnv.split(':')) {
+      if (!dir) continue
+      const candidate = join(dir, 'bash')
+      if (checkFile(candidate)) return candidate
+    }
+    throw new Error(`Cannot run hitch ${command}: bash was not found in PATH. Install bash and ensure it is available in PATH.`)
+  }
+  const dirs = pathEnv.split(';').map(entry => entry.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean)
+  let sawWslBash = false
+  for (const dir of dirs) {
+    const candidate = win32.join(dir, 'bash.exe')
+    if (!checkFile(candidate)) continue
+    if (wslBashPattern.test(candidate)) { sawWslBash = true; continue }
+    return candidate
+  }
+  const candidates: string[] = []
+  for (const dir of dirs) {
+    const gitExe = win32.join(dir, 'git.exe')
+    if (!checkFile(gitExe)) continue
+    const gitParent = win32.dirname(dir)
+    candidates.push(
+      win32.join(gitParent, 'usr', 'bin', 'bash.exe'),
+      win32.join(gitParent, 'bin', 'bash.exe'),
+      win32.join(win32.dirname(gitParent), 'usr', 'bin', 'bash.exe'),
+      win32.join(win32.dirname(gitParent), 'bin', 'bash.exe'),
+    )
+  }
+  for (const base of [env.ProgramFiles, env['ProgramFiles(x86)'], env.LocalAppData ? win32.join(env.LocalAppData, 'Programs') : undefined]) {
+    if (!base) continue
+    candidates.push(win32.join(base, 'Git', 'usr', 'bin', 'bash.exe'), win32.join(base, 'Git', 'bin', 'bash.exe'))
+  }
+  for (const candidate of new Set(candidates)) {
+    if (!wslBashPattern.test(candidate) && checkFile(candidate)) return candidate
+  }
+  const wslHint = sawWslBash ? ' (WSL System32\\bash.exe is not supported for local Windows repository scripts)' : ''
+  throw new Error(`Cannot run hitch ${command}: a usable Windows Bash (such as Git Bash) was not found${wslHint}. Install Git for Windows (Git Bash) or add a non-WSL bash.exe to PATH.`)
+}
+
+function execute(cmd: string, args: string[], cwd: string, timeout: number, promoting = false, env?: NodeJS.ProcessEnv) {
   // Scripts can start builds of their own. Bound the whole process group on POSIX.
   return new Promise<string>((resolve, reject) => {
     const grouped = process.platform !== 'win32'
-    const child = spawn(cmd, args, { cwd, detached: grouped, stdio: ['ignore', 'pipe', 'pipe'] })
+    const cancelViaStdin = promoting && process.platform === 'win32'
+    const baseOptions = { cwd, detached: grouped, ...(env && { env }) }
+    const child = cancelViaStdin
+      ? spawn(cmd, args, { ...baseOptions, stdio: ['pipe', 'pipe', 'pipe'] })
+      : spawn(cmd, args, { ...baseOptions, stdio: ['ignore', 'pipe', 'pipe'] })
     const stdout: Buffer[] = [], stderr: Buffer[] = []
     let size = 0
     const collect = (chunks: Buffer[]) => (chunk: Buffer) => {
@@ -105,6 +188,14 @@ function execute(cmd: string, args: string[], cwd: string, timeout: number, prom
     })
     function terminate() {
       if (!child.pid) return
+      if (process.platform === 'win32') {
+        if (child.exitCode === null && child.signalCode === null) {
+          spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' }).once('error', () => {})
+          try { process.kill(child.pid, 'SIGKILL') }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+        }
+        return
+      }
       try { process.kill(grouped ? -child.pid : child.pid, 'SIGKILL') }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
     }
@@ -112,7 +203,8 @@ function execute(cmd: string, args: string[], cwd: string, timeout: number, prom
     function interrupt() {
       if (!promoting) return terminate()
       if (grace) return
-      child.kill('SIGTERM')
+      if (cancelViaStdin) child.stdin?.end('cancel\n')
+      else child.kill('SIGTERM')
       grace = setTimeout(terminate, 30000)
     }
     let timedOut = false
@@ -174,7 +266,17 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     }
     case 'tui': {
       if (!interactive) throw new Error("hitch tui requires an interactive TTY (use 'hitch chat' for non-TTY REPL)")
-      const { startTui } = await import('./tui.js')
+      // Ink suppresses live TTY writes when is-in-ci sees CI at module load time.
+      const savedCi = ['CI', 'CONTINUOUS_INTEGRATION'].map(key => [key, Object.hasOwn(process.env, key), process.env[key]] as const)
+      for (const [key] of savedCi) delete process.env[key]
+      let startTui: (typeof import('./tui.js'))['startTui']
+      try { ({ startTui } = await import('./tui.js')) }
+      finally {
+        for (const [key, existed, value] of savedCi) {
+          if (existed) process.env[key] = value
+          else delete process.env[key]
+        }
+      }
       await startTui(client, mode, input as NodeJS.ReadStream, output)
       break
     }
@@ -252,10 +354,26 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     case 'daemon start':
     case 'daemon stop':
     case 'daemon status': show(await service(cmd.slice(7), root, mode, port, client, token, !!url)); break
-    case 'promote':
-      show(await execute('bash', ['-c', promotionShell, 'hitch-promote', join(root, 'scripts/promote.sh'), first], root, 600000, true))
+    case 'promote': {
+      const bash = resolveBash('promote')
+      const script = join(root, 'scripts/promote.sh')
+      const bashScript = process.platform === 'win32' ? script.replaceAll('\\', '/') : script
+      const env = process.platform === 'win32' ? { ...process.env, MSYS_NO_PATHCONV: '1' } : undefined
+      show(await execute(bash, ['-c', promotionShell, 'hitch-promote', bashScript, first], root, 600000, true, env))
       break
-    case 'rollback': show(await execute('bash', [join(root, 'scripts', cmd + '.sh'), ...positionals], root, 600000)); break
+    }
+    case 'rollback': {
+      const bash = resolveBash('rollback')
+      const script = join(root, 'scripts', cmd + '.sh')
+      if (process.platform === 'win32') {
+        const bashScript = script.replaceAll('\\', '/')
+        const args = ['-c', 'set -o igncr 2>/dev/null || true\nscript=$1\nshift\nsource "$script"', 'hitch-rollback', bashScript, ...positionals]
+        show(await execute(bash, args, root, 600000, false, { ...process.env, MSYS_NO_PATHCONV: '1' }))
+      } else {
+        show(await execute(bash, [script, ...positionals], root, 600000))
+      }
+      break
+    }
   }
   return 0
 }
