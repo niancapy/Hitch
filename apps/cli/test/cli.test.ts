@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { run } from '../src/commands.js'
+import * as lifecycle from '../src/service.js'
 import { Client } from '../src/client.js'
 
 let root: string, url: string, server: Server
@@ -340,4 +341,88 @@ it('gets and switches the engine through hitch agent', async () => {
   expect(requests.map(r=>r.body)).toEqual(['','',{driver:'acp',cliPreset:'antigravity'}, {driver:'pi',provider:{provider:'custom',api:'openai-completions',baseUrl:'https://model.test',model:'offline',apiKey:'secret://test'}}])
   await expect(cli('agent', '--driver', 'acp', '--preset', 'codex', '--model', '')).rejects.toThrow('参数非法')
   await expect(cli('tasks', '--driver', 'acp')).rejects.toThrow('Engine flags require agent')
+})
+
+it('reports local doctor checks and distinguishes optional warnings from required failures', async () => {
+  vi.stubEnv('HITCH_VAULT_DIR', 'fixtures')
+  vi.stubEnv('HITCH_WEB_DIST_DIR', 'site')
+  const first = join(root, 'first')
+  mkdirSync(first)
+  symlinkSync('wrapper', join(first, 'wrapper'))
+  vi.stubEnv('PATH', first + ':' + root)
+  vi.stubEnv('HITCH_ACP_CODEX_CMD', 'wrapper')
+  vi.stubEnv('HITCH_PTY_ANTIGRAVITY_CMD', join(root, 'wrapper'))
+  writeFileSync(join(root, 'wrapper'), '', { mode: 0o700 })
+  writeFileSync(join(root, 'gemini'), '', { mode: 0o600 })
+  for (const dir of ['fixtures/roles', 'fixtures/playbooks', 'site']) mkdirSync(join(root, dir), { recursive: true })
+  for (const file of ['roles/main.yaml', 'roles/coder.yaml', 'roles/reviewer.yaml', 'mcps.yaml',
+    'playbooks/feature-delivery.yaml', 'playbooks/quick-review.yaml']) writeFileSync(join(root, 'fixtures', file), 'id: fixture')
+  reply = { status: 'ok', ok: true }
+  expect(await cli('doctor')).toBe(0)
+  const { checks } = JSON.parse(vi.mocked(console.log).mock.lastCall![0])
+  expect(checks).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: 'ACP codex', status: 'pass', detail: 'wrapper' }),
+    expect.objectContaining({ name: 'PTY antigravity', status: 'pass' }),
+    expect.objectContaining({ name: 'ACP gemini-cli', status: 'warn' }),
+    expect.objectContaining({ name: 'web/index.html', status: 'warn', detail: expect.stringContaining('pnpm build') }),
+    expect.objectContaining({ name: 'daemon vault', status: 'pass' }),
+  ]))
+  expect(requests.map(r => [r.path, r.auth])).toEqual([['/health', 'Bearer fixture'], ['/api/vault/check', 'Bearer fixture']])
+  writeFileSync(join(root, 'site/index.html'), '<main/>')
+  reply = { status: 'ok', ok: false, errors: ['invalid role'] }
+  expect(await cli('doctor')).toBe(1)
+  expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('invalid role'))
+  const offline = ['--url', 'http://127.0.0.1:1', 'doctor']
+  expect(await run(offline, root)).toBe(0)
+  expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[warn] daemon:'))
+  expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[pass] web/index.html:'))
+  const original = Object.getOwnPropertyDescriptor(process.versions, 'node')!
+  try {
+    Object.defineProperty(process.versions, 'node', { ...original, value: '21.7.0' })
+    expect(await run(offline, root)).toBe(1)
+    expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[fail] Node.js: 21.7.0'))
+  } finally { Object.defineProperty(process.versions, 'node', original) }
+  writeFileSync(join(root, 'fixtures/mcps.yaml'), ' ')
+  expect(await run(offline, root)).toBe(1)
+  expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[fail] vault/mcps.yaml:'))
+})
+
+it('uses the same default production port for daemon start and doctor', async () => {
+  vi.stubEnv('HITCH_MODE', 'prod')
+  vi.stubEnv('HITCH_PORT', undefined)
+  vi.stubEnv('HITCH_DAEMON_URL', undefined)
+  const start = vi.spyOn(lifecycle, 'service').mockResolvedValue({ status: 'started' })
+  await run(['daemon', 'start'], root)
+  expect(start.mock.calls[0]?.slice(2, 4)).toEqual(['prod', 7420])
+  const health = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'))
+  await run(['doctor'], root)
+  expect(String(health.mock.calls[0]?.[0])).toBe('http://127.0.0.1:7420/health')
+})
+
+it.each(['unauthorized vault', 'non-loopback URL', 'unhealthy daemon'])('reports %s as an optional warning', async scenario => {
+  const vault = join(root, 'vault')
+  vi.stubEnv('HITCH_VAULT_DIR', vault)
+  vi.stubEnv('HITCH_WEB_DIST_DIR', join(root, 'web'))
+  vi.stubEnv('HITCH_AUTH_TOKEN', 'doctor-fixture')
+  cpSync(new URL('../../../vault', import.meta.url), vault, { recursive: true, filter: path => !path.endsWith('/.git') })
+  stream = res => {
+    if (res.req.url === '/health') res.end(JSON.stringify({ status: scenario === 'unhealthy daemon' ? 'starting' : 'ok' }))
+    else res.writeHead(401).end('Unauthorized')
+  }
+  const target = scenario === 'non-loopback URL' ? 'http://daemon.invalid' : url
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+  if (scenario === 'non-loopback URL') fetchSpy.mockRejectedValue(new Error('Unexpected network request'))
+  expect(await run(['doctor', '--json', '--url', target], root)).toBe(0)
+  const { checks } = JSON.parse(vi.mocked(console.log).mock.lastCall![0])
+  for (const request of requests) expect(request.auth).toBe('Bearer doctor-fixture')
+  if (scenario === 'unauthorized vault') {
+    expect(requests.map(r => r.path)).toEqual(['/health', '/api/vault/check'])
+    expect(checks).toContainEqual(expect.objectContaining({ name: 'daemon vault', status: 'warn', detail: expect.stringContaining('401') }))
+  } else {
+    const local = scenario === 'unhealthy daemon'
+    expect(fetchSpy).toHaveBeenCalledTimes(local ? 1 : 0)
+    expect(requests.map(r => r.path)).toEqual(local ? ['/health'] : [])
+    expect(checks).toContainEqual(expect.objectContaining({ name: 'daemon', status: 'warn',
+      detail: expect.stringContaining(local ? 'Unexpected health response' : 'loopback') }))
+  }
 })

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { cpSync, symlinkSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, get as httpGet } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -579,3 +579,65 @@ it.each([
   expect(result.artifacts.filter((a: { kind: string }) => a.kind === 'test_log'))
     .toHaveLength(stages.filter(stage => stage === 'implement').length)
 }, 25000)
+
+it('serves the built web app on the daemon port and keeps API routing independent', async () => {
+  daemon = daemonFromEnvironment(root, { HITCH_WEB_DIST_DIR: 'public', HITCH_PORT: '0', HITCH_AUTH_TOKEN: 'offline-fixture' })
+  url = (await daemon.start()).url
+  const dir = join(root, 'public')
+  expect((await fetch(url)).status).toBe(503)
+  mkdirSync(join(dir, 'assets'), { recursive: true })
+  const unavailable = await fetch(url)
+  expect(unavailable.status).toBe(503)
+  expect(await unavailable.text()).toContain('pnpm build')
+  expect((await fetch(url + '/health')).status).toBe(200)
+  expect((await get('/api/tasks')).status).toBe(200)
+  writeFileSync(join(dir, 'index.html'), '<main>Hitch</main>')
+  writeFileSync(join(dir, 'assets/main-12345678.js'), 'export {}')
+  for (const path of ['/', '/tasks/123', '/apiary']) {
+    const page = await fetch(url + path)
+    expect(page.status).toBe(200)
+    expect(page.headers.get('Cache-Control')).toBe('no-cache')
+    expect(await page.text()).toBe('<main>Hitch</main>')
+  }
+  const head = await fetch(url + '/assets/main-12345678.js', { method: 'HEAD' })
+  expect(head.status).toBe(200)
+  expect(head.headers.get('Content-Type')).toContain('javascript')
+  expect(head.headers.get('Content-Length')).toBe('9')
+  expect(head.headers.get('Cache-Control')).toContain('immutable')
+  expect(await head.text()).toBe('')
+  expect((await fetch(url + '/assets/missing.js')).status).toBe(404)
+  const method = await fetch(url, { method: 'POST' })
+  expect(method.status).toBe(405)
+  expect(method.headers.get('Allow')).toBe('GET, HEAD')
+  for (const path of ['/api', '/api/unknown']) {
+    expect((await fetch(url + path)).status).toBe(401)
+    const unknown = await get(path)
+    expect(unknown.status).toBe(404)
+    expect(await unknown.json()).toHaveProperty('error')
+  }
+  symlinkSync(vaultDir, join(dir, 'link'))
+  for (const [path, status] of [['/link/mcps.yaml', 403], ['/.private', 403], ['/a/..%2fplaceholder', 403],
+    ['/a/%2e%2e%2fplaceholder', 403], ['/name%00', 403], ['/name%zz', 400]] as const) {
+    expect((await fetch(url + path)).status, path).toBe(status)
+  }
+})
+
+it('accepts HTTP absolute-form targets while preserving raw static path segments', async () => {
+  daemon = createDaemon({ config: config() })
+  url = (await daemon.start()).url
+  const dist = join(root, 'apps/web/dist')
+  mkdirSync(dist, { recursive: true })
+  writeFileSync(join(dist, 'index.html'), 'web home')
+  for (const [path, auth, status, content] of [
+    ['/health', false, 200, '"status":"ok"'], ['/api/tasks', false, 401, 'Bearer'],
+    ['/api/tasks', true, 200, '[]'], ['/tasks/123?view=overview', false, 200, 'web home'],
+    ['/tasks/../index.html', false, 403, 'Forbidden path'],
+  ] as const) {
+    const request = httpGet(url, { path: url + path, headers: auth ? headers : {} })
+    const [response] = await once(request, 'response') as [import('node:http').IncomingMessage]
+    let text = ''
+    for await (const chunk of response) text += chunk
+    expect(response.statusCode, path).toBe(status)
+    expect(text).toContain(content)
+  }
+})

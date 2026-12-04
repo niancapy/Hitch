@@ -5,11 +5,13 @@ import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 import type { Artifact, Task } from '@hitch/shared'
 import { Client } from './client.js'
+import { doctor } from './doctor.js'
 import { service } from './service.js'
 
 import { agentFlags, agentTarget, engineSummary } from './agent.js'
 
 const usage = {
+  doctor: '[--json]',
   agent: '[--driver acp --preset NAME | --driver pi --model ID --base-url URL [--api API] [--api-key KEY] [--provider NAME]]',
   tui: '(interactive terminal)', chat: '', ask: '"message"', run: '<role> "goal"', play: '<playbook> "goal"', tasks: '',
   logs: '<taskId> [--no-follow] [--after-seq N]', diff: '<taskId>', approvals: '', approve: '<id>',
@@ -136,7 +138,7 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
   for (const [flag, context] of Object.entries({ port: 'daemon start', 'after-seq': 'logs', 'no-follow': 'logs', message: 'reject' }))
     if (Object.hasOwn(v, flag) && cmd !== context) throw new Error('--' + flag + ' requires ' + context)
   if (cmd !== 'agent' && Object.keys(agentFlags).some(key => Object.hasOwn(v, key))) throw new Error('Engine flags require agent')
-  const mode = v.mode ?? 'dev'
+  const mode = v.mode ?? process.env.HITCH_MODE ?? 'dev'
   if (mode !== 'dev' && mode !== 'prod') throw new Error('Expected --mode dev|prod')
   const port = integer(v.port ?? process.env.HITCH_PORT ?? (mode === 'prod' ? '7420' : '7421'), 'port', 1, 65535)
   const url = v.url ?? process.env.HITCH_DAEMON_URL
@@ -159,6 +161,11 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     } finally { process.off('SIGINT', abort) }
   }
   switch (cmd) {
+    case 'doctor': {
+      const checks = await doctor(root, client)
+      show(v.json ? { checks } : checks.map(c => `[${c.status}] ${c.name}: ${c.detail}`).join('\n'))
+      return checks.some(c => c.status === 'fail') ? 1 : 0
+    }
     case 'agent': {
       const target = agentTarget(v)
       const state = target ? await client.setMainAgentRuntime(target) : await client.getMainAgentRuntime()
