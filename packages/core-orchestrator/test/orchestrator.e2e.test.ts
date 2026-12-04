@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
-import { AcpSessionDriver, WorktreeManager } from '@hitch/core-drivers'
+import { AcpSessionDriver, PtyFallbackDriver, WorktreeManager } from '@hitch/core-drivers'
 import { computeConfigHash } from '@hitch/shared'
 import { Orchestrator, type OrchestratorOptions } from '../src/index.js'
 import { book, vaultFixture } from './fixtures.js'
@@ -26,7 +26,10 @@ beforeEach(async () => {
   mcp = await startBlackboardMcpServer(board)
   mode = 'normal'
   tokens.length = 0
+  const manager = new WorktreeManager()
   options = { board, vault: vaultFixture(), repoRoot: root, snapshotsDir: join(root, '.runtime/snapshots'),
+    worktreeManager: { createWorktree: manager.createWorktree.bind(manager),
+      runVerify: (cwd, opts) => manager.runVerify(cwd, { ...opts, command: process.execPath, args: ['--run', 'verify'] }) },
     blackboardMcp: { ...mcp, issueToken(scope) {
       const token = mcp.issueToken(scope)
       tokens.push(token)
@@ -81,7 +84,7 @@ it('runs plan, rejection, revision, approval, code, verification and readonly re
   expect(existsSync(join(cwd, '.agents/skills/review/SKILL.md'))).toBe(false)
   const after = tree(cwd)
   for (const file of ['review_report.md','review_report-v1.md']) {
-    const name = '.hitch/artifacts/' + file
+    const name = join('.hitch', 'artifacts', file)
     expect(beforeReview).not.toHaveProperty([name])
     expect(readFileSync(join(cwd, name), 'utf8')).toBe('review_report content')
     delete after[name]
@@ -127,16 +130,17 @@ it.each(['max_turns', 'max_cost_usd'])('enforces %s on streamed noninteractive C
   const role = options.vault.roles.get('planner')!
   role.runtime.driver = 'pty_fallback'
   const update = limit === 'max_cost_usd' ? { sessionUpdate: 'usage_update', cost_usd: 0.6 } : { sessionUpdate: 'tool_call' }
-  const script = '#!/usr/bin/env node\n' +
-    'for(let i=0;i<3;i++)console.log(' + JSON.stringify(JSON.stringify(update)) + ')\nsetInterval(()=>{},1000)\n'
-  writeFileSync(join(root, 'codex'), script, { mode: 0o700 })
-  vi.stubEnv('PATH', root + ':' + process.env.PATH)
-  try {
-    await expect(new Orchestrator(options).runPlaybook(book, task)).rejects.toThrow(limit)
-    const run = board.runs.listByTask(board.tasks.list()[0]!.id)[0]!
-    expect(run).toMatchObject({ status: 'aborted', driver_type: 'pty_fallback' })
-    await checkTokens()
-  } finally { vi.unstubAllEnvs() }
+  const script = join(root, 'stream-limit.cjs')
+  writeFileSync(script, `for (let i = 0; i < 3; i++) console.log(${JSON.stringify(JSON.stringify(update))})
+setInterval(() => {}, 1000)`)
+  const run = PtyFallbackDriver.prototype.run
+  vi.spyOn(PtyFallbackDriver.prototype, 'run').mockImplementation(function (this: PtyFallbackDriver, opts) {
+    return run.call(this, opts.command === 'codex' ? { ...opts, command: process.execPath, args: [script] } : opts)
+  })
+  await expect(new Orchestrator(options).runPlaybook(book, task)).rejects.toThrow(limit)
+  const aborted = board.runs.listByTask(board.tasks.list()[0]!.id)[0]!
+  expect(aborted).toMatchObject({ status: 'aborted', driver_type: 'pty_fallback' })
+  await checkTokens()
 })
 
 const gateBook = { ...book, initial_stage: 'gate', stages: [{ kind: 'approval_gate' as const, id: 'gate',
@@ -183,7 +187,7 @@ it('expires the gate and persists cancellation before choosing a transition', as
 })
 
 it('closes the session and revokes credentials before verify, warning once on unpriced usage', async () => {
-  const manager = new WorktreeManager()
+  const manager = options.worktreeManager!
   let closed = false
   const factory = options.driverFactory!
   options.driverFactory = role => {

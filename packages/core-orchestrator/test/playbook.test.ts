@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { loadVault } from '@hitch/core-assets'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { loadPlaybooks, parsePlaybook, validatePlaybook } from '../src/index.js'
 import { book, vaultFixture } from './fixtures.js'
 
@@ -13,7 +13,8 @@ it('loads a YAML book and enforces filename identity and path boundaries', () =>
   root = mkdtempSync(join(tmpdir(), 'hitch-book-'))
   writeFileSync(join(root, 'dev.yaml'), JSON.stringify(book))
   expect(loadPlaybooks(root).get('dev')).toEqual(book)
-  expect(() => loadPlaybooks(root + '/../' + root.split('/').at(-1))).toThrow('Unsafe')
+  expect(() => loadPlaybooks(root + '/../' + basename(root))).toThrow('Unsafe')
+  expect(() => loadPlaybooks(root + '\0')).toThrow('Unsafe')
   symlinkSync(join(root, 'dev.yaml'), join(root, 'link.yaml'))
   expect(() => loadPlaybooks(root)).toThrow()
   rmSync(join(root, 'link.yaml'))
