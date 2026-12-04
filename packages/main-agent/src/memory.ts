@@ -1,16 +1,92 @@
 import { randomUUID } from 'node:crypto'
-import { closeSync, constants as F, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
+import { type BigIntStats, closeSync, constants as F, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, realpathSync, renameSync, rmSync, readSync, writeFileSync, writeSync } from 'node:fs'
-import { join, relative, resolve, sep } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 
 class UnsafePath extends Error {}
 function validate(path: string) {
-  if (/[\\:\p{Cc}]/u.test(path) || path.split('/').some(part => !part || part === '.' || part === '..')) {
+  if (/[\\:\p{Cc}]/u.test(path) || path.split('/').some(part => !part || part === '.' || part === '..' ||
+    (process.platform === 'win32' && (/[. ]$|[<>"|?*]/.test(part) || /^(con(in\$|out\$)?|prn|aux|nul|(com|lpt)[0-9¹²³])(\.|$)/i.test(part))))) {
     throw new UnsafePath('Invalid memory path: ' + JSON.stringify(path))
   }
 }
 function missing(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT'
+}
+
+// Recheck each component before operations that must resolve a pathname on non-Linux hosts.
+function checkedPath(path: string): BigIntStats | undefined {
+  const parent = dirname(path)
+  if (parent !== path) checkedPath(parent)
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  if (stat && (stat.isSymbolicLink() || relative(path, realpathSync.native(path)) !== '')) {
+    throw new UnsafePath('Linked memory path: ' + path)
+  }
+  return stat
+}
+
+function openInput(path: string) {
+  const expected = process.platform === 'linux' ? undefined : checkedPath(path)
+  if (expected && !expected.isFile()) throw new UnsafePath('Expected memory file: ' + path)
+  const fd = openSync(path, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK)
+  try {
+    if (process.platform !== 'linux') {
+      const opened = fstatSync(fd, { bigint: true })
+      const current = checkedPath(path)
+      if (!expected || current?.ino !== opened.ino || current.dev !== opened.dev ||
+        expected.ino !== opened.ino || expected.dev !== opened.dev) throw new UnsafePath('Memory file changed: ' + path)
+    }
+    return fd
+  } catch (error) { closeSync(fd); throw error }
+}
+
+// SQLite holds the OS lock for this transaction. Closing the connection (including
+// process death) releases it. The next owner reclaims the single staging file.
+function publishPortable(root: string, target: string, fill: (fd: number) => void) {
+  const state = join(dirname(root), '.hitch-memory')
+  checkedPath(state)
+  mkdirSync(state, { recursive: true, mode: 0o700 })
+  const lock = join(state, 'writer.sqlite')
+  const expected = checkedPath(lock)
+  if (expected && (!expected.isFile() || expected.nlink !== 1n || expected.size !== 0n)) throw new UnsafePath('Invalid memory lock')
+  for (const suffix of ['-journal', '-wal', '-shm']) {
+    if (checkedPath(lock + suffix)) throw new UnsafePath('Unexpected memory lock journal')
+  }
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+  const db = new DatabaseSync(lock)
+  try {
+    try { db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE') }
+    catch (error) {
+      if (error instanceof Error && 'errcode' in error && error.errcode === 5) {
+        throw new Error('Timed out waiting for memory write lock', { cause: error })
+      }
+      throw error
+    }
+    const current = checkedPath(lock)
+    if (!current?.isFile() || current.nlink !== 1n || (expected && (expected.dev !== current.dev || expected.ino !== current.ino))) {
+      throw new UnsafePath('Memory lock changed')
+    }
+    const temp = join(state, 'unpublished')
+    checkedPath(temp)
+    rmSync(temp, { force: true })
+    const fd = openSync(temp, 'wx', 0o600)
+    try {
+      let opened: BigIntStats
+      try {
+        opened = fstatSync(fd, { bigint: true })
+        const created = checkedPath(temp)
+        if (created?.ino !== opened.ino || created.dev !== opened.dev) throw new UnsafePath('Memory staging file changed')
+        fill(fd)
+      } finally { closeSync(fd) }
+      const staged = checkedPath(temp)
+      if (staged?.ino !== opened.ino || staged.dev !== opened.dev) throw new UnsafePath('Memory staging file changed')
+      const held = checkedPath(lock)
+      if (held?.ino !== current.ino || held.dev !== current.dev) throw new UnsafePath('Memory lock changed')
+      checkedPath(target)
+      renameSync(temp, target)
+    } finally { checkedPath(temp); rmSync(temp, { force: true }) }
+  } finally { db.close() }
 }
 
 // Control characters are excluded from user paths and from list/search results.
@@ -49,7 +125,8 @@ function readTicket(parent: string, name: string, boot: string) {
   } finally { closeSync(input) }
 }
 
-function publish(target: string, parent: string, fill: (fd: number) => void) {
+function publish(root: string, target: string, parent: string, fill: (fd: number) => void) {
+  if (process.platform !== 'linux') return publishPortable(root, target, fill)
   const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
   const claim = '\x01claim-' + boot + '-' + ownerIdentity('thread-self') + '-' + randomUUID()
   const path = join(parent, claim)
@@ -92,6 +169,16 @@ export class MemoryStore {
     if (path) validate(path)
     let current = this.root
     if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw new UnsafePath('Linked memory root')
+    if (process.platform !== 'linux') {
+      const target = join(this.root, path)
+      const parent = path ? dirname(target) : this.root
+      checkedPath(target)
+      if (create) {
+        mkdirSync(parent, { recursive: true })
+        checkedPath(target)
+      }
+      return use(target, parent)
+    }
     for (const part of path ? path.split('/') : []) {
       current = join(current, part)
       if (!lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) continue
@@ -122,7 +209,7 @@ export class MemoryStore {
   read(path: string) {
     validate(path)
     return this.access(path, false, target => {
-      const fd = openSync(target, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK)
+      const fd = openInput(target)
       try {
         if (!fstatSync(fd).isFile()) throw new Error('Expected memory file: ' + path)
         return readFileSync(fd, 'utf8')
@@ -132,7 +219,7 @@ export class MemoryStore {
   write(path: string, content: string) {
     validate(path)
     return this.access(path, true, (target, parent) => {
-      publish(target, parent, fd => writeFileSync(fd, content))
+      publish(this.root, target, parent, fd => writeFileSync(fd, content))
       return { path, bytes: Buffer.byteLength(content) }
     })
   }
@@ -140,9 +227,9 @@ export class MemoryStore {
     validate(path)
     return this.access(path, true, (target, parent) => {
       const bytes = Buffer.byteLength(entry)
-      publish(target, parent, output => {
+      publish(this.root, target, parent, output => {
         let input: number | undefined
-        try { input = openSync(target, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK) }
+        try { input = openInput(target) }
         catch (error) { if (!missing(error)) throw error }
         if (input !== undefined) {
           try {
@@ -163,9 +250,10 @@ export class MemoryStore {
       const stat = path ? lstatSync(target) : undefined
       if (stat?.isFile()) { if (path.startsWith(prefix ?? '')) files.push(path); return }
       if (stat && !stat.isDirectory()) return
-      const fd = openSync(path ? target : target + '/.', F.O_DIRECTORY | F.O_NOFOLLOW)
+      const fd = process.platform === 'linux' ? openSync(path ? target : target + '/.', F.O_DIRECTORY | F.O_NOFOLLOW) : undefined
       try {
-        const dir = '/proc/self/fd/' + fd
+        const dir = fd === undefined ? target : '/proc/self/fd/' + fd
+        if (fd === undefined) checkedPath(dir)
         const canonical = realpathSync(dir)
         if (ancestors.has(canonical)) return
         const parents = new Set(ancestors).add(canonical)
@@ -174,7 +262,7 @@ export class MemoryStore {
             if (!(error instanceof UnsafePath) && !missing(error)) throw error
           }
         }
-      } finally { closeSync(fd) }
+      } finally { if (fd !== undefined) closeSync(fd) }
     })
     try { visit('', new Set()) } catch (error) { if (!missing(error)) throw error }
     return files.sort()

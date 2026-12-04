@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,7 +9,7 @@ import { MemoryStore } from '../src/index.js'
 
 export let root: string, board: ReturnType<typeof createBlackboard>, memory: MemoryStore, vault: ReturnType<typeof loadVault>
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'hitch-main-agent-'))
+  root = mkdtempSync(join(realpathSync.native(tmpdir()), 'hitch-main-agent-'))
   board = createBlackboard(join(root, 'board.sqlite'))
   memory = new MemoryStore(root)
   vault = loadVault(fileURLToPath(new URL('../../../vault/', import.meta.url)))
