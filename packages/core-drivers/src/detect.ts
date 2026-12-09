@@ -9,6 +9,11 @@ function pathApi(platform: NodeJS.Platform) {
   return platform === 'win32' ? path.win32 : path
 }
 
+export function environmentValue(env: NodeJS.ProcessEnv, name: string) {
+  const key = Object.keys(env).findLast(candidate => candidate.toLowerCase() === name.toLowerCase())
+  return key === undefined ? undefined : env[key]
+}
+
 function fileExists(file: string, platform: NodeJS.Platform) {
   try {
     const stat = statSync(file)
@@ -38,23 +43,22 @@ function windowsCaseMatch(file: string) {
 
 export function resolveExecutable(command: string, env: NodeJS.ProcessEnv = process.env,
   options: DetectOptions = {}): string | null {
+  if (!command.trim() || command.includes('\0')) return null
   const platform = options.platform ?? process.platform
   const paths = pathApi(platform)
   const cwd = options.cwd ?? process.cwd()
   const hasSeparator = command.includes('/') || command.includes('\\')
-  const pathKey = platform === 'win32'
-    ? Object.keys(env).find(key => key.toLowerCase() === 'path')
-    : 'PATH'
-  const searchPath = pathKey ? env[pathKey] : undefined
+  const searchPath = platform === 'win32' ? environmentValue(env, 'PATH') : env.PATH
   const directories = paths.isAbsolute(command) || hasSeparator
     ? [paths.isAbsolute(command) ? '' : cwd]
-    : (searchPath ?? '').split(platform === 'win32' ? ';' : ':')
+    : (searchPath ?? '').split(platform === 'win32' ? ';' : ':').filter(Boolean)
   const extensions = platform === 'win32'
-    ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+    ? (environmentValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
     : ['']
-  const candidates = paths.extname(command) || platform !== 'win32'
+  const hasExtension = Boolean(paths.extname(command))
+  const candidates = platform !== 'win32'
     ? [command]
-    : [command, ...extensions.map(extension => command + extension)]
+    : [...(hasExtension ? [command] : []), ...extensions.map(extension => command + extension)]
   for (const directory of directories) {
     for (const candidate of candidates) {
       const hostPath = platform === 'win32' && process.platform !== 'win32' && (directory.startsWith('/') || cwd.startsWith('/'))
@@ -73,14 +77,14 @@ function envOverridden(env: NodeJS.ProcessEnv, namespace: 'ACP' | 'PTY', preset:
 }
 
 export function detectAcpPresets(env: NodeJS.ProcessEnv = process.env, options: DetectOptions = {}): DetectedAcpPreset[] {
-  const platform = options.platform ?? process.platform
   return ACP_PRESET_PRIORITY.map(preset => {
     let acpError: string | undefined
+    let nativePreset = ACP_PRESETS[preset]
     try {
-      const resolved = resolveAcpPreset(preset, {}, env)
-      const resolvedPath = resolveExecutable(resolved.command, env, options)
+      nativePreset = resolveAcpPreset(preset, {}, env)
+      const resolvedPath = resolveExecutable(nativePreset.command, env, options)
       if (resolvedPath) return DetectedAcpPresetSchema.parse({ preset, mode: 'acp', available: true,
-        command: resolved.command, args: resolved.args ?? [], resolvedPath,
+        command: nativePreset.command, args: nativePreset.args ?? [], resolvedPath,
         source: envOverridden(env, 'ACP', preset) ? 'env_override' : 'default' })
     } catch (error) {
       acpError = error instanceof Error ? error.message : String(error)
@@ -96,13 +100,13 @@ export function detectAcpPresets(env: NodeJS.ProcessEnv = process.env, options: 
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
         return DetectedAcpPresetSchema.parse({ preset, mode: 'unavailable', available: false,
-          command: ACP_PRESETS[preset].command, args: ACP_PRESETS[preset].args ?? [], resolvedPath: null,
+          command: nativePreset.command, args: nativePreset.args ?? [], resolvedPath: null,
           source: envOverridden(env, 'ACP', preset) ? 'env_override' : 'default',
-          reason: `CLI fallback preset invalid: ${reason}` })
+          reason: acpError ? `Native ACP preset invalid: ${acpError}; CLI fallback preset invalid: ${reason}` : `CLI fallback preset invalid: ${reason}` })
       }
     }
     return DetectedAcpPresetSchema.parse({ preset, mode: 'unavailable', available: false,
-      command: ACP_PRESETS[preset].command, args: ACP_PRESETS[preset].args ?? [], resolvedPath: null,
+      command: nativePreset.command, args: nativePreset.args ?? [], resolvedPath: null,
       source: envOverridden(env, 'ACP', preset) ? 'env_override' : 'default',
       ...(acpError && { reason: `Native ACP preset invalid: ${acpError}` }) })
   })
