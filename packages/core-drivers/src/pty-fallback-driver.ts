@@ -29,8 +29,9 @@ export class PtyFallbackDriver {
     let aborted = signal?.aborted ?? false
     if (aborted) return { ok: false, exitCode: null, signal: null, timedOut, aborted, durationMs: 0, ...output, truncated }
 
-    const group = processGroup(command, args)
-    const child = spawn(group.command, group.args, { cwd, env: { ...process.env, ...env }, shell: false,
+    const processEnv = { ...process.env, ...env }
+    const group = processGroup(command, args, processEnv)
+    const child = spawn(group.command, group.args, { cwd, env: processEnv, shell: false,
       detached: process.platform !== 'win32', stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] })
     let failure: Error | undefined
     let killTimer: NodeJS.Timeout | undefined

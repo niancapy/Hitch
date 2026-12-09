@@ -1,9 +1,29 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { resolveExecutable } from './detect.js'
 
-export function processGroup(command: string, args: readonly string[]) {
+const batchMeta = /[\0\r\n&|<>^%!"]/u
+
+export function resolveWindowsCommand(command: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env) {
+  if (command.includes('\0') || /\.cmd$|\.bat$/iu.test(command) && batchMeta.test(command)) {
+    throw new Error('Unsafe character in Windows batch command or argument')
+  }
+  const resolvedPath = resolveExecutable(command, env, { platform: 'win32' })
+  if (!resolvedPath) throw new Error(`Executable not found: ${command}`)
+  const extension = resolvedPath.slice(resolvedPath.lastIndexOf('.')).toLowerCase()
+  if (extension !== '.cmd' && extension !== '.bat') return { command: resolvedPath, args: [...args] }
+  if (batchMeta.test(resolvedPath) || args.some(argument => batchMeta.test(argument))) {
+    throw new Error('Unsafe character in Windows batch command or argument')
+  }
+  const quote = (value: string) => /\s/u.test(value) ? `"${value}"` : value
+  const commandLine = `"${quote(resolvedPath)} ${args.map(quote).join(' ')}"`
+  return { command: env.ComSpec || env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', commandLine] }
+}
+
+export function processGroup(command: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env) {
   if (process.platform !== 'win32') return { command, args }
+  const target = resolveWindowsCommand(command, args, env)
   const helper = fileURLToPath(new URL('../dist/windows-job.exe', import.meta.url))
   const name = 'Local\\hitch-' + randomUUID()
   const owner = spawn(helper, [name], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] })
@@ -27,7 +47,7 @@ export function processGroup(command: string, args: readonly string[]) {
     owner.stdin.end()
     await closed
   })()
-  return { command: helper, args: [name, command, ...args], stop }
+  return { command: helper, args: [name, target.command, ...target.args], stop }
 }
 
 export function signalGroup(child: ChildProcess, signal: NodeJS.Signals) {

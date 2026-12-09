@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { CliPresetSchema, MainAgentRuntimeSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema,
-  ProviderConfigSchema, summarizeProvider } from '../src/index.js'
+  DetectedAcpPresetSchema, ProviderConfigSchema, summarizeProvider } from '../src/index.js'
 
 const provider = { api: 'openai-completions', model: 'test-model', baseUrl: 'https://gateway.example/v1' }
 
@@ -48,4 +48,22 @@ it('rejects NUL in switch requests and permits clearing argv', () => {
   for (const invalid of [{ command: 'tool\0' }, { args: ['a\0b'] }]) {
     expect(MainAgentRuntimeSwitchRequestSchema.safeParse({ ...acp, ...invalid }).success).toBe(false)
   }
+})
+
+it('enforces detected ACP availability and resolved path invariants', () => {
+  const detected = { preset: 'codex', mode: 'cli_fallback', available: true, command: 'codex', args: ['exec'],
+    resolvedPath: '/usr/bin/codex', source: 'default' }
+  expect(DetectedAcpPresetSchema.parse(detected)).toEqual(detected)
+  expect(DetectedAcpPresetSchema.safeParse({ ...detected, available: false }).success).toBe(false)
+  expect(DetectedAcpPresetSchema.safeParse({ ...detected, resolvedPath: null }).success).toBe(false)
+  expect(DetectedAcpPresetSchema.safeParse({ ...detected, command: 'codex\0' }).success).toBe(false)
+  expect(DetectedAcpPresetSchema.safeParse({ ...detected, extra: true }).success).toBe(false)
+})
+
+it('keeps runtime response additions optional and validates them when present', () => {
+  const response = { available: true, running: false, runtime: { driver: 'acp', cliPreset: 'codex',
+    executionMode: 'cli_fallback' }, presets: ['codex'], providerApis: [], autoConfigured: true,
+    hostInfo: { hostname: 'host', platform: 'linux', arch: 'x64', mode: 'dev', port: 0 } }
+  expect(MainAgentRuntimeResponseSchema.parse(response)).toEqual(response)
+  expect(MainAgentRuntimeResponseSchema.safeParse({ ...response, hostInfo: { ...response.hostInfo, port: 65536 } }).success).toBe(false)
 })
