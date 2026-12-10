@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs'
+import { unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -220,5 +220,17 @@ it('uses the detected CLI fallback to deliver a prompt over stdin', async () => 
     expect(agent.getRuntimeInfo()).toMatchObject({ executionMode: 'cli_fallback' })
     expect((await agent.prompt('offline question')).text.trimEnd()).toMatch(/offline question$/)
     expect((await agent.prompt('follow up')).text).toContain('user: offline question')
+  } finally { await agent.close() }
+})
+
+it('reports ENOENT when the fallback executable disappears after detection', async () => {
+  const command = join(root, 'offline-cli.exe')
+  writeFileSync(command, '', { mode: 0o700 })
+  const agent = createMainAgent({ vault, vaultDir: root, runtime: { driver: 'acp', cliPreset: 'codex' },
+    env: { PATH: '', HITCH_PTY_CODEX_CMD: command } })
+  try {
+    expect(agent.getRuntimeInfo()).toMatchObject({ executionMode: 'cli_fallback' })
+    unlinkSync(command)
+    await expect(agent.prompt('hello')).rejects.toMatchObject({ code: 'ENOENT', message: expect.stringContaining(command) })
   } finally { await agent.close() }
 })

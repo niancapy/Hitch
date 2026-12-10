@@ -34,6 +34,7 @@ export interface PromptOptions {
 export class MainAgent {
   private agent?: Agent
   private driver?: ReturnType<NonNullable<MainAgentOptions['driverFactory']>>
+  private driverCommand?: string
   private sessionReady = false
   private controller?: AbortController
   private closed = false
@@ -65,12 +66,14 @@ export class MainAgent {
         ? detectAcpPresets(options.env).find(item => item.preset === runtime.cliPreset) : undefined
       const preset = runtime.cliPreset
       if (detected?.mode === 'cli_fallback' && (preset === 'codex' || preset === 'antigravity')) {
-        this.factory = () => new CliFallbackSessionDriver(preset, { args: runtime.args }, options.env)
+        this.driverCommand = detected.command
+        this.factory = () => new CliFallbackSessionDriver(preset, { command: detected.command, args: runtime.args }, options.env)
       } else if (detected?.mode === 'unavailable') {
-        this.factory = () => { throw new Error(`ENOENT: executable not found: ${detected.command}`) }
+        this.factory = () => { throw Object.assign(new Error(`ENOENT: executable not found: ${detected.command}`), { code: 'ENOENT' }) }
       } else {
         const native = resolveAcpPreset(preset, { command: runtime.command ?? detected?.resolvedPath ?? undefined,
           args: runtime.args }, options.env)
+        this.driverCommand = native.command
         this.factory = () => options.driverFactory?.(this.role) ?? new AcpSessionDriver(native)
       }
       this.info = { driver: 'acp', cliPreset: preset, modelProfile,
@@ -148,6 +151,18 @@ export class MainAgent {
       return result
     } catch (error) {
       await this.dropSession()
+      if (this.info.driver === 'acp' && error instanceof Error && !('code' in error)) {
+        const fallback = this.info.executionMode === 'cli_fallback'
+        const missing = 'ENOENT: executable not found: '
+        // Windows can report the resolved CLI path if it disappears after start().
+        if (fallback ? error.message.startsWith(missing) : error.message === missing + this.driverCommand)
+          throw Object.assign(error, { code: 'ENOENT' })
+        const cliTimeout = `CLI fallback ${this.driverCommand} timed out`
+        const timedOut = fallback
+          ? error.message === cliTimeout || error.message.startsWith(cliTimeout + ': ')
+          : /^(?:initialize|session\/new|session\/prompt) timed out$/.test(error.message)
+        if (timedOut) throw Object.assign(error, { code: 'ETIMEDOUT' })
+      }
       if (error instanceof Error && this.redactedSecrets.length) throw new Error(this.redactText(error.message))
       throw error
     } finally { this.controller = undefined }

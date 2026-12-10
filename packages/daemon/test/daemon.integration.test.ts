@@ -755,6 +755,25 @@ it('reports missing executables and redacts failing CLI stderr in HTTP and logs'
   } finally { log.mockRestore() }
 })
 
+it('returns 502 when a CLI exits nonzero and its stderr reports an upstream timeout', async () => {
+  const file = join(root, 'upstream-error.cjs')
+  writeFileSync(file, `process.stdin.resume(); console.error('upstream timed out: retry later'); process.exitCode = 7`)
+  daemon = createDaemon({ config: config(), env: { PATH: '', HITCH_PTY_CODEX_CMD: process.execPath,
+    HITCH_PTY_CODEX_ARGS: JSON.stringify([file]) } })
+  url = (await daemon.start()).url
+  const response = await post('/api/main-agent/prompt', { text: 'hi' })
+  expect(response.status).toBe(502)
+  expect(await response.text()).toContain('exited with code 7: upstream timed out: retry later')
+})
+
+it.each(['', ' \t '])('leaves CORS disabled for a blank HITCH_CORS_ORIGINS=%j', async origins => {
+  daemon = daemonFromEnvironment(root, { HITCH_PORT: '0', HITCH_CORS_ORIGINS: origins, PATH: '' })
+  url = (await daemon.start()).url
+  const response = await fetch(url + '/health', { headers: { Origin: 'https://console.test' } })
+  expect(response.status).toBe(200)
+  expect(response.headers.has('access-control-allow-origin')).toBe(false)
+})
+
 it('allows exact CORS origins and preflights while authenticating actual API calls', async () => {
   const origin = 'https://console.test'
   const env = { HITCH_PORT: '0', HITCH_AUTH_TOKEN: 'offline-fixture', HITCH_CORS_ORIGINS: origin + ', http://localhost:3000' }

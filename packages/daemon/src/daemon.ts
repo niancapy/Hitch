@@ -427,9 +427,10 @@ export class HitchDaemon {
           if (error instanceof Error && error.message === 'A prompt is already running') throw new HttpError(409, error.message)
           if (this.agent.getRuntimeInfo?.().driver === 'acp') {
             const detail = this.diagnostic(error)
-            if ((error as NodeJS.ErrnoException)?.code === 'ENOENT' || detail.startsWith('ENOENT: executable not found:'))
+            const code = (error as NodeJS.ErrnoException)?.code
+            if (code === 'ENOENT')
               throw new HttpError(503, detail + '. Install the CLI or switch the main agent preset.')
-            throw new HttpError(/timed? ?out/i.test(detail) ? 504 : 502, 'Main agent driver failed: ' + detail)
+            throw new HttpError(code === 'ETIMEDOUT' ? 504 : 502, 'Main agent driver failed: ' + detail)
           }
           throw error
         } finally { this.expireToolApproval(); this.prompting = false; this.events.notify() }
