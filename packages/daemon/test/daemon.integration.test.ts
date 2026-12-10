@@ -302,6 +302,7 @@ it('rejects a queued local playbook task submitted for remote execution', async 
 })
 
 it('binds daemon and scoped Blackboard MCP on the configured host', async () => {
+  vi.stubEnv('no_proxy', '127.0.0.2')
   daemon = daemonFromEnvironment(root, { HITCH_HOST: '127.0.0.2', HITCH_PORT: '0' })
   const address = await daemon.start()
   url = address.url
