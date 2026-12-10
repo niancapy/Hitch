@@ -11,6 +11,7 @@ export function daemonFromEnvironment(repoRoot: string, env: NodeJS.ProcessEnv) 
     ? ProviderConfigSchema.parse({ model, baseUrl, provider: env.HITCH_PROVIDER_NAME ?? (env.HITCH_MODEL_ID ? 'magpie' : 'custom'),
         api: env.HITCH_PROVIDER_API ?? 'openai-completions', apiKey: env.HITCH_PROVIDER_API_KEY ?? env.HITCH_MODEL_API_KEY }) : undefined
   const mode = env.HITCH_MODE ?? 'dev'
+  const corsOrigins = env.HITCH_CORS_ORIGINS?.trim()
   if (mode !== 'dev' && mode !== 'prod') throw new Error('Invalid HITCH_MODE')
   let repoRulesMd: string | undefined
   try { repoRulesMd = readFileSync(join(repoRoot, 'AGENTS.md'), 'utf8') }
@@ -19,5 +20,6 @@ export function daemonFromEnvironment(repoRoot: string, env: NodeJS.ProcessEnv) 
     config: { repoRoot, vaultDir: resolve(repoRoot, env.HITCH_VAULT_DIR ?? 'vault'),
       webDistDir: resolve(repoRoot, env.HITCH_WEB_DIST_DIR ?? 'apps/web/dist'),
       runtimeDir: resolve(repoRoot, env.HITCH_RUNTIME_DIR ?? '.runtime'), mode, host: env.HITCH_HOST, authToken: env.HITCH_AUTH_TOKEN,
+      corsOrigins: corsOrigins ? corsOrigins.split(',').map(origin => origin.trim()) : undefined,
       port: env.HITCH_PORT === undefined ? undefined : Number(env.HITCH_PORT) } })
 }

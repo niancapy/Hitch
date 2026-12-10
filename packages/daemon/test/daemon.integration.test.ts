@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, symlinkSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, readdirSync, statSync, symlinkSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, get as httpGet } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -52,7 +52,7 @@ it('serves health, validates HTTP inputs and registers nodes', async () => {
   const defaults = { repoRoot: root, vaultDir }
   expect(DaemonConfigSchema.parse(defaults).port).toBe(7421)
   expect(DaemonConfigSchema.parse({ ...defaults, mode: 'prod' }).port).toBe(7420)
-  daemon = createDaemon({ config: config() })
+  daemon = createDaemon({ config: config(), env: { PATH: '' } })
   const address = await daemon.start()
   url = address.url
   expect(await (await fetch(url + '/health')).json()).toMatchObject({ status: 'ok', mode: 'dev', port: address.port })
@@ -72,7 +72,7 @@ it('serves health, validates HTTP inputs and registers nodes', async () => {
 })
 it('resumes SSE and tails external writes once in SQLite order', async () => {
   const board = createBlackboard(join(root, 'board.sqlite'))
-  daemon = createDaemon({ config: config(), board })
+  daemon = createDaemon({ config: config(), board, env: { PATH: '' } })
   url = (await daemon.start()).url
   const append = () => board.events.append({ event_type: 'tick', payload_json: '{}' })
   append(); append(); append()
@@ -111,6 +111,7 @@ it('dispatches a Pi tool turn, revises the plan and records both ACP runs', asyn
       return row
     })
     expect((await post("/api/main-agent/runtime", {driver:"acp",cliPreset:"codex"})).status).toBe(409)
+    expect((await post('/api/main-agent/runtime/detect', { autoConnect: true })).status).toBe(409)
     expect(await (await get('/api/tasks')).json()).toHaveLength(0)
     expect((await post('/api/approvals/' + pending.id + '/decide', { status })).status).toBe(200)
     expect(await (await prompt).json()).toEqual({ text: status === 'approved' ? 'Scheduled' : 'Declined' })
@@ -431,7 +432,7 @@ it('switches engines, rejects HTTP process overrides before starting a driver, a
       return { stopReason: 'end_turn' }
     },
   }))
-  daemon = createDaemon({config:config(),driverFactory:factory})
+  daemon = createDaemon({config:config(),driverFactory:factory,env:{PATH:''}})
   url = (await daemon.start()).url
   expect(await (await get(path)).json()).toMatchObject({runtime:null,available:false})
   for (const bad of [{command:'local-only'}, {args:[]}, {cliPreset:'unknown'}, {cliPreset:undefined}])
@@ -648,4 +649,172 @@ it('accepts HTTP absolute-form targets while preserving raw static path segments
     expect(response.statusCode, path).toBe(status)
     expect(text).toContain(content)
   }
+})
+
+const runtimePath = '/api/main-agent/runtime'
+const detectPath = runtimePath + '/detect'
+const codex = { driver: 'acp', cliPreset: 'codex' }
+
+it('restores safe selections, prefers explicit settings, and clears persistence for memory-only credentials', async () => {
+  const file = join(root, '.runtime/main-agent-runtime.json')
+  const env = { HITCH_PORT: '0', PATH: '', HITCH_PTY_CODEX_CMD: process.execPath, HITCH_SECRET_MODEL: 'resolved-fixture' }
+  const start = async (extra: NodeJS.ProcessEnv = {}) => {
+    daemon = daemonFromEnvironment(root, { ...env, ...extra })
+    url = (await daemon.start()).url
+    return (await get(runtimePath)).json()
+  }
+  expect(await start()).toMatchObject({ autoConfigured: true, runtime: { ...codex, executionMode: 'cli_fallback' } })
+  const pi = { driver: 'pi', provider: { provider: 'custom', api: 'openai-completions', model: 'm', baseUrl: 'https://model.test', apiKey: 'secret://model' } }
+  expect(await (await post(runtimePath, pi)).json()).toMatchObject({ autoConfigured: false, runtime: { driver: 'pi' } })
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(pi)
+  await daemon.close()
+  expect(await start()).toMatchObject({ autoConfigured: false, runtime: { driver: 'pi', provider: { hasApiKey: true } } })
+  await daemon.close()
+  expect(await start({ HITCH_MAIN_DRIVER: 'acp', HITCH_MAIN_CLI_PRESET: 'dsh' })).toMatchObject({ autoConfigured: false, runtime: { cliPreset: 'dsh' } })
+  const key = 'memory-only-canary'
+  const result = await post(runtimePath, { ...pi, provider: { ...pi.provider, apiKey: key } })
+  expect(result.status).toBe(200)
+  expect(await result.text()).not.toContain(key)
+  expect(() => readFileSync(file)).toThrow(/ENOENT/)
+  expect(await (await get('/api/events')).text()).not.toContain(key)
+  const dir = join(root, '.runtime')
+  for (const name of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+    if (statSync(join(dir, name)).isFile()) expect(readFileSync(join(dir, name)).includes(key)).toBe(false)
+  }
+  await daemon.close()
+  expect(await start()).toMatchObject({ autoConfigured: true, runtime: codex })
+})
+
+it('refreshes detection, connects an idle agent and preserves it when the executable disappears', async () => {
+  const env: NodeJS.ProcessEnv = { PATH: '' }
+  daemon = createDaemon({ config: config(), env })
+  const address = await daemon.start()
+  url = address.url
+  expect(await (await get(runtimePath)).json()).toMatchObject({ available: false, autoConfigured: false,
+    hostInfo: { port: address.port, platform: process.platform, arch: process.arch, mode: 'dev' } })
+  env.HITCH_ACP_CODEX_CMD = process.execPath
+  env.HITCH_ACP_CODEX_ARGS = JSON.stringify(['--api-key', 'detect-canary'])
+  expect(await (await post(detectPath, undefined)).json()).toMatchObject({ available: false,
+    detectedPresets: expect.arrayContaining([expect.objectContaining({ preset: 'codex', mode: 'acp', args: ['--api-key', '[REDACTED]'] })]) })
+  expect((await post(detectPath, { unknown: true })).status).toBe(400)
+  const stream = await get('/api/events/stream')
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader()
+  try {
+    expect(await (await post(detectPath, { autoConnect: true })).json()).toMatchObject({ autoConfigured: true, runtime: codex })
+    let event = ''
+    while (!event.includes('\n\n')) event += (await reader.read()).value
+    expect(event).toContain('event: main_agent_runtime_changed')
+  } finally { await reader.cancel() }
+  expect(JSON.parse(readFileSync(join(root, '.runtime/main-agent-runtime.json'), 'utf8'))).toEqual(codex)
+  delete env.HITCH_ACP_CODEX_CMD
+  expect(await (await post(detectPath, { autoConnect: true })).json()).toMatchObject({ runtime: codex,
+    detectedPresets: expect.arrayContaining([expect.objectContaining({ preset: 'codex', mode: 'unavailable' })]) })
+})
+
+it.each(['{', JSON.stringify({ ...codex, command: 'local-only' }), JSON.stringify({ driver: 'pi' })])('recovers from unusable saved runtime %s', async contents => {
+  mkdirSync(join(root, '.runtime'))
+  writeFileSync(join(root, '.runtime/main-agent-runtime.json'), contents)
+  daemon = createDaemon({ config: config(), env: { PATH: '', HITCH_ACP_CODEX_CMD: process.execPath } })
+  url = (await daemon.start()).url
+  expect(await (await get(runtimePath)).json()).toMatchObject({ autoConfigured: true, runtime: codex })
+})
+
+it('reports missing executables and redacts failing CLI stderr in HTTP and logs', async () => {
+  const env: NodeJS.ProcessEnv = { PATH: '', HITCH_ACP_CODEX_CMD: join(root, 'missing-adapter') }
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    const vault = loadVault(vaultDir)
+    vault.roles.get('main')!.permissions.limits.timeout_sec = 1
+    daemon = createDaemon({ config: config(), env, vault })
+    url = (await daemon.start()).url
+    await post(runtimePath, codex)
+    const missing = await post('/api/main-agent/prompt', { text: 'hi' })
+    expect(missing.status).toBe(503)
+    expect(await missing.text()).toMatch(/missing-adapter.*install/i)
+    const file = join(root, 'fail.cjs')
+    writeFileSync(file, `console.error('Bearer cli-canary apiKey="key-canary"'); process.exitCode = 7; process.stdin.resume()`)
+    env.HITCH_PTY_CODEX_CMD = process.execPath
+    env.HITCH_PTY_CODEX_ARGS = JSON.stringify([file])
+    await post(runtimePath, codex)
+    const failed = await post('/api/main-agent/prompt', { text: 'hi' })
+    expect(failed.status).toBe(502)
+    const detail = await failed.text()
+    expect(detail).toContain('code 7')
+    expect(log.mock.calls.flat().join(' ')).toContain('code 7')
+    expect(detail + JSON.stringify(log.mock.calls)).not.toMatch(/cli-canary|key-canary/)
+    writeFileSync(file, 'setInterval(() => {}, 1000)')
+    expect((await post('/api/main-agent/prompt', { text: 'hi' })).status).toBe(504)
+    env.HITCH_ACP_CODEX_CMD = process.execPath
+    writeFileSync(file, "process.stdin.once('data', () => console.log('invalid handshake'))")
+    env.HITCH_ACP_CODEX_ARGS = JSON.stringify([file])
+    await post(runtimePath, codex)
+    expect((await post('/api/main-agent/prompt', { text: 'hi' })).status).toBe(502)
+    writeFileSync(file, "process.stdin.once('data', () => process.exit(0))")
+    expect((await post('/api/main-agent/prompt', { text: 'hi' })).status).toBe(502)
+    expect(log.mock.calls.flat().join(' ')).toMatch(/ACP (?:stdout closed|exited)/)
+  } finally { log.mockRestore() }
+})
+
+it('returns 502 when a CLI exits nonzero and its stderr reports an upstream timeout', async () => {
+  const file = join(root, 'upstream-error.cjs')
+  writeFileSync(file, `process.stdin.resume(); console.error('upstream timed out: retry later'); process.exitCode = 7`)
+  daemon = createDaemon({ config: config(), env: { PATH: '', HITCH_PTY_CODEX_CMD: process.execPath,
+    HITCH_PTY_CODEX_ARGS: JSON.stringify([file]) } })
+  url = (await daemon.start()).url
+  const response = await post('/api/main-agent/prompt', { text: 'hi' })
+  expect(response.status).toBe(502)
+  expect(await response.text()).toContain('exited with code 7: upstream timed out: retry later')
+})
+
+it.each(['', ' \t '])('leaves CORS disabled for a blank HITCH_CORS_ORIGINS=%j', async origins => {
+  daemon = daemonFromEnvironment(root, { HITCH_PORT: '0', HITCH_CORS_ORIGINS: origins, PATH: '' })
+  url = (await daemon.start()).url
+  const response = await fetch(url + '/health', { headers: { Origin: 'https://console.test' } })
+  expect(response.status).toBe(200)
+  expect(response.headers.has('access-control-allow-origin')).toBe(false)
+})
+
+it('allows exact CORS origins and preflights while authenticating actual API calls', async () => {
+  const origin = 'https://console.test'
+  const env = { HITCH_PORT: '0', HITCH_AUTH_TOKEN: 'offline-fixture', HITCH_CORS_ORIGINS: origin + ', http://localhost:3000' }
+  for (const invalid of ['*', 'https://*.test', origin + '/', origin + '?a', origin + '#x', 'file://host']) {
+    expect(() => daemonFromEnvironment(root, { ...env, HITCH_CORS_ORIGINS: invalid })).toThrow()
+  }
+  daemon = daemonFromEnvironment(root, env)
+  url = (await daemon.start()).url
+  for (const path of ['/health', detectPath]) {
+    const response = await fetch(url + path, { method: 'OPTIONS', headers: { Origin: origin } })
+    expect(response.status).toBe(204)
+    expect(response.headers.get('access-control-allow-origin')).toBe(origin)
+    expect(response.headers.get('vary')).toContain('Origin')
+    expect(response.headers.get('access-control-allow-headers')).toBe('Authorization, Content-Type, Last-Event-ID')
+    expect(response.headers.get('access-control-allow-methods')).toBe('GET, POST, OPTIONS')
+  }
+  for (const method of ['GET', 'POST']) expect((await fetch(url + runtimePath, { method, headers: { Origin: origin } })).status).toBe(401)
+  const denied = await fetch(url + detectPath, { method: 'OPTIONS', headers: { Origin: origin + '.other' } })
+  expect(denied.status).toBe(401)
+  expect(denied.headers.has('access-control-allow-origin')).toBe(false)
+})
+
+it('preserves the active selection and removes the temporary file after a failed rename', async () => {
+  daemon = createDaemon({ config: config(), env: { PATH: '', HITCH_MAIN_DRIVER: 'acp', HITCH_MAIN_CLI_PRESET: 'gemini-cli' } })
+  url = (await daemon.start()).url
+  const dir = join(root, '.runtime')
+  mkdirSync(join(dir, 'main-agent-runtime.json'))
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    expect((await post(runtimePath, codex)).status).toBe(500)
+    expect(await (await get(runtimePath)).json()).toMatchObject({ runtime: { cliPreset: 'gemini-cli' } })
+    expect(readdirSync(dir).some(name => name.endsWith('.tmp'))).toBe(false)
+    expect(log.mock.calls.flat().join(' ')).toContain('rename')
+  } finally { log.mockRestore() }
+})
+
+
+it('respects an ACP main role when another preset is detectable', async () => {
+  const vault = loadVault(vaultDir)
+  Object.assign(vault.roles.get('main')!.runtime, { driver: 'acp', cli_preset: 'dsh' })
+  daemon = createDaemon({ config: config(), vault, env: { PATH: '', HITCH_ACP_CODEX_CMD: process.execPath } })
+  url = (await daemon.start()).url
+  expect(await (await get(runtimePath)).json()).toMatchObject({ autoConfigured: false, runtime: { cliPreset: 'dsh' } })
 })

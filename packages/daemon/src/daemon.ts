@@ -3,13 +3,16 @@ import { lstatSync } from 'node:fs'
 import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { CliPresetSchema, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval } from '@hitch/shared'
+import { ACP_PRESET_PRIORITY, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval } from '@hitch/shared'
 import { compileRole, loadVault, validateVault } from '@hitch/core-assets'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { loadPlaybooks, Orchestrator, Reflector, ReflectorScanOptionsSchema, type ReflectorAnalyzer, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
 import { MainAgent, type MainAgentOptions, type MainToolApprovalHandler, type SquadApprovalController } from '@hitch/main-agent'
+import { detectAcpPresets, pickPreferredAcpPreset } from '@hitch/core-drivers'
+import { readRuntime, saveRuntime } from './runtime-file.js'
 import { serveWeb } from './web.js'
 import { DaemonConfigSchema } from './config.js'
 import { EventStreamHub, seq } from './event-stream.js'
@@ -68,6 +71,8 @@ export class HitchDaemon {
   private mcp?: Awaited<ReturnType<typeof startBlackboardMcpServer>>
   private engine!: Orchestrator
   private agent?: DaemonOptions['mainAgent']
+  private detectedPresets: DetectedAcpPreset[] = []
+  private autoConfigured = false
   private switching = false
   private prompting = false
   // Pi executes one tool at a time. A dispatch approval precedes creation of its task.
@@ -78,7 +83,9 @@ export class HitchDaemon {
   private server = createServer((req, res) => {
     const done = this.route(req, res).catch((error: unknown) => {
       const status = error instanceof HttpError ? error.status : error instanceof z.ZodError ? 400 : 500
-      json(res, { error: status === 500 ? 'Internal server error' : String(error) }, status)
+      const message = this.diagnostic(error)
+      if (status >= 500) console.error(`Daemon HTTP ${status}: ${message}`)
+      json(res, { error: status === 500 ? 'Internal server error' : message }, status)
     })
     this.requests.add(done)
     void done.finally(() => this.requests.delete(done))
@@ -127,20 +134,64 @@ export class HitchDaemon {
     this.remoteJobs.recover()
     this.engine = new Orchestrator({ ...this.options, vault: this.vault, board: this.board, repoRoot,
       blackboardMcp: this.mcp, snapshotsDir: join(this.config.runtimeDir, 'snapshots') })
-    const { env, model, provider } = this.options
-    const role = this.vault.roles.get('main')
-    const hasDriverEnv = env !== undefined && Object.hasOwn(env, 'HITCH_MAIN_DRIVER') && env.HITCH_MAIN_DRIVER !== undefined
-    const driver = hasDriverEnv ? env.HITCH_MAIN_DRIVER : role?.runtime.driver
-    const runtime = driver === 'acp' ? { driver, cliPreset: env?.HITCH_MAIN_CLI_PRESET ?? role?.runtime.cli_preset }
-      : { driver, provider }
-    this.agent = this.options.mainAgent ?? ((!hasDriverEnv && !role) || (driver === 'pi' && !model && !provider) ? undefined :
-      this.makeAgent(MainAgentRuntimeSwitchRequestSchema.parse(runtime)))
+    this.refreshDetection()
+    this.agent = this.options.mainAgent ?? this.startupAgent()
     this.server.listen(this.config.port, host)
     await once(this.server, 'listening')
     this.leaseTimer = setInterval(() => this.remoteJobs.expire(), this.config.nodeHeartbeatTimeoutMs)
     this.startedAt = Date.now()
     const { address, port, family } = this.server.address() as AddressInfo
     return { host, port, url: 'http://' + (family === 'IPv6' ? '[' + address + ']' : address) + ':' + port }
+  }
+  private startupAgent() {
+    const { env, model, provider } = this.options
+    const role = this.vault.roles.get('main')
+    const driver = env?.HITCH_MAIN_DRIVER ?? role?.runtime.driver
+    const configured = () => driver === 'pi' && !model && !provider ? undefined :
+      this.makeAgent(MainAgentRuntimeSwitchRequestSchema.parse(driver === 'acp'
+        ? { driver, cliPreset: env?.HITCH_MAIN_CLI_PRESET ?? role?.runtime.cli_preset } : { driver, provider }))
+    if (env?.HITCH_MAIN_DRIVER !== undefined) return configured()
+    if (!role) return undefined
+    if (model || provider || env?.HITCH_PROVIDER_API_KEY !== undefined || env?.HITCH_MODEL_API_KEY !== undefined ||
+      env?.HITCH_PROVIDER_NAME !== undefined) return configured()
+    const saved = readRuntime(this.config.runtimeDir)
+    if (saved) {
+      try { return this.makeAgent(saved) }
+      catch (error) {
+        if (!(error instanceof HttpError && error.status === 400) &&
+          !(error instanceof Error && error.message === 'Missing configured model key')) throw error
+        console.error('Cannot restore main-agent-runtime.json: ' + this.diagnostic(error))
+      }
+    }
+    if (role.runtime.driver !== 'pi') return configured()
+    const preferred = pickPreferredAcpPreset(this.detectedPresets)
+    if (!preferred) return undefined
+    const agent = this.makeAgent({ driver: 'acp', cliPreset: preferred.preset })
+    this.autoConfigured = true
+    this.recordRuntime(agent)
+    return agent
+  }
+  private recordRuntime(agent: MainAgent) {
+    this.board.events.append({ event_type: 'main_agent_runtime_changed', payload_json: JSON.stringify(agent.getRuntimeInfo()) })
+    this.events.notify()
+  }
+  private redact(message: string) {
+    const secrets = [this.config.authToken, this.options.provider?.apiKey,
+      ...Object.entries({ ...process.env, ...this.options.env }).filter(([key]) => /TOKEN|SECRET|API_?KEY|PASSWORD/i.test(key)).map(([, value]) => value)]
+    for (const secret of secrets.filter((s): s is string => !!s).sort((a, b) => b.length - a.length)) {
+      message = message.replaceAll(secret, '[REDACTED]')
+    }
+    return message.replace(/\bBearer\s+[^\s,"'}]+/gi, 'Bearer [REDACTED]')
+      .replace(/((?:api[-_]?key|token|password|secret)["']?\s*(?:[:=]\s*|\s+))(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,}]+)/gi, '$1[REDACTED]')
+  }
+  private diagnostic(error: unknown) {
+    return this.redact(error instanceof Error ? error.message : String(error)).replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 512)
+  }
+  private refreshDetection() {
+    this.detectedPresets = detectAcpPresets(this.options.env).map(item => ({ ...item,
+      command: this.redact(item.command), resolvedPath: item.resolvedPath && this.redact(item.resolvedPath),
+      reason: item.reason && this.redact(item.reason), args: item.args.map((arg, i) =>
+        /(?:api[-_]?key|token|password|secret|authorization)$/i.test(item.args[i - 1] ?? '') ? '[REDACTED]' : this.redact(arg)) }))
   }
   private makeAgent(runtime: MainAgentRuntime) {
     const { model, provider, streamFn, getApiKey, secretProvider, driverFactory, env } = this.options
@@ -159,7 +210,9 @@ export class HitchDaemon {
   private runtimeInfo() {
     return MainAgentRuntimeResponseSchema.parse({ available: !!this.agent, running: this.prompting || !!this.toolApproval || !!this.agent?.isRunning?.(),
       runtime: this.agent?.getRuntimeInfo?.() ?? null, compiledConfigHash: this.agent?.getCompiledConfigHash?.() ?? null,
-      presets: ['antigravity', 'codex', ...CliPresetSchema.options.filter(p => p !== 'antigravity' && p !== 'codex')],
+      presets: ACP_PRESET_PRIORITY, detectedPresets: this.detectedPresets, autoConfigured: this.autoConfigured,
+      hostInfo: { hostname: hostname(), platform: process.platform, arch: process.arch, mode: this.config.mode,
+        port: (this.server.address() as AddressInfo).port },
       providerApis: ProviderApiSchema.options })
   }
   private dispatch(id: string, data: z.output<typeof goal>, book = this.books.get(id)) {
@@ -211,6 +264,14 @@ export class HitchDaemon {
     if (path !== '/health' && path !== '/api' && !path.startsWith('/api/')) {
       return serveWeb(this.config.webDistDir, path, req.method, res)
     }
+    const origin = req.headers.origin
+    if (origin && this.config.corsOrigins?.includes(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin)
+      res.setHeader('Vary', 'Origin')
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Last-Event-ID')
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+      if (req.method === 'OPTIONS' && path !== '/api') { res.writeHead(204).end(); return }
+    }
     const token = this.config.authToken
     if (token && path !== '/health' && !timingSafeEqual(digest(req.headers.authorization ?? ''), digest('Bearer ' + token))) {
       res.setHeader('WWW-Authenticate', 'Bearer')
@@ -228,7 +289,7 @@ export class HitchDaemon {
     const remoteJob = /^\/api\/nodes\/jobs\/([^/]+)$/.exec(path)
     const acceptsGet = remoteJob || task || get.includes(path)
     const acceptsPost = run || roleRun || decide || beat || action || report ||
-      ['/api/main-agent/runtime', '/api/reflector/run', '/api/nodes/jobs', '/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path)
+      ['/api/main-agent/runtime', '/api/main-agent/runtime/detect', '/api/reflector/run', '/api/nodes/jobs', '/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path)
     if (!acceptsGet && !acceptsPost) throw new HttpError(404, 'Unknown route')
     if (!(req.method === 'GET' && acceptsGet || req.method === 'POST' && acceptsPost)) {
       const allow = [acceptsGet && 'GET', acceptsPost && 'POST'].filter(Boolean).join(', ')
@@ -236,7 +297,7 @@ export class HitchDaemon {
       throw new HttpError(405, 'Expected ' + allow)
     }
     if (!path.startsWith('/api/events')) z.strictObject({}).parse(queries)
-    const input = req.method === 'POST' ? await body(req, path === '/api/reflector/run') : undefined
+    const input = req.method === 'POST' ? await body(req, path === '/api/reflector/run' || path === '/api/main-agent/runtime/detect') : undefined
     if (path === '/api/reflector/reports') return json(res, this.reflector.listReports())
     if (path === '/api/reflector/run') {
       const reflection = await this.reflector.reflect(ReflectorScanOptionsSchema.parse(input))
@@ -335,29 +396,26 @@ export class HitchDaemon {
         return json(res, this.events.listAfterSeq({ ...q, afterSeq: q.afterSeq ?? 0 }))
       }
       case '/api/events/stream': return this.events.handleSse(req, res, cursor.parse(queries))
+      case '/api/main-agent/runtime/detect': {
+        const request = AcpDetectRequestSchema.safeParse(input)
+        if (!request.success) throw new HttpError(400, 'Expected an optional boolean autoConnect field')
+        this.refreshDetection()
+        if (request.data.autoConnect) {
+          this.ensureIdle()
+          const preferred = pickPreferredAcpPreset(this.detectedPresets)
+          if (preferred) await this.switchRuntime({ driver: 'acp', cliPreset: preferred.preset }, true)
+        }
+        return json(res, this.runtimeInfo())
+      }
       case '/api/main-agent/runtime': {
         if (req.method === 'GET') return json(res, this.runtimeInfo())
         const parsed = MainAgentRuntimeSwitchRequestSchema.safeParse(input)
         if (!parsed.success) throw new HttpError(400, 'Invalid runtime configuration: check preset, provider API, model and base URL')
         const runtime = parsed.data
         if (runtime.driver === 'acp' && (runtime.command !== undefined || runtime.args !== undefined)) throw new HttpError(400, 'Local ACP overrides only')
-        if (this.switching || this.runtimeInfo().running) throw new HttpError(409, 'Main agent is busy')
-        let next: MainAgent
-        try { next = this.makeAgent(runtime) }
-        catch (error) {
-          if (error instanceof HttpError) throw error
-          if (error instanceof Error && error.message === 'Missing configured model key') throw new HttpError(400, error.message)
-          throw error
-        }
-        this.switching = true
-        try {
-          await this.agent?.close?.()
-          this.agent = next
-          const state = this.runtimeInfo()
-          this.board.events.append({ event_type: 'main_agent_runtime_changed', payload_json: JSON.stringify(state.runtime) })
-          this.events.notify()
-          return json(res, state)
-        } finally { this.switching = false }
+        this.ensureIdle()
+        await this.switchRuntime(runtime, false)
+        return json(res, this.runtimeInfo())
       }
       case '/api/main-agent/prompt': {
         const { text } = z.strictObject({ text: nonempty }).parse(input)
@@ -367,10 +425,36 @@ export class HitchDaemon {
         try { json(res, await this.agent.prompt(text, { signal: this.stop.signal })) }
         catch (error) {
           if (error instanceof Error && error.message === 'A prompt is already running') throw new HttpError(409, error.message)
+          if (this.agent.getRuntimeInfo?.().driver === 'acp') {
+            const detail = this.diagnostic(error)
+            const code = (error as NodeJS.ErrnoException)?.code
+            if (code === 'ENOENT')
+              throw new HttpError(503, detail + '. Install the CLI or switch the main agent preset.')
+            throw new HttpError(code === 'ETIMEDOUT' ? 504 : 502, 'Main agent driver failed: ' + detail)
+          }
           throw error
         } finally { this.expireToolApproval(); this.prompting = false; this.events.notify() }
       }
     }
+  }
+  private ensureIdle() {
+    if (this.switching || this.prompting || this.toolApproval || this.agent?.isRunning?.() || this.board.approvals.listPending().length)
+      throw new HttpError(409, 'Main agent is busy')
+  }
+  private async switchRuntime(runtime: MainAgentRuntime, autoConfigured: boolean) {
+    let next: MainAgent
+    try { next = this.makeAgent(runtime) }
+    catch (error) {
+      if (error instanceof Error && error.message === 'Missing configured model key') throw new HttpError(400, error.message)
+      throw error
+    }
+    saveRuntime(this.config.runtimeDir, runtime)
+    const previous = this.agent
+    this.agent = next
+    this.autoConfigured = autoConfigured
+    this.switching = true
+    try { this.recordRuntime(next); await previous?.close?.() }
+    finally { this.switching = false }
   }
   private expireToolApproval() { this.toolApproval?.finish('expired') }
   close() {
