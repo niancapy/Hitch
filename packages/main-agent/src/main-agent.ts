@@ -2,7 +2,7 @@ import { Agent, type AgentMessage, type AgentOptions, type AgentEvent } from '@e
 import { streamSimple } from '@earendil-works/pi-ai/compat'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import { compileRole, type SecretProvider, type Vault } from '@hitch/core-assets'
-import { AcpSessionDriver, evaluatePermission, resolveAcpPreset } from '@hitch/core-drivers'
+import { AcpSessionDriver, CliFallbackSessionDriver, detectAcpPresets, evaluatePermission, resolveAcpPreset } from '@hitch/core-drivers'
 import { MainAgentRuntimeSchema, type MainAgentRuntime, type MainAgentRuntimeSummary, type Role, type ProviderConfig } from '@hitch/shared'
 import { z } from 'zod'
 import { resolve } from 'node:path'
@@ -38,7 +38,7 @@ export class MainAgent {
   private controller?: AbortController
   private closed = false
   private history: { role: 'assistant' | 'user'; content: string }[] = []
-  private info: MainAgentRuntimeSummary
+  private info!: MainAgentRuntimeSummary
   private compiled
   private role
   private memory
@@ -61,20 +61,26 @@ export class MainAgent {
         if (!server) throw new Error('Unknown MCP: ' + binding.id)
         return server.acp_passthrough && [server.tool_filter, binding.tool_filter_override].every(f => !f?.allow && !f?.deny?.length)
       })
-      const preset = resolveAcpPreset(runtime.cliPreset, {
-        ...(runtime.command !== undefined && { command: runtime.command }),
-        ...(runtime.args !== undefined && { args: runtime.args }),
-      }, options.env)
-      this.factory = () => options.driverFactory?.(this.role) ?? new AcpSessionDriver(preset)
+      const detected = !options.driverFactory && runtime.command === undefined
+        ? detectAcpPresets(options.env).find(item => item.preset === runtime.cliPreset) : undefined
+      const preset = runtime.cliPreset
+      if (detected?.mode === 'cli_fallback' && (preset === 'codex' || preset === 'antigravity')) {
+        this.factory = () => new CliFallbackSessionDriver(preset, { args: runtime.args }, options.env)
+      } else if (detected?.mode === 'unavailable') {
+        this.factory = () => { throw new Error(`ENOENT: executable not found: ${detected.command}`) }
+      } else {
+        const native = resolveAcpPreset(preset, { command: runtime.command ?? detected?.resolvedPath ?? undefined,
+          args: runtime.args }, options.env)
+        this.factory = () => options.driverFactory?.(this.role) ?? new AcpSessionDriver(native)
+      }
+      this.info = { driver: 'acp', cliPreset: preset, modelProfile,
+        executionMode: detected?.mode === 'cli_fallback' ? 'cli_fallback' : 'acp' }
     }
     this.compiled = compileRole({ ...vault, roles: new Map(vault.roles).set(roleId, this.role) }, { roleId,
       resolveSecrets: runtime.driver === 'acp', builtinBlackboard: options.builtinBlackboard, secretProvider: options.secretProvider })
     this.board = options.board
     this.memory = new MemoryStore(options.vaultDir)
-    if (runtime.driver === 'acp') {
-      this.info = { driver: 'acp', cliPreset: runtime.cliPreset, modelProfile }
-      return
-    }
+    if (runtime.driver === 'acp') return
     const provider = runtime.provider && resolveProviderModel(runtime.provider, options.env, options.secretProvider)
     this.redactedSecrets = provider?.redactedSecrets ?? []
     const model = provider?.model ?? options.model
@@ -109,7 +115,11 @@ export class MainAgent {
         } finally { signal.removeEventListener('abort', cancelStart) }
       }
       let reply = ''
-      await driver.prompt(first ? this.context() + '\n\n' + text : text, { signal,
+      // Each CLI fallback invocation starts a new process with no session history.
+      const input = this.info.driver === 'acp' && this.info.executionMode === 'cli_fallback'
+        ? [this.context(), ...this.history.map(turn => `${turn.role}: ${turn.content}`), text].join('\n\n')
+        : first ? this.context() + '\n\n' + text : text
+      await driver.prompt(input, { signal,
         timeoutMs: this.role.permissions.limits.timeout_sec * 1000,
         onUpdate: update => {
           if (update.sessionUpdate !== 'agent_message_chunk') return
@@ -138,6 +148,7 @@ export class MainAgent {
       return result
     } catch (error) {
       await this.dropSession()
+      if (error instanceof Error && this.redactedSecrets.length) throw new Error(this.redactText(error.message))
       throw error
     } finally { this.controller = undefined }
   }

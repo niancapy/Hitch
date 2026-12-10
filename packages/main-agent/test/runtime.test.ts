@@ -179,10 +179,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   vault.roles.get('main')!.mcps.push({ id: 'passthrough', required: false })
   memory.write('profile.md', 'fixture memory')
   const approve = vi.fn().mockResolvedValueOnce({status:'approved'}).mockResolvedValue({status:'rejected'})
-  const agent = createMainAgent({vault, vaultDir: root, board, runtime: {driver:'acp',cliPreset:'codex',command:process.execPath,args:[file]},
+  const agent = createMainAgent({vault, vaultDir: root, board, runtime: {driver:'acp',cliPreset:'codex',
+    ...(!withHandler && {command:process.execPath,args:[file]})},
+    env: { PATH: '', HITCH_ACP_CODEX_CMD: process.execPath, HITCH_ACP_CODEX_ARGS: JSON.stringify([file]) },
     toolApprovalHandler: withHandler ? {requestApproval: approve} : undefined})
   const delta = vi.fn()
   try {
+    expect(agent.getRuntimeInfo()).toMatchObject({ executionMode: 'acp' })
     const first = JSON.parse((await agent.prompt('auto',{onTextDelta:delta})).text)
     expect(first.text).toContain('fixture memory'); expect(first.text).toContain(vault.prompts.get('prompts/main.md'))
     expect(first.mcps).toEqual(['passthrough'])
@@ -205,5 +208,17 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     await agent.reset(); expect(agent.getMessages()).toEqual([])
     const fresh = JSON.parse((await agent.prompt('auto')).text); expect(fresh.text).toContain('fixture memory')
     await agent.close(); expect(() => process.kill(fresh.pid,0)).toThrow()
+  } finally { await agent.close() }
+})
+
+it('uses the detected CLI fallback to deliver a prompt over stdin', async () => {
+  const file = join(root, 'cli.cjs')
+  writeFileSync(file, "let input = ''; process.stdin.on('data', s => input += s).on('end', () => console.log(input))")
+  const agent = createMainAgent({ vault, vaultDir: root, runtime: { driver: 'acp', cliPreset: 'codex' },
+    env: { PATH: '', HITCH_PTY_CODEX_CMD: process.execPath, HITCH_PTY_CODEX_ARGS: JSON.stringify([file]) } })
+  try {
+    expect(agent.getRuntimeInfo()).toMatchObject({ executionMode: 'cli_fallback' })
+    expect((await agent.prompt('offline question')).text.trimEnd()).toMatch(/offline question$/)
+    expect((await agent.prompt('follow up')).text).toContain('user: offline question')
   } finally { await agent.close() }
 })

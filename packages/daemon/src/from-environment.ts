@@ -19,5 +19,6 @@ export function daemonFromEnvironment(repoRoot: string, env: NodeJS.ProcessEnv) 
     config: { repoRoot, vaultDir: resolve(repoRoot, env.HITCH_VAULT_DIR ?? 'vault'),
       webDistDir: resolve(repoRoot, env.HITCH_WEB_DIST_DIR ?? 'apps/web/dist'),
       runtimeDir: resolve(repoRoot, env.HITCH_RUNTIME_DIR ?? '.runtime'), mode, host: env.HITCH_HOST, authToken: env.HITCH_AUTH_TOKEN,
+      corsOrigins: env.HITCH_CORS_ORIGINS?.split(',').map(origin => origin.trim()),
       port: env.HITCH_PORT === undefined ? undefined : Number(env.HITCH_PORT) } })
 }
