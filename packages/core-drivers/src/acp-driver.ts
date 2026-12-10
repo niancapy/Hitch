@@ -114,10 +114,13 @@ export class AcpSessionDriver {
     if (this.closing) throw new Error('ACP driver closed')
     if (this.child) throw new Error('ACP driver already started')
     const { command, args, env } = this.preset
-    const group = processGroup(command, args ?? [])
+    const processEnv = { ...process.env, ...env }
+    const group = processGroup(command, args ?? [], processEnv)
     this.stopWindowsTree = group.stop
     const child = spawn(group.command, group.args, {
-      env: { ...process.env, ...env }, shell: false, detached: process.platform !== 'win32', stdio: 'pipe',
+      env: processEnv, shell: false, detached: process.platform !== 'win32', stdio: 'pipe',
+      ...(group.argv0 !== undefined && { argv0: group.argv0 }),
+      ...(group.windowsVerbatimArguments && { windowsVerbatimArguments: true }),
     })
     this.child = child
     const fail = (error: Error) => { void this.shutdown(error) }

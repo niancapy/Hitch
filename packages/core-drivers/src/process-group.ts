@@ -1,9 +1,68 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { environmentValue, resolveExecutable } from './detect.js'
 
-export function processGroup(command: string, args: readonly string[]) {
+const batchMeta = /[\0\r\n&|<>^%!"]/u
+const batchDelimiter = /[\s(),;=]/u
+const comSpecUnsafe = /[\0\r\n"]/u
+
+const quoteCreateProcessArg = (value: string) => /\s/u.test(value) ? `"${value}"` : value
+const quoteBatchArg = (value: string) => value.length === 0 || batchDelimiter.test(value) ? `"${value}"` : value
+
+export type WindowsCommand =
+  | { command: string; args: string[]; windowsVerbatimArguments?: false }
+  | { command: string; args: string[]; windowsVerbatimArguments: true; commandLine: string }
+
+export function resolveWindowsCommand(command: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env): WindowsCommand {
+  if (command.includes('\0') || /\.cmd$|\.bat$/iu.test(command) && batchMeta.test(command)) {
+    throw new Error('Unsafe character in Windows batch command or argument')
+  }
+  const resolvedPath = resolveExecutable(command, env, { platform: 'win32' })
+  if (!resolvedPath) throw new Error(`ENOENT: executable not found: ${command}`)
+  const extension = path.win32.extname(resolvedPath).toLowerCase()
+  if (extension !== '.cmd' && extension !== '.bat') return { command: resolvedPath, args: [...args] }
+  if (batchMeta.test(resolvedPath) || args.some(argument => batchMeta.test(argument))) {
+    throw new Error('Unsafe character in Windows batch command or argument')
+  }
+  const comSpec = environmentValue(env, 'ComSpec')?.trim() || 'cmd.exe'
+  if (comSpecUnsafe.test(comSpec)) {
+    throw new Error('Unsafe character in Windows ComSpec')
+  }
+  const payload = [resolvedPath, ...args].map(quoteBatchArg).join(' ')
+  const commandLine = `${quoteCreateProcessArg(comSpec)} /d /s /c "${payload}"`
+  return {
+    command: comSpec,
+    args: ['/d', '/s', '/c', `"${payload}"`],
+    windowsVerbatimArguments: true,
+    commandLine,
+  }
+}
+
+export interface ProcessGroupLaunch {
+  command: string
+  args: readonly string[]
+  argv0?: string
+  windowsVerbatimArguments?: true
+  stop?: (launcher: ChildProcess) => Promise<void>
+}
+
+export function buildWindowsJobLaunch(helper: string, name: string, target: WindowsCommand): Omit<ProcessGroupLaunch, 'stop'> {
+  if (target.windowsVerbatimArguments) {
+    return {
+      command: helper,
+      argv0: quoteCreateProcessArg(helper),
+      args: [name, quoteCreateProcessArg(target.command), ...target.args],
+      windowsVerbatimArguments: true,
+    }
+  }
+  return { command: helper, args: [name, target.command, ...target.args] }
+}
+
+export function processGroup(command: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env): ProcessGroupLaunch {
   if (process.platform !== 'win32') return { command, args }
+  const target = resolveWindowsCommand(command, args, env)
   const helper = fileURLToPath(new URL('../dist/windows-job.exe', import.meta.url))
   const name = 'Local\\hitch-' + randomUUID()
   const owner = spawn(helper, [name], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] })
@@ -27,7 +86,7 @@ export function processGroup(command: string, args: readonly string[]) {
     owner.stdin.end()
     await closed
   })()
-  return { command: helper, args: [name, command, ...args], stop }
+  return { ...buildWindowsJobLaunch(helper, name, target), stop }
 }
 
 export function signalGroup(child: ChildProcess, signal: NodeJS.Signals) {
