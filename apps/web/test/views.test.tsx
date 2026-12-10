@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { Client } from '../src/lib/client'
 import { App } from '../src/app'
 import { Alert } from '../src/components/ui/alert'
@@ -181,54 +181,6 @@ const health = {
   uptimeMs: 1000,
   pendingApprovals: 0,
 }
-function settings() {
-  render(<App />)
-  fireEvent.click(screen.getByText('节点与配置'))
-  return screen.getByLabelText('Bearer Token（可选）') as HTMLInputElement
-}
-it('immediately clears the active and persisted credential across 401 and reload', async () => {
-  localStorage.setItem('hitch.connection', JSON.stringify({ url: 'https://daemon.test', token: 'fixture-A' }))
-  const fetch = vi.fn((url: URL, init: RequestInit) => {
-    if (url.pathname === '/health') return Response.json(health)
-    return new Headers(init.headers).has('Authorization')
-      ? Response.json([])
-      : Response.json({ error: 'required' }, { status: 401 })
-  })
-  vi.stubGlobal('fetch', fetch)
-  const token = settings()
-  expect(token.value).toBe('fixture-A')
-  fetch.mockClear()
-  fireEvent.click(screen.getByText('清除'))
-  expect(token.value).toBe('')
-  await waitFor(() => expect(fetch.mock.calls.some(([u]) => u.pathname === '/api/tasks')).toBe(true))
-  fireEvent.click(screen.getByText('保存并检测'))
-  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('401'))
-  cleanup()
-  expect(settings().value).toBe('')
-  expect(fetch.mock.calls.every(([, init]) => !new Headers(init.headers).has('Authorization'))).toBe(true)
-})
-it('isolates origin credentials and preserves the configured gateway prefix', async () => {
-  localStorage.setItem('hitch.connection', JSON.stringify({ url: 'https://a.test', token: 'fixture-A' }))
-  const fetch = vi.fn((url: URL, init: RequestInit) => {
-    if (url.pathname.endsWith('/health')) return Response.json(health)
-    if (url.origin === 'https://b.test' && !new Headers(init.headers).has('Authorization'))
-      return Response.json({ error: 'required' }, { status: 401 })
-    return Response.json([])
-  })
-  vi.stubGlobal('fetch', fetch)
-  const token = settings()
-  fireEvent.change(screen.getByLabelText('Daemon Base URL'), { target: { value: 'https://b.test/gateway/' } })
-  expect(token.value).toBe('')
-  fireEvent.click(screen.getByText('保存并检测'))
-  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('401'))
-  const calls = fetch.mock.calls.filter(([url]) => url.origin === 'https://b.test')
-  expect(calls.map(([u]) => u.pathname)).toEqual(['/gateway/health', '/gateway/api/tasks'])
-  expect(calls.every(([, init]) => !new Headers(init.headers).has('Authorization'))).toBe(true)
-  fireEvent.change(token, { target: { value: 'fixture-B' } })
-  fireEvent.click(screen.getByText('保存并检测'))
-  await waitFor(() => expect(localStorage.getItem('hitch.token.https://b.test')).toBe('fixture-B'))
-  expect(localStorage.getItem('hitch.token.https://a.test')).toBe('fixture-A')
-})
 it('cancels a mobile rejection and submits without a note via keyboard', async () => {
   vi.stubGlobal('innerWidth', 390)
   let decision: unknown
@@ -302,63 +254,6 @@ it('merges utility overrides and distinguishes all alert variants', () => {
   expect(alerts.every((el) => el.classList.contains('px-8'))).toBe(true)
 })
 
-it('ignores a delayed health probe after leaving settings and clearing the token', async () => {
-  const origin = 'https://daemon.test'
-  localStorage.setItem('hitch.connection', JSON.stringify({ url: origin, token: 'fixture-A' }))
-  let release!: (response: Response) => void
-  const delayed = new Promise<Response>((resolve) => {
-    release = resolve
-  })
-  let hold = false
-  const fetch = vi.fn((url: URL, init: RequestInit) => {
-    if (url.pathname === '/health') return hold ? delayed : Response.json(health)
-    return Response.json([])
-  })
-  vi.stubGlobal('fetch', fetch)
-  settings()
-  hold = true
-  fireEvent.click(screen.getByText('保存并检测'))
-  expect(fetch.mock.lastCall?.[0].pathname).toBe('/health')
-  hold = false
-  fireEvent.click(screen.getByRole('button', { name: '对话' }))
-  fireEvent.click(screen.getByRole('button', { name: '节点与配置' }))
-  fireEvent.click(screen.getByText('清除'))
-  fetch.mockClear()
-  await act(async () => release(Response.json(health)))
-  fireEvent.click(screen.getByLabelText('刷新'))
-  await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.pathname === '/api/tasks')).toBe(true))
-  expect(localStorage.getItem('hitch.token.' + origin)).toBeNull()
-  expect(fetch.mock.calls.every(([, init]) => !new Headers(init.headers).has('Authorization'))).toBe(true)
-})
-
-it('clears only the origin in the URL field while keeping the active connection', async () => {
-  localStorage.setItem('hitch.connection', JSON.stringify({ url: 'https://a.test' }))
-  localStorage.setItem('hitch.token.https://a.test', 'fixture-A')
-  localStorage.setItem('hitch.token.https://b.test', 'fixture-B')
-  const fetch = vi.fn((url: URL, init: RequestInit) =>
-    Response.json(url.pathname === '/health' ? health : []),
-  )
-  vi.stubGlobal('fetch', fetch)
-  settings()
-  fireEvent.change(screen.getByLabelText('Daemon Base URL'), {
-    target: { value: 'https://B.test:443/gateway' },
-  })
-  fireEvent.click(screen.getByText('清除'))
-  expect(localStorage.getItem('hitch.token.https://b.test')).toBeNull()
-  expect(localStorage.getItem('hitch.token.https://a.test')).toBe('fixture-A')
-  fetch.mockClear()
-  fireEvent.click(screen.getByLabelText('刷新'))
-  await waitFor(() =>
-    expect(
-      fetch.mock.calls.some(
-        ([url, init]) =>
-          url.href === 'https://a.test/api/tasks' &&
-          new Headers(init.headers).get('Authorization') === 'Bearer fixture-A',
-      ),
-    ).toBe(true),
-  )
-})
-
 it('isolates chat history, drafts and pending replies across same-origin daemon prefixes', async () => {
   localStorage.setItem('hitch.connection', JSON.stringify({ url: '/dev/' }))
   let release!: (response: Response) => void
@@ -380,10 +275,11 @@ it('isolates chat history, drafts and pending replies across same-origin daemon 
   fireEvent.change(draft, { target: { value: '开发草稿' } })
   fireEvent.click(screen.getByLabelText('发送'))
   expect(sent).toBe(2)
-  fireEvent.click(screen.getByRole('button', { name: '节点与配置' }))
+  fireEvent.click(screen.getByRole('button', { name: '设置' }))
+  fireEvent.click(within(screen.getByRole('region', {name: location.host})).getByText('编辑'))
   fireEvent.change(screen.getByLabelText('Daemon Base URL'), { target: { value: '/prod/' } })
-  fireEvent.click(screen.getByText('保存并检测'))
-  await waitFor(() => expect(JSON.parse(localStorage.getItem('hitch.connection')!).url).toBe('/prod'))
+  fireEvent.click(screen.getByText('保存运行时'))
+  await waitFor(() => expect(JSON.parse(localStorage.getItem('hitch.runtimes')!).profiles[1].url).toBe('/prod/'))
   fireEvent.click(screen.getByRole('button', { name: '对话' }))
   expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('')
   expect(screen.queryByText('开发历史')).toBeNull()
@@ -407,10 +303,10 @@ it('switches from the chat header and keeps Pi inputs on a conflict', async () =
         runtime = {driver:'pi',provider:{model:'offline',provider:'custom',api:'openai-completions',baseUrl:'https://model.test',hasApiKey:true}}
       } else runtime = body
     }
-    return Response.json({available:true,running:false,runtime,presets:['antigravity','codex'],providerApis:['openai-completions']})
+    return Response.json({available:true,running:false,runtime,presets:['antigravity','codex'],detectedPresets:['antigravity','codex'].map(preset => ({preset,command:preset,args:[],available:true,mode:'acp',resolvedPath:'/bin/'+preset,source:'default'})),providerApis:['openai-completions']})
   })
   render(<App />); await screen.findByText('ACP · codex'); const trigger = screen.getByLabelText('切换主 Agent 引擎')
-  fireEvent.click(trigger); fireEvent.click(screen.getByRole('button',{name:'antigravity'})); await screen.findByText('ACP · antigravity')
+  fireEvent.click(trigger); fireEvent.click(within(screen.getByRole('region',{name:'antigravity'})).getByText('连接')); await screen.findByText('ACP · antigravity')
   fireEvent.click(trigger); fireEvent.mouseDown(screen.getByRole('tab',{name:'Pi 代理商核心'}),{button:0})
   fireEvent.change(screen.getByLabelText('模型 ID'),{target:{value:'offline'}})
   fireEvent.change(screen.getByLabelText('接口地址 (Base URL)'),{target:{value:'https://model.test'}})

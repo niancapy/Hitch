@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowUp, ArrowUpRight, LoaderCircle, Trash2 } from 'lucide-react'
 import { Client, HttpError } from '../lib/client'
+import { connectionError } from '../lib/runtimes'
 import { Button } from '../components/ui/button'
 import { Textarea } from '../components/ui/textarea'
 import { Alert } from '../components/ui/alert'
@@ -32,9 +33,7 @@ export function Chat({ client }: { client: Client }) {
       setError(
         e instanceof HttpError && e.status === 409
           ? '主 Agent 正在处理上一条指令，请稍后重试'
-          : e instanceof HttpError && e.status === 503
-            ? 'Daemon 未启用主 Agent，请检查模型配置'
-            : String(e),
+          : connectionError(e, client),
       )
     } finally {
       setBusy(false)

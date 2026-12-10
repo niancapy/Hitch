@@ -355,6 +355,23 @@
     background: var(--card);
     box-shadow: 0 0 0 1px var(--border) inset;
   }
+  .runtime-status {
+    min-width: 0;
+    max-width: 200px;
+    padding: 4px;
+  }
+  .runtime-status small {
+    flex-shrink: 0;
+  }
+  .settings {
+    overflow-wrap: anywhere;
+  }
+  .settings [role='tabpanel'] {
+    margin-top: 20px;
+  }
+  .settings [role='tab'] {
+    min-height: 32px;
+  }
   .settings {
     max-width: 800px;
     margin: auto;
@@ -411,8 +428,7 @@
     }
     aside .brand,
     aside footer,
-    .desktop,
-    nav button:last-child {
+    .desktop {
       display: none;
     }
     nav {
@@ -421,7 +437,7 @@
       left: 0;
       right: 0;
       z-index: 5;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(5, 1fr);
       background: var(--sidebar);
       border-top: 1px solid var(--line);
       padding: 3px 4px calc(3px + env(safe-area-inset-bottom));
@@ -440,6 +456,29 @@
       position: absolute;
       right: 8px;
       top: 4px;
+    }
+    .bar [aria-haspopup='dialog'] {
+      gap: 4px;
+      padding: 0 6px;
+      font-size: 12px;
+    }
+    .bar .runtime-status {
+      flex-shrink: 0;
+      max-width: 36vw;
+      font-size: 12px;
+      gap: 4px;
+    }
+    .bar {
+      gap: 5px;
+    }
+    .bar h1 {
+      white-space: nowrap;
+    }
+    .bar > img.mobile {
+      display: none;
+    }
+    .settings [role='tab'] {
+      min-height: 44px;
     }
     .mobile {
       display: block;
