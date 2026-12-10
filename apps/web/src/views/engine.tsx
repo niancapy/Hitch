@@ -1,77 +1,229 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
-import type { MainAgentRuntime, MainAgentRuntimeResponse } from '@hitch/shared'
-import { Client, HttpError } from '../lib/client'
+import { MainAgentRuntimeSchema, type MainAgentRuntime, type AcpDetectRequest } from '@hitch/shared'
 import { useResource } from '../lib/resource'
+import { Client } from '../lib/client'
+import { connectionError, engineLabel, modes, parseRuntime, runtimePath } from '../lib/runtimes'
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from '../components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Alert } from '../components/ui/alert'
 import { Badge } from '../components/ui/badge'
+import { Card } from '../components/ui/card'
 
-export function Engine({client, revision}: {client: Client; revision: number}) {
-  const [changes, refresh] = useState(0)
-  const {data, error} = useResource<MainAgentRuntimeResponse>(client, '/api/main-agent/runtime', revision + changes)
-  const [open, setOpen] = useState(false)
+export function useEngine(client: Client, revision: number, changed: () => void) {
+  const resource = useResource(client, runtimePath, revision, parseRuntime)
   const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState({ failure: '', notice: '' })
+  const pending = useRef<AbortController | null>(null)
+  useEffect(() => () => pending.current?.abort(), [client])
+  async function submit(body: MainAgentRuntime | Required<AcpDetectRequest>) {
+    const detect = 'autoConnect' in body
+    const controller = new AbortController()
+    pending.current = controller
+    setBusy(true)
+    setFeedback({ failure: '', notice: '' })
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(client.timeout)])
+      const updated = parseRuntime(
+        await client.request(runtimePath + (detect ? '/detect' : ''), body, signal),
+      )
+      controller.signal.throwIfAborted()
+      let notice = '已切换至 ' + engineLabel(updated)
+      if (detect)
+        notice = updated.detectedPresets?.some((p) => p.available)
+          ? '探测完成 · ' + engineLabel(updated)
+          : '探测完成，未找到可用预设'
+      setFeedback({ failure: '', notice })
+      changed()
+      return true
+    } catch (e) {
+      if (!controller.signal.aborted) setFeedback({ failure: connectionError(e, client), notice: '' })
+      return false
+    } finally {
+      if (pending.current === controller) setBusy(false)
+    }
+  }
+  return { ...resource, client, changed, busy, submit, ...feedback }
+}
+export type EngineProps = ReturnType<typeof useEngine>
+export function Engine(props: EngineProps) {
+  const [open, setOpen] = useState(false)
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button className="min-w-0 shrink" variant="outline" aria-label="切换主 Agent 引擎">
+          <i className={'dot shrink-0 ' + (props.data?.available ? 'online' : '')} />
+          <span className="truncate">
+            {props.data ? engineLabel(props.data) : props.error ? '引擎离线' : '引擎加载中…'}
+          </span>
+          {props.busy ? '切换中…' : props.data?.running && '运行中'}
+          <ChevronDown />
+        </Button>
+      </DialogTrigger>
+      <DialogContent>
+        <DialogTitle>主 Agent 引擎</DialogTitle>
+        <EnginePanel {...props} onSwitch={() => setOpen(false)} />
+      </DialogContent>
+    </Dialog>
+  )
+}
+export function EnginePanel({
+  data,
+  error,
+  submit,
+  busy,
+  failure,
+  notice,
+  onSwitch,
+}: EngineProps & { onSwitch?: () => void }) {
+  const [validation, setValidation] = useState('')
   const [showKey, setShowKey] = useState(false)
-  const [failure, setFailure] = useState('')
   const runtime = data?.runtime
   const provider = runtime?.driver === 'pi' ? runtime.provider : undefined
-  const label = !data ? '引擎加载中…' : !data.available || !runtime ? 'Unconfigured' : runtime.driver === 'acp'
-    ? 'ACP · ' + runtime.cliPreset : 'Pi · ' + (provider?.model ?? runtime.modelProfile ?? 'default')
-  async function submit(target: MainAgentRuntime) {
-    if (busy) return
-    setBusy(true)
-    setFailure('')
-    try {
-      await client.request<MainAgentRuntimeResponse>('/api/main-agent/runtime', target)
-      refresh(n => n + 1)
-      setOpen(false)
-    } catch (err) {
-      setFailure(err instanceof HttpError && err.status === 409 ? '无法切换：主 Agent 正在运行或存在待审批操作，请等待当前回合结束或处理审批后重试。' :
-        err instanceof HttpError && err.status === 400 ? '参数非法：' + err.message : String(err))
-    } finally { setBusy(false) }
+  async function switchTo(target: MainAgentRuntime) {
+    setValidation('')
+    if (await submit(target)) onSwitch?.()
   }
-  return <Dialog open={open} onOpenChange={value => {setOpen(value); setShowKey(false); setFailure('')}}>
-    <DialogTrigger asChild><Button variant="outline" aria-label="切换主 Agent 引擎" aria-haspopup="dialog">
-      <i className={'dot ' + (data?.running ? 'text-amber-500' : data?.available ? 'online' : 'paused')} /><span className="max-w-[180px] truncate sm:max-w-[260px]">{label}</span>
-      {busy ? '切换中…' : data?.running && '运行中'}<ChevronDown />
-    </Button></DialogTrigger>
-    <DialogContent><DialogTitle>主 Agent 引擎</DialogTitle>
-      <p>{label}{provider && ` · ${provider.provider} · ${provider.api} · ${provider.baseUrl} · Key: ${provider.hasApiKey ? '已配置' : '未配置'}`}</p>
-      <Alert variant="warning">{data?.running && '主 Agent 正在运行或存在待审批操作，完成后方可切换'}</Alert><Alert>{failure || error}</Alert>
-      <Tabs defaultValue="acp" onValueChange={() => {setShowKey(false); setFailure('')}}><TabsList><TabsTrigger value="acp">ACP 预设</TabsTrigger><TabsTrigger value="pi">Pi 代理商核心</TabsTrigger></TabsList>
-        <TabsContent value="acp"><div className="row wrap">{data?.presets?.map(cliPreset => {
-          const active = runtime?.driver === 'acp' && runtime.cliPreset === cliPreset
-          return <Button key={cliPreset} variant="outline" disabled={busy} aria-pressed={active} onClick={() => void submit({driver: 'acp', cliPreset})}>
-            {cliPreset}{active && <Badge>当前</Badge>}</Button>
-        })}</div></TabsContent>
-        <TabsContent value="pi"><form className="stack" onSubmit={e => {
-          e.preventDefault()
-          const fields = new FormData(e.currentTarget)
-          const model = String(fields.get('model')).trim()
-          const baseUrl = String(fields.get('baseUrl')).trim()
-          const api = data?.providerApis.find(value => value === fields.get('api'))
-          if (!api || !model || !/^https?:\/\/[^/@?#\\\s]+(?:\/[^?#\\\s]*)?$/i.test(baseUrl) || !URL.canParse(baseUrl)) {
-            setFailure('参数非法，请检查模型、API 和 Base URL')
-            return
-          }
-          const apiKey = String(fields.get('apiKey')).trim()
-          void submit({driver: 'pi', provider: {api, model, baseUrl, provider: String(fields.get('provider')).trim() || 'custom',
-            ...(apiKey && {apiKey})}})
-        }}>
-          <label>API 协议<select name="api" defaultValue={provider?.api ?? 'openai-completions'}>{data?.providerApis?.map(api => <option key={api}>{api}</option>)}</select></label>
-          <label>模型 ID<Input required name="model" defaultValue={provider?.model} /></label>
-          <label>接口地址 (Base URL)<Input required name="baseUrl" defaultValue={provider?.baseUrl} placeholder="https://api.example.com/v1" /></label>
-          <small>仅支持 HTTP(S)，地址不能包含查询参数或片段。</small>
-          <label>API Key（可选）<Input name="apiKey" type={showKey ? "text" : "password"} autoComplete="off" placeholder={provider?.hasApiKey ? '已配置，留空不提交密钥' : 'secret://name'} /></label>
-          <Button type="button" variant="ghost" onClick={() => setShowKey(!showKey)}>{showKey ? '隐藏密钥' : '显示密钥'}</Button>
-          <label>Provider（可选）<Input name="provider" defaultValue={provider?.provider} placeholder="custom" /></label>
-          <Button disabled={busy} type="submit">{busy ? '切换中…' : '切换至 Pi'}</Button>
-        </form></TabsContent>
+  return (
+    <div className="stack">
+      {data && (
+        <p>
+          {engineLabel(data)} {data.autoConfigured && <Badge>自动配置</Badge>}
+          {provider && (
+            <small>
+              {' '}
+              · {provider.provider} · {provider.api} · {provider.baseUrl} · Key:{' '}
+              {provider.hasApiKey ? '已配置' : '未配置'}
+            </small>
+          )}
+        </p>
+      )}
+      <Alert variant="warning">{data?.running && '主 Agent 正在运行，完成后方可切换'}</Alert>
+      <Alert>{validation || failure || error}</Alert>
+      {notice && <p role="status">{notice}</p>}
+      <Tabs
+        defaultValue="acp"
+        onValueChange={() => {
+          setValidation('')
+          setShowKey(false)
+        }}
+      >
+        <TabsList>
+          <TabsTrigger value="acp">ACP 预设</TabsTrigger>
+          <TabsTrigger value="pi">Pi 代理商核心</TabsTrigger>
+        </TabsList>
+        <TabsContent value="acp" className="stack">
+          <div className="row wrap">
+            <Button variant="outline" disabled={busy} onClick={() => void submit({ autoConnect: false })}>
+              重新探测 ACP
+            </Button>
+            <Button disabled={busy} onClick={() => void submit({ autoConnect: true })}>
+              自动连接首选 ACP
+            </Button>
+          </div>
+          {data?.detectedPresets?.map((p) => {
+            const active = runtime?.driver === 'acp' && runtime.cliPreset === p.preset
+            return (
+              <Card key={p.preset} aria-label={p.preset} className="grid gap-2 break-words">
+                <div className="row wrap">
+                  <strong>{p.preset}</strong>
+                  <Badge tone={p.available ? 'online' : 'paused'}>{modes[p.mode]}</Badge>
+                  {active && <Badge>当前连接</Badge>}
+                  {active && data.autoConfigured && <Badge>自动配置</Badge>}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="ml-auto"
+                    disabled={busy || !p.available || active}
+                    onClick={() => void switchTo({ driver: 'acp', cliPreset: p.preset })}
+                  >
+                    连接
+                  </Button>
+                </div>
+                <code>{[p.command, ...p.args].join(' ')}</code>
+                <small>
+                  {p.resolvedPath ?? '未检测到可执行文件'} ·{' '}
+                  {p.source === 'env_override' ? '环境变量覆写' : '默认'}
+                </small>
+                {p.reason && <p>{p.reason}</p>}
+              </Card>
+            )
+          })}
+          {data && !data.detectedPresets?.length && <p>暂无探测结果，请重新探测 ACP。</p>}
+        </TabsContent>
+        <TabsContent value="pi">
+          {data && (
+            <form
+              key={JSON.stringify(provider)}
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault()
+                const fields = Object.fromEntries(
+                  Array.from(new FormData(e.currentTarget), ([k, v]) => [k, String(v).trim()]),
+                )
+                const result = MainAgentRuntimeSchema.safeParse({
+                  driver: 'pi',
+                  provider: {
+                    ...fields,
+                    provider: fields.provider || 'custom',
+                    apiKey: fields.apiKey || undefined,
+                  },
+                })
+                if (!result.success) {
+                  setValidation(
+                    '参数非法，请检查 ' + result.error.issues.map((i) => i.path.at(-1)).join('、'),
+                  )
+                  return
+                }
+                void switchTo(result.data)
+              }}
+            >
+              <label>
+                API 协议
+                <select name="api" defaultValue={provider?.api ?? 'openai-completions'}>
+                  {data.providerApis.map((api) => (
+                    <option key={api}>{api}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                模型 ID
+                <Input required name="model" defaultValue={provider?.model} />
+              </label>
+              <label>
+                接口地址 (Base URL)
+                <Input
+                  required
+                  name="baseUrl"
+                  defaultValue={provider?.baseUrl}
+                  placeholder="https://api.example.com/v1"
+                />
+              </label>
+              <label>
+                API Key（可选）
+                <Input
+                  name="apiKey"
+                  type={showKey ? 'text' : 'password'}
+                  autoComplete="off"
+                  placeholder={provider?.hasApiKey ? '已配置' : 'secret://name'}
+                />
+              </label>
+              <Button type="button" variant="ghost" onClick={() => setShowKey(!showKey)}>
+                {showKey ? '隐藏密钥' : '显示密钥'}
+              </Button>
+              <label>
+                Provider（可选）
+                <Input name="provider" defaultValue={provider?.provider} placeholder="custom" />
+              </label>
+              <Button disabled={busy} type="submit">
+                切换至 Pi
+              </Button>
+            </form>
+          )}
+        </TabsContent>
       </Tabs>
-    </DialogContent>
-  </Dialog>
+    </div>
+  )
 }
