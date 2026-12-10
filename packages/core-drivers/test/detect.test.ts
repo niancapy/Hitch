@@ -157,3 +157,13 @@ it('wraps batch files and rejects shell injection characters while leaving execu
   }
   expect(() => resolveWindowsCommand(batch, [], { ...env, ComSpec: 'cmd"bad.exe' })).toThrow(/Unsafe character/)
 })
+
+it.each(['&', '^', '%', '!'])('rejects a batch file resolved through a PATH directory containing %s', character => {
+  const directory = path.join(tempDirectory(), `bin${character}tools`)
+  mkdirSync(directory)
+  const batch = path.join(directory, 'tool.cmd')
+  writeFileSync(batch, '@echo off\r\n')
+  const env = { PATH: directory, PATHEXT: '.EXE;.CMD', ComSpec: 'cmd.exe' }
+  expect(resolveExecutable('tool', env, { platform: 'win32' })).toBe(batch)
+  expect(() => resolveWindowsCommand('tool', [], env)).toThrow(/Unsafe character/)
+})
