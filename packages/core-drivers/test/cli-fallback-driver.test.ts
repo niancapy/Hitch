@@ -44,7 +44,7 @@ it('reports nonzero exits, missing executables, timeout and cancellation', async
   const missing = new CliFallbackSessionDriver({ command: path.join(cwd, 'missing-executable') })
   await expect(missing.start()).rejects.toThrow(/ENOENT.*missing-executable/)
 
-  const slow = new CliFallbackSessionDriver({ command: process.execPath, args: ['-e', 'process.stdin.resume()'] })
+  const slow = new CliFallbackSessionDriver({ command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] })
   await slow.start()
   await slow.createSession({ cwd })
   await expect(slow.prompt('text', { timeoutMs: 30 })).rejects.toThrow(/timed out/)

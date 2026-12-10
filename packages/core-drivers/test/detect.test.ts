@@ -25,6 +25,11 @@ it('resolves POSIX absolute, relative, PATH executable files and excludes direct
   expect(resolveExecutable('./tool', {}, { platform: 'linux', cwd: directory })).toBe(executable)
   expect(resolveExecutable('tool', { PATH: directory }, { platform: 'linux' })).toBe(executable)
   expect(resolveExecutable('folder', { PATH: directory }, { platform: 'linux' })).toBeNull()
+})
+
+it.skipIf(process.platform === 'win32')('rejects a POSIX file without execute permission', () => {
+  const executable = path.join(tempDirectory(), 'tool')
+  writeFileSync(executable, '', { mode: 0o755 })
   chmodSync(executable, 0o644)
   expect(resolveExecutable(executable, {}, { platform: 'linux' })).toBeNull()
 })
@@ -148,7 +153,6 @@ it('wraps batch files and rejects shell injection characters while leaving execu
   for (const character of ['&', '|', '<', '>', '^', '%', '!', '"', '\r', '\n', '\0']) {
     expect(() => resolveWindowsCommand(batch, [`bad${character}arg`], env)).toThrow(/Unsafe character/)
     const unsafePath = path.join(directory, `bad${character}.cmd`)
-    if (character !== '\0') writeFileSync(unsafePath, '')
     expect(() => resolveWindowsCommand(unsafePath, [], env)).toThrow(/Unsafe character/)
   }
   expect(() => resolveWindowsCommand(batch, [], { ...env, ComSpec: 'cmd"bad.exe' })).toThrow(/Unsafe character/)

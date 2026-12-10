@@ -27,7 +27,8 @@ function fileExists(file: string, platform: NodeJS.Platform) {
 }
 
 function windowsCaseMatch(file: string) {
-  if (process.platform === 'win32') return fileExists(file, 'win32') ? file : null
+  // Native Windows can rule out misses before listing the directory for the stored spelling.
+  if (process.platform === 'win32' && !fileExists(file, 'win32')) return null
   const directory = path.dirname(file)
   let entries: string[]
   try { entries = readdirSync(directory) }
@@ -35,10 +36,12 @@ function windowsCaseMatch(file: string) {
     if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR', 'EACCES'].includes(String(error.code))) return null
     throw error
   }
-  const entry = entries.find(name => name.toLowerCase() === path.basename(file).toLowerCase())
+  const basename = path.basename(file)
+  const lower = basename.toLowerCase()
+  const entry = entries.includes(basename) ? basename : entries.find(name => name.toLowerCase() === lower)
   if (!entry) return null
   const matched = path.join(directory, entry)
-  return fileExists(matched, 'win32') ? matched : null
+  return process.platform === 'win32' || fileExists(matched, 'win32') ? matched : null
 }
 
 export function resolveExecutable(command: string, env: NodeJS.ProcessEnv = process.env,
