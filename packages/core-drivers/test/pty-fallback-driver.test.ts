@@ -1,6 +1,12 @@
+import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { it, expect } from 'vitest'
+import { it, expect, vi } from 'vitest'
 import { PtyFallbackDriver } from '../src/pty-fallback-driver.js'
+
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return { ...actual, spawn: vi.fn(actual.spawn) }
+})
 
 const driver = new PtyFallbackDriver()
 const base = { cwd: tmpdir(), command: process.execPath }
@@ -9,6 +15,7 @@ it('streams both pipes, closes stdin and reports bounded output and exit status'
   const result = await driver.run({ ...base, stdin: 'input', maxOutputChars: 3,
     args: ['-e', "process.stdin.pipe(process.stdout); console.error('error'); process.exitCode = 9"],
     onOutput: ({ stream, chunk }) => chunks.push(stream + ':' + chunk) })
+  expect(spawn).toHaveBeenLastCalledWith(expect.any(String), expect.any(Array), expect.objectContaining({ windowsHide: true }))
   expect(result).toMatchObject({ ok: false, exitCode: 9, stdout: 'inp', stderr: 'err', truncated: true })
   expect(chunks.sort()).toEqual(['stderr:error\n', 'stdout:input'])
   expect(await driver.run({ ...base, args: ['-e', 'process.stdin.resume()'] })).toMatchObject({ ok: true })

@@ -82,7 +82,7 @@ async function lockedService(action: string, root: string, dir: string, mode: st
     const log = openSync(join(dir, 'daemon.log'), 'a', 0o600)
     const child = (() => {
       try { return spawn(process.execPath, [join(root, 'packages/daemon/dist/cli.js')], {
-        cwd: root, detached: true, stdio: ['ignore', log, log], env: { ...process.env,
+        cwd: root, detached: true, windowsHide: true, stdio: ['ignore', log, log], env: { ...process.env,
           HITCH_MODE: mode, HITCH_PORT: String(port), HITCH_AUTH_TOKEN: token },
       }) } finally { closeSync(log) }
     })()

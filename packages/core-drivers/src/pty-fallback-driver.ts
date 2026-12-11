@@ -31,7 +31,7 @@ export class PtyFallbackDriver {
 
     const processEnv = { ...process.env, ...env }
     const group = processGroup(command, args, processEnv)
-    const child = spawn(group.command, group.args, { cwd, env: processEnv, shell: false,
+    const child = spawn(group.command, group.args, { cwd, env: processEnv, shell: false, windowsHide: true,
       detached: process.platform !== 'win32', stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       ...(group.argv0 !== undefined && { argv0: group.argv0 }),
       ...(group.windowsVerbatimArguments && { windowsVerbatimArguments: true }) })
