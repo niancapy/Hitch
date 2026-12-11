@@ -12,6 +12,11 @@ import { resolveBash, run } from '../src/commands.js'
 import * as lifecycle from '../src/service.js'
 import { Client } from '../src/client.js'
 
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return { ...actual, spawn: vi.fn(actual.spawn) }
+})
+
 let root: string, url: string, server: Server
 let reply: unknown
 let stream: ((res: ServerResponse) => void) | undefined
@@ -158,6 +163,8 @@ it('starts, probes and stops a daemon using its recorded custom port', async () 
   writeFileSync(path, JSON.stringify({ pid: exited.pid, port }))
   try {
     await run(['daemon', 'start', '--mode', 'prod', '--port', String(port)], root)
+    expect(spawn).toHaveBeenLastCalledWith(process.execPath, [join(root, 'packages/daemon/dist/cli.js')],
+      expect.objectContaining({ detached: true, windowsHide: true }))
     await expect(run(['daemon', 'start'], root)).rejects.toThrow('daemon.pid')
     await run(['daemon', 'status'], root)
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining('"mode": "prod"'))

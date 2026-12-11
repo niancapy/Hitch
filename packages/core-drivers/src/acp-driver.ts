@@ -118,7 +118,7 @@ export class AcpSessionDriver {
     const group = processGroup(command, args ?? [], processEnv)
     this.stopWindowsTree = group.stop
     const child = spawn(group.command, group.args, {
-      env: processEnv, shell: false, detached: process.platform !== 'win32', stdio: 'pipe',
+      env: processEnv, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: 'pipe',
       ...(group.argv0 !== undefined && { argv0: group.argv0 }),
       ...(group.windowsVerbatimArguments && { windowsVerbatimArguments: true }),
     })

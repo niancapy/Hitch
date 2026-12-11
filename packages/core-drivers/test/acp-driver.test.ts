@@ -1,8 +1,14 @@
+import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { getEventListeners } from 'node:events'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { AcpSessionDriver } from '../src/acp-driver.js'
+
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return { ...actual, spawn: vi.fn(actual.spawn) }
+})
 
 const driver = (preset: 'codex' | 'antigravity' = 'codex') => new AcpSessionDriver(preset, {
   command: process.execPath,
@@ -73,6 +79,7 @@ it('reports lifecycle and spawn errors', async () => {
   acp = driver()
   await expect(acp.createSession({ cwd: tmpdir() })).rejects.toThrow(/start/i)
   await acp.start()
+  expect(spawn).toHaveBeenLastCalledWith(expect.any(String), expect.any(Array), expect.objectContaining({ windowsHide: true }))
   await expect(acp.prompt('turn')).rejects.toThrow(/session/i)
   await acp.close()
   await expect(acp.start()).rejects.toThrow(/closed/i)
