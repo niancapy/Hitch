@@ -16,15 +16,24 @@ afterEach(() => {
 })
 
 it('resolves POSIX absolute, relative, PATH executable files and excludes directories', () => {
-  const directory = tempDirectory()
+  const root = tempDirectory()
+  const directory = path.join(root, 'bin')
+  mkdirSync(directory)
   const executable = path.join(directory, 'tool')
   writeFileSync(executable, '')
   chmodSync(executable, 0o755)
   mkdirSync(path.join(directory, 'folder'))
   expect(resolveExecutable(executable, {}, { platform: 'linux' })).toBe(executable)
   expect(resolveExecutable('./tool', {}, { platform: 'linux', cwd: directory })).toBe(executable)
-  expect(resolveExecutable('tool', { PATH: directory }, { platform: 'linux' })).toBe(executable)
-  expect(resolveExecutable('folder', { PATH: directory }, { platform: 'linux' })).toBeNull()
+  const previousCwd = process.cwd()
+  try {
+    process.chdir(root)
+    const env = { PATH: 'missing:bin' }
+    expect(resolveExecutable('tool', env, { platform: 'linux' })).toBe(executable)
+    expect(resolveExecutable('folder', env, { platform: 'linux' })).toBeNull()
+  } finally {
+    process.chdir(previousCwd)
+  }
 })
 
 it.skipIf(process.platform === 'win32')('rejects a POSIX file without execute permission', () => {
@@ -61,15 +70,14 @@ it('uses Windows Path key and PATHEXT without spawning', () => {
 
 it('detects modes per preset, annotates invalid overrides and picks native ACP first', () => {
   const directory = tempDirectory()
-  const emptyDir = tempDirectory()
   const native = path.join(directory, 'native')
   const codex = path.join(directory, 'codex')
   writeFileSync(native, '')
   writeFileSync(codex, '')
   chmodSync(native, 0o755)
   chmodSync(codex, 0o755)
-  const detected = detectAcpPresets({ PATH: directory, HITCH_ACP_CLAUDE_CODE_CMD: 'native',
-    HITCH_PTY_CODEX_CMD: 'codex', HITCH_ACP_GEMINI_CLI_ARGS: '[' }, { platform: 'linux' })
+  const detected = detectAcpPresets({ PATH: '', HITCH_ACP_CLAUDE_CODE_CMD: native,
+    HITCH_PTY_CODEX_CMD: codex, HITCH_ACP_GEMINI_CLI_ARGS: '[' }, { platform: 'linux' })
   expect(detected.map(item => item.preset)).toEqual(['antigravity', 'codex', 'claude-code', 'gemini-cli', 'dsh'])
   expect(detected.find(item => item.preset === 'codex')).toMatchObject({ mode: 'cli_fallback', source: 'env_override' })
   expect(detected.find(item => item.preset === 'claude-code')).toMatchObject({ mode: 'acp', source: 'env_override' })
@@ -78,7 +86,7 @@ it('detects modes per preset, annotates invalid overrides and picks native ACP f
   expect(pickPreferredAcpPreset(detected.filter(item => item.mode === 'unavailable'))).toBeNull()
 
   const overriddenUnavailable = detectAcpPresets({
-    PATH: emptyDir,
+    PATH: '',
     HITCH_ACP_CODEX_CMD: '/nonexistent/codex-acp',
     HITCH_ACP_CODEX_ARGS: '["--custom"]',
     HITCH_PTY_CODEX_CMD: '/nonexistent/codex',
