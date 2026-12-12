@@ -56,7 +56,7 @@ export class Client {
 
   async *events(
     taskId: string,
-    afterSeq: number,
+    afterSeq: number | 'live',
     signal: AbortSignal,
     lastEventId?: string,
     connected?: () => void,
@@ -64,7 +64,7 @@ export class Client {
     const controller = new AbortController()
     const deadline = setTimeout(() => controller.abort(new Error('SSE connection timed out')), this.timeout)
     try {
-      const query = new URLSearchParams({ ...(taskId && { taskId }), afterSeq: String(afterSeq) })
+      const query = new URLSearchParams({ ...(taskId && { taskId }), ...(afterSeq === 'live' ? { live: 'true' } : { afterSeq: String(afterSeq) }) })
       const res = await this.fetch('/api/events/stream?' + query, {
         signal: AbortSignal.any([signal, controller.signal]),
         headers: { Accept: 'text/event-stream', ...(lastEventId && { 'Last-Event-ID': lastEventId }) },

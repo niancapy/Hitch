@@ -6,6 +6,7 @@ import { TaskPane, type Detail } from './task-pane.js'
 import { message, useEvents, useResource } from './tui-data.js'
 
 import { parseArgs } from 'node:util'
+import { chatCommand } from './chat-command.js'
 import { agentFlags, agentTarget, engineLabel, engineSummary } from './agent.js'
 
 type Focus = 'agent_picker' | 'chat_input' | 'reject_input' | 'help_overlay' | 'nav'
@@ -47,9 +48,14 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   const [reason, setReason] = useState('')
   const [rejectId, setRejectId] = useState('')
   const [decisionError, setDecisionError] = useState('')
-  const [sending, setSending] = useState(false)
+  const [pendingPrompts, setPending] = useState(0)
+  const sending = pendingPrompts > 0
+  const selected = useRef<string | undefined>(undefined)
   const [deciding, setDeciding] = useState(false)
-  const prompt = useRef<AbortController | null>(null)
+  const prompt = useRef(new AbortController())
+  const [sessionId, setSessionId] = useState<string>()
+  const sessions = '/api/main-agent/sessions'
+  const sessionPath = sessions + '/' + encodeURIComponent(sessionId ?? 'default')
   const decision = useRef<AbortController | null>(null)
   const [scroll, setScroll] = useState<number | null>(null)
   useEffect(() => {
@@ -107,20 +113,39 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       } catch (error) { setEngineError(message(error)) }
       return
     }
-    if (prompt.current) return
-    const stop = new AbortController()
-    prompt.current = stop
-    setSending(true)
+    const stop = prompt.current
     setDraft('')
     setScroll(null)
     setChat(lines => [...lines, { who: '你', text }])
     try {
-      const reply = await client.request<{ text: string; errorMessage?: string }>('/api/main-agent/prompt', { text }, stop.signal)
+      const command = chatCommand(text)
+      if (command?.kind === 'list') {
+        const rows = await client.request<{ attention_state: string; id: string; title: string }[]>(sessions)
+        setChat(lines => [...lines, { who: 'Hitch', text: rows.map(row => `[${row.attention_state.toUpperCase()}] ${row.id} ${row.title}`).join('\n') || '暂无会话' }])
+        return
+      }
+      if (command?.kind === 'new' || command?.kind === 'use') {
+        const id = command.kind === 'use' ? command.id : (await client.request<{ id: string }>(sessions, command.body)).id
+        await client.request(`${sessions}/${encodeURIComponent(id)}/read`, {})
+        selected.current = id
+        setSessionId(id)
+        setChat([{ who: 'Hitch', text: '当前会话 ' + id }])
+        return
+      }
+      if (command?.kind === 'promote') {
+        const task = await client.request<{ taskId: string }>(sessionPath + '/promote', { playbookId: command.playbookId })
+        setChat(lines => [...lines, { who: 'Hitch', text: 'Task ' + task.taskId }])
+        return
+      }
+      setPending(count => count + 1)
+      const reply = await client.request<{ text: string; errorMessage?: string; position?: number }>('/api/main-agent/prompt',
+        { sessionId, text: command?.text ?? text, deliveryMode: command?.kind }, stop.signal).finally(() => setPending(count => count - 1))
+      if (selected.current !== sessionId) return
       if (reply.errorMessage) throw new Error(reply.errorMessage)
-      setChat(lines => [...lines, { who: 'Hitch', text: reply.text }])
+      setChat(lines => [...lines, { who: 'Hitch', text: reply.position ? `已排队 #${reply.position}` : reply.text }])
     } catch (error) {
-      if (!stop.signal.aborted) setChat(lines => [...lines, { who: '错误', text: message(error) }])
-    } finally { prompt.current = null; setSending(false) }
+      if (!stop.signal.aborted && selected.current === sessionId) setChat(lines => [...lines, { who: '错误', text: message(error) }])
+    }
   }
   async function decide(id: string, status: 'approved' | 'rejected') {
     if (decision.current) return
@@ -175,6 +200,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       const rejecting = focus === 'reject_input'
       if (rejecting && decision.current) return
       if (key.escape) {
+        if (!rejecting && (sending || runtime?.data?.running)) void client.request(sessionPath + '/cancel', {}).catch(error => setEngineError(message(error)))
         setFocus('nav')
         if (rejecting) { setDecisionError(''); setReason('') }
       } else if (key.return) {

@@ -3,6 +3,7 @@ import { Activity, ListTodo, MessageSquare, Moon, RefreshCw, ServerCog, ShieldCh
 import { Client } from './lib/client'
 import { useResource } from './lib/resource'
 import { Chat } from './views/chat'
+import { Studio } from './views/studio'
 import { Engine, useEngine } from './views/engine'
 import { Tasks } from './views/tasks'
 import { Events } from './views/events'
@@ -58,6 +59,7 @@ function Workspace({
   const client = useMemo(() => new Client(url, token), [url, token])
   const [rev, refresh] = useState(0),
     [task, setTask] = useState(''),
+    [linked, setLinked] = useState(''),
     [live, setLive] = useState(false)
   const [dark, setDark] = useState(document.documentElement.classList.contains('dark'))
   const health = useResource<Health>(client, '/health', rev)
@@ -135,12 +137,14 @@ function Workspace({
           )}
         </Alert>
         <div className="workspace">
-          <div hidden={view !== 0} className="chat-wrap">
+          {engine.data?.roles ? <Studio client={client} runtime={engine.data} visible={view === 0}
+            openTask={(id) => { setLinked(id); go(1) }} /> : <div hidden={view !== 0} className="chat-wrap">
             <Chat client={client} />
-          </div>
+          </div>}
           {view === 1 && (
             <Tasks
-              key={rev}
+              key={rev + ':' + linked}
+              initial={linked}
               client={client}
               logs={(id) => {
                 setTask(id)

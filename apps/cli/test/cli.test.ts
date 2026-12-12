@@ -429,7 +429,7 @@ it('reports local doctor checks and distinguishes optional warnings from require
     expect.objectContaining({ name: 'web/index.html', status: 'warn', detail: expect.stringContaining('pnpm build') }),
     expect.objectContaining({ name: 'daemon vault', status: 'pass' }),
   ]))
-  expect(requests.map(r => [r.path, r.auth])).toEqual([['/health', 'Bearer fixture'], ['/api/vault/check', 'Bearer fixture']])
+  expect(requests.map(r => [r.path, r.auth])).toEqual([['/health', 'Bearer fixture'], ['/api/vault/check', 'Bearer fixture'], ['/api/main-agent/runtime', 'Bearer fixture']])
   writeFileSync(join(root, 'site/index.html'), '<main/>')
   reply = { status: 'ok', ok: false, errors: ['invalid role'] }
   expect(await cli('doctor')).toBe(1)
@@ -478,7 +478,7 @@ it.each(['unauthorized vault', 'non-loopback URL', 'unhealthy daemon'])('reports
   const { checks } = JSON.parse(vi.mocked(console.log).mock.lastCall![0])
   for (const request of requests) expect(request.auth).toBe('Bearer doctor-fixture')
   if (scenario === 'unauthorized vault') {
-    expect(requests.map(r => r.path)).toEqual(['/health', '/api/vault/check'])
+    expect(requests.map(r => r.path)).toEqual(['/health', '/api/vault/check', '/api/main-agent/runtime'])
     expect(checks).toContainEqual(expect.objectContaining({ name: 'daemon vault', status: 'warn', detail: expect.stringContaining('401') }))
   } else {
     const local = scenario === 'unhealthy daemon'

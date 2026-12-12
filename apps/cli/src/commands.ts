@@ -313,7 +313,8 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     case 'agent': {
       const target = agentTarget(v)
       const state = target ? await client.setMainAgentRuntime(target) : await client.getMainAgentRuntime()
-      show(v.json ? state : engineSummary(state))
+      show(v.json ? state : [engineSummary(state), ...(state.detectedPresets ?? []).map(item =>
+        `${item.preset} · ${item.mode} · ${item.resolvedPath ?? item.reason ?? item.command}`)].join('\n'))
       break
     }
     case 'tui': {
