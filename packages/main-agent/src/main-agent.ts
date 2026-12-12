@@ -98,7 +98,13 @@ export class MainAgent {
       secretProvider: options.secretProvider ?? createEnvSecretProvider(options.env) })
     this.board = options.board
     this.memory = new MemoryStore(options.vaultDir)
-    if (runtime.driver === 'acp') return
+    if (runtime.driver === 'acp') {
+      const fields = vault.acps?.providers[runtime.cliPreset]?.env ?? {}
+      this.redactedSecrets = Object.entries(this.compiled.runtime!.resolvedEnv)
+        .filter(([key, value]) => value && (fields[key]?.includes('secret://') || /TOKEN|SECRET|API_?KEY|PASSWORD/i.test(key)))
+        .map(([, value]) => value)
+      return
+    }
     const provider = runtime.provider && resolveProviderModel(runtime.provider, options.env, options.secretProvider)
     this.redactedSecrets = provider?.redactedSecrets ?? []
     const model = provider?.model ?? options.model
@@ -119,9 +125,22 @@ export class MainAgent {
     this.controller = new AbortController()
     const signal = options.signal ? AbortSignal.any([options.signal, this.controller.signal]) : this.controller.signal
     this.turnSignal = signal
+    let pending = ''
+    const publish = (delta: string) => {
+      if (!options.onTextDelta) return
+      const safe = this.redactText(pending + delta)
+      let keep = 0
+      for (const secret of this.sensitive()) {
+        for (let size = Math.min(secret.length - 1, safe.length); size > keep; size--) {
+          if (safe.endsWith(secret.slice(0, size))) { keep = size; break }
+        }
+      }
+      pending = safe.slice(safe.length - keep)
+      if (keep < safe.length) options.onTextDelta(safe.slice(0, safe.length - keep))
+    }
     try {
-      if (this.agent) return await this.piPrompt(this.agent, text, { ...options, signal })
-      const driver = this.driver ??= this.factory!()
+      if (this.agent) return await this.piPrompt(this.agent, text, { ...options, onTextDelta: publish, signal })
+      let driver = this.driver ??= this.factory!()
       this.board?.events.append({ event_type: 'main_agent_prompt', payload_json: JSON.stringify({ text }) })
       const first = !this.sessionReady
       let loaded = false
@@ -150,6 +169,11 @@ export class MainAgent {
               signal.throwIfAborted()
               if (!(error instanceof Error)) throw error
               this.board?.events.append({ event_type: 'chat_session_restore_failed', payload_json: JSON.stringify({ role: this.role.id }) })
+              await driver.close()
+              signal.throwIfAborted()
+              driver = this.driver = this.factory!()
+              await driver.start()
+              signal.throwIfAborted()
             }
           }
           if (!loaded) this.externalId = await driver.createSession(open)
@@ -166,10 +190,11 @@ export class MainAgent {
       await driver.prompt(input, { signal,
         timeoutMs: this.role.permissions.limits.timeout_sec * 1000,
         onUpdate: update => {
-          options.onUpdate?.(update)
+          if (options.onUpdate) options.onUpdate(JSON.parse(JSON.stringify(update, (key, value: unknown) =>
+            typeof value === 'string' && key !== 'sessionUpdate' && key !== 'type' ? this.redactText(value) : value)))
           if (update.sessionUpdate !== 'agent_message_chunk') return
           const chunk = z.object({ type: z.literal('text'), text: z.string() }).safeParse(update.content)
-          if (chunk.success) { reply += chunk.data.text; options.onTextDelta?.(chunk.data.text) }
+          if (chunk.success) { reply += chunk.data.text; publish(chunk.data.text) }
         },
         onPermission: async request => {
           const reject = () => request.options.find(item => item.kind === 'reject_once')?.optionId ?? null
@@ -187,6 +212,7 @@ export class MainAgent {
           }
           return allowed ? request.options.find(item => item.kind === 'allow_once')?.optionId ?? null : reject()
         } })
+      reply = this.redactText(reply)
       this.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply })
       const result = { text: reply }
       this.board?.events.append({ event_type: 'main_agent_reply', payload_json: JSON.stringify(result) })
@@ -207,7 +233,10 @@ export class MainAgent {
       }
       if (error instanceof Error && this.redactedSecrets.length) throw new Error(this.redactText(error.message))
       throw error
-    } finally { this.controller.abort(); this.turnSignal = undefined; this.controller = undefined }
+    } finally {
+      this.controller.abort(); this.turnSignal = undefined; this.controller = undefined
+      if (pending) options.onTextDelta?.(pending)
+    }
   }
   private async piPrompt(agent: Agent, text: string, { onTextDelta, onToolUpdate, signal }: PromptOptions) {
     this.board?.events.append({ event_type: 'main_agent_prompt', payload_json: JSON.stringify({ text }) })
@@ -231,8 +260,11 @@ export class MainAgent {
       unsubscribe()
     }
   }
+  private sensitive() {
+    return this.mainMcp ? [...this.redactedSecrets, this.mainMcp.token] : this.redactedSecrets
+  }
   private redactText(value: string) {
-    return this.redactedSecrets.reduce((text, secret) => text.replaceAll(secret, '[REDACTED]'), value)
+    return this.sensitive().reduce((text, secret) => text.replaceAll(secret, '[REDACTED]'), value)
   }
   private redactMessage(message: AgentMessage): AgentMessage {
     if (!this.redactedSecrets.length || message.role !== 'assistant') return message

@@ -68,6 +68,10 @@ it('serves role chats, steer, queue, approval attention and isolated task promot
   await tools
   expect((await detail()).session.attention_state).toBe('done')
   expect(await (await post(path + '/read', {})).json()).toMatchObject({ attention_state: 'idle', unread_count: 0 })
+  const events: { event_type: string; payload_json: string }[] = await (await get('/api/events')).json()
+  expect(events.filter(event => event.event_type === 'chat_session_attention_changed')
+    .map(event => JSON.parse(event.payload_json)).filter(event => event.sessionId === id)
+    .map(event => event.attention_state).slice(-4)).toEqual(['blocked', 'working', 'done', 'idle'])
   expect((await post(path + '/config', { modeId: 'edit' })).status).toBe(200)
   const promoted = await post(path + '/promote', { goalOverride: '@coder implement' })
   expect(promoted.status).toBe(202)

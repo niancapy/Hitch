@@ -5,6 +5,9 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { method, id, params } = JSON.parse(line)
   if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: process.argv.includes('load') } } })
   if (method === 'session/new' || method === 'session/load') {
+    if (method === 'session/load' && process.argv.includes('expired')) {
+      send({ id, error: { code: -32001, message: 'expired session' } }); continue
+    }
     loaded = method === 'session/load'
     sessionId = params.sessionId ?? String(process.pid)
     cwd = params.cwd
@@ -19,7 +22,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   const chunk = value => send({ method: 'session/update', params: { sessionId, update: {
     sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } } } })
   if (text.endsWith('wait')) { chunk('partial'); continue }
-  if (text.endsWith('tools')) {
+  if (text.endsWith('echo-bearer')) {
+    const value = server.headers[0].value
+    chunk(value.slice(0, 14)); chunk(value.slice(14))
+  } else if (text.endsWith('tools')) {
     for (const [name, args] of [['memory_write', { path: 'note', content: 'fruit' }], ['memory_search', { query: 'fruit' }],
       ['squad_dispatch_playbook', { playbookId: 'demo', title: 'Demo', goalMd: 'go' }]]) {
       const response = await fetch(server.url, { method: 'POST', headers: { Authorization: server.headers[0].value,

@@ -450,7 +450,8 @@ export class HitchDaemon {
         const nodes = this.nodes.list()
         return json(res, path === '/api/nodes' ? nodes : { status: 'ok', pid: process.pid, mode: this.config.mode,
           port: (this.server.address() as AddressInfo).port, uptimeMs: Date.now() - this.startedAt,
-          nodes, scheduler: stats, pendingApprovals: this.board.approvals.listPending().length + this.toolApprovals.size })
+          nodes: nodes.map(({ detectedPresets, ...node }) => node), scheduler: stats,
+          pendingApprovals: this.board.approvals.listPending().length + this.toolApprovals.size })
       }
       case '/api/tasks': return json(res, this.board.tasks.list())
       case '/api/approvals': return json(res, [...this.board.approvals.listPending(), ...[...this.toolApprovals.values()].map(item => item.row)])

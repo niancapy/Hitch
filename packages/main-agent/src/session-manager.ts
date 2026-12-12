@@ -83,7 +83,7 @@ export class MainAgentSessionManager {
   }
   private makeAgent(session: ChatSession) {
     const { id, role_id: roleId, cwd, external_session_id: sessionId, model_id: modelId, mode_id: modeId } = session
-    const history = this.repo.listMessages(id, { limit: 10 }).map(message => `${message.role}: ${message.content_md}`).join('\n')
+    const history = this.repo.listMessages(id, { limit: 11 }).slice(0, -1).map(message => `${message.role}: ${message.content_md}`).join('\n')
     const selected = this.options.runtime
     const runtime: MainAgentRuntime = session.driver === 'pi' ? selected?.driver === 'pi' ? selected : { driver: 'pi', provider: this.options.provider }
       : selected?.driver === 'acp' && selected.cliPreset === session.cli_preset ? selected : { driver: 'acp', cliPreset: session.cli_preset! }
@@ -91,6 +91,7 @@ export class MainAgentSessionManager {
       if ((state === 'working' || state === 'blocked') && this.session(id).attention_state !== state) this.attention(id, state)
     })
     return new MainAgent({ ...this.options, terminal, roleId, runtime, repoRoot: cwd, resume: { sessionId, history, modeId, modelId },
+      env: runtime.driver === 'pi' && runtime.provider ? {} : this.options.env,
       toolApprovalHandler: this.options.approval || this.options.toolApprovalHandler ? { requestApproval: input => this.approve(id, input) } : undefined })
   }
   private async release(id: string) {
@@ -145,6 +146,7 @@ export class MainAgentSessionManager {
       save(partial, true)
       controller.abort()
     }
+    this.repo.appendMessage({ session_id: id, role: 'user', content_md: input })
     this.attention(id, 'working')
     const completion = Promise.resolve().then(async () => {
       signal.throwIfAborted()
@@ -156,7 +158,6 @@ export class MainAgentSessionManager {
       const resident = this.residents.get(id) ?? { agent: this.makeAgent(session) }
       clearTimeout(resident.timer)
       this.residents.set(id, resident)
-      this.repo.appendMessage({ session_id: id, role: 'user', content_md: input })
       const result = await resident.agent.prompt(input, { signal, onTextDelta: delta => {
         if (signal.aborted) return
         partial += delta
