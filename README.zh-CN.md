@@ -19,6 +19,12 @@ hitch daemon start
 
 使用生产模式时，先运行 `hitch daemon stop` 停止开发实例，执行 `export HITCH_MODE=prod` 后重新启动，再打开 `http://127.0.0.1:7420`。Daemon 在同一端口托管 `apps/web/dist` 与 API。启用 `HITCH_AUTH_TOKEN` 时，在 Web 连接设置和客户端填写相同的 Bearer Token。各进程启动前按需导出环境变量。[配置模板](./.env.example)
 
+## 工作区验证
+
+在仓库根目录运行 `pnpm typecheck` 或 `pnpm verify`。两者都会按依赖顺序将工作区依赖各构建一次，并构建 `@hitch/seed` 以生成 Windows 测试助手，之后并行检查类型。`verify` 还会执行测试。各包的 `typecheck` 只读不写，不要在其中触发构建，否则并发的 `tsup --clean` 可能删掉其他包正在读取的声明文件。
+
+首次安装或更新依赖后，若只检查单包，先构建其依赖，例如 `pnpm --filter "@hitch/core-drivers^..." build && pnpm --filter @hitch/core-drivers typecheck`。
+
 ## 选择主 Agent 引擎
 
 内置主角色使用 Pi。尚未配置模型或选择 ACP 预设时，仍可启动 Daemon 并在控制台配置引擎。使用 ACP 前，先在本机安装对应 CLI 并完成登录。要让 Daemon 启动时选择 ACP，可提前导出 `HITCH_MAIN_DRIVER=acp` 和 `HITCH_MAIN_CLI_PRESET=antigravity`（也可选 `codex`）。

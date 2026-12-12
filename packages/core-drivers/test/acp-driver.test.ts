@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getEventListeners } from 'node:events'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AcpSessionDriver } from '../src/acp-driver.js'
 
 vi.mock('node:child_process', async importOriginal => {
@@ -10,18 +12,89 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...actual, spawn: vi.fn(actual.spawn) }
 })
 
-const driver = (preset: 'codex' | 'antigravity' = 'codex') => new AcpSessionDriver(preset, {
+let cwd: string
+beforeEach(async () => { cwd = await mkdtemp(join(tmpdir(), 'hitch-acp-')) })
+const driver = (preset: 'codex' | 'antigravity' = 'codex', load = false) => new AcpSessionDriver(preset, {
   command: process.execPath,
   args: [fileURLToPath(new URL('./fixtures/mock-acp-agent.mjs', import.meta.url))],
-  env: { HITCH_TEST_CWD: tmpdir() },
+  env: { HITCH_TEST_CWD: cwd, HITCH_TEST_LOAD: load ? '1' : '0' },
 })
 let acp: AcpSessionDriver
 async function session() {
   acp = driver()
   await acp.start()
-  return Number(await acp.createSession({ cwd: tmpdir() }))
+  return Number(await acp.createSession({ cwd }))
 }
-afterEach(async () => { await acp?.close() })
+afterEach(async () => {
+  try { await acp?.close() } finally { await rm(cwd, { recursive: true, force: true }) }
+})
+
+it.each(['stream', 'permission'])('aborts during %s without losing the session or waiting for permissions', async phase => {
+  const pid = await session()
+  const controller = new AbortController()
+  const reason = new Error('stop')
+  const decision = vi.fn(() => {
+    controller.abort(reason)
+    return new Promise<null>(() => {})
+  })
+  await expect(acp.prompt(phase === 'stream' ? 'cancel' : 'turn', {
+    signal: controller.signal, onPermission: decision,
+    onUpdate() { if (phase === 'stream') controller.abort(reason) },
+  })).rejects.toMatchObject({ message: 'ACP request aborted', cause: reason })
+  expect(decision).toHaveBeenCalledTimes(phase === 'permission' ? 1 : 0)
+  expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+  await expect(acp.prompt('turn', { onPermission: () => 'yes' })).resolves.toMatchObject({ stopReason: 'end_turn' })
+  expect(acp.getSessionState().sessionId).toBe(String(pid))
+  process.kill(pid, 0)
+})
+
+it.each(['initialize', 'session/new'])('closes the driver on abort during %s', async method => {
+  acp = driver()
+  const controller = new AbortController()
+  const { signal } = controller
+  if (method === 'session/new') await acp.start()
+  const request = method === 'initialize' ? acp.start({ signal }) : acp.createSession({ cwd, signal })
+  controller.abort()
+  await expect(request).rejects.toThrow('ACP request aborted')
+  await expect(acp.start()).rejects.toThrow(/closed/i)
+  expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+})
+
+it('falls back to new only when load is unavailable and validates grace periods', async () => {
+  acp = driver()
+  const options = { cwd, sessionId: 'saved' }
+  await expect(acp.loadSession(options)).rejects.toThrow(/start/i)
+  await acp.start()
+  await expect(acp.loadSession(options)).rejects.toThrow(/support/i)
+  await expect(acp.loadOrCreateSession(options)).resolves.not.toBe('saved')
+  for (const cancelGraceMs of [0, -1, 1.5]) await expect(acp.prompt('turn', { cancelGraceMs })).rejects.toThrow()
+  await acp.setModel('big')
+  expect(acp.getSessionState().models?.currentModelId).toBe('big')
+})
+
+it('loads and switches session settings without leaking snapshots or caching failures', async () => {
+  acp = driver('codex', true)
+  await acp.start()
+  expect(acp.getCapabilities().loadSession).toBe(true)
+  Object.assign(acp.getCapabilities(), { loadSession: false })
+  await expect(acp.setMode('edit')).rejects.toThrow(/session/i)
+  await expect(acp.loadSession({ cwd: '.', sessionId: 'saved' })).rejects.toThrow(/absolute/)
+  await expect(acp.loadSession({ cwd, sessionId: ' ' })).rejects.toThrow()
+  await acp.loadOrCreateSession({ cwd })
+  expect(acp.getSessionState().models?.currentModelId).toBe('small')
+  await expect(acp.loadOrCreateSession({ cwd, sessionId: 'saved' })).resolves.toBe('saved')
+  const snapshot = acp.getSessionState()
+  expect(snapshot.modes?.currentModeId).toBe('ask')
+  snapshot.models!.availableModels.length = 0
+  await expect(acp.setModel(' ')).rejects.toThrow()
+  await expect(acp.setMode('')).rejects.toThrow()
+  await acp.setModel('big')
+  await acp.setMode('edit')
+  await expect(acp.setModel('bad')).rejects.toThrow('unsupported')
+  expect(acp.getSessionState()).toMatchObject({ sessionId: 'saved',
+    models: { currentModelId: 'big', availableModels: [{ modelId: 'big' }] }, modes: { currentModeId: 'edit' } })
+  expect(snapshot.models?.currentModelId).toBe('small')
+})
 
 it.each([['yes', 'end_turn'], ['no', 'refusal']])('streams split UTF-8 and selects %s', async (optionId, stopReason) => {
   await session()
@@ -62,14 +135,22 @@ it.skipIf(process.platform === 'win32')('rejects the pending prompt on eof and r
 it.each(['timeout', 'abort', 'close'])('clears timers, listeners and a TERM-resistant agent on %s', async mode => {
   const pid = await session()
   const controller = new AbortController()
+  let descendant: number | undefined
+  let abortedAt = 0
   const prompt = acp.prompt('hang', {
-    signal: controller.signal, timeoutMs: mode === 'timeout' ? 100 : 10000,
-    onUpdate() {
-      if (mode === 'abort') controller.abort()
+    signal: controller.signal, timeoutMs: mode === 'timeout' ? 100 : 10000, cancelGraceMs: 80,
+    onUpdate(update) {
+      if (typeof update.descendant === 'number') descendant = update.descendant
+      if (mode === 'abort') { abortedAt = Date.now(); controller.abort() }
       if (mode === 'close') void acp.close()
     },
   })
   await expect(prompt).rejects.toThrow(/timed out|abort|closed/i)
+  if (mode === 'abort') {
+    expect(Date.now() - abortedAt).toBeGreaterThanOrEqual(70)
+    expect(descendant).toBeDefined()
+    await vi.waitFor(() => expect(() => process.kill(descendant!, 0)).toThrow(/ESRCH/))
+  }
   expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
   await Promise.all([acp.close(), acp.close()])
   expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
@@ -77,7 +158,7 @@ it.each(['timeout', 'abort', 'close'])('clears timers, listeners and a TERM-resi
 
 it('reports lifecycle and spawn errors', async () => {
   acp = driver()
-  await expect(acp.createSession({ cwd: tmpdir() })).rejects.toThrow(/start/i)
+  await expect(acp.createSession({ cwd })).rejects.toThrow(/start/i)
   await acp.start()
   expect(spawn).toHaveBeenLastCalledWith(expect.any(String), expect.any(Array), expect.objectContaining({ windowsHide: true }))
   await expect(acp.prompt('turn')).rejects.toThrow(/session/i)
@@ -105,10 +186,9 @@ it('converts configured MCP servers and accepts the raw ACP list', async () => {
     { name: 'web', type: 'http' as const, url: 'https://example.invalid', headers: [] }]
   acp = new AcpSessionDriver({ command: process.execPath,
     args: [fileURLToPath(new URL('./fixtures/mock-acp-agent.mjs', import.meta.url))],
-    env: { HITCH_TEST_CWD: tmpdir(), HITCH_TEST_SERVERS: JSON.stringify(raw) } })
+    env: { HITCH_TEST_CWD: cwd, HITCH_TEST_SERVERS: JSON.stringify(raw) } })
   await acp.start()
   await expect(acp.createSession({ cwd: '.' })).rejects.toThrow(/absolute/)
-  const cwd = tmpdir()
   await acp.createSession({ cwd, mcpServers: raw })
   await acp.createSession({ cwd, mcpServers: {
     stdio: { transport: 'stdio', command: 'example', env: { A: 'b' }, scope: ['squad'], acp_passthrough: true },
@@ -127,12 +207,12 @@ it('rejects unenforceable tool filters before sending session/new', async () => 
     { transport: 'stdio' as const, command: 'mock', tool_filter: { allow: [] } },
     { transport: 'streamable_http' as const, url: 'https://example.invalid', tool_filter: { deny: ['edit'] } },
   ]) {
-    await expect(acp.createSession({ cwd: tmpdir(), mcpServers: {
+    await expect(acp.createSession({ cwd, mcpServers: {
       limited: { ...server, scope, acp_passthrough: true },
     } })).rejects.toThrow(/tool_filter.*limited/)
   }
   // The mock accepts only an empty server list and is still available for this request.
-  await expect(acp.createSession({ cwd: tmpdir() })).resolves.toBeTruthy()
+  await expect(acp.createSession({ cwd })).resolves.toBeTruthy()
 })
 
 it('rejects incomplete message chunks before calling onUpdate', async () => {
@@ -159,10 +239,13 @@ it.each([
   expect(updates).toEqual([])
 })
 
-it('delivers valid config and plan removal updates with extensions intact', async () => {
+it('delivers rich updates with extensions intact', async () => {
   await session()
   const choice = { value: 'a', name: 'A', _meta: { rank: 1 } }
   const notifications = [
+    { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } },
+    { sessionUpdate: 'tool_call', toolCallId: 'tool', title: 'Read', kind: 'read' },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'tool', status: 'completed' },
     configUpdate({ type: 'select', currentValue: 'a', options: [choice] }),
     configUpdate({ type: 'select', currentValue: 'a', options: [{ group: 'modes', name: 'Modes', options: [choice] }] }),
     configUpdate({ type: 'boolean', currentValue: false, _meta: { source: 'mock' } }),
@@ -178,7 +261,7 @@ it('delivers valid config and plan removal updates with extensions intact', asyn
 it.each(['antigravity', 'codex'] as const)('opens a mock %s session and reaps its process', async preset => {
   acp = driver(preset)
   await acp.start()
-  const pid = Number(await acp.createSession({ cwd: tmpdir() }))
+  const pid = Number(await acp.createSession({ cwd }))
   await expect(acp.prompt('turn', { onPermission: () => 'yes' })).resolves.toMatchObject({ stopReason: 'end_turn' })
   await acp.close()
   expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)

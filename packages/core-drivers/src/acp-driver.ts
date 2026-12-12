@@ -3,7 +3,8 @@ import { createInterface } from 'node:readline'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
 
-import { McpServerSchema } from '@hitch/shared'
+import { AcpAgentCapabilitiesSchema, AcpSessionModelStateSchema, AcpSessionModeStateSchema, AcpSessionUpdateSchema,
+  McpServerSchema, type AcpAgentCapabilities, type AcpSessionUpdate } from '@hitch/shared'
 import { resolveAcpPreset, type AcpPreset, type CliPresetName } from './presets.js'
 import { processGroup, signalGroup } from './process-group.js'
 
@@ -15,45 +16,6 @@ const frameSchema = z.union([
   z.strictObject({ ...rpc, id, error: z.object({ code: z.number().int(), message: z.string() }) }),
   z.strictObject({ ...rpc, method: z.string(), id: id.optional(), params: object.optional() }),
 ])
-const string = z.string()
-const content = z.discriminatedUnion('type', [
-  z.looseObject({ type: z.literal('text'), text: string }),
-  z.looseObject({ type: z.literal('image'), data: string, mimeType: string }),
-  z.looseObject({ type: z.literal('audio'), data: string, mimeType: string }),
-  z.looseObject({ type: z.literal('resource_link'), name: string, uri: string }),
-  z.looseObject({ type: z.literal('resource'), resource: z.union([
-    z.looseObject({ uri: string, text: string }), z.looseObject({ uri: string, blob: string }),
-  ]) }),
-])
-const configFields = { id: string, name: string }
-const choices = z.array(z.looseObject({ value: string, name: string }))
-const configOption = z.discriminatedUnion('type', [
-  z.looseObject({ ...configFields, type: z.literal('select'), currentValue: string,
-    options: z.union([choices, z.array(z.looseObject({ group: string, name: string, options: choices }))]) }),
-  z.looseObject({ ...configFields, type: z.literal('boolean'), currentValue: z.boolean() }),
-])
-const updateFields = {
-  agent_message_chunk: { content },
-  agent_thought_chunk: { content },
-  user_message_chunk: { content },
-  tool_call: { toolCallId: string, title: string },
-  tool_call_update: { toolCallId: string },
-  plan: { entries: z.array(z.looseObject({ content: string, priority: z.enum(['high', 'medium', 'low']),
-    status: z.enum(['pending', 'in_progress', 'completed']) })) },
-  plan_removed: { planId: string.min(1) },
-  available_commands_update: { availableCommands: z.array(z.looseObject({ name: string, description: string })) },
-  current_mode_update: { currentModeId: string },
-  config_option_update: { configOptions: z.array(configOption) },
-  session_info_update: {},
-  usage_update: { used: z.number(), size: z.number() },
-}
-const knownUpdates = new Map(Object.entries(updateFields).map(([name, fields]) => [name, z.looseObject(fields)]))
-const updateSchema = z.looseObject({ sessionUpdate: string.min(1) }).superRefine((update, ctx) => {
-  const result = knownUpdates.get(update.sessionUpdate)?.safeParse(update)
-  if (result && !result.success) {
-    for (const issue of result.error.issues) ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message })
-  }
-})
 const permissionSchema = z.object({
   sessionId: z.string(),
   toolCall: z.looseObject({ toolCallId: z.string() }),
@@ -80,10 +42,21 @@ const sessionSchema = z.object({
   mcpServers: z.union([z.array(rawServer), servers]).default([]),
 })
 
-export interface PromptHandlers {
+const sessionSettings = z.object({
+  models: AcpSessionModelStateSchema.optional(),
+  modes: AcpSessionModeStateSchema.optional(),
+})
+const identifier = z.string().regex(/\S/, 'Expected a non-blank ID')
+const milliseconds = z.int().positive().max(2147483647)
+interface RequestOptions {
   timeoutMs?: number
   signal?: AbortSignal
-  onUpdate?(update: z.infer<typeof updateSchema>): void
+}
+type SessionOptions = z.input<typeof sessionSchema> & RequestOptions
+
+export interface PromptHandlers extends RequestOptions {
+  cancelGraceMs?: number
+  onUpdate?(update: AcpSessionUpdate): void
   /** Select an offered option ID, or return null to cancel. */
   onPermission?(request: z.infer<typeof permissionSchema>): string | null | undefined | Promise<string | null | undefined>
 }
@@ -91,6 +64,8 @@ export interface PromptHandlers {
 interface Pending {
   id: number
   handlers: PromptHandlers
+  abortError?: Error
+  cancelPermission?: () => void
   resolve(value: Record<string, unknown>): void
   reject(error: Error): void
 }
@@ -101,7 +76,8 @@ export class AcpSessionDriver {
   private stopWindowsTree?: (child: ChildProcessWithoutNullStreams) => Promise<void>
   private exited?: Promise<void>
   private closing?: Promise<void>
-  private ready = false
+  private capabilities?: AcpAgentCapabilities
+  private settings: z.infer<typeof sessionSettings> = {}
   private sessionId?: string
   private nextId = 0
   private pending?: Pending
@@ -110,7 +86,7 @@ export class AcpSessionDriver {
     this.preset = resolveAcpPreset(preset, overrides)
   }
 
-  async start({ timeoutMs }: { timeoutMs?: number } = {}): Promise<void> {
+  async start({ timeoutMs, signal }: RequestOptions = {}): Promise<void> {
     if (this.closing) throw new Error('ACP driver closed')
     if (this.child) throw new Error('ACP driver already started')
     const { command, args, env } = this.preset
@@ -145,38 +121,88 @@ export class AcpSessionDriver {
       resolve()
     }))
     try {
-      const result = await this.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeoutMs })
-      z.object({ protocolVersion: z.literal(1) }).parse(result)
-      this.ready = true
+      const result = await this.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeoutMs, signal })
+      this.capabilities = z.object({ protocolVersion: z.literal(1),
+        agentCapabilities: AcpAgentCapabilitiesSchema.default({}) }).parse(result).agentCapabilities
     } catch (error) {
       await this.close()
       throw error
     }
   }
 
-  async createSession({ timeoutMs, ...options }: z.input<typeof sessionSchema> & { timeoutMs?: number }): Promise<string> {
-    if (!this.ready || this.closing) throw new Error('ACP driver must be started and open')
-    const result = await this.request('session/new', sessionSchema.parse(options), { timeoutMs })
-    this.sessionId = z.string().min(1).parse(result.sessionId)
+  getCapabilities(): Readonly<AcpAgentCapabilities> {
+    return structuredClone(this.capabilities ?? {})
+  }
+
+  getSessionState() {
+    return structuredClone({ sessionId: this.sessionId, ...this.settings } as const)
+  }
+
+  async createSession({ timeoutMs, signal, ...options }: SessionOptions): Promise<string> {
+    if (!this.capabilities || this.closing) throw new Error('ACP driver must be started and open')
+    const result = await this.request('session/new', sessionSchema.parse(options), { timeoutMs, signal })
+    const sessionId = identifier.parse(result.sessionId)
+    this.settings = sessionSettings.parse(result)
+    this.sessionId = sessionId
     return this.sessionId
   }
 
-  async prompt(text: string, handlers: PromptHandlers = {}) {
+  async loadSession({ sessionId, timeoutMs, signal, ...options }: SessionOptions & { sessionId: string }): Promise<string> {
+    if (!this.capabilities || this.closing) throw new Error('ACP driver must be started and open')
+    const params = sessionSchema.extend({ sessionId: identifier }).parse({ sessionId, ...options })
+    if (!this.capabilities.loadSession) throw new Error('ACP agent does not support session/load')
+    const result = await this.request('session/load', params, { timeoutMs, signal })
+    this.settings = sessionSettings.parse(result)
+    this.sessionId = sessionId
+    return sessionId
+  }
+
+  loadOrCreateSession({ sessionId, ...options }: SessionOptions & { sessionId?: string }) {
+    return sessionId !== undefined && this.capabilities?.loadSession
+      ? this.loadSession({ sessionId, ...options }) : this.createSession(options)
+  }
+
+  private requireSession() {
     if (this.closing || !this.sessionId) throw new Error('An open ACP session is required')
+    return this.sessionId
+  }
+
+  async setModel(modelId: string, options?: RequestOptions) {
+    await this.request('session/set_model', { sessionId: this.requireSession(), modelId: identifier.parse(modelId) }, options)
+    this.settings.models = { availableModels: [], ...this.settings.models, currentModelId: modelId }
+  }
+
+  async setMode(modeId: string, options?: RequestOptions) {
+    await this.request('session/set_mode', { sessionId: this.requireSession(), modeId: identifier.parse(modeId) }, options)
+    this.settings.modes = { availableModes: [], ...this.settings.modes, currentModeId: modeId }
+  }
+
+  async prompt(text: string, handlers: PromptHandlers = {}) {
     const result = await this.request('session/prompt', {
-      sessionId: this.sessionId, prompt: [{ type: 'text', text: z.string().parse(text) }],
+      sessionId: this.requireSession(), prompt: [{ type: 'text', text: z.string().parse(text) }],
     }, handlers)
     return z.looseObject({ stopReason: z.string() }).parse(result)
   }
 
   private async request(method: string, params: object, handlers: PromptHandlers = {}) {
     if (this.pending) throw new Error('ACP request already in progress')
-    const timeout = z.number().int().positive().max(2147483647).parse(handlers.timeoutMs ?? 60000)
+    const timeout = milliseconds.parse(handlers.timeoutMs ?? 60000)
+    const grace = method === 'session/prompt' ? milliseconds.default(500).parse(handlers.cancelGraceMs) : undefined
     const { signal } = handlers
     signal?.throwIfAborted()
     const requestId = ++this.nextId
-    const abort = () => { void this.shutdown(new Error('ACP request aborted', { cause: signal?.reason })) }
-    const timer = setTimeout(() => { void this.shutdown(new Error(method + ' timed out')) }, timeout)
+    let timer = setTimeout(() => { void this.shutdown(new Error(method + ' timed out')) }, timeout)
+    const abort = () => {
+      const pending = this.pending
+      if (!pending || this.closing) return
+      const error = new Error('ACP request aborted', { cause: signal?.reason })
+      if (grace === undefined) return void this.shutdown(error)
+      pending.abortError = error
+      clearTimeout(timer)
+      timer = setTimeout(() => { void this.shutdown(error) }, grace)
+      this.send({ method: 'session/cancel', params: { sessionId: this.sessionId } })
+      pending.cancelPermission?.()
+    }
     try {
       return await new Promise<Record<string, unknown>>((resolve, reject) => {
         this.pending = { id: requestId, handlers, resolve, reject }
@@ -199,13 +225,14 @@ export class AcpSessionDriver {
     const pending = this.pending
     if (!('method' in frame)) {
       if (!pending || frame.id !== pending.id) return
-      if ('error' in frame) pending.reject(new Error(frame.error.message))
+      if (pending.abortError) pending.reject(pending.abortError)
+      else if ('error' in frame) pending.reject(new Error(frame.error.message))
       else pending.resolve(frame.result)
       return
     }
     if (frame.method === 'session/update' && frame.id === undefined) {
-      const { sessionId, update } = z.object({ sessionId: z.string(), update: updateSchema }).parse(frame.params)
-      if (sessionId === this.sessionId) pending?.handlers.onUpdate?.(update)
+      const { sessionId, update } = z.object({ sessionId: z.string(), update: AcpSessionUpdateSchema }).parse(frame.params)
+      if (sessionId === this.sessionId && !pending?.abortError) pending?.handlers.onUpdate?.(update)
       return
     }
     if (frame.id === undefined) return
@@ -215,8 +242,13 @@ export class AcpSessionDriver {
     }
     try {
       const request = permissionSchema.parse(frame.params)
-      const optionId = request.sessionId === this.sessionId
-        ? await pending?.handlers.onPermission?.(request) : null
+      let optionId: string | null | undefined
+      if (request.sessionId === this.sessionId && pending?.handlers.onPermission && !pending.abortError) {
+        const cancelled = new Promise<null>(resolve => { pending.cancelPermission = () => resolve(null) })
+        optionId = await Promise.race([cancelled, pending.handlers.onPermission(request)])
+        pending.cancelPermission = undefined
+        if (pending.abortError) optionId = null
+      }
       if (this.closing || pending !== this.pending) return
       if (optionId != null && !request.options.some(option => option.optionId === optionId)) {
         throw new Error('Unknown permission option')
@@ -235,6 +267,7 @@ export class AcpSessionDriver {
 
   private shutdown(reason: Error): Promise<void> {
     if (this.closing) return this.closing
+    this.pending?.cancelPermission?.()
     this.pending?.reject(reason)
     const child = this.child
     this.closing = (async () => {

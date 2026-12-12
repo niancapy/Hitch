@@ -4,7 +4,8 @@
   "type": "module",
   "engines": { "node": ">=22" },
   "scripts": {
-    "verify": "pnpm -r --if-present typecheck && pnpm -r --if-present test",
+    "verify": "pnpm typecheck && pnpm -r --if-present test",
+    "typecheck": "pnpm --filter \"@hitch/*^...\" --filter @hitch/seed build && pnpm -r --if-present typecheck",
     "build": "pnpm -r --if-present build",
     "start:prod": "node packages/seed/dist/main.js",
     "promote": "bash scripts/promote.sh",
