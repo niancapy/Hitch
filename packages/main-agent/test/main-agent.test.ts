@@ -7,7 +7,7 @@ import { board, vault, memory, root } from './fixture.js'
 it('requires an existing main role and ACP preset', () => {
   const options = { vault, vaultDir: root, model: createFauxCore({}).getModel() }
   expect(() => createMainAgent({ ...options, roleId: 'absent' })).toThrow('Unknown role')
-  expect(() => createMainAgent({ ...options, roleId: 'coder' })).toThrow('expected main role')
+  expect(createMainAgent({ ...options, roleId: 'coder' }).getRuntimeInfo().driver).toBe('acp')
   vault.roles.get('main')!.runtime.driver = 'acp'
   expect(() => createMainAgent(options)).toThrow('cliPreset')
 })

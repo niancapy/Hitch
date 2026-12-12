@@ -135,7 +135,7 @@ export class AcpSessionDriver {
   }
 
   getSessionState() {
-    return structuredClone({ sessionId: this.sessionId, ...this.settings } as const)
+    return structuredClone({ sessionId: this.closing ? undefined : this.sessionId, ...this.settings } as const)
   }
 
   async createSession({ timeoutMs, signal, ...options }: SessionOptions): Promise<string> {
