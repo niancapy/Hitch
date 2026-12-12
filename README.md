@@ -19,6 +19,12 @@ Open `http://127.0.0.1:7421`, or run `hitch` in an interactive terminal for the 
 
 For production, stop the dev daemon with `hitch daemon stop`, export `HITCH_MODE=prod` and start it again. Open `http://127.0.0.1:7420`. The daemon serves `apps/web/dist` and the API on the same port. If you configure `HITCH_AUTH_TOKEN`, supply the matching bearer token in Web connection settings and to clients. Export settings in the process environment before launch. [Configuration template](./.env.example)
 
+## Workspace checks
+
+Run `pnpm typecheck` or `pnpm verify` from the root. Both build the workspace dependencies once in dependency order, plus `@hitch/seed` for its Windows test helper, before running parallel type checks. `verify` also runs the tests. Keep package-level `typecheck` scripts read-only: concurrent `tsup --clean` builds can remove declarations another package is reading.
+
+For a single package after a fresh install or a dependency change, build its dependencies first: `pnpm --filter "@hitch/core-drivers^..." build && pnpm --filter @hitch/core-drivers typecheck`.
+
 ## Choose the main agent
 
 The shipped main role selects Pi. Until a provider is configured or an ACP preset is selected, the daemon can serve the console with the main agent unconfigured. For ACP, install and authenticate the target CLI locally. To select it at startup, export `HITCH_MAIN_DRIVER=acp` and `HITCH_MAIN_CLI_PRESET=antigravity` (or `codex`) before starting the daemon.

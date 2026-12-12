@@ -5,7 +5,7 @@
   "type": "module",
   "bin": { "hitch": "./dist/bin.js" },
   "scripts": {
-    "typecheck": "pnpm --filter @hitch/shared build && tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "build": "tsup src/bin.ts --format esm --clean",
     "test": "vitest run --root ."
   },
