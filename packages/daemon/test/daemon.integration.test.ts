@@ -10,7 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai'
 import { loadVault } from '@hitch/core-assets'
 import { createBlackboard } from '@hitch/core-blackboard'
-import { AcpSessionDriver, WorktreeManager } from '@hitch/core-drivers'
+import { AcpSessionDriver, HerdrSessionDriver, WorktreeManager } from '@hitch/core-drivers'
 import { daemonFromEnvironment } from '../src/from-environment.js'
 import { createDaemon, DaemonConfigSchema, type HitchDaemon } from '../src/index.js'
 
@@ -239,6 +239,31 @@ it('dispatches a role whose ID contains a dot without changing its stage binding
   const { task } = await (await get('/api/tasks/' + taskId)).json()
   expect(task.playbook_id).toMatch(/^[a-zA-Z0-9_-]+$/)
   expect(task.assigned_role_id).toBe('code.review')
+})
+
+it('offers attach only during a running, explicitly selected local terminal', async () => {
+  writeFileSync(join(vaultDir, 'acps.yaml'), JSON.stringify({ version: '1', providers: {
+    local: { label: 'Local', command: 'missing-agent', fallback: { command: 'node' } },
+  } }))
+  daemon = createDaemon({ config: config(), env: { PATH: process.env.PATH, HITCH_HERDR_COMMAND: process.execPath, HITCH_ENABLE_WINDOWS_HERDR: '1' } })
+  url = (await daemon.start()).url
+  const api = '/api/main-agent/sessions'
+  expect((await post(api, { herdr: true, cliPreset: 'dsh' })).status).toBe(400)
+  const { id } = await (await post(api, { herdr: true, cliPreset: 'local' })).json()
+  const path = api + '/' + id
+  const detail = async () => (await get(path)).json()
+  const terminal = HerdrSessionDriver.prototype
+  const open = vi.spyOn(terminal, 'createSession').mockResolvedValue('hitch-' + id)
+  const send = vi.spyOn(terminal, 'send').mockResolvedValue()
+  const read = vi.spyOn(terminal, 'read').mockResolvedValue('ok')
+  const status = vi.spyOn(terminal, 'status').mockResolvedValue('working')
+  try {
+    const reply = post(path + '/prompt', { text: 'hello' })
+    await vi.waitFor(async () => expect((await detail()).attachCommand).toBe('hc attach hitch-' + id))
+    status.mockResolvedValue('done')
+    expect((await reply).status).toBe(200)
+    expect((await detail()).attachCommand).toBeUndefined()
+  } finally { open.mockRestore(); send.mockRestore(); read.mockRestore(); status.mockRestore() }
 })
 
 it('only reclaims expired, clean terminal task trees and audits each removal', async () => {

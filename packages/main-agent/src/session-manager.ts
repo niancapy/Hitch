@@ -13,6 +13,7 @@ interface Options extends MainAgentOptions {
   maxActiveSessions?: number
   idleTimeoutMs?: number
   notify?(): void
+  terminalFor?(session: ChatSession, changed: (state: SessionAttentionState) => void): MainAgentOptions['terminal']
   approval?(sessionId: string, input: Parameters<MainToolApprovalHandler['requestApproval']>[0], signal: AbortSignal): ReturnType<MainToolApprovalHandler['requestApproval']>
 }
 type Turn = { controller: AbortController; interrupt(): void; completion: Promise<unknown>; approvals: number }
@@ -86,7 +87,10 @@ export class MainAgentSessionManager {
     const selected = this.options.runtime
     const runtime: MainAgentRuntime = session.driver === 'pi' ? selected?.driver === 'pi' ? selected : { driver: 'pi', provider: this.options.provider }
       : selected?.driver === 'acp' && selected.cliPreset === session.cli_preset ? selected : { driver: 'acp', cliPreset: session.cli_preset! }
-    return new MainAgent({ ...this.options, roleId, runtime, repoRoot: cwd, resume: { sessionId, history, modeId, modelId },
+    const terminal = this.options.terminalFor?.(session, state => {
+      if ((state === 'working' || state === 'blocked') && this.session(id).attention_state !== state) this.attention(id, state)
+    })
+    return new MainAgent({ ...this.options, terminal, roleId, runtime, repoRoot: cwd, resume: { sessionId, history, modeId, modelId },
       toolApprovalHandler: this.options.approval || this.options.toolApprovalHandler ? { requestApproval: input => this.approve(id, input) } : undefined })
   }
   private async release(id: string) {
@@ -189,6 +193,7 @@ export class MainAgentSessionManager {
     return completion
   }
   state(id: string) { return this.residents.get(id)?.agent.getSessionState() }
+  attachCommand(id: string) { return this.isRunning(id) ? this.residents.get(id)?.agent.getAttachCommand() : undefined }
   async configure(id: string, changes: { modelId?: string; modeId?: string }) {
     const session = this.session(id)
     if (session.driver !== 'acp' || this.isRunning(id)) throw new Error('Session cannot be configured now')

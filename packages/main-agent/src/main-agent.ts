@@ -2,7 +2,7 @@ import { Agent, type AgentMessage, type AgentOptions, type AgentEvent } from '@e
 import { streamSimple } from '@earendil-works/pi-ai/compat'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import { compileRole, createEnvSecretProvider, type SecretProvider, type Vault } from '@hitch/core-assets'
-import { AcpSessionDriver, CliFallbackSessionDriver, detectAcpPresets, evaluatePermission, resolveAcpPreset } from '@hitch/core-drivers'
+import { AcpSessionDriver, CliFallbackSessionDriver, detectAcpPresets, evaluatePermission, resolveAcpPreset, type MainAgentSessionDriver } from '@hitch/core-drivers'
 import { MainAgentRuntimeSchema, type AcpSessionUpdate, type MainAgentRuntime, type MainAgentRuntimeSummary, type Role, type ProviderConfig } from '@hitch/shared'
 import { z } from 'zod'
 import { resolve } from 'node:path'
@@ -21,6 +21,7 @@ export interface MainAgentOptions extends Omit<MainAgentToolsOptions, 'role' | '
   provider?: ProviderConfig
   runtime?: MainAgentRuntime
   env?: NodeJS.ProcessEnv
+  terminal?(env: Record<string, string>): MainAgentSessionDriver & { getAttachCommand(): string }
   builtinBlackboard?: { url: string; token: string }
   driverFactory?(role: Role): Pick<AcpSessionDriver, 'start' | 'createSession' | 'prompt' | 'close'> &
     Partial<Pick<AcpSessionDriver, 'getSessionState' | 'setModel' | 'setMode' | 'loadSession' | 'getCapabilities'>>
@@ -37,7 +38,7 @@ export interface PromptOptions {
 }
 export class MainAgent {
   private agent?: Agent
-  private driver?: ReturnType<NonNullable<MainAgentOptions['driverFactory']>>
+  private driver?: ReturnType<NonNullable<MainAgentOptions['driverFactory']>> & { getAttachCommand?(): string }
   private driverCommand?: string
   private sessionReady = false
   private externalId?: string
@@ -72,10 +73,12 @@ export class MainAgent {
         this.role.mcps = this.role.mcps.map(binding => binding.id === '_hitch_blackboard' ? { ...binding, required: false } : binding)
       }
       const customProviders = vault.acps?.providers
-      const detected = !options.driverFactory && runtime.command === undefined
+      const detected = !options.terminal && !options.driverFactory && runtime.command === undefined
         ? detectAcpPresets(options.env, { customProviders }).find(item => item.preset === runtime.cliPreset) : undefined
       const preset = runtime.cliPreset
-      if (detected?.mode === 'cli_fallback') {
+      if (options.terminal) {
+        this.factory = () => options.terminal!(this.compiled.runtime!.resolvedEnv)
+      } else if (detected?.mode === 'cli_fallback') {
         this.driverCommand = detected.command
         this.factory = () => new CliFallbackSessionDriver({ command: detected.command, args: runtime.args ?? detected.args,
           env: this.compiled.runtime!.resolvedEnv }, {}, options.env)
@@ -88,7 +91,7 @@ export class MainAgent {
         this.factory = () => options.driverFactory?.(this.role) ?? new AcpSessionDriver({ ...native, env: this.compiled.runtime!.resolvedEnv })
       }
       this.info = { driver: 'acp', cliPreset: preset, modelProfile,
-        executionMode: detected?.mode === 'cli_fallback' ? 'cli_fallback' : 'acp' }
+        executionMode: options.terminal || detected?.mode === 'cli_fallback' ? 'cli_fallback' : 'acp' }
     }
     this.compiled = compileRole({ ...vault, roles: new Map(vault.roles).set(roleId, this.role) }, { roleId,
       resolveSecrets: runtime.driver === 'acp', builtinBlackboard: options.builtinBlackboard,
@@ -157,7 +160,7 @@ export class MainAgent {
       }
       let reply = ''
       // Each CLI fallback invocation starts a new process with no session history.
-      const input = this.info.driver === 'acp' && this.info.executionMode === 'cli_fallback'
+      const input = !this.options.terminal && this.info.driver === 'acp' && this.info.executionMode === 'cli_fallback'
         ? [this.context(), ...this.history.map(turn => `${turn.role}: ${turn.content}`), text].join('\n\n')
         : first && !loaded ? this.context() + '\n\n' + text : text
       await driver.prompt(input, { signal,
@@ -266,6 +269,7 @@ export class MainAgent {
   abort() { this.controller?.abort(); this.agent?.abort() }
   async close() { this.closed = true; this.abort(); await this.dropSession(); await this.agent?.waitForIdle() }
   isRunning() { return !!this.controller }
+  getAttachCommand() { return this.sessionReady ? this.driver?.getAttachCommand?.() : undefined }
   getSessionState(): ReturnType<AcpSessionDriver['getSessionState']> {
     return this.driver?.getSessionState?.() ?? { sessionId: this.externalId }
   }

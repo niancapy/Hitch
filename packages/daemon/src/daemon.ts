@@ -11,7 +11,7 @@ import { compileRole, createEnvSecretProvider, loadVault, resolveSecretString, v
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { loadPlaybooks, Orchestrator, Reflector, ReflectorScanOptionsSchema, type ReflectorAnalyzer, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
 import { MainAgent, MainAgentSessionManager, type MainAgentOptions, type MainToolApprovalHandler, type SquadApprovalController } from '@hitch/main-agent'
-import { AcpSessionDriver, detectAcpPresets, detectHerdrCli, pickPreferredAcpPreset, WorktreeManager } from '@hitch/core-drivers'
+import { AcpSessionDriver, detectAcpPresets, detectHerdrCli, HerdrSessionDriver, pickPreferredAcpPreset, WorktreeManager } from '@hitch/core-drivers'
 import { readRuntime, saveRuntime } from './runtime-file.js'
 import { serveWeb } from './web.js'
 import { DaemonConfigSchema } from './config.js'
@@ -242,6 +242,12 @@ export class HitchDaemon {
   }
   private createChats() {
     const manager = new MainAgentSessionManager({ ...this.agentOptions(), runtime: this.selected, notify: () => this.events.notify(),
+      terminalFor: (session, onAttention) => {
+        if (!session.id.startsWith('hc-')) return
+        const fallback = this.vault.acps?.providers[session.cli_preset!]?.fallback
+        if (!fallback) throw new HttpError(400, 'No registered interactive CLI')
+        return env => new HerdrSessionDriver({ sessionId: session.id, cli: { ...fallback, env }, env: this.options.env, onAttention })
+      },
       approval: this.requestToolApproval.bind(this) })
     const previous = this.board.chatSessions.getById('default')
     const runtime = this.selected
@@ -523,10 +529,15 @@ export class HitchDaemon {
           ({ ...session, queued_count: JSON.parse(queued_prompts_json).length })))
       }
       if (method !== 'POST') throw new HttpError(405, 'Expected GET or POST')
-      const data = z.strictObject({ title: field.optional(), cwd: nonempty.optional(), roleId: field.optional(),
+      const { herdr, ...data } = z.strictObject({ title: field.optional(), cwd: nonempty.optional(), roleId: field.optional(), herdr: z.boolean().optional(),
         driver: z.enum(['pi', 'acp']).optional(), cliPreset: CliPresetSchema.optional() }).parse(input)
       if (data.cliPreset && !this.detectedPresets.some(item => item.preset === data.cliPreset)) throw new HttpError(400, 'Unknown preset')
-      try { return json(res, this.chats.createSession(data), 201) }
+      if (herdr) {
+        if (!data.cliPreset || !this.vault.acps?.providers[data.cliPreset]?.fallback) throw new HttpError(400, 'Expected a registered CLI fallback')
+        const detected = detectHerdrCli(this.options.env)
+        if (!detected.available) throw new HttpError(503, detected.reason!)
+      }
+      try { return json(res, this.chats.createSession({ ...data, id: herdr ? 'hc-' + generateId() : undefined }), 201) }
       catch (error) {
         if (error instanceof Error && (['Unknown role', 'Invalid cwd', 'Invalid engine'].includes(error.message) ||
           ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ERR_INVALID_ARG_VALUE'].includes(String((error as NodeJS.ErrnoException).code))))
@@ -539,7 +550,8 @@ export class HitchDaemon {
     if (!session) throw new HttpError(404, 'Unknown session')
     if (!action && method === 'GET') {
       const state = this.chats.state(id)
-      return json(res, { session, models: state?.models, modes: state?.modes, queuedPrompts: repo.queue(id), messages: repo.listMessages(id) })
+      return json(res, { session, models: state?.models, modes: state?.modes, attachCommand: this.chats.attachCommand(id),
+        queuedPrompts: repo.queue(id), messages: repo.listMessages(id) })
     }
     if (!action && method === 'PATCH') {
       const data = z.strictObject({ title: field.optional(), archived: z.boolean().optional() }).parse(input)
