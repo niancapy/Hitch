@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { resolve } from 'node:path'
 import { resolveProviderModel } from './provider.js'
 import { MemoryStore } from './memory.js'
+import { startMainAgentMcpServer } from './main-mcp.js'
 import { createMainAgentTools, type MainAgentToolsOptions } from './tools.js'
 
 export interface MainAgentOptions extends Omit<MainAgentToolsOptions, 'role' | 'memory'> {
@@ -37,6 +38,8 @@ export class MainAgent {
   private driverCommand?: string
   private sessionReady = false
   private controller?: AbortController
+  private turnSignal?: AbortSignal
+  private mainMcp?: Awaited<ReturnType<typeof startMainAgentMcpServer>>
   private closed = false
   private history: { role: 'assistant' | 'user'; content: string }[] = []
   private info!: MainAgentRuntimeSummary
@@ -102,6 +105,7 @@ export class MainAgent {
     if (this.controller) throw new Error('A prompt is already running')
     this.controller = new AbortController()
     const signal = options.signal ? AbortSignal.any([options.signal, this.controller.signal]) : this.controller.signal
+    this.turnSignal = signal
     try {
       if (this.agent) return await this.piPrompt(this.agent, text, { ...options, signal })
       const driver = this.driver ??= this.factory!()
@@ -113,7 +117,16 @@ export class MainAgent {
         try {
           await driver.start()
           signal.throwIfAborted()
-          await driver.createSession({ cwd: resolve(this.options.repoRoot ?? resolve(this.options.vaultDir, '..')), mcpServers: this.compiled.runtime!.mcpServers })
+          const mcpServers = { ...this.compiled.runtime!.mcpServers }
+          if (this.role.kind === 'main' && this.info.driver === 'acp' && this.info.executionMode === 'acp') {
+            if (Object.hasOwn(this.options.vault.registry.servers, '_hitch_main')) throw new Error('Reserved MCP: _hitch_main')
+            const { url, token } = this.mainMcp = await startMainAgentMcpServer({ ...this.options, role: this.role,
+              memory: this.memory }, { getSignal: () => this.turnSignal })
+            signal.throwIfAborted()
+            mcpServers._hitch_main = { transport: 'streamable_http', scope: ['main'], acp_passthrough: true,
+              url, headers: { Authorization: 'Bearer ' + token } }
+          }
+          await driver.createSession({ cwd: resolve(this.options.repoRoot ?? resolve(this.options.vaultDir, '..')), mcpServers })
           this.sessionReady = true
         } finally { signal.removeEventListener('abort', cancelStart) }
       }
@@ -165,7 +178,7 @@ export class MainAgent {
       }
       if (error instanceof Error && this.redactedSecrets.length) throw new Error(this.redactText(error.message))
       throw error
-    } finally { this.controller = undefined }
+    } finally { this.controller.abort(); this.turnSignal = undefined; this.controller = undefined }
   }
   private async piPrompt(agent: Agent, text: string, { onTextDelta, onToolUpdate, signal }: PromptOptions) {
     this.board?.events.append({ event_type: 'main_agent_prompt', payload_json: JSON.stringify({ text }) })
@@ -213,7 +226,9 @@ export class MainAgent {
     const driver = this.driver
     this.driver = undefined
     this.sessionReady = false
-    await driver?.close()
+    const mcp = this.mainMcp
+    this.mainMcp = undefined
+    await Promise.all([driver?.close(), mcp?.close()])
   }
   reset() {
     if (this.isRunning()) throw new Error('A prompt is already running')
