@@ -126,6 +126,15 @@ export function detectAcpPresets(env: NodeJS.ProcessEnv = process.env, options: 
   return detected
 }
 
+export function detectHerdrCli(env: NodeJS.ProcessEnv = process.env, options: DetectOptions = {}) {
+  const command = env.HITCH_HERDR_COMMAND ?? 'hc'
+  if ((options.platform ?? process.platform) === 'win32' && env.HITCH_ENABLE_WINDOWS_HERDR !== '1') {
+    return { available: false, command, resolvedPath: null, reason: 'Windows ConPTY disabled; set HITCH_ENABLE_WINDOWS_HERDR=1 to enable' }
+  }
+  const resolvedPath = resolveExecutable(command, env, options)
+  return { available: !!resolvedPath, command, resolvedPath, reason: resolvedPath ? undefined : 'hc executable not found' }
+}
+
 export function pickPreferredAcpPreset(detected: readonly DetectedAcpPreset[]): DetectedAcpPreset | null {
   return detected.find(preset => preset.mode === 'acp' && preset.available)
     ?? detected.find(preset => preset.mode === 'cli_fallback' && preset.available)

@@ -44,7 +44,7 @@ export class NodeWorker {
       while (!signal.aborted) {
         try {
           if (!online) {
-            await this.client.register(signal)
+            await this.client.register(signal, this.active.size)
             registered = online = true
             nextHeartbeat = 0
           }

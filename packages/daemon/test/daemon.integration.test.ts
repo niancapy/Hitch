@@ -241,6 +241,56 @@ it('dispatches a role whose ID contains a dot without changing its stage binding
   expect(task.assigned_role_id).toBe('code.review')
 })
 
+it('only reclaims expired, clean terminal task trees and audits each removal', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 10000, stdio: 'pipe' })
+  git('init', '-b', 'main')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture')
+  const board = createBlackboard(join(root, 'test.sqlite'))
+  daemon = createDaemon({ config: config(), board })
+  const manager = new WorktreeManager()
+  const tasks = new Map<string, string>()
+  for (const status of ['running', 'completed', 'failed', 'cancelled'] as const) {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 80 * 3600000)
+    const task = board.tasks.create({ title: status, status, goal_md: 'work', created_by: 'test' })
+    clock.mockRestore()
+    const tree = await manager.createWorktree({ repoRoot: root, taskId: task.id })
+    if (status === 'cancelled') writeFileSync(join(tree.worktreePath, 'local'), 'keep')
+    tasks.set(status, task.id)
+  }
+  const recent = board.tasks.create({ title: 'new', status: 'completed', goal_md: 'work', created_by: 'test' })
+  await manager.createWorktree({ repoRoot: root, taskId: recent.id })
+  await manager.createWorktree({ repoRoot: root, taskId: 'untracked' })
+  await daemon.start()
+  expect(readdirSync(join(root, '.runtime/worktrees')).sort()).toEqual([tasks.get('running'), tasks.get('failed'), tasks.get('cancelled'), recent.id, 'untracked'].sort())
+  expect(board.events.listAfterSeq({ afterSeq: 0 }).filter(event => event.event_type === 'worktree_gc_cleaned')).toMatchObject([{ task_id: tasks.get('completed') }])
+}, 20000)
+
+it('reports two runtime inventories and waits for the preferred worker to reconnect', async () => {
+  daemon = createDaemon({ config: { ...config(), nodeHeartbeatTimeoutMs: 10000 } })
+  url = (await daemon.start()).url
+  const base = '/api/nodes'
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+  try {
+    for (const [id, platform, preset] of [['mac-studio', 'darwin', 'codex'], ['linux-box', 'linux', 'dsh']] as const) {
+      const response = await post(base + '/register', { id, tags: [platform], platform, herdrAvailable: platform === 'linux',
+        detectedPresets: [{ preset, mode: 'acp', command: preset, args: [], resolvedPath: '/bin/' + preset, available: true, source: 'default' }],
+        workload: { activeRuns: Number(platform === 'darwin'), queuedRuns: 1 } })
+      expect(response.status).toBe(200)
+    }
+    expect(await (await get(base)).json()).toMatchObject([{ availability: 'online' },
+      { id: 'mac-studio', workload: 'working', detectedPresets: [{ preset: 'codex' }] },
+      { id: 'linux-box', workload: 'queued', herdrAvailable: true, detectedPresets: [{ preset: 'dsh' }] }])
+    clock.mockReturnValue(Date.now() + 11000)
+    await post(base + '/linux-box/heartbeat', { workload: { activeRuns: 0, queuedRuns: 0 } })
+    expect(await (await get(base)).json()).toMatchObject([{}, { availability: 'offline' }, { availability: 'online', workload: 'idle' }])
+    const { jobId } = await (await post(base + '/jobs', { roleId: 'coder', goal_md: 'compile', nodeSelector: { preferred_tags: ['darwin'], fallback_any: true } })).json()
+    expect(await (await post(base + '/linux-box/jobs/claim', {})).json()).toEqual({ job: null })
+    expect(await (await get(base + '/jobs/' + jobId)).json()).toMatchObject({ status: 'queued' })
+    await post(base + '/mac-studio/heartbeat', { activeRuns: 0 })
+    expect(await (await post(base + '/mac-studio/jobs/claim', {})).json()).toMatchObject({ job: { jobId } })
+  } finally { clock.mockRestore() }
+})
+
 it('dispatches tagged jobs, enforces active leases and publishes remote results', async () => {
   daemon = createDaemon({ config: config() })
   url = (await daemon.start()).url

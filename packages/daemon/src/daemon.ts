@@ -7,11 +7,11 @@ import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { CliPresetSchema, PromptDeliveryModeSchema, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval } from '@hitch/shared'
-import { compileRole, loadVault, validateVault } from '@hitch/core-assets'
+import { compileRole, createEnvSecretProvider, loadVault, resolveSecretString, validateVault } from '@hitch/core-assets'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { loadPlaybooks, Orchestrator, Reflector, ReflectorScanOptionsSchema, type ReflectorAnalyzer, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
 import { MainAgent, MainAgentSessionManager, type MainAgentOptions, type MainToolApprovalHandler, type SquadApprovalController } from '@hitch/main-agent'
-import { detectAcpPresets, pickPreferredAcpPreset } from '@hitch/core-drivers'
+import { AcpSessionDriver, detectAcpPresets, detectHerdrCli, pickPreferredAcpPreset, WorktreeManager } from '@hitch/core-drivers'
 import { readRuntime, saveRuntime } from './runtime-file.js'
 import { serveWeb } from './web.js'
 import { DaemonConfigSchema } from './config.js'
@@ -66,6 +66,8 @@ export class HitchDaemon {
   private reflector
   private remoteJobs
   private leaseTimer?: NodeJS.Timeout
+  private gcTimer?: NodeJS.Timeout
+  private collecting?: Promise<void>
   private scheduler
   private events
   private mcp?: Awaited<ReturnType<typeof startBlackboardMcpServer>>
@@ -133,16 +135,51 @@ export class HitchDaemon {
     this.remoteJobs.mcp = this.mcp
     this.remoteJobs.recover()
     this.engine = new Orchestrator({ ...this.options, vault: this.vault, board: this.board, repoRoot,
+      driverFactory: this.options.driverFactory ?? (role => {
+        const preset = role.runtime.cli_preset!
+        const providers = this.vault.acps?.providers
+        if (!providers || !Object.hasOwn(providers, preset)) return new AcpSessionDriver(preset)
+        const provider = providers[preset]!
+        const secrets = this.options.secretProvider ?? createEnvSecretProvider(this.options.env)
+        const env = Object.fromEntries(Object.entries(provider.env).map(([key, value]) => {
+          const { resolved, missing } = resolveSecretString(value, secrets)
+          if (missing.length) throw new Error('Missing provider configuration: ' + key)
+          return [key, resolved]
+        }))
+        return new AcpSessionDriver({ command: provider.command, args: provider.args, env })
+      }),
       blackboardMcp: this.mcp, snapshotsDir: join(this.config.runtimeDir, 'snapshots') })
     this.refreshDetection()
     this.agent = this.options.mainAgent ?? this.startupAgent()
     this.chats = this.createChats()
+    if (this.config.worktreeRetentionHours) {
+      const collect = () => this.collecting ??= this.pruneWorktrees()
+        .catch(error => console.error('Worktree GC:', this.diagnostic(error))).finally(() => { this.collecting = undefined })
+      await collect()
+      this.gcTimer = setInterval(collect, 3600000).unref()
+    }
     this.server.listen(this.config.port, host)
     await once(this.server, 'listening')
     this.leaseTimer = setInterval(() => this.remoteJobs.expire(), this.config.nodeHeartbeatTimeoutMs)
     this.startedAt = Date.now()
     const { address, port, family } = this.server.address() as AddressInfo
     return { host, port, url: 'http://' + (family === 'IPv6' ? '[' + address + ']' : address) + ':' + port }
+  }
+  private async pruneWorktrees() {
+    const { repoRoot, worktreeRetentionHours } = this.config
+    const retention = worktreeRetentionHours * 3600000
+    if (!lstatSync(join(repoRoot, '.runtime/worktrees'), { throwIfNoEntry: false })) return
+    const retainTaskIds = new Set(this.board.tasks.list().filter(task => !['completed', 'cancelled', 'failed'].includes(task.status)).map(task => task.id))
+    await new WorktreeManager().pruneStaleWorktrees({ repoRoot, retainTaskIds, checkCleanOnly: true,
+      eligible: id => {
+        const task = this.board.tasks.getById(id)
+        if (!task || this.scheduler.has(id) || !['completed', 'cancelled', 'failed'].includes(task.status)) return false
+        return Date.now() - task.updated_at > retention * (task.status === 'failed' ? 3 : 1)
+      },
+      onRemoved: (task_id, path) => {
+        this.board.events.append({ task_id, event_type: 'worktree_gc_cleaned', payload_json: JSON.stringify({ path }) })
+        this.events.notify()
+      } })
   }
   private startupAgent() {
     const { env, model, provider } = this.options
@@ -402,7 +439,8 @@ export class HitchDaemon {
       case '/health':
       case '/api/nodes': {
         const stats = this.scheduler.getStats()
-        this.nodes.heartbeat('local', { activeRuns: stats.active })
+        this.nodes.heartbeat('local', { platform: process.platform, detectedPresets: this.detectedPresets,
+          herdrAvailable: detectHerdrCli(this.options.env).available, workload: { activeRuns: stats.active, queuedRuns: stats.queued } })
         const nodes = this.nodes.list()
         return json(res, path === '/api/nodes' ? nodes : { status: 'ok', pid: process.pid, mode: this.config.mode,
           port: (this.server.address() as AddressInfo).port, uptimeMs: Date.now() - this.startedAt,
@@ -576,6 +614,8 @@ export class HitchDaemon {
   }
   private async release() {
     clearInterval(this.leaseTimer)
+    clearInterval(this.gcTimer)
+    await this.collecting
     this.stop.abort()
     for (const approval of this.toolApprovals.values()) approval.finish('expired')
     const closed = this.server.listening ? new Promise<void>((ok, fail) => this.server.close(e => e ? fail(e) : ok())) : undefined

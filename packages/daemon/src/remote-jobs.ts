@@ -21,7 +21,7 @@ const result = z.strictObject({ status: z.enum(['succeeded', 'failed', 'aborted'
   summary: z.string().optional(), errorSummary: z.string().optional(), costUsd: z.number().nonnegative().optional(),
   artifacts: z.array(z.strictObject({ kind: ArtifactKindSchema, title: text, content_md: z.string() })).optional(),
   diffSummary: z.string().optional() })
-type Job = z.output<typeof enqueue> & { jobId: string; taskId: string; goal_md: string;
+type Job = z.output<typeof enqueue> & { jobId: string; taskId: string; goal_md: string; queuedAt: number;
   lease?: { nodeId: string; runId: string; token?: string }; published: number }
 
 export class RemoteJobs {
@@ -41,7 +41,7 @@ export class RemoteJobs {
     if (task.status !== 'queued' || task.playbook_id !== null || this.scheduler.has(task.id) || [...this.jobs.values()].some(j => j.taskId === task.id))
       throw new HttpError(409, 'Task already scheduled')
     const jobId = generateId()
-    const job = { ...data, jobId, taskId: task.id, goal_md: task.goal_md, published: 0,
+    const job = { ...data, jobId, taskId: task.id, goal_md: task.goal_md, published: 0, queuedAt: Date.now(),
       nodeSelector: data.nodeSelector ?? role.runtime.node_selector }
     // ArtifactRepo mirrors into a daemon-local directory for each remote task.
     const mirror = task.worktree_path ?? join(this.runtimeDir, 'remote-tasks', task.id)
@@ -65,7 +65,7 @@ export class RemoteJobs {
       if (j.lease) return false
       const selector = j.nodeSelector!
       const preferred = available.filter(node => selector.preferred_tags.every(t => node.tags.includes(t)))
-      return preferred.includes(self) || (!preferred.length && selector.fallback_any)
+      return preferred.includes(self) || (!preferred.length && selector.fallback_any && !this.waiting(j, nodes))
     })
     if (!job) return { job: null }
     const role = this.vault.roles.get(job.roleId)!
@@ -159,7 +159,7 @@ export class RemoteJobs {
       // A crash between runs.start() and remote_claimed can leave only the running row.
       const run = runId ? this.board.runs.getById(runId) :
         this.board.runs.listByTask(taskId).find(r => r.status === 'running')
-      const job: Job = { ...dispatch, jobId, taskId, goal_md: task.goal_md,
+      const job: Job = { ...dispatch, jobId, taskId, goal_md: task.goal_md, queuedAt: task.updated_at,
         roleId: task.assigned_role_id!, published: 0 }
       if (run && run.status !== 'running') {
         const status = result.shape.status.parse(run.status)
@@ -195,7 +195,24 @@ export class RemoteJobs {
     for (const job of this.jobs.values()) if (job.lease?.nodeId === id)
       this.finish(job, { status: 'failed', errorSummary: 'Node offline' })
   }
+  private waiting(job: Job, nodes: ReturnType<NodeRegistry['list']>) {
+    const tags = job.nodeSelector!.preferred_tags
+    if (!tags.length) return false
+    const matches = nodes.filter(node => node.id !== 'local' && tags.every(tag => node.tags.includes(tag)))
+    return matches.some(node => node.status === 'offline' && Date.now() - Math.max(job.queuedAt, node.lastHeartbeat + this.nodes.heartbeatTimeoutMs) < this.nodes.heartbeatTimeoutMs)
+  }
   expire() {
-    for (const node of this.nodes.list()) if (node.status === 'offline') this.offline(node.id)
+    const nodes = this.nodes.list()
+    for (const node of nodes) if (node.status === 'offline') this.offline(node.id)
+    for (const job of this.jobs.values()) {
+      const selector = job.nodeSelector!
+      if (job.lease || selector.fallback_any || !selector.preferred_tags.length || Date.now() - job.queuedAt < this.nodes.heartbeatTimeoutMs) continue
+      if (nodes.some(node => node.id !== 'local' && node.status === 'online' && selector.preferred_tags.every(tag => node.tags.includes(tag))) || this.waiting(job, nodes)) continue
+      this.board.tasks.updateStatus(job.taskId, 'failed')
+      this.board.events.append({ task_id: job.taskId, event_type: 'remote_completed',
+        payload_json: JSON.stringify({ jobId: job.jobId, status: 'failed', errorSummary: 'Preferred worker unavailable' }) })
+      this.jobs.delete(job.jobId)
+      this.notify()
+    }
   }
 }

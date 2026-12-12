@@ -18,6 +18,7 @@ export function daemonFromEnvironment(repoRoot: string, env: NodeJS.ProcessEnv) 
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
   return createDaemon({ provider, env, repoRulesMd, secretProvider: createEnvSecretProvider(env),
     config: { repoRoot, vaultDir: resolve(repoRoot, env.HITCH_VAULT_DIR ?? 'vault'),
+      worktreeRetentionHours: env.HITCH_WORKTREE_RETENTION_HOURS === undefined ? undefined : Number(env.HITCH_WORKTREE_RETENTION_HOURS),
       webDistDir: resolve(repoRoot, env.HITCH_WEB_DIST_DIR ?? 'apps/web/dist'),
       runtimeDir: resolve(repoRoot, env.HITCH_RUNTIME_DIR ?? '.runtime'), mode, host: env.HITCH_HOST, authToken: env.HITCH_AUTH_TOKEN,
       corsOrigins: corsOrigins ? corsOrigins.split(',').map(origin => origin.trim()) : undefined,

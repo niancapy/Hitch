@@ -101,7 +101,8 @@ it('backs off on registration failures and registers again after daemon restart'
   expect(registrations[2]! - registrations[1]!).toBeGreaterThanOrEqual(48)
   loseRegistration = true
   await vi.waitFor(() => expect(registrations).toHaveLength(4))
-  expect(beats[0]).toMatchObject({ activeRuns: 0, health: { uptimeMs: expect.any(Number), memoryFreeMb: expect.any(Number) } })
+  expect(beats[0]).toMatchObject({ activeRuns: 0, health: { uptimeMs: expect.any(Number), memoryFreeMb: expect.any(Number) },
+    platform: process.platform, detectedPresets: expect.any(Array), herdrAvailable: expect.any(Boolean), workload: { activeRuns: 0, queuedRuns: 0 } })
   await worker.stop()
   expect(unregisters).toBe(1)
 })
