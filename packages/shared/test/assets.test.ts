@@ -1,5 +1,12 @@
 import { expect, it } from 'vitest'
-import { McpRegistrySchema, McpServerSchema, RoleSchema, SkillFrontmatterSchema } from '../src/index.js'
+import { AcpRegistrySchema, McpRegistrySchema, McpServerSchema, RoleSchema, SkillFrontmatterSchema } from '../src/index.js'
+
+it('only registers controlled, non-builtin ACP identifiers and commands', () => {
+  const registry = (id: string, command: string) => AcpRegistrySchema.safeParse({ version: '1', providers: { [id]: { command, label: id } } })
+  expect(registry('kimi-cli', 'kimi').success).toBe(true)
+  for (const id of ['codex', 'BAD', '../bin', 'a'.repeat(65)]) expect(registry(id, 'kimi').success).toBe(false)
+  for (const command of ['', 'x -p', '../bin', 'x\\..\\bin']) expect(registry('kimi', command).success).toBe(false)
+})
 
 it('preserves transport-specific fields across a vault registry', () => {
   const common = { scope: ['squad'], acp_passthrough: true }

@@ -40,7 +40,7 @@ export const DetectedAcpPresetSchema = z.strictObject({
   command: z.string().trim().min(1).refine(value => !value.includes('\0')),
   args: z.array(processString),
   resolvedPath: z.string().trim().min(1).nullable(),
-  source: z.enum(['env_override', 'default']),
+  source: z.enum(['env_override', 'default', 'vault']), label: text.optional(),
   reason: z.string().trim().min(1).optional(),
 }).superRefine((value, ctx) => {
   if (value.available !== (value.mode !== 'unavailable')) {
@@ -75,6 +75,7 @@ export const MainAgentRuntimeResponseSchema = z.strictObject({
   runtime: MainAgentRuntimeSummarySchema.nullable(),
   compiledConfigHash: text.nullable().optional(),
   presets: z.array(CliPresetSchema),
+  roles: z.array(z.strictObject({ id: text, name: text, kind: z.enum(['main', 'specialist']), driver: text, cliPreset: CliPresetSchema.optional() })).optional(),
   providerApis: z.array(ProviderApiSchema),
   detectedPresets: z.array(DetectedAcpPresetSchema).optional(),
   autoConfigured: z.boolean().optional(),

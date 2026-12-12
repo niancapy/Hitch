@@ -1,6 +1,6 @@
 import { accessSync, constants, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
-import { ACP_PRESET_PRIORITY, DetectedAcpPresetSchema, type DetectedAcpPreset } from '@hitch/shared'
+import { ACP_PRESET_PRIORITY, DetectedAcpPresetSchema, type AcpRegistry, type DetectedAcpPreset } from '@hitch/shared'
 import { ACP_PRESETS, PTY_FALLBACK_PRESETS, resolveAcpPreset, resolvePtyFallbackPreset } from './presets.js'
 
 type DetectOptions = { platform?: NodeJS.Platform; cwd?: string }
@@ -79,8 +79,8 @@ function envOverridden(env: NodeJS.ProcessEnv, namespace: 'ACP' | 'PTY', preset:
   return env[prefix + 'CMD'] !== undefined || env[prefix + 'ARGS'] !== undefined
 }
 
-export function detectAcpPresets(env: NodeJS.ProcessEnv = process.env, options: DetectOptions = {}): DetectedAcpPreset[] {
-  return ACP_PRESET_PRIORITY.map(preset => {
+export function detectAcpPresets(env: NodeJS.ProcessEnv = process.env, options: DetectOptions & { customProviders?: AcpRegistry['providers'] } = {}): DetectedAcpPreset[] {
+  const detected = ACP_PRESET_PRIORITY.map(preset => {
     let acpError: string | undefined
     let nativePreset = ACP_PRESETS[preset]
     try {
@@ -113,6 +113,17 @@ export function detectAcpPresets(env: NodeJS.ProcessEnv = process.env, options: 
       source: envOverridden(env, 'ACP', preset) ? 'env_override' : 'default',
       ...(acpError && { reason: `Native ACP preset invalid: ${acpError}` }) })
   })
+  for (const preset of Object.keys(options.customProviders ?? {}).sort()) {
+    if (Object.hasOwn(ACP_PRESETS, preset)) throw new Error('Cannot override builtin preset ' + preset)
+    const provider = options.customProviders![preset]!
+    const native = resolveExecutable(provider.command, env, options)
+    const target = !native && provider.fallback ? provider.fallback : provider
+    const resolvedPath = native ?? (provider.fallback && resolveExecutable(target.command, env, options)) ?? null
+    detected.push(DetectedAcpPresetSchema.parse({ preset, label: provider.label, source: 'vault', available: !!resolvedPath,
+      mode: native ? 'acp' : resolvedPath ? 'cli_fallback' : 'unavailable', command: target.command, args: target.args,
+      resolvedPath, ...(!resolvedPath && { reason: 'No executable found for ' + preset }) }))
+  }
+  return detected
 }
 
 export function pickPreferredAcpPreset(detected: readonly DetectedAcpPreset[]): DetectedAcpPreset | null {
