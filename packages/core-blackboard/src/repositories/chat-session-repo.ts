@@ -9,6 +9,9 @@ const order = `CASE attention_state WHEN 'blocked' THEN 0 WHEN 'working' THEN 1 
 
 export class ChatSessionRepo {
   constructor(private db: Database.Database) {}
+  eventCursor() {
+    return this.db.prepare('SELECT coalesce(max(seq), 0) FROM events').pluck().get() as number
+  }
   resetActive() {
     this.db.prepare("UPDATE chat_sessions SET attention_state='idle' WHERE attention_state IN ('working','blocked')").run()
   }

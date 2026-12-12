@@ -6,11 +6,11 @@ import type { AddressInfo } from 'node:net'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { ACP_PRESET_PRIORITY, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval } from '@hitch/shared'
+import { CliPresetSchema, PromptDeliveryModeSchema, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval } from '@hitch/shared'
 import { compileRole, loadVault, validateVault } from '@hitch/core-assets'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { loadPlaybooks, Orchestrator, Reflector, ReflectorScanOptionsSchema, type ReflectorAnalyzer, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
-import { MainAgent, type MainAgentOptions, type MainToolApprovalHandler, type SquadApprovalController } from '@hitch/main-agent'
+import { MainAgent, MainAgentSessionManager, type MainAgentOptions, type MainToolApprovalHandler, type SquadApprovalController } from '@hitch/main-agent'
 import { detectAcpPresets, pickPreferredAcpPreset } from '@hitch/core-drivers'
 import { readRuntime, saveRuntime } from './runtime-file.js'
 import { serveWeb } from './web.js'
@@ -74,10 +74,10 @@ export class HitchDaemon {
   private detectedPresets: DetectedAcpPreset[] = []
   private autoConfigured = false
   private switching = false
-  private prompting = false
-  // Pi executes one tool at a time. A dispatch approval precedes creation of its task.
-  private toolApproval?: { row: Omit<Approval, 'task_id'> & { task_id: string | null }
-    finish(status: 'approved' | 'rejected' | 'expired', note?: string, via?: string): void }
+  private chats!: MainAgentSessionManager
+  private selected?: MainAgentRuntime
+  private toolApprovals = new Map<string, { row: Omit<Approval, 'task_id'> & { task_id: string | null; sessionId: string }
+    finish(status: 'approved' | 'rejected' | 'expired', note?: string, via?: string): void }>()
   private stop = new AbortController()
   private requests = new Set<Promise<void>>()
   private server = createServer((req, res) => {
@@ -136,6 +136,7 @@ export class HitchDaemon {
       blackboardMcp: this.mcp, snapshotsDir: join(this.config.runtimeDir, 'snapshots') })
     this.refreshDetection()
     this.agent = this.options.mainAgent ?? this.startupAgent()
+    this.chats = this.createChats()
     this.server.listen(this.config.port, host)
     await once(this.server, 'listening')
     this.leaseTimer = setInterval(() => this.remoteJobs.expire(), this.config.nodeHeartbeatTimeoutMs)
@@ -188,29 +189,49 @@ export class HitchDaemon {
     return this.redact(error instanceof Error ? error.message : String(error)).replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 512)
   }
   private refreshDetection() {
-    this.detectedPresets = detectAcpPresets(this.options.env).map(item => ({ ...item,
+    this.detectedPresets = detectAcpPresets(this.options.env, { customProviders: this.vault.acps?.providers }).map(item => ({ ...item,
       command: this.redact(item.command), resolvedPath: item.resolvedPath && this.redact(item.resolvedPath),
       reason: item.reason && this.redact(item.reason), args: item.args.map((arg, i) =>
         /(?:api[-_]?key|token|password|secret|authorization)$/i.test(item.args[i - 1] ?? '') ? '[REDACTED]' : this.redact(arg)) }))
   }
-  private makeAgent(runtime: MainAgentRuntime) {
+  private agentOptions() {
     const { model, provider, streamFn, getApiKey, secretProvider, driverFactory, env } = this.options
+    return { vault: this.vault, vaultDir: this.config.vaultDir, repoRoot: this.config.repoRoot, board: this.board,
+      model, provider, streamFn, getApiKey, secretProvider, driverFactory, env,
+      dispatcher: {
+        dispatchPlaybook: async p => this.dispatch(p.playbookId, { title: p.title, goal_md: p.goalMd, created_by: p.createdBy ?? 'main-agent' }),
+        dispatchRole: async p => this.dispatchRole(p.roleId, { title: p.title, goal_md: p.goalMd, created_by: 'main-agent' }) },
+      approvalController: { listPending: () => this.board.approvals.listPending(), decide: this.decide.bind(this) } } satisfies MainAgentOptions
+  }
+  private createChats() {
+    const manager = new MainAgentSessionManager({ ...this.agentOptions(), runtime: this.selected, notify: () => this.events.notify(),
+      approval: this.requestToolApproval.bind(this) })
+    const previous = this.board.chatSessions.getById('default')
+    const runtime = this.selected
+    if (previous && runtime) {
+      const preset = runtime.driver === 'acp' ? runtime.cliPreset : null
+      if (previous.driver !== runtime.driver || previous.cli_preset !== preset) this.board.chatSessions.update('default', {
+        driver: runtime.driver, cli_preset: preset, external_session_id: null, model_id: null, mode_id: null })
+    }
+    return manager
+  }
+  private makeAgent(runtime: MainAgentRuntime) {
+    const { model, provider, env } = this.options
+    if (runtime.driver === 'acp' && !this.detectedPresets.map(item => item.preset).includes(runtime.cliPreset)) throw new HttpError(400, 'Unknown ACP preset')
     if (runtime.driver === 'pi' && !runtime.provider) {
       const profile = this.vault.roles.get('main')?.runtime.model_profile
       if ((!model && !provider) || (runtime.modelProfile && runtime.modelProfile !== profile)) throw new HttpError(400, 'Unknown Pi model profile')
       runtime = { ...runtime, provider }
     }
-    return new MainAgent({ vault: this.vault, vaultDir: this.config.vaultDir, repoRoot: this.config.repoRoot, board: this.board,
-      model, streamFn, getApiKey, runtime, secretProvider, driverFactory, env: runtime.driver === 'pi' ? {} : env,
-      dispatcher: { dispatchPlaybook: async p => this.dispatch(p.playbookId,
-        { title: p.title, goal_md: p.goalMd, created_by: p.createdBy ?? 'main-agent' }) },
-      toolApprovalHandler: { requestApproval: this.requestToolApproval.bind(this) },
-      approvalController: { listPending: () => this.board.approvals.listPending(), decide: this.decide.bind(this) } })
+    const agent = new MainAgent({ ...this.agentOptions(), runtime, env: runtime.driver === 'pi' ? {} : env })
+    this.selected = runtime
+    return agent
   }
   private runtimeInfo() {
-    return MainAgentRuntimeResponseSchema.parse({ available: !!this.agent, running: this.prompting || !!this.toolApproval || !!this.agent?.isRunning?.(),
+    return MainAgentRuntimeResponseSchema.parse({ available: !!this.agent, running: this.chats.isRunning() || !!this.agent?.isRunning?.(),
       runtime: this.agent?.getRuntimeInfo?.() ?? null, compiledConfigHash: this.agent?.getCompiledConfigHash?.() ?? null,
-      presets: ACP_PRESET_PRIORITY, detectedPresets: this.detectedPresets, autoConfigured: this.autoConfigured,
+      presets: this.detectedPresets.map(item => item.preset), detectedPresets: this.detectedPresets, autoConfigured: this.autoConfigured,
+      roles: [...this.vault.roles.values()].map(({ id, name, kind, runtime }) => ({ id, name, kind, driver: runtime.driver, cliPreset: runtime.cli_preset })),
       hostInfo: { hostname: hostname(), platform: process.platform, arch: process.arch, mode: this.config.mode,
         port: (this.server.address() as AddressInfo).port },
       providerApis: ProviderApiSchema.options })
@@ -228,23 +249,26 @@ export class HitchDaemon {
     this.events.notify()
     return { taskId: task.id, status: task.status, currentStage: task.current_stage }
   }
-  private requestToolApproval({ taskId, actionSummary, payload }: Parameters<MainToolApprovalHandler['requestApproval']>[0])
+  private requestToolApproval(sessionId: string, { taskId, actionSummary, payload }: Parameters<MainToolApprovalHandler['requestApproval']>[0], signal: AbortSignal)
     : ReturnType<MainToolApprovalHandler['requestApproval']> {
     this.stop.signal.throwIfAborted()
     const id = generateId()
-    const row = { id, task_id: taskId ?? null, run_id: null, source: 'main_agent_tool' as const,
+    const row = { id, sessionId, task_id: taskId ?? null, run_id: null, source: 'main_agent_tool' as const,
       action_summary: actionSummary, payload_json: JSON.stringify(payload), status: 'pending' as const,
       created_at: Date.now(), decided_at: null, decision_note: null, decided_via: null }
     this.board.events.append({ task_id: row.task_id, event_type: 'approval_requested',
-      payload_json: JSON.stringify({ approval_id: id, source: row.source, action_summary: actionSummary }) })
+      payload_json: JSON.stringify({ sessionId, approval_id: id, source: row.source, action_summary: actionSummary }) })
     return new Promise(resolve => {
-      this.toolApproval = { row, finish: (status, note, via) => {
+      const expire = () => this.toolApprovals.get(id)?.finish('expired')
+      signal.addEventListener('abort', expire, { once: true })
+      this.toolApprovals.set(id, { row, finish: (status, note, via) => {
         this.board.events.append({ task_id: row.task_id, event_type: 'approval_decided',
-          payload_json: JSON.stringify({ approval_id: id, status, decision_note: note, decided_via: via }) })
-        this.toolApproval = undefined
+          payload_json: JSON.stringify({ sessionId, approval_id: id, status, decision_note: note, decided_via: via }) })
+        signal.removeEventListener('abort', expire)
+        this.toolApprovals.delete(id)
         resolve({ status, decisionNote: note })
         this.events.notify()
-      } }
+      } })
       this.events.notify()
     })
   }
@@ -269,7 +293,7 @@ export class HitchDaemon {
       res.setHeader('Access-Control-Allow-Origin', origin)
       res.setHeader('Vary', 'Origin')
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Last-Event-ID')
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+      res.setHeader('Access-Control-Allow-Methods', path.startsWith('/api/main-agent/sessions') ? 'GET, POST, PATCH, DELETE, OPTIONS' : 'GET, POST, OPTIONS')
       if (req.method === 'OPTIONS' && path !== '/api') { res.writeHead(204).end(); return }
     }
     const token = this.config.authToken
@@ -278,6 +302,8 @@ export class HitchDaemon {
       throw new HttpError(401, 'Bearer authentication required')
     }
     const queries = Object.fromEntries(new URL(req.url!, 'http://localhost').searchParams)
+    const chat = /^\/api\/main-agent\/sessions(?:\/([^/]+)(?:\/(prompt|read|cancel|config|promote|queue))?)?$/.exec(path)
+    if (chat) return this.chatRoute(req, res, chat, queries)
     const get = ['/api/main-agent/runtime', '/api/reflector/reports', '/health', '/api/vault/check', '/api/tasks', '/api/approvals', '/api/events', '/api/events/stream', '/api/nodes']
     const task = /^\/api\/tasks\/([^/]+)$/.exec(path)
     const run = /^\/api\/playbooks\/([^/]+)\/run$/.exec(path)
@@ -312,21 +338,15 @@ export class HitchDaemon {
     }
     if (roleRun) {
       const data = goal.parse(input)
-      const role = this.vault.roles.get(pathId(roleRun))
-      if (!role) throw new HttpError(404, 'Unknown role')
-      if (role.kind !== 'specialist') throw new HttpError(400, 'Expected specialist role')
-      const bookId = /^[a-zA-Z0-9_-]+$/.test(role.id) ? 'role-' + role.id :
-        'encoded-role-' + Buffer.from(role.id).toString('base64url')
-      const book = validatePlaybook({ id: bookId, name: role.name, initial_stage: 'run',
-        stages: [{ kind: 'role', id: 'run', role_id: role.id, transitions: { ready_for_next: 'completed' } }] })
-      return json(res, this.dispatch(book.id, data, book), 202)
+      return json(res, this.dispatchRole(pathId(roleRun), data), 202)
     }
     if (run) return json(res, this.dispatch(pathId(run), goal.parse(input)), 202)
     if (decide) {
       const d = decision.parse(input)
       const id = pathId(decide)
-      if (this.toolApproval?.row.id === id) {
-        const { row, finish } = this.toolApproval
+      const pending = this.toolApprovals.get(id)
+      if (pending) {
+        const { row, finish } = pending
         finish(d.status, d.decision_note, d.decided_via)
         return json(res, { ...row, status: d.status, decided_at: Date.now(),
           decision_note: d.decision_note ?? null, decided_via: d.decided_via ?? null })
@@ -386,16 +406,20 @@ export class HitchDaemon {
         const nodes = this.nodes.list()
         return json(res, path === '/api/nodes' ? nodes : { status: 'ok', pid: process.pid, mode: this.config.mode,
           port: (this.server.address() as AddressInfo).port, uptimeMs: Date.now() - this.startedAt,
-          nodes, scheduler: stats, pendingApprovals: this.board.approvals.listPending().length + Number(!!this.toolApproval) })
+          nodes, scheduler: stats, pendingApprovals: this.board.approvals.listPending().length + this.toolApprovals.size })
       }
       case '/api/tasks': return json(res, this.board.tasks.list())
-      case '/api/approvals': return json(res, [...this.board.approvals.listPending(), ...(this.toolApproval ? [this.toolApproval.row] : [])])
+      case '/api/approvals': return json(res, [...this.board.approvals.listPending(), ...[...this.toolApprovals.values()].map(item => item.row)])
       case '/api/nodes/register': return json(res, this.nodes.register(registration.parse(input)))
       case '/api/events': {
         const q = cursor.extend({ limit: seq.pipe(z.int().positive()).optional() }).parse(queries)
         return json(res, this.events.listAfterSeq({ ...q, afterSeq: q.afterSeq ?? 0 }))
       }
-      case '/api/events/stream': return this.events.handleSse(req, res, cursor.parse(queries))
+      case '/api/events/stream': {
+        const { live, ...position } = cursor.extend({ live: z.literal('true').optional() }).parse(queries)
+        if (live) position.afterSeq = this.board.chatSessions.eventCursor()
+        return this.events.handleSse(req, res, position)
+      }
       case '/api/main-agent/runtime/detect': {
         const request = AcpDetectRequestSchema.safeParse(input)
         if (!request.success) throw new HttpError(400, 'Expected an optional boolean autoConnect field')
@@ -418,14 +442,16 @@ export class HitchDaemon {
         return json(res, this.runtimeInfo())
       }
       case '/api/main-agent/prompt': {
-        const { text } = z.strictObject({ text: nonempty }).parse(input)
-        if (!this.agent) throw new HttpError(503, 'Main agent unavailable')
-        if (this.switching || this.prompting || this.toolApproval) throw new HttpError(409, 'A prompt is already running')
-        this.prompting = true
-        try { json(res, await this.agent.prompt(text, { signal: this.stop.signal })) }
+        const { text, sessionId, deliveryMode } = z.strictObject({ text: nonempty, sessionId: nonempty.optional(), deliveryMode: PromptDeliveryModeSchema.optional() }).parse(input)
+        if (!this.agent && !sessionId) throw new HttpError(503, 'Main agent unavailable')
+        if (this.switching) throw new HttpError(409, 'Switching runtime')
+        if (this.options.mainAgent === this.agent && this.agent && !sessionId) return json(res, await this.agent.prompt(text, { signal: this.stop.signal }))
+        if (sessionId && !this.board.chatSessions.getById(sessionId)) throw new HttpError(404, 'Unknown session')
+        if (!sessionId && !this.board.chatSessions.getById('default')) this.chats.createSession({ id: 'default' })
+        try { json(res, await this.chats.submitPrompt(sessionId ?? 'default', text, { mode: deliveryMode })) }
         catch (error) {
           if (error instanceof Error && error.message === 'A prompt is already running') throw new HttpError(409, error.message)
-          if (this.agent.getRuntimeInfo?.().driver === 'acp') {
+          if (this.agent?.getRuntimeInfo?.().driver === 'acp') {
             const detail = this.diagnostic(error)
             const code = (error as NodeJS.ErrnoException)?.code
             if (code === 'ENOENT')
@@ -433,30 +459,113 @@ export class HitchDaemon {
             throw new HttpError(code === 'ETIMEDOUT' ? 504 : 502, 'Main agent driver failed: ' + detail)
           }
           throw error
-        } finally { this.expireToolApproval(); this.prompting = false; this.events.notify() }
+        } finally { this.events.notify() }
       }
     }
   }
+  private dispatchRole(id: string, data: z.output<typeof goal>) {
+    const role = this.vault.roles.get(id)
+    if (!role) throw new HttpError(404, 'Unknown role')
+    if (role.kind !== 'specialist') throw new HttpError(400, 'Expected specialist role')
+    const bookId = /^[a-zA-Z0-9_-]+$/.test(role.id) ? 'role-' + role.id : 'encoded-role-' + Buffer.from(role.id).toString('base64url')
+    const book = validatePlaybook({ id: bookId, name: role.name, initial_stage: 'run',
+      stages: [{ kind: 'role', id: 'run', role_id: role.id, transitions: { ready_for_next: 'completed' } }] })
+    return this.dispatch(book.id, data, book)
+  }
+  private async chatRoute(req: IncomingMessage, res: ServerResponse, match: RegExpExecArray, queries: Record<string, string>) {
+    const repo = this.board.chatSessions
+    const action = match[2]
+    const method = req.method
+    const field = nonempty.trim().min(1)
+    const input = method === 'POST' || method === 'PATCH' ? await body(req, true) : undefined
+    if (!match[1]) {
+      if (method === 'GET') {
+        const { includeArchived } = z.strictObject({ includeArchived: z.enum(['true', 'false']).optional() }).parse(queries)
+        return json(res, repo.list({ includeArchived: includeArchived === 'true' }).map(({ queued_prompts_json, ...session }) =>
+          ({ ...session, queued_count: JSON.parse(queued_prompts_json).length })))
+      }
+      if (method !== 'POST') throw new HttpError(405, 'Expected GET or POST')
+      const data = z.strictObject({ title: field.optional(), cwd: nonempty.optional(), roleId: field.optional(),
+        driver: z.enum(['pi', 'acp']).optional(), cliPreset: CliPresetSchema.optional() }).parse(input)
+      if (data.cliPreset && !this.detectedPresets.some(item => item.preset === data.cliPreset)) throw new HttpError(400, 'Unknown preset')
+      try { return json(res, this.chats.createSession(data), 201) }
+      catch (error) {
+        if (error instanceof Error && (['Unknown role', 'Invalid cwd', 'Invalid engine'].includes(error.message) ||
+          ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ERR_INVALID_ARG_VALUE'].includes(String((error as NodeJS.ErrnoException).code))))
+          throw new HttpError(400, 'Invalid role, engine or inaccessible cwd')
+        throw error
+      }
+    }
+    const id = pathId(match)
+    const session = repo.getById(id)
+    if (!session) throw new HttpError(404, 'Unknown session')
+    if (!action && method === 'GET') {
+      const state = this.chats.state(id)
+      return json(res, { session, models: state?.models, modes: state?.modes, queuedPrompts: repo.queue(id), messages: repo.listMessages(id) })
+    }
+    if (!action && method === 'PATCH') {
+      const data = z.strictObject({ title: field.optional(), archived: z.boolean().optional() }).parse(input)
+      if (data.archived && this.chats.isRunning(id)) throw new HttpError(409, 'Stop the session first')
+      return json(res, repo.update(id, data))
+    }
+    if (!action && method === 'DELETE') { await this.chats.remove(id); return json(res, { ok: true }) }
+    if (method !== 'POST' || !action) throw new HttpError(405, 'Unsupported method')
+    if (action === 'read') {
+      z.strictObject({}).parse(input)
+      return json(res, this.chats.markRead(id))
+    }
+    if (action === 'queue') {
+      const { promptId } = z.strictObject({ promptId: field }).parse(input)
+      this.chats.clearQueue(id, promptId)
+      return json(res, { queuedPrompts: repo.queue(id) })
+    }
+    if (action === 'cancel') {
+      const { clearQueue } = z.strictObject({ clearQueue: z.boolean().optional() }).parse(input)
+      this.chats.cancel(id, clearQueue)
+      return json(res, { ok: true })
+    }
+    if (action === 'config') {
+      const data = z.strictObject({ modelId: field.optional(), modeId: field.optional() }).refine(value => value.modelId || value.modeId).parse(input)
+      if (session.driver !== 'acp' || this.chats.isRunning(id)) throw new HttpError(409, 'No idle ACP session')
+      return json(res, await this.chats.configure(id, data))
+    }
+    const mention = (value?: string) => {
+      const parsed = /^@(\S+)\s+([\s\S]+)/.exec(value ?? '')
+      if (parsed && this.vault.roles.get(parsed[1]!)?.kind === 'specialist') return { roleId: parsed[1], goalOverride: parsed[2] }
+    }
+    if (action === 'promote') {
+      const data = z.strictObject({ title: field.optional(), playbookId: field.optional(), goalOverride: field.optional() }).parse(input)
+      const last = repo.listMessages(id, { limit: 10 }).findLast(item => item.role === 'user')
+      return json(res, await this.chats.promoteSessionToTask(id, { ...data, ...mention(data.goalOverride ?? last?.content_md) }), 202)
+    }
+    const { text, mode, dispatch } = z.strictObject({ text: field, mode: PromptDeliveryModeSchema.optional(), dispatch: z.boolean().optional() }).parse(input)
+    if (session.archived || this.switching) throw new HttpError(409, 'Session archived or switching')
+    const target = mention(text)
+    if (dispatch && target) return json(res, await this.chats.promoteSessionToTask(id, target), 202)
+    const result = await this.chats.submitPrompt(id, text, { mode })
+    return json(res, result, 'status' in result ? 202 : 200)
+  }
   private ensureIdle() {
-    if (this.switching || this.prompting || this.toolApproval || this.agent?.isRunning?.() || this.board.approvals.listPending().length)
+    if (this.switching || this.chats.isRunning() || this.toolApprovals.size || this.agent?.isRunning?.() || this.board.approvals.listPending().length)
       throw new HttpError(409, 'Main agent is busy')
   }
   private async switchRuntime(runtime: MainAgentRuntime, autoConfigured: boolean) {
+    const previousRuntime = this.selected
     let next: MainAgent
     try { next = this.makeAgent(runtime) }
     catch (error) {
       if (error instanceof Error && error.message === 'Missing configured model key') throw new HttpError(400, error.message)
       throw error
     }
-    saveRuntime(this.config.runtimeDir, runtime)
+    try { saveRuntime(this.config.runtimeDir, runtime) }
+    catch (error) { this.selected = previousRuntime; await next.close(); throw error }
     const previous = this.agent
     this.agent = next
     this.autoConfigured = autoConfigured
     this.switching = true
-    try { this.recordRuntime(next); await previous?.close?.() }
+    try { await this.chats.close(); this.chats = this.createChats(); this.recordRuntime(next); await previous?.close?.() }
     finally { this.switching = false }
   }
-  private expireToolApproval() { this.toolApproval?.finish('expired') }
   close() {
     return this.closing ??= (async () => {
       if (this.starting) {
@@ -468,11 +577,11 @@ export class HitchDaemon {
   private async release() {
     clearInterval(this.leaseTimer)
     this.stop.abort()
-    this.expireToolApproval()
+    for (const approval of this.toolApprovals.values()) approval.finish('expired')
     const closed = this.server.listening ? new Promise<void>((ok, fail) => this.server.close(e => e ? fail(e) : ok())) : undefined
     this.events.close()
     this.server.closeAllConnections()
-    try { await Promise.all([closed, this.scheduler.shutdown(), Promise.allSettled(this.requests)])
+    try { await Promise.all([closed, this.chats?.close(), this.scheduler.shutdown(), Promise.allSettled(this.requests)])
       await this.agent?.close?.()
       this.remoteJobs.shutdown()
     }

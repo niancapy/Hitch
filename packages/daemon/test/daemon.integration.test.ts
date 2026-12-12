@@ -35,6 +35,49 @@ afterEach(async () => {
 })
 const config = () => ({ repoRoot: root, vaultDir, port: 0, authToken: 'offline-fixture' })
 
+it('serves role chats, steer, queue, approval attention and isolated task promotion', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 10000, stdio: 'pipe' })
+  git('init', '-b', 'main')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture')
+  const mock = fileURLToPath(new URL('../../main-agent/test/mock-chat.mjs', import.meta.url))
+  writeFileSync(join(vaultDir, 'acps.yaml'), JSON.stringify({ version: '1', providers: { local: { label: 'Local', command: 'node', args: [mock] } } }))
+  daemon = createDaemon({ config: config(), env: { PATH: process.env.PATH },
+    driverFactory: () => new AcpSessionDriver({ command: process.execPath, args: [mock] }) })
+  url = (await daemon.start()).url
+  const api = '/api/main-agent/sessions'
+  expect((await fetch(url + api)).status).toBe(401)
+  for (const input of [{ cwd: join(root, 'missing') }, { roleId: 'absent' }, { command: 'cmd' }, { cliPreset: 'unregistered' }]) {
+    expect((await post(api, input)).status).toBe(400)
+  }
+  const coder = await (await post(api, { roleId: 'coder', cwd: vaultDir })).json()
+  expect(coder).toMatchObject({ cwd: vaultDir, role_id: 'coder' })
+  const { id } = await (await post(api, { cliPreset: 'local' })).json()
+  const path = `${api}/${id}`
+  const detail = async () => (await get(path)).json()
+  const first = post(path + '/prompt', { text: 'wait' })
+  await vi.waitFor(async () => expect(await (await get('/api/events')).text()).toContain('partial'))
+  expect(await (await post('/api/main-agent/prompt', { sessionId: id, text: 'after' })).json()).toMatchObject({ position: 1 })
+  expect((await post(path + '/prompt', { text: 'now', mode: 'steer' })).status).toBe(202)
+  expect(await (await first).json()).toMatchObject({ interrupted: true })
+  await vi.waitFor(async () => expect((await detail()).messages).toHaveLength(6))
+  const tools = post(path + '/prompt', { text: 'tools' })
+  await vi.waitFor(async () => expect((await detail()).session.attention_state).toBe('blocked'))
+  const [approval] = await (await get('/api/approvals')).json()
+  expect(approval.sessionId).toBe(id)
+  await post(`/api/approvals/${approval.id}/decide`, { status: 'rejected' })
+  await tools
+  expect((await detail()).session.attention_state).toBe('done')
+  expect(await (await post(path + '/read', {})).json()).toMatchObject({ attention_state: 'idle', unread_count: 0 })
+  expect((await post(path + '/config', { modeId: 'edit' })).status).toBe(200)
+  const promoted = await post(path + '/promote', { goalOverride: '@coder implement' })
+  expect(promoted.status).toBe(202)
+  const { taskId } = await promoted.json()
+  await vi.waitFor(async () => expect((await (await get('/api/tasks/' + taskId)).json()).task.worktree_path).toContain(taskId), { timeout: 5000 })
+  expect((await detail()).session.promoted_task_id).toBe(taskId)
+  expect((await fetch(url + path, { headers, method: 'DELETE' })).status).toBe(200)
+  expect((await get(path)).status).toBe(404)
+}, 15000)
+
 it('serves health with the stock vault on an ephemeral port', async () => {
   const paths = { repoRoot: root, vaultDir }
   const board = createBlackboard(join(root, 'injected.sqlite'))
