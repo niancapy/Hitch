@@ -16,6 +16,7 @@
     "@hitch/core-assets": "workspace:*",
     "@hitch/core-blackboard": "workspace:*",
     "@hitch/core-drivers": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@earendil-works/pi-agent-core": "1.7.0",
     "@earendil-works/pi-ai": "1.7.0"
   }

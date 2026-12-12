@@ -13,9 +13,9 @@ it('creates nested storage and reopens the migrated WAL database', () => {
     try {
       expect(['journal_mode', 'foreign_keys', 'busy_timeout'].map(p => db.pragma(p, { simple: true })))
         .toEqual(['wal', 1, 5000])
-      expect(db.prepare('SELECT version FROM schema_migrations').all()).toEqual([{ version: 1 }])
+      expect(db.prepare('SELECT version FROM schema_migrations').all()).toEqual([{ version: 1 }, { version: 2 }])
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'idx_%' ORDER BY name").pluck().all())
-        .toEqual(['idx_approvals_pending', 'idx_artifacts_task', 'idx_events_task_seq', 'idx_tasks_status'])
+        .toEqual(['idx_approvals_pending', 'idx_artifacts_task', 'idx_chat_messages_session', 'idx_chat_sessions_attention', 'idx_events_task_seq', 'idx_tasks_status'])
     } finally { db.close() }
   }
 })

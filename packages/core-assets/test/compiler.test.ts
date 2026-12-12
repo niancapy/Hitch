@@ -1,9 +1,25 @@
-import { existsSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { McpServerSchema } from '@hitch/shared'
 import { compileRole, createMapSecretProvider, loadVault, materializeWorkspaceFiles, writeConfigSnapshot } from '../src/index.js'
 import { tempDir, vaultDir } from './fixture.js'
+
+it('compiles custom ACP secrets only into the runtime and hashes the provider', () => {
+  const root = tempDir()
+  for (const part of ['mcps.yaml', 'prompts', 'roles', 'skills']) cpSync(join(vaultDir, part), join(root, part), { recursive: true })
+  expect(loadVault(root).acps.providers).toEqual({})
+  writeFileSync(join(root, 'acps.yaml'), `version: '1'\nproviders:\n  kimi-cli: {label: Kimi, command: kimi, skills_dir: .kimi/skills, env: {KEY: 'secret://kimi_key'}}`)
+  const vault = loadVault(root)
+  const options = { roleId: 'coder', cliPresetOverride: 'kimi-cli', resolveSecrets: true,
+    builtinBlackboard: { url: 'http://localhost', token: 'fixture' }, secretProvider: createMapSecretProvider({ kimi_key: 'fixture-value' }) }
+  const result = compileRole(vault, options)
+  expect(result.runtime?.resolvedEnv.KEY).toBe('fixture-value')
+  expect(result.snapshot.workspaceFiles[0]?.relativePath).toContain('.kimi/skills/')
+  expect(readFileSync(writeConfigSnapshot(join(root, 'snapshots'), result), 'utf8')).not.toContain('fixture-value')
+  vault.acps.providers['kimi-cli']!.args.push('acp')
+  expect(compileRole(vault, options).compiledConfigHash).not.toBe(result.compiledConfigHash)
+})
 
 it('selects the preset path and hashes the effective configuration', () => {
   const vault = loadVault(vaultDir)

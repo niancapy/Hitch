@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync } from 'node:f
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { detectAcpPresets, pickPreferredAcpPreset, resolveExecutable, resolveWindowsCommand } from '../src/index.js'
+import { detectAcpPresets, pickPreferredAcpPreset, resolveAcpPreset, resolveExecutable, resolveWindowsCommand } from '../src/index.js'
 import { buildWindowsJobLaunch } from '../src/process-group.js'
 
 const directories: string[] = []
@@ -13,6 +13,17 @@ function tempDirectory() {
 }
 afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
+})
+
+it('appends sorted vault ACPs and uses their optional fallbacks', () => {
+  const root = tempDirectory()
+  writeFileSync(path.join(root, 'kimi.exe'), '')
+  const kimi = { label: 'Kimi', command: 'kimi', args: ['acp'], env: {} }
+  const customProviders = { zed: { ...kimi, command: 'missing', fallback: { command: 'kimi', args: [] } }, kimi }
+  const env = { PATH: root }
+  expect(resolveAcpPreset('kimi', {}, env, customProviders).command).toBe('kimi')
+  expect(detectAcpPresets(env, { platform: 'win32', customProviders }).slice(5)).toMatchObject([
+    { preset: 'kimi', mode: 'acp', label: 'Kimi' }, { preset: 'zed', mode: 'cli_fallback' }])
 })
 
 it('resolves POSIX absolute, relative, PATH executable files and excludes directories', () => {

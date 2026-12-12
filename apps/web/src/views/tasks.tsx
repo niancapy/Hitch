@@ -194,10 +194,10 @@ function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) => void }
   )
 }
 
-export function Tasks({ client, logs }: { client: Client; logs: (id: string) => void }) {
+export function Tasks({ client, logs, initial = '' }: { client: Client; logs: (id: string) => void; initial?: string }) {
   const [revision, refresh] = useState(0),
-    [id, select] = useState(''),
-    [mobile, setMobile] = useState(false)
+    [id, select] = useState(initial),
+    [mobile, setMobile] = useState(Boolean(initial))
   const [query, search] = useState(''),
     [status, filter] = useState('')
   const list = useResource<Task[]>(client, '/api/tasks', revision)

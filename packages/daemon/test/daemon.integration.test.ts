@@ -10,7 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai'
 import { loadVault } from '@hitch/core-assets'
 import { createBlackboard } from '@hitch/core-blackboard'
-import { AcpSessionDriver, WorktreeManager } from '@hitch/core-drivers'
+import { AcpSessionDriver, HerdrSessionDriver, WorktreeManager } from '@hitch/core-drivers'
 import { daemonFromEnvironment } from '../src/from-environment.js'
 import { createDaemon, DaemonConfigSchema, type HitchDaemon } from '../src/index.js'
 
@@ -34,6 +34,53 @@ afterEach(async () => {
   try { await daemon?.close() } finally { rmSync(root, { recursive: true, force: true }) }
 })
 const config = () => ({ repoRoot: root, vaultDir, port: 0, authToken: 'offline-fixture' })
+
+it('serves role chats, steer, queue, approval attention and isolated task promotion', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 10000, stdio: 'pipe' })
+  git('init', '-b', 'main')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture')
+  const mock = fileURLToPath(new URL('../../main-agent/test/mock-chat.mjs', import.meta.url))
+  writeFileSync(join(vaultDir, 'acps.yaml'), JSON.stringify({ version: '1', providers: { local: { label: 'Local', command: 'node', args: [mock] } } }))
+  daemon = createDaemon({ config: config(), env: { PATH: process.env.PATH },
+    driverFactory: () => new AcpSessionDriver({ command: process.execPath, args: [mock] }) })
+  url = (await daemon.start()).url
+  const api = '/api/main-agent/sessions'
+  expect((await fetch(url + api)).status).toBe(401)
+  for (const input of [{ cwd: join(root, 'missing') }, { roleId: 'absent' }, { command: 'cmd' }, { cliPreset: 'unregistered' }]) {
+    expect((await post(api, input)).status).toBe(400)
+  }
+  const coder = await (await post(api, { roleId: 'coder', cwd: vaultDir })).json()
+  expect(coder).toMatchObject({ cwd: vaultDir, role_id: 'coder' })
+  const { id } = await (await post(api, { cliPreset: 'local' })).json()
+  const path = `${api}/${id}`
+  const detail = async () => (await get(path)).json()
+  const first = post(path + '/prompt', { text: 'wait' })
+  await vi.waitFor(async () => expect(await (await get('/api/events')).text()).toContain('partial'))
+  expect(await (await post('/api/main-agent/prompt', { sessionId: id, text: 'after' })).json()).toMatchObject({ position: 1 })
+  expect((await post(path + '/prompt', { text: 'now', mode: 'steer' })).status).toBe(202)
+  expect(await (await first).json()).toMatchObject({ interrupted: true })
+  await vi.waitFor(async () => expect((await detail()).messages).toHaveLength(6))
+  const tools = post(path + '/prompt', { text: 'tools' })
+  await vi.waitFor(async () => expect((await detail()).session.attention_state).toBe('blocked'))
+  const [approval] = await (await get('/api/approvals')).json()
+  expect(approval.sessionId).toBe(id)
+  await post(`/api/approvals/${approval.id}/decide`, { status: 'rejected' })
+  await tools
+  expect((await detail()).session.attention_state).toBe('done')
+  expect(await (await post(path + '/read', {})).json()).toMatchObject({ attention_state: 'idle', unread_count: 0 })
+  const events: { event_type: string; payload_json: string }[] = await (await get('/api/events')).json()
+  expect(events.filter(event => event.event_type === 'chat_session_attention_changed')
+    .map(event => JSON.parse(event.payload_json)).filter(event => event.sessionId === id)
+    .map(event => event.attention_state).slice(-4)).toEqual(['blocked', 'working', 'done', 'idle'])
+  expect((await post(path + '/config', { modeId: 'edit' })).status).toBe(200)
+  const promoted = await post(path + '/promote', { goalOverride: '@coder implement' })
+  expect(promoted.status).toBe(202)
+  const { taskId } = await promoted.json()
+  await vi.waitFor(async () => expect((await (await get('/api/tasks/' + taskId)).json()).task.worktree_path).toContain(taskId), { timeout: 5000 })
+  expect((await detail()).session.promoted_task_id).toBe(taskId)
+  expect((await fetch(url + path, { headers, method: 'DELETE' })).status).toBe(200)
+  expect((await get(path)).status).toBe(404)
+}, 15000)
 
 it('serves health with the stock vault on an ephemeral port', async () => {
   const paths = { repoRoot: root, vaultDir }
@@ -196,6 +243,81 @@ it('dispatches a role whose ID contains a dot without changing its stage binding
   const { task } = await (await get('/api/tasks/' + taskId)).json()
   expect(task.playbook_id).toMatch(/^[a-zA-Z0-9_-]+$/)
   expect(task.assigned_role_id).toBe('code.review')
+})
+
+it('offers attach only during a running, explicitly selected local terminal', async () => {
+  writeFileSync(join(vaultDir, 'acps.yaml'), JSON.stringify({ version: '1', providers: {
+    local: { label: 'Local', command: 'missing-agent', fallback: { command: 'node' } },
+  } }))
+  daemon = createDaemon({ config: config(), env: { PATH: process.env.PATH, HITCH_HERDR_COMMAND: process.execPath, HITCH_ENABLE_WINDOWS_HERDR: '1' } })
+  url = (await daemon.start()).url
+  const api = '/api/main-agent/sessions'
+  expect((await post(api, { herdr: true, cliPreset: 'dsh' })).status).toBe(400)
+  const { id } = await (await post(api, { herdr: true, cliPreset: 'local' })).json()
+  const path = api + '/' + id
+  const detail = async () => (await get(path)).json()
+  const terminal = HerdrSessionDriver.prototype
+  const open = vi.spyOn(terminal, 'createSession').mockResolvedValue('hitch-' + id)
+  const send = vi.spyOn(terminal, 'send').mockResolvedValue()
+  const read = vi.spyOn(terminal, 'read').mockResolvedValue('ok')
+  const status = vi.spyOn(terminal, 'status').mockResolvedValue('working')
+  try {
+    const reply = post(path + '/prompt', { text: 'hello' })
+    await vi.waitFor(async () => expect((await detail()).attachCommand).toBe('hc attach hitch-' + id))
+    status.mockResolvedValue('done')
+    expect((await reply).status).toBe(200)
+    expect((await detail()).attachCommand).toBeUndefined()
+  } finally { open.mockRestore(); send.mockRestore(); read.mockRestore(); status.mockRestore() }
+})
+
+it('only reclaims expired, clean terminal task trees and audits each removal', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 10000, stdio: 'pipe' })
+  git('init', '-b', 'main')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture')
+  const board = createBlackboard(join(root, 'test.sqlite'))
+  daemon = createDaemon({ config: config(), board })
+  const manager = new WorktreeManager()
+  const tasks = new Map<string, string>()
+  for (const status of ['running', 'completed', 'failed', 'cancelled'] as const) {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 80 * 3600000)
+    const task = board.tasks.create({ title: status, status, goal_md: 'work', created_by: 'test' })
+    clock.mockRestore()
+    const tree = await manager.createWorktree({ repoRoot: root, taskId: task.id })
+    if (status === 'cancelled') writeFileSync(join(tree.worktreePath, 'local'), 'keep')
+    tasks.set(status, task.id)
+  }
+  const recent = board.tasks.create({ title: 'new', status: 'completed', goal_md: 'work', created_by: 'test' })
+  await manager.createWorktree({ repoRoot: root, taskId: recent.id })
+  await manager.createWorktree({ repoRoot: root, taskId: 'untracked' })
+  await daemon.start()
+  expect(readdirSync(join(root, '.runtime/worktrees')).sort()).toEqual([tasks.get('running'), tasks.get('failed'), tasks.get('cancelled'), recent.id, 'untracked'].sort())
+  expect(board.events.listAfterSeq({ afterSeq: 0 }).filter(event => event.event_type === 'worktree_gc_cleaned')).toMatchObject([{ task_id: tasks.get('completed') }])
+}, 20000)
+
+it('reports two runtime inventories and waits for the preferred worker to reconnect', async () => {
+  daemon = createDaemon({ config: { ...config(), nodeHeartbeatTimeoutMs: 10000 } })
+  url = (await daemon.start()).url
+  const base = '/api/nodes'
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+  try {
+    for (const [id, platform, preset] of [['mac-studio', 'darwin', 'codex'], ['linux-box', 'linux', 'dsh']] as const) {
+      const response = await post(base + '/register', { id, tags: [platform], platform, herdrAvailable: platform === 'linux',
+        detectedPresets: [{ preset, mode: 'acp', command: preset, args: [], resolvedPath: '/bin/' + preset, available: true, source: 'default' }],
+        workload: { activeRuns: Number(platform === 'darwin'), queuedRuns: 1 } })
+      expect(response.status).toBe(200)
+    }
+    expect(await (await get(base)).json()).toMatchObject([{ availability: 'online' },
+      { id: 'mac-studio', workload: 'working', detectedPresets: [{ preset: 'codex' }] },
+      { id: 'linux-box', workload: 'queued', herdrAvailable: true, detectedPresets: [{ preset: 'dsh' }] }])
+    clock.mockReturnValue(Date.now() + 11000)
+    await post(base + '/linux-box/heartbeat', { workload: { activeRuns: 0, queuedRuns: 0 } })
+    expect(await (await get(base)).json()).toMatchObject([{}, { availability: 'offline' }, { availability: 'online', workload: 'idle' }])
+    const { jobId } = await (await post(base + '/jobs', { roleId: 'coder', goal_md: 'compile', nodeSelector: { preferred_tags: ['darwin'], fallback_any: true } })).json()
+    expect(await (await post(base + '/linux-box/jobs/claim', {})).json()).toEqual({ job: null })
+    expect(await (await get(base + '/jobs/' + jobId)).json()).toMatchObject({ status: 'queued' })
+    await post(base + '/mac-studio/heartbeat', { activeRuns: 0 })
+    expect(await (await post(base + '/mac-studio/jobs/claim', {})).json()).toMatchObject({ job: { jobId } })
+  } finally { clock.mockRestore() }
 })
 
 it('dispatches tagged jobs, enforces active leases and publishes remote results', async () => {

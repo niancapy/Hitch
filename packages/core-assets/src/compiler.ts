@@ -25,7 +25,7 @@ function mergeFilters(server: Filter, role: Filter) {
   return allow ? { deny, allow: [...new Set(allow.filter(tool => !deny.includes(tool)))].sort() } : { deny }
 }
 
-const skillRoots = { 'claude-code': '.claude', codex: '.agents', antigravity: '.agents', 'gemini-cli': '.gemini', dsh: '.hitch' }
+const skillRoots: Record<string, string> = { 'claude-code': '.claude', codex: '.agents', antigravity: '.agents', 'gemini-cli': '.gemini', dsh: '.hitch' }
 
 export function compileRole(vault: Vault, options: CompileOptions) {
   const base = vault.roles.get(options.roleId)
@@ -36,6 +36,7 @@ export function compileRole(vault: Vault, options: CompileOptions) {
     ? { ...base, runtime: { ...base.runtime, cli_preset: options.cliPresetOverride } }
     : base
   const preset = role.runtime.cli_preset
+  const custom = preset && vault.acps && Object.hasOwn(vault.acps.providers, preset) ? vault.acps.providers[preset] : undefined
   const sections = [vault.prompts.get(role.prompt.system_file)!]
   if (role.prompt.inherit_repo_rules && options.repoRulesMd) sections.push(options.repoRulesMd)
   const workspaceFiles: { relativePath: string; content: string }[] = []
@@ -45,7 +46,8 @@ export function compileRole(vault: Vault, options: CompileOptions) {
     if (meta.injection_mode === 'inline_system') sections.push(body)
     if (meta.injection_mode === 'workspace_file') {
       if (!preset) throw new Error(id + ': workspace_file requires cli_preset')
-      const path = meta.driver_overrides?.[preset]?.target_path ?? [skillRoots[preset], 'skills', id, 'SKILL.md'].join('/')
+      const directory = custom ? custom.skills_dir ?? '.hitch/skills' : `${skillRoots[preset]}/skills`
+      const path = meta.driver_overrides?.[preset]?.target_path ?? [directory, id, 'SKILL.md'].join('/')
       const relativePath = checkRelative(path)
       const owner = targetOwners.get(relativePath)
       if (owner !== undefined) throw new Error(relativePath + ': conflicting skills ' + owner + ' and ' + id)
@@ -94,9 +96,19 @@ export function compileRole(vault: Vault, options: CompileOptions) {
       warnings.push(reason)
     }
   }
-  const snapshot = { role, systemPrompt: sections.join('\n\n'), skills, workspaceFiles, mcpServers }
+  const resolvedEnv: Record<string, string> = Object.create(null)
+  const env = Object.fromEntries(Object.entries(custom?.env ?? {}).map(([name, value]) => {
+    if (options.resolveSecrets) {
+      const result = resolveSecretString(value, provider)
+      if (result.missing.length) throw new Error(`${preset}: missing ${result.missing.join(', ')}`)
+      resolvedEnv[name] = result.resolved
+    }
+    return [name, /^secret:\/\/[\w-]+$/.test(value) ? value : computeConfigHash(value)]
+  }))
+  const snapshot = { role, systemPrompt: sections.join('\n\n'), skills, workspaceFiles, mcpServers,
+    ...(custom && { acpProvider: { ...custom, env } }) }
   return { snapshot, compiledConfigHash: computeConfigHash(snapshot), warnings,
-    ...(options.resolveSecrets && { runtime: { mcpServers: runtimeServers } }) }
+    ...(options.resolveSecrets && { runtime: { mcpServers: runtimeServers, resolvedEnv } }) }
 }
 
 export function writeConfigSnapshot(snapshotsDir: string, compiled: ReturnType<typeof compileRole>) {

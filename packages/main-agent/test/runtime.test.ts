@@ -188,7 +188,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     expect(agent.getRuntimeInfo()).toMatchObject({ executionMode: 'acp' })
     const first = JSON.parse((await agent.prompt('auto',{onTextDelta:delta})).text)
     expect(first.text).toContain('fixture memory'); expect(first.text).toContain(vault.prompts.get('prompts/main.md'))
-    expect(first.mcps).toEqual(['passthrough'])
+    expect(first.mcps).toEqual(['passthrough', '_hitch_main'])
     expect(first.choice).toBe('allow_once'); expect(delta).toHaveBeenCalledTimes(1); expect(approve).not.toHaveBeenCalled()
     expect(JSON.parse((await agent.prompt('noaction')).text).choice).toBe('reject_once')
     expect(JSON.parse((await agent.prompt('ctrl_auto')).text).choice).toBe('reject_once')

@@ -1,31 +1,33 @@
-import type { Role } from '@hitch/shared'
+import { NodeRegistrationSchema as registration, NodeHeartbeatSchema as heartbeat, type Role } from '@hitch/shared'
 import { z } from 'zod'
 
-export const registration = z.strictObject({ id: z.string().min(1), tags: z.array(z.string().min(1)),
-  maxConcurrency: z.int().positive().default(1), metadata: z.record(z.string(), z.json()).optional() })
-export const heartbeat = z.strictObject({ activeRuns: z.int().nonnegative().optional(), activeJobIds: z.array(z.string().min(1)).optional(),
-  health: z.strictObject({ uptimeMs: z.number().nonnegative().optional(), memoryFreeMb: z.number().nonnegative().optional(),
-    loadAvg1m: z.number().nonnegative().optional() }).optional() })
+export { registration, heartbeat }
 type NodeRecord = z.output<typeof registration> & { lastHeartbeat: number; activeRuns: number; health?: z.output<typeof heartbeat>['health'] }
 
 export class NodeRegistry {
   private nodes = new Map<string, NodeRecord>()
-  constructor(private heartbeatTimeoutMs = 60000) {}
+  constructor(readonly heartbeatTimeoutMs = 60000) {}
   register(input: z.input<typeof registration>, now = Date.now()) {
     const node = registration.parse(input)
-    this.nodes.set(node.id, { ...node, lastHeartbeat: now, activeRuns: this.nodes.get(node.id)?.activeRuns ?? 0 })
+    this.nodes.set(node.id, { ...node, lastHeartbeat: now, activeRuns: node.workload?.activeRuns ?? this.nodes.get(node.id)?.activeRuns ?? 0 })
     return this.heartbeat(node.id, {}, now)
   }
   heartbeat(id: string, input: z.input<typeof heartbeat> = {}, now = Date.now()) {
     const node = this.nodes.get(id)
     if (!node) throw new Error('Unknown node')
-    Object.assign(node, heartbeat.parse(input), { lastHeartbeat: now })
+    const data = heartbeat.parse(input)
+    Object.assign(node, data, { lastHeartbeat: now, activeRuns: data.workload?.activeRuns ?? data.activeRuns ?? node.activeRuns })
     return { ...node, status: 'online' as const }
   }
   unregister(id: string) { return this.nodes.delete(id) }
   list(now = Date.now()) {
-    return Array.from(this.nodes.values(), node => ({ ...node, status:
-      now - node.lastHeartbeat > this.heartbeatTimeoutMs ? 'offline' as const : 'online' as const }))
+    return Array.from(this.nodes.values(), node => {
+      const status = now - node.lastHeartbeat > this.heartbeatTimeoutMs ? 'offline' as const : 'online' as const
+      const queuedRuns = node.workload?.queuedRuns ?? 0
+      return { ...node, status, availability: status, queuedRuns,
+        workload: node.activeRuns ? 'working' : queuedRuns ? 'queued' : 'idle',
+        detectedPresets: node.detectedPresets?.filter(item => item.available) ?? [] }
+    })
   }
   selectNode(selector: Role['runtime']['node_selector'], now = Date.now()) {
     const available = this.list(now).filter(n => n.status === 'online' && n.activeRuns < n.maxConcurrency)

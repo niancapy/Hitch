@@ -87,7 +87,9 @@ export async function execute(config: WorkerConfig, job: Job, client: DaemonClie
     signal.throwIfAborted()
     emit('status', { status: 'running' })
     if (role.runtime.driver === 'acp') {
-      driver = options.driverFactory?.(role) ?? new AcpSessionDriver(role.runtime.cli_preset!)
+      const provider = compiled.snapshot.acpProvider
+      driver = options.driverFactory?.(role) ?? new AcpSessionDriver(provider
+        ? { command: provider.command, args: provider.args, env: compiled.runtime!.resolvedEnv } : role.runtime.cli_preset!)
       await driver.start({ timeoutMs: remaining() })
       signal.throwIfAborted()
       await driver.createSession({ cwd, mcpServers: servers, timeoutMs: remaining() })

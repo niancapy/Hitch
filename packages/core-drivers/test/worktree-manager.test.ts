@@ -32,6 +32,19 @@ it.each(['', '../outside', 'two words', 'a;b', 'a\n'])('rejects taskId %j', asyn
   await expect(manager.removeWorktree(repoRoot, taskId)).rejects.toThrow(/taskId/)
 })
 
+it('only prunes clean managed worktrees and preserves branches and the primary checkout', async () => {
+  const clean = await create('clean')
+  const dirty = await create('dirty')
+  await create('active')
+  await writeFile(join(dirty.worktreePath, 'local'), 'keep')
+  await git(['worktree', 'add', '-b', 'unrelated', join(repoRoot, '.runtime/worktrees/other')])
+  expect(await manager.pruneStaleWorktrees({ repoRoot, retainTaskIds: new Set(['active']), checkCleanOnly: true })).toEqual(['clean'])
+  expect(await git(['branch', '--show-current'])).toBe('main')
+  expect(await git(['branch', '--list', clean.branch])).toContain(clean.branch)
+  expect(await readFile(join(dirty.worktreePath, 'local'), 'utf8')).toBe('keep')
+  expect(await manager.listWorktrees(repoRoot)).toHaveLength(4)
+})
+
 it('isolates simultaneous worktrees and removes only the requested branches', async () => {
   const [a, b] = await Promise.all([create('a_1'), create('b-2')])
   for (const tree of [a, b]) {

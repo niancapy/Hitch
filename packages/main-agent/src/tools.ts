@@ -35,8 +35,8 @@ export function createMainAgentTools(options: MainAgentToolsOptions) {
     return options.board
   }
   function tool<S extends z.ZodObject>(name: string, action: string, description: string, schema: S,
-    run: (input: z.output<S>) => unknown): AgentTool<object, unknown> {
-    return { name, label: name, description, parameters: z.toJSONSchema(schema),
+    run: (input: z.output<S>) => unknown): AgentTool<object, unknown> & { schema: z.ZodObject; action: string } {
+    return { name, label: name, description, parameters: z.toJSONSchema(schema), schema, action,
       async execute(_id, args, signal) {
         signal?.throwIfAborted()
         const payload = schema.parse(args)

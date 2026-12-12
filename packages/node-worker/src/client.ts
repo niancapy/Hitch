@@ -1,5 +1,7 @@
 import { z } from 'zod'
 import { ArtifactKindSchema } from '@hitch/shared'
+import { detectAcpPresets, detectHerdrCli } from '@hitch/core-drivers'
+import { loadVault } from '@hitch/core-assets'
 import type { WorkerConfig } from './config.js'
 
 const claimed = z.object({ job: z.object({
@@ -37,12 +39,19 @@ export class DaemonClient {
     }
     return schema.parse(await res.json())
   }
-  register(signal: AbortSignal) {
+  private capabilities(activeRuns: number) {
+    const customProviders = loadVault(this.config.vaultDir).acps?.providers
+    const detectedPresets = detectAcpPresets(process.env, { customProviders }).filter(item => item.available)
+      .map(item => ({ ...item, args: [], reason: undefined }))
+    return { detectedPresets, platform: process.platform, herdrAvailable: detectHerdrCli().available,
+      workload: { activeRuns, queuedRuns: 0 } }
+  }
+  register(signal: AbortSignal, activeRuns = 0) {
     return this.post('/api/nodes/register', { id: this.config.nodeId, tags: this.config.tags,
-      maxConcurrency: this.config.maxConcurrency, metadata: { platform: process.platform } }, online, signal)
+      maxConcurrency: this.config.maxConcurrency, metadata: { platform: process.platform }, ...this.capabilities(activeRuns) }, online, signal)
   }
   heartbeat(activeJobIds: string[], health: { uptimeMs: number; memoryFreeMb: number }, signal: AbortSignal) {
-    return this.post(this.path + '/heartbeat', { activeRuns: activeJobIds.length, activeJobIds, health }, online, signal)
+    return this.post(this.path + '/heartbeat', { activeRuns: activeJobIds.length, activeJobIds, health, ...this.capabilities(activeJobIds.length) }, online, signal)
   }
   async claim(signal: AbortSignal) { return (await this.post(this.path + '/jobs/claim', {}, claimed, signal)).job }
   event(jobId: string, type: string, payload: unknown, signal: AbortSignal) {

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { CliPreset } from '@hitch/shared'
+import type { AcpRegistry, CliPreset } from '@hitch/shared'
 
 export type CliPresetName = CliPreset
 const processString = z.string().refine(value => !value.includes('\0'), 'NUL is invalid in a process argument')
@@ -51,7 +51,12 @@ function resolvePreset(presets: Readonly<Record<string, AcpPreset>>, source: str
     ...(overrides.env && { env: { ...preset.env, ...overrides.env } }) })
 }
 
-export function resolveAcpPreset(source: CliPresetName | AcpPreset, overrides: Partial<AcpPreset> = {}, env = process.env) {
+export function resolveAcpPreset(source: CliPresetName | AcpPreset, overrides: Partial<AcpPreset> = {}, env = process.env,
+  customProviders: AcpRegistry['providers'] = {}) {
+  if (typeof source === 'string' && !Object.hasOwn(ACP_PRESETS, source) && Object.hasOwn(customProviders, source)) {
+    const { command, args, env: fields } = customProviders[source]!
+    return resolvePreset(ACP_PRESETS, { command, args, env: fields }, 'ACP', overrides, env)
+  }
   return resolvePreset(ACP_PRESETS, source, 'ACP', overrides, env)
 }
 

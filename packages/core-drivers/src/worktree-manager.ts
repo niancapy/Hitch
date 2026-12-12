@@ -1,5 +1,5 @@
 import { lstat, mkdir, realpath } from 'node:fs/promises'
-import { isAbsolute, join, normalize, resolve } from 'node:path'
+import { basename, isAbsolute, join, normalize, resolve } from 'node:path'
 import { PtyFallbackDriver } from './pty-fallback-driver.js'
 
 const runner = new PtyFallbackDriver()
@@ -52,8 +52,28 @@ export class WorktreeManager {
     return output.split('\0\0').filter(Boolean).map(record => {
       const fields = record.split('\0')
       return { path: normalize(fields[0]!.slice('worktree '.length)), head: fields.find(f => f.startsWith('HEAD '))?.slice(5),
-        branch: fields.find(f => f.startsWith('branch '))?.slice(7), bare: fields.includes('bare'), detached: fields.includes('detached') }
+        branch: fields.find(f => f.startsWith('branch '))?.slice(7), bare: fields.includes('bare'), detached: fields.includes('detached'),
+        ...(fields.some(field => /^(locked|prunable)( |$)/.test(field)) && { unavailable: true }) }
     })
+  }
+  async pruneStaleWorktrees({ repoRoot, retainTaskIds, checkCleanOnly = true, eligible, onRemoved }: {
+    repoRoot: string; retainTaskIds: ReadonlySet<string>; checkCleanOnly?: boolean
+    eligible?(id: string): boolean; onRemoved?(id: string, path: string): void
+  }) {
+    const root = join(await realpath(repoRoot), '.runtime/worktrees')
+    const removed: string[] = []
+    for (const tree of await this.listWorktrees(repoRoot)) {
+      const id = basename(tree.path)
+      if (tree.unavailable || !/^[a-zA-Z0-9_-]+$/.test(id) || tree.path !== join(root, id) ||
+          tree.branch !== 'refs/heads/hitch-dev/' + id || retainTaskIds.has(id) || (eligible && !eligible(id))) continue
+      await location(repoRoot, id)
+      if (checkCleanOnly && await git(tree.path, ['status', '--porcelain', '--ignored=matching', '--untracked-files=normal'])) continue
+      if (eligible && !eligible(id)) continue
+      await this.removeWorktree(repoRoot, id)
+      removed.push(id)
+      onRemoved?.(id, tree.path)
+    }
+    return removed
   }
   async getWorktreeDiff(worktreePath: string, { baseBranch = 'main', maxChars = 12000, signal }: { baseBranch?: string; maxChars?: number; signal?: AbortSignal } = {}) {
     if (!Number.isSafeInteger(maxChars) || maxChars < 0) throw new Error('Invalid maxChars')

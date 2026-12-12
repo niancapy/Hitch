@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { parseDocument } from 'yaml'
 import { z } from 'zod'
-import { isSecretRef, McpRegistrySchema, RoleSchema, SkillFrontmatterSchema, type Role, type SkillFrontmatter } from '@hitch/shared'
+import { AcpRegistrySchema, BuiltinCliPresetSchema, isSecretRef, McpRegistrySchema, RoleSchema, SkillFrontmatterSchema, type Role, type SkillFrontmatter } from '@hitch/shared'
 import { vaultPath } from './files.js'
 
 function parseAsset<T>(path: string, source: string, schema: z.ZodType<T>) {
@@ -16,7 +16,7 @@ function parseAsset<T>(path: string, source: string, schema: z.ZodType<T>) {
   const result = schema.safeParse(value)
   if (!result.success) {
     const issue = result.error.issues[0]!
-    throw new Error(path + ': ' + issue.path.join('.') + ' ' + issue.code)
+    throw new Error(path + ': ' + issue.path.join('.') + ' ' + (issue.code === 'custom' ? issue.message : issue.code))
   }
   return result.data
 }
@@ -25,6 +25,8 @@ export function loadVault(vaultDir: string) {
   const root = realpathSync(vaultDir)
   const read = (path: string) => readFileSync(vaultPath(root, path), { encoding: 'utf8' })
   const registry = parseAsset('mcps.yaml', read('mcps.yaml'), McpRegistrySchema)
+  const acps = readdirSync(root).includes('acps.yaml') ? parseAsset('acps.yaml', read('acps.yaml'), AcpRegistrySchema)
+    : AcpRegistrySchema.parse({ version: '1', providers: {} })
   const roles = new Map<string, Role>()
   const prompts = new Map<string, string>()
   for (const name of readdirSync(vaultPath(root, 'roles')).filter(name => name.endsWith('.yaml')).sort()) {
@@ -49,10 +51,11 @@ export function loadVault(vaultDir: string) {
     if (entry.name !== meta.id) throw new Error(path + ': skill id mismatch')
     skills.set(meta.id, { meta, body: match[2]!, source })
   }
-  return { registry, roles, prompts, skills }
+  return { registry, roles, prompts, skills, acps }
 }
 
-export type Vault = ReturnType<typeof loadVault>
+type LoadedVault = ReturnType<typeof loadVault>
+export type Vault = Omit<LoadedVault, 'acps'> & Partial<Pick<LoadedVault, 'acps'>>
 export interface VaultValidationError { path: string; message: string }
 
 const authHeaders = new Set(['authorization', 'proxy-authorization', 'x-api-key', 'api-key'])
@@ -77,6 +80,8 @@ export function roleErrors(vault: Vault, role: Role) {
   if (!vault.prompts.has(role.prompt.system_file)) fail('Missing prompt ' + role.prompt.system_file)
   const acp = role.runtime.driver === 'acp'
   if (acp && !role.runtime.cli_preset) fail('ACP requires cli_preset')
+  const preset = role.runtime.cli_preset
+  if (acp && preset && !BuiltinCliPresetSchema.safeParse(preset).success && !Object.hasOwn(vault.acps?.providers ?? {}, preset)) fail('Unknown ACP preset ' + preset)
   const scope = role.kind === 'main' ? 'main' : 'squad'
   const mounted = new Set<string>()
   for (const { id } of role.mcps) {

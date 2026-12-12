@@ -2,8 +2,24 @@ import { z } from 'zod'
 
 const text = z.string().min(1)
 const list = z.array(text)
-export const CliPresetSchema = z.enum(['claude-code', 'codex', 'gemini-cli', 'dsh', 'antigravity'])
+export const BuiltinCliPresetSchema = z.enum(['antigravity', 'codex', 'claude-code', 'gemini-cli', 'dsh'])
+export const CliPresetSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)
 export type CliPreset = z.infer<typeof CliPresetSchema>
+const launch = z.strictObject({
+  command: text.regex(/^[^\s\0]+$/).refine(value => !value.split(/[\\/]/).includes('..')),
+  args: z.array(z.string().regex(/^[^\0]*$/)).default([]),
+})
+export const CustomAcpProviderSchema = launch.extend({ label: text.trim().min(1), fallback: launch.optional(),
+  env: z.record(text.regex(/^[^=\0]+$/), z.string().regex(/^[^\0]*$/)).default({}),
+  skills_dir: text.regex(/^[^\\:\0]+$/).refine(value => value.split('/').every(part => part && part !== '.' && part !== '..')).optional(),
+})
+export const AcpRegistrySchema = z.strictObject({ version: z.literal('1'), providers: z.record(CliPresetSchema, CustomAcpProviderSchema) })
+  .superRefine(({ providers }, ctx) => {
+    for (const id of BuiltinCliPresetSchema.options) if (Object.hasOwn(providers, id)) {
+      ctx.addIssue({ code: 'custom', path: ['providers', id], message: 'Cannot override builtin preset ' + id })
+    }
+  })
+export type AcpRegistry = z.infer<typeof AcpRegistrySchema>
 const toolFilter = z.strictObject({ allow: list.optional(), deny: list.optional() })
 
 export const SkillFrontmatterSchema = z.strictObject({

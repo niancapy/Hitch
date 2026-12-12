@@ -10,6 +10,7 @@ export const DaemonConfigSchema = z.strictObject({
   port: z.int().min(0).max(65535).optional(), repoRoot: absolute, vaultDir: absolute,
   webDistDir: absolute.optional(), runtimeDir: absolute.optional(), playbooksDir: absolute.optional(), authToken: z.string().min(1).optional(),
   corsOrigins: z.array(origin).optional(),
+  worktreeRetentionHours: z.number().nonnegative().default(72),
   nodeHeartbeatTimeoutMs: z.int().positive().default(60000), maxConcurrentPlaybooks: z.int().positive().default(2),
 }).transform(c => ({ ...c, port: c.port ?? DAEMON_PORTS[c.mode], runtimeDir: c.runtimeDir ?? join(c.repoRoot, '.runtime'),
   webDistDir: c.webDistDir ?? join(c.repoRoot, 'apps/web/dist'), playbooksDir: c.playbooksDir ?? join(c.vaultDir, 'playbooks') }))

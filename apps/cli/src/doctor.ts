@@ -1,6 +1,6 @@
 import { accessSync, constants, readFileSync, statSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
-import { CliPresetSchema, type CliPreset } from '@hitch/shared'
+import { BuiltinCliPresetSchema, type CliPreset } from '@hitch/shared'
 import type { Client } from './client.js'
 
 type Check = { name: string; status: 'pass' | 'warn' | 'fail'; detail: string }
@@ -55,7 +55,7 @@ export async function doctor(root: string, client: Client) {
       checks.push({ name, status: isWeb ? 'warn' : 'fail', detail: String(error) + (isWeb ? '. Run pnpm build.' : '') })
     }
   }
-  for (const preset of CliPresetSchema.options) {
+  for (const preset of BuiltinCliPresetSchema.options) {
     const defaults = { ACP: acp[preset], PTY: preset === 'antigravity' ? 'agy' : preset === 'codex' ? 'codex' : undefined }
     for (const [driver, fallback] of Object.entries(defaults)) {
       if (!fallback) continue
@@ -79,5 +79,10 @@ export async function doctor(root: string, client: Client) {
     const result = await client.request<{ ok: boolean; errors?: unknown }>('/api/vault/check', undefined, AbortSignal.timeout(1200))
     checks.push({ name: 'daemon vault', status: result.ok === true ? 'pass' : 'fail', detail: result.ok ? 'valid' : JSON.stringify(result.errors ?? result) })
   } catch (error) { checks.push({ name: 'daemon vault', status: 'warn', detail: String(error) }) }
+  try {
+    const runtime = await client.getMainAgentRuntime()
+    for (const item of runtime.detectedPresets ?? []) checks.push({ name: `Daemon ACP ${item.preset}`,
+      status: item.available ? 'pass' : 'warn', detail: `${item.mode}: ${item.resolvedPath ?? item.reason ?? item.command}` })
+  } catch (error) { checks.push({ name: 'daemon ACP', status: 'warn', detail: String(error) }) }
   return checks
 }

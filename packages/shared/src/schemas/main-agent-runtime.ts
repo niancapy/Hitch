@@ -40,7 +40,7 @@ export const DetectedAcpPresetSchema = z.strictObject({
   command: z.string().trim().min(1).refine(value => !value.includes('\0')),
   args: z.array(processString),
   resolvedPath: z.string().trim().min(1).nullable(),
-  source: z.enum(['env_override', 'default']),
+  source: z.enum(['env_override', 'default', 'vault']), label: text.optional(),
   reason: z.string().trim().min(1).optional(),
 }).superRefine((value, ctx) => {
   if (value.available !== (value.mode !== 'unavailable')) {
@@ -51,6 +51,15 @@ export const DetectedAcpPresetSchema = z.strictObject({
   }
 })
 export type DetectedAcpPreset = z.infer<typeof DetectedAcpPresetSchema>
+const nodeCapabilities = {
+  detectedPresets: DetectedAcpPresetSchema.array().optional(), herdrAvailable: z.boolean().optional(), platform: text.optional(),
+  workload: z.strictObject({ activeRuns: z.int().nonnegative(), queuedRuns: z.int().nonnegative() }).optional(),
+}
+export const NodeRegistrationSchema = z.strictObject({ ...nodeCapabilities, id: text, tags: z.array(text),
+  maxConcurrency: z.int().positive().default(1), metadata: z.record(z.string(), z.json()).optional() })
+export const NodeHeartbeatSchema = z.strictObject({ ...nodeCapabilities, activeRuns: z.int().nonnegative().optional(), activeJobIds: z.array(text).optional(),
+  health: z.strictObject({ uptimeMs: z.number().nonnegative().optional(), memoryFreeMb: z.number().nonnegative().optional(),
+    loadAvg1m: z.number().nonnegative().optional() }).optional() })
 export const DaemonHostInfoSchema = z.strictObject({
   hostname: z.string().trim().min(1), platform: z.string().trim().min(1), arch: z.string().trim().min(1),
   mode: z.enum(['dev', 'prod']), port: z.number().int().min(0).max(65535),
@@ -75,6 +84,7 @@ export const MainAgentRuntimeResponseSchema = z.strictObject({
   runtime: MainAgentRuntimeSummarySchema.nullable(),
   compiledConfigHash: text.nullable().optional(),
   presets: z.array(CliPresetSchema),
+  roles: z.array(z.strictObject({ id: text, name: text, kind: z.enum(['main', 'specialist']), driver: text, cliPreset: CliPresetSchema.optional() })).optional(),
   providerApis: z.array(ProviderApiSchema),
   detectedPresets: z.array(DetectedAcpPresetSchema).optional(),
   autoConfigured: z.boolean().optional(),
