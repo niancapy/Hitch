@@ -38,6 +38,10 @@ async function location(repoRoot: string, taskId: string, worktreesRoot?: string
 }
 
 export class WorktreeManager {
+  async repositoryRoot(cwd: string) {
+    return realpath((await git(cwd, ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, ''))
+  }
+
   async createWorktree({ repoRoot, taskId, baseBranch = 'main', worktreesRoot, signal }: {
     repoRoot: string, taskId: string, baseBranch?: string, worktreesRoot?: string, signal?: AbortSignal
   }) {

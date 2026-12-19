@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { compileRole, materializeWorkspaceFiles, writeConfigSnapshot, type SecretProvider, type Vault } from '@hitch/core-assets'
 import { startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { AcpSessionDriver, PtyFallbackDriver, WorktreeManager, type PromptHandlers } from '@hitch/core-drivers'
@@ -79,6 +81,7 @@ export class Orchestrator {
         } else {
           const approval = await this.approvalGate.requestApproval({ taskId: task.id, source: 'playbook_gate',
             actionSummary: stage.action_summary, payload: { stage: current }, signal }).waitForDecision()
+          if (approval.status === 'pending') return board.tasks.getById(task.id)!
           signal?.throwIfAborted()
           const latest = board.tasks.getById(task.id)!
           if (terminal.safeParse(latest.status).success) return latest
@@ -100,7 +103,13 @@ export class Orchestrator {
   }
 
   private async execute(task: Task, stage: RoleStage, note?: string, signal?: AbortSignal) {
-    const { vault, board, repoRoot, snapshotsDir, repoRulesMd, secretProvider } = this.options
+    const { vault, board, snapshotsDir, secretProvider } = this.options
+    const repoRoot = task.repo_path ?? this.options.repoRoot
+    const repoRulesMd = repoRoot === this.options.repoRoot ? this.options.repoRulesMd :
+      await readFile(join(repoRoot, 'AGENTS.md'), 'utf8').catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+        return undefined
+      })
     const role = vault.roles.get(stage.role_id)!
     if (role.workspace.isolation === 'git_worktree' && !task.worktree_path) {
       const tree = await this.worktrees.createWorktree({ repoRoot, taskId: task.id })

@@ -1,6 +1,6 @@
 import type { Approval } from '@hitch/shared'
 
-interface DispatchGoal { title: string; goalMd: string; createdBy?: string }
+interface DispatchGoal { title: string; goalMd: string; createdBy?: string; cwd?: string }
 interface DispatchResult { taskId: string; status: string; currentStage: string }
 export interface SquadDispatcher {
   dispatchPlaybook(input: DispatchGoal & { playbookId: string }): Promise<DispatchResult>

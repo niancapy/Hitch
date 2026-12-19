@@ -38,6 +38,18 @@ it('persists tasks, runs, decisions and ordered task-specific event cursors', ()
   expect(board.events.listAfterSeq({ afterSeq: 0, limit: 1 })).toEqual([first])
 })
 
+it('filters remote job history and locates legacy completions without a jobId', () => {
+  const events = board.events
+  const queued = events.append({ task_id: 't', event_type: 'remote_queued', payload_json: '{"jobId":"first"}' })
+  events.append({ event_type: 'chat_session_message_chunk', payload_json: '{}' })
+  const claimed = events.append({ task_id: 't', event_type: 'remote_claimed', payload_json: '{}' })
+  const done = events.append({ task_id: 't', event_type: 'remote_completed', payload_json: '{"status":"succeeded"}' })
+  expect(events.remoteHistory(0)).toEqual([queued, claimed, done])
+  expect(events.remoteHistory(claimed.seq)).toEqual([done])
+  expect(events.remoteCompletion('first')).toEqual(done)
+  expect(events.remoteCompletion('missing')).toBeUndefined()
+})
+
 it('keeps versions and reports a failed mirror publication without committing the row', () => {
   const task = board.tasks.create({ title: 'T', goal_md: '', created_by: 'owner', worktree_path: root })
   const data = { task_id: task.id, kind: 'plan' as const, title: 'P', content_md: 'first', created_by_role: 'planner' }

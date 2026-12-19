@@ -102,18 +102,22 @@ function Decision({ client, row, done }: { client: Client; row: Pending; done: (
 export function Approvals({
   client,
   changed,
+  initialTask = '',
   revision = 0,
 }: {
   client: Client
   changed: () => void
+  initialTask?: string
   revision?: number
 }) {
   const [rev, refresh] = useState(0),
     [id, select] = useState(''),
-    [mobile, setMobile] = useState(false),
+    [mobile, setMobile] = useState(Boolean(initialTask) && window.innerWidth < 1024),
     [notice, setNotice] = useState('')
   const list = useResource<Pending[]>(client, '/api/approvals', rev + revision)
-  const row = list.data?.find((r) => r.id === id) ?? list.data?.[0]
+  const targeted = initialTask && !id && !rev
+  const row = targeted ? list.data?.find(r => r.task_id === initialTask) :
+    list.data?.find((r) => r.id === id) ?? list.data?.[0]
   const decision = row && (
     <Decision
       key={row.id}
@@ -134,6 +138,7 @@ export function Approvals({
           待审批 <small>{list.data?.length}</small>
         </h2>
         <p role="status">{notice}</p>
+        {targeted && list.data && !row && <p>该任务当前没有待审批事项。</p>}
         <Alert>{list.error}</Alert>
         {list.data?.map((r) => (
           <button
@@ -153,7 +158,7 @@ export function Approvals({
         {list.data?.length === 0 && <small>当前没有待审批事项</small>}
       </section>
       <section className="detail desktop">{!mobile && decision}</section>
-      <Sheet open={mobile} onOpenChange={setMobile}>
+      <Sheet open={mobile && !!row} onOpenChange={setMobile}>
         {mobile && (
           <SheetContent>
             <SheetTitle>审批详情</SheetTitle>

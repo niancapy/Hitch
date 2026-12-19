@@ -2,7 +2,7 @@ import { constants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import type { ServerResponse } from 'node:http'
 import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path'
-import { HttpError } from './remote-jobs.js'
+import { HttpError } from './http.js'
 
 const mime: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript',

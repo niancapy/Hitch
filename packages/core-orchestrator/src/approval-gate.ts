@@ -14,6 +14,16 @@ export class ApprovalGate {
   private waiters = new Map<string, Set<(row: Approval) => void>>()
   constructor(private board: Blackboard) {}
 
+  isWaiting(id: string) { return this.waiters.has(id) }
+
+  suspendPlaybookGates() {
+    for (const row of this.board.approvals.listPending()) {
+      if (row.source !== 'playbook_gate') continue
+      this.waiters.get(row.id)?.forEach(wake => wake(row))
+      this.waiters.delete(row.id)
+    }
+  }
+
   requestApproval(data: z.input<typeof input>) {
     const { taskId, runId, source, actionSummary, payload, timeoutMs, signal } = input.parse(data)
     signal?.throwIfAborted()

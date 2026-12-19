@@ -258,16 +258,18 @@ it('exposes only safe diagnostic fields for malformed SSE data and Feishu delive
   f.streams[1]!.res.write(approvalFrame)
   await vi.waitFor(async () => expect((await health()).lastSseFailure).toEqual({ stage: 'deliver', status: 200, apiCode: 999 }))
 })
-it('returns the final result after a human approval wait beyond two minutes', async () => {
+it('waits for human approval without a default two-minute deadline', async () => {
   const f = await fixture()
   f.state.holdPrompt = true
+  const deadline = vi.spyOn(AbortSignal, 'timeout')
+  cleanup.push(async () => { deadline.mockRestore() })
   await f.post(JSON.stringify(message('approval-wait')))
   await vi.waitFor(() => expect(f.waiting).toHaveLength(1))
-  await delay(120100)
+  expect(deadline).not.toHaveBeenCalledWith(120000)
   expect(f.deliveries).toEqual([])
   f.waiting[0]!.end(JSON.stringify({ text: '审批后完成' }))
   await vi.waitFor(() => expect(f.deliveries[0]?.body).toContain('审批后完成'))
-}, 135000)
+})
 it('reports uncertainty on configured prompt timeout and cancels pending prompts on shutdown', async () => {
   const f = await fixture({ promptTimeoutMs: 100 })
   f.state.holdPrompt = true

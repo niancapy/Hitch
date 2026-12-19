@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react'
-import { Activity, ListTodo, MessageSquare, Moon, RefreshCw, ServerCog, ShieldCheck, Sun } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import type { Task } from '@hitch/shared'
+import { Activity, ListTodo, MessageSquare, Moon, RefreshCw, Settings2, ShieldCheck, Sun, PanelLeft, SquarePen } from 'lucide-react'
 import { Client } from './lib/client'
 import { useResource } from './lib/resource'
 import { Chat } from './views/chat'
@@ -12,15 +13,14 @@ import { Button } from './components/ui/button'
 import { Alert } from './components/ui/alert'
 import { Settings, type Health } from './views/settings'
 import { loadRuntimes, saveRuntimes, tokenFor, type Runtimes } from './lib/runtimes'
-import { Separator } from './components/ui/separator'
-import { Badge } from './components/ui/badge'
+import { Sheet, SheetContent, SheetTitle } from './components/ui/sheet'
 
 const nav = [
   ['对话', MessageSquare],
   ['任务看板', ListTodo],
   ['审批队列', ShieldCheck],
   ['实时事件', Activity],
-  ['设置', ServerCog],
+  ['设置', Settings2],
 ] as const
 
 export function App() {
@@ -60,15 +60,34 @@ function Workspace({
   const [rev, refresh] = useState(0),
     [task, setTask] = useState(''),
     [linked, setLinked] = useState(''),
+    [approvalTask, setApprovalTask] = useState(''),
     [live, setLive] = useState(false)
   const [dark, setDark] = useState(document.documentElement.classList.contains('dark'))
-  const health = useResource<Health>(client, '/health', rev)
-  const probe = useResource<{ status: string }[]>(client, '/api/tasks', rev)
+  const [collapsed, collapse] = useState(false)
+  const [drawer, setDrawer] = useState(false)
+  const [rail, setRail] = useState<HTMLDivElement | null>(null)
+  const [heading, setHeading] = useState<HTMLDivElement | null>(null)
+  const [fresh, start] = useState(0)
+  const [taskRevision, updateTasks] = useState(0)
+  const health = useResource<Health>(client, '/health', rev + taskRevision, undefined, true)
+  const probe = useResource<Task[]>(client, '/api/tasks', rev + taskRevision, undefined, true)
   const running = probe.data?.filter((t) => t.status === 'running').length
   const engine = useEngine(client, rev, () => refresh((v) => v + 1))
+  function navigate(page: number, approvalId = '') { setApprovalTask(approvalId); setDrawer(false); go(page) }
+  function newChat() { start(value => value + 1); navigate(0) }
+  useEffect(() => {
+    function shortcuts(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'o' && !document.querySelector('[role="dialog"]')) {
+        event.preventDefault()
+        newChat()
+      }
+    }
+    window.addEventListener('keydown', shortcuts)
+    return () => window.removeEventListener('keydown', shortcuts)
+  }, [])
   const status = health.error || engine.error ? '离线' : health.data && engine.data ? '在线' : '探测中'
   const statusButton = (
-    <button className="runtime-status row" onClick={() => go(4)} title={name + ' · ' + status}>
+    <button className="runtime-status row" onClick={() => navigate(4)} title={name + ' · ' + status}>
       <i className={'dot shrink-0 ' + (status === '在线' ? 'online' : '')} />
       <span className="truncate">{name}</span>
       <small>{status}</small>
@@ -77,7 +96,7 @@ function Workspace({
   function toggleTheme() {
     document.documentElement.classList.toggle('dark', !dark)
     localStorage.setItem('hitch.theme', dark ? 'light' : 'dark')
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#fafafa' : '#09090b')
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#ffffff' : '#141a18')
     setDark(!dark)
   }
   const theme = (
@@ -85,16 +104,18 @@ function Workspace({
       {dark ? <Sun /> : <Moon />}
     </Button>
   )
-  return (
-    <div className="shell">
-      <aside>
+  const navigation = <>
         <div className="brand">
           <img src="/icon.svg" alt="" />
-          Hitch {health.data && <Badge>{health.data.mode}</Badge>}
+          Hitch
+          <Button className="desktop ml-auto" size="icon" variant="ghost" aria-label="收起侧栏" onClick={() => collapse(true)}><PanelLeft /></Button>
         </div>
-        <nav>
-          {nav.map(([title, Icon], i) => (
-            <button key={title} aria-current={view === i ? 'page' : undefined} onClick={() => go(i)}>
+        <nav aria-label="工作空间">
+          {engine.data?.roles && <button className="new-chat" onClick={newChat} aria-keyshortcuts="Control+Shift+O Meta+Shift+O">
+            <SquarePen />新对话<kbd>{navigator.platform?.includes('Mac') ? '⌘ ⇧ O' : 'Ctrl ⇧ O'}</kbd>
+          </button>}
+          {nav.map(([title, Icon], i) => (i !== 4 && (i !== 0 || !engine.data?.roles || view !== 0) &&
+            <button key={title} aria-current={view === i ? 'page' : undefined} onClick={() => navigate(i)}>
               <Icon />
               {title}
               {i === 1 && !!running && <small>{running}</small>}
@@ -103,22 +124,28 @@ function Workspace({
             </button>
           ))}
         </nav>
+        <div ref={setRail} className="history-slot" />
         <footer>
-          <Separator />
-          <div className="row">
-            {statusButton}
-            {theme}
-          </div>
-          <small>Enter 发送 · ⌘↵ 确认</small>
+          <div className="row"><button className="row settings-link" aria-current={view === 4 ? 'page' : undefined} onClick={() => navigate(4)}><Settings2 />设置</button>{theme}</div>
+          {statusButton}
         </footer>
-      </aside>
+      </>
+  return (
+    <div className={'shell' + (collapsed ? ' compact' : '')}>
+      {!drawer && !collapsed && <aside className="rail">{navigation}</aside>}
+      <Sheet open={drawer} onOpenChange={setDrawer}>
+        <SheetContent className="rail drawer"><SheetTitle className="sr-only">工作空间</SheetTitle>{drawer && navigation}</SheetContent>
+      </Sheet>
       <main>
         <header className="bar">
-          <img className="mobile" src="/icon.svg" width="20" alt="Hitch" />
-          <h1>{nav[view]![0]}</h1>
+          <Button className={collapsed ? '' : 'mobile'} size="icon" variant="ghost" aria-label="展开侧栏"
+            onClick={() => window.matchMedia('(max-width: 1023px)').matches ? setDrawer(true) : collapse(false)}><PanelLeft /></Button>
+          <div className="bar-title" ref={setHeading} />
+          {(view !== 0 || !engine.data?.roles) && <h1>{nav[view]![0]}</h1>}
+          <div className="ml-auto" />
           {(view === 0 || view === 4) && <Engine {...engine} />}
           <Button
-            className="ml-auto"
+            className="refresh"
             size="icon"
             variant="ghost"
             aria-label="刷新"
@@ -126,8 +153,6 @@ function Workspace({
           >
             <RefreshCw />
           </Button>
-          <div className="mobile">{theme}</div>
-          {statusButton}
         </header>
         <Alert>
           {(health.error || probe.error) && (
@@ -137,8 +162,11 @@ function Workspace({
           )}
         </Alert>
         <div className="workspace">
-          {engine.data?.roles ? <Studio client={client} runtime={engine.data} visible={view === 0}
-            openTask={(id) => { setLinked(id); go(1) }} /> : <div hidden={view !== 0} className="chat-wrap">
+          {engine.data?.roles ? <Studio client={client} runtime={engine.data} visible={view === 0} rail={rail} heading={heading}
+            tasks={probe.data} openApprovals={id => navigate(2, id)} workspaceRevision={rev}
+            tasksChanged={() => updateTasks(value => value + 1)}
+            fresh={fresh} onSelect={() => navigate(0)} openTask={(id) => { setLinked(id); navigate(1) }}
+            logs={(id) => { setTask(id); navigate(3) }} /> : <div hidden={view !== 0} className="chat-wrap">
             <Chat client={client} />
           </div>}
           {view === 1 && (
@@ -155,9 +183,10 @@ function Workspace({
           {view === 2 && (
             <Approvals
               client={client}
+              initialTask={approvalTask}
               revision={rev}
               changed={() => refresh((v) => v + 1)}
-              key={'approvals' + client.base.origin}
+              key={'approvals' + client.base.origin + ':' + approvalTask}
             />
           )}
           {view === 3 && <Events client={client} initial={task} active={setLive} />}

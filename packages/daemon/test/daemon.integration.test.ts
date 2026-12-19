@@ -51,7 +51,12 @@ it('serves role chats, steer, queue, approval attention and isolated task promot
   }
   const coder = await (await post(api, { roleId: 'coder', cwd: vaultDir })).json()
   expect(coder).toMatchObject({ cwd: vaultDir, role_id: 'coder' })
-  const { id } = await (await post(api, { cliPreset: 'local' })).json()
+  const project = join(root, 'other project')
+  const cwd = join(project, 'src')
+  mkdirSync(cwd, { recursive: true })
+  git('-C', project, 'init', '-b', 'main')
+  git('-C', project, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'other')
+  const { id } = await (await post(api, { cliPreset: 'local', cwd })).json()
   const path = `${api}/${id}`
   const detail = async () => (await get(path)).json()
   const first = post(path + '/prompt', { text: 'wait' })
@@ -60,6 +65,13 @@ it('serves role chats, steer, queue, approval attention and isolated task promot
   expect((await post(path + '/prompt', { text: 'now', mode: 'steer' })).status).toBe(202)
   expect(await (await first).json()).toMatchObject({ interrupted: true })
   await vi.waitFor(async () => expect((await detail()).messages).toHaveLength(6))
+  const history = (await detail()).messages
+  const latest = await (await get(path + '?limit=3')).json()
+  expect(latest).toMatchObject({ messages: history.slice(3), hasMore: true })
+  expect(await (await get(path + '?limit=3&before=' + latest.messages[0].id)).json())
+    .toMatchObject({ messages: history.slice(0, 3), hasMore: false })
+  expect((await get(path + '?limit=0')).status).toBe(400)
+  expect((await get(path + '?limit=3&before=missing')).status).toBe(400)
   const tools = post(path + '/prompt', { text: 'tools' })
   await vi.waitFor(async () => expect((await detail()).session.attention_state).toBe('blocked'))
   const [approval] = await (await get('/api/approvals')).json()
@@ -76,7 +88,10 @@ it('serves role chats, steer, queue, approval attention and isolated task promot
   const promoted = await post(path + '/promote', { goalOverride: '@coder implement' })
   expect(promoted.status).toBe(202)
   const { taskId } = await promoted.json()
-  await vi.waitFor(async () => expect((await (await get('/api/tasks/' + taskId)).json()).task.worktree_path).toContain(taskId), { timeout: 5000 })
+  await vi.waitFor(async () => expect((await (await get('/api/tasks/' + taskId)).json()).task).toMatchObject({
+    repo_path: project, worktree_path: join(project, '.runtime/worktrees', taskId),
+  }), { timeout: 5000 })
+  expect(git('-C', join(project, '.runtime/worktrees', taskId), 'log', '-1', '--format=%s').toString().trim()).toBe('other')
   expect((await detail()).session.promoted_task_id).toBe(taskId)
   expect((await fetch(url + path, { headers, method: 'DELETE' })).status).toBe(200)
   expect((await get(path)).status).toBe(404)
@@ -191,6 +206,10 @@ it('dispatches a Pi tool turn, revises the plan and records both ACP runs', asyn
 it('validates and dispatches single-role tasks through the scheduler', async () => {
   daemon = createDaemon({ config: config() })
   url = (await daemon.start()).url
+  const sessions = '/api/main-agent/sessions'
+  const chat = await (await post(sessions, { roleId: 'coder' })).json()
+  expect((await post(sessions + '/' + chat.id + '/promote', {})).status).toBe(400)
+  expect(await (await get('/api/tasks')).json()).toEqual([])
   const goal = { title: 'Review', goal_md: 'Review changes' }
   expect((await post('/api/roles/coder/run', {})).status).toBe(400)
   expect((await post('/api/roles/missing/run', goal)).status).toBe(404)
@@ -270,6 +289,44 @@ it('offers attach only during a running, explicitly selected local terminal', as
   } finally { open.mockRestore(); send.mockRestore(); read.mockRestore(); status.mockRestore() }
 })
 
+it('keeps local gates and queued work across restarts, closing interrupted permission requests', async () => {
+  writePlaybook()
+  const file = join(root, '.runtime/blackboard.sqlite')
+  const board = createBlackboard(file)
+  const goal = { title: 'restart', goal_md: 'check', created_by: 'test', playbook_id: 'dev' }
+  const queued = board.tasks.create({ ...goal, current_stage: 'gate' })
+  const waiting = board.tasks.create({ ...goal, current_stage: 'gate', status: 'awaiting_approval' })
+  const gate = board.approvals.createPending({ task_id: waiting.id, source: 'playbook_gate',
+    action_summary: 'Review', payload_json: JSON.stringify({ stage: 'gate' }) })
+  const invalid = board.tasks.create({ ...goal, current_stage: 'gate', status: 'awaiting_approval' })
+  const stale = board.approvals.createPending({ task_id: invalid.id, source: 'playbook_gate',
+    action_summary: 'Unknown stage', payload_json: 'null' })
+  const interrupted = board.tasks.create({ ...goal, current_stage: 'plan', status: 'awaiting_approval' })
+  const run = board.runs.start({ task_id: interrupted.id, role_id: 'coder', node_id: 'local',
+    driver_type: 'acp', compiled_config_hash: 'fixture' })
+  board.runs.update(run.id, { status: 'paused' })
+  const permission = board.approvals.createPending({ task_id: interrupted.id, run_id: run.id,
+    source: 'acp_permission', action_summary: 'Edit', payload_json: '{}' })
+  board.close()
+  for (let start = 0; start < 2; start++) {
+    daemon = createDaemon({ config: { ...config(), maxConcurrentPlaybooks: 1 } })
+    url = (await daemon.start()).url
+    expect(await (await get('/api/approvals')).json()).toEqual([gate])
+    expect(await (await get('/health')).json()).toMatchObject({ scheduler: { active: 1, queued: 1 } })
+    if (!start) await daemon.close()
+  }
+  expect(await (await get('/api/tasks/' + interrupted.id)).json()).toMatchObject({
+    task: { status: 'failed' }, runs: [{ status: 'aborted' }] })
+  const approve = (id: string) => post('/api/approvals/' + id + '/decide', { status: 'approved' })
+  expect((await approve(permission.id)).status).toBe(409)
+  expect((await approve(stale.id)).status).toBe(409)
+  expect(await (await get('/api/tasks/' + invalid.id)).json()).toMatchObject({ task: { status: 'failed' } })
+  expect((await approve(gate.id)).status).toBe(200)
+  expect(await (await get('/api/tasks/' + waiting.id)).json()).toMatchObject({ task: { status: 'completed' },
+    timeline: [{ event_type: 'approval_decided' }, { event_type: 'stage_transition' }] })
+  expect(await (await get('/api/approvals')).json()).toMatchObject([{ task_id: queued.id }])
+})
+
 it('only reclaims expired, clean terminal task trees and audits each removal', async () => {
   const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 10000, stdio: 'pipe' })
   git('init', '-b', 'main')
@@ -278,11 +335,17 @@ it('only reclaims expired, clean terminal task trees and audits each removal', a
   daemon = createDaemon({ config: config(), board })
   const manager = new WorktreeManager()
   const tasks = new Map<string, string>()
+  const project = join(root, 'secondary')
+  mkdirSync(project)
+  git('-C', project, 'init', '-b', 'main')
+  git('-C', project, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'project')
   for (const status of ['running', 'completed', 'failed', 'cancelled'] as const) {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 80 * 3600000)
-    const task = board.tasks.create({ title: status, status, goal_md: 'work', created_by: 'test' })
+    const repoRoot = status === 'completed' ? project : root
+    const task = board.tasks.create({ title: status, status, goal_md: 'work', created_by: 'test', repo_path: repoRoot })
+    const tree = await manager.createWorktree({ repoRoot, taskId: task.id })
+    board.tasks.update(task.id, { worktree_path: tree.worktreePath })
     clock.mockRestore()
-    const tree = await manager.createWorktree({ repoRoot: root, taskId: task.id })
     if (status === 'cancelled') writeFileSync(join(tree.worktreePath, 'local'), 'keep')
     tasks.set(status, task.id)
   }
@@ -291,6 +354,7 @@ it('only reclaims expired, clean terminal task trees and audits each removal', a
   await manager.createWorktree({ repoRoot: root, taskId: 'untracked' })
   await daemon.start()
   expect(readdirSync(join(root, '.runtime/worktrees')).sort()).toEqual([tasks.get('running'), tasks.get('failed'), tasks.get('cancelled'), recent.id, 'untracked'].sort())
+  expect(readdirSync(join(project, '.runtime/worktrees'))).toEqual([])
   expect(board.events.listAfterSeq({ afterSeq: 0 }).filter(event => event.event_type === 'worktree_gc_cleaned')).toMatchObject([{ task_id: tasks.get('completed') }])
 }, 20000)
 
