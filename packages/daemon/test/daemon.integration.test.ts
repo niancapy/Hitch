@@ -117,7 +117,9 @@ it('serves health, validates HTTP inputs and registers nodes', async () => {
   daemon = createDaemon({ config: config(), env: { PATH: '' } })
   const address = await daemon.start()
   url = address.url
-  expect(await (await fetch(url + '/health')).json()).toMatchObject({ status: 'ok', mode: 'dev', port: address.port })
+  const health = await (await fetch(url + '/health')).json()
+  expect(health).toMatchObject({ status: 'ok', mode: 'dev', port: address.port, instanceId: expect.stringMatching(/^[0-9a-f-]{36}$/) })
+  expect((await (await get('/health')).json()).instanceId).toBe(health.instanceId)
   expect((await fetch(url + '/api/tasks')).status).toBe(401)
   expect((await get('/api/tasks')).status).toBe(200)
   expect((await get('/api/tasks/absent')).status).toBe(404)
@@ -221,6 +223,17 @@ it('validates and dispatches single-role tasks through the scheduler', async () 
   expect(await (await get('/api/tasks/' + taskId)).json()).toMatchObject({
     task: { title: 'Review', playbook_id: 'role-coder' },
   })
+})
+
+it('asks for a project before queuing a worktree task in the installed default workspace', async () => {
+  daemon = createDaemon({ config: config(), env: { HITCH_SERVER_DIR: join(root, 'server') } })
+  url = (await daemon.start()).url
+  for (const path of ['/api/roles/coder/run', '/api/playbooks/quick-review/run']) {
+    const response = await post(path, { title: 'Review', goal_md: 'Review changes' })
+    expect(response.status).toBe(400)
+    expect(await response.text()).toContain('--cwd')
+  }
+  expect(await (await get('/api/tasks')).json()).toEqual([])
 })
 
 it.each(['/api/roles/coder/run', '/api/playbooks/dev/run'])('resolves the optional project directory before dispatching %s', async path => {

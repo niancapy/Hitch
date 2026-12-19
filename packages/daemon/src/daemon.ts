@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -80,6 +80,7 @@ export class HitchDaemon {
     this.requests.add(done)
     void done.finally(() => this.requests.delete(done))
   })
+  private readonly instanceId = randomUUID()
   private startedAt = Date.now()
   private starting?: Promise<{ host: string; port: number; url: string }>
   private closing?: Promise<void>
@@ -282,6 +283,10 @@ export class HitchDaemon {
   private dispatch(id: string, data: z.output<typeof goal> & { repo_path?: string }, book = this.books.get(id)) {
     this.stop.signal.throwIfAborted()
     if (!book) throw new HttpError(404, 'Unknown playbook')
+    if (this.options.env?.HITCH_SERVER_DIR && data.repo_path === this.config.repoRoot &&
+        book.stages.some(stage => stage.kind === 'role' && this.vault.roles.get(stage.role_id)?.workspace.isolation === 'git_worktree') &&
+        !lstatSync(join(this.config.repoRoot, '.git'), { throwIfNoEntry: false }))
+      throw new HttpError(400, 'Select a Git project on the server or pass its absolute path with --cwd')
     const task = this.board.tasks.create({ ...data, created_by: data.created_by ?? 'api', playbook_id: id,
       current_stage: book.initial_stage, repo_path: data.repo_path ?? this.config.repoRoot })
     this.schedule(task.id, book)
@@ -466,7 +471,7 @@ export class HitchDaemon {
         this.nodes.heartbeat('local', { platform: process.platform, detectedPresets: this.detectedPresets,
           herdrAvailable: detectHerdrCli(this.options.env).available, workload: { activeRuns: stats.active, queuedRuns: stats.queued } })
         const nodes = this.nodes.list()
-        return json(res, path === '/api/nodes' ? nodes : { status: 'ok', pid: process.pid, mode: this.config.mode,
+        return json(res, path === '/api/nodes' ? nodes : { status: 'ok', instanceId: this.instanceId, pid: process.pid, mode: this.config.mode,
           port: (this.server.address() as AddressInfo).port, uptimeMs: Date.now() - this.startedAt,
           nodes: nodes.map(({ detectedPresets, ...node }) => node), scheduler: stats,
           pendingApprovals: this.board.approvals.listPending().length + this.toolApprovals.size })
