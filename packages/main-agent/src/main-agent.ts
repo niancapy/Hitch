@@ -15,6 +15,8 @@ export interface MainAgentOptions extends Omit<MainAgentToolsOptions, 'role' | '
   vault: Vault
   vaultDir: string
   roleId?: string
+  /** Isolated board review with only the selected model and supplied evidence. */
+  reviewOnly?: boolean
   resume?: { sessionId: string | null; history: string; modelId: string | null; modeId: string | null }
   model?: Model<Api>
   provider?: ProviderConfig
@@ -49,11 +51,16 @@ export class MainAgent {
   private info!: MainAgentRuntimeSummary
   private compiled
   private role
-  private memory
+  private mainTools?: MainAgentToolsOptions
   private board
   private redactedSecrets: string[] = []
   private factory?: () => NonNullable<MainAgent['driver']>
   constructor(private options: MainAgentOptions) {
+    if (options.reviewOnly) {
+      const { vault, vaultDir, repoRoot, runtime, model, provider, driverFactory, getApiKey, streamFn, secretProvider, env } = options
+      options = { vault, vaultDir, repoRoot, runtime, model, provider, driverFactory, getApiKey, streamFn, secretProvider, env, reviewOnly: true }
+      this.options = options
+    }
     const { vault, roleId = 'main' } = options
     const base = vault.roles.get(roleId)
     if (!base) throw new Error('Unknown role: ' + roleId)
@@ -61,9 +68,13 @@ export class MainAgent {
       ? { driver: 'acp', cliPreset: base.runtime.cli_preset } : { driver: base.runtime.driver, provider: options.provider }))
     const modelProfile = runtime.modelProfile ?? base.runtime.model_profile
     this.role = { ...base, runtime: { ...base.runtime, driver: runtime.driver, model_profile: modelProfile } }
+    if (options.reviewOnly) {
+      this.role.mcps = []
+      this.role.skills = []
+    }
     if (runtime.driver === 'acp') {
       this.role.runtime.cli_preset = runtime.cliPreset
-      this.role.mcps = base.mcps.filter(binding => {
+      this.role.mcps = this.role.mcps.filter(binding => {
         const server = Object.hasOwn(vault.registry.servers, binding.id) ? vault.registry.servers[binding.id] : undefined
         if (!server) throw new Error('Unknown MCP: ' + binding.id)
         return server.acp_passthrough && [server.tool_filter, binding.tool_filter_override].every(f => !f?.allow && !f?.deny?.length)
@@ -96,7 +107,8 @@ export class MainAgent {
       resolveSecrets: runtime.driver === 'acp', builtinBlackboard: options.builtinBlackboard,
       secretProvider: options.secretProvider ?? createEnvSecretProvider(options.env) })
     this.board = options.board
-    this.memory = new MemoryStore(options.vaultDir)
+    if (this.role.kind === 'main' && !options.reviewOnly)
+      this.mainTools = { ...options, role: this.role, memory: new MemoryStore(options.vaultDir) }
     if (runtime.driver === 'acp') {
       const fields = vault.acps?.providers[runtime.cliPreset]?.env ?? {}
       this.redactedSecrets = Object.entries(this.compiled.runtime!.resolvedEnv)
@@ -111,11 +123,11 @@ export class MainAgent {
     this.info = { driver: 'pi', modelProfile, provider: provider?.summary }
     this.agent = new Agent({ getApiKey: provider?.getApiKey ?? options.getApiKey, streamFn: options.streamFn ?? provider?.streamFn ?? streamSimple, toolExecution: 'sequential',
       async transformContext(messages, signal) { signal?.throwIfAborted(); return messages },
-      initialState: { model, systemPrompt: this.context(), tools: this.role.kind === 'main' ? createMainAgentTools({ ...options, role: this.role, memory: this.memory }) : [] } })
+      initialState: { model, systemPrompt: this.context(), tools: this.mainTools ? createMainAgentTools(this.mainTools) : [] } })
   }
   private context() {
     return [this.compiled.snapshot.systemPrompt, ...this.compiled.snapshot.workspaceFiles.map(file => file.content),
-      this.role.kind === 'main' && this.memory.loadContext(this.options.memoryContextFiles), this.options.resume?.history].filter(Boolean).join('\n\n')
+      this.mainTools?.memory.loadContext(this.options.memoryContextFiles), this.options.resume?.history].filter(Boolean).join('\n\n')
   }
   async prompt(text: string, options: PromptOptions = {}): Promise<{ text: string; errorMessage?: string }> {
     if (this.closed) throw new Error('Main agent closed')
@@ -150,10 +162,9 @@ export class MainAgent {
           await driver.start()
           signal.throwIfAborted()
           const mcpServers = { ...this.compiled.runtime!.mcpServers }
-          if (this.role.kind === 'main' && this.info.driver === 'acp' && this.info.executionMode === 'acp') {
+          if (this.mainTools && this.info.driver === 'acp' && this.info.executionMode === 'acp') {
             if (Object.hasOwn(this.options.vault.registry.servers, '_hitch_main')) throw new Error('Reserved MCP: _hitch_main')
-            const { url, token } = this.mainMcp = await startMainAgentMcpServer({ ...this.options, role: this.role,
-              memory: this.memory }, { getSignal: () => this.turnSignal })
+            const { url, token } = this.mainMcp = await startMainAgentMcpServer(this.mainTools, { getSignal: () => this.turnSignal })
             signal.throwIfAborted()
             mcpServers._hitch_main = { transport: 'streamable_http', scope: ['main'], acp_passthrough: true,
               url, headers: { Authorization: 'Bearer ' + token } }
@@ -186,7 +197,7 @@ export class MainAgent {
       const input = !this.options.terminal && this.info.driver === 'acp' && this.info.executionMode === 'cli_fallback'
         ? [this.context(), ...this.history.map(turn => `${turn.role}: ${turn.content}`), text].join('\n\n')
         : first && !loaded ? this.context() + '\n\n' + text : text
-      await driver.prompt(input, { signal,
+      const turn = await driver.prompt(input, { signal,
         timeoutMs: this.role.permissions.limits.timeout_sec * 1000,
         onUpdate: update => {
           if (options.onUpdate) options.onUpdate(JSON.parse(JSON.stringify(update, (key, value: unknown) =>
@@ -197,6 +208,7 @@ export class MainAgent {
         },
         onPermission: async request => {
           const reject = () => request.options.find(item => item.kind === 'reject_once')?.optionId ?? null
+          if (this.options.reviewOnly) return reject()
           const rawAction = request.toolCall.action
           if (typeof rawAction !== 'string' || /[\x00-\x1f\x7f]/.test(rawAction)
             || !/^[a-z][a-z0-9_-]*:.*\S.*$/.test(rawAction)) return reject()
@@ -211,6 +223,7 @@ export class MainAgent {
           }
           return allowed ? request.options.find(item => item.kind === 'allow_once')?.optionId ?? null : reject()
         } })
+      if (this.options.reviewOnly && turn.stopReason !== 'end_turn') throw new Error('Incomplete ACP review: ' + turn.stopReason)
       reply = this.redactText(reply)
       this.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply })
       const result = { text: reply }
@@ -249,6 +262,8 @@ export class MainAgent {
       await agent.prompt(text)
       if (this.redactedSecrets.length) agent.state.messages = agent.state.messages.map(m => this.redactMessage(m))
       const message = agent.state.messages.at(-1)
+      if (this.options.reviewOnly && (message?.role !== 'assistant' || message.stopReason !== 'stop'))
+        throw new Error('Incomplete Pi review')
       const reply = { text: message?.role === 'assistant' ? message.content.filter(c => c.type === 'text').map(c => c.text).join('') : '',
         ...(agent.state.errorMessage && { errorMessage: this.redactText(agent.state.errorMessage) }) }
       this.board?.events.append({ event_type: 'main_agent_reply', payload_json: JSON.stringify(reply) })
