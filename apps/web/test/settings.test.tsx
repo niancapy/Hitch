@@ -70,6 +70,19 @@ it('starts with a protected same-origin profile and migrates legacy credentials 
   expect(localStorage.getItem('hitch.runtimes')).not.toContain('fixture-A')
   expect(localStorage.getItem('hitch.token.https://old.test')).toBe('fixture-A')
 })
+it('keeps the SSH target fixed while allowing its bearer token to be set', async () => {
+  vi.stubGlobal('__HITCH_REMOTE__', true)
+  vi.stubGlobal('fetch', (url: URL) => reply(url))
+  localStorage.setItem('hitch.runtimes', JSON.stringify({ profiles: [{ ...local, name: 'SSH 工作台' }], active: local.id }))
+  openSettings()
+  expect(screen.queryByRole('button', { name: '添加运行时' })).toBeNull()
+  fireEvent.click(card('SSH 工作台').getByText('编辑'))
+  expect((screen.getByLabelText('Daemon Base URL') as HTMLInputElement).disabled).toBe(true)
+  change('Bearer Token（可选）', 'ssh-fixture')
+  fireEvent.click(button('保存运行时'))
+  await waitFor(() => expect(localStorage.getItem('hitch.token.' + location.origin)).toBe('ssh-fixture'))
+})
+
 it('manages profiles, scopes tokens by origin, and switches authenticated requests', async () => {
   const fetch = vi.fn((url: URL, init: RequestInit) => {
     if (

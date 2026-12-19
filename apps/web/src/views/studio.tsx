@@ -79,6 +79,8 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
   const [quick, pop] = useState('')
   const [editing, edit] = useState<'add' | 'change' | null>(null)
   const [creating, create] = useState(false)
+  const pendingCreation = useRef<AbortController | null>(null)
+  useEffect(() => () => pendingCreation.current?.abort(), [client])
   const selection = useRef(0)
   const lastFresh = useRef(fresh)
   const [title, setTitle] = useState('')
@@ -170,33 +172,43 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
   async function send(mode: 'queue' | 'steer') {
     const original = drafts[draftKey] ?? ''
     const text = original.trim()
-    if (!text || (!id && creating)) return
+    if (!text || (!id && pendingCreation.current)) return
     fail('')
     setFollow(true)
-    draft(old => ({ ...old, [draftKey]: '' }))
     let target = id
-    try {
-      if (!target) {
-        const origin = selection.current
-        create(true)
+    if (!target) {
+      const origin = selection.current
+      const controller = new AbortController()
+      pendingCreation.current = controller
+      create(true)
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(client.timeout)])
         const session = await client.request<ChatSession>(base, {
           title: title || Array.from(text.split('\n')[0]!).slice(0, 30).join(''),
           roleId: role || undefined, cwd: cwd || undefined,
           ...(engine === 'pi' ? { driver: 'pi' } : engine && { driver: 'acp', cliPreset: engine.slice(4) }),
-        })
+        }, signal)
+        signal.throwIfAborted()
         target = session.id
         if (selection.current === origin) {
           select(target)
           find('')
         }
-        create(false)
         refresh()
+      } catch (cause) {
+        if (!controller.signal.aborted) fail(connectionError(cause, client))
+        return
+      } finally {
+        pendingCreation.current = null
+        create(false)
       }
+    }
+    draft(old => ({ ...old, [draftKey]: '' }))
+    try {
       await client.request(`${base}/${encodeURIComponent(target)}/prompt`, { text, mode }, AbortSignal.timeout(3600000))
       refresh()
     } catch (cause) {
-      if (!target) create(false)
-      restore(target ? `session:${target}` : draftKey, original)
+      restore(`session:${target}`, original)
       fail(connectionError(cause, client))
     }
   }
@@ -340,7 +352,7 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
         onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); void send('queue') } }} />
       <div className="row controls">
         {!id ? <>
-          <button className="row" title={cwd || '选择项目目录和对话标题'} onClick={() => edit('change')}><Folder /><span className="truncate">{cwd ? folder(cwd) : '选择项目'}</span><ChevronDown /></button>
+          <button className="row" disabled={creating} title={cwd || '选择项目目录和对话标题'} onClick={() => edit('change')}><Folder /><span className="truncate">{cwd ? folder(cwd) : '选择项目'}</span><ChevronDown /></button>
           <label className="row"><Bot /><span className="truncate">{role ? roleName(role) : '主 Agent'}</span><ChevronDown />
             <select aria-label="角色" value={role} onChange={event => setRole(event.target.value)}>
               <option value="">主 Agent</option>{roles.filter(item => item.id !== 'main').map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -363,12 +375,12 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
         </>}
         <div className="ml-auto" />
         {busy && <><Button size="sm" variant="ghost" onClick={() => send('steer')}>插队纠偏</Button><Button size="sm" variant="outline" onClick={() => post(path + '/cancel', {})}>停止</Button></>}
-        <Button className="send" size="icon" disabled={!drafts[draftKey]?.trim()} aria-label={busy ? '排队跟进' : '发送'} title={busy ? '排队跟进' : '发送 (Enter)'} onClick={() => send('queue')}>
+        <Button className="send" size="icon" disabled={(!id && creating) || !drafts[draftKey]?.trim()} aria-label={busy ? '排队跟进' : '发送'} title={busy ? '排队跟进' : '发送 (Enter)'} onClick={() => send('queue')}>
           {!id && creating ? <LoaderCircle className="animate-spin" /> : <Send />}
         </Button>
       </div>
     </div>
-    {!id && <div className="ideas row">{ideas.map(([Icon, name, text]) => <button key={name} className="row" onClick={() => {
+    {!id && <div className="ideas row">{ideas.map(([Icon, name, text]) => <button key={name} className="row" disabled={creating} onClick={() => {
       draft(old => ({ ...old, [draftKey]: [old[draftKey], text].filter(Boolean).join('\n') })); input.current?.focus()
     }}><Icon />{name}</button>)}</div>}
   </div>

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { Client } from '../src/lib/client'
 import { Studio } from '../src/views/studio'
 
@@ -236,6 +236,66 @@ it('loads older messages in order and refreshes only the list for other sessions
   await within(props.rail).findByText('Updated')
   expect(requests).toEqual(['?limit=50', '?limit=50&before=b'])
   feed.close()
+})
+
+it('keeps the first message through a reconnect and ignores a late create response from the old workspace', async () => {
+  mockSessions()
+  const props = workspace()
+  const view = render(<Studio {...props} visible />)
+  fireEvent.click(await screen.findByLabelText('在 /one 新建对话'))
+  let finish!: (session: { id: string }) => void
+  const pending = new Promise<{ id: string }>(resolve => { finish = resolve })
+  const request = vi.spyOn(props.client, 'request').mockReturnValueOnce(pending)
+  const original = '  第一行\n尚未发送的正文  '
+  const input = screen.getByLabelText('消息') as HTMLTextAreaElement
+  const send = screen.getByLabelText('发送') as HTMLButtonElement
+  fireEvent.change(input, { target: { value: original } })
+  fireEvent.click(send)
+  expect(input.value).toBe(original)
+  expect(input.readOnly).toBe(true)
+  expect(send.disabled).toBe(true)
+  fireEvent.keyDown(input, { key: 'Enter' })
+  fireEvent.click(send)
+  fireEvent.click(screen.getByText('阅读代码'))
+  expect(input.value).toBe(original)
+  expect(request).toHaveBeenCalledTimes(1)
+  const snapshot = sessionStorage.getItem('hitch.studio.http://local.test')!
+  expect(JSON.parse(snapshot).drafts['new:/one']).toBe(original)
+
+  view.unmount()
+  expect(request.mock.calls[0]![2]?.aborted).toBe(true)
+  const next = new Client('http://127.0.0.1:49153')
+  sessionStorage.setItem('hitch.studio.' + next.base.origin, snapshot)
+  render(<Studio {...props} client={next} visible />)
+  await act(async () => { finish({ id: 'late' }) })
+  expect(request).toHaveBeenCalledTimes(1)
+  const restored = screen.getByLabelText('消息') as HTMLTextAreaElement
+  expect(restored.value).toBe(original)
+  expect(restored.readOnly).toBe(false)
+})
+
+it('keeps one copy after creation fails and retries without requiring a project', async () => {
+  mockSessions()
+  const props = workspace()
+  render(<Studio {...props} visible />)
+  await within(props.rail).findByText('Session one')
+  const request = vi.spyOn(props.client, 'request').mockRejectedValueOnce(new Error('创建失败'))
+  const input = screen.getByLabelText('消息') as HTMLTextAreaElement
+  const original = '  重试消息\n第二行  '
+  fireEvent.change(input, { target: { value: original } })
+  fireEvent.keyDown(input, { key: 'Enter' })
+  await screen.findByText('Error: 创建失败')
+  expect(input.value).toBe(original)
+  expect(input.readOnly).toBe(false)
+  request.mockResolvedValueOnce({ id: 'one' })
+  fireEvent.click(screen.getByLabelText('发送'))
+  await within(props.heading).findByText('Session one')
+  expect(request.mock.calls.filter(([, body]) => body).map(([path, body]) => [path, body])).toEqual([
+    ['/api/main-agent/sessions', { title: '重试消息' }],
+    ['/api/main-agent/sessions', { title: '重试消息' }],
+    ['/api/main-agent/sessions/one/prompt', { text: original.trim(), mode: 'queue' }],
+  ])
+  expect(JSON.stringify(sessionStorage)).not.toContain('重试消息')
 })
 
 it('keeps the newly selected project when an earlier session creation finishes', async () => {

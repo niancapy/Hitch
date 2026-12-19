@@ -5,6 +5,7 @@ import { Client } from '../lib/client'
 import { type Resource, useResource } from '../lib/resource'
 import {
   engineLabel,
+  isSshWorkspace,
   local,
   modes,
   originOf,
@@ -102,7 +103,7 @@ function ProfileForm({
           }}
         />
       </label>
-      <small>凭据按目标 origin 保存。同一 origin 下的运行时共享凭据。</small>
+      <small>{isSshWorkspace() ? '令牌仅用于当前 SSH 目标，关闭窗口后清除。' : '凭据按目标 origin 保存。同一 origin 下的运行时共享凭据。'}</small>
       <Alert>{failure}</Alert>
       <div className="row">
         <Button type="submit">保存运行时</Button>
@@ -254,10 +255,10 @@ export function Settings({
               <RefreshCw />
               全部刷新
             </Button>
-            <Button onClick={() => edit({ id: '', name: '', url: '' })}>
+            {!isSshWorkspace() && <Button onClick={() => edit({ id: '', name: '', url: '' })}>
               <Plus />
               添加运行时
-            </Button>
+            </Button>}
           </div>
           {state.profiles.map((profile) => {
             const props = {

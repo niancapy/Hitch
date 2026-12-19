@@ -14,6 +14,10 @@ export const local: Profile = { id: 'local', name: '本机 Daemon', url: '' }
 export const runtimePath = '/api/main-agent/runtime'
 export const modes = { acp: '原生 ACP', cli_fallback: 'CLI 回退', unavailable: '未安装' }
 
+export function isSshWorkspace() {
+  return '__HITCH_REMOTE__' in window && window.__HITCH_REMOTE__ === true
+}
+
 export function originOf(url: string) {
   if (url && !/^(?:https?:\/\/[^/]|\/(?!\/))/i.test(url)) return null
   if (/[\\?#\s]/.test(url) || !URL.canParse(url || '/', location.origin)) return null
