@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net'
 import { hostname } from 'node:os'
 import { isAbsolute, join, parse } from 'node:path'
 import { z } from 'zod'
-import { PromptDeliveryModeSchema, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval } from '@hitch/shared'
+import { PromptDeliveryModeSchema, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval, type BoardCard } from '@hitch/shared'
 import { compileRole, createEnvSecretProvider, loadVault, resolveSecretString, validateVault } from '@hitch/core-assets'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { loadPlaybooks, Orchestrator, Reflector, ReflectorScanOptionsSchema, type ReflectorAnalyzer, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
@@ -22,6 +22,9 @@ import { body, checkMethod, HttpError, json, pathId } from './http.js'
 import { chatRoute } from './routes/sessions.js'
 import { nodeRoute } from './routes/nodes.js'
 import { TaskScheduler } from './scheduler.js'
+import { TaskBoard } from './board.js'
+import { reviewCard } from './board-review.js'
+import { boardRoute } from './routes/board.js'
 
 export interface DaemonOptions extends Partial<Pick<OrchestratorOptions,
   'vault' | 'worktreeManager' | 'driverFactory' | 'secretProvider' | 'repoRulesMd'>>,
@@ -50,6 +53,7 @@ export class HitchDaemon {
   private vault
   private books
   private board
+  private taskBoard
   private nodes
   private reflector
   private remoteJobs
@@ -102,6 +106,11 @@ export class HitchDaemon {
     this.nodes = new NodeRegistry(this.config.nodeHeartbeatTimeoutMs)
     this.nodes.register({ id: 'local', tags: ['primary-hub', 'mac-local'], maxConcurrency: this.config.maxConcurrentPlaybooks })
     this.events = new EventStreamHub(this.board.events)
+    this.taskBoard = new TaskBoard({ board: this.board, vault: this.vault, scheduler: this.scheduler, signal: this.stop.signal,
+      schedule: this.schedule.bind(this), notify: () => this.events.notify(),
+      canReview: () => !!this.agent && !this.switching,
+      review: (card, signal) => reviewCard(card, { ...this.agentOptions(), runtime: this.selected }, signal, this.options.mainAgent),
+      diagnostic: error => this.diagnostic(error) })
     this.remoteJobs = new RemoteJobs(this.board, this.vault, this.nodes, this.config.runtimeDir, () => this.events.notify(),
       this.scheduler, options.repoRulesMd)
   }
@@ -160,6 +169,9 @@ export class HitchDaemon {
     const retention = worktreeRetentionHours * 3600000
     const tasks = this.board.tasks.list()
     const retainTaskIds = new Set(tasks.filter(task => !['completed', 'cancelled', 'failed'].includes(task.status)).map(task => task.id))
+    for (const card of this.board.kanban.cards()) {
+      if (card.task_id && card.status !== 'done') retainTaskIds.add(card.task_id)
+    }
     const roots = new Set([repoRoot, ...tasks.filter(task => task.worktree_path && task.repo_path).map(task => task.repo_path!)])
     for (const root of roots) {
       if (!lstatSync(join(root, '.runtime/worktrees'), { throwIfNoEntry: false })) continue
@@ -293,16 +305,23 @@ export class HitchDaemon {
     this.events.notify()
     return { taskId: task.id, status: task.status, currentStage: task.current_stage }
   }
-  private schedule(taskId: string, book: ReturnType<typeof validatePlaybook>) {
-    const job = this.scheduler.enqueue(taskId, signal => this.engine.runPlaybook(book, { taskId }, signal))
-    void job.promise.catch((error: unknown) => {
+  private schedule(taskId: string, book: ReturnType<typeof validatePlaybook>, card?: BoardCard) {
+    const job = this.scheduler.enqueue(taskId, signal => {
+      this.board.events.append({ task_id: taskId, event_type: 'task_started', payload_json: '{}' })
+      return this.engine.runPlaybook(book, { taskId }, signal)
+    })
+    void job.promise.then(() => {
+      this.taskBoard.finished(card)
+    }, (error: unknown) => {
       if (this.stop.signal.aborted) return
       if (this.board.tasks.getById(taskId)?.status === 'queued') this.board.tasks.updateStatus(taskId, 'failed')
-      this.board.events.append({ task_id: taskId, event_type: 'dispatch_error', payload_json: JSON.stringify(String(error)) })
-    }).finally(() => this.events.notify())
+      this.board.events.append({ task_id: taskId, event_type: 'dispatch_error', payload_json: JSON.stringify(this.diagnostic(error)) })
+      this.taskBoard.finished(card, error)
+    }).catch(error => console.error('Task completion:', this.diagnostic(error)))
   }
   private recoverLocalTasks() {
     const pending = this.board.approvals.listPending()
+    const cards = this.board.kanban.cards()
     const tasks = this.board.tasks.list().filter(task => task.playbook_id &&
       ['queued', 'running', 'awaiting_approval'].includes(task.status))
     // Reattach existing gates before new work can occupy all scheduler slots.
@@ -310,14 +329,15 @@ export class HitchDaemon {
     for (const task of tasks) {
       const id = task.playbook_id!
       const role = [...this.vault.roles.values()].find(candidate => candidate.kind === 'specialist' && roleBookId(candidate.id) === id)
-      const book = this.books.get(id) ?? (role && this.roleBook(role.id))
+      const card = cards.find(row => row.task_id === task.id)
+      const book = card ? this.taskBoard.recoveryBook(card) : this.books.get(id) ?? (role && this.roleBook(role.id))
       const approvals = pending.filter(row => row.task_id === task.id)
       const gate = approvals[0]
       const resumable = task.status === 'awaiting_approval' && approvals.length === 1 &&
         gate?.source === 'playbook_gate' && JSON.parse(gate.payload_json)?.stage === task.current_stage &&
         book?.stages.some(stage => stage.id === task.current_stage && stage.kind === 'approval_gate')
       if (book && (resumable || (task.status === 'queued' && !approvals.length))) {
-        this.schedule(task.id, book)
+        this.schedule(task.id, book, card)
         continue
       }
       const reason = book ? 'Daemon restarted during local execution' : 'Playbook unavailable after restart'
@@ -333,6 +353,7 @@ export class HitchDaemon {
       this.board.tasks.updateStatus(task.id, 'failed')
       this.board.events.append({ task_id: task.id, event_type: 'dispatch_error', payload_json: JSON.stringify(reason) })
     }
+    this.taskBoard.recover(cards)
   }
   private requestToolApproval(sessionId: string, { taskId, actionSummary, payload }: Parameters<MainToolApprovalHandler['requestApproval']>[0], signal: AbortSignal)
     : ReturnType<MainToolApprovalHandler['requestApproval']> {
@@ -388,6 +409,8 @@ export class HitchDaemon {
       throw new HttpError(401, 'Bearer authentication required')
     }
     const queries = Object.fromEntries(new URL(req.url!, 'http://localhost').searchParams)
+    if (/^\/api\/(board|bots)(\/|$)/.test(path))
+      return boardRoute(req, res, path, queries, this.taskBoard, cwd => this.projectRoot(cwd))
     const chat = /^\/api\/main-agent\/sessions(?:\/([^/]+)(?:\/(prompt|read|cancel|config|promote|queue))?)?$/.exec(path)
     if (chat) {
       const input = req.method === 'POST' || req.method === 'PATCH' ? await body(req, true) : undefined
