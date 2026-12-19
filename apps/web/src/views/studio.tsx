@@ -6,7 +6,7 @@ import type { Client } from '../lib/client'
 import { useDrafts } from '../lib/drafts'
 import { connectionError } from '../lib/runtimes'
 import { useResource } from '../lib/resource'
-import { label } from '../lib/format'
+import { folder, label } from '../lib/format'
 import { base, useSessions, type Block, type Row } from '../lib/sessions'
 import { TaskDetail, type Detail as TaskData } from './tasks'
 import { Badge } from '../components/ui/badge'
@@ -25,7 +25,6 @@ const ideas = [
   [CodeXml, '阅读代码', '请先阅读项目结构，梳理主要模块、入口和调用关系。'],
   [GitFork, '分配任务', '把下面的目标拆成可并行的任务，建议每个角色的职责和验收标准：'],
 ] as const
-const folder = (path: string) => path.split(/[/\\]/).filter(Boolean).at(-1) ?? path
 
 function Blocks({ updates, interrupted }: { updates: Block[]; interrupted?: boolean }) {
   let thought = ''

@@ -76,7 +76,7 @@
   .board-lane {
     min-width: 0;
     padding: 0 7px 8px;
-    border-radius: 10px;
+    border-radius: var(--radius);
     background: color-mix(in srgb, var(--muted) 74%, var(--background));
     overflow-y: auto;
     scrollbar-width: thin;
@@ -99,8 +99,8 @@
   .board-lane[data-lane="in_progress"] h2 svg,
   .board-lane[data-lane="done"] h2 svg { color: var(--primary); }
   .board-lane[data-lane="blocked"] h2 svg { color: var(--destructive); }
-  .board-lane[data-lane="in_review"] h2 svg { color: #88600f; }
-  .dark .board-lane[data-lane="in_review"] h2 svg { color: #e6bd74; }
+  .board-lane[data-lane="in_review"] h2 svg { color: var(--color-amber-800); }
+  .dark .board-lane[data-lane="in_review"] h2 svg { color: var(--color-amber-300); }
   .board-empty { display: block; text-align: center; padding: 20px 0; }
   .board-entry {
     display: grid;
@@ -152,7 +152,6 @@
     .board-toolbar { padding: 10px 14px; gap: 8px; }
     .board-switch button { height: 38px; }
     .board-project select, .board-card-detail select { height: 44px; }
-    .board-search input { font-size: 16px; }
     .board-columns {
       grid-template-columns: repeat(6, min(80vw, 272px));
       padding: 12px 14px;

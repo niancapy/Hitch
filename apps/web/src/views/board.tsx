@@ -4,7 +4,7 @@ import { Archive, Bot as BotIcon, CheckCircle2, Circle, CircleAlert, CircleDashe
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Textarea } from '../components/ui/textarea'
-import { label } from '../lib/format'
+import { folder, label } from '../lib/format'
 import './board.css'
 
 export const boardLabels: Record<BoardStatus, string> = {
@@ -91,7 +91,7 @@ export function BoardEntry({ row, choose, selected, drag }: RowProps & {
       drag?.(card)
     }} onDragEnd={() => drag?.()}>
     <span className="board-meta">
-      {project && <span title={project}><Folder />{project.split(/[/\\]/).filter(Boolean).at(-1) || project}</span>}
+      {project && <span title={project}><Folder />{folder(project)}</span>}
       {!card && <span>普通任务</span>}
     </span>
     <b>{item.title}</b>
@@ -130,7 +130,7 @@ export function BoardColumns({ rows, move, busy, ...props }: RowProps & {
         }}>
         <h2><Icon />{name}<small>{items.length}</small></h2>
         {items.map(row => <BoardEntry {...props} key={row.item.id} row={row} drag={drag} />)}
-        {!items.length && <small className="board-empty">{allowed ? '松开以移入' : '暂无任务'}</small>}
+        {!items.length && allowed && <small className="board-empty">松开以移入</small>}
       </section>
     })}
   </div>

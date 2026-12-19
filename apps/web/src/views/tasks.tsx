@@ -4,7 +4,7 @@ import { Plus, Activity, Columns3, List, Search, Folder } from 'lucide-react'
 import { Client, HttpError } from '../lib/client'
 import { useResource } from '../lib/resource'
 import { connectionError } from '../lib/runtimes'
-import { label, taskLabels } from '../lib/format'
+import { folder, label, taskLabels } from '../lib/format'
 import { Input } from '../components/ui/input'
 import { Textarea } from '../components/ui/textarea'
 import { Button } from '../components/ui/button'
@@ -353,7 +353,7 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
     select({ task, card: '' })
     reload()
   }} />
-  const searchBox = <Input aria-label="检索任务" type="search" className={data ? 'pl-8 max-lg:h-11' : undefined}
+  const searchBox = <Input aria-label="检索任务" type="search" className={data ? 'pl-8 max-lg:h-11 max-lg:text-base' : undefined}
     placeholder={data ? '搜索任务、项目或 Bot…' : '搜索标题、ID 或阶段…'}
     value={query} onChange={event => search(event.target.value)} />
   if (!board.data && !board.error) return <p role="status" className="p-6 muted">正在加载任务…</p>
@@ -366,9 +366,9 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
         </div>
         <div className="board-project">
           <Folder />
-          <select aria-label="筛选项目" value={project} onChange={event => setProject(event.target.value)}>
+          <select aria-label="筛选项目" value={project} title={project} onChange={event => setProject(event.target.value)}>
             <option value="">全部项目</option>
-            {[...projects].sort().map(path => <option key={path}>{path}</option>)}
+            {[...projects].sort().map(path => <option key={path} value={path}>{folder(path)} · {path}</option>)}
           </select>
         </div>
         <div className="board-search"><Search />{searchBox}</div>
@@ -387,6 +387,9 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
       <Alert>{list.error}</Alert>
       {!sheet && columns && <Alert>{failure}</Alert>}
       {columns ? <>
+        {list.data && !all.length && !query && !project && <p className="px-5 pt-3 text-muted-foreground">
+          新建卡片并移入「待办」，绑定项目的 Bot 将自动领取。
+        </p>}
         {!matches.length && (query || project) && <div className="row px-5">
           暂无匹配任务 <Button variant="ghost" onClick={resetFilters}>重置筛选</Button>
         </div>}

@@ -24,6 +24,7 @@ const labels: Record<string, string> = {
   offline: '离线',
 }
 export const label = (status: string) => labels[status] ?? status
+export const folder = (path: string) => path.split(/[/\\]/).filter(Boolean).at(-1) ?? path
 
 export function pretty(raw: string) {
   try {
