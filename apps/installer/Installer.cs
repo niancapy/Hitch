@@ -47,13 +47,14 @@ internal sealed class Installer(string root, bool register)
                     "for %%I in (\"%~dp0..\\server\") do set \"HITCH_SERVER_DIR=%%~fI\"\r\n" +
                     "\"%HITCH_SERVER_DIR%\\node.exe\" \"%~dp0..\\cli\\bin.js\" %*\r\n");
 
+            var serviceAction = Component == "server" ? UpgradeAction(bundledServer, server) : "ensure";
             if (!reuse) Deploy(bundledServer, server, stage, undo);
             else if (!HasWeb(server))
                 Deploy(Path.Combine(bundledServer, "apps"), Path.Combine(server, "apps"), stage, undo);
             if (Component != "server") Deploy(Path.Combine(payload, Component), Path.Combine(root, Component), stage, undo);
             Deploy(bin, Path.Combine(root, "bin"), stage, undo);
             progress?.Report("正在连接本地服务，必要时会自动启动…");
-            status = EnsureService(server);
+            status = StartService(server, serviceAction);
         }
         catch (Exception failure)
         {
@@ -99,6 +100,39 @@ internal sealed class Installer(string root, bool register)
     private static bool HasWeb(string server) =>
         new FileInfo(Path.Combine(server, "apps", "web", "dist", "index.html")) is { Exists: true, Length: > 0 };
 
+    private static bool SameFile(string file, string destination)
+    {
+        using var original = File.OpenRead(destination);
+        using var incoming = File.OpenRead(file);
+        return original.Length == incoming.Length && SHA256.HashData(original).SequenceEqual(SHA256.HashData(incoming));
+    }
+
+    private string UpgradeAction(string bundledServer, string server)
+    {
+        // Probe with the incoming helper even on a first install: an older ZIP or external service can own the port.
+        var (code, output, error) = RunService(bundledServer, "check-upgrade", Directory.Exists(server) ? server : bundledServer);
+        if (code != 0) throw new InvalidOperationException($"无法检查本机 Hitch 服务（{code}）：{error}");
+        using var result = JsonDocument.Parse(output);
+        var health = result.RootElement;
+        var status = health.GetProperty("status").GetString();
+        // A different daemon starting during deployment must not be mistaken for the upgraded one.
+        if (status == "stopped") return "start";
+        if (status != "ok") throw new InvalidDataException("本机服务返回了未知状态。");
+        var port = health.GetProperty("port").GetInt32();
+        if (health.GetProperty("localPid").ValueKind == JsonValueKind.Null)
+            throw new InvalidOperationException($"端口 {port} 上的 Hitch 服务由其他程序启动。请等待任务完成，在该主机上用原服务的管理工具停止旧版后重试。");
+
+        // An identical reinstall can repair the launcher and missing starter assets while the daemon runs.
+        foreach (var file in Directory.EnumerateFiles(bundledServer, "*", SearchOption.AllDirectories))
+        {
+            var destination = Path.Combine(server, Path.GetRelativePath(bundledServer, file));
+            if (destination.StartsWith(vaultPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!File.Exists(destination) || !SameFile(file, destination))
+                throw new InvalidOperationException($"Hitch 服务正在端口 {port} 运行。请等待任务完成，在该主机上执行 hitch-server stop 停止旧版后重试。");
+        }
+        return "ensure";
+    }
+
     private void Deploy(string source, string target, string stage, Stack<Action> undo)
     {
         if (!Directory.Exists(target))
@@ -120,10 +154,7 @@ internal sealed class Installer(string root, bool register)
                 // HITCH_VAULT_DIR=./vault can make the bundled vault the user's live workspace.
                 if (destination.StartsWith(vaultPrefix, StringComparison.OrdinalIgnoreCase)) continue;
                 // Identical binaries can be in use by a running daemon or desktop.
-                using (var original = File.OpenRead(destination))
-                using (var incoming = File.OpenRead(file))
-                    if (original.Length == incoming.Length && SHA256.HashData(original).SequenceEqual(SHA256.HashData(incoming)))
-                        continue;
+                if (SameFile(file, destination)) continue;
                 var backup = Path.Combine(stage, Guid.NewGuid().ToString("N"));
                 File.Replace(file, destination, backup);
                 undo.Push(() => File.Move(backup, destination, true));
@@ -136,7 +167,7 @@ internal sealed class Installer(string root, bool register)
         }
     }
 
-    private static string EnsureService(string server)
+    private static (int Code, string Output, string Error) RunService(string server, string action, string workingDirectory)
     {
         // Process.Start redirects stdio but can still pass the caller's original pipes to the detached daemon.
         const uint HandleFlagInherit = 1;
@@ -147,9 +178,10 @@ internal sealed class Installer(string root, bool register)
                 throw new Win32Exception(Marshal.GetLastWin32Error());
         }
         var start = new ProcessStartInfo(Path.Combine(server, "node.exe")) {
-            WorkingDirectory = server, UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = workingDirectory, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardError = true, RedirectStandardOutput = true,
-            ArgumentList = { Path.Combine(server, "service.js"), "ensure" }
+            StandardErrorEncoding = System.Text.Encoding.UTF8, StandardOutputEncoding = System.Text.Encoding.UTF8,
+            ArgumentList = { Path.Combine(server, "service.js"), action }
         };
         start.Environment["HITCH_SERVER_DIR"] = server;
         using var command = Process.Start(start)!;
@@ -158,15 +190,20 @@ internal sealed class Installer(string root, bool register)
         var stderr = command.StandardError.ReadToEndAsync();
         if (!command.WaitForExit(50000))
         {
-            // Only the ensure helper belongs to this installation, never the shared daemon.
+            // Only the helper belongs to this installation, never the shared daemon.
             if (!command.HasExited) command.Kill();
             if (!command.WaitForExit(5000)) throw new TimeoutException("无法结束服务检查进程。");
-            throw new TimeoutException("启动本地服务超时。");
+            throw new TimeoutException("本地服务操作超时。");
         }
         if (!Task.WaitAll([stdout, stderr], 5000)) throw new TimeoutException("读取服务状态超时。");
-        if (command.ExitCode != 0)
-            throw new InvalidOperationException($"本地服务启动失败（{command.ExitCode}）：{stderr.Result.Trim()}");
-        using var result = JsonDocument.Parse(stdout.Result);
+        return (command.ExitCode, stdout.Result, stderr.Result.Trim());
+    }
+
+    private static string StartService(string server, string action)
+    {
+        var (code, output, error) = RunService(server, action, server);
+        if (code != 0) throw new InvalidOperationException($"本地服务启动失败（{code}）：{error}");
+        using var result = JsonDocument.Parse(output);
         var state = result.RootElement.GetProperty("status").GetString() switch {
             "reused" => "已复用正在运行的本地服务",
             "started" => "已启动本地服务",

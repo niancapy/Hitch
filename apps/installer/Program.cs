@@ -22,6 +22,7 @@ internal static class Program
             var installer = new Installer(root, directory == null);
             if (silent)
             {
+                Console.OutputEncoding = new System.Text.UTF8Encoding(false);
                 Console.WriteLine(installer.Install(null));
                 return 0;
             }
