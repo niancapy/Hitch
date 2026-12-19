@@ -23,6 +23,10 @@ Installed components keep the database and logs in `runtime/` and personal asset
 
 Installed servers use `runtime/workspace/` for chats opened without a project. Local `hitch run` and `hitch play` default to the caller's current directory. Use `--cwd` to select the absolute project path for Git worktree tasks.
 
+**Upgrading the workbench.** The server supplies the Web UI and board API. Client installers reuse an existing server. Let active work finish, run `hitch-server stop` on the server host, then install the new **Server** package in the same directory with the same data settings. Reopen the desktop or refresh the browser. Update the CLI package for new commands. For an SSH connection, upgrade the server on the remote machine.
+
+For the portable Windows v0.1.0 build, close the desktop and run `.\node.exe apps/cli/dist/bin.js daemon stop` from its `resources` directory. Keep the existing runtime directory. If you customized `resources\vault`, copy it to your data directory as `vault` before first launch or set `HITCH_VAULT_DIR` to its absolute path.
+
 ## Work on a remote host over SSH
 
 1. Install the server on the remote host and check the port with `hitch-server status`. The built-in playbooks require a Git checkout with a local `main` branch, the relevant ACP tools, and a working `pnpm verify` on that host.
@@ -37,6 +41,23 @@ hitch --ssh staging --ssh-port 2222 --remote-port 7420 --identity ~/.ssh/id_ed25
 ```
 
 Launch the desktop directly with `Hitch.exe --ssh user@host --remote-port 7421`. The CLI accepts `HITCH_SSH` for the target. Both clients accept `HITCH_SSH_CONFIG` for a custom SSH configuration file. The SSH port defaults to your OpenSSH configuration. For a server requiring authentication, supply `HITCH_AUTH_TOKEN` to the CLI or edit the current connection's token under Settings → Runtimes in the desktop. Remote windows use isolated private browsing sessions. Run `hitch-server` on the server host to manage the process.
+
+## Assign board cards to bots
+
+1. In **任务看板 → Bot 管理**, create a bot, select a specialist that uses a Git worktree and bind one or more repositories on the server. The bundled `coder` needs `claude-agent-acp` on that machine. Each repository needs a local `main` branch.
+2. Choose **新建卡片** and enter a goal and acceptance criteria. Cards start in **待排期**. Move one to **待办** to start work. An enabled bot bound to that project claims it when capacity is available. You can assign a particular bot. Each bot works on one card at a time across its projects.
+3. Successful work moves to **待审核**. Open the card to inspect changes and logs, approve it, request changes with a reason, or ask the main agent to review it. Enable automatic review per bot if desired. A failed review stays available for manual review or retry. Rescheduling a returned card reuses its worktree and passes along the feedback. Acceptance marks the card done and leaves merging to you.
+
+```sh
+hitch bot add Worker coder /srv/web /srv/api
+hitch bots
+hitch board add "Keyboard navigation" "Support arrow keys and test focus" --cwd /srv/web --ready
+hitch board --json
+hitch board review CARD_ID
+hitch --ssh user@host board
+```
+
+Use `--auto-review` with `bot add`, or `--bot BOT_ID` with `board add`. Use `hitch board todo CARD_ID` to schedule work, `hitch board backlog CARD_ID` to withdraw a waiting card, and `hitch board approve CARD_ID` or `hitch board reject CARD_ID -m "reason"` for manual review. Pause or resume claims with `hitch bot pause BOT_ID` and `hitch bot resume BOT_ID`. All board and bot commands accept `--ssh` and use paths on the server.
 
 ## Run from source
 

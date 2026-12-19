@@ -23,6 +23,10 @@ Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Dae
 
 安装版普通对话留空项目目录时使用 `runtime/workspace/`。执行本机 `hitch run` 或 `hitch play` 时默认使用当前目录。需要 Git 工作树的任务可通过 `--cwd` 指定项目绝对路径。
 
+**升级工作台**时，先让正在执行的任务结束。Web 界面和看板 API 由服务端提供，安装客户端会复用已有服务。请在服务所在机器上运行 `hitch-server stop`，使用原数据目录和原安装目录安装新版**服务端**，然后重新打开桌面端或刷新浏览器。要使用新增的命令，请同时更新 CLI。通过 SSH 连接时，在远端升级服务。
+
+从 Windows v0.1.0 便携版升级时，先退出桌面端，在旧版 `resources` 目录运行 `.\node.exe apps/cli/dist/bin.js daemon stop`。保留原运行数据目录。如定制过 `resources\vault`，首次启动前将它复制为数据目录下的 `vault`，或将 `HITCH_VAULT_DIR` 设为它的绝对路径。
+
 ## 通过 SSH 操作远程机器
 
 1. 在远端安装服务端，执行 `hitch-server status` 核对服务端口。内置 Playbook 需要远端 Git 仓库有本地 `main` 分支，执行机器上已配置所需的 ACP 工具并能在项目中运行 `pnpm verify`。
@@ -37,6 +41,23 @@ hitch --ssh staging --ssh-port 2222 --remote-port 7420 --identity ~/.ssh/id_ed25
 ```
 
 可用 `Hitch.exe --ssh user@host --remote-port 7421` 直接打开远端。CLI 支持用 `HITCH_SSH` 指定目标，两个客户端都可用 `HITCH_SSH_CONFIG` 选择 SSH 配置文件。SSH 端口默认读取系统 SSH 配置。若服务开启认证，CLI 通过 `HITCH_AUTH_TOKEN` 提供服务令牌，桌面端在「设置 → 运行时」中编辑当前连接的令牌。远端窗口使用独立的临时浏览会话。管理服务进程请在服务所在机器上运行 `hitch-server`。
+
+## 用 Bot 领取看板任务
+
+1. 打开「任务看板 → Bot 管理」，创建 Bot，选择使用独立 Git 工作树的施工角色，绑定服务端的一个或多个 Git 项目。内置 `coder` 需要在服务所在机器上配置 `claude-agent-acp`，每个项目都需要本地 `main` 分支。
+2. 点「新建卡片」填写目标和验收要求。卡片默认进入「待排期」，移入「待办」后，有空位时由已绑定该项目的启用 Bot 自动领取。也可指定 Bot。每个 Bot 跨项目同时施工一张卡片。
+3. 施工成功后卡片进入「待审核」。打开卡片查看差异和日志，可人工通过、填写理由退回或交给主 Agent 审核。每个 Bot 可单独开启自动送审。审核执行失败时仍可重试或人工验收。退回后重新排期会沿用原工作树并带上反馈。验收通过后卡片标记为完成，分支由你决定何时合并。
+
+```sh
+hitch bot add 开发助手 coder /srv/web /srv/api
+hitch bots
+hitch board add "键盘导航" "支持方向键切换并测试焦点恢复" --cwd /srv/web --ready
+hitch board --json
+hitch board review CARD_ID
+hitch --ssh user@host board
+```
+
+`bot add` 可加 `--auto-review` 开启自动送审，`board add` 可加 `--bot BOT_ID` 指定 Bot。用 `hitch board todo CARD_ID` 排期，`hitch board backlog CARD_ID` 撤回等待中的卡片。人工审核用 `hitch board approve CARD_ID` 或 `hitch board reject CARD_ID -m "退回原因"`。用 `hitch bot pause BOT_ID` 和 `hitch bot resume BOT_ID` 暂停或恢复领卡。看板和 Bot 命令均支持 `--ssh`，项目路径使用服务端绝对路径。
 
 ## 从源码启动
 
