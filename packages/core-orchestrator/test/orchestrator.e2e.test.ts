@@ -147,6 +147,15 @@ setInterval(() => {}, 1000)`)
 const gateBook = { ...book, initial_stage: 'gate', stages: [{ kind: 'approval_gate' as const, id: 'gate',
   action_summary: 'accept', on_approve: 'completed', on_reject: 'cancelled' }] }
 
+it('starts a new transition budget when a completed task is explicitly requeued for revision', async () => {
+  const row = board.tasks.create({ ...task, playbook_id: book.id, current_stage: 'gate' })
+  board.events.append({ task_id: row.id, event_type: 'stage_transition', payload_json: '{"to":"completed"}' })
+  const engine = new Orchestrator(options)
+  const done = engine.runPlaybook({ ...gateBook, max_stage_transitions: 1 }, { taskId: row.id })
+  engine.approvalGate.resolveApproval(board.approvals.listPending()[0]!.id, { status: 'approved' })
+  expect((await done).status).toBe('completed')
+})
+
 it('resumes the persisted stage approval with its original ID', async () => {
   const row = board.tasks.create({ ...task, playbook_id: book.id, current_stage: 'gate', status: 'awaiting_approval' })
   const pending = board.approvals.createPending({ task_id: row.id, source: 'playbook_gate',

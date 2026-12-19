@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { hostname } from 'node:os'
-import { isAbsolute, join, parse } from 'node:path'
+import { join } from 'node:path'
 import { z } from 'zod'
 import { PromptDeliveryModeSchema, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval, type BoardCard } from '@hitch/shared'
 import { compileRole, createEnvSecretProvider, loadVault, resolveSecretString, validateVault } from '@hitch/core-assets'
@@ -24,7 +24,7 @@ import { nodeRoute } from './routes/nodes.js'
 import { TaskScheduler } from './scheduler.js'
 import { TaskBoard } from './board.js'
 import { reviewCard } from './board-review.js'
-import { boardRoute } from './routes/board.js'
+import { absoluteProject, boardRoute } from './routes/board.js'
 
 export interface DaemonOptions extends Partial<Pick<OrchestratorOptions,
   'vault' | 'worktreeManager' | 'driverFactory' | 'secretProvider' | 'repoRulesMd'>>,
@@ -37,11 +37,7 @@ export interface DaemonOptions extends Partial<Pick<OrchestratorOptions,
 }
 const nonempty = z.string().min(1)
 const goal = z.strictObject({ title: nonempty, goal_md: nonempty, created_by: nonempty.optional() })
-const runInput = goal.extend({
-  // Windows also considers paths rooted on the current drive absolute.
-  cwd: z.string().refine(path => isAbsolute(path) && (process.platform !== 'win32' || parse(path).root.length > 1),
-    'cwd must be an absolute path').optional(),
-})
+const runInput = goal.extend({ cwd: absoluteProject.optional() })
 const cursor = z.strictObject({ afterSeq: seq.optional(), taskId: nonempty.optional() })
 const decision = z.strictObject({ status: z.enum(['approved', 'rejected']), decision_note: z.string().optional(),
   decided_via: nonempty.optional() })
@@ -109,7 +105,8 @@ export class HitchDaemon {
     this.taskBoard = new TaskBoard({ board: this.board, vault: this.vault, scheduler: this.scheduler, signal: this.stop.signal,
       schedule: this.schedule.bind(this), notify: () => this.events.notify(),
       canReview: () => !!this.agent && !this.switching,
-      review: (card, signal) => reviewCard(card, { ...this.agentOptions(), runtime: this.selected }, signal, this.options.mainAgent),
+      review: (card, signal) => reviewCard(card, { ...this.agentOptions(), runtime: this.selected }, signal,
+        this.options.mainAgent === this.agent ? this.options.mainAgent : undefined),
       diagnostic: error => this.diagnostic(error) })
     this.remoteJobs = new RemoteJobs(this.board, this.vault, this.nodes, this.config.runtimeDir, () => this.events.notify(),
       this.scheduler, options.repoRulesMd)
@@ -306,7 +303,16 @@ export class HitchDaemon {
     return { taskId: task.id, status: task.status, currentStage: task.current_stage }
   }
   private schedule(taskId: string, book: ReturnType<typeof validatePlaybook>, card?: BoardCard) {
-    const job = this.scheduler.enqueue(taskId, signal => {
+    const job = this.scheduler.enqueue(taskId, async signal => {
+      if (card) {
+        const task = this.board.tasks.getById(taskId)!
+        if (task.repo_path !== card.repo_path || await this.projectRoot(card.repo_path) !== card.repo_path)
+          throw new Error('项目目录已变更，请检查 Bot 绑定')
+        if (task.worktree_path)
+          await new WorktreeManager().assertTaskWorktree(card.repo_path, taskId, task.worktree_path, signal)
+        this.taskBoard.checkAssignment(card, book)
+        signal.throwIfAborted()
+      }
       this.board.events.append({ task_id: taskId, event_type: 'task_started', payload_json: '{}' })
       return this.engine.runPlaybook(book, { taskId }, signal)
     })
@@ -330,14 +336,16 @@ export class HitchDaemon {
       const id = task.playbook_id!
       const role = [...this.vault.roles.values()].find(candidate => candidate.kind === 'specialist' && roleBookId(candidate.id) === id)
       const card = cards.find(row => row.task_id === task.id)
-      const book = card ? this.taskBoard.recoveryBook(card) : this.books.get(id) ?? (role && this.roleBook(role.id))
       const approvals = pending.filter(row => row.task_id === task.id)
+      // Pending board work must go through binding and capacity checks again after restart.
+      if (card && task.status === 'queued' && !approvals.length) continue
+      const book = card ? undefined : this.books.get(id) ?? (role && this.roleBook(role.id))
       const gate = approvals[0]
       const resumable = task.status === 'awaiting_approval' && approvals.length === 1 &&
         gate?.source === 'playbook_gate' && JSON.parse(gate.payload_json)?.stage === task.current_stage &&
         book?.stages.some(stage => stage.id === task.current_stage && stage.kind === 'approval_gate')
       if (book && (resumable || (task.status === 'queued' && !approvals.length))) {
-        this.schedule(task.id, book, card)
+        this.schedule(task.id, book)
         continue
       }
       const reason = book ? 'Daemon restarted during local execution' : 'Playbook unavailable after restart'
@@ -566,7 +574,8 @@ export class HitchDaemon {
     return this.dispatch(book.id, data, book)
   }
   private ensureIdle() {
-    if (this.switching || this.chats.isRunning() || this.toolApprovals.size || this.agent?.isRunning?.() || this.board.approvals.listPending().length)
+    if (this.switching || this.chats.isRunning() || this.toolApprovals.size || this.agent?.isRunning?.() ||
+        this.board.approvals.listPending().length || this.board.kanban.cards().some(card => card.status === 'reviewing'))
       throw new HttpError(409, 'Main agent is busy')
   }
   private async switchRuntime(runtime: MainAgentRuntime, autoConfigured: boolean) {

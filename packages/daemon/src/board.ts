@@ -112,10 +112,11 @@ export class TaskBoard {
           .filter(Boolean).join('\n') }] })
   }
 
-  recoveryBook(card: BoardCard) {
+  checkAssignment(card: BoardCard, book: Playbook) {
     const bot = this.repo.bot(card.bot_id!)!
-    if (bot.enabled && bot.projects.includes(card.repo_path) && this.roles.some(role => role.id === bot.role_id))
-      return this.playbook(card, bot)
+    const stage = book.stages[0]!
+    if (!bot.enabled || !bot.projects.includes(card.repo_path) || stage.kind !== 'role' || bot.role_id !== stage.role_id)
+      throw new Error('Bot 已暂停或项目绑定、施工角色已变更，请重新排期')
   }
 
   // Claim and create (or resume) the task in one transaction, before starting a process.
@@ -159,7 +160,8 @@ export class TaskBoard {
         this.update(card, { status: 'in_review', note: '服务重启中断了审核，请重新审核' })
       } else if (card.status === 'in_progress') {
         const task = this.options.board.tasks.getById(card.task_id!)!
-        if (!this.options.scheduler.has(task.id)) this.finish(card, task)
+        if (task.status === 'queued') this.update(card, { status: 'todo' })
+        else this.finish(card, task)
       }
     }
     this.dispatch()

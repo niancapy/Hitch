@@ -63,7 +63,8 @@ export class Orchestrator {
     if (this.active.has(task.id)) throw new Error('Playbook already running')
     this.active.add(task.id)
     try {
-      const history = this.events(task.id).filter(e => e.event_type === 'stage_transition')
+      // Requeued work starts a new playbook invocation in the same worktree.
+      const history = task.status === 'queued' ? [] : this.events(task.id).filter(e => e.event_type === 'stage_transition')
       let count = history.length
       let note = history.length ? z.object({ note: z.string().optional() }).parse(JSON.parse(history.at(-1)!.payload_json)).note : undefined
       let current = task.current_stage === 'init' ? book.initial_stage : task.current_stage

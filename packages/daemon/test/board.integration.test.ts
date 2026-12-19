@@ -73,6 +73,9 @@ it('protects bindings, normalizes subdirectories and rejects stale or invalid tr
   expect((await post('bots', { ...bot(), role_id: 'main' })).status).toBe(400)
   expect((await post('bots', { ...bot(), projects: [first, join(first, 'src')] })).status).toBe(400)
   expect((await post('bots', { ...bot(), projects: [root] })).status).toBe(400)
+  if (process.platform === 'win32') {
+    expect((await post('board/cards', input(first.slice(2).replaceAll('\\', '/')))).status).toBe(400)
+  }
   const saved: Bot = await (await post('bots', { ...bot(), projects: [join(first, 'src')], enabled: false })).json()
   expect(saved.projects).toEqual([first])
   expect((await post('board/cards', { ...input(second), bot_id: saved.id })).status).toBe(400)
@@ -113,9 +116,11 @@ it('takes one ready card per bot across projects, preserves the worktree and rep
   expect(revised.task_id).toBe(completed.task_id)
   expect(prompts[2]).toContain('请覆盖超时路径')
   expect((await act(revised, 'review')).ok).toBe(true)
+  expect((await post('main-agent/runtime', { driver: 'acp', cliPreset: 'codex' })).status).toBe(409)
   expect((await waitForCard(one.id, 'done')).note).toContain('通过')
   expect(reviewer).toHaveBeenCalledOnce()
   expect(reviewer.mock.calls[0]![0]).toContain('implementation.js')
+  expect(reviewer.mock.calls[0]![0]).toContain('请覆盖超时路径')
   expect((await act(next, 'approve')).ok).toBe(true)
   expect(await (await fetch(url + '/api/tasks', { headers })).json()).toMatchObject([
     { id: completed.task_id, repo_path: first }, { id: next.task_id, repo_path: second },
@@ -172,12 +177,16 @@ it('recovers completed, interrupted and pending work without replaying an interr
   const reviewing = seed('completed', true)
   const failed = seed('running')
   const waiting = seed('queued')
+  const another = db.kanban.createBot({ ...bot(), name: 'Disabled', enabled: false })
+  const suspended = seed('queued')
+  db.kanban.updateCard(suspended.id, suspended.version, { bot_id: another.id })
   db.close()
   await start()
   expect((await waitForCard(submitted.id, 'in_review')).note).toContain('施工')
   expect((await waitForCard(reviewing.id, 'in_review')).note).toContain('中断')
   await waitForCard(failed.id, 'blocked')
   expect((await waitForCard(waiting.id, 'in_review')).task_id).toBe(waiting.task_id)
+  await waitForCard(suspended.id, 'todo')
   expect(prompts).toHaveLength(1)
   expect(reviewer).not.toHaveBeenCalled()
 }, 30000)
