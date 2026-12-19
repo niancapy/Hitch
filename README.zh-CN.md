@@ -4,7 +4,41 @@
 
 Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Daemon 在同一端口提供 Web Console 和任务 API。CLI、终端界面与远程 Worker 共享任务记录和审批结果。
 
-## 首次启动
+## 安装桌面端、CLI 或服务端
+
+| 组件 | Windows x64 | Linux x64（glibc） |
+| --- | --- | --- |
+| 桌面端 | `Hitch-Desktop-Setup-win-x64.exe` | 可从 Windows 通过 SSH 连接 |
+| 命令行与终端界面 | `Hitch-CLI-Setup-win-x64.exe` | `Hitch-CLI-linux-x64.tar.gz` |
+| 独立服务与 Web 工作台 | `Hitch-Server-Setup-win-x64.exe` | `Hitch-Server-linux-x64.tar.gz` |
+
+任选一个包即可开始。客户端安装包内置服务和 Node.js。首次安装会自动安装并启动服务，同一目录内已有服务时会复用。多个客户端共享这一进程、任务数据库和配置。关闭窗口后，服务继续运行。
+
+- **Windows** 双击安装包，默认安装到 `%LOCALAPPDATA%\Programs\Hitch`。安装桌面端后从开始菜单打开 Hitch，需要 Microsoft Edge WebView2 Runtime。安装 CLI 后新开终端运行 `hitch tasks`。三个包都提供 `hitch-server`。静默安装可加 `--silent`。用 `--dir <目录>` 指定位置时，直接运行该目录下的 `desktop\Hitch.exe`、`bin\hitch.cmd` 或 `bin\hitch-server.cmd`。
+- **Linux** 将所选包解压到独立空目录，进入该目录执行 `sh install.sh`。安装脚本使用 `flock`，默认安装到 `~/.local/lib/hitch`，命令位于 `~/.local/bin`。若终端找不到命令，运行 `export PATH="$HOME/.local/bin:$PATH"`。使用 `sh install.sh --dir <目录>` 时命令位于该目录下的 `bin/`。
+
+用 `hitch-server status` 查看服务，`hitch-server stop` 停止，`hitch-server ensure` 启动或复用。打开本机工作台或执行本机任务命令也会按需启动服务。浏览器可访问 `http://127.0.0.1:7421`。生产模式 `HITCH_MODE=prod` 使用 7420，`HITCH_PORT` 可指定其他端口。
+
+安装版将数据库和日志存放在数据目录的 `runtime/`，个人资产存放在 `vault/`。数据目录默认为 Windows 的 `%LOCALAPPDATA%\Hitch` 或 Linux 的 `$XDG_DATA_HOME/hitch`（默认 `~/.local/share/hitch`）。使用自定义目录时，在各组件安装和启动前设置相同的 `HITCH_DATA_DIR`。也可分别指定 `HITCH_RUNTIME_DIR` 和 `HITCH_VAULT_DIR`。
+
+安装版普通对话留空项目目录时使用 `runtime/workspace/`。执行本机 `hitch run` 或 `hitch play` 时默认使用当前目录。需要 Git 工作树的任务可通过 `--cwd` 指定项目绝对路径。
+
+## 通过 SSH 操作远程机器
+
+1. 在远端安装服务端，执行 `hitch-server status` 核对服务端口。内置 Playbook 需要远端 Git 仓库有本地 `main` 分支，执行机器上已配置所需的 ACP 工具并能在项目中运行 `pnpm verify`。
+2. 客户端使用系统 OpenSSH。先用 `ssh user@host` 核对主机指纹，若 SSH 端口为 2222 则用 `ssh -p 2222 user@host`。配置密钥或 ssh-agent 以便非交互登录。支持 SSH 配置别名。`--ssh-port` 指定 SSH 端口，`--remote-port` 指定远端回环地址上的 Hitch 服务端口。
+3. 桌面端点「连接 SSH…」，填入目标和远端服务端口。项目目录填写远端绝对路径。用「断开并返回本机」切回本机，或用「重新连接」恢复断开的隧道。在同一窗口重连同一个服务实例时，桌面端会恢复登录状态和未发送的草稿。
+
+```sh
+hitch --ssh user@host daemon status
+hitch --ssh user@host tasks
+hitch --ssh user@host play quick-review "补充使用示例" --cwd /srv/project
+hitch --ssh staging --ssh-port 2222 --remote-port 7420 --identity ~/.ssh/id_ed25519 tui
+```
+
+可用 `Hitch.exe --ssh user@host --remote-port 7421` 直接打开远端。CLI 支持用 `HITCH_SSH` 指定目标，两个客户端都可用 `HITCH_SSH_CONFIG` 选择 SSH 配置文件。SSH 端口默认读取系统 SSH 配置。若服务开启认证，CLI 通过 `HITCH_AUTH_TOKEN` 提供服务令牌，桌面端在「设置 → 运行时」中编辑当前连接的令牌。远端窗口使用独立的临时浏览会话。管理服务进程请在服务所在机器上运行 `hitch-server`。
+
+## 从源码启动
 
 准备支持 `node:sqlite` 的 Node.js 22+、pnpm 和 Git。在仓库根目录打开 POSIX shell。下面的 `hitch` 函数调用当前仓库构建出的 CLI。
 
@@ -19,13 +53,7 @@ hitch daemon start
 
 使用生产模式时，先运行 `hitch daemon stop` 停止开发实例，执行 `export HITCH_MODE=prod` 后重新启动，再打开 `http://127.0.0.1:7420`。Daemon 在同一端口托管 `apps/web/dist` 与 API。启用 `HITCH_AUTH_TOKEN` 时，在 Web 连接设置和客户端填写相同的 Bearer Token。各进程启动前按需导出环境变量。[配置模板](./.env.example)
 
-## Windows 桌面端
-
-在 Windows x64 上将 `Hitch-win-x64.zip` 完整解压到可写目录，保留同级的 `resources`，双击 `Hitch.exe`。界面需要 Microsoft Edge WebView2 Runtime。首次使用可在右上角配置模型或本机 ACP 工具。发起编码任务时，安装 Git 并通过「浏览」选择本机 Git 项目。包含验证步骤的工作流还需要在项目中运行 `pnpm verify`。
-
-桌面端默认连接 `127.0.0.1:7421`（生产模式为 `7420`，可用 `HITCH_PORT` 指定）。若本机服务尚未启动，桌面端会启动包内 Daemon，默认将数据写入 `%LOCALAPPDATA%\Hitch\runtime`。关闭窗口后服务继续运行。要停止桌面端启动的服务，在解压后的 `resources` 目录中打开 PowerShell，运行 `.\node.exe apps/cli/dist/bin.js daemon stop`。
-
-从源码构建还需 .NET 10 SDK。在仓库根目录安装依赖后，运行 `pnpm desktop:build` 生成 `dist/Hitch-win-x64.zip`，运行 `pnpm desktop` 打开工作台。
+在装有 .NET 10 SDK 的 Windows x64 上运行 `pnpm package:win`（或 `pnpm desktop:build`）生成三个安装包，运行 `pnpm desktop` 启动桌面端。运行 `pnpm package:linux` 生成两种 Linux 安装包，构建时用 curl 下载并校验 Linux Node.js。产物均在 `dist/`。
 
 ## 终端对话
 
@@ -86,7 +114,8 @@ hitch diff <task-id>
 
 ```mermaid
 flowchart LR
-    CLI[CLI / Ink TUI] --> D[Daemon]
+    CLI[CLI / Ink TUI] -->|本机或 SSH| D[Daemon]
+    Desktop[Windows 桌面端] -->|本机或 SSH| D
     Web[Web Console] --> D
     Feishu --> Bridge[bot-bridge] --> D
     Worker[node-worker] <--> D
@@ -99,6 +128,7 @@ flowchart LR
 | 位置 | 职责 |
 | --- | --- |
 | `apps/cli`、`apps/web` | 命令行与 Ink TUI，以及支持聊天、任务查看和审批的 Web Console |
+| `apps/desktop`、`apps/installer` | Windows 工作台、本机及 SSH 连接、离线组件安装 |
 | `apps/bot-bridge` | 飞书消息与审批卡片通道 |
 | `packages/daemon` | HTTP API、事件流、Web 静态托管与 Worker 注册 |
 | `packages/main-agent`、`packages/core-orchestrator` | ACP/Pi 主 Agent、Playbook 阶段流转、审批门与复盘 |

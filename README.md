@@ -4,7 +4,41 @@
 
 Hitch runs a personal main agent and coordinates coding agents through playbooks. A local daemon serves the browser console and keeps CLI, terminal and remote workers on the same task and approval history.
 
-## First run
+## Install the desktop, CLI or server
+
+| Component | Windows x64 | Linux x64 (glibc) |
+| --- | --- | --- |
+| Desktop | `Hitch-Desktop-Setup-win-x64.exe` | Connect from Windows over SSH |
+| CLI and terminal UI | `Hitch-CLI-Setup-win-x64.exe` | `Hitch-CLI-linux-x64.tar.gz` |
+| Standalone server and Web console | `Hitch-Server-Setup-win-x64.exe` | `Hitch-Server-linux-x64.tar.gz` |
+
+Choose any one package. Both client installers include the server and Node.js. They install and start the server on first use and reuse an existing installation in the same directory. Clients share one process, database and vault. The server continues running after the desktop closes.
+
+- **Windows** Run the installer. The default location is `%LOCALAPPDATA%\Programs\Hitch`. Open the desktop from Start after installing it. It requires Microsoft Edge WebView2 Runtime. After installing the CLI, run `hitch tasks` in a new terminal. All three packages provide `hitch-server`. Use `--silent` for unattended setup. With `--dir <path>`, launch `desktop\Hitch.exe`, `bin\hitch.cmd` or `bin\hitch-server.cmd` directly from that directory.
+- **Linux** Extract the chosen archive into its own empty directory, then run `sh install.sh` there. The script uses `flock` and installs to `~/.local/lib/hitch` with commands in `~/.local/bin`. If the shell cannot find the commands, run `export PATH="$HOME/.local/bin:$PATH"`. With `sh install.sh --dir <path>`, commands live in the specified directory's `bin/` folder.
+
+Use `hitch-server status` to check the service, `hitch-server stop` to stop it, and `hitch-server ensure` to start or reuse it. Opening the local desktop or running a local task command also starts it on demand. Open `http://127.0.0.1:7421` in a browser. Production mode (`HITCH_MODE=prod`) uses 7420. Set `HITCH_PORT` to choose another port.
+
+Installed components keep the database and logs in `runtime/` and personal assets in `vault/` under `%LOCALAPPDATA%\Hitch` on Windows or `$XDG_DATA_HOME/hitch` (default `~/.local/share/hitch`) on Linux. To override the data directory, set the same `HITCH_DATA_DIR` before installing or launching each component. You can also set `HITCH_RUNTIME_DIR` and `HITCH_VAULT_DIR` individually.
+
+Installed servers use `runtime/workspace/` for chats opened without a project. Local `hitch run` and `hitch play` default to the caller's current directory. Use `--cwd` to select the absolute project path for Git worktree tasks.
+
+## Work on a remote host over SSH
+
+1. Install the server on the remote host and check the port with `hitch-server status`. The built-in playbooks require a Git checkout with a local `main` branch, the relevant ACP tools, and a working `pnpm verify` on that host.
+2. Use the system OpenSSH client. Verify the host key with `ssh user@host` or `ssh -p 2222 user@host` for SSH on port 2222. Configure a key or ssh-agent for noninteractive access. SSH config aliases work too. Use `--ssh-port` for SSH and `--remote-port` for the Hitch service on the remote loopback address.
+3. In the desktop toolbar choose “连接 SSH…”, enter the target and remote service port, then select the project by its absolute path on that host. Choose “断开并返回本机” to return to your computer or “重新连接” to reconnect. Reconnecting to the same server instance in the same window restores your sign-in and unsent drafts.
+
+```sh
+hitch --ssh user@host daemon status
+hitch --ssh user@host tasks
+hitch --ssh user@host play quick-review "Add a usage example" --cwd /srv/project
+hitch --ssh staging --ssh-port 2222 --remote-port 7420 --identity ~/.ssh/id_ed25519 tui
+```
+
+Launch the desktop directly with `Hitch.exe --ssh user@host --remote-port 7421`. The CLI accepts `HITCH_SSH` for the target. Both clients accept `HITCH_SSH_CONFIG` for a custom SSH configuration file. The SSH port defaults to your OpenSSH configuration. For a server requiring authentication, supply `HITCH_AUTH_TOKEN` to the CLI or edit the current connection's token under Settings → Runtimes in the desktop. Remote windows use isolated private browsing sessions. Run `hitch-server` on the server host to manage the process.
+
+## Run from source
 
 Use Node.js 22+ with `node:sqlite` support, pnpm and Git. Run from the repository root in a POSIX shell. The shell function below invokes the CLI built from this checkout.
 
@@ -19,13 +53,7 @@ Open `http://127.0.0.1:7421`, or run `hitch` in an interactive terminal for the 
 
 For production, stop the dev daemon with `hitch daemon stop`, export `HITCH_MODE=prod` and start it again. Open `http://127.0.0.1:7420`. The daemon serves `apps/web/dist` and the API on the same port. If you configure `HITCH_AUTH_TOKEN`, supply the matching bearer token in Web connection settings and to clients. Export settings in the process environment before launch. [Configuration template](./.env.example)
 
-## Windows desktop
-
-On Windows x64, extract the entire `Hitch-win-x64.zip` archive to a writable folder. Keep `resources` alongside `Hitch.exe` and double-click the executable. The app requires Microsoft Edge WebView2 Runtime. Use the top-right engine menu to configure a model or local ACP tool. For coding tasks, install Git and browse to a local Git project. Playbooks with a verification step also require `pnpm verify` to work in that project.
-
-Hitch connects to `127.0.0.1:7421` by default (`7420` in production, configurable with `HITCH_PORT`). If the service is offline, Hitch starts the bundled daemon with data under `%LOCALAPPDATA%\Hitch\runtime` by default. The daemon keeps running when you close the window. To stop the bundled service, run `.\node.exe apps/cli/dist/bin.js daemon stop` in PowerShell from the extracted `resources` folder.
-
-Building from source also requires the .NET 10 SDK. After installing workspace dependencies, run `pnpm desktop:build` from the repository root to produce `dist/Hitch-win-x64.zip`. Run `pnpm desktop` to open the app.
+On Windows x64 with the .NET 10 SDK, run `pnpm package:win` (or `pnpm desktop:build`) to build all three installers. Run `pnpm desktop` to start the desktop. Run `pnpm package:linux` to build the Linux archives. That build downloads the Linux Node.js runtime with curl and verifies its checksum. Outputs are in `dist/`.
 
 ## Terminal chat
 
@@ -86,7 +114,8 @@ Substitute the IDs returned by `approvals` and `tasks`. Choose one decision per 
 
 ```mermaid
 flowchart LR
-    CLI[CLI / Ink TUI] --> D[Daemon]
+    CLI[CLI / Ink TUI] -->|Local or SSH| D[Daemon]
+    Desktop[Windows desktop] -->|Local or SSH| D
     Web[Web Console] --> D
     Feishu --> Bridge[bot-bridge] --> D
     Worker[node-worker] <--> D
@@ -99,6 +128,7 @@ flowchart LR
 | Location | Implemented responsibility |
 | --- | --- |
 | `apps/cli`, `apps/web` | Command line and Ink TUI, browser console for chat, task inspection and approvals |
+| `apps/desktop`, `apps/installer` | Windows desktop, local and SSH connections, offline component installers |
 | `apps/bot-bridge` | Feishu channel adapter for messages and approval cards |
 | `packages/daemon` | HTTP API, event stream, Web hosting and worker registration |
 | `packages/main-agent`, `packages/core-orchestrator` | ACP/Pi main agent, playbook stages, approval gates and reflector |

@@ -7,8 +7,11 @@
     "verify": "pnpm typecheck && pnpm -r --if-present test",
     "typecheck": "pnpm --filter \"@hitch/*^...\" --filter @hitch/seed build && pnpm -r --if-present typecheck",
     "build": "pnpm -r --if-present build",
-    "desktop:build": "pnpm --filter @hitch/daemon... --filter @hitch/cli... --filter @hitch/web... build && node apps/desktop/build.mjs",
-    "desktop": "dist\\Hitch-win-x64\\Hitch.exe",
+    "build:components": "pnpm --filter @hitch/daemon... --filter @hitch/cli... --filter @hitch/web... build",
+    "package:win": "pnpm build:components && node scripts/package.mjs win32",
+    "package:linux": "pnpm build:components && node scripts/package.mjs linux",
+    "desktop:build": "pnpm package:win",
+    "desktop": "dist\\Hitch\\desktop\\Hitch.exe",
     "start:prod": "node packages/seed/dist/main.js",
     "promote": "bash scripts/promote.sh",
     "rollback": "bash scripts/rollback.sh"
