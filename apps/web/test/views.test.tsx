@@ -166,7 +166,10 @@ it.each(['default', 'linked', 'mobile'])('keeps the %s approval and draft until 
   })
   const props = { client, changed: vi.fn(), initialTask: mode === 'linked' ? 't' : '' }
   const view = render(<Approvals {...props} revision={0} />)
-  if (mode === 'mobile') fireEvent.click(await screen.findByRole('button', { name: /发布/ }))
+  if (mode === 'mobile') {
+    fireEvent.click(await screen.findByRole('button', { name: /发布/ }))
+    await screen.findByRole('heading', { name: '发布' })
+  }
   await screen.findByText('初始变更')
   fireEvent.click(screen.getByText('驳回'))
   const note = screen.getByLabelText('修改意见')

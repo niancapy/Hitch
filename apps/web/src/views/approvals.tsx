@@ -128,7 +128,7 @@ export function Approvals({
     : rows?.find(r => !initialTask || r.task_id === initialTask)
   // Pin the first displayed approval so a queue update cannot redirect a decision.
   useEffect(() => {
-    if (!id && row) select(row.id)
+    if (!id && row) select(current => current || row.id)
   }, [id, row])
   const removed = id && rows && !row
   const decision = row && (
