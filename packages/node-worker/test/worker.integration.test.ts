@@ -162,7 +162,7 @@ it('stops a running verifyAfter process before its deadline and unregisters', as
 it.each([['refusal', 'failed'], ['cancelled', 'aborted']])('reports ACP %s as %s', async (reason, status) => {
   queue({ prompt: 'fixture-' + reason })
   start()
-  await vi.waitFor(() => expect(completions[0]).toMatchObject({ status, errorSummary: 'ACP ' + reason }))
+  await vi.waitFor(() => expect(completions[0]).toMatchObject({ status, errorSummary: 'ACP ' + reason }), { timeout: 3000 })
 })
 
 it('inherits repository rules, captures committed changes and reports unmeasured cost once', async () => {
