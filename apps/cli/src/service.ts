@@ -168,10 +168,11 @@ async function lockedService(action: string, root: string, dir: string, mode: st
       return { status: 'reused', pid: health.pid, port: target }
     }
   }
-  if (action === 'status') {
+  if (action === 'status' || action === 'check-upgrade') {
     const target = current?.port ?? port
     const health = installed ? await probe(host, target) :
       await (current ? local(target) : new Client(client.base.href)).request<{ pid: number }>('/health')
+    if (!health && !current && action === 'check-upgrade') return { status: 'stopped' }
     if (!health) throw new Error(`No Hitch service listening on port ${target}`)
     if (current && health.pid !== current.pid) throw new Error('Daemon PID does not match health response')
     return { ...health, localPid: current?.pid ?? null }

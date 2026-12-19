@@ -174,8 +174,19 @@ it('reuses a running Hitch without adopting it or forwarding credentials', async
   await expect(ensureService(root, 'dev', port, 'fixture')).resolves.toBe(port)
   expect(await manage('ensure')).toEqual({ status: 'reused', pid: process.pid, port })
   expect(await manage('status')).toEqual({ ...health, localPid: null })
+  expect(await manage('check-upgrade')).toEqual({ ...health, localPid: null })
   await expect(manage('stop')).rejects.toThrow('Missing daemon.pid')
   expect(existsSync(join(data, 'vault'))).toBe(false)
+})
+
+it('reports stopped for upgrades only when neither a listener nor a live PID owns the service', async () => {
+  await installFixture()
+  expect(await manage('check-upgrade')).toEqual({ status: 'stopped' })
+  const pidFile = join(runtime, 'daemon.pid')
+  expect(existsSync(pidFile)).toBe(false)
+  writeFileSync(pidFile, JSON.stringify({ pid: process.pid, port }))
+  await expect(manage('check-upgrade')).rejects.toThrow('No Hitch service listening')
+  expect(existsSync(pidFile)).toBe(true)
 })
 
 it('reports an idle loopback port as stopped on timeout and then starts the daemon', async () => {

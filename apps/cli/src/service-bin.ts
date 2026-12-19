@@ -5,8 +5,8 @@ import { defaultServicePort, service, serviceUrl } from './service.js'
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { json: { type: 'boolean' } } })
   const [action] = positionals
-  if (!action || positionals.length !== 1 || !['start', 'stop', 'status', 'ensure'].includes(action))
-    throw new Error('Usage: service.js start|stop|status|ensure [--json]')
+  if (!action || positionals.length !== 1 || !['start', 'stop', 'status', 'ensure', 'check-upgrade'].includes(action))
+    throw new Error('Usage: service.js start|stop|status|ensure|check-upgrade [--json]')
   const mode = process.env.HITCH_MODE ?? 'dev'
   if (mode !== 'dev' && mode !== 'prod') throw new Error('Invalid HITCH_MODE')
   const value = process.env.HITCH_PORT ?? String(defaultServicePort(mode))
