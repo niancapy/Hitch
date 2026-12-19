@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
+import { stripVTControlCharacters } from 'node:util'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { resolveBash, run } from '../src/commands.js'
 import * as lifecycle from '../src/service.js'
@@ -359,19 +360,60 @@ it('serializes a replacement start behind a stop in progress', async () => {
   }
 })
 
-it.each([{ args: [] }, { args: ['tui'] }])('opens and restores the terminal for $args', async ({ args }) => {
+it.each([{ args: [], columns: 100 }, { args: ['tui'], columns: 76 }])('opens, redraws and restores the terminal for $args', async ({ args, columns }) => {
   const input = Object.assign(new PassThrough(), { isTTY: true, ref() {}, unref() {}, setRawMode() {} })
-  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100, rows: 24 })
-  let screen = ''
-  output.on('data', chunk => { screen += chunk })
-  stream = res => res.end(JSON.stringify([]))
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns, rows: 30 })
+  const rows = new Map<number, string>()
+  let screen = '', restored = false, headerWrites = 0
+  output.on('data', chunk => {
+    const data = String(chunk)
+    if (data.includes('\x1b[?1049l')) restored = true
+    if (data.includes('\x1b[2J')) rows.clear()
+    if (data.includes('Hitch [dev]')) headerWrites++
+    for (const [, row, line] of data.matchAll(/\x1b\[(\d+);1H(.*?)\x1b\[K/g)) {
+      rows.set(Number(row), stripVTControlCharacters(line!))
+    }
+    screen = Array.from({ length: output.rows }, (_, i) => rows.get(i + 1) ?? '').join('\n')
+  })
+  let prompt: ServerResponse | undefined
+  stream = res => {
+    if (res.req.url?.startsWith('/api/events/stream')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.flushHeaders()
+    } else if (res.req.url?.endsWith('/prompt')) prompt = res
+    else if (res.req.url?.endsWith('/runtime')) {
+      res.end(JSON.stringify({ available: true, running: false, runtime: { driver: 'acp', cliPreset: 'codex' }, presets: ['codex'], providerApis: [] }))
+    } else res.end('[]')
+  }
   const done = run(['--url', url, ...args], root, input, output as unknown as NodeJS.WriteStream)
   try {
-    await vi.waitFor(() => expect(screen).toContain('Hitch [dev]'))
+    await vi.waitFor(() => expect(screen).toContain('在线'))
+    const writesBeforeTyping = headerWrites
+    input.write('你是谁')
+    await vi.waitFor(() => expect(screen).toContain('你是谁'))
+    expect(headerWrites).toBe(writesBeforeTyping)
+    input.write('\r')
+    await vi.waitFor(() => expect(screen).toContain('思考中'))
+    await vi.waitFor(() => expect(prompt).toBeDefined())
+    prompt!.end(JSON.stringify({ text: '', interrupted: true }))
+    await vi.waitFor(() => expect(screen).toContain('已中断'))
+    expect(screen.match(/Enter 发送/g)).toHaveLength(1)
+    expect(screen).not.toMatch(/思考中|输入问题或描述/)
+    expect(screen).toMatch(/› 你是谁 *\n\n• 已中断/)
+    output.columns = 60
+    output.rows = 16
+    output.emit('resize')
+    await vi.waitFor(() => expect(rows.get(15)).toContain('Enter 发送'))
+    expect(screen).toContain('Hitch [dev]')
+    expect(screen).toMatch(/› 你是谁 *\n\n• 已中断/)
+    expect(screen.match(/› █/g)).toHaveLength(1)
+  } finally {
     input.write('\x03')
     expect(await done).toBe(0)
-    expect(screen).toContain('\x1b[?1049l')
-  } finally { input.end(); output.end() }
+    expect(restored).toBe(true)
+    input.end()
+    output.end()
+  }
 })
 it('requires a TTY for explicit tui and documents the command', async () => {
   await expect(run(['tui'], root, Readable.from([]))).rejects.toThrow('requires an interactive TTY')

@@ -10,6 +10,7 @@ import { act } from 'react'
 import { render, cleanup } from 'ink-testing-library'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Client } from '../src/client.js'
+import { messageRows } from '../src/markdown.js'
 import { Tui } from '../src/tui.js'
 
 const gitMock = vi.hoisted(() => ({ wrapper: undefined as string | undefined }))
@@ -103,7 +104,7 @@ afterEach(async () => {
 
 function open() {
   const ui = render(<Tui client={client} mode="dev"/>)
-  return { frames: ui.frames, async key(input: string) {
+  return { frames: ui.frames, frame: ui.lastFrame, async key(input: string) {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     try {
       await act(async () => {
@@ -114,6 +115,194 @@ function open() {
     } finally { vi.unstubAllGlobals() }
   }, see: (text: string) => vi.waitFor(() => expect(ui.lastFrame()).toContain(text)) }
 }
+it('aligns Chinese table cells and keeps an unfinished diff literal and safe to display', () => {
+  const text = '| 项目 | 结果 |\n|---|---|\n| A | **运行 `test`** |\n```diff\n-old\n+**new**\x1b[2J'
+  const rows = messageRows({ who: 'Hitch', text }, 40)
+  expect(rows.map(row => row.map(s => s.text).join(''))).toEqual([
+    '项目 │ 结果', 'A    │ 运行 test', '╭─ diff', '│ -old', '│ +**new**',
+  ])
+  expect(rows[1]).toContainEqual({ text: 'test', bold: true, color: 'cyan' })
+  expect(rows[3]?.at(-1)?.color).toBe('red')
+  expect(rows[4]?.at(-1)?.color).toBe('green')
+})
+
+it('interrupts the active session without losing the next draft', async () => {
+  let response: ServerResponse | undefined
+  hold = (path, res) => {
+    if (path.endsWith('/prompt')) response = res
+    else if (path === '/api/main-agent/sessions/default/cancel') {
+      res.end('{}')
+      response!.end(JSON.stringify({ text: '**部分回复**', interrupted: true }))
+    } else return false
+    return true
+  }
+  const ui = open()
+  await ui.see('在线')
+  await ui.key('start')
+  await ui.key('\r')
+  await vi.waitFor(() => expect(response).toBeDefined())
+  await ui.key('继续')
+  await ui.key('\x1b')
+  await ui.see('已中断')
+  expect(ui.frame()).toContain('继续█')
+  expect(ui.frame()?.match(/部分回复/g)).toHaveLength(1)
+})
+
+it('follows a queued turn until its persisted reply is ready', async () => {
+  let done = false
+  hold = (path, res) => {
+    if (path.endsWith('/prompt')) res.end(JSON.stringify({ status: 'queued', position: 1 }))
+    else if (path === '/api/main-agent/sessions/default?limit=50') {
+      const messages = [{ role: 'user', content_md: 'follow up' }]
+      if (done) messages.push({ role: 'assistant', content_md: '## 队列回复' })
+      res.end(JSON.stringify({ session: { attention_state: done ? 'done' : 'working' }, messages, queuedPrompts: [] }))
+    } else return false
+    return true
+  }
+  const ui = open()
+  await ui.see('在线')
+  await ui.key('follow up')
+  await ui.key('\r')
+  await vi.waitFor(() => expect(calls.some(c => c.path.includes('default?limit=50'))).toBe(true))
+  done = true
+  feed!.write('data: ' + JSON.stringify({ seq: 1, created_at: Date.now(), task_id: null, run_id: null,
+    event_type: 'chat_session_attention_changed', payload_json: JSON.stringify({ sessionId: 'default', attention_state: 'done' }) }) + '\n\n')
+  await ui.see('队列回复')
+  expect(ui.frame()).not.toMatch(/## 队列回复|已排队|正在处理/)
+  expect(ui.frame()?.match(/follow up/g)).toHaveLength(1)
+})
+
+it('renders streamed Markdown, tool progress and the final reply once for the active session', async () => {
+  let response: ServerResponse | undefined
+  hold = (path, res) => {
+    if (!path.endsWith('/prompt')) return false
+    response = res
+    return true
+  }
+  const ui = open()
+  await ui.see('在线')
+  await ui.key('explain')
+  await ui.key('\r')
+  await vi.waitFor(() => expect(response).toBeDefined())
+  let seq = 0
+  function emit(type: string, payload: object) {
+    const row = { seq: ++seq, created_at: Date.now(), task_id: null, run_id: null, event_type: 'chat_session_' + type,
+      payload_json: JSON.stringify({ sessionId: 'default', ...payload }) }
+    feed!.write('data: ' + JSON.stringify(row) + '\n\n')
+  }
+  emit('message_chunk', { sessionId: 'other', text: 'unrelated' })
+  emit('thought_chunk', { sessionId: 'other', update: { content: { type: 'text', text: 'unrelated' } } })
+  emit('thought_chunk', { update: { content: { type: 'text', text: '检查' } } })
+  emit('thought_chunk', { update: { content: { type: 'text', text: '现有实现' } } })
+  await ui.see('检查现有实现')
+  expect(ui.frame()).toContain('思考中')
+  expect(ui.frame()).toMatch(/› explain *\n\n. 思考中/)
+  expect(ui.frame()).not.toContain('unrelated')
+  emit('tool_call', { update: { title: '检查工作树' } })
+  await ui.see('检查工作树')
+  await ui.key('接着问')
+  emit('message_chunk', { text: '## 概览\n- **关键' })
+  await ui.see('关键▍')
+  expect(ui.frame()).toMatch(/› explain *\n\n• 概览/)
+  expect(ui.frame()).not.toContain('**关键')
+  emit('message_chunk', { text: '点** 与 `命令`' })
+  await ui.see('关键点 与 命令')
+  expect(ui.frame()).toContain('正在输出')
+  expect(ui.frame()).toContain('命令▍')
+  expect(ui.frame()).toContain('接着问█')
+  expect(ui.frame()).not.toMatch(/unrelated|检查现有实现|## 概览|\*\*关键点/)
+  response!.end(JSON.stringify({ text: '## 概览\n- **关键点** 与 `命令`\n```ts\nconst a = "**literal**"\n```\n[文档](https://example.org)' }))
+  await ui.see('https://example.org')
+  expect(ui.frame()).toContain('const a = "**literal**"')
+  expect(ui.frame()?.match(/关键点/g)).toHaveLength(1)
+  expect(ui.frame()).not.toMatch(/正在输出|思考中|▍/)
+})
+
+it('reveals a single large reply progressively and lets the next prompt skip the animation', async () => {
+  const answer = '开始🧑‍💻' + '逐步输出'.repeat(9) + '最后一句'
+  hold = (path, res) => {
+    if (!path.endsWith('/prompt')) return false
+    res.end(JSON.stringify({ text: answer }))
+    return true
+  }
+  const ui = open()
+  await ui.see('在线')
+  await ui.key('讲解')
+  await ui.key('\r')
+  await ui.see('开始🧑‍💻')
+  expect(ui.frames.some(frame => frame.includes('开始🧑‍💻') && frame.includes('▍') && !frame.includes('最后一句'))).toBe(true)
+  await ui.key('下一题')
+  await ui.key('\r')
+  await ui.see('最后一句')
+  await vi.waitFor(() => expect(ui.frame()?.match(/最后一句/g)).toHaveLength(2))
+  expect(ui.frame()).toMatch(/最后一句\n\n *› 下一题 *\n\n• 开始/)
+  expect(ui.frame()).not.toContain('▍')
+})
+
+it('edits multiline prompts, navigates history, restores the draft and completes slash commands', async () => {
+  const ui = open()
+  await ui.see('在线')
+  await ui.key('开始结束')
+  await ui.key('\x1b[D')
+  await ui.key('\x1b[D')
+  await ui.key('🧑‍💻')
+  await ui.key('\x7f')
+  await ui.key('\n')
+  await ui.key('中间')
+  await ui.key('\r')
+  await ui.see('agent reply')
+  expect(ui.frame()).toMatch(/› 开始 *\n +中间结束 *\n\n• agent reply/)
+  expect(calls.find(c => c.path.endsWith('/prompt'))?.body).toEqual({ text: '开始\n中间结束' })
+  await ui.key('草稿')
+  await ui.key('\x1b[A')
+  await ui.see('中间结束█')
+  await ui.key('\x1b[B')
+  await ui.see('草稿█')
+  await ui.key('\x15')
+  await ui.key('/he')
+  await ui.see('/help')
+  await ui.key('\t')
+  await ui.see('/help█')
+  await ui.key('\r')
+  await ui.see('快捷键帮助')
+  expect(calls.filter(c => c.path.endsWith('/prompt'))).toHaveLength(1)
+})
+
+it('keeps the latest 50 messages when a daemon returns the entire session', async () => {
+  const messages = Array.from({ length: 51 }, (_, i) => ({ role: 'assistant', content_md: '消息 #' + i }))
+  hold = (path, res) => {
+    if (path !== '/api/main-agent/sessions/older?limit=50' && !path.endsWith('/older/read')) return false
+    res.end(JSON.stringify({ session: { attention_state: 'done' }, queuedPrompts: [], messages }))
+    return true
+  }
+  const ui = open()
+  await ui.see('在线')
+  await ui.key('/use older')
+  await ui.key('\r')
+  await ui.see('消息 #50')
+  for (let i = 0; i < 8; i++) await ui.key('\x1b[5~')
+  expect(ui.frame()).toContain('消息 #1\n')
+  expect(ui.frame()).not.toContain('消息 #0')
+})
+
+it('restores formatted history on /use and pages wrapped long lines without truncating the tail', async () => {
+  hold = (path, res) => {
+    if (!path.startsWith('/api/main-agent/sessions/one')) return false
+    res.end(JSON.stringify({ session: { attention_state: 'done' }, queuedPrompts: [],
+      messages: [{ role: 'assistant', content_md: '## 开头\n' + '长'.repeat(1500) + '\n> **结尾**' }] }))
+    return true
+  }
+  const ui = open()
+  await ui.see('在线')
+  await ui.key('/use one')
+  await ui.key('\r')
+  await ui.see('结尾')
+  expect(ui.frame()).not.toMatch(/开头|\*\*结尾/)
+  for (let i = 0; i < 6; i++) await ui.key('\x1b[5~')
+  await ui.see('开头')
+  expect(ui.frame()).not.toContain('## 开头')
+})
+
 it('preserves drafts across navigation and sends literal shortcuts and edited text', async () => {
   const ui = open()
   await ui.see('待审批: 2')
@@ -339,8 +528,8 @@ it('renders local changes during SSE refreshes and cancels Git on task switch an
     const visible = ui.frames.findIndex(frame => frame.includes('live-change.txt'))
     const before = details()
     await vi.waitFor(() => expect(details()).toBeGreaterThan(before + 1))
+    await vi.waitFor(() => expect(pids()).toHaveLength(2))
     expect(ui.frames.slice(visible).every(frame => frame.includes('live-change.txt'))).toBe(true)
-    expect(pids()).toHaveLength(2)
     const inFlight = pids()[1]!
     await ui.key('j')
     await vi.waitFor(() => expect(pids()).toHaveLength(3))
