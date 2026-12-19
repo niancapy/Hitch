@@ -118,7 +118,8 @@ async function smokeTest() {
   try {
     assert.equal(started.status, 'started')
     assert.equal(service('ensure').pid, started.pid)
-    assert.deepEqual(JSON.parse(invoke(join(root, 'cli/bin.js'), 'tasks', '--json')), [])
+    for (const command of ['tasks', 'board', 'bots'])
+      assert.deepEqual(JSON.parse(invoke(join(root, 'cli/bin.js'), command, '--json')), [])
     const page = await fetch('http://127.0.0.1:' + port, { signal: AbortSignal.timeout(5000) })
     assert.match(await page.text(), /<title>Hitch 工作台<\/title>/)
     console.log('Packaged service, CLI and Web startup passed')

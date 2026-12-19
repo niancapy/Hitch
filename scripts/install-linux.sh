@@ -32,6 +32,7 @@ stage=$(mktemp -d "$root/.install-XXXXXXXX")
 web="$root/server/apps/web/dist"
 new_links=
 installed_cli=false
+installed_server=false
 repaired_web=false
 cleanup() {
   if [ "$?" -ne 0 ]; then
@@ -40,6 +41,8 @@ cleanup() {
     for name in $new_links; do rm -f -- "$bin/$name"; done
     if "$repaired_web"; then mv -T "$web" "$stage/web"; fi
     if [ -d "$stage/previous-web" ]; then mv -T "$stage/previous-web" "$web"; fi
+    if "$installed_server"; then mv -T "$root/server" "$stage/server"; fi
+    if [ -d "$stage/previous-server" ]; then mv -T "$stage/previous-server" "$root/server"; fi
   fi
   rm -rf -- "$stage"
 }
@@ -63,6 +66,9 @@ if [ -d "$root/server" ]; then
     echo "Incomplete Hitch service in $root/server" >&2
     exit 1
   fi
+fi
+action=ensure
+if [ -d "$stage/cli" ] && [ -d "$root/server" ]; then
   if [ ! -s "$web/index.html" ]; then
     if [ ! -s "$payload/server/apps/web/dist/index.html" ]; then
       echo "Missing Web entry in installation package" >&2
@@ -75,15 +81,36 @@ if [ -d "$root/server" ]; then
     mv -T "$stage/web" "$web"
     repaired_web=true
   fi
-  "$root/server/hitch-server" ensure 9>&-
 else
   cp -R "$payload/server" "$stage/server"
   chmod 700 "$stage/server/node" "$stage/server/hitch-server"
-  mv "$stage/server" "$root/server"
-  if ! "$root/server/hitch-server" ensure 9>&-; then
-    mv "$root/server" "$stage/server"
-    exit 1
+  if [ ! -d "$stage/cli" ]; then
+    if [ ! -s "$stage/server/apps/web/dist/index.html" ] || [ ! -s "$stage/server/packages/daemon/dist/cli.js" ]; then
+      echo "Missing Web or daemon entry in installation package" >&2
+      exit 1
+    fi
+    state=$("$stage/server/node" "$stage/server/service.js" check-upgrade --json 9>&-)
+    case "$state" in
+      '{"status":"stopped"}') ;;
+      *'"localPid":null'*)
+        echo "External Hitch service is running. Stop it with its original service manager before upgrading." >&2
+        exit 1 ;;
+      *'"status":"ok"'*) echo "Hitch is running. Run hitch-server stop before upgrading." >&2; exit 1 ;;
+      *) echo "Unexpected Hitch upgrade status" >&2; exit 1 ;;
+    esac
+    # Refuse to reuse a daemon that starts between the check and the directory swap.
+    action=start
   fi
+  if [ -d "$root/server" ]; then
+    if [ -L "$root/server" ]; then echo "Cannot replace linked server directory: $root/server" >&2; exit 1; fi
+    # New binaries win, but keep local additions and only fill missing vault assets.
+    mv -T "$stage/server/vault" "$stage/starter"
+    cp -an "$root/server/." "$stage/server/"
+    if [ ! -L "$stage/server/vault" ]; then cp -RnT "$stage/starter" "$stage/server/vault"; fi
+    mv -T "$root/server" "$stage/previous-server"
+  fi
+  mv -T "$stage/server" "$root/server"
+  installed_server=true
 fi
 link_command server/hitch-server
 if [ -d "$stage/cli" ]; then
@@ -92,5 +119,6 @@ if [ -d "$stage/cli" ]; then
   installed_cli=true
   link_command cli/hitch
 fi
+"$root/server/hitch-server" "$action" 9>&-
 echo "Hitch server: $bin/hitch-server"
 if "$installed_cli"; then echo "Hitch CLI: $bin/hitch"; fi

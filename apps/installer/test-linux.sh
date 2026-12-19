@@ -28,6 +28,10 @@ test ! -e "$root/bin/hitch"
 test -s "$data/runtime/daemon.pid"
 cp "$data/runtime/daemon.pid" "$work/original.pid"
 echo 'personal' > "$data/vault/user-note"
+echo 'if (process.argv[2] === "check-upgrade") process.exit(73)' >> "$root/server/service.js"
+cp "$root/server/service.js" "$work/previous.js"
+echo 'custom registry' > "$root/server/vault/mcps.yaml"
+ln -s "$data/vault/user-note" "$root/server/vault/user-link"
 web="$root/server/apps/web/dist"
 mv "$web" "$work/original-web"
 mkdir "$web"
@@ -75,7 +79,48 @@ for state in absent present; do
 done
 run sh "$work/cli/install.sh" --dir "$root"
 test "$(cat "$web/index.html")" = 'existing web'
+cmp "$work/previous.js" "$root/server/service.js"
 test "$(run "$root/bin/hitch" tasks --json)" = '[]'
+
+# Only the incoming helper supports the upgrade check. Both owners must stop their own daemon.
+if run sh "$work/server/install.sh" --dir "$root" > "$work/running" 2>&1; then exit 1; fi
+grep -q 'hitch-server stop' "$work/running"
+for target in "$root" "$work/other install"; do
+  if run env HITCH_DATA_DIR="$work/external" sh "$work/server/install.sh" --dir "$target" > "$work/running" 2>&1; then exit 1; fi
+  grep -q 'original service manager' "$work/running"
+done
+test ! -e "$work/other install/server"
+run env HITCH_DATA_DIR="$work/external" sh "$work/cli/install.sh" --dir "$root"
+test ! -e "$work/external/runtime/daemon.pid"
+cmp "$work/original.pid" "$data/runtime/daemon.pid"
+cmp "$work/previous.js" "$root/server/service.js"
+run "$root/bin/hitch-server" stop
+
+# A failed upgrade must put back the old server, Web files and command links.
+cp "$work/server/server/hitch-server" "$work/launcher"
+printf '#!/bin/sh\nexit 72\n' > "$work/server/server/hitch-server"
+status=0
+run sh "$work/server/install.sh" --dir "$root" || status=$?
+test "$status" = 72
+cmp "$work/previous.js" "$root/server/service.js"
+cmp "$work/launcher" "$root/server/hitch-server"
+test "$(cat "$web/index.html")" = 'existing web'
+test "$(readlink "$root/bin/hitch-server")" = "$root/server/hitch-server"
+test ! -e "$data/runtime/daemon.pid"
+
+cp "$work/launcher" "$work/server/server/hitch-server"
+run sh "$work/server/install.sh" --dir "$root"
+cmp "$work/server/server/service.js" "$root/server/service.js"
+cmp "$work/server/server/apps/web/dist/index.html" "$web/index.html"
+test "$(cat "$web/custom")" = 'keep'
+test "$(cat "$root/server/vault/mcps.yaml")" = 'custom registry'
+test "$(readlink "$root/server/vault/user-link")" = "$data/vault/user-note"
+test "$(cat "$data/vault/user-note")" = 'personal'
+test "$(readlink "$root/bin/hitch")" = "$root/cli/hitch"
+test -s "$data/runtime/daemon.pid"
+test "$(run "$root/bin/hitch" tasks --json)" = '[]'
+test "$(run "$root/bin/hitch" board --json)" = '[]'
+test "$(run "$root/bin/hitch" bots --json)" = '[]'
 run "$root/bin/hitch-server" stop
 
 root="$work/clean CLI"
