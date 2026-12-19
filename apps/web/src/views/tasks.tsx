@@ -1,8 +1,9 @@
-import { useState } from 'react'
-import type { Task, Run, Artifact, EventRecord } from '@hitch/shared'
-import { Plus, Activity } from 'lucide-react'
-import { Client } from '../lib/client'
+import { useEffect, useState } from 'react'
+import { BoardDataSchema, type BoardCard, type Task, type Run, type Artifact, type EventRecord } from '@hitch/shared'
+import { Plus, Activity, Columns3, List, Search, Folder } from 'lucide-react'
+import { Client, HttpError } from '../lib/client'
 import { useResource } from '../lib/resource'
+import { connectionError } from '../lib/runtimes'
 import { label, taskLabels } from '../lib/format'
 import { Input } from '../components/ui/input'
 import { Textarea } from '../components/ui/textarea'
@@ -14,16 +15,25 @@ import { Sheet, SheetContent, SheetTitle } from '../components/ui/sheet'
 import { Tabs, TabsList, TabsContent, TabsTrigger } from '../components/ui/tabs'
 import { Diff } from '../components/diff'
 import { ProjectDirectory } from '../components/project-directory'
+import { BotManager, NewCard } from './bots'
+import { BoardColumns, BoardEntry, CardDetail, boardLabels, boardRows, type Move } from './board'
 
 export type Detail = { task: Task; runs: Run[]; artifacts: Artifact[]; timeline?: EventRecord[] }
 
-function TaskTimeline({ task, runs, artifacts, timeline = [] }: Detail) {
+function taskLabel(status: string, linked: boolean) {
+  return linked && status === 'completed' ? '施工完成' : label(status)
+}
+
+function TaskTimeline({ task, runs, artifacts, timeline = [], linked }: Detail & { linked: boolean }) {
   const entries = [{ at: task.created_at, text: '创建任务' }]
   for (const event of timeline) {
     const data = JSON.parse(event.payload_json)
     let text: string
     switch (event.event_type) {
-      case 'stage_transition': text = `${data.from} → ${label(data.to)}`; break
+      case 'board_changed':
+        text = ['卡片 ' + data.card_id, boardLabels[data.status as BoardCard['status']], data.note].filter(Boolean).join(' · ')
+        break
+      case 'stage_transition': text = `${data.from} → ${taskLabel(data.to, linked)}`; break
       case 'approval_requested': text = '请求审批 · ' + label(data.source); break
       case 'approval_decided': text = [label(data.status), data.decision_note].filter(Boolean).join(' · '); break
       case 'dispatch_error': text = '调度失败 · ' + data; break
@@ -45,7 +55,9 @@ function TaskTimeline({ task, runs, artifacts, timeline = [] }: Detail) {
 }
 type Template = { id: string; name: string }
 
-export function QuickRun({ client, roles, created }: { client: Client; roles?: Template[]; created: (id: string) => void }) {
+export function QuickRun({ client, roles, created, secondary }: {
+  client: Client; roles?: Template[]; created: (id: string) => void; secondary?: boolean
+}) {
   const [open, setOpen] = useState(false),
     [kind, setKind] = useState('playbooks'),
     [id, setId] = useState('')
@@ -87,6 +99,7 @@ export function QuickRun({ client, roles, created }: { client: Client; roles?: T
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <Button
+        variant={secondary ? 'outline' : 'default'}
         onClick={() => {
           setError('')
           setOpen(true)
@@ -154,13 +167,14 @@ type TaskActions = {
   openApprovals?: (id: string) => void
 }
 
-export function TaskDetail({ data, logs, openApprovals }: TaskActions & { data: Detail }) {
+export function TaskDetail({ data, logs, openApprovals, card }: TaskActions & { data: Detail; card?: BoardCard }) {
   const [copyStatus, setCopyStatus] = useState('')
   const { task, runs, artifacts } = data
+  const linked = !!card || !!data.timeline?.some(event => event.event_type === 'board_changed')
   return (
     <div className="stack">
-      <Badge tone={task.status}>{label(task.status)}</Badge>
-      <h2>{task.title}</h2>
+      <Badge tone={task.status}>{taskLabel(task.status, linked)}</Badge>
+      <h2>{card?.title === task.title ? '关联任务' : task.title}</h2>
       <div className="row">
         <code>{task.id}</code>
         <Button
@@ -180,7 +194,7 @@ export function TaskDetail({ data, logs, openApprovals }: TaskActions & { data: 
       </div>
       <dl>
         {Object.entries({
-          当前阶段: label(task.current_stage),
+          当前阶段: taskLabel(task.current_stage, linked),
           项目: task.repo_path,
           Playbook: task.playbook_id,
           Role: task.assigned_role_id,
@@ -196,7 +210,7 @@ export function TaskDetail({ data, logs, openApprovals }: TaskActions & { data: 
           </div>
         ))}
       </dl>
-      <p className="whitespace-pre-wrap">{task.goal_md}</p>
+      {card?.goal_md !== task.goal_md && <p className="whitespace-pre-wrap">{task.goal_md}</p>}
       {task.status === 'awaiting_approval' && openApprovals && (
         <Button onClick={() => openApprovals(task.id)}>去审批</Button>
       )}
@@ -210,7 +224,7 @@ export function TaskDetail({ data, logs, openApprovals }: TaskActions & { data: 
           <TabsTrigger value="artifacts">产物 · {artifacts.length}</TabsTrigger>
           <TabsTrigger value="timeline">时间线</TabsTrigger>
         </TabsList>
-        <TabsContent value="timeline"><TaskTimeline {...data} /></TabsContent>
+        <TabsContent value="timeline"><TaskTimeline {...data} linked={linked} /></TabsContent>
         <TabsContent value="runs">
           {!runs.length && <small>暂无运行记录</small>}
           {runs.map((r) => (
@@ -251,100 +265,170 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
   revision?: number
   changed?: () => void
 }) {
-  const [localRevision, refresh] = useState(0),
-    [id, select] = useState(initial),
-    [mobile, setMobile] = useState(Boolean(initial) && window.innerWidth < 1024)
-  const [query, search] = useState(''),
-    [status, filter] = useState('')
+  const [localRevision, refresh] = useState(0)
+  const [listMode, setListMode] = useState(false)
+  const [mobile, setMobile] = useState(window.innerWidth < 1024)
+  useEffect(() => {
+    const resize = () => setMobile(window.innerWidth < 1024)
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [])
+  const [target, select] = useState({ task: initial, card: '' })
+  const [query, search] = useState('')
+  const [status, filter] = useState('')
+  const [project, setProject] = useState('')
+  const [latest, update] = useState<BoardCard>()
+  const [busy, setBusy] = useState(false)
+  const [failure, fail] = useState('')
   const version = localRevision + revision
+  const board = useResource(client, '/api/board', version, BoardDataSchema.parse, true)
   const list = useResource<Task[]>(client, '/api/tasks', version, undefined, true)
-  const detail = useResource<Detail>(client, id ? '/api/tasks/' + encodeURIComponent(id) : null, version, undefined, true)
-  const rows = list.data?.filter(
-    (t) =>
-      (!status || status === t.status) &&
-      [t.id, t.title, t.current_stage, t.assigned_role_id, t.playbook_id]
-        .join(' ')
-        .toLowerCase()
-        .includes(query.trim().toLowerCase()),
-  )
-  function choose(value: string) {
-    select(value)
-    setMobile(window.innerWidth < 1024)
+  const data = board.httpStatus === 404 ? undefined : board.data
+  const columns = !!data && !listMode
+  const cards = data?.cards ?? []
+  // Keep a mutation response visible until the next board snapshot catches up.
+  const merged = data && latest && !cards.some(card => card.id === latest.id && card.version >= latest.version)
+    ? { ...data, cards: [latest, ...cards.filter(card => card.id !== latest.id)] } : data
+  const card = merged?.cards.find(item => target.card ? item.id === target.card : item.task_id === target.task)
+  const taskId = card?.task_id ?? target.task
+  const detail = useResource<Detail>(client, taskId ? '/api/tasks/' + encodeURIComponent(taskId) : null, version, undefined, true)
+  const all = boardRows(list.data ?? [], merged)
+  const selected = card ?? list.data?.find(task => task.id === taskId)
+  const projects = new Set(data?.bots.flatMap(bot => bot.projects))
+  for (const { item } of all) if (item.repo_path) projects.add(item.repo_path)
+  const needle = query.trim().toLowerCase()
+  const matches = all.filter(({ item, bot, task }) =>
+    (!project || item.repo_path === project) &&
+    [item.title, item.id, item.repo_path, bot?.name, task?.id, task?.title, task?.current_stage,
+      task?.assigned_role_id, task?.playbook_id].join(' ').toLowerCase().includes(needle))
+  const rows = matches.filter(({ item }) => !status || item.status === status)
+  const filters = Object.entries(data ? { ...taskLabels, ...boardLabels } : taskLabels)
+    .filter(([key]) => !data || key === status || all.some(({ item }) => item.status === key))
+  const counts = data ? matches : all
+  const sheet = (columns || mobile) && !!(target.task || target.card)
+
+  function reload() {
+    refresh(n => n + 1)
+    changed?.()
   }
-  const content = (
-    <>
-      <Alert>{detail.error}</Alert>
-      {detail.data ? (
-        <TaskDetail data={detail.data} logs={logs} openApprovals={openApprovals} />
-      ) : (
-        <small>{id ? '正在读取任务…' : '选择任务查看详情'}</small>
-      )}
-    </>
-  )
+  function choose(item: BoardCard | Task) {
+    fail('')
+    select('task_id' in item ? { card: item.id, task: '' } : { card: '', task: item.id })
+  }
+  function resetFilters() {
+    filter('')
+    search('')
+    setProject('')
+  }
+  async function move(item: BoardCard, change: Move) {
+    if (busy) return
+    if (item.task_id && target.task === item.task_id) select({ task: '', card: item.id })
+    setBusy(true)
+    fail('')
+    try {
+      update(await client.request<BoardCard>('/api/board/cards/' + encodeURIComponent(item.id),
+        { version: item.version, ...change }))
+      reload()
+    } catch (cause) {
+      if (cause instanceof HttpError && cause.status === 409) {
+        fail('卡片已变更，请核对最新状态后重试。')
+        reload()
+      } else fail(connectionError(cause, client))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const content = <div className="stack board-detail">
+    {card && data && <CardDetail key={card.id + card.status} card={card} data={data} busy={busy} move={change => move(card, change)} />}
+    <Alert>{failure}</Alert>
+    <Alert>{detail.error}</Alert>
+    {taskId && (detail.data?.task.id === taskId ?
+      <TaskDetail key={taskId} data={detail.data} logs={logs} openApprovals={openApprovals} card={card} /> :
+      !detail.error && <small>正在读取任务…</small>)}
+    {!taskId && !card && <small>选择任务查看详情</small>}
+  </div>
+  const quick = <QuickRun client={client} roles={roles} secondary={!!data} created={task => {
+    resetFilters()
+    fail('')
+    select({ task, card: '' })
+    reload()
+  }} />
+  const searchBox = <Input aria-label="检索任务" type="search" className={data ? 'pl-8 max-lg:h-11' : undefined}
+    placeholder={data ? '搜索任务、项目或 Bot…' : '搜索标题、ID 或阶段…'}
+    value={query} onChange={event => search(event.target.value)} />
+  if (!board.data && !board.error) return <p role="status" className="p-6 muted">正在加载任务…</p>
   return (
-    <div className="split">
-      <section className="queue">
-        <div className="row">
-          <h2>小队任务</h2>
-          <QuickRun
-            client={client}
-            roles={roles}
-            created={(v) => {
-              refresh((n) => n + 1)
-              choose(v)
-              filter('')
-              search('')
-              changed?.()
-            }}
-          />
+    <div className="task-board">
+      {data && <div className="board-toolbar">
+        <div className="board-switch" role="group" aria-label="任务视图">
+          <button aria-pressed={columns} onClick={() => { setListMode(false); filter('') }}><Columns3 />看板</button>
+          <button aria-pressed={listMode} onClick={() => setListMode(true)}><List />列表</button>
         </div>
-        <Input
-          aria-label="检索任务"
-          placeholder="搜索标题、ID 或阶段…"
-          value={query}
-          onChange={(e) => search(e.target.value)}
-        />
-        <div className="filters">
-          {['', ...Object.keys(taskLabels)].map((s) => (
-            <button key={s} aria-pressed={s === status} onClick={() => filter(s)}>
-              {s ? label(s) : '全部'} {list.data?.filter((t) => !s || s === t.status).length ?? 0}
-            </button>
-          ))}
+        <div className="board-project">
+          <Folder />
+          <select aria-label="筛选项目" value={project} onChange={event => setProject(event.target.value)}>
+            <option value="">全部项目</option>
+            {[...projects].sort().map(path => <option key={path}>{path}</option>)}
+          </select>
         </div>
-        <Alert>{list.error}</Alert>
-        {rows?.map((t) => (
-          <button key={t.id} className="item" aria-pressed={id === t.id} onClick={() => choose(t.id)}>
-            <b>{t.title}</b>
-            <span>
-              <Badge tone={t.status}>{label(t.status)}</Badge>
-              {t.current_stage !== t.status && <code className="ml-2">{t.current_stage}</code>}
-            </span>
-          </button>
-        ))}
-        {list.data?.length === 0 && <p>暂无任务，点击「发起任务」创建。</p>}
-        {!!list.data?.length && rows?.length === 0 && (
-          <p>
-            暂无匹配任务{' '}
-            <button
-              onClick={() => {
-                filter('')
-                search('')
-              }}
-            >
-              重置筛选
-            </button>
-          </p>
-        )}
-        {!list.data && !list.error && <small>正在加载任务…</small>}
-      </section>
-      <section className="detail desktop">{!mobile && content}</section>
-      <Sheet open={mobile} onOpenChange={setMobile}>
-        {mobile && (
-          <SheetContent>
-            <SheetTitle>任务详情</SheetTitle>
-            {content}
-          </SheetContent>
-        )}
+        <div className="board-search"><Search />{searchBox}</div>
+        <div className="board-actions max-sm:[&>button]:px-2 max-sm:[&>button]:gap-1">
+          <BotManager client={client} data={data} changed={reload} />
+          {quick}
+          <NewCard client={client} data={data} project={project} created={item => {
+            resetFilters()
+            update(item)
+            choose(item)
+            reload()
+          }} />
+        </div>
+      </div>}
+      {board.httpStatus !== 404 && <Alert>{board.error}</Alert>}
+      <Alert>{list.error}</Alert>
+      {!sheet && columns && <Alert>{failure}</Alert>}
+      {columns ? <>
+        {!matches.length && (query || project) && <div className="row px-5">
+          暂无匹配任务 <Button variant="ghost" onClick={resetFilters}>重置筛选</Button>
+        </div>}
+        <BoardColumns rows={matches} selected={selected} choose={choose} move={move} busy={busy} />
+      </> : <div className="split">
+        <section className="queue">
+          {!data && <>
+            <div className="row"><h2>小队任务</h2>{quick}</div>
+            {searchBox}
+          </>}
+          <div className="filters">
+            <button aria-pressed={!status} onClick={() => filter('')}>全部 {counts.length}</button>
+            {filters.map(([key, name]) => (
+              <button key={key} aria-pressed={key === status} onClick={() => filter(key)}>
+                {name} {counts.filter(({ item }) => item.status === key).length}
+              </button>
+            ))}
+          </div>
+          {rows.map(row => data ?
+            <BoardEntry key={row.item.id} row={row} selected={selected} choose={choose} /> :
+            <button key={row.item.id} id={'board-item-' + row.item.id} className="item"
+              aria-pressed={taskId === row.item.id} onClick={() => choose(row.item)}>
+              <b>{row.item.title}</b>
+              <span>
+                <Badge tone={row.item.status}>{label(row.item.status)}</Badge>
+                {row.task?.current_stage !== row.item.status && <code className="ml-2">{row.task?.current_stage}</code>}
+              </span>
+            </button>)}
+          {list.data && !all.length && <p>暂无任务，点击「发起任务」创建。</p>}
+          {!!all.length && !rows.length && <p>暂无匹配任务 <button onClick={resetFilters}>重置筛选</button></p>}
+          {!list.data && !list.error && <small>正在加载任务…</small>}
+        </section>
+        <section className="detail desktop">{!sheet && content}</section>
+      </div>}
+      <Sheet open={sheet} onOpenChange={open => { if (!open) { select({ task: '', card: '' }); fail('') } }}>
+        {sheet && <SheetContent className="board-drawer lg:max-w-xl" onCloseAutoFocus={event => {
+          event.preventDefault()
+          document.getElementById('board-item-' + (card?.id ?? taskId))?.focus()
+        }}>
+          <SheetTitle>{card ? '卡片详情' : '任务详情'}</SheetTitle>
+          {content}
+        </SheetContent>}
       </Sheet>
     </div>
   )

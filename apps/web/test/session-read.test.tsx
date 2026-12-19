@@ -49,6 +49,17 @@ function workspace() {
   return { props, rows, reads, stream, detail, get feed() { return feed } }
 }
 
+it('refreshes the board for work claimed and reviewed by another client', async () => {
+  const ws = workspace()
+  render(<Studio {...ws.props} />)
+  await screen.findByText('Alpha')
+  for (const event of ['bot_changed', 'board_changed', 'task_started', 'board_changed']) {
+    await act(async () => ws.feed.enqueue(new TextEncoder().encode(`event: ${event}\ndata: {}\n\n`)))
+  }
+  expect(ws.props.tasksChanged).toHaveBeenCalledTimes(4)
+  expect(ws.stream).toHaveBeenCalledTimes(1)
+})
+
 it('keeps a failed detail unread until retry succeeds and the page is visible', async () => {
   const { props, detail, reads } = workspace()
   detail.mockResolvedValueOnce(new Response('历史加载失败', { status: 500 }))

@@ -32,7 +32,7 @@ function useSessionStream(client: Client, changed: (key?: string, message?: stri
       try {
         for await (const event of client.events('', 'live', ctrl.signal, undefined, connected)) {
           if (ctrl.signal.aborted) return
-          if (/^(stage_transition|dispatch_error|remote_completed|remote_queued|remote_claimed|approval_)/.test(event.event)) tasks.current?.()
+          if (/^(board_changed|bot_changed|task_started|stage_transition|dispatch_error|remote_completed|remote_queued|remote_claimed|approval_)/.test(event.event)) tasks.current?.()
           if (!/^(chat_session_|approval_)/.test(event.event)) continue
           const payload = JSON.parse(JSON.parse(event.data).payload_json)
           const key = payload.sessionId
