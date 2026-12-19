@@ -19,6 +19,14 @@ Open `http://127.0.0.1:7421`, or run `hitch` in an interactive terminal for the 
 
 For production, stop the dev daemon with `hitch daemon stop`, export `HITCH_MODE=prod` and start it again. Open `http://127.0.0.1:7420`. The daemon serves `apps/web/dist` and the API on the same port. If you configure `HITCH_AUTH_TOKEN`, supply the matching bearer token in Web connection settings and to clients. Export settings in the process environment before launch. [Configuration template](./.env.example)
 
+## Windows desktop
+
+On Windows x64, extract the entire `Hitch-win-x64.zip` archive to a writable folder. Keep `resources` alongside `Hitch.exe` and double-click the executable. The app requires Microsoft Edge WebView2 Runtime. Use the top-right engine menu to configure a model or local ACP tool. For coding tasks, install Git and browse to a local Git project. Playbooks with a verification step also require `pnpm verify` to work in that project.
+
+Hitch connects to `127.0.0.1:7421` by default (`7420` in production, configurable with `HITCH_PORT`). If the service is offline, Hitch starts the bundled daemon with data under `%LOCALAPPDATA%\Hitch\runtime` by default. The daemon keeps running when you close the window. To stop the bundled service, run `.\node.exe apps/cli/dist/bin.js daemon stop` in PowerShell from the extracted `resources` folder.
+
+Building from source also requires the .NET 10 SDK. After installing workspace dependencies, run `pnpm desktop:build` from the repository root to produce `dist/Hitch-win-x64.zip`. Run `pnpm desktop` to open the app.
+
 ## Terminal chat
 
 Run `hitch tui` with the daemon running. Your prompts appear on a shaded line. Replies stream as Markdown, with tool activity and a short preview of thought updates when the agent supplies them. You can draft the next message while a reply is streaming.

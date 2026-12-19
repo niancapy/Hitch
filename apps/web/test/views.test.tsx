@@ -77,24 +77,31 @@ it.each(['Playbook', 'Role'])('filters locally and dispatches a %s task', async 
   let posts = 0
   mockDaemon((url, body) => {
     expect(url.search).toBe('')
+    if (url.pathname === '/api/playbooks') return Response.json([{ id: 'dev', name: '功能交付' }])
     if (url.pathname === '/api/tasks')
       return Response.json([task, { ...task, id: 'b', status: 'running', title: '另一个任务' }])
     if (url.pathname === '/api/tasks/t') return Response.json({ task, runs: [], artifacts: [], timeline: [
       { seq: 1, created_at: 2, event_type: 'stage_transition', payload_json: '{"from":"plan","to":"implement"}' },
     ] })
     expect(url.pathname).toBe('/api/' + (kind === 'Role' ? 'roles' : 'playbooks') + '/dev/run')
-    expect(body).toEqual({ title: '发布', goal_md: '测试', created_by: 'web' })
+    expect(body).toEqual({ title: '发布', goal_md: '测试', created_by: 'web', ...(kind === 'Role' && { cwd: '/work' }) })
     posts++
     return Response.json({ taskId: 't' }, { status: 202 })
   })
-  render(<Tasks client={client} logs={() => {}} />)
+  const changed = vi.fn()
+  render(<Tasks client={client} roles={[{ id: 'dev', name: '开发者' }]} logs={() => {}} changed={changed} />)
   await screen.findByText('发布版本')
   fireEvent.click(screen.getByRole('button', { name: /排队中 1/ }))
   expect(screen.queryByText('另一个任务')).toBeNull()
   fireEvent.change(screen.getByLabelText('检索任务'), { target: { value: 'absent' } })
   expect(screen.queryByText('发布版本')).toBeNull()
   fireEvent.click(screen.getByText('发起任务'))
-  if (kind === 'Role') fireEvent.mouseDown(screen.getByRole('tab', { name: 'Role' }), { button: 0 })
+  await screen.findByText('功能交付')
+  if (kind === 'Role') {
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Role' }), { button: 0 })
+    expect(screen.getByText('开发者')).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('项目目录'), { target: { value: ' /work ' } })
+  }
   for (const [name, value] of [
     [kind + ' ID', 'dev'],
     ['任务标题', '发布'],
@@ -106,6 +113,38 @@ it.each(['Playbook', 'Role'])('filters locally and dispatches a %s task', async 
   fireEvent.mouseDown(screen.getByRole('tab', { name: '时间线' }), { button: 0 })
   await screen.findByText('plan → implement')
   expect(posts).toBe(1)
+  expect(changed).toHaveBeenCalledOnce()
+})
+it('refreshes the filtered task list and selected detail and opens its pending approval', async () => {
+  let task = { id: 't', title: '部署预览', status: 'running', current_stage: 'plan', created_at: 1, updated_at: 1 }
+  mockDaemon(url => {
+    if (url.pathname === '/api/tasks') return Response.json([task, { ...task, id: 'other', title: '其他任务' }])
+    expect(url.pathname).toBe('/api/tasks/t')
+    return Response.json({ task, runs: [], artifacts: [] })
+  })
+  const props = { client, logs: vi.fn(), openApprovals: vi.fn() }
+  const view = render(<Tasks {...props} revision={0} />)
+  fireEvent.click(await screen.findByRole('button', { name: '执行中 2' }))
+  fireEvent.change(screen.getByLabelText('检索任务'), { target: { value: '部署' } })
+  fireEvent.click(screen.getByText('部署预览'))
+  await screen.findByRole('heading', { name: '部署预览' })
+  expect(screen.queryByText('去审批')).toBeNull()
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '时间线' }), { button: 0 })
+
+  task = { ...task, title: '部署服务', current_stage: 'review' }
+  view.rerender(<Tasks {...props} revision={1} />)
+  await screen.findByRole('heading', { name: '部署服务' })
+  expect(screen.getByRole('button', { name: /部署服务/, pressed: true })).toBeTruthy()
+  expect(screen.getByRole('button', { name: '执行中 2', pressed: true })).toBeTruthy()
+  expect(screen.queryByText('其他任务')).toBeNull()
+  expect(screen.getByText('创建任务')).toBeTruthy()
+
+  task = { ...task, status: 'awaiting_approval' }
+  view.rerender(<Tasks {...props} revision={2} />)
+  fireEvent.click(await screen.findByRole('button', { name: '去审批' }))
+  expect(props.openApprovals).toHaveBeenCalledWith('t')
+  expect(screen.getByRole('button', { name: '执行中 0', pressed: true })).toBeTruthy()
+  expect(screen.getByDisplayValue('部署')).toBeTruthy()
 })
 it('targets the selected task when opening an approval from the inbox', async () => {
   mockDaemon(url => url.pathname === '/api/approvals' ? Response.json(['other', 'target'].map(id => ({
@@ -113,6 +152,43 @@ it('targets the selected task when opening an approval from the inbox', async ()
   }))) : Response.json({ task: { title: 'Selected' }, artifacts: [], runs: [] }))
   render(<Approvals client={client} initialTask="target" changed={() => {}} />)
   await waitFor(() => expect(screen.getByRole('button', { name: /target gate/ }).getAttribute('aria-pressed')).toBe('true'))
+})
+it.each(['default', 'linked', 'mobile'])('keeps the %s approval and draft until resolved elsewhere', async mode => {
+  if (mode === 'mobile') vi.stubGlobal('innerWidth', 390)
+  const first = { id: 'a', task_id: 't', source: 'playbook_gate', created_at: 1, payload_json: '{}', action_summary: '发布' }
+  const other = { ...first, id: 'b', action_summary: '其他审批' }
+  let rows = mode === 'mobile' ? [other, first] : [first, other]
+  let title = '初始变更'
+  mockDaemon(url => {
+    if (url.pathname === '/api/approvals') return Response.json(rows)
+    expect(url.pathname).toBe('/api/tasks/t')
+    return Response.json({ artifacts: [{ id: 'diff', kind: 'diff_summary', title, content_md: '+line' }] })
+  })
+  const props = { client, changed: vi.fn(), initialTask: mode === 'linked' ? 't' : '' }
+  const view = render(<Approvals {...props} revision={0} />)
+  if (mode === 'mobile') fireEvent.click(await screen.findByRole('button', { name: /发布/ }))
+  await screen.findByText('初始变更')
+  fireEvent.click(screen.getByText('驳回'))
+  const note = screen.getByLabelText('修改意见')
+  fireEvent.change(note, { target: { value: '补充测试' } })
+
+  rows = [other, { ...first, action_summary: '发布服务' }]
+  title = '最新变更'
+  view.rerender(<Approvals {...props} revision={1} />)
+  await screen.findByRole('heading', { name: '发布服务' })
+  await screen.findByText('最新变更')
+  expect(screen.getByDisplayValue('补充测试')).toBe(note)
+
+  rows = [other]
+  view.rerender(<Approvals {...props} revision={2} />)
+  await screen.findByText(/已由其他人处理/)
+  expect(screen.queryByText('批准')).toBeNull()
+  expect(screen.queryByText('驳回')).toBeNull()
+  expect(screen.queryByLabelText('修改意见')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: /其他审批/, pressed: false }))
+  await screen.findByRole('heading', { name: '其他审批' })
+  expect(screen.queryByLabelText('修改意见')).toBeNull()
+  expect(props.changed).not.toHaveBeenCalled()
 })
 it.each(['approve', 'reject', 'conflict', 'missing'])(
   'refreshes the nullable-task approval after %s',
@@ -292,13 +368,14 @@ it('isolates chat history, drafts and pending replies across same-origin daemon 
   })
   let sent = 0
   const fetch = vi.fn((url: URL) => {
+    if (url.pathname.endsWith('/runtime')) return Response.json({ error: 'unknown route' }, { status: 404 })
     if (url.pathname === '/dev/api/main-agent/prompt')
       return ++sent === 1 ? Response.json({ text: '开发历史' }) : delayed
     return Response.json(url.pathname.endsWith('/health') ? health : [])
   })
   vi.stubGlobal('fetch', fetch)
   render(<App />)
-  const draft = screen.getByLabelText('消息')
+  const draft = await screen.findByLabelText('消息')
   fireEvent.change(draft, { target: { value: '第一条' } })
   fireEvent.click(screen.getByLabelText('发送'))
   await screen.findByText('开发历史')
@@ -311,12 +388,60 @@ it('isolates chat history, drafts and pending replies across same-origin daemon 
   fireEvent.click(screen.getByText('保存运行时'))
   await waitFor(() => expect(JSON.parse(localStorage.getItem('hitch.runtimes')!).profiles[1].url).toBe('/prod/'))
   fireEvent.click(screen.getByRole('button', { name: '对话' }))
-  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('')
+  expect((await screen.findByLabelText('消息') as HTMLTextAreaElement).value).toBe('')
   expect(screen.queryByText('开发历史')).toBeNull()
   fireEvent.change(screen.getByLabelText('消息'), { target: { value: '生产草稿' } })
   await act(async () => release(Response.json({ text: '延迟的开发回复' })))
   expect(screen.queryByText('延迟的开发回复')).toBeNull()
   expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('生产草稿')
+})
+
+it('waits for the runtime before accepting input and keeps the board synced through the workspace stream', async () => {
+  let resolve!: (value: Response) => void
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const startup = new Promise<Response>(done => { resolve = done })
+  const task = { id: 't', title: '跨端协作', status: 'running', current_stage: 'plan', created_at: 1, updated_at: 1 }
+  vi.stubGlobal('fetch', async (url: URL) => {
+    if (url.pathname.endsWith('/runtime')) return startup
+    if (url.pathname.endsWith('/stream')) return new Response(new ReadableStream({ start(c) { stream = c } }),
+      { headers: { 'Content-Type': 'text/event-stream' } })
+    if (url.pathname === '/api/tasks') return Response.json([task])
+    if (url.pathname === '/api/tasks/t') return Response.json({ task, runs: [], artifacts: [] })
+    return Response.json([])
+  })
+  render(<App />)
+  expect(screen.queryByLabelText('消息')).toBeNull()
+  resolve(Response.json({ available: false, running: false, runtime: null, roles: [], presets: [], providerApis: [] }))
+  await screen.findByLabelText('消息')
+  fireEvent.click(screen.getByLabelText('收起侧栏'))
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+  expect(document.activeElement).toBe(screen.getByLabelText('搜索会话'))
+  fireEvent.click(screen.getByText('任务看板'))
+  fireEvent.click(await screen.findByText('跨端协作'))
+  await screen.findByText('查看实时日志')
+  task.status = 'awaiting_approval'
+  stream.enqueue(new TextEncoder().encode('event: stage_transition\ndata: {}\n\n'))
+  fireEvent.click(await screen.findByText('去审批'))
+  await screen.findByText('该任务当前没有待审批事项。')
+  stream.close()
+})
+
+it('focuses session search after the mobile drawer opens', async () => {
+  vi.stubGlobal('innerWidth', 360)
+  mockDaemon(url => {
+    if (url.pathname.endsWith('/runtime')) return Response.json({
+      available: false, running: false, runtime: null, roles: [], presets: [], providerApis: [],
+    })
+    if (url.pathname.endsWith('/stream')) return new Response(new ReadableStream(), {
+      headers: { 'Content-Type': 'text/event-stream' },
+    })
+    return Response.json([])
+  })
+  render(<App />)
+  await screen.findByLabelText('消息')
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+  const drawer = await screen.findByRole('dialog', { name: '工作空间' })
+  await waitFor(() => expect(document.activeElement).toBe(within(drawer).getByLabelText('搜索会话')))
 })
 
 it('switches from the chat header and keeps Pi inputs on a conflict', async () => {

@@ -65,6 +65,7 @@ function Workspace({
   const [dark, setDark] = useState(document.documentElement.classList.contains('dark'))
   const [collapsed, collapse] = useState(false)
   const [drawer, setDrawer] = useState(false)
+  const [searchRequested, requestSearch] = useState(false)
   const [rail, setRail] = useState<HTMLDivElement | null>(null)
   const [heading, setHeading] = useState<HTMLDivElement | null>(null)
   const [fresh, start] = useState(0)
@@ -73,19 +74,36 @@ function Workspace({
   const probe = useResource<Task[]>(client, '/api/tasks', rev + taskRevision, undefined, true)
   const running = probe.data?.filter((t) => t.status === 'running').length
   const engine = useEngine(client, rev, () => refresh((v) => v + 1))
+  const tasksChanged = () => updateTasks(value => value + 1)
+  const openApprovals = (id: string) => navigate(2, id)
   function navigate(page: number, approvalId = '') { setApprovalTask(approvalId); setDrawer(false); go(page) }
   function newChat() { start(value => value + 1); navigate(0) }
   useEffect(() => {
     function shortcuts(event: KeyboardEvent) {
-      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'o' && !document.querySelector('[role="dialog"]')) {
+      if (!(event.ctrlKey || event.metaKey) || event.isComposing || document.querySelector('[role="dialog"]')) return
+      if (event.shiftKey && event.key.toLowerCase() === 'o') {
         event.preventDefault()
         newChat()
+      } else if (engine.data?.roles && !event.shiftKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        if (window.innerWidth < 1024) setDrawer(true)
+        else collapse(false)
+        requestSearch(true)
       }
     }
     window.addEventListener('keydown', shortcuts)
     return () => window.removeEventListener('keydown', shortcuts)
-  }, [])
-  const status = health.error || engine.error ? '离线' : health.data && engine.data ? '在线' : '探测中'
+  }, [engine.data?.roles])
+  useEffect(() => {
+    if (!searchRequested || !rail || (window.innerWidth < 1024 && !rail.closest('.drawer'))) return
+    const field = rail.querySelector<HTMLInputElement>('input[type="search"]')!
+    field.focus()
+    field.select()
+    requestSearch(false)
+  }, [searchRequested, rail])
+  const unauthorized = engine.httpStatus === 401 || probe.httpStatus === 401
+  const status = unauthorized ? '鉴权失败' : health.error || engine.error ? '离线' : health.data && engine.data ? '在线' : '探测中'
+  const connectionFailure = health.error || probe.error || (engine.httpStatus !== 404 && engine.error)
   const statusButton = (
     <button className="runtime-status row" onClick={() => navigate(4)} title={name + ' · ' + status}>
       <i className={'dot shrink-0 ' + (status === '在线' ? 'online' : '')} />
@@ -155,23 +173,31 @@ function Workspace({
           </Button>
         </header>
         <Alert>
-          {(health.error || probe.error) && (
+          {view !== 4 && connectionFailure && (
             <>
-              {health.error || probe.error} <button onClick={() => go(4)}>连接设置</button>
+              {connectionFailure} <button onClick={() => navigate(4)}>连接设置</button>
             </>
           )}
         </Alert>
         <div className="workspace">
           {engine.data?.roles ? <Studio client={client} runtime={engine.data} visible={view === 0} rail={rail} heading={heading}
-            tasks={probe.data} openApprovals={id => navigate(2, id)} workspaceRevision={rev}
-            tasksChanged={() => updateTasks(value => value + 1)}
+            tasks={probe.data} openApprovals={openApprovals} workspaceRevision={rev}
+            tasksChanged={tasksChanged}
             fresh={fresh} onSelect={() => navigate(0)} openTask={(id) => { setLinked(id); navigate(1) }}
             logs={(id) => { setTask(id); navigate(3) }} /> : <div hidden={view !== 0} className="chat-wrap">
-            <Chat client={client} />
+            {engine.data || engine.httpStatus === 404 ? <Chat client={client} /> :
+              <div className="welcome" role="status">
+                {engine.error ? <Button variant="outline" onClick={() => refresh(v => v + 1)}><RefreshCw />重新连接</Button>
+                  : '正在连接 Hitch…'}
+              </div>}
           </div>}
           {view === 1 && (
             <Tasks
-              key={rev + ':' + linked}
+              key={linked}
+              revision={rev + taskRevision}
+              roles={engine.data?.roles?.filter(role => role.kind === 'specialist')}
+              changed={tasksChanged}
+              openApprovals={openApprovals}
               initial={linked}
               client={client}
               logs={(id) => {
@@ -184,7 +210,7 @@ function Workspace({
             <Approvals
               client={client}
               initialTask={approvalTask}
-              revision={rev}
+              revision={rev + taskRevision}
               changed={() => refresh((v) => v + 1)}
               key={'approvals' + client.base.origin + ':' + approvalTask}
             />

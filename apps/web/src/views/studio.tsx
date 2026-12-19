@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Bot, ChevronDown, CircleAlert, CodeXml, Copy, Folder, FolderPlus, GitFork, Lightbulb, LoaderCircle, MessageSquare, PanelRight, Plus, Search, Send, Settings2, X } from 'lucide-react'
+import { ArrowDown, Bot, ChevronDown, CircleAlert, CodeXml, Copy, Folder, FolderPlus, GitFork, Lightbulb, LoaderCircle, MessageSquare, PanelRight, Plus, Search, Send, Settings2, X } from 'lucide-react'
 import type { ChatSession, MainAgentRuntimeResponse, Task } from '@hitch/shared'
 import type { Client } from '../lib/client'
+import { useDrafts } from '../lib/drafts'
 import { connectionError } from '../lib/runtimes'
 import { useResource } from '../lib/resource'
 import { label } from '../lib/format'
@@ -16,6 +17,7 @@ import { Dialog, DialogContent, DialogTitle } from '../components/ui/dialog'
 import { Sheet, SheetContent, SheetTitle } from '../components/ui/sheet'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../components/ui/collapsible'
 import { Diff } from '../components/diff'
+import { ProjectDirectory } from '../components/project-directory'
 
 const status = { blocked: '待处理', working: '运行中', done: '已完成', idle: '空闲' }
 const ideas = [
@@ -24,6 +26,7 @@ const ideas = [
   [GitFork, '分配任务', '把下面的目标拆成可并行的任务，建议每个角色的职责和验收标准：'],
 ] as const
 const folder = (path: string) => path.split(/[/\\]/).filter(Boolean).at(-1) ?? path
+
 function Blocks({ updates, interrupted }: { updates: Block[]; interrupted?: boolean }) {
   let thought = ''
   const tools = new Map<string, Block>()
@@ -56,18 +59,28 @@ function Message({ text }: { text: string }) {
   })
 }
 
-export function Studio({ client, runtime, visible, openTask, logs, rail, heading, fresh, onSelect, tasksChanged, workspaceRevision, tasks = [], openApprovals }: {
+type StudioProps = {
   tasksChanged?(): void; workspaceRevision?: number
   tasks?: Pick<Task, 'id' | 'title' | 'status' | 'updated_at'>[]; openApprovals?(taskId: string): void
   client: Client; runtime: MainAgentRuntimeResponse; visible: boolean; openTask(id: string): void; logs(id: string): void
   rail: HTMLElement | null; heading: HTMLElement | null; fresh: number; onSelect(): void
-}) {
-  const [selected, select] = useState('')
+}
+
+export function Studio(props: StudioProps) {
+  const { origin, pathname } = props.client.base
+  const storageKey = 'hitch.studio.' + origin + pathname.replace(/\/+$/, '')
+  return <StudioWorkspace key={storageKey} storageKey={storageKey} {...props} />
+}
+
+function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, heading, fresh, onSelect,
+  tasksChanged, workspaceRevision, tasks = [], openApprovals, storageKey }: StudioProps & { storageKey: string }) {
+  const { selected, select, cwd, setCwd, drafts, draft, restore, warning } = useDrafts(storageKey)
+  const restoredSession = useRef(selected)
   const [quick, pop] = useState('')
-  const [editing, edit] = useState(false)
+  const [editing, edit] = useState<'add' | 'change' | null>(null)
   const [creating, create] = useState(false)
   const selection = useRef(0)
-  const [cwd, setCwd] = useState('')
+  const lastFresh = useRef(fresh)
   const [title, setTitle] = useState('')
   const [role, setRole] = useState('')
   const [engine, setEngine] = useState('')
@@ -76,13 +89,17 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
   const [context, inspect] = useState(false)
   const [wide, setWide] = useState(window.innerWidth >= 1200)
   const input = useRef<HTMLTextAreaElement>(null)
-  const follow = useRef(true)
-  const [drafts, draft] = useState<Record<string, string>>({})
+  const [follow, setFollow] = useState(true)
   const end = useRef<HTMLDivElement>(null)
   const id = visible ? selected : quick
-  const draftKey = id || `new:${cwd}`
+  const draftKey = id ? `session:${id}` : `new:${cwd}`
   const { rows, approvals, data, live, path, revision, error, fail, refresh, loadOlder, loading } =
     useSessions(client, id, tasksChanged, workspaceRevision)
+  useEffect(() => {
+    if (!visible || !restoredSession.current || (!rows.length && !error.detail.startsWith('HTTP 404 '))) return
+    if (!selection.current && !rows.some(row => row.id === restoredSession.current)) select('')
+    restoredSession.current = ''
+  }, [visible, rows, error.detail])
   const current = rows.find(row => row.id === id)
   const busy = current?.attention_state === 'working' || current?.attention_state === 'blocked'
   const taskId = current?.promoted_task_id
@@ -101,29 +118,47 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
     setCwd(directory); setTitle(''); setRole(''); setEngine('')
     if (window.innerWidth >= 1024) input.current?.focus()
   }
-  useEffect(() => { start('') }, [fresh])
+  useEffect(() => {
+    if (lastFresh.current !== fresh) start('')
+    lastFresh.current = fresh
+  }, [fresh])
   useEffect(() => {
     function resize() { setWide(window.innerWidth >= 1200) }
     window.addEventListener('resize', resize)
     return () => window.removeEventListener('resize', resize)
   }, [])
   useEffect(() => {
-    follow.current = true
+    setFollow(true)
     if (visible && window.innerWidth >= 1024 && !editing) input.current?.focus()
   }, [visible, id, editing])
 
+  const lastRead = useRef<ChatSession | null>(null)
   useEffect(() => {
-    if (!current?.unread_count && current?.attention_state !== 'done') return
+    if (!data || !current || (!current.unread_count && current.attention_state !== 'done')) {
+      lastRead.current = null
+      return
+    }
+    const { session, signal } = data
+    if (session.updated_at !== current.updated_at || session.unread_count !== current.unread_count) return
     const read = () => {
-      if (!document.hidden) client.request(path + '/read', {}).then(() => refresh()).catch(cause => fail(connectionError(cause, client)))
+      if (document.hidden || signal.aborted) return
+      const last = lastRead.current
+      if (last?.id === session.id && last.updated_at === session.updated_at && last.unread_count === session.unread_count) return
+      lastRead.current = session
+      client.request(path + '/read', {}).then(() => {
+        if (!signal.aborted) refresh()
+      }).catch(cause => {
+        if (lastRead.current === session) lastRead.current = null
+        if (!signal.aborted) fail(connectionError(cause, client))
+      })
     }
     read()
     document.addEventListener('visibilitychange', read)
     return () => document.removeEventListener('visibilitychange', read)
-  }, [client, path, current?.attention_state, current?.unread_count])
+  }, [client, path, data?.signal, current?.updated_at, current?.unread_count, current?.attention_state])
   useEffect(() => {
-    if (follow.current) end.current?.scrollIntoView?.({ block: 'nearest' })
-  }, [id, data?.messages.length, live, approvals.length])
+    if (follow) end.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [follow, id, data?.messages.length, live, approvals.length])
 
   async function post(url: string, body: object) {
     fail('')
@@ -133,10 +168,11 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
     } catch (cause) { fail(connectionError(cause, client)) }
   }
   async function send(mode: 'queue' | 'steer') {
-    const text = drafts[draftKey]?.trim()
+    const original = drafts[draftKey] ?? ''
+    const text = original.trim()
     if (!text || (!id && creating)) return
     fail('')
-    follow.current = true
+    setFollow(true)
     draft(old => ({ ...old, [draftKey]: '' }))
     let target = id
     try {
@@ -160,8 +196,7 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
       refresh()
     } catch (cause) {
       if (!target) create(false)
-      const key = target || draftKey
-      draft(old => ({ ...old, [key]: [text, old[key]].filter(Boolean).join('\n') }))
+      restore(target ? `session:${target}` : draftKey, original)
       fail(connectionError(cause, client))
     }
   }
@@ -181,7 +216,8 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
       onClick={() => popup ? pop(row.id) : choose(row.id)}>
       <Icon aria-label={status[row.attention_state]} className={working ? 'animate-spin text-primary' : row.attention_state === 'blocked' ? 'text-destructive' : ''} />
       <span className="truncate">{row.title}</span>
-      {row.attention_state === 'idle' && !popup && <small title={updated.toLocaleString()}>{stamp}</small>}
+      {drafts['session:' + row.id] && id !== row.id ? <small className="text-primary">草稿</small> :
+        row.attention_state === 'idle' && !popup && <small title={updated.toLocaleString()}>{stamp}</small>}
       {row.unread_count > 0 && <Badge tone="running">{row.unread_count}</Badge>}
       {row.queued_count > 0 && <Badge>排队 {row.queued_count}</Badge>}
     </button>
@@ -192,7 +228,11 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
   const pending = tasks.filter(item => ['failed', 'blocked', 'awaiting_approval'].includes(item.status)
     && item.title.toLowerCase().includes(query)).sort((a, b) => b.updated_at - a.updated_at)
   const list = <div className="history">
-    <label className="row search"><Search /><input type="search" aria-label="搜索会话" placeholder="搜索项目或对话" value={search} onChange={event => { find(event.target.value); fold({}) }} /></label>
+    <label className="row search"><Search />
+      <input type="search" aria-label="搜索会话" aria-keyshortcuts="Control+K Meta+K" placeholder="搜索项目或对话" value={search}
+        onChange={event => { find(event.target.value); fold({}) }} />
+      {!search && <kbd className="desktop">{navigator.platform?.includes('Mac') ? '⌘ K' : 'Ctrl K'}</kbd>}
+    </label>
     <div className="project-list">
       {(attention.size > 0 || pending.length > 0) && <section aria-label="收件箱">
         <h3>待处理</h3>
@@ -203,7 +243,7 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
         </button>)}
       </section>}
       <div className="row"><h3>项目</h3>
-        <Button className="ml-auto" size="icon" variant="ghost" aria-label="添加项目" title="在其他目录新建对话" onClick={() => { start(''); onSelect(); edit(true) }}><FolderPlus /></Button>
+        <Button className="ml-auto" size="icon" variant="ghost" aria-label="添加项目" title="在其他目录新建对话" onClick={() => edit('add')}><FolderPlus /></Button>
       </div>
       {!matching.size && <small>{query ? '没有匹配的对话' : '发出第一条消息后，对话会按项目保存在这里。'}</small>}
       {Array.from(projects, ([directory, sessions]) => {
@@ -243,7 +283,8 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
     {taskId ? <>
       <Button variant="outline" onClick={() => { inspect(false); openTask(taskId) }}>在看板中查看</Button>
       {task.error && <p role="alert">{task.error}</p>}
-      {task.data?.task.id === taskId && <TaskDetail data={task.data} logs={key => { inspect(false); logs(key) }} />}
+      {task.data?.task.id === taskId && <TaskDetail data={task.data} logs={key => { inspect(false); logs(key) }}
+        openApprovals={openApprovals && (key => { inspect(false); openApprovals(key) })} />}
     </> : <Button variant="outline" onClick={() => post(path + '/promote', {})}>升格为任务</Button>}
   </div>
   const panel = <div className={'conversation' + (id ? '' : ' landing')}>
@@ -260,12 +301,12 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
     </div> : <>
       <div className="transcript" onScroll={event => {
         const box = event.currentTarget
-        follow.current = box.scrollHeight - box.clientHeight - box.scrollTop < 64
+        setFollow(box.scrollHeight - box.clientHeight - box.scrollTop < 64)
       }}>
         {data?.hasMore && <Button variant="ghost" disabled={loading} onClick={() => {
-        follow.current = false
-        void loadOlder()
-      }}>{loading ? '正在加载…' : '加载更早的消息'}</Button>}
+          setFollow(false)
+          void loadOlder()
+        }}>{loading ? '正在加载…' : '加载更早的消息'}</Button>}
       {data?.messages.map(message => <article key={message.id} className={message.role}>
           {message.role !== 'user' && <strong className="row"><Bot />{current && roleName(current.role_id)}</strong>}
           {message.blocks_json && <Blocks {...JSON.parse(message.blocks_json)} />}<Message text={message.content_md} /></article>)}
@@ -281,20 +322,32 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
       </div>
       {data?.queuedPrompts.map(item => <Button variant="secondary" key={item.id} onClick={() => post(path + '/queue', { promptId: item.id })}><span className="truncate">撤回 · {item.text}</span></Button>)}
     </>}
-    {error && <p role="alert">{error}</p>}
+    {error.detail && <div className="row" role="alert">
+      <span>读取会话失败 · {error.detail}</span>
+      <Button size="sm" variant="outline" onClick={() => refresh()}>重试</Button>
+    </div>}
+    {error.message && <p role="alert">{error.message}</p>}
+    {error.stream && <p role="status">实时连接中断 · {error.stream}</p>}
+    {warning && <p role="alert">{warning}</p>}
     <div className="composer">
+      {id && !follow && <Button className="jump-latest" variant="outline" size="icon" aria-label="回到最新消息"
+        title="回到最新消息" onClick={() => setFollow(true)}><ArrowDown /></Button>}
       <Textarea borderless ref={input} aria-label="消息" readOnly={!id && creating} placeholder={busy ? '补充要求，或插队纠偏…' : '发消息给 Hitch，或描述一个开发任务…'}
-        value={drafts[draftKey] ?? ''} onChange={event => draft({ ...drafts, [draftKey]: event.target.value })}
+        value={drafts[draftKey] ?? ''} onChange={event => {
+          const text = event.target.value
+          draft(old => ({ ...old, [draftKey]: text }))
+        }}
         onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); void send('queue') } }} />
       <div className="row controls">
         {!id ? <>
-          <button className="row" title={cwd || '选择项目目录和对话标题'} onClick={() => edit(true)}><Folder /><span className="truncate">{cwd ? folder(cwd) : '选择项目'}</span><ChevronDown /></button>
+          <button className="row" title={cwd || '选择项目目录和对话标题'} onClick={() => edit('change')}><Folder /><span className="truncate">{cwd ? folder(cwd) : '选择项目'}</span><ChevronDown /></button>
           <label className="row"><Bot /><span className="truncate">{role ? roleName(role) : '主 Agent'}</span><ChevronDown />
             <select aria-label="角色" value={role} onChange={event => setRole(event.target.value)}>
               <option value="">主 Agent</option>{roles.filter(item => item.id !== 'main').map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           </label>
-          <label className="row" title="本次对话引擎"><Settings2 />{engine && <span className="truncate">{engine === 'pi' ? 'Pi' : engine.slice(4)}</span>}
+          <label className="row" title="本次对话引擎"><Settings2 />
+            {engine ? <span className="truncate">{engine === 'pi' ? 'Pi' : engine.slice(4)}</span> : <span className="desktop">默认引擎</span>}
             <select aria-label="对话引擎" value={engine} onChange={event => setEngine(event.target.value)}><option value="">角色默认引擎</option><option value="pi">Pi</option>{runtime.presets.map(preset => <option key={preset} value={'acp:' + preset}>ACP · {preset}</option>)}</select>
           </label>
         </> : <>
@@ -334,20 +387,27 @@ export function Studio({ client, runtime, visible, openTask, logs, rail, heading
       {quick && panel}
       <div aria-label="Quick-Chat" className="row overflow-auto bg-card">{rows.filter(row => row.attention_state !== 'idle').map(row => sessionButton(row, true))}</div>
     </div>}
-    <Dialog open={editing} onOpenChange={edit}><DialogContent><DialogTitle>选择项目</DialogTitle>
+    <Dialog open={!!editing} onOpenChange={() => edit(null)}><DialogContent><DialogTitle>{editing === 'add' ? '添加项目' : '选择项目'}</DialogTitle>
       <form className="stack" onSubmit={event => {
         event.preventDefault()
         const form = new FormData(event.currentTarget)
         const directory = String(form.get('cwd')).trim()
-        selection.current++
-        const key = `new:${directory}`
-        if (drafts[draftKey] && !drafts[key]) draft({ ...drafts, [draftKey]: '', [key]: drafts[draftKey] })
-        setCwd(directory); setTitle(String(form.get('title')).trim()); edit(false)
+        if (editing === 'add') {
+          start(directory)
+          onSelect()
+        } else {
+          selection.current++
+          const key = `new:${directory}`
+          if (drafts[draftKey] && !drafts[key]) draft({ ...drafts, [draftKey]: '', [key]: drafts[draftKey] })
+          setCwd(directory)
+        }
+        setTitle(String(form.get('title')).trim())
+        edit(null)
       }}>
-        <label>项目目录<Input name="cwd" list="projects" defaultValue={cwd} placeholder="输入绝对路径，留空使用默认目录" /></label>
+        <ProjectDirectory client={client} list="projects" directory={editing === 'add' ? '' : cwd} />
         <datalist id="projects">{[...projects.keys()].map(directory => <option key={directory} value={directory} />)}</datalist>
         <small>使用当前服务所在设备上的目录，发送后保存对话。</small>
-        <label>对话标题<Input name="title" defaultValue={title} placeholder="默认使用第一条消息" /></label>
+        <label>对话标题<Input name="title" defaultValue={editing === 'add' ? '' : title} placeholder="默认使用第一条消息" /></label>
         <Button type="submit">确定</Button>
       </form></DialogContent></Dialog>
   </>

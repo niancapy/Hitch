@@ -6,3 +6,5 @@ dist/
 .env
 *.sqlite*
 /apps/web/.impeccable/
+/apps/desktop/bin/
+/apps/desktop/obj/

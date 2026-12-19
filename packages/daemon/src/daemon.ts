@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { hostname } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, parse } from 'node:path'
 import { z } from 'zod'
 import { PromptDeliveryModeSchema, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval } from '@hitch/shared'
 import { compileRole, createEnvSecretProvider, loadVault, resolveSecretString, validateVault } from '@hitch/core-assets'
@@ -34,6 +34,11 @@ export interface DaemonOptions extends Partial<Pick<OrchestratorOptions,
 }
 const nonempty = z.string().min(1)
 const goal = z.strictObject({ title: nonempty, goal_md: nonempty, created_by: nonempty.optional() })
+const runInput = goal.extend({
+  // Windows also considers paths rooted on the current drive absolute.
+  cwd: z.string().refine(path => isAbsolute(path) && (process.platform !== 'win32' || parse(path).root.length > 1),
+    'cwd must be an absolute path').optional(),
+})
 const cursor = z.strictObject({ afterSeq: seq.optional(), taskId: nonempty.optional() })
 const decision = z.strictObject({ status: z.enum(['approved', 'rejected']), decision_note: z.string().optional(),
   decided_via: nonempty.optional() })
@@ -387,13 +392,13 @@ export class HitchDaemon {
       })
     }
     if (path.startsWith('/api/nodes/')) return nodeRoute(req, res, path, queries, this.nodes, this.remoteJobs)
-    const get = ['/api/main-agent/runtime', '/api/reflector/reports', '/health', '/api/vault/check', '/api/tasks', '/api/approvals', '/api/events', '/api/events/stream', '/api/nodes']
+    const get = ['/api/main-agent/runtime', '/api/reflector/reports', '/health', '/api/vault/check', '/api/playbooks', '/api/tasks', '/api/approvals', '/api/events', '/api/events/stream', '/api/nodes']
     const task = /^\/api\/tasks\/([^/]+)$/.exec(path)
-    const run = /^\/api\/playbooks\/([^/]+)\/run$/.exec(path)
     const roleRun = /^\/api\/roles\/([^/]+)\/run$/.exec(path)
+    const run = roleRun ?? /^\/api\/playbooks\/([^/]+)\/run$/.exec(path)
     const decide = /^\/api\/approvals\/([^/]+)\/decide$/.exec(path)
     const acceptsGet = task || get.includes(path)
-    const acceptsPost = run || roleRun || decide ||
+    const acceptsPost = run || decide ||
       ['/api/main-agent/runtime', '/api/main-agent/runtime/detect', '/api/reflector/run', '/api/vault/compile', '/api/main-agent/prompt'].includes(path)
     checkMethod(req, res, !!acceptsGet, !!acceptsPost)
     if (!path.startsWith('/api/events')) z.strictObject({}).parse(queries)
@@ -410,11 +415,12 @@ export class HitchDaemon {
       return json(res, { task: row, runs: this.board.runs.listByTask(row.id),
         artifacts: this.board.artifacts.listByTask(row.id), timeline: this.board.events.taskTimeline(row.id) })
     }
-    if (roleRun) {
-      const data = goal.parse(input)
-      return json(res, this.dispatchRole(pathId(roleRun), data), 202)
+    if (run) {
+      const id = pathId(run)
+      const { cwd, ...fields } = runInput.parse(input)
+      const data = { ...fields, repo_path: await this.projectRoot(cwd) }
+      return json(res, roleRun ? this.dispatchRole(id, data) : this.dispatch(id, data), 202)
     }
-    if (run) return json(res, this.dispatch(pathId(run), goal.parse(input)), 202)
     if (decide) {
       const d = decision.parse(input)
       const id = pathId(decide)
@@ -465,6 +471,7 @@ export class HitchDaemon {
           nodes: nodes.map(({ detectedPresets, ...node }) => node), scheduler: stats,
           pendingApprovals: this.board.approvals.listPending().length + this.toolApprovals.size })
       }
+      case '/api/playbooks': return json(res, Array.from(this.books.values(), ({ id, name }) => ({ id, name })))
       case '/api/tasks': return json(res, this.board.tasks.list())
       case '/api/approvals': return json(res, [...this.board.approvals.listPending(), ...[...this.toolApprovals.values()].map(item => item.row)])
       case '/api/events': {

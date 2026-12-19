@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { Approval } from '@hitch/shared'
 import { Check } from 'lucide-react'
 import { Client, HttpError } from '../lib/client'
@@ -14,10 +14,18 @@ import { Diff } from '../components/diff'
 import type { Detail } from './tasks'
 type Pending = Omit<Approval, 'task_id'> & { task_id: string | null }
 
-function Decision({ client, row, done }: { client: Client; row: Pending; done: (message: string) => void }) {
+function Decision({ client, row, revision, done }: {
+  client: Client
+  row: Pending
+  revision: number
+  done: (message: string) => void
+}) {
   const task = useResource<Detail>(
     client,
     row.task_id ? '/api/tasks/' + encodeURIComponent(row.task_id) : null,
+    revision,
+    undefined,
+    true,
   )
   const [reject, setReject] = useState(false),
     [note, setNote] = useState(''),
@@ -110,23 +118,27 @@ export function Approvals({
   initialTask?: string
   revision?: number
 }) {
-  const [rev, refresh] = useState(0),
-    [id, select] = useState(''),
-    [mobile, setMobile] = useState(Boolean(initialTask) && window.innerWidth < 1024),
-    [notice, setNotice] = useState('')
-  const list = useResource<Pending[]>(client, '/api/approvals', rev + revision)
-  const targeted = initialTask && !id && !rev
-  const row = targeted ? list.data?.find(r => r.task_id === initialTask) :
-    list.data?.find((r) => r.id === id) ?? list.data?.[0]
+  const [id, select] = useState(''),
+    [mobile, setMobile] = useState(Boolean(initialTask) && window.innerWidth < 1024)
+  const [handled, setHandled] = useState({ id: '', message: '', revision: 0 })
+  const list = useResource<Pending[]>(client, '/api/approvals', handled.revision + revision, undefined, true)
+  const rows = list.data?.filter(r => r.id !== handled.id)
+  const row = id
+    ? rows?.find(r => r.id === id)
+    : rows?.find(r => !initialTask || r.task_id === initialTask)
+  // Pin the first displayed approval so a queue update cannot redirect a decision.
+  useEffect(() => {
+    if (!id && row) select(row.id)
+  }, [id, row])
+  const removed = id && rows && !row
   const decision = row && (
     <Decision
       key={row.id}
       client={client}
       row={row}
-      done={(s) => {
-        setMobile(false)
-        setNotice(s)
-        refresh((v) => v + 1)
+      revision={revision}
+      done={(message) => {
+        setHandled(previous => ({ id: row.id, message, revision: previous.revision + 1 }))
         changed()
       }}
     />
@@ -135,12 +147,14 @@ export function Approvals({
     <div className="split">
       <section className="queue">
         <h2>
-          待审批 <small>{list.data?.length}</small>
+          待审批 <small>{rows?.length}</small>
         </h2>
-        <p role="status">{notice}</p>
-        {targeted && list.data && !row && <p>该任务当前没有待审批事项。</p>}
+        <p role="status">
+          {removed && (id === handled.id ? handled.message : '该审批已由其他人处理或已过期。')}
+        </p>
+        {initialTask && !id && rows && !row && <p>该任务当前没有待审批事项。</p>}
         <Alert>{list.error}</Alert>
-        {list.data?.map((r) => (
+        {rows?.map((r) => (
           <button
             key={r.id}
             className="item"
@@ -155,7 +169,7 @@ export function Approvals({
             <small>{new Date(r.created_at).toLocaleString()}</small>
           </button>
         ))}
-        {list.data?.length === 0 && <small>当前没有待审批事项</small>}
+        {rows?.length === 0 && <small>当前没有待审批事项</small>}
       </section>
       <section className="detail desktop">{!mobile && decision}</section>
       <Sheet open={mobile && !!row} onOpenChange={setMobile}>

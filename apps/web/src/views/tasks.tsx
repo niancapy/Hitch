@@ -13,6 +13,7 @@ import { Dialog, DialogContent, DialogTitle } from '../components/ui/dialog'
 import { Sheet, SheetContent, SheetTitle } from '../components/ui/sheet'
 import { Tabs, TabsList, TabsContent, TabsTrigger } from '../components/ui/tabs'
 import { Diff } from '../components/diff'
+import { ProjectDirectory } from '../components/project-directory'
 
 export type Detail = { task: Task; runs: Run[]; artifacts: Artifact[]; timeline?: EventRecord[] }
 
@@ -42,17 +43,22 @@ function TaskTimeline({ task, runs, artifacts, timeline = [] }: Detail) {
     </li>)}
   </ol>
 }
-export function QuickRun({ client, created }: { client: Client; created: (id: string) => void }) {
+type Template = { id: string; name: string }
+
+export function QuickRun({ client, roles, created }: { client: Client; roles?: Template[]; created: (id: string) => void }) {
   const [open, setOpen] = useState(false),
     [kind, setKind] = useState('playbooks'),
     [id, setId] = useState('')
   const [busy, setBusy] = useState(false),
     [error, setError] = useState('')
+  const books = useResource<Template[]>(client, open && kind === 'playbooks' ? '/api/playbooks' : null)
+  const templates = kind === 'playbooks' ? books.data : roles
   const historyKey = 'hitch.recent.' + client.base.origin + '.' + kind
   const recent: string[] = JSON.parse(localStorage.getItem(historyKey) || '[]')
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const form = new FormData(e.currentTarget)
+    const cwd = String(form.get('cwd')).trim()
     const title = String(form.get('title')).trim(),
       goal_md = String(form.get('goal')).trim()
     if (!title || !goal_md || !id.trim()) {
@@ -64,7 +70,7 @@ export function QuickRun({ client, created }: { client: Client; created: (id: st
     try {
       const result = await client.request<{ taskId: string }>(
         '/api/' + kind + '/' + encodeURIComponent(id.trim()) + '/run',
-        { title, goal_md, created_by: 'web' },
+        { title, goal_md, created_by: 'web', cwd: cwd || undefined },
       )
       localStorage.setItem(
         historyKey,
@@ -107,8 +113,13 @@ export function QuickRun({ client, created }: { client: Client; created: (id: st
           <form className="stack" onSubmit={submit}>
             <label>
               {kind === 'roles' ? 'Role ID' : 'Playbook ID'}
-              <Input required value={id} onChange={(e) => setId(e.target.value)} />
+              <Input required list="templates" value={id} onChange={(e) => setId(e.target.value)}
+                placeholder={templates?.length ? '从列表选择或输入 ID' : '输入 ID'} />
             </label>
+            <datalist id="templates">
+              {templates?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </datalist>
+            {books.httpStatus !== 404 && <Alert>{books.error}</Alert>}
             {recent.length > 0 && (
               <div className="row">
                 {recent.map((v) => (
@@ -118,6 +129,7 @@ export function QuickRun({ client, created }: { client: Client; created: (id: st
                 ))}
               </div>
             )}
+            <ProjectDirectory client={client} placeholder="输入 Git 项目的绝对路径" />
             <label>
               任务标题
               <Input required name="title" />
@@ -137,7 +149,12 @@ export function QuickRun({ client, created }: { client: Client; created: (id: st
   )
 }
 
-export function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) => void }) {
+type TaskActions = {
+  logs: (id: string) => void
+  openApprovals?: (id: string) => void
+}
+
+export function TaskDetail({ data, logs, openApprovals }: TaskActions & { data: Detail }) {
   const [copyStatus, setCopyStatus] = useState('')
   const { task, runs, artifacts } = data
   return (
@@ -163,7 +180,7 @@ export function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) =>
       </div>
       <dl>
         {Object.entries({
-          当前阶段: task.current_stage,
+          当前阶段: label(task.current_stage),
           项目: task.repo_path,
           Playbook: task.playbook_id,
           Role: task.assigned_role_id,
@@ -180,6 +197,9 @@ export function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) =>
         ))}
       </dl>
       <p className="whitespace-pre-wrap">{task.goal_md}</p>
+      {task.status === 'awaiting_approval' && openApprovals && (
+        <Button onClick={() => openApprovals(task.id)}>去审批</Button>
+      )}
       <Button variant="outline" onClick={() => logs(task.id)}>
         <Activity />
         查看实时日志
@@ -224,14 +244,21 @@ export function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) =>
   )
 }
 
-export function Tasks({ client, logs, initial = '' }: { client: Client; logs: (id: string) => void; initial?: string }) {
-  const [revision, refresh] = useState(0),
+export function Tasks({ client, logs, initial = '', roles, revision = 0, openApprovals, changed }: TaskActions & {
+  client: Client
+  roles?: Template[]
+  initial?: string
+  revision?: number
+  changed?: () => void
+}) {
+  const [localRevision, refresh] = useState(0),
     [id, select] = useState(initial),
     [mobile, setMobile] = useState(Boolean(initial) && window.innerWidth < 1024)
   const [query, search] = useState(''),
     [status, filter] = useState('')
-  const list = useResource<Task[]>(client, '/api/tasks', revision)
-  const detail = useResource<Detail>(client, id ? '/api/tasks/' + encodeURIComponent(id) : null, revision)
+  const version = localRevision + revision
+  const list = useResource<Task[]>(client, '/api/tasks', version, undefined, true)
+  const detail = useResource<Detail>(client, id ? '/api/tasks/' + encodeURIComponent(id) : null, version, undefined, true)
   const rows = list.data?.filter(
     (t) =>
       (!status || status === t.status) &&
@@ -248,7 +275,7 @@ export function Tasks({ client, logs, initial = '' }: { client: Client; logs: (i
     <>
       <Alert>{detail.error}</Alert>
       {detail.data ? (
-        <TaskDetail data={detail.data} logs={logs} />
+        <TaskDetail data={detail.data} logs={logs} openApprovals={openApprovals} />
       ) : (
         <small>{id ? '正在读取任务…' : '选择任务查看详情'}</small>
       )}
@@ -261,11 +288,13 @@ export function Tasks({ client, logs, initial = '' }: { client: Client; logs: (i
           <h2>小队任务</h2>
           <QuickRun
             client={client}
+            roles={roles}
             created={(v) => {
               refresh((n) => n + 1)
               choose(v)
               filter('')
               search('')
+              changed?.()
             }}
           />
         </div>
@@ -287,7 +316,8 @@ export function Tasks({ client, logs, initial = '' }: { client: Client; logs: (i
           <button key={t.id} className="item" aria-pressed={id === t.id} onClick={() => choose(t.id)}>
             <b>{t.title}</b>
             <span>
-              <Badge tone={t.status}>{label(t.status)}</Badge> <code>{t.current_stage}</code>
+              <Badge tone={t.status}>{label(t.status)}</Badge>
+              {t.current_stage !== t.status && <code className="ml-2">{t.current_stage}</code>}
             </span>
           </button>
         ))}

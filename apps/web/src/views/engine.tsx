@@ -50,7 +50,8 @@ export function useEngine(client: Client, revision: number, changed: () => void)
 export type EngineProps = ReturnType<typeof useEngine>
 export function Engine(props: EngineProps) {
   const [open, setOpen] = useState(false)
-  const name = props.data ? engineLabel(props.data) : props.error ? '引擎离线' : '引擎加载中…'
+  const name = props.data ? (props.data.available ? engineLabel(props.data) : '配置引擎') :
+    props.error ? '引擎离线' : '引擎加载中…'
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>

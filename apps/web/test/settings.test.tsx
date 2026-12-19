@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { App } from '../src/app'
+import { Client } from '../src/lib/client'
+import { useResource } from '../src/lib/resource'
 import { loadRuntimes, local, runtimePath } from '../src/lib/runtimes'
 import { ACP_PRESET_PRIORITY, type MainAgentRuntimeResponse } from '@hitch/shared'
 
@@ -9,6 +11,7 @@ declare const jsdom: { window: Window }
 beforeEach(() => vi.stubGlobal('localStorage', jsdom.window.localStorage))
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   localStorage.clear()
   vi.unstubAllGlobals()
 })
@@ -165,6 +168,129 @@ it('probes both endpoints concurrently, reports CORS, refreshes and aborts probe
   fireEvent.click(button('对话'))
   expect(held.every((signal) => signal.aborted)).toBe(true)
 })
+it('backs off on network failures and timeouts and stops after recovery', async () => {
+  vi.useFakeTimers()
+  const start = Date.now()
+  const attempts: number[] = []
+  vi.stubGlobal('fetch', () => {
+    attempts.push(Date.now() - start)
+    if (attempts.length === 2) throw new DOMException('Timed out', 'TimeoutError')
+    if (attempts.length < 5) throw new TypeError('Failed to fetch')
+    return Response.json(health)
+  })
+  const client = new Client('')
+  const { result } = renderHook(() => useResource(client, '/health'))
+  await act(() => vi.advanceTimersByTimeAsync(999))
+  expect(result.current.error).toContain('连接失败')
+  await act(() => vi.advanceTimersByTimeAsync(30000))
+  expect(attempts).toEqual([0, 1000, 3000, 8000, 13000])
+  expect(result.current).toEqual({ data: health })
+})
+
+it('does not retry HTTP errors or parser exceptions and clears stale HTTP status', async () => {
+  vi.useFakeTimers()
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ error: 'unavailable' }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({}))
+  vi.stubGlobal('fetch', fetch)
+  const client = new Client('')
+  const parse = () => {
+    throw new TypeError('Invalid runtime')
+  }
+  const { result, rerender } = renderHook(
+    revision => useResource(client, runtimePath, revision, parse, true),
+    { initialProps: 0 },
+  )
+  await act(() => vi.advanceTimersByTimeAsync(10000))
+  expect(result.current.httpStatus).toBe(503)
+  rerender(1)
+  await act(() => vi.advanceTimersByTimeAsync(10000))
+  expect(result.current.error).toContain('Invalid runtime')
+  expect(result.current.httpStatus).toBeUndefined()
+  expect(fetch).toHaveBeenCalledTimes(2)
+})
+
+it('cancels pending retries and ignores late responses when the resource changes', async () => {
+  vi.useFakeTimers()
+  const client = new Client('')
+  let release: (response: Response) => void
+  const fetch = vi.fn((url: URL, init: RequestInit) => {
+    if (url.pathname === '/offline') throw new TypeError('Failed to fetch')
+    if (url.pathname === '/slow') {
+      return new Promise<Response>(resolve => {
+        release = resolve
+      })
+    }
+    return Response.json(health)
+  })
+  vi.stubGlobal('fetch', fetch)
+  const { result, rerender, unmount } = renderHook(
+    ({ client, path }) => useResource(client, path),
+    { initialProps: { client, path: '/offline' } },
+  )
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  rerender({ client, path: '/slow' })
+  const signal = fetch.mock.calls[1]![1].signal!
+  rerender({ client: new Client('/next'), path: '/slow' })
+  expect(signal.aborted).toBe(true)
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  await act(async () => release(Response.json({ pid: 999 })))
+  expect(result.current.data).toEqual(health)
+  rerender({ client, path: '/offline' })
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  unmount()
+  await act(() => vi.advanceTimersByTimeAsync(10000))
+  expect(fetch).toHaveBeenCalledTimes(4)
+})
+
+it('marks cached probes offline on failure and online again after a successful retry', async () => {
+  vi.useFakeTimers()
+  let offline = false
+  vi.stubGlobal('fetch', (url: URL) => {
+    if (offline && url.pathname === '/health') throw new TypeError('Failed to fetch')
+    return reply(url)
+  })
+  openSettings()
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  expect(card(local.name).getByText('在线')).toBeTruthy()
+  offline = true
+  fireEvent.click(button('全部刷新'))
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  expect(card(local.name).getByText('离线')).toBeTruthy()
+  offline = false
+  await act(() => vi.advanceTimersByTimeAsync(1000))
+  expect(card(local.name).getByText('在线')).toBeTruthy()
+  expect(card(local.name).queryByText(/连接失败/)).toBeNull()
+})
+
+it('shows a 401 over cached runtime data and waits for new credentials', async () => {
+  vi.useFakeTimers()
+  let rejected = 0
+  let requireToken = false
+  vi.stubGlobal('fetch', (url: URL, init: RequestInit) => {
+    if (url.pathname === runtimePath && requireToken && !new Headers(init.headers).has('Authorization')) {
+      rejected++
+      return Response.json({ error: 'required' }, { status: 401 })
+    }
+    return reply(url)
+  })
+  openSettings()
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  expect(card(local.name).getByText('在线')).toBeTruthy()
+  requireToken = true
+  fireEvent.click(button('全部刷新'))
+  await act(() => vi.advanceTimersByTimeAsync(30000))
+  expect(rejected).toBe(1)
+  expect(card(local.name).getByText('鉴权失败')).toBeTruthy()
+  expect(card(local.name).getByText(/Bearer Token.*401.*required/)).toBeTruthy()
+  fireEvent.click(card(local.name).getByText('编辑'))
+  change('Bearer Token（可选）', 'fixture-updated')
+  fireEvent.click(button('保存运行时'))
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  expect(card(local.name).getByText('在线')).toBeTruthy()
+  expect(card(local.name).queryByText(/401/)).toBeNull()
+})
+
 it('shows detected modes and diagnostics and synchronizes engine changes in both directions', async () => {
   let state = runtime
   const posts: unknown[] = []

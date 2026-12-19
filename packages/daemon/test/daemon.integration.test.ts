@@ -200,6 +200,7 @@ it('dispatches a Pi tool turn, revises the plan and records both ACP runs', asyn
     expect(detail.runs).toMatchObject([{ status: 'succeeded' }, { status: 'succeeded' }])
     expect(detail.artifacts.map((a: { version: number }) => a.version).sort()).toEqual([1, 2])
   })
+  expect(await (await get('/api/playbooks')).json()).toContainEqual({ id: 'dev', name: 'Develop' })
   expect((await post('/api/playbooks/dev/run', { title: 'Second', goal_md: 'Ship' })).status).toBe(202)
 }, 20000)
 
@@ -221,6 +222,37 @@ it('validates and dispatches single-role tasks through the scheduler', async () 
     task: { title: 'Review', playbook_id: 'role-coder' },
   })
 })
+
+it.each(['/api/roles/coder/run', '/api/playbooks/dev/run'])('resolves the optional project directory before dispatching %s', async path => {
+  const project = join(root, 'user project')
+  const cwd = join(project, 'src')
+  mkdirSync(cwd, { recursive: true })
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: project, timeout: 10000, stdio: 'pipe' })
+  git('init', '-b', 'main')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture')
+  writePlaybook()
+  daemon = createDaemon({ config: config(), driverFactory: () => new AcpSessionDriver({ command: process.execPath,
+    args: [fileURLToPath(new URL('../../core-orchestrator/test/mock-acp.mjs', import.meta.url))] }) })
+  url = (await daemon.start()).url
+  const goal = { title: 'Review', goal_md: 'Review changes' }
+  const invalid = ['', '.', null, root, join(project, 'missing')]
+  if (process.platform === 'win32') invalid.push(cwd.slice(2))
+  for (const cwd of invalid) expect((await post(path, { ...goal, cwd })).status).toBe(400)
+  expect((await post(path, { ...goal, repo_path: project })).status).toBe(400)
+  expect(await (await get('/api/tasks')).json()).toEqual([])
+
+  const response = await post(path, { ...goal, cwd })
+  expect(response.status).toBe(202)
+  const { taskId } = await response.json()
+  await vi.waitFor(async () => expect((await (await get('/api/tasks/' + taskId)).json()).task).toMatchObject({
+    repo_path: project, worktree_path: join(project, '.runtime/worktrees', taskId),
+  }), { timeout: 5000 })
+
+  const legacy = await post(path, goal)
+  expect(legacy.status).toBe(202)
+  const { taskId: legacyId } = await legacy.json()
+  expect((await (await get('/api/tasks/' + legacyId)).json()).task.repo_path).toBe(root)
+}, 15000)
 
 it('checks current files and previews compiled assets without resolving or returning secrets', async () => {
   const registryPath = join(vaultDir, 'mcps.yaml')

@@ -1,10 +1,18 @@
 // @vitest-environment jsdom
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { Client } from '../src/lib/client'
 import { Studio } from '../src/views/studio'
 
-afterEach(() => { cleanup(); document.body.replaceChildren(); vi.unstubAllGlobals() })
+declare const jsdom: { window: Window }
+
+beforeEach(() => vi.stubGlobal('sessionStorage', jsdom.window.sessionStorage))
+afterEach(() => {
+  cleanup()
+  document.body.replaceChildren()
+  vi.unstubAllGlobals()
+  jsdom.window.sessionStorage.clear()
+})
 
 function workspace() {
   return {
@@ -17,6 +25,189 @@ function workspace() {
     heading: document.body.appendChild(document.createElement('div')),
   }
 }
+
+function mockSessions(prompt = Promise.resolve(Response.json({}))) {
+  const rows = ['one', 'two'].map(id => ({ id, title: 'Session ' + id, attention_state: 'idle', cwd: '/' + id, role_id: 'main' }))
+  vi.stubGlobal('fetch', async (url: URL) => {
+    const path = url.pathname
+    if (path.endsWith('/stream')) return new Response('', { headers: { 'Content-Type': 'text/event-stream' } })
+    if (path.endsWith('/sessions')) return Response.json(rows)
+    if (path.endsWith('/approvals')) return Response.json([])
+    if (path.endsWith('/prompt')) return prompt
+    const session = rows.find(row => path.endsWith(row.id))
+    return session ? Response.json({ session, messages: [], queuedPrompts: [] }) : new Response('Unknown session', { status: 404 })
+  })
+}
+
+it('accepts native folders only for the local daemon and keeps the current draft when adding a project is cancelled', async () => {
+  mockSessions()
+  const webview = Object.assign(new EventTarget(), { postMessage: vi.fn() })
+  vi.stubGlobal('chrome', { webview })
+  const props = workspace()
+  const view = render(<Studio {...props} client={new Client('')} visible />)
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '未发送' } })
+  fireEvent.change(screen.getByLabelText('角色'), { target: { value: 'dev' } })
+  fireEvent.click(screen.getByText('选择项目'))
+  fireEvent.click(screen.getByText('浏览'))
+  expect(webview.postMessage).toHaveBeenCalledWith('pickFolder')
+  const directory = 'D:\\demo 项目'
+  webview.dispatchEvent(Object.assign(new Event('message'), { data: directory }))
+  fireEvent.click(screen.getByText('确定'))
+  expect(screen.getByTitle(directory)).toBeTruthy()
+  fireEvent.click(screen.getByLabelText('添加项目'))
+  expect((screen.getByLabelText('项目目录') as HTMLInputElement).value).toBe('')
+  fireEvent.click(screen.getByLabelText('关闭'))
+  expect(screen.getByTitle(directory)).toBeTruthy()
+  expect((screen.getByLabelText('角色') as HTMLSelectElement).value).toBe('dev')
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('未发送')
+  view.rerender(<Studio {...props} visible />)
+  fireEvent.click(screen.getByText('选择项目'))
+  expect(screen.queryByText('浏览')).toBeNull()
+})
+
+it('restores the selected session and per-project drafts after reload and clears only the submitted text', async () => {
+  mockSessions()
+  const props = workspace()
+  const first = render(<Studio {...props} visible />)
+  fireEvent.click(await screen.findByLabelText('在 /two 新建对话'))
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '  项目草稿\n第二行 ' } })
+  first.unmount()
+
+  const second = render(<Studio {...props} visible />)
+  expect(within(second.container).getByRole('button', { name: 'two' }).title).toBe('/two')
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('  项目草稿\n第二行 ')
+  fireEvent.click(await within(props.rail).findByText('Session one'))
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '会话草稿' } })
+  second.unmount()
+
+  const third = render(<Studio {...props} visible />)
+  expect(await within(props.heading).findByText('Session one')).toBeTruthy()
+  expect(screen.getByDisplayValue('会话草稿')).toBeTruthy()
+  fireEvent.click(screen.getByLabelText('发送'))
+  await waitFor(() => expect(JSON.stringify(sessionStorage)).not.toContain('会话草稿'))
+  third.unmount()
+
+  const last = render(<Studio {...props} visible />)
+  expect(await within(props.heading).findByText('Session one')).toBeTruthy()
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('')
+  fireEvent.click(screen.getByLabelText('在 /two 新建对话'))
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('  项目草稿\n第二行 ')
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '' } })
+  expect(JSON.stringify(sessionStorage)).not.toContain('项目草稿')
+  last.rerender(<Studio {...props} visible fresh={1} />)
+  expect(screen.getByText('选择项目')).toBeTruthy()
+})
+
+it('isolates drafts by daemon origin and normalized path and keeps them out of localStorage', async () => {
+  vi.stubGlobal('localStorage', jsdom.window.localStorage)
+  mockSessions()
+  const props = workspace()
+  const studio = (url: string) => <Studio {...props} visible client={new Client(url, 'fixture-token')} />
+  const view = render(studio('http://local.test/dev/?private=fixture-query'))
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '开发草稿' } })
+  expect(JSON.stringify(localStorage)).not.toContain('开发草稿')
+  expect(JSON.stringify(sessionStorage)).not.toContain('fixture-')
+  view.rerender(studio('http://local.test/prod'))
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('')
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '生产草稿' } })
+  view.rerender(studio('https://local.test/dev'))
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('')
+  view.rerender(studio('http://local.test/dev'))
+  expect(screen.getByDisplayValue('开发草稿')).toBeTruthy()
+  view.rerender(studio('http://local.test/prod/'))
+  expect(screen.getByDisplayValue('生产草稿')).toBeTruthy()
+})
+
+it('merges a failed send with new input in its original session even after switching', async () => {
+  let rejectPrompt!: (response: Response) => void
+  mockSessions(new Promise(resolve => { rejectPrompt = resolve }))
+  const props = workspace()
+  const view = render(<Studio {...props} visible />)
+  fireEvent.click(await within(props.rail).findByText('Session one'))
+  const input = screen.getByLabelText('消息')
+  fireEvent.change(input, { target: { value: '  原文  ' } })
+  fireEvent.click(screen.getByLabelText('发送'))
+  fireEvent.change(input, { target: { value: '后来输入' } })
+  fireEvent.click(within(props.rail).getByText('Session two'))
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '另一会话' } })
+  rejectPrompt(new Response('发送失败', { status: 400 }))
+  await waitFor(() => expect(JSON.stringify(sessionStorage)).toContain('原文'))
+  expect(screen.getByDisplayValue('另一会话')).toBeTruthy()
+  view.unmount()
+  render(<Studio {...props} visible />)
+  expect(screen.getByDisplayValue('另一会话')).toBeTruthy()
+  fireEvent.click(await within(props.rail).findByText('Session one'))
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('  原文  \n后来输入')
+})
+
+it('returns a delayed failure to the original daemon after its workspace unmounts', async () => {
+  let finish!: (response: Response) => void
+  mockSessions(new Promise(resolve => { finish = resolve }))
+  const props = workspace()
+  const view = render(<Studio {...props} visible />)
+  fireEvent.click(await within(props.rail).findByText('Session one'))
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '开发请求' } })
+  fireEvent.click(screen.getByLabelText('发送'))
+  view.rerender(<Studio {...props} visible client={new Client('http://local.test/prod')} />)
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '生产输入' } })
+  finish(new Response('发送失败', { status: 400 }))
+  await waitFor(() => expect(JSON.stringify(sessionStorage)).toContain('开发请求'))
+  expect(screen.getByDisplayValue('生产输入')).toBeTruthy()
+  view.rerender(<Studio {...props} visible />)
+  expect(screen.getByDisplayValue('开发请求')).toBeTruthy()
+})
+
+it('ignores old or corrupt snapshots and recovers valid drafts from partially damaged data', () => {
+  mockSessions()
+  const props = workspace()
+  const key = 'hitch.studio.http://local.test'
+  for (const raw of ['{', 'null', '{"version":0,"drafts":{"new:":"旧格式"}}', JSON.stringify({ version: 1, selected: '\ud800' })]) {
+    sessionStorage.setItem(key, raw)
+    const view = render(<Studio {...props} visible />)
+    expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('')
+    view.unmount()
+  }
+  sessionStorage.setItem(key, JSON.stringify({
+    version: 1, selected: 42, cwd: [], drafts: { 'new:': '保留', 'session:one': {}, unexpected: '无效' },
+  }))
+  render(<Studio {...props} visible />)
+  expect(screen.getByDisplayValue('保留')).toBeTruthy()
+  expect(JSON.parse(sessionStorage.getItem(key)!).drafts).toEqual({ 'new:': '保留' })
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '' } })
+  expect(sessionStorage.getItem(key)).toBeNull()
+})
+
+it('falls back to the last new conversation when a saved session has been removed', async () => {
+  mockSessions()
+  sessionStorage.setItem('hitch.studio.http://local.test', JSON.stringify({
+    version: 1, selected: 'removed', cwd: '/two', drafts: { 'new:/two': '项目输入' },
+  }))
+  render(<Studio {...workspace()} visible />)
+  expect(await screen.findByDisplayValue('项目输入')).toBeTruthy()
+})
+
+it('keeps drafts editable in memory and warns when session storage is unavailable', async () => {
+  mockSessions()
+  const denied = () => { throw new DOMException('Denied', 'SecurityError') }
+  vi.stubGlobal('sessionStorage', { getItem: denied, setItem: denied, removeItem: denied })
+  const props = workspace()
+  const view = render(<Studio {...props} visible />)
+  expect(screen.getByRole('alert').textContent).toContain('草稿')
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '临时输入' } })
+  fireEvent.click(await within(props.rail).findByText('Session one'))
+  fireEvent.change(screen.getByLabelText('消息'), { target: { value: '会话输入' } })
+  fireEvent.click(within(props.rail).getByText('Session two'))
+  fireEvent.click(within(props.rail).getByText('Session one'))
+  expect(screen.getByDisplayValue('会话输入')).toBeTruthy()
+  vi.stubGlobal('sessionStorage', jsdom.window.sessionStorage)
+  view.rerender(<Studio {...props} visible client={new Client('http://local.test/other')} />)
+  expect((screen.getByLabelText('消息') as HTMLTextAreaElement).value).toBe('')
+  view.rerender(<Studio {...props} visible />)
+  expect(screen.getByDisplayValue('会话输入')).toBeTruthy()
+  expect(JSON.stringify(sessionStorage)).toContain('会话输入')
+  view.rerender(<Studio {...props} visible fresh={1} />)
+  expect(screen.getByDisplayValue('临时输入')).toBeTruthy()
+})
 
 it('loads older messages in order and refreshes only the list for other sessions', async () => {
   const session = { id: 'one', title: 'Coder', attention_state: 'idle', cwd: '/repo', role_id: 'dev' }
@@ -37,6 +228,8 @@ it('loads older messages in order and refreshes only the list for other sessions
   fireEvent.click(await screen.findByText('Coder'))
   fireEvent.click(await screen.findByText('加载更早的消息'))
   expect((await screen.findByText('earlier')).compareDocumentPosition(screen.getByText('recent')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  fireEvent.click(screen.getByLabelText('回到最新消息'))
+  expect(screen.queryByLabelText('回到最新消息')).toBeNull()
   session.title = 'Updated'
   const event = JSON.stringify({ payload_json: JSON.stringify({ sessionId: 'other', attention_state: 'done' }) })
   feed.enqueue(new TextEncoder().encode('event: chat_session_attention_changed\ndata: ' + event + '\n\n'))

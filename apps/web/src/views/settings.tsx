@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import type { MainAgentRuntimeResponse } from '@hitch/shared'
 import { Plus, RefreshCw, Server } from 'lucide-react'
 import { Client } from '../lib/client'
-import { useResource } from '../lib/resource'
+import { type Resource, useResource } from '../lib/resource'
 import {
   engineLabel,
   local,
@@ -122,7 +122,6 @@ function ProfileForm({
     </form>
   )
 }
-type Probe = { data?: MainAgentRuntimeResponse; error?: string }
 function RuntimeCard({
   profile,
   active,
@@ -134,8 +133,8 @@ function RuntimeCard({
 }: {
   profile: Profile
   active: boolean
-  health: { data?: Health; error?: string }
-  runtime: Probe
+  health: Resource<Health>
+  runtime: Resource<MainAgentRuntimeResponse>
   edit: () => void
   activate: () => void
   remove: () => void
@@ -143,8 +142,9 @@ function RuntimeCard({
   const data = runtime.data
   const host = data?.hostInfo
   const engine = data?.runtime
-  const error = health.error || runtime.error
-  const online = !!health.data && !!data
+  const authError = [health, runtime].find(probe => probe.httpStatus === 401)?.error
+  const error = authError || health.error || runtime.error
+  const online = !error && !!health.data && !!data
   return (
     <Card aria-label={profile.name} className="grid gap-3">
       <div className="row wrap">
@@ -152,7 +152,7 @@ function RuntimeCard({
         <h3>{profile.name}</h3>
         {active && <Badge variant="secondary">当前活跃</Badge>}
         <Badge className="ml-auto" tone={online ? 'online' : error ? 'failed' : undefined}>
-          {online ? '在线' : error ? '离线' : '探测中'}
+          {authError ? '鉴权失败' : online ? '在线' : error ? '离线' : '探测中'}
         </Badge>
       </div>
       <code>{profile.url || location.origin}</code>
@@ -228,7 +228,7 @@ export function Settings({
   rev,
 }: {
   engine: EngineProps
-  health: { data?: Health; error?: string }
+  health: Resource<Health>
   state: Runtimes
   save: (state: Runtimes) => void
   theme: () => void

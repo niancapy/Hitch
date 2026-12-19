@@ -19,6 +19,14 @@ hitch daemon start
 
 使用生产模式时，先运行 `hitch daemon stop` 停止开发实例，执行 `export HITCH_MODE=prod` 后重新启动，再打开 `http://127.0.0.1:7420`。Daemon 在同一端口托管 `apps/web/dist` 与 API。启用 `HITCH_AUTH_TOKEN` 时，在 Web 连接设置和客户端填写相同的 Bearer Token。各进程启动前按需导出环境变量。[配置模板](./.env.example)
 
+## Windows 桌面端
+
+在 Windows x64 上将 `Hitch-win-x64.zip` 完整解压到可写目录，保留同级的 `resources`，双击 `Hitch.exe`。界面需要 Microsoft Edge WebView2 Runtime。首次使用可在右上角配置模型或本机 ACP 工具。发起编码任务时，安装 Git 并通过「浏览」选择本机 Git 项目。包含验证步骤的工作流还需要在项目中运行 `pnpm verify`。
+
+桌面端默认连接 `127.0.0.1:7421`（生产模式为 `7420`，可用 `HITCH_PORT` 指定）。若本机服务尚未启动，桌面端会启动包内 Daemon，默认将数据写入 `%LOCALAPPDATA%\Hitch\runtime`。关闭窗口后服务继续运行。要停止桌面端启动的服务，在解压后的 `resources` 目录中打开 PowerShell，运行 `.\node.exe apps/cli/dist/bin.js daemon stop`。
+
+从源码构建还需 .NET 10 SDK。在仓库根目录安装依赖后，运行 `pnpm desktop:build` 生成 `dist/Hitch-win-x64.zip`，运行 `pnpm desktop` 打开工作台。
+
 ## 终端对话
 
 启动 Daemon 后运行 `hitch tui`。带底色的行是你发送的消息。Agent 回复会逐步渲染为 Markdown，并显示正在执行的工具。如果 Agent 提供思考事件，界面还会显示最近两行思考内容。等待回复时可以继续编辑下一条消息。

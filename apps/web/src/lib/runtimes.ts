@@ -55,7 +55,7 @@ export function loadRuntimes(): Runtimes {
 }
 export function engineLabel(data: MainAgentRuntimeResponse) {
   const r = data.runtime
-  if (!r || !data.available) return 'Unconfigured'
+  if (!r || !data.available) return '未配置'
   return r.driver === 'acp'
     ? 'ACP · ' + r.cliPreset
     : 'Pi · ' + (r.provider?.model ?? r.modelProfile ?? 'default')
@@ -65,17 +65,24 @@ export function parseRuntime(value: unknown) {
   if (!result.success) throw new Error('Daemon 引擎响应格式无效：' + result.error.issues[0]?.path.join('.'))
   return result.data
 }
+export function isNetworkError(error: unknown) {
+  return (
+    error instanceof TypeError ||
+    ((error instanceof DOMException || error instanceof Error) && error.name === 'TimeoutError')
+  )
+}
 export function connectionError(error: unknown, client: Client) {
   if (error instanceof HttpError) {
     const hints: Record<number, string> = {
       400: '参数非法，请检查配置',
+      401: '鉴权失败，请在运行时设置中检查 Bearer Token',
       409: '无法切换：主 Agent 正在运行或等待审批',
       502: '驱动运行失败，请检查命令及驱动日志',
       503: '驱动不可用，请检查模型配置或安装所需命令',
     }
     return [hints[error.status], error.message].filter(Boolean).join(' · ')
   }
-  if (error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError')) {
+  if (isNetworkError(error)) {
     return (
       '连接失败，请检查网络与 Daemon 地址。' +
       (client.base.origin !== location.origin
