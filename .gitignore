@@ -5,3 +5,4 @@ dist/
 .hitch/
 .env
 *.sqlite*
+/apps/web/.impeccable/
