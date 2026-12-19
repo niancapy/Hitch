@@ -22,6 +22,10 @@ export function openDatabase(path: string): Database.Database {
         db.exec(readFileSync(new URL('./migrations/003_remote_events.sql', import.meta.url), 'utf8'))
         db.exec('INSERT INTO schema_migrations VALUES (3)')
       }
+      if (!db.prepare('SELECT version FROM schema_migrations WHERE version = 4').get()) {
+        db.exec(readFileSync(new URL('./migrations/004_kanban.sql', import.meta.url), 'utf8'))
+        db.exec('INSERT INTO schema_migrations VALUES (4)')
+      }
     }).immediate()
     return db
   } catch (error) {

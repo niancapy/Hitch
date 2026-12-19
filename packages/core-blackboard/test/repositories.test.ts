@@ -38,6 +38,21 @@ it('persists tasks, runs, decisions and ordered task-specific event cursors', ()
   expect(board.events.listAfterSeq({ afterSeq: 0, limit: 1 })).toEqual([first])
 })
 
+it('reads only the latest stage signal for a run, including legacy or malformed payloads', () => {
+  const { events } = board
+  const signal = { task_id: 'task', run_id: 'run', event_type: 'stage_signal' }
+  expect(events.stageSummary('run')).toBeUndefined()
+  events.append({ ...signal, payload_json: '{"summary":"first"}' })
+  events.append({ ...signal, payload_json: '{"outcome":"ready_for_next","summary":"latest"}' })
+  events.append({ ...signal, run_id: 'other', payload_json: '{"summary":"other run"}' })
+  events.append({ ...signal, event_type: 'stage_transition', payload_json: '{"summary":"transition"}' })
+  expect(events.stageSummary('run')).toBe('latest')
+  for (const payload_json of ['{}', 'null', '{"summary":42}', '{"summary":["text"]}', '{']) {
+    events.append({ ...signal, payload_json })
+    expect(events.stageSummary('run')).toBeUndefined()
+  }
+})
+
 it('filters remote job history and locates legacy completions without a jobId', () => {
   const events = board.events
   const queued = events.append({ task_id: 't', event_type: 'remote_queued', payload_json: '{"jobId":"first"}' })

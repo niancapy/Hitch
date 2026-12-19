@@ -14,8 +14,15 @@ export class EventRepo {
   }
   taskTimeline(taskId: string) {
     return EventRecordSchema.array().parse(this.db.prepare(`SELECT * FROM events WHERE task_id = ?
-      AND event_type IN ('stage_transition', 'approval_requested', 'approval_decided', 'dispatch_error')
+      AND event_type IN ('stage_transition', 'approval_requested', 'approval_decided', 'dispatch_error', 'board_changed')
       ORDER BY seq`).all(taskId))
+  }
+  stageSummary(runId: string): string | undefined {
+    const summary = this.db.prepare(`SELECT CASE
+      WHEN NOT json_valid(payload_json) THEN NULL
+      WHEN json_type(payload_json, '$.summary') = 'text' THEN json_extract(payload_json, '$.summary')
+      END FROM events WHERE run_id = ? AND event_type = 'stage_signal' ORDER BY seq DESC LIMIT 1`).pluck().get(runId)
+    return typeof summary === 'string' ? summary : undefined
   }
   remoteHistory(afterSeq: number) {
     return EventRecordSchema.array().parse(this.db.prepare(`SELECT * FROM events WHERE seq > ?
