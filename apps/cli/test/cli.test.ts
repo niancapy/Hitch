@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { stripVTControlCharacters } from 'node:util'
+import type { BoardData } from '@hitch/shared'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { resolveBash, run } from '../src/commands.js'
 import * as lifecycle from '../src/service.js'
@@ -53,6 +54,12 @@ it.each([
   [['play', 'dev', 'goal'], '/api/playbooks/dev/run', { title: 'goal', goal_md: 'goal', created_by: 'cli' }],
   [['approve', 'one'], '/api/approvals/one/decide', { status: 'approved', decided_via: 'cli' }],
   [['reject', 'one', '-m', 'revise'], '/api/approvals/one/decide', { status: 'rejected', decided_via: 'cli', decision_note: 'revise' }],
+  [['board', 'add', 'title', 'goal', '--cwd', '/repo'], '/api/board/cards',
+    { title: 'title', goal_md: 'goal', repo_path: '/repo', bot_id: null, status: 'backlog' }],
+  [['bot', 'add', 'Worker', 'dev', '/repo'], '/api/bots',
+    { name: 'Worker', role_id: 'dev', projects: ['/repo'], instructions: '', enabled: true, auto_review: false }],
+  [['bot', 'add', 'Worker', 'dev', 'D:\\one', 'D:\\two words', '--auto-review'], '/api/bots',
+    { name: 'Worker', role_id: 'dev', projects: ['D:\\one', 'D:\\two words'], instructions: '', enabled: true, auto_review: true }],
   [['tasks'], '/api/tasks', ''], [['nodes'], '/api/nodes', ''], [['approvals'], '/api/approvals', ''],
   [['logs', 't', '--after-seq', '2', '--no-follow'], '/api/events?taskId=t&afterSeq=2', ''],
   [['vault', 'compile', 'coder'], '/api/vault/compile', { role: 'coder' }],
@@ -62,6 +69,89 @@ it.each([
   expect(requests).toMatchObject([{ path, body, auth: 'Bearer fixture' }])
   expect(console.log).toHaveBeenCalledWith(JSON.stringify(reply))
 })
+
+const board: BoardData = {
+  roles: [{ id: 'dev', name: 'Developer' }], review_available: true,
+  bots: [{ id: 'b/1', version: 7, name: 'Worker', role_id: 'dev', projects: ['/one', '/two'],
+    instructions: 'run tests', enabled: true, auto_review: true }],
+  cards: [{ id: 'c/1', version: 4, title: 'Feature', goal_md: 'goal', repo_path: '/one', bot_id: 'b/1',
+    status: 'in_review', note: 'tests passed', task_id: 'task', created_at: 1, updated_at: 2 }],
+}
+
+it('lists cards and bots as tables or full JSON arrays', async () => {
+  reply = board
+  const table = vi.spyOn(console, 'table').mockImplementation(() => {})
+  await run(['--url', url, 'board'], root)
+  expect(table).toHaveBeenCalledWith([expect.objectContaining({
+    id: 'c/1', title: 'Feature', status: 'in_review', bot: 'Worker', repo_path: '/one', note: 'tests passed',
+  })])
+  await run(['--url', url, 'bots'], root)
+  expect(table).toHaveBeenCalledWith([expect.objectContaining({
+    id: 'b/1', name: 'Worker', role_id: 'dev', projects: '/one, /two', enabled: true, auto_review: true,
+  })])
+  await cli('board')
+  await cli('bots')
+  expect(console.log).toHaveBeenCalledWith(JSON.stringify(board.cards))
+  expect(console.log).toHaveBeenCalledWith(JSON.stringify(board.bots))
+  expect(requests.map(r => r.path)).toEqual(Array(4).fill('/api/board'))
+})
+
+it.each(['todo', 'backlog', 'review', 'approve', 'reject'])('uses the current card version for board %s', async action => {
+  const result = { ...board.cards[0], version: 5 }
+  stream = res => { res.end(JSON.stringify(requests.length === 1 ? board : result)) }
+  const reason = action === 'reject' ? ['-m', 'revise'] : []
+  await cli('board', action, 'c/1', ...reason)
+  expect(requests).toMatchObject([
+    { path: '/api/board', body: '', auth: 'Bearer fixture' },
+    { path: '/api/board/cards/c%2F1', auth: 'Bearer fixture' },
+  ])
+  expect(requests[1]!.body).toEqual({ version: 4, action, note: reason[1] })
+  expect(console.log).toHaveBeenCalledWith(JSON.stringify(result))
+})
+
+it.each(['pause', 'resume'])('preserves the version and configuration on local bot %s', async action => {
+  vi.stubEnv('HITCH_SERVER_DIR', root)
+  vi.stubEnv('HITCH_DAEMON_URL', undefined)
+  vi.stubEnv('HITCH_HOST', '127.0.0.1')
+  const ensure = vi.spyOn(lifecycle, 'ensureService').mockResolvedValue((server.address() as AddressInfo).port)
+  const enabled = action === 'resume'
+  const { id, ...config } = board.bots[0]!
+  const current = { ...board, bots: [{ id, ...config, enabled: !enabled }] }
+  const saved = { id, ...config, enabled, version: 8 }
+  stream = res => { res.end(JSON.stringify(requests.length === 1 ? current : saved)) }
+  await run(['--json', 'bot', action, id], root)
+  expect(ensure).toHaveBeenCalledOnce()
+  expect(requests).toMatchObject([{ path: '/api/board', body: '' }, { path: '/api/bots/b%2F1' }])
+  expect(requests[1]!.body).toEqual({ ...config, enabled })
+  expect(console.log).toHaveBeenCalledWith(JSON.stringify(saved))
+})
+
+it('stops at missing IDs and surfaces board conflicts without retrying', async () => {
+  reply = board
+  await expect(cli('board', 'todo', 'missing')).rejects.toThrow('missing')
+  await expect(cli('bot', 'pause', 'missing')).rejects.toThrow('missing')
+  expect(requests.map(r => r.path)).toEqual(['/api/board', '/api/board'])
+  requests.length = 0
+  stream = res => {
+    if (requests.length === 1) res.end(JSON.stringify(board))
+    else res.writeHead(409).end('version conflict')
+  }
+  await expect(cli('board', 'approve', 'c/1')).rejects.toThrow('HTTP 409 version conflict')
+  expect(requests).toHaveLength(2)
+})
+
+it('validates board arguments and option scope before requesting the daemon', async () => {
+  for (const args of [
+    ['board', 'add', 'a', 'b'], ['board', 'add', 'a', 'b', '--cwd', 'relative'],
+    ['board', 'add', 'a', 'b', '--cwd', '/repo', '--bot', ' '], ['board', 'todo'], ['board', 'done', 'x'],
+    ['board', 'reject', 'x'], ['board', 'reject', 'x', '-m', ' '], ['board', 'approve', 'x', '-m', 'reason'],
+    ['bot', 'add', 'name', 'dev'], ['bot', 'add', 'name', 'dev', '/one', 'relative'],
+    ['bot', 'add', 'name', 'dev', '/one', '/one'], ['bot', 'pause', 'one', 'two'],
+    ['board', '--ready'], ['tasks', '--bot', 'x'], ['bot', 'resume', 'b', '--auto-review'], ['bots', '--cwd', '/repo'],
+  ]) await expect(cli(...args)).rejects.toThrow()
+  expect(requests).toHaveLength(0)
+})
+
 it.each([['chat', '/exit'], ['', '/quit'], ['chat', '']])('handles REPL %s %s', async (cmd, end) => {
   reply = { text: 'reply' }
   vi.stubEnv('HITCH_DAEMON_URL', url)

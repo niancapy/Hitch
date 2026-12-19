@@ -113,6 +113,18 @@ it('uses a strict loopback tunnel, forwards cwd verbatim, and keeps the token ou
   expect(child?.killed).toBe(true)
 })
 
+it('adds ready cards to a remote project over SSH without starting a local service', async () => {
+  vi.stubEnv('HITCH_SERVER_DIR', root)
+  const ensure = vi.spyOn(lifecycle, 'ensureService').mockResolvedValue(7421)
+  await run(['--ssh', 'worker', '--json', '--token', 'fixture', 'board', 'add', 'title', 'goal',
+    '--cwd', '/remote repo', '--bot', 'b1', '--ready'], root)
+  expect(ensure).not.toHaveBeenCalled()
+  expect(requests()).toEqual([{ path: '/health', body: '' }, {
+    path: '/api/board/cards', auth: 'Bearer fixture',
+    body: { title: 'title', goal_md: 'goal', repo_path: '/remote repo', bot_id: 'b1', status: 'todo' },
+  }])
+})
+
 it('respects SSH config aliases, picks up HITCH_SSH and never consults a local PID for status', async () => {
   vi.stubEnv('HITCH_SSH', 'alias')
   vi.stubEnv('HITCH_SSH_CONFIG', join(root, 'isolated config'))

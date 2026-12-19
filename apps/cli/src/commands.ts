@@ -3,7 +3,7 @@ import { accessSync, constants, statSync } from 'node:fs'
 import { join, posix, win32 } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
-import type { Artifact, Task } from '@hitch/shared'
+import { BoardCardInputSchema, BotInputSchema, type Artifact, type BoardData, type Task } from '@hitch/shared'
 import { Client, promptText, type PromptReply } from './client.js'
 import { doctor } from './doctor.js'
 import { defaultServicePort, ensureService, service, serviceUrl } from './service.js'
@@ -15,6 +15,9 @@ const usage = {
   doctor: '[--json]',
   agent: '[--driver acp --preset NAME | --driver pi --model ID --base-url URL [--api API] [--api-key KEY] [--provider NAME]]',
   tui: '(interactive terminal)', chat: '', ask: '"message"', run: '<role> "goal" [--cwd PATH]', play: '<playbook> "goal" [--cwd PATH]', tasks: '',
+  board: '', 'board add': '<title> <goal> --cwd <absolute-git-dir> [--bot <id>] [--ready]',
+  'board todo': '<id>', 'board backlog': '<id>', 'board review': '<id>', 'board approve': '<id>', 'board reject': '<id> -m "reason"',
+  bots: '', 'bot add': '<name> <role> <path> [path...] [--auto-review]', 'bot pause': '<id>', 'bot resume': '<id>',
   logs: '<taskId> [--no-follow] [--after-seq N]', diff: '<taskId>', approvals: '', approve: '<id>',
   reject: '<id> -m "message"', 'vault check': '', 'vault compile': '<role>', nodes: '',
   'daemon start': '[--port N]', 'daemon stop': '', 'daemon status': '', promote: '<branch>', rollback: '',
@@ -271,26 +274,41 @@ function parseCommand(argv: string[], interactive: boolean) {
   const { values: v, positionals } = parseArgs({ args: argv, allowPositionals: true, options: {
     ...sshFlags, ...agentFlags, cwd: { type: 'string' }, help: { type: 'boolean', short: 'h' }, json: { type: 'boolean' }, url: { type: 'string' },
     token: { type: 'string' }, mode: { type: 'string' }, port: { type: 'string' },
+    bot: { type: 'string' }, ready: { type: 'boolean' }, 'auto-review': { type: 'boolean' },
     'no-follow': { type: 'boolean' }, 'after-seq': { type: 'string' }, message: { type: 'string', short: 'm' },
   } })
   if (v.help) return
   let cmd = positionals.shift() ?? (interactive && !v.json ? 'tui' : 'chat')
-  if (cmd === 'daemon' || cmd === 'vault') cmd += ' ' + (positionals.shift() ?? '')
+  if (cmd === 'daemon' || cmd === 'vault' || cmd === 'bot' || (cmd === 'board' && positionals.length))
+    cmd += ' ' + (positionals.shift() ?? '')
   if (!Object.hasOwn(usage, cmd)) throw new Error('Unknown command: ' + cmd + ' (see --help)')
   const syntax = usage[cmd as keyof typeof usage]
-  const count = cmd === 'run' || cmd === 'play' ? 2 :
-    ['ask', 'logs', 'diff', 'approve', 'reject', 'vault compile', 'promote'].includes(cmd) ? 1 : 0
-  if (positionals.length !== count || positionals.some(arg => !arg.trim())) throw new Error('Usage: hitch ' + cmd + ' ' + syntax)
-  for (const [flag, context] of Object.entries({ port: 'daemon start', 'after-seq': 'logs', 'no-follow': 'logs', message: 'reject' }))
-    if (Object.hasOwn(v, flag) && cmd !== context) throw new Error('--' + flag + ' requires ' + context)
+  const singleArg = ['ask', 'logs', 'diff', 'approve', 'reject', 'vault compile', 'promote', 'bot pause', 'bot resume']
+  const count = ['run', 'play', 'board add'].includes(cmd) ? 2 : cmd.startsWith('board ') || singleArg.includes(cmd) ? 1 : 0
+  if ((cmd === 'bot add' ? positionals.length < 3 : positionals.length !== count) || positionals.some(arg => !arg.trim()))
+    throw new Error('Usage: hitch ' + cmd + ' ' + syntax)
+  const contexts = {
+    port: ['daemon start'], 'after-seq': ['logs'], 'no-follow': ['logs'], message: ['reject', 'board reject'],
+    cwd: ['run', 'play', 'board add'], bot: ['board add'], ready: ['board add'], 'auto-review': ['bot add'],
+  }
+  for (const [flag, commands] of Object.entries(contexts))
+    if (Object.hasOwn(v, flag) && !commands.includes(cmd)) throw new Error('--' + flag + ' requires ' + commands.join(' or '))
   if (cmd !== 'agent' && Object.keys(agentFlags).some(key => Object.hasOwn(v, key))) throw new Error('Engine flags require agent')
   if (cmd === 'tui' && !interactive) throw new Error("hitch tui requires an interactive TTY (use 'hitch chat' for non-TTY REPL)")
-  if (cmd === 'reject' && !v.message?.trim()) throw new Error('reject requires -m or --message')
-  if (v.cwd !== undefined) {
-    if (cmd !== 'run' && cmd !== 'play') throw new Error('--cwd requires run or play')
+  if (contexts.message.includes(cmd) && !v.message?.trim()) throw new Error(cmd + ' requires -m or --message')
+  if (v.cwd !== undefined && cmd !== 'board add') {
     const windows = win32.isAbsolute(v.cwd) && win32.parse(v.cwd).root.length > 1
     if (v.cwd.includes('\0') || (!windows && !posix.isAbsolute(v.cwd))) throw new Error('--cwd must be an absolute path')
   }
+  const card = cmd === 'board add' ? BoardCardInputSchema.safeParse({
+    title: positionals[0], goal_md: positionals[1], repo_path: v.cwd, bot_id: v.bot ?? null, status: v.ready ? 'todo' : 'backlog',
+  }) : undefined
+  if (card && !card.success) throw new Error('board add requires an absolute --cwd path and a non-empty --bot ID if supplied')
+  const bot = cmd === 'bot add' ? BotInputSchema.safeParse({
+    name: positionals[0], role_id: positionals[1], projects: positionals.slice(2),
+    instructions: '', enabled: true, auto_review: !!v['auto-review'],
+  }) : undefined
+  if (bot && !bot.success) throw new Error('bot add requires distinct absolute project paths')
   const target = cmd === 'agent' ? agentTarget(v) : undefined
   const seq = integer(v['after-seq'] ?? '0', 'after-seq', 0, Number.MAX_SAFE_INTEGER)
   const mode = v.mode ?? process.env.HITCH_MODE ?? 'dev'
@@ -303,7 +321,7 @@ function parseCommand(argv: string[], interactive: boolean) {
   const local = ['daemon start', 'daemon stop', 'doctor', 'promote', 'rollback'].includes(cmd)
   if (ssh && url !== undefined) throw new Error('--ssh and --url cannot be combined (check HITCH_SSH and HITCH_DAEMON_URL)')
   if (ssh && local) throw new Error(cmd + ' is local only and cannot use --ssh')
-  return { v, cmd, mode, port, url, token, ssh, local, positionals, target, seq }
+  return { v, cmd, mode, port, url, token, ssh, local, positionals, target, seq, creation: card?.data ?? bot?.data }
 }
 
 export async function run(argv: string[], root = process.cwd(), input: NodeJS.ReadableStream = process.stdin, output = process.stdout as NodeJS.WriteStream) {
@@ -325,7 +343,7 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
   return dispatch(command, root, input, output, client)
 }
 
-async function dispatch({ v, cmd, mode, port, token, positionals, target, seq, url }: NonNullable<ReturnType<typeof parseCommand>>,
+async function dispatch({ v, cmd, mode, port, token, positionals, target, seq, url, creation }: NonNullable<ReturnType<typeof parseCommand>>,
   root: string, input: NodeJS.ReadableStream, output: NodeJS.WriteStream, client: Client, health?: Record<string, unknown>) {
   const server = process.env.HITCH_SERVER_DIR ?? root
   const disconnected = client.ssh?.signal
@@ -336,6 +354,7 @@ async function dispatch({ v, cmd, mode, port, token, positionals, target, seq, u
   }
   const [first = '', second] = positionals
   const id = encodeURIComponent(first)
+  const getBoard = () => client.request<BoardData>('/api/board')
   const ask = async (text: string, stop = new AbortController()) => {
     const abort = () => stop.abort()
     process.once('SIGINT', abort)
@@ -406,6 +425,42 @@ async function dispatch({ v, cmd, mode, port, token, positionals, target, seq, u
       const cwd = v.cwd ?? (process.env.HITCH_SERVER_DIR && url === undefined && !client.ssh ? root : undefined)
       show(await client.request('/api/' + (cmd === 'run' ? 'roles' : 'playbooks') + '/' + id + '/run',
         { title: second, goal_md: second, created_by: 'cli', cwd }))
+      break
+    }
+    case 'board': {
+      const { cards, bots } = await getBoard()
+      const names = new Map(bots.map(bot => [bot.id, bot.name]))
+      show(v.json ? cards : cards.map(({ id, title, status, bot_id, repo_path, note }) =>
+        ({ id, title, status, bot: bot_id ? names.get(bot_id) ?? bot_id : '自动匹配', repo_path, note })))
+      break
+    }
+    case 'bots': {
+      const { bots } = await getBoard()
+      show(v.json ? bots : bots.map(({ id, name, role_id, projects, enabled, auto_review }) =>
+        ({ id, name, role_id, projects: projects.join(', '), enabled, auto_review })))
+      break
+    }
+    case 'board add':
+    case 'bot add':
+      show(await client.request(cmd === 'board add' ? '/api/board/cards' : '/api/bots', creation))
+      break
+    case 'board todo':
+    case 'board backlog':
+    case 'board review':
+    case 'board approve':
+    case 'board reject': {
+      const card = (await getBoard()).cards.find(item => item.id === first)
+      if (!card) throw new Error('Card not found: ' + first)
+      const action = cmd.slice('board '.length)
+      show(await client.request('/api/board/cards/' + id, { version: card.version, action, note: v.message }))
+      break
+    }
+    case 'bot pause':
+    case 'bot resume': {
+      const bot = (await getBoard()).bots.find(item => item.id === first)
+      if (!bot) throw new Error('Bot not found: ' + first)
+      const { id: _, ...config } = bot
+      show(await client.request('/api/bots/' + id, { ...config, enabled: cmd === 'bot resume' }))
       break
     }
     case 'tasks': {
