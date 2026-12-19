@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, cpSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -112,6 +112,37 @@ it('reads local committed diffs and remote summaries', async () => {
   await cli('diff', 't')
   expect(console.log).toHaveBeenCalledWith(expect.stringContaining('+fixture'))
 })
+it('uses only remote artifacts and blocks local lifecycle and repository actions with a remote URL', async () => {
+  const remote = 'https://daemon.invalid'
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+    task: { worktree_path: root }, artifacts: [{ kind: 'diff_summary', version: 1, content_md: 'remote' }],
+  }))
+  const service = vi.spyOn(lifecycle, 'service')
+  await run(['--url', remote, 'diff', 't'], root)
+  expect(console.log).toHaveBeenLastCalledWith('remote')
+  vi.stubEnv('HITCH_DAEMON_URL', remote)
+  for (const args of [['daemon', 'stop'], ['daemon', 'start'], ['promote', 'branch'], ['rollback']])
+    await expect(run(args, root)).rejects.toThrow('local only')
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(service).not.toHaveBeenCalled()
+  expect(spawn).not.toHaveBeenCalled()
+})
+
+it('sends installed API requests to the same IPv6 endpoint that passed the anonymous probe', async () => {
+  vi.stubEnv('HITCH_SERVER_DIR', root)
+  vi.stubEnv('HITCH_DATA_DIR', root)
+  vi.stubEnv('HITCH_RUNTIME_DIR', undefined)
+  vi.stubEnv('HITCH_DAEMON_URL', undefined)
+  vi.stubEnv('HITCH_HOST', '::1')
+  vi.stubEnv('HITCH_PORT', '14601')
+  const fetch = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ status: 'ok', pid: process.pid, port: 14601, pendingApprovals: 0 }))
+    .mockResolvedValueOnce(Response.json([]))
+  await run(['tasks', '--token', 'fixture'], root)
+  expect(fetch.mock.calls.map(([url, init]) => [String(url), new Headers(init?.headers).get('authorization')]))
+    .toEqual([['http://[::1]:14601/health', null], ['http://[::1]:14601/api/tasks', 'Bearer fixture']])
+})
+
 it('passes literal arguments and script exit status', async () => {
   const eol = process.platform === 'win32' ? '\r\n' : '\n'
   mkdirSync(join(root, 'scripts'))
@@ -446,6 +477,12 @@ it('gets and switches the engine through hitch agent', async () => {
   await expect(cli('tasks', '--driver', 'acp')).rejects.toThrow('Engine flags require agent')
 })
 
+function createDoctorVault(vault: string) {
+  for (const dir of ['roles', 'playbooks']) mkdirSync(join(vault, dir), { recursive: true })
+  for (const file of ['roles/main.yaml', 'roles/coder.yaml', 'roles/reviewer.yaml', 'mcps.yaml',
+    'playbooks/feature-delivery.yaml', 'playbooks/quick-review.yaml']) writeFileSync(join(vault, file), 'id: fixture')
+}
+
 it('reports local doctor checks and distinguishes optional warnings from required failures', async () => {
   vi.stubEnv('HITCH_VAULT_DIR', 'fixtures')
   vi.stubEnv('HITCH_WEB_DIST_DIR', 'site')
@@ -458,9 +495,8 @@ it('reports local doctor checks and distinguishes optional warnings from require
   vi.stubEnv('HITCH_PTY_ANTIGRAVITY_CMD', join(root, 'wrapper'))
   writeFileSync(join(root, wrapperName), '', { mode: 0o700 })
   writeFileSync(join(root, 'gemini'), '', { mode: 0o600 })
-  for (const dir of ['fixtures/roles', 'fixtures/playbooks', 'site']) mkdirSync(join(root, dir), { recursive: true })
-  for (const file of ['roles/main.yaml', 'roles/coder.yaml', 'roles/reviewer.yaml', 'mcps.yaml',
-    'playbooks/feature-delivery.yaml', 'playbooks/quick-review.yaml']) writeFileSync(join(root, 'fixtures', file), 'id: fixture')
+  createDoctorVault(join(root, 'fixtures'))
+  mkdirSync(join(root, 'site'))
   reply = { status: 'ok', ok: true }
   expect(await cli('doctor')).toBe(0)
   const { checks } = JSON.parse(vi.mocked(console.log).mock.lastCall![0])
@@ -491,6 +527,58 @@ it('reports local doctor checks and distinguishes optional warnings from require
   expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[fail] vault/mcps.yaml:'))
 })
 
+it('checks the personal vault and bundled Web console for an installed CLI', async () => {
+  const installation = join(root, 'server')
+  const data = join(root, 'user data')
+  vi.stubEnv('HITCH_SERVER_DIR', installation)
+  vi.stubEnv('HITCH_DATA_DIR', data)
+  vi.stubEnv('HITCH_VAULT_DIR', undefined)
+  vi.stubEnv('HITCH_WEB_DIST_DIR', undefined)
+  mkdirSync(join(installation, 'apps/web/dist'), { recursive: true })
+  writeFileSync(join(installation, 'apps/web/dist/index.html'), '<main/>')
+  createDoctorVault(join(data, 'vault'))
+  reply = { status: 'ok', ok: true }
+  expect(await cli('doctor')).toBe(0)
+  const { checks } = JSON.parse(vi.mocked(console.log).mock.lastCall![0])
+  expect(checks).toContainEqual(expect.objectContaining({ name: 'web/index.html', status: 'pass' }))
+  writeFileSync(join(data, 'vault/mcps.yaml'), '')
+  expect(await cli('doctor')).toBe(1)
+})
+
+it('diagnoses a tracked installation without starting it or sending credentials to an unverified PID', async () => {
+  const runtime = join(root, 'runtime')
+  const port = Number(new URL(url).port)
+  vi.stubEnv('HITCH_SERVER_DIR', root)
+  vi.stubEnv('HITCH_DATA_DIR', root)
+  for (const key of ['HITCH_RUNTIME_DIR', 'HITCH_VAULT_DIR', 'HITCH_MODE', 'HITCH_PORT', 'HITCH_DAEMON_URL'])
+    vi.stubEnv(key, undefined)
+  mkdirSync(runtime)
+  createDoctorVault(join(root, 'vault'))
+  const pidFile = join(runtime, 'daemon.pid')
+  writeFileSync(pidFile, JSON.stringify({ port, pid: process.pid }))
+  const args = ['doctor', '--json', '--token', 'fixture']
+  const health = { status: 'ok', ok: true, pid: process.pid, port, pendingApprovals: 0 }
+  reply = health
+  expect(await run(args, root)).toBe(0)
+  const checks = () => JSON.parse(vi.mocked(console.log).mock.lastCall![0]).checks
+  expect(checks()).toContainEqual({ name: 'daemon', status: 'pass', detail: url })
+  expect(requests.map(r => [r.path, r.auth])).toEqual([
+    ['/health', undefined], ['/api/vault/check', 'Bearer fixture'], ['/api/main-agent/runtime', 'Bearer fixture'],
+  ])
+  requests.length = 0
+  reply = { ...health, pid: process.pid + 1 }
+  expect(await run(args, root)).toBe(0)
+  expect(checks()).toContainEqual(expect.objectContaining({ name: 'daemon', status: 'warn', detail: expect.stringContaining('PID') }))
+  expect(requests).toMatchObject([{ path: '/health', auth: undefined }])
+  expect(existsSync(join(runtime, 'daemon.lock'))).toBe(false)
+  expect(JSON.parse(readFileSync(pidFile, 'utf8'))).toEqual({ port, pid: process.pid })
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  expect(await run([...args, '--mode', 'prod'], root)).toBe(0)
+  expect(String(fetch.mock.calls[0]![0])).toBe('http://127.0.0.1:7420/health')
+  expect(checks()).toContainEqual(expect.objectContaining({ name: 'daemon', status: 'warn' }))
+  expect(spawn).not.toHaveBeenCalled()
+})
+
 it('uses the same default production port for daemon start and doctor', async () => {
   vi.stubEnv('HITCH_MODE', 'prod')
   vi.stubEnv('HITCH_PORT', undefined)
@@ -508,7 +596,7 @@ it.each(['unauthorized vault', 'non-loopback URL', 'unhealthy daemon'])('reports
   vi.stubEnv('HITCH_VAULT_DIR', vault)
   vi.stubEnv('HITCH_WEB_DIST_DIR', join(root, 'web'))
   vi.stubEnv('HITCH_AUTH_TOKEN', 'doctor-fixture')
-  cpSync(new URL('../../../vault', import.meta.url), vault, { recursive: true, filter: path => !path.endsWith('/.git') })
+  createDoctorVault(vault)
   stream = res => {
     if (res.req.url === '/health') res.end(JSON.stringify({ status: scenario === 'unhealthy daemon' ? 'starting' : 'ok' }))
     else res.writeHead(401).end('Unauthorized')

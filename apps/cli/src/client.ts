@@ -1,23 +1,44 @@
 import { MainAgentRuntimeResponseSchema, type MainAgentRuntime } from '@hitch/shared'
+
+export class HttpError extends Error {
+  constructor(readonly status: number, detail: string) {
+    super('HTTP ' + status + ' ' + detail)
+  }
+}
+
+export type PromptReply = { position: number } | { text: string; errorMessage?: string; interrupted?: boolean }
+
+export function promptText(reply: PromptReply) {
+  if ('position' in reply) return '已排队 #' + reply.position
+  if (reply.errorMessage) throw new Error(reply.errorMessage)
+  return reply.interrupted ? [reply.text.trimEnd(), '已中断'].filter(Boolean).join('\n') : reply.text
+}
+
 export class Client {
   readonly base: URL
-  constructor(url: string, private token?: string, readonly timeout = 30000) {
+  constructor(url: string, private token?: string, readonly timeout = 30000,
+    readonly ssh?: { target: string; signal: AbortSignal }) {
     this.base = new URL(url)
     if (!['http:', 'https:'].includes(this.base.protocol)) throw new Error('Expected HTTP(S) daemon URL')
+  }
+
+  get remote() {
+    return !!this.ssh || !['localhost', '[::1]'].includes(this.base.hostname) && !/^127(?:\.\d+){3}$/.test(this.base.hostname)
   }
 
   async getMainAgentRuntime() { return MainAgentRuntimeResponseSchema.parse(await this.request('/api/main-agent/runtime')) }
   async setMainAgentRuntime(payload: MainAgentRuntime) { return MainAgentRuntimeResponseSchema.parse(await this.request('/api/main-agent/runtime', payload)) }
 
-  private async fetch(path: string, init: RequestInit) {
+  private async fetch(path: string, init: RequestInit & { signal: AbortSignal }) {
     const headers = new Headers(init.headers)
-    if (this.token) headers.set('Authorization', 'Bearer ' + this.token)
-    const res = await fetch(new URL(path, this.base), { ...init, headers, redirect: 'error' })
+    if (this.token && !(this.ssh && path === '/health')) headers.set('Authorization', 'Bearer ' + this.token)
+    const signal = this.ssh ? AbortSignal.any([init.signal, this.ssh.signal]) : init.signal
+    const res = await fetch(new URL(path, this.base), { ...init, signal, headers, redirect: 'error' })
     if (!res.ok) {
       const body = await res.text()
       let detail = body
       try { detail = (JSON.parse(body) as { error?: string }).error ?? body } catch { /* Plain-text HTTP error. */ }
-      throw new Error('HTTP ' + res.status + ' ' + detail)
+      throw new HttpError(res.status, detail)
     }
     return res
   }

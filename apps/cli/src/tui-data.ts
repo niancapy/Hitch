@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { EventRecordSchema, type EventRecord } from '@hitch/shared'
-import type { Client } from './client.js'
+import { HttpError, type Client } from './client.js'
 import { graphemes, type ChatLine } from './markdown.js'
 
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error)
@@ -124,9 +124,14 @@ export function useEvents(client: Client, retry: number, showEvents: boolean, on
         }
         if (!stop.signal.aborted) setError('Daemon 已关闭事件流')
       } catch (cause) {
-        if (!stop.signal.aborted) setError(message(cause))
+        if (stop.signal.aborted || client.ssh?.signal.aborted) return
+        setError(message(cause))
+        if (cause instanceof HttpError && (cause.status === 401 || cause.status === 403)) {
+          setStatus('鉴权失败')
+          return
+        }
       }
-      if (!stop.signal.aborted) {
+      if (!stop.signal.aborted && !client.ssh?.signal.aborted) {
         setStatus('重连中')
         reconnect = setTimeout(connect, 1000)
       }

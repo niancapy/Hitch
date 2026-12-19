@@ -20,16 +20,16 @@ async function readLocalDiff(cwd: string, signal: AbortSignal) {
   return stdout.trim() || '暂无 Diff'
 }
 
-type PaneProps = { detail: Detail; height: number }
+type PaneProps = { detail: Detail; height: number; remote: boolean }
 
 export function TaskPane(props: PaneProps) {
   const { id, worktree_path } = props.detail.task
   return <TaskPreview key={JSON.stringify([id, worktree_path])} {...props}/>
 }
 
-function TaskPreview({ detail, height }: PaneProps) {
+function TaskPreview({ detail, height, remote }: PaneProps) {
   const { task, artifacts, runs } = detail
-  const cwd = task.worktree_path
+  const cwd = remote ? null : task.worktree_path
   const [local, setLocal] = useState<string | null>()
   const refresh = useRef<() => void>(undefined)
   useEffect(() => {

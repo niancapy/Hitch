@@ -268,6 +268,63 @@ it('edits multiline prompts, navigates history, restores the draft and completes
   expect(calls.filter(c => c.path.endsWith('/prompt'))).toHaveLength(1)
 })
 
+it.each(['/use next', '/new /repo'])('keeps edits through %s and submits only to the selected session', async command => {
+  const sessions = '/api/main-agent/sessions'
+  let opening: ServerResponse | undefined, reading: ServerResponse | undefined
+  hold = (path, res) => {
+    if (path === sessions || path === sessions + '/next?limit=50') opening = res
+    else if (path === sessions + '/next/read') reading = res
+    else return false
+    return true
+  }
+  const ui = open()
+  await ui.see('在线')
+  await ui.key(command)
+  await ui.key('\r')
+  await vi.waitFor(() => expect(opening).toBeDefined())
+  await ui.see('正在切换会话')
+  await ui.key('新会话')
+  await ui.key('\r')
+  expect(ui.frame()).toContain('新会话█')
+  opening!.end(JSON.stringify({ id: 'next', session: { attention_state: 'idle' }, messages: [], queuedPrompts: [] }))
+  await vi.waitFor(() => expect(reading).toBeDefined())
+  await ui.key('的草稿')
+  await ui.key('\r')
+  expect(ui.frame()).toContain('新会话的草稿█')
+  reading!.end('{}')
+  await vi.waitFor(() => expect(ui.frame()).not.toContain('正在切换会话'))
+  expect(ui.frame()).toContain('新会话的草稿█')
+  expect(calls.some(c => c.path.endsWith('/prompt'))).toBe(false)
+  await ui.key('\r')
+  await ui.see('agent reply')
+  expect(calls.filter(c => c.path.endsWith('/prompt')).map(c => c.body)).toEqual([
+    { sessionId: 'next', text: '新会话的草稿' },
+  ])
+})
+
+it('keeps the draft and allows resubmission in the current session after a failed switch', async () => {
+  let response: ServerResponse | undefined
+  hold = (path, res) => {
+    if (path !== '/api/main-agent/sessions/missing?limit=50') return false
+    response = res
+    return true
+  }
+  const ui = open()
+  await ui.see('在线')
+  await ui.key('/use missing')
+  await ui.key('\r')
+  await vi.waitFor(() => expect(response).toBeDefined())
+  await ui.key('保留草稿')
+  await ui.key('\r')
+  response!.writeHead(404).end(JSON.stringify({ error: 'session missing' }))
+  await ui.see('session missing')
+  expect(ui.frame()).toContain('保留草稿█')
+  expect(calls.some(c => c.path.endsWith('/prompt'))).toBe(false)
+  await ui.key('\r')
+  await ui.see('agent reply')
+  expect(calls.filter(c => c.path.endsWith('/prompt')).map(c => c.body)).toEqual([{ text: '保留草稿' }])
+})
+
 it('keeps the latest 50 messages when a daemon returns the entire session', async () => {
   const messages = Array.from({ length: 51 }, (_, i) => ({ role: 'assistant', content_md: '消息 #' + i }))
   hold = (path, res) => {
@@ -463,10 +520,11 @@ it.each([200, 409])('preserves active chat input after a delayed approval return
   await ui.see('draftq█')
 })
 
-it.each(['clean', 'missing main', 'remote'])('selects the correct Diff source for a %s worktree', async scenario => {
+it.each(['clean', 'missing main', 'remote', 'remote URL'])('selects the correct Diff source for a %s worktree', async scenario => {
   repo = mkdtempSync(join(tmpdir(), 'hitch-tui-diff-'))
   worktree = scenario === 'remote' ? join(repo, 'absent') : repo
-  if (scenario !== 'remote') {
+  if (scenario === 'remote URL') vi.spyOn(client, 'remote', 'get').mockReturnValue(true)
+  else if (scenario !== 'remote') {
     const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe', timeout: 5000 })
     git('init', '-b', scenario === 'clean' ? 'main' : 'feature')
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'base')
@@ -474,7 +532,7 @@ it.each(['clean', 'missing main', 'remote'])('selects the correct Diff source fo
   const ui = open()
   await ui.see('待审批: 2')
   await ui.key('\t')
-  if (scenario === 'remote') return ui.see('diff-one')
+  if (scenario === 'remote' || scenario === 'remote URL') return ui.see('diff-one')
   if (scenario === 'clean') await ui.see('暂无 Diff')
   else {
     await ui.see('Git Diff 错误')

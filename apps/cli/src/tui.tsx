@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Box, Text, render, useApp, useInput, useStdout, type Key } from 'ink'
 import type { Approval, ChatMessage, ChatSession, QueuedPrompt, Task, MainAgentRuntimeResponse, MainAgentRuntime } from '@hitch/shared'
-import type { Client } from './client.js'
+import { promptText, type Client, type PromptReply } from './client.js'
 import { TaskPane, type Detail } from './task-pane.js'
 import { message, useEvents, useReply, useResource } from './tui-data.js'
 import { masked, useComposer } from './composer.js'
@@ -28,7 +28,7 @@ function busy({ session, queuedPrompts }: SessionDetail) {
   return session.attention_state === 'working' || session.attention_state === 'blocked' || queuedPrompts.length > 0
 }
 type Worker = { id: string; status: string; tags: string[]; lastHeartbeat: number; activeRuns: number; maxConcurrency: number }
-type Health = { pid: number; uptimeMs: number; scheduler: { active: number; queued: number; maxConcurrent: number } }
+type Health = { mode?: string; pid: number; uptimeMs: number; scheduler: { active: number; queued: number; maxConcurrent: number } }
 function spans(row: Span[]) {
   return row.map(({ text, ...style }, i) => <Text key={i} {...style}>{text}</Text>)
 }
@@ -77,6 +77,8 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   const [following, setFollowing] = useState(false)
   const sending = pendingPrompts > 0 || following
   const [sessionId, setSessionId] = useState<string>()
+  const [switchingSession, setSwitchingSession] = useState(false)
+  const openingSession = useRef(false)
   const sessions = '/api/main-agent/sessions'
   const sessionPath = sessions + '/' + encodeURIComponent(sessionId ?? 'default')
   const stream = useEvents(client, retry, tab === 3, event => {
@@ -156,7 +158,8 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   }
   async function send() {
     const text = composer.text.trim()
-    if (!text) return
+    // Guard rapid Enter presses before render and keep the old session locked until the new frame commits.
+    if (!text || openingSession.current || switchingSession) return
     composer.submit()
     setScroll(null)
     if (text === '/help') return setFocus('help_overlay')
@@ -190,18 +193,25 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
         return
       }
       if (command?.kind === 'new' || command?.kind === 'use') {
-        const id = command.kind === 'use' ? command.id : (await client.request<{ id: string }>(sessions, command.body)).id
-        const path = sessions + '/' + encodeURIComponent(id)
-        const previous = command.kind === 'use' ? await client.request<SessionDetail>(path + '?limit=' + historyLimit) : undefined
-        await client.request(path + '/read', {})
-        if (stop.signal.aborted) return
-        stop.abort()
-        prompt.current = new AbortController()
-        setPending(0)
-        live.clear()
-        setSessionId(id)
-        setFollowing(previous ? busy(previous) : false)
-        setChat(previous ? sessionLines(previous) : [])
+        openingSession.current = true
+        setSwitchingSession(true)
+        try {
+          const id = command.kind === 'use' ? command.id : (await client.request<{ id: string }>(sessions, command.body)).id
+          const path = sessions + '/' + encodeURIComponent(id)
+          const previous = command.kind === 'use' ? await client.request<SessionDetail>(path + '?limit=' + historyLimit) : undefined
+          await client.request(path + '/read', {})
+          if (stop.signal.aborted) return
+          stop.abort()
+          prompt.current = new AbortController()
+          setPending(0)
+          live.clear()
+          setSessionId(id)
+          setFollowing(previous ? busy(previous) : false)
+          setChat(previous ? sessionLines(previous) : [])
+        } finally {
+          openingSession.current = false
+          setSwitchingSession(false)
+        }
         return
       }
       if (command?.kind === 'promote') {
@@ -211,18 +221,17 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       }
       if (!sending) live.clear()
       setPending(count => count + 1)
-      const reply = await client.request<{ text: string; errorMessage?: string; position?: number; interrupted?: boolean }>('/api/main-agent/prompt',
+      const reply = await client.request<PromptReply>('/api/main-agent/prompt',
         { sessionId, text: command?.text ?? text, deliveryMode: command?.kind }, stop.signal).finally(() => {
           if (!stop.signal.aborted) setPending(count => count - 1)
         })
       if (stop.signal.aborted) return
-      if (reply.errorMessage) throw new Error(reply.errorMessage)
-      if (reply.position) {
+      const answer = promptText(reply)
+      if ('position' in reply) {
         setFollowing(true)
-        setActivity('已排队 #' + reply.position)
+        setActivity(answer)
         return
       }
-      const answer = reply.interrupted ? [reply.text.trimEnd(), '已中断'].filter(Boolean).join('\n') : reply.text
       const line: ChatLine = { who: 'Hitch', text: answer }
       if (reply.interrupted || sending) live.clear()
       else live.finish(line)
@@ -363,7 +372,9 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   useLayoutEffect(() => { handler.current = handleKey })
   useInput(useCallback((input, key) => handler.current(input, key), []))
 
-  const connection = errors.some(e => e?.startsWith('HTTP 401')) ? '鉴权失败' : health?.error ? '离线' :
+  const reportedMode = health?.data?.mode
+  const serviceMode = reportedMode === 'prod' || reportedMode === 'dev' ? reportedMode : mode
+  const connection = errors.some(e => e && /^HTTP 40[13]\b/.test(e)) ? '鉴权失败' : health?.error ? '离线' :
     health?.data && stream.status === '已连接' ? '在线' : '重连中'
   const listLimit = wide ? limit : Math.min(6, Math.ceil(limit / 3))
   const listStart = Math.max(0, ti - listLimit + 1)
@@ -376,12 +387,13 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   const engineColor = !runtime?.data ? undefined : !runtime.data.available || !runtime.data.runtime ? 'yellow' :
     runtime.data.runtime.driver === 'pi' ? 'green' : 'cyan'
   return <Box flexDirection="column" height={height} paddingRight={1}>
-    <Text wrap="truncate-end"><Text bold color="cyan">Hitch [{mode}] </Text>
+    <Text wrap="truncate-end"><Text bold color="cyan">Hitch [{serviceMode}] </Text>
+      {client.ssh && <Text>{client.ssh.target}  </Text>}
       <Text color={connection === '在线' ? 'green' : connection === '重连中' ? 'yellow' : 'red'}>{connection}</Text>
       {'  '}<Text color={engineColor}>{engineLabel(runtime?.data)}</Text>
       {switching && <Text color="yellow"> 切换中…</Text>}
       <Text color={pending.length ? 'yellow' : undefined}>  待审批: {approvals?.data ? pending.length : '…'}</Text>
-      <Text dimColor>  {sessionId ?? 'default'}  {client.base.origin}</Text>
+      <Text dimColor>  {sessionId ?? 'default'}{!client.ssh && '  ' + client.base.origin}</Text>
     </Text>
     {!editing && <Text wrap="truncate-end">{tabs.map((name, i) => <Text key={name} bold={i === tab} color={i === tab ? 'cyan' : undefined} dimColor={i !== tab}>
       {i === tab ? '▸' : ' '}[{i + 1}] {name} </Text>)}</Text>}
@@ -421,7 +433,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
               {task?.id === t.id ? '▸' : ' '} <Text color={color(t.status)}>{t.status}</Text> {t.id.slice(0, 8)} {t.current_stage} {t.playbook_id ?? t.assigned_role_id ?? '-'} {t.title}</Text>)}
           </Box>
           <Box flexDirection="column" width={wide ? '62%' : '100%'}>
-            {detail?.data ? <TaskPane detail={detail.data} height={wide ? limit : limit - listLimit}/> : task && <Text dimColor>加载详情…</Text>}
+            {detail?.data ? <TaskPane detail={detail.data} remote={client.remote} height={wide ? limit : limit - listLimit}/> : task && <Text dimColor>加载详情…</Text>}
           </Box>
         </Box> : tab === 2 ? <>
           {!approval && <Text dimColor>{approvals?.data ? '当前无待审批项' : '加载审批…'}</Text>}
@@ -441,7 +453,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
           {nodes?.data?.slice(start, start + limit).map(n => <Text key={n.id} wrap="truncate-end"><Text color={n.status === 'online' ? 'green' : 'red'}>{n.status}</Text> {n.id} {n.tags.join(',') || '-'} {n.activeRuns}/{n.maxConcurrency} {clock(n.lastHeartbeat)}</Text>)}
         </>}
     </Box>
-    <Text dimColor wrap="truncate-end">{hints[focus]}</Text>
+    <Text dimColor wrap="truncate-end">{editing && switchingSession ? '正在切换会话，完成后按 Enter 发送' : hints[focus]}</Text>
   </Box>
 }
 
@@ -475,7 +487,12 @@ export async function startTui(client: Client, mode: string, stdin: NodeJS.ReadS
   try {
     const output = screenReader ? stdout : frames as unknown as NodeJS.WriteStream
     const app = render(<Tui client={client} mode={mode}/>, { stdin, stdout: output, exitOnCtrlC: false, debug: !screenReader })
-    try { await app.waitUntilExit() } finally { app.cleanup() }
+    const unmount = () => app.unmount()
+    client.ssh?.signal.addEventListener('abort', unmount, { once: true })
+    try { await app.waitUntilExit() } finally {
+      client.ssh?.signal.removeEventListener('abort', unmount)
+      app.cleanup()
+    }
   } finally {
     stdout.off('resize', resize)
     frames.end()

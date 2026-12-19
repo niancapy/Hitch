@@ -4,21 +4,24 @@ import { join, posix, win32 } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 import type { Artifact, Task } from '@hitch/shared'
-import { Client } from './client.js'
+import { Client, promptText, type PromptReply } from './client.js'
 import { doctor } from './doctor.js'
-import { service } from './service.js'
+import { defaultServicePort, ensureService, service, serviceUrl } from './service.js'
+import { sshFlags, sshOptions, withSsh } from './ssh.js'
 
 import { agentFlags, agentTarget, engineSummary } from './agent.js'
 
 const usage = {
   doctor: '[--json]',
   agent: '[--driver acp --preset NAME | --driver pi --model ID --base-url URL [--api API] [--api-key KEY] [--provider NAME]]',
-  tui: '(interactive terminal)', chat: '', ask: '"message"', run: '<role> "goal"', play: '<playbook> "goal"', tasks: '',
+  tui: '(interactive terminal)', chat: '', ask: '"message"', run: '<role> "goal" [--cwd PATH]', play: '<playbook> "goal" [--cwd PATH]', tasks: '',
   logs: '<taskId> [--no-follow] [--after-seq N]', diff: '<taskId>', approvals: '', approve: '<id>',
   reject: '<id> -m "message"', 'vault check': '', 'vault compile': '<role>', nodes: '',
   'daemon start': '[--port N]', 'daemon stop': '', 'daemon status': '', promote: '<branch>', rollback: '',
 }
 const help = ['hitch [--url URL] [--token TOKEN] [--json] [--mode dev|prod] [--help|-h]',
+  '  hitch --ssh [user@]host [--ssh-port N] [--remote-port N] [--identity PATH] <command>',
+  '  HITCH_SSH sets the target. HITCH_SSH_CONFIG selects an SSH config. Trust the host key in ssh first.',
   ...Object.entries(usage).map(([cmd, args]) => '  hitch ' + cmd + ' ' + args)].join('\n')
 
 function integer(value: string, name: string, min: number, max: number) {
@@ -264,14 +267,13 @@ function execute(cmd: string, args: string[], cwd: string, timeout: number, prom
   })
 }
 
-export async function run(argv: string[], root = process.cwd(), input: NodeJS.ReadableStream = process.stdin, output = process.stdout as NodeJS.WriteStream) {
+function parseCommand(argv: string[], interactive: boolean) {
   const { values: v, positionals } = parseArgs({ args: argv, allowPositionals: true, options: {
-    ...agentFlags, help: { type: 'boolean', short: 'h' }, json: { type: 'boolean' }, url: { type: 'string' },
+    ...sshFlags, ...agentFlags, cwd: { type: 'string' }, help: { type: 'boolean', short: 'h' }, json: { type: 'boolean' }, url: { type: 'string' },
     token: { type: 'string' }, mode: { type: 'string' }, port: { type: 'string' },
     'no-follow': { type: 'boolean' }, 'after-seq': { type: 'string' }, message: { type: 'string', short: 'm' },
   } })
-  if (v.help) { console.log(help); return 0 }
-  const interactive = 'isTTY' in input && input.isTTY === true && output.isTTY === true
+  if (v.help) return
   let cmd = positionals.shift() ?? (interactive && !v.json ? 'tui' : 'chat')
   if (cmd === 'daemon' || cmd === 'vault') cmd += ' ' + (positionals.shift() ?? '')
   if (!Object.hasOwn(usage, cmd)) throw new Error('Unknown command: ' + cmd + ' (see --help)')
@@ -282,12 +284,52 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
   for (const [flag, context] of Object.entries({ port: 'daemon start', 'after-seq': 'logs', 'no-follow': 'logs', message: 'reject' }))
     if (Object.hasOwn(v, flag) && cmd !== context) throw new Error('--' + flag + ' requires ' + context)
   if (cmd !== 'agent' && Object.keys(agentFlags).some(key => Object.hasOwn(v, key))) throw new Error('Engine flags require agent')
+  if (cmd === 'tui' && !interactive) throw new Error("hitch tui requires an interactive TTY (use 'hitch chat' for non-TTY REPL)")
+  if (cmd === 'reject' && !v.message?.trim()) throw new Error('reject requires -m or --message')
+  if (v.cwd !== undefined) {
+    if (cmd !== 'run' && cmd !== 'play') throw new Error('--cwd requires run or play')
+    const windows = win32.isAbsolute(v.cwd) && win32.parse(v.cwd).root.length > 1
+    if (v.cwd.includes('\0') || (!windows && !posix.isAbsolute(v.cwd))) throw new Error('--cwd must be an absolute path')
+  }
+  const target = cmd === 'agent' ? agentTarget(v) : undefined
+  const seq = integer(v['after-seq'] ?? '0', 'after-seq', 0, Number.MAX_SAFE_INTEGER)
   const mode = v.mode ?? process.env.HITCH_MODE ?? 'dev'
   if (mode !== 'dev' && mode !== 'prod') throw new Error('Expected --mode dev|prod')
-  const port = integer(v.port ?? process.env.HITCH_PORT ?? (mode === 'prod' ? '7420' : '7421'), 'port', 1, 65535)
+  const defaultPort = defaultServicePort(mode)
+  const ssh = sshOptions(v, defaultPort, process.env.HITCH_SSH)
+  const port = ssh?.remote ?? integer(v.port ?? process.env.HITCH_PORT ?? String(defaultPort), 'port', 1, 65535)
   const url = v.url ?? process.env.HITCH_DAEMON_URL
   const token = v.token ?? process.env.HITCH_AUTH_TOKEN
-  const client = new Client(url ?? 'http://127.0.0.1:' + port, token)
+  const local = ['daemon start', 'daemon stop', 'doctor', 'promote', 'rollback'].includes(cmd)
+  if (ssh && url !== undefined) throw new Error('--ssh and --url cannot be combined (check HITCH_SSH and HITCH_DAEMON_URL)')
+  if (ssh && local) throw new Error(cmd + ' is local only and cannot use --ssh')
+  return { v, cmd, mode, port, url, token, ssh, local, positionals, target, seq }
+}
+
+export async function run(argv: string[], root = process.cwd(), input: NodeJS.ReadableStream = process.stdin, output = process.stdout as NodeJS.WriteStream) {
+  const command = parseCommand(argv, 'isTTY' in input && input.isTTY === true && output.isTTY === true)
+  if (!command) { console.log(help); return 0 }
+  const { ssh, url, local, mode, port, token, cmd } = command
+  if (ssh) return withSsh(ssh, (endpoint, signal, health) => {
+    const target = 'SSH ' + ssh.target + (ssh.sshPort ? ':' + ssh.sshPort : '') + ' · 服务 ' + ssh.remote
+    const client = new Client(endpoint, token, undefined, { target, signal })
+    return dispatch(command, root, input, output, client, health)
+  })
+  const server = process.env.HITCH_SERVER_DIR
+  const actualPort = server && url === undefined && !local && cmd !== 'daemon status'
+    ? await ensureService(server, mode, port, token, command.v.mode !== undefined)
+    : port
+  const client = new Client(url ?? serviceUrl(actualPort, server ? process.env.HITCH_HOST : '127.0.0.1'), token)
+  if (url !== undefined && client.remote && local && cmd !== 'doctor')
+    throw new Error(cmd + ' is local only and cannot use a remote URL')
+  return dispatch(command, root, input, output, client)
+}
+
+async function dispatch({ v, cmd, mode, port, token, positionals, target, seq, url }: NonNullable<ReturnType<typeof parseCommand>>,
+  root: string, input: NodeJS.ReadableStream, output: NodeJS.WriteStream, client: Client, health?: Record<string, unknown>) {
+  const server = process.env.HITCH_SERVER_DIR ?? root
+  const disconnected = client.ssh?.signal
+  const serviceMode = health?.mode === 'dev' || health?.mode === 'prod' ? health.mode : client.ssh ? '未知' : mode
   function show(value: unknown) {
     if (!v.json && Array.isArray(value)) console.table(value)
     else console.log(!v.json && typeof value === 'string' ? value : JSON.stringify(value, null, v.json ? undefined : 2))
@@ -298,27 +340,31 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     const abort = () => stop.abort()
     process.once('SIGINT', abort)
     try {
-      const reply = await client.request<{ text: string; errorMessage?: string }>('/api/main-agent/prompt', { text }, stop.signal)
+      const reply = await client.request<PromptReply>('/api/main-agent/prompt', { text }, stop.signal)
       stop.signal.throwIfAborted()
-      if (reply.errorMessage) throw new Error(reply.errorMessage)
-      show(v.json ? reply : reply.text)
+      const answer = promptText(reply)
+      show(v.json ? reply : answer)
+    } catch (error) {
+      if (client.ssh && (client.ssh.signal.aborted || stop.signal.aborted))
+        console.error('已中断本地等待，远端请求可能仍在执行。')
+      throw error
     } finally { process.off('SIGINT', abort) }
   }
   switch (cmd) {
     case 'doctor': {
-      const checks = await doctor(root, client)
+      const installed = process.env.HITCH_SERVER_DIR && url === undefined
+        ? { mode, port, explicitMode: v.mode !== undefined } : undefined
+      const checks = await doctor(server, client, installed)
       show(v.json ? { checks } : checks.map(c => `[${c.status}] ${c.name}: ${c.detail}`).join('\n'))
       return checks.some(c => c.status === 'fail') ? 1 : 0
     }
     case 'agent': {
-      const target = agentTarget(v)
       const state = target ? await client.setMainAgentRuntime(target) : await client.getMainAgentRuntime()
       show(v.json ? state : [engineSummary(state), ...(state.detectedPresets ?? []).map(item =>
         `${item.preset} · ${item.mode} · ${item.resolvedPath ?? item.reason ?? item.command}`)].join('\n'))
       break
     }
     case 'tui': {
-      if (!interactive) throw new Error("hitch tui requires an interactive TTY (use 'hitch chat' for non-TTY REPL)")
       // Ink suppresses live TTY writes when is-in-ci sees CI at module load time.
       const savedCi = ['CI', 'CONTINUOUS_INTEGRATION'].map(key => [key, Object.hasOwn(process.env, key), process.env[key]] as const)
       for (const [key] of savedCi) delete process.env[key]
@@ -330,12 +376,14 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
           else delete process.env[key]
         }
       }
-      await startTui(client, mode, input as NodeJS.ReadStream, output)
+      disconnected?.throwIfAborted()
+      await startTui(client, serviceMode, input as NodeJS.ReadStream, output)
       break
     }
     case 'chat': {
       const terminal = 'isTTY' in input && input.isTTY === true
-      const rl = createInterface({ input, output, terminal, prompt: 'hitch> ' })
+      const prompt = client.ssh ? 'hitch [' + serviceMode + '] ' + client.ssh.target + '> ' : 'hitch> '
+      const rl = createInterface({ input, output, terminal, prompt, signal: disconnected })
       const stop = new AbortController()
       let closed = false
       rl.once('close', () => { closed = true })
@@ -343,7 +391,7 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
       try {
         if (terminal) rl.prompt()
         for await (const line of rl) {
-          if (stop.signal.aborted || ['/exit', '/quit'].includes(line.trim())) break
+          if (disconnected?.aborted || stop.signal.aborted || ['/exit', '/quit'].includes(line.trim())) break
           if (line.trim()) await ask(line.trim(), stop)
           if (terminal && !closed) rl.prompt()
         }
@@ -354,10 +402,12 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     }
     case 'ask': await ask(first); break
     case 'run':
-    case 'play':
+    case 'play': {
+      const cwd = v.cwd ?? (process.env.HITCH_SERVER_DIR && url === undefined && !client.ssh ? root : undefined)
       show(await client.request('/api/' + (cmd === 'run' ? 'roles' : 'playbooks') + '/' + id + '/run',
-        { title: second, goal_md: second, created_by: 'cli' }))
+        { title: second, goal_md: second, created_by: 'cli', cwd }))
       break
+    }
     case 'tasks': {
       const rows = await client.request<Task[]>('/api/tasks')
       show(v.json ? rows : rows.map(({ id, status, current_stage, playbook_id, assigned_role_id, title }) =>
@@ -368,12 +418,10 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     case 'nodes': show(await client.request('/api/' + cmd)); break
     case 'approve':
     case 'reject':
-      if (cmd === 'reject' && !v.message?.trim()) throw new Error('reject requires -m or --message')
       show(await client.request('/api/approvals/' + id + '/decide', { decided_via: 'cli',
         status: cmd === 'approve' ? 'approved' : 'rejected', decision_note: v.message }))
       break
     case 'logs': {
-      const seq = integer(v['after-seq'] ?? '0', 'after-seq', 0, Number.MAX_SAFE_INTEGER)
       if (v['no-follow']) show(await client.request('/api/events?' + new URLSearchParams({ taskId: first, afterSeq: String(seq) })))
       else {
         const stop = new AbortController()
@@ -388,7 +436,7 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     case 'diff': {
       const { task, artifacts } = await client.request<{ task: Task; artifacts: Artifact[] }>('/api/tasks/' + id)
       const dir = task.worktree_path
-      if (dir && statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+      if (!client.remote && dir && statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
         const diff = (flags: string[]) => execute('git', ['diff', '--no-ext-diff', '--no-textconv', ...flags, 'main...HEAD', '--'], dir, 30000)
         const stat = await diff(['--stat']), patch = await diff([])
         show(v.json ? { stat, patch } : stat + patch)
@@ -406,7 +454,9 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     case 'vault compile': show(await client.request('/api/vault/compile', { role: first })); break
     case 'daemon start':
     case 'daemon stop':
-    case 'daemon status': show(await service(cmd.slice(7), root, mode, port, client, token, !!url)); break
+    case 'daemon status':
+      show(health ? { ...health, localPid: null } : await service(cmd.slice(7), server, mode, port, client, token, !!url))
+      break
     case 'promote': {
       const bash = resolveBash('promote')
       const script = join(root, 'scripts/promote.sh')

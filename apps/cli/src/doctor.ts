@@ -2,6 +2,7 @@ import { accessSync, constants, readFileSync, statSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
 import { BuiltinCliPresetSchema, type CliPreset } from '@hitch/shared'
 import type { Client } from './client.js'
+import { inspectInstalledService, installedVaultDir } from './service.js'
 
 type Check = { name: string; status: 'pass' | 'warn' | 'fail'; detail: string }
 const acp: Record<CliPreset, string> = { antigravity: 'agy', codex: 'codex-acp', 'claude-code': 'claude-agent-acp', 'gemini-cli': 'gemini', dsh: 'dsh' }
@@ -36,11 +37,11 @@ function executable(command: string) {
     }
   })
 }
-export async function doctor(root: string, client: Client) {
+export async function doctor(root: string, client: Client, installed?: { mode: string; port: number; explicitMode: boolean }) {
   const checks: Check[] = []
   const env = process.env
   checks.push({ name: 'Node.js', status: Number(process.versions.node.split('.')[0]) >= 22 ? 'pass' : 'fail', detail: process.versions.node + ' (requires >= 22)' })
-  const vault = resolve(root, env.HITCH_VAULT_DIR ?? 'vault')
+  const vault = env.HITCH_SERVER_DIR ? installedVaultDir() : resolve(root, env.HITCH_VAULT_DIR ?? 'vault')
   const web = resolve(root, env.HITCH_WEB_DIST_DIR ?? 'apps/web/dist')
   for (const file of [...required, 'index.html']) {
     const isWeb = file === 'index.html'
@@ -63,13 +64,18 @@ export async function doctor(root: string, client: Client) {
       checks.push({ name: `${driver} ${preset}`, status: executable(command) ? 'pass' : 'warn', detail: command })
     }
   }
-  if (!['localhost', '[::1]'].includes(client.base.hostname) && !/^127(?:\.\d+){3}$/.test(client.base.hostname)) {
+  if (client.remote) {
     checks.push({ name: 'daemon', status: 'warn', detail: 'Local checks require a loopback daemon URL' })
     return checks
   }
   try {
-    const health = await client.request<{ status: string }>('/health', undefined, AbortSignal.timeout(1200))
-    if (health.status !== 'ok') throw new Error('Unexpected health response')
+    if (installed) {
+      const health = await inspectInstalledService(installed.mode, installed.port, installed.explicitMode)
+      client.base.port = String(health.port)
+    } else {
+      const health = await client.request<{ status: string }>('/health', undefined, AbortSignal.timeout(1200))
+      if (health.status !== 'ok') throw new Error('Unexpected health response')
+    }
     checks.push({ name: 'daemon', status: 'pass', detail: client.base.origin })
   } catch (error) {
     checks.push({ name: 'daemon', status: 'warn', detail: String(error) + '. Run hitch daemon start.' })
