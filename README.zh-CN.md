@@ -19,6 +19,20 @@ hitch daemon start
 
 使用生产模式时，先运行 `hitch daemon stop` 停止开发实例，执行 `export HITCH_MODE=prod` 后重新启动，再打开 `http://127.0.0.1:7420`。Daemon 在同一端口托管 `apps/web/dist` 与 API。启用 `HITCH_AUTH_TOKEN` 时，在 Web 连接设置和客户端填写相同的 Bearer Token。各进程启动前按需导出环境变量。[配置模板](./.env.example)
 
+## 终端对话
+
+启动 Daemon 后运行 `hitch tui`。带底色的行是你发送的消息。Agent 回复会逐步渲染为 Markdown，并显示正在执行的工具。如果 Agent 提供思考事件，界面还会显示最近两行思考内容。等待回复时可以继续编辑下一条消息。
+
+| 操作 | 快捷键或命令 |
+| --- | --- |
+| 发送消息或插入换行 | `Enter` 或 `Ctrl+J` |
+| 回看历史输入或返回草稿 | `↑` 或 `↓` |
+| 浏览并补全命令 | 输入 `/`，用 `↑` 或 `↓` 选择，按 `Tab` 补全 |
+| 中断当前回复 | 在对话输入框按 `Esc` |
+| 翻阅消息 | `PgUp` 或 `PgDn` |
+| 列出会话并恢复最近 50 条消息 | `/sessions`，再输入 `/use <id>` |
+| 查看快捷键或退出 TUI | `/help` 或 `/quit` |
+
 ## 工作区验证
 
 在仓库根目录运行 `pnpm typecheck` 或 `pnpm verify`。两者都会按依赖顺序将工作区依赖各构建一次，并构建 `@hitch/seed` 以生成 Windows 测试助手，之后并行检查类型。`verify` 还会执行测试。各包的 `typecheck` 只读不写，不要在其中触发构建，否则并发的 `tsup --clean` 可能删掉其他包正在读取的声明文件。

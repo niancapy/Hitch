@@ -19,6 +19,20 @@ Open `http://127.0.0.1:7421`, or run `hitch` in an interactive terminal for the 
 
 For production, stop the dev daemon with `hitch daemon stop`, export `HITCH_MODE=prod` and start it again. Open `http://127.0.0.1:7420`. The daemon serves `apps/web/dist` and the API on the same port. If you configure `HITCH_AUTH_TOKEN`, supply the matching bearer token in Web connection settings and to clients. Export settings in the process environment before launch. [Configuration template](./.env.example)
 
+## Terminal chat
+
+Run `hitch tui` with the daemon running. Your prompts appear on a shaded line. Replies stream as Markdown, with tool activity and a short preview of thought updates when the agent supplies them. You can draft the next message while a reply is streaming.
+
+| Action | Keys or command |
+| --- | --- |
+| Send a message or insert a new line | `Enter` or `Ctrl+J` |
+| Recall a prompt or return to your draft | `↑` or `↓` |
+| Browse and complete commands | `/`, then `↑` or `↓` and `Tab` |
+| Interrupt the current reply | `Esc` in the chat input |
+| Scroll through messages | `PgUp` or `PgDn` |
+| List sessions and restore the latest 50 messages | `/sessions`, then `/use <id>` |
+| Show shortcuts or exit the TUI | `/help` or `/quit` |
+
 ## Workspace checks
 
 Run `pnpm typecheck` or `pnpm verify` from the root. Both build the workspace dependencies once in dependency order, plus `@hitch/seed` for its Windows test helper, before running parallel type checks. `verify` also runs the tests. Keep package-level `typecheck` scripts read-only: concurrent `tsup --clean` builds can remove declarations another package is reading.
