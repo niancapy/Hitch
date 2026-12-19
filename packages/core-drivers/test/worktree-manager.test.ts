@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -14,7 +14,7 @@ const git = async (args: string[], cwd = repoRoot) =>
 const create = (taskId: string) => manager.createWorktree({ repoRoot, taskId })
 
 beforeEach(async () => {
-  repoRoot = await mkdtemp(join(tmpdir(), 'hitch-drivers-'))
+  repoRoot = await realpath(await mkdtemp(join(tmpdir(), 'hitch-drivers-')))
   await git(['init', '-b', 'main'])
   await git(['config', 'core.autocrlf', 'false'])
   await writeFile(join(repoRoot, 'tracked'), 'base\n')
@@ -30,6 +30,66 @@ afterEach(async () => {
 it.each(['', '../outside', 'two words', 'a;b', 'a\n'])('rejects taskId %j', async taskId => {
   await expect(create(taskId)).rejects.toThrow(/taskId/)
   await expect(manager.removeWorktree(repoRoot, taskId)).rejects.toThrow(/taskId/)
+  await expect(manager.assertTaskWorktree(repoRoot, taskId, repoRoot)).rejects.toThrow(/taskId/)
+})
+
+it('accepts a dirty task checkout, including a project that is itself a linked worktree', async () => {
+  const project = await create('project')
+  await git(['config', 'worktree.useRelativePaths', 'true'])
+  const tree = await manager.createWorktree({ repoRoot: project.worktreePath, taskId: 'nested' })
+  await writeFile(join(tree.worktreePath, 'tracked'), 'unfinished')
+  await manager.assertTaskWorktree(project.worktreePath, tree.taskId, tree.worktreePath)
+  await expect(manager.assertTaskWorktree(repoRoot, tree.taskId, tree.worktreePath)).rejects.toThrow()
+  const signal = AbortSignal.abort(new Error('cancelled'))
+  await expect(manager.assertTaskWorktree(project.worktreePath, tree.taskId, tree.worktreePath, signal)).rejects.toThrow('cancelled')
+})
+
+it('rejects the wrong task, a different branch and a detached HEAD', async () => {
+  const { taskId, worktreePath } = await create('checkout')
+  const check = () => manager.assertTaskWorktree(repoRoot, taskId, worktreePath)
+  await check()
+  await expect(manager.assertTaskWorktree(repoRoot, 'other', worktreePath)).rejects.toThrow()
+  await git(['switch', '-c', 'other'], worktreePath)
+  await expect(check()).rejects.toThrow()
+  await git(['switch', '--detach'], worktreePath)
+  await expect(check()).rejects.toThrow()
+})
+
+it('rejects redirected project roots and managed worktree directories', async () => {
+  const { taskId, worktreePath } = await create('links')
+  const type = process.platform === 'win32' ? 'junction' : 'dir'
+  const alias = join(repoRoot, 'alias')
+  await symlink(repoRoot, alias, type)
+  await expect(manager.assertTaskWorktree(alias, taskId, worktreePath)).rejects.toThrow()
+  const moved = join(repoRoot, 'moved')
+  await rename(worktreePath, moved)
+  await symlink(moved, worktreePath, type)
+  await expect(manager.assertTaskWorktree(repoRoot, taskId, worktreePath)).rejects.toThrow()
+})
+
+it('rejects a replacement .git even when another checkout has the same branch', async () => {
+  const { taskId, branch, worktreePath } = await create('same-branch')
+  const marker = join(worktreePath, '.git')
+  const sibling = join(repoRoot, 'sibling')
+  await git(['worktree', 'add', '--force', sibling, branch])
+  await copyFile(join(sibling, '.git'), marker)
+  expect(await git(['branch', '--show-current'], worktreePath)).toBe(branch)
+  await expect(manager.assertTaskWorktree(repoRoot, taskId, worktreePath)).rejects.toThrow()
+
+  const foreign = join(repoRoot, 'foreign')
+  await git(['clone', '--no-hardlinks', '--', repoRoot, foreign])
+  const other = await manager.createWorktree({ repoRoot: foreign, taskId })
+  await copyFile(join(other.worktreePath, '.git'), marker)
+  expect(await git(['branch', '--show-current'], worktreePath)).toBe(branch)
+  await expect(manager.assertTaskWorktree(repoRoot, taskId, worktreePath)).rejects.toThrow()
+})
+
+it('rejects an intact checkout whose registration now points elsewhere', async () => {
+  const { taskId, branch, worktreePath } = await create('unregistered')
+  const admin = await git(['rev-parse', '--absolute-git-dir'], worktreePath)
+  await writeFile(join(admin, 'gitdir'), join(repoRoot, 'elsewhere', '.git') + '\n')
+  expect(await git(['branch', '--show-current'], worktreePath)).toBe(branch)
+  await expect(manager.assertTaskWorktree(repoRoot, taskId, worktreePath)).rejects.toThrow(/not registered/)
 })
 
 it('only prunes clean managed worktrees and preserves branches and the primary checkout', async () => {
@@ -128,7 +188,6 @@ it.each(['-main', 'main branch', 'main..next', ''])('rejects baseBranch %j', asy
 })
 
 it('rejects symlinks at the worktree boundary', async () => {
-  const { symlink, mkdir } = await import('node:fs/promises')
   const root = join(repoRoot, 'trees')
   await mkdir(root)
   await symlink(repoRoot, join(root, 'redirect'), 'dir')

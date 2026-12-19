@@ -1,5 +1,5 @@
-import { lstat, mkdir, realpath } from 'node:fs/promises'
-import { basename, isAbsolute, join, normalize, resolve } from 'node:path'
+import { lstat, mkdir, readFile, realpath } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { PtyFallbackDriver } from './pty-fallback-driver.js'
 
 const runner = new PtyFallbackDriver()
@@ -37,6 +37,15 @@ async function location(repoRoot: string, taskId: string, worktreesRoot?: string
   return { taskId, branch: 'hitch-dev/' + taskId, worktreePath }
 }
 
+async function checkoutInfo(cwd: string, signal?: AbortSignal) {
+  const output = await git(cwd, ['rev-parse', '--path-format=absolute', '--show-toplevel',
+    '--git-common-dir', '--git-dir', '--symbolic-full-name', 'HEAD'], signal)
+  const [root, commonDir, gitDir, branch, ...extra] = output.replace(/\r?\n$/, '').split(/\r?\n/)
+  if (!root || normalize(root) !== cwd || !commonDir || !gitDir || !branch || extra.length)
+    throw new Error('Invalid Git checkout at ' + cwd)
+  return { commonDir: normalize(commonDir), gitDir: normalize(gitDir), branch }
+}
+
 export class WorktreeManager {
   async repositoryRoot(cwd: string) {
     return realpath((await git(cwd, ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, ''))
@@ -51,8 +60,36 @@ export class WorktreeManager {
     return { ...target, baseCommit: commit }
   }
 
-  async listWorktrees(repoRoot: string) {
-    const output = await git(repoRoot, ['worktree', 'list', '--porcelain', '-z'])
+  async assertTaskWorktree(repoRoot: string, taskId: string, worktreePath: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    const target = await location(repoRoot, taskId)
+    if (target.worktreePath !== join(repoRoot, '.runtime/worktrees', taskId) ||
+        normalize(worktreePath) !== target.worktreePath || await realpath(worktreePath) !== target.worktreePath)
+      throw new Error('Task worktree path does not match the project')
+
+    const marker = join(target.worktreePath, '.git')
+    if ((await lstat(join(repoRoot, '.git'))).isSymbolicLink() || !(await lstat(marker)).isFile())
+      throw new Error('Invalid task worktree .git link')
+    const ref = 'refs/heads/' + target.branch
+    const entries = await this.listWorktrees(repoRoot, signal)
+    const registered = entries.find(tree => tree.path === target.worktreePath)
+    if (!registered || registered.unavailable || registered.branch !== ref)
+      throw new Error('Task worktree is not registered on the expected branch')
+
+    const project = await checkoutInfo(resolve(repoRoot), signal)
+    const tree = await checkoutInfo(target.worktreePath, signal)
+    if (tree.branch !== ref || tree.commonDir !== project.commonDir ||
+        dirname(tree.gitDir) !== join(project.commonDir, 'worktrees') || await realpath(tree.gitDir) !== tree.gitDir)
+      throw new Error('Task worktree Git metadata does not match the project')
+    // A copied .git file can point to another checkout of the same branch.
+    const backlink = await readFile(join(tree.gitDir, 'gitdir'), { encoding: 'utf8', signal })
+    if (resolve(tree.gitDir, backlink.replace(/\r?\n$/, '')) !== marker)
+      throw new Error('Task worktree registration points to another checkout')
+    signal?.throwIfAborted()
+  }
+
+  async listWorktrees(repoRoot: string, signal?: AbortSignal) {
+    const output = await git(repoRoot, ['worktree', 'list', '--porcelain', '-z'], signal)
     return output.split('\0\0').filter(Boolean).map(record => {
       const fields = record.split('\0')
       return { path: normalize(fields[0]!.slice('worktree '.length)), head: fields.find(f => f.startsWith('HEAD '))?.slice(5),
