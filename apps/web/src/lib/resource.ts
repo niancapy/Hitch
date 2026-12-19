@@ -7,11 +7,12 @@ export function useResource<T>(
   path: string | null,
   revision = 0,
   parse?: (value: unknown) => T,
+  retainOnRefresh = false,
 ) {
   const [state, set] = useState<{ data?: T; error?: string }>({})
+  useEffect(() => set({}), [client, path, retainOnRefresh ? 0 : revision])
   useEffect(() => {
     const ctrl = new AbortController()
-    set({})
     if (path)
       client
         .request<T>(path, undefined, AbortSignal.any([ctrl.signal, AbortSignal.timeout(client.timeout)]))
@@ -19,7 +20,7 @@ export function useResource<T>(
           if (!ctrl.signal.aborted) set({ data: parse ? parse(data) : data })
         })
         .catch((error) => {
-          if (!ctrl.signal.aborted) set({ error: connectionError(error, client) })
+          if (!ctrl.signal.aborted) set(previous => ({ ...previous, error: connectionError(error, client) }))
         })
     return () => ctrl.abort()
   }, [client, path, revision, parse])

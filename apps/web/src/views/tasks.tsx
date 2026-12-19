@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { Task, Run, Artifact } from '@hitch/shared'
+import type { Task, Run, Artifact, EventRecord } from '@hitch/shared'
 import { Plus, Activity } from 'lucide-react'
 import { Client } from '../lib/client'
 import { useResource } from '../lib/resource'
@@ -14,7 +14,34 @@ import { Sheet, SheetContent, SheetTitle } from '../components/ui/sheet'
 import { Tabs, TabsList, TabsContent, TabsTrigger } from '../components/ui/tabs'
 import { Diff } from '../components/diff'
 
-export type Detail = { task: Task; runs: Run[]; artifacts: Artifact[] }
+export type Detail = { task: Task; runs: Run[]; artifacts: Artifact[]; timeline?: EventRecord[] }
+
+function TaskTimeline({ task, runs, artifacts, timeline = [] }: Detail) {
+  const entries = [{ at: task.created_at, text: '创建任务' }]
+  for (const event of timeline) {
+    const data = JSON.parse(event.payload_json)
+    let text: string
+    switch (event.event_type) {
+      case 'stage_transition': text = `${data.from} → ${label(data.to)}`; break
+      case 'approval_requested': text = '请求审批 · ' + label(data.source); break
+      case 'approval_decided': text = [label(data.status), data.decision_note].filter(Boolean).join(' · '); break
+      case 'dispatch_error': text = '调度失败 · ' + data; break
+      default: continue
+    }
+    entries.push({ at: event.created_at, text })
+  }
+  for (const run of runs) {
+    entries.push({ at: run.started_at, text: `${run.role_id} 开始执行 · ${run.node_id}` })
+    if (run.ended_at) entries.push({ at: run.ended_at, text: `${run.role_id} · ${label(run.status)}` })
+  }
+  for (const item of artifacts) entries.push({ at: item.created_at, text: '生成产物 · ' + item.title })
+  return <ol className="stack">
+    {entries.sort((a, b) => a.at - b.at).map(({ at, text }, index) => <li key={index}>
+      <small className="tabular-nums">{new Date(at).toLocaleString()}</small>
+      <p>{text}</p>
+    </li>)}
+  </ol>
+}
 export function QuickRun({ client, created }: { client: Client; created: (id: string) => void }) {
   const [open, setOpen] = useState(false),
     [kind, setKind] = useState('playbooks'),
@@ -110,7 +137,7 @@ export function QuickRun({ client, created }: { client: Client; created: (id: st
   )
 }
 
-function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) => void }) {
+export function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) => void }) {
   const [copyStatus, setCopyStatus] = useState('')
   const { task, runs, artifacts } = data
   return (
@@ -137,6 +164,7 @@ function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) => void }
       <dl>
         {Object.entries({
           当前阶段: task.current_stage,
+          项目: task.repo_path,
           Playbook: task.playbook_id,
           Role: task.assigned_role_id,
           分支: task.branch_name,
@@ -158,9 +186,11 @@ function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) => void }
       </Button>
       <Tabs defaultValue="runs">
         <TabsList>
-          <TabsTrigger value="runs">Runs · {runs.length}</TabsTrigger>
-          <TabsTrigger value="artifacts">Artifacts · {artifacts.length}</TabsTrigger>
+          <TabsTrigger value="runs">运行 · {runs.length}</TabsTrigger>
+          <TabsTrigger value="artifacts">产物 · {artifacts.length}</TabsTrigger>
+          <TabsTrigger value="timeline">时间线</TabsTrigger>
         </TabsList>
+        <TabsContent value="timeline"><TaskTimeline {...data} /></TabsContent>
         <TabsContent value="runs">
           {!runs.length && <small>暂无运行记录</small>}
           {runs.map((r) => (
@@ -197,7 +227,7 @@ function TaskDetail({ data, logs }: { data: Detail; logs: (id: string) => void }
 export function Tasks({ client, logs, initial = '' }: { client: Client; logs: (id: string) => void; initial?: string }) {
   const [revision, refresh] = useState(0),
     [id, select] = useState(initial),
-    [mobile, setMobile] = useState(Boolean(initial))
+    [mobile, setMobile] = useState(Boolean(initial) && window.innerWidth < 1024)
   const [query, search] = useState(''),
     [status, filter] = useState('')
   const list = useResource<Task[]>(client, '/api/tasks', revision)

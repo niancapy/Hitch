@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import type { AcpSessionModelState, AcpSessionModeState, ChatMessage, ChatSession, MainAgentRuntimeResponse, QueuedPrompt } from '@hitch/shared'
+import { createPortal } from 'react-dom'
+import { Bot, ChevronDown, CircleAlert, CodeXml, Copy, Folder, FolderPlus, GitFork, Lightbulb, LoaderCircle, MessageSquare, PanelRight, Plus, Search, Send, Settings2, X } from 'lucide-react'
+import type { ChatSession, MainAgentRuntimeResponse, Task } from '@hitch/shared'
 import type { Client } from '../lib/client'
 import { connectionError } from '../lib/runtimes'
+import { useResource } from '../lib/resource'
+import { label } from '../lib/format'
+import { base, useSessions, type Block, type Row } from '../lib/sessions'
+import { TaskDetail, type Detail as TaskData } from './tasks'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
@@ -11,14 +17,13 @@ import { Sheet, SheetContent, SheetTitle } from '../components/ui/sheet'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../components/ui/collapsible'
 import { Diff } from '../components/diff'
 
-const base = '/api/main-agent/sessions'
-const dots = { blocked: '🔴', working: '🟡', done: '🔵', idle: '🟢' }
-type Row = Omit<ChatSession, 'queued_prompts_json'> & { queued_count: number }
-type Detail = { session: ChatSession; queuedPrompts: QueuedPrompt[]; messages: ChatMessage[]; models?: AcpSessionModelState; modes?: AcpSessionModeState; attachCommand?: string }
-type Approval = { sessionId?: string; id: string; action_summary: string }
-type Block = { sessionUpdate: string; title?: string; toolCallId?: string; status?: string; content?: { text?: string } | { type: string; oldText?: string; newText?: string; path?: string }[] }
-type Stream = { text: string; updates: Block[] }
-
+const status = { blocked: '待处理', working: '运行中', done: '已完成', idle: '空闲' }
+const ideas = [
+  [Lightbulb, '梳理思路', '帮我理清下面的想法，先问我最需要明确的问题：'],
+  [CodeXml, '阅读代码', '请先阅读项目结构，梳理主要模块、入口和调用关系。'],
+  [GitFork, '分配任务', '把下面的目标拆成可并行的任务，建议每个角色的职责和验收标准：'],
+] as const
+const folder = (path: string) => path.split(/[/\\]/).filter(Boolean).at(-1) ?? path
 function Blocks({ updates, interrupted }: { updates: Block[]; interrupted?: boolean }) {
   let thought = ''
   const tools = new Map<string, Block>()
@@ -27,7 +32,7 @@ function Blocks({ updates, interrupted }: { updates: Block[]; interrupted?: bool
     if (update.toolCallId) tools.set(update.toolCallId, { ...tools.get(update.toolCallId), ...update })
   }
   return <>
-    {thought && <Collapsible><CollapsibleTrigger>思考过程 ▾</CollapsibleTrigger><CollapsibleContent><p>{thought}</p></CollapsibleContent></Collapsible>}
+    {thought && <Collapsible><CollapsibleTrigger className="row">思考过程 <ChevronDown /></CollapsibleTrigger><CollapsibleContent><p>{thought}</p></CollapsibleContent></Collapsible>}
     {Array.from(tools, ([id, tool]) => <section key={id} className="my-1 rounded-lg border p-2">
       {tool.title ?? id} <Badge>{tool.status}</Badge>
       {Array.isArray(tool.content) && tool.content.map((part, index) => part.type === 'diff' && <Diff key={index}
@@ -37,177 +42,313 @@ function Blocks({ updates, interrupted }: { updates: Block[]; interrupted?: bool
   </>
 }
 
-export function Studio({ client, runtime, visible, openTask }: {
-  client: Client; runtime: MainAgentRuntimeResponse; visible: boolean; openTask(id: string): void
+function Message({ text }: { text: string }) {
+  const [notice, setNotice] = useState<{ index: number; text: string }>()
+  return text.split(/```([^\n`]*\n[\s\S]*?)```/g).map((part, index) => {
+    if (index % 2 === 0) return part && <p key={index}>{part}</p>
+    const code = part.slice(part.indexOf('\n') + 1)
+    return <pre key={index}><span className="row">{part.split('\n', 1)}
+      <button className="row ml-auto" onClick={async () => {
+        try { await navigator.clipboard.writeText(code); setNotice({ index, text: '已复制' }) }
+        catch { setNotice({ index, text: '复制失败' }) }
+      }}><Copy />{notice?.index === index ? notice.text : '复制'}</button>
+    </span><code>{code}</code></pre>
+  })
+}
+
+export function Studio({ client, runtime, visible, openTask, logs, rail, heading, fresh, onSelect, tasksChanged, workspaceRevision, tasks = [], openApprovals }: {
+  tasksChanged?(): void; workspaceRevision?: number
+  tasks?: Pick<Task, 'id' | 'title' | 'status' | 'updated_at'>[]; openApprovals?(taskId: string): void
+  client: Client; runtime: MainAgentRuntimeResponse; visible: boolean; openTask(id: string): void; logs(id: string): void
+  rail: HTMLElement | null; heading: HTMLElement | null; fresh: number; onSelect(): void
 }) {
-  const [rows, setRows] = useState<Row[]>([])
   const [selected, select] = useState('')
   const [quick, pop] = useState('')
-  const [sheet, showSheet] = useState(false)
+  const [editing, edit] = useState(false)
   const [creating, create] = useState(false)
+  const selection = useRef(0)
+  const [cwd, setCwd] = useState('')
+  const [title, setTitle] = useState('')
+  const [role, setRole] = useState('')
+  const [engine, setEngine] = useState('')
+  const [search, find] = useState('')
+  const [folded, fold] = useState<Record<string, boolean>>({})
+  const [context, inspect] = useState(false)
+  const [wide, setWide] = useState(window.innerWidth >= 1200)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const follow = useRef(true)
   const [drafts, draft] = useState<Record<string, string>>({})
-  const [detail, show] = useState<Detail>()
-  const [approvals, review] = useState<Approval[]>([])
-  const [error, fail] = useState('')
-  const [revision, revise] = useState(0)
-  const refresh = () => revise(value => value + 1)
-  const [streams, stream] = useState<Record<string, Stream>>({})
   const end = useRef<HTMLDivElement>(null)
-  const id = visible ? selected || rows[0]?.id || '' : quick
-  const path = `${base}/${encodeURIComponent(id)}`
-  const data = detail?.session.id === id ? detail : undefined
+  const id = visible ? selected : quick
+  const draftKey = id || `new:${cwd}`
+  const { rows, approvals, data, live, path, revision, error, fail, refresh, loadOlder, loading } =
+    useSessions(client, id, tasksChanged, workspaceRevision)
   const current = rows.find(row => row.id === id)
   const busy = current?.attention_state === 'working' || current?.attention_state === 'blocked'
-  const live = streams[id]
-
+  const taskId = current?.promoted_task_id
+  const task = useResource<TaskData>(client, visible && context && taskId ? '/api/tasks/' + encodeURIComponent(taskId) : null, revision)
+  const projects = new Map<string, Row[]>()
+  for (const row of rows) {
+    const sessions = projects.get(row.cwd)
+    if (sessions) sessions.push(row)
+    else projects.set(row.cwd, [row])
+  }
+  const roles = runtime.roles ?? []
+  const roleName = (key: string) => roles.find(item => item.id === key)?.name ?? key
+  function start(directory: string) {
+    selection.current++
+    select(''); pop(''); inspect(false); fail('')
+    setCwd(directory); setTitle(''); setRole(''); setEngine('')
+    if (window.innerWidth >= 1024) input.current?.focus()
+  }
+  useEffect(() => { start('') }, [fresh])
   useEffect(() => {
-    const ctrl = new AbortController()
-    let retry: number
-    async function connect() {
-      try {
-        for await (const event of client.events('', 'live', ctrl.signal, undefined, refresh)) {
-          if (!/^(chat_session_|approval_)/.test(event.event)) continue
-          const payload = JSON.parse(JSON.parse(event.data).payload_json)
-          const key = payload.sessionId
-          if (!key) continue
-          if (payload.update || payload.text !== undefined) {
-            stream(previous => {
-              const old = previous[key] ?? { text: '', updates: [] }
-              return { ...previous, [key]: { text: old.text + (payload.text ?? ''), updates: payload.update ? [...old.updates, payload.update] : old.updates } }
-            })
-          } else {
-            if (['idle', 'done'].includes(payload.attention_state)) stream(previous => {
-              const next = { ...previous }; delete next[key]; return next
-            })
-            if (payload.message) fail(payload.message)
-            refresh()
-          }
-        }
-      } catch (cause) { if (!ctrl.signal.aborted) fail(connectionError(cause, client)) }
-      if (!ctrl.signal.aborted) retry = window.setTimeout(connect, 2000)
-    }
-    void connect()
-    return () => { ctrl.abort(); clearTimeout(retry) }
-  }, [client])
-
+    function resize() { setWide(window.innerWidth >= 1200) }
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [])
   useEffect(() => {
-    const ctrl = new AbortController()
-    const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(client.timeout)])
-    const report = (cause: unknown) => { if (!ctrl.signal.aborted) fail(connectionError(cause, client)) }
-    client.request<Row[]>(base, undefined, signal).then(list => {
-      if (signal.aborted) return
-      setRows(list)
-      select(old => list.some(row => row.id === old) ? old : list[0]?.id ?? '')
-    }).catch(report)
-    if (id) client.request<Detail>(path, undefined, signal).then(result => { if (!signal.aborted) show(result) }).catch(report)
-    if (id) client.request<Approval[]>('/api/approvals', undefined, signal).then(list => { if (!signal.aborted) review(list) }).catch(report)
-    return () => ctrl.abort()
-  }, [client, id, path, revision])
+    follow.current = true
+    if (visible && window.innerWidth >= 1024 && !editing) input.current?.focus()
+  }, [visible, id, editing])
 
   useEffect(() => {
     if (!current?.unread_count && current?.attention_state !== 'done') return
     const read = () => {
-      if (!document.hidden) client.request(path + '/read', {}).then(refresh).catch(cause => fail(connectionError(cause, client)))
+      if (!document.hidden) client.request(path + '/read', {}).then(() => refresh()).catch(cause => fail(connectionError(cause, client)))
     }
     read()
     document.addEventListener('visibilitychange', read)
     return () => document.removeEventListener('visibilitychange', read)
   }, [client, path, current?.attention_state, current?.unread_count])
-  useEffect(() => { end.current?.scrollIntoView?.({ block: 'nearest' }) }, [id, data?.messages.length, live, approvals.length])
+  useEffect(() => {
+    if (follow.current) end.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [id, data?.messages.length, live, approvals.length])
 
-  async function post(url: string, body: object, prompt = false) {
+  async function post(url: string, body: object) {
     fail('')
     try {
-      const result = await client.request<{ id?: string }>(url, body, prompt ? AbortSignal.timeout(3600000) : undefined)
-      if (url === base && result.id) { select(result.id); create(false); showSheet(false) }
+      await client.request(url, body)
+      refresh()
+    } catch (cause) { fail(connectionError(cause, client)) }
+  }
+  async function send(mode: 'queue' | 'steer') {
+    const text = drafts[draftKey]?.trim()
+    if (!text || (!id && creating)) return
+    fail('')
+    follow.current = true
+    draft(old => ({ ...old, [draftKey]: '' }))
+    let target = id
+    try {
+      if (!target) {
+        const origin = selection.current
+        create(true)
+        const session = await client.request<ChatSession>(base, {
+          title: title || Array.from(text.split('\n')[0]!).slice(0, 30).join(''),
+          roleId: role || undefined, cwd: cwd || undefined,
+          ...(engine === 'pi' ? { driver: 'pi' } : engine && { driver: 'acp', cliPreset: engine.slice(4) }),
+        })
+        target = session.id
+        if (selection.current === origin) {
+          select(target)
+          find('')
+        }
+        create(false)
+        refresh()
+      }
+      await client.request(`${base}/${encodeURIComponent(target)}/prompt`, { text, mode }, AbortSignal.timeout(3600000))
       refresh()
     } catch (cause) {
-      if (prompt) draft(old => ({ ...old, [id]: [String((body as { text: string }).text), old[id]].filter(Boolean).join('\n') }))
+      if (!target) create(false)
+      const key = target || draftKey
+      draft(old => ({ ...old, [key]: [text, old[key]].filter(Boolean).join('\n') }))
       fail(connectionError(cause, client))
     }
   }
-  function send(mode: 'queue' | 'steer') {
-    const text = drafts[id]?.trim()
-    if (!text) return
-    draft(old => ({ ...old, [id]: '' }))
-    void post(path + '/prompt', { text, mode }, true)
+  function choose(key: string) {
+    selection.current++
+    select(key); pop(''); fail(''); onSelect()
   }
-  function sessionButton(row: Row) {
+  function sessionButton(row: Row, popup = false) {
     const working = row.attention_state === 'working'
-    return <Button key={row.id} variant={id === row.id ? 'secondary' : 'outline'}
-      className="max-w-full justify-start" onClick={() => { if (visible) select(row.id); else pop(row.id); showSheet(false) }}>
-      <span className={working ? 'animate-pulse' : ''} aria-label={row.attention_state}>{dots[row.attention_state]}</span>
-      <span className="truncate">{row.title} {working && streams[row.id]?.updates.findLast(item => item.title)?.title}</span>
+    const updated = new Date(row.updated_at)
+    const stamp = updated.toDateString() === new Date().toDateString()
+      ? updated.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+      : updated.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
+    const Icon = working ? LoaderCircle : row.attention_state === 'blocked' ? CircleAlert : MessageSquare
+    return <button key={row.id} className="session row" aria-current={id === row.id ? 'page' : undefined}
+      title={`${row.title} · ${roleName(row.role_id)} · ${status[row.attention_state]}\n${row.cwd}`}
+      onClick={() => popup ? pop(row.id) : choose(row.id)}>
+      <Icon aria-label={status[row.attention_state]} className={working ? 'animate-spin text-primary' : row.attention_state === 'blocked' ? 'text-destructive' : ''} />
+      <span className="truncate">{row.title}</span>
+      {row.attention_state === 'idle' && !popup && <small title={updated.toLocaleString()}>{stamp}</small>}
       {row.unread_count > 0 && <Badge tone="running">{row.unread_count}</Badge>}
       {row.queued_count > 0 && <Badge>排队 {row.queued_count}</Badge>}
-    </Button>
+    </button>
   }
-  const list = <div className="grid gap-2 p-2">
-    <Button onClick={() => { showSheet(false); create(true) }}>+ 新建对话</Button>
-    {rows.some(row => row.attention_state === 'blocked') && <strong className="text-red-500">Needs You</strong>}
-    {rows.filter(row => row.attention_state === 'blocked').map(sessionButton)}
-    <small>会话</small>{rows.filter(row => row.attention_state !== 'blocked').map(sessionButton)}
+  const query = search.trim().toLowerCase()
+  const matching = new Set(rows.filter(row => `${row.cwd} ${row.title} ${roleName(row.role_id)}`.toLowerCase().includes(query)))
+  const attention = new Set(rows.filter(row => matching.has(row) && (row.attention_state === 'blocked' || row.unread_count > 0)))
+  const pending = tasks.filter(item => ['failed', 'blocked', 'awaiting_approval'].includes(item.status)
+    && item.title.toLowerCase().includes(query)).sort((a, b) => b.updated_at - a.updated_at)
+  const list = <div className="history">
+    <label className="row search"><Search /><input type="search" aria-label="搜索会话" placeholder="搜索项目或对话" value={search} onChange={event => { find(event.target.value); fold({}) }} /></label>
+    <div className="project-list">
+      {(attention.size > 0 || pending.length > 0) && <section aria-label="收件箱">
+        <h3>待处理</h3>
+        {Array.from(attention, row => sessionButton(row))}
+        {pending.map(item => <button key={item.id} className="session row" title={item.title}
+          onClick={() => item.status === 'awaiting_approval' && openApprovals ? openApprovals(item.id) : openTask(item.id)}>
+          <CircleAlert /><span className="truncate">{item.title}</span><Badge tone={item.status}>{label(item.status)}</Badge>
+        </button>)}
+      </section>}
+      <div className="row"><h3>项目</h3>
+        <Button className="ml-auto" size="icon" variant="ghost" aria-label="添加项目" title="在其他目录新建对话" onClick={() => { start(''); onSelect(); edit(true) }}><FolderPlus /></Button>
+      </div>
+      {!matching.size && <small>{query ? '没有匹配的对话' : '发出第一条消息后，对话会按项目保存在这里。'}</small>}
+      {Array.from(projects, ([directory, sessions]) => {
+        const shown = sessions.filter(row => matching.has(row) && !attention.has(row))
+        if (!shown.length && query) return null
+        const name = folder(directory)
+        const duplicate = [...projects.keys()].some(key => key !== directory && folder(key) === name)
+        const open = !folded[directory]
+        return <section key={directory}>
+          <div className="row project">
+            <button className="row" title={directory} aria-expanded={open} onClick={() => fold({ ...folded, [directory]: open })}>
+              <ChevronDown /><Folder /><span className="truncate">{name}</span>{duplicate && <small className="truncate" dir="rtl">{directory.slice(0, -name.length - 1)}</small>}
+            </button>
+            <Button size="icon" variant="ghost" title="在项目中新建对话" aria-label={`在 ${directory} 新建对话`} onClick={() => { start(directory); onSelect() }}><Plus /></Button>
+          </div>
+          {open && shown.map(row => sessionButton(row))}
+        </section>
+      })}
+    </div>
   </div>
-  const taskId = current?.promoted_task_id
-  const panel = <div className="chat flex-1">
-    <div className="row flex-wrap py-2">
-      {visible ? <Button className="md:hidden" onClick={() => showSheet(true)}>会话列表</Button> : <Button onClick={() => pop('')}>关闭</Button>}
-      {current && <><Badge>{current.role_id} · {current.cli_preset ?? 'Pi'}</Badge><small className="truncate" title={current.cwd}>{current.cwd}</small>
+  const tools = <>
+    {current && <small className="desktop truncate" title={current.cwd}>{folder(current.cwd)} /</small>}
+    <h1 className="truncate">{current?.title ?? (id ? '加载对话…' : title || '新对话')}</h1>
+    {current && <Button size="icon" variant="ghost" title="会话上下文" aria-label="会话上下文" aria-pressed={context} onClick={() => inspect(!context)}><PanelRight /></Button>}
+  </>
+  const info = current && <div className="stack context-body">
+    <div><small>项目目录</small><p>{current.cwd}</p></div>
+    <div className="row"><Bot />{roleName(current.role_id)} · {current.cli_preset ?? 'Pi'}<Badge>{status[current.attention_state]}</Badge></div>
+    {busy && data?.attachCommand && <code>{data.attachCommand}</code>}
+    {live && <Blocks updates={live.updates} />}
+    <h3>项目协作</h3>
+    {projects.get(current.cwd)?.filter(row => row.id !== id).map(row => <button className="row" key={row.id} onClick={() => { choose(row.id); inspect(false) }}>
+      <Badge>{roleName(row.role_id)}</Badge><span className="truncate">{row.title}</span><small>{status[row.attention_state]}</small>
+    </button>)}
+    <div className="row wrap">{roles.map(item => <Button key={item.id} variant="outline" onClick={() => { start(current.cwd); setRole(item.id) }}><Plus />{item.name}</Button>)}</div>
+    <h3>关联任务</h3>
+    {taskId ? <>
+      <Button variant="outline" onClick={() => { inspect(false); openTask(taskId) }}>在看板中查看</Button>
+      {task.error && <p role="alert">{task.error}</p>}
+      {task.data?.task.id === taskId && <TaskDetail data={task.data} logs={key => { inspect(false); logs(key) }} />}
+    </> : <Button variant="outline" onClick={() => post(path + '/promote', {})}>升格为任务</Button>}
+  </div>
+  const panel = <div className={'conversation' + (id ? '' : ' landing')}>
+    {!visible && <div className="row"><strong className="truncate">{current?.title}</strong><Button className="ml-auto" variant="ghost" size="icon" aria-label="关闭快速对话" onClick={() => pop('')}><X /></Button></div>}
+    {!id ? <div className="starter">
+      <svg viewBox="0 0 200 90" aria-hidden="true">
+        <path d="M7 63C32 82 77 76 71 53C67 38 44 46 50 61S88 80 106 55" fill="none" stroke="currentColor" strokeWidth="1.8" strokeDasharray="3 6" strokeLinecap="round" />
+        <path fill="#38a57e" d="M77 31 151 6 98 40Z" />
+        <path fill="#197457" d="M98 40 151 6 107 47 99 64Z" />
+        <path fill="#78cfa8" d="M99 64 107 47 116 55Z" />
+        <path fill="currentColor" d="M107 47 151 6 131 72Z" />
+      </svg>
+      <h2>今天想一起做什么？</h2>
+    </div> : <>
+      <div className="transcript" onScroll={event => {
+        const box = event.currentTarget
+        follow.current = box.scrollHeight - box.clientHeight - box.scrollTop < 64
+      }}>
+        {data?.hasMore && <Button variant="ghost" disabled={loading} onClick={() => {
+        follow.current = false
+        void loadOlder()
+      }}>{loading ? '正在加载…' : '加载更早的消息'}</Button>}
+      {data?.messages.map(message => <article key={message.id} className={message.role}>
+          {message.role !== 'user' && <strong className="row"><Bot />{current && roleName(current.role_id)}</strong>}
+          {message.blocks_json && <Blocks {...JSON.parse(message.blocks_json)} />}<Message text={message.content_md} /></article>)}
+        {busy && <article><strong className="row"><LoaderCircle className="animate-spin" />{status[current.attention_state]} {live?.updates.findLast(item => item.title)?.title}</strong>
+          {live && <><Blocks updates={live.updates} /><Message text={live.text} /></>}</article>}
+        {approvals.filter(item => item.sessionId === id).map(item => <form className="stack rounded-lg border p-3" key={item.id} onSubmit={event => {
+          event.preventDefault()
+          const status = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value')
+          if (status) void post(`/api/approvals/${encodeURIComponent(item.id)}/decide`, { status, decision_note: new FormData(event.currentTarget).get('note') })
+        }}><p>{item.action_summary}</p><Input name="note" placeholder="审批意见（可选）" />
+          <div className="row"><Button type="submit" value="approved">批准</Button><Button type="submit" variant="outline" value="rejected">驳回</Button></div></form>)}
+        <div ref={end} />
+      </div>
+      {data?.queuedPrompts.map(item => <Button variant="secondary" key={item.id} onClick={() => post(path + '/queue', { promptId: item.id })}><span className="truncate">撤回 · {item.text}</span></Button>)}
+    </>}
+    {error && <p role="alert">{error}</p>}
+    <div className="composer">
+      <Textarea borderless ref={input} aria-label="消息" readOnly={!id && creating} placeholder={busy ? '补充要求，或插队纠偏…' : '发消息给 Hitch，或描述一个开发任务…'}
+        value={drafts[draftKey] ?? ''} onChange={event => draft({ ...drafts, [draftKey]: event.target.value })}
+        onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); void send('queue') } }} />
+      <div className="row controls">
+        {!id ? <>
+          <button className="row" title={cwd || '选择项目目录和对话标题'} onClick={() => edit(true)}><Folder /><span className="truncate">{cwd ? folder(cwd) : '选择项目'}</span><ChevronDown /></button>
+          <label className="row"><Bot /><span className="truncate">{role ? roleName(role) : '主 Agent'}</span><ChevronDown />
+            <select aria-label="角色" value={role} onChange={event => setRole(event.target.value)}>
+              <option value="">主 Agent</option>{roles.filter(item => item.id !== 'main').map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>
+          <label className="row" title="本次对话引擎"><Settings2 />{engine && <span className="truncate">{engine === 'pi' ? 'Pi' : engine.slice(4)}</span>}
+            <select aria-label="对话引擎" value={engine} onChange={event => setEngine(event.target.value)}><option value="">角色默认引擎</option><option value="pi">Pi</option>{runtime.presets.map(preset => <option key={preset} value={'acp:' + preset}>ACP · {preset}</option>)}</select>
+          </label>
+        </> : <>
+        {current && <button className="row active-role" title={`${current.cwd} · ${current.cli_preset ?? 'Pi'}`} onClick={() => { if (!visible) choose(id); inspect(true) }}>
+          <Bot /><span>{roleName(current.role_id)}<span className="max-sm:hidden"> · {current.cli_preset ?? 'Pi'}</span></span>
+        </button>}
         {data?.models && <select aria-label="Model" disabled={busy} value={data.models.currentModelId} onChange={event => post(path + '/config', { modelId: event.target.value })}>
           {data.models.availableModels.map(model => <option key={model.modelId} value={model.modelId}>{model.name}</option>)}
         </select>}
         {data?.modes && <select aria-label="Mode" disabled={busy} value={data.modes.currentModeId} onChange={event => post(path + '/config', { modeId: event.target.value })}>
           {data.modes.availableModes.map(mode => <option key={mode.id} value={mode.id}>{mode.name}</option>)}
         </select>}
-        {taskId ? <button onClick={() => { pop(''); openTask(taskId) }}><Badge>任务 ↗ {taskId}</Badge></button> :
-          <Button variant="outline" onClick={() => post(path + '/promote', {})}>升格为任务</Button>}
-        {busy && data?.attachCommand && <code>{data.attachCommand}</code>}
-      </>}
+        </>}
+        <div className="ml-auto" />
+        {busy && <><Button size="sm" variant="ghost" onClick={() => send('steer')}>插队纠偏</Button><Button size="sm" variant="outline" onClick={() => post(path + '/cancel', {})}>停止</Button></>}
+        <Button className="send" size="icon" disabled={!drafts[draftKey]?.trim()} aria-label={busy ? '排队跟进' : '发送'} title={busy ? '排队跟进' : '发送 (Enter)'} onClick={() => send('queue')}>
+          {!id && creating ? <LoaderCircle className="animate-spin" /> : <Send />}
+        </Button>
+      </div>
     </div>
-    {error && <p role="alert">{error}</p>}
-    {!id ? <div className="welcome"><Button onClick={() => create(true)}>开始新对话</Button></div> : <>
-      <div className="transcript">
-        {data?.messages.map(message => <article key={message.id}><strong>{message.role === 'user' ? '你' : current?.role_id}</strong>
-          {message.blocks_json && <Blocks {...JSON.parse(message.blocks_json)} />}<p>{message.content_md}</p></article>)}
-        {busy && live && <article><Blocks updates={live.updates} /><p>{live.text}</p></article>}
-        {approvals.filter(item => item.sessionId === id).map(item => <form className="rounded-lg border p-3" key={item.id} onSubmit={event => {
-          event.preventDefault()
-          const status = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value')
-          if (status) void post(`/api/approvals/${encodeURIComponent(item.id)}/decide`, { status, decision_note: new FormData(event.currentTarget).get('note') })
-        }}><p>{item.action_summary}</p><Input name="note" placeholder="审批意见（可选）" />
-          <Button type="submit" value="approved">批准</Button><Button type="submit" variant="outline" value="rejected">驳回</Button></form>)}
-        <div ref={end} />
-      </div>
-      {data?.queuedPrompts.map(item => <Button variant="secondary" key={item.id} onClick={() => post(path + '/queue', { promptId: item.id })}><span className="truncate">撤回 · {item.text}</span></Button>)}
-      <div className="composer">
-        <Textarea aria-label="消息" value={drafts[id] ?? ''} onChange={event => draft({ ...drafts, [id]: event.target.value })}
-          onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send('queue') } }} />
-        <div className="row"><Button onClick={() => send('queue')}>{busy ? '排队跟进' : '发送'}</Button>
-          {busy && <><Button variant="outline" onClick={() => send('steer')}>插队纠偏</Button><Button variant="outline" onClick={() => post(path + '/cancel', {})}>停止</Button></>}
-        </div>
-      </div>
-    </>}
+    {!id && <div className="ideas row">{ideas.map(([Icon, name, text]) => <button key={name} className="row" onClick={() => {
+      draft(old => ({ ...old, [draftKey]: [old[draftKey], text].filter(Boolean).join('\n') })); input.current?.focus()
+    }}><Icon />{name}</button>)}</div>}
   </div>
-  if (!visible) return <div className="fixed right-3 bottom-3 z-40 max-w-[94vw]">
-    {quick && <div className="ml-auto h-[65vh] w-[440px] max-w-[94vw] rounded-xl border bg-card shadow-xl">{panel}</div>}
-    <div aria-label="Quick-Chat" className="row overflow-auto bg-card">{rows.filter(row => row.attention_state !== 'idle').map(sessionButton)}</div>
-  </div>
-  return <div className="flex h-full">
-    <section className="hidden w-56 overflow-auto border-r md:block">{list}</section>
-    <Sheet open={sheet} onOpenChange={showSheet}><SheetContent><SheetTitle>对话</SheetTitle>{list}</SheetContent></Sheet>
-    {panel}
-    <Dialog open={creating} onOpenChange={create}><DialogContent><DialogTitle>新建对话</DialogTitle>
-      <form className="grid gap-3" onSubmit={event => {
+  return <>
+    {rail && createPortal(list, rail)}
+    {visible && heading && createPortal(tools, heading)}
+    {visible ? <div className="studio">
+      {panel}
+      {wide ? context && current && <aside className="inspector">
+        <div className="row"><h2>会话上下文</h2><Button className="ml-auto" size="icon" variant="ghost" aria-label="关闭上下文" onClick={() => inspect(false)}><X /></Button></div>
+        {info}
+      </aside> : <Sheet open={context && !!current} onOpenChange={inspect}>
+        <SheetContent><SheetTitle>会话上下文</SheetTitle>{info}</SheetContent>
+      </Sheet>}
+    </div> : <div className="quick">
+      {quick && panel}
+      <div aria-label="Quick-Chat" className="row overflow-auto bg-card">{rows.filter(row => row.attention_state !== 'idle').map(row => sessionButton(row, true))}</div>
+    </div>}
+    <Dialog open={editing} onOpenChange={edit}><DialogContent><DialogTitle>选择项目</DialogTitle>
+      <form className="stack" onSubmit={event => {
         event.preventDefault()
         const form = new FormData(event.currentTarget)
-        const engine = form.get('engine')
-        void post(base, { roleId: form.get('roleId'), cwd: form.get('cwd') || undefined, title: form.get('title') || undefined,
-          ...(engine === 'pi' ? { driver: 'pi' } : engine && { driver: 'acp', cliPreset: String(engine).slice(4) }) })
+        const directory = String(form.get('cwd')).trim()
+        selection.current++
+        const key = `new:${directory}`
+        if (drafts[draftKey] && !drafts[key]) draft({ ...drafts, [draftKey]: '', [key]: drafts[draftKey] })
+        setCwd(directory); setTitle(String(form.get('title')).trim()); edit(false)
       }}>
-        <Input name="title" placeholder="标题（可选）" />
-        <select name="roleId" aria-label="Role" defaultValue="main">{runtime.roles?.map(role => <option key={role.id} value={role.id}>{role.name} · {role.id}</option>)}</select>
-        <select name="engine" aria-label="引擎"><option value="">角色默认引擎</option><option value="pi">Pi</option>{runtime.presets.map(preset => <option key={preset} value={'acp:' + preset}>ACP · {preset}</option>)}</select>
-        <Input name="cwd" placeholder="项目目录（绝对路径）" />{error && <p role="alert">{error}</p>}<Button type="submit">创建</Button>
+        <label>项目目录<Input name="cwd" list="projects" defaultValue={cwd} placeholder="输入绝对路径，留空使用默认目录" /></label>
+        <datalist id="projects">{[...projects.keys()].map(directory => <option key={directory} value={directory} />)}</datalist>
+        <small>使用当前服务所在设备上的目录，发送后保存对话。</small>
+        <label>对话标题<Input name="title" defaultValue={title} placeholder="默认使用第一条消息" /></label>
+        <Button type="submit">确定</Button>
       </form></DialogContent></Dialog>
-  </div>
+  </>
 }

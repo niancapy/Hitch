@@ -13,7 +13,7 @@ import { Badge } from '../components/ui/badge'
 import { Card } from '../components/ui/card'
 
 export function useEngine(client: Client, revision: number, changed: () => void) {
-  const resource = useResource(client, runtimePath, revision, parseRuntime)
+  const resource = useResource(client, runtimePath, revision, parseRuntime, true)
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState({ failure: '', notice: '' })
   const pending = useRef<AbortController | null>(null)
@@ -50,15 +50,15 @@ export function useEngine(client: Client, revision: number, changed: () => void)
 export type EngineProps = ReturnType<typeof useEngine>
 export function Engine(props: EngineProps) {
   const [open, setOpen] = useState(false)
+  const name = props.data ? engineLabel(props.data) : props.error ? '引擎离线' : '引擎加载中…'
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button className="min-w-0 shrink" variant="outline" aria-label="切换主 Agent 引擎">
+        <Button className="min-w-0 shrink engine" variant="outline" title={name} aria-label="切换主 Agent 引擎">
           <i className={'dot shrink-0 ' + (props.data?.available ? 'online' : '')} />
-          <span className="truncate">
-            {props.data ? engineLabel(props.data) : props.error ? '引擎离线' : '引擎加载中…'}
-          </span>
-          {props.busy ? '切换中…' : props.data?.running && '运行中'}
+          <span className="truncate max-sm:hidden">{name}</span>
+          <span className="truncate sm:hidden">{name.replace(/^(ACP|Pi) · /, '')}</span>
+          {props.busy ? '切换中…' : props.data?.running && <span className="max-sm:hidden">运行中</span>}
           <ChevronDown />
         </Button>
       </DialogTrigger>

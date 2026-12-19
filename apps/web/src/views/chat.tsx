@@ -14,7 +14,9 @@ export function Chat({ client }: { client: Client }) {
     [error, setError] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
   const end = useRef<HTMLDivElement>(null)
-  useEffect(() => end.current?.scrollIntoView?.({ block: 'nearest' }), [messages, busy])
+  useEffect(() => {
+    end.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [messages, busy])
   async function send() {
     const text = draft.trim()
     if (!text || busy) return

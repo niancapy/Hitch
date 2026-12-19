@@ -26,6 +26,25 @@ function mockDaemon(route: (url: URL, body: unknown) => Response) {
   vi.stubGlobal('fetch', fn)
   return fn
 }
+it('keeps chat mounted when scrollIntoView returns a promise', async () => {
+  const scroll = vi.fn(async () => ({ interrupted: false }))
+  const original = HTMLElement.prototype.scrollIntoView
+  HTMLElement.prototype.scrollIntoView = scroll
+  try {
+    mockDaemon(() => Response.json({ text: '收到' }))
+    render(<Chat client={client} />)
+    const input = screen.getByLabelText('消息')
+    fireEvent.change(input, { target: { value: '你好' } })
+    fireEvent.click(screen.getByLabelText('发送'))
+    expect(screen.getByText('Hitch 思考中…')).toBeTruthy()
+    await screen.findByText('收到')
+    expect(screen.getByLabelText('消息')).toBe(input)
+    expect(scroll).toHaveBeenCalledWith({ block: 'nearest' })
+  } finally {
+    if (original) HTMLElement.prototype.scrollIntoView = original
+    else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+  }
+})
 it('keeps the IME draft across conflict and sends it on retry', async () => {
   let attempts = 0
   const request = mockDaemon((url, body) => {
@@ -60,7 +79,9 @@ it.each(['Playbook', 'Role'])('filters locally and dispatches a %s task', async 
     expect(url.search).toBe('')
     if (url.pathname === '/api/tasks')
       return Response.json([task, { ...task, id: 'b', status: 'running', title: '另一个任务' }])
-    if (url.pathname === '/api/tasks/t') return Response.json({ task, runs: [], artifacts: [] })
+    if (url.pathname === '/api/tasks/t') return Response.json({ task, runs: [], artifacts: [], timeline: [
+      { seq: 1, created_at: 2, event_type: 'stage_transition', payload_json: '{"from":"plan","to":"implement"}' },
+    ] })
     expect(url.pathname).toBe('/api/' + (kind === 'Role' ? 'roles' : 'playbooks') + '/dev/run')
     expect(body).toEqual({ title: '发布', goal_md: '测试', created_by: 'web' })
     posts++
@@ -82,7 +103,16 @@ it.each(['Playbook', 'Role'])('filters locally and dispatches a %s task', async 
     fireEvent.change(screen.getByLabelText(name), { target: { value } })
   fireEvent.click(screen.getByText('创建任务'))
   await screen.findByText('查看实时日志')
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '时间线' }), { button: 0 })
+  await screen.findByText('plan → implement')
   expect(posts).toBe(1)
+})
+it('targets the selected task when opening an approval from the inbox', async () => {
+  mockDaemon(url => url.pathname === '/api/approvals' ? Response.json(['other', 'target'].map(id => ({
+    id, task_id: id, source: 'playbook_gate', created_at: 10, payload_json: '{}', action_summary: id + ' gate',
+  }))) : Response.json({ task: { title: 'Selected' }, artifacts: [], runs: [] }))
+  render(<Approvals client={client} initialTask="target" changed={() => {}} />)
+  await waitFor(() => expect(screen.getByRole('button', { name: /target gate/ }).getAttribute('aria-pressed')).toBe('true'))
 })
 it.each(['approve', 'reject', 'conflict', 'missing'])(
   'refreshes the nullable-task approval after %s',
