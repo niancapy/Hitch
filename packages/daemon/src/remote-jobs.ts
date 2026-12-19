@@ -1,3 +1,4 @@
+import { HttpError } from './http.js'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { compileRole, writeConfigSnapshot, type Vault } from '@hitch/core-assets'
@@ -7,9 +8,6 @@ import { z } from 'zod'
 import type { TaskScheduler } from './scheduler.js'
 import type { NodeRegistry } from './node-registry.js'
 
-export class HttpError extends Error {
-  constructor(readonly status: number, message: string) { super(message) }
-}
 const text = z.string().min(1)
 const enqueue = z.strictObject({ taskId: text.optional(), title: text.optional(), goal_md: text.optional(),
   created_by: text.optional(), roleId: text, nodeSelector: RoleSchema.shape.runtime.shape.node_selector.optional(),
@@ -124,9 +122,9 @@ export class RemoteJobs {
   private *history() {
     let afterSeq = 0
     for (;;) {
-      const page = this.board.events.listAfterSeq({ afterSeq })
+      const page = this.board.events.remoteHistory(afterSeq)
       yield* page
-      if (page.length < 200) return
+      if (!page.length) return
       afterSeq = page[page.length - 1]!.seq
     }
   }
@@ -134,13 +132,9 @@ export class RemoteJobs {
   get(jobId: string) {
     const job = this.jobs.get(jobId)
     if (job) return { jobId, taskId: job.taskId, status: job.lease ? 'running' : 'queued' }
-    let taskId: string | null = null
-    for (const row of this.history()) {
-      if (row.event_type === 'remote_queued' && JSON.parse(row.payload_json).jobId === jobId) taskId = row.task_id
-      if (taskId && row.task_id === taskId && row.event_type === 'remote_completed')
-        return { ...result.extend({ jobId: text.optional() }).parse(JSON.parse(row.payload_json)), jobId, taskId }
-    }
-    throw new HttpError(404, 'Unknown job')
+    const row = this.board.events.remoteCompletion(jobId)
+    if (!row) throw new HttpError(404, 'Unknown job')
+    return { ...result.extend({ jobId: text.optional() }).parse(JSON.parse(row.payload_json)), jobId, taskId: row.task_id }
   }
 
   recover() {

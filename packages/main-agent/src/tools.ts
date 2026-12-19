@@ -7,6 +7,7 @@ import type { MainToolApprovalHandler, SquadApprovalController, SquadDispatcher 
 import type { MemoryStore } from './memory.js'
 
 export interface MainAgentToolsOptions {
+  repoRoot?: string
   role: Role
   memory: MemoryStore
   board?: Blackboard
@@ -80,7 +81,7 @@ export function createMainAgentTools(options: MainAgentToolsOptions) {
     tool('squad_dispatch_playbook', 'squad:dispatch_playbook', 'Dispatch a playbook',
       z.strictObject({ playbookId: id, title: id, goalMd: id }), p => {
         if (!dispatcher) throw new Error('Squad dispatcher is required')
-        return dispatcher.dispatchPlaybook(p)
+      return dispatcher.dispatchPlaybook({ ...p, cwd: options.repoRoot })
       }),
     tool('squad_list_approvals', 'squad:list_approvals', 'List pending approvals', z.strictObject({}),
       () => approvalController ? approvalController.listPending() : board().approvals.listPending()),

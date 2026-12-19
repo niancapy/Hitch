@@ -219,7 +219,7 @@ export class MainAgentSessionManager {
     this.promoting.add(id)
     try {
       const history = this.repo.listMessages(id, { limit: 10 }).map(item => `${item.role}: ${item.content_md}`).join('\n')
-      const goal = { title: title ?? session.title, goalMd: `${goalOverride ?? session.title}\n\nhand_off (${id}, ${session.cwd}):\n${history}` }
+      const goal = { cwd: session.cwd, title: title ?? session.title, goalMd: `${goalOverride ?? session.title}\n\nhand_off (${id}, ${session.cwd}):\n${history}` }
       const target = roleId ?? session.role_id
       const result = !playbookId && target !== 'main' && dispatcher.dispatchRole
         ? await dispatcher.dispatchRole({ ...goal, roleId: target })

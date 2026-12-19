@@ -72,8 +72,12 @@ export class ChatSessionRepo {
     insert(this.db, 'chat_messages', message)
     return message
   }
-  listMessages(sessionId: string, { limit }: { limit?: number } = {}) {
-    return ChatMessageSchema.array().parse(this.db.prepare('SELECT * FROM chat_messages WHERE session_id=? ORDER BY created_at DESC, id DESC LIMIT ?')
-      .all(sessionId, limit === undefined ? -1 : z.int().positive().parse(limit))).reverse()
+  listMessages(sessionId: string, { limit, before }: { limit?: number; before?: string } = {}) {
+    const anchor = before === undefined ? undefined : this.db.prepare(
+      'SELECT created_at FROM chat_messages WHERE session_id=? AND id=?').pluck().get(sessionId, before)
+    if (before !== undefined && anchor === undefined) throw new Error('Invalid session message cursor')
+    return ChatMessageSchema.array().parse(this.db.prepare(`SELECT * FROM chat_messages WHERE session_id=?
+      ${before === undefined ? '' : 'AND (created_at, id) < (?, ?)'} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(sessionId, ...(before === undefined ? [] : [anchor, before]), limit === undefined ? -1 : z.int().positive().parse(limit))).reverse()
   }
 }

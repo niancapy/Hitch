@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -27,6 +27,14 @@ it('upgrades v1 without losing data, orders attention and persists queues', () =
     expect(repo.shiftQueuedPrompt('blocked')?.text).toBe('now')
     expect(repo.getById('blocked')?.attention_state).toBe('idle')
     repo.appendMessage({ session_id: 'idle', content_md: 'hi', role: 'user' })
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+    try {
+      for (const content_md of ['a', 'b', 'c', 'd']) repo.appendMessage({ session_id: 'working', content_md, role: 'user' })
+    } finally { clock.mockRestore() }
+    const recent = repo.listMessages('working', { limit: 2 })
+    const older = repo.listMessages('working', { limit: 2, before: recent[0]!.id })
+    expect([...older, ...recent]).toEqual(repo.listMessages('working'))
+    expect(() => repo.listMessages('idle', { before: recent[0]!.id })).toThrow('Invalid session message cursor')
     repo.delete('idle')
     expect(repo.listMessages('idle')).toEqual([])
   } finally { board.close() }

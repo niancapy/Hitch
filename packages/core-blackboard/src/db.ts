@@ -18,6 +18,10 @@ export function openDatabase(path: string): Database.Database {
         db.exec(readFileSync(new URL('./migrations/002_chat_sessions.sql', import.meta.url), 'utf8'))
         db.exec('INSERT INTO schema_migrations VALUES (2)')
       }
+      if (!db.prepare('SELECT version FROM schema_migrations WHERE version = 3').get()) {
+        db.exec(readFileSync(new URL('./migrations/003_remote_events.sql', import.meta.url), 'utf8'))
+        db.exec('INSERT INTO schema_migrations VALUES (3)')
+      }
     }).immediate()
     return db
   } catch (error) {

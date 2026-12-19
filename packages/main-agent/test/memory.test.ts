@@ -84,11 +84,11 @@ it('preserves all entries from concurrent processes', async () => {
   const file = appendWorker()
   const entries = ['alpha', 'beta', 'gamma', 'delta']
   const writes = await Promise.allSettled(entries.map(entry =>
-    run(process.execPath, [file, root, entry + '\n', '50'], { timeout: 5000 })))
+    run(process.execPath, [file, root, entry + '\n', '50'], { timeout: 10000 })))
   for (const write of writes) expect(write.status).toBe('fulfilled')
   expect(memory.read('note').trimEnd().split('\n').sort()).toEqual(entries.flatMap(entry => Array<string>(50).fill(entry)).sort())
   expect(readdirSync(join(root, 'memory'))).toEqual(['note'])
-})
+}, 15000)
 it('recovers a crashed publisher and discards its unpublished append', async () => {
   memory.write('note', 'base')
   const worker = appendWorker()

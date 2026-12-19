@@ -14,7 +14,6 @@ import { createMainAgentTools, type MainAgentToolsOptions } from './tools.js'
 export interface MainAgentOptions extends Omit<MainAgentToolsOptions, 'role' | 'memory'> {
   vault: Vault
   vaultDir: string
-  repoRoot?: string
   roleId?: string
   resume?: { sessionId: string | null; history: string; modelId: string | null; modeId: string | null }
   model?: Model<Api>

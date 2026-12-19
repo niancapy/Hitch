@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { CliPresetSchema, PromptDeliveryModeSchema, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval } from '@hitch/shared'
+import { PromptDeliveryModeSchema, AcpDetectRequestSchema, type DetectedAcpPreset, ProviderApiSchema, MainAgentRuntimeResponseSchema, MainAgentRuntimeSwitchRequestSchema, type MainAgentRuntime, generateId, type Approval } from '@hitch/shared'
 import { compileRole, createEnvSecretProvider, loadVault, resolveSecretString, validateVault } from '@hitch/core-assets'
 import { createBlackboard, startBlackboardMcpServer, type Blackboard } from '@hitch/core-blackboard'
 import { loadPlaybooks, Orchestrator, Reflector, ReflectorScanOptionsSchema, type ReflectorAnalyzer, validatePlaybook, type OrchestratorOptions } from '@hitch/core-orchestrator'
@@ -16,8 +16,11 @@ import { readRuntime, saveRuntime } from './runtime-file.js'
 import { serveWeb } from './web.js'
 import { DaemonConfigSchema } from './config.js'
 import { EventStreamHub, seq } from './event-stream.js'
-import { NodeRegistry, heartbeat, registration } from './node-registry.js'
-import { HttpError, RemoteJobs } from './remote-jobs.js'
+import { NodeRegistry } from './node-registry.js'
+import { RemoteJobs } from './remote-jobs.js'
+import { body, checkMethod, HttpError, json, pathId } from './http.js'
+import { chatRoute } from './routes/sessions.js'
+import { nodeRoute } from './routes/nodes.js'
 import { TaskScheduler } from './scheduler.js'
 
 export interface DaemonOptions extends Partial<Pick<OrchestratorOptions,
@@ -35,27 +38,7 @@ const cursor = z.strictObject({ afterSeq: seq.optional(), taskId: nonempty.optio
 const decision = z.strictObject({ status: z.enum(['approved', 'rejected']), decision_note: z.string().optional(),
   decided_via: nonempty.optional() })
 const digest = (s: string) => createHash('sha256').update(s).digest()
-
-function pathId(match: RegExpExecArray) {
-  try { return decodeURIComponent(match[1]!) }
-  catch { throw new HttpError(400, 'Invalid path parameter encoding') }
-}
-
-async function body(req: IncomingMessage, optional = false) {
-  let size = 0
-  const chunks: Buffer[] = []
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    size += chunk.length
-    if (size > 1024 * 1024) { req.resume(); throw new HttpError(413, 'Request body exceeds 1 MiB') }
-    chunks.push(chunk)
-  }
-  if (optional && !size) return {}
-  try { return JSON.parse(Buffer.concat(chunks).toString()) as unknown }
-  catch { throw new HttpError(400, 'Invalid JSON') }
-}
-function json(res: ServerResponse, data: unknown, status = 200) {
-  res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data))
-}
+const roleBookId = (id: string) => /^[a-zA-Z0-9_-]+$/.test(id) ? 'role-' + id : 'encoded-role-' + Buffer.from(id).toString('base64url')
 
 export class HitchDaemon {
   readonly config
@@ -160,6 +143,7 @@ export class HitchDaemon {
     }
     this.server.listen(this.config.port, host)
     await once(this.server, 'listening')
+    this.recoverLocalTasks()
     this.leaseTimer = setInterval(() => this.remoteJobs.expire(), this.config.nodeHeartbeatTimeoutMs)
     this.startedAt = Date.now()
     const { address, port, family } = this.server.address() as AddressInfo
@@ -168,18 +152,22 @@ export class HitchDaemon {
   private async pruneWorktrees() {
     const { repoRoot, worktreeRetentionHours } = this.config
     const retention = worktreeRetentionHours * 3600000
-    if (!lstatSync(join(repoRoot, '.runtime/worktrees'), { throwIfNoEntry: false })) return
-    const retainTaskIds = new Set(this.board.tasks.list().filter(task => !['completed', 'cancelled', 'failed'].includes(task.status)).map(task => task.id))
-    await new WorktreeManager().pruneStaleWorktrees({ repoRoot, retainTaskIds, checkCleanOnly: true,
-      eligible: id => {
-        const task = this.board.tasks.getById(id)
-        if (!task || this.scheduler.has(id) || !['completed', 'cancelled', 'failed'].includes(task.status)) return false
-        return Date.now() - task.updated_at > retention * (task.status === 'failed' ? 3 : 1)
-      },
-      onRemoved: (task_id, path) => {
-        this.board.events.append({ task_id, event_type: 'worktree_gc_cleaned', payload_json: JSON.stringify({ path }) })
-        this.events.notify()
-      } })
+    const tasks = this.board.tasks.list()
+    const retainTaskIds = new Set(tasks.filter(task => !['completed', 'cancelled', 'failed'].includes(task.status)).map(task => task.id))
+    const roots = new Set([repoRoot, ...tasks.filter(task => task.worktree_path && task.repo_path).map(task => task.repo_path!)])
+    for (const root of roots) {
+      if (!lstatSync(join(root, '.runtime/worktrees'), { throwIfNoEntry: false })) continue
+      await new WorktreeManager().pruneStaleWorktrees({ repoRoot: root, retainTaskIds, checkCleanOnly: true,
+        eligible: id => {
+          const task = this.board.tasks.getById(id)
+          if (!task || (task.repo_path ?? repoRoot) !== root || this.scheduler.has(id) || !['completed', 'cancelled', 'failed'].includes(task.status)) return false
+          return Date.now() - task.updated_at > retention * (task.status === 'failed' ? 3 : 1)
+        },
+        onRemoved: (task_id, path) => {
+          this.board.events.append({ task_id, event_type: 'worktree_gc_cleaned', payload_json: JSON.stringify({ path }) })
+          this.events.notify()
+        } })
+    }
   }
   private startupAgent() {
     const { env, model, provider } = this.options
@@ -231,13 +219,20 @@ export class HitchDaemon {
       reason: item.reason && this.redact(item.reason), args: item.args.map((arg, i) =>
         /(?:api[-_]?key|token|password|secret|authorization)$/i.test(item.args[i - 1] ?? '') ? '[REDACTED]' : this.redact(arg)) }))
   }
+  private async projectRoot(cwd?: string) {
+    if (!cwd) return this.config.repoRoot
+    try { return await new WorktreeManager().repositoryRoot(cwd) }
+    catch (cause) { throw new HttpError(400, 'Cannot resolve session Git repository: ' + this.diagnostic(cause)) }
+  }
   private agentOptions() {
     const { model, provider, streamFn, getApiKey, secretProvider, driverFactory, env } = this.options
     return { vault: this.vault, vaultDir: this.config.vaultDir, repoRoot: this.config.repoRoot, board: this.board,
       model, provider, streamFn, getApiKey, secretProvider, driverFactory, env,
       dispatcher: {
-        dispatchPlaybook: async p => this.dispatch(p.playbookId, { title: p.title, goal_md: p.goalMd, created_by: p.createdBy ?? 'main-agent' }),
-        dispatchRole: async p => this.dispatchRole(p.roleId, { title: p.title, goal_md: p.goalMd, created_by: 'main-agent' }) },
+        dispatchPlaybook: async p => this.dispatch(p.playbookId, { title: p.title, goal_md: p.goalMd,
+          created_by: p.createdBy ?? 'main-agent', repo_path: await this.projectRoot(p.cwd) }),
+        dispatchRole: async p => this.dispatchRole(p.roleId, { title: p.title, goal_md: p.goalMd,
+          created_by: 'main-agent', repo_path: await this.projectRoot(p.cwd) }) },
       approvalController: { listPending: () => this.board.approvals.listPending(), decide: this.decide.bind(this) } } satisfies MainAgentOptions
   }
   private createChats() {
@@ -279,18 +274,55 @@ export class HitchDaemon {
         port: (this.server.address() as AddressInfo).port },
       providerApis: ProviderApiSchema.options })
   }
-  private dispatch(id: string, data: z.output<typeof goal>, book = this.books.get(id)) {
+  private dispatch(id: string, data: z.output<typeof goal> & { repo_path?: string }, book = this.books.get(id)) {
     this.stop.signal.throwIfAborted()
     if (!book) throw new HttpError(404, 'Unknown playbook')
     const task = this.board.tasks.create({ ...data, created_by: data.created_by ?? 'api', playbook_id: id,
-      current_stage: book.initial_stage, repo_path: this.config.repoRoot })
-    const job = this.scheduler.enqueue(task.id, signal => this.engine.runPlaybook(book, { taskId: task.id }, signal))
-    void job.promise.catch((error: unknown) => {
-      if (this.board.tasks.getById(task.id)?.status === 'queued') this.board.tasks.updateStatus(task.id, 'cancelled')
-      this.board.events.append({ task_id: task.id, event_type: 'dispatch_error', payload_json: JSON.stringify(String(error)) })
-    }).finally(() => this.events.notify())
+      current_stage: book.initial_stage, repo_path: data.repo_path ?? this.config.repoRoot })
+    this.schedule(task.id, book)
     this.events.notify()
     return { taskId: task.id, status: task.status, currentStage: task.current_stage }
+  }
+  private schedule(taskId: string, book: ReturnType<typeof validatePlaybook>) {
+    const job = this.scheduler.enqueue(taskId, signal => this.engine.runPlaybook(book, { taskId }, signal))
+    void job.promise.catch((error: unknown) => {
+      if (this.stop.signal.aborted) return
+      if (this.board.tasks.getById(taskId)?.status === 'queued') this.board.tasks.updateStatus(taskId, 'failed')
+      this.board.events.append({ task_id: taskId, event_type: 'dispatch_error', payload_json: JSON.stringify(String(error)) })
+    }).finally(() => this.events.notify())
+  }
+  private recoverLocalTasks() {
+    const pending = this.board.approvals.listPending()
+    const tasks = this.board.tasks.list().filter(task => task.playbook_id &&
+      ['queued', 'running', 'awaiting_approval'].includes(task.status))
+    // Reattach existing gates before new work can occupy all scheduler slots.
+    tasks.sort((a, b) => Number(b.status === 'awaiting_approval') - Number(a.status === 'awaiting_approval'))
+    for (const task of tasks) {
+      const id = task.playbook_id!
+      const role = [...this.vault.roles.values()].find(candidate => candidate.kind === 'specialist' && roleBookId(candidate.id) === id)
+      const book = this.books.get(id) ?? (role && this.roleBook(role.id))
+      const approvals = pending.filter(row => row.task_id === task.id)
+      const gate = approvals[0]
+      const resumable = task.status === 'awaiting_approval' && approvals.length === 1 &&
+        gate?.source === 'playbook_gate' && JSON.parse(gate.payload_json)?.stage === task.current_stage &&
+        book?.stages.some(stage => stage.id === task.current_stage && stage.kind === 'approval_gate')
+      if (book && (resumable || (task.status === 'queued' && !approvals.length))) {
+        this.schedule(task.id, book)
+        continue
+      }
+      const reason = book ? 'Daemon restarted during local execution' : 'Playbook unavailable after restart'
+      for (const approval of approvals) {
+        this.board.approvals.decide(approval.id, { status: 'expired', decision_note: reason })
+        this.board.events.append({ task_id: task.id, run_id: approval.run_id, event_type: 'approval_decided',
+          payload_json: JSON.stringify({ approval_id: approval.id, status: 'expired', decision_note: reason }) })
+      }
+      for (const run of this.board.runs.listByTask(task.id)) {
+        if (run.ended_at === null) this.board.runs.finish(run.id, { status: 'aborted', error_summary: reason,
+          cost_usd: run.cost_usd, usage_json: run.usage_json })
+      }
+      this.board.tasks.updateStatus(task.id, 'failed')
+      this.board.events.append({ task_id: task.id, event_type: 'dispatch_error', payload_json: JSON.stringify(reason) })
+    }
   }
   private requestToolApproval(sessionId: string, { taskId, actionSummary, payload }: Parameters<MainToolApprovalHandler['requestApproval']>[0], signal: AbortSignal)
     : ReturnType<MainToolApprovalHandler['requestApproval']> {
@@ -320,6 +352,7 @@ export class HitchDaemon {
     const approval = this.board.approvals.getById(id)
     if (!approval) throw new HttpError(404, 'Unknown approval')
     if (approval.status !== 'pending') throw new HttpError(409, 'Approval already decided')
+    if (!this.engine.approvalGate.isWaiting(id)) throw new HttpError(503, 'Approval waiting for a scheduler slot')
     const result = this.engine.approvalGate.resolveApproval(id, input)
     this.events.notify()
     return result
@@ -346,25 +379,23 @@ export class HitchDaemon {
     }
     const queries = Object.fromEntries(new URL(req.url!, 'http://localhost').searchParams)
     const chat = /^\/api\/main-agent\/sessions(?:\/([^/]+)(?:\/(prompt|read|cancel|config|promote|queue))?)?$/.exec(path)
-    if (chat) return this.chatRoute(req, res, chat, queries)
+    if (chat) {
+      const input = req.method === 'POST' || req.method === 'PATCH' ? await body(req, true) : undefined
+      return chatRoute(res, req.method!, chat, queries, input, {
+        repo: this.board.chatSessions, chats: this.chats, vault: this.vault, detectedPresets: this.detectedPresets,
+        env: this.options.env, switching: this.switching,
+      })
+    }
+    if (path.startsWith('/api/nodes/')) return nodeRoute(req, res, path, queries, this.nodes, this.remoteJobs)
     const get = ['/api/main-agent/runtime', '/api/reflector/reports', '/health', '/api/vault/check', '/api/tasks', '/api/approvals', '/api/events', '/api/events/stream', '/api/nodes']
     const task = /^\/api\/tasks\/([^/]+)$/.exec(path)
     const run = /^\/api\/playbooks\/([^/]+)\/run$/.exec(path)
     const roleRun = /^\/api\/roles\/([^/]+)\/run$/.exec(path)
     const decide = /^\/api\/approvals\/([^/]+)\/decide$/.exec(path)
-    const beat = /^\/api\/nodes\/([^/]+)\/heartbeat$/.exec(path)
-    const action = /^\/api\/nodes\/([^/]+)\/(unregister|jobs\/claim)$/.exec(path)
-    const report = /^\/api\/nodes\/([^/]+)\/jobs\/([a-zA-Z0-9_-]+)\/(events|complete)$/.exec(path)
-    const remoteJob = /^\/api\/nodes\/jobs\/([^/]+)$/.exec(path)
-    const acceptsGet = remoteJob || task || get.includes(path)
-    const acceptsPost = run || roleRun || decide || beat || action || report ||
-      ['/api/main-agent/runtime', '/api/main-agent/runtime/detect', '/api/reflector/run', '/api/nodes/jobs', '/api/vault/compile', '/api/nodes/register', '/api/main-agent/prompt'].includes(path)
-    if (!acceptsGet && !acceptsPost) throw new HttpError(404, 'Unknown route')
-    if (!(req.method === 'GET' && acceptsGet || req.method === 'POST' && acceptsPost)) {
-      const allow = [acceptsGet && 'GET', acceptsPost && 'POST'].filter(Boolean).join(', ')
-      res.setHeader('Allow', allow)
-      throw new HttpError(405, 'Expected ' + allow)
-    }
+    const acceptsGet = task || get.includes(path)
+    const acceptsPost = run || roleRun || decide ||
+      ['/api/main-agent/runtime', '/api/main-agent/runtime/detect', '/api/reflector/run', '/api/vault/compile', '/api/main-agent/prompt'].includes(path)
+    checkMethod(req, res, !!acceptsGet, !!acceptsPost)
     if (!path.startsWith('/api/events')) z.strictObject({}).parse(queries)
     const input = req.method === 'POST' ? await body(req, path === '/api/reflector/run' || path === '/api/main-agent/runtime/detect') : undefined
     if (path === '/api/reflector/reports') return json(res, this.reflector.listReports())
@@ -373,11 +404,11 @@ export class HitchDaemon {
       this.events.notify()
       return json(res, reflection, reflection.error ? 422 : 200)
     }
-    if (remoteJob && req.method === 'GET') return json(res, this.remoteJobs.get(pathId(remoteJob)))
     if (task) {
       const row = this.board.tasks.getById(pathId(task))
       if (!row) throw new HttpError(404, 'Unknown task')
-      return json(res, { task: row, runs: this.board.runs.listByTask(row.id), artifacts: this.board.artifacts.listByTask(row.id) })
+      return json(res, { task: row, runs: this.board.runs.listByTask(row.id),
+        artifacts: this.board.artifacts.listByTask(row.id), timeline: this.board.events.taskTimeline(row.id) })
     }
     if (roleRun) {
       const data = goal.parse(input)
@@ -395,25 +426,6 @@ export class HitchDaemon {
           decision_note: d.decision_note ?? null, decided_via: d.decided_via ?? null })
       }
       return json(res, this.decide(id, { status: d.status, decisionNote: d.decision_note, decidedVia: d.decided_via }))
-    }
-    if (beat || action || report || path === '/api/nodes/register') this.remoteJobs.expire()
-    if (report) return json(res, this.remoteJobs.report(pathId(report), report[2]!, report[3]!, input))
-    if (action) {
-      z.strictObject({}).parse(input)
-      const id = pathId(action)
-      if (action[2] === 'jobs/claim') return json(res, this.remoteJobs.claim(id))
-      if (id === 'local') throw new HttpError(409, 'Local node is managed by daemon')
-      if (!this.nodes.unregister(id)) throw new HttpError(404, 'Unknown node')
-      this.remoteJobs.offline(id)
-      return json(res, { ok: true })
-    }
-    if (path === '/api/nodes/jobs') return json(res, this.remoteJobs.enqueue(input), 202)
-    if (beat) {
-      const id = pathId(beat)
-      const data = heartbeat.parse(input)
-      if (!this.nodes.list().some(n => n.id === id)) throw new HttpError(404, 'Unknown node')
-      if (data.activeJobIds) this.remoteJobs.reconcile(id, data.activeJobIds)
-      return json(res, this.nodes.heartbeat(id, data))
     }
     switch (path) {
       case '/api/vault/check': {
@@ -455,7 +467,6 @@ export class HitchDaemon {
       }
       case '/api/tasks': return json(res, this.board.tasks.list())
       case '/api/approvals': return json(res, [...this.board.approvals.listPending(), ...[...this.toolApprovals.values()].map(item => item.row)])
-      case '/api/nodes/register': return json(res, this.nodes.register(registration.parse(input)))
       case '/api/events': {
         const q = cursor.extend({ limit: seq.pipe(z.int().positive()).optional() }).parse(queries)
         return json(res, this.events.listAfterSeq({ ...q, afterSeq: q.afterSeq ?? 0 }))
@@ -508,93 +519,16 @@ export class HitchDaemon {
       }
     }
   }
-  private dispatchRole(id: string, data: z.output<typeof goal>) {
+  private roleBook(id: string) {
     const role = this.vault.roles.get(id)
     if (!role) throw new HttpError(404, 'Unknown role')
     if (role.kind !== 'specialist') throw new HttpError(400, 'Expected specialist role')
-    const bookId = /^[a-zA-Z0-9_-]+$/.test(role.id) ? 'role-' + role.id : 'encoded-role-' + Buffer.from(role.id).toString('base64url')
-    const book = validatePlaybook({ id: bookId, name: role.name, initial_stage: 'run',
+    return validatePlaybook({ id: roleBookId(id), name: role.name, initial_stage: 'run',
       stages: [{ kind: 'role', id: 'run', role_id: role.id, transitions: { ready_for_next: 'completed' } }] })
-    return this.dispatch(book.id, data, book)
   }
-  private async chatRoute(req: IncomingMessage, res: ServerResponse, match: RegExpExecArray, queries: Record<string, string>) {
-    const repo = this.board.chatSessions
-    const action = match[2]
-    const method = req.method
-    const field = nonempty.trim().min(1)
-    const input = method === 'POST' || method === 'PATCH' ? await body(req, true) : undefined
-    if (!match[1]) {
-      if (method === 'GET') {
-        const { includeArchived } = z.strictObject({ includeArchived: z.enum(['true', 'false']).optional() }).parse(queries)
-        return json(res, repo.list({ includeArchived: includeArchived === 'true' }).map(({ queued_prompts_json, ...session }) =>
-          ({ ...session, queued_count: JSON.parse(queued_prompts_json).length })))
-      }
-      if (method !== 'POST') throw new HttpError(405, 'Expected GET or POST')
-      const { herdr, ...data } = z.strictObject({ title: field.optional(), cwd: nonempty.optional(), roleId: field.optional(), herdr: z.boolean().optional(),
-        driver: z.enum(['pi', 'acp']).optional(), cliPreset: CliPresetSchema.optional() }).parse(input)
-      if (data.cliPreset && !this.detectedPresets.some(item => item.preset === data.cliPreset)) throw new HttpError(400, 'Unknown preset')
-      if (herdr) {
-        if (!data.cliPreset || !this.vault.acps?.providers[data.cliPreset]?.fallback) throw new HttpError(400, 'Expected a registered CLI fallback')
-        const detected = detectHerdrCli(this.options.env)
-        if (!detected.available) throw new HttpError(503, detected.reason!)
-      }
-      try { return json(res, this.chats.createSession({ ...data, id: herdr ? 'hc-' + generateId() : undefined }), 201) }
-      catch (error) {
-        if (error instanceof Error && (['Unknown role', 'Invalid cwd', 'Invalid engine'].includes(error.message) ||
-          ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ERR_INVALID_ARG_VALUE'].includes(String((error as NodeJS.ErrnoException).code))))
-          throw new HttpError(400, 'Invalid role, engine or inaccessible cwd')
-        throw error
-      }
-    }
-    const id = pathId(match)
-    const session = repo.getById(id)
-    if (!session) throw new HttpError(404, 'Unknown session')
-    if (!action && method === 'GET') {
-      const state = this.chats.state(id)
-      return json(res, { session, models: state?.models, modes: state?.modes, attachCommand: this.chats.attachCommand(id),
-        queuedPrompts: repo.queue(id), messages: repo.listMessages(id) })
-    }
-    if (!action && method === 'PATCH') {
-      const data = z.strictObject({ title: field.optional(), archived: z.boolean().optional() }).parse(input)
-      if (data.archived && this.chats.isRunning(id)) throw new HttpError(409, 'Stop the session first')
-      return json(res, repo.update(id, data))
-    }
-    if (!action && method === 'DELETE') { await this.chats.remove(id); return json(res, { ok: true }) }
-    if (method !== 'POST' || !action) throw new HttpError(405, 'Unsupported method')
-    if (action === 'read') {
-      z.strictObject({}).parse(input)
-      return json(res, this.chats.markRead(id))
-    }
-    if (action === 'queue') {
-      const { promptId } = z.strictObject({ promptId: field }).parse(input)
-      this.chats.clearQueue(id, promptId)
-      return json(res, { queuedPrompts: repo.queue(id) })
-    }
-    if (action === 'cancel') {
-      const { clearQueue } = z.strictObject({ clearQueue: z.boolean().optional() }).parse(input)
-      this.chats.cancel(id, clearQueue)
-      return json(res, { ok: true })
-    }
-    if (action === 'config') {
-      const data = z.strictObject({ modelId: field.optional(), modeId: field.optional() }).refine(value => value.modelId || value.modeId).parse(input)
-      if (session.driver !== 'acp' || this.chats.isRunning(id)) throw new HttpError(409, 'No idle ACP session')
-      return json(res, await this.chats.configure(id, data))
-    }
-    const mention = (value?: string) => {
-      const parsed = /^@(\S+)\s+([\s\S]+)/.exec(value ?? '')
-      if (parsed && this.vault.roles.get(parsed[1]!)?.kind === 'specialist') return { roleId: parsed[1], goalOverride: parsed[2] }
-    }
-    if (action === 'promote') {
-      const data = z.strictObject({ title: field.optional(), playbookId: field.optional(), goalOverride: field.optional() }).parse(input)
-      const last = repo.listMessages(id, { limit: 10 }).findLast(item => item.role === 'user')
-      return json(res, await this.chats.promoteSessionToTask(id, { ...data, ...mention(data.goalOverride ?? last?.content_md) }), 202)
-    }
-    const { text, mode, dispatch } = z.strictObject({ text: field, mode: PromptDeliveryModeSchema.optional(), dispatch: z.boolean().optional() }).parse(input)
-    if (session.archived || this.switching) throw new HttpError(409, 'Session archived or switching')
-    const target = mention(text)
-    if (dispatch && target) return json(res, await this.chats.promoteSessionToTask(id, target), 202)
-    const result = await this.chats.submitPrompt(id, text, { mode })
-    return json(res, result, 'status' in result ? 202 : 200)
+  private dispatchRole(id: string, data: z.output<typeof goal> & { repo_path?: string }) {
+    const book = this.roleBook(id)
+    return this.dispatch(book.id, data, book)
   }
   private ensureIdle() {
     if (this.switching || this.chats.isRunning() || this.toolApprovals.size || this.agent?.isRunning?.() || this.board.approvals.listPending().length)
@@ -630,6 +564,7 @@ export class HitchDaemon {
     clearInterval(this.gcTimer)
     await this.collecting
     this.stop.abort()
+    this.engine?.approvalGate.suspendPlaybookGates()
     for (const approval of this.toolApprovals.values()) approval.finish('expired')
     const closed = this.server.listening ? new Promise<void>((ok, fail) => this.server.close(e => e ? fail(e) : ok())) : undefined
     this.events.close()
