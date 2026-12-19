@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { createMainAgentTools, type MainAgentToolsOptions } from '../src/index.js'
 import { board, vault, memory, root } from './fixture.js'
@@ -26,6 +27,45 @@ it('queries SQLite tasks, associated runs and the latest artifact index', async 
   expect(await call('squad_get_task', { taskId: task.id })).toEqual({ task, runs: [run],
     artifacts: [{ id: artifact.id, kind: 'plan', title: 'Plan', version: 2 }] })
   expect(await call('squad_read_artifact', { artifactId: artifact.id })).toEqual(artifact)
+})
+it('lists board cards by status and project without dispatching or exposing Bot instructions', async () => {
+  const other = join(root, 'other')
+  const bot = board.kanban.createBot({ name: 'Builder', role_id: 'coder', projects: [root, other],
+    enabled: true, auto_review: false, instructions: 'private Bot instructions' })
+  const task = board.tasks.create({ title: 'Fix', goal_md: 'Fix login', repo_path: root, created_by: 'bot:' + bot.id })
+  const input = { title: task.title, goal_md: task.goal_md, repo_path: root, bot_id: bot.id, status: 'todo' as const }
+  const card = board.kanban.createCard(input)
+  const review = board.kanban.updateCard(card.id, card.version, {
+    status: 'in_review', task_id: task.id, note: 'Login regression test passed',
+  })!
+  const queued = board.kanban.createCard({ ...input, bot_id: null })
+  board.kanban.createCard({ ...input, repo_path: other })
+  const before = board.kanban.cards()
+  const dispatchPlaybook = vi.fn()
+  const call = caller({ dispatcher: { dispatchPlaybook } })
+  const all = await call('squad_list_board')
+  expect(all).toHaveLength(3)
+  expect(JSON.stringify(all)).not.toContain(bot.instructions)
+  expect(await call('squad_list_board', { status: 'todo' })).toHaveLength(2)
+  expect(await call('squad_list_board', { project: root })).toHaveLength(2)
+  expect(await call('squad_list_board', { project: root, status: 'todo' }))
+    .toMatchObject([{ id: queued.id, bot_name: null, task_id: null }])
+  expect(await call('squad_list_board', { project: root, status: 'in_review' })).toEqual([{
+    id: review.id, title: task.title, goal_md: task.goal_md, repo_path: root, status: 'in_review',
+    bot_id: bot.id, bot_name: bot.name, task_id: task.id, note: review.note,
+  }])
+  expect(await call('squad_list_board', { project: other, status: 'in_review' })).toEqual([])
+  expect(board.kanban.cards()).toEqual(before)
+  expect(dispatchPlaybook).not.toHaveBeenCalled()
+})
+it('validates board filters and applies the same status permission as task listing', async () => {
+  const call = caller()
+  for (const args of [{ project: './relative' }, { project: root + '\0' }, { status: 'completed' }, { action: 'approve' }])
+    await expect(call('squad_list_board', args)).rejects.toThrow()
+  const role = vault.roles.get('main')!
+  role.permissions.require_approval.push('squad:status')
+  for (const tool of ['squad_list_tasks', 'squad_list_board'])
+    await expect(call(tool)).rejects.toThrow('squad:status: approval handler is required')
 })
 it('requires explicit approval before dispatch and preserves decision notes', async () => {
   const args = { playbookId: 'p', title: 'T', goalMd: 'G' }

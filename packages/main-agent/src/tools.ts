@@ -1,7 +1,7 @@
 import type { AgentTool } from '@earendil-works/pi-agent-core'
 import type { Blackboard } from '@hitch/core-blackboard'
 import { evaluatePermission } from '@hitch/core-drivers'
-import { ArtifactKindSchema, TaskStatusSchema, type Role } from '@hitch/shared'
+import { ArtifactKindSchema, BoardCardSchema, BoardStatusSchema, TaskStatusSchema, type Role } from '@hitch/shared'
 import { z } from 'zod'
 import type { MainToolApprovalHandler, SquadApprovalController, SquadDispatcher } from './contracts.js'
 import type { MemoryStore } from './memory.js'
@@ -63,6 +63,18 @@ export function createMainAgentTools(options: MainAgentToolsOptions) {
       p => memory.search(p.query, { limit: p.limit })),
     tool('squad_list_tasks', 'squad:status', 'List tasks by status', z.strictObject({ status: TaskStatusSchema.optional() }),
       p => board().tasks.list().filter(task => !p.status || task.status === p.status)),
+    tool('squad_list_board', 'squad:status',
+      'List board cards by status and absolute project path. Each note summarizes progress or review feedback. Linked task_id identifies the task for squad_get_task.',
+      z.strictObject({ status: BoardStatusSchema.optional(), project: BoardCardSchema.shape.repo_path.optional() }),
+      ({ status, project }) => {
+        const { kanban } = board()
+        const names = new Map(kanban.bots().map(bot => [bot.id, bot.name]))
+        return kanban.cards()
+          .filter(card => (!status || card.status === status) && (!project || card.repo_path === project))
+          .map(({ id, title, goal_md, repo_path, status, bot_id, task_id, note }) => ({
+            id, title, goal_md, repo_path, status, bot_id, bot_name: bot_id ? names.get(bot_id) ?? null : null, task_id, note,
+          }))
+      }),
     tool('squad_get_task', 'squad:status', 'Read task, runs and latest artifact index', z.strictObject({ taskId: id }), ({ taskId }) => {
       const db = board()
       const task = db.tasks.getById(taskId)
