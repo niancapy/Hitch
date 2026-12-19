@@ -8,3 +8,5 @@ dist/
 /apps/web/.impeccable/
 /apps/desktop/bin/
 /apps/desktop/obj/
+/apps/installer/bin/
+/apps/installer/obj/

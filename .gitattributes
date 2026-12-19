@@ -1,0 +1,2 @@
+scripts/install-linux.sh text eol=lf
+apps/installer/test-linux.sh text eol=lf
