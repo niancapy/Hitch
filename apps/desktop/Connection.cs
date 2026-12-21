@@ -17,12 +17,35 @@ internal sealed class Connection : IAsyncDisposable
     public Task Exited { get; }
     public Guid? RemoteInstanceId { get; private set; }
 
+    private static string ResolveServerDirectory()
+    {
+        var configured = Environment.GetEnvironmentVariable("HITCH_SERVER_DIR");
+        if (!string.IsNullOrWhiteSpace(configured)) return Path.GetFullPath(configured);
+
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory != null; directory = directory.Parent)
+        {
+            var candidates = new[] {
+                Path.Combine(directory.FullName, "server"),
+                Path.Combine(directory.FullName, "dist", "Hitch", "server"),
+                directory.FullName,
+            };
+            foreach (var candidate in candidates)
+                if (File.Exists(Path.Combine(candidate, "packages", "daemon", "dist", "cli.js")) &&
+                    (File.Exists(Path.Combine(candidate, "service.js")) ||
+                     File.Exists(Path.Combine(candidate, "apps", "cli", "dist", "bin.js"))))
+                    return candidate;
+        }
+
+        return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "server"));
+    }
+
     public Connection(SshTarget? target)
     {
         remote = target != null;
-        var server = Path.GetFullPath(Environment.GetEnvironmentVariable("HITCH_SERVER_DIR") is { Length: > 0 } path
-            ? path : Path.Combine(AppContext.BaseDirectory, "..", "server"));
-        var start = new ProcessStartInfo(Path.Combine(server, "node.exe")) {
+        var server = ResolveServerDirectory();
+        var packaged = File.Exists(Path.Combine(server, "service.js"));
+        var node = File.Exists(Path.Combine(server, "node.exe")) ? Path.Combine(server, "node.exe") : "node";
+        var start = new ProcessStartInfo(node) {
             WorkingDirectory = remote ? AppContext.BaseDirectory : server,
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = remote,
             RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8,
@@ -35,8 +58,18 @@ internal sealed class Connection : IAsyncDisposable
             if (Environment.GetEnvironmentVariable("HITCH_PORT") is string port)
                 requestedPort = SshTarget.Port(port, "HITCH_PORT");
             start.Environment["HITCH_HOST"] = "127.0.0.1";
-            args.Add(Path.Combine(server, "service.js"));
-            args.Add("ensure");
+            if (packaged)
+            {
+                args.Add(Path.Combine(server, "service.js"));
+                args.Add("ensure");
+            }
+            else
+            {
+                start.Environment.Remove("HITCH_SERVER_DIR");
+                args.Add(Path.Combine(server, "apps", "cli", "dist", "bin.js"));
+                args.Add("daemon");
+                args.Add("start");
+            }
             args.Add("--json");
         }
         else

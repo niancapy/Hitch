@@ -48,6 +48,21 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
 })
 const cli = (...args: string[]) => run(['--url', url, '--json', '--token', 'fixture', ...args], root)
+
+it('starts a source checkout daemon for local commands without HITCH_SERVER_DIR', async () => {
+  mkdirSync(join(root, 'packages/daemon/dist'), { recursive: true })
+  writeFileSync(join(root, 'packages/daemon/dist/cli.js'), '')
+  vi.stubEnv('HITCH_SERVER_DIR', undefined)
+  vi.stubEnv('HITCH_DAEMON_URL', undefined)
+  reply = []
+  const ensure = vi.spyOn(lifecycle, 'ensureService').mockResolvedValue(Number(new URL(url).port))
+
+  await run(['--json', 'tasks'], root)
+
+  expect(ensure).toHaveBeenCalledWith(root, 'dev', 7421, undefined, false)
+  expect(requests).toMatchObject([{ path: '/api/tasks' }])
+})
+
 it.each([
   [['ask', 'hello'], '/api/main-agent/prompt', { text: 'hello' }],
   [['run', 'a/b', 'goal'], '/api/roles/a%2Fb/run', { title: 'goal', goal_md: 'goal', created_by: 'cli' }],

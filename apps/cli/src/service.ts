@@ -27,6 +27,17 @@ export function defaultServicePort(mode: string) {
   return mode === 'prod' ? 7420 : 7421
 }
 
+export function resolveServerDir(root: string): string | undefined {
+  const configured = process.env.HITCH_SERVER_DIR
+  if (configured) return resolve(configured)
+  const candidates = [
+    resolve(root),
+    resolve(import.meta.dirname, '../../..'),
+    resolve(import.meta.dirname, '../server'),
+  ]
+  return candidates.find(candidate => existsSync(join(candidate, 'packages/daemon/dist/cli.js')))
+}
+
 export function serviceUrl(port: number, host = process.env.HITCH_HOST ?? '127.0.0.1') {
   const address = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host
   return 'http://' + (isIPv6(address) ? '[' + address + ']' : address) + ':' + port
