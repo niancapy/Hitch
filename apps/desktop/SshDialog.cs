@@ -49,9 +49,12 @@ internal sealed class SshDialog : Form
 {
     public SshTarget? Target { get; private set; }
 
-    public SshDialog(SshTarget? previous)
+    public SshDialog(SshTarget? previous, DesktopTheme theme)
     {
         Text = "连接 SSH 工作台";
+        HandleCreated += (_, _) => theme.ApplyTitleBar(Handle);
+        BackColor = theme.Surface;
+        ForeColor = theme.Text;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
         MinimizeBox = MaximizeBox = ShowInTaskbar = false;
@@ -66,10 +69,13 @@ internal sealed class SshDialog : Form
 
         TextBox Field(int row, string label, string? value, string hint = "")
         {
-            fields.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
+            fields.Controls.Add(new Label {
+                Text = label, AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = theme.Muted
+            }, 0, row);
             var input = new TextBox {
                 Text = value ?? "", PlaceholderText = hint, AccessibleName = label, Dock = DockStyle.Fill,
-                Margin = new Padding(8, 6, 3, 6)
+                BorderStyle = BorderStyle.FixedSingle, BackColor = theme.Bar, ForeColor = theme.Text,
+                Margin = new Padding(8, 8, 3, 8)
             };
             fields.Controls.Add(input, 1, row);
             if (row != 3) fields.SetColumnSpan(input, 2);
@@ -80,7 +86,8 @@ internal sealed class SshDialog : Form
         var sshPort = Field(1, "SSH 端口", previous?.SshPort?.ToString(), "留空使用 SSH 配置");
         var remotePort = Field(2, "远端服务端口", previous?.RemotePort.ToString() ?? SshTarget.DefaultRemotePort);
         var key = Field(3, "私钥路径", previous?.Identity, "可选");
-        var browse = new Button { Text = "浏览…", AutoSize = true };
+        var browse = DesktopTheme.FlatButton("浏览…");
+        browse.Anchor = AnchorStyles.None;
         browse.Click += (_, _) =>
         {
             using var picker = new OpenFileDialog { Title = "选择 SSH 私钥" };
@@ -90,7 +97,9 @@ internal sealed class SshDialog : Form
         var actions = new FlowLayoutPanel {
             AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(0, 12, 0, 0)
         };
-        var connect = new Button { Text = "连接", AutoSize = true };
+        var connect = DesktopTheme.FlatButton("连接");
+        connect.BackColor = Color.FromArgb(46, 95, 187);
+        connect.ForeColor = Color.White;
         connect.Click += (_, _) =>
         {
             try
@@ -103,7 +112,8 @@ internal sealed class SshDialog : Form
                 MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         };
-        var cancel = new Button { Text = "取消", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var cancel = DesktopTheme.FlatButton("取消");
+        cancel.DialogResult = DialogResult.Cancel;
         actions.Controls.AddRange([connect, cancel]);
         fields.Controls.Add(actions, 0, 4);
         fields.SetColumnSpan(actions, 3);
