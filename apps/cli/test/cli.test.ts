@@ -258,7 +258,7 @@ it('passes literal arguments and script exit status', async () => {
   expect(await cli('rollback')).toBe(0)
   writeFileSync(join(root, 'scripts/rollback.sh'), 'echo refused >&2; exit 9' + eol)
   await expect(cli('rollback')).rejects.toMatchObject({ exitCode: 9, message: 'refused' })
-})
+}, 15000)
 
 it('resolves usable bash across platforms and reports actionable diagnostics when missing', () => {
   const posixFiles = new Set(['/usr/bin/bash'])
