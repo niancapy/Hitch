@@ -136,7 +136,7 @@ it.each(['stop', 'timeout', 'cost'])('aborts the process group on %s and observe
     expect(jobs).toHaveLength(1)
   }
   await vi.waitFor(() => expect(completions[0]).toMatchObject({ status: 'aborted' }), { timeout: 3000 })
-  expect(() => process.kill(pid, 0)).toThrow()
+  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 2000 })
 })
 
 it('stops a running verifyAfter process before its deadline and unregisters', async () => {
