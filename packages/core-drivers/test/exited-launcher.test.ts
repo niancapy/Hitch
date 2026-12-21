@@ -39,6 +39,7 @@ it.each(['timeout', 'abort'])('reaps an inherited pipe holder after launcher exi
   try {
     const { root, child } = await vi.waitFor(pids)
     await vi.waitFor(() => gone(root))
+    await new Promise<void>(resolve => setImmediate(resolve))
     process.kill(child, 0)
     if (mode === 'abort') controller.abort()
     const result = await run
