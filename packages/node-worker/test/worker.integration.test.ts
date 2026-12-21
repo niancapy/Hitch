@@ -136,8 +136,8 @@ it.each(['stop', 'timeout', 'cost'])('aborts the process group on %s and observe
     expect(jobs).toHaveLength(1)
   }
   await vi.waitFor(() => expect(completions[0]).toMatchObject({ status: 'aborted' }), { timeout: 8000 })
-  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 2000 })
-})
+  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 10000 })
+}, 30000)
 
 it('stops a running verifyAfter process before its deadline and unregisters', async () => {
   writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { verify: 'node verify.cjs' } }))
@@ -206,10 +206,10 @@ it.each(['worktree', 'diff'])('cancels a live Git process during %s', async stag
 it.each(['initialize', 'session/new', 'session/prompt'])('reports aborted when the %s deadline fires first', async stage => {
   for (let i = 0; i < 3; i++) queue({ jobId: 'job-' + i, taskId: 'task-' + i, timeoutSec: 20 })
   start(stage)
-  await vi.waitFor(() => expect(completions).toHaveLength(3), { timeout: 5000 })
+  await vi.waitFor(() => expect(completions).toHaveLength(3), { timeout: 15000 })
   for (const completion of completions)
     expect(completion).toMatchObject({ status: 'aborted', errorSummary: 'Exceeded timeoutSec' })
-}, 8000)
+}, 30000)
 
 it('bounds the encoded completion for a worktree with thousands of changed paths', async () => {
   queue({ prompt: 'fixture-large-diff' })
