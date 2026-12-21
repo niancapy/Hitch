@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -74,6 +75,11 @@ internal sealed class Workspace : Form
     private static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+        if (Environment.GetEnvironmentVariable("HITCH_DESKTOP_UPDATE_ERROR") is string error)
+        {
+            Environment.SetEnvironmentVariable("HITCH_DESKTOP_UPDATE_ERROR", null);
+            MessageBox.Show(error, "Hitch 桌面端更新失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
         Application.Run(new Workspace(args));
     }
 
@@ -164,9 +170,25 @@ internal sealed class Workspace : Form
             items.Controls.Add(button);
             return button;
         }).ToArray();
-        var footer = new Label {
-            Dock = DockStyle.Fill, Text = "本机服务由 Hitch 管理", Font = new Font("Segoe UI", 8.5f),
-            ForeColor = Color.FromArgb(125, 132, 142), Padding = new Padding(8, 10, 0, 0)
+        var footer = new LinkLabel {
+            Dock = DockStyle.Fill, Text = "检查更新", Font = new Font("Segoe UI", 9f),
+            LinkColor = Color.FromArgb(69, 82, 103), LinkBehavior = LinkBehavior.HoverUnderline,
+            Padding = new Padding(8, 10, 0, 0)
+        };
+        footer.LinkClicked += async (_, _) =>
+        {
+            footer.Enabled = false;
+            footer.Text = "正在检查更新…";
+            try { await CheckUpdate(footer); }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, error.Message, "检查更新失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                footer.Text = "检查更新";
+                footer.Enabled = true;
+            }
         };
         layout.Controls.Add(brand, 0, 0);
         layout.Controls.Add(workspaceLabel, 0, 1);
@@ -174,6 +196,51 @@ internal sealed class Workspace : Form
         layout.Controls.Add(footer, 0, 3);
         rail.Controls.Add(layout);
         return buttons;
+    }
+
+    private sealed record DesktopVersion(string Current, string Latest, bool Available);
+
+    private async Task CheckUpdate(LinkLabel link)
+    {
+        var desktop = AppContext.BaseDirectory;
+        var start = new ProcessStartInfo(Path.GetFullPath(Path.Combine(desktop, "..", "server", "node.exe"))) {
+            WorkingDirectory = desktop, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+        };
+        start.ArgumentList.Add(Path.Combine(desktop, "update.js"));
+        using var helper = Process.Start(start)!;
+        var errors = helper.StandardError.ReadToEndAsync();
+        async Task<string> ReadStep(int seconds)
+        {
+            var line = await helper.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(seconds));
+            if (line != null) return line;
+            await helper.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            throw new InvalidOperationException($"更新程序已退出（{helper.ExitCode}）。{(await errors).Trim()}");
+        }
+
+        try
+        {
+            var version = JsonSerializer.Deserialize<DesktopVersion>(await ReadStep(40), JsonSerializerOptions.Web)
+                ?? throw new InvalidDataException("无法读取桌面端版本。");
+            if (!version.Available)
+            {
+                MessageBox.Show(this, $"Hitch 桌面端 {version.Current} 已是最新版本。", "检查更新");
+                return;
+            }
+            if (MessageBox.Show(this, $"当前桌面端版本为 {version.Current}。下载并安装 {version.Latest} 后将自动重启桌面端。",
+                "更新 Hitch 桌面端", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            link.Text = "正在下载并校验…";
+            await helper.StandardInput.WriteLineAsync("download");
+            if (await ReadStep(330) != "ready") throw new InvalidDataException("更新程序返回了未知状态。");
+            await helper.StandardInput.WriteLineAsync("install");
+            Close();
+        }
+        finally
+        {
+            helper.StandardInput.Close();
+        }
     }
 
     private void SelectNavigation(int index, string label)

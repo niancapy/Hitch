@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import { run } from '../src/commands.js'
-import { assetName, checkForUpdate, runUpdate } from '../src/update.js'
+import { assetName, checkForUpdate, loadUpdate, runUpdate } from '../src/update.js'
 
 const cleanup: string[] = []
 
@@ -28,9 +28,73 @@ function releaseResponse(version: string, releaseAsset: ReturnType<typeof asset>
 }
 
 it('selects the current platform asset', () => {
+  expect(assetName('desktop', 'win32', 'x64')).toBe('Hitch-Desktop-Setup-win-x64.exe')
+  expect(() => assetName('desktop', 'linux', 'x64')).toThrow('不支持')
   expect(assetName('cli', 'win32', 'x64')).toBe('Hitch-CLI-Setup-win-x64.exe')
   expect(assetName('cli', 'linux', 'x64')).toBe('Hitch-CLI-linux-x64.tar.gz')
   expect(() => assetName('cli', 'darwin', 'x64')).toThrow('不支持')
+})
+
+it.each(['desktop', 'cli'] as const)('checks the installed %s version independently of a reused server', async component => {
+  const root = mkdtempSync(join(tmpdir(), 'hitch-update-test-'))
+  cleanup.push(root)
+  for (const dir of ['server', component]) {
+    mkdirSync(join(root, dir))
+    writeFileSync(join(root, dir, 'version.json'), JSON.stringify({ version: dir === 'server' ? 'v0.3.1' : 'v0.3.2' }))
+  }
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(releaseResponse('v0.3.2', asset(assetName(component, 'win32', 'x64'))))
+  const info = await checkForUpdate(join(root, 'server'), component, { env: {}, platform: 'win32', arch: 'x64', fetch })
+  expect(info).toMatchObject({ current: 'v0.3.2', available: false })
+})
+
+it('only reports a missing Desktop installer when the release is newer', async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () =>
+    releaseResponse('v0.3.1', asset('Hitch-CLI-Setup-win-x64.exe')))
+  const check = (version: string) => checkForUpdate('server', 'desktop', {
+    env: { HITCH_VERSION: version }, platform: 'win32', arch: 'x64', fetch,
+  })
+  await expect(check('v0.3.2')).resolves.toMatchObject({ available: false })
+  await expect(check('v0.3.0')).rejects.toThrow('Hitch-Desktop-Setup-win-x64.exe')
+})
+
+it.each([403, 404])('uses the signed-in GitHub CLI for a restricted release (HTTP %i) and pins the download', async status => {
+  const root = mkdtempSync(join(tmpdir(), 'hitch-update-test-'))
+  cleanup.push(root)
+  const file = 'Hitch-Desktop-Setup-win-x64.exe'
+  const release = await releaseResponse('v0.3.2', asset(file)).text()
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(null, { status }))
+  const github = vi.fn(async (args: string[]) => {
+    if (args[0] === 'api') return release
+    writeFileSync(join(root, file), 'package')
+    return ''
+  })
+  const update = await loadUpdate(join(root, 'server'), 'desktop', {
+    env: { HITCH_VERSION: 'v0.3.1' }, platform: 'win32', arch: 'x64', fetch, github,
+  })
+  expect(update.info).toMatchObject({ available: true, latest: 'v0.3.2', asset: file })
+  expect(github).toHaveBeenCalledExactlyOnceWith(['api', 'repos/niancapy/Hitch/releases/latest'])
+  const archive = await update.download(root)
+  expect(github).toHaveBeenLastCalledWith(['release', 'download', 'v0.3.2', '--repo', 'niancapy/Hitch',
+    '--pattern', file, '--output', archive])
+  expect(readFileSync(archive, 'utf8')).toBe('package')
+  expect(fetch).toHaveBeenCalledOnce()
+})
+
+it('rejects a corrupt authenticated download before starting setup', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hitch-update-test-'))
+  cleanup.push(root)
+  const file = 'Hitch-Desktop-Setup-win-x64.exe'
+  const update = await loadUpdate(join(root, 'server'), 'desktop', {
+    env: { HITCH_VERSION: 'v0.3.1' }, platform: 'win32', arch: 'x64',
+    fetch: async () => new Response(null, { status: 404 }),
+    github: async args => {
+      if (args[0] === 'api') return releaseResponse('v0.3.2', asset(file)).text()
+      writeFileSync(join(root, file), 'damaged')
+      return ''
+    },
+  })
+  await expect(update.download(root)).rejects.toThrow('SHA-256')
 })
 
 it('reads HITCH_VERSION before the bundled version file', async () => {

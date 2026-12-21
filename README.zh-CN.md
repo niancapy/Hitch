@@ -8,7 +8,7 @@ Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Dae
 
 | 组件 | Windows x64 | Linux x64（glibc） |
 | --- | --- | --- |
-| 桌面端 | `Hitch-Desktop-Setup-win-x64.exe` | 可从 Windows 通过 SSH 连接 |
+| 桌面端 | [Hitch-Desktop-Setup-win-x64.exe](https://github.com/niancapy/Hitch/releases/latest/download/Hitch-Desktop-Setup-win-x64.exe) | 可从 Windows 通过 SSH 连接 |
 | 命令行与终端界面 | `Hitch-CLI-Setup-win-x64.exe` | `Hitch-CLI-linux-x64.tar.gz` |
 | 独立服务与 Web 工作台 | `Hitch-Server-Setup-win-x64.exe` | `Hitch-Server-linux-x64.tar.gz` |
 
@@ -19,7 +19,9 @@ Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Dae
 
 用 `hitch-server status` 查看服务，`hitch-server stop` 停止，`hitch-server ensure` 启动或复用。打开本机工作台或执行本机任务命令也会按需启动服务。浏览器可访问 `http://127.0.0.1:7421`。生产模式 `HITCH_MODE=prod` 使用 7420，`HITCH_PORT` 可指定其他端口。
 
-已安装的 Server 和 CLI 客户端支持检查 GitHub Release。运行 `hitch update --check` 查看更新，运行 `hitch update` 交互确认升级，或运行 `hitch update --yes --restart` 在确认后自动升级并重启 CLI。只有 Server 的安装可使用 `hitch-server update --check` 和 `hitch-server update --yes`。升级时会停止本机 Hitch 服务，校验下载资产的 SHA-256，替换安装包并重新启动服务。
+在 Windows 桌面端左下角点击**检查更新**。确认版本后，Hitch 会下载并校验安装包，自动安装并重新打开桌面端。桌面端复用已有的本机服务。首次从旧版升级需先安装上表中的桌面端安装包。
+
+运行 `hitch update --check` 查看 CLI 更新，运行 `hitch update` 交互确认升级，或运行 `hitch update --yes --restart` 自动升级并重启 CLI。服务端使用 `hitch-server update --check` 和 `hitch-server update --yes`。各组件独立检查版本，安装前均校验 SHA-256。访问私有 Release 时，请先安装 GitHub CLI 并用有仓库读取权限的账号执行 `gh auth login`。
 
 安装版将数据库和日志存放在数据目录的 `runtime/`，个人资产存放在 `vault/`。数据目录默认为 Windows 的 `%LOCALAPPDATA%\Hitch` 或 Linux 的 `$XDG_DATA_HOME/hitch`（默认 `~/.local/share/hitch`）。使用自定义目录时，在各组件安装和启动前设置相同的 `HITCH_DATA_DIR`。也可分别指定 `HITCH_RUNTIME_DIR` 和 `HITCH_VAULT_DIR`。
 

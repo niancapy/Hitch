@@ -8,7 +8,7 @@ Hitch runs a personal main agent and coordinates coding agents through playbooks
 
 | Component | Windows x64 | Linux x64 (glibc) |
 | --- | --- | --- |
-| Desktop | `Hitch-Desktop-Setup-win-x64.exe` | Connect from Windows over SSH |
+| Desktop | [Hitch-Desktop-Setup-win-x64.exe](https://github.com/niancapy/Hitch/releases/latest/download/Hitch-Desktop-Setup-win-x64.exe) | Connect from Windows over SSH |
 | CLI and terminal UI | `Hitch-CLI-Setup-win-x64.exe` | `Hitch-CLI-linux-x64.tar.gz` |
 | Standalone server and Web console | `Hitch-Server-Setup-win-x64.exe` | `Hitch-Server-linux-x64.tar.gz` |
 
@@ -19,7 +19,9 @@ Choose any one package. Both client installers include the server and Node.js. T
 
 Use `hitch-server status` to check the service, `hitch-server stop` to stop it, and `hitch-server ensure` to start or reuse it. Opening the local desktop or running a local task command also starts it on demand. Open `http://127.0.0.1:7421` in a browser. Production mode (`HITCH_MODE=prod`) uses 7420. Set `HITCH_PORT` to choose another port.
 
-Installed Server and CLI clients can check GitHub Releases with `hitch update --check`. Run `hitch update` to confirm an upgrade, or `hitch update --yes --restart` for an unattended confirmed upgrade followed by a CLI restart. A Server-only installation exposes the same flow through `hitch-server update --check` and `hitch-server update --yes`. The updater stops the local Hitch service, verifies the downloaded asset SHA-256, replaces the package, and starts the service again.
+In Windows Desktop, select **检查更新** (Check for updates) at the bottom of the sidebar. After you confirm the version, Hitch downloads and verifies the package, installs it, and reopens Desktop. Desktop reuses the existing local server. For the first upgrade from an older build, run the Desktop installer above.
+
+Run `hitch update --check` to check the CLI version, `hitch update` to confirm an upgrade, or `hitch update --yes --restart` to upgrade and restart the CLI. For the server, use `hitch-server update --check` and `hitch-server update --yes`. Each component checks its own version and verifies the package SHA-256 before installation. To access private releases, install GitHub CLI and run `gh auth login` with an account that can read the repository.
 
 Installed components keep the database and logs in `runtime/` and personal assets in `vault/` under `%LOCALAPPDATA%\Hitch` on Windows or `$XDG_DATA_HOME/hitch` (default `~/.local/share/hitch`) on Linux. To override the data directory, set the same `HITCH_DATA_DIR` before installing or launching each component. You can also set `HITCH_RUNTIME_DIR` and `HITCH_VAULT_DIR` individually.
 

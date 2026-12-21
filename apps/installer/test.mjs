@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
+import { once } from 'node:events'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { promisify } from 'node:util'
+import { parseArgs, promisify } from 'node:util'
 
+const { values } = parseArgs({ options: { 'desktop-setup': { type: 'string' }, timeout: { type: 'boolean' } } })
 const work = mkdtempSync(join(tmpdir(), 'Hitch setup-'))
 const root = join(work, 'install here')
 const data = join(work, 'data')
@@ -19,6 +22,60 @@ const install = (component, dir = root, flags = {}) => run(join(work, component,
 const command = (dir, ...args) => JSON.parse(execFileSync('cmd.exe', ['/d', '/c', ...args], {
   ...options, env: { ...env, PATH: join(dir, 'bin') + ';' + process.env.PATH },
 }))
+
+async function checkDesktop(setup) {
+  assert.ok(statSync(setup).isFile(), 'Expected a Desktop installer file: ' + setup)
+  const dir = join(work, 'real desktop')
+  const desktopData = join(work, 'desktop data')
+  const node = join(dir, 'server/node.exe')
+  const socket = createServer().listen(0, '127.0.0.1')
+  await once(socket, 'listening')
+  const { port } = socket.address()
+  await new Promise(resolve => socket.close(resolve))
+  const isolated = { ...options, env: {
+    SystemRoot: process.env.SystemRoot, TEMP: work, TMP: work,
+    HITCH_DATA_DIR: desktopData, HITCH_PORT: String(port), HITCH_MAIN_DRIVER: 'pi',
+  } }
+  const service = action => JSON.parse(execFileSync(node, [join(dir, 'server/service.js'), action, '--json'], isolated))
+  try {
+    await run(setup, ['--silent', '--dir', dir], isolated)
+    const health = service('status')
+    assert.equal(health.status, 'ok')
+    assert.equal(health.port, port)
+    assert.ok(health.pid > 0)
+    assert.equal(health.localPid, health.pid)
+
+    // Inspect the x64 single-file app without opening WinForms or WebView2.
+    const exe = readFileSync(join(dir, 'desktop/Hitch.exe'))
+    assert.equal(exe.toString('latin1', 0, 2), 'MZ')
+    const pe = exe.readUInt32LE(0x3c)
+    assert.equal(exe.toString('latin1', pe, pe + 4), 'PE\0\0')
+    assert.equal(exe.readUInt16LE(pe + 4), 0x8664)
+    assert.ok(exe.includes('Hitch.dll') && exe.includes('Microsoft.Web.WebView2.WinForms.dll'))
+    await assert.rejects(run(node, [join(dir, 'desktop/ssh-bridge.js')], isolated), {
+      code: 1, stderr: /Expected --ssh \[user@\]host/,
+    })
+    const version = readFileSync(join(dir, 'desktop/version.json'), 'utf8')
+    assert.equal(version, readFileSync(join(dir, 'server/version.json'), 'utf8'))
+    const check = `
+      globalThis.fetch = async () => Response.json({
+        tag_name: 'v999.0.0', html_url: 'https://test.invalid/release',
+        assets: [{ name: 'Hitch-Desktop-Setup-win-x64.exe', browser_download_url: 'https://test.invalid/desktop' }]
+      })
+      await import('./update.js')
+    `
+    const info = JSON.parse(execFileSync(node, ['--input-type=module', '-e', check], {
+      ...isolated, cwd: join(dir, 'desktop'), input: 'cancel\n',
+    }))
+    assert.equal(info.current, JSON.parse(version).version)
+    assert.equal(info.component, 'desktop')
+    assert.equal(info.available, true)
+    assert.equal(service('status').pid, health.pid)
+  } finally {
+    if (existsSync(join(desktopData, 'runtime/daemon.pid'))) service('stop')
+  }
+  console.log('Hitch Desktop installer checks passed')
+}
 
 function publish(component) {
   const source = join(work, 'source')
@@ -53,6 +110,7 @@ async function stopFixture() {
 }
 
 try {
+  if (values['desktop-setup'] !== undefined) await checkDesktop(resolve(values['desktop-setup']))
   mkdirSync(data)
   const source = join(work, 'source')
   for (const part of ['cli', 'desktop', 'server/packages/daemon/dist', 'server/apps/web/dist/assets', 'server/vault/roles'])
@@ -203,7 +261,7 @@ try {
   assert.equal(readFileSync(previous, 'utf8'), 'previous')
   assert.equal(readFileSync(script, 'utf8'), existing)
   assert.deepEqual(readdirSync(root).sort(), ['bin', 'cli', 'desktop', 'server'])
-  if (process.argv.includes('--timeout')) {
+  if (values.timeout) {
     await assert.rejects(install('cli', root, { HANG_ENSURE: '1' }), { code: 1 })
     assert.equal(readFileSync(previous, 'utf8'), 'previous')
   }

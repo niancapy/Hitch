@@ -66,7 +66,7 @@ function installedVault(server: string) {
   return vault
 }
 
-function alive(pid: number) {
+export function alive(pid: number) {
   try {
     process.kill(pid, 0)
     if (process.platform !== 'linux') return true

@@ -50,7 +50,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Build Windows Server and CLI
+    name: Build Windows Desktop, Server and CLI
     runs-on: windows-latest
     steps:
       - name: Check out source
@@ -78,13 +78,14 @@ jobs:
         run: pnpm package:win
 
       - name: Test Windows installer
-        run: node apps/installer/test.mjs
+        run: node apps/installer/test.mjs --desktop-setup dist/Hitch-Desktop-Setup-win-x64.exe
 
       - name: Upload Windows assets
         uses: actions/upload-artifact@v4
         with:
           name: hitch-windows-${{ github.ref_name }}
           path: |
+            dist/Hitch-Desktop-Setup-win-x64.exe
             dist/Hitch-Server-Setup-win-x64.exe
             dist/Hitch-CLI-Setup-win-x64.exe
           if-no-files-found: error
@@ -111,7 +112,8 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             dist/Hitch-Server-linux-x64.tar.gz \
             dist/Hitch-CLI-linux-x64.tar.gz \
+            dist/Hitch-Desktop-Setup-win-x64.exe \
             dist/Hitch-Server-Setup-win-x64.exe \
             dist/Hitch-CLI-Setup-win-x64.exe \
-            --title "Hitch $GITHUB_REF_NAME · Linux 与 Windows Server / CLI" \
+            --title "Hitch $GITHUB_REF_NAME · Windows Desktop · Windows / Linux Server & CLI" \
             --generate-notes

@@ -22,9 +22,9 @@ const publish = { ...options, timeout: 300000, stdio: 'inherit' }
 
 try {
   mkdirSync('dist', { recursive: true })
-  await bundle('apps/cli/src/service-bin.ts', server, 'service')
-  await bundle('packages/daemon/dist/cli.js', daemon, 'cli')
-  await bundle('apps/cli/src/bin.ts', join(root, 'cli'), 'bin')
+  await bundle({ service: 'apps/cli/src/service-bin.ts' }, server)
+  await bundle({ cli: 'packages/daemon/dist/cli.js' }, daemon)
+  await bundle({ bin: 'apps/cli/src/bin.ts' }, join(root, 'cli'))
   cpSync('packages/core-blackboard/dist/migrations', join(daemon, 'migrations'), { recursive: true })
   const native = platform + '-x64.node'
   cpSync(join('packages/core-blackboard/node_modules/better-sqlite3/prebuilds', native), join(daemon, '../prebuilds', native))
@@ -33,6 +33,7 @@ try {
     version: process.env.HITCH_VERSION ?? '0.0.0-dev',
     commit: process.env.HITCH_COMMIT ?? '',
   }) + '\n')
+  copyFileSync(join(server, 'version.json'), join(root, 'cli/version.json'))
   if (windows) copyFileSync('packages/core-drivers/dist/windows-job.exe', join(daemon, 'windows-job.exe'))
 
   // Only committed starter assets belong in an installer.
@@ -48,21 +49,22 @@ try {
   rmSync(work, { recursive: true, force: true, maxRetries: 3 })
 }
 
-async function bundle(entry, outDir, name) {
+async function bundle(entry, outDir) {
   await build({
-    entry: { [name]: entry }, outDir, clean: true, format: ['esm'], target: 'node22', removeNodeProtocol: false,
+    entry, outDir, clean: true, format: ['esm'], target: 'node22', removeNodeProtocol: false,
     // The TUI imports Ink lazily, including optional React developer tools.
-    splitting: name === 'bin', noExternal: [/^(?!react-devtools-core)/], external: ['react-devtools-core'],
+    splitting: 'bin' in entry, noExternal: [/^(?!react-devtools-core)/], external: ['react-devtools-core'],
     banner: { js: "import { createRequire as makeRequire } from 'node:module'; const require = makeRequire(import.meta.url); const __dirname = import.meta.dirname;" },
   })
   writeFileSync(join(outDir, 'package.json'), '{"type":"module"}\n')
 }
 
 async function packageWindows() {
-  rmSync('dist/Hitch-Desktop-Setup-win-x64.exe', { force: true })
-  rmSync('dist/Hitch-win-x64.zip', { force: true })
-  rmSync('dist/Hitch', { recursive: true, force: true, maxRetries: 3 })
-  for (const name of ['Server', 'CLI']) {
+  const desktop = join(root, 'desktop')
+  await bundle({ 'ssh-bridge': 'apps/cli/src/ssh-bridge.ts', update: 'apps/cli/src/desktop-update.ts' }, desktop)
+  copyFileSync(join(server, 'version.json'), join(desktop, 'version.json'))
+  execFileSync('dotnet', ['publish', 'apps/desktop/Hitch.csproj', '-c', 'Release', '-o', desktop], publish)
+  for (const name of ['Server', 'CLI', 'Desktop']) {
     const component = name.toLowerCase()
     const payload = join(work, component + '.zip')
     const dirs = component === 'server' ? ['server'] : ['server', component]
@@ -73,11 +75,9 @@ async function packageWindows() {
     const file = 'dist/Hitch-' + name + '-Setup-win-x64.exe'
     copyFileSync(join(out, 'HitchSetup.exe'), file)
     console.log(file)
-  }
-  for (const dir of ['server', 'cli']) {
-    const dest = join('dist/Hitch', dir)
+    const dest = join('dist/Hitch', component)
     rmSync(dest, { recursive: true, force: true, maxRetries: 3 })
-    cpSync(join(root, dir), dest, { recursive: true })
+    cpSync(join(root, component), dest, { recursive: true })
   }
 }
 
