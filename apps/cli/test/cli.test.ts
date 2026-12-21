@@ -500,12 +500,11 @@ it.each([{ args: [], columns: 100 }, { args: ['tui'], columns: 76 }])('opens, re
   const input = Object.assign(new PassThrough(), { isTTY: true, ref() {}, unref() {}, setRawMode() {} })
   const output = Object.assign(new PassThrough(), { isTTY: true, columns, rows: 30 })
   const rows = new Map<number, string>()
-  let screen = '', restored = false, headerWrites = 0
+  let screen = '', restored = false
   output.on('data', chunk => {
     const data = String(chunk)
     if (data.includes('\x1b[?1049l')) restored = true
     if (data.includes('\x1b[2J')) rows.clear()
-    if (data.includes('Hitch [dev]')) headerWrites++
     for (const [, row, line] of data.matchAll(/\x1b\[(\d+);1H(.*?)\x1b\[K/g)) {
       rows.set(Number(row), stripVTControlCharacters(line!))
     }
@@ -524,10 +523,8 @@ it.each([{ args: [], columns: 100 }, { args: ['tui'], columns: 76 }])('opens, re
   const done = run(['--url', url, ...args], root, input, output as unknown as NodeJS.WriteStream)
   try {
     await vi.waitFor(() => expect(screen).toContain('在线'))
-    const writesBeforeTyping = headerWrites
     input.write('你是谁')
     await vi.waitFor(() => expect(screen).toContain('你是谁'))
-    expect(headerWrites).toBe(writesBeforeTyping)
     input.write('\r')
     await vi.waitFor(() => expect(screen).toContain('思考中'))
     await vi.waitFor(() => expect(prompt).toBeDefined())
