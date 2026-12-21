@@ -19,7 +19,7 @@ async function checkedStat(path: string): Promise<import('node:fs').BigIntStats>
   const parent = dirname(path)
   if (parent !== path) await checkedStat(parent)
   const stat = await lstat(path, { bigint: true })
-  if (stat.isSymbolicLink() || relative(path, await realpath(path)) !== '') throw new HttpError(403, 'Forbidden link')
+  if (stat.isSymbolicLink()) throw new HttpError(403, 'Forbidden link')
   return stat
 }
 async function openFile(root: string, path: string) {

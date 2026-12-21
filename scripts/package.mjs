@@ -59,10 +59,10 @@ async function bundle(entry, outDir, name) {
 }
 
 async function packageWindows() {
-  const desktop = join(root, 'desktop')
-  await bundle('apps/cli/src/ssh-bridge.ts', desktop, 'ssh-bridge')
-  execFileSync('dotnet', ['publish', 'apps/desktop/Hitch.csproj', '-c', 'Release', '-o', desktop], publish)
-  for (const name of ['Server', 'CLI', 'Desktop']) {
+  rmSync('dist/Hitch-Desktop-Setup-win-x64.exe', { force: true })
+  rmSync('dist/Hitch-win-x64.zip', { force: true })
+  rmSync('dist/Hitch', { recursive: true, force: true, maxRetries: 3 })
+  for (const name of ['Server', 'CLI']) {
     const component = name.toLowerCase()
     const payload = join(work, component + '.zip')
     const dirs = component === 'server' ? ['server'] : ['server', component]
@@ -74,7 +74,7 @@ async function packageWindows() {
     copyFileSync(join(out, 'HitchSetup.exe'), file)
     console.log(file)
   }
-  for (const dir of ['server', 'desktop', 'cli']) {
+  for (const dir of ['server', 'cli']) {
     const dest = join('dist/Hitch', dir)
     rmSync(dest, { recursive: true, force: true, maxRetries: 3 })
     cpSync(join(root, dir), dest, { recursive: true })
