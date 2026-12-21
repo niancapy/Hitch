@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Box, Text, render, useApp, useInput, useStdout, type Key } from 'ink'
-import type { Approval, ChatMessage, ChatSession, QueuedPrompt, Task, MainAgentRuntimeResponse, MainAgentRuntime } from '@hitch/shared'
+import type { Approval, BoardCard, BoardData, BoardStatus, ChatMessage, ChatSession, QueuedPrompt, Task, MainAgentRuntimeResponse, MainAgentRuntime } from '@hitch/shared'
 import { promptText, type Client, type PromptReply } from './client.js'
 import { TaskPane, type Detail } from './task-pane.js'
 import { message, useEvents, useReply, useResource } from './tui-data.js'
@@ -12,7 +12,7 @@ import { Writable } from 'node:stream'
 import { chatCommand } from './chat-command.js'
 import { agentFlags, agentTarget, engineLabel, engineSummary } from './agent.js'
 
-type Focus = 'agent_picker' | 'chat_input' | 'reject_input' | 'help_overlay' | 'nav'
+type Focus = 'agent_picker' | 'chat_input' | 'reject_input' | 'board_reject_input' | 'help_overlay' | 'nav'
 type Pending = Omit<Approval, 'task_id'> & { task_id: string | null }
 type SessionDetail = { session: ChatSession; messages: ChatMessage[]; queuedPrompts: QueuedPrompt[] }
 type SessionRow = Pick<ChatSession, 'id' | 'title' | 'cwd' | 'attention_state' | 'updated_at' | 'unread_count' | 'role_id'>
@@ -62,7 +62,31 @@ function Working({ activity, writing }: { activity: string; writing: boolean }) 
   return <Text wrap="truncate-end"><Text color={writing ? 'cyan' : 'yellow'}>{icon} {activity || (writing ? '正在输出' : '思考中')}</Text><Text dimColor> · {seconds}s · Esc 中断</Text></Text>
 }
 
-const tabs = ['对话', '任务', '审批', '事件', '节点']
+const tabs = ['对话', '任务', '审批', '事件', '节点', '看板']
+const boardLanes: { status: BoardStatus; label: string }[] = [
+  { status: 'backlog', label: '待排期' },
+  { status: 'todo', label: '待办' },
+  { status: 'in_progress', label: '施工中' },
+  { status: 'in_review', label: '待审核' },
+  { status: 'blocked', label: '需处理' },
+  { status: 'done', label: '已完成' },
+]
+const boardStatusLabel: Record<BoardStatus, string> = {
+  backlog: '待排期', todo: '待办', in_progress: '施工中', in_review: '待审核',
+  reviewing: '主 Agent 审核中', changes_requested: '已退回', blocked: '已阻塞', done: '已验收',
+}
+type BoardAction = 'backlog' | 'todo' | 'review' | 'approve' | 'reject'
+type BoardViewRow = { kind: 'lane'; status: BoardStatus; label: string; count: number } | { kind: 'card'; card: BoardCard }
+const boardLane = (status: BoardStatus): BoardStatus => status === 'reviewing' ? 'in_review' : status === 'changes_requested' ? 'blocked' : status
+const boardActionLabel: Record<BoardAction, string> = {
+  backlog: '移回待排期', todo: '开始施工', review: '主 Agent 审核', approve: '人工通过', reject: '退回修改',
+}
+function boardActions(card: BoardCard, data?: BoardData): BoardAction[] {
+  if (card.status === 'backlog') return ['todo']
+  if (card.status === 'todo' || card.status === 'blocked' || card.status === 'changes_requested') return ['todo', 'backlog']
+  if (card.status === 'in_review') return [ ...(data?.review_available ? ['review' as const] : []), 'approve', 'reject' ]
+  return []
+}
 const clock = (time: number) => new Date(time).toLocaleTimeString()
 const clamp = (n: number, max: number) => Math.max(0, Math.min(n, max))
 const color = (status: string) => ({
@@ -126,13 +150,34 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   const approvals = useResource<Pending[]>(client, '/api/approvals', revision)
   const tasks = useResource<Task[]>(client, tab === 1 ? '/api/tasks' : undefined, revision)
   const nodes = useResource<Worker[]>(client, tab === 4 ? '/api/nodes' : undefined, refresh)
+  const board = useResource<BoardData>(client, tab === 5 ? '/api/board' : undefined, revision)
   const [taskId, selectTask] = useState('')
   const [approvalId, selectApproval] = useState('')
+  const [boardCardId, selectBoardCard] = useState('')
+  const [boardExpanded, setBoardExpanded] = useState(false)
+  const [collapsedBoardLanes, setCollapsedBoardLanes] = useState<Record<string, boolean>>({})
+  const [boardBusy, setBoardBusy] = useState(false)
+  const [boardError, setBoardError] = useState('')
   const taskRows = tasks?.data ?? [], pending = approvals?.data ?? []
   const ti = Math.max(0, taskRows.findIndex(t => t.id === taskId))
   const ai = Math.max(0, pending.findIndex(a => a.id === approvalId))
   const task = taskRows[ti], approval = pending[ai]
+  const boardCards = board?.data?.cards ?? []
+  const boardCard = boardCards.find(card => card.id === boardCardId)
+  const boardRows = useMemo<BoardViewRow[]>(() => boardLanes.flatMap(lane => [
+    { kind: 'lane' as const, status: lane.status, label: lane.label,
+      count: boardCards.filter(card => boardLane(card.status) === lane.status).length },
+    ...(collapsedBoardLanes[lane.status] ? [] : boardCards.filter(card => boardLane(card.status) === lane.status)
+      .map(card => ({ kind: 'card' as const, card }))),
+  ]), [boardCards, collapsedBoardLanes])
   const detail = useResource<Detail>(client, task && '/api/tasks/' + encodeURIComponent(task.id), revision)
+  useEffect(() => {
+    if (!boardCards.length) return
+    if (!boardCardId || !boardCards.some(card => card.id === boardCardId)) {
+      selectBoardCard(boardCards[0]!.id)
+      setBoardExpanded(false)
+    }
+  }, [boardCardId, boardCards])
   const sidebarEntries = useMemo<SidebarEntry[]>(() => {
     const grouped = new Map<string, SessionRow[]>()
     for (const row of sessionRows?.data ?? []) {
@@ -316,6 +361,22 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
     }
     reload()
   }
+  async function moveBoard(card: BoardCard, action: BoardAction, note?: string) {
+    if (boardBusy) return
+    setBoardBusy(true)
+    setBoardError('')
+    try {
+      const saved = await client.request<BoardCard>('/api/board/cards/' + encodeURIComponent(card.id), {
+        version: card.version, action, ...(note && { note }),
+      })
+      selectBoardCard(saved.id)
+      setBoardExpanded(true)
+      reload()
+    } catch (error) {
+      setBoardError(message(error))
+      reload()
+    } finally { setBoardBusy(false) }
+  }
 
   const wide = width >= 100
   const editing = focus === 'chat_input'
@@ -323,7 +384,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   const inputStart = clamp(composer.cursor - inputHeight + 1, composer.rows.length - inputHeight)
   const menuHeight = editing ? Math.min(composer.menu.length, Math.max(1, Math.min(5, height - 10))) : 0
   const menuStart = Math.max(0, composer.choice - menuHeight + 1)
-  const errors = [engineError, followed?.error, runtime?.error, health?.error, approvals?.error, tasks?.error, detail?.error, nodes?.error, stream.error].filter(Boolean)
+  const errors = [engineError, boardError, followed?.error, runtime?.error, health?.error, approvals?.error, tasks?.error, detail?.error, nodes?.error, board?.error, stream.error].filter(Boolean)
   const thought = useMemo(() => {
     if (!sending || activity || !live.thought) return []
     const text = stripVTControlCharacters(live.thought).replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
@@ -347,9 +408,11 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
     if (!history.length) return preview
     return sending || preview.length ? history.concat(null, preview) : history
   }, [history, preview, sending])
-  const total = tab === 0 ? transcript.length : tab === 3 ? stream.rows.length : nodes?.data?.length ?? 0
-  const start = clamp(scroll ?? (tab === 4 ? 0 : total), total - limit)
+  const boardListLimit = Math.max(1, limit - (boardExpanded ? 9 : 0))
+  const total = tab === 0 ? transcript.length : tab === 3 ? stream.rows.length : tab === 5 ? boardRows.length : nodes?.data?.length ?? 0
+  const start = clamp(scroll ?? (tab === 4 || tab === 5 ? 0 : total), total - (tab === 5 ? boardListLimit : limit))
   function page(next: number) {
+    if (tab === 0 && next === -1) next = 4
     setTab((next + tabs.length) % tabs.length)
     setFocus('nav')
     setScroll(null)
@@ -365,6 +428,29 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
           setSidebarCursor(index)
           if (entry.kind === 'project') setCollapsedProjects(value => ({ ...value, [entry.cwd]: !value[entry.cwd] }))
           else void openSession(entry.id).catch(error => setEngineError(message(error)))
+        }
+      }
+      if (focus === 'nav' && tab === 5) {
+        const rowIndex = click.y - boardStartY
+        const row = boardRows[start + rowIndex]
+        if (row?.kind === 'lane') {
+          setCollapsedBoardLanes(value => ({ ...value, [row.status]: !value[row.status] }))
+          return
+        }
+        if (row?.kind === 'card') {
+          selectBoardCard(row.card.id)
+          setBoardExpanded(true)
+          return
+        }
+        if (boardExpanded && boardCard) {
+          const action = boardActions(boardCard, board?.data)[click.y - boardActionStartY]
+          if (action) {
+            if (action === 'reject') {
+              setReason('')
+              setBoardError('')
+              setFocus('board_reject_input')
+            } else void moveBoard(boardCard, action)
+          }
         }
       }
       return
@@ -408,16 +494,28 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       const next = clamp(start + (key.pageUp ? -limit : limit), total - limit)
       return setScroll(next >= total - limit ? null : next)
     }
-    if (focus === 'reject_input') {
-      if (key.tab || decision.current) return
-      if (key.escape) { setFocus('nav'); setDecisionError(''); setReason('') }
+    if (focus === 'reject_input' || focus === 'board_reject_input') {
+      if (key.tab || decision.current || boardBusy) return
+      if (key.escape) {
+        setFocus('nav')
+        if (focus === 'board_reject_input') setBoardError('')
+        else setDecisionError('')
+        setReason('')
+      }
       else if (key.return) {
-        if (reason.trim()) void decide(rejectId, 'rejected')
-        else setDecisionError('驳回理由不能为空')
+        if (!reason.trim()) (focus === 'board_reject_input' ? setBoardError : setDecisionError)('驳回理由不能为空')
+        else if (focus === 'board_reject_input') {
+          if (boardCard) {
+            void moveBoard(boardCard, 'reject', reason.trim())
+            setFocus('nav')
+            setReason('')
+          }
+        } else void decide(rejectId, 'rejected')
       } else {
         if (key.backspace || key.delete) setReason(value => [...value].slice(0, -1).join(''))
         else if (!key.ctrl && !key.meta && input && !/[\x00-\x1f\x7f]/.test(input)) setReason(value => value + input)
-        setDecisionError('')
+        if (focus === 'board_reject_input') setBoardError('')
+        else setDecisionError('')
       }
       return
     }
@@ -427,13 +525,22 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       if (key.return && !key.shift && !key.meta && !menuHeight) return void send()
       return composer.edit(input, key)
     }
-    if (/^[1-5]$/.test(input)) page(Number(input) - 1)
+    if (/^[1-6]$/.test(input)) page(Number(input) - 1)
     else if (input === 'q') exit()
     else if (input === 'm') { setCursor(0); setEngineError(''); setFocus('agent_picker') }
     else if (input === 'h' && tab === 0) { setSidebar(value => !value); setSidebarCursor(0); setFocus('nav') }
     else if (input === '?') setFocus('help_overlay')
     else if (input === 'r') { reload(); if (stream.status !== '已连接') reconnect() }
     else if (tab === 0 && (input === 'i' || key.return)) setFocus('chat_input')
+    else if (tab === 5 && boardCard && !boardBusy && (input === 's' || input === 'b' || input === 'v' || input === 'a' || input === 'x')) {
+      const action = input === 's' ? 'todo' : input === 'b' ? 'backlog' : input === 'v' ? 'review' : input === 'a' ? 'approve' : 'reject'
+      if (!boardActions(boardCard, board?.data).includes(action)) return
+      if (action === 'reject') {
+        setReason('')
+        setBoardError('')
+        setFocus('board_reject_input')
+      } else void moveBoard(boardCard, action)
+    } else if (tab === 5 && boardCard && key.return) setBoardExpanded(value => !value)
     else if (tab === 2 && approval && !deciding && (input === 'a' || input === 'x')) {
       if (input === 'a') void decide(approval.id, 'approved')
       else { setRejectId(approval.id); setReason(''); setDecisionError(''); setFocus('reject_input') }
@@ -442,6 +549,14 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       if (!delta) return
       if (tab === 1 && task) selectTask(taskRows[clamp(ti + delta, taskRows.length - 1)]!.id)
       else if (tab === 2 && approval) selectApproval(pending[clamp(ai + delta, pending.length - 1)]!.id)
+      else if (tab === 5 && boardCards.length) {
+        const current = Math.max(0, boardCards.findIndex(card => card.id === boardCardId))
+        const next = boardCards[clamp(current + delta, boardCards.length - 1)]!
+        selectBoardCard(next.id)
+        setBoardExpanded(false)
+        const rowIndex = boardRows.findIndex(row => row.kind === 'card' && row.card.id === next.id)
+        setScroll(clamp(rowIndex - Math.floor(boardListLimit / 2), boardRows.length - boardListLimit))
+      }
       else {
         const next = clamp(start + delta, total - limit)
         setScroll(tab !== 4 && next >= total - limit ? null : next)
@@ -460,14 +575,19 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   const listLimit = wide ? limit : Math.min(6, Math.ceil(limit / 3))
   const listStart = Math.max(0, ti - listLimit + 1)
   const navHint = ['Enter/i 输入对话 · ↑↓/jk 滚动', '↑↓/jk 选任务', '↑↓/jk 选审批 · a 批准 · x 驳回', '↑↓/jk 滚动', '↑↓/jk 滚动'][tab]
+  const boardVisibleRows = boardRows.slice(start, start + boardListLimit)
   const hints = { agent_picker: '↑↓/jk 选预设 · Enter 切换 · Esc 退出', chat_input: menuHeight
       ? '↑↓ 选择 · Tab 补全 · Esc 关闭'
     : 'Enter 发送 · Ctrl+J 换行 · ↑↓ 历史 · / 命令 · Tab 切页' + (sending ? '' : ' · Esc 导航'),
-    reject_input: 'Enter 提交驳回 · Esc 取消 · Ctrl+C 退出', help_overlay: '?/Esc 关闭帮助 · q/Ctrl+C 退出',
-    nav: navHint + ' · 1-5/Tab 切页 · h 会话侧栏 · m 切引擎 · r 刷新 · ? 帮助 · q 退出' }
+    reject_input: 'Enter 提交驳回 · Esc 取消 · Ctrl+C 退出', board_reject_input: 'Enter 提交退回 · Esc 取消 · Ctrl+C 退出',
+    help_overlay: '?/Esc 关闭帮助 · q/Ctrl+C 退出',
+    nav: (tab === 5 ? '↑↓/jk 选卡片 · Enter 展开 · s 开始 · b 待排期 · v 审核 · a 通过 · x 退回' : navHint) +
+      ' · 1-6/Tab 切页 · h 会话侧栏 · m 切引擎 · r 刷新 · ? 帮助 · q 退出' }
   const engineColor = !runtime?.data ? undefined : !runtime.data.available || !runtime.data.runtime ? 'yellow' :
     runtime.data.runtime.driver === 'pi' ? 'green' : 'cyan'
   const sidebarWidth = Math.min(34, Math.max(1, width - 12), Math.max(24, Math.floor(width * 0.28)))
+  const boardStartY = 5 + Number(errors.length > 0)
+  const boardActionStartY = boardStartY + boardVisibleRows.length + 6 + Number(!!boardCard?.note)
   return <Box flexDirection="column" height={height} paddingRight={1}>
     <Text wrap="truncate-end"><Text bold color="cyan">Hitch [{serviceMode}] </Text>
       {client.ssh && <Text>{client.ssh.target}  </Text>}
@@ -496,7 +616,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       </Box>}
       <Box borderStyle="single" borderLeft={false} borderRight={false} borderBottom={tab !== 0} borderColor="gray" flexDirection="column" flexGrow={1} overflow="hidden">
       {errors.length > 0 && <Text color="red" wrap="truncate-end">{[...new Set(errors)].join(' · ')} · 按 r 重试</Text>}
-      {focus === 'agent_picker' ? <Text>{runtime?.data && engineSummary(runtime.data)}{'\n'}{presets.map((p,i) => (i === cursor ? '▸ ' : '  ') + p + (runtime?.data?.runtime?.driver === 'acp' && runtime.data.runtime.cliPreset === p ? ' ✓' : '')).join('\n')}</Text> : focus === 'help_overlay' ? <Text>快捷键帮助 · h 打开会话侧栏 · m 切换 ACP 预设 · /agent 查看或切换 ACP/Pi{'\n'}1–5 / Tab / Shift+Tab 切页 · r 刷新 · q / Ctrl+C 退出{'\n'}Enter/i 对话 · Esc 返回导航 · ↑↓/jk 选择或滚动{'\n'}a 批准 · x 输入驳回理由 · Enter 提交{'\n'}Ctrl+J 换行 · ↑↓ 历史 · ←→ 编辑 · Ctrl+A/E 首尾 · Ctrl+D 向后删 · Ctrl+U/K 删除前/后文{'\n'}PgUp/PgDn 翻页 · Esc 中断当前回复 · 输入 / 查看命令</Text> :
+      {focus === 'agent_picker' ? <Text>{runtime?.data && engineSummary(runtime.data)}{'\n'}{presets.map((p,i) => (i === cursor ? '▸ ' : '  ') + p + (runtime?.data?.runtime?.driver === 'acp' && runtime.data.runtime.cliPreset === p ? ' ✓' : '')).join('\n')}</Text> : focus === 'help_overlay' ? <Text>快捷键帮助 · h 打开会话侧栏 · m 切换 ACP 预设 · /agent 查看或切换 ACP/Pi{'\n'}1–6 / Tab / Shift+Tab 切页 · r 刷新 · q / Ctrl+C 退出{'\n'}Enter/i 对话 · Esc 返回导航 · ↑↓/jk 选择或滚动{'\n'}看板页支持 Enter 展开 · s 开始 · b 待排期 · v 审核 · a 通过 · x 退回{'\n'}a 批准 · x 输入驳回理由 · Enter 提交{'\n'}Ctrl+J 换行 · ↑↓ 历史 · ←→ 编辑 · Ctrl+A/E 首尾 · Ctrl+D 向后删 · Ctrl+U/K 删除前/后文{'\n'}PgUp/PgDn 翻页 · Esc 中断当前回复 · 输入 / 查看命令</Text> :
         tab === 0 ? <>
           <Box flexDirection="column" flexGrow={1} overflow="hidden">
             {!transcript.length && <Text dimColor>  输入问题或描述一个开发任务，按 / 查看命令。</Text>}
@@ -544,10 +664,35 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
           <Text>{stream.status} · afterSeq: {stream.rows.at(-1)?.seq ?? 0} · {stream.rows.length}/200</Text>
           {!stream.rows.length && <Text dimColor>等待 Daemon 事件流...</Text>}
           {stream.rows.slice(start, start + limit).map(e => <Text key={e.seq} wrap="truncate-end">#{e.seq} {clock(e.created_at)} {e.event_type} {e.task_id ?? '-'} {e.payload_json}</Text>)}
-        </> : <>
+        </> : tab === 4 ? <>
           {health?.data && <Text wrap="truncate-end">PID {health.data.pid} · 运行 {Math.floor(health.data.uptimeMs / 1000)}s · 调度器 {health.data.scheduler.active}/{health.data.scheduler.maxConcurrent} (排队 {health.data.scheduler.queued})</Text>}
           {!nodes?.data?.length && <Text dimColor>{nodes?.data ? '暂无已注册节点' : '加载节点…'}</Text>}
           {nodes?.data?.slice(start, start + limit).map(n => <Text key={n.id} wrap="truncate-end"><Text color={n.status === 'online' ? 'green' : 'red'}>{n.status}</Text> {n.id} {n.tags.join(',') || '-'} {n.activeRuns}/{n.maxConcurrency} {clock(n.lastHeartbeat)}</Text>)}
+        </> : <>
+          <Text bold color="cyan">任务看板 · {boardCards.length} 张卡片</Text>
+          {!board?.data && <Text dimColor>{board?.error ? '看板不可用' : '加载看板…'}</Text>}
+          {board?.data && !boardCards.length && <Text dimColor>暂无卡片，可使用 hitch board add 创建。</Text>}
+          {boardVisibleRows.map((row, index) => row.kind === 'lane' ?
+            <Text key={'lane-' + row.status} bold color="cyan" backgroundColor={collapsedBoardLanes[row.status] ? undefined : '#17232b'} wrap="truncate-end">
+              {collapsedBoardLanes[row.status] ? '▸' : '▾'} {row.label} · {row.count}
+            </Text> :
+            <Text key={row.card.id} backgroundColor={row.card.id === boardCardId ? '#203b34' : undefined} color={row.card.id === boardCardId ? 'green' : undefined} wrap="truncate-end">
+              {row.card.id === boardCardId ? '› ' : '  '}<Text color={color(row.card.status)}>{boardStatusLabel[row.card.status]}</Text> {row.card.id.slice(0, 8)} {row.card.title}
+            </Text>)}
+          {boardExpanded && boardCard && <>
+            <Text bold color="cyan">详情 · {boardStatusLabel[boardCard.status]}</Text>
+            <Text wrap="truncate-end">标题：{boardCard.title}</Text>
+            <Text wrap="truncate-end">项目：{boardCard.repo_path}</Text>
+            <Text wrap="truncate-end">状态：{boardStatusLabel[boardCard.status]} · v{boardCard.version}</Text>
+            <Text wrap="truncate-end">目标：{boardCard.goal_md.replace(/\s+/g, ' ')}</Text>
+            {!!boardCard.note && <Text wrap="truncate-end">备注：{boardCard.note.replace(/\s+/g, ' ')}</Text>}
+            <Text bold>操作</Text>
+            {boardActions(boardCard, board?.data).map(action => <Text key={action} color="cyan" wrap="truncate-end">
+              {'  '}[{action === 'todo' ? 's' : action === 'backlog' ? 'b' : action === 'review' ? 'v' : action === 'approve' ? 'a' : 'x'}] {boardActionLabel[action]}
+            </Text>)}
+          </>}
+          {focus === 'board_reject_input' && <Text color="cyan" wrap="truncate-end">退回原因：{reason}█</Text>}
+          {boardBusy && <Text color="yellow">看板操作提交中…</Text>}
         </>}
       </Box>
     </Box>

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Client } from '../src/client.js'
 import { messageRows } from '../src/markdown.js'
 import { Tui } from '../src/tui.js'
+import type { BoardData } from '@hitch/shared'
 
 const gitMock = vi.hoisted(() => ({ wrapper: undefined as string | undefined }))
 vi.mock('node:child_process', async importOriginal => {
@@ -40,6 +41,7 @@ let feed: ServerResponse | undefined
 let ids: string[], status: number, auth: boolean
 let hold: ((path: string, res: ServerResponse) => boolean) | undefined
 let repo: string | undefined, worktree: string | undefined
+let boardState: BoardData
 const calls: { path: string; body: unknown }[] = []
 const task = (id: string) => ({ id, title: 'Task ' + id, status: 'running', current_stage: 'build', assigned_role_id: 'coder', updated_at: 1 })
 beforeEach(async () => {
@@ -48,6 +50,10 @@ beforeEach(async () => {
   status = 200
   auth = true
   let runtime: unknown = {driver:'acp',cliPreset:'codex'}
+  boardState = { bots: [], roles: [], review_available: true, cards: [{
+    id: 'card-one', version: 1, title: 'Build board', goal_md: 'Add a board view', repo_path: '/repo', bot_id: null,
+    status: 'backlog', task_id: null, note: '', created_at: 1, updated_at: 1,
+  }] }
   calls.length = 0
   server = createServer(async (req, res) => {
     let raw = ''
@@ -75,6 +81,17 @@ beforeEach(async () => {
     else if (path === '/api/main-agent/sessions/saved?limit=50') json({ session: { id: 'saved', attention_state: 'done' }, queuedPrompts: [], messages: [{ role: 'assistant', content_md: 'saved reply' }] })
     else if (path === '/api/main-agent/sessions/saved/read') json({})
     else if (path === '/api/tasks') json(['one', 'two'].map(task))
+    else if (path === '/api/board') json(boardState)
+    else if (path.startsWith('/api/board/cards/')) {
+      const id = path.split('/').pop()!
+      const input = JSON.parse(raw) as { action: string; version: number; note?: string }
+      const card = boardState.cards.find(item => item.id === id)!
+      const cardStatus = (input.action === 'todo' ? 'todo' : input.action === 'backlog' ? 'backlog' :
+        input.action === 'approve' ? 'done' : input.action === 'reject' ? 'changes_requested' : 'reviewing') as BoardData['cards'][number]['status']
+      const saved = { ...card, status: cardStatus, note: input.note ?? card.note, version: card.version + 1, updated_at: Date.now() }
+      boardState = { ...boardState, cards: boardState.cards.map(item => item.id === id ? saved : item) }
+      json(saved)
+    }
     else if (path.startsWith('/api/tasks/')) {
       const id = path.split('/').pop()!
       json({ task: { ...task(id), worktree_path: worktree }, runs: [{ id: 'r', role_id: 'author', node_id: 'local', status: 'running' }],
@@ -421,6 +438,25 @@ it('loads selected task details and artifacts, switches both directions and refr
   await ui.see('PID 123')
   await ui.key('r')
   await vi.waitFor(() => expect(calls.filter(c => c.path === '/api/nodes')).toHaveLength(2))
+})
+it('loads the board, expands cards with the mouse and moves them by keyboard', async () => {
+  const ui = open()
+  await ui.see('待审批: 2')
+  await ui.key('\x1b')
+  await ui.key('6')
+  await ui.see('任务看板 · 1 张卡片')
+  await ui.key('\x1b[<0;5;6M')
+  await ui.see('详情 · 待排期')
+  await ui.key('s')
+  await ui.see('详情 · 待办')
+  expect(calls.find(call => call.path === '/api/board/cards/card-one')?.body).toEqual({ version: 1, action: 'todo' })
+  await ui.key('\r')
+  await ui.key('\x1b[<0;5;5M')
+  await ui.see('▸ 待排期 · 0')
+  await ui.key('\x1b[<0;5;5M')
+  await ui.see('▾ 待排期 · 0')
+  await ui.key('\x1b[<0;5;7M')
+  await ui.see('详情 · 待办')
 })
 it('approves and rejects the selected IDs with a non-empty reason', async () => {
   const ui = open()
