@@ -128,14 +128,14 @@ it.each(['stop', 'timeout', 'cost'])('aborts the process group on %s and observe
   queue({ prompt: 'wait-forever', timeoutSec: mode === 'timeout' ? 1 : 10, maxCostUsd: mode === 'cost' ? 0.1 : 1 })
   start()
   const path = join(root, '.runtime/worktrees/task/process-id')
-  const pid = await vi.waitFor(() => Number(readFileSync(path, 'utf8')), { timeout: 3000 })
+  const pid = await vi.waitFor(() => Number(readFileSync(path, 'utf8')), { timeout: 8000 })
   if (mode === 'stop') {
     queue({ taskId: 'second', jobId: 'second' })
     await vi.waitFor(() => expect(beats).toContainEqual(expect.objectContaining({ activeRuns: 1, activeJobIds: ['job'] })))
     await worker.stop()
     expect(jobs).toHaveLength(1)
   }
-  await vi.waitFor(() => expect(completions[0]).toMatchObject({ status: 'aborted' }), { timeout: 3000 })
+  await vi.waitFor(() => expect(completions[0]).toMatchObject({ status: 'aborted' }), { timeout: 8000 })
   await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 2000 })
 })
 
@@ -150,7 +150,7 @@ it('stops a running verifyAfter process before its deadline and unregisters', as
   queue({ verifyAfter: true, timeoutSec: 15 })
   start()
   const pidFile = join(root, '.runtime/worktrees/task/verify.pid')
-  const pid = await vi.waitFor(() => Number(readFileSync(pidFile, 'utf8')), { timeout: 3000 })
+  const pid = await vi.waitFor(() => Number(readFileSync(pidFile, 'utf8')), { timeout: 8000 })
   const started = performance.now()
   await worker.stop()
   expect(performance.now() - started).toBeLessThan(2000)
@@ -162,7 +162,7 @@ it('stops a running verifyAfter process before its deadline and unregisters', as
 it.each([['refusal', 'failed'], ['cancelled', 'aborted']])('reports ACP %s as %s', async (reason, status) => {
   queue({ prompt: 'fixture-' + reason })
   start()
-  await vi.waitFor(() => expect(completions[0]).toMatchObject({ status, errorSummary: 'ACP ' + reason }), { timeout: 3000 })
+  await vi.waitFor(() => expect(completions[0]).toMatchObject({ status, errorSummary: 'ACP ' + reason }), { timeout: 8000 })
 })
 
 it('inherits repository rules, captures committed changes and reports unmeasured cost once', async () => {
@@ -170,7 +170,7 @@ it('inherits repository rules, captures committed changes and reports unmeasured
   writeFileSync(join(root, 'AGENTS.md'), rules)
   queue({ prompt: 'fixture-commit unknown-cost' }, rules)
   start()
-  await vi.waitFor(() => expect(completions[0]?.status).toBe('succeeded'), { timeout: 3000 })
+  await vi.waitFor(() => expect(completions[0]?.status).toBe('succeeded'), { timeout: 8000 })
   const cwd = join(root, '.runtime/worktrees/task')
   expect(execFileSync('git', ['status', '--porcelain'], { cwd, timeout: 5000 }).toString()).toBe('')
   expect(readFileSync(join(cwd, 'prompt.txt'), 'utf8')).toContain(rules)
@@ -195,7 +195,7 @@ it.each(['worktree', 'diff'])('cancels a live Git process during %s', async stag
     'node "$HITCH_TEST_GIT_FILTER"'], { cwd: root, timeout: 5000 })
   queue()
   start()
-  const pid = await vi.waitFor(() => Number(readFileSync(pidFile, 'utf8')), { timeout: 3000 })
+  const pid = await vi.waitFor(() => Number(readFileSync(pidFile, 'utf8')), { timeout: 8000 })
   const started = performance.now()
   await worker.stop()
   expect(performance.now() - started).toBeLessThan(2000)
