@@ -153,6 +153,16 @@ it('targets the selected task when opening an approval from the inbox', async ()
   render(<Approvals client={client} initialTask="target" changed={() => {}} />)
   await waitFor(() => expect(screen.getByRole('button', { name: /target gate/ }).getAttribute('aria-pressed')).toBe('true'))
 })
+it('opens an approval from its context menu', async () => {
+  mockDaemon(url => url.pathname === '/api/approvals' ? Response.json([{
+    id: 'a', task_id: null, source: 'main_agent_tool', created_at: 10, payload_json: '{}', action_summary: '检查变更',
+  }]) : Response.json({ artifacts: [], runs: [] }))
+  render(<Approvals client={client} changed={() => {}} />)
+  const entry = await screen.findByRole('button', { name: /检查变更/ })
+  fireEvent.contextMenu(entry, { clientX: 20, clientY: 20 })
+  fireEvent.click(screen.getByRole('menuitem', { name: '打开审批详情' }))
+  await screen.findByRole('heading', { name: '检查变更' })
+})
 it.each(['default', 'linked', 'mobile'])('keeps the %s approval and draft until resolved elsewhere', async mode => {
   if (mode === 'mobile') vi.stubGlobal('innerWidth', 390)
   const first = { id: 'a', task_id: 't', source: 'playbook_gate', created_at: 1, payload_json: '{}', action_summary: '发布' }

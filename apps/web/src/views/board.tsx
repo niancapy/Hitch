@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import type { BoardCard, BoardData, BoardStatus, Bot, Task } from '@hitch/shared'
-import { Archive, Bot as BotIcon, CheckCircle2, Circle, CircleAlert, CircleDashed, CircleDot, Folder, RotateCcw } from 'lucide-react'
+import { Archive, Activity, Bot as BotIcon, CheckCircle2, Circle, CircleAlert, CircleDashed, CircleDot, ExternalLink, Folder, RotateCcw, ShieldCheck } from 'lucide-react'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Textarea } from '../components/ui/textarea'
@@ -71,9 +72,59 @@ type RowProps = {
   selected?: BoardCard | Task
   choose: (item: BoardCard | Task) => void
 }
-export function BoardEntry({ row, choose, selected, drag }: RowProps & {
+
+export type ContextAction = {
+  label: string
+  onSelect: () => void
+  icon?: ReactNode
+  disabled?: boolean
+}
+
+export function ContextMenu({ children, actions }: { children: ReactNode; actions: ContextAction[] }) {
+  const [point, setPoint] = useState<{ x: number; y: number }>()
+  useEffect(() => {
+    if (!point) return
+    function close(event: MouseEvent) {
+      if (!(event.target as HTMLElement).closest('[data-context-menu]')) setPoint(undefined)
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key === 'Escape') setPoint(undefined)
+    }
+    window.addEventListener('mousedown', close)
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.removeEventListener('mousedown', close)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [point])
+  return <>
+    <div style={{ display: 'contents' }} onContextMenu={event => {
+      event.preventDefault()
+      event.stopPropagation()
+      setPoint({
+        x: Math.max(8, Math.min(event.clientX, window.innerWidth - 226)),
+        y: Math.max(8, Math.min(event.clientY, window.innerHeight - actions.length * 42 - 16)),
+      })
+    }}>{children}</div>
+    {point && createPortal(
+      <div className="context-menu" data-context-menu role="menu" style={{ left: point.x, top: point.y }}
+        onContextMenu={event => event.stopPropagation()} onMouseDown={event => event.stopPropagation()}>
+        {actions.map(action => <button key={action.label} role="menuitem" disabled={action.disabled}
+          onClick={() => { setPoint(undefined); if (!action.disabled) action.onSelect() }}>
+          {action.icon}{action.label}
+        </button>)}
+      </div>, document.body,
+    )}
+  </>
+}
+
+export function BoardEntry({ row, choose, selected, drag, logs, openApprovals, move, busy }: RowProps & {
   row: Row
   drag?: (card?: BoardCard) => void
+  logs?: (id: string) => void
+  openApprovals?: (id: string) => void
+  move?: (card: BoardCard, change: Move) => void
+  busy?: boolean
 }) {
   const { item, bot, notice } = row
   const card = 'task_id' in item ? item : undefined
@@ -82,7 +133,26 @@ export function BoardEntry({ row, choose, selected, drag }: RowProps & {
   const project = item.repo_path
   const showStatus = !drag || !card || card.status !== row.lane || row.lane === 'blocked' || row.lane === 'done'
   const tone = row.lane === 'done' ? 'completed' : row.lane
-  return <button type="button" id={'board-item-' + item.id} className="board-entry"
+  const actions: ContextAction[] = [
+    { label: '打开详情', icon: <ExternalLink />, onSelect: () => choose(item) },
+  ]
+  if (row.task?.id && logs) actions.push({ label: '查看日志', icon: <Activity />, onSelect: () => logs(row.task!.id) })
+  if (row.task?.status === 'awaiting_approval' && openApprovals)
+    actions.push({ label: '打开审批', icon: <ShieldCheck />, onSelect: () => openApprovals(row.task!.id) })
+  if (card && move) {
+    if (canSchedule(card.status, 'todo')) actions.push({
+      label: card.status === 'blocked' ? '重试' : card.status === 'changes_requested' ? '重新排期' : '开始施工',
+      icon: <RotateCcw />, disabled: busy, onSelect: () => move(card, { action: 'todo', bot_id: card.bot_id }),
+    })
+    if (canSchedule(card.status, 'backlog')) actions.push({
+      label: '移回待排期', icon: <Archive />, disabled: busy, onSelect: () => move(card, { action: 'backlog' }),
+    })
+    if (card.status === 'in_review') {
+      actions.push({ label: '主 Agent 审核', icon: <Activity />, disabled: busy, onSelect: () => move(card, { action: 'review' }) })
+      actions.push({ label: '人工通过', icon: <CheckCircle2 />, disabled: busy, onSelect: () => move(card, { action: 'approve' }) })
+    }
+  }
+  return <ContextMenu actions={actions}><button type="button" id={'board-item-' + item.id} className="board-entry"
     aria-pressed={selected === item} onClick={() => choose(item)}
     draggable={draggable} onDragStart={event => {
       if (!draggable || !card) return
@@ -104,13 +174,15 @@ export function BoardEntry({ row, choose, selected, drag }: RowProps & {
       </Badge>}
       {!card && row.task?.current_stage !== item.status && <code>{row.task?.current_stage}</code>}
     </span>
-  </button>
+  </button></ContextMenu>
 }
 
 export function BoardColumns({ rows, move, busy, ...props }: RowProps & {
   rows: Row[]
   busy: boolean
   move: (card: BoardCard, change: Move) => void
+  logs?: (id: string) => void
+  openApprovals?: (id: string) => void
 }) {
   const [dragged, drag] = useState<BoardCard>()
   return <div className="board-columns">
@@ -129,7 +201,7 @@ export function BoardColumns({ rows, move, busy, ...props }: RowProps & {
           drag(undefined)
         }}>
         <h2><Icon />{name}<small>{items.length}</small></h2>
-        {items.map(row => <BoardEntry {...props} key={row.item.id} row={row} drag={drag} />)}
+        {items.map(row => <BoardEntry {...props} key={row.item.id} row={row} drag={drag} move={move} busy={busy} />)}
         {!items.length && allowed && <small className="board-empty">松开以移入</small>}
       </section>
     })}

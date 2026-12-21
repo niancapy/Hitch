@@ -12,6 +12,7 @@ import { Textarea } from '../components/ui/textarea'
 import { Sheet, SheetContent, SheetTitle } from '../components/ui/sheet'
 import { Diff } from '../components/diff'
 import type { Detail } from './tasks'
+import { ContextMenu } from './board'
 type Pending = Omit<Approval, 'task_id'> & { task_id: string | null }
 
 function Decision({ client, row, revision, done }: {
@@ -154,21 +155,23 @@ export function Approvals({
         </p>
         {initialTask && !id && rows && !row && <p>该任务当前没有待审批事项。</p>}
         <Alert>{list.error}</Alert>
-        {rows?.map((r) => (
-          <button
-            key={r.id}
-            className="item"
-            aria-pressed={row?.id === r.id}
-            onClick={() => {
-              select(r.id)
-              setMobile(window.innerWidth < 1024)
-            }}
-          >
-            <Badge tone={r.source}>{label(r.source)}</Badge>
-            <b>{r.action_summary}</b>
-            <small>{new Date(r.created_at).toLocaleString()}</small>
-          </button>
-        ))}
+        {rows?.map((r) => {
+          const open = () => {
+            select(r.id)
+            setMobile(window.innerWidth < 1024)
+          }
+          return <ContextMenu key={r.id} actions={[{ label: '打开审批详情', onSelect: open }]}>
+            <button
+              className="item"
+              aria-pressed={row?.id === r.id}
+              onClick={open}
+            >
+              <Badge tone={r.source}>{label(r.source)}</Badge>
+              <b>{r.action_summary}</b>
+              <small>{new Date(r.created_at).toLocaleString()}</small>
+            </button>
+          </ContextMenu>
+        })}
         {rows?.length === 0 && <small>当前没有待审批事项</small>}
       </section>
       <section className="detail desktop">{!mobile && decision}</section>

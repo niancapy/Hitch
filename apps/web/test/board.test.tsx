@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import type { BoardCard, BoardData } from '@hitch/shared'
 import { Client } from '../src/lib/client'
 import { Tasks } from '../src/views/tasks'
+import { ContextMenu } from '../src/views/board'
 
 declare const jsdom: { window: Window }
 beforeEach(() => vi.stubGlobal('localStorage', jsdom.window.localStorage))
@@ -123,6 +124,33 @@ it('keeps linked task approval and later remote review on the selected card acro
   await drawer.findByText('人工通过')
   expect(drawer.queryByText('去审批')).toBeNull()
   expect(drawer.queryByText('已验收')).toBeNull()
+})
+
+it('offers card details, logs, approvals, and allowed state actions from the context menu', async () => {
+  const tasks = [{ ...task, status: 'awaiting_approval' }]
+  const { post, props } = setup({ cards: [{ ...card, status: 'in_review', task_id: 't1' }] }, tasks)
+  const item = await screen.findByRole('button', { name: /检查构建脚本/ })
+  fireEvent.contextMenu(item, { clientX: 20, clientY: 20 })
+  expect(screen.getByRole('menuitem', { name: '打开详情' })).toBeTruthy()
+  expect(screen.getByRole('menuitem', { name: '查看日志' })).toBeTruthy()
+  expect(screen.getByRole('menuitem', { name: '打开审批' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('menuitem', { name: '查看日志' }))
+  expect(props.logs).toHaveBeenCalledWith('t1')
+  fireEvent.contextMenu(item, { clientX: 20, clientY: 20 })
+  fireEvent.click(screen.getByRole('menuitem', { name: '打开审批' }))
+  expect(props.openApprovals).toHaveBeenCalledWith('t1')
+  fireEvent.contextMenu(item, { clientX: 20, clientY: 20 })
+  fireEvent.click(screen.getByRole('menuitem', { name: '人工通过' }))
+  await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'approve', version: 1 }))
+})
+
+it('keeps a card context menu from bubbling to the workspace menu', () => {
+  const outer = vi.fn()
+  render(<div onContextMenu={outer}><ContextMenu actions={[{ label: '打开详情', onSelect: vi.fn() }]}>
+    <button type="button">卡片</button>
+  </ContextMenu></div>)
+  fireEvent.contextMenu(screen.getByRole('button', { name: '卡片' }))
+  expect(outer).not.toHaveBeenCalled()
 })
 
 it('surfaces unbound projects and passes the active project to the new card form', async () => {

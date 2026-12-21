@@ -393,7 +393,8 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
         {!matches.length && (query || project) && <div className="row px-5">
           暂无匹配任务 <Button variant="ghost" onClick={resetFilters}>重置筛选</Button>
         </div>}
-        <BoardColumns rows={matches} selected={selected} choose={choose} move={move} busy={busy} />
+        <BoardColumns rows={matches} selected={selected} choose={choose} move={move} busy={busy}
+          logs={logs} openApprovals={openApprovals} />
       </> : <div className="split">
         <section className="queue">
           {!data && <>
@@ -409,7 +410,8 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
             ))}
           </div>
           {rows.map(row => data ?
-            <BoardEntry key={row.item.id} row={row} selected={selected} choose={choose} /> :
+            <BoardEntry key={row.item.id} row={row} selected={selected} choose={choose}
+              logs={logs} openApprovals={openApprovals} move={move} busy={busy} /> :
             <button key={row.item.id} id={'board-item-' + row.item.id} className="item"
               aria-pressed={taskId === row.item.id} onClick={() => choose(row.item)}>
               <b>{row.item.title}</b>

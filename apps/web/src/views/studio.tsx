@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowDown, Bot, ChevronDown, CircleAlert, CodeXml, Copy, Folder, FolderPlus, GitFork, Lightbulb, LoaderCircle, MessageSquare, PanelRight, Plus, Search, Send, Settings2, X } from 'lucide-react'
+import { Archive, ArrowDown, Bot, ChevronDown, CircleAlert, CodeXml, Copy, ExternalLink, Folder, FolderPlus, GitFork, Lightbulb, LoaderCircle, MessageSquare, PanelRight, Plus, Search, Send, Settings2, Trash2, X } from 'lucide-react'
 import type { ChatSession, MainAgentRuntimeResponse, Task } from '@hitch/shared'
-import type { Client } from '../lib/client'
+import { HttpError, type Client } from '../lib/client'
 import { useDrafts } from '../lib/drafts'
-import { connectionError } from '../lib/runtimes'
+import { connectionError, tokenFor } from '../lib/runtimes'
 import { useResource } from '../lib/resource'
 import { folder, label } from '../lib/format'
 import { base, useSessions, type Block, type Row } from '../lib/sessions'
@@ -18,6 +18,7 @@ import { Sheet, SheetContent, SheetTitle } from '../components/ui/sheet'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../components/ui/collapsible'
 import { Diff } from '../components/diff'
 import { ProjectDirectory } from '../components/project-directory'
+import { ContextMenu } from './board'
 
 const status = { blocked: '待处理', working: '运行中', done: '已完成', idle: '空闲' }
 const ideas = [
@@ -215,6 +216,27 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
     selection.current++
     select(key); pop(''); fail(''); onSelect()
   }
+  async function sessionMutation(row: Row, method: 'PATCH' | 'DELETE', body?: object) {
+    fail('')
+    try {
+      const token = tokenFor(client.base.origin)
+      const response = await fetch(new URL(client.base.origin + client.base.pathname.replace(/\/+$/, '') + base + '/' + encodeURIComponent(row.id)), {
+        method,
+        headers: { ...(token && { Authorization: 'Bearer ' + token }), ...(body && { 'Content-Type': 'application/json' }) },
+        ...(body && { body: JSON.stringify(body) }),
+      })
+      if (!response.ok) throw new HttpError(response.status, await response.text())
+      if (id === row.id && (method === 'DELETE' || body && 'archived' in body)) {
+        selection.current++
+        select(''); pop(''); inspect(false); onSelect()
+      }
+      refresh()
+    } catch (cause) { fail(connectionError(cause, client)) }
+  }
+  async function copySessionId(id: string) {
+    try { await navigator.clipboard.writeText(id) }
+    catch (cause) { fail(connectionError(cause, client)) }
+  }
   function sessionButton(row: Row, popup = false) {
     const working = row.attention_state === 'working'
     const updated = new Date(row.updated_at)
@@ -222,16 +244,28 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
       ? updated.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
       : updated.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
     const Icon = working ? LoaderCircle : row.attention_state === 'blocked' ? CircleAlert : MessageSquare
-    return <button key={row.id} className="session row" aria-current={id === row.id ? 'page' : undefined}
-      title={`${row.title} · ${roleName(row.role_id)} · ${status[row.attention_state]}\n${row.cwd}`}
-      onClick={() => popup ? pop(row.id) : choose(row.id)}>
-      <Icon aria-label={status[row.attention_state]} className={working ? 'animate-spin text-primary' : row.attention_state === 'blocked' ? 'text-destructive' : ''} />
-      <span className="truncate">{row.title}</span>
-      {drafts['session:' + row.id] && id !== row.id ? <small className="text-primary">草稿</small> :
-        row.attention_state === 'idle' && !popup && <small title={updated.toLocaleString()}>{stamp}</small>}
-      {row.unread_count > 0 && <Badge tone="running">{row.unread_count}</Badge>}
-      {row.queued_count > 0 && <Badge>排队 {row.queued_count}</Badge>}
-    </button>
+    const open = () => popup ? pop(row.id) : choose(row.id)
+    return <ContextMenu key={row.id} actions={[
+      { label: '打开会话', icon: <ExternalLink />, onSelect: open },
+      { label: '复制会话标识', icon: <Copy />, onSelect: () => { void copySessionId(row.id) } },
+      { label: '归档会话', icon: <Archive />, onSelect: () => {
+        if (window.confirm(`归档会话“${row.title}”？`)) void sessionMutation(row, 'PATCH', { archived: true })
+      } },
+      { label: '删除会话', icon: <Trash2 />, onSelect: () => {
+        if (window.confirm(`删除会话“${row.title}”？此操作无法撤销。`)) void sessionMutation(row, 'DELETE')
+      } },
+    ]}>
+      <button className="session row" aria-current={id === row.id ? 'page' : undefined}
+        title={`${row.title} · ${roleName(row.role_id)} · ${status[row.attention_state]}\n${row.cwd}`}
+        onClick={open}>
+        <Icon aria-label={status[row.attention_state]} className={working ? 'animate-spin text-primary' : row.attention_state === 'blocked' ? 'text-destructive' : ''} />
+        <span className="truncate">{row.title}</span>
+        {drafts['session:' + row.id] && id !== row.id ? <small className="text-primary">草稿</small> :
+          row.attention_state === 'idle' && !popup && <small title={updated.toLocaleString()}>{stamp}</small>}
+        {row.unread_count > 0 && <Badge tone="running">{row.unread_count}</Badge>}
+        {row.queued_count > 0 && <Badge>排队 {row.queued_count}</Badge>}
+      </button>
+    </ContextMenu>
   }
   const query = search.trim().toLowerCase()
   const matching = new Set(rows.filter(row => `${row.cwd} ${row.title} ${roleName(row.role_id)}`.toLowerCase().includes(query)))

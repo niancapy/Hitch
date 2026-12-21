@@ -338,6 +338,47 @@ it('opens approvals and failed tasks from the session inbox', async () => {
   expect(props.openTask).toHaveBeenCalledWith('two')
 })
 
+it('offers semantic session actions from the context menu', async () => {
+  vi.stubGlobal('localStorage', jsdom.window.localStorage)
+  const rows = ['one', 'two'].map(id => ({ id, title: 'Session ' + id, attention_state: 'idle', cwd: '/' + id, role_id: 'main' }))
+  const requests: [string, RequestInit][] = []
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  vi.stubGlobal('fetch', async (url: URL, init: RequestInit = {}) => {
+    requests.push([url.pathname, init])
+    if (url.pathname.endsWith('/stream')) return new Response('', { headers: { 'Content-Type': 'text/event-stream' } })
+    if (url.pathname.endsWith('/sessions') && !init.method) return Response.json(rows)
+    if (url.pathname.endsWith('/approvals')) return Response.json([])
+    const row = rows.find(item => url.pathname.endsWith('/' + item.id))
+    if (row) return Response.json({ session: row, messages: [], queuedPrompts: [] })
+    return Response.json({ ok: true })
+  })
+  try {
+    const props = workspace()
+    render(<Studio {...props} visible />)
+    const session = (await within(props.rail).findByText('Session one')).closest('button')!
+    fireEvent.contextMenu(session, { clientX: 20, clientY: 20 })
+    fireEvent.click(screen.getByRole('menuitem', { name: '打开会话' }))
+    await within(props.heading).findByText('Session one')
+    fireEvent.contextMenu(session, { clientX: 20, clientY: 20 })
+    fireEvent.click(screen.getByRole('menuitem', { name: '复制会话标识' }))
+    expect(writeText).toHaveBeenCalledWith('one')
+    fireEvent.contextMenu(session, { clientX: 20, clientY: 20 })
+    fireEvent.click(screen.getByRole('menuitem', { name: '归档会话' }))
+    expect(confirm).toHaveBeenCalled()
+    fireEvent.contextMenu(session, { clientX: 20, clientY: 20 })
+    fireEvent.click(screen.getByRole('menuitem', { name: '删除会话' }))
+    await waitFor(() => expect(requests.map(([, init]) => init.method)).toEqual(expect.arrayContaining(['PATCH', 'DELETE'])))
+    expect(requests.find(([, init]) => init.method === 'PATCH')?.[1].body).toBe(JSON.stringify({ archived: true }))
+  } finally {
+    confirm.mockRestore()
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
+})
+
 it('pins blocked chats, queues and steers while working and approves in Quick-Chat', async () => {
   const rows = [{ id: 'one', title: 'Coder', attention_state: 'working', cwd: '/repo', role_id: 'dev' }, { id: 'two', title: 'Reviewer', attention_state: 'blocked', cwd: '/repo', role_id: 'main' }]
   const posted: [string, unknown][] = []
