@@ -12,6 +12,7 @@ const platform = process.argv[2]
 if (process.arch !== 'x64' || !['linux', 'win32'].includes(platform) ||
     (platform === 'win32' && process.platform !== 'win32')) throw new Error('Build for win32 on Windows x64 or linux on x64')
 const windows = platform === 'win32'
+const version = process.env.HITCH_VERSION ?? '0.0.0-dev'
 const work = mkdtempSync(join(tmpdir(), 'Hitch package-'))
 const root = join(work, 'Hitch')
 const server = join(root, 'server')
@@ -30,7 +31,7 @@ try {
   cpSync(join('packages/core-blackboard/node_modules/better-sqlite3/prebuilds', native), join(daemon, '../prebuilds', native))
   cpSync('apps/web/dist', join(server, 'apps/web/dist'), { recursive: true })
   writeFileSync(join(server, 'version.json'), JSON.stringify({
-    version: process.env.HITCH_VERSION ?? '0.0.0-dev',
+    version,
     commit: process.env.HITCH_COMMIT ?? '',
   }) + '\n')
   copyFileSync(join(server, 'version.json'), join(root, 'cli/version.json'))
@@ -61,16 +62,17 @@ async function bundle(entry, outDir) {
 
 async function packageWindows() {
   const desktop = join(root, 'desktop')
+  const versionProperty = '-p:Version=' + version.replace(/^v/, '')
   await bundle({ 'ssh-bridge': 'apps/cli/src/ssh-bridge.ts', update: 'apps/cli/src/desktop-update.ts' }, desktop)
   copyFileSync(join(server, 'version.json'), join(desktop, 'version.json'))
-  execFileSync('dotnet', ['publish', 'apps/desktop/Hitch.csproj', '-c', 'Release', '-o', desktop], publish)
+  execFileSync('dotnet', ['publish', 'apps/desktop/Hitch.csproj', '-c', 'Release', '-o', desktop, versionProperty], publish)
   for (const name of ['Server', 'CLI', 'Desktop']) {
     const component = name.toLowerCase()
     const payload = join(work, component + '.zip')
     const dirs = component === 'server' ? ['server'] : ['server', component]
     execFileSync('tar', ['-a', '-cf', payload, '-C', root, ...dirs], options)
     const out = join(work, component)
-    execFileSync('dotnet', ['publish', 'apps/installer/HitchSetup.csproj', '-c', 'Release', '-o', out,
+    execFileSync('dotnet', ['publish', 'apps/installer/HitchSetup.csproj', '-c', 'Release', '-o', out, versionProperty,
       '-p:PayloadPath=' + payload, '-p:HitchComponent=' + component], publish)
     const file = 'dist/Hitch-' + name + '-Setup-win-x64.exe'
     copyFileSync(join(out, 'HitchSetup.exe'), file)

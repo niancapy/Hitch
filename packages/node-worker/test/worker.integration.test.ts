@@ -125,7 +125,8 @@ it.each(['acp', 'pty_fallback'])('executes %s in a real worktree, posts updates 
     .toMatchObject({ compiledConfigHash: job.compiledConfigHash })
 }, 10000)
 it.each(['stop', 'timeout', 'cost'])('aborts the process group on %s and observes the concurrency limit', async mode => {
-  queue({ prompt: 'wait-forever', timeoutSec: mode === 'timeout' ? 1 : 10, maxCostUsd: mode === 'cost' ? 0.1 : 1 })
+  // The job deadline includes Git checkout and ACP startup. Let the fixture publish its PID first.
+  queue({ prompt: 'wait-forever', timeoutSec: 10, maxCostUsd: mode === 'cost' ? 0.1 : 1 })
   start()
   const path = join(root, '.runtime/worktrees/task/process-id')
   const pid = await vi.waitFor(() => Number(readFileSync(path, 'utf8')), { timeout: 8000 })
@@ -135,7 +136,8 @@ it.each(['stop', 'timeout', 'cost'])('aborts the process group on %s and observe
     await worker.stop()
     expect(jobs).toHaveLength(1)
   }
-  await vi.waitFor(() => expect(completions[0]).toMatchObject({ status: 'aborted' }), { timeout: 8000 })
+  await vi.waitFor(() => expect(completions[0]).toMatchObject({ status: 'aborted' }), { timeout: 15000 })
+  if (mode === 'timeout') expect(completions[0]?.errorSummary).toBe('Exceeded timeoutSec')
   await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 10000 })
 }, 30000)
 
