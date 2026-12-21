@@ -16,19 +16,19 @@ export function DialogContent({
 }: React.ComponentProps<typeof Primitive.Content> & { sheet?: boolean }) {
   return (
     <Primitive.Portal>
-      <Primitive.Overlay className="fixed inset-0 z-10 bg-black/35" />
+      <Primitive.Overlay className="fixed inset-0 z-40 bg-black/35 dark:bg-black/55" />
       <Primitive.Content
         aria-describedby={undefined}
         {...props}
         className={cn(
-          'fixed z-20 overflow-auto border border-border/60 bg-popover p-6 text-popover-foreground shadow-lg [&_form]:mt-4 [&_h2]:mb-4',
+          'fixed z-50 overflow-auto border-border bg-popover p-4 text-popover-foreground shadow-xl [&_form]:mt-3 [&>h2]:mb-3 [&>h2]:pr-8 [&>h2]:text-[15px]',
           sheet
-            ? 'inset-y-0 right-0 w-full lg:max-w-md'
-            : 'left-1/2 top-1/2 max-h-[90dvh] w-[min(440px,94vw)] -translate-1/2 rounded-lg',
+            ? 'inset-y-0 w-full lg:max-w-md'
+            : 'left-1/2 top-1/2 max-h-[90dvh] w-[min(440px,94vw)] -translate-1/2 rounded-lg border',
           className,
         )}
       >
-        <Primitive.Close aria-label="关闭" className="absolute top-4 right-4 p-1.5">
+        <Primitive.Close aria-label="关闭" className="absolute top-2 right-2 grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-hover hover:text-foreground max-lg:size-11">
           <X />
         </Primitive.Close>
         {children}

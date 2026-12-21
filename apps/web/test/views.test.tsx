@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { Client } from '../src/lib/client'
 import { App } from '../src/app'
 import { Alert } from '../src/components/ui/alert'
+import { Badge } from '../src/components/ui/badge'
 import { Button } from '../src/components/ui/button'
 import { Diff } from '../src/components/diff'
 import { Chat } from '../src/views/chat'
@@ -373,6 +374,40 @@ it('merges utility overrides and distinguishes all alert variants', () => {
   expect(alerts.every((el) => el.classList.contains('px-8'))).toBe(true)
 })
 
+it('groups board and runtime badges by semantic state', () => {
+  const groups = {
+    running: ['running', 'in_progress'],
+    review: ['reviewing', 'in_review'],
+    warning: ['changes_requested', 'blocked', 'queued'],
+    done: ['done', 'completed'],
+    destructive: ['failed'],
+    foreground: ['todo'],
+    'muted-foreground': ['backlog', 'cancelled'],
+  }
+  const tones = Object.values(groups).flat()
+  render(<>{tones.map(tone => <Badge key={tone} tone={tone}>{tone}</Badge>)}</>)
+  for (const [color, states] of Object.entries(groups)) {
+    for (const state of states) expect(screen.getByText(state).classList.contains('text-' + color)).toBe(true)
+  }
+})
+
+it.each([false, true])('syncs the initial and switched theme only with local WebView2 (remote=%s)', remote => {
+  const postMessage = vi.fn()
+  vi.stubGlobal('chrome', { webview: { postMessage } })
+  vi.stubGlobal('__HITCH_REMOTE__', remote)
+  mockDaemon(() => Response.json([]))
+  render(<App />)
+  fireEvent.click(screen.getByLabelText('切换主题'))
+  expect(localStorage.getItem('hitch.theme')).toBe('dark')
+  expect(document.documentElement.classList.contains('dark')).toBe(true)
+  fireEvent.click(screen.getByLabelText('切换主题'))
+  expect(postMessage.mock.calls).toEqual(remote ? [] : [
+    [{ type: 'hitch:theme', theme: 'light' }],
+    [{ type: 'hitch:theme', theme: 'dark' }],
+    [{ type: 'hitch:theme', theme: 'light' }],
+  ])
+})
+
 it('isolates chat history, drafts and pending replies across same-origin daemon prefixes', async () => {
   localStorage.setItem('hitch.connection', JSON.stringify({ url: '/dev/' }))
   let release!: (response: Response) => void
@@ -429,7 +464,7 @@ it('waits for the runtime before accepting input and keeps the board synced thro
   fireEvent.click(screen.getByLabelText('收起侧栏'))
   fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
   expect(document.activeElement).toBe(screen.getByLabelText('搜索会话'))
-  fireEvent.click(screen.getByText('任务看板'))
+  fireEvent.click(screen.getByRole('button', { name: '任务看板' }))
   fireEvent.click(await screen.findByText('跨端协作'))
   await screen.findByText('查看实时日志')
   task.status = 'awaiting_approval'
@@ -442,6 +477,9 @@ it('waits for the runtime before accepting input and keeps the board synced thro
 it('focuses session search after the mobile drawer opens', async () => {
   vi.stubGlobal('innerWidth', 360)
   mockDaemon(url => {
+    if (url.pathname.endsWith('/sessions')) return Response.json([
+      { id: 'one', title: '移动端会话', attention_state: 'idle', cwd: '/one', role_id: 'main' },
+    ])
     if (url.pathname.endsWith('/runtime')) return Response.json({
       available: false, running: false, runtime: null, roles: [], presets: [], providerApis: [],
     })
@@ -455,6 +493,17 @@ it('focuses session search after the mobile drawer opens', async () => {
   fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
   const drawer = await screen.findByRole('dialog', { name: '工作空间' })
   await waitFor(() => expect(document.activeElement).toBe(within(drawer).getByLabelText('搜索会话')))
+  fireEvent.keyDown(window, { key: '2', ctrlKey: true })
+  expect(within(drawer).getByLabelText('对话').getAttribute('aria-current')).toBe('page')
+  fireEvent.contextMenu(await within(drawer).findByText('移动端会话'))
+  fireEvent.pointerDown(screen.getByRole('menuitem', { name: '打开会话' }))
+  expect(screen.getByRole('dialog')).toBe(drawer)
+  fireEvent.keyDown(window, { key: 'Escape' })
+  fireEvent.click(within(drawer).getByLabelText('关闭'))
+  fireEvent.click(screen.getByLabelText('打开工作区导航'))
+  fireEvent.click(within(screen.getByRole('dialog')).getByLabelText('任务看板'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByRole('heading', { name: '任务看板' })).toBeTruthy()
 })
 
 it('provides a desktop compact rail and an app context menu', async () => {
@@ -471,14 +520,54 @@ it('provides a desktop compact rail and an app context menu', async () => {
   await screen.findByLabelText('消息')
 
   fireEvent.click(screen.getByLabelText('收起侧栏'))
-  expect(screen.getByLabelText('打开工作区导航')).toBeTruthy()
+  expect(screen.getByLabelText('展开侧栏')).toBeTruthy()
+  expect(screen.getByLabelText('对话').getAttribute('aria-current')).toBe('page')
+  vi.stubGlobal('innerWidth', 1023)
+  fireEvent.resize(window)
   fireEvent.click(screen.getByLabelText('打开工作区导航'))
+  await screen.findByRole('dialog', { name: '工作空间' })
+  vi.stubGlobal('innerWidth', 1024)
+  fireEvent.resize(window)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByLabelText('展开侧栏'))
   expect(screen.getByLabelText('收起侧栏')).toBeTruthy()
 
   fireEvent.contextMenu(document.querySelector('.shell')!, { clientX: 120, clientY: 120 })
   expect(screen.getByRole('menu')).toBeTruthy()
   fireEvent.click(screen.getByRole('menuitem', { name: '刷新工作区' }))
   expect(screen.queryByRole('menu')).toBeNull()
+})
+
+it('navigates by number without resetting the current session or reconnecting Studio', async () => {
+  const session = { id: 'one', title: '继续工作', attention_state: 'idle', cwd: '/one', role_id: 'main' }
+  const streams: AbortSignal[] = []
+  vi.stubGlobal('fetch', async (url: URL, init: RequestInit) => {
+    if (url.pathname.endsWith('/runtime')) return Response.json({
+      available: false, running: false, runtime: null, roles: [], presets: [], providerApis: [],
+    })
+    if (url.pathname.endsWith('/stream')) {
+      streams.push(init.signal!)
+      return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } })
+    }
+    if (url.pathname.endsWith('/sessions')) return Response.json([session])
+    if (url.pathname.endsWith('/one')) return Response.json({ session, messages: [], queuedPrompts: [] })
+    if (url.pathname.endsWith('/health')) return Response.json(health)
+    return Response.json([])
+  })
+  render(<App />)
+  fireEvent.click(await screen.findByText(session.title))
+  await screen.findByRole('heading', { name: session.title })
+  fireEvent.keyDown(window, { key: '2', ctrlKey: true, isComposing: true })
+  expect(screen.getByLabelText('对话').getAttribute('aria-current')).toBe('page')
+  for (const [index, title] of ['任务看板', '审批队列', '实时事件', '设置'].entries()) {
+    fireEvent.keyDown(window, { key: String(index + 2), ctrlKey: true })
+    expect(screen.getByLabelText(title).getAttribute('aria-current')).toBe('page')
+  }
+  fireEvent.keyDown(window, { key: '1', metaKey: true })
+  expect(screen.getByRole('heading', { name: session.title })).toBeTruthy()
+  expect(streams.filter(signal => !signal.aborted)).toEqual([streams[0]])
+  fireEvent.keyDown(window, { key: 'O', ctrlKey: true, shiftKey: true })
+  expect(screen.getByRole('heading', { name: '新对话' })).toBeTruthy()
 })
 
 it('switches from the chat header and keeps Pi inputs on a conflict', async () => {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { Task } from '@hitch/shared'
-import { Activity, ListTodo, MessageSquare, Moon, RefreshCw, Settings2, ShieldCheck, Sun, PanelLeft, SquarePen } from 'lucide-react'
+import { Activity, ListTodo, MessageSquare, Moon, RefreshCw, Settings2, ShieldCheck, Sun, PanelLeft, Plus } from 'lucide-react'
 import { Client } from './lib/client'
 import { useResource } from './lib/resource'
 import { Chat } from './views/chat'
@@ -12,9 +12,10 @@ import { Approvals } from './views/approvals'
 import { Button } from './components/ui/button'
 import { Alert } from './components/ui/alert'
 import { Settings, type Health } from './views/settings'
-import { loadRuntimes, saveRuntimes, tokenFor, type Runtimes } from './lib/runtimes'
+import { isSshWorkspace, loadRuntimes, saveRuntimes, tokenFor, type Runtimes } from './lib/runtimes'
 import { Sheet, SheetContent, SheetTitle } from './components/ui/sheet'
 
+const modifier = navigator.platform?.includes('Mac') ? '⌘' : 'Ctrl'
 const nav = [
   ['对话', MessageSquare],
   ['任务看板', ListTodo],
@@ -64,6 +65,7 @@ function Workspace({
     [live, setLive] = useState(false)
   const [dark, setDark] = useState(document.documentElement.classList.contains('dark'))
   const [collapsed, collapse] = useState(false)
+  const [mobile, setMobile] = useState(window.innerWidth < 1024)
   const [drawer, setDrawer] = useState(false)
   const [searchRequested, requestSearch] = useState(false)
   const [rail, setRail] = useState<HTMLDivElement | null>(null)
@@ -80,28 +82,53 @@ function Workspace({
   function navigate(page: number, approvalId = '') { setApprovalTask(approvalId); setDrawer(false); go(page) }
   function newChat() { start(value => value + 1); navigate(0) }
   useEffect(() => {
+    function resize() {
+      const narrow = window.innerWidth < 1024
+      setMobile(narrow)
+      if (!narrow) setDrawer(false)
+    }
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [])
+  useEffect(() => {
+    const theme = dark ? 'dark' : 'light'
+    document.documentElement.classList.toggle('dark', dark)
+    document.documentElement.style.removeProperty('background-color')
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#15181e' : '#ffffff')
+    if (isSshWorkspace()) return
+    const host = window as Window & { chrome?: { webview?: { postMessage(message: { type: string; theme: string }): void } } }
+    try {
+      host.chrome?.webview?.postMessage?.({ type: 'hitch:theme', theme })
+    } catch (error) {
+      console.warn('无法同步桌面主题', error)
+    }
+  }, [dark])
+  useEffect(() => {
     function shortcuts(event: KeyboardEvent) {
-      if (!(event.ctrlKey || event.metaKey) || event.isComposing || document.querySelector('[role="dialog"]')) return
-      if (event.shiftKey && event.key.toLowerCase() === 'o') {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.isComposing || document.querySelector('[role="dialog"]')) return
+      if (!event.shiftKey && /^[1-5]$/.test(event.key)) {
+        event.preventDefault()
+        navigate(Number(event.key) - 1)
+      } else if (event.shiftKey && event.key.toLowerCase() === 'o') {
         event.preventDefault()
         newChat()
       } else if (engine.data?.roles && !event.shiftKey && event.key.toLowerCase() === 'k') {
         event.preventDefault()
-        if (window.innerWidth < 1024) setDrawer(true)
+        if (mobile) setDrawer(true)
         else collapse(false)
         requestSearch(true)
       }
     }
     window.addEventListener('keydown', shortcuts)
     return () => window.removeEventListener('keydown', shortcuts)
-  }, [engine.data?.roles])
+  }, [engine.data?.roles, mobile])
   useEffect(() => {
-    if (!searchRequested || !rail || (window.innerWidth < 1024 && !rail.closest('.drawer'))) return
+    if (!searchRequested || !rail || (mobile && !drawer)) return
     const field = rail.querySelector<HTMLInputElement>('input[type="search"]')!
     field.focus()
     field.select()
     requestSearch(false)
-  }, [searchRequested, rail])
+  }, [searchRequested, rail, mobile, drawer])
   useEffect(() => {
     if (!contextMenu) return
     function close(event: globalThis.MouseEvent) {
@@ -120,107 +147,78 @@ function Workspace({
   const unauthorized = engine.httpStatus === 401 || probe.httpStatus === 401
   const status = unauthorized ? '鉴权失败' : health.error || engine.error ? '离线' : health.data && engine.data ? '在线' : '探测中'
   const connectionFailure = health.error || probe.error || (engine.httpStatus !== 404 && engine.error)
-  const statusButton = (
-    <button className="runtime-status row" onClick={() => navigate(4)} title={name + ' · ' + status}>
-      <i className={'dot shrink-0 ' + (status === '在线' ? 'online' : '')} />
-      <span className="truncate">{name}</span>
-      <small>{status}</small>
-    </button>
-  )
   function toggleTheme() {
-    document.documentElement.classList.toggle('dark', !dark)
     localStorage.setItem('hitch.theme', dark ? 'light' : 'dark')
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#ffffff' : '#141a18')
     setDark(!dark)
   }
-  const theme = (
-    <Button variant="ghost" size="icon" aria-label="切换主题" onClick={toggleTheme}>
-      {dark ? <Sun /> : <Moon />}
-    </Button>
-  )
-  const navigation = <>
-        <div className="brand">
-          <img src="/icon.svg" alt="" />
-          <span className="brand-copy"><b>Hitch</b><small>Agent workspace</small></span>
-          <Button className="desktop ml-auto" size="icon" variant="ghost" aria-label="收起侧栏" onClick={() => collapse(true)}><PanelLeft /></Button>
-        </div>
-        <div className="rail-section-label">工作区</div>
-        <nav aria-label="工作空间">
-          {engine.data?.roles && <button className="new-chat" onClick={newChat} aria-keyshortcuts="Control+Shift+O Meta+Shift+O">
-            <SquarePen />新对话<kbd>{navigator.platform?.includes('Mac') ? '⌘ ⇧ O' : 'Ctrl ⇧ O'}</kbd>
-          </button>}
-          {nav.map(([title, Icon], i) => (i !== 4 && (i !== 0 || !engine.data?.roles || view !== 0) &&
-            <button className="nav-item" key={title} aria-current={view === i ? 'page' : undefined} onClick={() => navigate(i)}>
-              <Icon />
-              {title}
-              {i === 1 && !!running && <small>{running}</small>}
-              {i === 2 && !!health.data?.pendingApprovals && <em>{health.data.pendingApprovals}</em>}
-              {i === 3 && live && <i className="dot online" />}
+  const connected = status === '在线'
+  const dot = 'dot ' + (connected ? 'online' : status === '探测中' ? '' : 'offline')
+  const hasSidebar = !!engine.data?.roles
+  const navigation = (
+    <nav className="app-rail" aria-label="工作空间">
+      <div className="app-mark"><img src="/icon.svg" alt="Hitch" width="25" height="25" /></div>
+      {hasSidebar && <button className="new-chat" onClick={newChat} aria-label="新对话"
+        title={`新对话 (${modifier}+Shift+O)`} aria-keyshortcuts="Control+Shift+O Meta+Shift+O"><Plus /></button>}
+      {nav.map(([title, Icon], i) => {
+        const count = i === 1 ? running : i === 2 ? health.data?.pendingApprovals : 0
+        return <div key={title} className={i === 4 ? 'rail-footer' : undefined}>
+          {i === 4 && <>
+            <button aria-label="切换主题" title={dark ? '切换为亮色' : '切换为暗色'} onClick={toggleTheme}>
+              {dark ? <Sun /> : <Moon />}
             </button>
-          ))}
-        </nav>
-        <div className="rail-section-label session-label">会话</div>
-        <div ref={setRail} className="history-slot" />
-        <footer>
-          <div className="row"><button className="row settings-link" aria-current={view === 4 ? 'page' : undefined} onClick={() => navigate(4)}><Settings2 />设置</button>{theme}</div>
-          {statusButton}
-        </footer>
-      </>
-  const compactNavigation = <>
-    <button className="compact-brand" aria-label="打开工作区导航" title="打开工作区导航" onClick={() => collapse(false)}><img src="/icon.svg" alt="" /></button>
-    <nav aria-label="快速导航">
-      {nav.slice(0, 4).map(([title, Icon], i) => <button key={title} aria-label={title} title={title}
-        aria-current={view === i ? 'page' : undefined} onClick={() => navigate(i)}>
-        <Icon />
-        {i === 1 && !!running && <span className="compact-count">{running}</span>}
-        {i === 2 && !!health.data?.pendingApprovals && <span className="compact-count alert">{health.data.pendingApprovals}</span>}
-      </button>)}
+            <i className={dot} title={name + ' · ' + status} />
+          </>}
+          <button aria-label={title} title={`${title} (${modifier}+${i + 1})`}
+            aria-keyshortcuts={`Control+${i + 1} Meta+${i + 1}`}
+            aria-current={view === i ? 'page' : undefined} onClick={() => navigate(i)}>
+            <Icon />
+            {!!count && <span className="rail-count" title={String(count)}>{count > 99 ? '99+' : count}</span>}
+            {i === 3 && live && <i className="dot online" />}
+          </button>
+        </div>
+      })}
     </nav>
-    <div className="compact-spacer" />
-    <button aria-label="设置" title="设置" aria-current={view === 4 ? 'page' : undefined} onClick={() => navigate(4)}><Settings2 /></button>
-  </>
+  )
+  const sidebar = hasSidebar && <div className="history-slot" ref={setRail} />
   const contextMenuView = contextMenu && <div className="context-menu" data-context-menu role="menu" style={{ left: contextMenu.x, top: contextMenu.y }}
     onContextMenu={event => event.stopPropagation()}>
-    <button role="menuitem" onClick={() => { setContextMenu(null); newChat() }}><SquarePen />新对话<kbd>Ctrl ⇧ O</kbd></button>
+    <button role="menuitem" onClick={() => { setContextMenu(null); newChat() }}><Plus />新对话<kbd>{modifier} ⇧ O</kbd></button>
     <button role="menuitem" onClick={() => { setContextMenu(null); refresh(value => value + 1) }}><RefreshCw />刷新工作区</button>
     <button role="menuitem" onClick={() => { setContextMenu(null); navigate(4) }}><Settings2 />连接与设置</button>
   </div>
   return (
-    <div className={'shell' + (collapsed ? ' compact' : '')} onContextMenu={event => {
+    <div className={'shell' + (collapsed || !hasSidebar ? ' compact' : '')} onContextMenu={event => {
       const target = event.target as HTMLElement
-      if (target.closest('input, textarea, select, [contenteditable="true"]')) return
+      if (target.closest('[role="dialog"], input, textarea, select, [contenteditable="true"]')) return
       event.preventDefault()
       setContextMenu({
         x: Math.max(8, Math.min(event.clientX, window.innerWidth - 226)),
         y: Math.max(8, Math.min(event.clientY, window.innerHeight - 188)),
       })
     }}>
-      {!drawer && (collapsed ? <aside className="rail compact-rail">{compactNavigation}</aside> : <aside className="rail">{navigation}</aside>)}
+      {!mobile && <>{navigation}{sidebar}</>}
       <Sheet open={drawer} onOpenChange={setDrawer}>
-        <SheetContent className="rail drawer"><SheetTitle className="sr-only">工作空间</SheetTitle>{drawer && navigation}</SheetContent>
+        <SheetContent className="drawer" side="left" onPointerDownOutside={event => {
+          // Studio portals its session menu to the body, outside the drawer.
+          if (event.target instanceof Element && event.target.closest('[data-context-menu]')) event.preventDefault()
+        }}>
+          <SheetTitle className="sr-only">工作空间</SheetTitle>
+          {drawer && <>{navigation}{sidebar}</>}
+        </SheetContent>
       </Sheet>
       <main>
         <header className="bar">
-          <Button className={collapsed ? '' : 'mobile'} size="icon" variant="ghost" aria-label="展开侧栏"
-            onClick={() => window.matchMedia('(max-width: 1023px)').matches ? setDrawer(true) : collapse(false)}><PanelLeft /></Button>
-          <div className="bar-context">
-            <small className="bar-overline">HITCH WORKSPACE</small>
-            <div className="bar-title" ref={setHeading} />
-            {(view !== 0 || !engine.data?.roles) && <h1>{nav[view]![0]}</h1>}
-          </div>
-          <div className="ml-auto" />
-          <div className="bar-actions">
-            <span className="bar-runtime desktop"><i className={'dot shrink-0 ' + (status === '在线' ? 'online' : '')} />{status}</span>
-            {(view === 0 || view === 4) && <Engine {...engine} />}
-            {engine.data?.roles && <Button className="desktop" size="icon" variant="ghost" aria-label="新对话" title="新对话" onClick={newChat}><SquarePen /></Button>}
-          </div>
-          <Button
-            className="refresh"
-            size="icon"
-            variant="ghost"
-            aria-label="刷新"
-            onClick={() => refresh((v) => v + 1)}
-          >
+          {(mobile || hasSidebar) && <Button size="icon" variant="ghost"
+            aria-label={mobile ? '打开工作区导航' : collapsed ? '展开侧栏' : '收起侧栏'}
+            aria-expanded={mobile ? drawer : !collapsed}
+            onClick={() => mobile ? setDrawer(true) : collapse(!collapsed)}><PanelLeft /></Button>}
+          <div className="bar-title" ref={setHeading} />
+          {(view !== 0 || !hasSidebar) && <h1 className="truncate">{nav[view]![0]}</h1>}
+          <button className="runtime-status" onClick={() => navigate(4)} title={name + ' · ' + status}>
+            <i className={dot} />{status}
+          </button>
+          {(view === 0 || view === 4) && <Engine {...engine} />}
+          <Button size="icon" variant="ghost" aria-label="刷新" title="刷新工作区" onClick={() => refresh(v => v + 1)}>
             <RefreshCw />
           </Button>
         </header>

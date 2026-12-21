@@ -1,7 +1,7 @@
 import { cn } from '../../lib/utils'
 export const Card = ({ className, ...props }: React.ComponentProps<'section'>) => (
   <section
-    className={cn('rounded-lg border border-border/60 bg-card p-4.5 text-card-foreground', className)}
+    className={cn('min-w-0 rounded-lg border border-border bg-card p-3 text-card-foreground', className)}
     {...props}
   />
 )
@@ -9,7 +9,7 @@ export const CardHeader = ({ className, ...props }: React.ComponentProps<'header
   <header className={cn('grid gap-1', className)} {...props} />
 )
 export const CardTitle = ({ className, ...props }: React.ComponentProps<'h3'>) => (
-  <h3 className={cn('mb-3 font-semibold', className)} {...props} />
+  <h3 className={cn('mb-2 font-semibold', className)} {...props} />
 )
 export const CardDescription = ({ className, ...props }: React.ComponentProps<'p'>) => (
   <p className={cn('text-muted-foreground', className)} {...props} />

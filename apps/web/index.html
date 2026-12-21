@@ -8,9 +8,11 @@
     <link rel="icon" href="/icon.svg" />
     <title>Hitch 工作台</title>
     <script>
-      document.documentElement.classList.toggle('dark', localStorage.getItem('hitch.theme') === 'dark')
-      if (document.documentElement.classList.contains('dark'))
-        document.querySelector('meta[name="theme-color"]').content = '#141a18'
+      const dark = localStorage.getItem('hitch.theme') === 'dark'
+      document.documentElement.classList.toggle('dark', dark)
+      const background = dark ? '#15181e' : '#ffffff'
+      document.documentElement.style.backgroundColor = background
+      document.querySelector('meta[name="theme-color"]').content = background
     </script>
   </head>
   <body>
