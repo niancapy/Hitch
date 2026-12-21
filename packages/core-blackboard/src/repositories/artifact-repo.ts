@@ -53,10 +53,12 @@ function portableMirror(worktree: string) {
   const root = resolve(worktree)
   const realRoot = realpathSync.native(root)
   const unsafe = 'Artifact mirror directory must stay inside the worktree'
+  function insideRoot(path: string) {
+    const fromRoot = relative(realRoot, realpathSync.native(path))
+    return fromRoot !== '..' && !fromRoot.startsWith('..' + sep) && !isAbsolute(fromRoot)
+  }
   function checkDirectory(path: string) {
-    const realPath = realpathSync.native(path)
-    const fromRoot = relative(realRoot, realPath)
-    if (!lstatSync(path).isDirectory() || fromRoot === '..' || fromRoot.startsWith('..' + sep) || isAbsolute(fromRoot))
+    if (!lstatSync(path).isDirectory() || !insideRoot(path))
       throw new Error(unsafe)
   }
   let dir = root
@@ -69,7 +71,7 @@ function portableMirror(worktree: string) {
     checkDirectory(dir)
     const file = join(dir, name)
     const stat = lstatSync(file, { throwIfNoEntry: false })
-    if (stat && (stat.isSymbolicLink() || relative(file, realpathSync.native(file)) !== '')) throw new Error(unsafe)
+    if (stat && (stat.isSymbolicLink() || !insideRoot(file))) throw new Error(unsafe)
     return file
   }
 }
