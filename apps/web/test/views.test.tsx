@@ -447,6 +447,30 @@ it('focuses session search after the mobile drawer opens', async () => {
   await waitFor(() => expect(document.activeElement).toBe(within(drawer).getByLabelText('搜索会话')))
 })
 
+it('provides a desktop compact rail and an app context menu', async () => {
+  mockDaemon(url => {
+    if (url.pathname.endsWith('/runtime')) return Response.json({
+      available: false, running: false, runtime: null, roles: [], presets: [], providerApis: [],
+    })
+    if (url.pathname.endsWith('/stream')) return new Response(new ReadableStream(), {
+      headers: { 'Content-Type': 'text/event-stream' },
+    })
+    return Response.json([])
+  })
+  render(<App />)
+  await screen.findByLabelText('消息')
+
+  fireEvent.click(screen.getByLabelText('收起侧栏'))
+  expect(screen.getByLabelText('打开工作区导航')).toBeTruthy()
+  fireEvent.click(screen.getByLabelText('打开工作区导航'))
+  expect(screen.getByLabelText('收起侧栏')).toBeTruthy()
+
+  fireEvent.contextMenu(document.querySelector('.shell')!, { clientX: 120, clientY: 120 })
+  expect(screen.getByRole('menu')).toBeTruthy()
+  fireEvent.click(screen.getByRole('menuitem', { name: '刷新工作区' }))
+  expect(screen.queryByRole('menu')).toBeNull()
+})
+
 it('switches from the chat header and keeps Pi inputs on a conflict', async () => {
   let piAttempts = 0
   let runtime: unknown = {driver:'acp',cliPreset:'codex'}

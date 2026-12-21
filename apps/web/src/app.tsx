@@ -70,6 +70,7 @@ function Workspace({
   const [heading, setHeading] = useState<HTMLDivElement | null>(null)
   const [fresh, start] = useState(0)
   const [taskRevision, updateTasks] = useState(0)
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
   const health = useResource<Health>(client, '/health', rev + taskRevision, undefined, true)
   const probe = useResource<Task[]>(client, '/api/tasks', rev + taskRevision, undefined, true)
   const running = probe.data?.filter((t) => t.status === 'running').length
@@ -101,6 +102,21 @@ function Workspace({
     field.select()
     requestSearch(false)
   }, [searchRequested, rail])
+  useEffect(() => {
+    if (!contextMenu) return
+    function close(event: globalThis.MouseEvent) {
+      if (!(event.target as HTMLElement).closest('[data-context-menu]')) setContextMenu(null)
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key === 'Escape') setContextMenu(null)
+    }
+    window.addEventListener('mousedown', close)
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.removeEventListener('mousedown', close)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [contextMenu])
   const unauthorized = engine.httpStatus === 401 || probe.httpStatus === 401
   const status = unauthorized ? '鉴权失败' : health.error || engine.error ? '离线' : health.data && engine.data ? '在线' : '探测中'
   const connectionFailure = health.error || probe.error || (engine.httpStatus !== 404 && engine.error)
@@ -128,6 +144,7 @@ function Workspace({
           <span className="brand-copy"><b>Hitch</b><small>Agent workspace</small></span>
           <Button className="desktop ml-auto" size="icon" variant="ghost" aria-label="收起侧栏" onClick={() => collapse(true)}><PanelLeft /></Button>
         </div>
+        <div className="rail-section-label">工作区</div>
         <nav aria-label="工作空间">
           {engine.data?.roles && <button className="new-chat" onClick={newChat} aria-keyshortcuts="Control+Shift+O Meta+Shift+O">
             <SquarePen />新对话<kbd>{navigator.platform?.includes('Mac') ? '⌘ ⇧ O' : 'Ctrl ⇧ O'}</kbd>
@@ -142,15 +159,43 @@ function Workspace({
             </button>
           ))}
         </nav>
+        <div className="rail-section-label session-label">会话</div>
         <div ref={setRail} className="history-slot" />
         <footer>
           <div className="row"><button className="row settings-link" aria-current={view === 4 ? 'page' : undefined} onClick={() => navigate(4)}><Settings2 />设置</button>{theme}</div>
           {statusButton}
         </footer>
       </>
+  const compactNavigation = <>
+    <button className="compact-brand" aria-label="打开工作区导航" title="打开工作区导航" onClick={() => collapse(false)}><img src="/icon.svg" alt="" /></button>
+    <nav aria-label="快速导航">
+      {nav.slice(0, 4).map(([title, Icon], i) => <button key={title} aria-label={title} title={title}
+        aria-current={view === i ? 'page' : undefined} onClick={() => navigate(i)}>
+        <Icon />
+        {i === 1 && !!running && <span className="compact-count">{running}</span>}
+        {i === 2 && !!health.data?.pendingApprovals && <span className="compact-count alert">{health.data.pendingApprovals}</span>}
+      </button>)}
+    </nav>
+    <div className="compact-spacer" />
+    <button aria-label="设置" title="设置" aria-current={view === 4 ? 'page' : undefined} onClick={() => navigate(4)}><Settings2 /></button>
+  </>
+  const contextMenuView = contextMenu && <div className="context-menu" data-context-menu role="menu" style={{ left: contextMenu.x, top: contextMenu.y }}
+    onContextMenu={event => event.stopPropagation()}>
+    <button role="menuitem" onClick={() => { setContextMenu(null); newChat() }}><SquarePen />新对话<kbd>Ctrl ⇧ O</kbd></button>
+    <button role="menuitem" onClick={() => { setContextMenu(null); refresh(value => value + 1) }}><RefreshCw />刷新工作区</button>
+    <button role="menuitem" onClick={() => { setContextMenu(null); navigate(4) }}><Settings2 />连接与设置</button>
+  </div>
   return (
-    <div className={'shell' + (collapsed ? ' compact' : '')}>
-      {!drawer && !collapsed && <aside className="rail">{navigation}</aside>}
+    <div className={'shell' + (collapsed ? ' compact' : '')} onContextMenu={event => {
+      const target = event.target as HTMLElement
+      if (target.closest('input, textarea, select, [contenteditable="true"]')) return
+      event.preventDefault()
+      setContextMenu({
+        x: Math.max(8, Math.min(event.clientX, window.innerWidth - 226)),
+        y: Math.max(8, Math.min(event.clientY, window.innerHeight - 188)),
+      })
+    }}>
+      {!drawer && (collapsed ? <aside className="rail compact-rail">{compactNavigation}</aside> : <aside className="rail">{navigation}</aside>)}
       <Sheet open={drawer} onOpenChange={setDrawer}>
         <SheetContent className="rail drawer"><SheetTitle className="sr-only">工作空间</SheetTitle>{drawer && navigation}</SheetContent>
       </Sheet>
@@ -158,10 +203,17 @@ function Workspace({
         <header className="bar">
           <Button className={collapsed ? '' : 'mobile'} size="icon" variant="ghost" aria-label="展开侧栏"
             onClick={() => window.matchMedia('(max-width: 1023px)').matches ? setDrawer(true) : collapse(false)}><PanelLeft /></Button>
-          <div className="bar-title" ref={setHeading} />
-          {(view !== 0 || !engine.data?.roles) && <h1>{nav[view]![0]}</h1>}
+          <div className="bar-context">
+            <small className="bar-overline">HITCH WORKSPACE</small>
+            <div className="bar-title" ref={setHeading} />
+            {(view !== 0 || !engine.data?.roles) && <h1>{nav[view]![0]}</h1>}
+          </div>
           <div className="ml-auto" />
-          {(view === 0 || view === 4) && <Engine {...engine} />}
+          <div className="bar-actions">
+            <span className="bar-runtime desktop"><i className={'dot shrink-0 ' + (status === '在线' ? 'online' : '')} />{status}</span>
+            {(view === 0 || view === 4) && <Engine {...engine} />}
+            {engine.data?.roles && <Button className="desktop" size="icon" variant="ghost" aria-label="新对话" title="新对话" onClick={newChat}><SquarePen /></Button>}
+          </div>
           <Button
             className="refresh"
             size="icon"
@@ -219,6 +271,7 @@ function Workspace({
           {view === 4 && <Settings {...{ state, save, engine, health, rev, dark }} theme={toggleTheme} />}
         </div>
       </main>
+      {contextMenuView}
     </div>
   )
 }
