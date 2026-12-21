@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
@@ -330,10 +330,12 @@ it.each([['logs', '/api/events/stream'], ['chat', '/api/main-agent/prompt']])(
   },
 )
 
-it.each(['run', 'play'])('defaults %s to the caller directory only for installed local services', async command => {
+it.each(['run', 'play'])('defaults %s to the caller directory for local services', async command => {
   const args = [command, 'dev', 'goal']
   const ensure = vi.spyOn(lifecycle, 'ensureService').mockResolvedValue(7421)
   const request = vi.spyOn(Client.prototype, 'request').mockResolvedValue({})
+  mkdirSync(join(root, 'packages/daemon/dist'), { recursive: true })
+  writeFileSync(join(root, 'packages/daemon/dist/cli.js'), '')
   await run(args, root)
   vi.stubEnv('HITCH_SERVER_DIR', join(root, 'server'))
   await run(args, root)
@@ -341,8 +343,8 @@ it.each(['run', 'play'])('defaults %s to the caller directory only for installed
   await run(['--ssh', 'host', ...args], root)
   await run(['--ssh', 'host', '--cwd', '/remote/repo', ...args], root)
   expect(request.mock.calls.map(([, body]) => (body as { cwd?: string }).cwd))
-    .toEqual([undefined, root, undefined, undefined, '/remote/repo'])
-  expect(ensure).toHaveBeenCalledTimes(1)
+    .toEqual([root, root, undefined, undefined, '/remote/repo'])
+  expect(ensure).toHaveBeenCalledTimes(2)
 })
 
 it('uses the discovered port for local requests and distinguishes --mode from environment defaults', async () => {

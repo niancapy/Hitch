@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util'
 import { BoardCardInputSchema, BotInputSchema, type Artifact, type BoardData, type Task } from '@hitch/shared'
 import { Client, promptText, type PromptReply } from './client.js'
 import { doctor } from './doctor.js'
-import { defaultServicePort, ensureService, service, serviceUrl } from './service.js'
+import { defaultServicePort, ensureService, resolveServerDir, service, serviceUrl } from './service.js'
 import { sshFlags, sshOptions, withSsh } from './ssh.js'
 
 import { agentFlags, agentTarget, engineSummary } from './agent.js'
@@ -333,19 +333,20 @@ export async function run(argv: string[], root = process.cwd(), input: NodeJS.Re
     const client = new Client(endpoint, token, undefined, { target, signal })
     return dispatch(command, root, input, output, client, health)
   })
-  const server = process.env.HITCH_SERVER_DIR
+  const server = url === undefined ? resolveServerDir(root) : process.env.HITCH_SERVER_DIR
   const actualPort = server && url === undefined && !local && cmd !== 'daemon status'
     ? await ensureService(server, mode, port, token, command.v.mode !== undefined)
     : port
   const client = new Client(url ?? serviceUrl(actualPort, server ? process.env.HITCH_HOST : '127.0.0.1'), token)
   if (url !== undefined && client.remote && local && cmd !== 'doctor')
     throw new Error(cmd + ' is local only and cannot use a remote URL')
-  return dispatch(command, root, input, output, client)
+  return dispatch(command, root, input, output, client, undefined, server)
 }
 
 async function dispatch({ v, cmd, mode, port, token, positionals, target, seq, url, creation }: NonNullable<ReturnType<typeof parseCommand>>,
-  root: string, input: NodeJS.ReadableStream, output: NodeJS.WriteStream, client: Client, health?: Record<string, unknown>) {
-  const server = process.env.HITCH_SERVER_DIR ?? root
+  root: string, input: NodeJS.ReadableStream, output: NodeJS.WriteStream, client: Client,
+  health?: Record<string, unknown>, serverRoot?: string) {
+  const server = serverRoot ?? root
   const disconnected = client.ssh?.signal
   const serviceMode = health?.mode === 'dev' || health?.mode === 'prod' ? health.mode : client.ssh ? '未知' : mode
   function show(value: unknown) {
@@ -422,7 +423,7 @@ async function dispatch({ v, cmd, mode, port, token, positionals, target, seq, u
     case 'ask': await ask(first); break
     case 'run':
     case 'play': {
-      const cwd = v.cwd ?? (process.env.HITCH_SERVER_DIR && url === undefined && !client.ssh ? root : undefined)
+      const cwd = v.cwd ?? (server && url === undefined && !client.ssh ? root : undefined)
       show(await client.request('/api/' + (cmd === 'run' ? 'roles' : 'playbooks') + '/' + id + '/run',
         { title: second, goal_md: second, created_by: 'cli', cwd }))
       break

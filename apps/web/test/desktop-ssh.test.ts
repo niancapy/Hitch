@@ -3,6 +3,7 @@
 import { runInNewContext } from 'node:vm'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import desktop from '../../desktop/Program.cs?raw'
+import connection from '../../desktop/Connection.cs?raw'
 import { Client } from '../src/lib/client'
 import { loadRuntimes, tokenFor } from '../src/lib/runtimes'
 
@@ -27,6 +28,13 @@ function evaluate(code: string, url = location.origin, frame = false): unknown {
   const context = { window: {}, location: new URL(url), localStorage, sessionStorage }
   return runInNewContext((frame ? '' : 'window.top = window;\n') + code, context, { timeout: 1000 })
 }
+
+it('resolves a bundled server before starting the local service helper', () => {
+  expect(connection).toContain('ResolveServerDirectory')
+  expect(connection).toContain('Path.Combine(directory.FullName, "server")')
+  expect(connection).toContain('args.Add(Path.Combine(server, "service.js"))')
+  expect(connection).toContain('args.Add(Path.Combine(server, "apps", "cli", "dist", "bin.js"))')
+})
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', jsdom.window.localStorage)
