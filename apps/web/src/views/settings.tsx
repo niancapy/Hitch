@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { MainAgentRuntimeResponse } from '@hitch/shared'
-import { Plus, RefreshCw, Server } from 'lucide-react'
+import { Moon, Plus, RefreshCw, Server, Sun } from 'lucide-react'
 import { Client } from '../lib/client'
 import { type Resource, useResource } from '../lib/resource'
 import {
@@ -22,7 +22,6 @@ import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Alert } from '../components/ui/alert'
 import { Badge } from '../components/ui/badge'
-import { Card, CardTitle } from '../components/ui/card'
 import { Dialog, DialogContent, DialogTitle } from '../components/ui/dialog'
 import { Tabs, TabsList, TabsContent, TabsTrigger } from '../components/ui/tabs'
 
@@ -147,18 +146,34 @@ function RuntimeCard({
   const error = authError || health.error || runtime.error
   const online = !error && !!health.data && !!data
   return (
-    <Card aria-label={profile.name} className="grid gap-3">
+    <section aria-label={profile.name} data-active={active}
+      className="grid min-w-0 gap-2 border-b px-3 py-3 data-[active=true]:bg-sidebar data-[active=true]:shadow-[inset_2px_0_var(--primary)]">
       <div className="row wrap">
-        <Server />
+        <Server className="text-muted-foreground" />
         <h3>{profile.name}</h3>
         {active && <Badge variant="secondary">当前活跃</Badge>}
         <Badge className="ml-auto" tone={online ? 'online' : error ? 'failed' : undefined}>
           {authError ? '鉴权失败' : online ? '在线' : error ? '离线' : '探测中'}
         </Badge>
+        <div className="row gap-1">
+          {!active && (
+            <Button size="sm" onClick={activate}>
+              切换
+            </Button>
+          )}
+          <Button size="sm" variant="outline" onClick={edit}>
+            编辑
+          </Button>
+          {profile.id !== local.id && (
+            <Button size="sm" variant="ghost" onClick={remove}>
+              删除
+            </Button>
+          )}
+        </div>
       </div>
-      <code>{profile.url || location.origin}</code>
+      <code className="text-muted-foreground">{profile.url || location.origin}</code>
       {host && (
-        <dl>
+        <dl className="flex flex-wrap gap-x-6 gap-y-1 [&>div]:flex [&>div]:gap-2">
           <div>
             <dt>主机</dt>
             <dd>
@@ -180,7 +195,7 @@ function RuntimeCard({
           {data.autoConfigured && <Badge>自动配置</Badge>}
         </div>
       )}
-      <div className="row wrap">
+      <div className="row wrap empty:hidden">
         {data?.detectedPresets
           ?.filter((p) => p.available)
           .map((p) => (
@@ -190,22 +205,7 @@ function RuntimeCard({
           ))}
       </div>
       <Alert>{error}</Alert>
-      <div className="row">
-        {!active && (
-          <Button size="sm" onClick={activate}>
-            切换
-          </Button>
-        )}
-        <Button size="sm" variant="outline" onClick={edit}>
-          编辑
-        </Button>
-        {profile.id !== local.id && (
-          <Button size="sm" variant="ghost" onClick={remove}>
-            删除
-          </Button>
-        )}
-      </div>
-    </Card>
+    </section>
   )
 }
 function InactiveCard({
@@ -241,16 +241,16 @@ export function Settings({
   const nodes = useResource<NodeInfo[]>(engine.client, tab === 'nodes' ? '/api/nodes' : null, rev)
   const h = health.data
   return (
-    <div className="settings stack">
+    <div className="ops-settings">
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList aria-label="设置分区">
+        <TabsList aria-label="设置分区" className="ops-tabs">
           <TabsTrigger value="runtimes">运行时</TabsTrigger>
           <TabsTrigger value="engine">ACP 与主 Agent</TabsTrigger>
           <TabsTrigger value="nodes">计算节点与外观</TabsTrigger>
         </TabsList>
-        <TabsContent value="runtimes" className="stack">
-          <div className="row wrap">
-            <h2 className="mr-auto max-sm:w-full">Daemon 运行时</h2>
+        <TabsContent value="runtimes">
+          <div className="row wrap border-b pb-2">
+            <h2 className="wb-section-label mr-auto px-0">Daemon 运行时</h2>
             <Button variant="outline" onClick={engine.changed}>
               <RefreshCw />
               全部刷新
@@ -279,54 +279,49 @@ export function Settings({
           })}
         </TabsContent>
         <TabsContent value="engine">
-          <h2>ACP 与主 Agent</h2>
+          <h2 className="wb-section-label px-0">ACP 与主 Agent</h2>
           <EnginePanel {...engine} />
         </TabsContent>
         <TabsContent value="nodes" className="stack">
-          <h2>计算节点与外观</h2>
-          <Card>
-            <CardTitle>Daemon 健康详情</CardTitle>
+          <section>
+            <h3 className="wb-section-label px-0">Daemon 健康详情</h3>
             <Alert>{health.error}</Alert>
             {h && (
-              <dl>
-                {Object.entries({
-                  模式: h.mode,
-                  端口: h.port,
-                  PID: h.pid,
-                  运行时长: Math.floor(h.uptimeMs / 1000) + ' s',
-                  调度: h.scheduler.active + ' / ' + h.scheduler.maxConcurrent,
-                  排队: h.scheduler.queued,
-                  待审批: h.pendingApprovals,
-                }).map(([k, v]) => (
-                  <div key={k}>
-                    <dt>{k}</dt>
-                    <dd>{v}</dd>
-                  </div>
-                ))}
-              </dl>
+              <>
+                <dl className="grid-cols-2 gap-3 py-2 sm:grid-cols-4">
+                  <div><dt>模式</dt><dd>{h.mode}</dd></div>
+                  <div><dt>端口</dt><dd>{h.port}</dd></div>
+                  <div><dt>PID</dt><dd>{h.pid}</dd></div>
+                  <div><dt>运行时长</dt><dd>{Math.floor(h.uptimeMs / 1000)} s</dd></div>
+                </dl>
+                <dl className="mt-2 grid-cols-3 gap-0 divide-x rounded-md border bg-sidebar py-2 text-center [&_dd]:text-sm">
+                  <div><dt>调度</dt><dd className="text-running">{h.scheduler.active} / {h.scheduler.maxConcurrent}</dd></div>
+                  <div><dt>排队</dt><dd>{h.scheduler.queued}</dd></div>
+                  <div><dt>待审批</dt><dd className="text-warning">{h.pendingApprovals}</dd></div>
+                </dl>
+              </>
             )}
-          </Card>
-          <Card>
-            <CardTitle>计算节点</CardTitle>
+          </section>
+          <section>
+            <h3 className="wb-section-label border-b px-0">计算节点</h3>
             <Alert>{nodes.error}</Alert>
-            {nodes.data?.length === 0 && <small>暂无计算节点</small>}
+            {nodes.data?.length === 0 && <small className="wb-empty">暂无计算节点</small>}
             {nodes.data?.map((n) => (
-              <div key={n.id} className="row wrap">
+              <div key={n.id} className="row wrap border-b py-2">
+                <Server className="text-muted-foreground" />
                 <code>{n.id}</code>
                 <Badge tone={n.status}>{label(n.status)}</Badge>
-                <span>
-                  {n.activeRuns} / {n.maxConcurrency}
-                </span>
                 <small>{n.tags.join(' · ')}</small>
+                <code className="ml-auto">运行 {n.activeRuns} / {n.maxConcurrency}</code>
               </div>
             ))}
-          </Card>
-          <Card>
-            <CardTitle>外观</CardTitle>
+          </section>
+          <section className="row justify-between py-1">
+            <h3 className="wb-section-label px-0">外观</h3>
             <Button variant="outline" onClick={theme}>
-              {dark ? '切换为亮色' : '切换为暗色'}
+              {dark ? <Sun /> : <Moon />}{dark ? '切换为亮色' : '切换为暗色'}
             </Button>
-          </Card>
+          </section>
         </TabsContent>
       </Tabs>
       <Dialog
@@ -335,7 +330,7 @@ export function Settings({
           if (!open) edit(null)
         }}
       >
-        <DialogContent>
+        <DialogContent className="ops-form">
           <DialogTitle>{editing?.id ? '编辑运行时' : '添加运行时'}</DialogTitle>
           {editing && (
             <ProfileForm

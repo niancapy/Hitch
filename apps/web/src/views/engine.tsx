@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown } from 'lucide-react'
+import { ChevronDown, Eye, EyeOff, RefreshCw } from 'lucide-react'
 import { MainAgentRuntimeSchema, type MainAgentRuntime, type AcpDetectRequest } from '@hitch/shared'
 import { useResource } from '../lib/resource'
 import { Client } from '../lib/client'
@@ -11,6 +11,7 @@ import { Input } from '../components/ui/input'
 import { Alert } from '../components/ui/alert'
 import { Badge } from '../components/ui/badge'
 import { Card } from '../components/ui/card'
+import './ops.css'
 
 export function useEngine(client: Client, revision: number, changed: () => void) {
   const resource = useResource(client, runtimePath, revision, parseRuntime, true)
@@ -63,8 +64,8 @@ export function Engine(props: EngineProps) {
           <ChevronDown />
         </Button>
       </DialogTrigger>
-      <DialogContent>
-        <DialogTitle>主 Agent 引擎</DialogTitle>
+      <DialogContent className="w-[min(560px,94vw)]">
+        <DialogTitle>切换主 Agent 引擎</DialogTitle>
         <EnginePanel {...props} onSwitch={() => setOpen(false)} />
       </DialogContent>
     </Dialog>
@@ -88,22 +89,23 @@ export function EnginePanel({
     if (await submit(target)) onSwitch?.()
   }
   return (
-    <div className="stack">
+    <div className="ops-engine stack">
       {data && (
-        <p>
-          {engineLabel(data)} {data.autoConfigured && <Badge>自动配置</Badge>}
+        <div className="row wrap">
+          <i className={'dot ' + (data.available && !error ? 'online' : 'offline')} />
+          <strong>{engineLabel(data)}</strong>
+          {data.autoConfigured && <Badge>自动配置</Badge>}
           {provider && (
-            <small>
-              {' '}
-              · {provider.provider} · {provider.api} · {provider.baseUrl} · Key:{' '}
+            <small className="basis-full">
+              {provider.provider} · {provider.api} · {provider.baseUrl} · Key:{' '}
               {provider.hasApiKey ? '已配置' : '未配置'}
             </small>
           )}
-        </p>
+        </div>
       )}
       <Alert variant="warning">{data?.running && '主 Agent 正在运行，完成后方可切换'}</Alert>
       <Alert>{validation || failure || error}</Alert>
-      {notice && <p role="status">{notice}</p>}
+      {notice && <p className="text-xs text-done" role="status">{notice}</p>}
       <Tabs
         defaultValue="acp"
         onValueChange={() => {
@@ -111,14 +113,14 @@ export function EnginePanel({
           setShowKey(false)
         }}
       >
-        <TabsList>
+        <TabsList aria-label="引擎类型">
           <TabsTrigger value="acp">ACP 预设</TabsTrigger>
           <TabsTrigger value="pi">Pi 代理商核心</TabsTrigger>
         </TabsList>
-        <TabsContent value="acp" className="stack">
+        <TabsContent value="acp" className="stack gap-2">
           <div className="row wrap">
             <Button variant="outline" disabled={busy} onClick={() => void submit({ autoConnect: false })}>
-              重新探测 ACP
+              <RefreshCw />重新探测 ACP
             </Button>
             <Button disabled={busy} onClick={() => void submit({ autoConnect: true })}>
               自动连接首选 ACP
@@ -127,12 +129,12 @@ export function EnginePanel({
           {data?.detectedPresets?.map((p) => {
             const active = runtime?.driver === 'acp' && runtime.cliPreset === p.preset
             return (
-              <Card key={p.preset} aria-label={p.preset} className="grid gap-2 break-words">
+              <Card key={p.preset} aria-label={p.preset} data-active={active}
+                className="grid gap-1 py-2 data-[active=true]:border-primary/40 data-[active=true]:bg-primary/5">
                 <div className="row wrap">
                   <strong>{p.preset}</strong>
                   <Badge tone={p.available ? 'online' : 'paused'}>{modes[p.mode]}</Badge>
-                  {active && <Badge>当前连接</Badge>}
-                  {active && data.autoConfigured && <Badge>自动配置</Badge>}
+                  {active && <Badge variant="secondary">当前连接</Badge>}
                   <Button
                     variant="outline"
                     size="sm"
@@ -148,7 +150,7 @@ export function EnginePanel({
                   {p.resolvedPath ?? '未检测到可执行文件'} ·{' '}
                   {p.source === 'env_override' ? '环境变量覆写' : '默认'}
                 </small>
-                {p.reason && <p>{p.reason}</p>}
+                {p.reason && <small className="text-warning">{p.reason}</small>}
               </Card>
             )
           })}
@@ -158,7 +160,7 @@ export function EnginePanel({
           {data && (
             <form
               key={JSON.stringify(provider)}
-              className="stack"
+              className="grid gap-3 sm:grid-cols-2"
               onSubmit={(e) => {
                 e.preventDefault()
                 const fields = Object.fromEntries(
@@ -193,7 +195,7 @@ export function EnginePanel({
                 模型 ID
                 <Input required name="model" defaultValue={provider?.model} />
               </label>
-              <label>
+              <label className="sm:col-span-2">
                 接口地址 (Base URL)
                 <Input
                   required
@@ -202,23 +204,27 @@ export function EnginePanel({
                   placeholder="https://api.example.com/v1"
                 />
               </label>
-              <label>
-                API Key（可选）
-                <Input
-                  name="apiKey"
-                  type={showKey ? 'text' : 'password'}
-                  autoComplete="off"
-                  placeholder={provider?.hasApiKey ? '已配置' : 'secret://name'}
-                />
-              </label>
-              <Button type="button" variant="ghost" onClick={() => setShowKey(!showKey)}>
-                {showKey ? '隐藏密钥' : '显示密钥'}
-              </Button>
+              <div className="relative">
+                <label>
+                  API Key（可选）
+                  <Input
+                    className="pr-11"
+                    name="apiKey"
+                    type={showKey ? 'text' : 'password'}
+                    autoComplete="off"
+                    placeholder={provider?.hasApiKey ? '已配置' : 'secret://name'}
+                  />
+                </label>
+                <Button size="icon" variant="ghost" className="absolute right-0 bottom-0"
+                  aria-label={showKey ? '隐藏密钥' : '显示密钥'} onClick={() => setShowKey(!showKey)}>
+                  {showKey ? <EyeOff /> : <Eye />}
+                </Button>
+              </div>
               <label>
                 Provider（可选）
                 <Input name="provider" defaultValue={provider?.provider} placeholder="custom" />
               </label>
-              <Button disabled={busy} type="submit">
+              <Button className="justify-self-end sm:col-span-2" disabled={busy} type="submit">
                 切换至 Pi
               </Button>
             </form>
