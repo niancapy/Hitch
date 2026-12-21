@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { BoardDataSchema, type BoardCard, type Task, type Run, type Artifact, type EventRecord } from '@hitch/shared'
-import { Plus, Activity, Columns3, List, Search, Folder } from 'lucide-react'
+import { Plus, Activity, Columns3, List, Search, Folder, Play, X } from 'lucide-react'
 import { Client, HttpError } from '../lib/client'
 import { useResource } from '../lib/resource'
 import { connectionError } from '../lib/runtimes'
@@ -46,7 +46,7 @@ function TaskTimeline({ task, runs, artifacts, timeline = [], linked }: Detail &
     if (run.ended_at) entries.push({ at: run.ended_at, text: `${run.role_id} · ${label(run.status)}` })
   }
   for (const item of artifacts) entries.push({ at: item.created_at, text: '生成产物 · ' + item.title })
-  return <ol className="stack">
+  return <ol className="stack task-timeline">
     {entries.sort((a, b) => a.at - b.at).map(({ at, text }, index) => <li key={index}>
       <small className="tabular-nums">{new Date(at).toLocaleString()}</small>
       <p>{text}</p>
@@ -99,13 +99,14 @@ export function QuickRun({ client, roles, created, secondary }: {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <Button
+        className="h-8 px-2"
         variant={secondary ? 'outline' : 'default'}
         onClick={() => {
           setError('')
           setOpen(true)
         }}
       >
-        <Plus />
+        {secondary ? <Play /> : <Plus />}
         发起任务
       </Button>
       {open && (
@@ -172,13 +173,14 @@ export function TaskDetail({ data, logs, openApprovals, card }: TaskActions & { 
   const { task, runs, artifacts } = data
   const linked = !!card || !!data.timeline?.some(event => event.event_type === 'board_changed')
   return (
-    <div className="stack">
+    <div className="stack task-detail">
       <Badge tone={task.status}>{taskLabel(task.status, linked)}</Badge>
       <h2>{card?.title === task.title ? '关联任务' : task.title}</h2>
-      <div className="row">
+      <div className="row wrap">
         <code>{task.id}</code>
         <Button
           variant="ghost"
+          size="sm"
           onClick={async () => {
             try {
               await navigator.clipboard.writeText(task.id)
@@ -219,7 +221,7 @@ export function TaskDetail({ data, logs, openApprovals, card }: TaskActions & { 
         查看实时日志
       </Button>
       <Tabs defaultValue="runs">
-        <TabsList>
+        <TabsList className="w-full [&>button]:flex-auto [&>button]:whitespace-nowrap [&>button]:px-1.5">
           <TabsTrigger value="runs">运行 · {runs.length}</TabsTrigger>
           <TabsTrigger value="artifacts">产物 · {artifacts.length}</TabsTrigger>
           <TabsTrigger value="timeline">时间线</TabsTrigger>
@@ -267,13 +269,7 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
 }) {
   const [localRevision, refresh] = useState(0)
   const [listMode, setListMode] = useState(false)
-  const [mobile, setMobile] = useState(window.innerWidth < 1024)
-  useEffect(() => {
-    const resize = () => setMobile(window.innerWidth < 1024)
-    window.addEventListener('resize', resize)
-    return () => window.removeEventListener('resize', resize)
-  }, [])
-  const [target, select] = useState({ task: initial, card: '' })
+  const [target, select] = useState<{ task: string; card: string; note?: string; assigned?: string }>({ task: initial, card: '' })
   const [query, search] = useState('')
   const [status, filter] = useState('')
   const [project, setProject] = useState('')
@@ -305,7 +301,31 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
   const filters = Object.entries(data ? { ...taskLabels, ...boardLabels } : taskLabels)
     .filter(([key]) => !data || key === status || all.some(({ item }) => item.status === key))
   const counts = data ? matches : all
-  const sheet = (columns || mobile) && !!(target.task || target.card)
+  const itemId = card?.id ?? taskId
+  const title = card ? '卡片详情' : '任务详情'
+  const dockWidth = data ? 1120 : 1024
+  const [docked, setDocked] = useState(window.innerWidth >= dockWidth)
+  useEffect(() => {
+    const resize = () => setDocked(window.innerWidth >= dockWidth)
+    resize()
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [dockWidth])
+  const sheet = !!itemId && !docked
+  const canReview = !busy && !!data?.review_available
+  const actions = { selected, choose, move, busy, canReview, logs, openApprovals }
+
+  useEffect(() => {
+    if (docked && itemId) {
+      document.getElementById('board-item-' + itemId)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+    }
+  }, [docked, itemId, columns, card?.status])
+
+  function closeDetail() {
+    select({ task: '', card: '' })
+    fail('')
+    if (docked) document.getElementById('board-item-' + itemId)?.focus()
+  }
 
   function reload() {
     refresh(n => n + 1)
@@ -322,12 +342,13 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
   }
   async function move(item: BoardCard, change: Move) {
     if (busy) return
-    if (item.task_id && target.task === item.task_id) select({ task: '', card: item.id })
+    if (item.task_id && target.task === item.task_id) select({ ...target, task: '', card: item.id })
     setBusy(true)
     fail('')
     try {
       update(await client.request<BoardCard>('/api/board/cards/' + encodeURIComponent(item.id),
         { version: item.version, ...change }))
+      select(current => current.card === item.id ? { task: '', card: item.id } : current)
       reload()
     } catch (cause) {
       if (cause instanceof HttpError && cause.status === 409) {
@@ -339,13 +360,15 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
     }
   }
   const content = <div className="stack board-detail">
-    {card && data && <CardDetail key={card.id + card.status} card={card} data={data} busy={busy} move={change => move(card, change)} />}
-    <Alert>{failure}</Alert>
+    {card && data && <CardDetail card={card} data={data} busy={busy} canReview={canReview}
+      note={target.note} edit={note => select({ ...target, note })}
+      assigned={target.assigned} assign={assigned => select({ ...target, assigned })}
+      move={change => move(card, change)} />}
+    {sheet && <Alert>{failure}</Alert>}
     <Alert>{detail.error}</Alert>
     {taskId && (detail.data?.task.id === taskId ?
       <TaskDetail key={taskId} data={detail.data} logs={logs} openApprovals={openApprovals} card={card} /> :
       !detail.error && <small>正在读取任务…</small>)}
-    {!taskId && !card && <small>选择任务查看详情</small>}
   </div>
   const quick = <QuickRun client={client} roles={roles} secondary={!!data} created={task => {
     resetFilters()
@@ -353,85 +376,87 @@ export function Tasks({ client, logs, initial = '', roles, revision = 0, openApp
     select({ task, card: '' })
     reload()
   }} />
-  const searchBox = <Input aria-label="检索任务" type="search" className={data ? 'pl-8 max-lg:h-11 max-lg:text-base' : undefined}
+  const searchBox = <Input aria-label="检索任务" type="search" className="pl-8 max-lg:text-base"
     placeholder={data ? '搜索任务、项目或 Bot…' : '搜索标题、ID 或阶段…'}
     value={query} onChange={event => search(event.target.value)} />
   if (!board.data && !board.error) return <p role="status" className="p-6 muted">正在加载任务…</p>
   return (
     <div className="task-board">
-      {data && <div className="board-toolbar">
-        <div className="board-switch" role="group" aria-label="任务视图">
-          <button aria-pressed={columns} onClick={() => { setListMode(false); filter('') }}><Columns3 />看板</button>
-          <button aria-pressed={listMode} onClick={() => setListMode(true)}><List />列表</button>
-        </div>
-        <div className="board-project">
+      <div className="wb-toolbar board-toolbar">
+        {data ? <div className="board-project">
           <Folder />
           <select aria-label="筛选项目" value={project} title={project} onChange={event => setProject(event.target.value)}>
             <option value="">全部项目</option>
             {[...projects].sort().map(path => <option key={path} value={path}>{folder(path)} · {path}</option>)}
           </select>
-        </div>
+        </div> : <h2>小队任务</h2>}
         <div className="board-search"><Search />{searchBox}</div>
-        <div className="board-actions max-sm:[&>button]:px-2 max-sm:[&>button]:gap-1">
-          <BotManager client={client} data={data} changed={reload} />
+        {data && <div className="board-switch" role="group" aria-label="任务视图">
+          <button aria-pressed={columns} onClick={() => { setListMode(false); filter('') }}><Columns3 />看板</button>
+          <button aria-pressed={listMode} onClick={() => setListMode(true)}><List />列表</button>
+        </div>}
+        <div className="board-actions">
+          {data && <BotManager client={client} data={data} changed={reload} />}
           {quick}
-          <NewCard client={client} data={data} project={project} created={item => {
+          {data && <NewCard client={client} data={data} project={project} created={item => {
             resetFilters()
             update(item)
             choose(item)
             reload()
-          }} />
+          }} />}
         </div>
-      </div>}
+      </div>
       {board.httpStatus !== 404 && <Alert>{board.error}</Alert>}
       <Alert>{list.error}</Alert>
-      {!sheet && columns && <Alert>{failure}</Alert>}
-      {columns ? <>
-        {list.data && !all.length && !query && !project && <p className="px-5 pt-3 text-muted-foreground">
-          新建卡片并移入「待办」，绑定项目的 Bot 将自动领取。
-        </p>}
-        {!matches.length && (query || project) && <div className="row px-5">
-          暂无匹配任务 <Button variant="ghost" onClick={resetFilters}>重置筛选</Button>
-        </div>}
-        <BoardColumns rows={matches} selected={selected} choose={choose} move={move} busy={busy}
-          logs={logs} openApprovals={openApprovals} />
-      </> : <div className="split">
-        <section className="queue">
-          {!data && <>
-            <div className="row"><h2>小队任务</h2>{quick}</div>
-            {searchBox}
-          </>}
-          <div className="filters">
-            <button aria-pressed={!status} onClick={() => filter('')}>全部 {counts.length}</button>
-            {filters.map(([key, name]) => (
-              <button key={key} aria-pressed={key === status} onClick={() => filter(key)}>
-                {name} {counts.filter(({ item }) => item.status === key).length}
-              </button>
-            ))}
+      {!sheet && <Alert>{failure}</Alert>}
+      <div className="flex min-h-0 flex-1">
+        <div className="wb-pane">
+          {columns ? <>
+            {list.data && !all.length && !query && !project && <p className="px-5 pt-3 text-muted-foreground">
+              新建卡片并移入「待办」，绑定项目的 Bot 将自动领取。
+            </p>}
+            {!matches.length && (query || project) && <div className="row px-5">
+              暂无匹配任务 <Button variant="ghost" onClick={resetFilters}>重置筛选</Button>
+            </div>}
+            <BoardColumns rows={matches} {...actions} />
+          </> : <section className="board-list">
+            <div className="filters">
+              <button aria-pressed={!status} onClick={() => filter('')}>全部 {counts.length}</button>
+              {filters.map(([key, name]) => (
+                <button key={key} aria-pressed={key === status} onClick={() => filter(key)}>
+                  {name} {counts.filter(({ item }) => item.status === key).length}
+                </button>
+              ))}
+            </div>
+            {rows.map(row => data ?
+              <BoardEntry key={row.item.id} row={row} {...actions} /> :
+              <button key={row.item.id} id={'board-item-' + row.item.id} className="item"
+                aria-pressed={taskId === row.item.id} onClick={() => choose(row.item)}>
+                <b>{row.item.title}</b>
+                <span>
+                  <Badge tone={row.item.status}>{label(row.item.status)}</Badge>
+                  {row.task?.current_stage !== row.item.status && <code className="ml-2">{row.task?.current_stage}</code>}
+                </span>
+              </button>)}
+            {list.data && !all.length && <p className="wb-empty">暂无任务，点击「发起任务」创建。</p>}
+            {!!all.length && !rows.length && <p className="wb-empty">暂无匹配任务 <Button variant="ghost" onClick={resetFilters}>重置筛选</Button></p>}
+            {!list.data && !list.error && <small>正在加载任务…</small>}
+          </section>}
+        </div>
+        {docked && itemId && <section className="wb-inspector board-inspector" aria-label={title} key={itemId}>
+          <div className="wb-toolbar justify-between">
+            <h2 className="text-sm">{title}</h2>
+            <Button variant="ghost" size="icon" aria-label="关闭" onClick={closeDetail}><X /></Button>
           </div>
-          {rows.map(row => data ?
-            <BoardEntry key={row.item.id} row={row} selected={selected} choose={choose}
-              logs={logs} openApprovals={openApprovals} move={move} busy={busy} /> :
-            <button key={row.item.id} id={'board-item-' + row.item.id} className="item"
-              aria-pressed={taskId === row.item.id} onClick={() => choose(row.item)}>
-              <b>{row.item.title}</b>
-              <span>
-                <Badge tone={row.item.status}>{label(row.item.status)}</Badge>
-                {row.task?.current_stage !== row.item.status && <code className="ml-2">{row.task?.current_stage}</code>}
-              </span>
-            </button>)}
-          {list.data && !all.length && <p>暂无任务，点击「发起任务」创建。</p>}
-          {!!all.length && !rows.length && <p>暂无匹配任务 <button onClick={resetFilters}>重置筛选</button></p>}
-          {!list.data && !list.error && <small>正在加载任务…</small>}
-        </section>
-        <section className="detail desktop">{!sheet && content}</section>
-      </div>}
-      <Sheet open={sheet} onOpenChange={open => { if (!open) { select({ task: '', card: '' }); fail('') } }}>
-        {sheet && <SheetContent className="board-drawer lg:max-w-xl" onCloseAutoFocus={event => {
+          {content}
+        </section>}
+      </div>
+      <Sheet open={sheet} onOpenChange={open => { if (!open) closeDetail() }}>
+        {sheet && <SheetContent className="sm:max-w-md" onCloseAutoFocus={event => {
           event.preventDefault()
-          document.getElementById('board-item-' + (card?.id ?? taskId))?.focus()
+          document.getElementById('board-item-' + itemId)?.focus()
         }}>
-          <SheetTitle>{card ? '卡片详情' : '任务详情'}</SheetTitle>
+          <SheetTitle>{title}</SheetTitle>
           {content}
         </SheetContent>}
       </Sheet>

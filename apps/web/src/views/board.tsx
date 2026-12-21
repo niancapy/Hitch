@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { BoardCard, BoardData, BoardStatus, Bot, Task } from '@hitch/shared'
-import { Archive, Activity, Bot as BotIcon, CheckCircle2, Circle, CircleAlert, CircleDashed, CircleDot, ExternalLink, Folder, RotateCcw, ShieldCheck } from 'lucide-react'
+import { Archive, Activity, Bot as BotIcon, CheckCircle2, ExternalLink, Folder, RotateCcw, ShieldCheck } from 'lucide-react'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Textarea } from '../components/ui/textarea'
@@ -13,12 +13,12 @@ export const boardLabels: Record<BoardStatus, string> = {
   reviewing: '主 Agent 审核中', changes_requested: '已退回', blocked: '已阻塞', done: '已验收',
 }
 const lanes = [
-  { id: 'backlog', name: '待排期', icon: Archive },
-  { id: 'todo', name: '待办', icon: Circle },
-  { id: 'in_progress', name: '施工中', icon: CircleDot },
-  { id: 'in_review', name: '待审核', icon: CircleDashed },
-  { id: 'blocked', name: '需处理', icon: CircleAlert },
-  { id: 'done', name: '已完成', icon: CheckCircle2 },
+  { id: 'backlog', name: '待排期', tone: 'text-subtle-foreground' },
+  { id: 'todo', name: '待办', tone: 'text-muted-foreground' },
+  { id: 'in_progress', name: '施工中', tone: 'text-running' },
+  { id: 'in_review', name: '待审核', tone: 'text-review' },
+  { id: 'blocked', name: '需处理', tone: 'text-warning' },
+  { id: 'done', name: '已完成', tone: 'text-done' },
 ] as const
 type Lane = typeof lanes[number]['id']
 const taskLanes: Record<Task['status'], Lane> = {
@@ -32,6 +32,7 @@ type Row = {
   task?: Task
   bot?: Bot
   notice?: string
+  reason?: string
 }
 function candidates(bots: Bot[], project: string) {
   return bots.filter(bot => bot.enabled && bot.projects.includes(project))
@@ -48,15 +49,16 @@ export function boardRows(tasks: Task[], data?: BoardData): Row[] {
     const status = card.status
     let lane: Lane = status === 'reviewing' ? 'in_review' : status === 'changes_requested' ? 'blocked' : status
     let notice
+    let reason = status === 'blocked' || status === 'changes_requested' ? card.note : undefined
     if (status === 'todo' || status === 'backlog') {
       const available = candidates(bots, card.repo_path)
-      if (card.bot_id && !available.some(candidate => candidate.id === card.bot_id)) notice = '指定 Bot 已停用或解绑'
-      else if (!available.length) notice = '等待绑定可用 Bot'
+      if (card.bot_id && !available.some(candidate => candidate.id === card.bot_id)) reason = '指定 Bot 已停用或解绑'
+      else if (!available.length) reason = '等待绑定可用 Bot'
     } else if (status === 'in_progress' && task?.status === 'awaiting_approval') {
       lane = 'blocked'
       notice = '待审批'
     } else if (status === 'blocked' && task?.status === 'failed') notice = '施工失败'
-    rows.push({ item: card, lane, task, bot, notice })
+    rows.push({ item: card, lane, task, bot, notice, reason })
   }
   for (const task of remaining.values()) rows.push({ item: task, lane: taskLanes[task.status], task })
   return data ? rows.sort((a, b) => b.item.updated_at - a.item.updated_at) : rows
@@ -71,6 +73,11 @@ function canSchedule(status: BoardStatus, lane: Lane) {
 type RowProps = {
   selected?: BoardCard | Task
   choose: (item: BoardCard | Task) => void
+  busy: boolean
+  canReview: boolean
+  move: (card: BoardCard, change: Move) => void
+  logs: (id: string) => void
+  openApprovals?: (id: string) => void
 }
 
 export type ContextAction = {
@@ -118,28 +125,22 @@ export function ContextMenu({ children, actions }: { children: ReactNode; action
   </>
 }
 
-export function BoardEntry({ row, choose, selected, drag, logs, openApprovals, move, busy }: RowProps & {
+export function BoardEntry({ row, choose, selected, drag, logs, openApprovals, move, busy, canReview }: RowProps & {
   row: Row
   drag?: (card?: BoardCard) => void
-  logs?: (id: string) => void
-  openApprovals?: (id: string) => void
-  move?: (card: BoardCard, change: Move) => void
-  busy?: boolean
 }) {
-  const { item, bot, notice } = row
+  const { item, bot, notice, reason, task } = row
   const card = 'task_id' in item ? item : undefined
-  const draggable = !!(drag && card && (canSchedule(card.status, 'todo') || canSchedule(card.status, 'backlog')))
-  const owner = card ? bot?.name ?? (card.bot_id ? 'Bot 不可用' : '自动匹配') : row.task?.assigned_role_id
+  const draggable = !!(!busy && drag && card && (canSchedule(card.status, 'todo') || canSchedule(card.status, 'backlog')))
+  const owner = card ? bot?.name ?? (card.bot_id ? 'Bot 不可用' : '自动匹配') : task?.assigned_role_id
   const project = item.repo_path
-  const showStatus = !drag || !card || card.status !== row.lane || row.lane === 'blocked' || row.lane === 'done'
-  const tone = row.lane === 'done' ? 'completed' : row.lane
   const actions: ContextAction[] = [
     { label: '打开详情', icon: <ExternalLink />, onSelect: () => choose(item) },
   ]
-  if (row.task?.id && logs) actions.push({ label: '查看日志', icon: <Activity />, onSelect: () => logs(row.task!.id) })
-  if (row.task?.status === 'awaiting_approval' && openApprovals)
-    actions.push({ label: '打开审批', icon: <ShieldCheck />, onSelect: () => openApprovals(row.task!.id) })
-  if (card && move) {
+  if (task) actions.push({ label: '查看日志', icon: <Activity />, onSelect: () => logs(task.id) })
+  if (task?.status === 'awaiting_approval' && openApprovals)
+    actions.push({ label: '打开审批', icon: <ShieldCheck />, onSelect: () => openApprovals(task.id) })
+  if (card) {
     if (canSchedule(card.status, 'todo')) actions.push({
       label: card.status === 'blocked' ? '重试' : card.status === 'changes_requested' ? '重新排期' : '开始施工',
       icon: <RotateCcw />, disabled: busy, onSelect: () => move(card, { action: 'todo', bot_id: card.bot_id }),
@@ -148,11 +149,12 @@ export function BoardEntry({ row, choose, selected, drag, logs, openApprovals, m
       label: '移回待排期', icon: <Archive />, disabled: busy, onSelect: () => move(card, { action: 'backlog' }),
     })
     if (card.status === 'in_review') {
-      actions.push({ label: '主 Agent 审核', icon: <Activity />, disabled: busy, onSelect: () => move(card, { action: 'review' }) })
+      actions.push({ label: '主 Agent 审核', icon: <Activity />, disabled: !canReview, onSelect: () => move(card, { action: 'review' }) })
       actions.push({ label: '人工通过', icon: <CheckCircle2 />, disabled: busy, onSelect: () => move(card, { action: 'approve' }) })
     }
   }
-  return <ContextMenu actions={actions}><button type="button" id={'board-item-' + item.id} className="board-entry"
+  return <ContextMenu actions={actions}><button type="button" id={'board-item-' + item.id}
+    className={drag ? 'board-entry' : 'board-entry wb-list-row'}
     aria-pressed={selected === item} onClick={() => choose(item)}
     draggable={draggable} onDragStart={event => {
       if (!draggable || !card) return
@@ -160,33 +162,26 @@ export function BoardEntry({ row, choose, selected, drag, logs, openApprovals, m
       event.dataTransfer.effectAllowed = 'move'
       drag?.(card)
     }} onDragEnd={() => drag?.()}>
-    <span className="board-meta">
-      {project && <span title={project}><Folder />{folder(project)}</span>}
-      {!card && <span>普通任务</span>}
+    <span className="board-meta board-path" title={project ?? undefined}>
+      {project && <><Folder /><span className="truncate">{folder(project)}</span></>}
+      {!card && <span className="shrink-0">普通任务</span>}
     </span>
-    <b>{item.title}</b>
-    {(item.status === 'blocked' || item.status === 'changes_requested') && card?.note && <small>{card.note}</small>}
-    <span className="board-meta">
-      {owner && <span title={owner}><BotIcon />{owner}</span>}
-      {notice && <Badge tone="blocked">{notice}</Badge>}
-      {showStatus && (!notice || !drag) && <Badge tone={card ? tone : item.status}>
-        {card ? boardLabels[card.status] : label(item.status)}
-      </Badge>}
-      {!card && row.task?.current_stage !== item.status && <code>{row.task?.current_stage}</code>}
+    <span className="board-summary">
+      <b>{item.title}</b>
+      {reason && <small title={reason}>{reason}</small>}
+      {!card && task?.current_stage !== item.status && <code>{task?.current_stage}</code>}
     </span>
+    <Badge tone={notice ? 'blocked' : item.status}>
+      {notice ?? (card ? boardLabels[card.status] : label(item.status))}
+    </Badge>
+    {owner && <span className="board-meta board-owner" title={owner}><BotIcon /><span className="truncate">{owner}</span></span>}
   </button></ContextMenu>
 }
 
-export function BoardColumns({ rows, move, busy, ...props }: RowProps & {
-  rows: Row[]
-  busy: boolean
-  move: (card: BoardCard, change: Move) => void
-  logs?: (id: string) => void
-  openApprovals?: (id: string) => void
-}) {
+export function BoardColumns({ rows, move, busy, ...props }: RowProps & { rows: Row[] }) {
   const [dragged, drag] = useState<BoardCard>()
   return <div className="board-columns">
-    {lanes.map(({ id, name, icon: Icon }) => {
+    {lanes.map(({ id, name, tone }) => {
       const items = rows.filter(row => row.lane === id)
       const allowed = !busy && dragged && canSchedule(dragged.status, id)
       return <section key={id} className="board-lane" aria-label={name} data-lane={id} data-drop={!!allowed}
@@ -200,23 +195,26 @@ export function BoardColumns({ rows, move, busy, ...props }: RowProps & {
           if (allowed && dragged && (id === 'backlog' || id === 'todo')) move(dragged, { action: id })
           drag(undefined)
         }}>
-        <h2><Icon />{name}<small>{items.length}</small></h2>
+        <h2><span className={'size-2 rounded-full bg-current ' + tone} />{name}<small>{items.length}</small></h2>
+        {allowed && <small className="board-empty">松开以移入</small>}
         {items.map(row => <BoardEntry {...props} key={row.item.id} row={row} drag={drag} move={move} busy={busy} />)}
-        {!items.length && allowed && <small className="board-empty">松开以移入</small>}
       </section>
     })}
   </div>
 }
 
-export function CardDetail({ card, data, busy, move }: {
+export function CardDetail({ card, data, busy, canReview, move, assigned, assign, note, edit }: {
   card: BoardCard
   data: BoardData
   busy: boolean
+  canReview: boolean
   move: (change: Move) => void
+  assigned?: string
+  assign: (id: string) => void
+  note?: string
+  edit: (note?: string) => void
 }) {
-  const [assigned, assign] = useState<string>()
-  const [rejecting, reject] = useState(false)
-  const [note, edit] = useState('')
+  const rejecting = note !== undefined
   const bots = candidates(data.bots, card.repo_path)
   const bot = data.bots.find(bot => bot.id === card.bot_id)
   const selection = assigned ?? card.bot_id ?? ''
@@ -225,9 +223,9 @@ export function CardDetail({ card, data, busy, move }: {
   return <div className="stack board-card-detail">
     <Badge tone={card.status === 'done' ? 'completed' : card.status}>{boardLabels[card.status]}</Badge>
     <h2>{card.title}</h2>
-    <div className="row wrap"><Folder />{card.repo_path}</div>
+    <div className="row text-xs text-muted-foreground"><Folder /><span>{card.repo_path}</span></div>
     <p className="whitespace-pre-wrap">{card.goal_md}</p>
-    {card.note && <p className="whitespace-pre-wrap rounded-md bg-muted p-3">{card.note}</p>}
+    {card.note && <p className="whitespace-pre-wrap rounded-md bg-muted p-3 text-[13px]">{card.note}</p>}
     {schedule ? <label>分配 Bot
       <select value={selection} disabled={busy} onChange={event => assign(event.target.value)}>
         {unavailable && <option disabled value={selection}>原 Bot 已停用或解绑，请重新选择</option>}
@@ -244,9 +242,9 @@ export function CardDetail({ card, data, busy, move }: {
       {canSchedule(card.status, 'backlog') &&
         <Button variant="outline" disabled={busy} onClick={() => move({ action: 'backlog' })}>移回待排期</Button>}
       {card.status === 'in_review' && !rejecting && <>
-        <Button disabled={busy || !data.review_available} onClick={() => move({ action: 'review' })}>主 Agent 审核</Button>
+        <Button disabled={!canReview} onClick={() => move({ action: 'review' })}>主 Agent 审核</Button>
         <Button variant="outline" disabled={busy} onClick={() => move({ action: 'approve' })}>人工通过</Button>
-        <Button variant="outline" disabled={busy} onClick={() => reject(true)}>退回修改</Button>
+        <Button variant="outline" disabled={busy} onClick={() => edit('')}>退回修改</Button>
         {!data.review_available && <small>主 Agent 暂不可用，可人工验收或退回。</small>}
       </>}
     </div>}
@@ -254,7 +252,7 @@ export function CardDetail({ card, data, busy, move }: {
       <label>退回原因<Textarea autoFocus value={note} onChange={event => edit(event.target.value)} /></label>
       <div className="row">
         <Button variant="destructive" disabled={busy || !note.trim()} onClick={() => move({ action: 'reject', note: note.trim() })}>确认退回</Button>
-        <Button variant="outline" disabled={busy} onClick={() => reject(false)}>取消</Button>
+        <Button variant="outline" disabled={busy} onClick={() => edit()}>取消</Button>
       </div>
     </>}
   </div>
