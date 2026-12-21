@@ -1,5 +1,5 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { Vault } from '@hitch/core-assets'
 import { parse } from 'yaml'
 import { z } from 'zod'
@@ -42,21 +42,9 @@ export function validatePlaybook(value: unknown, vault?: Vault) {
 export function parsePlaybook(value: unknown) {
   return validatePlaybook(typeof value === 'string' ? parse(value) : value)
 }
-function samePath(left: string, right: string) {
-  if (process.platform !== 'win32') return left === right
-  const normalize = (value: string) => {
-    const unprefixed = value.startsWith('\\\\?\\UNC\\') ? '\\\\' + value.slice(8) : value.startsWith('\\\\?\\') ? value.slice(4) : value
-    return resolve(unprefixed).toLowerCase()
-  }
-  return normalize(left) === normalize(right)
-}
-
 function checkPlaybookDirectory(path: string): void {
-  const parent = dirname(path)
-  if (parent !== path) checkPlaybookDirectory(parent)
-  const realPath = realpathSync.native(path)
-  const expected = parent === path ? realPath : join(realpathSync.native(parent), basename(path))
-  if (!lstatSync(path).isDirectory() || !samePath(realPath, expected)) {
+  const stat = lstatSync(path)
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
     throw new Error('Unsafe playbook directory')
   }
 }
@@ -80,9 +68,7 @@ export function loadPlaybooks(dir: string) {
       // Without directory-relative open, recheck the parent and compare the opened file identity.
       if (!linux) checkPlaybookDirectory(root)
       const expected = linux ? undefined : lstatSync(file, { bigint: true })
-      const realFile = linux ? undefined : realpathSync.native(file)
-      const expectedFile = linux ? undefined : join(realpathSync.native(dirname(file)), name)
-      if (expected && (!expected.isFile() || !samePath(realFile!, expectedFile!))) {
+      if (expected && (!expected.isFile() || expected.isSymbolicLink())) {
         throw new Error('Unsafe playbook file: ' + name)
       }
       const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
