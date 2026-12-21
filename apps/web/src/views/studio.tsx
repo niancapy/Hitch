@@ -53,7 +53,7 @@ function Blocks({ updates, interrupted }: { updates: Block[]; interrupted?: bool
 
 function Message({ text }: { text: string }) {
   const [notice, setNotice] = useState<{ index: number; text: string }>()
-  return text.split(/```([^\n`]*\n[\s\S]*?)```/g).map((part, index) => {
+  return text.split(/(?:\r?\n){0,2}```([^\n`]*\n[\s\S]*?)```(?:\r?\n){0,2}/g).map((part, index) => {
     if (index % 2 === 0) return part && <p key={index}>{part}</p>
     const code = part.slice(part.indexOf('\n') + 1)
     return <div key={index} className="studio-code"><div className="row">

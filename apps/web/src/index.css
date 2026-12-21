@@ -220,7 +220,7 @@
     flex: none;
     flex-wrap: wrap;
     min-height: var(--header-height);
-    padding: 6px 12px;
+    padding: 4px 12px;
     border-bottom: 1px solid var(--line);
   }
   .wb-pane, .wb-inspector {
@@ -737,7 +737,12 @@
   padding: 0;
   background: var(--sidebar);
 }
-.drawer > button[aria-label='关闭'] { width: 44px; top: 0; right: 0; }
+:is(.drawer, .studio-inspector) > button[aria-label='关闭'] {
+  width: var(--header-height);
+  height: var(--header-height);
+  top: 0;
+  right: 0;
+}
 .drawer .search { padding-right: 44px; }
 .drawer .history-slot { border: none; }
 .drawer ~ .context-menu { z-index: 60; pointer-events: auto; }

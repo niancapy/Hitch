@@ -26,7 +26,7 @@ function workspace() {
   }
 }
 
-function mockSessions(prompt = Promise.resolve(Response.json({}))) {
+function mockSessions(prompt = Promise.resolve(Response.json({})), messages: { id: string; role: string; content_md: string }[] = []) {
   const rows = ['one', 'two'].map(id => ({ id, title: 'Session ' + id, attention_state: 'idle', cwd: '/' + id, role_id: 'main' }))
   vi.stubGlobal('fetch', async (url: URL) => {
     const path = url.pathname
@@ -35,9 +35,18 @@ function mockSessions(prompt = Promise.resolve(Response.json({}))) {
     if (path.endsWith('/approvals')) return Response.json([])
     if (path.endsWith('/prompt')) return prompt
     const session = rows.find(row => path.endsWith(row.id))
-    return session ? Response.json({ session, messages: [], queuedPrompts: [] }) : new Response('Unknown session', { status: 404 })
+    return session ? Response.json({ session, messages, queuedPrompts: [] }) : new Response('Unknown session', { status: 404 })
   })
 }
+
+it('uses the code block margin for paragraph spacing and preserves code indentation', async () => {
+  mockSessions(undefined, [{ id: 'm', role: 'assistant', content_md: '示例\n\n```ts\n  run()\n```\r\n\r\n说明' }])
+  render(<Studio {...workspace()} visible />)
+  fireEvent.click(await screen.findByText('Session one'))
+  expect((await screen.findByText('示例')).textContent).toBe('示例')
+  expect(screen.getByText('run()').textContent).toBe('  run()\n')
+  expect(screen.getByText('说明').textContent).toBe('说明')
+})
 
 it('accepts native folders only for the local daemon and keeps the current draft when adding a project is cancelled', async () => {
   mockSessions()

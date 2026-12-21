@@ -92,16 +92,13 @@
   padding: 0;
   background: var(--sidebar);
 }
-.studio-inspector .wb-toolbar { margin: 0; min-height: var(--header-height); padding-block: 4px; font-size: 14px; }
+.studio-inspector .wb-toolbar { margin: 0; font-size: 14px; }
 .studio-inspector h2 { font-size: 14px; }
 .studio-context { padding: 12px; gap: 8px; overflow-wrap: anywhere; font-size: 13px; }
 .studio-context > * { flex-shrink: 0; }
 .studio-context > h3 { padding-top: 12px; margin-top: 4px; border-top: 1px solid var(--line); font-size: 13px; }
 .studio-context .row { flex-wrap: wrap; }
 .studio-context .wb-list-row small { margin-left: auto; flex-shrink: 0; }
-.studio-context dl { grid-template-columns: 1fr; gap: 6px; }
-.studio-context dl > div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; }
-.studio-context [role='tablist'] { max-width: 100%; overflow-x: auto; }
 
 .workspace:has(> .studio-quick) { margin-bottom: calc(42px + env(safe-area-inset-bottom)); }
 .studio-quick {
