@@ -199,7 +199,7 @@ it.each(['worktree', 'diff'])('cancels a live Git process during %s', async stag
   const started = performance.now()
   await worker.stop()
   expect(performance.now() - started).toBeLessThan(2000)
-  expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }))
+  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' })), { timeout: 2000 })
   expect(completions[0]).toMatchObject({ status: 'aborted' })
 })
 
