@@ -21,7 +21,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const text = params.prompt[0].text
   const chunk = value => send({ method: 'session/update', params: { sessionId, update: {
     sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } } } })
-  if (text.endsWith('wait')) { chunk('partial'); continue }
+  // End outside the token alphabet so the streaming redactor can publish the entire stalled chunk.
+  if (text.endsWith('wait')) { chunk('partial.'); continue }
   if (text.endsWith('echo-bearer')) {
     const value = server.headers[0].value
     chunk(value.slice(0, 14)); chunk(value.slice(14))
