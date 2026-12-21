@@ -63,7 +63,7 @@ it('routes hitch update --check without starting the daemon', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hitch-update-test-'))
   cleanup.push(root)
   vi.stubEnv('HITCH_VERSION', '0.3.0')
-  const releaseAsset = asset('Hitch-CLI-Setup-win-x64.exe')
+  const releaseAsset = asset(process.platform === 'linux' ? 'Hitch-CLI-linux-x64.tar.gz' : 'Hitch-CLI-Setup-win-x64.exe')
   const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(releaseResponse('v0.3.1', releaseAsset))
   const output = new PassThrough()
   const write = vi.spyOn(output, 'write')

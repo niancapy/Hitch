@@ -1,7 +1,7 @@
 import { ArtifactKindSchema, ArtifactSchema, generateId, type ArtifactKind } from '@hitch/shared'
 import type Database from 'better-sqlite3'
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { byId, insert } from './rows.js'
 
@@ -51,11 +51,13 @@ function openMirrorDir(worktreePath: string): number {
 // operation on non-Linux platforms; a concurrent parent swap can still race it.
 function portableMirror(worktree: string) {
   const root = resolve(worktree)
+  const realRoot = realpathSync.native(root)
   const unsafe = 'Artifact mirror directory must stay inside the worktree'
   function checkDirectory(path: string) {
-    const parent = dirname(path)
-    if (parent !== path) checkDirectory(parent)
-    if (!lstatSync(path).isDirectory() || relative(path, realpathSync.native(path)) !== '') throw new Error(unsafe)
+    const realPath = realpathSync.native(path)
+    const fromRoot = relative(realRoot, realPath)
+    if (!lstatSync(path).isDirectory() || fromRoot === '..' || fromRoot.startsWith('..' + sep) || isAbsolute(fromRoot))
+      throw new Error(unsafe)
   }
   let dir = root
   for (const part of ['.hitch', 'artifacts']) {
