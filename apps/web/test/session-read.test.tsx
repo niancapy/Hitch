@@ -80,6 +80,22 @@ it('keeps a failed detail unread until retry succeeds and the page is visible', 
   await waitFor(() => expect(reads).toEqual(['Alpha']))
 })
 
+it.each(['updated_at', 'unread_count'] as const)('does not mark a visible session read with mismatched %s', async field => {
+  const { props, rows, reads, detail } = workspace()
+  const stale = { ...rows[0]!, [field]: 0 }
+  detail.mockImplementationOnce(async () => Response.json({
+    session: stale, queuedPrompts: [], messages: [{ id: 'old', role: 'assistant', content_md: '旧回复' }],
+  }))
+  const view = render(<Studio {...props} />)
+  fireEvent.click(await screen.findByText('Alpha'))
+  await screen.findByText('旧回复')
+  fireEvent(document, new Event('visibilitychange'))
+  expect(reads).toEqual([])
+  expect(within(props.rail).getByText('Alpha').closest('button')?.textContent).toContain('1')
+  view.rerender(<Studio {...props} workspaceRevision={1} />)
+  await waitFor(() => expect(reads).toEqual(['Alpha']))
+})
+
 it('keeps old messages on refresh failure without acknowledging the new reply', async () => {
   const { props, rows, reads, detail } = workspace()
   const session = rows[0]!

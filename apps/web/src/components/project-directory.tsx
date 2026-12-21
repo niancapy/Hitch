@@ -25,10 +25,10 @@ export function ProjectDirectory({ client, directory = '', list, placeholder }: 
     desktop.addEventListener('message', picked)
     return () => desktop.removeEventListener('message', picked)
   }, [desktop])
-  return <div className="flex items-end gap-2">
-    <label className="min-w-0 flex-1">项目目录
-      <Input ref={input} name="cwd" list={list} defaultValue={directory} placeholder={hint} />
+  return <div className="flex items-end gap-1.5">
+    <label className="min-w-0 flex-1 gap-1 text-[13px]">项目目录
+      <Input ref={input} name="cwd" list={list} defaultValue={directory} placeholder={hint} className="font-normal max-lg:text-base" />
     </label>
-    {desktop && <Button variant="outline" onClick={() => desktop.postMessage('pickFolder')}><Folder />浏览</Button>}
+    {desktop && <Button variant="outline" size="sm" className="h-8" onClick={() => desktop.postMessage('pickFolder')}><Folder />浏览</Button>}
   </div>
 }

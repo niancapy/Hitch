@@ -6,7 +6,7 @@ import { Button } from '../components/ui/button'
 import { Textarea } from '../components/ui/textarea'
 import { Alert } from '../components/ui/alert'
 
-const userMessage = 'bg-muted/60 rounded-xl px-4 py-2.5'
+const userMessage = 'bg-muted/60 ml-auto my-2 w-fit max-w-[86%] rounded-md px-3 py-2'
 type Message = { role: string; text: string; time: number; errorMessage?: string }
 export function Chat({ client }: { client: Client }) {
   const [draft, setDraft] = useState(''),
@@ -42,15 +42,14 @@ export function Chat({ client }: { client: Client }) {
     }
   }
   return (
-    <section className="chat">
-      <div className="transcript" aria-live="polite">
+    <section className="chat max-w-[860px]">
+      <div className="transcript text-sm [&_p]:max-w-[72ch]" aria-live="polite">
         {!messages.length && !busy && (
-          <div className="welcome">
-            <img src="/icon.svg" width="44" alt="" />
-            <h1>今天想处理什么？</h1>
-            <div className="suggestions">
+          <div className="wb-empty min-h-full">
+            <h1 className="text-base text-foreground">今天想处理什么？</h1>
+            <div className="row wrap mt-2 justify-center">
               {['整理今天的任务', '查看待审批事项', '总结最近的运行'].map((s) => (
-                <Button key={s} variant="outline" onClick={() => setDraft(s)}>
+                <Button key={s} size="sm" variant="outline" onClick={() => setDraft(s)}>
                   {s}
                   <ArrowUpRight />
                 </Button>
@@ -78,7 +77,7 @@ export function Chat({ client }: { client: Client }) {
         )}
         <div ref={end} />
       </div>
-      <div className="composer">
+      <div className="composer shrink-0 p-2">
         <Alert>
           {error && (
             <>
@@ -88,6 +87,7 @@ export function Chat({ client }: { client: Client }) {
         </Alert>
         <Textarea
           borderless
+          className="block min-h-10 max-lg:text-base"
           aria-label="消息"
           placeholder="给 Hitch 发消息…"
           readOnly={busy}
@@ -105,8 +105,8 @@ export function Chat({ client }: { client: Client }) {
             }
           }}
         />
-        <div className="row">
-          <small>Enter 发送 · Shift+Enter 换行</small>
+        <div className="row text-muted-foreground">
+          <small className="desktop">Enter 发送 · Shift+Enter 换行</small>
           <Button
             variant="ghost"
             size="icon"
