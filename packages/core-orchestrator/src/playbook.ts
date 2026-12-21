@@ -43,7 +43,7 @@ export function parsePlaybook(value: unknown) {
   return validatePlaybook(typeof value === 'string' ? parse(value) : value)
 }
 function samePath(left: string, right: string) {
-  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
+  return process.platform === 'win32' ? resolve(left).toLowerCase() === resolve(right).toLowerCase() : left === right
 }
 
 function checkPlaybookDirectory(path: string): void {
