@@ -49,27 +49,30 @@ internal sealed class Workspace : Form
         public Snapshot? Saved { get; set; }
     }
 
-    private readonly Panel shell = new() { Dock = DockStyle.Fill, BackColor = Color.FromArgb(248, 249, 251) };
-    private readonly Panel rail = new() { Dock = DockStyle.Left, Width = 216, BackColor = Color.FromArgb(242, 244, 247) };
-    private readonly Panel workspace = new() { Dock = DockStyle.Fill, BackColor = Color.FromArgb(248, 249, 251) };
-    private readonly Panel content = new() { Dock = DockStyle.Fill, Padding = new Padding(12, 0, 12, 12) };
-    private readonly Label status = new() {
-        Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Text = "正在连接 Hitch…",
-        BackColor = Color.White, ForeColor = Color.FromArgb(70, 78, 88)
+    private DesktopTheme theme = DesktopTheme.FromWindows();
+    private readonly Panel bar = new() {
+        Dock = DockStyle.Top, Height = 30, Padding = new Padding(8, 0, 6, 1), AccessibleName = "工作台连接"
     };
-    private readonly ToolStripLabel destination = new();
-    private readonly ToolStripButton local = new("连接本机");
-    private readonly ToolStripButton retry = new("重新连接") { Enabled = false };
-    private readonly ToolStripButton back = new("←") { ToolTipText = "后退", Enabled = false };
-    private readonly ToolStripButton forward = new("→") { ToolTipText = "前进", Enabled = false };
-    private readonly ToolStripButton refresh = new("↻") { ToolTipText = "刷新", Enabled = false };
-    private readonly Button[] navigationButtons;
+    private readonly Label dot = new() {
+        Dock = DockStyle.Left, Width = 20, Text = "●", TextAlign = ContentAlignment.MiddleCenter
+    };
+    private readonly Label destination = new() {
+        Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, Text = "本机"
+    };
+    private readonly Button local = DesktopTheme.FlatButton("本机");
+    private readonly Panel content = new() { Dock = DockStyle.Fill };
+    private readonly TableLayoutPanel state = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+    private readonly Label status = new() {
+        Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, UseMnemonic = false, Padding = new Padding(20)
+    };
+    private readonly FlowLayoutPanel recovery = new() {
+        Anchor = AnchorStyles.Top, AutoSize = true, WrapContents = false, Visible = false
+    };
     private RemoteSession? current;
     private SshTarget? lastSsh;
     private CancellationTokenSource? stop;
     private Task session = Task.CompletedTask;
     private bool closing;
-    private CoreWebView2? activeWeb;
 
     [STAThread]
     private static void Main(string[] args)
@@ -90,36 +93,54 @@ internal sealed class Workspace : Form
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(680, 480);
         Size = new Size(1320, 880);
-        BackColor = Color.FromArgb(248, 249, 251);
-        KeyPreview = true;
-        var bar = new ToolStrip {
-            Dock = DockStyle.Top, GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(8, 5, 8, 5),
-            BackColor = Color.White, Renderer = new ToolStripProfessionalRenderer(),
-            AccessibleName = "工作台连接"
-        };
-        var ssh = new ToolStripButton("连接 SSH…");
-        ssh.Click += (_, _) =>
-        {
-            using var dialog = new SshDialog(lastSsh);
-            if (dialog.ShowDialog(this) == DialogResult.OK) Connect(dialog.Target);
-        };
+        var ssh = DesktopTheme.FlatButton("SSH");
+        var retry = DesktopTheme.FlatButton("重连");
+        var update = DesktopTheme.FlatButton("检查更新");
+        ssh.Click += ChooseSsh;
         local.Click += (_, _) => Connect(null);
         retry.Click += (_, _) => Connect(current?.Target);
-        back.Click += (_, _) => activeWeb?.GoBack();
-        forward.Click += (_, _) => activeWeb?.GoForward();
-        refresh.Click += (_, _) => activeWeb?.Reload();
-        bar.Items.AddRange([back, forward, refresh, new ToolStripSeparator(), ssh, local, retry, new ToolStripSeparator(), destination]);
-        navigationButtons = CreateNavigation();
-        content.Controls.Add(status);
-        workspace.Controls.Add(content);
-        workspace.Controls.Add(bar);
-        shell.Controls.Add(workspace);
-        shell.Controls.Add(rail);
-        Controls.Add(shell);
+        update.Click += async (_, _) =>
+        {
+            update.Enabled = false;
+            update.Text = "正在检查更新…";
+            try { await CheckUpdate(update); }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, error.Message, "检查更新失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                update.Text = "检查更新";
+                update.Enabled = true;
+            }
+        };
+        bar.Controls.AddRange([destination, dot, ssh, local, retry, update]);
+        foreach (var button in bar.Controls.OfType<Button>()) button.Dock = DockStyle.Right;
+        bar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(theme.Divider);
+            e.Graphics.DrawLine(pen, 0, bar.Height - 1, bar.Width, bar.Height - 1);
+        };
+
+        var reconnect = DesktopTheme.FlatButton("重试");
+        var switchSsh = DesktopTheme.FlatButton("切换 SSH");
+        var returnLocal = DesktopTheme.FlatButton("返回本机");
+        reconnect.Click += (_, _) => Connect(current?.Target);
+        switchSsh.Click += ChooseSsh;
+        returnLocal.Click += (_, _) => Connect(null);
+        recovery.Controls.AddRange([reconnect, switchSsh, returnLocal]);
+        state.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        state.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        state.Controls.Add(status, 0, 0);
+        state.Controls.Add(recovery, 0, 1);
+        content.Controls.Add(state);
+        Controls.AddRange([content, bar]);
+        HandleCreated += (_, _) => theme.ApplyTitleBar(Handle);
+        ApplyTheme(theme);
         Shown += (_, _) =>
         {
             try { Connect(SshTarget.Parse(args)); }
-            catch (ArgumentException error) { status.Text = error.Message; }
+            catch (ArgumentException error) { ShowFailure(error.Message); }
         };
         FormClosing += async (_, e) =>
         {
@@ -128,79 +149,43 @@ internal sealed class Workspace : Form
             e.Cancel = true;
             if (closing) return;
             closing = true;
-            bar.Enabled = false;
+            bar.Enabled = recovery.Enabled = false;
             stop?.Cancel();
             await session;
             BeginInvoke(Close);
         };
     }
 
-    private Button[] CreateNavigation()
+    private void ChooseSsh(object? sender, EventArgs e)
     {
-        var layout = new TableLayoutPanel {
-            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(12),
-            BackColor = rail.BackColor
-        };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
-        var brand = new Label {
-            Dock = DockStyle.Fill, Text = "Hitch\nAgent workspace", Font = new Font("Segoe UI", 11, FontStyle.Bold),
-            ForeColor = Color.FromArgb(35, 42, 50), Padding = new Padding(8, 7, 0, 0)
-        };
-        var workspaceLabel = new Label {
-            Dock = DockStyle.Fill, Text = "工作区", Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-            ForeColor = Color.FromArgb(116, 124, 135), Padding = new Padding(8, 8, 0, 0)
-        };
-        var items = new FlowLayoutPanel {
-            Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true,
-            BackColor = rail.BackColor
-        };
-        var labels = new[] { "对话", "任务看板", "审批队列", "实时事件", "设置" };
-        var buttons = labels.Select((label, index) => {
-            var button = new Button {
-                Width = 190, Height = 38, Text = $"  {label}", TextAlign = ContentAlignment.MiddleLeft,
-                FlatStyle = FlatStyle.Flat, FlatAppearance = { BorderSize = 0 },
-                BackColor = index == 0 ? Color.FromArgb(224, 235, 255) : rail.BackColor,
-                ForeColor = Color.FromArgb(45, 52, 60), Font = new Font("Segoe UI", 9.5f),
-                Margin = new Padding(0, 2, 0, 2), AccessibleName = label, UseVisualStyleBackColor = false
-            };
-            button.Click += (_, _) => SelectNavigation(index, label);
-            items.Controls.Add(button);
-            return button;
-        }).ToArray();
-        var footer = new LinkLabel {
-            Dock = DockStyle.Fill, Text = "检查更新", Font = new Font("Segoe UI", 9f),
-            LinkColor = Color.FromArgb(69, 82, 103), LinkBehavior = LinkBehavior.HoverUnderline,
-            Padding = new Padding(8, 10, 0, 0)
-        };
-        footer.LinkClicked += async (_, _) =>
-        {
-            footer.Enabled = false;
-            footer.Text = "正在检查更新…";
-            try { await CheckUpdate(footer); }
-            catch (Exception error)
-            {
-                MessageBox.Show(this, error.Message, "检查更新失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                footer.Text = "检查更新";
-                footer.Enabled = true;
-            }
-        };
-        layout.Controls.Add(brand, 0, 0);
-        layout.Controls.Add(workspaceLabel, 0, 1);
-        layout.Controls.Add(items, 0, 2);
-        layout.Controls.Add(footer, 0, 3);
-        rail.Controls.Add(layout);
-        return buttons;
+        using var dialog = new SshDialog(lastSsh, theme);
+        if (dialog.ShowDialog(this) == DialogResult.OK) Connect(dialog.Target);
+    }
+
+    private void ApplyTheme(DesktopTheme next)
+    {
+        theme = next;
+        BackColor = theme.Surface;
+        ForeColor = theme.Text;
+        bar.BackColor = theme.Bar;
+        bar.ForeColor = theme.Muted;
+        if (IsHandleCreated) theme.ApplyTitleBar(Handle);
+    }
+
+    private void ShowFailure(string message)
+    {
+        dot.ForeColor = Color.FromArgb(224, 92, 92);
+        dot.AccessibleName = "连接失败";
+        status.Text = $"{destination.Text} 连接失败\n\n{message}";
+        status.TextAlign = ContentAlignment.BottomCenter;
+        state.SetRowSpan(status, 1);
+        recovery.Show();
+        state.Show();
     }
 
     private sealed record DesktopVersion(string Current, string Latest, bool Available);
 
-    private async Task CheckUpdate(LinkLabel link)
+    private async Task CheckUpdate(Button update)
     {
         var desktop = AppContext.BaseDirectory;
         var start = new ProcessStartInfo(Path.GetFullPath(Path.Combine(desktop, "..", "server", "node.exe"))) {
@@ -231,7 +216,7 @@ internal sealed class Workspace : Form
             if (MessageBox.Show(this, $"当前桌面端版本为 {version.Current}。下载并安装 {version.Latest} 后将自动重启桌面端。",
                 "更新 Hitch 桌面端", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-            link.Text = "正在下载并校验…";
+            update.Text = "正在下载并校验…";
             await helper.StandardInput.WriteLineAsync("download");
             if (await ReadStep(330) != "ready") throw new InvalidDataException("更新程序返回了未知状态。");
             await helper.StandardInput.WriteLineAsync("install");
@@ -241,23 +226,6 @@ internal sealed class Workspace : Form
         {
             helper.StandardInput.Close();
         }
-    }
-
-    private void SelectNavigation(int index, string label)
-    {
-        for (var i = 0; i < navigationButtons.Length; i++)
-            navigationButtons[i].BackColor = i == index ? Color.FromArgb(224, 235, 255) : rail.BackColor;
-        if (activeWeb == null) return;
-        var selector = label == "对话" ? ".new-chat" : label == "设置" ? ".settings-link" : ".nav-item";
-        var script = $"Array.from(document.querySelectorAll({JsonSerializer.Serialize(selector)})).find(button => button.textContent?.replace(/\\s/g, '').includes({JsonSerializer.Serialize(label)}))?.click();";
-        _ = activeWeb.ExecuteScriptAsync(script);
-    }
-
-    private void UpdateBrowserCommands(CoreWebView2 web)
-    {
-        back.Enabled = web.CanGoBack;
-        forward.Enabled = web.CanGoForward;
-        refresh.Enabled = true;
     }
 
     private static void OpenExternal(Uri uri)
@@ -272,14 +240,17 @@ internal sealed class Workspace : Form
         if (current?.Target != target) current = target == null ? null : new RemoteSession(target);
         stop?.Cancel();
         if (target != null) lastSsh = target;
-        local.Visible = target != null;
-        local.Text = "断开并返回本机";
-        retry.Enabled = true;
-        destination.Text = target == null ? "本机" : $"SSH · {target.Host} · 远端服务 {target.RemotePort}";
-        Text = target == null ? "Hitch 工作台" : $"Hitch 工作台 — {destination.Text}";
+        local.Enabled = target != null;
+        destination.Text = target == null ? "本机" : $"SSH · {target.Host}";
+        Text = target == null ? "Hitch 工作台" : $"Hitch 工作台 — {destination.Text} · 远端服务 {target.RemotePort}";
+        dot.ForeColor = Color.FromArgb(219, 161, 61);
+        dot.AccessibleName = "正在连接";
         status.Text = $"正在连接 {destination.Text}…";
-        status.Show();
-        status.BringToFront();
+        status.TextAlign = ContentAlignment.MiddleCenter;
+        recovery.Hide();
+        state.SetRowSpan(status, 2);
+        state.Show();
+        state.BringToFront();
         stop = new CancellationTokenSource();
         session = RunAsync(session, current, stop);
     }
@@ -308,15 +279,12 @@ internal sealed class Workspace : Form
             else
             {
                 var message = error is TimeoutException or OperationCanceledException ? "连接超时。" : error.Message;
-                status.Text = $"{destination.Text} 连接失败\n\n{message}\n\n请重新连接或选择其他连接。";
-                status.Show();
+                ShowFailure(message);
             }
         }
         finally
         {
             if (stop == lifetime) stop = null;
-            activeWeb = null;
-            back.Enabled = forward.Enabled = refresh.Enabled = false;
             lifetime.Dispose();
         }
     }
@@ -329,13 +297,17 @@ internal sealed class Workspace : Form
         var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: folder).WaitAsync(timeout, token);
         if (!Path.TrimEndingDirectorySeparator(environment.UserDataFolder).Equals(folder, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("WebView2 的用户数据目录被覆盖，无法隔离工作台。");
-        using var browser = new WebView2 { Dock = DockStyle.Fill, Visible = false };
+        using var browser = new WebView2 {
+            Dock = DockStyle.Fill, Visible = false, DefaultBackgroundColor = theme.Surface
+        };
         content.Controls.Add(browser);
         var options = environment.CreateCoreWebView2ControllerOptions();
+        // Older runtimes only support the control's background color.
+        try { options.DefaultBackgroundColor = theme.Surface; }
+        catch (NotImplementedException error) { Trace.TraceWarning(error.Message); }
         options.IsInPrivateModeEnabled = remote != null;
         await browser.EnsureCoreWebView2Async(environment, options).WaitAsync(timeout, token);
         var web = browser.CoreWebView2;
-        activeWeb = web;
         web.Settings.AreHostObjectsAllowed = false;
         web.Settings.IsWebMessageEnabled = remote == null;
         web.Settings.AreDefaultContextMenusEnabled = true;
@@ -355,24 +327,12 @@ internal sealed class Workspace : Form
             e.Cancel = true;
             if (e.IsUserInitiated && Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)) OpenExternal(uri);
         };
-        web.HistoryChanged += (_, _) => UpdateBrowserCommands(web);
         browser.KeyDown += (_, e) =>
         {
-            if (e.KeyCode == Keys.F5 || e.Control && e.KeyCode == Keys.R)
+            if (e.KeyData == Keys.F5 || e.KeyData == (Keys.Control | Keys.R))
             {
                 e.Handled = e.SuppressKeyPress = true;
                 web.Reload();
-            }
-            else if (e.Control && e.Shift && e.KeyCode == Keys.O)
-            {
-                e.Handled = e.SuppressKeyPress = true;
-                SelectNavigation(0, "对话");
-            }
-            else if (e.Control && e.KeyCode is >= Keys.D1 and <= Keys.D5)
-            {
-                e.Handled = e.SuppressKeyPress = true;
-                var index = e.KeyCode - Keys.D1;
-                SelectNavigation(index, new[] { "对话", "任务看板", "审批队列", "实时事件", "设置" }[index]);
             }
         };
         web.ContextMenuRequested += (_, e) =>
@@ -447,7 +407,17 @@ internal sealed class Workspace : Form
         {
             web.WebMessageReceived += (_, e) =>
             {
-                if (token.IsCancellationRequested || !Allowed(e.Source) || e.WebMessageAsJson != "\"pickFolder\"") return;
+                if (token.IsCancellationRequested || !Allowed(e.Source)) return;
+                var json = e.WebMessageAsJson;
+                if (json != "\"pickFolder\"")
+                {
+                    if (DesktopTheme.FromMessage(json) is { } next && next != theme)
+                    {
+                        ApplyTheme(next);
+                        browser.DefaultBackgroundColor = theme.Surface;
+                    }
+                    return;
+                }
                 // Show modal UI after returning control to WebView2's message loop.
                 BeginInvoke(() =>
                 {
@@ -500,10 +470,11 @@ internal sealed class Workspace : Form
                 web.RemoveScriptToExecuteOnDocumentCreated(restoreId);
                 remote.Saved = null;
             }
-            status.Hide();
+            dot.ForeColor = Color.FromArgb(46, 170, 116);
+            dot.AccessibleName = "已连接";
+            state.Hide();
             browser.Show();
             browser.Focus();
-            UpdateBrowserCommands(web);
 
             // A reconnect cancels the token. Read the old document before disposing it on either exit path.
             await Task.WhenAny(end, Task.Delay(Timeout.Infinite, token));
