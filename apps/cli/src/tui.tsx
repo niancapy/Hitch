@@ -44,6 +44,17 @@ function mouseClick(input: string) {
   if (!match || match[4] !== 'M' || (Number(match[1]) & 3) !== 0) return
   return { x: Number(match[2]), y: Number(match[3]) }
 }
+function terminalWidth(text: string) {
+  return [...text].reduce((width, char) => width + (char.codePointAt(0)! > 0xff ? 2 : 1), 0)
+}
+function tabAt(x: number) {
+  let start = 1
+  for (let i = 0; i < tabs.length; i++) {
+    const end = start + terminalWidth(` [${i + 1}] ${tabs[i]} `) - 1
+    if (x >= start && x <= end) return i
+    start = end + 1
+  }
+}
 function formatMessage(line: ChatLine, columns: number, streaming = false) {
   const marker = line.who === '你' ? '› ' : line.who === '错误' ? '! ' : '• '
   const color = line.who === '你' ? 'cyan' : line.who === '错误' ? 'red' : 'green'
@@ -408,7 +419,15 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
     if (!history.length) return preview
     return sending || preview.length ? history.concat(null, preview) : history
   }, [history, preview, sending])
-  const boardListLimit = Math.max(1, limit - (boardExpanded ? 9 : 0))
+  const listLimit = wide ? limit : Math.min(6, Math.ceil(limit / 3))
+  const listStart = Math.max(0, ti - listLimit + 1)
+  const taskListStartY = 4 + Number(errors.length > 0)
+  const approvalStart = Math.max(0, ai - limit + 1)
+  const approvalRows = pending.slice(approvalStart, approvalStart + limit)
+  const taskListWidth = wide ? Math.floor(width * 0.38) : width
+  const detailHeight = Math.max(1, limit - listLimit)
+  const boardDetailReserve = boardExpanded && boardCard ? 6 + Number(!!boardCard.note) + boardActions(boardCard, board?.data).length : 0
+  const boardListLimit = Math.max(1, limit - boardDetailReserve)
   const total = tab === 0 ? transcript.length : tab === 3 ? stream.rows.length : tab === 5 ? boardRows.length : nodes?.data?.length ?? 0
   const start = clamp(scroll ?? (tab === 4 || tab === 5 ? 0 : total), total - (tab === 5 ? boardListLimit : limit))
   function page(next: number) {
@@ -421,6 +440,13 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   function handleKey(input: string, key: Key) {
     const click = mouseClick(input)
     if (click) {
+      if (!editing && focus === 'nav' && click.y === 2) {
+        const next = tabAt(click.x)
+        if (next !== undefined) {
+          page(next)
+          return
+        }
+      }
       if (sidebar && focus === 'nav' && tab === 0 && click.x <= sidebarWidth) {
         const index = click.y - 5
         const entry = sidebarEntries[index]
@@ -428,6 +454,22 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
           setSidebarCursor(index)
           if (entry.kind === 'project') setCollapsedProjects(value => ({ ...value, [entry.cwd]: !value[entry.cwd] }))
           else void openSession(entry.id).catch(error => setEngineError(message(error)))
+        }
+      }
+      if (focus === 'nav' && tab === 1 && click.x <= taskListWidth && click.y >= taskListStartY) {
+        const task = taskRows[listStart + click.y - taskListStartY]
+        if (task) {
+          selectTask(task.id)
+          setScroll(null)
+          return
+        }
+      }
+      if (focus === 'nav' && tab === 2 && click.y >= taskListStartY) {
+        const approval = approvalRows[click.y - taskListStartY]
+        if (approval) {
+          selectApproval(approval.id)
+          setScroll(null)
+          return
         }
       }
       if (focus === 'nav' && tab === 5) {
@@ -572,8 +614,6 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   const serviceMode = reportedMode === 'prod' || reportedMode === 'dev' ? reportedMode : mode
   const connection = errors.some(e => e && /^HTTP 40[13]\b/.test(e)) ? '鉴权失败' : health?.error ? '离线' :
     health?.data && stream.status === '已连接' ? '在线' : '重连中'
-  const listLimit = wide ? limit : Math.min(6, Math.ceil(limit / 3))
-  const listStart = Math.max(0, ti - listLimit + 1)
   const navHint = ['Enter/i 输入对话 · ↑↓/jk 滚动', '↑↓/jk 选任务', '↑↓/jk 选审批 · a 批准 · x 驳回', '↑↓/jk 滚动', '↑↓/jk 滚动'][tab]
   const boardVisibleRows = boardRows.slice(start, start + boardListLimit)
   const hints = { agent_picker: '↑↓/jk 选预设 · Enter 切换 · Esc 退出', chat_input: menuHeight
@@ -650,11 +690,11 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
               {task?.id === t.id ? '▸' : ' '} <Text color={color(t.status)}>{t.status}</Text> {t.id.slice(0, 8)} {t.current_stage} {t.playbook_id ?? t.assigned_role_id ?? '-'} {t.title}</Text>)}
           </Box>
           <Box flexDirection="column" width={wide ? '62%' : '100%'}>
-            {detail?.data ? <TaskPane detail={detail.data} remote={client.remote} height={wide ? limit : limit - listLimit}/> : task && <Text dimColor>加载详情…</Text>}
+            {detail?.data ? <TaskPane detail={detail.data} remote={client.remote} height={wide ? limit : detailHeight}/> : task && <Text dimColor>加载详情…</Text>}
           </Box>
         </Box> : tab === 2 ? <>
           {!approval && <Text dimColor>{approvals?.data ? '当前无待审批项' : '加载审批…'}</Text>}
-          {pending.slice(Math.max(0, ai - limit + 1), Math.max(ai + 1, limit)).map(a => <Text key={a.id} wrap="truncate-end">
+          {approvalRows.map(a => <Text key={a.id} wrap="truncate-end">
             {approval?.id === a.id ? '▸' : ' '} [{a.source}] {a.action_summary} · task: {a.task_id ?? 'main-agent'} · {Math.floor((Date.now() - a.created_at) / 60000)}m</Text>)}
           {approval && <><Text wrap="truncate-end">{approval.action_summary} · {approval.id}</Text><Text dimColor wrap="truncate-end">{approval.payload_json}</Text></>}
           {focus === 'reject_input' && <Text color="cyan" wrap="truncate-end">驳回理由 ({rejectId}): {reason}█</Text>}
