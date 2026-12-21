@@ -1,5 +1,5 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import type { Vault } from '@hitch/core-assets'
 import { parse } from 'yaml'
 import { z } from 'zod'
@@ -42,10 +42,16 @@ export function validatePlaybook(value: unknown, vault?: Vault) {
 export function parsePlaybook(value: unknown) {
   return validatePlaybook(typeof value === 'string' ? parse(value) : value)
 }
+function samePath(left: string, right: string) {
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
+}
+
 function checkPlaybookDirectory(path: string): void {
   const parent = dirname(path)
   if (parent !== path) checkPlaybookDirectory(parent)
-  if (!lstatSync(path).isDirectory() || relative(path, realpathSync.native(path)) !== '') {
+  const realPath = realpathSync.native(path)
+  const expected = parent === path ? realPath : join(realpathSync.native(parent), basename(path))
+  if (!lstatSync(path).isDirectory() || !samePath(realPath, expected)) {
     throw new Error('Unsafe playbook directory')
   }
 }
@@ -69,7 +75,9 @@ export function loadPlaybooks(dir: string) {
       // Without directory-relative open, recheck the parent and compare the opened file identity.
       if (!linux) checkPlaybookDirectory(root)
       const expected = linux ? undefined : lstatSync(file, { bigint: true })
-      if (expected && (!expected.isFile() || relative(file, realpathSync.native(file)) !== '')) {
+      const realFile = linux ? undefined : realpathSync.native(file)
+      const expectedFile = linux ? undefined : join(realpathSync.native(dirname(file)), name)
+      if (expected && (!expected.isFile() || !samePath(realFile!, expectedFile!))) {
         throw new Error('Unsafe playbook file: ' + name)
       }
       const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
