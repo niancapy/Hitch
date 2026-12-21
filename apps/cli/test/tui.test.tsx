@@ -71,6 +71,9 @@ beforeEach(async () => {
       }
       json({available:true,running:false,runtime,presets:['antigravity','codex'],providerApis:['openai-completions']})
     }
+    else if (path === '/api/main-agent/sessions') json([{ id: 'saved', title: 'Saved chat', cwd: '/repo', attention_state: 'idle', updated_at: 1, unread_count: 0, role_id: 'main' }])
+    else if (path === '/api/main-agent/sessions/saved?limit=50') json({ session: { id: 'saved', attention_state: 'done' }, queuedPrompts: [], messages: [{ role: 'assistant', content_md: 'saved reply' }] })
+    else if (path === '/api/main-agent/sessions/saved/read') json({})
     else if (path === '/api/tasks') json(['one', 'two'].map(task))
     else if (path.startsWith('/api/tasks/')) {
       const id = path.split('/').pop()!
@@ -358,6 +361,22 @@ it('restores formatted history on /use and pages wrapped long lines without trun
   for (let i = 0; i < 6; i++) await ui.key('\x1b[5~')
   await ui.see('开头')
   expect(ui.frame()).not.toContain('## 开头')
+})
+
+it('opens the session sidebar, folds projects and opens a selected session', async () => {
+  const ui = open()
+  await ui.see('在线')
+  await ui.key('\x1b')
+  await ui.key('h')
+  await ui.see('会话')
+  await ui.see('Saved chat')
+  await ui.key('\r')
+  expect(ui.frame()).not.toContain('Saved chat')
+  await ui.key('\r')
+  await ui.see('Saved chat')
+  await ui.key('\x1b[<0;5;6M')
+  await ui.see('saved reply')
+  expect(calls.map(call => call.path)).toContain('/api/main-agent/sessions/saved/read')
 })
 
 it('preserves drafts across navigation and sends literal shortcuts and edited text', async () => {

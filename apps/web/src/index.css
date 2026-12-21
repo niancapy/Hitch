@@ -80,7 +80,9 @@
     background: var(--background);
     color: var(--foreground);
     font:
-      14px/1.55 system-ui,
+      14px/1.55 Inter,
+      ui-sans-serif,
+      system-ui,
       -apple-system,
       BlinkMacSystemFont,
       'PingFang SC',
@@ -183,14 +185,16 @@
   .shell {
     height: 100dvh;
     display: grid;
-    grid-template-columns: 262px minmax(0, 1fr);
+    grid-template-columns: 278px minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
   }
   .shell.compact { grid-template-columns: minmax(0, 1fr); }
   .rail {
     display: flex;
     flex-direction: column;
-    background: var(--sidebar);
+    background:
+      radial-gradient(circle at 20% 0%, color-mix(in srgb, var(--primary) 8%, transparent), transparent 32%),
+      var(--sidebar);
     border-right: 1px solid var(--border);
     padding: 0 14px;
   }
@@ -203,13 +207,15 @@
   }
   .brand {
     font-weight: 700;
-    font-size: 20px;
+    font-size: 18px;
     padding: 0 4px 0 8px;
-    letter-spacing: -0.6px;
+    letter-spacing: -0.35px;
   }
   .brand img {
     width: 28px;
   }
+  .brand-copy { display: grid; gap: 0; line-height: 1.15; }
+  .brand-copy small { font-size: 10px; font-weight: 500; letter-spacing: .04em; color: var(--muted-foreground); text-transform: uppercase; }
   .rail nav {
     display: grid;
     gap: 2px;
@@ -239,9 +245,10 @@
   }
   .rail button:hover, .history button:hover, .session:hover,
   .item:hover {
-    background: var(--accent);
+    background: color-mix(in srgb, var(--accent) 74%, transparent);
   }
-  .rail [aria-current] { color: var(--primary); font-weight: 600; }
+  .rail nav .nav-item { color: var(--muted-foreground); }
+  .rail nav .nav-item[aria-current='page'] { color: var(--foreground); font-weight: 600; box-shadow: inset 3px 0 var(--primary); }
   .rail footer {
     border-top: 1px solid var(--border);
     padding: 10px 0 max(10px, env(safe-area-inset-bottom));
@@ -250,8 +257,10 @@
   .runtime-status { width: 100%; color: var(--muted-foreground); font-size: 13px; }
   .runtime-status small { margin-left: auto; }
   .bar {
-    padding: 0 22px;
+    padding: 0 24px;
     flex: none;
+    border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--background) 92%, var(--sidebar));
   }
   .bar-title { min-width: 0; display: flex; align-items: center; gap: 6px; }
   .bar-title:empty { display: none; }
@@ -271,6 +280,7 @@
   .workspace {
     flex: 1;
     overflow: auto;
+    background: radial-gradient(circle at 80% 0%, color-mix(in srgb, var(--primary) 4%, transparent), transparent 28%);
   }
   .chat-wrap,
   .chat {
@@ -332,7 +342,7 @@
   .detail,
   .events,
   .settings {
-    padding: 24px;
+    padding: 28px;
     min-width: 0;
   }
   .queue,
@@ -341,6 +351,7 @@
   }
   .queue {
     border-right: 1px solid var(--line);
+    background: color-mix(in srgb, var(--sidebar) 34%, transparent);
   }
   .queue > .row {
     justify-content: space-between;
@@ -352,7 +363,9 @@
     display: grid;
     gap: 6px;
     text-align: left;
-    padding: 12px 8px;
+    padding: 14px 12px;
+    border: 1px solid transparent;
+    border-radius: 12px;
     overflow-wrap: anywhere;
   }
   .filters {
@@ -371,6 +384,7 @@
     background: var(--card);
     box-shadow: 0 0 0 1px var(--border) inset;
   }
+  .item[aria-pressed='true'] { border-color: color-mix(in srgb, var(--primary) 30%, var(--border)); box-shadow: 0 8px 24px #0b3b2812; }
   .runtime-status small {
     flex-shrink: 0;
   }
@@ -440,13 +454,14 @@
     min-height: 36px;
     border-radius: 9px;
     color: var(--muted-foreground);
+    border: 1px solid var(--line);
     background: color-mix(in srgb, var(--foreground) 4%, var(--sidebar));
     font-size: 13px;
   }
   .search input { width: 100%; min-width: 0; outline: 0; font-weight: 400; }
   .search input::placeholder { color: var(--muted-foreground); }
   .search:focus-within { outline: 2px solid var(--ring); }
-  .project-list { overflow: auto; padding: 14px 0; }
+  .project-list { overflow: auto; padding: 16px 0; }
   .project-list h3 { font-size: 12px; padding: 8px 10px; color: var(--muted-foreground); }
   .project-list > small { padding: 8px 10px; line-height: 1.8; }
   .project-list > section { margin-bottom: 8px; }
@@ -455,11 +470,12 @@
   .project > button svg, .session svg, .project-list [aria-label='添加项目'] { color: var(--muted-foreground); }
   .project [aria-expanded='false'] svg:first-child { transform: rotate(-90deg); }
   .project small { font-weight: 400; flex: 1; }
-  .session { width: 100%; font-size: 13px; height: 35px; flex-shrink: 0; min-width: 0; }
+  .session { width: 100%; font-size: 13px; height: 37px; flex-shrink: 0; min-width: 0; }
   .session span:first-of-type { margin-right: auto; }
   .session small { flex-shrink: 0; font-variant-numeric: tabular-nums; }
   .project-list section .session { padding-left: 27px; }
   .session svg { width: 14px; height: 14px; }
+  .session[aria-current='page'] { color: var(--foreground); background: var(--card); box-shadow: 0 3px 14px #0b3b2810; }
   .studio { height: 100%; display: flex; }
   .conversation {
     flex: 1;
@@ -468,7 +484,7 @@
     min-width: 0;
     max-width: 784px;
     margin-inline: auto;
-    padding: 0 28px max(28px, env(safe-area-inset-bottom));
+    padding: 0 34px max(28px, env(safe-area-inset-bottom));
     gap: 12px;
   }
   .landing { margin-block: auto; padding-block: 22px 12vh; gap: 0; }
@@ -523,10 +539,11 @@
   .conversation article strong { color: var(--primary); font-size: 14px; margin-bottom: 8px; }
   .conversation article p { line-height: 1.8; }
   .conversation article.user { margin: 12px 0 12px auto; width: fit-content; max-width: 86%; background: var(--secondary); padding: 10px 16px; border-radius: 16px 16px 4px 16px; }
+  .conversation article:not(.user) { max-width: 760px; }
   .conversation pre { margin: 8px 0; font-size: 13px; }
   .conversation pre > span { color: var(--muted-foreground); margin-bottom: 10px; }
   .context-body { overflow-wrap: anywhere; }
-  .inspector { width: min(32vw, 396px); padding: 4px 20px 24px; border-left: 1px solid var(--border); overflow: auto; }
+  .inspector { width: min(32vw, 396px); padding: 20px 22px 24px; border-left: 1px solid var(--border); background: color-mix(in srgb, var(--sidebar) 42%, transparent); overflow: auto; }
   .inspector > div:first-child { margin-bottom: 20px; }
   .context-body .row { flex-wrap: wrap; }
   .context-body button.row { flex-wrap: nowrap; text-align: left; }

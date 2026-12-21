@@ -125,7 +125,7 @@ function Workspace({
   const navigation = <>
         <div className="brand">
           <img src="/icon.svg" alt="" />
-          Hitch
+          <span className="brand-copy"><b>Hitch</b><small>Agent workspace</small></span>
           <Button className="desktop ml-auto" size="icon" variant="ghost" aria-label="收起侧栏" onClick={() => collapse(true)}><PanelLeft /></Button>
         </div>
         <nav aria-label="工作空间">
@@ -133,7 +133,7 @@ function Workspace({
             <SquarePen />新对话<kbd>{navigator.platform?.includes('Mac') ? '⌘ ⇧ O' : 'Ctrl ⇧ O'}</kbd>
           </button>}
           {nav.map(([title, Icon], i) => (i !== 4 && (i !== 0 || !engine.data?.roles || view !== 0) &&
-            <button key={title} aria-current={view === i ? 'page' : undefined} onClick={() => navigate(i)}>
+            <button className="nav-item" key={title} aria-current={view === i ? 'page' : undefined} onClick={() => navigate(i)}>
               <Icon />
               {title}
               {i === 1 && !!running && <small>{running}</small>}

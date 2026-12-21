@@ -15,6 +15,8 @@ import { agentFlags, agentTarget, engineLabel, engineSummary } from './agent.js'
 type Focus = 'agent_picker' | 'chat_input' | 'reject_input' | 'help_overlay' | 'nav'
 type Pending = Omit<Approval, 'task_id'> & { task_id: string | null }
 type SessionDetail = { session: ChatSession; messages: ChatMessage[]; queuedPrompts: QueuedPrompt[] }
+type SessionRow = Pick<ChatSession, 'id' | 'title' | 'cwd' | 'attention_state' | 'updated_at' | 'unread_count' | 'role_id'>
+type SidebarEntry = { kind: 'project'; cwd: string } | ({ kind: 'session' } & SessionRow)
 const historyLimit = 50
 function sessionLines({ messages, queuedPrompts }: SessionDetail): ChatLine[] {
   return [
@@ -31,6 +33,16 @@ type Worker = { id: string; status: string; tags: string[]; lastHeartbeat: numbe
 type Health = { mode?: string; pid: number; uptimeMs: number; scheduler: { active: number; queued: number; maxConcurrent: number } }
 function spans(row: Span[]) {
   return row.map(({ text, ...style }, i) => <Text key={i} {...style}>{text}</Text>)
+}
+
+function projectName(path: string) {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
+}
+
+function mouseClick(input: string) {
+  const match = /^\x1b?\[<(\d+);(\d+);(\d+)([mM])$/.exec(input)
+  if (!match || match[4] !== 'M' || (Number(match[1]) & 3) !== 0) return
+  return { x: Number(match[2]), y: Number(match[3]) }
 }
 function formatMessage(line: ChatLine, columns: number, streaming = false) {
   const marker = line.who === '你' ? '› ' : line.who === '错误' ? '! ' : '• '
@@ -64,6 +76,9 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   const [, resize] = useReducer(n => n + 1, 0)
   const [tab, setTab] = useState(0)
   const [focus, setFocus] = useState<Focus>('chat_input')
+  const [sidebar, setSidebar] = useState(false)
+  const [sidebarCursor, setSidebarCursor] = useState(0)
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({})
   const [refresh, reload] = useReducer(n => n + 1, 0)
   const [retry, reconnect] = useReducer(n => n + 1, 0)
   // Reserve the terminal's last row and column to avoid automatic scrolling.
@@ -107,6 +122,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
     setFollowing(busy(followed.data))
   }, [followed])
   const health = useResource<Health>(client, '/health', refresh)
+  const sessionRows = useResource<SessionRow[]>(client, sidebar ? sessions : undefined, revision)
   const approvals = useResource<Pending[]>(client, '/api/approvals', revision)
   const tasks = useResource<Task[]>(client, tab === 1 ? '/api/tasks' : undefined, revision)
   const nodes = useResource<Worker[]>(client, tab === 4 ? '/api/nodes' : undefined, refresh)
@@ -117,6 +133,18 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
   const ai = Math.max(0, pending.findIndex(a => a.id === approvalId))
   const task = taskRows[ti], approval = pending[ai]
   const detail = useResource<Detail>(client, task && '/api/tasks/' + encodeURIComponent(task.id), revision)
+  const sidebarEntries = useMemo<SidebarEntry[]>(() => {
+    const grouped = new Map<string, SessionRow[]>()
+    for (const row of sessionRows?.data ?? []) {
+      const group = grouped.get(row.cwd) ?? []
+      group.push(row)
+      grouped.set(row.cwd, group)
+    }
+    return [...grouped].flatMap(([cwd, rows]) => [
+      { kind: 'project' as const, cwd },
+      ...(collapsedProjects[cwd] ? [] : rows.map(row => ({ kind: 'session' as const, ...row }))),
+    ])
+  }, [collapsedProjects, sessionRows?.data])
   const [reason, setReason] = useState('')
   const [rejectId, setRejectId] = useState('')
   const [decisionError, setDecisionError] = useState('')
@@ -156,6 +184,30 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
         detail.startsWith('HTTP 400') ? '参数非法：' + (reason || '请检查预设名、Base URL 或 API 类型') : detail)
     } finally { setSwitching(false) }
   }
+  async function openSession(id: string) {
+    if (openingSession.current || id === sessionId) {
+      setSidebar(false)
+      return
+    }
+    openingSession.current = true
+    setSwitchingSession(true)
+    try {
+      const path = sessions + '/' + encodeURIComponent(id)
+      const previous = await client.request<SessionDetail>(path + '?limit=' + historyLimit)
+      await client.request(path + '/read', {})
+      prompt.current.abort()
+      prompt.current = new AbortController()
+      setPending(0)
+      live.clear()
+      setSessionId(id)
+      setFollowing(busy(previous))
+      setChat(sessionLines(previous))
+      setSidebar(false)
+    } finally {
+      openingSession.current = false
+      setSwitchingSession(false)
+    }
+  }
   async function send() {
     const text = composer.text.trim()
     // Guard rapid Enter presses before render and keep the old session locked until the new frame commits.
@@ -192,13 +244,16 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
         setChat(lines => [...lines, { who: 'Hitch', text: rows.map(row => `[${row.attention_state.toUpperCase()}] ${row.id} ${row.title}`).join('\n') || '暂无会话' }])
         return
       }
-      if (command?.kind === 'new' || command?.kind === 'use') {
+      if (command?.kind === 'use') {
+        await openSession(command.id)
+        return
+      }
+      if (command?.kind === 'new') {
         openingSession.current = true
         setSwitchingSession(true)
         try {
-          const id = command.kind === 'use' ? command.id : (await client.request<{ id: string }>(sessions, command.body)).id
+          const id = (await client.request<{ id: string }>(sessions, command.body)).id
           const path = sessions + '/' + encodeURIComponent(id)
-          const previous = command.kind === 'use' ? await client.request<SessionDetail>(path + '?limit=' + historyLimit) : undefined
           await client.request(path + '/read', {})
           if (stop.signal.aborted) return
           stop.abort()
@@ -206,8 +261,8 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
           setPending(0)
           live.clear()
           setSessionId(id)
-          setFollowing(previous ? busy(previous) : false)
-          setChat(previous ? sessionLines(previous) : [])
+          setFollowing(false)
+          setChat([])
         } finally {
           openingSession.current = false
           setSwitchingSession(false)
@@ -298,8 +353,22 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
     setTab((next + tabs.length) % tabs.length)
     setFocus('nav')
     setScroll(null)
+    setSidebar(false)
   }
   function handleKey(input: string, key: Key) {
+    const click = mouseClick(input)
+    if (click) {
+      if (sidebar && focus === 'nav' && tab === 0 && click.x <= sidebarWidth) {
+        const index = click.y - 5
+        const entry = sidebarEntries[index]
+        if (entry) {
+          setSidebarCursor(index)
+          if (entry.kind === 'project') setCollapsedProjects(value => ({ ...value, [entry.cwd]: !value[entry.cwd] }))
+          else void openSession(entry.id).catch(error => setEngineError(message(error)))
+        }
+      }
+      return
+    }
     if (menuHeight && key.escape) return composer.clear()
     if (editing && typing && key.escape) return live.clear()
     if (editing && sending && (key.escape || (key.ctrl && input === 'c'))) {
@@ -323,6 +392,17 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       if (key.escape || input === '?') setFocus('nav')
       if (input === 'q') exit()
       return
+    }
+    if (sidebar && focus === 'nav' && tab === 0) {
+      if (key.upArrow || input === 'k') return setSidebarCursor(value => clamp(value - 1, sidebarEntries.length - 1))
+      if (key.downArrow || input === 'j') return setSidebarCursor(value => clamp(value + 1, sidebarEntries.length - 1))
+      if (key.return) {
+        const entry = sidebarEntries[sidebarCursor]
+        if (entry?.kind === 'project') setCollapsedProjects(value => ({ ...value, [entry.cwd]: !value[entry.cwd] }))
+        else if (entry) void openSession(entry.id).catch(error => setEngineError(message(error)))
+        return
+      }
+      if (key.escape) { setSidebar(false); return }
     }
     if (tab === 0 && (key.pageUp || key.pageDown)) {
       const next = clamp(start + (key.pageUp ? -limit : limit), total - limit)
@@ -350,6 +430,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
     if (/^[1-5]$/.test(input)) page(Number(input) - 1)
     else if (input === 'q') exit()
     else if (input === 'm') { setCursor(0); setEngineError(''); setFocus('agent_picker') }
+    else if (input === 'h' && tab === 0) { setSidebar(value => !value); setSidebarCursor(0); setFocus('nav') }
     else if (input === '?') setFocus('help_overlay')
     else if (input === 'r') { reload(); if (stream.status !== '已连接') reconnect() }
     else if (tab === 0 && (input === 'i' || key.return)) setFocus('chat_input')
@@ -383,9 +464,10 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
       ? '↑↓ 选择 · Tab 补全 · Esc 关闭'
     : 'Enter 发送 · Ctrl+J 换行 · ↑↓ 历史 · / 命令 · Tab 切页' + (sending ? '' : ' · Esc 导航'),
     reject_input: 'Enter 提交驳回 · Esc 取消 · Ctrl+C 退出', help_overlay: '?/Esc 关闭帮助 · q/Ctrl+C 退出',
-    nav: navHint + ' · 1-5/Tab 切页 · m 切引擎 · r 刷新 · ? 帮助 · q 退出' }
+    nav: navHint + ' · 1-5/Tab 切页 · h 会话侧栏 · m 切引擎 · r 刷新 · ? 帮助 · q 退出' }
   const engineColor = !runtime?.data ? undefined : !runtime.data.available || !runtime.data.runtime ? 'yellow' :
     runtime.data.runtime.driver === 'pi' ? 'green' : 'cyan'
+  const sidebarWidth = Math.min(34, Math.max(1, width - 12), Math.max(24, Math.floor(width * 0.28)))
   return <Box flexDirection="column" height={height} paddingRight={1}>
     <Text wrap="truncate-end"><Text bold color="cyan">Hitch [{serviceMode}] </Text>
       {client.ssh && <Text>{client.ssh.target}  </Text>}
@@ -397,9 +479,24 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
     </Text>
     {!editing && <Text wrap="truncate-end">{tabs.map((name, i) => <Text key={name} bold={i === tab} color={i === tab ? 'cyan' : undefined} dimColor={i !== tab}>
       {i === tab ? '▸' : ' '}[{i + 1}] {name} </Text>)}</Text>}
-    <Box borderStyle="single" borderLeft={false} borderRight={false} borderBottom={tab !== 0} borderColor="gray" flexDirection="column" flexGrow={1} overflow="hidden">
+    <Box flexDirection="row" flexGrow={1} overflow="hidden">
+      {sidebar && <Box width={sidebarWidth} borderStyle="single" borderColor="gray" flexDirection="column" overflow="hidden" paddingX={1}>
+        <Text bold color="cyan">会话</Text>
+        <Text dimColor wrap="truncate-end">h 关闭 · ↑↓ 选择 · Enter 打开</Text>
+        {!sessionRows?.data?.length && <Text dimColor>{sessionRows?.error ? '会话列表不可用' : '加载会话…'}</Text>}
+        {sidebarEntries.map((entry, index) => {
+          const selected = index === sidebarCursor
+          if (entry.kind === 'project') return <Text key={'project-' + entry.cwd} backgroundColor={selected ? '#203b34' : undefined} color={selected ? 'cyan' : undefined} bold={selected} wrap="truncate-end">
+            {collapsedProjects[entry.cwd] ? '▸' : '▾'} {projectName(entry.cwd)}
+          </Text>
+          return <Text key={entry.id} backgroundColor={selected ? '#203b34' : undefined} color={entry.id === sessionId ? 'green' : undefined} wrap="truncate-end">
+            {selected ? '› ' : '  '}{entry.attention_state === 'working' ? '◌ ' : entry.attention_state === 'blocked' ? '! ' : '· '}{entry.title || entry.id}
+          </Text>
+        })}
+      </Box>}
+      <Box borderStyle="single" borderLeft={false} borderRight={false} borderBottom={tab !== 0} borderColor="gray" flexDirection="column" flexGrow={1} overflow="hidden">
       {errors.length > 0 && <Text color="red" wrap="truncate-end">{[...new Set(errors)].join(' · ')} · 按 r 重试</Text>}
-      {focus === 'agent_picker' ? <Text>{runtime?.data && engineSummary(runtime.data)}{'\n'}{presets.map((p,i) => (i === cursor ? '▸ ' : '  ') + p + (runtime?.data?.runtime?.driver === 'acp' && runtime.data.runtime.cliPreset === p ? ' ✓' : '')).join('\n')}</Text> : focus === 'help_overlay' ? <Text>快捷键帮助 · m 切换 ACP 预设 · /agent 查看或切换 ACP/Pi{'\n'}1–5 / Tab / Shift+Tab 切页 · r 刷新 · q / Ctrl+C 退出{'\n'}Enter/i 对话 · Esc 返回导航 · ↑↓/jk 选择或滚动{'\n'}a 批准 · x 输入驳回理由 · Enter 提交{'\n'}Ctrl+J 换行 · ↑↓ 历史 · ←→ 编辑 · Ctrl+A/E 首尾 · Ctrl+D 向后删 · Ctrl+U/K 删除前/后文{'\n'}PgUp/PgDn 翻页 · Esc 中断当前回复 · 输入 / 查看命令</Text> :
+      {focus === 'agent_picker' ? <Text>{runtime?.data && engineSummary(runtime.data)}{'\n'}{presets.map((p,i) => (i === cursor ? '▸ ' : '  ') + p + (runtime?.data?.runtime?.driver === 'acp' && runtime.data.runtime.cliPreset === p ? ' ✓' : '')).join('\n')}</Text> : focus === 'help_overlay' ? <Text>快捷键帮助 · h 打开会话侧栏 · m 切换 ACP 预设 · /agent 查看或切换 ACP/Pi{'\n'}1–5 / Tab / Shift+Tab 切页 · r 刷新 · q / Ctrl+C 退出{'\n'}Enter/i 对话 · Esc 返回导航 · ↑↓/jk 选择或滚动{'\n'}a 批准 · x 输入驳回理由 · Enter 提交{'\n'}Ctrl+J 换行 · ↑↓ 历史 · ←→ 编辑 · Ctrl+A/E 首尾 · Ctrl+D 向后删 · Ctrl+U/K 删除前/后文{'\n'}PgUp/PgDn 翻页 · Esc 中断当前回复 · 输入 / 查看命令</Text> :
         tab === 0 ? <>
           <Box flexDirection="column" flexGrow={1} overflow="hidden">
             {!transcript.length && <Text dimColor>  输入问题或描述一个开发任务，按 / 查看命令。</Text>}
@@ -452,6 +549,7 @@ export function Tui({ client, mode }: { client: Client; mode: string }) {
           {!nodes?.data?.length && <Text dimColor>{nodes?.data ? '暂无已注册节点' : '加载节点…'}</Text>}
           {nodes?.data?.slice(start, start + limit).map(n => <Text key={n.id} wrap="truncate-end"><Text color={n.status === 'online' ? 'green' : 'red'}>{n.status}</Text> {n.id} {n.tags.join(',') || '-'} {n.activeRuns}/{n.maxConcurrency} {clock(n.lastHeartbeat)}</Text>)}
         </>}
+      </Box>
     </Box>
     <Text dimColor wrap="truncate-end">{editing && switchingSession ? '正在切换会话，完成后按 Enter 发送' : hints[focus]}</Text>
   </Box>
@@ -483,7 +581,7 @@ export async function startTui(client: Client, mode: string, stdin: NodeJS.ReadS
     frames.emit('resize')
   }
   if (!screenReader) stdout.on('resize', resize)
-  stdout.write('\x1b[?1049h\x1b[H\x1b[?25l')
+  stdout.write('\x1b[?1049h\x1b[H\x1b[?25l' + (!screenReader ? '\x1b[?1000h\x1b[?1006h' : ''))
   try {
     const output = screenReader ? stdout : frames as unknown as NodeJS.WriteStream
     const app = render(<Tui client={client} mode={mode}/>, { stdin, stdout: output, exitOnCtrlC: false, debug: !screenReader })
@@ -496,6 +594,6 @@ export async function startTui(client: Client, mode: string, stdin: NodeJS.ReadS
   } finally {
     stdout.off('resize', resize)
     frames.end()
-    stdout.write('\x1b[?25h\x1b[?1049l')
+    stdout.write((!screenReader ? '\x1b[?1006l\x1b[?1000l' : '') + '\x1b[?25h\x1b[?1049l')
   }
 }
