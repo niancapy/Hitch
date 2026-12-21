@@ -43,7 +43,12 @@ export function parsePlaybook(value: unknown) {
   return validatePlaybook(typeof value === 'string' ? parse(value) : value)
 }
 function samePath(left: string, right: string) {
-  return process.platform === 'win32' ? resolve(left).toLowerCase() === resolve(right).toLowerCase() : left === right
+  if (process.platform !== 'win32') return left === right
+  const normalize = (value: string) => {
+    const unprefixed = value.startsWith('\\\\?\\UNC\\') ? '\\\\' + value.slice(8) : value.startsWith('\\\\?\\') ? value.slice(4) : value
+    return resolve(unprefixed).toLowerCase()
+  }
+  return normalize(left) === normalize(right)
 }
 
 function checkPlaybookDirectory(path: string): void {
