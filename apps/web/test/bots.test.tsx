@@ -72,7 +72,9 @@ it('shows activity and preserves the opening version and draft through an edit c
   post.mockReturnValueOnce(Response.json({ error: 'conflict' }, { status: 409 })).mockReturnValueOnce(Response.json(bot))
   const view = render(<BotManager client={client} data={data} changed={changed} />)
   click('Bot 管理')
-  for (const status of ['工作中', '待命', '已暂停']) expect(screen.getByText(status)).toBeTruthy()
+  for (const [status, tone] of [['工作中', 'running'], ['待命', 'online'], ['已暂停', 'paused']] as const) {
+    expect(screen.getByText(status).dataset.tone).toBe(tone)
+  }
   click('编辑 开发助手')
   fill('Bot 名称', '改名')
   fireEvent.click(screen.getByLabelText('/app'))
@@ -103,6 +105,8 @@ it('creates backlog cards without a Bot, checks absolute paths and keeps the SSH
   post.mockReturnValue(Response.json(result))
   render(<NewCard client={client} data={empty} project="" created={created} />)
   click('新建卡片')
+  expect(screen.getByRole('group', { name: '初始状态' })).toBeTruthy()
+  expect(screen.getByRole('radio', { name: '待排期', checked: true })).toBeTruthy()
   expect(screen.queryByText('浏览')).toBeNull()
   expect(listen).not.toHaveBeenCalled()
   expect(screen.getByPlaceholderText('输入远端项目的绝对路径')).toBeTruthy()

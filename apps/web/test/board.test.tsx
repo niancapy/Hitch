@@ -7,7 +7,10 @@ import { Tasks } from '../src/views/tasks'
 import { ContextMenu } from '../src/views/board'
 
 declare const jsdom: { window: Window }
-beforeEach(() => vi.stubGlobal('localStorage', jsdom.window.localStorage))
+beforeEach(() => {
+  vi.stubGlobal('localStorage', jsdom.window.localStorage)
+  vi.stubGlobal('innerWidth', 800)
+})
 afterEach(() => {
   cleanup()
   localStorage.clear()
@@ -43,6 +46,7 @@ function setup(data: Partial<BoardData>, tasks: typeof task[] = [], legacy = fal
 }
 
 it('places linked work once, preserves review status and opens the original task timeline', async () => {
+  vi.stubGlobal('innerWidth', 1440)
   const { props } = setup({ cards: [{ ...card, status: 'in_review', task_id: 't1', bot_id: bot.id }] },
     [task, { ...task, id: 't2', repo_path: '/lib', title: '独立任务', status: 'running' }])
   const lane = await screen.findByRole('region', { name: '待审核' })
@@ -54,12 +58,63 @@ it('places linked work once, preserves review status and opens the original task
   fireEvent.change(screen.getByLabelText('检索任务'), { target: { value: '松鼠' } })
   fireEvent.click(screen.getByText('列表'))
   fireEvent.click(screen.getByText('检查构建脚本'))
-  await screen.findByText('施工完成', { selector: '[data-tone="completed"]' })
+  const inspector = within(screen.getByRole('region', { name: '卡片详情' }))
+  await inspector.findByText('施工完成', { selector: '[data-tone="completed"]' })
   expect(screen.queryByText('已验收')).toBeNull()
   fireEvent.click(screen.getByText('查看实时日志'))
   expect(props.logs).toHaveBeenCalledWith('t1')
   fireEvent.mouseDown(screen.getByRole('tab', { name: '时间线' }), { button: 0 })
   expect(screen.getByText(/待审核.*请核对/)).toBeTruthy()
+})
+
+it('docks the selected item across views, switches to a task and restores focus after resizing', async () => {
+  vi.stubGlobal('innerWidth', 1120)
+  setup({}, [task])
+  for (const name of ['待排期', '待办', '施工中', '待审核', '需处理', '已完成']) {
+    expect(await screen.findByRole('region', { name })).toBeTruthy()
+  }
+  fireEvent.click(screen.getByText(card.title))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  const inspector = screen.getByRole('region', { name: '卡片详情' })
+  expect(within(inspector).getByText(card.goal_md)).toBeTruthy()
+  const views = within(screen.getByRole('group', { name: '任务视图' }))
+  fireEvent.click(views.getByRole('button', { name: '列表', pressed: false }))
+  expect(screen.getByRole('button', { name: /检查构建脚本/, pressed: true })).toBeTruthy()
+  fireEvent.click(screen.getByText(task.title))
+  const detail = within(screen.getByRole('region', { name: '任务详情' }))
+  await detail.findByRole('heading', { name: task.title })
+  fireEvent.click(detail.getByLabelText('关闭'))
+  expect(document.activeElement?.id).toBe('board-item-t1')
+  fireEvent.click(views.getByRole('button', { name: '看板', pressed: false }))
+  fireEvent.click(screen.getByText(card.title))
+  vi.stubGlobal('innerWidth', 800)
+  fireEvent.resize(window)
+  const sheet = screen.getByRole('dialog', { name: '卡片详情' })
+  expect(within(sheet).getByText(card.goal_md)).toBeTruthy()
+  fireEvent.click(within(sheet).getByLabelText('关闭'))
+  await waitFor(() => expect(document.activeElement?.id).toBe('board-item-c1'))
+})
+
+it.each([true, false])('respects review availability in the menu and inspector (available=%s)', async available => {
+  vi.stubGlobal('innerWidth', 1440)
+  const { post } = setup({ cards: [{ ...card, status: 'in_review' }], review_available: available })
+  const item = await screen.findByRole('button', { name: /检查构建脚本/ })
+  fireEvent.click(item)
+  fireEvent.contextMenu(item)
+  const action = { name: '主 Agent 审核' }
+  const review = screen.getByRole('button', action)
+  const menu = screen.getByRole('menuitem', action)
+  expect(review.matches(':disabled')).toBe(!available)
+  expect(menu.matches(':disabled')).toBe(!available)
+  fireEvent.click(menu)
+  if (!available) {
+    expect(post).not.toHaveBeenCalled()
+    return
+  }
+  fireEvent.contextMenu(item)
+  expect(review.matches(':disabled')).toBe(true)
+  expect(screen.getByRole('menuitem', action).matches(':disabled')).toBe(true)
+  await waitFor(() => expect(post).toHaveBeenCalledExactlyOnceWith({ version: 1, action: 'review' }))
 })
 
 it('allows only scheduling drops, posts the original version and displays the returned state', async () => {
@@ -90,7 +145,11 @@ it('limits reassignment to enabled project bots and retries a returned card from
   const select = drawer.getByLabelText('分配 Bot')
   expect(within(select).getAllByRole('option')).toHaveLength(2)
   fireEvent.change(select, { target: { value: 'worker' } })
-  fireEvent.click(drawer.getByText('重新排期'))
+  vi.stubGlobal('innerWidth', 1280)
+  fireEvent.resize(window)
+  const inspector = within(screen.getByRole('region', { name: '卡片详情' }))
+  expect(inspector.getByDisplayValue('松鼠')).toBeTruthy()
+  fireEvent.click(inspector.getByText('重新排期'))
   await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'todo', version: 1, bot_id: 'worker' }))
 })
 
@@ -187,6 +246,12 @@ it('requires a rejection reason, retains it on conflict and requests a refresh',
   expect(post).toHaveBeenCalledWith({ action: 'reject', note: '缺少测试', version: 1 })
   expect(props.changed).toHaveBeenCalledOnce()
   expect((drawer.getByLabelText('退回原因') as HTMLTextAreaElement).value).toBe('  缺少测试  ')
+  vi.stubGlobal('innerWidth', 1366)
+  fireEvent.resize(window)
+  const inspector = within(screen.getByRole('region', { name: '卡片详情' }))
+  expect((inspector.getByLabelText('退回原因') as HTMLTextAreaElement).value).toBe('  缺少测试  ')
+  fireEvent.click(inspector.getByText('取消'))
+  expect(inspector.queryByLabelText('退回原因')).toBeNull()
 })
 
 it('falls back to the original task list and approvals on a legacy daemon', async () => {

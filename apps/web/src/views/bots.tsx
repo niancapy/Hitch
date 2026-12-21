@@ -14,8 +14,9 @@ import { connectionError, isSshWorkspace } from '../lib/runtimes'
 import { base, type Row } from '../lib/sessions'
 
 type BoardProps = { client: Client; data: BoardData }
-const dialog = 'w-[min(520px,94vw)] p-4 sm:p-6 max-lg:[&_input:not([type])]:h-11'
-const select = 'h-9 w-full min-w-0 rounded-md border border-input bg-background px-2 max-lg:h-11'
+const dialog = 'w-[min(520px,94vw)] p-0 text-[13px] [&>h2]:m-0 [&>h2]:border-b [&>h2]:px-5 [&>h2]:py-3 [&_form]:mt-0 [&_form]:p-5'
+const footer = 'justify-end border-t pt-4'
+const select = 'h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 max-lg:h-11'
 const check = 'size-4 shrink-0 accent-primary'
 
 function useProjects(client: Client, data: BoardData) {
@@ -36,19 +37,20 @@ export function BotManager({ client, data, changed }: BoardProps & { changed: ()
     edit(null)
     setOpen(value)
   }}>
-    <DialogTrigger asChild><Button variant="outline"><BotIcon />Bot 管理</Button></DialogTrigger>
+    <DialogTrigger asChild><Button variant="ghost" className="h-8 px-2"><BotIcon />Bot 管理</Button></DialogTrigger>
     <DialogContent className={dialog}>
       <DialogTitle>{!editing ? 'Bot 管理' : editing === 'new' ? '新建 Bot' : '编辑 Bot'}</DialogTitle>
       {editing ? <BotEditor client={client} data={data} bot={editing === 'new' ? undefined : editing}
         saving={saving} setSaving={setSaving} cancel={() => edit(null)} changed={changed} /> : <>
-        {data.bots.length === 0 && <p className="mb-5 text-muted-foreground">创建 Bot，绑定项目后自动领取待办卡片。</p>}
-        <ul className="mb-4 divide-y divide-border">
+        {data.bots.length === 0 && <p className="wb-empty">创建 Bot，绑定项目后自动领取待办卡片。</p>}
+        <ul className="max-h-[60dvh] divide-y divide-border overflow-auto p-2 empty:hidden">
           {data.bots.map(bot => {
             const working = data.cards.some(card => card.bot_id === bot.id && card.status === 'in_progress')
             const role = data.roles.find(item => item.id === bot.role_id)
             return <li key={bot.id}>
-              <button className="flex w-full items-center gap-3 rounded-md px-2 py-3 text-left hover:bg-muted"
+              <button className="wb-list-row gap-3 px-3 py-2.5"
                 aria-label={'编辑 ' + bot.name} onClick={() => edit(bot)}>
+                <span className="grid size-8 shrink-0 place-items-center rounded-md bg-sidebar text-muted-foreground"><BotIcon /></span>
                 <span className="min-w-0 flex-1">
                   <b className="block truncate">{bot.name}</b>
                   <small className="block truncate">{role?.name ?? bot.role_id} · {bot.projects.length} 个项目</small>
@@ -60,7 +62,7 @@ export function BotManager({ client, data, changed }: BoardProps & { changed: ()
             </li>
           })}
         </ul>
-        <DialogFooter className="justify-end"><Button onClick={() => edit('new')}><Plus />新建 Bot</Button></DialogFooter>
+        <DialogFooter className="justify-end border-t p-3"><Button onClick={() => edit('new')}><Plus />新建 Bot</Button></DialogFooter>
       </>}
     </DialogContent>
   </Dialog>
@@ -113,8 +115,8 @@ function BotEditor({ client, data, bot, saving, setSaving, cancel, changed }: Bo
     } finally { setSaving(false) }
   }
   return <form onSubmit={save}>
-    <fieldset className="stack min-w-0" disabled={saving}>
-      <div className="grid grid-cols-2 items-start gap-3">
+    <fieldset className="stack min-w-0 gap-4" disabled={saving}>
+      <div className="grid items-start gap-3 sm:grid-cols-2">
         <label className="min-w-0">Bot 名称<Input autoFocus required name="name" defaultValue={bot?.name} placeholder="例如，前端开发" /></label>
         <label className="min-w-0">角色<select className={select} name="role_id" required defaultValue={bot?.role_id ?? ''}>
           <option value="">{data.roles.length ? '选择角色' : '暂无可用角色'}</option>
@@ -122,9 +124,9 @@ function BotEditor({ client, data, bot, saving, setSaving, cancel, changed }: Bo
         </select></label>
       </div>
       <fieldset className="min-w-0">
-        <legend className="mb-1 font-medium">绑定项目 <small>已选 {projects.length}</small></legend>
-        {available.length > 0 && <div className="mb-2 max-h-[142px] overflow-auto rounded-md border border-input p-1 lg:max-h-[154px]">
-          {available.map(path => <label key={path} className="row min-h-9 cursor-pointer rounded px-2 hover:bg-muted max-lg:min-h-11">
+        <legend className="mb-1 flex w-full justify-between font-medium">绑定项目 <small>已选 {projects.length}</small></legend>
+        {available.length > 0 && <div className="mb-2 max-h-36 overflow-auto rounded-md border bg-sidebar p-1">
+          {available.map(path => <label key={path} className="wb-list-row cursor-pointer has-checked:bg-selected">
             <input type="checkbox" className={check} checked={projects.includes(path)} onChange={event =>
               setProjects(event.target.checked ? [...projects, path] : projects.filter(item => item !== path))} />
             <span className="min-w-0 break-all font-normal">{path}</span>
@@ -143,13 +145,13 @@ function BotEditor({ client, data, bot, saving, setSaving, cancel, changed }: Bo
         </div>
       </fieldset>
       <label>工作指令<Textarea rows={3} name="instructions" defaultValue={bot?.instructions} placeholder="可选，说明工作范围、约束或验收要求" /></label>
-      <div className="flex flex-wrap gap-x-6 border-t border-border pt-2">
+      <div className="flex flex-wrap gap-x-6 rounded-md bg-sidebar px-3">
         <label className="row min-h-10 cursor-pointer"><input type="checkbox" className={check} name="enabled" defaultChecked={bot?.enabled ?? true} />启用 Bot</label>
         <label className="row min-h-10 cursor-pointer"><input type="checkbox" className={check} name="auto_review" defaultChecked={bot?.auto_review ?? false} />完成后自动送主 Agent 审核</label>
       </div>
       {!data.review_available && <small>主 Agent 暂不可用，可在看板中手动审核。</small>}
       <Alert>{error}</Alert>
-      <DialogFooter className="justify-end">
+      <DialogFooter className={footer}>
         <Button variant="ghost" onClick={cancel}>返回列表</Button>
         <Button type="submit" disabled={saving || !data.roles.length}>{saving ? '保存中…' : bot ? '保存修改' : '创建 Bot'}</Button>
       </DialogFooter>
@@ -163,7 +165,7 @@ export function NewCard({ client, data, project, created }: BoardProps & {
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   return <Dialog open={open} onOpenChange={value => { if (!saving) setOpen(value) }}>
-    <DialogTrigger asChild><Button><Plus />新建卡片</Button></DialogTrigger>
+    <DialogTrigger asChild><Button className="h-8 px-2"><Plus />新建卡片</Button></DialogTrigger>
     <DialogContent className={dialog}>
       <DialogTitle>新建卡片</DialogTitle>
       <CardEditor client={client} data={data} project={project} saving={saving} setSaving={setSaving}
@@ -214,7 +216,7 @@ function CardEditor({ client, data, project, saving, setSaving, created, cancel 
     finally { setSaving(false) }
   }
   return <form onSubmit={submit}>
-    <fieldset className="stack min-w-0" disabled={saving}>
+    <fieldset className="stack min-w-0 gap-4" disabled={saving}>
       <label>标题<Input required name="title" placeholder="要完成什么？" /></label>
       <label>说明<Textarea required rows={4} name="goal_md" placeholder="说明目标、背景和验收要求" /></label>
       <div onChange={event => {
@@ -229,7 +231,8 @@ function CardEditor({ client, data, project, saving, setSaving, created, cancel 
           {bots.map(bot => <option key={bot.id} value={bot.id}>{bot.name}</option>)}
         </select>
       </label>
-      <fieldset className="flex items-center gap-5">
+      <fieldset className="flex items-center gap-5 rounded-md bg-sidebar px-3">
+        <legend className="sr-only">初始状态</legend>
         <label className="row min-h-10 cursor-pointer"><input type="radio" name="status" className={check} checked={!todo} onChange={() => setTodo(false)} />待排期</label>
         <label className="row min-h-10 cursor-pointer"><input type="radio" name="status" className={check} checked={todo} onChange={() => setTodo(true)} />待办</label>
       </fieldset>
@@ -237,7 +240,7 @@ function CardEditor({ client, data, project, saving, setSaving, created, cancel 
         {path && !bots.length && '当前项目暂无可用 Bot。'}进入待办后，匹配的 Bot 将自动领取并启动施工。
       </p>}
       <Alert>{error}</Alert>
-      <DialogFooter className="justify-end">
+      <DialogFooter className={footer}>
         <Button variant="ghost" onClick={cancel}>取消</Button>
         <Button type="submit" disabled={saving}>{saving ? '创建中…' : '创建卡片'}</Button>
       </DialogFooter>
