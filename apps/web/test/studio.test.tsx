@@ -323,6 +323,49 @@ it('keeps the newly selected project when an earlier session creation finishes',
   expect(screen.getByText('今天想一起做什么？')).toBeTruthy()
 })
 
+it('keeps project actions available when folded and opens a fresh chat from the search toolbar', async () => {
+  mockSessions()
+  const props = workspace()
+  const { container } = render(<Studio {...props} visible />)
+  const rail = within(props.rail)
+  const project = await rail.findByTitle('/one')
+  expect(rail.queryByLabelText('收件箱')).toBeNull()
+  expect(rail.getByRole('searchbox').getAttribute('type')).toBe('search')
+  fireEvent.click(project)
+  expect(project.getAttribute('aria-expanded')).toBe('false')
+  expect(rail.queryByText('Session one')).toBeNull()
+  expect(rail.getByText('Session two')).toBeTruthy()
+  fireEvent.click(rail.getByLabelText('在 /one 新建对话'))
+  expect(within(container).getByRole('button', { name: 'one' }).title).toBe('/one')
+  fireEvent.click(rail.getByLabelText('新建对话'))
+  expect(screen.getByText('选择项目')).toBeTruthy()
+})
+
+it('switches the open inspector with the available workspace width', async () => {
+  mockSessions()
+  const observe = vi.fn()
+  const disconnect = vi.fn()
+  let resize!: (width: number) => void
+  vi.stubGlobal('ResizeObserver', class {
+    observe = observe
+    disconnect = disconnect
+    constructor(callback: (entries: { contentRect: { width: number } }[]) => void) {
+      resize = width => callback([{ contentRect: { width } }])
+    }
+  })
+  const view = render(<Studio {...workspace()} visible />)
+  expect(observe).toHaveBeenCalledWith(view.container.querySelector('.studio'))
+  act(() => resize(1000))
+  fireEvent.click(await screen.findByText('Session one'))
+  fireEvent.click(screen.getByLabelText('会话上下文'))
+  expect(screen.getByRole('complementary', { name: '会话上下文' })).toBeTruthy()
+  act(() => resize(999))
+  expect(await screen.findByRole('dialog', { name: '会话上下文' })).toBeTruthy()
+  expect(screen.queryByRole('complementary')).toBeNull()
+  view.unmount()
+  expect(disconnect).toHaveBeenCalled()
+})
+
 it('opens approvals and failed tasks from the session inbox', async () => {
   const props = workspace()
   const openApprovals = vi.fn()
@@ -435,6 +478,8 @@ it('starts without reading history, scopes the first message to the chosen proje
   const props = workspace()
   render(<Studio {...props} visible />)
   expect(await screen.findAllByText('repo')).toHaveLength(2)
+  expect(within(props.rail).getByTitle('/a/repo').textContent).toContain('/a')
+  expect(within(props.rail).getByTitle('/b/repo').textContent).toContain('/b')
   expect(screen.getByText('今天想一起做什么？')).toBeTruthy()
   const search = screen.getByLabelText('搜索会话')
   fireEvent.change(search, { target: { value: 'Beta' } })

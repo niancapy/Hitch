@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Archive, ArrowDown, Bot, ChevronDown, CircleAlert, CodeXml, Copy, ExternalLink, Folder, FolderPlus, GitFork, Lightbulb, LoaderCircle, MessageSquare, PanelRight, Plus, Search, Send, Settings2, Trash2, X } from 'lucide-react'
+import { Archive, ArrowDown, Bot, ChevronDown, CircleAlert, CodeXml, Copy, ExternalLink, Folder, FolderPlus, GitFork, Inbox, Lightbulb, ListPlus, LoaderCircle, PanelRight, Plus, Search, Send, Settings2, Trash2, Wrench, X } from 'lucide-react'
 import type { ChatSession, MainAgentRuntimeResponse, Task } from '@hitch/shared'
 import { HttpError, type Client } from '../lib/client'
 import { useDrafts } from '../lib/drafts'
@@ -19,6 +19,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../componen
 import { Diff } from '../components/diff'
 import { ProjectDirectory } from '../components/project-directory'
 import { ContextMenu } from './board'
+import './studio.css'
 
 const status = { blocked: '待处理', working: '运行中', done: '已完成', idle: '空闲' }
 const ideas = [
@@ -35,9 +36,14 @@ function Blocks({ updates, interrupted }: { updates: Block[]; interrupted?: bool
     if (update.toolCallId) tools.set(update.toolCallId, { ...tools.get(update.toolCallId), ...update })
   }
   return <>
-    {thought && <Collapsible><CollapsibleTrigger className="row">思考过程 <ChevronDown /></CollapsibleTrigger><CollapsibleContent><p>{thought}</p></CollapsibleContent></Collapsible>}
-    {Array.from(tools, ([id, tool]) => <section key={id} className="my-1 rounded-lg border p-2">
-      {tool.title ?? id} <Badge>{tool.status}</Badge>
+    {thought && <Collapsible className="studio-thought">
+      <CollapsibleTrigger className="row">思考过程 <ChevronDown /></CollapsibleTrigger>
+      <CollapsibleContent><p className="whitespace-pre-wrap">{thought}</p></CollapsibleContent>
+    </Collapsible>}
+    {Array.from(tools, ([id, tool]) => <section key={id} className="my-1">
+      <div className="studio-tool"><Wrench /><span>{tool.title ?? id}</span>
+        {tool.status && <Badge tone={tool.status}>{label(tool.status)}</Badge>}
+      </div>
       {Array.isArray(tool.content) && tool.content.map((part, index) => part.type === 'diff' && <Diff key={index}
         content={`--- ${part.path}\n+++ ${part.path}\n-${(part.oldText ?? '').replaceAll('\n', '\n-')}\n+${(part.newText ?? '').replaceAll('\n', '\n+')}`} />)}
     </section>)}
@@ -50,12 +56,13 @@ function Message({ text }: { text: string }) {
   return text.split(/```([^\n`]*\n[\s\S]*?)```/g).map((part, index) => {
     if (index % 2 === 0) return part && <p key={index}>{part}</p>
     const code = part.slice(part.indexOf('\n') + 1)
-    return <pre key={index}><span className="row">{part.split('\n', 1)}
-      <button className="row ml-auto" onClick={async () => {
+    return <div key={index} className="studio-code"><div className="row">
+      <span className="truncate">{part.split('\n', 1)}</span>
+      <Button size="sm" variant="ghost" className="ml-auto" aria-live="polite" onClick={async () => {
         try { await navigator.clipboard.writeText(code); setNotice({ index, text: '已复制' }) }
         catch { setNotice({ index, text: '复制失败' }) }
-      }}><Copy />{notice?.index === index ? notice.text : '复制'}</button>
-    </span><code>{code}</code></pre>
+      }}><Copy />{notice?.index === index ? notice.text : '复制'}</Button>
+    </div><pre><code>{code}</code></pre></div>
   })
 }
 
@@ -89,7 +96,8 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
   const [search, find] = useState('')
   const [folded, fold] = useState<Record<string, boolean>>({})
   const [context, inspect] = useState(false)
-  const [wide, setWide] = useState(window.innerWidth >= 1200)
+  const workspace = useRef<HTMLDivElement>(null)
+  const [wide, setWide] = useState(false)
   const input = useRef<HTMLTextAreaElement>(null)
   const [follow, setFollow] = useState(true)
   const end = useRef<HTMLDivElement>(null)
@@ -125,10 +133,12 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
     lastFresh.current = fresh
   }, [fresh])
   useEffect(() => {
-    function resize() { setWide(window.innerWidth >= 1200) }
-    window.addEventListener('resize', resize)
-    return () => window.removeEventListener('resize', resize)
-  }, [])
+    if (!visible || typeof ResizeObserver === 'undefined') return
+    // Keep at least 640px for the conversation beside the 360px inspector.
+    const observer = new ResizeObserver(([entry]) => setWide(entry!.contentRect.width >= 1000))
+    observer.observe(workspace.current!)
+    return () => observer.disconnect()
+  }, [visible])
   useEffect(() => {
     setFollow(true)
     if (visible && window.innerWidth >= 1024 && !editing) input.current?.focus()
@@ -238,12 +248,11 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
     catch (cause) { fail(connectionError(cause, client)) }
   }
   function sessionButton(row: Row, popup = false) {
-    const working = row.attention_state === 'working'
     const updated = new Date(row.updated_at)
     const stamp = updated.toDateString() === new Date().toDateString()
       ? updated.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
       : updated.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
-    const Icon = working ? LoaderCircle : row.attention_state === 'blocked' ? CircleAlert : MessageSquare
+    const unread = row.unread_count > 0
     const open = () => popup ? pop(row.id) : choose(row.id)
     return <ContextMenu key={row.id} actions={[
       { label: '打开会话', icon: <ExternalLink />, onSelect: open },
@@ -255,15 +264,16 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
         if (window.confirm(`删除会话“${row.title}”？此操作无法撤销。`)) void sessionMutation(row, 'DELETE')
       } },
     ]}>
-      <button className="session row" aria-current={id === row.id ? 'page' : undefined}
+      <button className="wb-list-row studio-session" aria-current={id === row.id ? 'page' : undefined}
         title={`${row.title} · ${roleName(row.role_id)} · ${status[row.attention_state]}\n${row.cwd}`}
         onClick={open}>
-        <Icon aria-label={status[row.attention_state]} className={working ? 'animate-spin text-primary' : row.attention_state === 'blocked' ? 'text-destructive' : ''} />
-        <span className="truncate">{row.title}</span>
-        {drafts['session:' + row.id] && id !== row.id ? <small className="text-primary">草稿</small> :
-          row.attention_state === 'idle' && !popup && <small title={updated.toLocaleString()}>{stamp}</small>}
-        {row.unread_count > 0 && <Badge tone="running">{row.unread_count}</Badge>}
-        {row.queued_count > 0 && <Badge>排队 {row.queued_count}</Badge>}
+        <i className="dot shrink-0" role="img" aria-label={status[row.attention_state]}
+          data-state={row.attention_state} data-unread={unread} />
+        <span className="flex-1 truncate">{row.title}</span>
+        {drafts['session:' + row.id] && id !== row.id && <small className="text-primary">草稿</small>}
+        {row.queued_count > 0 && <small>排队 {row.queued_count}</small>}
+        {!popup && <time title={updated.toLocaleString()}>{stamp}</time>}
+        {unread && <span className="studio-unread" aria-label={row.unread_count + ' 条未读'}>{row.unread_count}</span>}
       </button>
     </ContextMenu>
   }
@@ -272,24 +282,27 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
   const attention = new Set(rows.filter(row => matching.has(row) && (row.attention_state === 'blocked' || row.unread_count > 0)))
   const pending = tasks.filter(item => ['failed', 'blocked', 'awaiting_approval'].includes(item.status)
     && item.title.toLowerCase().includes(query)).sort((a, b) => b.updated_at - a.updated_at)
-  const list = <div className="history">
+  const quickRows = rows.filter(row => row.attention_state !== 'idle' || row.unread_count > 0)
+  const list = <div className="history studio-history">
     <label className="row search"><Search />
       <input type="search" aria-label="搜索会话" aria-keyshortcuts="Control+K Meta+K" placeholder="搜索项目或对话" value={search}
         onChange={event => { find(event.target.value); fold({}) }} />
       {!search && <kbd className="desktop">{navigator.platform?.includes('Mac') ? '⌘ K' : 'Ctrl K'}</kbd>}
     </label>
+    <div className="wb-toolbar">
+      <Button variant="ghost" size="sm" aria-label="添加项目" title="在其他目录新建对话" onClick={() => edit('add')}><FolderPlus />项目</Button>
+      <Button variant="ghost" size="sm" aria-label="新建对话" onClick={() => { start(''); onSelect() }}><Plus />新对话</Button>
+    </div>
     <div className="project-list">
       {(attention.size > 0 || pending.length > 0) && <section aria-label="收件箱">
-        <h3>待处理</h3>
+        <h3 className="wb-section-label row"><Inbox />待处理</h3>
         {Array.from(attention, row => sessionButton(row))}
-        {pending.map(item => <button key={item.id} className="session row" title={item.title}
+        {pending.map(item => <button key={item.id} className="wb-list-row" title={item.title}
           onClick={() => item.status === 'awaiting_approval' && openApprovals ? openApprovals(item.id) : openTask(item.id)}>
-          <CircleAlert /><span className="truncate">{item.title}</span><Badge tone={item.status}>{label(item.status)}</Badge>
+          <i className={item.status === 'failed' ? 'dot text-destructive' : 'dot text-warning'} />
+          <span className="flex-1 truncate">{item.title}</span><small>{label(item.status)}</small>
         </button>)}
       </section>}
-      <div className="row"><h3>项目</h3>
-        <Button className="ml-auto" size="icon" variant="ghost" aria-label="添加项目" title="在其他目录新建对话" onClick={() => edit('add')}><FolderPlus /></Button>
-      </div>
       {!matching.size && <small>{query ? '没有匹配的对话' : '发出第一条消息后，对话会按项目保存在这里。'}</small>}
       {Array.from(projects, ([directory, sessions]) => {
         const shown = sessions.filter(row => matching.has(row) && !attention.has(row))
@@ -297,10 +310,11 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
         const name = folder(directory)
         const duplicate = [...projects.keys()].some(key => key !== directory && folder(key) === name)
         const open = !folded[directory]
-        return <section key={directory}>
+        return <section className="studio-project" key={directory}>
           <div className="row project">
-            <button className="row" title={directory} aria-expanded={open} onClick={() => fold({ ...folded, [directory]: open })}>
-              <ChevronDown /><Folder /><span className="truncate">{name}</span>{duplicate && <small className="truncate" dir="rtl">{directory.slice(0, -name.length - 1)}</small>}
+            <button className="wb-list-row" title={directory} aria-expanded={open} onClick={() => fold({ ...folded, [directory]: open })}>
+              <ChevronDown /><Folder /><span className="truncate">{name}</span>
+              {duplicate && <small className="truncate" dir="rtl"><bdi>{directory.replace(/[/\\]+$/, '').slice(0, -name.length - 1)}</bdi></small>}
             </button>
             <Button size="icon" variant="ghost" title="在项目中新建对话" aria-label={`在 ${directory} 新建对话`} onClick={() => { start(directory); onSelect() }}><Plus /></Button>
           </div>
@@ -314,16 +328,18 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
     <h1 className="truncate">{current?.title ?? (id ? '加载对话…' : title || '新对话')}</h1>
     {current && <Button size="icon" variant="ghost" title="会话上下文" aria-label="会话上下文" aria-pressed={context} onClick={() => inspect(!context)}><PanelRight /></Button>}
   </>
-  const info = current && <div className="stack context-body">
+  const info = current && <div className="wb-pane stack studio-context">
     <div><small>项目目录</small><p>{current.cwd}</p></div>
-    <div className="row"><Bot />{roleName(current.role_id)} · {current.cli_preset ?? 'Pi'}<Badge>{status[current.attention_state]}</Badge></div>
+    <div className="row"><Bot />{roleName(current.role_id)} · {current.cli_preset ?? 'Pi'}
+      <Badge tone={current.attention_state === 'working' ? 'running' : current.attention_state}>{status[current.attention_state]}</Badge>
+    </div>
     {busy && data?.attachCommand && <code>{data.attachCommand}</code>}
     {live && <Blocks updates={live.updates} />}
     <h3>项目协作</h3>
-    {projects.get(current.cwd)?.filter(row => row.id !== id).map(row => <button className="row" key={row.id} onClick={() => { choose(row.id); inspect(false) }}>
+    {projects.get(current.cwd)?.filter(row => row.id !== id).map(row => <button className="wb-list-row" key={row.id} onClick={() => { choose(row.id); inspect(false) }}>
       <Badge>{roleName(row.role_id)}</Badge><span className="truncate">{row.title}</span><small>{status[row.attention_state]}</small>
     </button>)}
-    <div className="row wrap">{roles.map(item => <Button key={item.id} variant="outline" onClick={() => { start(current.cwd); setRole(item.id) }}><Plus />{item.name}</Button>)}</div>
+    <div className="row wrap">{roles.map(item => <Button key={item.id} size="sm" className="max-w-full" variant="outline" onClick={() => { start(current.cwd); setRole(item.id) }}><Plus /><span className="truncate">{item.name}</span></Button>)}</div>
     <h3>关联任务</h3>
     {taskId ? <>
       <Button variant="outline" onClick={() => { inspect(false); openTask(taskId) }}>在看板中查看</Button>
@@ -332,17 +348,16 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
         openApprovals={openApprovals && (key => { inspect(false); openApprovals(key) })} />}
     </> : <Button variant="outline" onClick={() => post(path + '/promote', {})}>升格为任务</Button>}
   </div>
-  const panel = <div className={'conversation' + (id ? '' : ' landing')}>
-    {!visible && <div className="row"><strong className="truncate">{current?.title}</strong><Button className="ml-auto" variant="ghost" size="icon" aria-label="关闭快速对话" onClick={() => pop('')}><X /></Button></div>}
-    {!id ? <div className="starter">
-      <svg viewBox="0 0 200 90" aria-hidden="true">
-        <path d="M7 63C32 82 77 76 71 53C67 38 44 46 50 61S88 80 106 55" fill="none" stroke="currentColor" strokeWidth="1.8" strokeDasharray="3 6" strokeLinecap="round" />
-        <path fill="#38a57e" d="M77 31 151 6 98 40Z" />
-        <path fill="#197457" d="M98 40 151 6 107 47 99 64Z" />
-        <path fill="#78cfa8" d="M99 64 107 47 116 55Z" />
-        <path fill="currentColor" d="M107 47 151 6 131 72Z" />
-      </svg>
-      <h2>今天想一起做什么？</h2>
+  const panel = <div className="conversation studio-chat">
+    {!visible && <div className="wb-toolbar"><strong className="truncate">{current?.title}</strong><Button className="ml-auto" variant="ghost" size="icon" aria-label="关闭快速对话" onClick={() => pop('')}><X /></Button></div>}
+    {!id ? <div className="wb-empty">
+      <h2 className="text-foreground">{title || '今天想一起做什么？'}</h2>
+      <p>{cwd || '直接发送消息，或在输入框中选择项目目录。'}</p>
+      <div className="row wrap mt-2 justify-center">{ideas.map(([Icon, name, text]) =>
+        <Button key={name} variant="outline" size="sm" disabled={creating} onClick={() => {
+          draft(old => ({ ...old, [draftKey]: [old[draftKey], text].filter(Boolean).join('\n') }))
+          input.current?.focus()
+        }}><Icon />{name}</Button>)}</div>
     </div> : <>
       <div className="transcript" onScroll={event => {
         const box = event.currentTarget
@@ -355,7 +370,9 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
       {data?.messages.map(message => <article key={message.id} className={message.role}>
           {message.role !== 'user' && <strong className="row"><Bot />{current && roleName(current.role_id)}</strong>}
           {message.blocks_json && <Blocks {...JSON.parse(message.blocks_json)} />}<Message text={message.content_md} /></article>)}
-        {busy && <article><strong className="row"><LoaderCircle className="animate-spin" />{status[current.attention_state]} {live?.updates.findLast(item => item.title)?.title}</strong>
+        {busy && <article><strong className="row">
+          {current.attention_state === 'blocked' ? <CircleAlert className="text-warning" /> : <LoaderCircle className="animate-spin text-running" />}
+          {status[current.attention_state]} {live?.updates.findLast(item => item.title)?.title}</strong>
           {live && <><Blocks updates={live.updates} /><Message text={live.text} /></>}</article>}
         {approvals.filter(item => item.sessionId === id).map(item => <form className="stack rounded-lg border p-3" key={item.id} onSubmit={event => {
           event.preventDefault()
@@ -365,7 +382,9 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
           <div className="row"><Button type="submit" value="approved">批准</Button><Button type="submit" variant="outline" value="rejected">驳回</Button></div></form>)}
         <div ref={end} />
       </div>
-      {data?.queuedPrompts.map(item => <Button variant="secondary" key={item.id} onClick={() => post(path + '/queue', { promptId: item.id })}><span className="truncate">撤回 · {item.text}</span></Button>)}
+      {!!data?.queuedPrompts.length && <div className="grid max-h-24 gap-1 overflow-auto">
+        {data.queuedPrompts.map(item => <Button size="sm" variant="secondary" key={item.id} onClick={() => post(path + '/queue', { promptId: item.id })}><span className="truncate">撤回 · {item.text}</span></Button>)}
+      </div>}
     </>}
     {error.detail && <div className="row" role="alert">
       <span>读取会话失败 · {error.detail}</span>
@@ -374,10 +393,10 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
     {error.message && <p role="alert">{error.message}</p>}
     {error.stream && <p role="status">实时连接中断 · {error.stream}</p>}
     {warning && <p role="alert">{warning}</p>}
-    <div className="composer">
+    <div className="composer shrink-0">
       {id && !follow && <Button className="jump-latest" variant="outline" size="icon" aria-label="回到最新消息"
         title="回到最新消息" onClick={() => setFollow(true)}><ArrowDown /></Button>}
-      <Textarea borderless ref={input} aria-label="消息" readOnly={!id && creating} placeholder={busy ? '补充要求，或插队纠偏…' : '发消息给 Hitch，或描述一个开发任务…'}
+      <Textarea borderless className="min-h-10" ref={input} aria-label="消息" readOnly={!id && creating} placeholder={busy ? '补充要求，或插队纠偏…' : '发消息给 Hitch，或描述一个开发任务…'}
         value={drafts[draftKey] ?? ''} onChange={event => {
           const text = event.target.value
           draft(old => ({ ...old, [draftKey]: text }))
@@ -397,7 +416,7 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
           </label>
         </> : <>
         {current && <button className="row active-role" title={`${current.cwd} · ${current.cli_preset ?? 'Pi'}`} onClick={() => { if (!visible) choose(id); inspect(true) }}>
-          <Bot /><span>{roleName(current.role_id)}<span className="max-sm:hidden"> · {current.cli_preset ?? 'Pi'}</span></span>
+          <Bot /><span className="truncate">{roleName(current.role_id)}<span className="max-sm:hidden"> · {current.cli_preset ?? 'Pi'}</span></span>
         </button>}
         {data?.models && <select aria-label="Model" disabled={busy} value={data.models.currentModelId} onChange={event => post(path + '/config', { modelId: event.target.value })}>
           {data.models.availableModels.map(model => <option key={model.modelId} value={model.modelId}>{model.name}</option>)}
@@ -406,31 +425,32 @@ function StudioWorkspace({ client, runtime, visible, openTask, logs, rail, headi
           {data.modes.availableModes.map(mode => <option key={mode.id} value={mode.id}>{mode.name}</option>)}
         </select>}
         </>}
-        <div className="ml-auto" />
-        {busy && <><Button size="sm" variant="ghost" onClick={() => send('steer')}>插队纠偏</Button><Button size="sm" variant="outline" onClick={() => post(path + '/cancel', {})}>停止</Button></>}
-        <Button className="send" size="icon" disabled={(!id && creating) || !drafts[draftKey]?.trim()} aria-label={busy ? '排队跟进' : '发送'} title={busy ? '排队跟进' : '发送 (Enter)'} onClick={() => send('queue')}>
-          {!id && creating ? <LoaderCircle className="animate-spin" /> : <Send />}
-        </Button>
+        <div className="ml-auto flex items-center gap-1">
+          {busy && <>
+            <Button size="sm" variant="ghost" disabled={!drafts[draftKey]?.trim()} onClick={() => send('steer')}>插队纠偏</Button>
+            <Button size="sm" variant="outline" className="text-destructive" onClick={() => post(path + '/cancel', {})}>停止</Button>
+          </>}
+          <Button className="send" size="icon" disabled={(!id && creating) || !drafts[draftKey]?.trim()} aria-label={busy ? '排队跟进' : '发送'} title={busy ? '排队跟进' : '发送 (Enter)'} onClick={() => send('queue')}>
+            {!id && creating ? <LoaderCircle className="animate-spin" /> : busy ? <ListPlus /> : <Send />}
+          </Button>
+        </div>
       </div>
     </div>
-    {!id && <div className="ideas row">{ideas.map(([Icon, name, text]) => <button key={name} className="row" disabled={creating} onClick={() => {
-      draft(old => ({ ...old, [draftKey]: [old[draftKey], text].filter(Boolean).join('\n') })); input.current?.focus()
-    }}><Icon />{name}</button>)}</div>}
   </div>
   return <>
     {rail && createPortal(list, rail)}
     {visible && heading && createPortal(tools, heading)}
-    {visible ? <div className="studio">
+    {visible ? <div className="studio" ref={workspace}>
       {panel}
-      {wide ? context && current && <aside className="inspector">
-        <div className="row"><h2>会话上下文</h2><Button className="ml-auto" size="icon" variant="ghost" aria-label="关闭上下文" onClick={() => inspect(false)}><X /></Button></div>
+      {wide ? context && current && <aside className="wb-inspector studio-inspector" aria-label="会话上下文">
+        <div className="wb-toolbar"><h2>会话上下文</h2><Button className="ml-auto" size="icon" variant="ghost" aria-label="关闭上下文" onClick={() => inspect(false)}><X /></Button></div>
         {info}
       </aside> : <Sheet open={context && !!current} onOpenChange={inspect}>
-        <SheetContent><SheetTitle>会话上下文</SheetTitle>{info}</SheetContent>
+        <SheetContent className="wb-inspector studio-inspector"><SheetTitle className="wb-toolbar">会话上下文</SheetTitle>{info}</SheetContent>
       </Sheet>}
-    </div> : <div className="quick">
+    </div> : (quick || quickRows.length > 0) && <div className="studio-quick">
       {quick && panel}
-      <div aria-label="Quick-Chat" className="row overflow-auto bg-card">{rows.filter(row => row.attention_state !== 'idle').map(row => sessionButton(row, true))}</div>
+      <div aria-label="Quick-Chat" className="row overflow-auto">{quickRows.map(row => sessionButton(row, true))}</div>
     </div>}
     <Dialog open={!!editing} onOpenChange={() => edit(null)}><DialogContent><DialogTitle>{editing === 'add' ? '添加项目' : '选择项目'}</DialogTitle>
       <form className="stack" onSubmit={event => {
