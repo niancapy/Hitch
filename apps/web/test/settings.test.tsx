@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { App } from '../src/app'
+import { Approvals } from '../src/views/approvals'
+import { Events } from '../src/views/events'
 import { Client } from '../src/lib/client'
 import { useResource } from '../src/lib/resource'
 import { loadRuntimes, local, runtimePath } from '../src/lib/runtimes'
@@ -378,6 +380,54 @@ it('reports malformed runtime responses for both reads and mutations', async () 
   await screen.findByText(/引擎响应格式无效.*available/)
   expect(screen.queryByText(/探测完成/)).toBeNull()
 })
+it('keeps the selected approval and rejection draft across both sides of the desktop breakpoint', async () => {
+  const rows = ['检查', '发布'].map(id => ({
+    id, action_summary: id, source: 'main_agent_tool', task_id: null, created_at: 0, payload_json: '{}',
+  }))
+  vi.stubGlobal('innerWidth', 1280)
+  vi.stubGlobal('fetch', () => Response.json(rows))
+  render(<Approvals client={new Client('', '')} changed={vi.fn()} />)
+  fireEvent.click(await screen.findByRole('button', { name: /发布/ }))
+  fireEvent.click(button('驳回'))
+  change('修改意见', '补充说明')
+
+  vi.stubGlobal('innerWidth', 1023)
+  fireEvent.resize(window)
+  const sheet = within(await screen.findByRole('dialog', { name: '审批详情' }))
+  expect(sheet.getByRole('heading', { name: '发布' })).toBeTruthy()
+  expect(sheet.getByDisplayValue('补充说明')).toBeTruthy()
+  change('修改意见', '补充说明和测试')
+
+  vi.stubGlobal('innerWidth', 1024)
+  fireEvent.resize(window)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByRole('button', { name: /发布/, pressed: true })).toBeTruthy()
+  expect(screen.getByDisplayValue('补充说明和测试')).toBeTruthy()
+})
+
+it('filters events from a task link, clears the filter and copies expanded JSON', async () => {
+  const filters: (string | null)[] = []
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
+  vi.stubGlobal('fetch', (url: URL) => {
+    if (url.pathname.endsWith('/stream'))
+      return new Response(new ReadableStream(), { headers: { 'content-type': 'text/event-stream' } })
+    filters.push(url.searchParams.get('taskId'))
+    return Response.json([{
+      seq: 7, task_id: 'task-7', event_type: 'approval_requested', created_at: 0, payload_json: '{"id":7}',
+    }])
+  })
+  render(<Events client={new Client('')} />)
+  fireEvent.click(await screen.findByText('task-7'))
+  await screen.findByDisplayValue('task-7')
+  fireEvent.click(button('清除任务过滤'))
+  fireEvent.click(await screen.findByText('approval_requested'))
+  fireEvent.click(button('复制 JSON'))
+  await screen.findByText('已复制')
+  expect(writeText).toHaveBeenCalledWith(JSON.stringify({ id: 7 }, null, 2))
+  expect(filters).toEqual([null, 'task-7', null])
+})
+
 it('uses the switched daemon for nodes, approvals, task board, SSE and chat', async () => {
   localStorage.setItem(
     'hitch.runtimes',
