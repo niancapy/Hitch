@@ -19,6 +19,8 @@ Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Dae
 
 用 `hitch-server status` 查看服务，`hitch-server stop` 停止，`hitch-server ensure` 启动或复用。打开本机工作台或执行本机任务命令也会按需启动服务。浏览器可访问 `http://127.0.0.1:7421`。生产模式 `HITCH_MODE=prod` 使用 7420，`HITCH_PORT` 可指定其他端口。
 
+已安装的 Server 和 CLI 客户端支持检查 GitHub Release。运行 `hitch update --check` 查看更新，运行 `hitch update` 交互确认升级，或运行 `hitch update --yes --restart` 在确认后自动升级并重启 CLI。只有 Server 的安装可使用 `hitch-server update --check` 和 `hitch-server update --yes`。升级时会停止本机 Hitch 服务，校验下载资产的 SHA-256，替换安装包并重新启动服务。
+
 安装版将数据库和日志存放在数据目录的 `runtime/`，个人资产存放在 `vault/`。数据目录默认为 Windows 的 `%LOCALAPPDATA%\Hitch` 或 Linux 的 `$XDG_DATA_HOME/hitch`（默认 `~/.local/share/hitch`）。使用自定义目录时，在各组件安装和启动前设置相同的 `HITCH_DATA_DIR`。也可分别指定 `HITCH_RUNTIME_DIR` 和 `HITCH_VAULT_DIR`。
 
 安装版普通对话留空项目目录时使用 `runtime/workspace/`。执行本机 `hitch run` 或 `hitch play` 时默认使用当前目录。需要 Git 工作树的任务可通过 `--cwd` 指定项目绝对路径。

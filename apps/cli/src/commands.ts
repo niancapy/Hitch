@@ -8,6 +8,7 @@ import { Client, promptText, type PromptReply } from './client.js'
 import { doctor } from './doctor.js'
 import { defaultServicePort, ensureService, resolveServerDir, service, serviceUrl } from './service.js'
 import { sshFlags, sshOptions, withSsh } from './ssh.js'
+import { runUpdate } from './update.js'
 
 import { agentFlags, agentTarget, engineSummary } from './agent.js'
 
@@ -21,6 +22,7 @@ const usage = {
   logs: '<taskId> [--no-follow] [--after-seq N]', diff: '<taskId>', approvals: '', approve: '<id>',
   reject: '<id> -m "message"', 'vault check': '', 'vault compile': '<role>', nodes: '',
   'daemon start': '[--port N]', 'daemon stop': '', 'daemon status': '', promote: '<branch>', rollback: '',
+  update: '[--check] [--yes] [--restart]',
 }
 const help = ['hitch [--url URL] [--token TOKEN] [--json] [--mode dev|prod] [--help|-h]',
   '  hitch --ssh [user@]host [--ssh-port N] [--remote-port N] [--identity PATH] <command>',
@@ -276,6 +278,7 @@ function parseCommand(argv: string[], interactive: boolean) {
     token: { type: 'string' }, mode: { type: 'string' }, port: { type: 'string' },
     bot: { type: 'string' }, ready: { type: 'boolean' }, 'auto-review': { type: 'boolean' },
     'no-follow': { type: 'boolean' }, 'after-seq': { type: 'string' }, message: { type: 'string', short: 'm' },
+    check: { type: 'boolean' }, yes: { type: 'boolean' }, restart: { type: 'boolean' },
   } })
   if (v.help) return
   let cmd = positionals.shift() ?? (interactive && !v.json ? 'tui' : 'chat')
@@ -290,6 +293,7 @@ function parseCommand(argv: string[], interactive: boolean) {
   const contexts = {
     port: ['daemon start'], 'after-seq': ['logs'], 'no-follow': ['logs'], message: ['reject', 'board reject'],
     cwd: ['run', 'play', 'board add'], bot: ['board add'], ready: ['board add'], 'auto-review': ['bot add'],
+    check: ['update'], yes: ['update'], restart: ['update'],
   }
   for (const [flag, commands] of Object.entries(contexts))
     if (Object.hasOwn(v, flag) && !commands.includes(cmd)) throw new Error('--' + flag + ' requires ' + commands.join(' or '))
@@ -318,7 +322,7 @@ function parseCommand(argv: string[], interactive: boolean) {
   const port = ssh?.remote ?? integer(v.port ?? process.env.HITCH_PORT ?? String(defaultPort), 'port', 1, 65535)
   const url = v.url ?? process.env.HITCH_DAEMON_URL
   const token = v.token ?? process.env.HITCH_AUTH_TOKEN
-  const local = ['daemon start', 'daemon stop', 'doctor', 'promote', 'rollback'].includes(cmd)
+  const local = ['daemon start', 'daemon stop', 'doctor', 'promote', 'rollback', 'update'].includes(cmd)
   if (ssh && url !== undefined) throw new Error('--ssh and --url cannot be combined (check HITCH_SSH and HITCH_DAEMON_URL)')
   if (ssh && local) throw new Error(cmd + ' is local only and cannot use --ssh')
   return { v, cmd, mode, port, url, token, ssh, local, positionals, target, seq, creation: card?.data ?? bot?.data }
@@ -378,6 +382,10 @@ async function dispatch({ v, cmd, mode, port, token, positionals, target, seq, u
       show(v.json ? { checks } : checks.map(c => `[${c.status}] ${c.name}: ${c.detail}`).join('\n'))
       return checks.some(c => c.status === 'fail') ? 1 : 0
     }
+    case 'update':
+      await runUpdate({ serverDir: server, component: (process.env.HITCH_COMPONENT === 'server' ? 'server' : 'cli'),
+        check: !!v.check, yes: !!v.yes, restart: !!v.restart, json: !!v.json, input, output })
+      break
     case 'agent': {
       const state = target ? await client.setMainAgentRuntime(target) : await client.getMainAgentRuntime()
       show(v.json ? state : [engineSummary(state), ...(state.detectedPresets ?? []).map(item =>

@@ -1,0 +1,114 @@
+name: Release Hitch clients
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Build Linux Server and CLI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Enable pnpm
+        shell: bash
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify workspace
+        run: pnpm verify
+
+      - name: Build Linux packages
+        env:
+          HITCH_VERSION: ${{ github.ref_name }}
+          HITCH_COMMIT: ${{ github.sha }}
+        run: pnpm package:linux
+
+      - name: Test Linux installer
+        run: sh apps/installer/test-linux.sh
+
+      - name: Upload Linux assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: hitch-linux-${{ github.ref_name }}
+          path: |
+            dist/Hitch-Server-linux-x64.tar.gz
+            dist/Hitch-CLI-linux-x64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows Server and CLI
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Enable pnpm
+        shell: pwsh
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify workspace
+        run: pnpm verify
+
+      - name: Build Windows packages
+        env:
+          HITCH_VERSION: ${{ github.ref_name }}
+          HITCH_COMMIT: ${{ github.sha }}
+        run: pnpm package:win
+
+      - name: Test Windows installer
+        run: node apps/installer/test.mjs
+
+      - name: Upload Windows assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: hitch-windows-${{ github.ref_name }}
+          path: |
+            dist/Hitch-Server-Setup-win-x64.exe
+            dist/Hitch-CLI-Setup-win-x64.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hitch-*-${{ github.ref_name }}
+          merge-multiple: true
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/Hitch-Server-linux-x64.tar.gz \
+            dist/Hitch-CLI-linux-x64.tar.gz \
+            dist/Hitch-Server-Setup-win-x64.exe \
+            dist/Hitch-CLI-Setup-win-x64.exe \
+            --title "Hitch $GITHUB_REF_NAME · Linux 与 Windows Server / CLI" \
+            --generate-notes

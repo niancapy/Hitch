@@ -29,6 +29,10 @@ try {
   const native = platform + '-x64.node'
   cpSync(join('packages/core-blackboard/node_modules/better-sqlite3/prebuilds', native), join(daemon, '../prebuilds', native))
   cpSync('apps/web/dist', join(server, 'apps/web/dist'), { recursive: true })
+  writeFileSync(join(server, 'version.json'), JSON.stringify({
+    version: process.env.HITCH_VERSION ?? '0.0.0-dev',
+    commit: process.env.HITCH_COMMIT ?? '',
+  }) + '\n')
   if (windows) copyFileSync('packages/core-drivers/dist/windows-job.exe', join(daemon, 'windows-job.exe'))
 
   // Only committed starter assets belong in an installer.
@@ -94,8 +98,8 @@ set -eu
 root=$(dirname "$(dirname "$(realpath "$0")")")
 export HITCH_SERVER_DIR="$root/server"
 exec "$HITCH_SERVER_DIR/node"`
-  writeFileSync(join(server, 'hitch-server'), launcher + ' "$HITCH_SERVER_DIR/service.js" "$@"\n', { mode: 0o755 })
-  writeFileSync(join(root, 'cli/hitch'), launcher + ' "$root/cli/bin.js" "$@"\n', { mode: 0o755 })
+  writeFileSync(join(server, 'hitch-server'), launcher.replace('export HITCH_SERVER_DIR', 'export HITCH_COMPONENT=server\nexport HITCH_INSTALL_ROOT="$root"\nexport HITCH_SERVER_DIR') + ' "$HITCH_SERVER_DIR/service.js" "$@"\n', { mode: 0o755 })
+  writeFileSync(join(root, 'cli/hitch'), launcher.replace('export HITCH_SERVER_DIR', 'export HITCH_COMPONENT=cli\nexport HITCH_INSTALL_ROOT="$root"\nexport HITCH_SERVER_DIR') + ' "$root/cli/bin.js" "$@"\n', { mode: 0o755 })
   writeFileSync(join(root, 'install.sh'), readFileSync('scripts/install-linux.sh', 'utf8').replaceAll('\r\n', '\n'), { mode: 0o755 })
   for (const name of ['Server', 'CLI']) {
     const file = 'dist/Hitch-' + name + '-linux-x64.tar.gz'

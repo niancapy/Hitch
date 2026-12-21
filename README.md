@@ -19,6 +19,8 @@ Choose any one package. Both client installers include the server and Node.js. T
 
 Use `hitch-server status` to check the service, `hitch-server stop` to stop it, and `hitch-server ensure` to start or reuse it. Opening the local desktop or running a local task command also starts it on demand. Open `http://127.0.0.1:7421` in a browser. Production mode (`HITCH_MODE=prod`) uses 7420. Set `HITCH_PORT` to choose another port.
 
+Installed Server and CLI clients can check GitHub Releases with `hitch update --check`. Run `hitch update` to confirm an upgrade, or `hitch update --yes --restart` for an unattended confirmed upgrade followed by a CLI restart. A Server-only installation exposes the same flow through `hitch-server update --check` and `hitch-server update --yes`. The updater stops the local Hitch service, verifies the downloaded asset SHA-256, replaces the package, and starts the service again.
+
 Installed components keep the database and logs in `runtime/` and personal assets in `vault/` under `%LOCALAPPDATA%\Hitch` on Windows or `$XDG_DATA_HOME/hitch` (default `~/.local/share/hitch`) on Linux. To override the data directory, set the same `HITCH_DATA_DIR` before installing or launching each component. You can also set `HITCH_RUNTIME_DIR` and `HITCH_VAULT_DIR` individually.
 
 Installed servers use `runtime/workspace/` for chats opened without a project. Local `hitch run` and `hitch play` default to the caller's current directory. Use `--cwd` to select the absolute project path for Git worktree tasks.

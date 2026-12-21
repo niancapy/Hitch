@@ -40,10 +40,12 @@ internal sealed class Installer(string root, bool register)
 
             var bin = Directory.CreateDirectory(Path.Combine(payload, "bin")).FullName;
             File.WriteAllText(Path.Combine(bin, "hitch-server.cmd"),
-                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"%~dp0..\\server\\node.exe\" \"%~dp0..\\server\\service.js\" %*\r\n");
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset HITCH_COMPONENT=server\r\nset HITCH_INSTALL_ROOT=%~dp0..\r\n\"%~dp0..\\server\\node.exe\" \"%~dp0..\\server\\service.js\" %*\r\n");
             if (Component == "cli")
                 File.WriteAllText(Path.Combine(bin, "hitch.cmd"),
                     "@echo off\r\nsetlocal DisableDelayedExpansion\r\n" +
+                    "set HITCH_COMPONENT=cli\r\n" +
+                    "set HITCH_INSTALL_ROOT=%~dp0..\r\n" +
                     "for %%I in (\"%~dp0..\\server\") do set \"HITCH_SERVER_DIR=%%~fI\"\r\n" +
                     "\"%HITCH_SERVER_DIR%\\node.exe\" \"%~dp0..\\cli\\bin.js\" %*\r\n");
 
