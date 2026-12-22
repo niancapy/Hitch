@@ -224,7 +224,12 @@ internal sealed partial class Installer
         command.StandardInput.Close();
         var stdout = command.StandardOutput.ReadToEndAsync();
         var stderr = command.StandardError.ReadToEndAsync();
-        var timeout = !command.WaitForExit(50000);
+#if INSTALLER_TEST
+        const int serviceTimeoutMs = 5_000;
+#else
+        const int serviceTimeoutMs = 50_000;
+#endif
+        var timeout = !command.WaitForExit(serviceTimeoutMs);
         if (timeout)
         {
             // Only the helper belongs to this installation, never the shared daemon.
