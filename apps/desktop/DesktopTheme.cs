@@ -7,11 +7,16 @@ namespace Hitch;
 
 internal readonly record struct DesktopTheme(bool Dark)
 {
-    public Color Surface => Dark ? ColorTranslator.FromHtml("#15181e") : Color.White;
-    public Color Text => ColorTranslator.FromHtml(Dark ? "#e3e6ec" : "#222732");
-    public Color Bar => ColorTranslator.FromHtml(Dark ? "#0c0e12" : "#f1f2f5");
-    public Color Muted => ColorTranslator.FromHtml(Dark ? "#9aa3b2" : "#525866");
-    public Color Divider => ColorTranslator.FromHtml(Dark ? "#222732" : "#e3e6ec");
+    private static readonly Color Ivory = ColorTranslator.FromHtml("#FAF8F3");
+    private static readonly Color Cobalt = ColorTranslator.FromHtml("#1E4FD6");
+    public Color Surface => Dark ? ColorTranslator.FromHtml("#27292C") : Ivory;
+    public Color Card => ColorTranslator.FromHtml(Dark ? "#2B2D30" : "#FFFDF9");
+    public Color Text => Dark ? Ivory : ColorTranslator.FromHtml("#2B2D30");
+    public Color Bar => ColorTranslator.FromHtml(Dark ? "#1B1C1F" : "#F1ECE1");
+    public Color Muted => ColorTranslator.FromHtml(Dark ? "#A6A8AD" : "#7A7C80");
+    public Color Subtle => ColorTranslator.FromHtml(Dark ? "#7A7C80" : "#4A6491");
+    public Color Divider => ColorTranslator.FromHtml(Dark ? "#3A3D42" : "#D9D6CE");
+    public Color Accent => Dark ? ColorTranslator.FromHtml("#3B6EF5") : Cobalt;
 
     public static DesktopTheme FromWindows()
     {
@@ -53,6 +58,29 @@ internal readonly record struct DesktopTheme(bool Dark)
         UseVisualStyleBackColor = false
     };
 
+    public static Button PrimaryButton(string text)
+    {
+        var button = FlatButton(text);
+        button.BackColor = Cobalt;
+        button.ForeColor = Ivory;
+        // Inherit the surface text color while WinForms paints a neutral hover or press.
+        button.MouseEnter += (_, _) => button.ForeColor = Color.Empty;
+        button.MouseLeave += (_, _) => button.ForeColor = Ivory;
+        button.KeyDown += (_, e) => { if (e.KeyCode == Keys.Space) button.ForeColor = Color.Empty; };
+        button.KeyUp += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Space && !button.ClientRectangle.Contains(button.PointToClient(Control.MousePosition)))
+                button.ForeColor = Ivory;
+        };
+        return button;
+    }
+
+    public void ApplyButton(Button button)
+    {
+        button.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml(Dark ? "#32353A" : "#EAE4D7");
+        button.FlatAppearance.MouseDownBackColor = ColorTranslator.FromHtml(Dark ? "#383C44" : "#E3DCCB");
+    }
+
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
@@ -62,5 +90,15 @@ internal readonly record struct DesktopTheme(bool Dark)
         var enabled = Dark ? 1 : 0;
         // Windows versions without this attribute keep their standard title bar.
         _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, ref enabled, sizeof(int));
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return;
+        const int DWMWA_BORDER_COLOR = 34;
+        const int DWMWA_CAPTION_COLOR = 35;
+        const int DWMWA_TEXT_COLOR = 36;
+        var border = ColorTranslator.ToWin32(Divider);
+        var caption = ColorTranslator.ToWin32(Bar);
+        var text = ColorTranslator.ToWin32(Text);
+        _ = DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, ref border, sizeof(int));
+        _ = DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, ref caption, sizeof(int));
+        _ = DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, ref text, sizeof(int));
     }
 }

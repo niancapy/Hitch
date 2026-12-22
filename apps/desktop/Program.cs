@@ -61,12 +61,18 @@ internal sealed class Workspace : Form
     };
     private readonly Button local = DesktopTheme.FlatButton("本机");
     private readonly Panel content = new() { Dock = DockStyle.Fill };
-    private readonly TableLayoutPanel state = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+    private readonly TableLayoutPanel state = new() { Dock = DockStyle.Fill, AutoScroll = true };
+    private readonly TableLayoutPanel card = new() {
+        Anchor = AnchorStyles.None, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+        ColumnCount = 1, Padding = new Padding(20)
+    };
     private readonly Label status = new() {
-        Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, UseMnemonic = false, Padding = new Padding(20)
+        Anchor = AnchorStyles.None, AutoSize = true, MaximumSize = new Size(560, 0),
+        TextAlign = ContentAlignment.MiddleCenter, UseMnemonic = false
     };
     private readonly FlowLayoutPanel recovery = new() {
-        Anchor = AnchorStyles.Top, AutoSize = true, WrapContents = false, Visible = false
+        Anchor = AnchorStyles.Top, AutoSize = true, WrapContents = false, Visible = false,
+        Margin = new Padding(0, 16, 0, 0)
     };
     private RemoteSession? current;
     private SshTarget? lastSsh;
@@ -122,17 +128,19 @@ internal sealed class Workspace : Form
             e.Graphics.DrawLine(pen, 0, bar.Height - 1, bar.Width, bar.Height - 1);
         };
 
-        var reconnect = DesktopTheme.FlatButton("重试");
+        var reconnect = DesktopTheme.PrimaryButton("重试");
         var switchSsh = DesktopTheme.FlatButton("切换 SSH");
         var returnLocal = DesktopTheme.FlatButton("返回本机");
         reconnect.Click += (_, _) => Connect(current?.Target);
         switchSsh.Click += ChooseSsh;
         returnLocal.Click += (_, _) => Connect(null);
         recovery.Controls.AddRange([reconnect, switchSsh, returnLocal]);
-        state.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-        state.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-        state.Controls.Add(status, 0, 0);
-        state.Controls.Add(recovery, 0, 1);
+        card.Controls.Add(status, 0, 0);
+        card.Controls.Add(recovery, 0, 1);
+        card.Paint += (_, e) => ControlPaint.DrawBorder(e.Graphics, card.ClientRectangle, theme.Divider, ButtonBorderStyle.Solid);
+        state.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        state.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        state.Controls.Add(card, 0, 0);
         content.Controls.Add(state);
         Controls.AddRange([content, bar]);
         HandleCreated += (_, _) => theme.ApplyTitleBar(Handle);
@@ -168,17 +176,29 @@ internal sealed class Workspace : Form
         BackColor = theme.Surface;
         ForeColor = theme.Text;
         bar.BackColor = theme.Bar;
-        bar.ForeColor = theme.Muted;
+        destination.ForeColor = theme.Muted;
+        card.BackColor = theme.Card;
+        foreach (var button in bar.Controls.OfType<Button>()) theme.ApplyButton(button);
+        foreach (var button in recovery.Controls.OfType<Button>()) theme.ApplyButton(button);
+        UpdateIndicatorColor();
         if (IsHandleCreated) theme.ApplyTitleBar(Handle);
+    }
+
+    private void UpdateIndicatorColor()
+    {
+        dot.ForeColor = dot.Text switch {
+            "●" => theme.Accent,
+            "○" => theme.Subtle,
+            _ => theme.Muted
+        };
     }
 
     private void ShowFailure(string message)
     {
-        dot.ForeColor = Color.FromArgb(224, 92, 92);
+        dot.Text = "×";
+        UpdateIndicatorColor();
         dot.AccessibleName = "连接失败";
         status.Text = $"{destination.Text} 连接失败\n\n{message}";
-        status.TextAlign = ContentAlignment.BottomCenter;
-        state.SetRowSpan(status, 1);
         recovery.Show();
         state.Show();
     }
@@ -243,12 +263,11 @@ internal sealed class Workspace : Form
         local.Enabled = target != null;
         destination.Text = target == null ? "本机" : $"SSH · {target.Host}";
         Text = target == null ? "Hitch 工作台" : $"Hitch 工作台 — {destination.Text} · 远端服务 {target.RemotePort}";
-        dot.ForeColor = Color.FromArgb(219, 161, 61);
+        dot.Text = "○";
+        UpdateIndicatorColor();
         dot.AccessibleName = "正在连接";
         status.Text = $"正在连接 {destination.Text}…";
-        status.TextAlign = ContentAlignment.MiddleCenter;
         recovery.Hide();
-        state.SetRowSpan(status, 2);
         state.Show();
         state.BringToFront();
         stop = new CancellationTokenSource();
@@ -470,7 +489,8 @@ internal sealed class Workspace : Form
                 web.RemoveScriptToExecuteOnDocumentCreated(restoreId);
                 remote.Saved = null;
             }
-            dot.ForeColor = Color.FromArgb(46, 170, 116);
+            dot.Text = "●";
+            UpdateIndicatorColor();
             dot.AccessibleName = "已连接";
             state.Hide();
             browser.Show();
