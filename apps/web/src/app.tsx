@@ -94,7 +94,7 @@ function Workspace({
     const theme = dark ? 'dark' : 'light'
     document.documentElement.classList.toggle('dark', dark)
     document.documentElement.style.removeProperty('background-color')
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#15181e' : '#ffffff')
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#27292C' : '#FAF8F3')
     if (isSshWorkspace()) return
     const host = window as Window & { chrome?: { webview?: { postMessage(message: { type: string; theme: string }): void } } }
     try {
@@ -156,7 +156,11 @@ function Workspace({
   const hasSidebar = !!engine.data?.roles
   const navigation = (
     <nav className="app-rail" aria-label="工作空间">
-      <div className="app-mark"><img src="/icon.svg" alt="Hitch" width="25" height="25" /></div>
+      <div className="app-mark">
+        <svg role="img" aria-label="Hitch" width="32" height="32" viewBox="0 0 512 512" fill="var(--primary)">
+          <use href="/icon.svg#mark" />
+        </svg>
+      </div>
       {hasSidebar && <button className="new-chat" onClick={newChat} aria-label="新对话"
         title={`新对话 (${modifier}+Shift+O)`} aria-keyshortcuts="Control+Shift+O Meta+Shift+O"><Plus /></button>}
       {nav.map(([title, Icon], i) => {

@@ -1,6 +1,8 @@
 @import 'tailwindcss';
 @custom-variant dark (&:where(.dark, .dark *));
 @theme inline {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans SC", "Inter", system-ui, -apple-system, "PingFang SC", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-sidebar: var(--sidebar);
@@ -37,34 +39,34 @@
 @layer base {
   :root {
     color-scheme: light;
-    --rail: #f1f2f5;
-    --sidebar: #f7f8fa;
-    --background: #ffffff;
-    --card: #ffffff;
-    --hover: #eef0f4;
-    --selected: #e8ecf2;
-    --border: #e3e6ec;
-    --foreground: #14171f;
-    --muted-foreground: #5c6475;
-    --subtle-foreground: #7d8699;
-    --primary: #15805d;
-    --primary-foreground: #fff;
-    --running: #225eb5;
-    --warning: #935500;
-    --destructive: #bd313a;
-    --destructive-foreground: #fff;
-    --review: #6941b8;
-    --done: #087454;
+    --rail: #F1ECE1;
+    --sidebar: #F5F1E8;
+    --background: #FAF8F3;
+    --card: #FFFDF9;
+    --muted: #EFEAE0;
+    --hover: #EAE4D7;
+    --selected: #E3DCCB;
+    --border: #D9D6CE;
+    --foreground: #2B2D30;
+    --muted-foreground: #7A7C80;
+    --subtle-foreground: #94969A;
+    --primary: #1E4FD6;
+    --primary-foreground: #FAF8F3;
+    --secondary: #EAE5DB;
+    --accent: #E7EBF5;
+    --accent-foreground: var(--primary);
+    --running: var(--primary);
+    --warning: #B4690E;
+    --destructive: #C0392B;
+    --destructive-foreground: var(--primary-foreground);
+    --review: #4A6491;
+    --done: #1E7E57;
     --popover: var(--card);
-    --secondary: var(--hover);
-    --muted: var(--hover);
-    --accent: var(--selected);
     --line: var(--border);
     --input: var(--border);
     --ring: var(--running);
     --card-foreground: var(--foreground);
     --popover-foreground: var(--foreground);
-    --accent-foreground: var(--foreground);
     --secondary-foreground: var(--foreground);
     --radius: 8px;
     --rail-width: 48px;
@@ -73,24 +75,27 @@
   }
   .dark {
     color-scheme: dark;
-    --rail: #0c0e12;
-    --sidebar: #111318;
-    --background: #15181e;
-    --card: #1b1f27;
-    --hover: #212630;
-    --selected: #252c38;
-    --border: #262b35;
-    --foreground: #eceff4;
-    --muted-foreground: #8e97a8;
-    --subtle-foreground: #646e80;
-    --primary: #3dd69b;
-    --primary-foreground: #0c201a;
-    --running: #60a5fa;
-    --warning: #f59e0b;
-    --destructive: #f87171;
-    --destructive-foreground: #250d0d;
-    --review: #a78bfa;
-    --done: #34d399;
+    --rail: #1B1C1F;
+    --sidebar: #222427;
+    --background: #27292C;
+    --card: #2B2D30;
+    --muted: #313438;
+    --hover: #32353A;
+    --selected: #383C44;
+    --border: #3A3D42;
+    --foreground: #FAF8F3;
+    --muted-foreground: #A6A8AD;
+    --subtle-foreground: #7A7C80;
+    --primary: #3B6EF5;
+    --secondary: #32353B;
+    --accent: #2B3345;
+    --accent-foreground: #DCE6FF;
+    --running: #5B86FA;
+    --warning: #E09F3E;
+    --destructive: #F07167;
+    --destructive-foreground: var(--rail);
+    --review: #8CA4D4;
+    --done: #42B883;
   }
   * {
     box-sizing: border-box;
@@ -104,16 +109,7 @@
     margin: 0;
     background: var(--background);
     color: var(--foreground);
-    font:
-      13.5px/1.5 Inter,
-      ui-sans-serif,
-      system-ui,
-      -apple-system,
-      BlinkMacSystemFont,
-      'PingFang SC',
-      'Segoe UI',
-      'Microsoft YaHei UI',
-      sans-serif;
+    font: 13.5px/1.5 var(--font-sans);
   }
   button {
     cursor: pointer;
@@ -137,11 +133,7 @@
   time,
   kbd,
   dd {
-    font:
-      12px/1.5 ui-monospace,
-      Consolas,
-      Menlo,
-      monospace;
+    font: 12px/1.5 var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
   pre {
@@ -205,7 +197,7 @@
     background: currentColor;
     color: var(--subtle-foreground);
   }
-  .dot.online { color: var(--primary); }
+  .dot.online { color: var(--done); }
   .dot.offline { color: var(--destructive); }
 
   /* Shared workbench layouts */
@@ -299,7 +291,7 @@
     border-radius: var(--radius);
     color: var(--muted-foreground);
   }
-  .app-rail svg { width: 19px; height: 19px; }
+  .app-rail button svg { width: 19px; height: 19px; }
   .app-rail .new-chat {
     background: var(--card);
     border: 1px solid var(--border);

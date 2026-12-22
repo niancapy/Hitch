@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { Client } from '../src/lib/client'
 import { App } from '../src/app'
@@ -392,15 +392,23 @@ it('groups board and runtime badges by semantic state', () => {
 })
 
 it.each([false, true])('syncs the initial and switched theme only with local WebView2 (remote=%s)', remote => {
+  const themeColor = document.createElement('meta')
+  themeColor.name = 'theme-color'
+  document.head.append(themeColor)
+  onTestFinished(() => themeColor.remove())
   const postMessage = vi.fn()
   vi.stubGlobal('chrome', { webview: { postMessage } })
   vi.stubGlobal('__HITCH_REMOTE__', remote)
   mockDaemon(() => Response.json([]))
   render(<App />)
+  expect(screen.getByRole('img', { name: 'Hitch' }).querySelector('use')?.getAttribute('href')).toBe('/icon.svg#mark')
+  expect(themeColor.content).toBe('#FAF8F3')
   fireEvent.click(screen.getByLabelText('切换主题'))
   expect(localStorage.getItem('hitch.theme')).toBe('dark')
   expect(document.documentElement.classList.contains('dark')).toBe(true)
+  expect(themeColor.content).toBe('#27292C')
   fireEvent.click(screen.getByLabelText('切换主题'))
+  expect(themeColor.content).toBe('#FAF8F3')
   expect(postMessage.mock.calls).toEqual(remote ? [] : [
     [{ type: 'hitch:theme', theme: 'light' }],
     [{ type: 'hitch:theme', theme: 'dark' }],

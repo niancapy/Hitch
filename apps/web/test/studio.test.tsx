@@ -304,7 +304,7 @@ it('keeps one copy after creation fails and retries without requiring a project'
     ['/api/main-agent/sessions', { title: '重试消息' }],
     ['/api/main-agent/sessions/one/prompt', { text: original.trim(), mode: 'queue' }],
   ])
-  expect(JSON.stringify(sessionStorage)).not.toContain('重试消息')
+  await waitFor(() => expect(JSON.stringify(sessionStorage)).not.toContain('重试消息'))
 })
 
 it('keeps the newly selected project when an earlier session creation finishes', async () => {

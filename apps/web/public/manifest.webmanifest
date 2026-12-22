@@ -1,1 +1,14 @@
-{"name":"Hitch 个人工作台","short_name":"Hitch","lang":"zh-CN","start_url":"/","display":"standalone","theme_color":"#15181e","background_color":"#15181e","icons":[{"src":"/icon.svg","type":"image/svg+xml","sizes":"any","purpose":"any maskable"}]}
+{
+  "name": "Hitch 个人工作台",
+  "short_name": "Hitch",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#27292C",
+  "background_color": "#27292C",
+  "icons": [
+    { "src": "/icons/icon-dark-192x192.png", "type": "image/png", "sizes": "192x192" },
+    { "src": "/icons/icon-dark-512x512.png", "type": "image/png", "sizes": "512x512" },
+    { "src": "/icon.svg", "type": "image/svg+xml", "sizes": "any", "purpose": "maskable" }
+  ]
+}
