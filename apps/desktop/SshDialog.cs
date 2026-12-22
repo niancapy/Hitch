@@ -53,7 +53,7 @@ internal sealed class SshDialog : Form
     {
         Text = "连接 SSH 工作台";
         HandleCreated += (_, _) => theme.ApplyTitleBar(Handle);
-        BackColor = theme.Surface;
+        BackColor = theme.Card;
         ForeColor = theme.Text;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
@@ -74,9 +74,13 @@ internal sealed class SshDialog : Form
             }, 0, row);
             var input = new TextBox {
                 Text = value ?? "", PlaceholderText = hint, AccessibleName = label, Dock = DockStyle.Fill,
-                BorderStyle = BorderStyle.FixedSingle, BackColor = theme.Bar, ForeColor = theme.Text,
-                Margin = new Padding(8, 8, 3, 8)
+                BorderStyle = BorderStyle.None, BackColor = theme.Card, ForeColor = theme.Text,
+                Margin = new Padding(12, 12, 7, 12)
             };
+            fields.Paint += (_, e) => ControlPaint.DrawBorder(e.Graphics, Rectangle.Inflate(input.Bounds, 4, 4),
+                input.Focused ? theme.Accent : theme.Divider, ButtonBorderStyle.Solid);
+            input.GotFocus += (_, _) => fields.Invalidate();
+            input.LostFocus += (_, _) => fields.Invalidate();
             fields.Controls.Add(input, 1, row);
             if (row != 3) fields.SetColumnSpan(input, 2);
             return input;
@@ -87,6 +91,7 @@ internal sealed class SshDialog : Form
         var remotePort = Field(2, "远端服务端口", previous?.RemotePort.ToString() ?? SshTarget.DefaultRemotePort);
         var key = Field(3, "私钥路径", previous?.Identity, "可选");
         var browse = DesktopTheme.FlatButton("浏览…");
+        theme.ApplyButton(browse);
         browse.Anchor = AnchorStyles.None;
         browse.Click += (_, _) =>
         {
@@ -97,9 +102,8 @@ internal sealed class SshDialog : Form
         var actions = new FlowLayoutPanel {
             AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(0, 12, 0, 0)
         };
-        var connect = DesktopTheme.FlatButton("连接");
-        connect.BackColor = Color.FromArgb(46, 95, 187);
-        connect.ForeColor = Color.White;
+        var connect = DesktopTheme.PrimaryButton("连接");
+        theme.ApplyButton(connect);
         connect.Click += (_, _) =>
         {
             try
@@ -113,6 +117,7 @@ internal sealed class SshDialog : Form
             }
         };
         var cancel = DesktopTheme.FlatButton("取消");
+        theme.ApplyButton(cancel);
         cancel.DialogResult = DialogResult.Cancel;
         actions.Controls.AddRange([connect, cancel]);
         fields.Controls.Add(actions, 0, 4);
