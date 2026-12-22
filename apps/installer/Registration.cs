@@ -65,10 +65,11 @@ internal sealed partial class Installer
         var path = original ?? "";
         var bin = Path.Combine(root, "bin");
         var parts = path.Split(';').ToList();
+        var index = -1;
         string? next;
         if (remove)
         {
-            var index = parts.FindLastIndex(item => item.Equals(bin, StringComparison.OrdinalIgnoreCase));
+            index = parts.FindLastIndex(item => item.Equals(bin, StringComparison.OrdinalIgnoreCase));
             if (index < 0) return;
             parts.RemoveAt(index);
             next = parts.Count == 0 && state.CreatedPath ? null : string.Join(';', parts);
@@ -85,7 +86,7 @@ internal sealed partial class Installer
         void Write(RegistryKey target, string? value)
         {
             if (value == null) target.DeleteValue("Path", false);
-            else target.SetValue("Path", value, kind);
+            else target.SetValue("Path", value, target.GetValue("Path", null, Raw) == null ? kind : target.GetValueKind("Path"));
 #if !INSTALLER_TEST
             SendMessageTimeout(0xffff, 0x001a, 0, "Environment", 2, 1000, out _);
 #endif
@@ -94,7 +95,20 @@ internal sealed partial class Installer
         {
             using var hive = OpenUser();
             using var environment = hive.CreateSubKey("Environment");
-            Write(environment, original);
+            var current = (string?)environment.GetValue("Path", null, Raw);
+            var entries = string.IsNullOrEmpty(current) ? new List<string>() : current.Split(';').ToList();
+            if (remove)
+            {
+                if (entries.Contains(bin, StringComparer.OrdinalIgnoreCase)) return;
+                entries.Insert(Math.Min(index, entries.Count), bin);
+            }
+            else
+            {
+                var added = entries.FindIndex(item => item.Equals(bin, StringComparison.OrdinalIgnoreCase));
+                if (added < 0) return;
+                entries.RemoveAt(added);
+            }
+            Write(environment, entries.Count == 0 && original == null ? null : string.Join(';', entries));
         });
         Write(key, next);
     }
@@ -120,6 +134,7 @@ internal sealed partial class Installer
         using var user = OpenUser();
         var registered = new[] { "desktop", "server", "cli" }.Where(part => Registered(user, part)).ToArray();
         if (!root.Equals(DefaultRoot, StringComparison.OrdinalIgnoreCase) && registered.Length == 0) return;
+        if (root.Contains(';')) throw new IOException("无法写入 PATH，安装目录不能包含分号。");
         state.Components.UnionWith(registered);
         UpdatePath(user, false);
         var desktop = Target("desktop/Hitch.exe");

@@ -147,23 +147,19 @@ internal sealed partial class Installer
             instanceId != null && health.GetProperty("instanceId").GetString() != instanceId || process.HasExited)
             throw new InvalidOperationException("本地服务进程已更换，请重试。");
         ValidateService(health, true);
+        var instance = health.GetProperty("instanceId").GetString();
+        if (string.IsNullOrWhiteSpace(instance))
+            throw new InvalidOperationException("无法确认本地服务实例，请手动停止服务后重试。");
         try
         {
-            var (code, output, error) = RunService(helper, "stop", server);
-            if (code != 0)
-            {
-                if (!error.StartsWith("Usage:") || error.Contains("stop"))
-                    throw new InvalidOperationException($"停止服务失败（{code}）：{error}");
-                if (!process.HasExited) process.Kill();
-            }
-            else
-            {
-                using var response = JsonDocument.Parse(output);
-                var stopped = response.RootElement;
-                if (stopped.GetProperty("status").GetString() != "stopped" ||
-                    stopped.GetProperty("alreadyStopped").GetBoolean() && !process.HasExited)
-                    throw new InvalidDataException("本地服务停止结果与进程状态不一致。");
-            }
+            var (code, output, error) = RunService(helper, "stop", server,
+                "--expected-pid", pid.ToString(), "--expected-instance", instance, "--require-idle");
+            if (code != 0) throw new InvalidOperationException($"停止服务失败（{code}）：{error}");
+            using var response = JsonDocument.Parse(output);
+            var stopped = response.RootElement;
+            if (stopped.GetProperty("status").GetString() != "stopped" ||
+                stopped.GetProperty("alreadyStopped").GetBoolean() && !process.HasExited)
+                throw new InvalidDataException("本地服务停止结果与进程状态不一致。");
             if (!process.WaitForExit(12000)) throw new TimeoutException("等待本地服务退出超时。");
         }
         finally
@@ -190,7 +186,8 @@ internal sealed partial class Installer
         return $"本地服务运行正常，端口 {endpoint}。";
     }
 
-    private (int Code, string Output, string Error) RunService(string helper, string action, string workingDirectory)
+    private (int Code, string Output, string Error) RunService(string helper, string action, string workingDirectory,
+        params string[] conditions)
     {
         // Process.Start redirects stdio but can still pass the caller's original pipes to the detached daemon.
         const uint HandleFlagInherit = 1;
@@ -212,6 +209,7 @@ internal sealed partial class Installer
             start.ArgumentList.Add("--target-server-dir");
             start.ArgumentList.Add(server);
         }
+        foreach (var condition in conditions) start.ArgumentList.Add(condition);
         start.ArgumentList.Add("--json");
         start.Environment.Remove("HITCH_TARGET_SERVER_DIR");
         start.Environment["HITCH_SERVER_DIR"] = server;

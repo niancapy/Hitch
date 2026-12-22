@@ -141,8 +141,10 @@ export async function inspectInstalledService(mode: string, port: number, explic
   return health
 }
 
+interface StopConditions { expectedPid?: number; expectedInstance?: string; requireIdle?: boolean }
+
 export async function service(action: string, root: string, mode: string, port: number, client: Client, token?: string,
-  explicitUrl = false, explicitMode = false) {
+  explicitUrl = false, explicitMode = false, stop: StopConditions = {}) {
   if (action === 'status' && explicitUrl) {
     const health = await new Client(client.base.href).request<object>('/health')
     return { ...health, localPid: null }
@@ -164,12 +166,12 @@ export async function service(action: string, root: string, mode: string, port: 
       }
     }
     const discover = !!server && action === 'ensure' && discoverPort(mode, port, explicitMode)
-    return await lockedService(action, server ? resolve(server) : root, dir, mode, port, client, token, !!server, discover)
+    return await lockedService(action, server ? resolve(server) : root, dir, mode, port, client, token, !!server, discover, stop)
   } finally { lock.close() }
 }
 
 async function lockedService(action: string, root: string, dir: string, mode: string, port: number, client: Client,
-  token: string | undefined, installed: boolean, discover: boolean) {
+  token: string | undefined, installed: boolean, discover: boolean, stop: StopConditions) {
   const path = join(dir, 'daemon.pid')
   let current = record(path)
   const host = process.env.HITCH_HOST ?? '127.0.0.1'
@@ -213,11 +215,18 @@ async function lockedService(action: string, root: string, dir: string, mode: st
   if (action === 'stop') {
     if (installed && !current) {
       if (await probe(host, port)) throw new Error('Refusing to stop external Hitch service: Missing daemon.pid')
+      if (stop.expectedPid !== undefined || stop.expectedInstance !== undefined || stop.requireIdle)
+        throw new Error('Expected Hitch service is no longer running')
       return { status: 'stopped', alreadyStopped: true }
     }
     if (!current) throw new Error('Missing daemon.pid')
-    const health = installed ? await probe(host, current.port) : await local(current.port).request<{ pid: number }>('/health')
+    const health = installed ? await probe(host, current.port) : await local(current.port).request<Health>('/health')
     if (health?.pid !== current.pid) throw new Error('Daemon PID does not match health response')
+    if (stop.expectedPid !== undefined && health.pid !== stop.expectedPid) throw new Error('Hitch daemon PID changed')
+    if (stop.expectedInstance !== undefined && health.instanceId !== stop.expectedInstance)
+      throw new Error('Hitch daemon instance changed')
+    if (stop.requireIdle && (health.scheduler?.active !== 0 || health.scheduler.queued !== 0))
+      throw new Error('Refusing to stop Hitch service without a confirmed idle scheduler')
     process.kill(current.pid, 'SIGTERM')
     const until = Date.now() + 10000
     while (alive(current.pid)) {

@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace HitchSetup;
 
@@ -233,6 +234,17 @@ internal sealed partial class Installer(string root)
             Component == "desktop" && !File.Exists(Path.Combine(payload, "desktop", "Hitch.exe")))
             throw new InvalidDataException("安装包缺少必要文件。");
 
+        var uninstall = Target("Uninstall.exe");
+        if (File.Exists(uninstall))
+        {
+            var info = FileVersionInfo.GetVersionInfo(uninstall);
+            // Earlier Hitch builds used the default assembly product name.
+            var previous = info.ProductName == "Uninstall" && state.Files.Contains("Uninstall.exe");
+            if (info.OriginalFilename != "Uninstall.dll" || info.ProductName != "Hitch Uninstaller" && !previous)
+                throw new IOException("Uninstall.exe 与其他程序冲突，请使用独立的 Hitch 安装目录。");
+        }
+        var legacy = !File.Exists(Target(Inventory));
+        var legacyServer = legacy && File.Exists(Target("server/packages/daemon/dist/cli.js")) && HasServer(server);
         var version = ReadVersion(Path.Combine(bundledServer, "version.json"));
         var installed = Target("server/version.json");
         if (File.Exists(installed))
@@ -242,17 +254,16 @@ internal sealed partial class Installer(string root)
                 throw new InvalidOperationException($"已安装的服务 {previous} 高于安装包 {version}，无法降级。请使用相同或更新的版本。");
         }
         state.Version = version;
-        if (state.Components.Count == 0)
+        if (legacy)
         {
-            // Legacy installs have no inventory. Adopt only known launcher files.
+            if (File.Exists(Target("desktop/Hitch.exe"))) state.Components.Add("desktop");
+            if (File.Exists(Target("cli/bin.js"))) state.Components.Add("cli");
+            if (legacyServer && state.Components.Count == 0 && File.Exists(Target("bin/hitch-server.cmd")))
+                state.Components.Add("server");
             foreach (var file in new[] { "desktop/Hitch.exe", "desktop/ssh-bridge.js", "desktop/update.js",
                 "desktop/version.json", "desktop/package.json", "cli/bin.js", "cli/version.json", "cli/package.json", "bin/hitch.cmd" })
-                if (File.Exists(Target(file))) state.Files.Add(file);
-            if (state.Files.Contains("desktop/Hitch.exe")) state.Components.Add("desktop");
-            if (state.Files.Contains("cli/bin.js")) state.Components.Add("cli");
-            if (state.Components.Count == 0 && File.Exists(Target("bin/hitch-server.cmd"))) state.Components.Add("server");
+                if (state.Components.Any(part => ClientFile(file, part)) && File.Exists(Target(file))) state.Files.Add(file);
         }
-        state.Components.Add(Component);
         var bin = Directory.CreateDirectory(Path.Combine(payload, "bin")).FullName;
         File.WriteAllText(Path.Combine(bin, "hitch-server.cmd"),
             "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset HITCH_COMPONENT=server\r\nset \"HITCH_INSTALL_ROOT=%~dp0..\"\r\n\"%~dp0..\\server\\node.exe\" \"%~dp0..\\server\\service.js\" %*\r\n");
@@ -268,15 +279,14 @@ internal sealed partial class Installer(string root)
             .ToDictionary(file => Path.GetRelativePath(payload, file).Replace('\\', '/'), StringComparer.OrdinalIgnoreCase);
         var obsolete = state.Files.Where(file => (file.StartsWith("server/") || ClientFile(file, Component))
             && !incoming.ContainsKey(file)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var web = Target(Web);
-        if (Directory.Exists(web))
+        if (legacyServer && Directory.Exists(Target(Web + "/assets")))
         {
-            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false,
-                AttributesToSkip = FileAttributes.ReparsePoint };
-            foreach (var file in Directory.EnumerateFiles(web, "*", options))
+            foreach (var file in Directory.EnumerateFiles(Target(Web + "/assets"), "index-*"))
             {
-                var relative = Path.GetRelativePath(root, file).Replace('\\', '/');
-                if (!incoming.ContainsKey(relative) && !UserData(relative) && !Protected(file)) obsolete.Add(relative);
+                var name = Path.GetFileName(file);
+                if (!Regex.IsMatch(name, @"^index-[A-Za-z0-9_-]{8}\.(js|css)(\.map)?$")) continue;
+                var relative = Web + "/assets/" + name;
+                if (!incoming.ContainsKey(relative) && !Protected(file)) obsolete.Add(relative);
             }
         }
         var changed = new List<string>();
@@ -292,11 +302,18 @@ internal sealed partial class Installer(string root)
             else
             {
                 if (!Managed(relative) || UserData(relative)) throw new InvalidDataException("未知安装文件：" + relative);
+                var exists = File.Exists(target);
+                if (exists && relative != "Uninstall.exe")
+                {
+                    var owned = ClientFile(relative, Component) ? state.Components.Contains(Component) : !legacy || legacyServer;
+                    if (!owned) throw new IOException("无法确认现有文件属于 Hitch：" + target);
+                }
                 state.Files.Add(relative);
-                if (File.Exists(target) && SameFile(source, target)) continue;
+                if (exists && SameFile(source, target)) continue;
             }
             changed.Add(relative);
         }
+        state.Components.Add(Component);
         var update = changed.Concat(obsolete).Any(file => file.StartsWith("server/") && !file.StartsWith("server/vault/"));
         progress?.Report("正在检查本机服务和桌面窗口…");
         PrepareService(bundledServer, update, Component == "desktop" || update);

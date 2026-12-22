@@ -97,7 +97,13 @@ async function checkDesktop(setup) {
     const dist = join(dir, 'server/apps/web/dist')
     const bundle = readdirSync(join(dist, 'assets')).find(name => name.endsWith('.js'))
     assert.ok(bundle)
-    const old = join(dist, 'assets/obsolete-123456.js')
+    const old = join(dist, 'assets/index-D-Jj8Fhx.js')
+    const notes = join(dist, 'notes.txt')
+    const custom = join(dist, 'assets/index-personal-file.js')
+    rmSync(join(dir, '.hitch-installed.json'))
+    rmSync(join(dir, 'Uninstall.exe'))
+    writeFileSync(notes, 'personal notes')
+    writeFileSync(custom, 'custom script')
     const sentinel = join(dir, 'server/vault/personal.txt')
     writeFileSync(sentinel, 'keep')
     const personal = join(dir, 'desktop/user.txt')
@@ -112,8 +118,8 @@ async function checkDesktop(setup) {
     writeFileSync(join(dir, 'server/service.js'), 'throw Error("old helper")')
     writeFileSync(join(dir, 'server/packages/daemon/dist/cli.js'), 'old daemon')
     // The old updater waits for Setup while its own server/node.exe is mapped.
-    await run(node, ['-e', "require('child_process').execFileSync(process.argv[1], ['--silent','--dir',process.cwd()], {stdio:'inherit', timeout:80000})", setup],
-      { ...isolated, cwd: dir })
+    await run(node, ['-e', "require('child_process').execFileSync(process.argv[1], ['--silent','--dir',process.argv[2]], {stdio:'inherit', timeout:80000})", setup, dir],
+      { ...isolated, cwd: join(dir, 'desktop') })
     const updated = service('status')
     assert.notEqual(updated.pid, health.pid)
     assert.equal(updated.localPid, updated.pid)
@@ -123,6 +129,9 @@ async function checkDesktop(setup) {
     assert.equal(readFileSync(join(dir, 'desktop/version.json'), 'utf8'), version)
     assert.ok(readFileSync(join(dir, 'desktop/Hitch.exe')).equals(exe))
     assert.equal(existsSync(old), false)
+    assert.equal(readFileSync(notes, 'utf8'), 'personal notes')
+    assert.equal(readFileSync(custom, 'utf8'), 'custom script')
+    writeFileSync(old, 'unlisted script')
     assert.equal(readFileSync(sentinel, 'utf8'), 'keep')
     for (const file of ['index.html', 'assets/' + bundle]) {
       const expected = readFileSync(resolve('dist/Hitch/server/apps/web/dist', file))
@@ -149,6 +158,8 @@ async function checkDesktop(setup) {
     assert.equal(existsSync(node), false)
     assert.equal(readFileSync(sentinel, 'utf8'), 'keep')
     assert.equal(readFileSync(personal, 'utf8'), 'custom file')
+    assert.equal(readFileSync(notes, 'utf8'), 'personal notes')
+    assert.equal(readFileSync(old, 'utf8'), 'unlisted script')
     assert.ok(existsSync(join(desktopData, 'runtime')))
   } finally {
     if (existsSync(join(desktopData, 'runtime/daemon.pid'))) service('stop')
@@ -248,6 +259,12 @@ try {
     "  return",
     "}",
     "if (process.argv[2] !== 'ensure' && !(process.argv[2] === 'start' && !pid)) throw Error('Unexpected service command')",
+    "if (process.env.APPEND_PATH) {",
+    "  require('node:child_process').execFileSync(process.env.SystemRoot + '/System32/WindowsPowerShell/v1.0/powershell.exe',",
+    "    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', process.env.APPEND_PATH, 'append'],",
+    "    { cwd: process.env.HITCH_TEST_HOME, windowsHide: true })",
+    "  process.exit(8)",
+    "}",
     "if (process.env.FAIL_ENSURE || process.env.FAIL_UPGRADE && require('./version.json').version === 'v0.4.0') process.exit(7)",
     "if (process.env.HANG_ENSURE) setInterval(() => {}, 1000)",
     "const status = pid ? 'reused' : 'started'",
@@ -262,9 +279,12 @@ try {
   writeFileSync(join(source, 'desktop/Hitch.exe'), 'desktop')
   writeFileSync(join(source, 'cli/bin.js'), 'throw Error("Stale payload")')
   const obsolete = join(source, 'desktop/obsolete.dll')
+  const oldBundle = join(source, 'server/apps/web/dist/assets/obsolete-123456.js')
+  writeFileSync(oldBundle, 'old web bundle')
   writeFileSync(obsolete, 'old file')
   publish('desktop')
   rmSync(obsolete)
+  rmSync(oldBundle)
   writeFileSync(metadata, '{"version":"v0.4.0"}')
   publish('server')
   publish('cli')
@@ -321,7 +341,8 @@ try {
     assert.equal(process.kill(pid, 0), true)
     assert.equal(readFileSync(index, 'utf8'), 'old web')
     await install('server')
-    assert.ok(readFileSync(calls, 'utf8').includes('stop --target-server-dir ' + server + ' --json\n'))
+    assert.ok(readFileSync(calls, 'utf8').includes('stop --target-server-dir ' + server +
+      ' --expected-pid ' + pid + ' --expected-instance fixture-' + pid + ' --require-idle --json\n'))
     assert.equal(readFileSync(daemon, 'utf8'), readFileSync(join(source, 'server/packages/daemon/dist/cli.js'), 'utf8'))
     assert.equal(readFileSync(index, 'utf8'), 'fixture')
     assert.equal(readFileSync(role, 'utf8'), 'my role')
@@ -378,6 +399,25 @@ try {
       await stopFixture()
     }
     assert.deepEqual(hive(), initial)
+    const unrelated = join(work, 'unrelated')
+    const foreignExe = join(unrelated, 'Uninstall.exe')
+    mkdirSync(join(unrelated, 'desktop'), { recursive: true })
+    const foreignPackage = join(unrelated, 'desktop/package.json')
+    writeFileSync(foreignPackage, 'unrelated package')
+    copyFileSync(process.execPath, foreignExe)
+    await assert.rejects(install('server', unrelated), { code: 1, stderr: /Uninstall.exe.*冲突/ })
+    assert.ok(readFileSync(foreignExe).equals(readFileSync(process.execPath)))
+    assert.deepEqual(readdirSync(unrelated).sort(), ['Uninstall.exe', 'desktop'])
+    rmSync(foreignExe)
+    await install('server', unrelated)
+    mkdirSync(join(unrelated, 'cli'))
+    const foreignCli = join(unrelated, 'cli/bin.js')
+    writeFileSync(foreignCli, 'another command')
+    await assert.rejects(install('cli', unrelated), { code: 1, stderr: /无法确认.*bin.js/ })
+    await run(foreignExe, ['--uninstall', 'server', '--silent'], { ...options, env })
+    await waitForDeletion(foreignExe)
+    assert.equal(readFileSync(foreignPackage, 'utf8'), 'unrelated package')
+    assert.equal(readFileSync(foreignCli, 'utf8'), 'another command')
     const failed = join(work, 'failed')
     await assert.rejects(install('desktop', failed, { FAIL_ENSURE: '1' }), { code: 1 })
     assert.deepEqual(readdirSync(failed), [])
@@ -385,7 +425,8 @@ try {
     writeFileSync(previous, 'previous')
     rmSync(index)
     writeFileSync(asset, 'previous bundle')
-    await assert.rejects(install('cli', root, { FAIL_ENSURE: '1' }), { code: 1 })
+    await assert.rejects(install('cli', root, { FAIL_ENSURE: '1', HITCH_TEST_RETRY: '1' }),
+      { code: 1, stderr: /start.*7.*\r?\n.*start.*7/ })
     assert.equal(existsSync(index), false)
     assert.equal(readFileSync(asset, 'utf8'), 'previous bundle')
     assert.equal(readFileSync(previous, 'utf8'), 'previous')
@@ -422,6 +463,14 @@ try {
       await run(file, args.split(' '), { ...options, env })
       assert.equal(hive().entries['Hitch.' + name], undefined)
     }
+    const invalidHome = join(work, 'semi;colon')
+    await assert.rejects(install('server', join(invalidHome, 'Programs/Hitch'), { HITCH_TEST_HOME: invalidHome }),
+      { code: 1, stderr: /PATH.*分号/ })
+    assert.deepEqual(readdirSync(join(invalidHome, 'Programs/Hitch')), [])
+    await assert.rejects(install('desktop', home, { APPEND_PATH: join(import.meta.dirname, 'test-hive.ps1') }),
+      { code: 1, stderr: /start.*8/ })
+    assert.deepEqual(hive(), { ...initial, path: initial.path + ';%SystemRoot%\\other' })
+    assert.deepEqual(hive('seed'), initial)
     await run(join(work, 'desktop/HitchSetup.exe'), ['--silent'], { ...options, env })
     checkEntry('Desktop', '0.3.4')
     assert.ok(existsSync(shortcut))
@@ -430,7 +479,10 @@ try {
     assert.equal(command(home, 'hitch-server', 'status').localPid, Number(readFileSync(calls + '.pid')))
     checkEntry('Desktop', '0.3.4')
     assert.ok(existsSync(join(home, 'desktop/obsolete.dll')))
+    const oldChunk = join(home, 'server/apps/web/dist/assets/obsolete-123456.js')
+    assert.equal(readFileSync(oldChunk, 'utf8'), 'old web bundle')
     await install('cli', home)
+    assert.equal(existsSync(oldChunk), false)
     checkEntry('Desktop', '0.4.0')
     await install('desktop', home)
     assert.equal(existsSync(join(home, 'desktop/obsolete.dll')), false)

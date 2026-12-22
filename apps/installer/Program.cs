@@ -32,14 +32,22 @@ internal static class Program
                 directory = Path.GetFullPath(args[i]);
             }
             var root = Path.TrimEndingDirectorySeparator(directory ?? Installer.DefaultRoot);
-            var installer = new Installer(root);
+            string Install(IProgress<string>? progress) => new Installer(root).Run(null, progress);
             if (silent)
             {
-                Console.WriteLine(installer.Run(null, null));
+#if INSTALLER_TEST
+                // Exercise the same retry callback as the window, within one process.
+                if (Environment.GetEnvironmentVariable("HITCH_TEST_RETRY") == "1")
+                {
+                    try { Install(null); }
+                    catch (InvalidOperationException error) { Console.Error.WriteLine(error.Message); }
+                }
+#endif
+                Console.WriteLine(Install(null));
                 return 0;
             }
             ApplicationConfiguration.Initialize();
-            return ShowInstaller(installer, root);
+            return ShowInstaller(root, Install);
 #endif
         }
         catch (Exception error)
@@ -55,7 +63,7 @@ internal static class Program
     }
 
 #if !UNINSTALL
-    private static int ShowInstaller(Installer installer, string root)
+    private static int ShowInstaller(string root, Func<IProgress<string>?, string> install)
     {
         var title = "Hitch " + (Installer.Component switch
         {
@@ -91,7 +99,7 @@ internal static class Program
             var updates = new Progress<string>(text => status.Text = text);
             try
             {
-                status.Text = await Task.Run(() => installer.Run(null, updates));
+                status.Text = await Task.Run(() => install(updates));
                 button.Text = "完成";
                 result = 0;
             }

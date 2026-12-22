@@ -63,8 +63,9 @@ async function installFixture() {
     fs.appendFileSync(path.join(env.HITCH_RUNTIME_DIR, 'starts'), '1')
     const http = require('node:http').createServer((req, res) => {
       if (req.url !== '/health' || req.headers.authorization) return res.writeHead(403).end()
+      const state = path.join(env.HITCH_RUNTIME_DIR, 'scheduler')
       res.end(JSON.stringify({ status: 'ok', pid: process.pid, port, pendingApprovals: 0,
-        instanceId: 'fixture', scheduler: { active: 0, queued: 0 },
+        instanceId: 'fixture', scheduler: fs.existsSync(state) ? JSON.parse(fs.readFileSync(state)) : { active: 0, queued: 0 },
         host: env.HITCH_HOST, mode: env.HITCH_MODE, authenticated: env.HITCH_AUTH_TOKEN === 'fixture',
         vault: env.HITCH_VAULT_DIR, web: env.HITCH_WEB_DIST_DIR, cwd: process.cwd() }))
     }).listen(port, env.HITCH_HOST)
@@ -193,9 +194,21 @@ it('runs the staged service helper against the target installation and stops it 
   expect(await invoke('check-upgrade', ...target)).toMatchObject({ status: 'ok', pid, localPid: pid, port, mode: 'dev',
     running: true, external: false, instanceId: 'fixture', busy: false, activeRuns: 0, queuedRuns: 0, pendingApprovals: 0,
     web: join(server, 'apps/web/dist') })
-  expect(await invoke('stop', ...target)).toEqual({ status: 'stopped', alreadyStopped: false })
+  const stop = (expectedPid = pid, instance = 'fixture') => invoke('stop', ...target,
+    '--expected-pid', String(expectedPid), '--expected-instance', instance, '--require-idle')
+  await expect(stop(pid + 1)).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('PID changed') })
+  await expect(stop(pid, 'previous')).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('instance changed') })
+  const scheduler = join(runtime, 'scheduler')
+  for (const counts of [{ active: 1, queued: 0 }, { active: 0, queued: 1 }, null]) {
+    writeFileSync(scheduler, JSON.stringify(counts))
+    await expect(stop()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('idle') })
+    expect(await invoke('status', ...target)).toMatchObject({ pid, localPid: pid, instanceId: 'fixture' })
+  }
+  rmSync(scheduler)
+  expect(await stop()).toEqual({ status: 'stopped', alreadyStopped: false })
   expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
   expect(existsSync(join(runtime, 'daemon.pid'))).toBe(false)
+  await expect(stop()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('no longer running') })
   expect(await invoke('stop', ...target)).toEqual({ status: 'stopped', alreadyStopped: true })
   if (process.platform === 'linux') {
     vi.stubEnv('HITCH_TARGET_SERVER_DIR', undefined)

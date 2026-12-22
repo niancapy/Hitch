@@ -18,6 +18,7 @@
   <PropertyGroup Condition="'$(HitchUninstallerOnly)' == 'true'">
     <DefineConstants>$(DefineConstants);UNINSTALL</DefineConstants>
     <AssemblyName>Uninstall</AssemblyName>
+    <Product>Hitch Uninstaller</Product>
     <PublishTrimmed>true</PublishTrimmed>
   </PropertyGroup>
   <ItemGroup Condition="'$(HitchUninstallerOnly)' != 'true'">

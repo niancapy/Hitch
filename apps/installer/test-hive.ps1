@@ -15,6 +15,9 @@ $envKey = $user.CreateSubKey('Environment')
 if ($args[0] -eq 'seed') {
     $envKey.SetValue('Path', '%SystemRoot%\tools', 'ExpandString')
     $user.CreateSubKey('Software\Other').SetValue('sample', 'keep')
+} elseif ($args[0] -eq 'append') {
+    $path = $envKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    $envKey.SetValue('Path', "$path;%SystemRoot%\other", 'ExpandString')
 }
 $entries = @{}
 $arp = $user.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall')
