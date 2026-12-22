@@ -79,6 +79,9 @@ internal sealed partial class Installer
         {
             using var document = JsonDocument.Parse(output);
             result = document.RootElement.Clone();
+            if (action == "check-upgrade" && result.GetProperty("status").GetString() !=
+                (result.GetProperty("running").GetBoolean() ? "ok" : "stopped"))
+                throw new InvalidDataException("本机服务运行状态不一致。");
             if (action is "start" or "ensure" && result.GetProperty("status").GetString() == "started")
             {
                 var pid = result.GetProperty("pid").GetInt32();
@@ -94,17 +97,16 @@ internal sealed partial class Installer
         if (Environment.GetEnvironmentVariable("HITCH_HOST") is not (null or "localhost" or "127.0.0.1" or "::1" or "0.0.0.0" or "::"))
             throw new InvalidOperationException("请使用本机回环地址管理服务。");
         var health = Service(helper, "check-upgrade");
-        if (health.GetProperty("status").GetString() == "ok")
+        if (health.GetProperty("running").GetBoolean())
         {
             ValidateService(health, change);
             port = health.GetProperty("port").GetInt32().ToString();
-            if (health.TryGetProperty("mode", out var value)) mode = value.GetString();
+            mode = health.GetProperty("mode").GetString();
         }
-        else if (health.GetProperty("status").GetString() != "stopped")
-            throw new InvalidDataException("本机服务返回了未知状态。");
         if (closeDesktop) CloseDesktop();
         if (!change) return;
-        if (port != null) StopService(helper, health.GetProperty("pid").GetInt32(), true);
+        if (port != null)
+            StopService(helper, health.GetProperty("pid").GetInt32(), true, health.GetProperty("instanceId").GetString());
         // A second runtime can have its own daemon.pid. Never wait for a Node updater.
         var image = Target("server/node.exe");
         foreach (var process in Process.GetProcessesByName("node"))
@@ -123,34 +125,44 @@ internal sealed partial class Installer
     {
         var pid = health.GetProperty("pid").GetInt32();
         var endpoint = health.GetProperty("port").GetInt32();
-        if (health.GetProperty("localPid").ValueKind != JsonValueKind.Number ||
+        if (health.TryGetProperty("external", out var external) && external.GetBoolean() ||
+            health.GetProperty("localPid").ValueKind != JsonValueKind.Number ||
             health.GetProperty("localPid").GetInt32() != pid)
             throw new InvalidOperationException($"端口 {endpoint} 上的服务由其他程序或目录启动。请使用原服务的管理工具停止后重试。");
         using var process = Process.GetProcessById(pid);
         if (!Matches(process, Target("server/node.exe")) || !DaemonCommand(process) || process.HasExited)
             throw new InvalidOperationException($"端口 {endpoint} 上的进程属于其他目录或脚本，请使用原服务的管理工具停止后重试。");
         if (!stopping) return;
-        var scheduler = health.GetProperty("scheduler");
-        if (scheduler.GetProperty("active").GetInt32() != 0 || scheduler.GetProperty("queued").GetInt32() != 0)
+        if (health.GetProperty("busy").GetBoolean() || health.GetProperty("activeRuns").GetInt32() != 0 ||
+            health.GetProperty("queuedRuns").GetInt32() != 0)
             throw new InvalidOperationException("服务仍有运行中或排队的任务，请等待任务完成后重试。");
     }
 
-    private void StopService(string helper, int pid, bool restore)
+    private void StopService(string helper, int pid, bool restore, string? instanceId = null)
     {
         using var process = Process.GetProcessById(pid);
         _ = process.Handle;
         var health = Service(helper, "check-upgrade");
-        if (health.GetProperty("pid").GetInt32() != pid || process.HasExited)
+        if (!health.GetProperty("running").GetBoolean() || health.GetProperty("pid").GetInt32() != pid ||
+            instanceId != null && health.GetProperty("instanceId").GetString() != instanceId || process.HasExited)
             throw new InvalidOperationException("本地服务进程已更换，请重试。");
         ValidateService(health, true);
         try
         {
-            var (code, _, error) = RunService(helper, "stop", server);
+            var (code, output, error) = RunService(helper, "stop", server);
             if (code != 0)
             {
                 if (!error.StartsWith("Usage:") || error.Contains("stop"))
                     throw new InvalidOperationException($"停止服务失败（{code}）：{error}");
                 if (!process.HasExited) process.Kill();
+            }
+            else
+            {
+                using var response = JsonDocument.Parse(output);
+                var stopped = response.RootElement;
+                if (stopped.GetProperty("status").GetString() != "stopped" ||
+                    stopped.GetProperty("alreadyStopped").GetBoolean() && !process.HasExited)
+                    throw new InvalidDataException("本地服务停止结果与进程状态不一致。");
             }
             if (!process.WaitForExit(12000)) throw new TimeoutException("等待本地服务退出超时。");
         }
@@ -158,7 +170,7 @@ internal sealed partial class Installer
         {
             if (restore && process.HasExited) undo.Push(() => StartService("start"));
         }
-        if (Service(helper, "check-upgrade").GetProperty("status").GetString() != "stopped")
+        if (Service(helper, "check-upgrade").GetProperty("running").GetBoolean())
             throw new InvalidOperationException("本地服务端口仍被占用。");
     }
 
@@ -178,7 +190,7 @@ internal sealed partial class Installer
         return $"本地服务运行正常，端口 {endpoint}。";
     }
 
-    private (int Code, string Output, string Error) RunService(string server, string action, string workingDirectory)
+    private (int Code, string Output, string Error) RunService(string helper, string action, string workingDirectory)
     {
         // Process.Start redirects stdio but can still pass the caller's original pipes to the detached daemon.
         const uint HandleFlagInherit = 1;
@@ -188,12 +200,20 @@ internal sealed partial class Installer
             if (handle != 0 && handle != -1 && !SetHandleInformation(handle, HandleFlagInherit, 0))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
         }
-        var start = new ProcessStartInfo(Path.Combine(server, "node.exe")) {
+        var start = new ProcessStartInfo(Path.Combine(helper, "node.exe")) {
             WorkingDirectory = workingDirectory, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardError = true, RedirectStandardOutput = true,
             StandardErrorEncoding = System.Text.Encoding.UTF8, StandardOutputEncoding = System.Text.Encoding.UTF8,
-            ArgumentList = { Path.Combine(server, "service.js"), action, "--json" }
+            ArgumentList = { Path.Combine(helper, "service.js"), action }
         };
+        // The staged helper needs the final root. A restored older helper may not recognize the flag.
+        if (helper != server)
+        {
+            start.ArgumentList.Add("--target-server-dir");
+            start.ArgumentList.Add(server);
+        }
+        start.ArgumentList.Add("--json");
+        start.Environment.Remove("HITCH_TARGET_SERVER_DIR");
         start.Environment["HITCH_SERVER_DIR"] = server;
         if (port != null) start.Environment["HITCH_PORT"] = port;
         if (mode != null) start.Environment["HITCH_MODE"] = mode;

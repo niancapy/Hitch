@@ -39,14 +39,32 @@ async function checkDesktop(setup) {
     SystemRoot: process.env.SystemRoot, TEMP: work, TMP: work, LOCALAPPDATA: work,
     HITCH_DATA_DIR: desktopData, HITCH_PORT: String(port), HITCH_MAIN_DRIVER: 'pi',
   } }
-  const service = action => JSON.parse(execFileSync(node, [join(dir, 'server/service.js'), action, '--json'], isolated))
+  const service = action => JSON.parse(execFileSync(node, [join(dir, 'server/service.js'), action,
+    '--target-server-dir', join(dir, 'server'), '--json'], isolated))
   try {
-    await run(setup, ['--silent', '--dir', dir], isolated)
+    // Setup must pin the final root even if its caller inherited another maintenance target.
+    await run(setup, ['--silent', '--dir', dir], {
+      ...isolated, env: { ...isolated.env, HITCH_TARGET_SERVER_DIR: join(work, 'other server') },
+    })
     const health = service('status')
     assert.equal(health.status, 'ok')
     assert.equal(health.port, port)
     assert.ok(health.pid > 0)
     assert.equal(health.localPid, health.pid)
+    const probe = service('check-upgrade')
+    assert.deepEqual({
+      running: probe.running, external: probe.external, busy: probe.busy, localPid: probe.localPid,
+      activeRuns: probe.activeRuns, queuedRuns: probe.queuedRuns, pendingApprovals: probe.pendingApprovals,
+      pid: probe.pid, port: probe.port, mode: probe.mode, instanceId: probe.instanceId,
+    }, {
+      running: true, external: false, busy: false, localPid: health.pid, activeRuns: 0, queuedRuns: 0,
+      pendingApprovals: 0, pid: health.pid, port, mode: 'dev', instanceId: health.instanceId,
+    })
+    assert.ok(health.instanceId)
+    const foreign = { ...isolated, env: { ...isolated.env, HITCH_RUNTIME_DIR: join(work, 'other runtime') } }
+    await assert.rejects(run(node, [join(dir, 'server/service.js'), 'stop', '--json'], foreign),
+      { code: 1, stderr: /Refusing to stop external Hitch service/ })
+    assert.equal(service('status').pid, health.pid)
 
     // Inspect the x64 single-file app without opening WinForms or WebView2.
     const exe = readFileSync(join(dir, 'desktop/Hitch.exe'))
@@ -67,9 +85,10 @@ async function checkDesktop(setup) {
       })
       await import('./update.js')
     `
-    const info = JSON.parse(execFileSync(node, ['--input-type=module', '-e', check], {
+    const checkDesktopVersion = () => JSON.parse(execFileSync(node, ['--input-type=module', '-e', check], {
       ...isolated, cwd: join(dir, 'desktop'), input: 'cancel\n',
     }))
+    const info = checkDesktopVersion()
     assert.equal(info.current, JSON.parse(version).version)
     assert.equal(info.component, 'desktop')
     assert.equal(info.available, true)
@@ -87,6 +106,8 @@ async function checkDesktop(setup) {
     writeFileSync(join(dist, 'index.html'), 'old web')
     writeFileSync(join(dist, 'assets', bundle), 'old js')
     writeFileSync(join(dir, 'server/version.json'), '{"version":"0.3.4"}')
+    writeFileSync(join(dir, 'desktop/version.json'), '{"version":"v999.0.0"}')
+    assert.equal(checkDesktopVersion().available, true, 'current Desktop must repair an older Server')
     writeFileSync(join(dir, 'desktop/Hitch.exe'), 'old desktop')
     writeFileSync(join(dir, 'server/service.js'), 'throw Error("old helper")')
     writeFileSync(join(dir, 'server/packages/daemon/dist/cli.js'), 'old daemon')
@@ -97,7 +118,9 @@ async function checkDesktop(setup) {
     assert.notEqual(updated.pid, health.pid)
     assert.equal(updated.localPid, updated.pid)
     assert.equal(updated.port, port)
+    assert.notEqual(updated.instanceId, health.instanceId)
     assert.equal(readFileSync(join(dir, 'server/version.json'), 'utf8'), version)
+    assert.equal(readFileSync(join(dir, 'desktop/version.json'), 'utf8'), version)
     assert.ok(readFileSync(join(dir, 'desktop/Hitch.exe')).equals(exe))
     assert.equal(existsSync(old), false)
     assert.equal(readFileSync(sentinel, 'utf8'), 'keep')
@@ -109,7 +132,19 @@ async function checkDesktop(setup) {
       assert.equal(response.status, 200)
       assert.ok(Buffer.from(await response.arrayBuffer()).equals(expected), 'HTTP ' + file)
     }
-    await run(join(dir, 'Uninstall.exe'), ['--uninstall', 'desktop', '--silent'], isolated)
+    assert.deepEqual(service('stop'), { status: 'stopped', alreadyStopped: false })
+    assert.deepEqual(service('stop'), { status: 'stopped', alreadyStopped: true })
+    assert.equal(service('check-upgrade').running, false)
+    assert.equal(service('start').status, 'started')
+    for (const name of ['CLI', 'Server']) {
+      const packageFile = resolve('dist', 'Hitch-' + name + '-Setup-win-x64.exe')
+      await run(packageFile, ['--silent', '--dir', dir], isolated)
+      assert.equal(service('check-upgrade').running, true)
+      assert.equal(readFileSync(join(dir, 'server/version.json'), 'utf8'), version)
+    }
+    assert.equal(readFileSync(join(dir, 'cli/version.json'), 'utf8'), version)
+    for (const component of ['cli', 'server', 'desktop'])
+      await run(join(dir, 'Uninstall.exe'), ['--uninstall', component, '--silent'], isolated)
     await waitForDeletion(join(dir, 'Uninstall.exe'))
     assert.equal(existsSync(node), false)
     assert.equal(readFileSync(sentinel, 'utf8'), 'keep')
@@ -118,7 +153,7 @@ async function checkDesktop(setup) {
   } finally {
     if (existsSync(join(desktopData, 'runtime/daemon.pid'))) service('stop')
   }
-  console.log('Hitch Desktop installer checks passed')
+  console.log('Hitch Desktop, CLI and Server installer checks passed')
 }
 
 function publish(component) {
@@ -193,13 +228,21 @@ try {
     "fs.appendFileSync(log, process.argv.slice(2).join(' ') + '\\n')",
     "if (process.argv[2] === 'stop') {",
     "  if (!localPid) throw Error('not running')",
+    "  if (process.env.STOP_RACE) { console.error('Refusing to stop external Hitch service'); process.exit(1) }",
+    "  if (process.env.FALSE_STOP) { console.log(JSON.stringify({status:'stopped', alreadyStopped:true})); return }",
     "  process.kill(localPid); fs.unlinkSync(log + '.pid')",
-    "  console.log(JSON.stringify({status:'stopped'})); return",
+    "  console.log(JSON.stringify({status:'stopped', alreadyStopped:false})); return",
     "}",
     "const checking = process.argv[2] === 'check-upgrade'",
     "if (checking || process.argv[2] === 'status') {",
     "  if (checking && process.env.FAIL_CHECK) { console.error('模拟检查失败'); process.exit(1) }",
-    "  if (checking && !pid) { console.log(JSON.stringify({ status: 'stopped' })); return }",
+    "  const activeRuns = +!!process.env.BUSY, queuedRuns = +!!process.env.QUEUED",
+    "  if (checking) {",
+    "    console.log(JSON.stringify({ status: pid ? 'ok' : 'stopped', running: !!pid, pid, port, localPid, mode: 'dev',",
+    "      instanceId: pid ? 'fixture-' + pid : null, external: !!pid && (!localPid || !!process.env.FOREIGN),",
+    "      busy: !!(activeRuns || queuedRuns), activeRuns, queuedRuns, pendingApprovals: 1 }))",
+    "    return",
+    "  }",
     "  if (!pid) { console.error('No Hitch service listening on port ' + port); process.exit(1) }",
     "  console.log(JSON.stringify({ status: 'ok', pid, port, localPid, scheduler: {active: +!!process.env.BUSY, queued: +!!process.env.QUEUED}, pendingApprovals: 0 }))",
     "  return",
@@ -271,8 +314,14 @@ try {
     assert.equal(readFileSync(index, 'utf8'), 'old web')
     assert.equal(readFileSync(script, 'utf8'), 'throw Error("Do not run the old service helper")')
     assert.equal(process.kill(pid, 0), true)
-    assert.match(readFileSync(calls, 'utf8'), /^check-upgrade --json\nstart --json\n/)
+    assert.equal(readFileSync(calls, 'utf8').split('\n')[0], 'check-upgrade --target-server-dir ' + server + ' --json')
+    await assert.rejects(install('server', root, { FOREIGN: '1' }), { code: 1, stderr: /其他/ })
+    await assert.rejects(install('server', root, { STOP_RACE: '1' }), { code: 1, stderr: /Refusing to stop external Hitch service/ })
+    await assert.rejects(install('server', root, { FALSE_STOP: '1' }), { code: 1, stderr: /停止结果与进程状态不一致/ })
+    assert.equal(process.kill(pid, 0), true)
+    assert.equal(readFileSync(index, 'utf8'), 'old web')
     await install('server')
+    assert.ok(readFileSync(calls, 'utf8').includes('stop --target-server-dir ' + server + ' --json\n'))
     assert.equal(readFileSync(daemon, 'utf8'), readFileSync(join(source, 'server/packages/daemon/dist/cli.js'), 'utf8'))
     assert.equal(readFileSync(index, 'utf8'), 'fixture')
     assert.equal(readFileSync(role, 'utf8'), 'my role')
