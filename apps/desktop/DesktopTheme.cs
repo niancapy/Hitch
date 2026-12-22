@@ -61,7 +61,6 @@ internal readonly record struct DesktopTheme(bool Dark)
     public static Button PrimaryButton(string text)
     {
         var button = FlatButton(text);
-        button.BackColor = Cobalt;
         button.ForeColor = Ivory;
         // Inherit the surface text color while WinForms paints a neutral hover or press.
         button.MouseEnter += (_, _) => button.ForeColor = Color.Empty;
@@ -75,8 +74,9 @@ internal readonly record struct DesktopTheme(bool Dark)
         return button;
     }
 
-    public void ApplyButton(Button button)
+    public void ApplyButton(Button button, bool primary = false)
     {
+        if (primary) button.BackColor = Accent;
         button.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml(Dark ? "#32353A" : "#EAE4D7");
         button.FlatAppearance.MouseDownBackColor = ColorTranslator.FromHtml(Dark ? "#383C44" : "#E3DCCB");
     }

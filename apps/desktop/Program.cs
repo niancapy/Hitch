@@ -60,6 +60,7 @@ internal sealed class Workspace : Form
         Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, Text = "本机"
     };
     private readonly Button local = DesktopTheme.FlatButton("本机");
+    private readonly Button reconnect = DesktopTheme.PrimaryButton("重试");
     private readonly Panel content = new() { Dock = DockStyle.Fill };
     private readonly TableLayoutPanel state = new() { Dock = DockStyle.Fill, AutoScroll = true };
     private readonly TableLayoutPanel card = new() {
@@ -128,7 +129,6 @@ internal sealed class Workspace : Form
             e.Graphics.DrawLine(pen, 0, bar.Height - 1, bar.Width, bar.Height - 1);
         };
 
-        var reconnect = DesktopTheme.PrimaryButton("重试");
         var switchSsh = DesktopTheme.FlatButton("切换 SSH");
         var returnLocal = DesktopTheme.FlatButton("返回本机");
         reconnect.Click += (_, _) => Connect(current?.Target);
@@ -179,7 +179,7 @@ internal sealed class Workspace : Form
         destination.ForeColor = theme.Muted;
         card.BackColor = theme.Card;
         foreach (var button in bar.Controls.OfType<Button>()) theme.ApplyButton(button);
-        foreach (var button in recovery.Controls.OfType<Button>()) theme.ApplyButton(button);
+        foreach (var button in recovery.Controls.OfType<Button>()) theme.ApplyButton(button, primary: button == reconnect);
         UpdateIndicatorColor();
         if (IsHandleCreated) theme.ApplyTitleBar(Handle);
     }

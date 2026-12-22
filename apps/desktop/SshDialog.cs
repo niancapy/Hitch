@@ -103,7 +103,7 @@ internal sealed class SshDialog : Form
             AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(0, 12, 0, 0)
         };
         var connect = DesktopTheme.PrimaryButton("连接");
-        theme.ApplyButton(connect);
+        theme.ApplyButton(connect, primary: true);
         connect.Click += (_, _) =>
         {
             try
