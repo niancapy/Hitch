@@ -1,68 +1,43 @@
-# AGENTS.md — Hitch 个人 Multiharness 工程宪法
+# Hitch 工程入口
 
-本文件适用于所有参与 `hitch` 仓库开发的外部 Coding Agent（Claude Code、Codex 等）及后续自举阶段的内部小队 Agent。任何改动必须先通读本文件与 `ARCHITECTURE.md`。
+Hitch 是基于 `@earendil-works/pi-agent-core` 的个人 Multiharness，主 Agent 管理日常与长期记忆，ACP 小队跨设备协作，共用角色、技能与 MCP 资产。
 
-## 1. 项目定位与核心原则
+技术栈为 TypeScript 5.9 ESM、Node >=22、pnpm Monorepo、tsup、Vitest、SQLite WAL 和 .NET 10 WinForms + WebView2。
 
-`Hitch` 是基于 `@earendil-works/pi-agent-core` 构建的个人 Multiharness（主 Agent 管日常与长期记忆 + ACP 异构小队协作 + Magpie 式资产管理 + 多设备调度）。
+## 工作流
 
-开发必须遵守以下三条第一性原则：
-1. **极简优先，禁止过度设计：** 只实现当前 Ticket 明确要求的功能。严禁提前创建抽象工厂、依赖注入容器或未在任务单中声明的未来模块。
-2. **契约与测试先行：** 任何公开接口、数据结构或状态流转逻辑都必须附带 `Vitest` 单元测试；未跑通 `pnpm verify` 禁止宣称任务完成。
-3. **单一职责改动：** 单次任务原则上只改动 1~2 个相邻包，控制 Diff 规模与可读性（原则上不超过 500 行）。
+1. 外部 Agent 和 Hitch 小队改动前先看 `git status`，通读本文件与 [ARCHITECTURE.md](ARCHITECTURE.md)，扫一遍 `LESSONS.md` 活跃条目。
+2. 从仓库根目录运行 `node scripts/rule-index.mjs for <路径…>`，按提示查阅规则。跨模块或高风险改动先对齐方案、影响范围和回归方式。
+3. 在独立分支 `hitch-dev/<taskId>` 或独立 Git worktree 中开发，保留未提交改动。未授权禁止推送、合并或发布，严禁强推 `main`。
+4. 接口、模块边界、数据结构、状态机、兼容性或失败语义有变时，同提交更新对应设计。高风险或大改动提交前另起干净上下文按 [REVIEW.md](REVIEW.md) 独立审阅。
+5. 交付列出改动文件、行为前后差异、测试覆盖、实跑结果与遗留风险。同一问题再犯记入 `LESSONS.md`，不同日期累计 3 次或 P0 事故优先转为自动检查或架构不变量。
 
-## 2. 全局命名规范
+## 工程克制
 
-- **代码仓库名：** `hitch`（npm Scope 统一为 `@hitch/*`）
-- **资产仓库名：** `hitch-vault`（挂载于 `vault/`，独立私有 Git 管理）
-- **CLI 主命令：** `hitch`
-- **环境变量前缀：** `HITCH_*`
-- **工作区隐藏目录：** `.hitch/`（存放双写镜像 `.hitch/artifacts/` 与编译产物）
-- **内置黑板 MCP ID：** `_hitch_blackboard`
-- **自开发分支前缀：** `hitch-dev/<taskId>`
-- **默认服务端口：** `7420`（Prod）/ `7421`（Dev）
+- 只实现当前 Ticket。复杂度过高时先说明更简单的方案与取舍，优先复用已有机制，简化根因，避免预建工厂、容器和未来模块。
+- 单次改动聚焦一个职责，原则上限 1–2 个相邻包、500 行以内。数据、鉴权、并发和外部协议从严。
+- 公开接口、数据结构、状态流转先写 Vitest 单测。禁止跳过用例、弱化断言或用特判制造通过。
+- Git、ACP 子进程和文件 I/O 显式处理超时、失败与资源清理，检查进程退出码，保留错误根因。
 
-## 3. 技术栈与编码规范
+## 硬红线
 
-- **语言与运行时：** TypeScript 5.x（`strict: true`），Node.js 22+ ESM（`"type": "module"`）。
-- **包管理与构建：** `pnpm` Workspace + `tsup` + `Vitest`。
-- **类型安全：** 禁止使用 `any`（除极少数底层 JSON-RPC 原始载荷解析，且必须立刻用 `zod` 校验收窄）。
-- **错误处理：** 所有外部进程调用（Git、ACP 子进程、文件 IO）必须显式处理超时、非零退出码与资源清理（防止僵尸进程）。
-- **依赖管控：** 严禁擅自安装重型框架或未在 Ticket 中明确允许的新 npm 依赖；若确实需要，必须先在回复中说明理由并等待人工批准。
-- **密钥零入库：** 严禁在代码、测试或文档中写入任何真实 API Key、Token 或个人隐私路径；资产文件中一律使用 `secret://<name>` 占位引用。
+- 遵守[单向依赖和状态归属](docs/architecture/invariants.md)。每次 Run 启动前落盘脱敏配置快照并记录哈希。
+- 当前 Ticket 未点名时，`AGENTS.md`、`CLAUDE.md`、`scripts/promote.sh`、`scripts/rollback.sh` 和 `packages/seed/**` 只读。已合并 SQLite 迁移禁止修改或 `DROP`，只追加编号迁移。
+- 引入重型框架或 Ticket 未明确允许的新 npm 依赖，须先说明理由并等待人工批准。
+- 真实密钥、Token、私钥、个人隐私路径和敏感数据严禁写入代码、测试、文档或日志。资产只用 `secret://<name>` 引用凭证。
 
-## 4. Monorepo 单向依赖红线
+## 验证命令
 
-严格执行自底向上单向依赖，禁止循环依赖或跨层反向引用：
+从仓库根目录执行，将 `<pkg>` 换成完整包名，`<file>` 换成包内相对路径。含 `&&` 的命令可用 PowerShell 7。
 
-- `@hitch/shared`（`packages/shared`，Layer 0）：仅可依赖 `zod` 与轻量工具库，禁止依赖任何内部包。
-- `@hitch/seed`（`packages/seed`，独立逃生核）：仅可依赖 `@hitch/shared` 与 Pi Core 包，**严禁依赖任何 Layer 1~3 业务包**。
-- Layer 1（`core-assets` / `core-blackboard` / `core-drivers`）：仅可依赖 `@hitch/shared`。
-- Layer 2（`core-orchestrator` / `main-agent`）：仅可依赖 Layer 0~1。
-- Layer 3（`daemon` / `node-worker`）：可依赖 Layer 0~2。
-- Layer 4（`apps/*`）：仅可依赖 `@hitch/shared` 并通过 HTTP/WS 协议与 `daemon` 通信。
+- 交付前实跑全量检查 `pnpm verify`，退出码非零不得宣称完成。保留首次失败和未验证项。
+- Windows 并发抖动时用 [CI](.github/workflows/release.yml) 串行复核 `pnpm typecheck && pnpm --workspace-concurrency=1 -r --if-present test -- --maxWorkers=1 --testTimeout=30000`。
+- 改动包的类型检查 `pnpm --filter "<pkg>^..." build && pnpm --filter "<pkg>" typecheck`。
+- 定向单测 `pnpm --filter <pkg> test -- <file>`。本机 pnpm 12 会将 `--` 传给 Vitest，导致运行整包。要精确选文件，使用 `pnpm --filter @hitch/web test test/views.test.tsx`。
+- 桌面壳构建 `dotnet build apps/desktop/Hitch.csproj -c Release`。
+- 规则索引检查 `node scripts/rule-index.mjs check`。更改规则头或 Windows 检出将索引转为 CRLF 时，运行 `node scripts/rule-index.mjs write` 恢复 LF 后再检查。
 
-## 5. Protected Paths（只读保护路径）
+## 按需查阅
 
-以下路径属于系统安全核与逃生底座，**除非当前 Ticket 明确点名修改，否则禁止改动**：
-- `AGENTS.md`（及指向它的 `CLAUDE.md` 软链）
-- `scripts/promote.sh`
-- `scripts/rollback.sh`
-- `packages/seed/**`（自举阶段进入后锁死为保护区；Phase 0 外部施工期除外）
-- 已合并的 SQLite 历史迁移文件（只允许新增编号迁移脚本，禁止修改或 `DROP` 已有迁移）
-
-## 6. 测试与防“套娃污染”铁律
-
-本仓库是构建 Agent Harness 的仓库，测试极易污染当前施工 Agent 的运行环境：
-1. **临时目录隔离：** 涉及 Git Worktree、文件写入或生成 `CLAUDE.md` / `AGENTS.md` / `.claude/` / `.hitch/` 的测试，**必须**在 `os.tmpdir()` 动态创建随机临时目录并在 `afterEach` 中彻底删除，绝对禁止在仓库目录内写入测试夹具。
-2. **零真实 Token 自动化测试：** `pnpm verify` 必须完全离线可重复执行。ACP 驱动与 Pi 工具测试必须通过本地 Mock 脚本或 Stub 完成，禁止在单测中发起真实外部模型 API 请求。
-3. **验证门控：** 每次交付前必须运行并确认以下全部命令退出码为 0：
-   ```bash
-   pnpm verify
-   ```
-
-## 7. 工作流与交付规范
-
-- 涉及代码修改时，默认在独立分支（`hitch-dev/<taskId>`）或独立 `git worktree` 中完成，绝不直接向 `main` 强推。
-- 每次 Run 启动前将编译配置快照落盘至 `.runtime/snapshots/<compiled_config_hash>.json`，保证结果可复现、可回溯。
-- 完成任务后，输出简明摘要：改动文件列表、新增/修改的测试覆盖点、`pnpm verify` 实测结果，以及任何遗留风险。
+- [规则索引](docs/rules/rule-index.md) · [子系统设计与目录](docs/architecture/subsystems/README.md) · [架构不变量](docs/architecture/invariants.md)
+- [测试准入、离线运行与临时目录隔离](docs/rules/test-standards.md) · [审阅标准](REVIEW.md)
