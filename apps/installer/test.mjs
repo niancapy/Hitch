@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -99,7 +100,8 @@ async function checkDesktop(setup) {
     assert.ok(bundle)
     const old = join(dist, 'assets/index-D-Jj8Fhx.js')
     const notes = join(dist, 'notes.txt')
-    const custom = join(dist, 'assets/index-personal-file.js')
+    const custom = join(dist, 'assets/index-personal.js')
+    const oldCss = join(dist, 'assets/previous.css')
     rmSync(join(dir, '.hitch-installed.json'))
     rmSync(join(dir, 'Uninstall.exe'))
     writeFileSync(notes, 'personal notes')
@@ -109,7 +111,13 @@ async function checkDesktop(setup) {
     const personal = join(dir, 'desktop/user.txt')
     writeFileSync(personal, 'custom file')
     writeFileSync(old, 'obsolete')
-    writeFileSync(join(dist, 'index.html'), 'old web')
+    writeFileSync(oldCss, 'obsolete CSS')
+    writeFileSync(join(dist, 'index.html'), [
+      '<script type="module" src="/assets/index-D-Jj8Fhx.js"></script>',
+      "<link rel='stylesheet' href='./assets/previous.css'>",
+      '<!-- <script src="assets/index-personal.js"></script> -->',
+      '<script data-src="/assets/index-personal.js"></script>',
+    ].join('\n'))
     writeFileSync(join(dist, 'assets', bundle), 'old js')
     writeFileSync(join(dir, 'server/version.json'), '{"version":"0.3.4"}')
     writeFileSync(join(dir, 'desktop/version.json'), '{"version":"v999.0.0"}')
@@ -131,6 +139,7 @@ async function checkDesktop(setup) {
     assert.equal(existsSync(old), false)
     assert.equal(readFileSync(notes, 'utf8'), 'personal notes')
     assert.equal(readFileSync(custom, 'utf8'), 'custom script')
+    assert.equal(existsSync(oldCss), false)
     writeFileSync(old, 'unlisted script')
     assert.equal(readFileSync(sentinel, 'utf8'), 'keep')
     for (const file of ['index.html', 'assets/' + bundle]) {
@@ -409,10 +418,31 @@ try {
     assert.ok(readFileSync(foreignExe).equals(readFileSync(process.execPath)))
     assert.deepEqual(readdirSync(unrelated).sort(), ['Uninstall.exe', 'desktop'])
     rmSync(foreignExe)
-    await install('server', unrelated)
     mkdirSync(join(unrelated, 'cli'))
     const foreignCli = join(unrelated, 'cli/bin.js')
     writeFileSync(foreignCli, 'another command')
+    await assert.rejects(install('cli', unrelated), { code: 1, stderr: /无法确认.*bin.js/ })
+    assert.equal(readFileSync(foreignCli, 'utf8'), 'another command')
+    const inventory = join(unrelated, '.hitch-installed.json')
+    writeFileSync(inventory, '{}')
+    await assert.rejects(install('server', unrelated), { code: 1, stderr: /安装清单无效/ })
+    assert.equal(readFileSync(inventory, 'utf8'), '{}')
+    rmSync(inventory)
+    await install('server', unrelated)
+    const originalExe = readFileSync(foreignExe)
+    assert.equal(JSON.parse(readFileSync(inventory, 'utf8')).uninstallerSha256,
+      createHash('sha256').update(originalExe).digest('hex').toUpperCase())
+    appendFileSync(foreignExe, 'changed')
+    await assert.rejects(install('server', unrelated), { code: 1, stderr: /Uninstall.exe.*冲突/ })
+    assert.equal(readFileSync(foreignExe).subarray(-7).toString(), 'changed')
+    writeFileSync(foreignExe, originalExe)
+    const missingHelper = join(unrelated, 'server/service.js')
+    rmSync(inventory)
+    rmSync(missingHelper)
+    assert.equal(JSON.parse(readFileSync(join(unrelated, 'server/version.json'), 'utf8')).version, 'v0.4.0')
+    await install('server', unrelated)
+    assert.deepEqual(readFileSync(missingHelper), readFileSync(join(source, 'server/service.js')))
+    assert.deepEqual(JSON.parse(readFileSync(inventory, 'utf8')).Components, ['server'])
     await assert.rejects(install('cli', unrelated), { code: 1, stderr: /无法确认.*bin.js/ })
     await run(foreignExe, ['--uninstall', 'server', '--silent'], { ...options, env })
     await waitForDeletion(foreignExe)

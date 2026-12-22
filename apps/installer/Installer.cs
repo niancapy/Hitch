@@ -17,6 +17,8 @@ internal sealed class Manifest
     public bool AddedPath { get; set; }
     public bool CreatedPath { get; set; }
     public string? ShortcutHash { get; set; }
+    [JsonPropertyName("uninstallerSha256")]
+    public string? UninstallerSha256 { get; set; }
 }
 
 [JsonSerializable(typeof(Manifest))]
@@ -56,6 +58,10 @@ internal sealed partial class Installer(string root)
         {
             state = JsonSerializer.Deserialize(File.ReadAllBytes(inventory), InstallerJson.Default.Manifest)
                 ?? throw new InvalidDataException("安装清单无效。");
+            if (!Version.TryParse(state.Version?.Split('-', '+')[0], out _) || state.Components is not { Count: > 0 } ||
+                state.Starters == null || state.Files == null || !state.Files.Contains("Uninstall.exe") ||
+                !state.Files.Contains("server/version.json") || !state.Files.Contains("server/packages/daemon/dist/cli.js"))
+                throw new InvalidDataException("安装清单无效。");
             foreach (var component in state.Components) Name(component);
             foreach (var file in state.Files)
             {
@@ -214,6 +220,21 @@ internal sealed partial class Installer(string root)
     private static bool HasWeb(string server) =>
         new FileInfo(Path.Combine(server, "apps", "web", "dist", "index.html")) is { Exists: true, Length: > 0 };
 
+    private bool HasLegacyCli()
+    {
+        if (!File.Exists(Target("cli/bin.js"))) return false;
+        var version = Target("cli/version.json");
+        if (File.Exists(version))
+        {
+            ReadVersion(version);
+            return true;
+        }
+        var package = Target("cli/package.json");
+        if (!File.Exists(package)) return false;
+        using var json = JsonDocument.Parse(File.ReadAllBytes(package));
+        return json.RootElement.TryGetProperty("name", out var name) && name.GetString() == "@hitch/cli";
+    }
+
     private static bool SameFile(string file, string destination)
     {
         using var original = File.OpenRead(destination);
@@ -238,15 +259,16 @@ internal sealed partial class Installer(string root)
         if (File.Exists(uninstall))
         {
             var info = FileVersionInfo.GetVersionInfo(uninstall);
-            // Earlier Hitch builds used the default assembly product name.
-            var previous = info.ProductName == "Uninstall" && state.Files.Contains("Uninstall.exe");
-            if (info.OriginalFilename != "Uninstall.dll" || info.ProductName != "Hitch Uninstaller" && !previous)
+            if (info.OriginalFilename != "Uninstall.dll" || info.ProductName != "Hitch Uninstaller" ||
+                state.UninstallerSha256 is string expected && !expected.Equals(Hash(uninstall), StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Uninstall.exe 与其他程序冲突，请使用独立的 Hitch 安装目录。");
         }
+        state.UninstallerSha256 = Hash(Path.Combine(payload, "Uninstall.exe"));
         var legacy = !File.Exists(Target(Inventory));
-        var legacyServer = legacy && File.Exists(Target("server/packages/daemon/dist/cli.js")) && HasServer(server);
         var version = ReadVersion(Path.Combine(bundledServer, "version.json"));
         var installed = Target("server/version.json");
+        var legacyServer = legacy && File.Exists(Target("server/packages/daemon/dist/cli.js")) &&
+            (File.Exists(installed) || File.Exists(Target("server/node.exe")));
         if (File.Exists(installed))
         {
             var previous = ReadVersion(installed);
@@ -257,7 +279,7 @@ internal sealed partial class Installer(string root)
         if (legacy)
         {
             if (File.Exists(Target("desktop/Hitch.exe"))) state.Components.Add("desktop");
-            if (File.Exists(Target("cli/bin.js"))) state.Components.Add("cli");
+            if (HasLegacyCli()) state.Components.Add("cli");
             if (legacyServer && state.Components.Count == 0 && File.Exists(Target("bin/hitch-server.cmd")))
                 state.Components.Add("server");
             foreach (var file in new[] { "desktop/Hitch.exe", "desktop/ssh-bridge.js", "desktop/update.js",
@@ -279,14 +301,17 @@ internal sealed partial class Installer(string root)
             .ToDictionary(file => Path.GetRelativePath(payload, file).Replace('\\', '/'), StringComparer.OrdinalIgnoreCase);
         var obsolete = state.Files.Where(file => (file.StartsWith("server/") || ClientFile(file, Component))
             && !incoming.ContainsKey(file)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (legacyServer && Directory.Exists(Target(Web + "/assets")))
+        if (legacyServer && File.Exists(Target(Web + "/index.html")))
         {
-            foreach (var file in Directory.EnumerateFiles(Target(Web + "/assets"), "index-*"))
+            // Only Vite script and stylesheet references from the previous entry page establish ownership.
+            const string reference = """<!--.*?-->|<(?:script|link)\b[^>]*?\s(?:src|href)\s*=\s*["'](?:\.?/)?(assets/(?:[\w-]+/)*[\w.-]+\.(?:js|css))(?:[?#][^"']*)?["']""";
+            var html = File.ReadAllText(Target(Web + "/index.html"));
+            foreach (Match match in Regex.Matches(html, reference,
+                RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.NonBacktracking))
             {
-                var name = Path.GetFileName(file);
-                if (!Regex.IsMatch(name, @"^index-[A-Za-z0-9_-]{8}\.(js|css)(\.map)?$")) continue;
-                var relative = Web + "/assets/" + name;
-                if (!incoming.ContainsKey(relative) && !Protected(file)) obsolete.Add(relative);
+                if (!match.Groups[1].Success) continue;
+                var relative = Web + "/" + match.Groups[1].Value;
+                if (!incoming.ContainsKey(relative) && !UserData(relative)) obsolete.Add(relative);
             }
         }
         var changed = new List<string>();
