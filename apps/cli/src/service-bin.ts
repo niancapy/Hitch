@@ -1,3 +1,4 @@
+import { dirname, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { Client } from './client.js'
 import { defaultServicePort, service, serviceUrl } from './service.js'
@@ -5,25 +6,33 @@ import { runUpdate } from './update.js'
 
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true,
-    options: { json: { type: 'boolean' }, check: { type: 'boolean' }, yes: { type: 'boolean' }, restart: { type: 'boolean' } } })
+    options: { json: { type: 'boolean' }, check: { type: 'boolean' }, yes: { type: 'boolean' }, restart: { type: 'boolean' },
+      'target-server-dir': { type: 'string' } } })
   const [action] = positionals
   if (!action || positionals.length !== 1 || !['start', 'stop', 'status', 'ensure', 'check-upgrade', 'update'].includes(action))
-    throw new Error('Usage: service.js start|stop|status|ensure|check-upgrade|update [--json] [--check] [--yes] [--restart]')
+    throw new Error('Usage: service.js start|stop|status|ensure|check-upgrade|update [--target-server-dir <path>] [--json] [--check] [--yes] [--restart]')
   const mode = process.env.HITCH_MODE ?? 'dev'
   if (mode !== 'dev' && mode !== 'prod') throw new Error('Invalid HITCH_MODE')
   const value = process.env.HITCH_PORT ?? String(defaultServicePort(mode))
   const port = Number(value)
   if (!/^\d+$/.test(value) || port < 1 || port > 65535) throw new Error('Invalid HITCH_PORT')
 
-  process.env.HITCH_SERVER_DIR = import.meta.dirname
+  const target = values['target-server-dir'] ?? process.env.HITCH_TARGET_SERVER_DIR
+  if (target !== undefined && !target.trim()) throw new Error('Invalid target server directory')
+  const serverDir = target ? resolve(target) : import.meta.dirname
+  process.env.HITCH_SERVER_DIR = serverDir
   if (action === 'update') {
-    await runUpdate({ serverDir: import.meta.dirname, component: 'server', check: !!values.check, yes: !!values.yes,
+    if (target) process.env.HITCH_INSTALL_ROOT = dirname(serverDir)
+    await runUpdate({ serverDir, component: 'server', check: !!values.check, yes: !!values.yes,
       // The installer starts the updated server. Restarting service.js itself would only print its usage.
       restart: false, json: !!values.json })
     return
   }
   const client = new Client(serviceUrl(port))
-  const result = await service(action, import.meta.dirname, mode, port, client, process.env.HITCH_AUTH_TOKEN)
+  let result = await service(action, serverDir, mode, port, client, process.env.HITCH_AUTH_TOKEN)
+  // install-linux.sh matches the complete stopped JSON string.
+  if (process.platform === 'linux' && !target && action === 'check-upgrade' && 'status' in result && result.status === 'stopped')
+    result = { status: 'stopped' }
   console.log(JSON.stringify(result, null, values.json ? undefined : 2))
 }
 

@@ -28,17 +28,16 @@ async function main() {
       console.log('ready')
       if ((await answers.next()).value !== 'install') return
 
-      // Windows locks Hitch.exe until the original window and its process have exited.
-      const deadline = Date.now() + 30000
-      while (alive(parent)) {
-        if (Date.now() >= deadline) throw new Error('等待 Hitch 桌面端退出超时')
-        await delay(100)
-      }
       const env = { ...process.env }
       try {
+        // Windows locks Hitch.exe until the original window and its process have exited.
+        const deadline = Date.now() + 30000
+        while (alive(parent)) {
+          if (Date.now() >= deadline) throw new Error('等待 Hitch 桌面端退出超时，请关闭所有 Hitch 窗口后重试。')
+          await delay(100)
+        }
         await promisify(execFile)(setup, ['--silent', '--dir', root], { cwd: root, windowsHide: true, timeout: 300000 })
       } catch (error) {
-        // The installer rolls back before returning a failure. Reopen the original desktop with the error.
         env.HITCH_DESKTOP_UPDATE_ERROR = error instanceof Error ? error.message : String(error)
       }
       const child = spawn(join(desktop, 'Hitch.exe'), [], { cwd: desktop, env, detached: true, stdio: 'ignore' })

@@ -221,7 +221,13 @@ export async function loadUpdate(serverDir: string, component: UpdateComponent, 
   const asset = assetName(component, platform, arch)
   const release = await latestRelease(dependencies)
   const current = currentVersion(serverDir, component, env)
-  const available = compareVersions(release.tag_name, current) > 0 || current === '0.0.0-dev'
+  const comparison = compareVersions(release.tag_name, current)
+  let available = comparison > 0 || current === '0.0.0-dev'
+  if (component === 'desktop' && platform === 'win32' && comparison >= 0) {
+    // Setup also replaces the shared server. Read its own manifest even with a client version override.
+    const serverComparison = compareVersions(release.tag_name, currentVersion(serverDir, 'server', {}))
+    available = serverComparison > 0 || (serverComparison === 0 && available)
+  }
   const selected = release.assets.find(item => item.name === asset)
   if (available && !selected) throw new Error('最新 Release 缺少资产：' + asset)
   return {
@@ -294,7 +300,7 @@ export async function runUpdate(options: {
   const work = await mkdtemp(join(options.tempRoot ?? tmpdir(), 'hitch-update-'))
   try {
     const archive = await loaded.download(work)
-    await (options.stopService ?? stopService)(options.serverDir, env)
+    if (platform === 'linux') await (options.stopService ?? stopService)(options.serverDir, env)
     await installAsset(archive, root, work, platform, options.runProcess ?? runProcess)
   } finally { await rm(work, { recursive: true, force: true }) }
   const result = { ...info, updated: true, message: '更新完成' }

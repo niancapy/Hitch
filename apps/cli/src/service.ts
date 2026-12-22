@@ -76,7 +76,20 @@ export function alive(pid: number) {
   catch (error) { if (['ESRCH', 'ENOENT'].includes((error as NodeJS.ErrnoException).code!)) return false; throw error }
 }
 interface RecordFile { pid: number; port: number }
-interface Health extends RecordFile { status: string; pendingApprovals: number }
+interface Health extends RecordFile {
+  status: string
+  pendingApprovals: number
+  mode?: string
+  instanceId?: string
+  scheduler?: { active: number; queued: number }
+}
+
+async function checkPortFree(host: string, port: number) {
+  const listener = createServer(socket => socket.destroy())
+  listener.listen(port, host)
+  await once(listener, 'listening')
+  await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()))
+}
 
 async function probe(host: string, port: number, phase: 'initial' | 'retry' | 'startup' = 'initial'): Promise<Health | undefined> {
   const client = new Client(serviceUrl(port, host), undefined, 1000)
@@ -92,10 +105,7 @@ async function probe(host: string, port: number, phase: 'initial' | 'retry' | 's
     if (timeout && loopback) {
       // WSL may drop connections to idle ports. Never race a starting child for its socket.
       if (phase === 'startup') return
-      const listener = createServer(socket => socket.destroy())
-      listener.listen(port, host)
-      await once(listener, 'listening')
-      await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()))
+      await checkPortFree(host, port)
       return
     }
     // Windows can reset the first connection just after the old process exits.
@@ -162,13 +172,16 @@ async function lockedService(action: string, root: string, dir: string, mode: st
   token: string | undefined, installed: boolean, discover: boolean) {
   const path = join(dir, 'daemon.pid')
   let current = record(path)
+  const host = process.env.HITCH_HOST ?? '127.0.0.1'
+  if (installed && (action === 'check-upgrade' || action === 'stop') && new Client(serviceUrl(port, host)).remote)
+    throw new Error('Daemon maintenance requires a loopback host')
   if (current && !alive(current.pid)) {
+    if (installed && action === 'stop') port = current.port
     unlinkSync(path)
     current = undefined
-    if (action === 'stop') return { status: 'stopped' }
+    if (!installed && action === 'stop') return { status: 'stopped' }
   }
   const local = (p: number) => new Client('http://127.0.0.1:' + p, undefined, 800)
-  const host = process.env.HITCH_HOST ?? '127.0.0.1'
   if (action === 'ensure' || (installed && action === 'start')) {
     const target = discover && current ? current.port : port
     const health = await probe(host, target)
@@ -182,13 +195,26 @@ async function lockedService(action: string, root: string, dir: string, mode: st
   if (action === 'status' || action === 'check-upgrade') {
     const target = current?.port ?? port
     const health = installed ? await probe(host, target) :
-      await (current ? local(target) : new Client(client.base.href)).request<{ pid: number }>('/health')
-    if (!health && !current && action === 'check-upgrade') return { status: 'stopped' }
-    if (!health) throw new Error(`No Hitch service listening on port ${target}`)
+      await (current ? local(target) : new Client(client.base.href)).request<Health>('/health')
+    if (!health) {
+      if (current || action === 'status') throw new Error(`No Hitch service listening on port ${target}`)
+      return { status: 'stopped', pid: null, localPid: null, port: target, mode, instanceId: null, pendingApprovals: 0,
+        running: false, external: false, activeRuns: 0, queuedRuns: 0, busy: false }
+    }
     if (current && health.pid !== current.pid) throw new Error('Daemon PID does not match health response')
-    return { ...health, localPid: current?.pid ?? null }
+    const status = { ...health, localPid: current?.pid ?? null }
+    if (action === 'status') return status
+    const { active: activeRuns, queued: queuedRuns } = health.scheduler ?? { active: 0, queued: 0 }
+    if (!Number.isSafeInteger(activeRuns) || activeRuns < 0 || !Number.isSafeInteger(queuedRuns) || queuedRuns < 0)
+      throw new Error('Invalid scheduler counts in Hitch /health response')
+    return { ...status, mode: health.mode ?? null, instanceId: health.instanceId ?? null, running: true,
+      external: !current, activeRuns, queuedRuns, busy: activeRuns > 0 || queuedRuns > 0 }
   }
   if (action === 'stop') {
+    if (installed && !current) {
+      if (await probe(host, port)) throw new Error('Refusing to stop external Hitch service: Missing daemon.pid')
+      return { status: 'stopped', alreadyStopped: true }
+    }
     if (!current) throw new Error('Missing daemon.pid')
     const health = installed ? await probe(host, current.port) : await local(current.port).request<{ pid: number }>('/health')
     if (health?.pid !== current.pid) throw new Error('Daemon PID does not match health response')
@@ -198,8 +224,21 @@ async function lockedService(action: string, root: string, dir: string, mode: st
       if (Date.now() >= until) throw new Error('Daemon shutdown timed out')
       await delay(50)
     }
-    unlinkSync(path)
-    return { status: 'stopped' }
+    if (installed) {
+      for (;;) {
+        try {
+          await checkPortFree(host, current.port)
+          break
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error
+          if (Date.now() >= until) throw new Error(`Daemon port ${current.port} is still occupied`, { cause: error })
+          await delay(50)
+        }
+      }
+    }
+    const latest = record(path)
+    if (latest?.pid === current.pid && latest.port === current.port) unlinkSync(path)
+    return { status: 'stopped', ...(installed && { alreadyStopped: false }) }
   }
   if (current) throw new Error('daemon.pid exists; run daemon stop before starting')
   const node = installed ? join(root, process.platform === 'win32' ? 'node.exe' : 'node') : process.execPath
