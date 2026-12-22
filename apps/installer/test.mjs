@@ -192,7 +192,7 @@ function publish(component) {
   const output = join(work, component)
   const entries = ['server', 'Uninstall.exe']
   if (component !== 'server') entries.push(component)
-  execFileSync('tar.exe', ['-a', '-cf', zip, '-C', source, ...entries], options)
+  execFileSync('tar.exe', ['-a', '-cf', zip, '--options', 'zip:compression-level=0', '-C', source, ...entries], options)
   utimesSync(zip, 1, 1)
   execFileSync('dotnet', ['publish', join(import.meta.dirname, 'HitchSetup.csproj'), '-c', 'Release', '-o', output,
     '--artifacts-path', join(work, 'artifacts'), '-p:HitchInstallerTest=true', '-p:SelfContained=false',
