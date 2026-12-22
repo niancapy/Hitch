@@ -2,7 +2,8 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <UseWindowsForms>true</UseWindowsForms>
+    <UseWindowsForms Condition="'$(HitchUninstallerOnly)' != 'true'">true</UseWindowsForms>
+    <DefineConstants Condition="'$(HitchInstallerTest)' == 'true'">$(DefineConstants);INSTALLER_TEST</DefineConstants>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>../desktop/Hitch.ico</ApplicationIcon>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -14,11 +15,17 @@
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>embedded</DebugType>
   </PropertyGroup>
-  <ItemGroup>
+  <PropertyGroup Condition="'$(HitchUninstallerOnly)' == 'true'">
+    <DefineConstants>$(DefineConstants);UNINSTALL</DefineConstants>
+    <AssemblyName>Uninstall</AssemblyName>
+    <PublishTrimmed>true</PublishTrimmed>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(HitchUninstallerOnly)' != 'true'">
     <AssemblyMetadata Include="HitchComponent" Value="$(HitchComponent)" />
     <EmbeddedResource Include="$(PayloadPath)" LogicalName="payload.zip" />
   </ItemGroup>
-  <Target Name="ValidateInstaller" BeforeTargets="PrepareForBuild">
+  <Target Name="ValidateInstaller" BeforeTargets="PrepareForBuild"
+          Condition="'$(HitchUninstallerOnly)' != 'true' and ('$(PayloadPath)' != '' or '$(HitchComponent)' != '' or '$(_IsPublishing)' == 'true')">
     <Error Condition="!Exists('$(PayloadPath)')" Text="Specify -p:PayloadPath=... with the offline payload ZIP." />
     <Error Condition="'$(HitchComponent)' != 'server' and '$(HitchComponent)' != 'cli' and '$(HitchComponent)' != 'desktop'"
            Text="HitchComponent must be server, cli or desktop." />

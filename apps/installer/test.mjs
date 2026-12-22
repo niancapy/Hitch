@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -16,11 +16,14 @@ const server = join(root, 'server')
 const calls = join(data, 'calls')
 const options = { cwd: work, encoding: 'utf8', windowsHide: true, timeout: 90000 }
 const run = promisify(execFile)
-const env = { ...process.env, HITCH_DATA_DIR: data, HITCH_PORT: '17543' }
+const env = {
+  SystemRoot: process.env.SystemRoot, TEMP: work, TMP: work, LOCALAPPDATA: work,
+  HITCH_DATA_DIR: data, HITCH_PORT: '17543', HITCH_TEST_HOME: work,
+}
 const install = (component, dir = root, flags = {}) => run(join(work, component, 'HitchSetup.exe'),
   ['--silent', '--dir', dir], { ...options, env: { ...env, ...flags } })
-const command = (dir, ...args) => JSON.parse(execFileSync('cmd.exe', ['/d', '/c', ...args], {
-  ...options, env: { ...env, PATH: join(dir, 'bin') + ';' + process.env.PATH },
+const command = (dir, ...args) => JSON.parse(execFileSync(join(env.SystemRoot, 'System32/cmd.exe'), ['/d', '/c', ...args], {
+  ...options, env: { ...env, PATH: join(dir, 'bin') },
 }))
 
 async function checkDesktop(setup) {
@@ -33,7 +36,7 @@ async function checkDesktop(setup) {
   const { port } = socket.address()
   await new Promise(resolve => socket.close(resolve))
   const isolated = { ...options, env: {
-    SystemRoot: process.env.SystemRoot, TEMP: work, TMP: work,
+    SystemRoot: process.env.SystemRoot, TEMP: work, TMP: work, LOCALAPPDATA: work,
     HITCH_DATA_DIR: desktopData, HITCH_PORT: String(port), HITCH_MAIN_DRIVER: 'pi',
   } }
   const service = action => JSON.parse(execFileSync(node, [join(dir, 'server/service.js'), action, '--json'], isolated))
@@ -71,6 +74,47 @@ async function checkDesktop(setup) {
     assert.equal(info.component, 'desktop')
     assert.equal(info.available, true)
     assert.equal(service('status').pid, health.pid)
+
+    const dist = join(dir, 'server/apps/web/dist')
+    const bundle = readdirSync(join(dist, 'assets')).find(name => name.endsWith('.js'))
+    assert.ok(bundle)
+    const old = join(dist, 'assets/obsolete-123456.js')
+    const sentinel = join(dir, 'server/vault/personal.txt')
+    writeFileSync(sentinel, 'keep')
+    const personal = join(dir, 'desktop/user.txt')
+    writeFileSync(personal, 'custom file')
+    writeFileSync(old, 'obsolete')
+    writeFileSync(join(dist, 'index.html'), 'old web')
+    writeFileSync(join(dist, 'assets', bundle), 'old js')
+    writeFileSync(join(dir, 'server/version.json'), '{"version":"0.3.4"}')
+    writeFileSync(join(dir, 'desktop/Hitch.exe'), 'old desktop')
+    writeFileSync(join(dir, 'server/service.js'), 'throw Error("old helper")')
+    writeFileSync(join(dir, 'server/packages/daemon/dist/cli.js'), 'old daemon')
+    // The old updater waits for Setup while its own server/node.exe is mapped.
+    await run(node, ['-e', "require('child_process').execFileSync(process.argv[1], ['--silent','--dir',process.cwd()], {stdio:'inherit', timeout:80000})", setup],
+      { ...isolated, cwd: dir })
+    const updated = service('status')
+    assert.notEqual(updated.pid, health.pid)
+    assert.equal(updated.localPid, updated.pid)
+    assert.equal(updated.port, port)
+    assert.equal(readFileSync(join(dir, 'server/version.json'), 'utf8'), version)
+    assert.ok(readFileSync(join(dir, 'desktop/Hitch.exe')).equals(exe))
+    assert.equal(existsSync(old), false)
+    assert.equal(readFileSync(sentinel, 'utf8'), 'keep')
+    for (const file of ['index.html', 'assets/' + bundle]) {
+      const expected = readFileSync(resolve('dist/Hitch/server/apps/web/dist', file))
+      assert.ok(readFileSync(join(dist, file)).equals(expected), file)
+      const response = await fetch('http://127.0.0.1:' + port + '/' + (file === 'index.html' ? '' : file),
+        { signal: AbortSignal.timeout(5000) })
+      assert.equal(response.status, 200)
+      assert.ok(Buffer.from(await response.arrayBuffer()).equals(expected), 'HTTP ' + file)
+    }
+    await run(join(dir, 'Uninstall.exe'), ['--uninstall', 'desktop', '--silent'], isolated)
+    await waitForDeletion(join(dir, 'Uninstall.exe'))
+    assert.equal(existsSync(node), false)
+    assert.equal(readFileSync(sentinel, 'utf8'), 'keep')
+    assert.equal(readFileSync(personal, 'utf8'), 'custom file')
+    assert.ok(existsSync(join(desktopData, 'runtime')))
   } finally {
     if (existsSync(join(desktopData, 'runtime/daemon.pid'))) service('stop')
   }
@@ -81,14 +125,21 @@ function publish(component) {
   const source = join(work, 'source')
   const zip = join(work, 'payload.zip')
   const output = join(work, component)
-  const entries = ['server']
+  const entries = ['server', 'Uninstall.exe']
   if (component !== 'server') entries.push(component)
   execFileSync('tar.exe', ['-a', '-cf', zip, '-C', source, ...entries], options)
   utimesSync(zip, 1, 1)
   execFileSync('dotnet', ['publish', join(import.meta.dirname, 'HitchSetup.csproj'), '-c', 'Release', '-o', output,
-    '--artifacts-path', join(work, 'artifacts'), '-p:PayloadPath=' + zip, '-p:HitchComponent=' + component],
+    '--artifacts-path', join(work, 'artifacts'), '-p:HitchInstallerTest=true', '-p:SelfContained=false',
+    '-p:EnableCompressionInSingleFile=false', '-p:PayloadPath=' + zip, '-p:HitchComponent=' + component],
   { ...options, timeout: 240000, stdio: 'inherit' })
   assert.deepEqual(readdirSync(output), ['HitchSetup.exe'])
+}
+
+async function waitForDeletion(path) {
+  for (let i = 0; i < 150 && existsSync(path); i++) await delay(100)
+  if (existsSync(path)) assert.fail('Self-cleanup left ' + (statSync(path).isDirectory()
+    ? JSON.stringify(readdirSync(path, { recursive: true })) : path))
 }
 
 async function stopFixture() {
@@ -112,14 +163,23 @@ async function stopFixture() {
 try {
   if (values['desktop-setup'] !== undefined) await checkDesktop(resolve(values['desktop-setup']))
   mkdirSync(data)
+  const hive = (...args) => JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive',
+    '-ExecutionPolicy', 'Bypass', '-File', join(import.meta.dirname, 'test-hive.ps1'), ...args], options).replace(/^\uFEFF/, ''))
+  const initial = hive('seed')
+  assert.equal(initial.path, '%SystemRoot%\\tools')
   const source = join(work, 'source')
   for (const part of ['cli', 'desktop', 'server/packages/daemon/dist', 'server/apps/web/dist/assets', 'server/vault/roles'])
     mkdirSync(join(source, part), { recursive: true })
   copyFileSync(process.execPath, join(source, 'server/node.exe'))
+  execFileSync('dotnet', ['publish', join(import.meta.dirname, 'HitchSetup.csproj'), '-c', 'Release',
+    '-o', source, '--artifacts-path', join(work, 'artifacts'), '-p:HitchInstallerTest=true', '-p:HitchUninstallerOnly=true'],
+  { ...options, timeout: 240000, stdio: 'inherit' })
+  const metadata = join(source, 'server/version.json')
+  writeFileSync(metadata, '{"version":"v0.3.4"}')
   writeFileSync(join(source, 'server/packages/daemon/dist/cli.js'), [
     "const fs = require('node:fs'), stop = process.env.HITCH_DATA_DIR + '/stop'",
     "const timer = setInterval(() => { if (fs.existsSync(stop)) clearInterval(timer) }, 50)",
-    "setTimeout(() => process.exit(1), 45000).unref()",
+    "setTimeout(() => process.exit(1), 300000).unref()",
   ].join('\n'))
   writeFileSync(join(source, 'server/apps/web/dist/index.html'), 'fixture')
   writeFileSync(join(source, 'server/apps/web/dist/assets/app.js'), 'web bundle')
@@ -131,20 +191,25 @@ try {
     "const localPid = fs.existsSync(log + '.pid') ? Number(fs.readFileSync(log + '.pid')) : null",
     "const pid = Number(process.env.EXTERNAL_PID) || localPid",
     "fs.appendFileSync(log, process.argv.slice(2).join(' ') + '\\n')",
+    "if (process.argv[2] === 'stop') {",
+    "  if (!localPid) throw Error('not running')",
+    "  process.kill(localPid); fs.unlinkSync(log + '.pid')",
+    "  console.log(JSON.stringify({status:'stopped'})); return",
+    "}",
     "const checking = process.argv[2] === 'check-upgrade'",
     "if (checking || process.argv[2] === 'status') {",
     "  if (checking && process.env.FAIL_CHECK) { console.error('模拟检查失败'); process.exit(1) }",
     "  if (checking && !pid) { console.log(JSON.stringify({ status: 'stopped' })); return }",
     "  if (!pid) { console.error('No Hitch service listening on port ' + port); process.exit(1) }",
-    "  console.log(JSON.stringify({ status: 'ok', pid, port, localPid, pendingApprovals: 0 }))",
+    "  console.log(JSON.stringify({ status: 'ok', pid, port, localPid, scheduler: {active: +!!process.env.BUSY, queued: +!!process.env.QUEUED}, pendingApprovals: 0 }))",
     "  return",
     "}",
     "if (process.argv[2] !== 'ensure' && !(process.argv[2] === 'start' && !pid)) throw Error('Unexpected service command')",
-    "if (process.env.FAIL_ENSURE) process.exit(7)",
+    "if (process.env.FAIL_ENSURE || process.env.FAIL_UPGRADE && require('./version.json').version === 'v0.4.0') process.exit(7)",
     "if (process.env.HANG_ENSURE) setInterval(() => {}, 1000)",
     "const status = pid ? 'reused' : 'started'",
     "if (status === 'started') {",
-    "  const daemon = require('node:child_process').spawn(process.execPath, ['packages/daemon/dist/cli.js'],",
+    "  const daemon = require('node:child_process').spawn(process.execPath, [require('path').resolve('packages/daemon/dist/cli.js')],",
     "    { detached: true, windowsHide: true, stdio: 'ignore' })",
     "  fs.writeFileSync(log + '.pid', String(daemon.pid))",
     "  daemon.unref()",
@@ -153,7 +218,13 @@ try {
   ].join('\n'))
   writeFileSync(join(source, 'desktop/Hitch.exe'), 'desktop')
   writeFileSync(join(source, 'cli/bin.js'), 'throw Error("Stale payload")')
-  for (const component of ['server', 'desktop', 'cli']) publish(component)
+  const obsolete = join(source, 'desktop/obsolete.dll')
+  writeFileSync(obsolete, 'old file')
+  publish('desktop')
+  rmSync(obsolete)
+  writeFileSync(metadata, '{"version":"v0.4.0"}')
+  publish('server')
+  publish('cli')
   writeFileSync(join(source, 'cli/bin.js'), 'console.log(JSON.stringify([process.env.HITCH_SERVER_DIR, ...process.argv.slice(2)]))')
   publish('cli')
 
@@ -166,7 +237,7 @@ try {
     // The execFile callback must arrive while the detached daemon still holds node.exe open.
     const pid = Number(readFileSync(calls + '.pid', 'utf8'))
     assert.equal(process.kill(pid, 0), true)
-    assert.deepEqual(readdirSync(root).sort(), ['bin', 'server'])
+    assert.deepEqual(readdirSync(root).sort(), ['.hitch-installed.json', 'Uninstall.exe', 'bin', 'server'])
     assert.deepEqual(readdirSync(join(root, 'bin')), ['hitch-server.cmd'])
     const personal = join(data, 'user-data')
     writeFileSync(personal, 'keep')
@@ -188,84 +259,153 @@ try {
     assert.equal(statSync(node).ino, original.ino)
     assert.equal(readFileSync(personal, 'utf8'), 'keep')
 
-    // The active daemon must keep its matching Web assets until the user explicitly stops it.
     writeFileSync(index, 'old web')
-    await assert.rejects(install('server'), { code: 1, stderr: /17543.*该主机.*hitch-server stop/ })
     assert.equal(readFileSync(index, 'utf8'), 'old web')
     writeFileSync(daemon, 'old daemon')
     writeFileSync(script, 'throw Error("Do not run the old service helper")')
-    await assert.rejects(install('server'), { code: 1, stderr: /17543.*hitch-server stop/ })
+    for (const flag of ['BUSY', 'QUEUED']) {
+      await assert.rejects(install('server', root, { [flag]: '1' }), { code: 1, stderr: /任务/ })
+    }
     await assert.rejects(install('server', root, { FAIL_CHECK: '1' }), { code: 1, stderr: /模拟检查失败/ })
     assert.equal(readFileSync(daemon, 'utf8'), 'old daemon')
     assert.equal(readFileSync(index, 'utf8'), 'old web')
     assert.equal(readFileSync(script, 'utf8'), 'throw Error("Do not run the old service helper")')
     assert.equal(process.kill(pid, 0), true)
-    assert.equal(readFileSync(calls, 'utf8'), 'check-upgrade\nstart\n' + 'check-upgrade\nensure\n'.repeat(2) + 'check-upgrade\n'.repeat(3))
-
-    await stopFixture()
+    assert.match(readFileSync(calls, 'utf8'), /^check-upgrade --json\nstart --json\n/)
     await install('server')
     assert.equal(readFileSync(daemon, 'utf8'), readFileSync(join(source, 'server/packages/daemon/dist/cli.js'), 'utf8'))
     assert.equal(readFileSync(index, 'utf8'), 'fixture')
     assert.equal(readFileSync(role, 'utf8'), 'my role')
     assert.equal(readFileSync(personal, 'utf8'), 'keep')
+    assert.notEqual(Number(readFileSync(calls + '.pid')), pid)
+    const external = join(work, 'external')
+    await assert.rejects(install('cli', external), { code: 1, stderr: /其他/ })
+    await stopFixture()
+    await assert.rejects(install('server', external, { HITCH_PORT: undefined, EXTERNAL_PID: String(process.pid) }),
+      { code: 1, stderr: /7421.*原服务/ })
+    assert.deepEqual(readdirSync(external), [])
+    assert.equal(existsSync(calls + '.pid'), false)
+    await assert.rejects(install('desktop'), { code: 1, stderr: /降级/ })
+    // A matching image and PID are insufficient when the process is an updater.
+    const updater = `
+      const fs = require('fs')
+      fs.writeFileSync(process.argv[2], String(process.pid))
+      try {
+        const result = require('child_process').spawnSync(process.argv[1], ['--silent', '--dir', process.cwd()],
+          { encoding: 'utf8', timeout: 70000 })
+        require('assert').equal(result.status, 1)
+        require('assert').match(result.stderr, /其他/)
+      } finally { fs.unlinkSync(process.argv[2]) }
+    `
+    await run(node, ['-e', updater, join(work, 'server/HitchSetup.exe'), calls + '.pid'], { ...options, env, cwd: root })
+    writeFileSync(join(server, 'version.json'), '{"version":"0.3.4"}')
+    writeFileSync(index, 'installed web')
+    appendFileSync(node, 'older runtime')
+    await run(node, ['-e', "require('child_process').execFileSync(process.argv[1], ['--silent','--dir',process.cwd()], {stdio:'inherit', timeout:80000})",
+      join(work, 'desktop/HitchSetup.exe')], { ...options, env, cwd: root })
+    assert.equal(statSync(node).size, original.size)
+    for (const dir of readdirSync(root).filter(dir => dir.startsWith('.install-'))) await waitForDeletion(join(root, dir))
+    assert.equal(readFileSync(index, 'utf8'), 'fixture')
+    assert.equal(readFileSync(join(root, 'desktop/Hitch.exe'), 'utf8'), 'desktop')
+    rmSync(index)
+    rmSync(asset)
+    await Promise.all([install('server'), install('cli')])
+    assert.equal(readFileSync(index, 'utf8'), 'fixture')
+    assert.equal(readFileSync(asset, 'utf8'), 'web bundle')
+    assert.equal(readFileSync(role, 'utf8'), 'my role')
+    assert.deepEqual(command(root, 'hitch', 'run', 'two words'), [server, 'run', 'two words'])
+    const current = Number(readFileSync(calls + '.pid'))
+    assert.deepEqual(command(root, 'hitch-server', 'status', '--json'), {
+      status: 'ok', port: 17543, pid: current, localPid: current, scheduler: { active: 0, queued: 0 }, pendingApprovals: 0,
+    })
+    assert.match(readFileSync(calls, 'utf8'), /status --json\n$/)
+    await stopFixture()
+    for (const component of ['desktop', 'cli']) {
+      const isolated = join(work, 'fresh ' + component)
+      await install(component, isolated)
+      assert.equal(command(isolated, 'hitch-server', 'status').localPid, Number(readFileSync(calls + '.pid')))
+      assert.equal(existsSync(join(isolated, 'bin/hitch.cmd')), component === 'cli')
+      assert.equal(existsSync(join(isolated, 'desktop/Hitch.exe')), component === 'desktop')
+      await stopFixture()
+    }
+    assert.deepEqual(hive(), initial)
+    const failed = join(work, 'failed')
+    await assert.rejects(install('desktop', failed, { FAIL_ENSURE: '1' }), { code: 1 })
+    assert.deepEqual(readdirSync(failed), [])
+    const previous = join(root, 'cli/bin.js')
+    writeFileSync(previous, 'previous')
+    rmSync(index)
+    writeFileSync(asset, 'previous bundle')
+    await assert.rejects(install('cli', root, { FAIL_ENSURE: '1' }), { code: 1 })
+    assert.equal(existsSync(index), false)
+    assert.equal(readFileSync(asset, 'utf8'), 'previous bundle')
+    assert.equal(readFileSync(previous, 'utf8'), 'previous')
+    assert.equal(readFileSync(script, 'utf8'), readFileSync(join(source, 'server/service.js'), 'utf8'))
+    assert.deepEqual(readdirSync(root).sort(), ['.hitch-installed.json', 'Uninstall.exe', 'bin', 'cli', 'desktop', 'server'])
+    if (values.timeout) {
+      await assert.rejects(install('cli', root, { HANG_ENSURE: '1' }), { code: 1, stderr: /超时/ })
+      assert.equal(existsSync(calls + '.pid'), false)
+      assert.equal(readFileSync(previous, 'utf8'), 'previous')
+    }
+
+    const home = join(work, 'Programs/Hitch')
+    const uninstaller = join(home, 'Uninstall.exe')
+    const shortcut = join(work, 'Start/Hitch.lnk')
+    function checkEntry(name, version) {
+      const state = hive()
+      assert.equal(state.path, initial.path + ';' + join(home, 'bin'))
+      assert.equal(state.kind, 'ExpandString')
+      const entry = state.entries['Hitch.' + name]
+      const uninstall = '"' + uninstaller + '" --uninstall ' + name.toLowerCase()
+      assert.match(entry.InstallDate, /^\d{8}$/)
+      assert.ok(entry.EstimatedSize > 0)
+      assert.deepEqual(entry, {
+        DisplayName: 'Hitch ' + name, DisplayVersion: version, Publisher: 'niancapy', InstallLocation: home,
+        DisplayIcon: '"' + (name === 'Desktop' ? join(home, 'desktop/Hitch.exe') : uninstaller) + '",0',
+        UninstallString: uninstall, QuietUninstallString: uninstall + ' --silent', NoModify: 1, NoRepair: 1,
+        InstallDate: entry.InstallDate, EstimatedSize: entry.EstimatedSize, URLInfoAbout: 'https://github.com/niancapy/Hitch',
+      })
+      return entry
+    }
+    async function remove(name) {
+      const quiet = checkEntry(name, '0.4.0').QuietUninstallString
+      const [, file, args] = /^"([^"]+)" (.+)$/.exec(quiet)
+      await run(file, args.split(' '), { ...options, env })
+      assert.equal(hive().entries['Hitch.' + name], undefined)
+    }
+    await run(join(work, 'desktop/HitchSetup.exe'), ['--silent'], { ...options, env })
+    checkEntry('Desktop', '0.3.4')
+    assert.ok(existsSync(shortcut))
+    publish('desktop')
+    await assert.rejects(install('desktop', home, { FAIL_UPGRADE: '1' }), { code: 1, stderr: /start.*7/ })
+    assert.equal(command(home, 'hitch-server', 'status').localPid, Number(readFileSync(calls + '.pid')))
+    checkEntry('Desktop', '0.3.4')
+    assert.ok(existsSync(join(home, 'desktop/obsolete.dll')))
+    await install('cli', home)
+    checkEntry('Desktop', '0.4.0')
+    await install('desktop', home)
+    assert.equal(existsSync(join(home, 'desktop/obsolete.dll')), false)
+    checkEntry('Desktop', '0.4.0')
+    assert.deepEqual(Object.keys(hive().entries).sort(), ['Hitch.CLI', 'Hitch.Desktop'])
+    await install('server', home)
+    await remove('Server')
+    await assert.rejects(run(uninstaller, ['--uninstall', 'server', '--silent'], { ...options, env }),
+      { code: 1, stderr: /未安装 Server/ })
+    await remove('CLI')
+    assert.equal(existsSync(join(home, 'cli')), false)
+    assert.equal(existsSync(join(home, 'bin/hitch.cmd')), false)
+    assert.ok(existsSync(shortcut) && existsSync(uninstaller) && existsSync(join(home, 'desktop/Hitch.exe')))
+    assert.equal(command(home, 'hitch-server', 'status').localPid, Number(readFileSync(calls + '.pid')))
+    await remove('Desktop')
+    await waitForDeletion(home)
+    assert.equal(existsSync(shortcut), false)
+    assert.equal(existsSync(calls + '.pid'), false)
+    assert.deepEqual(hive(), initial)
+    assert.equal(readFileSync(personal, 'utf8'), 'keep')
+    console.log('Hitch Windows upgrade, rollback, private hive and shared uninstall checks passed')
   } finally {
     await stopFixture()
   }
-  // A ZIP installation or externally managed service is visible on the default port without a local PID file.
-  env.EXTERNAL_PID = String(process.pid)
-  const external = join(work, 'external')
-  await assert.rejects(install('server', external, { HITCH_PORT: undefined }), {
-    code: 1, stderr: /7421.*原服务/,
-  })
-  assert.deepEqual(readdirSync(external), [])
-  assert.equal(existsSync(calls + '.pid'), false)
-  const health = { status: 'ok', port: 17543, pid: process.pid, localPid: null, pendingApprovals: 0 }
-  const existing = readFileSync(script, 'utf8') + '\n// installed version'
-  writeFileSync(script, existing)
-  writeFileSync(index, 'installed web')
-  const beforeClients = readFileSync(calls, 'utf8')
-  await Promise.all([install('desktop'), install('cli')])
-  assert.equal(readFileSync(script, 'utf8'), existing)
-  assert.equal(readFileSync(index, 'utf8'), 'installed web')
-  assert.equal(readFileSync(join(root, 'desktop/Hitch.exe'), 'utf8'), 'desktop')
-  assert.equal(readFileSync(calls, 'utf8'), beforeClients + 'ensure\nensure\n')
-  assert.deepEqual(command(root, 'hitch', 'run', 'two words'), [server, 'run', 'two words'])
-  assert.deepEqual(command(root, 'hitch-server', 'status', '--json'), health)
-  assert.match(readFileSync(join(data, 'calls'), 'utf8'), /status --json\n$/)
-
-  for (const component of ['desktop', 'cli']) {
-    rmSync(index)
-    rmSync(asset)
-    await install(component)
-    assert.equal(readFileSync(index, 'utf8'), 'fixture')
-    assert.equal(readFileSync(asset, 'utf8'), 'web bundle')
-    assert.equal(readFileSync(script, 'utf8'), existing)
-    assert.equal(readFileSync(join(server, 'vault/roles/main.yaml'), 'utf8'), 'my role')
-
-    const isolated = join(work, 'fresh ' + component)
-    await install(component, isolated)
-    assert.deepEqual(command(isolated, 'hitch-server', 'status'), health)
-    assert.equal(existsSync(join(isolated, 'bin/hitch.cmd')), component === 'cli')
-    assert.equal(existsSync(join(isolated, 'desktop/Hitch.exe')), component === 'desktop')
-  }
-  const failed = join(work, 'failed')
-  await assert.rejects(install('desktop', failed, { FAIL_ENSURE: '1' }), { code: 1 })
-  assert.deepEqual(readdirSync(failed), [])
-  const previous = join(root, 'cli/bin.js')
-  writeFileSync(previous, 'previous')
-  rmSync(index)
-  writeFileSync(asset, 'previous bundle')
-  await assert.rejects(install('cli', root, { FAIL_ENSURE: '1' }), { code: 1 })
-  assert.equal(existsSync(index), false)
-  assert.equal(readFileSync(asset, 'utf8'), 'previous bundle')
-  assert.equal(readFileSync(previous, 'utf8'), 'previous')
-  assert.equal(readFileSync(script, 'utf8'), existing)
-  assert.deepEqual(readdirSync(root).sort(), ['bin', 'cli', 'desktop', 'server'])
-  if (values.timeout) {
-    await assert.rejects(install('cli', root, { HANG_ENSURE: '1' }), { code: 1 })
-    assert.equal(readFileSync(previous, 'utf8'), 'previous')
-  }
-  console.log('Hitch Windows installer checks passed')
 } finally {
   rmSync(work, { recursive: true, force: true, maxRetries: 3 })
 }

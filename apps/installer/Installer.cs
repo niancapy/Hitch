@@ -1,83 +1,190 @@
-using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
-using Microsoft.Win32;
+using System.Text.Json.Serialization;
 
 namespace HitchSetup;
 
-internal sealed class Installer(string root, bool register)
+internal sealed class Manifest
 {
-    private readonly string vaultPrefix = Path.Combine(root, "server", "vault") + Path.DirectorySeparatorChar;
-    internal static readonly string Component = typeof(Installer).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
-        .Single(item => item.Key == "HitchComponent").Value!;
+    public string Version { get; set; } = "";
+    public HashSet<string> Components { get; set; } = [];
+    public HashSet<string> Files { get; set; } = [];
+    public Dictionary<string, string> Starters { get; set; } = [];
+    public bool AddedPath { get; set; }
+    public bool CreatedPath { get; set; }
+    public string? ShortcutHash { get; set; }
+}
 
-    internal string Install(IProgress<string>? progress)
+[JsonSerializable(typeof(Manifest))]
+internal partial class InstallerJson : JsonSerializerContext;
+
+internal sealed partial class Installer(string root)
+{
+    private const string Inventory = ".hitch-installed.json";
+    private const string Web = "server/apps/web/dist";
+    private readonly string stage = Path.Combine(root, ".install-" + Guid.NewGuid().ToString("N"));
+    private readonly string server = Path.Combine(root, "server");
+    private readonly Stack<Action> undo = new();
+    private readonly HashSet<string> prune = [];
+    private readonly HashSet<string> protectedDirs = [
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Hitch")
+    ];
+    private Manifest state = new();
+
+    internal string Run(string? remove, IProgress<string>? progress)
     {
+        foreach (var name in new[] { "HITCH_DATA_DIR", "HITCH_RUNTIME_DIR", "HITCH_VAULT_DIR" })
+            if (Environment.GetEnvironmentVariable(name) is { Length: > 0 } dir)
+            {
+                var absolute = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir, server));
+                protectedDirs.Add(absolute);
+                // The incoming helper runs from staging on first install.
+                Environment.SetEnvironmentVariable(name, absolute);
+            }
+        if (Directory.GetParent(root) == null || root.Equals(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            StringComparison.OrdinalIgnoreCase) || Protected(root))
+            throw new IOException("请使用独立的 Hitch 程序目录。");
+        CheckLinks(root);
         Directory.CreateDirectory(root);
-        progress?.Report("正在检查安装目录…");
         using var installLock = LockDirectory();
-        var server = Path.Combine(root, "server");
-        var reuse = Component != "server" && HasServer(server);
-        var stage = Path.Combine(root, ".install-" + Guid.NewGuid().ToString("N"));
-        var payload = Path.Combine(stage, "payload");
-        var undo = new Stack<Action>();
-        var cleanup = true;
+        var inventory = Target(Inventory);
+        if (File.Exists(inventory))
+        {
+            state = JsonSerializer.Deserialize(File.ReadAllBytes(inventory), InstallerJson.Default.Manifest)
+                ?? throw new InvalidDataException("安装清单无效。");
+            foreach (var component in state.Components) Name(component);
+            foreach (var file in state.Files)
+            {
+                if (!Managed(file) || UserData(file)) throw new InvalidDataException("安装清单包含非产品路径：" + file);
+                Target(file);
+            }
+        }
+        Directory.CreateDirectory(stage);
         string status;
         try
         {
-            progress?.Report(reuse ? "已找到本地服务，正在安装客户端…" : "正在解压离线安装文件…");
-            using (var zip = typeof(Installer).Assembly.GetManifestResourceStream("payload.zip")!)
-                ZipFile.ExtractToDirectory(zip, payload);
-            var bundledServer = Path.Combine(payload, "server");
-            if (!HasServer(bundledServer) || !HasWeb(bundledServer) ||
-                Component == "cli" && !File.Exists(Path.Combine(payload, "cli", "bin.js")) ||
-                Component == "desktop" && !File.Exists(Path.Combine(payload, "desktop", "Hitch.exe")))
-                throw new InvalidDataException("安装包缺少必要文件。");
-
-            var bin = Directory.CreateDirectory(Path.Combine(payload, "bin")).FullName;
-            File.WriteAllText(Path.Combine(bin, "hitch-server.cmd"),
-                "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset HITCH_COMPONENT=server\r\nset HITCH_INSTALL_ROOT=%~dp0..\r\n\"%~dp0..\\server\\node.exe\" \"%~dp0..\\server\\service.js\" %*\r\n");
-            if (Component == "cli")
-                File.WriteAllText(Path.Combine(bin, "hitch.cmd"),
-                    "@echo off\r\nsetlocal DisableDelayedExpansion\r\n" +
-                    "set HITCH_COMPONENT=cli\r\n" +
-                    "set HITCH_INSTALL_ROOT=%~dp0..\r\n" +
-                    "for %%I in (\"%~dp0..\\server\") do set \"HITCH_SERVER_DIR=%%~fI\"\r\n" +
-                    "\"%HITCH_SERVER_DIR%\\node.exe\" \"%~dp0..\\cli\\bin.js\" %*\r\n");
-
-            var serviceAction = Component == "server" ? UpgradeAction(bundledServer, server) : "ensure";
-            if (!reuse) Deploy(bundledServer, server, stage, undo);
-            else if (!HasWeb(server))
-                Deploy(Path.Combine(bundledServer, "apps"), Path.Combine(server, "apps"), stage, undo);
-            if (Component != "server") Deploy(Path.Combine(payload, Component), Path.Combine(root, Component), stage, undo);
-            Deploy(bin, Path.Combine(root, "bin"), stage, undo);
-            progress?.Report("正在连接本地服务，必要时会自动启动…");
-            status = StartService(server, serviceAction);
+#if UNINSTALL
+            status = Uninstall(remove);
+#else
+            status = Install(progress);
+#endif
         }
         catch (Exception failure)
         {
-            try { foreach (var restore in undo) restore(); }
-            catch (Exception rollback)
+            List<Exception> errors = [failure];
+            foreach (var restore in undo.ToArray())
             {
-                cleanup = false;
-                throw new AggregateException("恢复失败，备份位于 " + stage, failure, rollback);
+                try { restore(); }
+                catch (Exception error) { errors.Add(error); }
             }
+            if (errors.Count == 1)
+            {
+                try
+                {
+                    foreach (var dir in prune.OrderByDescending(dir => dir.Length)) DeleteEmpty(dir);
+                    Directory.Delete(stage, true);
+                }
+                catch (Exception error) { errors.Add(error); }
+            }
+            if (errors.Count > 1) throw new AggregateException("恢复或清理失败，备份位于 " + stage, errors);
             throw;
         }
-        finally
+        foreach (var dir in prune.OrderByDescending(dir => dir.Length))
+            DeleteEmpty(dir);
+        var oldNode = Path.Combine(stage, "node.old");
+        try { Directory.Delete(stage, true); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException && File.Exists(oldNode))
         {
-            if (cleanup && Directory.Exists(stage)) Directory.Delete(stage, true);
+            // An in-app updater may still be executing the renamed Node binary until Setup exits.
+            ScheduleCleanup(oldNode);
         }
-        if (register)
+        return status;
+    }
+
+    private bool Protected(string path) => protectedDirs.Any(dir =>
+        path.Equals(dir, StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith(Path.EndsInDirectorySeparator(dir) ? dir : dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+
+    private static bool UserData(string file) =>
+        file.Contains("/WebView2", StringComparison.OrdinalIgnoreCase) ||
+        file.Contains(".WebView2/", StringComparison.OrdinalIgnoreCase) ||
+        Path.GetExtension(file).Split('-')[0].ToLowerInvariant() is ".db" or ".sqlite" or ".sqlite3";
+
+    private static bool Managed(string file) =>
+        file is "Uninstall.exe" or "bin/hitch.cmd" or "bin/hitch-server.cmd" or "server/version.json"
+            or "server/service.js" or "server/node.exe" or "server/package.json" ||
+        file.StartsWith("desktop/") || file.StartsWith("cli/") || file.StartsWith(Web + "/") ||
+        file.StartsWith("server/packages/daemon/");
+
+    private static bool ClientFile(string file, string component) =>
+        component != "server" && (file.StartsWith(component + "/") || component == "cli" && file == "bin/hitch.cmd");
+
+    private static void CheckLinks(string path)
+    {
+        for (string? current = path; current != null; current = Path.GetDirectoryName(current))
         {
-            AddToPath();
-            if (Component == "desktop") CreateShortcut();
+            var attributes = new FileInfo(current).Attributes;
+            if (attributes != (FileAttributes)(-1) && attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("安装路径包含重定向：" + current);
         }
-        return status + (register && Component == "desktop" ? "\n可从开始菜单打开 Hitch。" : "\n安装完成。");
+    }
+
+    private string Target(string relative)
+    {
+        if (relative.Contains('\\') || relative.Contains(':') || relative.Split('/').Any(part =>
+            part.Length == 0 || part.EndsWith('.') || part.EndsWith(' ')))
+            throw new InvalidDataException("安装清单路径无效：" + relative);
+        var path = Path.GetFullPath(relative, root);
+        CheckLinks(path);
+        if (Protected(path) && !relative.StartsWith("server/vault/"))
+            throw new IOException("安装文件与用户数据目录重叠：" + path);
+        return path;
+    }
+
+    private static string Hash(string file)
+    {
+        using var stream = File.OpenRead(file);
+        return Convert.ToHexString(SHA256.HashData(stream));
+    }
+
+    private static void DeleteEmpty(string dir)
+    {
+        if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+    }
+
+    private void SaveManifest()
+    {
+        var file = Path.Combine(stage, "inventory");
+        File.WriteAllBytes(file, JsonSerializer.SerializeToUtf8Bytes(state, InstallerJson.Default.Manifest));
+        var target = Target(Inventory);
+        if (!File.Exists(target)) { Deploy(file, target); return; }
+        var backup = Path.Combine(stage, "previous");
+        File.Replace(file, target, backup);
+        undo.Push(() => File.Move(backup, target, true));
+    }
+
+    private void Backup(string target)
+    {
+        if (!File.Exists(target)) return;
+        var backup = Path.Combine(stage, target == Path.Combine(server, "node.exe") ? "node.old" : Guid.NewGuid().ToString("N"));
+        File.Move(target, backup);
+        undo.Push(() => File.Move(backup, target));
+        for (var dir = Path.GetDirectoryName(target)!; dir != root; dir = Path.GetDirectoryName(dir)!)
+            prune.Add(dir);
+    }
+
+    private void Deploy(string file, string target)
+    {
+        var parent = Path.GetDirectoryName(target)!;
+        for (var dir = parent; !Directory.Exists(dir); dir = Path.GetDirectoryName(dir)!)
+            prune.Add(dir);
+        Directory.CreateDirectory(parent);
+        Backup(target);
+        File.Move(file, target);
+        undo.Push(() => File.Delete(target));
     }
 
     private FileStream LockDirectory()
@@ -94,6 +201,10 @@ internal sealed class Installer(string root, bool register)
         }
     }
 
+#if !UNINSTALL
+    internal static readonly string Component = typeof(Installer).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+        .Single(item => item.Key == "HitchComponent").Value!;
+
     private static bool HasServer(string directory) =>
         new FileInfo(Path.Combine(directory, "node.exe")) is { Exists: true, Length: > 0 } &&
         new FileInfo(Path.Combine(directory, "service.js")) is { Exists: true, Length: > 0 } &&
@@ -109,140 +220,162 @@ internal sealed class Installer(string root, bool register)
         return original.Length == incoming.Length && SHA256.HashData(original).SequenceEqual(SHA256.HashData(incoming));
     }
 
-    private string UpgradeAction(string bundledServer, string server)
+    private string Install(IProgress<string>? progress)
     {
-        // Probe with the incoming helper even on a first install: an older ZIP or external service can own the port.
-        var (code, output, error) = RunService(bundledServer, "check-upgrade", Directory.Exists(server) ? server : bundledServer);
-        if (code != 0) throw new InvalidOperationException($"无法检查本机 Hitch 服务（{code}）：{error}");
-        using var result = JsonDocument.Parse(output);
-        var health = result.RootElement;
-        var status = health.GetProperty("status").GetString();
-        // A different daemon starting during deployment must not be mistaken for the upgraded one.
-        if (status == "stopped") return "start";
-        if (status != "ok") throw new InvalidDataException("本机服务返回了未知状态。");
-        var port = health.GetProperty("port").GetInt32();
-        if (health.GetProperty("localPid").ValueKind == JsonValueKind.Null)
-            throw new InvalidOperationException($"端口 {port} 上的 Hitch 服务由其他程序启动。请等待任务完成，在该主机上用原服务的管理工具停止旧版后重试。");
+        progress?.Report("正在解压离线安装文件…");
+        var payload = Path.Combine(stage, "payload");
+        using (var zip = typeof(Installer).Assembly.GetManifestResourceStream("payload.zip")
+            ?? throw new InvalidDataException("此构建未打包安装文件。"))
+            ZipFile.ExtractToDirectory(zip, payload);
+        var bundledServer = Path.Combine(payload, "server");
+        if (!HasServer(bundledServer) || !HasWeb(bundledServer) || !File.Exists(Path.Combine(payload, "Uninstall.exe")) ||
+            Component == "cli" && !File.Exists(Path.Combine(payload, "cli", "bin.js")) ||
+            Component == "desktop" && !File.Exists(Path.Combine(payload, "desktop", "Hitch.exe")))
+            throw new InvalidDataException("安装包缺少必要文件。");
 
-        // An identical reinstall can repair the launcher and missing starter assets while the daemon runs.
-        foreach (var file in Directory.EnumerateFiles(bundledServer, "*", SearchOption.AllDirectories))
+        var version = ReadVersion(Path.Combine(bundledServer, "version.json"));
+        var installed = Target("server/version.json");
+        if (File.Exists(installed))
         {
-            var destination = Path.Combine(server, Path.GetRelativePath(bundledServer, file));
-            if (destination.StartsWith(vaultPrefix, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!File.Exists(destination) || !SameFile(file, destination))
-                throw new InvalidOperationException($"Hitch 服务正在端口 {port} 运行。请等待任务完成，在该主机上执行 hitch-server stop 停止旧版后重试。");
+            var previous = ReadVersion(installed);
+            if (previous != "0.0.0-dev" && version != "0.0.0-dev" && CompareVersions(previous, version) > 0)
+                throw new InvalidOperationException($"已安装的服务 {previous} 高于安装包 {version}，无法降级。请使用相同或更新的版本。");
         }
-        return "ensure";
-    }
+        state.Version = version;
+        if (state.Components.Count == 0)
+        {
+            // Legacy installs have no inventory. Adopt only known launcher files.
+            foreach (var file in new[] { "desktop/Hitch.exe", "desktop/ssh-bridge.js", "desktop/update.js",
+                "desktop/version.json", "desktop/package.json", "cli/bin.js", "cli/version.json", "cli/package.json", "bin/hitch.cmd" })
+                if (File.Exists(Target(file))) state.Files.Add(file);
+            if (state.Files.Contains("desktop/Hitch.exe")) state.Components.Add("desktop");
+            if (state.Files.Contains("cli/bin.js")) state.Components.Add("cli");
+            if (state.Components.Count == 0 && File.Exists(Target("bin/hitch-server.cmd"))) state.Components.Add("server");
+        }
+        state.Components.Add(Component);
+        var bin = Directory.CreateDirectory(Path.Combine(payload, "bin")).FullName;
+        File.WriteAllText(Path.Combine(bin, "hitch-server.cmd"),
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset HITCH_COMPONENT=server\r\nset \"HITCH_INSTALL_ROOT=%~dp0..\"\r\n\"%~dp0..\\server\\node.exe\" \"%~dp0..\\server\\service.js\" %*\r\n");
+        if (Component == "cli")
+            File.WriteAllText(Path.Combine(bin, "hitch.cmd"),
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n" +
+                "set HITCH_COMPONENT=cli\r\n" +
+                "set \"HITCH_INSTALL_ROOT=%~dp0..\"\r\n" +
+                "for %%I in (\"%~dp0..\\server\") do set \"HITCH_SERVER_DIR=%%~fI\"\r\n" +
+                "\"%HITCH_SERVER_DIR%\\node.exe\" \"%~dp0..\\cli\\bin.js\" %*\r\n");
 
-    private void Deploy(string source, string target, string stage, Stack<Action> undo)
-    {
-        if (!Directory.Exists(target))
+        var incoming = Directory.EnumerateFiles(payload, "*", SearchOption.AllDirectories)
+            .ToDictionary(file => Path.GetRelativePath(payload, file).Replace('\\', '/'), StringComparer.OrdinalIgnoreCase);
+        var obsolete = state.Files.Where(file => (file.StartsWith("server/") || ClientFile(file, Component))
+            && !incoming.ContainsKey(file)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var web = Target(Web);
+        if (Directory.Exists(web))
         {
-            Directory.CreateDirectory(target);
-            undo.Push(() => { if (!Directory.EnumerateFileSystemEntries(target).Any()) Directory.Delete(target); });
-        }
-        if (File.GetAttributes(target).HasFlag(FileAttributes.ReparsePoint))
-            throw new IOException("安装目录包含重定向：" + target);
-        foreach (var dir in Directory.GetDirectories(source))
-            Deploy(dir, Path.Combine(target, Path.GetFileName(dir)), stage, undo);
-        foreach (var file in Directory.GetFiles(source))
-        {
-            var destination = Path.Combine(target, Path.GetFileName(file));
-            if (File.Exists(destination))
+            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false,
+                AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (var file in Directory.EnumerateFiles(web, "*", options))
             {
-                if (File.GetAttributes(destination).HasFlag(FileAttributes.ReparsePoint))
-                    throw new IOException("安装文件包含重定向：" + destination);
-                // HITCH_VAULT_DIR=./vault can make the bundled vault the user's live workspace.
-                if (destination.StartsWith(vaultPrefix, StringComparison.OrdinalIgnoreCase)) continue;
-                // Identical binaries can be in use by a running daemon or desktop.
-                if (SameFile(file, destination)) continue;
-                var backup = Path.Combine(stage, Guid.NewGuid().ToString("N"));
-                File.Replace(file, destination, backup);
-                undo.Push(() => File.Move(backup, destination, true));
+                var relative = Path.GetRelativePath(root, file).Replace('\\', '/');
+                if (!incoming.ContainsKey(relative) && !UserData(relative) && !Protected(file)) obsolete.Add(relative);
+            }
+        }
+        var changed = new List<string>();
+        foreach (var (relative, source) in incoming)
+        {
+            var target = Target(relative);
+            if (relative.StartsWith("server/vault/"))
+            {
+                if (Protected(target)) state.Starters.Remove(relative);
+                if (File.Exists(target)) continue;
+                if (!Protected(target)) state.Starters[relative] = Hash(source);
             }
             else
             {
-                File.Move(file, destination);
-                undo.Push(() => File.Delete(destination));
+                if (!Managed(relative) || UserData(relative)) throw new InvalidDataException("未知安装文件：" + relative);
+                state.Files.Add(relative);
+                if (File.Exists(target) && SameFile(source, target)) continue;
+            }
+            changed.Add(relative);
+        }
+        var update = changed.Concat(obsolete).Any(file => file.StartsWith("server/") && !file.StartsWith("server/vault/"));
+        progress?.Report("正在检查本机服务和桌面窗口…");
+        PrepareService(bundledServer, update, Component == "desktop" || update);
+        foreach (var relative in obsolete)
+        {
+            Backup(Target(relative));
+            state.Files.Remove(relative);
+        }
+        foreach (var relative in changed)
+        {
+            try { Deploy(incoming[relative], Target(relative)); }
+            catch (Exception error) when (relative == "server/node.exe" && error is IOException or UnauthorizedAccessException)
+            {
+                throw new IOException("无法替换 Node.js，请关闭旧应用后直接运行安装包。" + error.Message, error);
             }
         }
+        Register();
+        SaveManifest();
+        progress?.Report("正在验证本地服务…");
+        return StartService(update ? "start" : "ensure") + "\n安装完成。";
     }
 
-    private static (int Code, string Output, string Error) RunService(string server, string action, string workingDirectory)
+    private static string ReadVersion(string file)
     {
-        // Process.Start redirects stdio but can still pass the caller's original pipes to the detached daemon.
-        const uint HandleFlagInherit = 1;
-        foreach (var stream in new[] { -10, -11, -12 })
+        using var json = JsonDocument.Parse(File.ReadAllBytes(file));
+        var value = json.RootElement.GetProperty("version").GetString()!.TrimStart('v');
+        if (!Version.TryParse(value.Split('-', '+')[0], out _)) throw new InvalidDataException("版本号无效：" + value);
+        return value;
+    }
+
+    private static int CompareVersions(string left, string right)
+    {
+        var a = left.Split('+')[0].Split('-', 2);
+        var b = right.Split('+')[0].Split('-', 2);
+        var result = Version.Parse(a[0]).CompareTo(Version.Parse(b[0]));
+        if (result != 0) return result;
+        if (a.Length == 1 || b.Length == 1) return b.Length.CompareTo(a.Length);
+        var x = a[1].Split('.');
+        var y = b[1].Split('.');
+        for (var i = 0; i < Math.Min(x.Length, y.Length); i++)
         {
-            var handle = GetStdHandle(stream);
-            if (handle != 0 && handle != -1 && !SetHandleInformation(handle, HandleFlagInherit, 0))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+            var numberX = int.TryParse(x[i], out var nx);
+            var numberY = int.TryParse(y[i], out var ny);
+            result = numberX != numberY ? numberY.CompareTo(numberX) :
+                numberX ? nx.CompareTo(ny) : string.CompareOrdinal(x[i], y[i]);
+            if (result != 0) return result;
         }
-        var start = new ProcessStartInfo(Path.Combine(server, "node.exe")) {
-            WorkingDirectory = workingDirectory, UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardError = true, RedirectStandardOutput = true,
-            StandardErrorEncoding = System.Text.Encoding.UTF8, StandardOutputEncoding = System.Text.Encoding.UTF8,
-            ArgumentList = { Path.Combine(server, "service.js"), action }
-        };
-        start.Environment["HITCH_SERVER_DIR"] = server;
-        using var command = Process.Start(start)!;
-        command.StandardInput.Close();
-        var stdout = command.StandardOutput.ReadToEndAsync();
-        var stderr = command.StandardError.ReadToEndAsync();
-        if (!command.WaitForExit(50000))
+        return x.Length.CompareTo(y.Length);
+    }
+#else
+    private string Uninstall(string? requested)
+    {
+        if (state.Components.Count == 0) throw new InvalidDataException("找不到已安装组件，请先运行安装包修复。");
+        var component = ChooseComponent(requested);
+        if (component == null) return "";
+        if (!state.Components.Remove(component)) throw new InvalidOperationException("此目录未安装 " + Name(component));
+        var last = state.Components.Count == 0;
+        if (last) PrepareService(server, true, true);
+        else if (component == "desktop") CloseDesktop();
+        foreach (var file in state.Files.ToArray())
         {
-            // Only the helper belongs to this installation, never the shared daemon.
-            if (!command.HasExited) command.Kill();
-            if (!command.WaitForExit(5000)) throw new TimeoutException("无法结束服务检查进程。");
-            throw new TimeoutException("本地服务操作超时。");
+            if (file == "Uninstall.exe" || !last && !ClientFile(file, component)) continue;
+            Backup(Target(file));
+            state.Files.Remove(file);
         }
-        if (!Task.WaitAll([stdout, stderr], 5000)) throw new TimeoutException("读取服务状态超时。");
-        return (command.ExitCode, stdout.Result, stderr.Result.Trim());
+        Unregister(component, last);
+        if (!last) SaveManifest();
+        else
+        {
+            foreach (var (file, hash) in state.Starters)
+            {
+                if (!file.StartsWith("server/vault/")) throw new InvalidDataException("初始资产路径无效。");
+                var path = Target(file);
+                if (!Protected(path) && File.Exists(path) && Hash(path) == hash) Backup(path);
+            }
+            Backup(Target(Inventory));
+            ScheduleCleanup(Target("Uninstall.exe"));
+        }
+        return "卸载完成。用户数据已保留。";
     }
-
-    private static string StartService(string server, string action)
-    {
-        var (code, output, error) = RunService(server, action, server);
-        if (code != 0) throw new InvalidOperationException($"本地服务启动失败（{code}）：{error}");
-        using var result = JsonDocument.Parse(output);
-        var state = result.RootElement.GetProperty("status").GetString() switch {
-            "reused" => "已复用正在运行的本地服务",
-            "started" => "已启动本地服务",
-            _ => throw new InvalidDataException("本地服务返回了未知状态。")
-        };
-        return $"{state}，端口 {result.RootElement.GetProperty("port").GetInt32()}。";
-    }
-
-    private void CreateShortcut()
-    {
-        var programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs, Environment.SpecialFolderOption.Create);
-        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true)!)!;
-        dynamic shortcut = shell.CreateShortcut(Path.Combine(programs, "Hitch.lnk"));
-        shortcut.TargetPath = Path.Combine(root, "desktop", "Hitch.exe");
-        shortcut.WorkingDirectory = Path.Combine(root, "desktop");
-        shortcut.Save();
-    }
-
-    private void AddToPath()
-    {
-        var bin = Path.Combine(root, "bin");
-        using var user = Registry.CurrentUser.CreateSubKey("Environment");
-        var path = (string)user.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames)!;
-        if (path.Split(';').Any(item => Environment.ExpandEnvironmentVariables(item.Trim().Trim('"')).TrimEnd('\\')
-            .Equals(bin, StringComparison.OrdinalIgnoreCase))) return;
-        user.SetValue("Path", path.Length == 0 ? bin : path.TrimEnd(';') + ";" + bin,
-            path.Length == 0 ? RegistryValueKind.ExpandString : user.GetValueKind("Path"));
-        SendMessageTimeout(0xffff, 0x001a, 0, "Environment", 2, 1000, out _);
-    }
-
-    [DllImport("kernel32.dll")]
-    private static extern nint GetStdHandle(int stream);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetHandleInformation(nint handle, uint mask, uint flags);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint SendMessageTimeout(nint window, uint message, nuint wParam, string lParam,
-        uint flags, uint timeout, out nuint result);
+#endif
 }

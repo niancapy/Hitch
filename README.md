@@ -18,14 +18,14 @@ Hitch runs a personal main agent and coordinates coding agents through playbooks
 | CLI and terminal UI | `Hitch-CLI-Setup-win-x64.exe` | `Hitch-CLI-linux-x64.tar.gz` |
 | Standalone server and Web console | `Hitch-Server-Setup-win-x64.exe` | `Hitch-Server-linux-x64.tar.gz` |
 
-Choose any one package. Both client installers include the server and Node.js. They install and start the server on first use and reuse an existing installation in the same directory. Clients share one process, database and vault. The server continues running after the desktop closes.
+Choose any one package. Both client installers include the server and Node.js. They install and start the server on first use. Clients share one process, database and vault. The server continues running after the desktop closes.
 
 - **Windows** Run the installer. The default location is `%LOCALAPPDATA%\Programs\Hitch`. Open the desktop from Start after installing it. It requires Microsoft Edge WebView2 Runtime. After installing the CLI, run `hitch tasks` in a new terminal. All three packages provide `hitch-server`. Use `--silent` for unattended setup. With `--dir <path>`, launch `desktop\Hitch.exe`, `bin\hitch.cmd` or `bin\hitch-server.cmd` directly from that directory.
 - **Linux** Extract the chosen archive into its own empty directory, then run `sh install.sh` there. The script uses `flock` and installs to `~/.local/lib/hitch` with commands in `~/.local/bin`. If the shell cannot find the commands, run `export PATH="$HOME/.local/bin:$PATH"`. With `sh install.sh --dir <path>`, commands live in the specified directory's `bin/` folder.
 
 Use `hitch-server status` to check the service, `hitch-server stop` to stop it, and `hitch-server ensure` to start or reuse it. Opening the local desktop or running a local task command also starts it on demand. Open `http://127.0.0.1:7421` in a browser. Production mode (`HITCH_MODE=prod`) uses 7420. Set `HITCH_PORT` to choose another port.
 
-In Windows Desktop, select **检查更新** (Check for updates) at the bottom of the sidebar. After you confirm the version, Hitch downloads and verifies the package, installs it, and reopens Desktop. Desktop reuses the existing local server. For the first upgrade from an older build, run the Desktop installer above.
+In Windows Desktop, select **检查更新** (Check for updates) at the bottom of the sidebar. After you confirm the version, Hitch downloads and verifies the package, installs it, and reopens Desktop. For the first upgrade from an older build, run the Desktop installer above.
 
 Run `hitch update --check` to check the CLI version, `hitch update` to confirm an upgrade, or `hitch update --yes --restart` to upgrade and restart the CLI. For the server, use `hitch-server update --check` and `hitch-server update --yes`. Each component checks its own version and verifies the package SHA-256 before installation. To access private releases, install GitHub CLI and run `gh auth login` with an account that can read the repository.
 
@@ -33,7 +33,9 @@ Installed components keep the database and logs in `runtime/` and personal asset
 
 Installed servers use `runtime/workspace/` for chats opened without a project. Local `hitch run` and `hitch play` default to the caller's current directory. Use `--cwd` to select the absolute project path for Git worktree tasks.
 
-**Upgrading the workbench.** The server supplies the Web UI and board API. Client installers reuse an existing server. Let active work finish, run `hitch-server stop` on the server host, then install the new **Server** package in the same directory with the same data settings. Reopen the desktop or refresh the browser. Update the CLI package for new commands. For an SSH connection, upgrade the server on the remote machine.
+**Upgrading the workbench.** Let tasks finish and use the same directory and data settings. Every Windows package updates the shared Server, Node.js and Web UI. Desktop and CLI packages also update their respective clients. Setup closes local Hitch windows for that installation and restarts its idle service when needed. Run the same version again to repair files. Release installers block downgrades of the shared service. On Linux, run `hitch-server stop` and install the new Server package on the server host. For SSH connections, upgrade the remote server.
+
+**Uninstalling on Windows.** Open Installed apps or Programs and Features and select Hitch Desktop, Hitch CLI or Hitch Server. The default directory gets these entries even with `--silent --dir`. A new custom directory is portable. In any installation directory, open `Uninstall.exe` to choose a component or run `.\Uninstall.exe --uninstall desktop --silent` (also accepts `cli` or `server`). The shared service stays until you remove the last component. Your database, personal vault and other user data are preserved.
 
 For the portable Windows v0.1.0 build, close the desktop and run `.\node.exe apps/cli/dist/bin.js daemon stop` from its `resources` directory. Keep the existing runtime directory. If you customized `resources\vault`, copy it to your data directory as `vault` before first launch or set `HITCH_VAULT_DIR` to its absolute path.
 

@@ -80,12 +80,13 @@ jobs:
       - name: Test Windows installer
         run: |
           $version = $env:GITHUB_REF_NAME -replace '^v', ''
-          foreach ($file in Get-Item dist/Hitch/desktop/Hitch.exe, dist/Hitch-*-Setup-win-x64.exe) {
+          if ((Get-Item dist/Hitch/Uninstall.exe).Length -gt 25MB) { throw 'Unexpected uninstaller size' }
+          foreach ($file in Get-Item dist/Hitch/desktop/Hitch.exe, dist/Hitch/Uninstall.exe, dist/Hitch-*-Setup-win-x64.exe) {
             if (($file.VersionInfo.ProductVersion -split '\+')[0] -ne $version) {
               throw "Unexpected version on $($file.Name): $($file.VersionInfo.ProductVersion)"
             }
           }
-          node apps/installer/test.mjs --desktop-setup dist/Hitch-Desktop-Setup-win-x64.exe
+          node apps/installer/test.mjs --desktop-setup dist/Hitch-Desktop-Setup-win-x64.exe --timeout
 
       - name: Upload Windows assets
         uses: actions/upload-artifact@v4

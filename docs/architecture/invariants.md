@@ -31,7 +31,9 @@
 - [桌面壳](../../apps/desktop/Program.cs) 仅允许本机同源页面调用消息桥。选目录发送裸字符串 `pickFolder`，返回路径字符串。主题发送 JSON 对象，`type` 为 `hitch:theme`，`theme` 为 `light` 或 `dark`。
 - SSH 禁用消息桥，导航和资源请求限定隧道同源。仅在预期顶层源间迁移上个隧道的 Token 和根 Studio 草稿，禁止带入本机凭证或重放。[desktop-ssh.test.ts](../../apps/web/test/desktop-ssh.test.ts) 直接提取 C# 原始字符串 `RemoteStartup`、`CaptureRemote`、`RestoreRemote` 执行，修改声明或脚本须联测。
 - Windows 的 [驱动](../../packages/core-drivers/windows/build.mjs) 和 [Seed](../../packages/seed/windows/build.mjs) 用 `csc.exe` 编译临时文件再替换 `windows-job.exe`。检查文件占用与清理。同一工作树中串行跑构建和验证，避免并行 `tsup --clean` 清掉其他进程正在读取的 `.d.ts`。
-- [Windows 安装器](../../apps/installer/Installer.cs) 安装桌面或 CLI 时可复用已有服务。若已安装的 Web 有非空 `index.html`，继续使用旧版页面，缺失或为空才补装。改桥接要兼容旧 Web。[打包烟测](../../scripts/package.mjs) 匹配 [Web 入口](../../apps/web/index.html) 的 `<title>Hitch 工作台</title>`。
+- [Windows 安装器](../../apps/installer/Installer.cs) 的三个包都同步同根 Server、Node.js 和 Web，客户端包另外同步对应客户端。同版本逐文件修复，拒绝共享服务降级（`0.0.0-dev` 除外）。根锁串行化安装与卸载，原子替换 `.hitch-installed.json`。旧清单废弃文件和过期 Web 分块先移入同卷暂存区，出错逆序恢复文件、系统登记和原服务。保留未知文件、已有 vault 和用户数据。[打包烟测](../../scripts/package.mjs) 匹配 [Web 入口](../../apps/web/index.html) 的 `<title>Hitch 工作台</title>`。
+- [进程管理](../../apps/installer/Service.cs) 仅请求同会话、同根桌面窗口退出。停服前核对本机健康响应、PID 记录、进程映像和 Daemon 脚本参数，忙碌或归属不明时中止。替换后用新服务启动器启动并核对健康响应。相同的 Node 跳过替换，允许旧更新助手等待安装包退出。
+- [系统集成](../../apps/installer/Registration.cs) 以默认根或现有登记的位置为准，显式 `--dir` 同样生效。每个显式组件独立登记在当前用户 64 位卸载列表。共享服务更新后刷新各项版本与日期。只有最后一个组件卸载时才移除共享文件、安装器添加的 PATH 段和无载荷的 `Uninstall.exe`。注册测试仅在专用构建中打开临时私有 hive、使用临时开始菜单，正式包仅在便携目录做自动化测试。
 
 ## 已定决策
 

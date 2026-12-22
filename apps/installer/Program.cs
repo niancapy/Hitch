@@ -8,6 +8,20 @@ internal static class Program
         var silent = args.Contains("--silent");
         try
         {
+            if (silent) Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+#if UNINSTALL
+            var options = args.Where(arg => arg != "--silent").ToArray();
+            if (options is not ["--uninstall", "desktop" or "server" or "cli"] && (silent || args.Length != 0))
+                throw new ArgumentException("用法：Uninstall.exe --uninstall desktop|server|cli [--silent]");
+            var path = Environment.ProcessPath!;
+            if (!Path.GetFileName(path).Equals("Uninstall.exe", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("请从安装目录运行 Uninstall.exe。");
+            var installer = new Installer(Path.GetDirectoryName(path)!) { Silent = silent };
+            var result = installer.Run(options.LastOrDefault(), null);
+            if (silent) Console.WriteLine(result);
+            else if (result != "") Installer.Message(result, 0);
+            return 0;
+#else
             string? directory = null;
             for (var i = 0; i < args.Length; i++)
             {
@@ -17,26 +31,30 @@ internal static class Program
                     throw new ArgumentException("用法：HitchSetup.exe [--silent] [--dir <安装目录>]");
                 directory = Path.GetFullPath(args[i]);
             }
-            var root = directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Programs", "Hitch");
-            var installer = new Installer(root, directory == null);
+            var root = Path.TrimEndingDirectorySeparator(directory ?? Installer.DefaultRoot);
+            var installer = new Installer(root);
             if (silent)
             {
-                Console.OutputEncoding = new System.Text.UTF8Encoding(false);
-                Console.WriteLine(installer.Install(null));
+                Console.WriteLine(installer.Run(null, null));
                 return 0;
             }
             ApplicationConfiguration.Initialize();
             return ShowInstaller(installer, root);
+#endif
         }
         catch (Exception error)
         {
             if (silent) Console.Error.WriteLine(error.Message);
+#if UNINSTALL
+            else Installer.Message(error.Message, 16);
+#else
             else MessageBox.Show(error.Message, "Hitch 安装失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+#endif
             return 1;
         }
     }
 
+#if !UNINSTALL
     private static int ShowInstaller(Installer installer, string root)
     {
         var title = "Hitch " + (Installer.Component switch
@@ -52,7 +70,7 @@ internal static class Program
         };
         var status = new Label {
             Location = new(24, 96), Size = new(432, 44), UseMnemonic = false,
-            Text = Installer.Component == "server" ? "安装本地服务并检查运行状态。" : "将复用已安装的本地服务，缺少时自动安装。"
+            Text = "将更新本地服务与工作台，并关闭此目录的桌面窗口。请先完成正在运行的任务。"
         };
         var progress = new ProgressBar { Location = new(24, 146), Size = new(432, 8) };
         var button = new Button { Text = "安装", Location = new(352, 178), Size = new(104, 36) };
@@ -73,7 +91,7 @@ internal static class Program
             var updates = new Progress<string>(text => status.Text = text);
             try
             {
-                status.Text = await Task.Run(() => installer.Install(updates));
+                status.Text = await Task.Run(() => installer.Run(null, updates));
                 button.Text = "完成";
                 result = 0;
             }
@@ -90,4 +108,5 @@ internal static class Program
         Application.Run(form);
         return result;
     }
+#endif
 }

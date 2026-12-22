@@ -66,11 +66,15 @@ async function packageWindows() {
   await bundle({ 'ssh-bridge': 'apps/cli/src/ssh-bridge.ts', update: 'apps/cli/src/desktop-update.ts' }, desktop)
   copyFileSync(join(server, 'version.json'), join(desktop, 'version.json'))
   execFileSync('dotnet', ['publish', 'apps/desktop/Hitch.csproj', '-c', 'Release', '-o', desktop, versionProperty], publish)
+  execFileSync('dotnet', ['publish', 'apps/installer/HitchSetup.csproj', '-c', 'Release', '-o', root, versionProperty,
+    '-p:HitchUninstallerOnly=true'], publish)
+  mkdirSync('dist/Hitch', { recursive: true })
+  copyFileSync(join(root, 'Uninstall.exe'), 'dist/Hitch/Uninstall.exe')
   for (const name of ['Server', 'CLI', 'Desktop']) {
     const component = name.toLowerCase()
     const payload = join(work, component + '.zip')
     const dirs = component === 'server' ? ['server'] : ['server', component]
-    execFileSync('tar', ['-a', '-cf', payload, '-C', root, ...dirs], options)
+    execFileSync('tar', ['-a', '-cf', payload, '-C', root, ...dirs, 'Uninstall.exe'], options)
     const out = join(work, component)
     execFileSync('dotnet', ['publish', 'apps/installer/HitchSetup.csproj', '-c', 'Release', '-o', out, versionProperty,
       '-p:PayloadPath=' + payload, '-p:HitchComponent=' + component], publish)

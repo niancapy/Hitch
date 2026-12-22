@@ -18,14 +18,14 @@ Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Dae
 | 命令行与终端界面 | `Hitch-CLI-Setup-win-x64.exe` | `Hitch-CLI-linux-x64.tar.gz` |
 | 独立服务与 Web 工作台 | `Hitch-Server-Setup-win-x64.exe` | `Hitch-Server-linux-x64.tar.gz` |
 
-任选一个包即可开始。客户端安装包内置服务和 Node.js。首次安装会自动安装并启动服务，同一目录内已有服务时会复用。多个客户端共享这一进程、任务数据库和配置。关闭窗口后，服务继续运行。
+任选一个包即可开始。客户端安装包内置服务和 Node.js。首次安装会自动安装并启动服务。多个客户端共享这一进程、任务数据库和配置。关闭窗口后，服务继续运行。
 
 - **Windows** 双击安装包，默认安装到 `%LOCALAPPDATA%\Programs\Hitch`。安装桌面端后从开始菜单打开 Hitch，需要 Microsoft Edge WebView2 Runtime。安装 CLI 后新开终端运行 `hitch tasks`。三个包都提供 `hitch-server`。静默安装可加 `--silent`。用 `--dir <目录>` 指定位置时，直接运行该目录下的 `desktop\Hitch.exe`、`bin\hitch.cmd` 或 `bin\hitch-server.cmd`。
 - **Linux** 将所选包解压到独立空目录，进入该目录执行 `sh install.sh`。安装脚本使用 `flock`，默认安装到 `~/.local/lib/hitch`，命令位于 `~/.local/bin`。若终端找不到命令，运行 `export PATH="$HOME/.local/bin:$PATH"`。使用 `sh install.sh --dir <目录>` 时命令位于该目录下的 `bin/`。
 
 用 `hitch-server status` 查看服务，`hitch-server stop` 停止，`hitch-server ensure` 启动或复用。打开本机工作台或执行本机任务命令也会按需启动服务。浏览器可访问 `http://127.0.0.1:7421`。生产模式 `HITCH_MODE=prod` 使用 7420，`HITCH_PORT` 可指定其他端口。
 
-在 Windows 桌面端左下角点击**检查更新**。确认版本后，Hitch 会下载并校验安装包，自动安装并重新打开桌面端。桌面端复用已有的本机服务。首次从旧版升级需先安装上表中的桌面端安装包。
+在 Windows 桌面端左下角点击**检查更新**。确认版本后，Hitch 会下载并校验安装包，自动安装并重新打开桌面端。首次从旧版升级需先安装上表中的桌面端安装包。
 
 运行 `hitch update --check` 查看 CLI 更新，运行 `hitch update` 交互确认升级，或运行 `hitch update --yes --restart` 自动升级并重启 CLI。服务端使用 `hitch-server update --check` 和 `hitch-server update --yes`。各组件独立检查版本，安装前均校验 SHA-256。访问私有 Release 时，请先安装 GitHub CLI 并用有仓库读取权限的账号执行 `gh auth login`。
 
@@ -33,7 +33,9 @@ Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Dae
 
 安装版普通对话留空项目目录时使用 `runtime/workspace/`。执行本机 `hitch run` 或 `hitch play` 时默认使用当前目录。需要 Git 工作树的任务可通过 `--cwd` 指定项目绝对路径。
 
-**升级工作台**时，先让正在执行的任务结束。Web 界面和看板 API 由服务端提供，安装客户端会复用已有服务。请在服务所在机器上运行 `hitch-server stop`，使用原数据目录和原安装目录安装新版**服务端**，然后重新打开桌面端或刷新浏览器。要使用新增的命令，请同时更新 CLI。通过 SSH 连接时，在远端升级服务。
+**升级工作台**时，先等任务结束，沿用原安装目录和数据设置。三个 Windows 包都会更新共享服务、Node.js 和 Web 界面。桌面端和 CLI 包还会更新对应客户端。安装器会关闭该目录的桌面窗口，按需重启已空闲的服务。同版本可重新安装修复文件，正式版会阻止共享服务降级。Linux 请在服务所在机器上运行 `hitch-server stop` 后安装新版服务端。通过 SSH 连接时，在远端升级服务。
+
+**Windows 卸载**可在「已安装的应用」或「程序和功能」选择 Hitch Desktop、Hitch CLI 或 Hitch Server。显式使用 `--silent --dir` 指向默认目录仍会登记，新建的自定义目录采用便携模式。在任一安装目录双击 `Uninstall.exe` 可选择组件，也可运行 `.\Uninstall.exe --uninstall desktop --silent` 静默卸载，组件名也可填 `cli` 或 `server`。卸载最后一个组件时才会移除共享服务。数据库、个人资产和其他用户数据始终保留。
 
 从 Windows v0.1.0 便携版升级时，先退出桌面端，在旧版 `resources` 目录运行 `.\node.exe apps/cli/dist/bin.js daemon stop`。保留原运行数据目录。如定制过 `resources\vault`，首次启动前将它复制为数据目录下的 `vault`，或将 `HITCH_VAULT_DIR` 设为它的绝对路径。
 
