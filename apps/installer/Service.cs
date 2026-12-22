@@ -28,7 +28,7 @@ internal sealed partial class Installer
         var length = 32768;
         var name = new StringBuilder(length);
         return QueryFullProcessImageNameW(process.Handle, 0, name, ref length) &&
-            image.Equals(name.ToString(), StringComparison.OrdinalIgnoreCase);
+            SamePath(image, name.ToString());
     }
 
     private bool DaemonCommand(Process process)
@@ -45,8 +45,8 @@ internal sealed partial class Installer
             if (args == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
             try
             {
-                return count >= 2 && Target("server/packages/daemon/dist/cli.js").Equals(
-                    Marshal.PtrToStringUni(Marshal.ReadIntPtr(args, IntPtr.Size)), StringComparison.OrdinalIgnoreCase);
+                return count >= 2 && SamePath(Target("server/packages/daemon/dist/cli.js"),
+                    Marshal.PtrToStringUni(Marshal.ReadIntPtr(args, IntPtr.Size)));
             }
             finally { LocalFree(args); }
         }

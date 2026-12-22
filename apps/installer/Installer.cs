@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -33,22 +35,47 @@ internal sealed partial class Installer(string root)
     private readonly Stack<Action> undo = new();
     private readonly HashSet<string> prune = [];
     private readonly HashSet<string> protectedDirs = [
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Hitch")
+        NormalizePath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Hitch"))
     ];
     private Manifest state = new();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetLongPathNameW(string path, StringBuilder buffer, int size);
+
+    internal static string NormalizePath(string path)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        // A new install can have an 8.3 parent followed by directories that do not exist yet.
+        var existing = full;
+        while (!Path.Exists(existing))
+        {
+            var parent = Path.GetDirectoryName(existing);
+            if (parent == null) return full;
+            existing = parent;
+        }
+        var buffer = new StringBuilder(32768);
+        var length = GetLongPathNameW(existing, buffer, buffer.Capacity);
+        if (length == 0 || length >= buffer.Capacity) return full;
+        return buffer.Append(full.AsSpan(existing.Length)).ToString();
+    }
+
+    private static bool SamePath(string expected, string? candidate) =>
+        candidate != null && Path.IsPathFullyQualified(candidate) &&
+        string.Equals(Path.GetPathRoot(expected), Path.GetPathRoot(candidate), StringComparison.OrdinalIgnoreCase) &&
+        expected.Equals(NormalizePath(candidate), StringComparison.OrdinalIgnoreCase);
 
     internal string Run(string? remove, IProgress<string>? progress)
     {
         foreach (var name in new[] { "HITCH_DATA_DIR", "HITCH_RUNTIME_DIR", "HITCH_VAULT_DIR" })
             if (Environment.GetEnvironmentVariable(name) is { Length: > 0 } dir)
             {
-                var absolute = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir, server));
+                var absolute = NormalizePath(Path.GetFullPath(dir, server));
                 protectedDirs.Add(absolute);
                 // The incoming helper runs from staging on first install.
                 Environment.SetEnvironmentVariable(name, absolute);
             }
-        if (Directory.GetParent(root) == null || root.Equals(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            StringComparison.OrdinalIgnoreCase) || Protected(root))
+        if (Directory.GetParent(root) == null || SamePath(root, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
+            || Protected(root))
             throw new IOException("请使用独立的 Hitch 程序目录。");
         CheckLinks(root);
         Directory.CreateDirectory(root);

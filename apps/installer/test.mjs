@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs, promisify } from 'node:util'
 
 const { values } = parseArgs({ options: { 'desktop-setup': { type: 'string' }, timeout: { type: 'boolean' } } })
-const work = mkdtempSync(join(tmpdir(), 'Hitch setup-'))
+const work = mkdtempSync(join(realpathSync.native(tmpdir()), 'Hitch setup-'))
 const root = join(work, 'install here')
 const data = join(work, 'data')
 const server = join(root, 'server')
@@ -27,9 +27,10 @@ const command = (dir, ...args) => JSON.parse(execFileSync(join(env.SystemRoot, '
   ...options, env: { ...env, PATH: join(dir, 'bin') },
 }))
 
-async function checkDesktop(setup) {
+async function checkDesktop(setup, shortWork) {
   assert.ok(statSync(setup).isFile(), 'Expected a Desktop installer file: ' + setup)
   const dir = join(work, 'real desktop')
+  const shortDir = join(shortWork, 'real desktop')
   const desktopData = join(work, 'desktop data')
   const node = join(dir, 'server/node.exe')
   const socket = createServer().listen(0, '127.0.0.1')
@@ -40,11 +41,11 @@ async function checkDesktop(setup) {
     SystemRoot: process.env.SystemRoot, TEMP: work, TMP: work, LOCALAPPDATA: work,
     HITCH_DATA_DIR: desktopData, HITCH_PORT: String(port), HITCH_MAIN_DRIVER: 'pi',
   } }
-  const service = action => JSON.parse(execFileSync(node, [join(dir, 'server/service.js'), action,
-    '--target-server-dir', join(dir, 'server'), '--json'], isolated))
+  const service = (action, target = dir) => JSON.parse(execFileSync(node, [join(dir, 'server/service.js'), action,
+    '--target-server-dir', join(target, 'server'), '--json'], isolated))
   try {
     // Setup must pin the final root even if its caller inherited another maintenance target.
-    await run(setup, ['--silent', '--dir', dir], {
+    await run(setup, ['--silent', '--dir', shortDir], {
       ...isolated, env: { ...isolated.env, HITCH_TARGET_SERVER_DIR: join(work, 'other server') },
     })
     const health = service('status')
@@ -126,7 +127,7 @@ async function checkDesktop(setup) {
     writeFileSync(join(dir, 'server/service.js'), 'throw Error("old helper")')
     writeFileSync(join(dir, 'server/packages/daemon/dist/cli.js'), 'old daemon')
     // The old updater waits for Setup while its own server/node.exe is mapped.
-    await run(node, ['-e', "require('child_process').execFileSync(process.argv[1], ['--silent','--dir',process.argv[2]], {stdio:'inherit', timeout:80000})", setup, dir],
+    await run(node, ['-e', "require('child_process').execFileSync(process.argv[1], ['--silent','--dir',process.argv[2]], {stdio:'inherit', timeout:80000})", setup, shortDir],
       { ...isolated, cwd: join(dir, 'desktop') })
     const updated = service('status')
     assert.notEqual(updated.pid, health.pid)
@@ -153,11 +154,15 @@ async function checkDesktop(setup) {
     assert.deepEqual(service('stop'), { status: 'stopped', alreadyStopped: false })
     assert.deepEqual(service('stop'), { status: 'stopped', alreadyStopped: true })
     assert.equal(service('check-upgrade').running, false)
-    assert.equal(service('start').status, 'started')
+    // Reproduce a daemon started with an 8.3 script path while Windows reports the long image path.
+    const started = service('start', shortDir)
+    assert.equal(started.status, 'started')
     for (const name of ['CLI', 'Server']) {
       const packageFile = resolve('dist', 'Hitch-' + name + '-Setup-win-x64.exe')
-      await run(packageFile, ['--silent', '--dir', dir], isolated)
-      assert.equal(service('check-upgrade').running, true)
+      await run(packageFile, ['--silent', '--dir', name === 'CLI' ? dir : shortDir], isolated)
+      const current = service('check-upgrade')
+      assert.equal(current.running, true)
+      assert.equal(current.pid, started.pid)
       assert.equal(readFileSync(join(dir, 'server/version.json'), 'utf8'), version)
     }
     assert.equal(readFileSync(join(dir, 'cli/version.json'), 'utf8'), version)
@@ -216,10 +221,13 @@ async function stopFixture() {
 }
 
 try {
-  if (values['desktop-setup'] !== undefined) await checkDesktop(resolve(values['desktop-setup']))
-  mkdirSync(data)
   const hive = (...args) => JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive',
     '-ExecutionPolicy', 'Bypass', '-File', join(import.meta.dirname, 'test-hive.ps1'), ...args], options).replace(/^\uFEFF/, ''))
+  const shortWork = hive('short')
+  assert.equal(realpathSync.native(shortWork), work)
+  console.log(shortWork.toLowerCase() === work.toLowerCase() ? 'Volume returned no 8.3 alias' : 'Testing real 8.3 alias')
+  if (values['desktop-setup'] !== undefined) await checkDesktop(resolve(values['desktop-setup']), shortWork)
+  mkdirSync(data)
   const initial = hive('seed')
   assert.equal(initial.path, '%SystemRoot%\\tools')
   const source = join(work, 'source')
@@ -469,6 +477,7 @@ try {
     }
 
     const home = join(work, 'Programs/Hitch')
+    const shortHome = join(shortWork, 'Programs/Hitch')
     const uninstaller = join(home, 'Uninstall.exe')
     const shortcut = join(work, 'Start/Hitch.lnk')
     function checkEntry(name, version) {
@@ -490,6 +499,7 @@ try {
     async function remove(name) {
       const quiet = checkEntry(name, '0.4.0').QuietUninstallString
       const [, file, args] = /^"([^"]+)" (.+)$/.exec(quiet)
+      if (name === 'Desktop') hive('alias', shortHome)
       await run(file, args.split(' '), { ...options, env })
       assert.equal(hive().entries['Hitch.' + name], undefined)
     }
@@ -511,7 +521,7 @@ try {
     assert.ok(existsSync(join(home, 'desktop/obsolete.dll')))
     const oldChunk = join(home, 'server/apps/web/dist/assets/obsolete-123456.js')
     assert.equal(readFileSync(oldChunk, 'utf8'), 'old web bundle')
-    await install('cli', home)
+    await install('cli', shortHome)
     assert.equal(existsSync(oldChunk), false)
     checkEntry('Desktop', '0.4.0')
     await install('desktop', home)

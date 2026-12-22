@@ -13,7 +13,7 @@ internal static class Program
             var options = args.Where(arg => arg != "--silent").ToArray();
             if (options is not ["--uninstall", "desktop" or "server" or "cli"] && (silent || args.Length != 0))
                 throw new ArgumentException("用法：Uninstall.exe --uninstall desktop|server|cli [--silent]");
-            var path = Environment.ProcessPath!;
+            var path = Installer.NormalizePath(Environment.ProcessPath!);
             if (!Path.GetFileName(path).Equals("Uninstall.exe", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("请从安装目录运行 Uninstall.exe。");
             var installer = new Installer(Path.GetDirectoryName(path)!) { Silent = silent };
@@ -29,9 +29,9 @@ internal static class Program
                 if (args[i] != "--dir" || directory != null || ++i == args.Length ||
                     string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--"))
                     throw new ArgumentException("用法：HitchSetup.exe [--silent] [--dir <安装目录>]");
-                directory = Path.GetFullPath(args[i]);
+                directory = args[i];
             }
-            var root = Path.TrimEndingDirectorySeparator(directory ?? Installer.DefaultRoot);
+            var root = Installer.NormalizePath(directory ?? Installer.DefaultRoot);
             string Install(IProgress<string>? progress) => new Installer(root).Run(null, progress);
             if (silent)
             {

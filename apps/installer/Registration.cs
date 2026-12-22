@@ -39,8 +39,7 @@ internal sealed partial class Installer
     private bool Registered(RegistryKey user, string component)
     {
         using var key = user.OpenSubKey(Arp + Name(component));
-        return key?.GetValue("InstallLocation") is string dir &&
-            Path.TrimEndingDirectorySeparator(dir).Equals(root, StringComparison.OrdinalIgnoreCase);
+        return SamePath(root, key?.GetValue("InstallLocation") as string);
     }
 
     private void SaveKey(RegistryKey user, string path)
@@ -64,20 +63,19 @@ internal sealed partial class Installer
         var original = (string?)key.GetValue("Path", null, Raw);
         var path = original ?? "";
         var bin = Path.Combine(root, "bin");
+        bool IsBin(string entry) => SamePath(bin, Environment.ExpandEnvironmentVariables(entry.Trim().Trim('"')));
         var parts = path.Split(';').ToList();
         var index = -1;
         string? next;
         if (remove)
         {
-            index = parts.FindLastIndex(item => item.Equals(bin, StringComparison.OrdinalIgnoreCase));
+            index = parts.FindLastIndex(IsBin);
             if (index < 0) return;
-            parts.RemoveAt(index);
-            next = parts.Count == 0 && state.CreatedPath ? null : string.Join(';', parts);
+            next = parts.Count == 1 && state.CreatedPath ? null : string.Join(';', parts.Where((_, i) => i != index));
         }
         else
         {
-            if (parts.Any(item => Environment.ExpandEnvironmentVariables(item.Trim().Trim('"')).TrimEnd('\\')
-                .Equals(bin, StringComparison.OrdinalIgnoreCase))) return;
+            if (parts.Any(IsBin)) return;
             state.AddedPath = true;
             state.CreatedPath = original == null;
             next = path.Length == 0 ? bin : path + ";" + bin;
@@ -99,12 +97,12 @@ internal sealed partial class Installer
             var entries = string.IsNullOrEmpty(current) ? new List<string>() : current.Split(';').ToList();
             if (remove)
             {
-                if (entries.Contains(bin, StringComparer.OrdinalIgnoreCase)) return;
-                entries.Insert(Math.Min(index, entries.Count), bin);
+                if (entries.Any(IsBin)) return;
+                entries.Insert(Math.Min(index, entries.Count), parts[index]);
             }
             else
             {
-                var added = entries.FindIndex(item => item.Equals(bin, StringComparison.OrdinalIgnoreCase));
+                var added = entries.FindIndex(IsBin);
                 if (added < 0) return;
                 entries.RemoveAt(added);
             }
@@ -133,7 +131,7 @@ internal sealed partial class Installer
     {
         using var user = OpenUser();
         var registered = new[] { "desktop", "server", "cli" }.Where(part => Registered(user, part)).ToArray();
-        if (!root.Equals(DefaultRoot, StringComparison.OrdinalIgnoreCase) && registered.Length == 0) return;
+        if (!SamePath(root, DefaultRoot) && registered.Length == 0) return;
         if (root.Contains(';')) throw new IOException("无法写入 PATH，安装目录不能包含分号。");
         state.Components.UnionWith(registered);
         UpdatePath(user, false);
@@ -145,7 +143,7 @@ internal sealed partial class Installer
             SaveShortcut(link);
             dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true)!)!;
             dynamic shortcut = shell.CreateShortcut(link);
-            if (File.Exists(link) && !desktop.Equals((string)shortcut.TargetPath, StringComparison.OrdinalIgnoreCase))
+            if (File.Exists(link) && !SamePath(desktop, (string)shortcut.TargetPath))
                 throw new IOException("开始菜单 Hitch 快捷方式指向其他程序：" + link);
             shortcut.TargetPath = desktop;
             shortcut.WorkingDirectory = Path.GetDirectoryName(desktop);
@@ -187,7 +185,7 @@ internal sealed partial class Installer
             SaveKey(user, path);
             user.DeleteSubKey(path);
         }
-        if (!root.Equals(DefaultRoot, StringComparison.OrdinalIgnoreCase) &&
+        if (!SamePath(root, DefaultRoot) &&
             !state.Components.Any(part => Registered(user, part)) && !registeredRoot) return;
         if (component == "desktop" && state.ShortcutHash != null)
         {
