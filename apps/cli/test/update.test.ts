@@ -35,17 +35,27 @@ it('selects the current platform asset', () => {
   expect(() => assetName('cli', 'darwin', 'x64')).toThrow('不支持')
 })
 
-it.each(['desktop', 'cli'] as const)('checks the installed %s version independently of a reused server', async component => {
+it.each([
+  ['desktop', 'v0.3.2', 'v0.3.1', true],
+  ['desktop', 'v0.3.2', undefined, true],
+  ['desktop', 'v0.3.2', '0.3.2', false],
+  ['desktop', 'v0.3.2', 'v0.3.3', false],
+  ['desktop', 'v0.3.3', 'v0.3.1', false],
+  ['desktop', 'v0.3.1', 'v0.3.3', false],
+  ['cli', 'v0.3.2', 'v0.3.1', false],
+] as const)('checks Windows %s %s with server %s', async (component, current, serverVersion, available) => {
   const root = mkdtempSync(join(tmpdir(), 'hitch-update-test-'))
   cleanup.push(root)
-  for (const dir of ['server', component]) {
-    mkdirSync(join(root, dir))
-    writeFileSync(join(root, dir, 'version.json'), JSON.stringify({ version: dir === 'server' ? 'v0.3.1' : 'v0.3.2' }))
+  mkdirSync(join(root, component))
+  writeFileSync(join(root, component, 'version.json'), JSON.stringify({ version: current }))
+  if (serverVersion) {
+    mkdirSync(join(root, 'server'))
+    writeFileSync(join(root, 'server/version.json'), JSON.stringify({ version: serverVersion }))
   }
   const fetch = vi.fn<typeof globalThis.fetch>()
     .mockResolvedValueOnce(releaseResponse('v0.3.2', asset(assetName(component, 'win32', 'x64'))))
   const info = await checkForUpdate(join(root, 'server'), component, { env: {}, platform: 'win32', arch: 'x64', fetch })
-  expect(info).toMatchObject({ current: 'v0.3.2', available: false })
+  expect(info).toMatchObject({ current, latest: 'v0.3.2', available })
 })
 
 it('only reports a missing Desktop installer when the release is newer', async () => {
@@ -136,19 +146,25 @@ it('routes hitch update --check without starting the daemon', async () => {
   expect(write).toHaveBeenCalledWith(expect.stringContaining('"available":true'))
 })
 
-it('verifies the digest and runs the Windows setup package', async () => {
+it.each([
+  ['cli', 'Hitch-CLI-Setup-win-x64.exe'],
+  ['server', 'Hitch-Server-Setup-win-x64.exe'],
+] as const)('delegates %s shutdown to Windows Setup after verifying the digest', async (component, name) => {
   const root = mkdtempSync(join(tmpdir(), 'hitch-update-test-'))
   cleanup.push(root)
-  const releaseAsset = asset('Hitch-CLI-Setup-win-x64.exe')
+  const releaseAsset = asset(name)
   const fetch = vi.fn<typeof globalThis.fetch>()
     .mockResolvedValueOnce(releaseResponse('v0.3.1', releaseAsset))
     .mockResolvedValueOnce(new Response('package'))
   const runProcess = vi.fn(async () => {})
   const restartProcess = vi.fn()
-  await runUpdate({ serverDir: join(root, 'server'), component: 'cli', check: false, yes: true, restart: true, json: false,
+  const stopService = vi.fn(async () => {})
+  const result = await runUpdate({ serverDir: join(root, 'server'), component, check: false, yes: true, restart: true, json: false,
     env: { HITCH_VERSION: '0.3.0', HITCH_SERVER_DIR: join(root, 'server') }, platform: 'win32', arch: 'x64', fetch,
-    stopService: async () => {}, runProcess, restartProcess })
-  expect(runProcess).toHaveBeenCalledWith(expect.stringContaining('Hitch-CLI-Setup-win-x64.exe'), ['--silent', '--dir', root], root)
+    stopService, runProcess, restartProcess })
+  expect(result).toMatchObject({ updated: true, component, asset: name })
+  expect(stopService).not.toHaveBeenCalled()
+  expect(runProcess).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(name), ['--silent', '--dir', root], root)
   expect(restartProcess).toHaveBeenCalledOnce()
 })
 
@@ -160,13 +176,16 @@ it('extracts the Linux package and executes install.sh', async () => {
     .mockResolvedValueOnce(releaseResponse('v0.3.1', releaseAsset))
     .mockResolvedValueOnce(new Response('package'))
   const calls: [string, string[], string][] = []
+  const stopService = vi.fn(async () => {})
   const runProcess = vi.fn(async (command: string, args: string[], cwd: string) => {
     calls.push([command, args, cwd])
     if (command === 'tar') writeFileSync(join(args[3]!, 'install.sh'), '#!/bin/sh')
   })
   await runUpdate({ serverDir: join(root, 'server'), component: 'cli', check: false, yes: true, restart: false, json: false,
     env: { HITCH_VERSION: '0.3.0', HITCH_SERVER_DIR: join(root, 'server') }, platform: 'linux', arch: 'x64', fetch,
-    stopService: async () => {}, runProcess })
+    stopService, runProcess })
+  expect(stopService).toHaveBeenCalledExactlyOnceWith(join(root, 'server'), expect.objectContaining({ HITCH_VERSION: '0.3.0' }))
+  expect(stopService).toHaveBeenCalledBefore(runProcess)
   expect(calls[0]![0]).toBe('tar')
   expect(calls[1]![0]).toBe('sh')
   expect(calls[1]![1]).toEqual([expect.stringContaining('install.sh'), '--dir', root])
