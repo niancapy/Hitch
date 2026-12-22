@@ -402,13 +402,13 @@ it.each([false, true])('syncs the initial and switched theme only with local Web
   mockDaemon(() => Response.json([]))
   render(<App />)
   expect(screen.getByRole('img', { name: 'Hitch' }).querySelector('use')?.getAttribute('href')).toBe('/icon.svg#mark')
-  expect(themeColor.content).toBe('#FAF8F3')
+  expect(themeColor.content).toBe('#FFFFFF')
   fireEvent.click(screen.getByLabelText('切换主题'))
   expect(localStorage.getItem('hitch.theme')).toBe('dark')
   expect(document.documentElement.classList.contains('dark')).toBe(true)
   expect(themeColor.content).toBe('#27292C')
   fireEvent.click(screen.getByLabelText('切换主题'))
-  expect(themeColor.content).toBe('#FAF8F3')
+  expect(themeColor.content).toBe('#FFFFFF')
   expect(postMessage.mock.calls).toEqual(remote ? [] : [
     [{ type: 'hitch:theme', theme: 'light' }],
     [{ type: 'hitch:theme', theme: 'dark' }],

@@ -94,7 +94,7 @@ function Workspace({
     const theme = dark ? 'dark' : 'light'
     document.documentElement.classList.toggle('dark', dark)
     document.documentElement.style.removeProperty('background-color')
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#27292C' : '#FAF8F3')
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#27292C' : '#FFFFFF')
     if (isSshWorkspace()) return
     const host = window as Window & { chrome?: { webview?: { postMessage(message: { type: string; theme: string }): void } } }
     try {

@@ -9,13 +9,13 @@ internal readonly record struct DesktopTheme(bool Dark)
 {
     private static readonly Color Ivory = ColorTranslator.FromHtml("#FAF8F3");
     private static readonly Color Cobalt = ColorTranslator.FromHtml("#1E4FD6");
-    public Color Surface => Dark ? ColorTranslator.FromHtml("#27292C") : Ivory;
-    public Color Card => ColorTranslator.FromHtml(Dark ? "#2B2D30" : "#FFFDF9");
+    public Color Surface => Dark ? ColorTranslator.FromHtml("#27292C") : Color.White;
+    public Color Card => Dark ? ColorTranslator.FromHtml("#2B2D30") : Color.White;
     public Color Text => Dark ? Ivory : ColorTranslator.FromHtml("#2B2D30");
-    public Color Bar => ColorTranslator.FromHtml(Dark ? "#1B1C1F" : "#F1ECE1");
-    public Color Muted => ColorTranslator.FromHtml(Dark ? "#A6A8AD" : "#7A7C80");
+    public Color Bar => ColorTranslator.FromHtml(Dark ? "#1B1C1F" : "#F5F5F5");
+    public Color Muted => ColorTranslator.FromHtml(Dark ? "#A6A8AD" : "#73757A");
     public Color Subtle => ColorTranslator.FromHtml(Dark ? "#7A7C80" : "#4A6491");
-    public Color Divider => ColorTranslator.FromHtml(Dark ? "#3A3D42" : "#D9D6CE");
+    public Color Divider => ColorTranslator.FromHtml(Dark ? "#3A3D42" : "#E5E5E5");
     public Color Accent => Dark ? ColorTranslator.FromHtml("#3B6EF5") : Cobalt;
 
     public static DesktopTheme FromWindows()
@@ -61,15 +61,16 @@ internal readonly record struct DesktopTheme(bool Dark)
     public static Button PrimaryButton(string text)
     {
         var button = FlatButton(text);
-        button.ForeColor = Ivory;
+        void RestoreText() => button.ForeColor = button.BackColor == Cobalt ? Color.White : Ivory;
+        button.BackColorChanged += (_, _) => RestoreText();
         // Inherit the surface text color while WinForms paints a neutral hover or press.
         button.MouseEnter += (_, _) => button.ForeColor = Color.Empty;
-        button.MouseLeave += (_, _) => button.ForeColor = Ivory;
+        button.MouseLeave += (_, _) => RestoreText();
         button.KeyDown += (_, e) => { if (e.KeyCode == Keys.Space) button.ForeColor = Color.Empty; };
         button.KeyUp += (_, e) =>
         {
             if (e.KeyCode == Keys.Space && !button.ClientRectangle.Contains(button.PointToClient(Control.MousePosition)))
-                button.ForeColor = Ivory;
+                RestoreText();
         };
         return button;
     }
@@ -77,8 +78,8 @@ internal readonly record struct DesktopTheme(bool Dark)
     public void ApplyButton(Button button, bool primary = false)
     {
         if (primary) button.BackColor = Accent;
-        button.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml(Dark ? "#32353A" : "#EAE4D7");
-        button.FlatAppearance.MouseDownBackColor = ColorTranslator.FromHtml(Dark ? "#383C44" : "#E3DCCB");
+        button.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml(Dark ? "#32353A" : "#EBEBEB");
+        button.FlatAppearance.MouseDownBackColor = ColorTranslator.FromHtml(Dark ? "#383C44" : "#E2E2E2");
     }
 
     [DllImport("dwmapi.dll")]

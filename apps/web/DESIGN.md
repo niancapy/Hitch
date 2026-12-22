@@ -3,19 +3,19 @@ name: Hitch
 description: Multica + Orca 工作台，几何 H 导航栏、项目侧栏与可停靠详情，使用 Hitch Brand Kit 双主题。
 colors:
   primary: "#1E4FD6"
-  primary-foreground: "#FAF8F3"
-  background: "#FAF8F3"
+  primary-foreground: "#FFFFFF"
+  background: "#FFFFFF"
   foreground: "#2B2D30"
-  rail: "#F1ECE1"
-  sidebar: "#F5F1E8"
-  card: "#FFFDF9"
-  secondary: "#EAE5DB"
-  accent: "#E7EBF5"
-  hover: "#EAE4D7"
-  selected: "#E3DCCB"
-  muted: "#EFEAE0"
-  muted-foreground: "#7A7C80"
-  border: "#D9D6CE"
+  rail: "#F5F5F5"
+  sidebar: "#F5F5F5"
+  card: "#FFFFFF"
+  secondary: "#F0F0F0"
+  accent: "#EEF3FD"
+  hover: "#EBEBEB"
+  selected: "#E6E6E6"
+  muted: "#F5F5F5"
+  muted-foreground: "#73757A"
+  border: "#E5E5E5"
   ring: "#1E4FD6"
   destructive: "#C0392B"
 typography:
@@ -99,15 +99,15 @@ Multica + Orca 布局以几何 H 标记所在的导航栏切换工作区。对�
 
 ## Colors
 
-[Hitch Brand Kit](../../docs/brand/BRAND_GUIDELINES.md) 定义品牌色。上方列出浅色默认值，双主题语义变量见 [index.css](src/index.css)。
+浅色工作台以纯白为画布，导航栏与侧栏共用中性浅灰，用 1px 细线分隔。正文与强调色沿用 [Hitch Brand Kit](../../docs/brand/BRAND_GUIDELINES.md) 的炭灰和钴蓝。双主题语义变量见 [index.css](src/index.css)。
 
 | 用途 | 浅色 | 深色 |
 | --- | --- | --- |
-| 导航栏 / 桌面标题栏 | `#F1ECE1` | `#1B1C1F` |
-| 项目侧栏 | `#F5F1E8` | `#222427` |
-| 工作面 | `#FAF8F3` | `#27292C` |
-| 卡片与输入区 | `#FFFDF9` | `#2B2D30` |
-| 分隔线 | `#D9D6CE` | `#3A3D42` |
+| 导航栏 / 桌面标题栏 | `#F5F5F5` | `#1B1C1F` |
+| 项目侧栏 | `#F5F5F5` | `#222427` |
+| 工作面 | `#FFFFFF` | `#27292C` |
+| 卡片与输入区 | `#FFFFFF` | `#2B2D30` |
+| 分隔线 | `#E5E5E5` | `#3A3D42` |
 | 正文与 H 主体 | `#2B2D30` | `#FAF8F3` |
 | 钴蓝强调色 | `#1E4FD6` | `#3B6EF5` |
 
