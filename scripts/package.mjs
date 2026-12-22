@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -12,6 +12,15 @@ const platform = process.argv[2]
 if (process.arch !== 'x64' || !['linux', 'win32'].includes(platform) ||
     (platform === 'win32' && process.platform !== 'win32')) throw new Error('Build for win32 on Windows x64 or linux on x64')
 const windows = platform === 'win32'
+const releaseNode = '26.15.1'
+if (windows) {
+  if (Number(process.versions.node.split('.')[0]) < 26) {
+    throw new Error(`Windows packaging requires Node.js >= 26, found ${process.version}`)
+  }
+  if (process.versions.node.localeCompare(releaseNode, 'en', { numeric: true }) < 0) {
+    console.warn(`Bundling local Node.js ${process.version}. Use v${releaseNode} or newer for releases.`)
+  }
+}
 const version = process.env.HITCH_VERSION ?? '0.0.0-dev'
 const work = mkdtempSync(join(tmpdir(), 'Hitch package-'))
 const root = join(work, 'Hitch')
@@ -52,7 +61,7 @@ try {
 
 async function bundle(entry, outDir) {
   await build({
-    entry, outDir, clean: true, format: ['esm'], target: 'node22', removeNodeProtocol: false,
+    entry, outDir, clean: true, format: ['esm'], target: 'node26', removeNodeProtocol: false,
     // The TUI imports Ink lazily, including optional React developer tools.
     splitting: 'bin' in entry, noExternal: [/^(?!react-devtools-core)/], external: ['react-devtools-core'],
     banner: { js: "import { createRequire as makeRequire } from 'node:module'; const require = makeRequire(import.meta.url); const __dirname = import.meta.dirname;" },
@@ -65,16 +74,24 @@ async function packageWindows() {
   const versionProperty = '-p:Version=' + version.replace(/^v/, '')
   await bundle({ 'ssh-bridge': 'apps/cli/src/ssh-bridge.ts', update: 'apps/cli/src/desktop-update.ts' }, desktop)
   copyFileSync(join(server, 'version.json'), join(desktop, 'version.json'))
-  execFileSync('dotnet', ['publish', 'apps/desktop/Hitch.csproj', '-c', 'Release', '-o', desktop, versionProperty], publish)
-  execFileSync('dotnet', ['publish', 'apps/installer/HitchSetup.csproj', '-c', 'Release', '-o', root, versionProperty,
-    '-p:HitchUninstallerOnly=true'], publish)
+  // Wait for both publishers on failure too, before removing their working directory.
+  const errors = await Promise.all([
+    ['publish', 'apps/desktop/Hitch.csproj', '-c', 'Release', '-o', desktop, versionProperty],
+    ['publish', 'apps/installer/HitchSetup.csproj', '-c', 'Release', '-o', root, versionProperty, '-p:HitchUninstallerOnly=true'],
+  ].map(args => new Promise(resolve => {
+    const child = execFile('dotnet', args, publish, resolve)
+    child.stdout.pipe(process.stdout)
+    child.stderr.pipe(process.stderr)
+  })))
+  const failure = errors.find(Boolean)
+  if (failure) throw failure
   mkdirSync('dist/Hitch', { recursive: true })
   copyFileSync(join(root, 'Uninstall.exe'), 'dist/Hitch/Uninstall.exe')
   for (const name of ['Server', 'CLI', 'Desktop']) {
     const component = name.toLowerCase()
     const payload = join(work, component + '.zip')
     const dirs = component === 'server' ? ['server'] : ['server', component]
-    execFileSync('tar', ['-a', '-cf', payload, '-C', root, ...dirs, 'Uninstall.exe'], options)
+    execFileSync('tar', ['-a', '-cf', payload, '--options', 'zip:compression-level=1', '-C', root, ...dirs, 'Uninstall.exe'], options)
     const out = join(work, component)
     execFileSync('dotnet', ['publish', 'apps/installer/HitchSetup.csproj', '-c', 'Release', '-o', out, versionProperty,
       '-p:PayloadPath=' + payload, '-p:HitchComponent=' + component], publish)
@@ -88,14 +105,14 @@ async function packageWindows() {
 }
 
 function linuxRuntime() {
-  // Node 24 also runs on minimal Linux installations without libatomic.
-  const name = 'node-v24.24.0-linux-x64'
-  const archive = join(work, name + '.tar.gz')
-  execFileSync('curl', ['-fsSL', '--retry', '2', '-o', archive, 'https://nodejs.org/dist/v24.24.0/' + name + '.tar.gz'], publish)
+  const name = `node-v${releaseNode}-linux-x64`
+  const archive = join(work, name + '.tar.xz')
+  execFileSync('curl', ['-fsSL', '--retry', '2', '-o', archive, `https://nodejs.org/dist/v${releaseNode}/${name}.tar.xz`], publish)
   assert.equal(createHash('sha256').update(readFileSync(archive)).digest('hex'),
-    'dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937', 'Unexpected Linux Node.js checksum')
-  execFileSync('tar', ['-xzf', archive, '-C', server, '--strip-components', '2', name + '/bin/node'], options)
-  execFileSync('tar', ['-xzf', archive, '-C', server, '--strip-components', '1', name + '/LICENSE'], options)
+    '382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae', 'Unexpected Linux Node.js checksum')
+  execFileSync('tar', ['-xJf', archive, '-C', work, name + '/bin/node', name + '/LICENSE'], options)
+  copyFileSync(join(work, name, 'bin/node'), node)
+  copyFileSync(join(work, name, 'LICENSE'), join(server, 'LICENSE'))
 }
 
 function packageLinux() {

@@ -57,6 +57,26 @@ link_command() {
   fi
 }
 
+check_node() {
+  "$1" -e '
+    if (Number(process.versions.node.split(".")[0]) < 26) {
+      console.error("Hitch requires Node.js >= 26, found " + process.versions.node)
+      process.exit(1)
+    }
+    const { DatabaseSync } = require("node:sqlite")
+    new DatabaseSync(":memory:").close()
+  ' 9>&- 2>"$stage/node-error" || {
+    status=$?
+    cat "$stage/node-error" >&2
+    if grep -qF 'libatomic.so.1' "$stage/node-error"; then
+      echo "Install the missing library (Debian/Ubuntu: libatomic1, Rocky/RHEL: libatomic)." >&2
+    elif [ "$1" = "$root/server/node" ]; then
+      echo "Run hitch-server stop and upgrade the Server package before installing the CLI." >&2
+    fi
+    exit "$status"
+  }
+}
+
 if [ -d "$payload/cli" ]; then
   cp -R "$payload/cli" "$stage/cli"
   chmod 700 "$stage/cli/hitch"
@@ -69,6 +89,7 @@ if [ -d "$root/server" ]; then
 fi
 action=ensure
 if [ -d "$stage/cli" ] && [ -d "$root/server" ]; then
+  check_node "$root/server/node"
   if [ ! -s "$web/index.html" ]; then
     if [ ! -s "$payload/server/apps/web/dist/index.html" ]; then
       echo "Missing Web entry in installation package" >&2
@@ -84,6 +105,7 @@ if [ -d "$stage/cli" ] && [ -d "$root/server" ]; then
 else
   cp -R "$payload/server" "$stage/server"
   chmod 700 "$stage/server/node" "$stage/server/hitch-server"
+  check_node "$stage/server/node"
   if [ ! -d "$stage/cli" ]; then
     if [ ! -s "$stage/server/apps/web/dist/index.html" ] || [ ! -s "$stage/server/packages/daemon/dist/cli.js" ]; then
       echo "Missing Web or daemon entry in installation package" >&2

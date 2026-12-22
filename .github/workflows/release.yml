@@ -18,34 +18,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: 24
+          node-version: '26.15.1'
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
 
-      - name: Enable pnpm
+      - name: Check toolchain
         shell: bash
-        run: corepack enable
+        run: |
+          test "$(node -v)" = v26.15.1
+          test "pnpm@$(pnpm -v)" = "$(node -p 'require("./package.json").packageManager')"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Verify workspace
-        run: pnpm typecheck && pnpm --workspace-concurrency=1 -r --if-present test -- --maxWorkers=1 --testTimeout=15000
+        run: pnpm typecheck && pnpm --workspace-concurrency=2 -r --if-present test --maxWorkers=1 --testTimeout=15000
 
       - name: Build Linux packages
         env:
           HITCH_VERSION: ${{ env.PACKAGE_VERSION }}
           HITCH_COMMIT: ${{ github.sha }}
-        run: pnpm package:linux
+        run: pnpm --filter @hitch/daemon --filter @hitch/web build && node scripts/package.mjs linux
 
       - name: Test Linux installer
         run: sh apps/installer/test-linux.sh
 
       - name: Upload Linux assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: hitch-linux-${{ env.PACKAGE_VERSION }}
           path: |
@@ -58,28 +65,41 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: 24
+          node-version: '26.15.1'
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
 
-      - name: Enable pnpm
-        shell: pwsh
-        run: corepack enable
+      - name: Check toolchain
+        shell: bash
+        run: |
+          test "$(node -v)" = v26.15.1
+          test "pnpm@$(pnpm -v)" = "$(node -p 'require("./package.json").packageManager')"
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/Hitch.csproj', 'apps/installer/HitchSetup.csproj') }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Verify workspace
-        run: pnpm typecheck && pnpm --workspace-concurrency=1 -r --if-present test -- --maxWorkers=1 --testTimeout=30000
+        run: pnpm typecheck && pnpm --workspace-concurrency=2 -r --if-present test --maxWorkers=1 --testTimeout=30000
 
       - name: Build Windows packages
         env:
           HITCH_VERSION: ${{ env.PACKAGE_VERSION }}
           HITCH_COMMIT: ${{ github.sha }}
-        run: pnpm package:win
+        run: pnpm --filter @hitch/daemon --filter @hitch/web build && node scripts/package.mjs win32
 
       - name: Test Windows installer
         run: |
@@ -93,7 +113,7 @@ jobs:
           node apps/installer/test.mjs --desktop-setup dist/Hitch-Desktop-Setup-win-x64.exe --timeout
 
       - name: Upload Windows assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: hitch-windows-${{ env.PACKAGE_VERSION }}
           path: |
@@ -111,10 +131,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: hitch-*-${{ github.ref_name }}
           merge-multiple: true

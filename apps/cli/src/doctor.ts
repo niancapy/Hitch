@@ -40,7 +40,7 @@ function executable(command: string) {
 export async function doctor(root: string, client: Client, installed?: { mode: string; port: number; explicitMode: boolean }) {
   const checks: Check[] = []
   const env = process.env
-  checks.push({ name: 'Node.js', status: Number(process.versions.node.split('.')[0]) >= 22 ? 'pass' : 'fail', detail: process.versions.node + ' (requires >= 22)' })
+  checks.push({ name: 'Node.js', status: Number(process.versions.node.split('.')[0]) >= 26 ? 'pass' : 'fail', detail: process.versions.node + ' (requires >= 26)' })
   const vault = env.HITCH_SERVER_DIR ? installedVaultDir() : resolve(root, env.HITCH_VAULT_DIR ?? 'vault')
   const web = resolve(root, env.HITCH_WEB_DIST_DIR ?? 'apps/web/dist')
   for (const file of [...required, 'index.html']) {

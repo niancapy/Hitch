@@ -36,6 +36,48 @@ web="$root/server/apps/web/dist"
 mv "$web" "$work/original-web"
 mkdir "$web"
 echo 'keep' > "$web/custom"
+
+# A broken incoming runtime must fail before checking or replacing the running service.
+mv "$work/server/server/node" "$work/incoming-node"
+cat > "$work/server/server/node" <<'EOF'
+#!/bin/sh
+echo 'node: error while loading shared libraries: libatomic.so.1: missing' >&2
+exit 127
+EOF
+status=0
+run sh "$work/server/install.sh" --dir "$root" 2>"$work/loader-error" || status=$?
+mv "$work/incoming-node" "$work/server/server/node"
+test "$status" = 127
+grep -q 'error while loading shared libraries: libatomic.so.1: missing' "$work/loader-error"
+grep -q 'Debian/Ubuntu.*libatomic1' "$work/loader-error"
+grep -q 'Rocky/RHEL.*libatomic' "$work/loader-error"
+cmp "$work/original.pid" "$data/runtime/daemon.pid"
+cmp "$work/previous.js" "$root/server/service.js"
+
+# The CLI must probe the installed Node before repairing Web or installing its own files.
+if run env NODE_OPTIONS=--no-experimental-sqlite sh "$work/cli/install.sh" --dir "$root" 2>"$work/no-sqlite"; then exit 1; fi
+grep -q 'No such built-in module: node:sqlite' "$work/no-sqlite"
+test ! -e "$web/index.html"
+test ! -e "$root/cli"
+cmp "$work/original.pid" "$data/runtime/daemon.pid"
+
+mv "$root/server/node" "$root/server/real-node"
+cat > "$root/server/node" <<'EOF'
+#!/bin/sh
+exec "$(dirname "$0")/real-node" -e "Object.defineProperty(process.versions, 'node', {value: '24.24.0'}); $2"
+EOF
+chmod +x "$root/server/node"
+status=0
+run sh "$work/cli/install.sh" --dir "$root" 2>"$work/old-node" || status=$?
+mv "$root/server/real-node" "$root/server/node"
+test "$status" != 0
+grep -q 'Node.js >= 26.*24.24.0' "$work/old-node"
+grep -q 'hitch-server stop.*Server package' "$work/old-node"
+test ! -e "$web/index.html"
+test ! -e "$root/cli"
+cmp "$work/original.pid" "$data/runtime/daemon.pid"
+cmp "$work/previous.js" "$root/server/service.js"
+
 run sh "$work/cli/install.sh" --dir "$root"
 cmp "$work/original.pid" "$data/runtime/daemon.pid"
 cmp "$work/cli/server/apps/web/dist/index.html" "$web/index.html"

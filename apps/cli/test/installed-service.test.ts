@@ -179,7 +179,7 @@ it('runs the staged service helper against the target installation and stops it 
   const stage = join(root, 'staging')
   const { build } = createRequire(import.meta.url)('tsup')
   await build({ entry: { service: join(import.meta.dirname, '../src/service-bin.ts') }, outDir: stage,
-    format: ['esm'], target: 'node22', removeNodeProtocol: false, splitting: false, noExternal: [/.*/], silent: true })
+    format: ['esm'], target: 'node26', removeNodeProtocol: false, splitting: false, noExternal: [/.*/], silent: true })
   writeFileSync(join(stage, 'package.json'), '{"type":"module"}')
   const invoke = async (action: string, ...args: string[]) => {
     const { stdout } = await promisify(execFile)(process.execPath, [join(stage, 'service.js'), action, '--json', ...args],

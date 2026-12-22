@@ -21,7 +21,7 @@ Hitch runs a personal main agent and coordinates coding agents through playbooks
 Choose any one package. Both client installers include the server and Node.js. They install and start the server on first use. Clients share one process, database and vault. The server continues running after the desktop closes.
 
 - **Windows** Run the installer. The default location is `%LOCALAPPDATA%\Programs\Hitch`. Open the desktop from Start after installing it. It requires Microsoft Edge WebView2 Runtime. After installing the CLI, run `hitch tasks` in a new terminal. All three packages provide `hitch-server`. Use `--silent` for unattended setup. With `--dir <path>`, launch `desktop\Hitch.exe`, `bin\hitch.cmd` or `bin\hitch-server.cmd` directly from that directory.
-- **Linux** Extract the chosen archive into its own empty directory, then run `sh install.sh` there. The script uses `flock` and installs to `~/.local/lib/hitch` with commands in `~/.local/bin`. If the shell cannot find the commands, run `export PATH="$HOME/.local/bin:$PATH"`. With `sh install.sh --dir <path>`, commands live in the specified directory's `bin/` folder.
+- **Linux** The bundled Node.js 26 runtime requires `libatomic.so.1`. Install `libatomic1` on Debian/Ubuntu or `libatomic` on Rocky/RHEL. Extract the chosen archive into its own empty directory, then run `sh install.sh` there. The script uses `flock` and installs to `~/.local/lib/hitch` with commands in `~/.local/bin`. If the shell cannot find the commands, run `export PATH="$HOME/.local/bin:$PATH"`. With `sh install.sh --dir <path>`, commands live in the specified directory's `bin/` folder.
 
 Use `hitch-server status` to check the service, `hitch-server stop` to stop it, and `hitch-server ensure` to start or reuse it. Opening the local desktop or running a local task command also starts it on demand. Open `http://127.0.0.1:7421` in a browser. Production mode (`HITCH_MODE=prod`) uses 7420. Set `HITCH_PORT` to choose another port.
 
@@ -33,7 +33,7 @@ Installed components keep the database and logs in `runtime/` and personal asset
 
 Installed servers use `runtime/workspace/` for chats opened without a project. Local `hitch run` and `hitch play` default to the caller's current directory. Use `--cwd` to select the absolute project path for Git worktree tasks.
 
-**Upgrading the workbench.** Let tasks finish and use the same directory and data settings. Every Windows package updates the shared Server, Node.js and Web UI. Desktop and CLI packages also update their respective clients. Setup closes local Hitch windows for that installation and restarts its idle service when needed. Run the same version again to repair files. Release installers block downgrades of the shared service. On Linux, run `hitch-server stop` and install the new Server package on the server host. For SSH connections, upgrade the remote server.
+**Upgrading the workbench.** Let tasks finish and use the same directory and data settings. Every Windows package updates the shared Server, Node.js and Web UI. Desktop and CLI packages also update their respective clients. Setup closes local Hitch windows for that installation and restarts its idle service when needed. Run the same version again to repair files. Release installers block downgrades of the shared service. On Linux, run `hitch-server stop` and install the new Server package on the server host. The CLI reuses the installed Server runtime. If it is older than Node.js 26, upgrade Server first. For SSH connections, upgrade the remote server.
 
 **Uninstalling on Windows.** Open Installed apps or Programs and Features and select Hitch Desktop, Hitch CLI or Hitch Server. The default directory gets these entries even with `--silent --dir`. A new custom directory is portable. In any installation directory, open `Uninstall.exe` to choose a component or run `.\Uninstall.exe --uninstall desktop --silent` (also accepts `cli` or `server`). The shared service stays until you remove the last component. Your database, personal vault and other user data are preserved.
 
@@ -73,7 +73,7 @@ Use `--auto-review` with `bot add`, or `--bot BOT_ID` with `board add`. Use `hit
 
 ## Run from source
 
-Use Node.js 22+ with `node:sqlite` support, pnpm and Git. Run from the repository root in a POSIX shell. The shell function below invokes the CLI built from this checkout.
+Use Node.js 26+ with `node:sqlite` support, pnpm 12.30.1 and Git. Run from the repository root in a POSIX shell. The shell function below invokes the CLI built from this checkout.
 
 ```sh
 pnpm install && pnpm build && pnpm verify
@@ -86,7 +86,7 @@ Open `http://127.0.0.1:7421`, or run `hitch` in an interactive terminal for the 
 
 For production, stop the dev daemon with `hitch daemon stop`, export `HITCH_MODE=prod` and start it again. Open `http://127.0.0.1:7420`. The daemon serves `apps/web/dist` and the API on the same port. If you configure `HITCH_AUTH_TOKEN`, supply the matching bearer token in Web connection settings and to clients. Export settings in the process environment before launch. [Configuration template](./.env.example)
 
-On Windows x64 with the .NET 10 SDK, run `pnpm package:win` (or `pnpm desktop:build`) to build all three installers. Run `pnpm desktop` to start the desktop. Run `pnpm package:linux` to build the Linux archives. That build downloads the Linux Node.js runtime with curl and verifies its checksum. Outputs are in `dist/`.
+On Windows x64 with the .NET 10 SDK, run `pnpm package:win` (or `pnpm desktop:build`) to build all three installers. Run `pnpm desktop` to start the desktop. Run `pnpm package:linux` to build the Linux archives. Windows packages bundle the build host’s Node.js. CI uses 26.15.1. Linux packaging downloads Node.js 26.15.1 with curl, verifies its SHA-256 checksum and extracts it with xz-capable tar. Outputs are in `dist/`.
 
 ## Terminal chat
 

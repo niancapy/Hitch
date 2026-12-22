@@ -21,7 +21,7 @@ Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Dae
 任选一个包即可开始。客户端安装包内置服务和 Node.js。首次安装会自动安装并启动服务。多个客户端共享这一进程、任务数据库和配置。关闭窗口后，服务继续运行。
 
 - **Windows** 双击安装包，默认安装到 `%LOCALAPPDATA%\Programs\Hitch`。安装桌面端后从开始菜单打开 Hitch，需要 Microsoft Edge WebView2 Runtime。安装 CLI 后新开终端运行 `hitch tasks`。三个包都提供 `hitch-server`。静默安装可加 `--silent`。用 `--dir <目录>` 指定位置时，直接运行该目录下的 `desktop\Hitch.exe`、`bin\hitch.cmd` 或 `bin\hitch-server.cmd`。
-- **Linux** 将所选包解压到独立空目录，进入该目录执行 `sh install.sh`。安装脚本使用 `flock`，默认安装到 `~/.local/lib/hitch`，命令位于 `~/.local/bin`。若终端找不到命令，运行 `export PATH="$HOME/.local/bin:$PATH"`。使用 `sh install.sh --dir <目录>` 时命令位于该目录下的 `bin/`。
+- **Linux** 内置的 Node.js 26 需要 `libatomic.so.1`，Debian/Ubuntu 请安装 `libatomic1`，Rocky/RHEL 请安装 `libatomic`。将所选包解压到独立空目录，进入该目录执行 `sh install.sh`。安装脚本使用 `flock`，默认安装到 `~/.local/lib/hitch`，命令位于 `~/.local/bin`。若终端找不到命令，运行 `export PATH="$HOME/.local/bin:$PATH"`。使用 `sh install.sh --dir <目录>` 时命令位于该目录下的 `bin/`。
 
 用 `hitch-server status` 查看服务，`hitch-server stop` 停止，`hitch-server ensure` 启动或复用。打开本机工作台或执行本机任务命令也会按需启动服务。浏览器可访问 `http://127.0.0.1:7421`。生产模式 `HITCH_MODE=prod` 使用 7420，`HITCH_PORT` 可指定其他端口。
 
@@ -33,7 +33,7 @@ Hitch 用主 Agent 处理日常事务，用 Playbook 编排编码与评审。Dae
 
 安装版普通对话留空项目目录时使用 `runtime/workspace/`。执行本机 `hitch run` 或 `hitch play` 时默认使用当前目录。需要 Git 工作树的任务可通过 `--cwd` 指定项目绝对路径。
 
-**升级工作台**时，先等任务结束，沿用原安装目录和数据设置。三个 Windows 包都会更新共享服务、Node.js 和 Web 界面。桌面端和 CLI 包还会更新对应客户端。安装器会关闭该目录的桌面窗口，按需重启已空闲的服务。同版本可重新安装修复文件，正式版会阻止共享服务降级。Linux 请在服务所在机器上运行 `hitch-server stop` 后安装新版服务端。通过 SSH 连接时，在远端升级服务。
+**升级工作台**时，先等任务结束，沿用原安装目录和数据设置。三个 Windows 包都会更新共享服务、Node.js 和 Web 界面。桌面端和 CLI 包还会更新对应客户端。安装器会关闭该目录的桌面窗口，按需重启已空闲的服务。同版本可重新安装修复文件，正式版会阻止共享服务降级。Linux 请在服务所在机器上运行 `hitch-server stop` 后安装新版服务端。CLI 会复用已安装服务端的 Node.js，低于 26 时须先升级服务端。通过 SSH 连接时，在远端升级服务。
 
 **Windows 卸载**可在「已安装的应用」或「程序和功能」选择 Hitch Desktop、Hitch CLI 或 Hitch Server。显式使用 `--silent --dir` 指向默认目录仍会登记，新建的自定义目录采用便携模式。在任一安装目录双击 `Uninstall.exe` 可选择组件，也可运行 `.\Uninstall.exe --uninstall desktop --silent` 静默卸载，组件名也可填 `cli` 或 `server`。卸载最后一个组件时才会移除共享服务。数据库、个人资产和其他用户数据始终保留。
 
@@ -73,7 +73,7 @@ hitch --ssh user@host board
 
 ## 从源码启动
 
-准备支持 `node:sqlite` 的 Node.js 22+、pnpm 和 Git。在仓库根目录打开 POSIX shell。下面的 `hitch` 函数调用当前仓库构建出的 CLI。
+准备支持 `node:sqlite` 的 Node.js 26+、pnpm 12.30.1 和 Git。在仓库根目录打开 POSIX shell。下面的 `hitch` 函数调用当前仓库构建出的 CLI。
 
 ```sh
 pnpm install && pnpm build && pnpm verify
@@ -86,7 +86,7 @@ hitch daemon start
 
 使用生产模式时，先运行 `hitch daemon stop` 停止开发实例，执行 `export HITCH_MODE=prod` 后重新启动，再打开 `http://127.0.0.1:7420`。Daemon 在同一端口托管 `apps/web/dist` 与 API。启用 `HITCH_AUTH_TOKEN` 时，在 Web 连接设置和客户端填写相同的 Bearer Token。各进程启动前按需导出环境变量。[配置模板](./.env.example)
 
-在装有 .NET 10 SDK 的 Windows x64 上运行 `pnpm package:win`（或 `pnpm desktop:build`）生成三个安装包，运行 `pnpm desktop` 启动桌面端。运行 `pnpm package:linux` 生成两种 Linux 安装包，构建时用 curl 下载并校验 Linux Node.js。产物均在 `dist/`。
+在装有 .NET 10 SDK 的 Windows x64 上运行 `pnpm package:win`（或 `pnpm desktop:build`）生成三个安装包，运行 `pnpm desktop` 启动桌面端。运行 `pnpm package:linux` 生成两种 Linux 安装包。Windows 包使用构建机上的 Node.js，CI 固定为 26.15.1。Linux 打包时用 curl 下载 Node.js 26.15.1，校验 SHA-256 后用支持 xz 的 tar 解包。产物均在 `dist/`。
 
 ## 终端对话
 

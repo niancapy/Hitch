@@ -27,6 +27,8 @@
 
 ## 高危改动区
 
+- 源码和安装版要求 Node.js 26+，CI 和 Linux 内置运行时固定为 26.15.1。Windows 使用宿主 Node.js，低于 26 时打包失败，26 系列低于发布补丁时提示。Linux 包在解压运行时前核验 SHA-256。[安装脚本](../../scripts/install-linux.sh) 在检查升级、替换目录或修复 Web 前用目标 Node.js 验证版本和 `node:sqlite`。CLI 复用已有服务，版本过旧时提示先停服升级 Server，缺少 `libatomic.so.1` 时保留加载错误并提示安装依赖。
+- [Windows 打包](../../scripts/package.mjs) 并行发布不同项目中的 Desktop 和卸载器，等待两者退出后再归档或清理。三个 Setup 共用安装器项目的 `obj/` 和 `bin/`，逐个压缩载荷并串行发布。
 - [入口规则](../../AGENTS.md)、[Claude 入口](../../CLAUDE.md)、`scripts/promote.sh`、`scripts/rollback.sh` 与 `packages/seed/**` 受保护。仅当前 Ticket 明确点名才可改动，Seed 的外部施工例外仅限 [Phase 0](../../ROADMAP.md)。
 - [桌面壳](../../apps/desktop/Program.cs) 仅允许本机同源页面调用消息桥。选目录发送裸字符串 `pickFolder`，返回路径字符串。主题发送 JSON 对象，`type` 为 `hitch:theme`，`theme` 为 `light` 或 `dark`。
 - SSH 禁用消息桥，导航和资源请求限定隧道同源。仅在预期顶层源间迁移上个隧道的 Token 和根 Studio 草稿，禁止带入本机凭证或重放。[desktop-ssh.test.ts](../../apps/web/test/desktop-ssh.test.ts) 直接提取 C# 原始字符串 `RemoteStartup`、`CaptureRemote`、`RestoreRemote` 执行，修改声明或脚本须联测。

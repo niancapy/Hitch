@@ -620,9 +620,14 @@ it('reports local doctor checks and distinguishes optional warnings from require
   expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[pass] web/index.html:'))
   const original = Object.getOwnPropertyDescriptor(process.versions, 'node')!
   try {
-    Object.defineProperty(process.versions, 'node', { ...original, value: '21.7.0' })
-    expect(await run(offline, root)).toBe(1)
-    expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[fail] Node.js: 21.7.0'))
+    for (const version of ['21.7.0', '24.24.0', '25.9.0']) {
+      Object.defineProperty(process.versions, 'node', { ...original, value: version })
+      expect(await run(offline, root)).toBe(1)
+      expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining(`[fail] Node.js: ${version} (requires >= 26)`))
+    }
+    Object.defineProperty(process.versions, 'node', { ...original, value: '26.0.0' })
+    expect(await run(offline, root)).toBe(0)
+    expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('[pass] Node.js: 26.0.0 (requires >= 26)'))
   } finally { Object.defineProperty(process.versions, 'node', original) }
   writeFileSync(join(root, 'fixtures/mcps.yaml'), ' ')
   expect(await run(offline, root)).toBe(1)
