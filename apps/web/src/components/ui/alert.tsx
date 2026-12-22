@@ -4,7 +4,7 @@ const style = cva('rounded-md border px-3 py-2 break-words [&_button]:underline'
   variants: {
     variant: {
       default: 'border-border bg-card text-card-foreground',
-      warning: 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300',
+      warning: 'border-warning/30 bg-warning/10 text-foreground',
       destructive: 'border-destructive/25 bg-destructive/5 text-destructive',
     },
   },

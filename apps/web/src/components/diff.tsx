@@ -4,8 +4,8 @@ import { diffLines } from '../lib/format'
 import { Button } from './ui/button'
 
 const colors: Record<string, string> = {
-  add: 'bg-done/10 text-emerald-950 dark:bg-done/15 dark:text-emerald-100',
-  del: 'bg-destructive/10 text-red-950 dark:bg-destructive/15 dark:text-red-100',
+  add: 'bg-done/10 text-foreground dark:bg-done/15',
+  del: 'bg-destructive/10 text-foreground dark:bg-destructive/15',
   hunk: 'bg-running/10 text-running',
   file: 'bg-muted font-semibold',
   context: 'bg-background text-foreground',
