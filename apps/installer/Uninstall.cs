@@ -33,38 +33,67 @@ internal sealed partial class Installer
     {
         const string script = """
             $ErrorActionPreference = 'Stop'
+            trap {
+                [IO.File]::WriteAllText($env:HITCH_CLEAN_LOG, "$($_.Exception.Message) $($_.ScriptStackTrace)")
+                exit 1
+            }
             $file = $env:HITCH_CLEAN_FILE
             $owner = [int]$env:HITCH_CLEAN_PID
-            if ($owner -le 0 -or ![IO.Path]::IsPathRooted($file)) { exit 1 }
+            if ($owner -le 0 -or ![IO.Path]::IsPathRooted($file)) { throw 'Invalid cleanup target' }
             $dir = [IO.Path]::GetDirectoryName($file)
             $leaf = [IO.Path]::GetFileName($file)
-            if ($leaf -ne 'Uninstall.exe' -and ($leaf -ne 'node.old' -or [IO.Path]::GetFileName($dir) -notmatch '^\.install-[a-f0-9]{32}$')) { exit 1 }
-            $parent = Get-Process -Id $owner -ErrorAction SilentlyContinue
-            if ($parent -and ($parent.StartTime.ToFileTimeUtc() -ne [long]$env:HITCH_CLEAN_START -or !$parent.WaitForExit(60000))) { exit 1 }
-            if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
-            $lock = [IO.FileStream]::new((Join-Path $dir '.hitch-install.lock'), [IO.FileMode]::CreateNew,
-                [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
-            try {
-                if (Test-Path -LiteralPath (Join-Path $dir '.hitch-installed.json')) { exit 1 }
-                if ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
-                if ((Get-FileHash -LiteralPath $file).Hash -ne $env:HITCH_CLEAN_HASH) { exit 1 }
-                for ($i = 0; $i -lt 120; $i++) {
-                    try { Remove-Item -LiteralPath $file -Force; break }
-                    catch { if ($i -eq 119) { throw }; Start-Sleep -Milliseconds 250 }
+            if ($leaf -ne 'Uninstall.exe' -and ($leaf -ne 'node.old' -or [IO.Path]::GetFileName($dir) -notmatch '^\.install-[a-f0-9]{32}$')) {
+                throw 'Unexpected cleanup filename'
+            }
+            try { $parent = [Diagnostics.Process]::GetProcessById($owner) }
+            catch [ArgumentException] { $parent = $null }
+            if ($parent -and !$parent.HasExited) {
+                try {
+                    if ($parent.StartTime.ToFileTimeUtc() -ne [long]$env:HITCH_CLEAN_START) { throw 'Owner PID reused' }
+                    if (!$parent.WaitForExit(60000)) { throw 'Owner did not exit' }
+                } catch [InvalidOperationException] { if (!$parent.HasExited) { throw } }
+            }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $deleted = $false
+            while ($true) {
+                try {
+                    if ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked directory' }
+                    if (!$deleted) {
+                        $lock = [IO.FileStream]::new([IO.Path]::Combine($dir, '.hitch-install.lock'), [IO.FileMode]::CreateNew,
+                            [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+                        try {
+                            if ([IO.File]::Exists([IO.Path]::Combine($dir, '.hitch-installed.json'))) { return }
+                            if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked file' }
+                            $sha = [Security.Cryptography.SHA256]::Create()
+                            $stream = [IO.File]::OpenRead($file)
+                            try { $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+                            finally { $stream.Dispose(); $sha.Dispose() }
+                            if ($hash -ne $env:HITCH_CLEAN_HASH) { throw 'Cleanup file changed' }
+                            [IO.File]::Delete($file)
+                            $deleted = $true
+                        } finally { $lock.Dispose() }
+                    }
+                    if ([IO.Directory]::GetFileSystemEntries($dir).Length -eq 0) { [IO.Directory]::Delete($dir) }
+                    return
+                } catch [IO.IOException], [UnauthorizedAccessException] {
+                    if ($timer.Elapsed.TotalSeconds -ge 30) { throw }
+                    [Threading.Thread]::Sleep(150)
                 }
-            } finally { $lock.Dispose() }
-            if ([IO.Directory]::GetFileSystemEntries($dir).Length -eq 0) { [IO.Directory]::Delete($dir) }
+            }
             """;
+        PreventPipeInheritance();
         using var current = Process.GetCurrentProcess();
         var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
         {
             WorkingDirectory = Environment.SystemDirectory, UseShellExecute = false, CreateNoWindow = true,
-            ArgumentList = { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) }
+            ArgumentList = { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) }
         };
         start.Environment["HITCH_CLEAN_PID"] = current.Id.ToString();
         start.Environment["HITCH_CLEAN_START"] = current.StartTime.ToFileTimeUtc().ToString();
         start.Environment["HITCH_CLEAN_FILE"] = file;
         start.Environment["HITCH_CLEAN_HASH"] = Hash(file);
+        start.Environment["HITCH_CLEAN_LOG"] = Path.Combine(Path.GetTempPath(), $"Hitch-cleanup-{Guid.NewGuid():N}.log");
         using var cleanup = Process.Start(start) ?? throw new IOException("无法启动卸载清理程序。");
     }
 }

@@ -186,10 +186,9 @@ internal sealed partial class Installer
         return $"本地服务运行正常，端口 {endpoint}。";
     }
 
-    private (int Code, string Output, string Error) RunService(string helper, string action, string workingDirectory,
-        params string[] conditions)
+    private static void PreventPipeInheritance()
     {
-        // Process.Start redirects stdio but can still pass the caller's original pipes to the detached daemon.
+        // Detached processes must not keep the caller's original pipes open after Setup exits.
         const uint HandleFlagInherit = 1;
         foreach (var stream in new[] { -10, -11, -12 })
         {
@@ -197,6 +196,12 @@ internal sealed partial class Installer
             if (handle != 0 && handle != -1 && !SetHandleInformation(handle, HandleFlagInherit, 0))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
         }
+    }
+
+    private (int Code, string Output, string Error) RunService(string helper, string action, string workingDirectory,
+        params string[] conditions)
+    {
+        PreventPipeInheritance();
         var start = new ProcessStartInfo(Path.Combine(helper, "node.exe")) {
             WorkingDirectory = workingDirectory, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardError = true, RedirectStandardOutput = true,

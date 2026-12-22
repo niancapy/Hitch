@@ -120,7 +120,9 @@ async function checkDesktop(setup, shortWork) {
       '<script data-src="/assets/index-personal.js"></script>',
     ].join('\n'))
     writeFileSync(join(dist, 'assets', bundle), 'old js')
-    writeFileSync(join(dir, 'server/version.json'), '{"version":"0.3.4"}')
+    // The dry-run package is itself a prerelease below 0.3.4.
+    const previous = info.current === 'v0.0.0-ci' ? '0.0.0-0' : '0.3.4'
+    writeFileSync(join(dir, 'server/version.json'), JSON.stringify({ version: previous }))
     writeFileSync(join(dir, 'desktop/version.json'), '{"version":"v999.0.0"}')
     assert.equal(checkDesktopVersion().available, true, 'current Desktop must repair an older Server')
     writeFileSync(join(dir, 'desktop/Hitch.exe'), 'old desktop')
@@ -166,8 +168,11 @@ async function checkDesktop(setup, shortWork) {
       assert.equal(readFileSync(join(dir, 'server/version.json'), 'utf8'), version)
     }
     assert.equal(readFileSync(join(dir, 'cli/version.json'), 'utf8'), version)
-    for (const component of ['cli', 'server', 'desktop'])
+    for (const component of ['cli', 'server'])
       await run(join(dir, 'Uninstall.exe'), ['--uninstall', component, '--silent'], isolated)
+    await run(join(shortDir, 'Uninstall.exe'), ['--uninstall', 'desktop', '--silent'], {
+      ...isolated, env: { ...isolated.env, PSExecutionPolicyPreference: 'Restricted' },
+    })
     await waitForDeletion(join(dir, 'Uninstall.exe'))
     assert.equal(existsSync(node), false)
     assert.equal(readFileSync(sentinel, 'utf8'), 'keep')
@@ -197,9 +202,15 @@ function publish(component) {
 }
 
 async function waitForDeletion(path) {
-  for (let i = 0; i < 150 && existsSync(path); i++) await delay(100)
-  if (existsSync(path)) assert.fail('Self-cleanup left ' + (statSync(path).isDirectory()
-    ? JSON.stringify(readdirSync(path, { recursive: true })) : path))
+  const start = Date.now()
+  while (existsSync(path)) {
+    const log = readdirSync(work).find(file => /^Hitch-cleanup-.*\.log$/.test(file))
+    if (log) assert.fail(readFileSync(join(work, log), 'utf8'))
+    if (Date.now() - start >= 15000) assert.fail('Self-cleanup left ' + (statSync(path).isDirectory()
+      ? JSON.stringify(readdirSync(path, { recursive: true })) : path))
+    await delay(50)
+  }
+  console.log('Self-cleanup removed %s in %d ms', path.slice(work.length + 1), Date.now() - start)
 }
 
 async function stopFixture() {
@@ -537,7 +548,16 @@ try {
     assert.equal(existsSync(join(home, 'bin/hitch.cmd')), false)
     assert.ok(existsSync(shortcut) && existsSync(uninstaller) && existsSync(join(home, 'desktop/Hitch.exe')))
     assert.equal(command(home, 'hitch-server', 'status').localPid, Number(readFileSync(calls + '.pid')))
-    await remove('Desktop')
+    // Windows refuses to delete a directory while another process has it as its cwd.
+    const cwd = process.cwd()
+    try {
+      process.chdir(home)
+      await remove('Desktop')
+      await waitForDeletion(uninstaller)
+      await delay(300)
+    } finally {
+      process.chdir(cwd)
+    }
     await waitForDeletion(home)
     assert.equal(existsSync(shortcut), false)
     assert.equal(existsSync(calls + '.pid'), false)

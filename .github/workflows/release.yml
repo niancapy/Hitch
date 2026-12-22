@@ -1,12 +1,16 @@
 name: Release Hitch clients
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  PACKAGE_VERSION: ${{ github.event_name == 'push' && github.ref_name || 'v0.0.0-ci' }}
 
 jobs:
   linux:
@@ -33,7 +37,7 @@ jobs:
 
       - name: Build Linux packages
         env:
-          HITCH_VERSION: ${{ github.ref_name }}
+          HITCH_VERSION: ${{ env.PACKAGE_VERSION }}
           HITCH_COMMIT: ${{ github.sha }}
         run: pnpm package:linux
 
@@ -43,7 +47,7 @@ jobs:
       - name: Upload Linux assets
         uses: actions/upload-artifact@v4
         with:
-          name: hitch-linux-${{ github.ref_name }}
+          name: hitch-linux-${{ env.PACKAGE_VERSION }}
           path: |
             dist/Hitch-Server-linux-x64.tar.gz
             dist/Hitch-CLI-linux-x64.tar.gz
@@ -73,13 +77,13 @@ jobs:
 
       - name: Build Windows packages
         env:
-          HITCH_VERSION: ${{ github.ref_name }}
+          HITCH_VERSION: ${{ env.PACKAGE_VERSION }}
           HITCH_COMMIT: ${{ github.sha }}
         run: pnpm package:win
 
       - name: Test Windows installer
         run: |
-          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $version = $env:PACKAGE_VERSION -replace '^v', ''
           if ((Get-Item dist/Hitch/Uninstall.exe).Length -gt 25MB) { throw 'Unexpected uninstaller size' }
           foreach ($file in Get-Item dist/Hitch/desktop/Hitch.exe, dist/Hitch/Uninstall.exe, dist/Hitch-*-Setup-win-x64.exe) {
             if (($file.VersionInfo.ProductVersion -split '\+')[0] -ne $version) {
@@ -91,7 +95,7 @@ jobs:
       - name: Upload Windows assets
         uses: actions/upload-artifact@v4
         with:
-          name: hitch-windows-${{ github.ref_name }}
+          name: hitch-windows-${{ env.PACKAGE_VERSION }}
           path: |
             dist/Hitch-Desktop-Setup-win-x64.exe
             dist/Hitch-Server-Setup-win-x64.exe
@@ -100,6 +104,9 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
