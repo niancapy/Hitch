@@ -1,0 +1,56 @@
+{
+  "brand": "Hitch",
+  "handle": "@hitch",
+  "repository": "https://github.com/niancapy/Hitch",
+  "colors": {
+    "primary": {
+      "name": "高级炭灰",
+      "hex": "#2B2D30",
+      "role": "主色 / 文字 / 图标主体 / 暗色背景"
+    },
+    "secondary": {
+      "name": "高级中灰",
+      "hex": "#7A7C80",
+      "role": "次级文字 / 辅助说明 / 柔和背景"
+    },
+    "background": {
+      "name": "象牙白",
+      "hex": "#FAF8F3",
+      "role": "主背景 / 浅色底板"
+    },
+    "surface": {
+      "name": "米白",
+      "hex": "#F1ECE1",
+      "role": "次级面板 / 分栏底色"
+    },
+    "stone": {
+      "name": "浅石灰",
+      "hex": "#D9D6CE",
+      "role": "细线分隔 / 吉祥物兜帽衫主色"
+    },
+    "slate_blue": {
+      "name": "雾霾蓝灰",
+      "hex": "#4A6491",
+      "role": "冷调阴影 / 插画发影与帽衬层次"
+    },
+    "accent": {
+      "name": "高级钴蓝",
+      "hex": "#1E4FD6",
+      "role": "唯一亮色强调色（Logo 斜桥、瞳色、发夹内芯、运行节点）"
+    }
+  },
+  "typography": {
+    "heading": {
+      "font_family": "Plus Jakarta Sans",
+      "role": "英文标题与品牌字标"
+    },
+    "body": {
+      "font_family": "Noto Sans SC",
+      "role": "中英文正文与说明"
+    },
+    "accent": {
+      "font_family": "JetBrains Mono",
+      "role": "代码与等宽技术信息"
+    }
+  }
+}

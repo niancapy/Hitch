@@ -1,4 +1,10 @@
-[English](./README.md) | [简体中文](./README.zh-CN.md)
+<p align="center">
+  <img src="./assets/hitch_github_readme_banner_light_16x9.jpg" alt="Hitch - 多 Agent 协作工具" width="100%" />
+</p>
+
+<p align="center">
+  <a href="./README.md">English</a> · <strong>简体中文</strong>
+</p>
 
 # Hitch
 
@@ -169,4 +175,4 @@ flowchart LR
 - **Reflector 复盘**：向 `POST /api/reflector/run` 提交 `{}`，扫描近期失败、超时和费用信号。用 `GET /api/reflector/reports` 查看报告；若生成 Vault 改进分支，可审阅后再发布。
 - **本地发布**：在干净的 `main` 上执行 `hitch promote <branch>`，为当前提交打 `stable/last-good` 标签，再合并、验证与构建。失败会恢复到标签。`hitch rollback` 会切至 `main`，硬重置到该标签并重新构建；请先保存本地工作。
 
-[系统架构](./ARCHITECTURE.md) · [路线图](./ROADMAP.md) · [工程约定](./AGENTS.md) · [施工单](./docs/tickets/)
+[系统架构](./ARCHITECTURE.md) · [路线图](./ROADMAP.md) · [工程约定](./AGENTS.md) · [施工单](./docs/tickets/) · [品牌视觉规范](./docs/brand/BRAND_GUIDELINES.md)

@@ -1,0 +1,15 @@
+:root {
+  /* Hitch Brand Palette (@hitch) */
+  --hitch-primary: #2B2D30;       /* 高级炭灰 */
+  --hitch-secondary: #7A7C80;     /* 高级中灰 */
+  --hitch-bg: #FAF8F3;            /* 象牙白 */
+  --hitch-surface: #F1ECE1;       /* 米白 */
+  --hitch-stone: #D9D6CE;         /* 浅石灰 */
+  --hitch-slate-blue: #4A6491;    /* 雾霾蓝灰（阴影辅助） */
+  --hitch-accent: #1E4FD6;        /* 高级钴蓝（唯一强调色） */
+
+  /* Typography */
+  --hitch-font-heading: "Plus Jakarta Sans", "Noto Sans SC", sans-serif;
+  --hitch-font-body: "Noto Sans SC", "Plus Jakarta Sans", sans-serif;
+  --hitch-font-mono: "JetBrains Mono", ui-monospace, monospace;
+}

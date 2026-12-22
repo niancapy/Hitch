@@ -1,4 +1,10 @@
-[English](./README.md) | [简体中文](./README.zh-CN.md)
+<p align="center">
+  <img src="./assets/hitch_github_readme_banner_light_16x9.jpg" alt="Hitch - Multi-Agent Workbench" width="100%" />
+</p>
+
+<p align="center">
+  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
 # Hitch
 
@@ -169,4 +175,4 @@ flowchart LR
 - **Reflector.** `POST /api/reflector/run` with `{}` to scan recent run history for failures, timeouts and cost signals. `GET /api/reflector/reports` lists reports. Review proposed vault changes on their branch before promotion.
 - **Local release.** From clean `main`, `hitch promote <branch>` tags `stable/last-good`, merges, verifies and builds. Failure restores the tag. `hitch rollback` checks out `main`, hard-resets it to that tag and rebuilds. Save local work before rollback.
 
-[Architecture](./ARCHITECTURE.md) · [Roadmap](./ROADMAP.md) · [Contributor rules](./AGENTS.md) · [Implementation tickets](./docs/tickets/)
+[Architecture](./ARCHITECTURE.md) · [Roadmap](./ROADMAP.md) · [Contributor rules](./AGENTS.md) · [Implementation tickets](./docs/tickets/) · [Brand guidelines (Chinese)](./docs/brand/BRAND_GUIDELINES.md)
