@@ -1,0 +1,116 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  HitchRpcClient, type BuiltinPiProvidersSnapshot, type ClientOptions, type ConnectionState,
+  type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
+} from "@hitch/protocol";
+
+function socketUrl() {
+  const url = new URL("/ws", location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const token = new URLSearchParams(location.search).get("token");
+  if (token) url.searchParams.set("token", token);
+  return url.href;
+}
+
+export function useGateway(socketFactory?: ClientOptions["socketFactory"]) {
+  const [state, setState] = useState<ConnectionState>("disconnected");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
+  const [requests, setRequests] = useState<PermissionRequest[]>([]);
+  const [snapshot, setSnapshot] = useState<NodeSettingsSnapshot>();
+  const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
+  const [local, setLocal] = useState<{ node_id: string; display_name: string }>();
+  const inboxVersion = useRef(0);
+  const target = useRef("");
+
+  function report(error: Error) {
+    setError(/revision conflict/i.test(error.message) ? "配置版本冲突，请刷新设备设置后重试。" : error.message);
+  }
+
+  const [client] = useState(() => new HitchRpcClient(socketUrl(), {
+    socketFactory,
+    onStateChange: setState,
+    onError: report,
+    onInboxUpdated(pending) {
+      inboxVersion.current++;
+      setRequests(pending);
+    },
+    onPermissionRequested(request) {
+      inboxVersion.current++;
+      setRequests(rows => [...rows.filter(r => r.request_id !== request.request_id), request]);
+    },
+    onThreadEvent(event) {
+      const id = event.thread_id;
+      setEvents(current => ({ ...current, [id]: [...(current[id] ?? []), event] }));
+    },
+  }));
+
+  async function run(action: () => Promise<void>) {
+    setError("");
+    setBusy(true);
+    try {
+      await action();
+      return true;
+    } catch (error) {
+      report(error as Error);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function loadNode(id: string) {
+    const params = { target_node_id: id };
+    const [settings, config] = await Promise.all([
+      client.nodeSettingsGet(params), client.builtinPiProvidersGet(params),
+    ]);
+    target.current = id;
+    setSnapshot({ ...settings, builtin_pi_providers: config.providers });
+    setProviders(config);
+  }
+
+  async function refreshInbox() {
+    const version = inboxVersion.current;
+    const pending = await client.inboxList();
+    if (version === inboxVersion.current) setRequests(pending);
+  }
+
+  useEffect(() => {
+    client.connect();
+    return () => client.disconnect();
+  }, [client]);
+
+  useEffect(() => {
+    if (state !== "connected") return;
+    const controller = new AbortController();
+    void run(async () => {
+      const response = await fetch("/health", { signal: controller.signal });
+      if (!response.ok) throw new Error("设备信息读取失败 · " + response.status);
+      const health = await response.json();
+      if (!health.node_id) throw new Error("设备缺少 node_id");
+      setLocal(health);
+      await Promise.all([
+        loadNode(target.current || health.node_id),
+        client.threadList().then(setThreads),
+        refreshInbox(),
+      ]);
+    });
+    return () => controller.abort();
+  }, [state, client]);
+
+  const devices = new Map<string, string>();
+  if (local) devices.set(local.node_id, local.display_name);
+  for (const thread of threads) {
+    if (!devices.has(thread.origin_node_id)) devices.set(thread.origin_node_id, thread.origin_node_id);
+  }
+  if (snapshot) devices.set(snapshot.node_id, snapshot.display_name);
+
+  return {
+    client, state, error, setError, busy: busy || state !== "connected", run,
+    threads, setThreads, events, setEvents, requests, refreshInbox,
+    snapshot, setSnapshot, providers, setProviders, loadNode,
+    nodes: Array.from(devices, ([id, name]) => ({ id, name })),
+  };
+}

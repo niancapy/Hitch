@@ -1,0 +1,3 @@
+@import "tailwindcss";
+@import "@hitch/ui-core/styles.css";
+@source "../../ui-core/src";
