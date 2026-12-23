@@ -1,6 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { NodeAgentSlotConfig, NodeSettingsSnapshot, PermissionRequest } from "@hitch/protocol";
+import type { DiffFile, NodeAgentSlotConfig, NodeSettingsSnapshot, PermissionRequest, ReviewBatchSubmission } from "@hitch/protocol";
 import { App } from "../src/App";
 
 const codex: NodeAgentSlotConfig = {
@@ -33,17 +33,16 @@ afterEach(() => {
   document.head.innerHTML = "";
 });
 
-async function mount(compact = false) {
+async function mount(compact = false, onBackgroundPermission?: (request: PermissionRequest) => void, ids = ["t"]) {
   const storage = new Map<string, string>();
   vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ node_id: "local", display_name: "Local" }) }));
-  vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: compact && query.includes("max-width"), addEventListener: vi.fn(), removeEventListener: vi.fn(),
-  }));
+  const media = Object.assign(new EventTarget(), { matches: compact });
+  vi.stubGlobal("matchMedia", (query: string) => query.includes("max-width") ? media : { matches: false });
   const replies: Record<string, unknown> = {
     "node.settings_get": settings,
     "node.builtin_pi_providers_get": { node_id: "local", config_revision: 5, providers: [] },
-    "thread.list": [{ thread_id: "t", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" }],
+    "thread.list": ids.map(thread_id => ({ thread_id, adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" })),
     "inbox.list": [request],
     "inbox.resolve_permission": null,
     "thread.cancel": null,
@@ -64,7 +63,7 @@ async function mount(compact = false) {
     },
   };
   const factory = vi.fn().mockReturnValue(socket);
-  render(<App socketFactory={factory} />);
+  render(<App socketFactory={factory} onBackgroundPermission={onBackgroundPermission} />);
   await act(async () => socket.onopen!());
   expect(factory).toHaveBeenCalledWith(expect.stringMatching(/^ws:.*\/ws$/));
   expect(fetch).toHaveBeenCalledWith("/health", expect.anything());
@@ -72,12 +71,171 @@ async function mount(compact = false) {
   function push(method: string, params: object) {
     act(() => socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", method, params }) }));
   }
-  return { calls, replies, push };
+  return { calls, replies, push, media };
 }
 
 async function click(label: string) {
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: label })); });
 }
+
+const changes: DiffFile[] = ["a.ts", "b.ts"].map(path => ({
+  old_path: path, new_path: path, binary: false, hunks: [{
+    header: "@@ -1 +1,2 @@", old_start: 1, old_lines: 1, new_start: 1, new_lines: 2,
+    lines: [
+      { kind: "deletion", old_line: 1, new_line: null, content: "removed" },
+      { kind: "addition", old_line: null, new_line: 1, content: "added" },
+      { kind: "addition", old_line: null, new_line: 2, content: "more" },
+    ],
+  }],
+}));
+
+function typeIn(label: string, value: string) {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+
+it("retains the full review across navigation, resize, refresh and RPC failure, then streams the new turn", async () => {
+  const { calls, replies, push, media } = await mount();
+  const event = { thread_id: "t", turn_id: "turn", item_id: null, created_at_ms: 1 };
+  replies["thread.subscribe"] = [{ ...event, seq: 1, event_kind: "turn_completed", payload: {} }];
+  replies["workspace.diff"] = changes;
+  await click("codex · t");
+  await click("变更");
+  expect(calls.at(-1)).toEqual({ method: "workspace.diff", params: { thread_id: "t", turn_id: "turn" } });
+  expect(document.documentElement.dataset.theme).toBe("light");
+  expect(screen.getByText("removed").closest("button")!.className).toContain("deletion");
+  fireEvent.click(screen.getByText("removed"));
+  typeIn("行批注", "one");
+  await click("b.ts");
+  fireEvent.click(screen.getByText("added"));
+  fireEvent.click(screen.getByText("more"), { shiftKey: true });
+  typeIn("行批注", "two");
+  fireEvent.click(screen.getByText("more"));
+  typeIn("行批注", "three");
+  typeIn("总评", "check all");
+  await click("切换深色");
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  expect(screen.getByText("more").closest("button")!.getAttribute("aria-pressed")).toBe("true");
+  for (const page of ["对话", "审批", "设备设置"]) {
+    await click(page);
+    await click("变更");
+    expect(screen.getByText("待发批注 · 3")).toBeTruthy();
+    expect(screen.getByDisplayValue("three")).toBeTruthy();
+  }
+  act(() => {
+    media.matches = true;
+    media.dispatchEvent(new Event("change"));
+  });
+  await click("刷新变更");
+  expect(screen.getByDisplayValue("check all")).toBeTruthy();
+  await click("编辑批注 1");
+  typeIn("行批注", "edited");
+  await click("删除批注 3");
+  fireEvent.click(screen.getByText("more"));
+  typeIn("行批注", "replacement");
+  const expected: ReviewBatchSubmission = {
+    thread_id: "t", turn_id: "turn", git_tree_oid: "HEAD",
+    annotations: [
+      { path: "a.ts", side: "old", start_line: 1, end_line: 1, body_md: "edited\n\n总评：check all" },
+      { path: "b.ts", side: "new", start_line: 1, end_line: 2, body_md: "two" },
+      { path: "a.ts", side: "new", start_line: 2, end_line: 2, body_md: "replacement" },
+    ],
+  };
+  replies["workspace.submit_review_batch"] = new Error("Worker busy");
+  await click("发送批注打回");
+  expect(screen.getByRole("alert").textContent).toContain("Worker busy");
+  expect(screen.getByText("待发批注 · 3")).toBeTruthy();
+  expect(screen.getByDisplayValue("check all")).toBeTruthy();
+  replies["workspace.submit_review_batch"] = "next";
+  await click("发送批注打回");
+  expect(calls.filter(call => call.method === "workspace.submit_review_batch").map(c => c.params))
+    .toEqual([expected, expected]);
+  expect(screen.getByText("已打回原会话")).toBeTruthy();
+  await click("查看对话");
+  push("event.thread_event", { event: {
+    ...event, turn_id: "next", seq: 2, event_kind: "assistant_delta", payload: { text: "revising" },
+  } });
+  expect(screen.getByText("revising")).toBeTruthy();
+  await click("变更");
+  expect(screen.getByText("待发批注 · 0")).toBeTruthy();
+  expect(screen.queryByDisplayValue("check all")).toBeNull();
+  expect(calls.at(-1)).toEqual({ method: "workspace.diff", params: { thread_id: "t", turn_id: "next" } });
+});
+
+it("keeps thread drafts isolated through the inspector, a mobile failure and a successful review", async () => {
+  const { replies, media } = await mount(false, undefined, ["t", "other"]);
+  const event = { seq: 1, event_kind: "turn_completed", created_at_ms: 1, payload: {}, turn_id: "turn" };
+  replies["thread.subscribe"] = [{ ...event, thread_id: "t" }];
+  replies["workspace.diff"] = changes;
+  await click("codex · t");
+  fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
+  fireEvent.click(await screen.findByText("removed"));
+  typeIn("行批注", "first draft");
+  typeIn("总评", "original");
+  act(() => {
+    media.matches = true;
+    media.dispatchEvent(new Event("change"));
+  });
+  await click("切换检查器");
+  expect(screen.getByDisplayValue("first draft")).toBeTruthy();
+  replies["workspace.submit_review_batch"] = new Error("Please retry");
+  await click("发送批注打回");
+  expect(within(screen.getByRole("dialog")).getByRole("alert").textContent).toContain("Please retry");
+  await click("展开审阅");
+  expect(screen.getByDisplayValue("first draft")).toBeTruthy();
+  act(() => {
+    media.matches = false;
+    media.dispatchEvent(new Event("change"));
+  });
+  replies["thread.subscribe"] = [{ ...event, thread_id: "other" }];
+  await click("codex · other");
+  await click("变更");
+  expect(screen.getByText("待发批注 · 0")).toBeTruthy();
+  expect(screen.queryByDisplayValue("original")).toBeNull();
+  fireEvent.click(screen.getByText("more"));
+  typeIn("行批注", "other draft");
+  replies["workspace.submit_review_batch"] = "turn-2";
+  await click("发送批注打回");
+  expect(screen.getByText("待发批注 · 0")).toBeTruthy();
+  expect(screen.queryByLabelText("行批注")).toBeNull();
+  replies["thread.subscribe"] = [];
+  replies["workspace.diff"] = new Error("Read failed");
+  await click("codex · t");
+  await click("变更");
+  expect(screen.getByRole("alert").textContent).toContain("Read failed");
+  replies["workspace.diff"] = changes;
+  await click("刷新变更");
+  expect(screen.getByDisplayValue("first draft")).toBeTruthy();
+  expect(screen.getByDisplayValue("original")).toBeTruthy();
+});
+
+it("notifies the background host only once per new permission across both push channels", async () => {
+  const notify = vi.fn();
+  const { push } = await mount(false, notify);
+  const next = { ...request, request_id: "second" };
+  push("event.permission_requested", next);
+  push("event.inbox_updated", { pending: [request, next] });
+  expect(notify.mock.calls).toEqual([[next]]);
+});
+
+it("exposes a small Tauri notification event only in the background", async () => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  const host = vi.fn();
+  window.addEventListener("hitch:background-permission", host);
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  try {
+    const { push } = await mount();
+    push("event.permission_requested", { ...request, request_id: "foreground" });
+    expect(host).not.toHaveBeenCalled();
+    focus.mockReturnValue(false);
+    push("event.inbox_updated", { pending: [request, { ...request, request_id: "next" }] });
+    expect(host.mock.calls.map(([event]) => event.detail)).toEqual([
+      { request_id: "next", thread_id: "t", tool_name: "Read" },
+    ]);
+  } finally {
+    focus.mockRestore();
+    window.removeEventListener("hitch:background-permission", host);
+  }
+});
 
 it("uses only enabled engines and immediately reselects after a revisioned patch", async () => {
   const { calls, replies } = await mount();

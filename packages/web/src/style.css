@@ -1,3 +1,7 @@
 @import "tailwindcss";
 @import "@hitch/ui-core/styles.css";
 @source "../../ui-core/src";
+
+.review-inspector { padding: 0; }
+.review-inspector > .btn { margin: 6px auto; }
+.review-sent { padding: 4px 12px; background: var(--selected); }

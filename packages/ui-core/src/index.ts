@@ -5,3 +5,4 @@ export * from "./Composer";
 export * from "./Settings";
 export * from "./Inbox";
 export * from "./Timeline";
+export * from "./components/annotate-diff";

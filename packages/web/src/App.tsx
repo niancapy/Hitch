@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import {
   FileDiff, Inbox as InboxIcon, MessageSquare, MessagesSquare, Moon, Plus, Settings2, Sun, X,
 } from "lucide-react";
-import type { ClientOptions, ThreadSummary, ThreadTurnParams } from "@hitch/protocol";
+import type {
+  ClientOptions, DiffFile, HitchRpcClient, PermissionRequest, ReviewBatchSubmission, ThreadSummary, ThreadTurnParams,
+} from "@hitch/protocol";
 import {
-  adapterKey, Badge, Button, Composer, eventText, Inbox, type Message,
+  adapterKey, AnnotateDiffView, Badge, Button, Composer, eventText, Inbox, type Message, type ReviewDraft,
   Settings, Tabs, Timeline, Workbench,
 } from "@hitch/ui-core";
 import { useGateway } from "./useGateway";
@@ -16,8 +18,40 @@ const navigation = [
 ] as const;
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
 
-export function App({ socketFactory }: { socketFactory?: ClientOptions["socketFactory"] }) {
-  const gateway = useGateway(socketFactory);
+type ReviewProps = ThreadTurnParams & {
+  client: HitchRpcClient;
+  draft: ReviewDraft;
+  busy: boolean;
+  onDraft: (draft: ReviewDraft) => void;
+  onSubmitReviewBatch: (batch: ReviewBatchSubmission) => void;
+};
+
+function WorkspaceReview({ client, thread_id, turn_id, ...props }: ReviewProps) {
+  const [files, setFiles] = useState<DiffFile[]>();
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    let current = true;
+    setError("");
+    setFiles(undefined);
+    client.workspaceDiff({ thread_id, turn_id }).then(
+      result => { if (current) setFiles(result); },
+      cause => { if (current) setError(cause.message); },
+    );
+    return () => { current = false; };
+  }, [client, thread_id, turn_id, refresh]);
+  const reload = () => setRefresh(value => value + 1);
+  if (error) return <div role="alert">{error}<Button onClick={reload}>刷新变更</Button></div>;
+  if (!files) return <div className="page" role="status">正在读取变更…</div>;
+  // workspace.diff compares with HEAD and exposes no checkpoint OID.
+  return <AnnotateDiffView {...props} files={files} onRefresh={reload} target={{ thread_id, turn_id, git_tree_oid: "HEAD" }} />;
+}
+
+export function App({ socketFactory, onBackgroundPermission }: {
+  socketFactory?: ClientOptions["socketFactory"];
+  onBackgroundPermission?: (request: PermissionRequest) => void;
+}) {
+  const gateway = useGateway(socketFactory, onBackgroundPermission);
   const { client, run, snapshot, providers, requests, threads, busy, state, nodes } = gateway;
   const { dark, toggleTheme } = useTheme();
   const [page, setPage] = useState("studio");
@@ -26,9 +60,13 @@ export function App({ socketFactory }: { socketFactory?: ClientOptions["socketFa
   const [id, setId] = useState("");
   const [message, setMessage] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [reviews, setReviews] = useState<Record<string, ReviewDraft>>({});
+  const [sent, setSent] = useState("");
+  const review = reviews[id] ?? { annotations: [], summary: "" };
   const thread = threads.find(t => t.thread_id === id);
   const events = gateway.events[id] ?? [];
   const last = events.at(-1);
+  const turn = events.findLast(event => event.event_kind !== "model_changed" && event.event_kind !== "rolled_back");
   const active = last && !["turn_cancelled", "turn_failed", "turn_completed", "rolled_back", "model_changed"].includes(last.event_kind);
   const scroll = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
@@ -94,16 +132,63 @@ export function App({ socketFactory }: { socketFactory?: ClientOptions["socketFa
     });
   }
 
+  function showDiff() {
+    setPage("diff");
+    setInspector(false);
+    setTab("thread");
+  }
+
+  function submitReview(batch: ReviewBatchSubmission) {
+    void run(async () => {
+      await client.workspaceSubmitReviewBatch(batch);
+      setReviews(current => {
+        const next = { ...current };
+        delete next[batch.thread_id];
+        return next;
+      });
+      setSent(batch.thread_id);
+    });
+  }
+
+  const diff = !thread ? <p className="page meta">选择对话以查看变更</p>
+    : !turn ? <p className="page meta">此对话暂无可审阅的轮次</p>
+    : <WorkspaceReview key={id + "/" + turn.turn_id} client={client} thread_id={id}
+        turn_id={turn.turn_id} busy={busy} draft={review}
+        onDraft={next => {
+          setSent("");
+          setReviews(current => ({ ...current, [id]: next }));
+        }} onSubmitReviewBatch={submitReview} />;
+
+  const feedback = sent && sent === id && <div className="row review-sent" role="status">
+    <span className="grow">已打回原会话</span>
+    <Button onClick={() => {
+      pinned.current = true;
+      setSent("");
+      setPage("studio");
+      setInspector(false);
+      setTab("thread");
+    }}>查看对话</Button>
+  </div>;
+
+  const error = gateway.error && <div role="alert" className="row">
+    <span className="grow">{gateway.error}</span>
+    <Button aria-label="关闭错误" onClick={() => gateway.setError("")}><X /></Button>
+  </div>;
+  const reviewingInInspector = inspector && tab === "diff" && page !== "diff";
+
   const rail = <>
     <img src={"/icons/icon-" + (dark ? "dark" : "light") + "-64x64.png"} width="30" height="30" alt="Hitch" />
     {navigation.map(([key, label, Icon]) => <Button key={key} aria-label={label} title={label}
-      aria-pressed={key === "diff" ? inspector && tab === "diff" : page === key}
+      aria-pressed={page === key || (key === "diff" && inspector && tab === "diff")}
       onClick={() => {
-        if (key === "diff") {
+        if (key === "diff" && thread) {
+          showDiff();
+        } else if (key === "diff") {
           setInspector(true);
           setTab("diff");
         } else {
           setPage(key);
+          setTab("thread");
         }
       }}>
       <Icon />
@@ -126,7 +211,7 @@ export function App({ socketFactory }: { socketFactory?: ClientOptions["socketFa
   const details = <Tabs.Root value={tab} onValueChange={setTab}>
     <Tabs.List className="row" aria-label="检查器">
       <Tabs.Trigger value="thread">对话信息</Tabs.Trigger>
-      <Tabs.Trigger value="diff">Diff</Tabs.Trigger>
+      <Tabs.Trigger value="diff">Diff{review.annotations.length ? " · " + review.annotations.length : ""}</Tabs.Trigger>
     </Tabs.List>
     <Tabs.Content value="thread">
       {snapshot && <><h2>目标设备</h2><p>{snapshot.display_name} · {snapshot.os_arch}</p></>}
@@ -136,9 +221,9 @@ export function App({ socketFactory }: { socketFactory?: ClientOptions["socketFa
         <h2>工作区</h2><p>{thread.workspace_path ?? "未挂载"}</p>
       </>}
     </Tabs.Content>
-    <Tabs.Content value="diff">
-      <h2>工作区变更</h2>
-      <p>{thread ? thread.workspace_path : "选择对话以查看变更"}</p>
+    <Tabs.Content value="diff" className="review-inspector">
+      {thread && <Button onClick={showDiff}><FileDiff />展开审阅</Button>}
+      {reviewingInInspector && <>{diff}{error}{feedback}</>}
     </Tabs.Content>
   </Tabs.Root>;
 
@@ -148,10 +233,8 @@ export function App({ socketFactory }: { socketFactory?: ClientOptions["socketFa
       <h2 className="grow truncate">{page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1]}</h2>
       <span className={"connection " + state}>{status[state]}</span>
     </>}>
-    {gateway.error && <div role="alert" className="row">
-      <span className="grow">{gateway.error}</span>
-      <Button aria-label="关闭错误" onClick={() => gateway.setError("")}><X /></Button>
-    </div>}
+    {!reviewingInInspector && error}
+    {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
       drafts={drafts} onDraft={(key, value) => setDrafts({ ...drafts, [key]: value })}
       onCancel={cancel} onResolve={params => run(async () => {

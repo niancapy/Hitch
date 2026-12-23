@@ -1,0 +1,235 @@
+import { Fragment, useRef, useState } from "react";
+import { FileCode, FileImage, Pencil, RefreshCw, Send, Trash2 } from "lucide-react";
+import type { DiffFile, DiffLine, DiffReviewAnnotation, DiffSide, ReviewBatchSubmission } from "@hitch/protocol";
+import { Button, Textarea } from "../primitives";
+
+export type ReviewDraft = {
+  annotations: DiffReviewAnnotation[];
+  summary: string;
+  editing?: number;
+};
+
+type Props = {
+  files: DiffFile[];
+  target: Omit<ReviewBatchSubmission, "annotations">;
+  draft: ReviewDraft;
+  onDraft: (draft: ReviewDraft) => void;
+  onRefresh: () => void;
+  onSubmitReviewBatch: (submission: ReviewBatchSubmission) => void;
+  busy?: boolean;
+};
+
+function lineLabel(note: DiffReviewAnnotation) {
+  const range = note.start_line === note.end_line ? note.start_line : note.start_line + "–" + note.end_line;
+  return note.path + " · " + (note.side === "new" ? "新" : "旧") + " " + range;
+}
+
+function filePath(file: DiffFile) {
+  return file.new_path ?? file.old_path!;
+}
+
+function FileTree({ files, selected, busy, onSelect }: {
+  files: DiffFile[];
+  selected?: DiffFile;
+  busy?: boolean;
+  onSelect: (file: DiffFile) => void;
+}) {
+  const folders = new Map<string, DiffFile[]>();
+  for (const file of files) {
+    const path = filePath(file);
+    const folder = path.slice(0, path.lastIndexOf("/") + 1);
+    if (!folders.has(folder)) folders.set(folder, []);
+    folders.get(folder)!.push(file);
+  }
+  return Array.from(folders, ([folder, entries]) => {
+    const buttons = entries.map(item => {
+      const path = filePath(item);
+      return <Button key={path} aria-pressed={item === selected} aria-label={path}
+        title={path} onClick={() => onSelect(item)} disabled={busy}>
+        {item.binary ? <FileImage /> : <FileCode />}
+        <span>{path.slice(folder.length)}</span>
+      </Button>;
+    });
+    return folder ? <details open key={folder}><summary>{folder}</summary>{buttons}</details> : buttons;
+  });
+}
+
+function numberOn(line: DiffLine, side: DiffSide) {
+  return side === "old" ? line.old_line : line.new_line;
+}
+
+function includesLine(note: DiffReviewAnnotation, line: DiffLine) {
+  const number = numberOn(line, note.side);
+  return number !== null && number >= note.start_line && number <= note.end_line;
+}
+
+function matches(file: DiffFile, note: DiffReviewAnnotation) {
+  return (note.side === "old" ? file.old_path : file.new_path) === note.path;
+}
+
+export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onSubmitReviewBatch, busy }: Props) {
+  const { annotations, editing, summary } = draft;
+  const [path, setPath] = useState<string>();
+  const [selection, setSelection] = useState<DiffReviewAnnotation>();
+  const [drag, setDrag] = useState<DiffReviewAnnotation>();
+  const [warning, setWarning] = useState("");
+  const anchor = useRef<DiffLine | null>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const note = editing === undefined ? selection : annotations[editing];
+  const file = note ? files.find(f => matches(f, note)) : files.find(f => filePath(f) === path) ?? files[0];
+  const highlight = drag ?? note;
+  const notes = file ? annotations.filter(item => matches(file, item)) : [];
+  const hasLine = note && file?.hunks.some(h => h.lines.some(line => numberOn(line, note.side) === note.end_line));
+
+  function range(first: DiffLine, last: DiffLine): DiffReviewAnnotation | undefined {
+    const side = first.new_line === null || last.new_line === null ? "old" : "new";
+    const start = numberOn(first, side);
+    const end = numberOn(last, side);
+    if (start === null || end === null) return;
+    return {
+      path: side === "old" ? file!.old_path! : file!.new_path!, side,
+      start_line: Math.min(start, end), end_line: Math.max(start, end), body_md: "",
+    };
+  }
+
+  function select(first: DiffLine, last: DiffLine, resize = false) {
+    anchor.current = first;
+    const next = range(first, last);
+    setDrag(undefined);
+    if (!next) {
+      setWarning("新增行与删除行属于不同版本，请分开批注。");
+      return;
+    }
+    setWarning("");
+    setPath(filePath(file!));
+    if (editing !== undefined && resize) {
+      const updated = [...annotations];
+      updated[editing] = { ...next, body_md: note!.body_md };
+      onDraft({ ...draft, annotations: updated });
+    } else {
+      setSelection(next);
+      if (editing !== undefined) onDraft({ ...draft, editing: undefined });
+    }
+  }
+
+  function openFile(next?: DiffFile, index?: number) {
+    anchor.current = null;
+    setWarning("");
+    setSelection(undefined);
+    setPath(next && filePath(next));
+    onDraft({ ...draft, editing: index });
+    if (index !== undefined) requestAnimationFrame(() => {
+      editor.current?.focus();
+      editor.current?.scrollIntoView?.({ block: "nearest" });
+    });
+  }
+
+  function remove(index: number) {
+    setSelection(undefined);
+    anchor.current = null;
+    onDraft({ summary, annotations: annotations.filter((_, i) => i !== index) });
+  }
+
+  function update(body_md: string) {
+    const index = editing ?? annotations.length;
+    const updated = [...annotations];
+    updated[index] = { ...note!, body_md };
+    setSelection(undefined);
+    onDraft({ summary, annotations: updated, editing: index });
+  }
+
+  function send() {
+    const batch = [...annotations];
+    // The wire format carries Markdown only on individual annotations.
+    if (summary.trim()) batch[0] = { ...batch[0]!, body_md: batch[0]!.body_md + "\n\n总评：" + summary };
+    onSubmitReviewBatch({ ...target, annotations: batch });
+  }
+
+  const input = note && <div className="diff-editor">
+    <div className="row">
+      <strong className="grow">{lineLabel(note)}</strong>
+      <Button onClick={() => openFile(file)} disabled={busy}>完成批注</Button>
+    </div>
+    <Textarea ref={editor} aria-label="行批注" placeholder="需要 Worker 修改什么？" rows={2}
+      value={note.body_md} disabled={busy} onChange={event => update(event.target.value)} />
+  </div>;
+
+  return <section className="annotate" aria-label="工作区变更">
+    <div className="review-grid">
+      <nav className="diff-files" aria-label="变更文件">
+        <div className="row">
+          <strong className="grow">文件 · {files.length}</strong>
+          <Button disabled={busy} onClick={onRefresh} title="Refresh Diff"><RefreshCw />刷新变更</Button>
+        </div>
+        <FileTree files={files} selected={file} busy={busy} onSelect={openFile} />
+      </nav>
+      <div className="diff-source" key={file && filePath(file)}>
+        {!files.length && <p className="meta">暂无工作区变更</p>}
+        {file && <>
+          <div className="diff-heading">
+            <strong>{file.old_path && file.new_path && file.old_path !== file.new_path && file.old_path + " → "}{filePath(file)}</strong>
+            {!file.binary && file.hunks.length > 0 && <span className="meta">点击行批注，按 Shift 或拖动多选</span>}
+          </div>
+          {file.binary ? <p className="meta">二进制文件，无法逐行批注</p> :
+            !file.hunks.length && <p className="meta">没有文本变更</p>}
+          {warning && <div role="alert">{warning}</div>}
+          {file.hunks.map(hunk => <div key={hunk.header} onMouseLeave={() => setDrag(undefined)}>
+            <div className="diff-header">{hunk.header}</div>
+            {hunk.lines.map(line => {
+              const selected = highlight && includesLine(highlight, line);
+              const marked = notes.some(item => includesLine(item, line));
+              return <Fragment key={line.old_line + "/" + line.new_line}>
+                <button type="button" className={"diff-line " + line.kind} disabled={busy}
+                  aria-pressed={!!selected} data-marked={marked}
+                  onMouseDown={event => {
+                    if (!event.shiftKey && event.button === 0) anchor.current = line;
+                  }}
+                  onMouseEnter={event => {
+                    if (event.buttons === 1 && anchor.current) setDrag(range(anchor.current, line));
+                  }}
+                  onMouseUp={event => {
+                    if (event.button === 0 && !event.shiftKey && anchor.current && anchor.current !== line) {
+                      select(anchor.current, line);
+                    }
+                  }}
+                  onClick={event => {
+                    if (event.shiftKey && anchor.current) select(anchor.current, line, true);
+                    else select(line, line);
+                  }}>
+                  <span>{line.old_line}</span><span>{line.new_line}</span>
+                  <b>{line.kind === "addition" ? "+" : line.kind === "deletion" ? "−" : " "}</b>
+                  <code>{line.content}</code>
+                </button>
+                {note && numberOn(line, note.side) === note.end_line && input}
+              </Fragment>;
+            })}
+          </div>)}
+        </>}
+        {note && !hasLine && <>
+          <p className="meta">当前变更中找不到此行，请核对批注。</p>
+          {input}
+        </>}
+      </div>
+      <aside className="diff-review">
+        <strong aria-live="polite">待发批注 · {annotations.length}</strong>
+        {annotations.map((item, index) => {
+          const edit = () => openFile(files.find(f => matches(f, item)), index);
+          return <div className="row diff-preview" key={index}>
+            <Button className="grow" onClick={edit} disabled={busy}>
+              <span className="meta">{lineLabel(item)}</span>
+              <span>{item.body_md || "请填写批注"}</span>
+            </Button>
+            <Button aria-label={"编辑批注 " + (index + 1)} disabled={busy} onClick={edit}><Pencil /></Button>
+            <Button aria-label={"删除批注 " + (index + 1)} disabled={busy} onClick={() => remove(index)}><Trash2 /></Button>
+          </div>;
+        })}
+        <Textarea aria-label="总评" placeholder="总评（可选）" rows={3} disabled={busy}
+          value={summary} onChange={event => onDraft({ ...draft, summary: event.target.value })} />
+        <Button className="primary" onClick={send} title="Send Review Batch"
+          disabled={busy || !annotations.length || annotations.some(item => !item.body_md.trim())}>
+          <Send />发送批注打回
+        </Button>
+      </aside>
+    </div>
+  </section>;
+}

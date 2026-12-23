@@ -12,7 +12,15 @@ function socketUrl() {
   return url.href;
 }
 
-export function useGateway(socketFactory?: ClientOptions["socketFactory"]) {
+function notifyDesktop({ request_id, thread_id, tool_name }: PermissionRequest) {
+  if ("__TAURI_INTERNALS__" in window) {
+    window.dispatchEvent(new CustomEvent("hitch:background-permission", {
+      detail: { request_id, thread_id, tool_name },
+    }));
+  }
+}
+
+export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBackgroundPermission = notifyDesktop) {
   const [state, setState] = useState<ConnectionState>("disconnected");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -23,7 +31,16 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"]) {
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
   const [local, setLocal] = useState<{ node_id: string; display_name: string }>();
   const inboxVersion = useRef(0);
+  const pendingIds = useRef(new Set<string>());
+  const notify = useRef(onBackgroundPermission);
+  useEffect(() => { notify.current = onBackgroundPermission; }, [onBackgroundPermission]);
   const target = useRef("");
+
+  function notifyNew(request: PermissionRequest) {
+    if (pendingIds.current.has(request.request_id)) return;
+    pendingIds.current.add(request.request_id);
+    if (document.hidden || !document.hasFocus()) notify.current(request);
+  }
 
   function report(error: Error) {
     setError(/revision conflict/i.test(error.message) ? "配置版本冲突，请刷新设备设置后重试。" : error.message);
@@ -36,10 +53,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"]) {
     onInboxUpdated(pending) {
       inboxVersion.current++;
       setRequests(pending);
+      pending.forEach(notifyNew);
+      pendingIds.current = new Set(pending.map(request => request.request_id));
     },
     onPermissionRequested(request) {
       inboxVersion.current++;
       setRequests(rows => [...rows.filter(r => r.request_id !== request.request_id), request]);
+      notifyNew(request);
     },
     onThreadEvent(event) {
       const id = event.thread_id;
@@ -74,7 +94,10 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"]) {
   async function refreshInbox() {
     const version = inboxVersion.current;
     const pending = await client.inboxList();
-    if (version === inboxVersion.current) setRequests(pending);
+    if (version === inboxVersion.current) {
+      pendingIds.current = new Set(pending.map(request => request.request_id));
+      setRequests(pending);
+    }
   }
 
   useEffect(() => {
