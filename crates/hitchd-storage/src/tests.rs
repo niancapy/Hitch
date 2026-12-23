@@ -1,0 +1,331 @@
+use super::*;
+use hitchd_protocol::{
+    AdapterKind, BotId, IssueId, ItemId, NodeId, ProjectId, ThreadEventKind, ThreadKind,
+    ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
+};
+use serde_json::json;
+use tempfile::tempdir;
+
+fn thread(id: &str) -> ThreadSummary {
+    ThreadSummary {
+        thread_id: ThreadId(id.into()),
+        origin_node_id: NodeId("local".into()),
+        trace_id: TraceId("trace".into()),
+        thread_kind: ThreadKind::WorkerRun,
+        project_id: Some(ProjectId("project".into())),
+        issue_id: Some(IssueId("issue".into())),
+        bot_id: Some(BotId("bot".into())),
+        adapter: AdapterKind::CustomAcp {
+            slot_id: "dev".into(),
+        },
+        workspace_path: Some("workspace".into()),
+        last_seq: 0,
+        status: ThreadStatus::Idle,
+        created_at_ms: 123,
+        updated_at_ms: 123,
+    }
+}
+
+#[test]
+fn migration_and_thread_roundtrip() {
+    let dir = tempdir().unwrap();
+    let open = || Storage::open(dir.path().join("data"), SecretRedactor::default());
+    let storage = open().unwrap();
+    let mut first = thread("a");
+    let mut other = thread("b");
+    other.adapter = AdapterKind::BuiltinPi;
+    other.bot_id = None;
+    assert_eq!(storage.get_thread(&first.thread_id).unwrap(), None);
+    storage.create_thread(&first).unwrap();
+    storage.create_thread(&other).unwrap();
+    assert!(storage.create_thread(&first).is_err());
+    storage
+        .update_thread_status(&first.thread_id, ThreadStatus::AwaitingPermission, 456)
+        .unwrap();
+    first.status = ThreadStatus::AwaitingPermission;
+    first.updated_at_ms = 456;
+    drop(storage);
+
+    let reopened = open().unwrap();
+    assert_eq!(
+        reopened.get_thread(&first.thread_id).unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(reopened.list_threads().unwrap(), [first, other]);
+    let conn = reopened.connection.lock().unwrap();
+    for (pragma, expected) in [
+        ("user_version", 1),
+        ("synchronous", 1),
+        ("foreign_keys", 1),
+        ("busy_timeout", 5000),
+    ] {
+        assert_eq!(
+            conn.pragma_query_value(None, pragma, |row| row.get::<_, i64>(0))
+                .unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        16
+    );
+    assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
+    conn.execute_batch("PRAGMA user_version=2").unwrap();
+    drop(conn);
+    drop(reopened);
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(2))));
+}
+
+#[test]
+fn raw_sql_and_replay_only_see_redacted_output() {
+    let dir = tempdir().unwrap();
+    let mut redactor = SecretRedactor::default();
+    let storage = Storage::open(dir.path(), redactor.clone()).unwrap();
+    let summary = thread("redaction");
+    storage.create_thread(&summary).unwrap();
+    let id = &summary.thread_id;
+    fs::write(dir.path().join(".env"), "export SECRET_TOKEN='SUPER_SECRET_TOKEN_XYZ_987654321' # test\nSHORT=1234567\nPASSWORD=changeme").unwrap();
+    fs::write(dir.path().join(".env.local"), "KEY=\"letters=and spaces\"").unwrap();
+    fs::write(
+        dir.path().join(".env.test"),
+        "VALUE=AZbcDeFgH1234xyz # comment",
+    )
+    .unwrap();
+    for suffix in ["example", "sample", "template"] {
+        fs::write(
+            dir.path().join(format!(".env.{suffix}")),
+            format!("SECRET_TOKEN=public-{suffix}"),
+        )
+        .unwrap();
+    }
+    redactor.load_workspace_env_files(dir.path()).unwrap();
+    redactor.register_secret("registered-later");
+    assert!(matches!(
+        storage.append_thread_event(
+            id,
+            &TurnId("turn".into()),
+            Some(&ItemId("registered-later".into())),
+            ThreadEventKind::ToolResult,
+            &json!(null),
+            986,
+        ),
+        Err(StorageError::SensitiveIdentifier)
+    ));
+    let payload = json!({
+        "output": ["SUPER_SECRET_TOKEN_XYZ_987654321", {"text":"sk-proj-0123456789abcdefghijklmnop ghp_0123456789abcdefghijklmnopqrstuvwxyz"}],
+        "pem":"-----BEGIN RSA PRIVATE KEY-----\nprivate fixture\n-----END RSA PRIVATE KEY-----",
+        "more":"letters=and spaces AZbcDeFgH1234xyz registered-later",
+        "safe":["1234567 changeme public-example public-sample public-template", true, 42, null]
+    });
+    let expected = json!({
+        "output":["[REDACTED]", {"text":"[REDACTED] [REDACTED]"}],
+        "pem":"[REDACTED]",
+        "more":"[REDACTED] [REDACTED] [REDACTED]",
+        "safe":["1234567 changeme public-example public-sample public-template", true, 42, null]
+    });
+    let item = ItemId("item".into());
+    let event = storage
+        .append_thread_event(
+            id,
+            &TurnId("turn".into()),
+            Some(&item),
+            ThreadEventKind::ToolResult,
+            &payload,
+            987,
+        )
+        .unwrap();
+    assert_eq!(event.payload, expected);
+    assert_eq!(event.seq, 1);
+    assert_eq!(event.item_id, Some(item));
+    assert_eq!(storage.query_events_after(id, 0, None).unwrap(), [event]);
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    let raw: String = db
+        .query_row("SELECT payload_json FROM thread_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+        expected
+    );
+    for secret in [
+        "SUPER_SECRET_TOKEN",
+        "sk-proj-",
+        "ghp_",
+        "PRIVATE KEY",
+        "private fixture",
+        "registered-later",
+    ] {
+        assert!(!raw.contains(secret));
+    }
+}
+
+#[test]
+fn env_comments_and_json_keys() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".env"),
+        "export TOKEN='complex # token' # don't publish\nOTHER=qaZYmVebHnPxDoRw\t# fixture\nHOST=localhost\n",
+    ).unwrap();
+    let mut redactor = SecretRedactor::default();
+    redactor.load_workspace_env_files(dir.path()).unwrap();
+    assert_eq!(
+        redactor.redact_json(
+            &json!({"complex # token": "qaZYmVebHnPxDoRw", "localhost": "task-completed"})
+        ),
+        json!({"[REDACTED]": "[REDACTED]", "localhost": "task-completed"})
+    );
+}
+
+#[test]
+fn common_credentials_and_overlapping_literals() {
+    let redactor = SecretRedactor::default();
+    for prefix in [
+        "sk-",
+        "sk-ant-",
+        "AIza",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxa-",
+        "xoxp-",
+        "xoxr-",
+        "xoxs-",
+        "Bearer ",
+    ] {
+        let token = format!("{prefix}0123456789abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(redactor.redact_str(&token), "[REDACTED]");
+    }
+    assert_eq!(redactor.redact_str("AKIA1234567890123456"), "[REDACTED]");
+    redactor.register_secret("abcdefgh");
+    redactor.register_secret("efghijkl");
+    assert_eq!(redactor.redact_str("a:abcdefghijkl!"), "a:[REDACTED]!");
+}
+
+#[test]
+fn thread_ids_partition_sequence_keys() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let a = thread("a");
+    let b = thread("b");
+    storage.create_thread(&a).unwrap();
+    storage.create_thread(&b).unwrap();
+    let append = |id: &ThreadId, timestamp| {
+        storage.append_thread_event(
+            id,
+            &TurnId("turn".into()),
+            None,
+            ThreadEventKind::AssistantDelta,
+            &json!("hello"),
+            timestamp,
+        )
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..10 {
+                    append(&a.thread_id, 500).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(append(&b.thread_id, 500).unwrap().seq, 1);
+    let id = &a.thread_id;
+    let seqs = |after, limit| {
+        storage
+            .query_events_after(id, after, limit)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(seqs(0, None), (1..=40).collect::<Vec<_>>());
+    assert_eq!(seqs(2, None), (3..=40).collect::<Vec<_>>());
+    assert_eq!(seqs(2, Some(2)), [3, 4]);
+    assert!(seqs(40, None).is_empty());
+    assert!(seqs(u64::MAX, None).is_empty());
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_event BEFORE INSERT ON thread_events BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    assert!(append(id, 600).is_err());
+    let saved = storage.get_thread(id).unwrap().unwrap();
+    assert_eq!((saved.last_seq, saved.updated_at_ms), (40, 500));
+    db.execute_batch("DROP TRIGGER reject_event").unwrap();
+    assert_eq!(append(id, 700).unwrap().seq, 41);
+    drop(db);
+    drop(storage);
+    let reopened = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    assert_eq!(
+        reopened.query_events_after(id, 40, None).unwrap()[0].seq,
+        41
+    );
+    assert_eq!(reopened.get_thread(id).unwrap().unwrap().updated_at_ms, 700);
+}
+
+#[test]
+fn checkpoints_and_daily_cost() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let summary = thread("checkpoints");
+    let checkpoint = TurnCheckpoint {
+        thread_id: summary.thread_id.clone(),
+        turn_id: TurnId("turn".into()),
+        seq_before_turn: 0,
+        git_tree_oid: "a".repeat(40),
+        created_at_ms: 234,
+    };
+    let id = &summary.thread_id;
+    assert!(storage.insert_turn_checkpoint(&checkpoint).is_err());
+    storage.create_thread(&summary).unwrap();
+    assert_eq!(
+        storage
+            .get_turn_checkpoint(id, &checkpoint.turn_id)
+            .unwrap(),
+        None
+    );
+    storage.insert_turn_checkpoint(&checkpoint).unwrap();
+    assert!(storage.insert_turn_checkpoint(&checkpoint).is_err());
+    assert_eq!(
+        storage
+            .get_turn_checkpoint(id, &checkpoint.turn_id)
+            .unwrap(),
+        Some(checkpoint.clone())
+    );
+    assert_eq!(storage.list_turn_checkpoints(id).unwrap(), [checkpoint]);
+
+    let day = "2026-12-23";
+    assert_eq!(storage.get_daily_api_cost_usd(day).unwrap(), 0.);
+    for cost in [0.25, 0.5] {
+        storage
+            .record_api_cost(day, &AdapterKind::BuiltinPi, "one", 7, 2, cost)
+            .unwrap();
+    }
+    storage
+        .record_api_cost(day, &AdapterKind::SystemPi, "two", 1, 3, 1.)
+        .unwrap();
+    storage
+        .record_api_cost("2026-12-24", &AdapterKind::SystemPi, "two", 1, 3, 2.)
+        .unwrap();
+    assert!(
+        storage
+            .record_api_cost(day, &AdapterKind::BuiltinPi, "one", 0, 0, -1.)
+            .is_err()
+    );
+    assert_eq!(storage.get_daily_api_cost_usd(day).unwrap(), 1.75);
+    let totals: (u64,u64,f64) = storage.connection.lock().unwrap().query_row(
+        "SELECT input_tokens, output_tokens, est_cost_usd FROM daily_api_cost_ledger WHERE adapter_slot='builtin_pi'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+    assert_eq!(totals, (14, 4, 0.75));
+}

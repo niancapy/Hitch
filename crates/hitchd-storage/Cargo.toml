@@ -6,3 +6,13 @@ rust-version.workspace = true
 
 [dependencies]
 hitchd-protocol.workspace = true
+fs4.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+command-group = "5"
+tempfile.workspace = true
