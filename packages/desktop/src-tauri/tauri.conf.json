@@ -1,0 +1,22 @@
+{
+  "productName": "Hitch",
+  "identifier": "com.hitch.desktop",
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Hitch",
+        "create": false,
+        "visible": false,
+        "width": 1320,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 640
+      }
+    ]
+  },
+  "bundle": {
+    "icon": ["../icons/Hitch.ico", "icons/icon.png", "icons/32x32.png"]
+  }
+}

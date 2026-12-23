@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["packages/desktop/src-tauri"]
 members = [
     "crates/hitchd-bin",
     "crates/hitchd-protocol",

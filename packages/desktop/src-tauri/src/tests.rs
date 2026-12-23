@@ -1,0 +1,43 @@
+use super::*;
+
+#[test]
+fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
+    let context = desktop_context("127.0.0.1:9797".parse()?)?;
+    let config = context.config();
+    assert_eq!(config.identifier, "com.hitch.desktop");
+    assert_eq!(config.product_name.as_deref(), Some("Hitch"));
+    assert!(context.default_window_icon().is_some());
+    let window = &config.app.windows[0];
+    assert_eq!(window.label, "main");
+    assert!(!window.create && !window.visible && config.app.with_global_tauri);
+    assert_eq!((window.width, window.height), (1320., 860.));
+    assert_eq!(
+        (window.min_width, window.min_height),
+        (Some(960.), Some(640.))
+    );
+    let url = tauri::Url::parse("http://127.0.0.1:9797/")?;
+    assert_eq!(window.url, WebviewUrl::External(url.clone()));
+    assert_eq!(config.build.dev_url.as_ref(), Some(&url));
+    assert_eq!(config.build.frontend_dist, Some(FrontendDist::Url(url)));
+    let acl: serde_json::Value =
+        serde_json::from_str(include_str!("../capabilities/default.json"))?;
+    assert_eq!(acl["windows"], serde_json::json!(["main"]));
+    assert_eq!(acl["local"], true);
+    assert!(acl.get("remote").is_none());
+    assert_eq!(
+        acl["permissions"],
+        serde_json::json!(["allow-notify-inbox", "allow-get-daemon-status"])
+    );
+    Ok(())
+}
+
+#[test]
+fn occupied_wake_shortcut_is_nonfatal() {
+    use tauri_plugin_global_shortcut::Shortcut;
+    assert_eq!(
+        WAKE.parse::<Shortcut>().unwrap(),
+        "CommandOrControl+Shift+KeyH".parse().unwrap()
+    );
+    let conflict = tauri_plugin_global_shortcut::Error::GlobalHotkey("already registered".into());
+    log_failure(WAKE, Err(conflict));
+}
