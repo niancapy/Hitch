@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
-use git2::{IndexAddOption, Repository, Signature};
+use git2::{IndexAddOption, IndexEntryExtendedFlag, IndexEntryFlag, Repository, Signature};
 use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
 use hitchd_protocol::*;
 use hitchd_storage::{SecretRedactor, Storage};
@@ -159,6 +159,60 @@ fn four_turns_restore_raw_bytes_without_touching_head_index_or_ignored_files() {
         repo.find_reference("refs/hitch/checkpoints/missing/turn")
             .is_err()
     );
+}
+
+#[test]
+fn checkpoint_restores_same_size_edits_hidden_by_index_flags() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("repo");
+    let repo = init(&path, &[("a.txt", b"aaaa"), ("b.txt", b"bbbb")]);
+    let head = repo.refname_to_id("HEAD").unwrap();
+    let mut index = repo.index().unwrap();
+    let mut a = index.get_path(Path::new("a.txt"), 0).unwrap();
+    let mut b = index.get_path(Path::new("b.txt"), 0).unwrap();
+    a.flags |= IndexEntryFlag::VALID.bits();
+    b.flags |= IndexEntryFlag::EXTENDED.bits();
+    b.flags_extended |= IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
+    index.add(&a).unwrap();
+    index.add(&b).unwrap();
+    index.write().unwrap();
+    index.read(true).unwrap();
+    let a = index.get_path(Path::new("a.txt"), 0).unwrap();
+    let b = index.get_path(Path::new("b.txt"), 0).unwrap();
+    assert_ne!(a.flags & IndexEntryFlag::VALID.bits(), 0);
+    assert_ne!(
+        b.flags_extended & IndexEntryExtendedFlag::SKIP_WORKTREE.bits(),
+        0
+    );
+    let real_index = fs::read(repo.path().join("index")).unwrap();
+
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let manager = ShadowCheckpointManager::new(&storage);
+    fs::write(path.join("a.txt"), b"AAAA").unwrap();
+    fs::write(path.join("b.txt"), b"BBBB").unwrap();
+    let before = manager
+        .capture_turn_checkpoint(&path, &thread(&storage), &TurnId("turn-1".into()), 0, 1)
+        .unwrap();
+    assert_eq!(fs::read(repo.path().join("index")).unwrap(), real_index);
+    assert_eq!(repo.refname_to_id("HEAD").unwrap(), head);
+
+    fs::write(path.join("a.txt"), b"xxxx").unwrap();
+    fs::write(path.join("b.txt"), b"yyyy").unwrap();
+    let changes = workspace_diff(&path, Some(&before.git_tree_oid)).unwrap();
+    manager.rollback_to_checkpoint(&path, &before).unwrap();
+    assert_eq!(
+        ["a.txt", "b.txt"].map(|name| fs::read_to_string(path.join(name)).unwrap()),
+        ["AAAA", "BBBB"]
+    );
+    assert_eq!(changes.len(), 2);
+    assert!(
+        workspace_diff(&path, Some(&before.git_tree_oid))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(workspace_diff(&path, None).unwrap().len(), 2);
+    assert_eq!(fs::read(repo.path().join("index")).unwrap(), real_index);
+    assert_eq!(repo.refname_to_id("HEAD").unwrap(), head);
 }
 
 #[test]
