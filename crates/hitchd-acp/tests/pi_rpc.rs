@@ -38,6 +38,15 @@ const env = process.env;
 fs.writeFileSync("started", "yes");
 const args = process.argv.slice(2);
 assert.deepEqual(args.slice(0, 3), ["--mode", "rpc", "--extension"]);
+if (env.HITCH_PI_VARIANT === "system_pi" && !args.includes("--no-session")) {
+  assert.equal(path.relative(import.meta.dirname, env.HOME), "");
+  const agent = path.join(env.HOME, ".pi", "agent");
+  const index = args.indexOf("--session-dir");
+  if (index < 0 || path.resolve(args[index + 1]).startsWith(agent)) {
+    fs.mkdirSync(path.join(agent, "sessions"), {recursive:true});
+    fs.writeFileSync(path.join(agent, "sessions", "session.jsonl"), "{}\n");
+  }
+}
 const {default: guard} = await import(pathToFileURL(args[3]));
 let call;
 const pi = {on(name, handler) {
@@ -48,8 +57,16 @@ guard(pi);
 const send = obj => console.log(JSON.stringify(obj));
 const end = result => send({type:"agent_end", messages:[result]});
 const model = {};
+const checkClosed = async () => {
+  for (const command of ["cargo test", "git diff"]) {
+    const result = await call({toolName:"bash",input:{command}});
+    assert.equal(result?.block, true, command);
+  }
+};
+let waitingForAbort = false;
 process.stderr.write("x".repeat(256 * 1024));
-for await (const line of createInterface({input:process.stdin})) {
+const lines = createInterface({input:process.stdin})[Symbol.asyncIterator]();
+for await (const line of lines) {
   const {type, id, message, provider, modelId, level} = JSON.parse(line);
   const response = {id, type:"response", command:type, success:true};
   if (type === "get_state") response.data = {sessionId:"pi-session",model:{provider:"current"}};
@@ -74,7 +91,14 @@ for await (const line of createInterface({input:process.stdin})) {
   if (type === "set_model") Object.assign(model, {provider, modelId});
   if (type === "set_thinking_level") model.level = level;
   if (type === "steer") model.steer = message;
-  if (type === "abort") end({aborted:true, ...model});
+  if (type === "steer" && message === "idle") await checkClosed();
+  if (type === "abort") {
+    await checkClosed();
+    if (waitingForAbort) {
+      waitingForAbort = false;
+      end({role:"assistant",stopReason:"length",content:[]});
+    } else end({aborted:true, ...model});
+  }
   if (message === "modern") response.data = {disposition:"started"};
   send(response);
   if (type !== "prompt") continue;
@@ -91,6 +115,13 @@ for await (const line of createInterface({input:process.stdin})) {
       assert.equal(late.block, true);
     }
     send({type:"tool_execution_end", toolCallId:"edit", result:result ?? "allowed", isError:!!result});
+    if (result?.reason.endsWith("Turn cancelled") && message === "endpoint") {
+      await checkClosed();
+      const late = await call({toolName:"write",input:args});
+      assert.equal(late.block, true);
+      waitingForAbort = true;
+      continue;
+    }
     end({role:"assistant", stopReason:"length",content:[{type:"thinking",thinking:"private"},{type:"text",text:"answer"}]});
     continue;
   }
@@ -99,6 +130,18 @@ for await (const line of createInterface({input:process.stdin})) {
     continue;
   }
   send({type:"message_update", assistantMessageEvent:{type:"text_delta", delta:message}});
+  if (message === "dialogs") {
+    send({type:"extension_ui_request",id:"notice",method:"notify"});
+    send({type:"extension_ui_request",id:"status",method:"setStatus"});
+    for (const method of ["confirm", "select", "input", "editor"]) {
+      const id = "ui-" + method;
+      send({type:"extension_ui_request", id, method});
+      const reply = JSON.parse((await lines.next()).value);
+      assert.deepEqual(reply, {type:"extension_ui_response", id, cancelled:true});
+    }
+    end({dialogs:"cancelled"});
+    continue;
+  }
   if (message === "hold") continue;
   if (message === "modern") {
     end({retry:true});
@@ -250,11 +293,23 @@ async fn pi_factory_streams_turns_and_bridges_approvals() {
             .unwrap()
             .unwrap();
         assert_eq!(turn.final_text, "answer");
-        assert_eq!(turn.stop_reason, AcpStopReason::MaxTokens);
+        let expected = if decision == CancelTurn {
+            AcpStopReason::Cancelled
+        } else {
+            AcpStopReason::MaxTokens
+        };
+        assert_eq!(turn.stop_reason, expected);
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
             events.push(event);
         }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AcpTurnEvent::PermissionRequested { .. }))
+                .count(),
+            1
+        );
         assert!(events.contains(&AcpTurnEvent::ThoughtDelta {
             text: "private".into()
         }));
@@ -296,9 +351,13 @@ async fn pi_factory_streams_turns_and_bridges_approvals() {
         assert_eq!(
             events.last(),
             Some(&AcpTurnEvent::TurnFinished {
-                stop_reason: AcpStopReason::MaxTokens,
+                stop_reason: expected,
                 final_text: "answer".into()
             })
+        );
+        assert_eq!(
+            endpoint.prompt("settings", None).await.unwrap().stop_reason,
+            AcpStopReason::EndTurn
         );
         endpoint.shutdown().await.unwrap();
         assert_eq!(registry.active_session_count(), 0);
@@ -334,7 +393,8 @@ fn registry(root: &Path, enabled: bool) -> NodeAgentRegistry {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
     };
-    cfg.budget_and_safety.auto_allow_command_prefixes = vec!["cargo test".into(), "".into()];
+    cfg.budget_and_safety.auto_allow_command_prefixes =
+        vec!["cargo test".into(), "git diff".into(), "".into()];
     for slot in [&mut cfg.agents.builtin_pi, &mut cfg.agents.system_pi] {
         slot.enabled = enabled;
         slot.binary_path = Some(binary.to_str().unwrap().into());
@@ -413,11 +473,18 @@ async fn system_skills_are_untouched_and_builtin_has_its_own_agent_dir() {
     let (system, _) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
     assert_eq!(registry.active_session_count(), 1);
     let info = prompt(&system, "info").await;
-    assert_eq!(info["args"], json!(["--mode", "rpc", "--extension", guard]));
+    assert_eq!(
+        info["args"],
+        json!(["--mode", "rpc", "--extension", guard, "--no-session"])
+    );
     assert_eq!(info["variant"], "system_pi");
     assert_eq!(info["agentDir"], Value::Null);
     assert_eq!(info["names"], json!(["demo-skill"]));
     system.shutdown().await.unwrap();
+    let mut after_system = BTreeMap::new();
+    snapshot(&agent, &mut after_system);
+    assert_eq!(before, after_system);
+    assert!(!agent.join("sessions").exists());
     let modified = guard.metadata().unwrap().modified().unwrap();
     assert_eq!(
         fs::read_to_string(&guard).unwrap(),
@@ -512,13 +579,47 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
                 "allowed"
             );
         }
-        for command in ["cargo test", "cargo test -p example"] {
+        for command in [
+            "cargo test",
+            "cargo test -p example",
+            "git diff",
+            "git diff --stat",
+        ] {
             assert_eq!(prompt(&pi, &bash(command).to_string()).await, "allowed");
         }
         assert!(inbox.is_empty());
         let outside = json!({"toolName":"write","input":{"path":"../outside.txt"}});
         review(&pi, &mut inbox, root, outside.clone(), false).await;
         review(&pi, &mut inbox, root, outside, true).await;
+        for args in [
+            "--output ../escape.txt",
+            "--output=C:/outside.txt",
+            "--output local.txt",
+            "--output=local.txt",
+            "-o local",
+            "-olocal",
+            "-c key=value",
+            "--config=x",
+            "--exec tool",
+            "--ext-diff",
+            "--textconv",
+            "--paginate",
+            "-C dir",
+            "sub/../file",
+            "/outside",
+            "C:/outside",
+            r"C:\outside",
+            "--path=/outside",
+        ] {
+            review(
+                &pi,
+                &mut inbox,
+                root,
+                bash(&format!("git diff {args}")),
+                false,
+            )
+            .await;
+        }
         for suffix in [
             " && rm -rf /",
             " || other",
@@ -550,6 +651,107 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
     }
     let (pi, mut inbox) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
     review(&pi, &mut inbox, root, edit, false).await;
+    pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prefixes_are_denied_while_idle_and_during_abort() {
+    let dir = tempdir().unwrap();
+    let registry = registry(dir.path(), true);
+    let (pi, inbox) = launch(
+        &registry,
+        dir.path(),
+        AdapterKind::SystemPi,
+        PermissionMode::Ask,
+    )
+    .await;
+    timeout(LIMIT, async {
+        pi.steer("idle").await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (result, ()) = tokio::join!(pi.prompt("hold", tx), async {
+            assert_eq!(rx.recv().await.unwrap()["type"], "message_update");
+            pi.abort().await.unwrap();
+        });
+        assert_eq!(result.unwrap().messages[0]["aborted"], true);
+        pi.steer("idle").await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(inbox.is_empty());
+    pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn extension_ui_dialogs_receive_cancellation_before_turn_finishes() {
+    let dir = tempdir().unwrap();
+    let registry = registry(dir.path(), true);
+    let (pi, _) = launch(
+        &registry,
+        dir.path(),
+        AdapterKind::SystemPi,
+        PermissionMode::Ask,
+    )
+    .await;
+    assert_eq!(prompt(&pi, "dialogs").await, json!({"dialogs":"cancelled"}));
+    pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn guard_blocks_url_and_expanded_reads_and_reviews_writes() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("work");
+    fs::create_dir(&root).unwrap();
+    let registry = registry(dir.path(), true);
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, "outside").unwrap();
+    let url = format!(
+        "file:///{}",
+        outside
+            .to_str()
+            .unwrap()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let paths = [
+        url.as_str(),
+        "file://[invalid",
+        "file:///bad%ZZ",
+        "FILE:///outside",
+        "https://example.com/file",
+        "data:text/plain,foo",
+        "ftp://host/file",
+        "~",
+        "~/outside.txt",
+        "@/outside",
+    ];
+    let (pi, inbox) = launch(
+        &registry,
+        &root,
+        AdapterKind::SystemPi,
+        PermissionMode::ReadOnly,
+    )
+    .await;
+    for path in paths {
+        let event = json!({"toolName":"read","input":{"path":path}});
+        assert_eq!(
+            prompt(&pi, &event.to_string()).await["block"],
+            true,
+            "{path}"
+        );
+    }
+    assert!(inbox.is_empty());
+    pi.shutdown().await.unwrap();
+    let (pi, mut inbox) = launch(
+        &registry,
+        &root,
+        AdapterKind::BuiltinPi,
+        PermissionMode::Auto,
+    )
+    .await;
+    for path in paths {
+        let event = json!({"toolName":"write","input":{"path":path}});
+        review(&pi, &mut inbox, &root, event, false).await;
+    }
     pi.shutdown().await.unwrap();
 }
 

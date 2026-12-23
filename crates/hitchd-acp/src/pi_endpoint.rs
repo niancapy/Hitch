@@ -17,7 +17,11 @@ type Events = mpsc::UnboundedSender<AcpTurnEvent>;
 
 enum ApprovalScope {
     Idle,
-    Active(Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>),
+    Active {
+        events: Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>,
+        gate: watch::Sender<bool>,
+    },
+    Cancelled,
 }
 
 struct Permissions {
@@ -29,9 +33,11 @@ struct Permissions {
 impl PiPermissionDecider for Permissions {
     async fn decide(&self, request: PiPermissionRequest) -> PiPermissionDecision {
         let mut turn = self.scope.subscribe();
-        let events = match &*turn.borrow_and_update() {
-            ApprovalScope::Active(events) => events.as_ref().and_then(|tx| tx.upgrade()),
-            ApprovalScope::Idle => {
+        let (events, gate) = match &*turn.borrow_and_update() {
+            ApprovalScope::Active { events, gate } => {
+                (events.as_ref().and_then(|tx| tx.upgrade()), gate.clone())
+            }
+            ApprovalScope::Idle | ApprovalScope::Cancelled => {
                 return PiPermissionDecision {
                     approved: false,
                     reason: Some("No active turn".into()),
@@ -64,7 +70,13 @@ impl PiPermissionDecider for Permissions {
         let decision = tokio::select! {
             biased;
             _ = turn.changed() => AcpPermissionResolution::CancelTurn,
-            decision = self.handler.resolve(req) => decision,
+            decision = self.handler.resolve(req) => {
+                if decision == AcpPermissionResolution::CancelTurn {
+                    gate.send_replace(false);
+                    self.scope.send_replace(ApprovalScope::Cancelled);
+                }
+                decision
+            },
         };
         if let Some(tx) = events {
             let _ = tx.send(AcpTurnEvent::PermissionResolved {
@@ -188,9 +200,10 @@ impl AcpEndpoint for PiAcpEndpoint {
         text: &str,
         events: Option<Events>,
     ) -> Result<AcpTurnResult, AcpError> {
-        self.permissions.scope.send_replace(ApprovalScope::Active(
-            events.as_ref().map(Events::downgrade),
-        ));
+        self.permissions.scope.send_replace(ApprovalScope::Active {
+            events: events.as_ref().map(Events::downgrade),
+            gate: self.transport.approval_gate(),
+        });
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut final_text = String::new();
         let forward = async {
@@ -206,7 +219,22 @@ impl AcpEndpoint for PiAcpEndpoint {
             }
             Ok::<_, AcpError>(())
         };
-        let (result, forwarded) = tokio::join!(self.transport.prompt(text, tx), forward);
+        let mut scope = self.permissions.scope.subscribe();
+        let run = async {
+            let prompt = self.transport.prompt(text, tx);
+            tokio::pin!(prompt);
+            tokio::select! {
+                biased;
+                _ = scope.changed() => {
+                    // Return the HTTP denial independently: Pi can wait for it before reading abort.
+                    self.transport.abort().await?;
+                    prompt.await
+                }
+                result = &mut prompt => result,
+            }
+        };
+        let (result, forwarded) = tokio::join!(run, forward);
+        let cancelled = matches!(*scope.borrow(), ApprovalScope::Cancelled);
         self.permissions.scope.send_replace(ApprovalScope::Idle);
         forwarded?;
         let result = result?;
@@ -234,6 +262,9 @@ impl AcpEndpoint for PiAcpEndpoint {
         }
         if !settled.is_empty() {
             final_text = settled;
+        }
+        if cancelled {
+            stop_reason = AcpStopReason::Cancelled;
         }
         if let Some(tx) = events {
             let _ = tx.send(AcpTurnEvent::TurnFinished {
