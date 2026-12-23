@@ -26,7 +26,11 @@
 //! A mounted [PtyGatewayService] handles local terminal sessions. Attach acknowledges the
 //! snapshot end offset with an empty `snapshot_base64`, then sends raw bytes on the bulk
 //! queue. Resume from the last applied binary frame, including after a partial snapshot.
+//! Input requires an attached view. Its 100 ms deadline includes queue time. Failures
+//! return a null-id control error with `data.kind = pty_input_failed` and `data.pty_id`.
+//! Detach releases the view before backend cleanup and succeeds if the session is gone.
 //! Disconnect releases the socket's views. Only an explicit kill stops a terminal.
+//! Standalone terminal diffs require a live session or an exit within the configured retention.
 mod events;
 mod inbox;
 mod pty;
@@ -91,13 +95,14 @@ impl GatewayState {
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
         let hub = Arc::new(ThreadEventHub::new(storage));
         let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);
+        let workspace = workspace::GitWorkspace::new(&hub.storage)?;
         let pty =
             hitchd_pty::PtySessionManager::new(home.clone(), registry.clone(), hub.storage.clone());
         let state = Self {
             registry,
             hub,
             spawner: Arc::new(runtime::DefaultSpawner),
-            workspace: Some(Arc::new(workspace::GitWorkspace::default())),
+            workspace: Some(Arc::new(workspace)),
             pty: Some(Arc::new(pty)),
             home,
             redactor,

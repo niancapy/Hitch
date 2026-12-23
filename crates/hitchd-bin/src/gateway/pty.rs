@@ -13,13 +13,18 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
+    time::Duration,
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::{
+    sync::{broadcast, mpsc, oneshot},
+    time::{Instant, timeout_at},
+};
 use uuid::Uuid;
 
 const MAX_ID: usize = 256;
 const MAX_PAYLOAD: usize = 256 * 1024;
 const MAX_VIEWS: usize = 128;
+pub(super) const INPUT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_SAFE_OFFSET: u64 = (1 << 53) - 1;
 
 /// Subscribe before snapshotting. Each live item contains its exclusive end offset and bytes.
@@ -62,6 +67,10 @@ fn pty_error(err: PtyError) -> JsonRpcError {
         PtyError::Exited => error(409, "PTY session has exited"),
         PtyError::Invalid(_) => invalid(),
         PtyError::Registry(err) => disabled(err),
+        // shortcut: the baseline lacks InputBackpressure, match the variant once the PTY queue lands.
+        other if other.to_string() == "PTY input queue is full" => {
+            error(429, "PTY input queue full")
+        }
         other => internal(other),
     }
 }
@@ -127,10 +136,10 @@ impl PtyGatewayService for PtySessionManager {
 
 pub(super) enum Command {
     Rpc(Option<JsonRpcId>, Box<RpcCall>),
-    Input(PtySessionId, Bytes),
+    Input(PtySessionId, Bytes, Instant),
 }
 
-pub(super) fn input(bytes: Bytes) -> Option<Command> {
+pub(super) fn input(bytes: Bytes) -> Option<(PtySessionId, Bytes)> {
     let [PTY_BINARY_FRAME_TAG, hi, lo, ..] = bytes[..] else {
         return None;
     };
@@ -140,7 +149,7 @@ pub(super) fn input(bytes: Bytes) -> Option<Command> {
     }
     let id = std::str::from_utf8(bytes.get(3..3 + len)?).ok()?;
     let payload = bytes.slice(3 + len..);
-    (payload.len() <= MAX_PAYLOAD).then(|| Command::Input(PtySessionId(id.into()), payload))
+    (payload.len() <= MAX_PAYLOAD).then(|| (PtySessionId(id.into()), payload))
 }
 
 // Dropping the view cancels forwarding and invalidates its queued frames.
@@ -187,24 +196,21 @@ impl Client {
                 },
                 command = rx.recv() => command.ok_or(())?,
             };
-            let Some(service) = &state.pty else {
-                if let Command::Rpc(Some(id), _) = command {
-                    out.reply(id, Err(error(-32001, "Terminal service not mounted")))
-                        .await?;
-                }
-                continue;
-            };
             let (id, call) = match command {
-                Command::Input(id, bytes) => {
-                    if !self.views.contains_key(&id) {
-                        continue;
-                    }
-                    if let Err(e) = service.write_input(&id, &self.id, &bytes).await {
-                        out.reply(JsonRpcId::Null, Err(e)).await?;
+                Command::Input(id, bytes, deadline) => {
+                    if let Err(e) = self.write_input(state, &id, &bytes, deadline).await {
+                        out.input_failed(id, e).await?;
                     }
                     continue;
                 }
                 Command::Rpc(id, call) => (id, *call),
+            };
+            let Some(service) = &state.pty else {
+                if let Some(id) = id {
+                    out.reply(id, Err(error(-32001, "Terminal service not mounted")))
+                        .await?;
+                }
+                continue;
             };
             if let RpcCall::PtyAttach(params) = call {
                 let Some(id) = id else { continue };
@@ -240,6 +246,30 @@ impl Client {
                 }
             }
         }
+    }
+
+    async fn write_input(
+        &self,
+        state: &GatewayState,
+        id: &PtySessionId,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> RpcResult<()> {
+        let service = state
+            .pty
+            .as_ref()
+            .ok_or_else(|| error(-32001, "Terminal service not mounted"))?;
+        if !matches!(self.views.get(id), Some(Some(_))) {
+            return Err(error(409, "PTY session is not attached"));
+        }
+        // Queueing counts against the same deadline. Never start a stale write.
+        let timed_out = || error(408, "PTY input timed out");
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        timeout_at(deadline, service.write_input(id, &self.id, bytes))
+            .await
+            .map_err(|_| timed_out())?
     }
 
     fn check_capacity(&self) -> RpcResult<()> {
@@ -299,12 +329,11 @@ impl Client {
             }
             RpcCall::PtyDetach(p) => {
                 state.local(&p.target_node_id)?;
-                if let Some(view) = self.views.get_mut(&p.pty_id) {
-                    *view = None;
-                }
-                service.detach(&p.pty_id, &self.id).await?;
                 self.views.remove(&p.pty_id);
-                Ok(Value::Null)
+                match service.detach(&p.pty_id, &self.id).await {
+                    Ok(()) | Err(JsonRpcError { code: 404, .. }) => Ok(Value::Null),
+                    Err(e) => Err(e),
+                }
             }
             RpcCall::PtyResize(p) => {
                 state.local(&p.target_node_id)?;

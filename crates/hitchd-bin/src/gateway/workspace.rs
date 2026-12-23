@@ -4,10 +4,11 @@ use super::{
 };
 use async_trait::async_trait;
 use hitchd_protocol::*;
-use hitchd_storage::Storage;
+use hitchd_storage::{PtySessionStatus, Storage};
 use hitchd_workspace::{ShadowCheckpointManager, format_review_batch_prompt, workspace_diff};
 use serde_json::json;
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{Arc, OnceLock, Weak},
 };
@@ -23,12 +24,27 @@ pub trait WorkspaceService: Send + Sync {
 }
 
 // The gateway owns its service. Review and rollback need the same live sessions.
-#[derive(Default)]
-pub(super) struct GitWorkspace(OnceLock<Weak<GatewayState>>);
+pub(super) struct GitWorkspace {
+    gateway: OnceLock<Weak<GatewayState>>,
+    orphaned: HashSet<PtySessionId>,
+}
 
 impl GitWorkspace {
+    pub(super) fn new(storage: &Storage) -> hitchd_storage::Result<Self> {
+        // Capture orphans before PTY startup reconciliation stamps them with a new exit time.
+        let orphaned = storage
+            .list_pty_sessions(None, true)?
+            .into_iter()
+            .map(|session| session.pty_id)
+            .collect();
+        Ok(Self {
+            gateway: OnceLock::new(),
+            orphaned,
+        })
+    }
+
     fn gateway(&self) -> RpcResult<Arc<GatewayState>> {
-        self.0
+        self.gateway
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| error(-32001, "Gateway unavailable"))
@@ -82,7 +98,7 @@ impl Prompt {
 #[async_trait]
 impl WorkspaceService for GitWorkspace {
     fn bind(&self, gateway: Weak<GatewayState>) -> std::io::Result<()> {
-        self.0
+        self.gateway
             .set(gateway)
             .map_err(|_| std::io::Error::other("Workspace already bound"))
     }
@@ -124,19 +140,50 @@ impl WorkspaceService for GitWorkspace {
 
     async fn diff(&self, params: ThreadTurnParams) -> RpcResult<Vec<DiffFile>> {
         let gateway = self.gateway()?;
-        tokio::task::spawn_blocking(move || {
-            let storage = &gateway.hub.storage;
+        let storage = gateway.hub.storage.clone();
+        let (cwd, terminal) = tokio::task::spawn_blocking(move || -> RpcResult<_> {
             if let Some(thread) = storage.get_thread(&params.thread_id).map_err(internal)? {
-                return workspace_diff(root(&thread)?, None).map_err(internal);
+                return Ok((root(&thread)?.to_owned(), None));
             }
             let session = storage
                 .get_pty_session(&PtySessionId(params.thread_id.0))
                 .map_err(internal)?
                 .ok_or_else(|| error(404, "Unknown thread"))?;
-            workspace_diff(Path::new(&session.cwd), None).map_err(internal)
+            Ok((session.cwd.into(), Some((session.pty_id, session.status))))
         })
         .await
-        .map_err(internal)?
+        .map_err(internal)??;
+        if let Some((id, status)) = terminal {
+            let config = gateway.registry.config();
+            let visible = match status {
+                PtySessionStatus::Exited { ended_at_ms, .. } => {
+                    let retention =
+                        i128::from(config.terminal_and_surface.exited_retention_secs) * 1000;
+                    !self.orphaned.contains(&id)
+                        && i128::from(ended_at_ms) + retention > i128::from(now_ms())
+                }
+                PtySessionStatus::Running => {
+                    let service = gateway
+                        .pty
+                        .as_ref()
+                        .ok_or_else(|| error(404, "Unknown PTY session"))?;
+                    let sessions = service
+                        .list(PtyListParams {
+                            target_node_id: NodeId(config.node_id.clone()),
+                            project_id: None,
+                            running_only: Some(true),
+                        })
+                        .await?;
+                    sessions.iter().any(|s| s.pty_id == id && s.running)
+                }
+            };
+            if !visible {
+                return Err(error(404, "Unknown PTY session"));
+            }
+        }
+        tokio::task::spawn_blocking(move || workspace_diff(&cwd, None).map_err(internal))
+            .await
+            .map_err(internal)?
     }
 
     async fn submit_review_batch(&self, params: ReviewBatchSubmission) -> RpcResult<TurnId> {
