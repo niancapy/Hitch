@@ -1,0 +1,471 @@
+//! One outstanding request per stdio session. Reverse requests share the same wire,
+//! so route by method before comparing response IDs.
+use crate::endpoint::*;
+use crate::process_cage::ManagedChild;
+use crate::quirks::AdapterQuirkHandler;
+use crate::registry::{ActiveSessionLease, NodeAgentRegistry};
+use async_trait::async_trait;
+use hitchd_protocol::{AdapterKind, JsonRpcId, JsonRpcResponse, PermissionMode};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+type Events = mpsc::UnboundedSender<AcpTurnEvent>;
+
+pub struct StdioAcpEndpoint {
+    child: ManagedChild,
+    _lease: ActiveSessionLease,
+    quirks: AdapterQuirkHandler,
+    permissions: Arc<dyn AcpPermissionHandler>,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    stderr_events: watch::Sender<Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>>,
+    stderr_task: JoinHandle<std::io::Result<()>>,
+    session_id: String,
+    next_id: i64,
+    pending_prompt: Option<i64>,
+    pending_permission: Option<JsonRpcId>,
+}
+
+#[derive(Default)]
+struct Turn {
+    events: Option<Events>,
+    text: String,
+    tools: HashMap<String, Value>,
+    cancelling: bool,
+}
+
+fn tool_name(tool: &Value) -> String {
+    ["name", "title", "kind"]
+        .into_iter()
+        .find_map(|k| tool[k].as_str())
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+impl Turn {
+    fn emit(&self, event: AcpTurnEvent) {
+        if let Some(tx) = &self.events {
+            // Observers may unsubscribe while the engine finishes the turn.
+            let _ = tx.send(event);
+        }
+    }
+
+    fn update(&mut self, update: &Value) -> Result<(), AcpError> {
+        match update["sessionUpdate"].as_str() {
+            Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
+                if let Some(chunk) = update["content"]["text"].as_str() {
+                    let text = chunk.to_owned();
+                    if kind == "agent_message_chunk" {
+                        self.text.push_str(chunk);
+                        self.emit(AcpTurnEvent::AssistantDelta { text });
+                    } else {
+                        self.emit(AcpTurnEvent::ThoughtDelta { text });
+                    }
+                }
+            }
+            Some(kind @ ("tool_call" | "tool_call_update")) => {
+                let call_id = update["toolCallId"]
+                    .as_str()
+                    .ok_or(AcpError::Protocol("missing toolCallId"))?
+                    .to_owned();
+                if kind == "tool_call" {
+                    self.emit(AcpTurnEvent::ToolCallStarted {
+                        call_id: call_id.clone(),
+                        tool_name: tool_name(update),
+                        input: update["rawInput"].clone(),
+                    });
+                }
+                let tool = self
+                    .tools
+                    .entry(call_id.clone())
+                    .or_insert_with(|| json!({}));
+                merge_tool(tool, update);
+                if let Some(status @ ("completed" | "failed")) = update["status"].as_str() {
+                    let output = if tool["rawOutput"].is_null() {
+                        tool["content"].take()
+                    } else {
+                        tool["rawOutput"].take()
+                    };
+                    self.emit(AcpTurnEvent::ToolCallCompleted {
+                        call_id,
+                        output,
+                        is_error: status == "failed",
+                    });
+                }
+            }
+            Some(_) => {}
+            None => return Err(AcpError::Protocol("missing sessionUpdate")),
+        }
+        Ok(())
+    }
+}
+
+// A permission request can reference just the toolCallId of a prior update.
+fn merge_tool(tool: &mut Value, patch: &Value) {
+    for key in [
+        "name",
+        "title",
+        "kind",
+        "rawInput",
+        "locations",
+        "rawOutput",
+        "content",
+    ] {
+        if !patch[key].is_null() {
+            tool[key] = patch[key].clone();
+        }
+    }
+}
+
+impl StdioAcpEndpoint {
+    pub async fn spawn(
+        registry: &NodeAgentRegistry,
+        mut config: AcpSessionConfig,
+        permissions: Arc<dyn AcpPermissionHandler>,
+    ) -> Result<Self, AcpError> {
+        let lease = registry.acquire_session(&config.adapter)?;
+        config.workspace_root = std::path::absolute(config.workspace_root)?;
+        let quirks = AdapterQuirkHandler::new(config);
+        let spec = quirks.command(&lease)?;
+        let mut child = ManagedChild::spawn(spec)?;
+        let stdin = child.take_stdin().expect("piped stdin");
+        let stdout = BufReader::new(child.take_stdout().expect("piped stdout")).lines();
+        let mut stderr = BufReader::new(child.take_stderr().expect("piped stderr")).split(b'\n');
+        let (stderr_events, observer) =
+            watch::channel::<Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>>(None);
+        let stderr_task = tokio::spawn(async move {
+            while let Some(bytes) = stderr.next_segment().await? {
+                if let Some(tx) = observer.borrow().as_ref().and_then(|weak| weak.upgrade()) {
+                    let line = String::from_utf8_lossy(&bytes)
+                        .trim_end_matches('\r')
+                        .to_owned();
+                    let _ = tx.send(AcpTurnEvent::StderrLine { line });
+                }
+            }
+            Ok(())
+        });
+        let mut endpoint = Self {
+            child,
+            _lease: lease,
+            quirks,
+            permissions,
+            stdin,
+            stdout,
+            stderr_events,
+            stderr_task,
+            session_id: String::new(),
+            next_id: 0,
+            pending_prompt: None,
+            pending_permission: None,
+        };
+        endpoint.handshake().await?;
+        Ok(endpoint)
+    }
+
+    async fn handshake(&mut self) -> Result<(), AcpError> {
+        let init = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1, "clientCapabilities": self.quirks.client_capabilities(),
+                }),
+                &mut Turn::default(),
+            )
+            .await?;
+        if init["protocolVersion"] != 1 {
+            return Err(AcpError::Protocol("unsupported ACP version"));
+        }
+        let config = &self.quirks.config;
+        let servers = if config.permission_mode == PermissionMode::ReadOnly {
+            &[][..]
+        } else {
+            config.mcp_servers.as_slice()
+        };
+        let cwd = config
+            .workspace_root
+            .to_str()
+            .ok_or(AcpError::Protocol("workspace must be UTF-8"))?;
+        let session = self
+            .request(
+                "session/new",
+                json!({"cwd": cwd, "mcpServers": servers}),
+                &mut Turn::default(),
+            )
+            .await?;
+        self.session_id = session["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(AcpError::Protocol("missing sessionId"))?
+            .to_owned();
+        let config = &self.quirks.config;
+        if let Some(model) = config.model.clone() {
+            self.set_model(&model, config.effort.clone().as_deref())
+                .await?;
+        } else if let Some(effort) = &config.effort {
+            self.request(
+                "session/set_config_option",
+                json!({"sessionId":self.session_id, "configId":"effort", "value":effort}),
+                &mut Turn::default(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn write(&mut self, message: Value) -> Result<(), AcpError> {
+        let mut line = serde_json::to_vec(&message)?;
+        line.push(b'\n');
+        self.stdin.write_all(&line).await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        turn: &mut Turn,
+    ) -> Result<Value, AcpError> {
+        if self.pending_prompt.is_some() {
+            return Err(AcpError::Protocol("cancel the interrupted prompt first"));
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
+            .await?;
+        if method == "session/prompt" {
+            self.pending_prompt = Some(id);
+        }
+        let result = self.receive(id, turn).await;
+        self.pending_prompt = None;
+        result
+    }
+
+    async fn receive(&mut self, id: i64, turn: &mut Turn) -> Result<Value, AcpError> {
+        loop {
+            let line = self
+                .stdout
+                .next_line()
+                .await?
+                .ok_or(AcpError::Protocol("unexpected ACP EOF"))?;
+            let message: Value = serde_json::from_str(&line)?;
+            if message["jsonrpc"] != "2.0" {
+                return Err(AcpError::Protocol("expected JSON-RPC 2.0"));
+            }
+            let Some(method) = message.get("method") else {
+                let response: JsonRpcResponse = serde_json::from_value(message)?;
+                return match response {
+                    JsonRpcResponse::Success(ok) if ok.id == JsonRpcId::Integer(id) => {
+                        Ok(ok.result)
+                    }
+                    JsonRpcResponse::Failure(err) if err.id == JsonRpcId::Integer(id) => {
+                        Err(AcpError::Rpc {
+                            code: err.error.code,
+                            message: err.error.message,
+                        })
+                    }
+                    _ => Err(AcpError::Protocol("unexpected response id")),
+                };
+            };
+            let params = &message["params"];
+            let same_session =
+                !self.session_id.is_empty() && params["sessionId"] == self.session_id;
+            match (method.as_str(), message.get("id")) {
+                (Some("session/update"), None) if same_session => turn.update(&params["update"])?,
+                (Some("session/request_permission"), Some(request_id))
+                    if same_session && self.pending_prompt.is_some() =>
+                {
+                    self.permission(serde_json::from_value(request_id.clone())?, params, turn)
+                        .await?;
+                }
+                (_, Some(request_id)) => {
+                    self.write(json!({
+                        "jsonrpc":"2.0", "id":request_id,
+                        "error":{"code":-32601,"message":"Unsupported ACP request"}
+                    }))
+                    .await?
+                }
+                (_, None) => {}
+            }
+        }
+    }
+
+    async fn permission(
+        &mut self,
+        id: JsonRpcId,
+        params: &Value,
+        turn: &mut Turn,
+    ) -> Result<(), AcpError> {
+        let request_id = match &id {
+            JsonRpcId::String(value) => value.clone(),
+            JsonRpcId::Integer(value) => value.to_string(),
+            JsonRpcId::Null => return Err(AcpError::Protocol("null permission id")),
+        };
+        let patch = &params["toolCall"];
+        let call_id = patch["toolCallId"]
+            .as_str()
+            .ok_or(AcpError::Protocol("missing toolCallId"))?;
+        let mut tool = turn
+            .tools
+            .get(call_id)
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        merge_tool(&mut tool, patch);
+        let options: Vec<AcpPermissionOption> = serde_json::from_value(params["options"].clone())?;
+        let mut ids = HashSet::new();
+        if options
+            .iter()
+            .any(|option| option.option_id.is_empty() || !ids.insert(&option.option_id))
+        {
+            return Err(AcpError::Protocol(
+                "empty or ambiguous permission option id",
+            ));
+        }
+        let tool_name = tool_name(&tool);
+        let input = tool["rawInput"].clone();
+        turn.emit(AcpTurnEvent::PermissionRequested {
+            request_id: request_id.clone(),
+            tool_name: tool_name.clone(),
+            input: input.clone(),
+            options: options.clone(),
+        });
+        let decision = if turn.cancelling {
+            AcpPermissionResolution::CancelTurn
+        } else if let Some(decision) = self.quirks.automatic_decision(&tool, &options) {
+            decision
+        } else {
+            self.pending_permission = Some(id.clone());
+            self.permissions
+                .resolve(AcpPermissionRequest {
+                    request_id: request_id.clone(),
+                    tool_name,
+                    input,
+                    options: options.clone(),
+                })
+                .await
+        };
+        if decision == AcpPermissionResolution::CancelTurn && !turn.cancelling {
+            turn.cancelling = true;
+            self.notify_cancel().await?;
+        }
+        let result = AdapterQuirkHandler::permission_outcome(&decision, &options);
+        self.write(json!({"jsonrpc":"2.0", "id":id, "result":result}))
+            .await?;
+        self.pending_permission = None;
+        turn.emit(AcpTurnEvent::PermissionResolved {
+            request_id,
+            decision,
+        });
+        Ok(())
+    }
+
+    async fn notify_cancel(&mut self) -> Result<(), AcpError> {
+        self.write(json!({
+            "jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}
+        }))
+        .await
+    }
+}
+
+#[async_trait]
+impl AcpEndpoint for StdioAcpEndpoint {
+    fn adapter(&self) -> &AdapterKind {
+        &self.quirks.config.adapter
+    }
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    async fn prompt(
+        &mut self,
+        text: &str,
+        event_tx: Option<Events>,
+    ) -> Result<AcpTurnResult, AcpError> {
+        let mut turn = Turn {
+            events: event_tx,
+            ..Turn::default()
+        };
+        self.stderr_events
+            .send_replace(turn.events.as_ref().map(Events::downgrade));
+        let result = self
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId":self.session_id, "prompt":[{"type":"text","text":text}]
+                }),
+                &mut turn,
+            )
+            .await;
+        self.stderr_events.send_replace(None);
+        let response = result?;
+        let reason = response["stopReason"]
+            .as_str()
+            .ok_or(AcpError::Protocol("missing stopReason"))?;
+        let stop_reason = self
+            .quirks
+            .stop_reason(reason, turn.tools.len(), &turn.text);
+        turn.emit(AcpTurnEvent::TurnFinished {
+            stop_reason: stop_reason.clone(),
+            final_text: turn.text.clone(),
+        });
+        Ok(AcpTurnResult {
+            stop_reason,
+            final_text: turn.text,
+        })
+    }
+
+    async fn steer(&mut self, text: &str) -> Result<(), AcpError> {
+        self.request(
+            "session/steer",
+            json!({"sessionId":self.session_id, "text":text}),
+            &mut Turn::default(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<(), AcpError> {
+        let mut params = json!({"sessionId":self.session_id, "modelId":model});
+        if let Some(value) = effort {
+            params["effort"] = json!(value);
+        }
+        self.request("session/set_model", params, &mut Turn::default())
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel(&mut self) -> Result<(), AcpError> {
+        self.stderr_events.send_replace(None);
+        self.notify_cancel().await?;
+        // Dropping the prompt future releases &mut self. Drain its final updates before reuse.
+        if let Some(id) = self.pending_prompt {
+            if let Some(request_id) = self.pending_permission.take() {
+                self.write(json!({
+                    "jsonrpc":"2.0", "id":request_id, "result":{"outcome":{"outcome":"cancelled"}}
+                }))
+                .await?;
+            }
+            self.receive(
+                id,
+                &mut Turn {
+                    cancelling: true,
+                    ..Turn::default()
+                },
+            )
+            .await?;
+            self.pending_prompt = None;
+        }
+        Ok(())
+    }
+
+    async fn shutdown(mut self: Box<Self>) -> Result<(), AcpError> {
+        self.child.terminate().await?;
+        self.stderr_task.await.map_err(std::io::Error::other)??;
+        Ok(())
+    }
+}

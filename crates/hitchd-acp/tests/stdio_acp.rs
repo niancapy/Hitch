@@ -1,0 +1,558 @@
+use async_trait::async_trait;
+use hitchd_acp::config::{AgentSlotConfig, CustomAcpSlotConfig, HitchHomePaths, NodeLocalConfig};
+use hitchd_acp::endpoint::*;
+use hitchd_acp::process_cage::OsSandboxPolicy;
+use hitchd_acp::registry::{NodeAgentRegistry, RegistryError};
+use hitchd_acp::stdio_acp::StdioAcpEndpoint;
+use hitchd_protocol::{AdapterKind, PermissionMode};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
+
+const MOCK: &str = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+fs.writeFileSync('started', String(process.pid));
+assert.equal(process.env.MOCK_API_TOKEN, 'fixture-only');
+assert.deepEqual(process.argv.slice(2), ['slot arg', 'session arg']);
+const send = message => console.log(JSON.stringify({jsonrpc:'2.0', ...message}));
+const sessionId = 'mock-session';
+const update = data => send({method:'session/update', params:{sessionId, update:data}});
+const chunk = text => update({sessionUpdate:'agent_message_chunk', content:{type:'text', text}});
+const write = {toolCallId:'edit-1', title:'Write', kind:'edit', rawInput:{path:'local.txt'}};
+const options = ['allow_always','reject_always','allow_once','reject_once'].map(kind =>
+    ({kind, optionId:kind.replace('_','-'), name:kind}));
+let promptId, permissionId, scenario, model, initialized, created, steered, cancelled;
+function finish(stopReason = 'end_turn') {
+    send({id:promptId, result:{stopReason}});
+    promptId = undefined;
+}
+function ask(toolCall) {
+    permissionId = scenario === 'retry' ? promptId : 'request-7';
+    send({id:permissionId, method:'session/request_permission', params:{sessionId,toolCall,options}});
+}
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+    const msg = JSON.parse(line);
+    const {id, method, params} = msg;
+    assert.equal(msg.jsonrpc, '2.0');
+    if (!method) {
+        assert.equal(id, permissionId);
+        if (scenario === 'wait') {
+            assert.equal(cancelled, true);
+            assert.deepEqual(msg.result, {outcome:{outcome:'cancelled'}});
+            chunk('late update');
+            return finish('cancelled');
+        }
+        const optionId = ['inside','read'].includes(scenario) ? 'allow-once' : 'reject-once';
+        assert.deepEqual(msg.result, {outcome:{outcome:'selected', optionId}});
+        chunk(optionId === 'allow-once' ? 'approved' : 'alternative');
+        return finish();
+    }
+    const reply = result => send({id, result});
+    if (method === 'initialize') {
+        assert.equal(params.protocolVersion, 1);
+        if (process.env.READ_ONLY === 'true') {
+            assert.equal(params.clientCapabilities.fs.writeTextFile, false);
+            assert.equal(params.clientCapabilities.terminal, false);
+        }
+        fs.writeSync(2, 'x'.repeat(256 * 1024) + '\n');
+        initialized = true;
+        return reply({protocolVersion:1, agentCapabilities:{}});
+    }
+    if (method === 'session/new') {
+        assert.ok(initialized);
+        assert.equal(fs.realpathSync(params.cwd), fs.realpathSync('.'));
+        assert.deepEqual(params.mcpServers, process.env.READ_ONLY === 'true' ? [] : [{name:'test',command:'fixture',args:[],env:[]}]);
+        created = true;
+        return reply({sessionId});
+    }
+    assert.ok(created);
+    assert.equal(params.sessionId, sessionId);
+    switch (method) {
+        case 'session/set_model':
+            model = params.modelId + '/' + params.effort;
+            return reply({});
+        case 'session/steer':
+            steered = params.text;
+            return reply({});
+        case 'session/cancel':
+            assert.equal(id, undefined);
+            cancelled = true;
+            return;
+        case 'session/prompt':
+            assert.equal(promptId, undefined);
+            promptId = id;
+            assert.equal(params.prompt[0].type, 'text');
+            scenario = params.prompt[0].text;
+            break;
+        default:
+            assert.fail(method);
+    }
+    switch (scenario) {
+        case 'first':
+        case 'second':
+            chunk(scenario + ' ');
+            update({sessionUpdate:'agent_thought_chunk',content:{type:'text',text:'thinking'}});
+            chunk(model + (steered || ''));
+            return finish();
+        case 'retry':
+        case 'inside':
+            update({sessionUpdate:'tool_call', ...write});
+            return ask({toolCallId:write.toolCallId});
+        case 'outside':
+            return ask({...write, rawInput:{path:path.resolve('../outside.txt')}});
+        case 'read':
+            return ask({...write, kind:'read', title:'Read', rawInput:{AbsolutePath:path.resolve('acp')}});
+        case 'link':
+            fs.symlinkSync(path.resolve('../sibling'), 'link', 'junction');
+            return ask({...write, rawInput:{path:'link/outside.txt'}});
+        case 'diff':
+            return ask({...write, content:[{type:'diff', path:path.resolve('../outside.txt'), newText:'a'}]});
+        case 'mixed':
+            return ask({...write, locations:[{path:'../outside.txt'}]});
+        case 'danger':
+            return ask({...write, rawInput:{path:'local.txt',command:'rm -rf .'}});
+        case 'exec':
+            return ask({...write, kind:'execute',rawInput:{command:'echo hello'}});
+        case 'wait':
+        case 'untrusted':
+        case 'readonly':
+            return ask(write);
+        case 'quota':
+            chunk('Quota exceeded. Try again in 2 minutes.');
+            return finish();
+        case 'tools':
+            update({sessionUpdate:'tool_call', ...write});
+            update({sessionUpdate:'tool_call_update', toolCallId:'edit-1',status:'completed',rawOutput:{count:429}});
+            chunk('HTTP 429');
+            return finish();
+        case 'tree':
+            const child = require('node:child_process').spawn(process.execPath,
+                ['-e','setTimeout(()=>{}, 60000)'],{stdio:'ignore',windowsHide:true});
+            return child.on('spawn', () => {
+                chunk(JSON.stringify([process.pid, child.pid]));
+                finish();
+            });
+        case 'broken':
+            return send({id, result:{stopReason:'end_turn'}, error:{code:-1,message:'both'}});
+        case 'ambiguous':
+            options[0].optionId = 'reject-once';
+            return ask(write);
+        case 'stderr':
+            fs.writeSync(2, 'streamed\n' + 'z'.repeat(256*1024) + '\n');
+            chunk('done');
+            return finish();
+        default:
+            assert.fail(scenario);
+    }
+});
+"#;
+
+const LIMIT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Handler(Mutex<Vec<AcpPermissionRequest>>);
+
+#[async_trait]
+impl AcpPermissionHandler for Handler {
+    async fn resolve(&self, req: AcpPermissionRequest) -> AcpPermissionResolution {
+        self.0.lock().unwrap().push(req);
+        AcpPermissionResolution::RejectOnce {
+            reason: Some("use a different tool".into()),
+        }
+    }
+}
+
+fn fixture(
+    root: &Path,
+    adapter: AdapterKind,
+    mode: PermissionMode,
+    enabled: bool,
+) -> (NodeAgentRegistry, AcpSessionConfig) {
+    fs::write(root.join("acp"), MOCK).unwrap();
+    let home = HitchHomePaths::new(root.join("home"));
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    let mut slot = AgentSlotConfig {
+        enabled,
+        binary_path: Some("node".into()),
+        args: vec!["slot arg".into()],
+        extra_env: [
+            ("MOCK_API_TOKEN".into(), "fixture-only".into()),
+            (
+                "READ_ONLY".into(),
+                (mode == PermissionMode::ReadOnly).to_string(),
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    if adapter != AdapterKind::Antigravity {
+        slot.args.insert(0, "acp".into());
+    }
+    match &adapter {
+        AdapterKind::Codex => config.agents.codex = slot,
+        AdapterKind::Claude => config.agents.claude = slot,
+        AdapterKind::Antigravity => config.agents.antigravity = slot,
+        AdapterKind::CustomAcp { slot_id } => config.agents.custom_acp.push(CustomAcpSlotConfig {
+            slot_id: slot_id.clone(),
+            label: "mock".into(),
+            enabled,
+            command: "node".into(),
+            default_provider: None,
+            default_model: None,
+            default_effort: None,
+            args: slot.args,
+            extra_env: slot.extra_env,
+        }),
+        _ => unreachable!(),
+    }
+    (
+        NodeAgentRegistry::new(home, config),
+        AcpSessionConfig {
+            adapter,
+            workspace_root: root.into(),
+            permission_mode: mode,
+            is_trusted_worktree: true,
+            model: Some("initial".into()),
+            effort: Some("low".into()),
+            extra_args: vec!["session arg".into()],
+            os_sandbox: OsSandboxPolicy::Disabled,
+            mcp_servers: vec![json!({"name":"test","command":"fixture","args":[],"env":[]})],
+        },
+    )
+}
+
+async fn start(
+    registry: &NodeAgentRegistry,
+    config: AcpSessionConfig,
+    handler: Arc<dyn AcpPermissionHandler>,
+) -> Box<dyn AcpEndpoint> {
+    Box::new(
+        timeout(LIMIT, StdioAcpEndpoint::spawn(registry, config, handler))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+}
+
+async fn prompt(endpoint: &mut dyn AcpEndpoint, text: &str) -> (AcpTurnResult, Vec<AcpTurnEvent>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let result = timeout(LIMIT, endpoint.prompt(text, Some(tx)))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert_eq!(
+        events.last(),
+        Some(&AcpTurnEvent::TurnFinished {
+            stop_reason: result.stop_reason.clone(),
+            final_text: result.final_text.clone(),
+        })
+    );
+    (result, events)
+}
+
+#[tokio::test]
+async fn multi_turn_and_model_switch() {
+    for adapter in [
+        AdapterKind::Codex,
+        AdapterKind::Antigravity,
+        AdapterKind::Claude,
+        AdapterKind::CustomAcp {
+            slot_id: "local".into(),
+        },
+    ] {
+        let root = tempdir().unwrap();
+        let (registry, config) = fixture(root.path(), adapter.clone(), PermissionMode::Ask, true);
+        let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+        assert_eq!(registry.active_session_count(), 1);
+        assert_eq!(endpoint.session_id(), "mock-session");
+        assert_eq!(endpoint.adapter(), &adapter);
+        let (first, events) = prompt(&mut *endpoint, "first").await;
+        assert_eq!(first.final_text, "first initial/low");
+        assert_eq!(first.stop_reason, AcpStopReason::EndTurn);
+        assert!(events.contains(&AcpTurnEvent::AssistantDelta {
+            text: "first ".into()
+        }));
+        assert!(events.contains(&AcpTurnEvent::ThoughtDelta {
+            text: "thinking".into()
+        }));
+        endpoint.set_model("next", Some("high")).await.unwrap();
+        endpoint.steer("!").await.unwrap();
+        let (second, _) = prompt(&mut *endpoint, "second").await;
+        assert_eq!(second.final_text, "second next/high!");
+        assert_eq!(second.stop_reason, AcpStopReason::EndTurn);
+        endpoint.shutdown().await.unwrap();
+        assert_eq!(registry.active_session_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn readonly_rejects_without_consulting_handler() {
+    let root = tempdir().unwrap();
+    let (registry, config) = fixture(
+        root.path(),
+        AdapterKind::Antigravity,
+        PermissionMode::ReadOnly,
+        true,
+    );
+    let handler = Arc::new(Handler::default());
+    let mut endpoint = start(&registry, config, handler.clone()).await;
+    for scenario in ["readonly", "exec"] {
+        let (result, events) = prompt(&mut *endpoint, scenario).await;
+        assert_eq!(result.final_text, "alternative");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpTurnEvent::PermissionResolved {
+                decision: AcpPermissionResolution::RejectOnce { .. },
+                ..
+            }
+        )));
+    }
+    assert!(handler.0.lock().unwrap().is_empty());
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejecting_a_tool_allows_retry_in_same_turn() {
+    let root = tempdir().unwrap();
+    let (registry, config) = fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, true);
+    let handler = Arc::new(Handler::default());
+    let mut endpoint = start(&registry, config, handler.clone()).await;
+    let (result, events) = prompt(&mut *endpoint, "retry").await;
+    assert_eq!(result.stop_reason, AcpStopReason::EndTurn);
+    assert_eq!(result.final_text, "alternative");
+    let request = handler.0.lock().unwrap()[0].clone();
+    assert_eq!(request.tool_name, "Write");
+    assert_eq!(request.input, json!({"path":"local.txt"}));
+    assert!(events.contains(&AcpTurnEvent::PermissionRequested {
+        request_id: request.request_id,
+        tool_name: request.tool_name,
+        input: request.input,
+        options: request.options,
+    }));
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn trusted_auto_checks_every_target_and_defers_commands() {
+    let root = tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(root.path().join("sibling")).unwrap();
+    let (registry, mut config) = fixture(
+        &workspace,
+        AdapterKind::Antigravity,
+        PermissionMode::Auto,
+        true,
+    );
+    let handler = Arc::new(Handler::default());
+    let mut endpoint = start(&registry, config.clone(), handler.clone()).await;
+    for scenario in ["inside", "read"] {
+        assert_eq!(
+            prompt(&mut *endpoint, scenario).await.0.final_text,
+            "approved"
+        );
+    }
+    assert!(handler.0.lock().unwrap().is_empty());
+    for scenario in ["outside", "mixed", "danger", "exec", "link", "diff"] {
+        assert_eq!(
+            prompt(&mut *endpoint, scenario).await.0.final_text,
+            "alternative"
+        );
+        let request = handler.0.lock().unwrap().pop().unwrap();
+        assert_eq!(request.request_id, "request-7");
+        assert_eq!(request.tool_name, "Write");
+    }
+    endpoint.shutdown().await.unwrap();
+    config.is_trusted_worktree = false;
+    let mut endpoint = start(&registry, config, handler.clone()).await;
+    assert_eq!(
+        prompt(&mut *endpoint, "untrusted").await.0.final_text,
+        "alternative"
+    );
+    assert_eq!(handler.0.lock().unwrap()[0].input["path"], "local.txt");
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn quota_is_specific_to_zero_tool_antigravity_turns() {
+    let root = tempdir().unwrap();
+    for adapter in [AdapterKind::Antigravity, AdapterKind::Claude] {
+        let (registry, config) = fixture(root.path(), adapter.clone(), PermissionMode::Ask, true);
+        let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+        let (real, events) = prompt(&mut *endpoint, "tools").await;
+        assert_eq!(real.stop_reason, AcpStopReason::EndTurn);
+        assert_eq!(real.final_text, "HTTP 429");
+        assert!(events.contains(&AcpTurnEvent::ToolCallStarted {
+            call_id: "edit-1".into(),
+            tool_name: "Write".into(),
+            input: json!({"path":"local.txt"}),
+        }));
+        assert!(events.contains(&AcpTurnEvent::ToolCallCompleted {
+            call_id: "edit-1".into(),
+            output: json!({"count":429}),
+            is_error: false,
+        }));
+        let (quota, _) = prompt(&mut *endpoint, "quota").await;
+        if adapter == AdapterKind::Antigravity {
+            assert!(matches!(quota.stop_reason, AcpStopReason::QuotaExhausted {
+                reset_at_ms: Some(_), reason
+            } if reason == "Quota exceeded. Try again in 2 minutes."));
+        } else {
+            assert_eq!(quota.stop_reason, AcpStopReason::EndTurn);
+        }
+        endpoint.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn disabled_slot_never_starts_node() {
+    let root = tempdir().unwrap();
+    let (registry, config) = fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, false);
+    let result = StdioAcpEndpoint::spawn(&registry, config, Arc::new(Handler::default())).await;
+    assert!(matches!(
+        result,
+        Err(AcpError::Registry(RegistryError::AdapterDisabled(
+            AdapterKind::Codex
+        )))
+    ));
+    assert!(!root.path().join("started").exists());
+    assert_eq!(registry.active_session_count(), 0);
+}
+
+struct Pending;
+
+#[async_trait]
+impl AcpPermissionHandler for Pending {
+    async fn resolve(&self, _: AcpPermissionRequest) -> AcpPermissionResolution {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancel_answers_pending_permission_and_drains_late_updates() {
+    let root = tempdir().unwrap();
+    let (registry, config) = fixture(root.path(), AdapterKind::Claude, PermissionMode::Ask, true);
+    let mut endpoint = start(&registry, config, Arc::new(Pending)).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    timeout(LIMIT, async {
+        tokio::select! {
+            result = endpoint.prompt("wait", Some(tx)) => panic!("{result:?}"),
+            event = rx.recv() => assert!(matches!(event, Some(AcpTurnEvent::PermissionRequested { .. }))),
+        }
+        endpoint.cancel().await.unwrap();
+    }).await.unwrap();
+    assert_eq!(
+        prompt(&mut *endpoint, "first").await.0.final_text,
+        "first initial/low"
+    );
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stderr_drain_and_invalid_response() {
+    let root = tempdir().unwrap();
+    let (registry, config) = fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, true);
+    let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+    let (result, events) = prompt(&mut *endpoint, "stderr").await;
+    assert_eq!(result.final_text, "done");
+    assert!(events.contains(&AcpTurnEvent::StderrLine {
+        line: "streamed".into()
+    }));
+    assert!(matches!(
+        endpoint.prompt("broken", None).await,
+        Err(AcpError::Json(_))
+    ));
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ambiguous_permission_ids_fail_before_approval() {
+    let root = tempdir().unwrap();
+    let (registry, config) = fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, true);
+    let handler = Arc::new(Handler::default());
+    let mut endpoint = start(&registry, config, handler.clone()).await;
+    assert!(matches!(
+        timeout(LIMIT, endpoint.prompt("ambiguous", None))
+            .await
+            .unwrap(),
+        Err(AcpError::Protocol(
+            "empty or ambiguous permission option id"
+        ))
+    ));
+    assert!(handler.0.lock().unwrap().is_empty());
+    endpoint.shutdown().await.unwrap();
+}
+
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // A terminated process object can still exist while another handle is open.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(ERROR_INVALID_PARAMETER as i32)
+            );
+            return false;
+        }
+        let process = OwnedHandle::from_raw_handle(handle);
+        match WaitForSingleObject(process.as_raw_handle(), 0) {
+            WAIT_OBJECT_0 => false,
+            WAIT_TIMEOUT => true,
+            _ => panic!("{}", std::io::Error::last_os_error()),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    match kill(Pid::from_raw(pid as i32), None) {
+        Ok(()) => true,
+        Err(Errno::ESRCH) => false,
+        Err(err) => panic!("pid {pid}: {err}"),
+    }
+}
+
+#[tokio::test]
+async fn shutdown_and_drop_release_the_tree_and_lease() {
+    for shutdown in [true, false] {
+        let root = tempdir().unwrap();
+        let (registry, config) =
+            fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, true);
+        let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+        let result = prompt(&mut *endpoint, "tree").await.0;
+        let [leader, child]: [u32; 2] = serde_json::from_str(&result.final_text).unwrap();
+        assert!(alive(leader) && alive(child));
+        if shutdown {
+            timeout(LIMIT, endpoint.shutdown()).await.unwrap().unwrap();
+        } else {
+            drop(endpoint);
+        }
+        assert_eq!(registry.active_session_count(), 0);
+        timeout(LIMIT, async {
+            while alive(leader) || alive(child) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

@@ -1,9 +1,12 @@
 //! Agent registry, ACP endpoints and managed process trees.
 
 pub mod config;
+pub mod endpoint;
 pub mod probe;
 pub mod process_cage;
+pub mod quirks;
 pub mod registry;
+pub mod stdio_acp;
 
 pub use hitchd_protocol::AdapterKind;
 
