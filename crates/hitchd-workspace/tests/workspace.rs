@@ -1,0 +1,533 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Barrier;
+use std::time::{Duration, Instant};
+
+use git2::{IndexAddOption, Repository, Signature};
+use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+use hitchd_protocol::*;
+use hitchd_storage::{SecretRedactor, Storage};
+use hitchd_workspace::*;
+use tempfile::tempdir;
+
+fn init(path: &Path, files: &[(&str, &[u8])]) -> Repository {
+    let repo = Repository::init(path).unwrap();
+    repo.config()
+        .unwrap()
+        .set_bool("core.autocrlf", false)
+        .unwrap();
+    for (file, bytes) in files {
+        fs::write(path.join(file), bytes).unwrap();
+    }
+    let mut index = repo.index().unwrap();
+    index.add_all(["*"], IndexAddOption::DEFAULT, None).unwrap();
+    index.write().unwrap();
+    let sig = Signature::now("Fixture", "test@example.invalid").unwrap();
+    let oid = index.write_tree().unwrap();
+    repo.commit(
+        Some("HEAD"),
+        &sig,
+        &sig,
+        "initial",
+        &repo.find_tree(oid).unwrap(),
+        &[],
+    )
+    .unwrap();
+    repo
+}
+
+fn thread(storage: &Storage) -> ThreadId {
+    let id = ThreadId("thread".into());
+    storage
+        .create_thread(&ThreadSummary {
+            thread_id: id.clone(),
+            origin_node_id: NodeId("local".into()),
+            trace_id: TraceId("trace".into()),
+            thread_kind: ThreadKind::WorkerRun,
+            project_id: None,
+            issue_id: None,
+            bot_id: None,
+            adapter: AdapterKind::BuiltinPi,
+            workspace_path: None,
+            last_seq: 0,
+            status: ThreadStatus::Idle,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        })
+        .unwrap();
+    id
+}
+
+#[test]
+fn four_turns_restore_raw_bytes_without_touching_head_index_or_ignored_files() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("repo");
+    let repo = init(
+        &path,
+        &[
+            (".gitignore", b"target/\nnode_modules/\n*.cache\n"),
+            ("existing", b"initial\n"),
+            ("deleted", b"restore me\n"),
+            ("gone", b"gone before second\n"),
+        ],
+    );
+    let head = repo.head().unwrap().target().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let thread = thread(&storage);
+    let manager = ShadowCheckpointManager::new(&storage);
+    for folder in ["target", "node_modules", "sub"] {
+        fs::create_dir(path.join(folder)).unwrap();
+    }
+    for file in ["target/cache.bin", "node_modules/pkg", "sub/local.cache"] {
+        fs::write(path.join(file), b"\0cached").unwrap();
+    }
+    fs::write(path.join("existing"), b"staged\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new("existing")).unwrap();
+    index.write().unwrap();
+    let real_index = fs::read(repo.path().join("index")).unwrap();
+    repo.config()
+        .unwrap()
+        .set_bool("core.autocrlf", true)
+        .unwrap();
+    let mut turns = Vec::new();
+    for n in 1..=4 {
+        let start = Instant::now();
+        let checkpoint = manager
+            .capture_turn_checkpoint(&path, &thread, &TurnId(format!("turn-{n}")), n - 1, 100)
+            .unwrap();
+        eprintln!("turn {n} capture {:?}", start.elapsed());
+        assert_eq!(
+            repo.refname_to_id(&format!("refs/hitch/checkpoints/thread/turn-{n}"))
+                .unwrap()
+                .to_string(),
+            checkpoint.git_tree_oid
+        );
+        turns.push(checkpoint);
+        fs::write(path.join("existing"), format!("version {n}\n")).unwrap();
+        fs::write(path.join(format!("sub/new{n}")), [n as u8, 0, 255]).unwrap();
+        match n {
+            1 => fs::remove_file(path.join("gone")).unwrap(),
+            2 => fs::remove_file(path.join("deleted")).unwrap(),
+            3 => fs::remove_file(path.join("sub/new1")).unwrap(),
+            4 => fs::write(path.join("gone"), "resurrected").unwrap(),
+            _ => unreachable!(),
+        }
+        assert_eq!(fs::read(repo.path().join("index")).unwrap(), real_index);
+        assert_eq!(repo.head().unwrap().target(), Some(head));
+    }
+    assert_eq!(storage.list_turn_checkpoints(&thread).unwrap().len(), 4);
+    let before_second = &turns[1];
+    assert!(
+        manager
+            .capture_turn_checkpoint(&path, &thread, &before_second.turn_id, 9, 101)
+            .is_err()
+    );
+    let report = manager
+        .rollback_to_checkpoint(&path, before_second)
+        .unwrap();
+    assert_eq!(report.removed_files, 4);
+    assert_eq!(fs::read(path.join("existing")).unwrap(), b"version 1\n");
+    assert_eq!(fs::read(path.join("deleted")).unwrap(), b"restore me\n");
+    assert_eq!(fs::read(path.join("sub/new1")).unwrap(), [1, 0, 255]);
+    assert_eq!(
+        fs::read(path.join(".gitignore")).unwrap(),
+        b"target/\nnode_modules/\n*.cache\n"
+    );
+    for file in ["gone", "sub/new2", "sub/new3", "sub/new4"] {
+        assert!(!path.join(file).exists());
+    }
+    for file in ["target/cache.bin", "node_modules/pkg", "sub/local.cache"] {
+        assert_eq!(fs::read(path.join(file)).unwrap(), b"\0cached");
+    }
+    assert_eq!(fs::read(repo.path().join("index")).unwrap(), real_index);
+    assert_eq!(repo.head().unwrap().target(), Some(head));
+    assert_eq!(
+        manager
+            .rollback_to_checkpoint(&path, before_second)
+            .unwrap()
+            .removed_files,
+        0
+    );
+    let missing = ThreadId("missing".into());
+    assert!(
+        manager
+            .capture_turn_checkpoint(&path, &missing, &TurnId("turn".into()), 1, 101)
+            .is_err()
+    );
+    assert!(
+        repo.find_reference("refs/hitch/checkpoints/missing/turn")
+            .is_err()
+    );
+}
+
+#[test]
+fn rollback_preserves_dirty_ignore_rules_caches_and_staged_index() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("repo");
+    let repo = init(
+        &path,
+        &[(".gitignore", b"target/\n"), ("text", b"initial\n")],
+    );
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let id = thread(&storage);
+    let manager = ShadowCheckpointManager::new(&storage);
+    repo.config()
+        .unwrap()
+        .set_bool("core.autocrlf", true)
+        .unwrap();
+    fs::write(path.join("text"), b"initial\r\n").unwrap();
+    fs::create_dir(path.join("target")).unwrap();
+    fs::write(path.join("target/cache.bin"), b"cache").unwrap();
+    let before = manager
+        .capture_turn_checkpoint(&path, &id, &TurnId("turn/../1".into()), 1, 1)
+        .unwrap();
+    fs::write(path.join("staged"), b"new").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new("staged")).unwrap();
+    index.write().unwrap();
+    let real_index = fs::read(repo.path().join("index")).unwrap();
+    fs::write(path.join("text"), b"changed").unwrap();
+    fs::remove_file(path.join(".gitignore")).unwrap();
+    manager.rollback_to_checkpoint(&path, &before).unwrap();
+    assert_eq!(fs::read(path.join("text")).unwrap(), b"initial\r\n");
+    assert_eq!(fs::read(path.join(".gitignore")).unwrap(), b"target/\n");
+    assert_eq!(fs::read(path.join("target/cache.bin")).unwrap(), b"cache");
+    assert!(!path.join("staged").exists());
+    assert_eq!(fs::read(repo.path().join("index")).unwrap(), real_index);
+}
+
+#[test]
+fn concurrent_acquisition_and_stale_writers_are_fenced_across_reopen() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let mount = MountId("m".into());
+    let node = NodeId("node".into());
+    let barrier = Barrier::new(2);
+    let acquire = |run: &str| {
+        let mut leases = LeaseStore::open(dir.path(), &storage).unwrap();
+        barrier.wait();
+        leases.acquire_exclusive_lease(&mount, &RunId(run.into()), &node, 10, 0)
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| acquire("a"));
+        let b = acquire("b");
+        (a.join().unwrap(), b)
+    });
+    let (lease, error) = match (a, b) {
+        (Ok(l), Err(e)) | (Err(e), Ok(l)) => (l, e),
+        other => panic!("expected one winner: {other:?}"),
+    };
+    assert_eq!(lease.lease_epoch, 1);
+    let first = lease.holder_run_id;
+    assert!(
+        matches!(error, WorkspaceError::MountLocked{holder_run_id, holder_node_id, lease_epoch:1, expires_at_ms:10} if holder_run_id == first && holder_node_id == node)
+    );
+    let second = RunId("next".into());
+    let mut store = LeaseStore::open(dir.path(), &storage).unwrap();
+    assert!(store.renew_lease(&mount, &second, 1, 10, 5).is_err());
+    assert_eq!(
+        store
+            .renew_lease(&mount, &first, 1, 10, 5)
+            .unwrap()
+            .expires_at_ms,
+        15
+    );
+    store.verify_fencing_epoch(&mount, &first, 1, 14).unwrap();
+    assert!(store.verify_fencing_epoch(&mount, &first, 1, 15).is_err());
+    assert!(store.renew_lease(&mount, &first, 1, 10, 15).is_err());
+    assert_eq!(
+        store
+            .acquire_exclusive_lease(&mount, &second, &node, 10, 15)
+            .unwrap()
+            .lease_epoch,
+        2
+    );
+    assert!(store.release_lease(&mount, &first, 2).is_err());
+    store.release_lease(&mount, &second, 2).unwrap();
+    assert!(store.verify_fencing_epoch(&mount, &second, 2, 16).is_err());
+    drop(store);
+    let mut store = LeaseStore::open(dir.path(), &storage).unwrap();
+    assert_eq!(
+        store
+            .acquire_exclusive_lease(&mount, &first, &node, 10, 16)
+            .unwrap()
+            .lease_epoch,
+        3
+    );
+    assert!(matches!(
+        store.verify_fencing_epoch(&mount, &first, 1, 16),
+        Err(WorkspaceError::StaleLease)
+    ));
+    assert!(matches!(
+        store.renew_lease(&mount, &first, 1, 20, 16),
+        Err(WorkspaceError::StaleLease)
+    ));
+    assert!(matches!(
+        store.release_lease(&mount, &first, 1),
+        Err(WorkspaceError::StaleLease)
+    ));
+    store.verify_fencing_epoch(&mount, &first, 3, 16).unwrap();
+}
+
+#[tokio::test]
+async fn includes_are_excluded_before_serial_setup_and_pruned_safely() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source");
+    let repo = init(
+        &source,
+        &[
+            (".worktreeinclude", b"# local\n.env.local\n"),
+            (".gitignore", b"setup.log\n"),
+        ],
+    );
+    fs::write(
+        source.join(".gitignore"),
+        "setup.log\n.env.local\nconfig/\n",
+    )
+    .unwrap();
+    fs::write(source.join(".env.local"), "API_KEY=private-fixture\n").unwrap();
+    fs::create_dir(source.join("config")).unwrap();
+    fs::write(source.join("config/test.ini"), "value").unwrap();
+    let manager = WorktreeManager {
+        source: source.clone(),
+        worktree_root: dir.path().join("trees"),
+        setup_timeout: Duration::from_secs(5),
+        redactor: SecretRedactor::default(),
+    };
+    let mut states = Vec::new();
+    let commands = [
+        "echo first>setup.log".into(),
+        "echo second>>setup.log".into(),
+    ];
+    let path = manager
+        .prepare_worktree("test tree", &["config/*.ini".into()], &commands, |state| {
+            states.push(state)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        states,
+        [
+            WorktreeState::Preparing,
+            WorktreeState::ApplyingIncludes,
+            WorktreeState::RunningSetup,
+            WorktreeState::Ready
+        ]
+    );
+    assert_eq!(path, manager.worktree_root.join("test_tree"));
+    assert_eq!(
+        fs::read(path.join(".env.local")).unwrap(),
+        b"API_KEY=private-fixture\n"
+    );
+    assert_eq!(fs::read(path.join("config/test.ini")).unwrap(), b"value");
+    assert_eq!(
+        fs::read_to_string(path.join("setup.log"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    let linked = Repository::open(&path).unwrap();
+    assert!(linked.is_path_ignored(".env.local").unwrap());
+    assert_eq!(
+        linked.status_file(Path::new(".env.local")).unwrap(),
+        git2::Status::IGNORED
+    );
+    let status = spawn_and_capture(
+        ManagedCommandSpec::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .cwd(&path),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(status.status.success());
+    assert_eq!(status.stdout, b"");
+    drop(linked);
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let checkpoints = ShadowCheckpointManager::new(&storage);
+    let before = checkpoints
+        .capture_turn_checkpoint(&path, &thread(&storage), &TurnId("turn".into()), 0, 1)
+        .unwrap();
+    fs::write(path.join(".env.local"), "API_KEY=updated\n").unwrap();
+    fs::write(path.join("untracked"), "added").unwrap();
+    checkpoints.rollback_to_checkpoint(&path, &before).unwrap();
+    assert_eq!(
+        fs::read(path.join(".env.local")).unwrap(),
+        b"API_KEY=updated\n"
+    );
+    assert!(!path.join("untracked").exists());
+    fs::write(path.join("local"), "retain").unwrap();
+    assert!(matches!(
+        manager.remove_worktree("test tree"),
+        Err(WorkspaceError::WorktreeBusy)
+    ));
+    fs::remove_file(path.join("local")).unwrap();
+    manager.remove_worktree("test tree").unwrap();
+    assert!(!path.exists());
+    assert_eq!(repo.worktrees().unwrap().len(), 0);
+    let fail = if cfg!(windows) {
+        "echo private-fixture & exit /b 9"
+    } else {
+        "echo private-fixture ; exit 9"
+    };
+    let err = manager
+        .prepare_worktree(
+            "test tree",
+            &[],
+            &[fail.into(), "echo late>setup.log".into()],
+            |s| states.push(s),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WorkspaceError::SetupFailed{step:1, status, log} if status.code()==Some(9) && log.contains("[REDACTED]") && !log.contains("private-fixture"))
+    );
+    assert!(matches!(states.last(), Some(WorktreeState::Failed { .. })));
+    assert!(!path.join("setup.log").exists());
+    manager.remove_worktree("test tree").unwrap();
+    let exclude = fs::read_to_string(repo.path().join("info/exclude")).unwrap();
+    assert_eq!(exclude.lines().filter(|l| *l == "/.env.local").count(), 1);
+    assert!(exclude.lines().any(|l| l == "/config/test.ini"));
+    fs::write(source.join(".worktreeinclude"), "../escape\n").unwrap();
+    assert!(matches!(
+        manager.prepare_worktree("bad", &[], &[], |_| {}).await,
+        Err(WorkspaceError::UnsafePath)
+    ));
+    manager.remove_worktree("bad").unwrap();
+    assert!(matches!(
+        manager.prepare_worktree("../bad", &[], &[], |_| {}).await,
+        Err(WorkspaceError::UnsafePath)
+    ));
+}
+
+#[tokio::test]
+async fn include_cannot_follow_a_directory_link_out_of_the_source() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("repo");
+    let outside = dir.path().join("outside");
+    init(
+        &source,
+        &[
+            (".worktreeinclude", b"linked/local\n"),
+            (".gitignore", b"linked\n"),
+        ],
+    );
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("local"), b"outside").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, source.join("linked")).unwrap();
+    #[cfg(windows)]
+    {
+        let result = spawn_and_capture(
+            ManagedCommandSpec::new("cmd.exe")
+                .args(["/D", "/C", "mklink /J linked ..\\outside"])
+                .cwd(&source),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(result.status.success());
+    }
+    let manager = WorktreeManager {
+        source,
+        worktree_root: dir.path().join("trees"),
+        setup_timeout: Duration::from_secs(5),
+        redactor: SecretRedactor::default(),
+    };
+    assert!(matches!(
+        manager.prepare_worktree("bad", &[], &[], |_| {}).await,
+        Err(WorkspaceError::UnsafePath)
+    ));
+    assert!(!manager.worktree_root.join("bad/linked/local").exists());
+    manager.remove_worktree("bad").unwrap();
+    assert_eq!(fs::read(outside.join("local")).unwrap(), b"outside");
+}
+
+#[test]
+fn diff_reports_paths_binary_ranges_and_side_specific_review_context() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let repo = init(
+        path,
+        &[
+            ("edit", b"alpha\nold\nomega\n"),
+            ("drop", b"remove\n"),
+            ("before", b"same rename contents\n"),
+            ("binary", b"\0\xff"),
+        ],
+    );
+    let base = repo.head().unwrap().peel_to_tree().unwrap().id();
+    fs::write(path.join("edit"), b"alpha\nnew\nomega\n").unwrap();
+    fs::remove_file(path.join("drop")).unwrap();
+    fs::rename(path.join("before"), path.join("after")).unwrap();
+    fs::write(path.join("binary"), b"\0\xfe").unwrap();
+    fs::create_dir(path.join("sub")).unwrap();
+    fs::write(path.join("sub/add"), "first\nlast").unwrap();
+    let files = workspace_diff(path, None).unwrap();
+    assert_eq!(
+        files,
+        workspace_diff(path, Some(&base.to_string())).unwrap()
+    );
+    assert_eq!(files.len(), 5);
+    let find = |old, new| {
+        files
+            .iter()
+            .find(|f| f.old_path.as_deref() == old && f.new_path.as_deref() == new)
+            .unwrap()
+    };
+    let edit = &find(Some("edit"), Some("edit")).hunks[0];
+    assert_eq!(
+        (
+            edit.old_start,
+            edit.old_lines,
+            edit.new_start,
+            edit.new_lines
+        ),
+        (1, 3, 1, 3)
+    );
+    use DiffLineKind::*;
+    assert_eq!(
+        edit.lines
+            .iter()
+            .map(|l| (l.kind, l.old_line, l.new_line, l.content.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (Context, Some(1), Some(1), "alpha"),
+            (Deletion, Some(2), None, "old"),
+            (Addition, None, Some(2), "new"),
+            (Context, Some(3), Some(3), "omega")
+        ]
+    );
+    let add = &find(None, Some("sub/add")).hunks[0];
+    assert_eq!(
+        (add.old_lines, add.new_start, add.new_lines, add.lines.len()),
+        (0, 1, 2, 2)
+    );
+    assert_eq!(add.lines[1].new_line, Some(2));
+    assert_eq!(find(Some("drop"), None).hunks[0].lines[0].old_line, Some(1));
+    let binary = find(Some("binary"), Some("binary"));
+    assert!(binary.binary && binary.hunks.is_empty());
+    assert!(find(Some("before"), Some("after")).hunks.is_empty());
+    let note = |path: &str, side, body: &str| DiffReviewAnnotation {
+        path: path.into(),
+        side,
+        start_line: 2,
+        end_line: 2,
+        body_md: body.into(),
+    };
+    let batch = ReviewBatchSubmission {
+        thread_id: ThreadId("thread".into()),
+        turn_id: TurnId("turn".into()),
+        git_tree_oid: base.to_string(),
+        annotations: vec![
+            note("edit", DiffSide::Old, "restore"),
+            note("sub/add", DiffSide::New, "adjust"),
+        ],
+    };
+    let prompt = format_review_batch_prompt(&batch, &files);
+    assert!(prompt.contains("edit (old lines 2-2)\nrestore\n    2 | old"));
+    assert!(prompt.contains("sub/add (new lines 2-2)\nadjust\n    2 | last"));
+    assert!(!prompt.contains("2 | new"));
+}

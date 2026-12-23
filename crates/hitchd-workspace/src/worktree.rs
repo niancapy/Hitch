@@ -1,0 +1,303 @@
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use fs4::fs_std::FileExt;
+use git2::{
+    BranchType, Repository, Status, StatusOptions, WorktreeLockStatus, WorktreePruneOptions,
+};
+use globset::{GlobBuilder, GlobSetBuilder};
+use hitchd_acp::process_cage::{ManagedCommandSpec, StdioMode, spawn_and_capture};
+use hitchd_storage::SecretRedactor;
+use tempfile::NamedTempFile;
+
+use crate::{Result, WorkspaceError, checked_path};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeState {
+    Preparing,
+    ApplyingIncludes,
+    RunningSetup,
+    Ready,
+    Failed { reason: String },
+}
+
+pub struct WorktreeManager {
+    pub source: PathBuf,
+    pub worktree_root: PathBuf,
+    pub setup_timeout: Duration,
+    pub redactor: SecretRedactor,
+}
+
+fn safe_name(name: &str) -> Result<String> {
+    if name.is_empty() || name.contains(['/', '\\', ':']) || name.contains("..") {
+        return Err(WorkspaceError::UnsafePath);
+    }
+    Ok(name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect())
+}
+
+impl WorktreeManager {
+    /// Commands are trusted mount configuration, never read from the checkout.
+    /// Failure leaves the registered tree available for inspection and explicit removal.
+    pub async fn prepare_worktree(
+        &self,
+        name: &str,
+        include_patterns: &[String],
+        setup_commands: &[String],
+        mut report: impl FnMut(WorktreeState),
+    ) -> Result<PathBuf> {
+        report(WorktreeState::Preparing);
+        let result: Result<PathBuf> = async {
+            let name = safe_name(name)?;
+            let source = self.source.clone();
+            let root = self.worktree_root.clone();
+            let path = tokio::task::spawn_blocking(move || -> Result<_> {
+                let repo = Repository::open(source)?;
+                fs::create_dir_all(&root)?;
+                let path = checked_path(&root, Path::new(&name), false)?;
+                if path.try_exists()? {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+                }
+                let tree = repo.worktree(&format!("hitch-{name}"), &path, None)?;
+                let linked = Repository::open(tree.path())?;
+                fs::write(
+                    linked.path().join("hitch-created"),
+                    linked.head()?.peel_to_commit()?.id().to_string(),
+                )?;
+                Ok(path)
+            })
+            .await??;
+
+            report(WorktreeState::ApplyingIncludes);
+            let source = self.source.clone();
+            let destination = path.clone();
+            let patterns = include_patterns.to_vec();
+            let redactor = self.redactor.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                apply_includes(&source, &destination, &patterns)?;
+                redactor.load_workspace_env_files(&destination)?;
+                Ok(())
+            })
+            .await??;
+
+            report(WorktreeState::RunningSetup);
+            for (i, command) in setup_commands.iter().enumerate() {
+                #[cfg(windows)]
+                let spec = ManagedCommandSpec::new("cmd.exe").args(["/D", "/S", "/C", command]);
+                #[cfg(unix)]
+                let spec = ManagedCommandSpec::new("/bin/sh").args(["-c", command]);
+                let spec = spec
+                    .cwd(&path)
+                    .stdin(StdioMode::Null)
+                    .allow_gui_window(false);
+                let output = spawn_and_capture(spec, self.setup_timeout).await?;
+                if !output.status.success() {
+                    let log = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    return Err(WorkspaceError::SetupFailed {
+                        step: i + 1,
+                        status: output.status,
+                        log: self.redactor.redact_str(log.trim()),
+                    });
+                }
+            }
+            Ok(path)
+        }
+        .await;
+        report(match &result {
+            Ok(_) => WorktreeState::Ready,
+            Err(error) => WorktreeState::Failed {
+                reason: self.redactor.redact_str(&error.to_string()),
+            },
+        });
+        result
+    }
+
+    /// Remove only a clean managed checkout. Preserve a branch that gained commits.
+    pub fn remove_worktree(&self, name: &str) -> Result<()> {
+        let name = safe_name(name)?;
+        let branch = format!("hitch-{name}");
+        let repo = Repository::open(&self.source)?;
+        let tree = repo.find_worktree(&branch)?;
+        let path = checked_path(&self.worktree_root, Path::new(&name), false)?;
+        tree.validate()?;
+        if tree.path().canonicalize()? != path.canonicalize()? {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        let linked = Repository::open(&path)?;
+        if linked.path().canonicalize()?
+            != repo
+                .commondir()
+                .join("worktrees")
+                .join(&branch)
+                .canonicalize()?
+        {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        let initial = fs::read_to_string(linked.path().join("hitch-created"))?;
+        if !matches!(tree.is_locked()?, WorktreeLockStatus::Unlocked)
+            || !linked
+                .statuses(Some(
+                    StatusOptions::new()
+                        .include_untracked(true)
+                        .include_ignored(false),
+                ))?
+                .is_empty()
+        {
+            return Err(WorkspaceError::WorktreeBusy);
+        }
+        drop(linked);
+        tree.prune(Some(
+            WorktreePruneOptions::new().valid(true).working_tree(true),
+        ))?;
+        let mut local = repo.find_branch(&branch, BranchType::Local)?;
+        if local
+            .get()
+            .target()
+            .is_some_and(|id| id.to_string() == initial)
+        {
+            local.delete()?;
+        }
+        Ok(())
+    }
+}
+
+fn apply_includes(source: &Path, destination: &Path, custom: &[String]) -> Result<()> {
+    let repo = Repository::open(source)?;
+    let root = repo.workdir().ok_or(WorkspaceError::UnsafePath)?;
+    let rules_path = checked_path(root, Path::new(".worktreeinclude"), false)?;
+    let rules = match fs::read_to_string(rules_path) {
+        Ok(rules) => rules,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut builder = GlobSetBuilder::new();
+    for pattern in rules
+        .lines()
+        .chain(custom.iter().map(String::as_str))
+        .map(str::trim)
+    {
+        if pattern.is_empty() || pattern.starts_with('#') {
+            continue;
+        }
+        if pattern.contains(['\\', ':'])
+            || pattern
+                .split('/')
+                .any(|s| s.is_empty() || s == ".." || s == "." || s.eq_ignore_ascii_case(".git"))
+        {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        let prefix: PathBuf = pattern
+            .split('/')
+            .take_while(|s| !s.contains(['*', '?', '[', '{']))
+            .collect();
+        checked_path(root, &prefix, false)?;
+        builder.add(GlobBuilder::new(pattern).literal_separator(true).build()?);
+    }
+    let patterns = builder.build()?;
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    let mut options = StatusOptions::new();
+    options
+        .include_ignored(true)
+        .recurse_ignored_dirs(true)
+        .include_untracked(false);
+    let linked = Repository::open(destination)?;
+    let index = linked.index()?;
+    let mut files = Vec::new();
+    let mut exclusions = BTreeSet::new();
+    for entry in repo.statuses(Some(&mut options))?.iter() {
+        if !entry.status().contains(Status::IGNORED) {
+            continue;
+        }
+        let relative = entry.path()?;
+        if !patterns.is_match(relative) {
+            continue;
+        }
+        let path = Path::new(relative);
+        let from = checked_path(root, path, false)?;
+        let to = checked_path(destination, path, false)?;
+        if !from.is_file()
+            || to.try_exists()?
+            || index.get_path(path, 0).is_some()
+            || relative.contains(['\n', '\r', '\\'])
+        {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        let mut literal = String::from("/");
+        for ch in relative.chars() {
+            if matches!(ch, '*' | '?' | '[' | ']' | ' ') {
+                literal.push('\\');
+            }
+            literal.push(ch);
+        }
+        exclusions.insert(literal);
+        files.push(relative.to_owned());
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    // Linked worktrees resolve info/exclude in the common Git directory.
+    append_excludes(linked.commondir(), exclusions)?;
+    for relative in &files {
+        if !linked.is_path_ignored(relative)? {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        let from = checked_path(root, Path::new(relative), false)?;
+        let to = checked_path(destination, Path::new(relative), false)?;
+        let parent = to.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        let mut temp = NamedTempFile::new_in(parent)?;
+        io::copy(&mut File::open(from)?, &mut temp)?;
+        temp.persist_noclobber(to).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
+fn append_excludes(common: &Path, mut lines: BTreeSet<String>) -> Result<()> {
+    let exclude = checked_path(common, Path::new("info/exclude"), false)?;
+    let info = exclude.parent().unwrap();
+    fs::create_dir_all(info)?;
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(info.join("hitch-exclude.lock"))?;
+    FileExt::lock_exclusive(&lock)?;
+    let current = match fs::read(&exclude) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    for line in String::from_utf8_lossy(&current).lines() {
+        lines.remove(line);
+    }
+    if !lines.is_empty() {
+        let mut temp = NamedTempFile::new_in(info)?;
+        temp.write_all(&current)?;
+        if !current.is_empty() && !current.ends_with(b"\n") {
+            writeln!(temp)?;
+        }
+        for line in lines {
+            writeln!(temp, "{line}")?;
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(exclude).map_err(|e| e.error)?;
+    }
+    Ok(())
+}

@@ -21,6 +21,8 @@ hitchd-protocol = { path = "crates/hitchd-protocol" }
 hitchd-storage = { path = "crates/hitchd-storage" }
 
 fs4 = "0.13"
+git2 = { version = "0.21", default-features = false }
+globset = "0.4"
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

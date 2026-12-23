@@ -5,4 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+fs4.workspace = true
+git2.workspace = true
+globset.workspace = true
+hitchd-acp.workspace = true
 hitchd-protocol.workspace = true
+hitchd-storage.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
