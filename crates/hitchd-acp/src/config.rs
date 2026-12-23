@@ -1,0 +1,324 @@
+//! Device-local settings. Only a missing file permits initialization.
+use hitchd_protocol::{
+    AdapterKind, DEFAULT_PORT, HOME_ENV, NodeAgentSlotConfig, NodeSettingsPatchParams,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{self, Write},
+    path::PathBuf,
+};
+use tempfile::NamedTempFile;
+use thiserror::Error;
+
+#[derive(Debug, Clone)]
+pub struct HitchHomePaths {
+    pub(crate) root: PathBuf,
+}
+
+impl HitchHomePaths {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn from_env() -> io::Result<Self> {
+        if let Some(root) = env::var_os(HOME_ENV).filter(|root| !root.is_empty()) {
+            return Ok(Self::new(root));
+        }
+        let home = env::home_dir()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing home directory"))?;
+        Ok(Self::new(home.join(".hitch")))
+    }
+
+    pub fn node_local_toml(&self) -> PathBuf {
+        self.root.join("node.local.toml")
+    }
+    pub fn state_sqlite(&self) -> PathBuf {
+        self.root.join("state.sqlite")
+    }
+    pub fn extensions_dir(&self) -> PathBuf {
+        self.root.join("runtimes/extensions")
+    }
+    pub fn builtin_pi_agent_dir(&self) -> PathBuf {
+        self.root.join("runtimes/pi/agent-dir")
+    }
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.root.join("worktrees")
+    }
+    pub fn mind_dir(&self) -> PathBuf {
+        self.root.join("mind")
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("revision conflict: expected {expected}, actual {actual}")]
+    RevisionConflict { expected: u64, actual: u64 },
+    #[error("settings target a different node")]
+    WrongNode,
+    #[error("invalid or unknown agent slot")]
+    InvalidSlot,
+    #[error("invalid daily API cap")]
+    InvalidCap,
+    #[error("configuration revision exceeds the safe integer range")]
+    RevisionOverflow,
+    #[error("invalid node.local.toml")]
+    Parse(#[from] toml::de::Error),
+    #[error("cannot serialize node.local.toml")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("configuration I/O failed: {0}")]
+    Io(#[from] io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeLocalConfig {
+    pub config_revision: u64,
+    pub node_id: String,
+    pub display_name: String,
+    pub listen_addr: String,
+    pub worktree_root: String,
+    pub budget_and_safety: BudgetAndSafety,
+    pub agents: Agents,
+    pub ssh_preferences: SshPreferences,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetAndSafety {
+    pub daily_api_cap_usd: f64,
+    pub enable_os_sandbox: bool,
+    pub auto_allow_command_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshPreferences {
+    pub auto_scan_ssh_config: bool,
+    pub use_control_master_mux: bool,
+    pub auto_install_remote_service: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Agents {
+    pub codex: AgentSlotConfig,
+    pub antigravity: AgentSlotConfig,
+    pub claude: AgentSlotConfig,
+    pub builtin_pi: AgentSlotConfig,
+    pub system_pi: AgentSlotConfig,
+    pub custom_acp: Vec<CustomAcpSlotConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentSlotConfig {
+    pub enabled: bool,
+    pub binary_path: Option<String>,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub args: Vec<String>,
+    pub extra_env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomAcpSlotConfig {
+    pub slot_id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub command: String,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub extra_env: BTreeMap<String, String>,
+}
+
+impl NodeLocalConfig {
+    pub fn load_or_default(home: &HitchHomePaths) -> Result<Self, ConfigError> {
+        match fs::read_to_string(home.node_local_toml()) {
+            Ok(text) => {
+                let config: Self = toml::from_str(&text)?;
+                config.validate()?;
+                Ok(config)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let config = Self {
+                    config_revision: 1,
+                    node_id: uuid::Uuid::new_v4().to_string(),
+                    display_name: "Hitch".into(),
+                    listen_addr: format!("127.0.0.1:{DEFAULT_PORT}"),
+                    worktree_root: home.worktrees_dir().to_string_lossy().into_owned(),
+                    budget_and_safety: BudgetAndSafety {
+                        daily_api_cap_usd: 15.0,
+                        enable_os_sandbox: false,
+                        auto_allow_command_prefixes: Vec::new(),
+                    },
+                    agents: Agents::default(),
+                    ssh_preferences: SshPreferences::default(),
+                };
+                config.save_atomic(home)?;
+                Ok(config)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.config_revision > (1 << 53) - 1 {
+            return Err(ConfigError::RevisionOverflow);
+        }
+        let cap = self.budget_and_safety.daily_api_cap_usd;
+        if !cap.is_finite() || cap < 0.0 {
+            return Err(ConfigError::InvalidCap);
+        }
+        let mut ids = std::collections::HashSet::new();
+        for slot in &self.agents.custom_acp {
+            if slot.slot_id.trim().is_empty()
+                || !ids.insert(&slot.slot_id)
+                || slot.command.trim().is_empty()
+            {
+                return Err(ConfigError::InvalidSlot);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save_atomic(&self, home: &HitchHomePaths) -> Result<(), ConfigError> {
+        self.validate()?;
+        let text = toml::to_string_pretty(self)?;
+        fs::create_dir_all(&home.root)?;
+        let mut file = NamedTempFile::new_in(&home.root)?;
+        file.write_all(text.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(home.node_local_toml())
+            .map_err(|error| error.error)?;
+        Ok(())
+    }
+
+    pub(crate) fn patched(&self, params: NodeSettingsPatchParams) -> Result<Self, ConfigError> {
+        if params.expected_revision != self.config_revision {
+            return Err(ConfigError::RevisionConflict {
+                expected: params.expected_revision,
+                actual: self.config_revision,
+            });
+        }
+        if params.target_node_id.0 != self.node_id {
+            return Err(ConfigError::WrongNode);
+        }
+        let patch = params.patch;
+        let mut next = self.clone();
+        next.config_revision = self
+            .config_revision
+            .checked_add(1)
+            .ok_or(ConfigError::RevisionOverflow)?;
+        if let Some(name) = patch.display_name {
+            next.display_name = name;
+        }
+        if let Some(root) = patch.worktree_root {
+            next.worktree_root = root;
+        }
+        let safety = &mut next.budget_and_safety;
+        if let Some(cap) = patch.daily_api_cap_usd {
+            safety.daily_api_cap_usd = cap;
+        }
+        if let Some(enabled) = patch.enable_os_sandbox {
+            safety.enable_os_sandbox = enabled;
+        }
+        if let Some(prefixes) = patch.auto_allow_command_prefixes {
+            safety.auto_allow_command_prefixes = prefixes;
+        }
+        for slot in patch.agent_configs.unwrap_or_default() {
+            next.agents.update(slot)?;
+        }
+        Ok(next)
+    }
+}
+
+impl Agents {
+    pub(crate) fn slots(&self) -> impl Iterator<Item = NodeAgentSlotConfig> + '_ {
+        let standard = [
+            (AdapterKind::Codex, "Codex", &self.codex),
+            (AdapterKind::Antigravity, "Antigravity", &self.antigravity),
+            (AdapterKind::Claude, "Claude", &self.claude),
+            (AdapterKind::BuiltinPi, "BuiltinPi", &self.builtin_pi),
+            (AdapterKind::SystemPi, "SystemPi", &self.system_pi),
+        ]
+        .into_iter()
+        .map(|(adapter, label, slot)| NodeAgentSlotConfig {
+            adapter,
+            label: label.into(),
+            enabled: slot.enabled,
+            binary_path: slot.binary_path.clone(),
+            default_provider: slot.default_provider.clone(),
+            default_model: slot.default_model.clone(),
+            default_effort: slot.default_effort.clone(),
+            args: slot.args.clone(),
+            extra_env: slot.extra_env.clone(),
+        });
+        standard.chain(self.custom_acp.iter().map(|slot| NodeAgentSlotConfig {
+            adapter: AdapterKind::CustomAcp {
+                slot_id: slot.slot_id.clone(),
+            },
+            label: slot.label.clone(),
+            enabled: slot.enabled,
+            binary_path: Some(slot.command.clone()),
+            default_provider: slot.default_provider.clone(),
+            default_model: slot.default_model.clone(),
+            default_effort: slot.default_effort.clone(),
+            args: slot.args.clone(),
+            extra_env: slot.extra_env.clone(),
+        }))
+    }
+
+    fn update(&mut self, patch: NodeAgentSlotConfig) -> Result<(), ConfigError> {
+        // Environment secrets and launch arguments are local, never written back from a snapshot.
+        let slot = match patch.adapter {
+            AdapterKind::Codex => &mut self.codex,
+            AdapterKind::Antigravity => &mut self.antigravity,
+            AdapterKind::Claude => &mut self.claude,
+            AdapterKind::BuiltinPi => &mut self.builtin_pi,
+            AdapterKind::SystemPi => &mut self.system_pi,
+            AdapterKind::CustomAcp { slot_id } => {
+                let custom = self
+                    .custom_acp
+                    .iter_mut()
+                    .find(|s| s.slot_id == slot_id)
+                    .ok_or(ConfigError::InvalidSlot)?;
+                custom.enabled = patch.enabled;
+                if let Some(path) = patch.binary_path {
+                    custom.command = path;
+                }
+                if patch.default_provider.is_some() {
+                    custom.default_provider = patch.default_provider;
+                }
+                if patch.default_model.is_some() {
+                    custom.default_model = patch.default_model;
+                }
+                if patch.default_effort.is_some() {
+                    custom.default_effort = patch.default_effort;
+                }
+                return Ok(());
+            }
+        };
+        slot.enabled = patch.enabled;
+        if patch.binary_path.is_some() {
+            slot.binary_path = patch.binary_path;
+        }
+        if patch.default_provider.is_some() {
+            slot.default_provider = patch.default_provider;
+        }
+        if patch.default_model.is_some() {
+            slot.default_model = patch.default_model;
+        }
+        if patch.default_effort.is_some() {
+            slot.default_effort = patch.default_effort;
+        }
+        Ok(())
+    }
+}

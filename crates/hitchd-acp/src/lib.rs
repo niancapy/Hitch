@@ -1,5 +1,9 @@
 //! Agent registry, ACP endpoints and managed process trees.
 
+pub mod config;
+pub mod probe;
+pub mod registry;
+
 pub use hitchd_protocol::AdapterKind;
 
 #[cfg(windows)]
