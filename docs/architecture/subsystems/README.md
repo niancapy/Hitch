@@ -1,18 +1,20 @@
-# 子系统设计索引
+# Hitch 子系统索引
 
-[架构蓝图](../../../ARCHITECTURE.md) 描述整体拓扑与协议设计。[架构不变量](../invariants.md) 记录现行依赖方向、状态归属和高危边界。
+> **读取时机**：定位职责、调整模块边界或派发跨包任务前
+> **适用路径**：`crates/**`、`packages/**`、`runtime-assets/**`、`ARCHITECTURE.md`
 
-| 子系统 | 职责边界 | 设计与契约 |
+| 子系统与入口 | 职责 | 约束 |
 | --- | --- | --- |
-| [shared](../../../packages/shared/) | 跨包 Schema、协议类型与标识 | [共享契约](../../tickets/ticket-0.2-shared-schemas.md) |
-| [seed](../../../packages/seed/) | 独立安全模式、工作树与 ACP 启动 | [自举门槛](../../../ROADMAP.md) |
-| [core-assets](../../../packages/core-assets/) · [vault](../../../vault/) | 资产加载、密钥解析和配置编译 | [资产契约](../../tickets/ticket-2.1-core-assets.md) |
-| [core-blackboard](../../../packages/core-blackboard/) | SQLite 持久化、迁移和黑板 MCP | [黑板契约](../../tickets/ticket-1.1-core-blackboard.md) |
-| [core-drivers](../../../packages/core-drivers/) | ACP、终端回退、进程与工作树隔离 | [执行驱动](../../tickets/ticket-2.2-core-drivers.md) |
-| [core-orchestrator](../../../packages/core-orchestrator/) · [main-agent](../../../packages/main-agent/) | 前者管理 Playbook 与审批，后者管理对话与记忆 | [编排](../../tickets/ticket-3.1-core-orchestrator.md) · [主 Agent](../../tickets/ticket-3.2-main-agent.md) |
-| [daemon](../../../packages/daemon/) · [node-worker](../../../packages/node-worker/) | 中心调度与 HTTP/SSE 接入、远端执行 | [控制面](../../tickets/ticket-3.3-daemon.md) · [多节点](../../tickets/ticket-9.6-multinode-runtimes-and-herdr-bridge.md) |
-| [cli](../../../apps/cli/) · [bot-bridge](../../../apps/bot-bridge/) | 命令行、TUI 与消息接入 | [客户端用法](../../../README.zh-CN.md) |
-| [web](../../../apps/web/) · [desktop](../../../apps/desktop/) | Web 工作台、Windows 连接栏与 WebView2 宿主 | [产品](../../../apps/web/PRODUCT.md) · [设计](../../../apps/web/DESIGN.md) · [品牌](../../brand/BRAND_GUIDELINES.md) |
-| [installer](../../../apps/installer/) · [打包脚本](../../../scripts/package.mjs) | 组件打包、安装、复用与升级 | [发布工作流](../../../.github/workflows/release.yml) |
+| [hitchd-protocol](../../../crates/hitchd-protocol/src/lib.rs) | 领域模型、JSON-RPC 方法、TS 导出 | [导出验证](../../rules/test-standards.md) |
+| [hitchd-storage](../../../crates/hitchd-storage/src/lib.rs) | WAL、单实例锁、事件流与脱敏 | [状态归属](../invariants.md) |
+| [hitchd-acp](../../../crates/hitchd-acp/src/lib.rs) | 进程树、引擎开关、探针、Pi 与 ACP | [单机设置](../../examples/node.local.example.toml) |
+| [hitchd-workspace](../../../crates/hitchd-workspace/src/lib.rs) | 挂载、租约、快照与 Diff | [工作区契约](../../../crates/hitchd-protocol/src/workspace.rs) |
+| [hitchd-mesh](../../../crates/hitchd-mesh/src/lib.rs) | 互信、SSH 自举、路由与增量同步 | [主机契约](../../../crates/hitchd-protocol/src/node.rs) |
+| [hitchd-orchestrator](../../../crates/hitchd-orchestrator/src/lib.rs) | Worker 调度、Bot、配额和门禁 | [看板契约](../../../crates/hitchd-protocol/src/board.rs) |
+| [hitchd-bin](../../../crates/hitchd-bin/src/main.rs) | CLI、服务入口和升级 | [架构](../../../ARCHITECTURE.md) |
+| [@hitch/protocol](../../../packages/protocol/src/index.ts) | 生成类型与客户端接口 | [RPC 方法表](../../../crates/hitchd-protocol/src/rpc.rs) |
+| [@hitch/ui-core](../../../packages/ui-core/src/index.ts) | 共享状态投影与交互 | [依赖边界](../invariants.md) |
+| [@hitch/web](../../../packages/web/src/index.ts) | 浏览器与移动 PWA | [依赖边界](../invariants.md) |
+| [@hitch/desktop](../../../packages/desktop/src/index.ts) | 桌面交互与原生通知 | [依赖边界](../invariants.md) |
 
-改动接口、状态机、兼容性或失败语义时，同提交更新对应设计。纯内部重构无需改表，引用路径和符号即可。
+接口、状态机、兼容性或失败语义改动同提交更新对应设计。入口只链接源码与契约。

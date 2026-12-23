@@ -1,2 +1,8 @@
-scripts/install-linux.sh text eol=lf
-apps/installer/test-linux.sh text eol=lf
+*.md text eol=lf
+*.mjs text eol=lf
+*.ts text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf

@@ -96,7 +96,7 @@ if (cmd === "write") {
   fs.writeFileSync(INDEX_PATH, render(rules), "utf8");
   console.log(`Updated docs/rules/rule-index.md (${rules.length} rules).`);
 } else if (cmd === "check") {
-  const cur = fs.existsSync(INDEX_PATH) ? fs.readFileSync(INDEX_PATH, "utf8") : "";
+  const cur = fs.existsSync(INDEX_PATH) ? fs.readFileSync(INDEX_PATH, "utf8").replace(/\r\n/g, "\n") : "";
   if (cur !== render(rules)) {
     console.error("docs/rules/rule-index.md out of date. Run: node scripts/rule-index.mjs write");
     process.exit(1);

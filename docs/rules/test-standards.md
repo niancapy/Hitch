@@ -1,31 +1,25 @@
 # Hitch 测试规范
 
-> **读取时机**：新增或修改测试、夹具、测试配置或验证流程前
-> **适用路径**：`**/test/**`、`**/*.test.*`、`vitest.config.ts`、`apps/installer/test.mjs`、`apps/installer/test-linux.sh`、`.github/workflows/release.yml`
+> **读取时机**：新增或修改测试、协议类型、生成文件及验证命令前
+> **适用路径**：`crates/**/*.rs`、`packages/protocol/**`、`**/tests/**`、`**/*.test.*`、`**/*.spec.*`、`**/Cargo.toml`、`**/package.json`、`**/tsconfig*.json`
 
 ## 准入
 
-公开接口、数据结构与状态流转先写 Vitest 单测。在能证明行为的最低成本层验证，**仅撤回业务改动时，新增用例必须立即因目标断言失败**。记录失败原因与修复后结果，保留其他人的工作区改动。
+在能证明行为的最低成本层先写回归用例。只撤回实现时，新测试须因目标行为失败。预期值独立写明，断言实际字段、错误或副作用。禁止用生产逻辑反算预期、空断言、只看调用次数、模拟被测实现、特判、跳过或弱化断言。性能按操作数验证，时间逻辑用可控时钟。
 
-- 用固定输入和独立写明的预期值，禁止调用生产逻辑反推预期。
-- 断言具体结果或错误原因。仅判非空、`toBeDefined()`、无条件 `toThrow()` 或只检查 Mock 调用均不足以证明行为。
-- Mock 只替代外部边界，禁止重写被测逻辑、给生产代码开后门或绕过分支。
-- 性能回归统计确定性操作次数，时间行为用假时钟，禁止以墙钟耗时作断言。
+使用随机临时目录，隔离 `HITCH_HOME`、Git 工作树、数据库和进程。成功与失败路径都须清理，分别验证任务状态与进程树退出。测试使用本机替身，禁止依赖真实凭证、生产数据、在线模型或 SSH 主机。
 
-## 防止污染施工环境
+## 协议导出
 
-- 涉及 Git worktree、写文件或生成 `AGENTS.md`、`CLAUDE.md`、`.claude/`、`.hitch/` 的测试，必须在 `os.tmpdir()` 下动态创建随机目录。禁止在仓库中写入测试夹具。
-- 在 `afterEach` 中关闭进程、服务和数据库，移除临时工作树并彻底删除临时目录。失败路径也要清理。
-- `pnpm verify` 必须完全离线、可重复、零真实 Token。ACP 驱动与 Pi 工具只用本地 Mock 脚本或 Stub，单测禁止请求外部模型 API。
-
-## 验证
-
-先从仓库根目录定向跑用例，例如 `pnpm --filter @hitch/web test test/views.test.tsx`。核对输出中的文件名和数量。交付前跑 `pnpm verify`，记录退出码、失败和跳过项。禁止新增跳过、弱化断言或用特判绕过失败。
-
-[发布 CI](../../.github/workflows/release.yml) 使用 Node.js 26.15.1、pnpm 12.30.1 和冻结锁文件。pnpm 12 直接传递 Vitest 参数，多一个 `--` 会导致限流与超时选项失效。Windows 在 PowerShell 7 中运行以下命令，Linux 将超时改为 15000。并发抖动时待其他构建结束后将包并发降至 1 复核，保留首次失败记录。
+`cargo test -p hitchd-protocol` 在临时目录用 ts-rs 生成依赖闭包，按路径排序构造 `index.ts`，初次生成到 `packages/protocol/src/generated/`，已有目录按文件名与内容校验。额外文件也会失败。修改 Rust 契约后核对并移除已废弃的生成文件，运行以下 PowerShell 命令更新，再以默认环境复查。
 
 ```powershell
-pnpm typecheck && pnpm --workspace-concurrency=2 -r --if-present test --maxWorkers=1 --testTimeout=30000
+$env:HITCH_UPDATE_BINDINGS = '1'
+try { cargo test -p hitchd-protocol --test export } finally { Remove-Item Env:HITCH_UPDATE_BINDINGS }
+cargo test -p hitchd-protocol
+pnpm --filter @hitch/protocol typecheck
 ```
 
-同一任务完成工作区验证后，CI 复用依赖构建，只补建 Daemon 和 Web，再运行 `node scripts/package.mjs win32` 或 `node scripts/package.mjs linux`。本地独立打包使用 `pnpm package:win` 或 `pnpm package:linux`。Linux 打包后执行 `sh apps/installer/test-linux.sh`，覆盖缺库、旧版 Node.js 拒绝复用、服务保留与回滚。
+## 提交前
+
+从根目录运行 [AGENTS.md](../../AGENTS.md) 中的 `pnpm verify`。协议变更核对生成目录差异、请求和响应 JSON，跨平台改动记录实测目标和未覆盖平台。规则头变更执行 `node scripts/rule-index.mjs write` 后重新检查。

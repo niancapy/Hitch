@@ -1,0 +1,54 @@
+# ~/.hitch/node.local.toml. When HITCH_HOME is set, place this file there.
+# Resolve the worktree path on the target device.
+config_revision = 1
+node_id = "node-linux-devbox"
+display_name = "Linux 开发机"
+listen_addr = "0.0.0.0:9400"
+worktree_root = "~/.hitch/worktrees"
+
+[budget_and_safety]
+daily_api_cap_usd = 15.0
+enable_os_sandbox = false
+auto_allow_command_prefixes = ["cargo check", "cargo test", "pnpm -r typecheck", "pnpm verify", "git status", "git diff"]
+
+# Empty binary_path selects automatic discovery.
+[agents.codex]
+enabled = true
+binary_path = ""
+default_model = ""
+default_effort = "high"
+
+[agents.antigravity]
+enabled = true
+binary_path = "agy"
+default_model = "gemini-4-neon"
+
+[agents.claude]
+enabled = true
+binary_path = ""
+
+# Managed under ~/.hitch/runtimes/pi/agent-dir.
+[agents.builtin_pi]
+enabled = true
+default_provider = "anthropic"
+default_model = "claude-sonnet-4-5"
+default_effort = "medium"
+
+# Inherits the existing ~/.pi/agent environment.
+[agents.system_pi]
+enabled = true
+binary_path = "pi"
+default_model = ""
+
+[[agents.custom_acp]]
+slot_id = "opencode-local"
+label = "OpenCode ACP"
+enabled = false
+command = "opencode"
+args = ["acp"]
+extra_env = {}
+
+[ssh_preferences]
+auto_scan_ssh_config = true
+use_control_master_mux = true
+auto_install_remote_service = true

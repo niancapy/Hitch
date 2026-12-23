@@ -1,0 +1,192 @@
+use crate::NodeId;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use ts_rs::TS;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(tag = "slot", rename_all = "snake_case")]
+pub enum AdapterKind {
+    BuiltinPi,
+    SystemPi,
+    Codex,
+    Antigravity,
+    Claude,
+    CustomAcp { slot_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct NodeAgentSlotConfig {
+    pub adapter: AdapterKind,
+    pub label: String,
+    pub enabled: bool,
+    pub binary_path: Option<String>,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub extra_env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct NodeAgentProbeStatus {
+    pub adapter: AdapterKind,
+    pub enabled: bool,
+    pub binary_found: bool,
+    pub resolved_path: Option<String>,
+    pub version: Option<String>,
+    pub auth_state: AgentAuthState,
+    pub quota_state: QuotaHealthState,
+    pub detail_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAuthState {
+    Ready,
+    MissingCredentials { hint: String },
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum QuotaHealthState {
+    Healthy,
+    Cooldown { reset_at_ms: i64, reason: String },
+    DailyBudgetReached { cap_usd: f64, spent_usd: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct NodeSettingsSnapshot {
+    pub node_id: NodeId,
+    pub display_name: String,
+    pub os_arch: String,
+    pub daemon_version: String,
+    pub config_revision: u64,
+    pub worktree_root: String,
+    pub daily_api_cap_usd: f64,
+    pub today_api_spent_usd: f64,
+    pub enable_os_sandbox: bool,
+    pub auto_allow_command_prefixes: Vec<String>,
+    pub agent_configs: Vec<NodeAgentSlotConfig>,
+    pub agent_probes: Vec<NodeAgentProbeStatus>,
+    pub builtin_pi_providers: Vec<BuiltinPiProviderConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktree_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub daily_api_cap_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub enable_os_sandbox: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auto_allow_command_prefixes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_configs: Option<Vec<NodeAgentSlotConfig>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BuiltinPiProviderConfig {
+    pub name: String,
+    pub base_url: String,
+    pub api: String,
+    pub models: Vec<String>,
+    pub has_api_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BuiltinPiProvidersSnapshot {
+    pub node_id: NodeId,
+    pub config_revision: u64,
+    pub providers: Vec<BuiltinPiProviderConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RemoteDaemonServerEntry {
+    pub node_id: NodeId,
+    pub alias: String,
+    pub endpoint_url: String,
+    pub online: bool,
+    pub latency_ms: Option<u32>,
+    pub daemon_version: Option<String>,
+    pub enabled_agents: Vec<AdapterKind>,
+    pub reconnect_on_launch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AccessLinkPayload {
+    pub node_id: NodeId,
+    pub endpoint_url: String,
+    pub public_key_hex: String,
+    pub nonce: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SshHostTarget {
+    pub target_id: String,
+    pub label: String,
+    pub source: SshTargetSource,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+    pub use_multiplexing: bool,
+    pub reconnect_on_launch: bool,
+    pub bound_node_id: Option<NodeId>,
+    pub connection_state: SshConnectionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SshTargetSource {
+    SshConfig { alias: String },
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SshConnectionState {
+    Disconnected,
+    Bootstrapping {
+        stage: SshBootstrapStage,
+        detail: String,
+    },
+    Connected {
+        daemon_version: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SshBootstrapStage {
+    VerifyingSshAndHostKey,
+    ProbingRemotePlatform,
+    DeployingHitchdBinary,
+    PromotingWithSelfTest,
+    ExchangingMeshTrustKeys,
+    StartingServiceAndProbingAgents,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SshBootstrapProgressEvent {
+    pub target_id: String,
+    pub stage: SshBootstrapStage,
+    pub detail: String,
+}

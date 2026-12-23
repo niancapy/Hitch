@@ -1,0 +1,12 @@
+[package]
+name = "hitchd-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hitchd"
+path = "src/main.rs"
+
+[dependencies]
+hitchd-protocol.workspace = true

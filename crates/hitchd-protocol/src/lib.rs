@@ -1,0 +1,29 @@
+//! Shared Hitch wire types. Rust owns the JSON representation and TS bindings.
+mod board;
+mod node;
+mod rpc;
+mod thread;
+mod workspace;
+
+pub use board::*;
+pub use node::*;
+pub use rpc::*;
+pub use thread::*;
+pub use workspace::*;
+
+pub const DEFAULT_PORT: u16 = 9400;
+pub const PAIR_LINK_PREFIX: &str = "hitch://pair";
+pub const HOME_ENV: &str = "HITCH_HOME";
+pub const DEFAULT_HOME: &str = "~/.hitch";
+
+macro_rules! ids {
+    ($($id:ident),+ $(,)?) => {$(
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+        pub struct $id(pub String);
+    )+};
+}
+
+ids!(
+    NodeId, ProjectId, MountId, IssueId, CommentId, BotId, TakeoverId, ThreadId, TurnId, ItemId,
+    ArtifactId, RunId, TraceId,
+);

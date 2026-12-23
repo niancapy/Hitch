@@ -1,6 +1,2 @@
 packages:
   - 'packages/*'
-  - 'apps/*'
-allowBuilds:
-  esbuild: false
-  protobufjs: false

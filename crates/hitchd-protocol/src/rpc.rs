@@ -1,0 +1,318 @@
+use crate::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use ts_rs::TS;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub enum JsonRpcVersion {
+    #[serde(rename = "2.0")]
+    V2,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+pub enum JsonRpcId {
+    String(String),
+    Integer(i64),
+    Null,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: JsonRpcVersion,
+    pub id: JsonRpcId,
+    #[serde(flatten)]
+    pub call: RpcCall,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+pub enum JsonRpcResponse {
+    Success(JsonRpcSuccess),
+    Failure(JsonRpcFailure),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct JsonRpcSuccess {
+    pub jsonrpc: JsonRpcVersion,
+    pub id: JsonRpcId,
+    pub result: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct JsonRpcFailure {
+    pub jsonrpc: JsonRpcVersion,
+    pub id: JsonRpcId,
+    pub error: JsonRpcError,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct JsonRpcError {
+    pub code: i32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub data: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct JsonRpcNotification {
+    pub jsonrpc: JsonRpcVersion,
+    #[serde(flatten)]
+    pub event: RpcEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "method", content = "params")]
+pub enum RpcEvent {
+    #[serde(rename = "event.thread")]
+    Thread(ThreadEvent),
+    #[serde(rename = "event.ssh_bootstrap_progress")]
+    SshBootstrapProgress(SshBootstrapProgressEvent),
+    #[serde(rename = "event.permission_requested")]
+    PermissionRequested(PermissionRequest),
+}
+
+// One table drives wire names, dispatch payloads and the client method map.
+macro_rules! methods {
+    ($($variant:ident: $name:literal ($params:ty) -> $result:ty),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+        pub enum RpcMethod {
+            $(#[serde(rename = $name)] $variant,)+
+        }
+
+        #[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
+        #[serde(tag = "method", content = "params")]
+        pub enum RpcCall {
+            $(#[serde(rename = $name)] $variant($params),)+
+        }
+
+        #[derive(TS)]
+        #[ts(tag = "method")]
+        pub enum RpcContract {
+            $(#[ts(rename = $name)] $variant { params: $params, result: $result },)+
+        }
+    };
+}
+
+methods! {
+    NodeSettingsGet: "node.settings_get" (NodeTarget) -> NodeSettingsSnapshot,
+    NodeSettingsPatch: "node.settings_patch" (NodeSettingsPatchParams) -> NodeSettingsSnapshot,
+    NodeAgentsProbe: "node.agents_probe" (NodeTarget) -> Vec<NodeAgentProbeStatus>,
+    NodeBuiltinPiProvidersGet: "node.builtin_pi_providers_get" (NodeTarget) -> BuiltinPiProvidersSnapshot,
+    NodeBuiltinPiProvidersPut: "node.builtin_pi_providers_put" (BuiltinPiProvidersPutParams) -> BuiltinPiProvidersSnapshot,
+    NodeSelfUpgrade: "node.self_upgrade" (NodeSelfUpgradeParams) -> (),
+    HostsAdvertiseLinkCreate: "hosts.advertise_link_create" (AdvertiseLinkCreateParams) -> AccessLinkResult,
+    HostsServerPairAdd: "hosts.server_pair_add" (ServerPairAddParams) -> RemoteDaemonServerEntry,
+    HostsSshScanConfig: "hosts.ssh_scan_config" (EmptyParams) -> Vec<SshHostTarget>,
+    HostsSshTargetUpsert: "hosts.ssh_target_upsert" (SshTargetUpsertParams) -> SshHostTarget,
+    HostsSshTargetDismiss: "hosts.ssh_target_dismiss" (SshAliasParams) -> (),
+    HostsSshTargetRestore: "hosts.ssh_target_restore" (SshAliasParams) -> (),
+    HostsSshConnectBootstrap: "hosts.ssh_connect_bootstrap" (SshConnectBootstrapParams) -> SshBootstrapCompleted,
+    ThreadCreate: "thread.create" (ThreadCreateParams) -> ThreadSummary,
+    ThreadSubscribe: "thread.subscribe" (ThreadSubscribeParams) -> Vec<ThreadEvent>,
+    ThreadPrompt: "thread.prompt" (ThreadMessageParams) -> TurnId,
+    ThreadSteer: "thread.steer" (ThreadMessageParams) -> (),
+    ThreadSetModel: "thread.set_model" (ThreadSetModelParams) -> ThreadSummary,
+    ThreadCancel: "thread.cancel" (ThreadTurnParams) -> (),
+    ThreadRollback: "thread.rollback" (ThreadTurnParams) -> TurnCheckpoint,
+    InboxList: "inbox.list" (EmptyParams) -> Vec<PermissionRequest>,
+    InboxResolvePermission: "inbox.resolve_permission" (ResolvePermissionParams) -> (),
+    WorkspaceDiff: "workspace.diff" (ThreadTurnParams) -> Vec<DiffFile>,
+    WorkspaceSubmitReviewBatch: "workspace.submit_review_batch" (ReviewBatchSubmission) -> TurnId,
+    ProjectUpsert: "project.upsert" (Project) -> Project,
+    MountUpsert: "mount.upsert" (ProjectMount) -> ProjectMount,
+    BoardList: "board.list" (ProjectParams) -> Vec<BoardIssue>,
+    BoardIssueUpsert: "board.issue_upsert" (BoardIssueUpsertParams) -> BoardIssue,
+    BoardIssueMove: "board.issue_move" (BoardIssueMoveParams) -> BoardIssue,
+    BoardCommentAdd: "board.comment_add" (BoardCommentAddParams) -> BoardComment,
+    BoardCommentsList: "board.comments_list" (IssueParams) -> Vec<BoardComment>,
+    BotList: "bot.list" (EmptyParams) -> Vec<BotDefinition>,
+    BotUpsert: "bot.upsert" (BotDefinition) -> BotDefinition,
+    BotTakeover: "bot.takeover" (ProjectTakeover) -> ProjectTakeover,
+    BotRelease: "bot.release" (BotReleaseParams) -> (),
+    BotProfileUpsert: "bot.profile_upsert" (WorkerProfile) -> WorkerProfile,
+    MeshSyncWorkspace: "mesh.sync_workspace" (SyncWorkspaceParams) -> SyncWorkspaceResult,
+    MeshPushArtifact: "mesh.push_artifact" (PushArtifactParams) -> RunArtifact,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(type = "Record<string, never>")]
+pub struct EmptyParams {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct NodeTarget {
+    pub target_node_id: NodeId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct NodeSettingsPatchParams {
+    pub target_node_id: NodeId,
+    pub expected_revision: u64,
+    pub patch: NodeSettingsPatch,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BuiltinPiProvidersPutParams {
+    pub target_node_id: NodeId,
+    pub expected_revision: u64,
+    pub providers: Vec<BuiltinPiProviderConfig>,
+    // Write-only secrets, keyed by provider name. Never copy this field into a snapshot.
+    pub api_keys: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct NodeSelfUpgradeParams {
+    pub target_node_id: NodeId,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AdvertiseLinkCreateParams {
+    pub bind_addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AccessLinkResult {
+    pub access_link: String,
+    pub payload: AccessLinkPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ServerPairAddParams {
+    pub alias: String,
+    pub access_link: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SshTargetUpsertParams {
+    pub target: SshHostTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SshAliasParams {
+    pub ssh_alias: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SshConnectBootstrapParams {
+    pub target_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SshBootstrapCompleted {
+    pub node_id: NodeId,
+    pub detected_agents: Vec<NodeAgentProbeStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadCreateParams {
+    pub target_node_id: NodeId,
+    pub adapter: AdapterKind,
+    pub thread_kind: ThreadKind,
+    pub permission_mode: PermissionMode,
+    pub mount_id: Option<MountId>,
+    pub project_id: Option<ProjectId>,
+    pub issue_id: Option<IssueId>,
+    pub bot_id: Option<BotId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadSubscribeParams {
+    pub thread_id: ThreadId,
+    pub after_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadMessageParams {
+    pub thread_id: ThreadId,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadSetModelParams {
+    pub thread_id: ThreadId,
+    pub adapter: AdapterKind,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadTurnParams {
+    pub thread_id: ThreadId,
+    pub turn_id: TurnId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ResolvePermissionParams {
+    pub target_node_id: NodeId,
+    pub request_id: String,
+    pub decision: PermissionDecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ProjectParams {
+    pub project_id: ProjectId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct IssueParams {
+    pub issue_id: IssueId,
+}
+
+// State, retry counters and gate receipts are assigned by the orchestrator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct BoardIssueUpsertParams {
+    pub project_id: ProjectId,
+    pub issue_id: Option<IssueId>,
+    pub parent_issue_id: Option<IssueId>,
+    pub title: String,
+    pub description_md: String,
+    pub target_mount_id: Option<MountId>,
+    pub blocked_by: Vec<IssueId>,
+    pub assigned_profile: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BoardIssueMoveParams {
+    pub issue_id: IssueId,
+    pub column_state: BoardColumnState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BoardCommentAddParams {
+    pub issue_id: IssueId,
+    pub body_md: String,
+    pub is_steer: bool,
+    pub artifacts: Vec<ArtifactId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BotReleaseParams {
+    pub takeover_id: TakeoverId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SyncWorkspaceParams {
+    pub source_mount_id: MountId,
+    pub target_mount_id: MountId,
+    pub lease_epoch: u64,
+    pub hashes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SyncWorkspaceResult {
+    pub changed_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PushArtifactParams {
+    pub target_node_id: NodeId,
+    pub artifact: RunArtifact,
+}
