@@ -62,9 +62,14 @@ impl Storage {
                 .loaded_workspaces
                 .lock()
                 .map_err(|_| StorageError::Poisoned)?;
-            if !loaded.contains(root) && root.try_exists()? {
-                self.redactor.load_workspace_env_files(root)?;
-                loaded.insert(root.to_owned());
+            if !root.try_exists()? {
+                loaded.remove(root);
+                return Ok(());
+            }
+            let files = crate::redaction::workspace_env_files(root)?;
+            if loaded.get(root) != Some(&files) {
+                self.redactor.load_env_files(&files)?;
+                loaded.insert(root.to_owned(), files);
             }
         }
         Ok(())

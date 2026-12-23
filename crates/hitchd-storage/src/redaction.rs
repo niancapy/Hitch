@@ -1,10 +1,11 @@
 use regex::Regex;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
+use std::time::SystemTime;
 
 const MASK: &str = "[REDACTED]";
 static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
@@ -19,6 +20,30 @@ static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+
+pub(crate) type EnvFingerprint = BTreeMap<PathBuf, (u64, SystemTime)>;
+
+pub(crate) fn workspace_env_files(root: &Path) -> io::Result<EnvFingerprint> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".env")
+            || matches!(
+                name.as_ref(),
+                ".env.example" | ".env.sample" | ".env.template"
+            )
+        {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if metadata.is_file() {
+            files.insert(entry.path(), (metadata.len(), metadata.modified()?));
+        }
+    }
+    Ok(files)
+}
 
 /// Clones share the same live set of literals, including after Storage::open.
 #[derive(Clone, Default)]
@@ -35,20 +60,12 @@ impl SecretRedactor {
 
     /// Read regular files directly under the workspace, without shell expansion.
     pub fn load_workspace_env_files(&self, workspace_root: &Path) -> io::Result<()> {
-        for entry in fs::read_dir(workspace_root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !name.starts_with(".env")
-                || matches!(
-                    name.as_ref(),
-                    ".env.example" | ".env.sample" | ".env.template"
-                )
-                || !entry.file_type()?.is_file()
-            {
-                continue;
-            }
-            for line in fs::read_to_string(entry.path())?.lines() {
+        self.load_env_files(&workspace_env_files(workspace_root)?)
+    }
+
+    pub(crate) fn load_env_files(&self, files: &EnvFingerprint) -> io::Result<()> {
+        for path in files.keys() {
+            for line in fs::read_to_string(path)?.lines() {
                 if let Some(secret) = env_secret(line) {
                     self.register_secret(secret);
                 }
@@ -124,7 +141,7 @@ fn env_secret(line: &str) -> Option<&str> {
             .find(|(index, _)| raw[..*index].ends_with(char::is_whitespace))
             .map_or(raw, |(index, _)| raw[..index].trim_end()),
     };
-    if value.chars().count() < 8
+    if value.is_empty()
         || matches!(
             value.to_ascii_lowercase().as_str(),
             "localhost"
@@ -143,6 +160,7 @@ fn env_secret(line: &str) -> Option<&str> {
         "TOKEN",
         "SECRET",
         "PASS",
+        "PIN",
         "AUTH",
         "CREDENTIAL",
         "PRIVATE",
@@ -150,9 +168,15 @@ fn env_secret(line: &str) -> Option<&str> {
     ]
     .iter()
     .any(|part| key.contains(part));
+    if sensitive {
+        return Some(value);
+    }
+    if value.chars().count() < 8 {
+        return None;
+    }
     let mixed =
         value.bytes().any(|c| c.is_ascii_alphabetic()) && value.bytes().any(|c| c.is_ascii_digit());
     let opaque = value.len() >= 16 && !value.contains(char::is_whitespace);
     let numeric = value.bytes().all(|c| c.is_ascii_digit());
-    (sensitive || mixed || opaque || numeric).then_some(value)
+    (mixed || opaque || numeric).then_some(value)
 }

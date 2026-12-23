@@ -225,9 +225,20 @@ fn bound_workspace_redacts_nested_events_before_sql_even_after_reopen() {
             assert!(!raw.contains(secret));
         }
     };
-    // A successful scan is cached. Reopening must retry a failed scan without consuming a sequence.
-    fs::write(workspace.join(".env-test"), [0xff]).unwrap();
     check(&storage);
+    // A changed file must fail closed immediately and on reopen without consuming a sequence.
+    fs::write(workspace.join(".env-test"), [0xff]).unwrap();
+    assert!(
+        matches!(append(&storage), Err(StorageError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        storage
+            .get_thread(&summary.thread_id)
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        1
+    );
     drop(storage);
     let reopened = open();
     assert!(
@@ -243,6 +254,80 @@ fn bound_workspace_redacts_nested_events_before_sql_even_after_reopen() {
     );
     fs::remove_file(workspace.join(".env-test")).unwrap();
     check(&reopened);
+}
+
+#[test]
+fn workspace_secrets_refresh_on_creation_and_rotation() {
+    let dir = tempdir().unwrap();
+    let redactor = SecretRedactor::default();
+    redactor.register_secret("42");
+    let storage = Storage::open(dir.path(), redactor).unwrap();
+    let mut summary = thread("dynamic");
+    summary.workspace_path = Some(dir.path().to_str().unwrap().into());
+    storage.create_thread(&summary).unwrap();
+    let env = dir.path().join(".env.local");
+    for (seq, token) in [(1, "first-token"), (2, "other-token")] {
+        fs::write(&env, format!("TOKEN={token}")).unwrap();
+        File::options()
+            .write(true)
+            .open(&env)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seq * 60))
+            .unwrap();
+        storage
+            .append_thread_event(
+                &summary.thread_id,
+                &TurnId("turn".into()),
+                None,
+                ThreadEventKind::ToolResult,
+                &json!([token, "first-token", 42]),
+                seq as i64,
+            )
+            .unwrap();
+    }
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM thread_events WHERE payload_json = ?1",
+            [r#"["[REDACTED]","[REDACTED]","[REDACTED]"]"#],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn sensitive_short_pins_are_masked_in_sqlite() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".env"),
+        "API_PIN=123456\nPASSWD=9876\nKEY=abcd\nOTHER=4321\nTOKEN=changeme",
+    )
+    .unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let mut summary = thread("pins");
+    summary.workspace_path = Some(dir.path().to_str().unwrap().into());
+    storage.create_thread(&summary).unwrap();
+    storage
+        .append_thread_event(
+            &summary.thread_id,
+            &TurnId("turn".into()),
+            None,
+            ThreadEventKind::ToolResult,
+            &json!([123456, "pin=9876", "abcd", 4321, "changeme"]),
+            1,
+        )
+        .unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    let raw: String = db
+        .query_row("SELECT payload_json FROM thread_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        raw,
+        r#"["[REDACTED]","pin=[REDACTED]","[REDACTED]",4321,"changeme"]"#
+    );
 }
 
 #[test]

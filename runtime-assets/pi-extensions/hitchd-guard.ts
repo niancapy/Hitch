@@ -12,22 +12,51 @@ function contains(root: string, candidate: string): boolean {
   return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
 }
 
+// Pi 1.11 varies only the supplied spelling, never the workspace prefix.
+function readSpellings(target: string): Set<string> {
+  const spellings = new Set<string>();
+  for (const name of [target, target.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ")]) {
+    const nfd = name.normalize("NFD");
+    spellings.add(name);
+    spellings.add(name.replace(/ (AM|PM)\./gi, "\u202f$1."));
+    spellings.add(nfd);
+    spellings.add(name.replaceAll("'", "\u2019"));
+    spellings.add(nfd.replaceAll("'", "\u2019"));
+    spellings.add(name.normalize("NFC"));
+  }
+  return spellings;
+}
+
 function inside(root: string, target: unknown): boolean {
   // Only literal local paths qualify. Pi can expand prefixes and decode file URLs.
-  if (typeof target !== "string" || !target || /^[@~]/.test(target)) return false;
-  const drivePath = process.platform === "win32" && /^[a-z]:[\\/](?![\\/])/i.test(target);
-  if (!drivePath && /^[a-z][a-z0-9+.-]*:/i.test(target)) return false;
-  let candidate = path.resolve(root, target);
-  if (!contains(root, candidate)) return false;
+  if (typeof target !== "string" || !target || /^[@~]|^\/[a-z]\/|\0/i.test(target)) return false;
+  if (process.platform === "win32") {
+    // Reject drive-relative, root-relative, device, and alternate stream names.
+    if (/^[\\/]/.test(target) && !/^[\\/]{2}[^\\/.?]/.test(target)) return false;
+    const local = target.replace(/^[a-z]:(?=[\\/](?![\\/]))/i, "");
+    if (local.includes(":")) return false;
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(target)) return false;
   try {
     const realRoot = realpathSync.native(root);
-    // lstat stops at dangling links so they cannot inherit a parent's approval.
-    while (!lstatSync(candidate, { throwIfNoEntry: false })) {
-      const parent = path.dirname(candidate);
-      if (parent === candidate) return false;
-      candidate = parent;
+    let found = false;
+    for (const spelling of readSpellings(target)) {
+      const candidate = path.resolve(root, spelling);
+      if (!contains(root, candidate)) return false;
+      // Stop at dangling links so they cannot inherit a parent's approval.
+      let existing = candidate;
+      while (!lstatSync(existing, { throwIfNoEntry: false })) {
+        const parent = path.dirname(existing);
+        if (parent === existing) return false;
+        existing = parent;
+      }
+      if (!contains(realRoot, realpathSync.native(existing))) return false;
+      if (existing === candidate) {
+        if (spelling === target) return true;
+        if (found) return false;
+        found = true;
+      }
     }
-    return contains(realRoot, realpathSync.native(candidate));
+    return true;
   } catch (error) {
     if (error instanceof Error && "code" in error) return false;
     throw error;

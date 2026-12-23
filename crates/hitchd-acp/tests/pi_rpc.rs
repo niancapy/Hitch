@@ -35,9 +35,21 @@ import {createInterface} from "node:readline";
 import {strict as assert} from "node:assert";
 
 const env = process.env;
-fs.writeFileSync("started", "yes");
 const args = process.argv.slice(2);
+fs.writeFileSync("started", "yes");
 assert.deepEqual(args.slice(0, 3), ["--mode", "rpc", "--extension"]);
+const dir = env.PI_CODING_AGENT_DIR ?? path.join(env.HOME, ".pi", "agent");
+fs.mkdirSync(dir, {recursive:true});
+for (const name of fs.readdirSync(dir).filter(n => n.endsWith(".jsonl"))) {
+  const file = path.join(dir, name);
+  const header = JSON.parse(fs.readFileSync(file, "utf8").split("\n")[0]);
+  if (header.type !== "session" || !header.cwd) continue;
+  const folder = path.join(dir, "sessions", "--" + header.cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
+  fs.mkdirSync(folder, {recursive:true});
+  fs.renameSync(file, path.join(folder, name));
+}
+const auth = path.join(dir, "auth.json");
+if (!fs.existsSync(auth)) fs.writeFileSync(auth, "{}");
 if (env.HITCH_PI_VARIANT === "system_pi" && !args.includes("--no-session")) {
   assert.equal(path.relative(import.meta.dirname, env.HOME), "");
   const agent = path.join(env.HOME, ".pi", "agent");
@@ -148,8 +160,6 @@ for await (const line of lines) {
     end(model);
     send({type:"agent_settled"});
   } else if (message === "info") {
-    if (env.HITCH_PI_VARIANT === "system_pi") assert.equal(env.PI_CODING_AGENT_DIR, undefined);
-    const dir = env.PI_CODING_AGENT_DIR ?? path.join(env.HOME, ".pi", "agent");
     const skills = path.join(dir, "skills");
     const names = fs.existsSync(skills)
       ? fs.readdirSync(skills).map(name => fs.readFileSync(path.join(skills, name, "SKILL.md"), "utf8"))
@@ -462,9 +472,73 @@ async fn system_skills_are_untouched_and_builtin_has_its_own_agent_dir() {
     let agent = root.join(".pi/agent");
     let skill = agent.join("skills/demo-skill");
     fs::create_dir_all(&skill).unwrap();
+    let bin = agent.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(
+        bin.join("pi-launcher.js"),
+        r#"
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const install = path.resolve(__dirname, "../install");
+        const pkg = process.env.PI_PACKAGE_DIR;
+        if (!pkg || pkg.startsWith(install)) fs.mkdirSync(path.join(install, "update.lock"));
+        if (process.argv[2] === "--version") {
+          console.log(JSON.parse(fs.readFileSync(path.join(pkg, "package.json"))).version);
+          process.exit(0);
+        }
+        import("../../../pi.mjs");
+    "#,
+    )
+    .unwrap();
+    let package =
+        agent.join("install/releases/1.11.0/node_modules/@earendil-works/pi-coding-agent");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(agent.join("install/current-version"), "1.11.0\n").unwrap();
+    fs::write(package.join("package.json"), r#"{"version":"1.11.0"}"#).unwrap();
+    #[cfg(windows)]
+    let program = bin.join("pi.cmd");
+    #[cfg(unix)]
+    let program = bin.join("pi");
+    #[cfg(windows)]
+    fs::write(&program, "@node \"%~dp0pi-launcher.js\" %*\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &program,
+            "#!/bin/sh\nexec node \"$(dirname \"$0\")/pi-launcher.js\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut config = (*registry.config()).clone();
+    config.agents.system_pi.binary_path = Some(program.to_str().unwrap().into());
+    let registry = NodeAgentRegistry::new(HitchHomePaths::new(root.join(".hitch")), config);
     fs::write(skill.join("SKILL.md"), "demo-skill").unwrap();
+    fs::create_dir(agent.join("extensions")).unwrap();
+    fs::write(agent.join("extensions/demo.ts"), "export default 1").unwrap();
+    fs::write(agent.join("models.json"), r#"{"providers":{}}"#).unwrap();
+    fs::write(
+        agent.join("legacy.jsonl"),
+        "{\"type\":\"session\",\"cwd\":\"/demo\"}\n",
+    )
+    .unwrap();
     let mut before = BTreeMap::new();
     snapshot(&agent, &mut before);
+    use hitchd_acp::probe::{DefaultProbeRunner, ProbeCommandRunner, ProbeProgram};
+    let version = DefaultProbeRunner
+        .run(
+            ProbeProgram {
+                path: &program,
+                isolated_agent_dir: None,
+            },
+            &["--version"],
+            LIMIT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(version.exit_code, 0);
+    assert_eq!(version.stdout.trim(), "1.11.0");
     let runtimes = root.join(".hitch").join("runtimes");
     let guard = runtimes.join("extensions").join("hitchd-guard.ts");
     fs::create_dir_all(guard.parent().unwrap()).unwrap();
@@ -478,9 +552,26 @@ async fn system_skills_are_untouched_and_builtin_has_its_own_agent_dir() {
         json!(["--mode", "rpc", "--extension", guard, "--no-session"])
     );
     assert_eq!(info["variant"], "system_pi");
-    assert_eq!(info["agentDir"], Value::Null);
+    let mut during = BTreeMap::new();
+    snapshot(&agent, &mut during);
+    assert_eq!(before, during);
+    let mirror = Path::new(info["agentDir"].as_str().unwrap());
+    assert_eq!(mirror.parent().unwrap(), runtimes.join("pi/system-mirror"));
+    assert_eq!(fs::read(mirror.join("auth.json")).unwrap(), b"{}");
+    for name in [
+        "extensions/demo.ts",
+        "models.json",
+        "skills/demo-skill/SKILL.md",
+    ] {
+        assert_eq!(
+            fs::read(mirror.join(name)).unwrap(),
+            fs::read(agent.join(name)).unwrap()
+        );
+        fs::write(mirror.join(name), "changed by extension").unwrap();
+    }
     assert_eq!(info["names"], json!(["demo-skill"]));
     system.shutdown().await.unwrap();
+    assert!(!mirror.exists());
     let mut after_system = BTreeMap::new();
     snapshot(&agent, &mut after_system);
     assert_eq!(before, after_system);
@@ -514,6 +605,21 @@ async fn system_skills_are_untouched_and_builtin_has_its_own_agent_dir() {
     snapshot(&agent, &mut after);
     assert_eq!(before, after);
     assert_eq!(registry.active_session_count(), 0);
+    fs::write(agent.join("auth.json"), r#"{"fixture":{}}"#).unwrap();
+    let (system, _) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
+    let info = prompt(&system, "info").await;
+    let mirror = Path::new(info["agentDir"].as_str().unwrap());
+    assert_eq!(
+        fs::read(mirror.join("auth.json")).unwrap(),
+        br#"{"fixture":{}}"#
+    );
+    fs::write(mirror.join("auth.json"), "{}").unwrap();
+    drop(system);
+    assert!(!mirror.exists());
+    assert_eq!(
+        fs::read(agent.join("auth.json")).unwrap(),
+        br#"{"fixture":{}}"#
+    );
 }
 
 async fn review(
@@ -693,6 +799,109 @@ async fn extension_ui_dialogs_receive_cancellation_before_turn_finishes() {
     )
     .await;
     assert_eq!(prompt(&pi, "dialogs").await, json!({"dialogs":"cancelled"}));
+    pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn guard_refuses_ambiguous_drive_and_root_paths() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = registry(root, true);
+    let mut paths = vec!["C:foo".to_owned(), "/d/project".into(), "file\0name".into()];
+    if cfg!(windows) {
+        let absolute = root.join("file").to_str().unwrap().to_owned();
+        paths.extend([
+            absolute[2..].to_owned(),
+            absolute[2..].replace('\\', "/"),
+            format!("{}file", &absolute[..2]),
+            "file:stream".to_owned(),
+        ]);
+    }
+    let (pi, _) = launch(
+        &registry,
+        root,
+        AdapterKind::SystemPi,
+        PermissionMode::ReadOnly,
+    )
+    .await;
+    for path in &paths {
+        let read = json!({"toolName":"read","input":{"path":path}});
+        assert_eq!(
+            prompt(&pi, &read.to_string()).await["block"],
+            true,
+            "{path:?}"
+        );
+    }
+    pi.shutdown().await.unwrap();
+    let (pi, mut inbox) = launch(
+        &registry,
+        root,
+        AdapterKind::BuiltinPi,
+        PermissionMode::Auto,
+    )
+    .await;
+    for path in paths {
+        let write = json!({"toolName":"write","input":{"path":path}});
+        review(&pi, &mut inbox, root, write, false).await;
+    }
+    pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn guard_checks_missing_unicode_candidates_before_read_and_edit() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("work");
+    let outside = dir.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "outside").unwrap();
+    let setup = ManagedCommandSpec::new("node").cwd(&root).args(["-e", r#"
+        for (const name of ["cafe\u0301", "it\u2019s", "10\u202fAM.png", "a b", "e\u0301\u2019s"])
+          require("node:fs").symlinkSync(require("node:path").resolve("../outside"), name, "junction");
+    "#]);
+    let output = hitchd_acp::process_cage::spawn_and_capture(setup, LIMIT)
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let paths = [
+        "it's/file",
+        "café/file",
+        "10 AM.png/file",
+        "a\u{3000}b/file",
+        "é's/file",
+    ];
+    let registry = registry(&root, true);
+    let (pi, _) = launch(
+        &registry,
+        &root,
+        AdapterKind::SystemPi,
+        PermissionMode::ReadOnly,
+    )
+    .await;
+    for path in paths {
+        let read = json!({"toolName":"read","input":{"path":path}});
+        assert_eq!(
+            prompt(&pi, &read.to_string()).await["block"],
+            true,
+            "{path}"
+        );
+    }
+    pi.shutdown().await.unwrap();
+    let (pi, mut inbox) = launch(
+        &registry,
+        &root,
+        AdapterKind::BuiltinPi,
+        PermissionMode::Auto,
+    )
+    .await;
+    for path in paths {
+        let edit = json!({"toolName":"edit","input":{"path":path}});
+        review(&pi, &mut inbox, &root, edit, false).await;
+    }
     pi.shutdown().await.unwrap();
 }
 

@@ -123,7 +123,8 @@ impl AdapterQuirkHandler {
             "end_turn"
                 if self.config.adapter == AdapterKind::Antigravity
                     && tool_call_count == 0
-                    && QUOTA.is_match(text) =>
+                    && QUOTA.is_match(text)
+                    && !EXPLANATION.is_match(text) =>
             {
                 AcpStopReason::QuotaExhausted {
                     reset_at_ms: reset_at(text, SystemTime::now()),
@@ -207,10 +208,21 @@ static QUOTA: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^\s*(?:(?:api )?error[: ]+)?(?:",
         r"quota (?:exceeded|exhausted)|(?:rate[- ]|usage )limit (?:exceeded|reached)|",
-        r"(?:http )?429[: ]+too many requests|(?:you(?:'ve| have) )?exhausted your capacity|",
+        r"(?:you(?:'ve| have) )?exhausted your capacity|",
         r"(?:please )?try again in \d+\s*(?:hours?|minutes?|seconds?|[hms])\b|",
         r"配额已用尽|请求过于频繁|已触发限流)(?:$|[.,:!。！：，\n]| for | on | in )|",
-        r"^\s*(?:api )?error[: ]+(?:http )?429(?:$|[.: \n])"
+        r"^\s*(?:(?:(?:api )?error[: ]+)?(?:http )?429[: ]+too many requests|",
+        r"(?:api )?error[: ]+(?:http )?429)",
+        r"(?:[.!,:\s]+(?:please )?(?:retry|try again|rate limit|quota|reset)\b[^\n]*)?[.!]?\s*$"
+    ))
+    .unwrap()
+});
+
+static EXPLANATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:how\s+to|implement\w*|examples?|means?|guides?|documentation|tutorials?|",
+        r"explained|explanation|sample code|what is|why|Q&A)\b|[?？]|~~~|\x60{3}|",
+        r"如何|教程|示例|解释|文档|表示|意味着"
     ))
     .unwrap()
 });
@@ -313,6 +325,14 @@ mod tests {
         });
         for text in [
             "HTTP 429",
+            "HTTP 429 Too Many Requests: how to implement backoff",
+            "HTTP 429 Too Many Requests: a history of this status code",
+            "Error 429 means the server is busy.",
+            "Error 429: example response",
+            "Quota exceeded. See this guide to handling errors.",
+            "Rate limit exceeded: documentation and code examples",
+            "HTTP 429 Too Many Requests\n```js\nretry()\n```",
+            "请求过于频繁。如何实现重试？",
             "HTTP 429 Too Many Requests means a client sent too many requests.",
             "HTTP 429 表示请求过多。下面介绍如何处理限流。",
             "Rate limit tutorial: handle error 429 and quota exceeded responses.",
@@ -328,6 +348,8 @@ mod tests {
             "Rate limit exceeded",
             "Error 429: retry later",
             "HTTP 429 Too Many Requests",
+            "HTTP 429 Too Many Requests. Please retry after 30 seconds.",
+            "API error: HTTP 429: retry later",
             "You have exhausted your capacity for this model.",
             "Please try again in 30 seconds.",
             "配额已用尽。",

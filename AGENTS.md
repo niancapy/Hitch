@@ -27,7 +27,7 @@ Hitch 是跨设备 Agent 工作台。Rust 守护进程 `hitchd` 管理本机执�
 
 1. TypeScript 仅投影状态与采集交互，严禁启动子进程、操作 Git、SSH、SQLite、解析 SSH 配置或实现业务状态机。Rust 严禁直连 LLM HTTP 网关，推理统一走 `hitchd-acp::AcpEndpoint`，两种 Pi 使用 `pi --mode rpc`。
 2. 全链路 JSON-RPC 2.0 / JSONL，零 PTY，禁止 `portable-pty`、`node-pty` 和 `xterm.js`。
-3. 每台设备枚举与实例化引擎前执行 `NodeAgentRegistry::ensure_enabled`，禁用槽位禁止进入 `worker_catalog`。`BuiltinPi` 强制设置 `PI_CODING_AGENT_DIR=~/.hitch/runtimes/pi/agent-dir`。`SystemPi` 继承本机环境，绝不写 `~/.pi/agent`，仅通过 `--extension hitchd-guard.ts` 注入权限钩子。
+3. 每台设备枚举与实例化引擎前执行 `NodeAgentRegistry::ensure_enabled`，禁用槽位禁止进入 `worker_catalog`。`BuiltinPi` 固定使用 `HITCH_HOME/runtimes/pi/agent-dir`。`SystemPi` 继承本机环境，用 `--no-session` 和 `PI_CODING_AGENT_DIR` 指向 `HITCH_HOME/runtimes/pi/system-mirror/` 下的会话副本，退出清理，严禁写 `~/.pi/agent`。两者仅通过 `--extension hitchd-guard.ts` 注入权限钩子。
 4. 本地与远程 `node.local.toml` 更新均由目标节点核对 `expected_revision`，递增版本，同目录临时文件 `fsync + rename` 后热更新注册表。活跃 Worker 继续运行。
 5. 所有子进程含 Git、SSH、ACP 统一走 `ManagedChild`。Unix 独立进程组并用 `killpg` 回收。Windows 使用 `CREATE_NO_WINDOW (0x0800_0000)` 与 `JobObject`，仅显式标记的真机 GUI 调试可显示窗口。
 6. 拒绝工具并继续当前轮次时选择 `reject_once`，返回 `{ outcome: "selected", optionId }`，禁止返回 `cancelled`。最大编排深度 2，子 Worker 物理剥夺 `worker-mcp` 和 `board-mcp`。

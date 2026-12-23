@@ -10,6 +10,7 @@ pub mod process_cage;
 pub mod quirks;
 pub mod registry;
 pub mod stdio_acp;
+mod system_pi;
 
 pub use endpoint::{AcpEndpoint, AcpError, AcpPermissionHandler, AcpSessionConfig};
 pub use hitchd_protocol::AdapterKind;

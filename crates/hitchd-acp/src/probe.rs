@@ -56,8 +56,18 @@ impl ProbeCommandRunner for DefaultProbeRunner {
         let mut spec = ManagedCommandSpec::new(program.path)
             .args(args.iter().copied())
             .stdin(StdioMode::Null);
+        let probe;
         if let Some(dir) = program.isolated_agent_dir {
             spec = spec.env("PI_CODING_AGENT_DIR", dir);
+        } else if let Some(package) = crate::system_pi::managed_package(program.path)? {
+            probe = tempfile::tempdir()?;
+            fs::copy(
+                package.join("package.json"),
+                probe.path().join("package.json"),
+            )?;
+            spec = spec
+                .env("PI_PACKAGE_DIR", probe.path())
+                .env("PI_CODING_AGENT_DIR", probe.path());
         }
         let output = spawn_and_capture(spec, limit)
             .await

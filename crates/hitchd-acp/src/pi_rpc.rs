@@ -72,6 +72,8 @@ pub struct PiRpcTransport {
     broker: PermissionBroker,
     commands: mpsc::Sender<Command>,
     driver: JoinHandle<io::Result<()>>,
+    // Drop after ManagedChild, including on cancellation.
+    mirror: Option<tempfile::TempDir>,
     _lease: ActiveSessionLease,
 }
 
@@ -145,12 +147,19 @@ impl PiRpcTransport {
             .cwd(&root);
         for (key, value) in &slot.extra_env {
             // Windows environment names are case-insensitive.
-            if !key.eq_ignore_ascii_case("PI_CODING_AGENT_DIR")
-                && !key.to_ascii_uppercase().starts_with("HITCH_")
-            {
+            let name = key.to_ascii_uppercase();
+            let reserved = name.starts_with("HITCH_")
+                || name == "PI_CODING_AGENT_DIR"
+                || (adapter == AdapterKind::SystemPi
+                    && matches!(
+                        name.as_str(),
+                        "PI_CODING_AGENT_SESSION_DIR" | "PI_PACKAGE_DIR"
+                    ));
+            if !reserved {
                 spec = spec.env(key, value);
             }
         }
+        let mut mirror = None;
         if let Some(dir) = &lease.slot.isolated_agent_dir {
             fs::create_dir_all(dir)?;
             spec = spec
@@ -158,8 +167,15 @@ impl PiRpcTransport {
                 .args(&slot.args)
                 .args(extra_args);
         } else {
-            // SystemPi inherits the user's skills, but Hitch owns session persistence.
-            spec = spec.arg("--no-session");
+            let session = crate::system_pi::mirror(home, &mut spec)?;
+            spec = spec
+                .arg("--no-session")
+                .env("PI_CODING_AGENT_DIR", session.path())
+                .env(
+                    "PI_CODING_AGENT_SESSION_DIR",
+                    session.path().join("sessions"),
+                );
+            mirror = Some(session);
         }
         let mode = match mode {
             PermissionMode::ReadOnly => "read_only",
@@ -207,6 +223,7 @@ impl PiRpcTransport {
             broker,
             commands,
             driver,
+            mirror,
             _lease: lease,
         })
     }
@@ -285,6 +302,9 @@ impl PiRpcTransport {
         self.driver.abort();
         let (broker, process) = tokio::join!(self.broker.shutdown(), self.child.terminate());
         process?;
+        if let Some(mirror) = self.mirror.take() {
+            mirror.close()?;
+        }
         broker?;
         match (&mut self.driver).await {
             Ok(result) => result?,

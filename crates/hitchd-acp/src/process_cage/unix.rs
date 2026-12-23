@@ -16,29 +16,112 @@ pub(super) struct ParentWatch {
     control: Arc<OwnedFd>,
 }
 
-#[cfg(target_os = "linux")]
-fn control_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    use std::os::fd::FromRawFd;
-    let mut fds = [-1; 2];
-    // Set CLOEXEC atomically with creation even when other threads are spawning.
-    unsafe {
-        Errno::result(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC))?;
-        Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
+#[cfg(all(
+    not(test),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "hurd",
+        target_os = "redox",
+        target_os = "emscripten",
+    )
+))]
+mod pipes {
+    use super::*;
+
+    pub(super) fn control_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        Ok(nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?)
+    }
+
+    pub(super) fn spawn_group(command: &mut Command) -> io::Result<tokio::process::Child> {
+        command.process_group(0).spawn()
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn control_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let (reader, writer) = nix::unistd::pipe()?;
-    for fd in [&writer, &reader] {
-        unsafe { Errno::result(libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC))? };
+// Exercise the fallback in unit tests. Integration tests use the native path.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "hurd",
+        target_os = "redox",
+        target_os = "emscripten",
+    ))
+))]
+mod pipes {
+    use super::*;
+    static SPAWN_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    pub(super) fn control_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        let _guard = SPAWN_LOCK.write().unwrap();
+        let (reader, writer) = nix::unistd::pipe()?;
+        for fd in [&writer, &reader] {
+            fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        }
+        Ok((reader, writer))
     }
-    Ok((reader, writer))
+
+    pub(super) fn spawn_group(command: &mut Command) -> io::Result<tokio::process::Child> {
+        let _guard = SPAWN_LOCK.read().unwrap();
+        command.process_group(0).spawn()
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn concurrent_spawn_cannot_inherit_an_unsealed_pipe() {
+        use std::sync::mpsc;
+        let (reader, writer) = control_pipe().unwrap();
+        for fd in [reader, writer] {
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            assert_eq!(flags, libc::FD_CLOEXEC);
+        }
+        // Pause a fallback pipe creator between pipe() and F_SETFD.
+        let (ready, started) = mpsc::channel();
+        let (done, spawned) = mpsc::channel();
+        let handle = tokio::runtime::Handle::current();
+        let mut child = std::thread::scope(|scope| {
+            let guard = SPAWN_LOCK.write().unwrap();
+            let (_reader, writer) = nix::unistd::pipe().unwrap();
+            let fd = writer.as_raw_fd();
+            let worker = scope.spawn(move || {
+                let _runtime = handle.enter();
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", &format!("test ! -p /dev/fd/{fd}")]);
+                ready.send(()).unwrap();
+                let child = spawn_group(&mut cmd).unwrap();
+                done.send(()).unwrap();
+                child
+            });
+            started.recv().unwrap();
+            let _ = spawned.recv_timeout(Duration::from_millis(200));
+            drop(writer);
+            drop(guard);
+            worker.join().unwrap()
+        });
+        assert!(
+            child.wait().await.unwrap().success(),
+            "writer leaked through exec"
+        );
+    }
 }
 
 impl ParentWatch {
     fn start(command: &mut Command, grace: Duration) -> io::Result<Self> {
-        let (reader, writer) = control_pipe()?;
+        let (reader, writer) = pipes::control_pipe()?;
         let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
         if max_fd < 0 {
             return Err(io::Error::last_os_error());
@@ -130,7 +213,7 @@ impl ManagedChild {
         spec: &ManagedCommandSpec,
     ) -> Result<Self, ProcessCageError> {
         let watch = ParentWatch::start(&mut command, spec.graceful_shutdown_timeout)?;
-        let result = command.process_group(0).spawn();
+        let result = pipes::spawn_group(&mut command);
         drop(command); // Release the registration writer before waiting on a failed spawn.
         let child = match result {
             Ok(child) => child,
