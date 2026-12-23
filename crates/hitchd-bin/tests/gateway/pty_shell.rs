@@ -2,6 +2,74 @@ use super::*;
 use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
 use std::fs;
 
+#[tokio::test]
+async fn diff_after_restart_rejects_stale_running_and_expired_sessions() {
+    use hitchd_storage::{PtySessionRecord, PtySessionStatus, PtySessionType};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let repo = dir.path().join("repo");
+    git2::Repository::init(&repo).unwrap();
+    fs::write(repo.join("edit.txt"), "retained").unwrap();
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.terminal_and_surface.exited_retention_secs = 60;
+    config.save_atomic(&home).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let previous = GatewayState::open(home.clone()).unwrap();
+    let mut record = PtySessionRecord {
+        pty_id: PtySessionId("stale".into()),
+        origin_node_id: NodeId(config.node_id.clone()),
+        session_kind: PtySessionType::PlainShell,
+        project_id: None,
+        mount_id: None,
+        issue_id: None,
+        title: "shell".into(),
+        cwd: repo.to_str().unwrap().into(),
+        command_line: "shell".into(),
+        cols: 80,
+        rows: 24,
+        status: PtySessionStatus::Running,
+        transcript_path: None,
+        created_at_ms: now - 120_000,
+    };
+    previous.hub.storage.upsert_pty_session(&record).unwrap();
+    drop(previous);
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let storage = &server.hub.storage;
+    // Startup reconciliation may have recorded the orphan as just exited.
+    storage
+        .mark_pty_session_exited(&record.pty_id, None, now)
+        .unwrap();
+    record.pty_id = PtySessionId("missing".into());
+    storage.upsert_pty_session(&record).unwrap();
+    for (id, ended_at_ms) in [("expired", now - 60_000), ("recent", now)] {
+        record.pty_id = PtySessionId(id.into());
+        record.status = PtySessionStatus::Exited {
+            exit_code: Some(0),
+            ended_at_ms,
+        };
+        storage.upsert_pty_session(&record).unwrap();
+    }
+    let mut ws = server.connect().await;
+    for id in ["stale", "missing", "expired", "recent"] {
+        let diff = call(
+            &mut ws,
+            "workspace.diff",
+            json!({"thread_id":id,"turn_id":id}),
+        )
+        .await;
+        if id == "recent" {
+            assert_eq!(diff["result"][0]["new_path"], "edit.txt", "{diff}");
+        } else {
+            assert_eq!(diff["error"]["code"], 404, "{id}: {diff}");
+        }
+    }
+}
+
 async fn input(ws: &mut Client, id: &str, command: &str) {
     let mut frame = vec![0x01];
     frame.extend_from_slice(&(id.len() as u16).to_be_bytes());

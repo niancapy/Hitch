@@ -5,6 +5,8 @@ use tokio::sync::broadcast;
 const ID: &str = "π";
 
 struct Terminal {
+    id: Mutex<String>,
+    input_gate: tokio::sync::Mutex<()>,
     bytes: Mutex<Vec<u8>>,
     output: broadcast::Sender<(u64, Vec<u8>)>,
     exits: broadcast::Sender<PtyExitedNotification>,
@@ -18,6 +20,8 @@ impl Terminal {
         let dir = tempfile::tempdir().unwrap();
         let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
         let terminal = Arc::new(Self {
+            id: Mutex::new(ID.into()),
+            input_gate: tokio::sync::Mutex::default(),
             bytes: Mutex::default(),
             output: broadcast::channel(capacity).0,
             exits: broadcast::channel(8).0,
@@ -69,7 +73,7 @@ impl PtyGatewayService for Terminal {
     }
 
     async fn attach(&self, p: PtyAttachParams, client_id: &str) -> RpcResult<PtyAttachSession> {
-        assert_eq!(p.pty_id.0, ID);
+        assert_eq!(p.pty_id.0, *self.id.lock().unwrap());
         let mut clients = self.clients.lock().unwrap();
         if !clients.iter().any(|c| c == client_id) {
             clients.push(client_id.into());
@@ -89,9 +93,15 @@ impl PtyGatewayService for Terminal {
     }
 
     async fn detach(&self, id: &PtySessionId, client_id: &str) -> RpcResult<()> {
-        assert_eq!(id.0, ID);
+        assert_eq!(id.0, *self.id.lock().unwrap());
         let mut clients = self.clients.lock().unwrap();
-        let index = clients.iter().position(|c| c == client_id).unwrap();
+        let Some(index) = clients.iter().position(|c| c == client_id) else {
+            return Err(JsonRpcError {
+                code: 404,
+                message: "Unknown PTY session".into(),
+                data: None,
+            });
+        };
         clients.remove(index);
         Ok(())
     }
@@ -99,6 +109,14 @@ impl PtyGatewayService for Terminal {
     async fn write_input(&self, id: &PtySessionId, client_id: &str, data: &[u8]) -> RpcResult<()> {
         assert_eq!(id.0, ID);
         assert_eq!(self.clients.lock().unwrap().as_slice(), [client_id]);
+        let _guard = self.input_gate.lock().await;
+        if *self.killed.lock().unwrap() {
+            return Err(JsonRpcError {
+                code: 409,
+                message: "PTY session has exited".into(),
+                data: None,
+            });
+        }
         self.emit(data);
         Ok(())
     }
@@ -263,6 +281,101 @@ async fn binary_echo_and_local_rpc_routing() {
         9
     );
     assert!(*terminal.killed.lock().unwrap());
+}
+
+#[tokio::test]
+async fn detach_expired_sessions_releases_all_subscription_slots() {
+    let (server, terminal, mut ws) = Terminal::start(8).await;
+    for index in 0..150 {
+        let id = format!("expired-{index}");
+        *terminal.id.lock().unwrap() = id.clone();
+        let params = json!({"target_node_id":server.node,"pty_id":id});
+        let mut attach = params.clone();
+        attach["last_byte_offset"] = json!(0);
+        let attached = call(&mut ws, "pty.attach", attach).await;
+        assert_eq!(attached["result"]["pty_id"], id, "{attached}");
+        terminal.clients.lock().unwrap().clear();
+        let detached = call(&mut ws, "pty.detach", params).await;
+        assert_eq!(detached.get("result"), Some(&Value::Null), "{detached}");
+    }
+    timeout(Duration::from_secs(1), async {
+        while terminal.output.receiver_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stalled_input_reports_each_failure_and_keeps_kill_and_ping_responsive() {
+    let (server, terminal, mut ws) = Terminal::start(8).await;
+    attach(&server, &mut ws, 0, 0).await;
+    let blocked = terminal.input_gate.lock().await;
+    let input = Message::binary(vec![1, 0, 2, 0xcf, 0x80, 42]);
+    for _ in 0..40 {
+        ws.send(input.clone()).await.unwrap();
+    }
+    ws.send(Message::Ping(vec![7].into())).await.unwrap();
+    send(&mut ws, "pty.kill", target(&server)).await;
+    let data = json!({"pty_id":ID,"kind":"pty_input_failed"});
+    let mut errors = Vec::new();
+    let (mut pong, mut killed) = (false, false);
+    timeout(Duration::from_millis(500), async {
+        while !pong || !killed || errors.len() < 40 {
+            match receive(&mut ws).await {
+                Message::Pong(bytes) => {
+                    assert_eq!(&bytes[..], &[7]);
+                    pong = true;
+                }
+                Message::Text(text) => {
+                    let reply: Value = serde_json::from_str(&text).unwrap();
+                    if reply["id"] == "req" {
+                        assert_eq!(reply["result"]["exit_code"], 9);
+                        killed = true;
+                    } else {
+                        assert_eq!(reply.get("id"), Some(&Value::Null));
+                        assert_eq!(reply["error"]["data"], data);
+                        errors.push(reply["error"]["code"].as_i64().unwrap());
+                    }
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(errors.len(), 40);
+    assert!(errors.contains(&429));
+    assert!(errors.contains(&408));
+    drop(blocked);
+    ws.send(input).await.unwrap();
+    let exited = next(&mut ws).await;
+    assert_eq!(exited["error"]["code"], 409);
+    assert_eq!(exited["error"]["data"], data);
+}
+
+#[tokio::test]
+async fn input_requires_an_attached_view_even_after_spawn() {
+    let (server, terminal, mut ws) = Terminal::start(8).await;
+    let spawn = json!({"target_node_id":server.node,"session_kind":{"kind":"plain_shell"},
+        "initial_cols":80,"initial_rows":24,"create_new_worktree":false});
+    assert_eq!(
+        call(&mut ws, "pty.spawn", spawn).await["result"]["pty_id"],
+        ID
+    );
+    ws.send(Message::binary(vec![1, 0, 2, 0xcf, 0x80, 42]))
+        .await
+        .unwrap();
+    send(&mut ws, "pty.kill", target(&server)).await;
+    let reply = next(&mut ws).await;
+    assert_eq!(reply["error"]["code"], 409);
+    assert_eq!(
+        reply["error"]["data"],
+        json!({"pty_id":ID,"kind":"pty_input_failed"})
+    );
+    assert!(terminal.bytes.lock().unwrap().is_empty());
+    assert_eq!(next(&mut ws).await["result"]["exit_code"], 9);
 }
 
 #[tokio::test]
