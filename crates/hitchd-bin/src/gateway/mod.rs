@@ -26,8 +26,9 @@
 //! A mounted [PtyGatewayService] handles local terminal sessions. Attach acknowledges the
 //! snapshot end offset with an empty `snapshot_base64`, then sends raw bytes on the bulk
 //! queue. Resume from the last applied binary frame, including after a partial snapshot.
-//! Input requires an attached view. Its 100 ms deadline includes queue time. Failures
-//! return a null-id control error with `data.kind = pty_input_failed` and `data.pty_id`.
+//! Input requires an attached view. Its 100 ms deadline includes queue time. `pty.write_input`
+//! replies with the queued UTF-8 byte count or an error under the request ID. Binary input
+//! failures return a null-id error with `data.kind = pty_input_failed` and `data.pty_id`.
 //! Detach releases the view before backend cleanup and succeeds if the session is gone.
 //! Disconnect releases the socket's views. Only an explicit kill stops a terminal.
 //! Standalone terminal diffs require a live session or an exit within the configured retention.

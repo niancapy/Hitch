@@ -14,7 +14,9 @@ SystemPi 的 RPC 与 TUI 共用[镜像实现](../../../crates/hitchd-acp/src/sys
 
 [网关](../../../crates/hitchd-bin/src/gateway/pty.rs) 在同一 WebSocket 上复用 JSON-RPC 控制消息和二进制帧。帧头为 `0x01 | ID 字节数 (u16) | UTF-8 pty_id`，整数均为大端。输入帧随后是原始字节，输出帧在原始字节前增加排他结束偏移 `end_byte_offset (u64)`。
 
-每个 PTY 有独立写线程和 64 帧有界输入队列，每帧最多 256 KiB。网关从收到输入起限时 100 ms 入队，队列满（`PtyError::InputBackpressure`）返回 429，超时返回 408。失败走高优先级 JSON-RPC 控制通道，`id: null`，`error.data` 为 `{ "pty_id": "<会话 ID>", "kind": "pty_input_failed" }`。客户端按会话恢复粘贴失败的批注草稿。
+每个 PTY 有独立写线程和 64 帧有界输入队列，每帧最多 256 KiB。输入要求当前连接已挂载该终端。网关从收到输入起限时 100 ms 入队，队列满（`PtyError::InputBackpressure`）返回 429，超时返回 408。普通按键的二进制输入失败时，高优先级 JSON-RPC 控制通道返回 `id: null`、`error.data` 为 `{ "pty_id": "<会话 ID>", "kind": "pty_input_failed" }` 的错误，仅用于提示。
+
+TUI 批注通过 `pty.write_input` 发送 `{ pty_id, data }`，按当前连接的挂载关系定位终端。整段 UTF-8 文本作为一帧进入同一队列，超出 256 KiB 返回 429。成功回执 `{ written_bytes }` 表示已入队的 UTF-8 字节数。成功和错误响应都携带原请求 ID。客户端确认整批入队后清除本次提交中未改动的批注和总评，保留等待期间的编辑。失败时保留全部草稿。
 
 每个会话在内存保留默认 2 MiB 的 `PtyRingBuffer`（`scrollback_ring_bytes` 范围 4 KiB–64 MiB）。客户端等待旧视图 `pty.detach` 完成后，用已消费的 `last_byte_offset` 调用 `pty.attach`，响应中的 `current_byte_offset` 标记快照末尾，`snapshot_base64` 为空。快照和实时数据都走二进制帧。游标早于窗口时补发整个可用窗口。SQLite 的 `pty_sessions` 仅存元数据，退出后默认保留 3600 秒。
 

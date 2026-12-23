@@ -14,7 +14,7 @@ use std::{
 use tokio::{
     sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
-    time::{Instant, timeout},
+    time::timeout,
 };
 
 pub(super) const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
@@ -71,13 +71,22 @@ pub(super) struct Out {
 }
 
 impl Out {
-    pub(super) async fn input_failed(
+    pub(super) async fn input_result(
         &self,
         id: PtySessionId,
-        mut error: JsonRpcError,
+        request: Option<JsonRpcId>,
+        result: RpcResult<u64>,
     ) -> Result<(), ()> {
-        error.data = Some(json!({"pty_id":id,"kind":"pty_input_failed"}));
-        self.reply(JsonRpcId::Null, Err(error)).await
+        if let Some(request) = request {
+            let reply =
+                result.and_then(|written_bytes| rpc::encode(PtyWriteInputResult { written_bytes }));
+            return self.reply(request, reply).await;
+        }
+        if let Err(mut error) = result {
+            error.data = Some(json!({"pty_id":id,"kind":"pty_input_failed"}));
+            self.reply(JsonRpcId::Null, Err(error)).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn reply(&self, id: JsonRpcId, result: RpcResult<Value>) -> Result<(), ()> {
@@ -187,18 +196,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 Some(Ok(Message::Text(text))) => text,
                 Some(Ok(Message::Binary(bytes))) => {
                     if let Some((id, payload)) = pty::input(bytes) {
-                        match pty_tx.try_reserve() {
-                            Ok(slot) => slot.send(pty::Command::Input(
-                                id,
-                                payload,
-                                Instant::now() + pty::INPUT_TIMEOUT,
-                            )),
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                out.input_failed(id, rpc::error(429, "PTY input queue full"))
-                                    .await?;
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
-                        }
+                        pty::enqueue_input(&pty_tx, &out, id, payload, None).await?;
                     }
                     continue;
                 }
@@ -259,6 +257,10 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 let task = jobs.spawn(subscribe(state, out, id, p));
                 if let Some(previous) = subscriptions.insert(key, task) {
                     previous.abort();
+                }
+            } else if let Ok(rpc::Call::Standard(RpcCall::PtyWriteInput(p))) = call {
+                if !notification {
+                    pty::enqueue_input(&pty_tx, &out, p.pty_id, p.data.into(), Some(id)).await?;
                 }
             } else if let Ok(rpc::Call::Standard(
                 call @ (RpcCall::PtySpawn(_)

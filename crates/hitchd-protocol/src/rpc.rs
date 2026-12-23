@@ -130,6 +130,7 @@ methods! {
     PtyList: "pty.list" (PtyListParams) -> Vec<PtySessionSummary>,
     PtyAttach: "pty.attach" (PtyAttachParams) -> PtyAttachResult,
     PtyDetach: "pty.detach" (PtyDetachParams) -> (),
+    PtyWriteInput: "pty.write_input" (PtyWriteInputParams) -> PtyWriteInputResult,
     PtyResize: "pty.resize" (PtyResizeParams) -> PtyResizeResult,
     PtyKill: "pty.kill" (PtyKillParams) -> PtyKillResult,
     PrefsUiSurfaceGet: "prefs.ui_surface_get" (EmptyParams) -> UiSurfacePreferences,

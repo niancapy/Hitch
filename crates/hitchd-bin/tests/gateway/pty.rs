@@ -308,6 +308,32 @@ async fn detach_expired_sessions_releases_all_subscription_slots() {
 }
 
 #[tokio::test]
+async fn confirmed_input_replies_by_request_id_and_counts_utf8_bytes() {
+    let (server, terminal, mut ws) = Terminal::start(8).await;
+    let params = json!({"pty_id":ID,"data":"中!"});
+    let detached = call(&mut ws, "pty.write_input", params.clone()).await;
+    assert_eq!(detached["error"]["code"], 409, "{detached}");
+
+    attach(&server, &mut ws, 0, 0).await;
+    let oversized = json!({"pty_id":ID,"data":"x".repeat(256 * 1024 + 1)});
+    let rejected = call(&mut ws, "pty.write_input", oversized).await;
+    assert_eq!(rejected["error"]["code"], 429, "{rejected}");
+    let blocked = terminal.input_gate.lock().await;
+    let expired = call(&mut ws, "pty.write_input", params.clone()).await;
+    assert_eq!(expired["error"]["code"], 408, "{expired}");
+    drop(blocked);
+
+    let written = call(&mut ws, "pty.write_input", params.clone()).await;
+    assert_eq!(written["result"], json!({"written_bytes":4}));
+    assert_eq!(&receive(&mut ws).await.into_data()[13..], "中!".as_bytes());
+    call(&mut ws, "pty.kill", target(&server)).await;
+    let exited = call(&mut ws, "pty.write_input", params).await;
+    assert_eq!(exited["error"]["code"], 409, "{exited}");
+    assert_eq!(exited["error"]["message"], "PTY session has exited");
+    assert_eq!(*terminal.bytes.lock().unwrap(), "中!".as_bytes());
+}
+
+#[tokio::test]
 async fn stalled_input_reports_each_failure_and_keeps_kill_and_ping_responsive() {
     let (server, terminal, mut ws) = Terminal::start(8).await;
     attach(&server, &mut ws, 0, 0).await;

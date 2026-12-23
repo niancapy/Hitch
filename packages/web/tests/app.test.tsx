@@ -581,31 +581,66 @@ it.each([
   expect(screen.getByRole("alert").textContent).toContain("批注");
 });
 
-it("restores the full TUI review only for a matching null-id input failure", async () => {
-  const { failInput, input } = await draftTerminalReview();
+it("never restores a confirmed TUI review on a later null-id keyboard failure", async () => {
+  const { failInput, replies, input } = await draftTerminalReview();
+  replies["pty.write_input"] = { written_bytes: 94 };
   await click("粘贴批注到 TUI");
-  expect(input).toHaveLength(1);
+  expect(screen.getByText("已粘贴到终端输入框")).toBeTruthy();
   expect(screen.getByText("待发批注 · 0")).toBeTruthy();
   failInput("other");
   expect(screen.getByText("待发批注 · 0")).toBeTruthy();
   failInput("p");
-  expectTerminalDraft();
-  expect(screen.getByRole("alert").textContent).toContain("批注");
-  expect(screen.getByRole("alert").textContent).toContain("broken pipe");
+  expect(screen.getByText("待发批注 · 0")).toBeTruthy();
+  expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("");
+  expect(screen.getByRole("alert").textContent).toContain("终端输入失败 · broken pipe");
+  expect(input).toHaveLength(0);
 });
 
-it("preserves newer edits when a late PTY error restores the submitted review", async () => {
-  const { failInput } = await draftTerminalReview();
+it("retains both files, the summary and newer notes across two failed TUI submissions", async () => {
+  const { replies, calls } = await draftTerminalReview();
+  replies["pty.write_input"] = new Error("queue full");
   await click("粘贴批注到 TUI");
+  expectTerminalDraft();
+  expect(screen.getByRole("alert").textContent).toContain("粘贴批注失败，草稿已保留 · queue full");
   fireEvent.click(screen.getByText("added"));
   typeIn("行批注", "newer");
-  typeIn("总评", "more feedback");
-  failInput("p");
+  typeIn("总评", "both files\nmore feedback");
+  replies["pty.write_input"] = new Error("timed out");
+  await click("粘贴批注到 TUI");
+  expect(screen.getByRole("alert").textContent).toContain("粘贴批注失败，草稿已保留 · timed out");
   expect(screen.getByText("待发批注 · 3")).toBeTruthy();
   expect(screen.getByText("first")).toBeTruthy();
   expect(screen.getByText("second")).toBeTruthy();
   expect((screen.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("newer");
-  expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("more feedback\n\nboth files");
+  expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("both files\nmore feedback");
+  expect(calls.filter(c => c.method === "pty.write_input").map(c => c.params)).toEqual([
+    { pty_id: "p", data: "请处理以下审阅意见 a.ts (old 1-1) first  总评：both files · b.ts (new 2-2) second" },
+    { pty_id: "p", data: "请处理以下审阅意见 a.ts (old 1-1) first  总评：both files more feedback · b.ts (new 2-2) second · b.ts (new 1-1) newer" },
+  ]);
+});
+
+it("clears only unchanged TUI notes when the write is acknowledged", async () => {
+  const { socket, replies } = await draftTerminalReview();
+  let id: number;
+  vi.spyOn(socket, "send").mockImplementationOnce(data => { id = JSON.parse(String(data)).id; });
+  await click("粘贴批注到 TUI");
+  expectTerminalDraft();
+  expect((screen.getByRole("button", { name: "粘贴批注到 TUI" }) as HTMLButtonElement).disabled).toBe(true);
+  typeIn("行批注", "edited");
+  fireEvent.click(screen.getByText("added"));
+  typeIn("行批注", "newer");
+  typeIn("总评", "more feedback");
+  await act(async () => socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result: { written_bytes: 94 } }) }));
+  expect(screen.getByText("待发批注 · 2")).toBeTruthy();
+  expect(screen.queryByText("first")).toBeNull();
+  expect(screen.getByText("edited")).toBeTruthy();
+  expect((screen.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("newer");
+  expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("more feedback");
+  replies["pty.write_input"] = new Error("queue full");
+  await click("粘贴批注到 TUI");
+  expect(screen.getByRole("alert").textContent).toContain("queue full");
+  expect(screen.queryByText("已粘贴到终端输入框")).toBeNull();
+  expect(screen.getByText("待发批注 · 2")).toBeTruthy();
 });
 
 it("splits Chat, TUI and Shell, sends a review only to the active TUI and detaches on close", async () => {
@@ -643,10 +678,13 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   const review = within(screen.getByLabelText("工作区变更"));
   fireEvent.click(review.getByText("added"));
   fireEvent.change(review.getByLabelText("行批注"), { target: { value: "检查\n输入" } });
+  replies["pty.write_input"] = { written_bytes: 56 };
   await act(async () => { fireEvent.click(review.getByRole("button", { name: "粘贴批注到 TUI" })); });
-  expect(input).toHaveLength(1);
-  expect(Array.from(input[0]!.subarray(0, 4))).toEqual([1, 0, 1, 112]);
-  expect(new TextDecoder().decode(input[0]!.subarray(4))).toBe("请处理以下审阅意见 a.ts (new 1-1) 检查 输入");
+  expect(input).toHaveLength(0);
+  expect(calls).toContainEqual({ method: "pty.write_input", params: {
+    pty_id: "p", data: "请处理以下审阅意见 a.ts (new 1-1) 检查 输入",
+  } });
+  expect(review.getByText("待发批注 · 0")).toBeTruthy();
   expect(calls.some(c => c.method === "workspace.submit_review_batch")).toBe(false);
   push("event.pty_exited", { pty_id: "p", origin_node_id: "local", exit_code: 3 });
   expect(screen.getByText(/Exited \(3\)/)).toBeTruthy();

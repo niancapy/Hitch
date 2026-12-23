@@ -164,6 +164,19 @@ pub struct PtyDetachParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PtyWriteInputParams {
+    pub pty_id: PtySessionId,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PtyWriteInputResult {
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub written_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct PtyResizeParams {
     pub target_node_id: NodeId,
     pub pty_id: PtySessionId,

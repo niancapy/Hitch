@@ -155,6 +155,33 @@ it("waits for detach and replays all of abcd from zero despite stale PTY tails",
   client.disconnect();
 });
 
+it("matches confirmed PTY writes by request id despite reversed replies and keyboard errors", async () => {
+  const { client, first } = setup();
+  const keyboardError = vi.fn();
+  client.onPtyInputError(keyboardError);
+  const one = client.ptyWriteInputConfirmed("p", "一");
+  const two = client.ptyWriteInputConfirmed("p", "two!");
+  expect(first.sent).toEqual([
+    { jsonrpc: "2.0", id: 1, method: "pty.write_input", params: { pty_id: "p", data: "一" } },
+    { jsonrpc: "2.0", id: 2, method: "pty.write_input", params: { pty_id: "p", data: "two!" } },
+  ]);
+  first.receive({ id: 2, result: { written_bytes: 4 } });
+  first.receive({ id: null, error: { code: 409, message: "keyboard", data: { pty_id: "p", kind: "pty_input_failed" } } });
+  first.receive({ id: 1, error: { code: 429, message: "queue full" } });
+  await expect(one).rejects.toThrow("queue full");
+  await expect(two).resolves.toEqual({ written_bytes: 4 });
+  expect(keyboardError).toHaveBeenCalledExactlyOnceWith("p", expect.objectContaining({ message: "keyboard" }));
+  client.disconnect();
+});
+
+it("rejects an incomplete UTF-8 PTY write acknowledgement", async () => {
+  const { client, first } = setup();
+  const write = client.ptyWriteInputConfirmed("p", "中");
+  first.receive({ id: 1, result: { written_bytes: 1 } });
+  await expect(write).rejects.toThrow(/PTY/);
+  client.disconnect();
+});
+
 it("routes null-id PTY input failures by id and reports other protocol errors", () => {
   const first = new Socket();
   const onError = vi.fn();

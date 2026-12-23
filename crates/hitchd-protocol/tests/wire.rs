@@ -182,6 +182,7 @@ fn pty_control_and_exit_round_trip() {
         json!({"method":"pty.list","params":{"target_node_id":"n"}}),
         json!({"method":"pty.attach","params":{"target_node_id":"n","pty_id":"t","last_byte_offset":0}}),
         json!({"method":"pty.detach","params":{"target_node_id":"n","pty_id":"t"}}),
+        json!({"method":"pty.write_input","params":{"pty_id":"t","data":"批注"}}),
         json!({"method":"pty.resize","params":{"target_node_id":"n","pty_id":"t","cols":80,"rows":25}}),
         json!({"method":"pty.kill","params":{"target_node_id":"n","pty_id":"t"}}),
         json!({"method":"prefs.ui_surface_get","params":{}}),
@@ -198,6 +199,22 @@ fn pty_control_and_exit_round_trip() {
         to_value(from_value::<JsonRpcNotification>(wire.clone()).unwrap()).unwrap(),
         wire
     );
+}
+
+#[test]
+fn pty_written_bytes_check_both_wire_directions() {
+    let max = 9_007_199_254_740_991_u64;
+    let result = PtyWriteInputResult { written_bytes: max };
+    let wire = json!({"written_bytes":max});
+    assert_eq!(to_value(&result).unwrap(), wire);
+    assert_eq!(from_value::<PtyWriteInputResult>(wire).unwrap(), result);
+    assert!(
+        to_value(PtyWriteInputResult {
+            written_bytes: max + 1
+        })
+        .is_err()
+    );
+    assert!(from_value::<PtyWriteInputResult>(json!({"written_bytes":max + 1})).is_err());
 }
 
 #[test]

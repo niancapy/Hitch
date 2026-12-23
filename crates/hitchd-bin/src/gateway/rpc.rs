@@ -70,9 +70,12 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
     {
         value["params"]["target_node_id"] = json!(state.registry.config().node_id);
     }
-    serde_json::from_value(value)
-        .map(Call::Standard)
-        .map_err(|_| invalid())
+    let call = serde_json::from_value(value).map_err(|_| invalid())?;
+    // A confirmed paste must fit in one bounded input frame.
+    if matches!(&call, RpcCall::PtyWriteInput(p) if p.data.len() > super::pty::MAX_PAYLOAD) {
+        return Err(error(429, "PTY input exceeds 256 KiB"));
+    }
+    Ok(Call::Standard(call))
 }
 
 impl GatewayState {

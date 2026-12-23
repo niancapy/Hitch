@@ -106,7 +106,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function setMessage(text: string) { setMessages(current => ({ ...current, [id]: text })); }
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [reviews, setReviews] = useState<Record<string, ReviewDraft>>({});
-  const pastedReviews = useRef(new Map<string, ReviewDraft>());
   const [sent, setSent] = useState("");
   const review = reviews[id] ?? { annotations: [], summary: "" };
   const thread = threads.find(t => t.thread_id === id);
@@ -304,27 +303,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setTab("thread");
   }
 
-  useEffect(() => client.onPtyInputError((pty_id, error) => {
-    const key = terminalKey({ pty_id });
-    const draft = pastedReviews.current.get(key);
-    if (!draft) {
-      setError("终端输入失败 · " + error.message);
-      return;
-    }
-    pastedReviews.current.delete(key);
-    setSent(current => current === key ? "" : current);
-    setReviews(current => {
-      const newer = current[key];
-      if (!newer || newer === draft) return { ...current, [key]: draft };
-      return { ...current, [key]: {
-        ...newer, annotations: [...newer.annotations, ...draft.annotations],
-        summary: [newer.summary, draft.summary].filter(Boolean).join("\n\n"),
-      } };
-    });
-    setError("粘贴批注失败，已恢复草稿 · " + error.message);
+  useEffect(() => client.onPtyInputError((_, error) => {
+    setError("终端输入失败 · " + error.message);
   }), [client, setError]);
 
   function submitReview(batch: ReviewBatchSubmission) {
+    setSent("");
     void run(async () => {
       if (terminal) {
         if (terminal.session_kind.kind !== "agent_tui_worker") throw new Error("请选择运行中的 TUI");
@@ -332,19 +316,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
         // Keep pasted reviews in the input editor. Never submit a newline or terminal control sequence.
         const notes = batch.annotations.map(({ path, side, start_line, end_line, body_md }) =>
           `${path} (${side} ${start_line}-${end_line}) ${body_md}`);
-        // Binary input has no success reply. Keep the original draft for a late PTY error.
-        pastedReviews.current.set(id, review);
+        const formatted = "请处理以下审阅意见 " + notes.join(" · ").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
         try {
-          client.ptyWriteInput(terminal.pty_id, "请处理以下审阅意见 " + notes.join(" · ").replace(/[\x00-\x1f\x7f-\x9f]/g, " "));
+          await client.ptyWriteInputConfirmed(terminal.pty_id, formatted);
         } catch (error) {
-          pastedReviews.current.delete(id);
           throw new Error("粘贴批注失败，草稿已保留 · " + (error as Error).message);
         }
-        if (!pastedReviews.current.has(id)) return;
       } else {
         await client.workspaceSubmitReviewBatch(batch);
       }
       setReviews(current => {
+        const draft = current[id];
+        if (terminal && draft && draft !== review) {
+          // AnnotateDiffView replaces an annotation on edit, so only unchanged objects were sent.
+          const submitted = new Set(review.annotations);
+          const annotations = draft.annotations.filter(note => !submitted.has(note));
+          const active = draft.editing === undefined ? undefined : draft.annotations[draft.editing];
+          const editing = active && !submitted.has(active) ? annotations.indexOf(active) : undefined;
+          const summary = draft.summary === review.summary ? "" : draft.summary;
+          return { ...current, [id]: { annotations, editing, summary } };
+        }
         const next = { ...current };
         delete next[id];
         return next;
@@ -359,8 +350,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     : <WorkspaceReview key={id + "/" + turn?.turn_id + "/" + file?.request} client={client}
         thread_id={reviewThread?.thread_id ?? terminal!.pty_id} turn_id={turn?.turn_id ?? terminal!.pty_id}
         live={!!terminal?.running} initialPath={file?.path}
-        submitLabel={terminal && "粘贴批注到 TUI"} busy={busy} draft={review}
-        readOnly={!!terminal && (!terminal.running || terminal.session_kind.kind === "plain_shell")}
+        submitLabel={terminal && "粘贴批注到 TUI"} busy={busy && !terminal} draft={review}
+        readOnly={!!terminal && (busy || !terminal.running || terminal.session_kind.kind === "plain_shell")}
         onDraft={next => {
           setSent("");
           setReviews(current => ({ ...current, [id]: next }));

@@ -1,6 +1,6 @@
 import type {
   JsonRpcNotification, JsonRpcResponse, PermissionRequest, PtyAttachResult, PtyDetachParams,
-  PtyExitedNotification, ThreadEvent, ThreadSubscribeParams,
+  PtyExitedNotification, PtySessionId, PtyWriteInputResult, ThreadEvent, ThreadSubscribeParams,
 } from "./generated";
 import { decodePtyOutputFrame, encodePtyInputFrame } from "./binary";
 import type { RpcClient, RpcMethods } from "./index";
@@ -295,6 +295,14 @@ export class HitchRpcClient implements RpcClient {
   ptyKill(params: Params<"pty.kill">) { return this.call("pty.kill", params); }
   prefsUiSurfaceGet() { return this.call("prefs.ui_surface_get", {}); }
   prefsUiSurfacePut(params: Params<"prefs.ui_surface_put">) { return this.call("prefs.ui_surface_put", params); }
+
+  async ptyWriteInputConfirmed(ptyId: PtySessionId, data: string): Promise<PtyWriteInputResult> {
+    const result = await this.call("pty.write_input", { pty_id: ptyId, data });
+    if (result?.written_bytes !== new TextEncoder().encode(data).byteLength) {
+      throw new Error("Invalid PTY write acknowledgement");
+    }
+    return result;
+  }
 
   ptyWriteInput(ptyId: string, data: string | Uint8Array) {
     const socket = this.socket;

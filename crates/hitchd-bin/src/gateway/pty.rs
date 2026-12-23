@@ -22,9 +22,9 @@ use tokio::{
 use uuid::Uuid;
 
 const MAX_ID: usize = 256;
-const MAX_PAYLOAD: usize = 256 * 1024;
+pub(super) const MAX_PAYLOAD: usize = 256 * 1024;
 const MAX_VIEWS: usize = 128;
-pub(super) const INPUT_TIMEOUT: Duration = Duration::from_millis(100);
+const INPUT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_SAFE_OFFSET: u64 = (1 << 53) - 1;
 
 /// Subscribe before snapshotting. Each live item contains its exclusive end offset and bytes.
@@ -133,7 +133,26 @@ impl PtyGatewayService for PtySessionManager {
 
 pub(super) enum Command {
     Rpc(Option<JsonRpcId>, Box<RpcCall>),
-    Input(PtySessionId, Bytes, Instant),
+    Input(PtySessionId, Bytes, Instant, Option<JsonRpcId>),
+}
+
+pub(super) async fn enqueue_input(
+    tx: &mpsc::Sender<Command>,
+    out: &Out,
+    id: PtySessionId,
+    bytes: Bytes,
+    request: Option<JsonRpcId>,
+) -> Result<(), ()> {
+    let deadline = Instant::now() + INPUT_TIMEOUT;
+    match tx.try_reserve() {
+        Ok(slot) => slot.send(Command::Input(id, bytes, deadline, request)),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            out.input_result(id, request, Err(pty_error(PtyError::InputBackpressure)))
+                .await?;
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
+    }
+    Ok(())
 }
 
 pub(super) fn input(bytes: Bytes) -> Option<(PtySessionId, Bytes)> {
@@ -194,10 +213,10 @@ impl Client {
                 command = rx.recv() => command.ok_or(())?,
             };
             let (id, call) = match command {
-                Command::Input(id, bytes, deadline) => {
-                    if let Err(e) = self.write_input(state, &id, &bytes, deadline).await {
-                        out.input_failed(id, e).await?;
-                    }
+                Command::Input(id, bytes, deadline, request) => {
+                    let result = self.write_input(state, &id, &bytes, deadline).await;
+                    out.input_result(id, request, result.map(|()| bytes.len() as u64))
+                        .await?;
                     continue;
                 }
                 Command::Rpc(id, call) => (id, *call),

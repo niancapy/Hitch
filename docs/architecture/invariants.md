@@ -13,7 +13,7 @@
 
 - `hitchd-acp`、`hitchd-orchestrator` 禁止依赖 PTY。Chat、常驻 Bot、看板自动派单、审批和上下文防火墙只走 JSON-RPC 2.0 / JSONL，禁止抓屏解析。工作台偏好仅影响人工启动，优先级为单次指定、目标设备槽位 `opens_as`、全局默认（Chat）。
 - 工程和远程 Shell、人工选择的 TUI Worker 仅由 `crates/hitchd-pty` 和 `packages/ui-terminal` 实现。引擎启动仍须通过 `ensure_enabled`。旧配置默认跟随全局，独立的 TUI 命令和参数默认为空。补丁省略字段则保留原值，`tui_command: null` 清空命令，参数数组整体替换。
-- `pty.*` 通过 `target_node_id` 路由。实时输入输出用 `0x01` 二进制帧，独立于控制通道。原始字节仅留在目标节点有界内存环形缓冲区（默认 2 MiB），绝不写入 SQLite `thread_events`。`pty.attach` 按字节偏移补发，超出窗口时返回当前窗口快照。退出通过 `event.pty_exited` 通知。
+- 终端会话管理通过 `target_node_id` 路由。普通按键和实时输出用 `0x01` 二进制帧。TUI 批注通过 `pty.write_input` 写入当前连接已挂载的 `pty_id`，按请求 ID 确认入队。原始字节仅留在目标节点有界内存环形缓冲区（默认 2 MiB），绝不写入 SQLite `thread_events`。`pty.attach` 按字节偏移补发，超出窗口时返回当前窗口快照。退出通过 `event.pty_exited` 通知。
 - 迁移 `0002` 在同一事务中从 v0 经 v1 或直接从 v1 升至 v2。`workbench_preferences` 用 `ui_surface_defaults` 保存全局偏好，`pty_sessions` 只保存生命周期元数据，退出后默认保留 3600 秒。
 - Windows ConPTY 必须零可见窗口，禁止 `CREATE_NEW_CONSOLE`。每会话绑定独立 `JobObject`（`KILL_ON_JOB_CLOSE`）。销毁时先终止 Job，再关闭输入端，保持输出排空并在 `spawn_blocking` 中释放 `PseudoConsole`，禁止阻塞 Tokio 工作线程。Unix 按独立进程组回收。
 

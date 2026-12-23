@@ -72,6 +72,8 @@ export type * from "./PtySessionId";
 export type * from "./PtySessionKind";
 export type * from "./PtySessionSummary";
 export type * from "./PtySpawnRequest";
+export type * from "./PtyWriteInputParams";
+export type * from "./PtyWriteInputResult";
 export type * from "./PushArtifactParams";
 export type * from "./QuotaHealthState";
 export type * from "./RemoteDaemonServerEntry";

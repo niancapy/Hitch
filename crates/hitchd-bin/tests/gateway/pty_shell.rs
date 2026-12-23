@@ -125,15 +125,21 @@ async fn full_pty_writer_returns_input_error_on_the_control_channel() {
         }
     }
     assert!((1..128).contains(&accepted));
+    send(&mut ws, "pty.write_input", json!({"pty_id":id,"data":"x"})).await;
     input(&mut ws, &id.0, "x").await;
-    let reply = loop {
+    let mut replies = Vec::new();
+    while replies.len() < 2 {
         if let Message::Text(text) = receive(&mut ws).await {
-            break serde_json::from_str::<Value>(&text).unwrap();
+            replies.push(serde_json::from_str::<Value>(&text).unwrap());
         }
-    };
+    }
     pty.kill(&id).await.unwrap();
     assert_eq!(
-        reply,
+        replies[0],
+        json!({"jsonrpc":"2.0","id":"req","error":{"code":429,"message":"PTY input queue full"}})
+    );
+    assert_eq!(
+        replies[1],
         json!({
             "jsonrpc":"2.0","id":null,
             "error":{"code":429,"message":"PTY input queue full",
