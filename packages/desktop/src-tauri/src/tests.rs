@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
+    assert!(desktop_context("10.0.0.1:9797".parse()?).is_err());
     let context = desktop_context("127.0.0.1:9797".parse()?)?;
     let config = context.config();
     assert_eq!(config.identifier, "com.hitch.desktop");

@@ -75,8 +75,19 @@ impl Daemon {
             }
             body.extend_from_slice(&chunk);
         }
-        if serde_json::from_slice::<serde_json::Value>(&body)?["status"] != "ok" {
-            return Err("invalid hitchd health status".into());
+        let health: serde_json::Value = serde_json::from_slice(&body)?;
+        if health["status"] != "ok"
+            || health["service"] != "hitchd"
+            || health["protocol"] != "hitch-rpc-v2"
+            || ["node_id", "daemon_version"]
+                .iter()
+                .any(|field| health[*field].as_str().is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err(format!(
+                "port {} occupied: expected a healthy hitchd with hitch-rpc-v2",
+                self.address
+            )
+            .into());
         }
         Ok(true)
     }

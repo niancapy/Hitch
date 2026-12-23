@@ -16,7 +16,7 @@ export interface ClientOptions {
 }
 
 type Params<M extends keyof RpcMethods> = RpcMethods[M]["params"];
-type Subscription = { lastSeq: number; buffer?: ThreadEvent[]; replay?: Promise<ThreadEvent[]> };
+type Subscription = { listeners: number; lastSeq: number; buffer?: ThreadEvent[]; replay?: Promise<ThreadEvent[]> };
 type Pending = {
   timer: ReturnType<typeof setTimeout>;
   resolve: (value: JsonRpcResponse["result"]) => void;
@@ -30,6 +30,7 @@ export class HitchRpcClient implements RpcClient {
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private subscriptions = new Map<string, Subscription>();
+  private lastSeqByThread = new Map<string, number>();
   private status: ConnectionState = "disconnected";
 
   constructor(private readonly url: string, private readonly options: ClientOptions = {}) {}
@@ -52,7 +53,8 @@ export class HitchRpcClient implements RpcClient {
       this.delay = 500;
       this.setState("connected");
       for (const [thread_id, sub] of this.subscriptions) {
-        this.threadSubscribe({ thread_id, after_seq: sub.lastSeq }).catch(error => {
+        if (sub.replay) continue;
+        this.replay(thread_id, sub).catch(error => {
           if (this.socket === socket) this.options.onError?.(error);
         });
       }
@@ -93,6 +95,7 @@ export class HitchRpcClient implements RpcClient {
     const socket = this.socket;
     this.detach();
     this.subscriptions.clear();
+    this.lastSeqByThread.clear();
     socket?.close();
     this.setState("disconnected");
   }
@@ -123,7 +126,11 @@ export class HitchRpcClient implements RpcClient {
     }
   }
 
-  async call<M extends keyof RpcMethods>(method: M, params: Params<NoInfer<M>>): Promise<RpcMethods[M]["result"]> {
+  call<M extends keyof RpcMethods>(method: M, params: Params<NoInfer<M>>): Promise<RpcMethods[M]["result"]> {
+    return this.request(method, params) as Promise<RpcMethods[M]["result"]>;
+  }
+
+  private async request(method: keyof RpcMethods | "thread.unsubscribe", params: unknown): Promise<JsonRpcResponse["result"]> {
     const socket = this.socket;
     if (!socket || this.status !== "connected") throw new Error("WebSocket disconnected");
     if (!Number.isSafeInteger(this.nextId)) throw new RangeError("JSON-RPC id exhausted");
@@ -136,7 +143,7 @@ export class HitchRpcClient implements RpcClient {
       }, this.options.timeoutMs ?? 30_000);
       this.pending.set(id, {
         timer, reject,
-        resolve: value => resolve(value as RpcMethods[M]["result"]),
+        resolve,
       });
       try {
         socket.send(data);
@@ -160,11 +167,45 @@ export class HitchRpcClient implements RpcClient {
     this.options.onThreadEvent?.(event);
   }
 
-  threadSubscribe({ thread_id, after_seq }: ThreadSubscribeParams): Promise<ThreadEvent[]> {
-    if (!Number.isSafeInteger(after_seq) || after_seq < 0) return Promise.reject(new RangeError("Invalid after_seq"));
-    const sub: Subscription = this.subscriptions.get(thread_id) ?? { lastSeq: after_seq };
-    if (sub.replay) return sub.replay;
-    this.subscriptions.set(thread_id, sub);
+  threadSubscribe({ thread_id, after_seq }: ThreadSubscribeParams) {
+    let sub: Subscription | undefined;
+    // Give each caller its own release handle while sharing the in-flight replay.
+    const acquire = async () => {
+      if (!Number.isSafeInteger(after_seq) || after_seq < 0) throw new RangeError("Invalid after_seq");
+      sub = this.subscriptions.get(thread_id);
+      if (sub) {
+        sub.listeners++;
+        return sub.replay ?? [];
+      }
+      sub = { listeners: 1, lastSeq: this.lastSeqByThread.get(thread_id) ?? after_seq };
+      this.subscriptions.set(thread_id, sub);
+      return this.replay(thread_id, sub);
+    };
+    const unsubscribe = async () => {
+      if (!sub || this.subscriptions.get(thread_id) !== sub) return;
+      sub = undefined;
+      await this.threadUnsubscribe(thread_id);
+    };
+    return Object.assign(acquire(), { unsubscribe });
+  }
+
+  async threadUnsubscribe(threadId: string) {
+    const sub = this.subscriptions.get(threadId);
+    if (!sub) return;
+    sub.listeners--;
+    if (sub.listeners > 0) return;
+    this.subscriptions.delete(threadId);
+    this.lastSeqByThread.set(threadId, sub.lastSeq);
+    sub.buffer = undefined;
+    if (this.status === "connected") {
+      const result = await this.request("thread.unsubscribe", { thread_id: threadId });
+      if (!result || typeof result !== "object" || Array.isArray(result) || result.unsubscribed !== true) {
+        throw new Error("Invalid thread.unsubscribe response");
+      }
+    }
+  }
+
+  private replay(thread_id: string, sub: Subscription) {
     // Live pushes may arrive before the replay response on the same socket.
     const buffer: ThreadEvent[] = [];
     sub.buffer = buffer;

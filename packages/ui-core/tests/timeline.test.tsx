@@ -1,13 +1,29 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ThreadEvent } from "@hitch/protocol";
 import { afterEach, expect, it, vi } from "vitest";
-import { Timeline } from "../src";
+import { projectVisibleEvents, Timeline } from "../src";
 
 afterEach(cleanup);
 
 function event(seq: number, event_kind: ThreadEvent["event_kind"], payload: ThreadEvent["payload"]): ThreadEvent {
   return { thread_id: "t", turn_id: "turn-1", item_id: null, seq, event_kind, payload, created_at_ms: 1000 };
 }
+
+it("projects rollback boundaries in sequence order and retains each current marker and subsequent turn", () => {
+  const first = event(1, "user_message", "keep");
+  const removed = { ...event(2, "user_message", "remove"), turn_id: "turn-2" };
+  const marker = { ...event(3, "rolled_back", {
+    kind: "rolled_back", rolled_back_to_turn_id: "turn-2", seq_before_turn: 1, git_tree_oid: "abc",
+  }), turn_id: "marker" };
+  const next = { ...event(4, "assistant_delta", "new"), turn_id: "turn-3" };
+  const replay = [next, removed, marker, first];
+  expect(projectVisibleEvents([first, removed, marker])).toEqual([first, marker]);
+  expect(projectVisibleEvents([first, removed, { ...marker, event_kind: "turn_completed" }])).toEqual([first, marker]);
+  expect(projectVisibleEvents(replay)).toEqual([first, marker, next]);
+  expect(replay.map(item => item.seq)).toEqual([4, 2, 3, 1]);
+  const reset = event(5, "rolled_back", { kind: "rolled_back", seq_before_turn: 0 });
+  expect(projectVisibleEvents([...replay, reset])).toEqual([reset]);
+});
 
 it("groups streamed content and shows tools, thoughts and quota failures", () => {
   render(<Timeline busy={false} onRollback={vi.fn()} events={[
