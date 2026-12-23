@@ -34,12 +34,12 @@ impl SecretRedactor {
     }
 
     /// Read regular files directly under the workspace, without shell expansion.
-    pub fn load_workspace_env_files(&mut self, workspace_root: &Path) -> io::Result<()> {
+    pub fn load_workspace_env_files(&self, workspace_root: &Path) -> io::Result<()> {
         for entry in fs::read_dir(workspace_root)? {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !(name == ".env" || name.starts_with(".env."))
+            if !name.starts_with(".env")
                 || matches!(
                     name.as_ref(),
                     ".env.example" | ".env.sample" | ".env.template"
@@ -82,6 +82,11 @@ impl SecretRedactor {
     pub fn redact_json(&self, value: &Value) -> Value {
         match value {
             Value::String(text) => Value::String(self.redact_str(text)),
+            Value::Number(number)
+                if self.literals.read().unwrap().contains(&number.to_string()) =>
+            {
+                Value::String(MASK.into())
+            }
             Value::Array(items) => {
                 Value::Array(items.iter().map(|v| self.redact_json(v)).collect())
             }
@@ -148,5 +153,6 @@ fn env_secret(line: &str) -> Option<&str> {
     let mixed =
         value.bytes().any(|c| c.is_ascii_alphabetic()) && value.bytes().any(|c| c.is_ascii_digit());
     let opaque = value.len() >= 16 && !value.contains(char::is_whitespace);
-    (sensitive || mixed || opaque).then_some(value)
+    let numeric = value.bytes().all(|c| c.is_ascii_digit());
+    (sensitive || mixed || opaque || numeric).then_some(value)
 }

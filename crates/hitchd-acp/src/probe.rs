@@ -148,12 +148,17 @@ impl NodeAgentRegistry {
                         path: &path,
                         isolated_agent_dir: isolated.as_deref(),
                     };
-                    let result = timeout(PROBE_TIMEOUT, check_cli(runner, program, &mut status))
-                        .await
-                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                    let result =
+                        timeout(PROBE_TIMEOUT, check_cli(self, runner, program, &mut status))
+                            .await
+                            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                    if self.ensure_enabled(&slot.adapter).is_err() {
+                        return empty_status(slot.adapter, false);
+                    }
                     match result {
-                        Ok(0) => {}
-                        Ok(code) => notes.push(format!("CLI probe exited with code {code}")),
+                        Ok(None) => return empty_status(slot.adapter, false),
+                        Ok(Some(0)) => {}
+                        Ok(Some(code)) => notes.push(format!("CLI probe exited with code {code}")),
                         Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                             notes.push("CLI probe timed out".into())
                         }
@@ -221,10 +226,14 @@ fn missing_credentials() -> AgentAuthState {
 }
 
 async fn check_cli(
+    registry: &NodeAgentRegistry,
     runner: &dyn ProbeCommandRunner,
     program: ProbeProgram<'_>,
     status: &mut NodeAgentProbeStatus,
-) -> io::Result<i32> {
+) -> io::Result<Option<i32>> {
+    if registry.ensure_enabled(&status.adapter).is_err() {
+        return Ok(None);
+    }
     let output = runner.run(program, &["--version"], PROBE_TIMEOUT).await?;
     if output.exit_code == 0 {
         status.version = output
@@ -242,16 +251,19 @@ async fn check_cli(
         let args = match status.adapter {
             AdapterKind::Codex => ["login", "status"],
             AdapterKind::Claude => ["auth", "status"],
-            _ => return Ok(output.exit_code),
+            _ => return Ok(Some(output.exit_code)),
         };
+        if registry.ensure_enabled(&status.adapter).is_err() {
+            return Ok(None);
+        }
         let auth = runner.run(program, &args, PROBE_TIMEOUT).await?;
         apply_health(status, &auth);
         if auth.exit_code == 0 && status.auth_state == AgentAuthState::Unknown {
             status.auth_state = AgentAuthState::Ready;
         }
-        return Ok(auth.exit_code);
+        return Ok(Some(auth.exit_code));
     }
-    Ok(output.exit_code)
+    Ok(Some(output.exit_code))
 }
 
 fn apply_health(status: &mut NodeAgentProbeStatus, output: &ProbeCommandOutput) {

@@ -353,7 +353,15 @@ impl StdioAcpEndpoint {
             turn.cancelling = true;
             self.notify_cancel().await?;
         }
-        let result = AdapterQuirkHandler::permission_outcome(&decision, &options);
+        let result = match AdapterQuirkHandler::permission_outcome(&decision, &options) {
+            Ok(result) => result,
+            Err(error) => {
+                // The peer cannot represent this decision. End the blocked session fail-closed.
+                self.pending_permission = None;
+                self.child.terminate().await?;
+                return Err(error);
+            }
+        };
         self.write(json!({"jsonrpc":"2.0", "id":id, "result":result}))
             .await?;
         self.pending_permission = None;

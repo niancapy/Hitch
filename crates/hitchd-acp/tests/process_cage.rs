@@ -151,6 +151,52 @@ async fn probe_timeout_kills_tree() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sigkill_of_owner_reaps_term_ignoring_group() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    const OWNER: &str = "HITCH_TEST_CAGE_OWNER";
+    if std::env::var_os(OWNER).is_some() {
+        let spec = ManagedCommandSpec::new("sh")
+            .args(["-c", "trap '' TERM; sleep 60 & echo $$ $!; wait"])
+            .graceful_shutdown_timeout(Duration::from_millis(100));
+        let mut child = ManagedChild::spawn(spec).unwrap();
+        let mut lines = BufReader::new(child.take_stdout().unwrap()).lines();
+        println!("tree {}", lines.next_line().await.unwrap().unwrap());
+        child.wait().await.unwrap();
+        return;
+    }
+    let spec = ManagedCommandSpec::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sigkill_of_owner_reaps_term_ignoring_group",
+            "--nocapture",
+        ])
+        .env(OWNER, "1");
+    let mut owner = ManagedChild::spawn(spec).unwrap();
+    let mut lines = BufReader::new(owner.take_stdout().unwrap()).lines();
+    let (parent, grandchild) = timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            if let Some(pids) = line.strip_prefix("tree ") {
+                let (parent, grandchild) = pids.split_once(' ').unwrap();
+                break (parent.parse().unwrap(), grandchild.parse().unwrap());
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(alive(parent) && alive(grandchild));
+    let start = Instant::now();
+    kill(Pid::from_raw(owner.pid().unwrap() as i32), Signal::SIGKILL).unwrap();
+    assert!(!owner.wait().await.unwrap().success());
+    assert_gone("owner SIGKILL", start, parent, grandchild).await;
+    assert!(start.elapsed() >= Duration::from_millis(100));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn terminate_escalates_when_sigterm_is_ignored() {
     use std::os::unix::process::ExitStatusExt;
     let grace = Duration::from_millis(100);

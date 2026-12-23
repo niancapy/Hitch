@@ -41,6 +41,11 @@ impl NodeAgentRegistry {
         Ok(Self::new(home, config))
     }
 
+    pub fn load_readonly(home: HitchHomePaths) -> Result<Self, ConfigError> {
+        let config = NodeLocalConfig::load_readonly_or_default(&home)?;
+        Ok(Self::new(home, config))
+    }
+
     pub fn new(home: HitchHomePaths, config: NodeLocalConfig) -> Self {
         Self {
             home,

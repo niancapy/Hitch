@@ -89,7 +89,7 @@ fn migration_and_thread_roundtrip() {
 #[test]
 fn raw_sql_and_replay_only_see_redacted_output() {
     let dir = tempdir().unwrap();
-    let mut redactor = SecretRedactor::default();
+    let redactor = SecretRedactor::default();
     let storage = Storage::open(dir.path(), redactor.clone()).unwrap();
     let summary = thread("redaction");
     storage.create_thread(&summary).unwrap();
@@ -171,13 +171,98 @@ fn raw_sql_and_replay_only_see_redacted_output() {
 }
 
 #[test]
+fn bound_workspace_redacts_nested_events_before_sql_even_after_reopen() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(
+        workspace.join(".env"),
+        "CUSTOM_TOKEN=local-only-token\nPIN=12345678",
+    )
+    .unwrap();
+    fs::write(workspace.join(".env.local"), "ID=1234567890").unwrap();
+    let mut summary = thread("bound");
+    summary.workspace_path = Some(workspace.to_str().unwrap().into());
+    let open = || Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let storage = open();
+    storage.create_thread(&summary).unwrap();
+    assert_eq!(
+        storage.redactor.redact_str("local-only-token"),
+        "[REDACTED]"
+    );
+    let payload = json!({"nested":[
+        {"text":"local-only-token 12345678 1234567890"}, 12345678, 1234567890, 87654321
+    ]});
+    let append = |storage: &Storage| {
+        storage.append_thread_event(
+            &summary.thread_id,
+            &TurnId("turn".into()),
+            None,
+            ThreadEventKind::ToolResult,
+            &payload,
+            125,
+        )
+    };
+    let check = |storage: &Storage| {
+        let event = append(storage).unwrap();
+        let raw: String = Connection::open(dir.path().join("state.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT payload_json FROM thread_events WHERE seq = ?1",
+                [event.seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected = json!({"nested":[
+            {"text":"[REDACTED] [REDACTED] [REDACTED]"}, "[REDACTED]", "[REDACTED]", 87654321
+        ]});
+        assert_eq!(event.payload, expected);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            expected
+        );
+        for secret in ["local-only-token", "12345678", "1234567890"] {
+            assert!(!raw.contains(secret));
+        }
+    };
+    // A successful scan is cached. Reopening must retry a failed scan without consuming a sequence.
+    fs::write(workspace.join(".env-test"), [0xff]).unwrap();
+    check(&storage);
+    drop(storage);
+    let reopened = open();
+    assert!(
+        matches!(append(&reopened), Err(StorageError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        reopened
+            .get_thread(&summary.thread_id)
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        1
+    );
+    fs::remove_file(workspace.join(".env-test")).unwrap();
+    check(&reopened);
+}
+
+#[test]
+fn registered_numeric_secret_masks_only_matching_numbers() {
+    let redactor = SecretRedactor::default();
+    redactor.register_secret("87654321");
+    assert_eq!(
+        redactor.redact_json(&json!(["id=87654321", 87654321, 876543210])),
+        json!(["id=[REDACTED]", "[REDACTED]", 876543210])
+    );
+}
+
+#[test]
 fn env_comments_and_json_keys() {
     let dir = tempdir().unwrap();
     fs::write(
         dir.path().join(".env"),
         "export TOKEN='complex # token' # don't publish\nOTHER=qaZYmVebHnPxDoRw\t# fixture\nHOST=localhost\n",
     ).unwrap();
-    let mut redactor = SecretRedactor::default();
+    let redactor = SecretRedactor::default();
     redactor.load_workspace_env_files(dir.path()).unwrap();
     assert_eq!(
         redactor.redact_json(

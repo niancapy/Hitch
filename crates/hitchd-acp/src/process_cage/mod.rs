@@ -221,6 +221,8 @@ pub struct ManagedChild {
     #[cfg(unix)]
     pgid: Option<nix::unistd::Pid>,
     #[cfg(unix)]
+    watch: Option<unix::ParentWatch>,
+    #[cfg(unix)]
     grace: Duration,
 }
 

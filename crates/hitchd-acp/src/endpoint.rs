@@ -13,7 +13,8 @@ use tokio::sync::mpsc;
 pub struct AcpSessionConfig {
     pub adapter: AdapterKind,
     pub workspace_root: PathBuf,
-    /// Auto is scoped to trusted worktrees. Ask sends decisions to the permission handler.
+    /// In trusted Antigravity worktrees, Auto and Ask allow scoped file operations
+    /// once. Other requests go to the handler. ReadOnly blocks writes and execution.
     pub permission_mode: PermissionMode,
     pub is_trusted_worktree: bool,
     pub model: Option<String>,
@@ -120,6 +121,11 @@ pub enum AcpError {
     Json(#[from] serde_json::Error),
     #[error("ACP protocol error: {0}")]
     Protocol(&'static str),
+    #[error("missing ACP permission option {expected_kind}, available kinds: {available_kinds:?}")]
+    MissingPermissionOption {
+        expected_kind: &'static str,
+        available_kinds: Vec<String>,
+    },
     #[error("ACP request failed ({code}): {message}")]
     Rpc { code: i32, message: String },
 }

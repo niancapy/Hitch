@@ -45,7 +45,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
                     _ => return Ok(usage()),
                 }
             }
-            let registry = NodeAgentRegistry::load(match home {
+            let registry = NodeAgentRegistry::load_readonly(match home {
                 Some(home) => home,
                 None => HitchHomePaths::from_env()?,
             })?;

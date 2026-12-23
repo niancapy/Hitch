@@ -282,7 +282,17 @@ fn first_load_persists_identity_and_parse_failure_does_not_reset() {
     let config = NodeLocalConfig::load_or_default(&home).unwrap();
     assert_eq!(config.config_revision, 1);
     assert_eq!(NodeLocalConfig::load_or_default(&home).unwrap(), config);
+    assert_eq!(
+        *NodeAgentRegistry::load_readonly(home.clone())
+            .unwrap()
+            .config(),
+        config
+    );
     fs::write(home.node_local_toml(), "invalid = [").unwrap();
+    assert!(matches!(
+        NodeAgentRegistry::load_readonly(home.clone()),
+        Err(ConfigError::Parse(_))
+    ));
     assert!(matches!(
         NodeLocalConfig::load_or_default(&home),
         Err(ConfigError::Parse(_))
@@ -306,6 +316,66 @@ fn directory_snapshot(path: &Path) -> BTreeMap<PathBuf, (SystemTime, Vec<u8>)> {
     }
     files.insert(path.to_owned(), (metadata.modified().unwrap(), content));
     files
+}
+
+#[tokio::test]
+async fn hot_disable_blocks_pending_version_and_login_probes() {
+    struct DisableOnVersion<'a>(&'a NodeAgentRegistry);
+
+    #[async_trait]
+    impl ProbeCommandRunner for DisableOnVersion<'_> {
+        async fn run(
+            &self,
+            _: ProbeProgram<'_>,
+            args: &[&str],
+            _: Duration,
+        ) -> io::Result<ProbeCommandOutput> {
+            assert_eq!(args, ["--version"]);
+            let mut slots = self.0.enabled_adapters();
+            assert_eq!(slots.len(), 2);
+            for slot in &mut slots {
+                slot.enabled = false;
+            }
+            self.0
+                .patch_settings(request(
+                    1,
+                    NodeSettingsPatch {
+                        agent_configs: Some(slots),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            tokio::task::yield_now().await;
+            Ok(ProbeCommandOutput {
+                exit_code: 0,
+                stdout: "codex 1.2.3".into(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let temp = tempdir().unwrap();
+    let mut config = example();
+    config.agents = Default::default();
+    for slot in [&mut config.agents.codex, &mut config.agents.claude] {
+        slot.enabled = true;
+        slot.binary_path = Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let registry = NodeAgentRegistry::new(HitchHomePaths::new(temp.path()), config);
+    let probes = registry
+        .probe_all_agents(&DisableOnVersion(&registry), Some(temp.path()))
+        .await;
+    assert_eq!(registry.config().config_revision, 2);
+    for probe in [&probes[0], &probes[2]] {
+        assert!(!probe.enabled);
+        assert_eq!(probe.auth_state, AgentAuthState::Unknown);
+        assert_eq!(probe.version, None);
+    }
 }
 
 struct MockRunner {

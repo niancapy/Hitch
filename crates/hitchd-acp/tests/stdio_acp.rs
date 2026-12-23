@@ -105,6 +105,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         case 'inside':
             update({sessionUpdate:'tool_call', ...write});
             return ask({toolCallId:write.toolCallId});
+        case 'missing-once':
+            options.splice(2);
+            return ask(write);
         case 'outside':
             return ask({...write, rawInput:{path:path.resolve('../outside.txt')}});
         case 'read':
@@ -342,17 +345,66 @@ async fn rejecting_a_tool_allows_retry_in_same_turn() {
 }
 
 #[tokio::test]
+async fn missing_once_options_abort_without_selecting_always_or_cancelling() {
+    struct Decide(AcpPermissionResolution);
+    #[async_trait]
+    impl AcpPermissionHandler for Decide {
+        async fn resolve(&self, _: AcpPermissionRequest) -> AcpPermissionResolution {
+            self.0.clone()
+        }
+    }
+    for (decision, expected) in [
+        (AcpPermissionResolution::AllowOnce, "allow_once"),
+        (
+            AcpPermissionResolution::RejectOnce { reason: None },
+            "reject_once",
+        ),
+    ] {
+        let root = tempdir().unwrap();
+        let (registry, config) = fixture(
+            root.path(),
+            AdapterKind::Antigravity,
+            PermissionMode::Ask,
+            true,
+        );
+        let mut endpoint = start(&registry, config, Arc::new(Decide(decision))).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let error = timeout(LIMIT, endpoint.prompt("missing-once", Some(tx)))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, AcpError::MissingPermissionOption { expected_kind, available_kinds }
+            if expected_kind == expected && available_kinds == ["allow_always", "reject_always"])
+        );
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, AcpTurnEvent::PermissionResolved { .. }));
+        }
+        let pid = fs::read_to_string(root.path().join("started"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(!alive(pid));
+        endpoint.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn trusted_auto_checks_every_target_and_defers_commands() {
+    check_trusted_worktree(PermissionMode::Auto).await;
+}
+
+#[tokio::test]
+async fn trusted_ask_checks_every_target_and_defers_commands() {
+    check_trusted_worktree(PermissionMode::Ask).await;
+}
+
+async fn check_trusted_worktree(mode: PermissionMode) {
     let root = tempdir().unwrap();
     let workspace = root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     fs::create_dir(root.path().join("sibling")).unwrap();
-    let (registry, mut config) = fixture(
-        &workspace,
-        AdapterKind::Antigravity,
-        PermissionMode::Auto,
-        true,
-    );
+    let (registry, mut config) = fixture(&workspace, AdapterKind::Antigravity, mode, true);
     let handler = Arc::new(Handler::default());
     let mut endpoint = start(&registry, config.clone(), handler.clone()).await;
     for scenario in ["inside", "read"] {

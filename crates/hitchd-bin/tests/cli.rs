@@ -45,6 +45,8 @@ async fn version_and_self_test_are_isolated() {
 async fn probe_uses_explicit_home_and_reports_all_default_slots() {
     let dir = tempfile::tempdir().unwrap();
     let output = run(dir.path(), &["probe", "--home", "node", "--json"]).await;
+    assert!(!dir.path().join("node/node.local.toml").exists());
+    assert!(!dir.path().join("node").exists());
     let slots: Vec<Value> = serde_json::from_str(&output).unwrap();
     assert_eq!(slots.len(), 5);
     let summary = run(dir.path(), &["probe", "--home", "node"]).await;
@@ -62,5 +64,10 @@ async fn probe_uses_explicit_home_and_reports_all_default_slots() {
         );
         assert!(summary.contains(&format!("{label} disabled")));
     }
-    assert!(dir.path().join("node/node.local.toml").is_file());
+    assert!(!dir.path().join("node").exists());
+    let defaults = run(dir.path(), &["probe", "--json"]).await;
+    assert_eq!(
+        serde_json::from_str::<Vec<Value>>(&defaults).unwrap(),
+        slots
+    );
 }

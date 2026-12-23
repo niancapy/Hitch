@@ -141,6 +141,15 @@ pub struct CustomAcpSlotConfig {
 
 impl NodeLocalConfig {
     pub fn load_or_default(home: &HitchHomePaths) -> Result<Self, ConfigError> {
+        Self::load(home, true)
+    }
+
+    /// A probe can inspect an uninitialized home without creating a node identity on disk.
+    pub fn load_readonly_or_default(home: &HitchHomePaths) -> Result<Self, ConfigError> {
+        Self::load(home, false)
+    }
+
+    fn load(home: &HitchHomePaths, persist_default: bool) -> Result<Self, ConfigError> {
         match fs::read_to_string(home.node_local_toml()) {
             Ok(text) => {
                 let config: Self = toml::from_str(&text)?;
@@ -162,7 +171,9 @@ impl NodeLocalConfig {
                     agents: Agents::default(),
                     ssh_preferences: SshPreferences::default(),
                 };
-                config.save_atomic(home)?;
+                if persist_default {
+                    config.save_atomic(home)?;
+                }
                 Ok(config)
             }
             Err(error) => Err(error.into()),

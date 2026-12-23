@@ -67,6 +67,7 @@ impl AdapterQuirkHandler {
         }
     }
 
+    /// Trusted Antigravity Ask and Auto share only the in-tree, one-shot file grant.
     pub(crate) fn automatic_decision(
         &self,
         tool: &Value,
@@ -81,7 +82,10 @@ impl AdapterQuirkHandler {
             );
         }
         if self.config.adapter == AdapterKind::Antigravity
-            && self.config.permission_mode == PermissionMode::Auto
+            && matches!(
+                self.config.permission_mode,
+                PermissionMode::Auto | PermissionMode::Ask
+            )
             && self.config.is_trusted_worktree
             && matches!(kind, "read" | "edit")
             && options.iter().any(|o| o.kind == "allow_once")
@@ -96,21 +100,22 @@ impl AdapterQuirkHandler {
     pub fn permission_outcome(
         decision: &AcpPermissionResolution,
         options: &[AcpPermissionOption],
-    ) -> Value {
+    ) -> Result<Value, AcpError> {
         use AcpPermissionResolution::*;
-        let preferred: &[&str] = match decision {
-            AllowOnce => &["allow_once", "allow_always", "reject_once", "reject_always"],
-            AllowAlways => &["allow_always", "allow_once", "reject_once", "reject_always"],
-            RejectOnce { .. } => &["reject_once", "reject_always"],
-            CancelTurn => &[],
+        let expected_kind = match decision {
+            AllowOnce => "allow_once",
+            AllowAlways => "allow_always",
+            RejectOnce { .. } => "reject_once",
+            CancelTurn => return Ok(json!({"outcome":{"outcome":"cancelled"}})),
         };
-        match preferred
+        let option = options
             .iter()
-            .find_map(|kind| options.iter().find(|o| o.kind == *kind))
-        {
-            Some(option) => json!({"outcome":{"outcome":"selected","optionId":option.option_id}}),
-            None => json!({"outcome":{"outcome":"cancelled"}}),
-        }
+            .find(|o| o.kind == expected_kind)
+            .ok_or_else(|| AcpError::MissingPermissionOption {
+                expected_kind,
+                available_kinds: options.iter().map(|o| o.kind.clone()).collect(),
+            })?;
+        Ok(json!({"outcome":{"outcome":"selected","optionId":option.option_id}}))
     }
 
     pub fn stop_reason(&self, reason: &str, tool_call_count: usize, text: &str) -> AcpStopReason {
@@ -168,8 +173,8 @@ fn file_targets(tool: &Value) -> Option<Vec<&str>> {
     Some(targets)
 }
 
-fn in_workspace(targets: &[&str], root: &Path) -> bool {
-    let Ok(root) = root.canonicalize() else {
+fn in_workspace(targets: &[&str], workspace: &Path) -> bool {
+    let Ok(root) = workspace.canonicalize() else {
         return false;
     };
     !targets.is_empty()
@@ -181,10 +186,15 @@ fn in_workspace(targets: &[&str], root: &Path) -> bool {
             {
                 return false;
             }
-            let target = root.join(path);
+            let target = workspace.join(path);
+            if !target.starts_with(workspace) && !target.starts_with(&root) {
+                return false;
+            }
             // A new file may be absent. Never treat a dangling symlink as a new file.
             match target.symlink_metadata() {
-                Ok(_) => target.canonicalize().is_ok_and(|p| p.starts_with(&root)),
+                Ok(_) => target
+                    .canonicalize()
+                    .is_ok_and(|p| p != root && p.starts_with(&root)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => target
                     .parent()
                     .is_some_and(|dir| dir.canonicalize().is_ok_and(|p| p.starts_with(&root))),
@@ -195,8 +205,12 @@ fn in_workspace(targets: &[&str], root: &Path) -> bool {
 
 static QUOTA: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)quota (?:exceeded|exhausted)|rate[- ]limit|\b429\b|usage limit|",
-        r"try again in|exhausted your capacity|限流|配额已用尽"
+        r"(?i)^\s*(?:(?:api )?error[: ]+)?(?:",
+        r"quota (?:exceeded|exhausted)|(?:rate[- ]|usage )limit (?:exceeded|reached)|",
+        r"(?:http )?429[: ]+too many requests|(?:you(?:'ve| have) )?exhausted your capacity|",
+        r"(?:please )?try again in \d+\s*(?:hours?|minutes?|seconds?|[hms])\b|",
+        r"配额已用尽|请求过于频繁|已触发限流)(?:$|[.,:!。！：，\n]| for | on | in )|",
+        r"^\s*(?:api )?error[: ]+(?:http )?429(?:$|[.: \n])"
     ))
     .unwrap()
 });
@@ -243,7 +257,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permission_fallback_uses_the_advertised_id() {
+    fn permission_requires_exact_kind_except_explicit_cancel() {
         use AcpPermissionResolution::*;
         let options: Vec<AcpPermissionOption> = serde_json::from_value(json!([
             {"kind":"reject_always","optionId":"deny"},
@@ -252,17 +266,80 @@ mod tests {
         .unwrap();
         let reject = RejectOnce { reason: None };
         let outcome = AdapterQuirkHandler::permission_outcome;
+        for (decision, expected) in [(&reject, "reject_once"), (&AllowOnce, "allow_once")] {
+            assert!(matches!(outcome(decision, &options),
+                Err(AcpError::MissingPermissionOption { expected_kind, available_kinds })
+                if expected_kind == expected && available_kinds == ["reject_always", "allow_always"]));
+        }
         assert_eq!(
-            outcome(&reject, &options),
-            json!({"outcome":{"outcome":"selected","optionId":"deny"}})
-        );
-        assert_eq!(
-            outcome(&AllowOnce, &options),
+            outcome(&AllowAlways, &options).unwrap(),
             json!({"outcome":{"outcome":"selected","optionId":"accept"}})
         );
+        let once = [AcpPermissionOption {
+            kind: "allow_once".into(),
+            option_id: "once".into(),
+            name: String::new(),
+        }];
+        assert!(matches!(
+            outcome(&AllowAlways, &once),
+            Err(AcpError::MissingPermissionOption {
+                expected_kind: "allow_always",
+                ..
+            })
+        ));
+        assert!(matches!(
+            outcome(&reject, &once),
+            Err(AcpError::MissingPermissionOption {
+                expected_kind: "reject_once",
+                ..
+            })
+        ));
         let cancelled = json!({"outcome":{"outcome":"cancelled"}});
-        assert_eq!(outcome(&CancelTurn, &options), cancelled);
-        assert_eq!(outcome(&reject, &options[1..]), cancelled);
+        assert_eq!(outcome(&CancelTurn, &options).unwrap(), cancelled);
+    }
+
+    #[test]
+    fn quota_requires_a_service_error_not_an_explanation() {
+        let quirks = AdapterQuirkHandler::new(AcpSessionConfig {
+            adapter: AdapterKind::Antigravity,
+            workspace_root: ".".into(),
+            permission_mode: PermissionMode::Ask,
+            is_trusted_worktree: true,
+            model: None,
+            effort: None,
+            extra_args: vec![],
+            os_sandbox: crate::process_cage::OsSandboxPolicy::Disabled,
+            mcp_servers: vec![],
+        });
+        for text in [
+            "HTTP 429",
+            "HTTP 429 Too Many Requests means a client sent too many requests.",
+            "HTTP 429 表示请求过多。下面介绍如何处理限流。",
+            "Rate limit tutorial: handle error 429 and quota exceeded responses.",
+        ] {
+            assert_eq!(
+                quirks.stop_reason("end_turn", 0, text),
+                AcpStopReason::EndTurn,
+                "{text}"
+            );
+        }
+        for text in [
+            "Quota exceeded. Try again in 2 minutes.",
+            "Rate limit exceeded",
+            "Error 429: retry later",
+            "HTTP 429 Too Many Requests",
+            "You have exhausted your capacity for this model.",
+            "Please try again in 30 seconds.",
+            "配额已用尽。",
+        ] {
+            assert!(
+                matches!(
+                    quirks.stop_reason("end_turn", 0, text),
+                    AcpStopReason::QuotaExhausted { .. }
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]

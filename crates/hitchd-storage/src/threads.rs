@@ -6,6 +6,7 @@ use hitchd_protocol::{
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::path::Path;
 
 const THREADS: &str = "SELECT thread_id, origin_node_id, trace_id, thread_kind, project_id,
     issue_id, bot_id, adapter_slot, workspace_path, last_seq, status, created_at_ms, updated_at_ms
@@ -54,11 +55,27 @@ fn checkpoint_row(row: &Row<'_>) -> rusqlite::Result<TurnCheckpoint> {
 }
 
 impl Storage {
+    // A workspace may be provisioned after its thread. Cache only successful scans.
+    fn load_workspace_secrets(&self, workspace: Option<&str>) -> Result<()> {
+        if let Some(root) = workspace.map(Path::new) {
+            let mut loaded = self
+                .loaded_workspaces
+                .lock()
+                .map_err(|_| StorageError::Poisoned)?;
+            if !loaded.contains(root) && root.try_exists()? {
+                self.redactor.load_workspace_env_files(root)?;
+                loaded.insert(root.to_owned());
+            }
+        }
+        Ok(())
+    }
+
     /// The caller supplies the protocol IDs. Only event appends advance last_seq.
     pub fn create_thread(&self, thread: &ThreadSummary) -> Result<()> {
         if thread.last_seq != 0 {
             return Err(StorageError::InvalidInitialSequence);
         }
+        self.load_workspace_secrets(thread.workspace_path.as_deref())?;
         self.db()?.execute(
             "INSERT INTO threads
              (thread_id, origin_node_id, trace_id, thread_kind, project_id, issue_id, bot_id,
@@ -123,6 +140,18 @@ impl Storage {
         payload_json: &Value,
         created_at_ms: i64,
     ) -> Result<ThreadEvent> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (seq, workspace) = tx
+            .query_row(
+                "UPDATE threads SET last_seq = last_seq + 1, updated_at_ms = ?2
+             WHERE thread_id = ?1 RETURNING last_seq, workspace_path",
+                params![thread_id.0, created_at_ms],
+                |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+            .ok_or(StorageError::ThreadNotFound)?;
+        self.load_workspace_secrets(workspace.as_deref())?;
         // Reject sensitive identifiers instead of rewriting relational keys.
         for id in [&thread_id.0, &turn_id.0]
             .into_iter()
@@ -134,17 +163,6 @@ impl Storage {
         }
         let payload = self.redactor.redact_json(payload_json);
         let encoded = serde_json::to_string(&payload)?;
-        let mut db = self.db()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let seq = tx
-            .query_row(
-                "UPDATE threads SET last_seq = last_seq + 1, updated_at_ms = ?2
-             WHERE thread_id = ?1 RETURNING last_seq",
-                params![thread_id.0, created_at_ms],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(StorageError::ThreadNotFound)?;
         tx.execute(
             "INSERT INTO thread_events
              (thread_id, seq, turn_id, item_id, event_kind, payload_json, created_at_ms)
