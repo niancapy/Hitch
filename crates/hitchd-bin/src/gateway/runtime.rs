@@ -483,6 +483,13 @@ async fn drive(
 }
 
 fn record(events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
+    // Stderr and permission notifications can interleave two parts of one credential.
+    if matches!(
+        event,
+        AcpTurnEvent::ToolCallStarted { .. } | AcpTurnEvent::ToolCallCompleted { .. }
+    ) {
+        events.flush()?;
+    }
     let (kind, payload) = match event {
         AcpTurnEvent::AssistantDelta { text } => return events.delta(Kind::AssistantDelta, &text),
         AcpTurnEvent::ThoughtDelta { text } => return events.delta(Kind::ThoughtDelta, &text),
@@ -533,7 +540,6 @@ fn record(events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
         // The returned result is authoritative and also covers endpoints without a final event.
         AcpTurnEvent::TurnFinished { .. } => return events.flush(),
     };
-    events.flush()?;
     events
         .hub
         .append(events.thread, events.turn, kind, &payload)

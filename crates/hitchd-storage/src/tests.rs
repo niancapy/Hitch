@@ -503,6 +503,50 @@ fn streaming_overlapping_secrets_share_one_mask() {
 }
 
 #[test]
+fn adjacent_and_overlapping_credentials_share_one_mask() {
+    let redactor = SecretRedactor::default();
+    redactor.register_secret("abcab");
+    redactor.register_secret("密钥");
+    for input in [
+        "ghp_12345678xoxb-12345678!",
+        "AKIA1234567890ABCDEFAKIA1234567890ABCDEF!",
+        "AKIA12345678AKIA1234567890ABCDEF!",
+        "Bearer ab.Bearer 12345678!",
+        "abcabcab密钥!",
+    ] {
+        assert_eq!(redactor.redact_str(input), "[REDACTED]!");
+        for (at, _) in input.char_indices().skip(1) {
+            let mut stream = StreamingRedactor::default();
+            let mut text = stream.push(&input[..at], &redactor);
+            text.push_str(&stream.push(&input[at..], &redactor));
+            text.push_str(&stream.flush(&redactor));
+            assert_eq!(text, "[REDACTED]!", "split at {at}");
+        }
+    }
+}
+
+#[test]
+fn streaming_preserves_left_word_boundary() {
+    let redactor = SecretRedactor::default();
+    let mut stream = StreamingRedactor::default();
+    for (prefix, token, expected) in [
+        ("ta", "sk-", "task-12345678!"),
+        (" ", "sk-", " [REDACTED]!"),
+        ("字", "Bearer ", "字Bearer 12345678!"),
+        ("🚀", "Bearer ", "🚀[REDACTED]!"),
+    ] {
+        let mut text = stream.push(prefix, &redactor);
+        text.push_str(&stream.push(token, &redactor));
+        text.push_str(&stream.push("12345678!", &redactor));
+        text.push_str(&stream.flush(&redactor));
+        assert_eq!(text, expected);
+    }
+    assert_eq!(stream.push("ta", &redactor), "ta");
+    assert!(stream.flush(&redactor).is_empty());
+    assert_eq!(stream.push("sk-12345678!", &redactor), "[REDACTED]!");
+}
+
+#[test]
 fn streaming_credentials_mask_every_split_and_continuation() {
     let redactor = SecretRedactor::default();
     for token in [

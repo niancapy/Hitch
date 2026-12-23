@@ -7,20 +7,24 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, RwLock};
 
 const MASK: &str = "[REDACTED]";
-static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+const AWS_KEY: &str = r"AKIA[A-Z0-9]{16}";
+const PRIVATE_KEY: &str =
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----";
+const BEARER: &str = r"(?i:\bBearer)[ \t]+[A-Za-z0-9._~+/-]{8,}=*";
+static CREDENTIALS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
+    [
         r"(?-u:\b)sk-[A-Za-z0-9_-]{8,}",
-        r"|AIza[A-Za-z0-9_-]{16,}",
-        r"|(?:gh[pous]_|github_pat_)[A-Za-z0-9_]{8,}",
-        r"|AKIA[A-Z0-9]{16}",
-        r"|xox[baprs]-[A-Za-z0-9-]{8,}",
-        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
-        r"|(?i:\bBearer)[ \t]+[A-Za-z0-9._~+/-]{8,}=*",
-    ))
-    .unwrap()
+        r"AIza[A-Za-z0-9_-]{16,}",
+        r"(?:gh[pous]_|github_pat_)[A-Za-z0-9_]{8,}",
+        AWS_KEY,
+        r"xox[baprs]-[A-Za-z0-9-]{8,}",
+        PRIVATE_KEY,
+        BEARER,
+    ]
+    .map(|pattern| Regex::new(pattern).unwrap())
 });
 
-// End-anchored prefixes of CREDENTIAL. Variable-length tokens can still grow
+// End-anchored prefixes of CREDENTIALS. Variable-length tokens can still grow
 // after their first match, including the padding of a Bearer token.
 static CREDENTIAL_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -38,10 +42,11 @@ static CREDENTIAL_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// One logical delta stream. Only a possible credential suffix survives a push.
+/// One logical delta stream. Keep one preceding character for regex word boundaries.
 #[derive(Default)]
 pub struct StreamingRedactor {
     pending: String,
+    context_len: usize,
     // Bytes already represented by a mask, retained to recognize continuations.
     masked: usize,
 }
@@ -49,18 +54,26 @@ pub struct StreamingRedactor {
 impl StreamingRedactor {
     pub fn push(&mut self, chunk: &str, redactor: &SecretRedactor) -> String {
         self.pending.push_str(chunk);
-        let (output, consumed, masked) = redactor.redact_prefix(&self.pending, self.masked, true);
-        self.pending.drain(..consumed);
-        self.masked = masked;
+        let (output, consumed, masked) =
+            redactor.redact_prefix(&self.pending, self.context_len, self.masked, true);
+        self.context_len = self.pending[..consumed]
+            .chars()
+            .next_back()
+            .map_or(0, char::len_utf8);
+        let discard = consumed - self.context_len;
+        self.pending.drain(..discard);
+        self.masked = masked.saturating_sub(discard);
         output
     }
 
     pub fn flush(&mut self, redactor: &SecretRedactor) -> String {
-        if self.pending.is_empty() {
+        let stream = std::mem::take(self);
+        if stream.pending.len() == stream.context_len {
             return String::new();
         }
-        let Self { pending, masked } = std::mem::take(self);
-        redactor.redact_prefix(&pending, masked, false).0
+        redactor
+            .redact_prefix(&stream.pending, stream.context_len, stream.masked, false)
+            .0
     }
 }
 
@@ -114,18 +127,32 @@ impl SecretRedactor {
     }
 
     pub fn redact_str(&self, input: &str) -> String {
-        self.redact_prefix(input, 0, false).0
+        self.redact_prefix(input, 0, 0, false).0
     }
 
-    // Return safe text, bytes to discard and the masked part of the retained suffix.
-    fn redact_prefix(&self, input: &str, masked: usize, streaming: bool) -> (String, usize, usize) {
+    // Return safe text, the first pending byte and the end of the last mask.
+    fn redact_prefix(
+        &self,
+        input: &str,
+        start: usize,
+        masked: usize,
+        streaming: bool,
+    ) -> (String, usize, usize) {
         let mut matches = Vec::new();
-        let mut after_pem = 0;
-        for found in CREDENTIAL.find_iter(input) {
-            if found.as_str().starts_with("-----BEGIN ") {
-                after_pem = found.end();
+        let mut after_pem = start;
+        for pattern in CREDENTIALS.iter() {
+            let mut from = start;
+            while let Some(found) = pattern.find_at(input, from) {
+                matches.push(found.range());
+                if pattern.as_str() == PRIVATE_KEY {
+                    after_pem = found.end();
+                }
+                // Only fixed-width keys and Bearer can overlap themselves and extend the match.
+                from = match pattern.as_str() {
+                    AWS_KEY | BEARER => found.start() + 1,
+                    _ => found.end(),
+                };
             }
-            matches.push(found.range());
         }
         let mut hold = if streaming {
             CREDENTIAL_TAIL
@@ -135,11 +162,14 @@ impl SecretRedactor {
             input.len()
         };
         for secret in self.literals.read().unwrap().iter() {
-            for (start, _) in input.match_indices(secret) {
-                matches.push(start..start + secret.len());
+            let mut from = start;
+            while let Some(offset) = input[from..].find(secret) {
+                let at = from + offset;
+                matches.push(at..at + secret.len());
+                from = at + secret.chars().next().unwrap().len_utf8();
             }
             if streaming {
-                let earliest = input.len().saturating_sub(secret.len() - 1);
+                let earliest = start.max(input.len().saturating_sub(secret.len() - 1));
                 if let Some(start) = (earliest..hold).find(|&start| {
                     input.is_char_boundary(start) && secret.starts_with(&input[start..])
                 }) {
@@ -147,24 +177,25 @@ impl SecretRedactor {
                 }
             }
         }
-        // Merge overlapping credentials before replacing any part of them.
+        // A mask ending at the next match also covers that adjacent match.
         matches.sort_unstable_by_key(|range| range.start);
         let mut output = String::with_capacity(hold);
         let mut end = masked;
         for range in matches {
-            if range.start >= end {
+            if end == 0 || range.start > end {
                 if range.start > hold {
                     break;
                 }
-                output.push_str(&input[end..range.start]);
+                output.push_str(&input[start.max(end)..range.start]);
                 output.push_str(MASK);
             }
             end = end.max(range.end);
         }
-        if end < hold {
-            output.push_str(&input[end..hold]);
+        let unmasked = start.max(end);
+        if unmasked < hold {
+            output.push_str(&input[unmasked..hold]);
         }
-        (output, hold, end.saturating_sub(hold))
+        (output, hold, end)
     }
 
     pub fn redact_json(&self, value: &Value) -> Value {

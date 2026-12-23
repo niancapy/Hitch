@@ -556,14 +556,23 @@ impl AcpEndpoint for Engine {
             let root = self.edit_root.as_ref().unwrap();
             std::fs::write(root.join(".env.local"), "TOKEN=workspace-密钥-42").unwrap();
             let tx = tx.unwrap();
-            for text in [
-                "思考🧠：work",
-                "space-密",
-                "钥-42",
-                "，sample-",
-                "provider-42",
-                "。sk-",
-            ] {
+            for text in ["思考🧠：work", "space-密", "钥-42", "，sample-"] {
+                tx.send(AcpTurnEvent::ThoughtDelta { text: text.into() })
+                    .unwrap();
+            }
+            tx.send(AcpTurnEvent::PermissionRequested {
+                request_id: "read".into(),
+                tool_name: "read".into(),
+                input: json!({}),
+                options: vec![],
+            })
+            .unwrap();
+            tx.send(AcpTurnEvent::PermissionResolved {
+                request_id: "read".into(),
+                decision: AcpPermissionResolution::AllowOnce,
+            })
+            .unwrap();
+            for text in ["provider-42", "。sk-"] {
                 tx.send(AcpTurnEvent::ThoughtDelta { text: text.into() })
                     .unwrap();
             }
@@ -573,13 +582,27 @@ impl AcpEndpoint for Engine {
                 input: json!({}),
             })
             .unwrap();
-            for text in ["回答", "：sample-prov", "ider-42", "。完成🚀", "ghp"] {
+            for text in ["回答：", "sample-prov"] {
+                tx.send(AcpTurnEvent::AssistantDelta { text: text.into() })
+                    .unwrap();
+            }
+            tx.send(AcpTurnEvent::StderrLine {
+                line: "still running".into(),
+            })
+            .unwrap();
+            for text in [
+                "ider-42",
+                "。ghp_12345678",
+                "xoxb-12345678!",
+                "完成🚀",
+                "ghp",
+            ] {
                 tx.send(AcpTurnEvent::AssistantDelta { text: text.into() })
                     .unwrap();
             }
             return Ok(AcpTurnResult {
                 stop_reason: AcpStopReason::EndTurn,
-                final_text: "回答：sample-provider-42。完成🚀ghp".into(),
+                final_text: "回答：sample-provider-42。ghp_12345678xoxb-12345678!完成🚀ghp".into(),
             });
         }
         if matches!(text, "stream then fail" | "stream then cancel") {
@@ -1344,6 +1367,8 @@ async fn split_provider_key_is_redacted_live_and_after_restart() {
         }
     }
 
+    let stored = server.hub.storage.query_events_after(&id, 0, None).unwrap();
+    assert_eq!(live, stored);
     let dir = server.dir.clone();
     let hub = Arc::downgrade(&server.hub);
     drop((ws, subscriber, server));
@@ -1359,6 +1384,15 @@ async fn split_provider_key_is_redacted_live_and_after_restart() {
     let replay = subscribe(&mut restarted.connect().await, &id, 0).await;
     assert_eq!(live, replay);
     for events in [&live, &replay] {
+        let stderr = events
+            .iter()
+            .find(|e| e.event_kind == ThreadEventKind::ToolResult)
+            .unwrap();
+        assert_eq!(stderr.payload["stderr"], "still running");
+        for event in events {
+            let payload = event.payload.to_string();
+            assert!(!payload.contains("sample-prov") && !payload.contains("ider-42"));
+        }
         let mut thought = String::new();
         let mut answer = String::new();
         for event in events {
@@ -1373,13 +1407,16 @@ async fn split_provider_key_is_redacted_live_and_after_restart() {
                     answer.push_str(event.payload["text"].as_str().unwrap())
                 }
                 ThreadEventKind::TurnCompleted => {
-                    assert!(event.payload["final_text"] == "回答：[REDACTED]。完成🚀ghp")
+                    assert_eq!(
+                        event.payload["final_text"],
+                        "回答：[REDACTED]。[REDACTED]!完成🚀ghp"
+                    );
                 }
                 _ => {}
             }
         }
         assert!(thought == "思考🧠：[REDACTED]，[REDACTED]。sk-");
-        assert!(answer == "回答：[REDACTED]。完成🚀ghp");
+        assert_eq!(answer, "回答：[REDACTED]。[REDACTED]!完成🚀ghp");
     }
 }
 
