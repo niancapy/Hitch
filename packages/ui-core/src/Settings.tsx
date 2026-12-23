@@ -2,7 +2,7 @@ import { Plus, RefreshCw, ScanSearch } from "lucide-react";
 import { useState } from "react";
 import type {
   BuiltinPiProviderConfig, BuiltinPiProvidersPutParams, BuiltinPiProvidersSnapshot,
-  NodeAgentProbeStatus, NodeAgentSlotConfig, NodeSettingsPatchParams, NodeSettingsSnapshot,
+  NodeAgentProbeStatus, NodeAgentSlotPatch, NodeSettingsPatchParams, NodeSettingsSnapshot,
 } from "@hitch/protocol";
 import { adapterKey } from "./Composer";
 import { Badge, Button, Card, Input, Switch } from "./primitives";
@@ -93,10 +93,10 @@ type SettingsProps = {
 };
 
 export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefresh, busy }: SettingsProps) {
-  function patch(slot: NodeAgentSlotConfig) {
+  function patch(slot: NodeAgentSlotPatch) {
     onPatch({
       target_node_id: snapshot.node_id, expected_revision: snapshot.config_revision,
-      patch: { agent_configs: [{ ...slot, args: [], extra_env: {} }] },
+      patch: { agent_configs: [slot] },
     });
   }
   return <div className="page">
@@ -116,7 +116,7 @@ export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefr
             {key === "system_pi" && <Badge>设备原生</Badge>}
             {slot.adapter.slot === "custom_acp" && <Badge>CustomAcp · {slot.adapter.slot_id}</Badge>}</h2>
           <Switch aria-label={slot.label} checked={slot.enabled} disabled={busy}
-            onCheckedChange={enabled => patch({ ...slot, enabled })} />
+            onCheckedChange={enabled => patch({ adapter: slot.adapter, enabled })} />
         </div>
         <Probe probe={probe} />
         <details>
@@ -126,14 +126,15 @@ export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefr
               e.preventDefault();
               const values = new FormData(e.currentTarget);
               patch({
-                ...slot,
+                adapter: slot.adapter,
                 binary_path: String(values.get("path")).trim() || null,
                 default_model: String(values.get("model")).trim() || null,
                 default_effort: String(values.get("effort")).trim() || null,
-                default_provider: values.has("provider") ? String(values.get("provider")).trim() : slot.default_provider,
+                ...(values.has("provider") && { default_provider: String(values.get("provider")).trim() || null }),
               });
             }}>
-            <label>程序路径<Input name="path" placeholder="自动发现" defaultValue={slot.binary_path ?? ""} /></label>
+            <label>程序路径<Input name="path" required={slot.adapter.slot === "custom_acp"}
+              placeholder={slot.adapter.slot === "custom_acp" ? "必填" : "自动发现"} defaultValue={slot.binary_path ?? ""} /></label>
             <label>默认模型<Input name="model" defaultValue={slot.default_model ?? ""} /></label>
             <label>默认档位<Input name="effort" defaultValue={slot.default_effort ?? ""} /></label>
             {key === "builtin_pi" && <label>默认供应商<Input name="provider" defaultValue={slot.default_provider ?? ""} /></label>}

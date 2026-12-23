@@ -85,6 +85,44 @@ pub struct NodeSettingsSnapshot {
     pub builtin_pi_providers: Vec<BuiltinPiProviderConfig>,
 }
 
+mod slot_field {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    // Serde calls this only for present keys. A missing key uses the outer None.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Option<String>>, D::Error> {
+        Option::<String>::deserialize(d).map(Some)
+    }
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<Option<String>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.serialize(s)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct NodeAgentSlotPatch {
+    pub adapter: AdapterKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub enabled: Option<bool>,
+    #[serde(default, with = "slot_field", skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string | null")]
+    pub binary_path: Option<Option<String>>,
+    #[serde(default, with = "slot_field", skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string | null")]
+    pub default_provider: Option<Option<String>>,
+    #[serde(default, with = "slot_field", skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string | null")]
+    pub default_model: Option<Option<String>>,
+    #[serde(default, with = "slot_field", skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string | null")]
+    pub default_effort: Option<Option<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSettingsPatch {
@@ -105,7 +143,7 @@ pub struct NodeSettingsPatch {
     pub auto_allow_command_prefixes: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub agent_configs: Option<Vec<NodeAgentSlotConfig>>,
+    pub agent_configs: Option<Vec<NodeAgentSlotPatch>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

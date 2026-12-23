@@ -14,6 +14,7 @@ use tokio::{
 };
 
 pub(super) const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
+const MAX_REQUEST_SIZE: usize = 4 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_SIZE: usize = 100;
 const BULK_THRESHOLD: usize = 128 * 1024;
@@ -34,11 +35,28 @@ fn outbound_limit_includes_json_encoding() {
 }
 
 fn notification(event: RpcEvent) -> Result<Message, ()> {
-    encode_frame(&JsonRpcNotification {
+    let mut notification = JsonRpcNotification {
         jsonrpc: JsonRpcVersion::V2,
         event,
-    })
-    .map(Message::text)
+    };
+    let text = serde_json::to_string(&notification).map_err(|_| ())?;
+    if text.len() <= MAX_FRAME_SIZE {
+        return Ok(Message::text(text));
+    }
+    let RpcEvent::ThreadEvent(params) = &mut notification.event else {
+        return Err(());
+    };
+    let event = &mut params.event;
+    event.payload = json!({"truncated":true, "original_bytes":text.len()});
+    // Legacy rows can also have unbounded identifiers outside the payload.
+    if event.turn_id.0.len() > BULK_THRESHOLD {
+        event.turn_id.0.clear();
+    }
+    event.item_id = event
+        .item_id
+        .take()
+        .filter(|id| id.0.len() <= BULK_THRESHOLD);
+    encode_frame(&notification).map(Message::text)
 }
 
 #[derive(Clone)]
@@ -154,6 +172,13 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     .await?;
                 continue;
             };
+            if text.len() > MAX_REQUEST_SIZE {
+                if !notification {
+                    out.reply(id, Err(rpc::error(-32602, "Request exceeds 4 MiB")))
+                        .await?;
+                }
+                continue;
+            }
             // Bound outstanding work even when a client keeps sending while its socket is blocked.
             subscriptions.retain(|_, task| !task.is_finished());
             if jobs.len() >= subscriptions.len() + 32 {
@@ -263,13 +288,14 @@ async fn subscribe(
             if event.seq <= cursor {
                 continue;
             }
-            cursor = event.seq;
+            let seq = event.seq;
             out.bulk_tx
                 .send(notification(RpcEvent::ThreadEvent(
                     ThreadEventNotification { event },
                 ))?)
                 .await
                 .map_err(|_| ())?;
+            cursor = seq;
         }
         if more {
             replay = history(&state, &thread, cursor).await.map_err(|_| ())?;

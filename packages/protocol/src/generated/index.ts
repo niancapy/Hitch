@@ -43,6 +43,7 @@ export type * from "./MountId";
 export type * from "./MountRole";
 export type * from "./NodeAgentProbeStatus";
 export type * from "./NodeAgentSlotConfig";
+export type * from "./NodeAgentSlotPatch";
 export type * from "./NodeId";
 export type * from "./NodeSelfUpgradeParams";
 export type * from "./NodeSettingsPatch";

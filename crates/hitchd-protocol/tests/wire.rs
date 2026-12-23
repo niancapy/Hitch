@@ -131,6 +131,16 @@ fn settings_patch_preserves_target_revision_and_omitted_fields() {
 }
 
 #[test]
+fn slot_patch_round_trips_null_and_omission_separately() {
+    let wire = json!({"agent_configs":[
+        {"adapter":{"slot":"codex"},"enabled":true},
+        {"adapter":{"slot":"claude"},"default_model":null,"default_effort":"high","binary_path":null}
+    ]});
+    let patch: NodeSettingsPatch = from_value(wire.clone()).unwrap();
+    assert_eq!(to_value(patch).unwrap(), wire);
+}
+
+#[test]
 fn json_rpc_envelopes_enforce_version_and_exclusive_outcomes() {
     let success = json!({"jsonrpc":"2.0","id":1,"result":null});
     let error =

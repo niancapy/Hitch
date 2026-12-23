@@ -268,19 +268,28 @@ it("exposes a small Tauri notification event only in the background", async () =
 it("sends null when clearing the program path, model and effort", async () => {
   const { calls, replies } = await mount();
   await click("设备设置");
-  replies["node.settings_patch"] = settings;
+  const populated = { ...codex, binary_path: "codex", default_model: "gpt-5", default_effort: "high" };
+  replies["node.settings_patch"] = { ...settings, config_revision: 8, agent_configs: [populated] };
   fireEvent.click(screen.getAllByText("路径与默认模型")[0]!);
-  const form = within(screen.getByText("保存 Codex").closest("form")!);
-  for (const label of ["程序路径", "默认模型", "默认档位"]) {
-    const input = form.getByLabelText(label);
-    fireEvent.change(input, { target: { value: "previous" } });
+  const form = () => within(screen.getByText("保存 Codex").closest("form")!);
+  const fields = [["程序路径", "codex"], ["默认模型", "gpt-5"], ["默认档位", "high"]] as const;
+  for (const [label, value] of fields) {
+    fireEvent.change(form().getByLabelText(label), { target: { value } });
+  }
+  await click("保存 Codex");
+  replies["node.settings_patch"] = { ...settings, config_revision: 9 };
+  for (const [label, value] of fields) {
+    const input = form().getByLabelText<HTMLInputElement>(label);
+    expect(input.value).toBe(value);
     fireEvent.change(input, { target: { value: label === "默认模型" ? "" : "  " } });
   }
   await click("保存 Codex");
   expect(calls).toContainEqual({ method: "node.settings_patch", params: {
-    target_node_id: "local", expected_revision: 7,
-    patch: { agent_configs: [{ ...codex, binary_path: null, default_model: null, default_effort: null }] },
+    target_node_id: "local", expected_revision: 8,
+    patch: { agent_configs: [{ adapter: codex.adapter, binary_path: null, default_model: null, default_effort: null }] },
   } });
+  expect(screen.getByText(/修订 9/)).toBeTruthy();
+  for (const [label] of fields) expect(form().getByLabelText<HTMLInputElement>(label).value).toBe("");
 });
 
 it("uses only enabled engines and immediately reselects after a revisioned patch", async () => {
@@ -293,7 +302,7 @@ it("uses only enabled engines and immediately reselects after a revisioned patch
   };
   await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Codex" })); });
   expect(calls).toContainEqual({ method: "node.settings_patch", params: {
-    target_node_id: "local", expected_revision: 7, patch: { agent_configs: [{ ...codex, enabled: false }] },
+    target_node_id: "local", expected_revision: 7, patch: { agent_configs: [{ adapter: codex.adapter, enabled: false }] },
   } });
   await click("对话");
   expect(screen.queryByRole("option", { name: "Codex" })).toBeNull();

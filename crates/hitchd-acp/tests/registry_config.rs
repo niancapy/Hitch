@@ -202,6 +202,40 @@ fn competing_patches_publish_one_revision() {
 }
 
 #[test]
+fn slot_patch_preserves_omitted_fields_and_persists_explicit_clears() {
+    use serde_json::json;
+    let temp = tempdir().unwrap();
+    let home = HitchHomePaths::new(temp.path());
+    let registry = NodeAgentRegistry::new(home.clone(), example());
+    for (revision, fields, expected) in [
+        (
+            1,
+            json!({"default_model":"gpt-5","binary_path":"codex","default_effort":"high"}),
+            Some("gpt-5"),
+        ),
+        (2, json!({}), Some("gpt-5")),
+        (
+            3,
+            json!({"default_model":null,"binary_path":"","default_effort":"  "}),
+            None,
+        ),
+    ] {
+        let mut slot = json!({"adapter":{"slot":"codex"},"label":"Codex","enabled":true});
+        slot.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let patch = serde_json::from_value(json!({"agent_configs":[slot]})).unwrap();
+        let config = registry.patch_settings(request(revision, patch)).unwrap();
+        assert_eq!(config.config_revision, revision + 1);
+        let slot = &config.agents.codex;
+        assert_eq!(slot.default_model.as_deref(), expected);
+        assert_eq!(slot.default_effort.as_deref(), expected.map(|_| "high"));
+        assert_eq!(slot.binary_path.as_deref(), expected.map(|_| "codex"));
+        assert_eq!(*config, NodeLocalConfig::load_or_default(&home).unwrap());
+    }
+}
+
+#[test]
 fn hot_disable_preserves_lease_and_private_slot_values() {
     let temp = tempdir().unwrap();
     let mut config = example();
@@ -227,10 +261,10 @@ fn hot_disable_preserves_lease_and_private_slot_values() {
     registry
         .patch_settings(request(
             1,
-            NodeSettingsPatch {
-                agent_configs: Some(vec![slots.remove(0), slots.pop().unwrap()]),
-                ..Default::default()
-            },
+            serde_json::from_value(serde_json::json!({
+                "agent_configs":[slots.remove(0), slots.pop().unwrap()]
+            }))
+            .unwrap(),
         ))
         .unwrap();
     assert!(lease.slot.config.enabled);
@@ -339,10 +373,7 @@ async fn hot_disable_blocks_pending_version_and_login_probes() {
             self.0
                 .patch_settings(request(
                     1,
-                    NodeSettingsPatch {
-                        agent_configs: Some(slots),
-                        ..Default::default()
-                    },
+                    serde_json::from_value(serde_json::json!({"agent_configs":slots})).unwrap(),
                 ))
                 .unwrap();
             tokio::task::yield_now().await;

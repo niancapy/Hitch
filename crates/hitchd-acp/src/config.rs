@@ -1,6 +1,7 @@
 //! Device-local settings. Only a missing file permits initialization.
 use hitchd_protocol::{
-    AdapterKind, DEFAULT_PORT, HOME_ENV, NodeAgentSlotConfig, NodeSettingsPatchParams,
+    AdapterKind, DEFAULT_PORT, HOME_ENV, NodeAgentSlotConfig, NodeAgentSlotPatch,
+    NodeSettingsPatchParams,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -287,8 +288,13 @@ impl Agents {
         }))
     }
 
-    fn update(&mut self, patch: NodeAgentSlotConfig) -> Result<(), ConfigError> {
+    fn update(&mut self, patch: NodeAgentSlotPatch) -> Result<(), ConfigError> {
         // Environment secrets and launch arguments are local, never written back from a snapshot.
+        fn apply(target: &mut Option<String>, value: Option<Option<String>>) {
+            if let Some(value) = value {
+                *target = value.filter(|s| !s.trim().is_empty());
+            }
+        }
         let slot = match patch.adapter {
             AdapterKind::Codex => &mut self.codex,
             AdapterKind::Antigravity => &mut self.antigravity,
@@ -301,35 +307,25 @@ impl Agents {
                     .iter_mut()
                     .find(|s| s.slot_id == slot_id)
                     .ok_or(ConfigError::InvalidSlot)?;
-                custom.enabled = patch.enabled;
+                if let Some(enabled) = patch.enabled {
+                    custom.enabled = enabled;
+                }
                 if let Some(path) = patch.binary_path {
-                    custom.command = path;
+                    custom.command = path.ok_or(ConfigError::InvalidSlot)?;
                 }
-                if patch.default_provider.is_some() {
-                    custom.default_provider = patch.default_provider;
-                }
-                if patch.default_model.is_some() {
-                    custom.default_model = patch.default_model;
-                }
-                if patch.default_effort.is_some() {
-                    custom.default_effort = patch.default_effort;
-                }
+                apply(&mut custom.default_provider, patch.default_provider);
+                apply(&mut custom.default_model, patch.default_model);
+                apply(&mut custom.default_effort, patch.default_effort);
                 return Ok(());
             }
         };
-        slot.enabled = patch.enabled;
-        if patch.binary_path.is_some() {
-            slot.binary_path = patch.binary_path;
+        if let Some(enabled) = patch.enabled {
+            slot.enabled = enabled;
         }
-        if patch.default_provider.is_some() {
-            slot.default_provider = patch.default_provider;
-        }
-        if patch.default_model.is_some() {
-            slot.default_model = patch.default_model;
-        }
-        if patch.default_effort.is_some() {
-            slot.default_effort = patch.default_effort;
-        }
+        apply(&mut slot.binary_path, patch.binary_path);
+        apply(&mut slot.default_provider, patch.default_provider);
+        apply(&mut slot.default_model, patch.default_model);
+        apply(&mut slot.default_effort, patch.default_effort);
         Ok(())
     }
 }

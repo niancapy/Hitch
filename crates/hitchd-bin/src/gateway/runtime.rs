@@ -15,6 +15,7 @@ use hitchd_acp::{
 use hitchd_protocol::{ThreadEventKind as Kind, *};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -53,6 +54,19 @@ struct Active {
 }
 
 type Endpoint = Option<Box<dyn AcpEndpoint>>;
+
+pub(super) type ActiveWorkspaces = Arc<Mutex<HashMap<PathBuf, ThreadId>>>;
+
+pub(super) struct WorkspaceGuard {
+    owners: ActiveWorkspaces,
+    root: PathBuf,
+}
+
+impl Drop for WorkspaceGuard {
+    fn drop(&mut self) {
+        self.owners.lock().unwrap().remove(&self.root);
+    }
+}
 
 pub(super) struct Session {
     mode: PermissionMode,
@@ -154,13 +168,30 @@ impl GatewayState {
             .ok_or_else(|| error(404, "Unknown thread"))
     }
 
+    fn claim_workspace(&self, thread: &ThreadSummary) -> RpcResult<WorkspaceGuard> {
+        let path = workspace::root(thread)?;
+        let root = path
+            .canonicalize()
+            .or_else(|_| std::path::absolute(path))
+            .map_err(internal)?;
+        let mut owners = self.workspaces.lock().unwrap();
+        if let Some(owner) = owners.get(&root) {
+            return Err(error(409, &format!("Workspace busy by thread {}", owner.0)));
+        }
+        owners.insert(root.clone(), thread.thread_id.clone());
+        Ok(WorkspaceGuard {
+            owners: self.workspaces.clone(),
+            root,
+        })
+    }
+
     async fn endpoint(
         &self,
         session: &Session,
         thread: &ThreadSummary,
-    ) -> RpcResult<OwnedMutexGuard<Endpoint>> {
+    ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
         let mut endpoint = session.try_lock()?;
-        if endpoint.is_none() {
+        let workspace = if endpoint.is_none() {
             let slot = self
                 .registry
                 .ensure_enabled(&thread.adapter)
@@ -168,6 +199,7 @@ impl GatewayState {
                 .config;
             let root = workspace::root(thread)?.to_owned();
             std::fs::create_dir_all(&root).map_err(internal)?;
+            let workspace = self.claim_workspace(thread)?;
             let os_sandbox = if self.registry.config().budget_and_safety.enable_os_sandbox {
                 OsSandboxPolicy::LinuxBubblewrap {
                     workspace_root: root.clone(),
@@ -206,27 +238,31 @@ impl GatewayState {
                     .await
                     .map_err(internal)?,
             );
-        }
-        Ok(endpoint)
+            workspace
+        } else {
+            self.claim_workspace(thread)?
+        };
+        Ok((endpoint, workspace))
     }
 
     pub(super) fn lock_workspace(
         &self,
         thread: &ThreadSummary,
-    ) -> RpcResult<OwnedMutexGuard<Endpoint>> {
-        self.session(thread, PermissionMode::ReadOnly).try_lock()
+    ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
+        let endpoint = self.session(thread, PermissionMode::ReadOnly).try_lock()?;
+        Ok((endpoint, self.claim_workspace(thread)?))
     }
 
     pub(super) async fn prompt(&self, thread_id: ThreadId, prompt: Prompt) -> RpcResult<TurnId> {
         let thread = self.thread(&thread_id)?;
         // M1 ThreadSummary does not persist permission_mode. Reopened sessions start read-only.
         let session = self.session(&thread, PermissionMode::ReadOnly);
-        let endpoint = self.endpoint(&session, &thread).await?;
+        let (endpoint, workspace) = self.endpoint(&session, &thread).await?;
         let id = TurnId(Uuid::new_v4().to_string());
         let hub = self.hub.clone();
-        let (mut endpoint, id, text) = tokio::task::spawn_blocking(move || {
+        let (mut endpoint, workspace, id, text) = tokio::task::spawn_blocking(move || {
             let text = prompt.prepare(&hub.storage, &thread, &id)?;
-            Ok::<_, JsonRpcError>((endpoint, id, text))
+            Ok::<_, JsonRpcError>((endpoint, workspace, id, text))
         })
         .await
         .map_err(internal)??;
@@ -247,6 +283,7 @@ impl GatewayState {
         });
         let turn = id.clone();
         tokio::spawn(async move {
+            let _workspace = workspace;
             let mut result = drive(&mut endpoint, &text, &hub, &thread_id, &turn, rx).await;
             *session.handler.turn.lock().unwrap() = None;
             let active = session.active.lock().unwrap().take();
@@ -288,7 +325,7 @@ impl GatewayState {
             active.steering.push(params.text);
             return Ok(());
         }
-        let mut endpoint = self.endpoint(&session, &thread).await?;
+        let (mut endpoint, _workspace) = self.endpoint(&session, &thread).await?;
         endpoint
             .as_mut()
             .unwrap()
@@ -311,7 +348,7 @@ impl GatewayState {
         params.model = model;
         params.effort = params.effort.as_deref().and_then(nonblank);
         let session = self.session(&thread, PermissionMode::ReadOnly);
-        let mut endpoint = self.endpoint(&session, &thread).await?;
+        let (mut endpoint, _workspace) = self.endpoint(&session, &thread).await?;
         endpoint
             .as_mut()
             .unwrap()

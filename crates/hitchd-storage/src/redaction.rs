@@ -57,6 +57,18 @@ impl SecretRedactor {
         Ok(())
     }
 
+    pub(crate) fn sensitive_identifier(&self, id: &str) -> bool {
+        // A short literal can overlap a generated UUID. Still reject an exact secret.
+        static UUID_V4: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+                .unwrap()
+        });
+        if UUID_V4.is_match(id) {
+            return self.literals.read().unwrap().contains(id);
+        }
+        self.redact_str(id) != id
+    }
+
     pub fn redact_str(&self, input: &str) -> String {
         let mut matches: Vec<_> = CREDENTIAL.find_iter(input).map(|m| m.range()).collect();
         for secret in self.literals.read().unwrap().iter() {

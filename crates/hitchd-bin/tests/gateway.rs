@@ -553,12 +553,16 @@ impl AcpEndpoint for Engine {
         tx: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
     ) -> Result<AcpTurnResult, AcpError> {
         if let Some(root) = &self.edit_root {
-            self.observed.lock().unwrap().push(text.into());
-            std::fs::write(root.join("sample.txt"), b"first\nchanged\n").unwrap();
-            return Ok(AcpTurnResult {
-                stop_reason: AcpStopReason::EndTurn,
-                final_text: "done".into(),
-            });
+            if text == "edit before approval" {
+                std::fs::write(root.join("pending.txt"), b"in progress").unwrap();
+            } else {
+                self.observed.lock().unwrap().push(text.into());
+                std::fs::write(root.join("sample.txt"), b"first\nchanged\n").unwrap();
+                return Ok(AcpTurnResult {
+                    stop_reason: AcpStopReason::EndTurn,
+                    final_text: "done".into(),
+                });
+            }
         }
         let tx = tx.unwrap();
         let request_id = uuid::Uuid::new_v4().to_string();
@@ -787,6 +791,91 @@ async fn git_review_starts_a_checkpointed_turn_and_rollback_preserves_head() {
     );
     assert_eq!(std::fs::read(file).unwrap(), original);
     assert_eq!(repo.head().unwrap().target(), Some(head));
+}
+
+#[tokio::test]
+async fn shared_workspace_blocks_rollback_prompt_and_review_during_approval() {
+    let server = Server::start(Arc::new(Mock {
+        edit_workspace: true,
+        ..Mock::default()
+    }))
+    .await;
+    let mut ws = server.connect().await;
+    let a = server.create(&mut ws).await;
+    let root = std::path::PathBuf::from(
+        server
+            .hub
+            .storage
+            .get_thread(&a)
+            .unwrap()
+            .unwrap()
+            .workspace_path
+            .unwrap(),
+    );
+    git2::Repository::init(&root).unwrap();
+    let mut params = server.create_params();
+    params["workspace_path"] = json!(root.join(".git/.."));
+    let b = call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone();
+    assert!(b.is_string());
+    let mut events = server.connect().await;
+    assert!(subscribe(&mut events, &a, 0).await.is_empty());
+    let turn = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":a,"text":"edit"}),
+    )
+    .await["result"]
+        .clone();
+    assert!(turn.is_string());
+    while event(&mut events).await.event_kind != ThreadEventKind::TurnCompleted {}
+    let mut approver = server.connect().await;
+    let running = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":b,"text":"edit before approval"}),
+    )
+    .await;
+    assert!(running["result"].is_string());
+    let requests = pending(&mut approver).await;
+    assert_eq!(requests[0]["thread_id"], b);
+    let file = root.join("pending.txt");
+    assert_eq!(std::fs::read(&file).unwrap(), b"in progress");
+    let rollback = json!({"thread_id":a,"turn_id":turn});
+    for (method, params) in [
+        ("thread.rollback", rollback.clone()),
+        ("thread.prompt", json!({"thread_id":a,"text":"edit"})),
+        (
+            "workspace.submit_review_batch",
+            json!({"thread_id":a,"turn_id":turn,"git_tree_oid":"HEAD","annotations":[]}),
+        ),
+    ] {
+        let response = call(&mut ws, method, params).await;
+        assert_eq!(response["error"]["code"], 409, "{method}: {response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(b.as_str().unwrap())
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"in progress");
+    }
+    let b: ThreadId = serde_json::from_value(b).unwrap();
+    let mut live = server.connect().await;
+    subscribe(&mut live, &b, 0).await;
+    let reply = call(&mut approver, "inbox.resolve_permission", json!({
+        "request_id":requests[0]["request_id"],"target_node_id":server.node,"decision":"reject_once"
+    })).await;
+    assert_eq!(reply.get("result"), Some(&Value::Null));
+    loop {
+        let msg = next(&mut live).await;
+        if msg["params"]["event"]["event_kind"] == "turn_completed" {
+            break;
+        }
+    }
+    assert_eq!(
+        call(&mut ws, "thread.rollback", rollback).await["result"]["turn_id"],
+        turn
+    );
 }
 
 async fn pending(ws: &mut Client) -> Value {
@@ -1107,7 +1196,21 @@ async fn only_committed_provider_keys_are_redacted_without_corrupting_uuids() {
         call(&mut ws, put, params.clone()).await["error"]["code"],
         -32602
     );
-    for (revision, key) in [(2, "stored-key"), (3, "------"), (4, "-")] {
+    for key in ["abcde", "-", "------", "      "] {
+        params["api_keys"] = json!({"sample":key});
+        assert_eq!(
+            call(&mut ws, put, params.clone()).await["error"]["code"],
+            -32602
+        );
+        assert!(
+            !server
+                .dir
+                .path()
+                .join("runtimes/pi/agent-dir/models.json")
+                .exists()
+        );
+    }
+    for (revision, key) in [(2, "stored-key"), (3, "abcdef"), (4, "")] {
         params["expected_revision"] = json!(revision);
         #[cfg(windows)]
         if revision == 3 {
@@ -1126,6 +1229,10 @@ async fn only_committed_provider_keys_are_redacted_without_corrupting_uuids() {
         params["api_keys"] = json!({"sample":key});
         let written = call(&mut ws, put, params.clone()).await;
         assert_eq!(written["result"]["config_revision"], revision + 1);
+        assert_eq!(
+            written["result"]["providers"][0]["has_api_key"],
+            !key.is_empty()
+        );
         let read = call(
             &mut ws,
             "node.builtin_pi_providers_get",
@@ -1133,17 +1240,157 @@ async fn only_committed_provider_keys_are_redacted_without_corrupting_uuids() {
         )
         .await;
         assert_eq!(read, written);
-        let turn = TurnId(uuid::Uuid::new_v4().to_string());
+        let turn = TurnId("abcdef01-2345-4789-8000-000000000000".into());
         let event = server
             .hub
             .append(
                 &id,
                 &turn,
                 ThreadEventKind::UserMessage,
-                &json!({"text":"rejected-key ------ stored-key"}),
+                &json!({"text":"rejected-key ------ stored-key", "key":key}),
             )
             .unwrap();
         assert_eq!(event.payload["text"], "rejected-key ------ [REDACTED]");
+        let persisted = server
+            .hub
+            .storage
+            .query_events_after(&id, event.seq - 1, None)
+            .unwrap();
+        assert_eq!(persisted[0].turn_id, turn);
+        assert_eq!(
+            persisted[0].payload["key"],
+            if key.is_empty() { "" } else { "[REDACTED]" }
+        );
+    }
+}
+
+#[tokio::test]
+async fn reloaded_provider_keys_redact_legacy_secrets_and_preserve_uuids() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let agent = home.builtin_pi_agent_dir();
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("models.json"),
+        json!({"providers":{
+            "legacy":{"apiKey":"abcde"}, "valid":{"apiKey":"abcdef"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.save_atomic(&home).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let response = call(&mut ws, "thread.create", server.create_params()).await;
+    let id = serde_json::from_value(response["result"]["thread_id"].clone()).unwrap();
+    let turn = TurnId("abcdef01-2345-4789-8000-000000000000".into());
+    server
+        .hub
+        .append(
+            &id,
+            &turn,
+            ThreadEventKind::UserMessage,
+            &json!(["abcde", "abcdef"]),
+        )
+        .unwrap();
+    let events = server.hub.storage.query_events_after(&id, 0, None).unwrap();
+    assert_eq!(events[0].payload, json!(["[REDACTED]", "[REDACTED]"]));
+    assert_eq!(events[0].turn_id, turn);
+}
+
+#[tokio::test]
+async fn oversized_prompt_is_rejected_before_persistence() {
+    let server = Server::start(Arc::default()).await;
+    let mut ws = server.connect().await;
+    let id = server.create(&mut ws).await;
+    let result = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"x".repeat(8 * 1024 * 1024 - 256)}),
+    )
+    .await;
+    assert_eq!(result["error"]["code"], -32602);
+    assert_eq!(result["id"], "req");
+    assert!(subscribe(&mut ws, &id, 0).await.is_empty());
+    assert_eq!(
+        server
+            .hub
+            .storage
+            .get_thread(&id)
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        0
+    );
+}
+
+#[tokio::test]
+async fn oversized_history_and_live_events_preserve_subscription_cursor() {
+    let server = Server::start(Arc::default()).await;
+    let mut ws = server.connect().await;
+    let id = server.create(&mut ws).await;
+    let turn = TurnId("turn".into());
+    let payload = json!({"text":"x".repeat(8 * 1024 * 1024)});
+    let kind = ThreadEventKind::AssistantDelta;
+    server
+        .hub
+        .storage
+        .append_thread_event(&id, &turn, None, kind, &payload, 1)
+        .unwrap();
+    let normal = server.hub.append(&id, &turn, kind, &json!("next")).unwrap();
+    assert!(subscribe(&mut ws, &id, 0).await.is_empty());
+    let summary = event(&mut ws).await;
+    assert_eq!(summary.thread_id, id);
+    assert_eq!(summary.turn_id, turn);
+    assert_eq!(summary.event_kind, kind);
+    assert_eq!(summary.seq, 1);
+    assert_eq!(summary.payload["truncated"], true);
+    assert!(summary.payload["original_bytes"].as_u64().unwrap() > 8 * 1024 * 1024);
+    assert_eq!(event(&mut ws).await, normal);
+    server.hub.append(&id, &turn, kind, &payload).unwrap();
+    let live = event(&mut ws).await;
+    assert_eq!(live.seq, 3);
+    assert_eq!(live.payload["truncated"], true);
+    let last = server.hub.append(&id, &turn, kind, &json!("last")).unwrap();
+    assert_eq!(event(&mut ws).await, last);
+    assert_eq!(subscribe(&mut ws, &id, live.seq).await, [last]);
+}
+
+#[tokio::test]
+async fn settings_patch_omission_preserves_and_null_clears_slot_values() {
+    let server = Server::start(Arc::default()).await;
+    let mut ws = server.connect().await;
+    let slot = json!({"adapter":{"slot":"codex"},"enabled":true,"label":"Codex"});
+    for (revision, fields, model) in [
+        (
+            1,
+            json!({"default_model":"gpt-5","default_effort":"high","binary_path":"codex"}),
+            json!("gpt-5"),
+        ),
+        (2, json!({}), json!("gpt-5")),
+        (
+            3,
+            json!({"default_model":null,"default_effort":null,"binary_path":null}),
+            Value::Null,
+        ),
+    ] {
+        let mut patch = slot.clone();
+        patch
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let response = call(&mut ws,"node.settings_patch",json!({
+            "target_node_id":server.node,"expected_revision":revision,"patch":{"agent_configs":[patch]}
+        })).await;
+        assert_eq!(response["result"]["config_revision"], revision + 1);
+        let updated = &response["result"]["agent_configs"][0];
+        assert_eq!(updated.get("default_model"), Some(&model));
+        if revision == 3 {
+            assert_eq!(updated.get("binary_path"), Some(&Value::Null));
+            assert_eq!(updated.get("default_effort"), Some(&Value::Null));
+        }
     }
 }
 

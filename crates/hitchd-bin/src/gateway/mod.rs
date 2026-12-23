@@ -2,7 +2,7 @@
 //!
 //! Bind a configured [GatewayState] with [GatewayServer::bind], then run [GatewayServer::serve].
 //! Git workspaces capture a pinned tree before each turn. Rollback takes the same exclusive
-//! session lock as prompts and restores workdir bytes without moving HEAD or the index.
+//! workspace and session locks as prompts and restores bytes without moving HEAD or the index.
 //! Review batches resolve line comments against the current HEAD diff under that lock and
 //! enter the normal prompt flow. Plain directories support prompts without checkpoints.
 //! Until pairing is available, bind only to loopback. WebSockets require a loopback Host on
@@ -74,6 +74,7 @@ pub struct GatewayState {
     probes: Mutex<Vec<NodeAgentProbeStatus>>,
     inbox: Arc<inbox::Inbox>,
     sessions: Mutex<HashMap<ThreadId, Arc<runtime::Session>>>,
+    workspaces: runtime::ActiveWorkspaces,
 }
 
 impl GatewayState {
@@ -90,6 +91,7 @@ impl GatewayState {
             probes: Mutex::default(),
             inbox: Arc::default(),
             sessions: Mutex::default(),
+            workspaces: Default::default(),
         };
         state.register_secrets()?;
         Ok(state)

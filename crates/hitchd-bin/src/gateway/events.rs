@@ -38,6 +38,10 @@ impl ThreadEventHub {
         Ok(event)
     }
 
+    pub(super) fn pause_appends(&self) -> impl Drop + '_ {
+        self.streams.lock().unwrap()
+    }
+
     pub(super) fn subscribe(&self, id: &ThreadId) -> broadcast::Receiver<ThreadEvent> {
         let mut streams = self.streams.lock().unwrap();
         streams.retain(|_, tx| tx.receiver_count() > 0);

@@ -4,14 +4,18 @@
 
 - [hitchd-bin](../../../crates/hitchd-bin/src/gateway/mod.rs) 仅监听 `127.0.0.1` 或 `::1`。升级 `/ws` 时要求唯一的 `Host`，主机限 `127.0.0.1`、`localhost` 或 `[::1]`，端口须与实际监听端口一致。允许省略 `Origin`。若提供，须为唯一的 `http://<Host>`、`https://<Host>` 或桌面来源 `http://tauri.localhost`、`https://tauri.localhost`、`tauri://localhost`，否则返回 HTTP 403。
 - [WebSocket](../../../crates/hitchd-bin/src/gateway/socket.rs) 每条连接使用两条有界发送队列，控制响应和心跳优先，大响应与线程事件走批量队列。发送或刷新超时为 5 秒。订阅先注册广播接收器，再从 SQLite 按每页 100 条查询 `seq > after_seq`。首批随 RPC 返回，余量与实时事件经 `event.thread_event` 推送。重叠部分按游标去重，广播落后时从已发送的游标重新查库。
+- WebSocket 传输上限为 8 MiB。超过 4 MiB 的 JSON-RPC 请求在分发前返回 `-32602`。历史回放和实时推送按完整通知的 UTF-8 字节数判定是否超限。超过 8 MiB 时保留线程和序号，载荷替换为 `{"truncated":true,"original_bytes":原通知字节数}`，超过 128 KiB 的轮次或条目标识也会清空。摘要进入发送队列后继续推进游标。
 - 每条连接最多同时订阅 128 个线程。M2 网关扩展 `thread.unsubscribe` 接收 `{"thread_id":"…"}`，停止当前连接上该线程的推送并释放名额。重复退订同样返回 `{"unsubscribed":true}`。
+- `node.settings_patch` 的引擎补丁以 `adapter` 定位。省略字段保留原值，路径及默认供应商、模型、档位显式传 `null` 或空白串时清空。Custom ACP 的启动命令必填，清空会拒绝整次更新。旧版完整槽位仍可提交，标签、参数及私有环境变量由本机维护。
+- 内置 Pi 的 `models.json` 保留省略的密钥，空串删除密钥。新密钥去除首尾空白后至少 6 个字符且含字母或数字。写入成功和重新载入时登记所有非空密钥，包括旧版短密钥。事件载荷入库前脱敏。线程和轮次的 UUID v4 与密钥局部重合时保留标识，完整命中密钥时拒绝写入。
 - [构建脚本](../../../crates/hitchd-bin/build.rs) 以 `packages/web/dist/index.html` 为入口，存在时用 `rust-embed` 嵌入 Web 构建产物，缺失时嵌入占位页。静态路由拒绝路径穿越，前端路由回退到首页。
 
 ## Git 工作区
 
 - [Worktree 制备](../../../crates/hitchd-workspace/src/worktree.rs) 仅复制匹配 `.worktreeinclude` 或自定义模式的已忽略文件。先校验源和目标路径，在公共 Git 目录的 `info/exclude` 加锁追加字面路径，确认目标仍被忽略后再复制。
 - [LeaseStore](../../../crates/hitchd-workspace/src/lease.rs) 为每个挂载在 SQLite 事务内授予独占租约。释放保留纪元，接管递增 `lease_epoch`。目标端凭挂载、持有者、纪元和有效期校验 Fencing Token，拒绝旧持有者。
-- [Shadow Git](../../../crates/hitchd-workspace/src/checkpoint.rs) 在 Git 工作区每轮执行前用内存索引生成树，以 `refs/hitch/checkpoints/` 固定快照。未变且长度一致的 blob 可直接复用。标有 `assume-unchanged` 或 `skip-worktree` 的文件即使长度相同也按磁盘字节入库。回滚与执行共用会话锁，只恢复工作区，保留 HEAD 和用户索引。
+- [Shadow Git](../../../crates/hitchd-workspace/src/checkpoint.rs) 在 Git 工作区每轮执行前用内存索引生成树，以 `refs/hitch/checkpoints/` 固定快照。未变且长度一致的 blob 可直接复用。标有 `assume-unchanged` 或 `skip-worktree` 的文件即使长度相同也按磁盘字节入库。回滚只恢复工作区，保留 HEAD 和用户索引。
+- [网关](../../../crates/hitchd-bin/src/gateway/runtime.rs) 在会话锁之外按工作区规范化绝对路径独占执行。提示、批量审阅从启动引擎前直到轮次结束持续占用，覆盖快照、审批和取消处理。回滚在阻塞任务内持锁直至恢复和事件写入结束。跨线程冲突立即返回 409 和占用线程 ID。
 - [回滚](../../../crates/hitchd-bin/src/gateway/workspace.rs) 恢复工作区后经 [ThreadEventHub](../../../crates/hitchd-bin/src/gateway/events.rs) 将 `event_kind: "rolled_back"` 追加到 SQLite，再广播同一条事件。载荷包含 `kind: "rolled_back"`、目标轮次 `rolled_back_to_turn_id`、该轮开始前的序号 `seq_before_turn` 和快照树 `git_tree_oid`。原始事件留在库中供重放。
 - [git2 Diff](../../../crates/hitchd-workspace/src/diff.rs) 输出文件、Hunk、行类型及两侧行号，保留重命名和二进制标记。当前网关以 HEAD 对比工作区，审阅提交中的 `HEAD` 是符号引用，提交时在锁内重新读取差异。
 

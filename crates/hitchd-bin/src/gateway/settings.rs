@@ -55,9 +55,7 @@ impl GatewayState {
             .values()
             .filter_map(|p| p.api_key.as_deref())
         {
-            if key.trim().chars().count() >= 6 && key.chars().any(char::is_alphanumeric) {
-                self.redactor.register_secret(key);
-            }
+            self.redactor.register_secret(key);
         }
     }
 
@@ -161,6 +159,12 @@ impl GatewayState {
                 }
                 let mut entry = old.remove(&name).unwrap_or_default();
                 if let Some(secret) = params.api_keys.remove(&name) {
+                    if !secret.is_empty()
+                        && (secret.trim().chars().count() < 6
+                            || !secret.chars().any(char::is_alphanumeric))
+                    {
+                        return Err(invalid());
+                    }
                     entry.api_key = (!secret.is_empty()).then_some(secret);
                 }
                 entry.api = provider.api;
@@ -189,10 +193,14 @@ impl GatewayState {
             let mut tmp = NamedTempFile::new_in(&dir).map_err(internal)?;
             serde_json::to_writer(&mut tmp, &file).map_err(internal)?;
             tmp.as_file().sync_all().map_err(internal)?;
+            // Events must see the new redaction set as soon as Pi can read the new keys.
+            let _pause = self.hub.pause_appends();
             tmp.persist(dir.join("models.json")).map_err(internal)?;
+            self.register_provider_keys(&file);
             probes.retain(|probe| probe.adapter != AdapterKind::BuiltinPi);
+        } else {
+            self.register_provider_keys(&file);
         }
-        self.register_provider_keys(&file);
         Ok(BuiltinPiProvidersSnapshot {
             node_id: NodeId(config.node_id.clone()),
             config_revision: revision,

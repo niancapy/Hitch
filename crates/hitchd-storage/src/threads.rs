@@ -148,13 +148,11 @@ impl Storage {
             .ok_or(StorageError::ThreadNotFound)?;
         self.load_workspace_secrets(workspace.as_deref())?;
         // Reject sensitive identifiers instead of rewriting relational keys.
-        for id in [&thread_id.0, &turn_id.0]
-            .into_iter()
-            .chain(item_id.map(|item| &item.0))
+        if self.redactor.sensitive_identifier(&thread_id.0)
+            || self.redactor.sensitive_identifier(&turn_id.0)
+            || item_id.is_some_and(|item| self.redactor.redact_str(&item.0) != item.0)
         {
-            if self.redactor.redact_str(id) != *id {
-                return Err(StorageError::SensitiveIdentifier);
-            }
+            return Err(StorageError::SensitiveIdentifier);
         }
         let payload = self.redactor.redact_json(payload_json);
         let encoded = serde_json::to_string(&payload)?;
