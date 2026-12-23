@@ -18,6 +18,9 @@ use tokio::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
+#[path = "gateway/pty.rs"]
+mod pty;
+
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct Server {

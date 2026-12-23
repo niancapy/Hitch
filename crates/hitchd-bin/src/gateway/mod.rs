@@ -22,8 +22,14 @@
 //! credential for that provider. An empty key clears it. Stale writes return code 409.
 //! A running prompt holds exclusive access to its endpoint. Steering queues until it returns,
 //! model changes while busy return 409. Cancellation drops an unresponsive engine after 3s.
+//!
+//! A mounted [PtyGatewayService] handles local terminal sessions. Attach acknowledges the
+//! snapshot end offset with an empty `snapshot_base64`, then sends raw bytes on the bulk
+//! queue. Resume from the last applied binary frame, including after a partial snapshot.
+//! Disconnect releases the socket's views. Only an explicit kill stops a terminal.
 mod events;
 mod inbox;
+mod pty;
 mod rpc;
 mod runtime;
 mod settings;
@@ -31,6 +37,7 @@ mod socket;
 mod workspace;
 
 pub use events::ThreadEventHub;
+pub use pty::{PtyAttachSession, PtyGatewayService};
 pub use rpc::RpcResult;
 pub use runtime::EndpointSpawner;
 pub use workspace::WorkspaceService;
@@ -69,6 +76,7 @@ pub struct GatewayState {
     pub hub: Arc<ThreadEventHub>,
     pub spawner: Arc<dyn EndpointSpawner>,
     pub workspace: Option<Arc<dyn WorkspaceService>>,
+    pub pty: Option<Arc<dyn PtyGatewayService>>,
     home: HitchHomePaths,
     redactor: SecretRedactor,
     probes: Mutex<Vec<NodeAgentProbeStatus>>,
@@ -86,6 +94,7 @@ impl GatewayState {
             hub: Arc::new(ThreadEventHub::new(storage)),
             spawner: Arc::new(runtime::DefaultSpawner),
             workspace: Some(Arc::new(workspace::GitWorkspace::default())),
+            pty: None,
             home,
             redactor,
             probes: Mutex::default(),

@@ -1,0 +1,301 @@
+use super::{
+    GatewayState, RpcResult,
+    rpc::{encode, error, invalid},
+    runtime::disabled,
+    socket::Out,
+};
+use async_trait::async_trait;
+use axum::{body::Bytes, extract::ws::Message};
+use futures::{StreamExt, stream::FuturesUnordered};
+use hitchd_protocol::*;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use uuid::Uuid;
+
+const MAX_ID: usize = 256;
+const MAX_PAYLOAD: usize = 256 * 1024;
+const MAX_VIEWS: usize = 128;
+const MAX_SAFE_OFFSET: u64 = (1 << 53) - 1;
+
+/// Subscribe before snapshotting. Each live item contains its exclusive end offset and bytes.
+pub struct PtyAttachSession {
+    pub snapshot: Vec<u8>,
+    pub current_byte_offset: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub output_rx: broadcast::Receiver<(u64, Vec<u8>)>,
+}
+
+/// The same socket may attach again to recover from a lagged output receiver.
+#[async_trait]
+pub trait PtyGatewayService: Send + Sync {
+    async fn spawn(
+        &self,
+        request: PtySpawnRequest,
+        client_id: &str,
+    ) -> RpcResult<PtySessionSummary>;
+    async fn list(&self, params: PtyListParams) -> RpcResult<Vec<PtySessionSummary>>;
+    async fn attach(&self, params: PtyAttachParams, client_id: &str)
+    -> RpcResult<PtyAttachSession>;
+    async fn detach(&self, pty_id: &PtySessionId, client_id: &str) -> RpcResult<()>;
+    async fn write_input(
+        &self,
+        pty_id: &PtySessionId,
+        client_id: &str,
+        data: &[u8],
+    ) -> RpcResult<()>;
+    async fn resize(&self, params: PtyResizeParams, client_id: &str) -> RpcResult<PtyResizeResult>;
+    async fn kill(&self, pty_id: &PtySessionId) -> RpcResult<PtyKillResult>;
+    fn subscribe_exits(&self) -> broadcast::Receiver<PtyExitedNotification>;
+}
+
+pub(super) enum Command {
+    Rpc(Option<JsonRpcId>, Box<RpcCall>),
+    Input(PtySessionId, Bytes),
+}
+
+pub(super) fn input(bytes: Bytes) -> Option<Command> {
+    let [PTY_BINARY_FRAME_TAG, hi, lo, ..] = bytes[..] else {
+        return None;
+    };
+    let len = u16::from_be_bytes([hi, lo]) as usize;
+    if !(1..=MAX_ID).contains(&len) {
+        return None;
+    }
+    let id = std::str::from_utf8(bytes.get(3..3 + len)?).ok()?;
+    let payload = bytes.slice(3 + len..);
+    (payload.len() <= MAX_PAYLOAD).then(|| Command::Input(PtySessionId(id.into()), payload))
+}
+
+// Dropping the view cancels forwarding and invalidates its queued frames.
+pub(super) type View = oneshot::Sender<()>;
+
+pub(super) struct Client {
+    id: String,
+    // Spawn can grant the viewport before the first attach.
+    views: HashMap<PtySessionId, Option<Arc<View>>>,
+}
+
+impl Client {
+    pub(super) fn new() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            views: HashMap::new(),
+        }
+    }
+
+    pub(super) async fn close(&mut self, state: &GatewayState) {
+        if let Some(service) = &state.pty {
+            for id in self.views.keys() {
+                if service.detach(id, &self.id).await.is_err() {
+                    eprintln!("Failed to detach terminal on WebSocket close");
+                }
+            }
+        }
+    }
+
+    // Preserve wire order for input, attach and detach independently of the control reader.
+    pub(super) async fn run(
+        &mut self,
+        state: &GatewayState,
+        out: &Out,
+        mut rx: mpsc::Receiver<Command>,
+    ) -> Result<(), ()> {
+        // Poll lag recovery here so a reattach cannot run concurrently with detach.
+        let mut streams = FuturesUnordered::new();
+        loop {
+            let command = tokio::select! {
+                Some(result) = streams.next(), if !streams.is_empty() => {
+                    result?;
+                    continue;
+                },
+                command = rx.recv() => command.ok_or(())?,
+            };
+            let Some(service) = &state.pty else {
+                if let Command::Rpc(Some(id), _) = command {
+                    out.reply(id, Err(error(-32001, "Terminal service not mounted")))
+                        .await?;
+                }
+                continue;
+            };
+            let (id, call) = match command {
+                Command::Input(id, bytes) => {
+                    if !self.views.contains_key(&id) {
+                        continue;
+                    }
+                    if let Err(e) = service.write_input(&id, &self.id, &bytes).await {
+                        out.reply(JsonRpcId::Null, Err(e)).await?;
+                    }
+                    continue;
+                }
+                Command::Rpc(id, call) => (id, *call),
+            };
+            if let RpcCall::PtyAttach(params) = call {
+                let Some(id) = id else { continue };
+                match self.attach(state, service.as_ref(), &params).await {
+                    Ok((reply, session)) => {
+                        out.reply(id, Ok(reply)).await?;
+                        let (view, detached) = oneshot::channel();
+                        let view = Arc::new(view);
+                        let lifetime = Arc::downgrade(&view);
+                        self.views.insert(params.pty_id.clone(), Some(view));
+                        let output = forward(
+                            service.as_ref(),
+                            self.id.clone(),
+                            params,
+                            session,
+                            out,
+                            lifetime,
+                        );
+                        streams.push(async move {
+                            tokio::select! {
+                                biased;
+                                _ = detached => Ok(()),
+                                result = output => result,
+                            }
+                        });
+                    }
+                    Err(e) => out.reply(id, Err(e)).await?,
+                }
+            } else {
+                let result = self.dispatch(state, service.as_ref(), call).await;
+                if let Some(id) = id {
+                    out.reply(id, result).await?;
+                }
+            }
+        }
+    }
+
+    fn check_capacity(&self) -> RpcResult<()> {
+        if self.views.len() >= MAX_VIEWS {
+            return Err(error(-32000, "Too many terminal subscriptions"));
+        }
+        Ok(())
+    }
+
+    async fn attach(
+        &mut self,
+        state: &GatewayState,
+        service: &dyn PtyGatewayService,
+        p: &PtyAttachParams,
+    ) -> RpcResult<(Value, PtyAttachSession)> {
+        state.local(&p.target_node_id)?;
+        if !(1..=MAX_ID).contains(&p.pty_id.0.len()) {
+            return Err(invalid());
+        }
+        if !self.views.contains_key(&p.pty_id) {
+            self.check_capacity()?;
+        }
+        let session = service.attach(p.clone(), &self.id).await?;
+        self.views.insert(p.pty_id.clone(), None);
+        let reply = encode(PtyAttachResult {
+            pty_id: p.pty_id.clone(),
+            snapshot_base64: String::new(),
+            current_byte_offset: session.current_byte_offset,
+            cols: session.cols,
+            rows: session.rows,
+            running: session.running,
+            exit_code: session.exit_code,
+        })?;
+        Ok((reply, session))
+    }
+
+    async fn dispatch(
+        &mut self,
+        state: &GatewayState,
+        service: &dyn PtyGatewayService,
+        call: RpcCall,
+    ) -> RpcResult<Value> {
+        match call {
+            RpcCall::PtySpawn(p) => {
+                state.local(&p.target_node_id)?;
+                self.check_capacity()?;
+                if let PtySessionKind::AgentTuiWorker { adapter, .. } = &p.session_kind {
+                    state.registry.ensure_enabled(adapter).map_err(disabled)?;
+                }
+                let summary = service.spawn(p, &self.id).await?;
+                self.views.entry(summary.pty_id.clone()).or_default();
+                encode(summary)
+            }
+            RpcCall::PtyList(p) => {
+                state.local(&p.target_node_id)?;
+                encode(service.list(p).await?)
+            }
+            RpcCall::PtyDetach(p) => {
+                state.local(&p.target_node_id)?;
+                if let Some(view) = self.views.get_mut(&p.pty_id) {
+                    *view = None;
+                }
+                service.detach(&p.pty_id, &self.id).await?;
+                self.views.remove(&p.pty_id);
+                Ok(Value::Null)
+            }
+            RpcCall::PtyResize(p) => {
+                state.local(&p.target_node_id)?;
+                encode(service.resize(p, &self.id).await?)
+            }
+            RpcCall::PtyKill(p) => {
+                state.local(&p.target_node_id)?;
+                encode(service.kill(&p.pty_id).await?)
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+async fn forward(
+    service: &dyn PtyGatewayService,
+    client_id: String,
+    mut params: PtyAttachParams,
+    mut session: PtyAttachSession,
+    out: &Out,
+    lifetime: Weak<View>,
+) -> Result<(), ()> {
+    let id = params.pty_id.0.as_bytes();
+    loop {
+        let (end, data) = if !session.snapshot.is_empty() {
+            (
+                session.current_byte_offset,
+                std::mem::take(&mut session.snapshot),
+            )
+        } else {
+            params.last_byte_offset = session.current_byte_offset;
+            match session.output_rx.recv().await {
+                Ok((end, _)) if end <= params.last_byte_offset => continue,
+                Ok(item) => item,
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    session = service
+                        .attach(params.clone(), &client_id)
+                        .await
+                        .map_err(|_| ())?;
+                    continue;
+                }
+            }
+        };
+        if end > MAX_SAFE_OFFSET {
+            return Err(());
+        }
+        let mut offset = end.checked_sub(data.len() as u64).ok_or(())?;
+        for chunk in data.chunks(MAX_PAYLOAD) {
+            offset += chunk.len() as u64;
+            let mut frame = Vec::with_capacity(11 + id.len() + chunk.len());
+            frame.push(PTY_BINARY_FRAME_TAG);
+            frame.extend_from_slice(&(id.len() as u16).to_be_bytes());
+            frame.extend_from_slice(id);
+            frame.extend_from_slice(&offset.to_be_bytes());
+            frame.extend_from_slice(chunk);
+            out.bulk_tx
+                .send((Message::binary(frame), Some(lifetime.clone())))
+                .await
+                .map_err(|_| ())?;
+        }
+        session.current_byte_offset = end;
+    }
+}

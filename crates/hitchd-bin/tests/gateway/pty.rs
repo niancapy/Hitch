@@ -1,0 +1,407 @@
+use super::*;
+use hitchd_bin::gateway::{PtyAttachSession, PtyGatewayService, RpcResult};
+use tokio::sync::broadcast;
+
+const ID: &str = "π";
+
+struct Terminal {
+    bytes: Mutex<Vec<u8>>,
+    output: broadcast::Sender<(u64, Vec<u8>)>,
+    exits: broadcast::Sender<PtyExitedNotification>,
+    clients: Mutex<Vec<String>>,
+    cursors: Mutex<Vec<u64>>,
+    killed: Mutex<bool>,
+}
+
+impl Terminal {
+    async fn start(capacity: usize) -> (Server, Arc<Self>, Client) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+        let terminal = Arc::new(Self {
+            bytes: Mutex::default(),
+            output: broadcast::channel(capacity).0,
+            exits: broadcast::channel(8).0,
+            clients: Mutex::default(),
+            cursors: Mutex::default(),
+            killed: Mutex::default(),
+        });
+        state.pty = Some(terminal.clone());
+        let server = Server::bind(dir, state).await;
+        let ws = server.connect().await;
+        (server, terminal, ws)
+    }
+
+    fn emit(&self, data: &[u8]) {
+        let mut bytes = self.bytes.lock().unwrap();
+        bytes.extend(data);
+        if self.output.receiver_count() > 0 {
+            self.output
+                .send((bytes.len() as u64, data.to_vec()))
+                .unwrap();
+        }
+    }
+}
+
+#[async_trait]
+impl PtyGatewayService for Terminal {
+    async fn spawn(&self, p: PtySpawnRequest, client_id: &str) -> RpcResult<PtySessionSummary> {
+        uuid::Uuid::parse_str(client_id).unwrap();
+        self.clients.lock().unwrap().push(client_id.into());
+        Ok(PtySessionSummary {
+            pty_id: PtySessionId(ID.into()),
+            origin_node_id: p.target_node_id,
+            session_kind: p.session_kind,
+            title: "shell".into(),
+            project_id: None,
+            mount_id: None,
+            cwd: ".".into(),
+            cols: p.initial_cols,
+            rows: p.initial_rows,
+            current_byte_offset: 0,
+            running: true,
+            exit_code: None,
+        })
+    }
+
+    async fn list(&self, p: PtyListParams) -> RpcResult<Vec<PtySessionSummary>> {
+        assert_eq!(p.running_only, Some(true));
+        Ok(vec![])
+    }
+
+    async fn attach(&self, p: PtyAttachParams, client_id: &str) -> RpcResult<PtyAttachSession> {
+        assert_eq!(p.pty_id.0, ID);
+        let mut clients = self.clients.lock().unwrap();
+        if !clients.iter().any(|c| c == client_id) {
+            clients.push(client_id.into());
+        }
+        self.cursors.lock().unwrap().push(p.last_byte_offset);
+        let bytes = self.bytes.lock().unwrap();
+        let output_rx = self.output.subscribe();
+        Ok(PtyAttachSession {
+            snapshot: bytes[p.last_byte_offset as usize..].to_vec(),
+            current_byte_offset: bytes.len() as u64,
+            cols: 80,
+            rows: 24,
+            running: true,
+            exit_code: None,
+            output_rx,
+        })
+    }
+
+    async fn detach(&self, id: &PtySessionId, client_id: &str) -> RpcResult<()> {
+        assert_eq!(id.0, ID);
+        let mut clients = self.clients.lock().unwrap();
+        let index = clients.iter().position(|c| c == client_id).unwrap();
+        clients.remove(index);
+        Ok(())
+    }
+
+    async fn write_input(&self, id: &PtySessionId, client_id: &str, data: &[u8]) -> RpcResult<()> {
+        assert_eq!(id.0, ID);
+        assert_eq!(self.clients.lock().unwrap().as_slice(), [client_id]);
+        self.emit(data);
+        Ok(())
+    }
+
+    async fn resize(&self, p: PtyResizeParams, client_id: &str) -> RpcResult<PtyResizeResult> {
+        assert_eq!(self.clients.lock().unwrap().as_slice(), [client_id]);
+        Ok(PtyResizeResult {
+            cols: p.cols,
+            rows: p.rows,
+            is_controller: p.take_control == Some(true),
+        })
+    }
+
+    async fn kill(&self, id: &PtySessionId) -> RpcResult<PtyKillResult> {
+        *self.killed.lock().unwrap() = true;
+        Ok(PtyKillResult {
+            pty_id: id.clone(),
+            exit_code: Some(9),
+        })
+    }
+
+    fn subscribe_exits(&self) -> broadcast::Receiver<PtyExitedNotification> {
+        self.exits.subscribe()
+    }
+}
+
+fn target(server: &Server) -> Value {
+    json!({"target_node_id":server.node,"pty_id":ID})
+}
+
+async fn attach(server: &Server, ws: &mut Client, last: u64, end: u64) {
+    let mut params = target(server);
+    params["last_byte_offset"] = json!(last);
+    let reply = call(ws, "pty.attach", params).await;
+    assert_eq!(
+        reply["result"],
+        json!({"pty_id":ID,"snapshot_base64":"","current_byte_offset":end,
+        "cols":80,"rows":24,"running":true,"exit_code":null})
+    );
+}
+
+#[tokio::test]
+async fn preferences_validate_and_survive_gateway_restart() {
+    let server = Server::start(Arc::default()).await;
+    let mut ws = server.connect().await;
+    let mut prefs = call(&mut ws, "prefs.ui_surface_get", json!({})).await["result"].take();
+    assert_eq!(prefs["default_worker_surface"], "chat");
+    prefs["default_worker_surface"] = json!("terminal");
+    prefs["terminal_font_family"] = json!("Consolas");
+    prefs["terminal_font_size"] = json!(17);
+    prefs["terminal_line_height"] = json!(1.5);
+    assert_eq!(
+        call(&mut ws, "prefs.ui_surface_put", json!({"prefs":prefs})).await["result"],
+        prefs
+    );
+    for (key, value) in [
+        ("terminal_font_family", json!(" ")),
+        ("terminal_font_size", json!(0)),
+        ("terminal_line_height", json!(99)),
+    ] {
+        let mut invalid = prefs.clone();
+        invalid[key] = value;
+        assert_eq!(
+            call(&mut ws, "prefs.ui_surface_put", json!({"prefs":invalid})).await["error"]["code"],
+            -32602
+        );
+    }
+    let dir = server.dir.clone();
+    let hub = Arc::downgrade(&server.hub);
+    drop((ws, server));
+    timeout(Duration::from_secs(5), async {
+        while hub.strong_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let restarted = Server::bind(dir, state).await;
+    let mut ws = restarted.connect().await;
+    assert_eq!(
+        call(&mut ws, "prefs.ui_surface_get", json!({})).await["result"],
+        prefs
+    );
+    assert_eq!(
+        call(
+            &mut ws,
+            "pty.list",
+            json!({"target_node_id":restarted.node})
+        )
+        .await["error"]["code"],
+        -32001
+    );
+}
+
+#[tokio::test]
+async fn binary_echo_and_local_rpc_routing() {
+    let (server, terminal, mut ws) = Terminal::start(8).await;
+    assert_eq!(
+        call(&mut ws, "pty.list", json!({"target_node_id":"elsewhere"})).await["error"]["code"],
+        404
+    );
+    let spawn = json!({"target_node_id":server.node,"session_kind":{"kind":"plain_shell"},
+        "initial_cols":80,"initial_rows":24,"create_new_worktree":false});
+    assert_eq!(
+        call(&mut ws, "pty.spawn", spawn).await["result"]["pty_id"],
+        ID
+    );
+    attach(&server, &mut ws, 0, 0).await;
+    let mut oversized = vec![1, 0, 2, 0xcf, 0x80];
+    oversized.resize(5 + 256 * 1024 + 1, 0);
+    let mut long_id = vec![1, 1, 1];
+    long_id.resize(261, b'a');
+    for bytes in [
+        vec![],
+        vec![2, 0, 2, 0xcf, 0x80, 1],
+        vec![1, 0, 0, 1],
+        vec![1, 0, 4, 1],
+        vec![1, 0, 1, 0xff, 1],
+        long_id,
+        oversized,
+    ] {
+        ws.send(Message::binary(bytes)).await.unwrap();
+    }
+    ws.send(Message::binary(vec![1, 0, 2, 0xcf, 0x80, 0, 0xff, 0x1b]))
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(&mut ws).await,
+        Message::binary(vec![
+            1, 0, 2, 0xcf, 0x80, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0xff, 0x1b
+        ])
+    );
+    let mut resize = target(&server);
+    resize["cols"] = json!(111);
+    resize["rows"] = json!(33);
+    resize["take_control"] = json!(true);
+    assert_eq!(
+        call(&mut ws, "pty.resize", resize).await["result"],
+        json!({"cols":111,"rows":33,"is_controller":true})
+    );
+    assert_eq!(
+        call(
+            &mut ws,
+            "pty.list",
+            json!({"target_node_id":server.node,"running_only":true})
+        )
+        .await["result"],
+        json!([])
+    );
+    assert_eq!(
+        call(&mut ws, "pty.detach", target(&server))
+            .await
+            .get("result"),
+        Some(&Value::Null)
+    );
+    assert!(terminal.clients.lock().unwrap().is_empty());
+    assert!(!*terminal.killed.lock().unwrap());
+    assert_eq!(
+        call(&mut ws, "pty.kill", target(&server)).await["result"]["exit_code"],
+        9
+    );
+    assert!(*terminal.killed.lock().unwrap());
+}
+
+#[tokio::test]
+async fn disconnect_detaches_reconnect_replays_and_exit_reaches_online_sockets() {
+    let (server, terminal, mut ws) = Terminal::start(8).await;
+    attach(&server, &mut ws, 0, 0).await;
+    let first = terminal.clients.lock().unwrap()[0].clone();
+    terminal.emit(b"old");
+    assert_eq!(&receive(&mut ws).await.into_data()[13..], b"old");
+    drop(ws);
+    timeout(Duration::from_secs(3), async {
+        while !terminal.clients.lock().unwrap().is_empty() || terminal.output.receiver_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!*terminal.killed.lock().unwrap());
+    terminal.emit(b"missed");
+    let mut ws = server.connect().await;
+    attach(&server, &mut ws, 3, 9).await;
+    assert_ne!(terminal.clients.lock().unwrap()[0], first);
+    assert_eq!(
+        &receive(&mut ws).await.into_data()[5..],
+        b"\0\0\0\0\0\0\0\x09missed"
+    );
+    terminal.output.send((9, b"missed".to_vec())).unwrap();
+    terminal.emit(b"live");
+    assert_eq!(
+        &receive(&mut ws).await.into_data()[5..],
+        b"\0\0\0\0\0\0\0\x0dlive"
+    );
+    let mut observer = server.connect().await;
+    call(&mut observer, "prefs.ui_surface_get", json!({})).await;
+    let event = PtyExitedNotification {
+        origin_node_id: NodeId(server.node.clone()),
+        pty_id: PtySessionId(ID.into()),
+        exit_code: Some(7),
+    };
+    terminal.exits.send(event.clone()).unwrap();
+    for client in [&mut ws, &mut observer] {
+        assert_eq!(
+            next(client).await,
+            json!({"jsonrpc":"2.0","method":"event.pty_exited","params":event})
+        );
+    }
+}
+
+#[tokio::test]
+async fn detach_discards_queued_frames_before_reattach() {
+    let (server, terminal, mut ws) = Terminal::start(64).await;
+    attach(&server, &mut ws, 0, 0).await;
+    let block = vec![42; 128 * 1024];
+    for _ in 0..64 {
+        terminal.emit(&block);
+    }
+    send(&mut ws, "pty.detach", target(&server)).await;
+    let mut received = 0;
+    loop {
+        match receive(&mut ws).await {
+            Message::Binary(_) => received += 1,
+            Message::Text(text) => {
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply, json!({"jsonrpc":"2.0","id":"req","result":null}));
+                break;
+            }
+            _ => panic!("unexpected frame"),
+        }
+    }
+    assert!(received < 64);
+    assert!(terminal.clients.lock().unwrap().is_empty());
+    let end = 8 * 1024 * 1024;
+    attach(&server, &mut ws, end, end).await;
+    terminal.emit(b"new");
+    assert_eq!(
+        &receive(&mut ws).await.into_data()[5..],
+        b"\0\0\0\0\0\x80\0\x03new"
+    );
+}
+
+#[tokio::test]
+async fn lag_replays_from_last_delivered_offset_and_splits_large_snapshots() {
+    let (server, terminal, mut ws) = Terminal::start(1).await;
+    attach(&server, &mut ws, 0, 0).await;
+    terminal.emit(b"a");
+    assert_eq!(&receive(&mut ws).await.into_data()[13..], b"a");
+    // No yield on this single-thread runtime until the broadcast buffer has overflowed.
+    terminal.emit(&vec![42; 256 * 1024]);
+    terminal.emit(b"b");
+    let chunk = receive(&mut ws).await.into_data();
+    assert_eq!(&chunk[5..13], &[0, 0, 0, 0, 0, 4, 0, 1]);
+    assert_eq!(&chunk[13..], vec![42; 256 * 1024]);
+    assert_eq!(
+        &receive(&mut ws).await.into_data()[5..],
+        b"\0\0\0\0\0\x04\0\x02b"
+    );
+    assert_eq!(*terminal.cursors.lock().unwrap(), [0, 1]);
+    terminal.emit(b"c");
+    assert_eq!(&receive(&mut ws).await.into_data()[13..], b"c");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pty_flood_keeps_pong_and_preferences_responsive() {
+    let (server, terminal, mut ws) = Terminal::start(128).await;
+    attach(&server, &mut ws, 0, 0).await;
+    let block = vec![42; 128 * 1024];
+    for _ in 0..96 {
+        terminal.emit(&block);
+    }
+    assert!(receive(&mut ws).await.is_binary());
+    let start = Instant::now();
+    ws.send(Message::Ping(vec![7, 8].into())).await.unwrap();
+    send(&mut ws, "prefs.ui_surface_get", json!({})).await;
+    let (mut pong, mut prefs, mut count) = (false, false, 1);
+    while !pong || !prefs {
+        match receive(&mut ws).await {
+            Message::Pong(bytes) => {
+                assert_eq!(&bytes[..], &[7, 8]);
+                pong = true;
+            }
+            Message::Text(text) => {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["id"], "req");
+                assert_eq!(value["result"]["default_worker_surface"], "chat");
+                prefs = true;
+            }
+            Message::Binary(_) => count += 1,
+            _ => panic!("unexpected frame"),
+        }
+    }
+    let elapsed = start.elapsed();
+    eprintln!("PTY controls after {count} of 96 frames in {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(500));
+    assert!(count < 96);
+    for index in count + 1..=96 {
+        let frame = receive(&mut ws).await.into_data();
+        assert_eq!(&frame[5..13], &(index as u64 * 128 * 1024).to_be_bytes());
+    }
+    assert_eq!(
+        call(&mut ws, "pty.detach", target(&server)).await["result"],
+        Value::Null
+    );
+}
