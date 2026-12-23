@@ -250,6 +250,12 @@ importers:
         specifier: ^4.0.0
         version: 4.1.12(jsdom@27.4.0)(vite@8.4.5(jiti@2.7.0))
 
+  packages/ui-terminal:
+    dependencies:
+      '@hitch/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
   packages/web:
     dependencies:
       '@hitch/desktop':

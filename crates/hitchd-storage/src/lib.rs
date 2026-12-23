@@ -2,10 +2,12 @@
 //! Calls are synchronous. Use a blocking thread when calling from async tasks.
 //! Only committed, redacted events are returned for broadcast and replay.
 
+mod pty;
 mod redaction;
 mod threads;
 
 pub use hitchd_protocol::ThreadId;
+pub use pty::{PtySessionRecord, PtySessionStatus, PtySessionType};
 pub use redaction::{SecretRedactor, StreamingRedactor};
 
 use fs4::fs_std::FileExt;
@@ -30,6 +32,12 @@ pub enum StorageError {
     WalUnavailable,
     #[error("thread does not exist")]
     ThreadNotFound,
+    #[error("PTY session does not exist")]
+    PtySessionNotFound,
+    #[error("invalid PTY session metadata")]
+    InvalidPtySession,
+    #[error("terminal line height must be finite")]
+    InvalidLineHeight,
     #[error("a new thread must start at sequence zero")]
     InvalidInitialSequence,
     #[error("event identifier contains a secret")]
@@ -56,8 +64,7 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Hold state.sqlite.lock for the connection lifetime. Version zero is
-    /// initialized atomically, and unsupported versions fail before any DDL.
+    /// Hold state.sqlite.lock for the connection lifetime and migrate atomically.
     pub fn open(data_dir: impl AsRef<Path>, redactor: SecretRedactor) -> Result<Self> {
         let dir = data_dir.as_ref();
         fs::create_dir_all(dir)?;
@@ -93,12 +100,18 @@ impl Storage {
         }
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match tx.query_row("PRAGMA user_version", [], |row| row.get(0))? {
-            0 => {
-                tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
-                tx.execute_batch("PRAGMA user_version = 1;")?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        match version {
+            0 | 1 => {
+                if version == 0 {
+                    tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
+                }
+                tx.execute_batch(include_str!(
+                    "../migrations/0002_ext_pty_and_surface_mode.sql"
+                ))?;
+                tx.execute_batch("PRAGMA user_version = 2;")?;
             }
-            1 => {}
+            2 => {}
             version => return Err(StorageError::UnsupportedVersion(version)),
         }
         tx.commit()?;
@@ -164,6 +177,14 @@ fn adapter_slot(adapter: &AdapterKind) -> Result<String> {
             .as_str()
             .unwrap()
             .to_owned()),
+    }
+}
+
+fn parse_adapter_slot(slot: String) -> Result<AdapterKind> {
+    if slot.starts_with('{') {
+        Ok(serde_json::from_str(&slot)?)
+    } else {
+        Ok(serde_json::from_value(serde_json::json!({ "slot": slot }))?)
     }
 }
 

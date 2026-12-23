@@ -6,6 +6,7 @@ import { App } from "../src/App";
 const codex: NodeAgentSlotConfig = {
   adapter: { slot: "codex" }, label: "Codex", enabled: true, binary_path: null,
   default_model: null, default_effort: null, default_provider: null, args: [], extra_env: {},
+  opens_as: "follow_default", tui_command: null, tui_extra_args: [],
 };
 const settings: NodeSettingsSnapshot = {
   node_id: "local", display_name: "Local", os_arch: "test", daemon_version: "2", config_revision: 7,

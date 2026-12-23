@@ -12,12 +12,14 @@
 | [hitchd-protocol](../../../crates/hitchd-protocol/src/lib.rs) | 领域模型、JSON-RPC 方法、TS 导出 | [导出验证](../../rules/test-standards.md) |
 | [hitchd-storage](../../../crates/hitchd-storage/src/lib.rs) | WAL、单实例锁、事件流与脱敏 | [状态归属](../invariants.md) |
 | [hitchd-acp](../../../crates/hitchd-acp/src/lib.rs) | 进程树、引擎开关、探针、Pi 与 ACP | [单机设置](../../examples/node.local.example.toml) |
+| [hitchd-pty](../../../crates/hitchd-pty/src/lib.rs) | 人工交互 Shell 与 TUI 会话骨架 | [双轨隔离](../invariants.md) |
 | [hitchd-workspace](../../../crates/hitchd-workspace/src/lib.rs) | 挂载、租约、快照与 Diff | [工作区契约](../../../crates/hitchd-protocol/src/workspace.rs) |
 | [hitchd-mesh](../../../crates/hitchd-mesh/src/lib.rs) | 互信、SSH 自举、路由与增量同步 | [主机契约](../../../crates/hitchd-protocol/src/node.rs) |
 | [hitchd-orchestrator](../../../crates/hitchd-orchestrator/src/lib.rs) | Worker 调度、Bot、配额和门禁 | [看板契约](../../../crates/hitchd-protocol/src/board.rs) |
 | [hitchd-bin](../../../crates/hitchd-bin/src/main.rs) | CLI、服务入口和升级 | [架构](../../../ARCHITECTURE.md) |
 | [@hitch/protocol](../../../packages/protocol/src/index.ts) | 生成类型与客户端接口 | [RPC 方法表](../../../crates/hitchd-protocol/src/rpc.rs) |
 | [@hitch/ui-core](../../../packages/ui-core/src/index.ts) | 共享状态投影与交互 | [依赖边界](../invariants.md) |
+| [@hitch/ui-terminal](../../../packages/ui-terminal/src/index.ts) | 终端交互与渲染骨架 | [终端契约](../../../crates/hitchd-protocol/src/pty_and_surface.rs) |
 | [@hitch/web](../../../packages/web/src/index.ts) | 浏览器与移动 PWA | [依赖边界](../invariants.md) |
 | [@hitch/desktop](../../../packages/desktop/src/index.ts) | 桌面交互与原生通知 | [依赖边界](../invariants.md) |
 

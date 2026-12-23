@@ -1,7 +1,8 @@
 use super::*;
 use hitchd_protocol::{
-    AdapterKind, BotId, IssueId, ItemId, NodeId, ProjectId, ThreadEventKind, ThreadKind,
-    ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
+    AdapterKind, BotId, IssueId, ItemId, MountId, NodeId, ProjectId, PtySessionId, ThreadEventKind,
+    ThreadKind, ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId, UiSurfacePreferences,
+    WorkerSurfaceMode,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -54,7 +55,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 1),
+        ("user_version", 2),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -77,13 +78,197 @@ fn migration_and_thread_roundtrip() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        16
+        18
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=2").unwrap();
+    conn.execute_batch("PRAGMA user_version=3").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(2))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(3))));
+}
+
+#[test]
+fn v1_migration_preserves_tables_and_data_across_reopen() {
+    let dir = tempdir().unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+        .unwrap();
+    db.execute_batch(
+        "PRAGMA user_version = 1;
+        INSERT INTO projects (project_id, name, board_cfg_json, last_hlc_key)
+        VALUES ('p', 'legacy', '{}', 'clock-1')",
+    )
+    .unwrap();
+    let old_tables = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(old_tables.len(), 16);
+    drop(db);
+
+    for _ in 0..2 {
+        let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        let db = storage.db().unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        for sql in &old_tables {
+            assert!(
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE sql = ?1)",
+                    [sql],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap()
+            );
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT name FROM projects WHERE project_id = 'p'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "legacy"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name IN
+            ('pty_sessions','idx_pty_project','workbench_preferences')",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
+    }
+}
+
+#[test]
+fn workbench_preferences_upsert_survives_reopen() {
+    let dir = tempdir().unwrap();
+    let open = || Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let storage = open();
+    let mut prefs = storage.get_workbench_preferences().unwrap();
+    assert_eq!(prefs, UiSurfacePreferences::default());
+    assert_eq!(prefs.default_worker_surface, WorkerSurfaceMode::Chat);
+    storage.put_workbench_preferences(&prefs, "a", 1).unwrap();
+    prefs.default_worker_surface = WorkerSurfaceMode::Terminal;
+    prefs.auto_open_project_shell = true;
+    prefs.terminal_font_size = 17;
+    storage.put_workbench_preferences(&prefs, "b", 2).unwrap();
+    let invalid = UiSurfacePreferences {
+        terminal_line_height: f32::NAN,
+        ..prefs.clone()
+    };
+    assert!(matches!(
+        storage.put_workbench_preferences(&invalid, "c", 3),
+        Err(StorageError::InvalidLineHeight)
+    ));
+    drop(storage);
+    let reopened = open();
+    assert_eq!(reopened.get_workbench_preferences().unwrap(), prefs);
+    assert_eq!(reopened.db().unwrap().query_row(
+        "SELECT last_hlc_key, updated_at_ms FROM workbench_preferences WHERE pref_key='ui_surface_defaults'",
+        [], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?))).unwrap(), ("b".into(), 2));
+}
+
+#[test]
+fn pty_metadata_round_trips_filters_exits_and_deletes() {
+    let dir = tempdir().unwrap();
+    let redactor = SecretRedactor::default();
+    redactor.register_secret("fixture-token");
+    let storage = Storage::open(dir.path(), redactor).unwrap();
+    let mut shell = PtySessionRecord {
+        pty_id: PtySessionId("s".into()),
+        origin_node_id: NodeId("n".into()),
+        session_kind: PtySessionType::PlainShell,
+        project_id: None,
+        mount_id: None,
+        issue_id: None,
+        title: "Shell".into(),
+        cwd: "/work".into(),
+        command_line: "sh".into(),
+        cols: 120,
+        rows: 32,
+        status: PtySessionStatus::Running,
+        transcript_path: None,
+        created_at_ms: 10,
+    };
+    let mut worker = PtySessionRecord {
+        pty_id: PtySessionId("w".into()),
+        session_kind: PtySessionType::AgentTuiWorker(AdapterKind::Codex),
+        project_id: Some(ProjectId("p".into())),
+        mount_id: Some(MountId("m".into())),
+        issue_id: Some(IssueId("i".into())),
+        title: "Worker".into(),
+        command_line: "codex".into(),
+        created_at_ms: 11,
+        ..shell.clone()
+    };
+    assert_eq!(storage.get_pty_session(&shell.pty_id).unwrap(), None);
+    storage.upsert_pty_session(&shell).unwrap();
+    storage.upsert_pty_session(&worker).unwrap();
+    worker.cols = 80;
+    storage.upsert_pty_session(&worker).unwrap();
+    assert_eq!(
+        storage.list_pty_sessions(None, false).unwrap(),
+        [worker.clone(), shell.clone()]
+    );
+    storage
+        .mark_pty_session_exited(&worker.pty_id, Some(7), 20)
+        .unwrap();
+    worker.status = PtySessionStatus::Exited {
+        exit_code: Some(7),
+        ended_at_ms: 20,
+    };
+    let project = worker.project_id.as_ref();
+    assert_eq!(
+        storage.list_pty_sessions(project, false).unwrap(),
+        [worker.clone()]
+    );
+    assert!(storage.list_pty_sessions(project, true).unwrap().is_empty());
+    assert_eq!(
+        storage.list_pty_sessions(None, true).unwrap(),
+        [shell.clone()]
+    );
+    storage
+        .mark_pty_session_exited(&shell.pty_id, None, 21)
+        .unwrap();
+    shell.status = PtySessionStatus::Exited {
+        exit_code: None,
+        ended_at_ms: 21,
+    };
+    assert_eq!(
+        storage.get_pty_session(&shell.pty_id).unwrap(),
+        Some(shell.clone())
+    );
+    shell.command_line = "sh fixture-token".into();
+    storage.upsert_pty_session(&shell).unwrap();
+    let saved = storage.get_pty_session(&shell.pty_id).unwrap().unwrap();
+    assert!(!saved.command_line.contains("fixture-token"));
+    assert_eq!(saved.status, shell.status);
+    storage.delete_pty_session(&shell.pty_id).unwrap();
+    assert_eq!(storage.get_pty_session(&shell.pty_id).unwrap(), None);
+    assert!(matches!(
+        storage.mark_pty_session_exited(&shell.pty_id, None, 22),
+        Err(StorageError::PtySessionNotFound)
+    ));
+    assert_eq!(storage.list_pty_sessions(None, false).unwrap(), [worker]);
+    assert_eq!(
+        storage
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM thread_events", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]

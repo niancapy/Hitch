@@ -11,25 +11,43 @@ daily_api_cap_usd = 15.0
 enable_os_sandbox = false
 auto_allow_command_prefixes = ["cargo check", "cargo test", "pnpm -r typecheck", "pnpm verify", "git status", "git diff"]
 
-# Empty binary_path selects automatic discovery.
+[terminal_and_surface]
+# An empty command selects the platform shell.
+default_shell = ""
+default_shell_args = []
+scrollback_ring_bytes = 2097152
+exited_retention_secs = 3600
+
+# Empty binary_path selects automatic discovery. TUI settings are independent of ACP.
 [agents.codex]
 enabled = true
+opens_as = "follow_default"
+tui_command = "codex"
+tui_extra_args = []
 binary_path = ""
 default_model = ""
 default_effort = "high"
 
 [agents.antigravity]
 enabled = true
+opens_as = "follow_default"
+tui_command = "agy"
+tui_extra_args = []
 binary_path = "agy"
 default_model = "gemini-4-neon"
 
 [agents.claude]
 enabled = true
+opens_as = "follow_default"
+tui_command = "claude"
+tui_extra_args = []
 binary_path = ""
 
 # Managed under ~/.hitch/runtimes/pi/agent-dir.
 [agents.builtin_pi]
 enabled = true
+opens_as = "chat"
+tui_extra_args = []
 default_provider = "anthropic"
 default_model = "claude-sonnet-4-5"
 default_effort = "medium"
@@ -37,6 +55,9 @@ default_effort = "medium"
 # Inherits the existing ~/.pi/agent environment.
 [agents.system_pi]
 enabled = true
+opens_as = "terminal"
+tui_command = "pi"
+tui_extra_args = []
 binary_path = "pi"
 default_model = ""
 

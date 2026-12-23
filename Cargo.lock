@@ -557,6 +557,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hitchd-pty"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "hitchd-protocol",
+]
+
+[[package]]
 name = "hitchd-storage"
 version = "2.0.0-alpha.1"
 dependencies = [

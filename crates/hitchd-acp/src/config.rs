@@ -1,6 +1,6 @@
 //! Device-local settings. Only a missing file permits initialization.
 use hitchd_protocol::{
-    AdapterKind, DEFAULT_PORT, HOME_ENV, NodeAgentSlotConfig, NodeAgentSlotPatch,
+    AdapterKind, AgentOpensAs, DEFAULT_PORT, HOME_ENV, NodeAgentSlotConfig, NodeAgentSlotPatch,
     NodeSettingsPatchParams,
 };
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,28 @@ pub struct NodeLocalConfig {
     pub budget_and_safety: BudgetAndSafety,
     pub agents: Agents,
     pub ssh_preferences: SshPreferences,
+    #[serde(default)]
+    pub terminal_and_surface: TerminalAndSurfaceConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalAndSurfaceConfig {
+    pub default_shell: String,
+    pub default_shell_args: Vec<String>,
+    pub scrollback_ring_bytes: usize,
+    pub exited_retention_secs: u64,
+}
+
+impl Default for TerminalAndSurfaceConfig {
+    fn default() -> Self {
+        Self {
+            default_shell: String::new(),
+            default_shell_args: Vec::new(),
+            scrollback_ring_bytes: 2_097_152,
+            exited_retention_secs: 3600,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,6 +144,9 @@ pub struct AgentSlotConfig {
     pub default_effort: Option<String>,
     pub args: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
+    pub opens_as: AgentOpensAs,
+    pub tui_command: Option<String>,
+    pub tui_extra_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -138,6 +163,12 @@ pub struct CustomAcpSlotConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub opens_as: AgentOpensAs,
+    #[serde(default)]
+    pub tui_command: Option<String>,
+    #[serde(default)]
+    pub tui_extra_args: Vec<String>,
 }
 
 impl NodeLocalConfig {
@@ -171,6 +202,7 @@ impl NodeLocalConfig {
                     },
                     agents: Agents::default(),
                     ssh_preferences: SshPreferences::default(),
+                    terminal_and_surface: TerminalAndSurfaceConfig::default(),
                 };
                 if persist_default {
                     config.save_atomic(home)?;
@@ -272,6 +304,9 @@ impl Agents {
             default_effort: slot.default_effort.clone(),
             args: slot.args.clone(),
             extra_env: slot.extra_env.clone(),
+            opens_as: slot.opens_as,
+            tui_command: slot.tui_command.clone(),
+            tui_extra_args: slot.tui_extra_args.clone(),
         });
         standard.chain(self.custom_acp.iter().map(|slot| NodeAgentSlotConfig {
             adapter: AdapterKind::CustomAcp {
@@ -285,11 +320,14 @@ impl Agents {
             default_effort: slot.default_effort.clone(),
             args: slot.args.clone(),
             extra_env: slot.extra_env.clone(),
+            opens_as: slot.opens_as,
+            tui_command: slot.tui_command.clone(),
+            tui_extra_args: slot.tui_extra_args.clone(),
         }))
     }
 
     fn update(&mut self, patch: NodeAgentSlotPatch) -> Result<(), ConfigError> {
-        // Environment secrets and launch arguments are local, never written back from a snapshot.
+        // ACP arguments and environment secrets stay local.
         fn apply(target: &mut Option<String>, value: Option<Option<String>>) {
             if let Some(value) = value {
                 *target = value.filter(|s| !s.trim().is_empty());
@@ -316,6 +354,13 @@ impl Agents {
                 apply(&mut custom.default_provider, patch.default_provider);
                 apply(&mut custom.default_model, patch.default_model);
                 apply(&mut custom.default_effort, patch.default_effort);
+                apply(&mut custom.tui_command, patch.tui_command);
+                if let Some(mode) = patch.opens_as {
+                    custom.opens_as = mode;
+                }
+                if let Some(args) = patch.tui_extra_args {
+                    custom.tui_extra_args = args;
+                }
                 return Ok(());
             }
         };
@@ -326,6 +371,13 @@ impl Agents {
         apply(&mut slot.default_provider, patch.default_provider);
         apply(&mut slot.default_model, patch.default_model);
         apply(&mut slot.default_effort, patch.default_effort);
+        apply(&mut slot.tui_command, patch.tui_command);
+        if let Some(mode) = patch.opens_as {
+            slot.opens_as = mode;
+        }
+        if let Some(args) = patch.tui_extra_args {
+            slot.tui_extra_args = args;
+        }
         Ok(())
     }
 }

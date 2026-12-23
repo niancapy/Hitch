@@ -26,7 +26,11 @@ Hitch 是跨设备 Agent 工作台。Rust 守护进程 `hitchd` 管理本机执�
 ## 六条架构红线
 
 1. TypeScript 仅投影状态与采集交互，严禁启动子进程、操作 Git、SSH、SQLite、解析 SSH 配置或实现业务状态机。Rust 严禁直连 LLM HTTP 网关，推理统一走 `hitchd-acp::AcpEndpoint`，两种 Pi 使用 `pi --mode rpc`。
-2. 全链路 JSON-RPC 2.0 / JSONL，零 PTY，禁止 `portable-pty`、`node-pty` 和 `xterm.js`。
+2. **双轨物理隔离：控制自治面零 PTY vs 交互终端面独立收敛**：
+   - **控制与自治轨道（`crates/hitchd-acp`、`crates/hitchd-orchestrator`）严禁引入任何 PTY 依赖**：所有 Chat 模式会话、主控常驻 Bot、看板自动派单（`worker_spawn`）、结构化权限审批与上下文防火墙必须 100% 保持纯 JSON-RPC 2.0 / JSONL 通信，严禁通过伪终端屏幕抓取（Screen Scraping）解析模型输出。
+   - **交互终端与 TUI 轨道（严格限定在 `crates/hitchd-pty` 与 `packages/ui-terminal`）**：人类打开的工程/远程机器原生 Shell 终端，以及用户显式选择以「终端形式（Terminal / TUI 模式）」打开的交互式 Worker，统一且仅允许在 `crates/hitchd-pty`（后端）与 `packages/ui-terminal`（前端 `@xterm/xterm`）内实现。
+   - **存储与通道隔离**：PTY 原始字节流仅驻留 `hitchd-pty` 的内存有界环形缓冲区（`PtyRingBuffer`）并通过二进制流帧传输，严禁将高频 ANSI 终端流逐帧写入 SQLite `thread_events` 表。
+   - **Windows ConPTY 零黑框铁律**：`hitchd-pty` 在 Windows 下创建伪终端必须保持无可见控制台窗口、绑定独立 `JobObject (KILL_ON_JOB_CLOSE)`，并在 `spawn_blocking` 中按序释放 `PseudoConsole` 句柄以防死锁。
 3. 每台设备枚举与实例化引擎前执行 `NodeAgentRegistry::ensure_enabled`，禁用槽位禁止进入 `worker_catalog`。`BuiltinPi` 固定使用 `HITCH_HOME/runtimes/pi/agent-dir`。`SystemPi` 继承本机环境，用 `--no-session` 和 `PI_CODING_AGENT_DIR` 指向 `HITCH_HOME/runtimes/pi/system-mirror/` 下的会话副本，退出清理，严禁写 `~/.pi/agent`。两者仅通过 `--extension hitchd-guard.ts` 注入权限钩子。
 4. 本地与远程 `node.local.toml` 更新均由目标节点核对 `expected_revision`，递增版本，同目录临时文件 `fsync + rename` 后热更新注册表。活跃 Worker 继续运行。
 5. 所有子进程含 Git、SSH、ACP 统一走 `ManagedChild`。Unix 独立进程组并用 `killpg` 回收。Windows 使用 `CREATE_NO_WINDOW (0x0800_0000)` 与 `JobObject`，仅显式标记的真机 GUI 调试可显示窗口。

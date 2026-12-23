@@ -79,6 +79,8 @@ pub struct JsonRpcNotification {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "method", content = "params")]
 pub enum RpcEvent {
+    #[serde(rename = "event.pty_exited")]
+    PtyExited(PtyExitedNotification),
     #[serde(rename = "event.thread_event")]
     ThreadEvent(ThreadEventNotification),
     #[serde(rename = "event.inbox_updated")]
@@ -124,6 +126,14 @@ macro_rules! methods {
 }
 
 methods! {
+    PtySpawn: "pty.spawn" (PtySpawnRequest) -> PtySessionSummary,
+    PtyList: "pty.list" (PtyListParams) -> Vec<PtySessionSummary>,
+    PtyAttach: "pty.attach" (PtyAttachParams) -> PtyAttachResult,
+    PtyDetach: "pty.detach" (PtyDetachParams) -> (),
+    PtyResize: "pty.resize" (PtyResizeParams) -> PtyResizeResult,
+    PtyKill: "pty.kill" (PtyKillParams) -> PtyKillResult,
+    PrefsUiSurfaceGet: "prefs.ui_surface_get" (EmptyParams) -> UiSurfacePreferences,
+    PrefsUiSurfacePut: "prefs.ui_surface_put" (UiSurfacePrefsPutParams) -> UiSurfacePreferences,
     NodeSettingsGet: "node.settings_get" (NodeTarget) -> NodeSettingsSnapshot,
     NodeSettingsPatch: "node.settings_patch" (NodeSettingsPatchParams) -> NodeSettingsSnapshot,
     NodeAgentsProbe: "node.agents_probe" (NodeTarget) -> Vec<NodeAgentProbeStatus>,

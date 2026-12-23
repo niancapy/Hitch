@@ -2,8 +2,9 @@
 import type { InboxUpdatedNotification } from "./InboxUpdatedNotification";
 import type { JsonRpcVersion } from "./JsonRpcVersion";
 import type { PermissionRequest } from "./PermissionRequest";
+import type { PtyExitedNotification } from "./PtyExitedNotification";
 import type { SshBootstrapProgressEvent } from "./SshBootstrapProgressEvent";
 import type { ThreadEvent } from "./ThreadEvent";
 import type { ThreadEventNotification } from "./ThreadEventNotification";
 
-export type JsonRpcNotification = { jsonrpc: JsonRpcVersion, } & ({ "method": "event.thread_event", "params": ThreadEventNotification } | { "method": "event.inbox_updated", "params": InboxUpdatedNotification } | { "method": "event.thread", "params": ThreadEvent } | { "method": "event.ssh_bootstrap_progress", "params": SshBootstrapProgressEvent } | { "method": "event.permission_requested", "params": PermissionRequest });
+export type JsonRpcNotification = { jsonrpc: JsonRpcVersion, } & ({ "method": "event.pty_exited", "params": PtyExitedNotification } | { "method": "event.thread_event", "params": ThreadEventNotification } | { "method": "event.inbox_updated", "params": InboxUpdatedNotification } | { "method": "event.thread", "params": ThreadEvent } | { "method": "event.ssh_bootstrap_progress", "params": SshBootstrapProgressEvent } | { "method": "event.permission_requested", "params": PermissionRequest });

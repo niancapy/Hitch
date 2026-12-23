@@ -5,7 +5,7 @@ use hitchd_acp::{
     registry::{NodeAgentRegistry, RegistryError},
 };
 use hitchd_protocol::{
-    AdapterKind, AgentAuthState, NodeId, NodeSettingsPatch, NodeSettingsPatchParams,
+    AdapterKind, AgentAuthState, AgentOpensAs, NodeId, NodeSettingsPatch, NodeSettingsPatchParams,
     QuotaHealthState,
 };
 use std::{
@@ -29,6 +29,86 @@ fn request(revision: u64, patch: NodeSettingsPatch) -> NodeSettingsPatchParams {
         target_node_id: NodeId("node-linux-devbox".into()),
         expected_revision: revision,
         patch,
+    }
+}
+
+#[test]
+fn v2_config_defaults_to_chat_and_keeps_acp_arguments_local() {
+    let legacy = r#"
+        config_revision = 7
+        node_id = "node-linux-devbox"
+        display_name = "Dev"
+        listen_addr = "127.0.0.1:9400"
+        worktree_root = "worktrees"
+        [budget_and_safety]
+        daily_api_cap_usd = 15.0
+        enable_os_sandbox = false
+        auto_allow_command_prefixes = []
+        [agents.codex]
+        enabled = true
+        args = ["--acp"]
+        [[agents.custom_acp]]
+        slot_id = "local"
+        label = "Local"
+        command = "local-tool"
+        enabled = true
+        [ssh_preferences]
+        auto_scan_ssh_config = true
+        use_control_master_mux = true
+        auto_install_remote_service = true
+    "#;
+    let temp = tempdir().unwrap();
+    let home = HitchHomePaths::new(temp.path());
+    fs::write(home.node_local_toml(), legacy).unwrap();
+    let registry = NodeAgentRegistry::load(home.clone()).unwrap();
+    let config = registry.config();
+    let terminal = &config.terminal_and_surface;
+    assert_eq!(terminal.default_shell, "");
+    assert!(terminal.default_shell_args.is_empty());
+    assert_eq!(terminal.scrollback_ring_bytes, 2_097_152);
+    assert_eq!(terminal.exited_retention_secs, 3600);
+    let slots = registry.all_slot_configs();
+    assert_eq!(slots.len(), 6);
+    for slot in slots {
+        assert_eq!(slot.opens_as, AgentOpensAs::FollowDefault);
+        assert_eq!(slot.tui_command, None);
+        assert!(slot.tui_extra_args.is_empty());
+    }
+    use serde_json::json;
+    for (revision, changes, command) in [
+        (
+            7,
+            json!({"opens_as":"terminal","tui_command":"demo","tui_extra_args":["-v"]}),
+            Some("demo"),
+        ),
+        (8, json!({}), Some("demo")),
+        (9, json!({"tui_command":null,"tui_extra_args":[]}), None),
+    ] {
+        let mut updates = Vec::new();
+        for adapter in [
+            json!({"slot":"codex"}),
+            json!({"slot":"custom_acp","slot_id":"local"}),
+        ] {
+            let mut update = changes.clone();
+            update["adapter"] = adapter;
+            updates.push(update);
+        }
+        let patch = serde_json::from_value(json!({"agent_configs":updates})).unwrap();
+        registry.patch_settings(request(revision, patch)).unwrap();
+        let saved = NodeLocalConfig::load_or_default(&home).unwrap();
+        assert_eq!(*registry.config(), saved);
+        assert_eq!(saved.agents.codex.args, ["--acp"]);
+        let slots = registry.enabled_adapters();
+        assert_eq!(slots.len(), 2);
+        for slot in slots {
+            assert_eq!(slot.opens_as, AgentOpensAs::Terminal);
+            assert_eq!(slot.tui_command.as_deref(), command);
+            if revision == 9 {
+                assert!(slot.tui_extra_args.is_empty());
+            } else {
+                assert_eq!(slot.tui_extra_args, ["-v"]);
+            }
+        }
     }
 }
 

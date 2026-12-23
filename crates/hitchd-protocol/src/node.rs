@@ -1,4 +1,4 @@
-use crate::NodeId;
+use crate::{AgentOpensAs, NodeId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use ts_rs::TS;
@@ -27,6 +27,12 @@ pub struct NodeAgentSlotConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub opens_as: AgentOpensAs,
+    #[serde(default)]
+    pub tui_command: Option<String>,
+    #[serde(default)]
+    pub tui_extra_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -121,6 +127,15 @@ pub struct NodeAgentSlotPatch {
     #[serde(default, with = "slot_field", skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "string | null")]
     pub default_effort: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub opens_as: Option<AgentOpensAs>,
+    #[serde(default, with = "slot_field", skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string | null")]
+    pub tui_command: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tui_extra_args: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, TS)]

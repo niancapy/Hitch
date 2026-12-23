@@ -212,6 +212,9 @@ fn fixture(
             default_effort: None,
             args: slot.args,
             extra_env: slot.extra_env,
+            opens_as: slot.opens_as,
+            tui_command: slot.tui_command,
+            tui_extra_args: slot.tui_extra_args,
         }),
         _ => unreachable!(),
     }

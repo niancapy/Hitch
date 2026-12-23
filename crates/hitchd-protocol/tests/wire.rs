@@ -134,10 +134,101 @@ fn settings_patch_preserves_target_revision_and_omitted_fields() {
 fn slot_patch_round_trips_null_and_omission_separately() {
     let wire = json!({"agent_configs":[
         {"adapter":{"slot":"codex"},"enabled":true},
-        {"adapter":{"slot":"claude"},"default_model":null,"default_effort":"high","binary_path":null}
+        {"adapter":{"slot":"claude"},"default_model":null,"default_effort":"high","binary_path":null,"tui_command":null},
+        {"adapter":{"slot":"system_pi"},"opens_as":"terminal","tui_command":"pi","tui_extra_args":[]}
     ]});
     let patch: NodeSettingsPatch = from_value(wire.clone()).unwrap();
     assert_eq!(to_value(patch).unwrap(), wire);
+}
+
+#[test]
+fn old_wire_slots_inherit_the_workbench_default() {
+    let slot: NodeAgentSlotConfig = from_value(json!({
+        "adapter":{"slot":"codex"}, "label":"Codex", "enabled":true,
+        "binary_path":null, "default_provider":null, "default_model":null,
+        "default_effort":null, "args":["--acp"], "extra_env":{}
+    }))
+    .unwrap();
+    assert_eq!(slot.opens_as, AgentOpensAs::FollowDefault);
+    assert_eq!(slot.tui_command, None);
+    assert!(slot.tui_extra_args.is_empty());
+}
+
+#[test]
+fn launch_choice_overrides_slot_then_global_for_all_combinations() {
+    use WorkerSurfaceMode::{Chat, Terminal};
+    for (slot, global, expected) in [
+        (AgentOpensAs::FollowDefault, Chat, Chat),
+        (AgentOpensAs::FollowDefault, Terminal, Terminal),
+        (AgentOpensAs::Chat, Chat, Chat),
+        (AgentOpensAs::Chat, Terminal, Chat),
+        (AgentOpensAs::Terminal, Chat, Terminal),
+        (AgentOpensAs::Terminal, Terminal, Terminal),
+    ] {
+        assert_eq!(slot.resolve(None, global), expected);
+        assert_eq!(slot.resolve(Some(Chat), global), Chat);
+        assert_eq!(slot.resolve(Some(Terminal), global), Terminal);
+    }
+}
+
+#[test]
+fn pty_control_and_exit_round_trip() {
+    for wire in [
+        json!({"method":"pty.spawn","params":{
+            "target_node_id":"n","session_kind":{"kind":"agent_tui_worker","adapter":{"slot":"codex"},
+            "model":null,"effort":"high","extra_args":[]},
+            "title":null,"project_id":"p","mount_id":"m","issue_id":null,"cwd":null,
+            "create_new_worktree":true,"initial_cols":120,"initial_rows":32}}),
+        json!({"method":"pty.list","params":{"target_node_id":"n"}}),
+        json!({"method":"pty.attach","params":{"target_node_id":"n","pty_id":"t","last_byte_offset":0}}),
+        json!({"method":"pty.detach","params":{"target_node_id":"n","pty_id":"t"}}),
+        json!({"method":"pty.resize","params":{"target_node_id":"n","pty_id":"t","cols":80,"rows":25}}),
+        json!({"method":"pty.kill","params":{"target_node_id":"n","pty_id":"t"}}),
+        json!({"method":"prefs.ui_surface_get","params":{}}),
+        json!({"method":"prefs.ui_surface_put","params":{"prefs":UiSurfacePreferences::default()}}),
+    ] {
+        assert_eq!(
+            to_value(from_value::<RpcCall>(wire.clone()).unwrap()).unwrap(),
+            wire
+        );
+    }
+    let wire = json!({"jsonrpc":"2.0","method":"event.pty_exited",
+        "params":{"origin_node_id":"n","pty_id":"t","exit_code":null}});
+    assert_eq!(
+        to_value(from_value::<JsonRpcNotification>(wire.clone()).unwrap()).unwrap(),
+        wire
+    );
+}
+
+#[test]
+fn pty_offsets_check_both_wire_directions() {
+    let max = 9_007_199_254_740_991_u64;
+    let mut request = json!({"target_node_id":"n","pty_id":"t","last_byte_offset":max});
+    let mut response = json!({"pty_id":"t","snapshot_base64":"","current_byte_offset":max,
+        "cols":80,"rows":25,"running":true,"exit_code":null});
+    let mut summary = json!({"pty_id":"t","origin_node_id":"n","current_byte_offset":max,
+        "session_kind":{"kind":"plain_shell","shell_override":null},"title":"shell",
+        "project_id":null,"mount_id":null,"cwd":"/work","cols":80,"rows":25,"running":true,"exit_code":null});
+    let mut attach: PtyAttachParams = from_value(request.clone()).unwrap();
+    let mut result: PtyAttachResult = from_value(response.clone()).unwrap();
+    let mut session: PtySessionSummary = from_value(summary.clone()).unwrap();
+    assert_eq!(to_value(&attach).unwrap(), request);
+    assert_eq!(to_value(&result).unwrap(), response);
+    assert_eq!(to_value(&session).unwrap(), summary);
+    for overflow in [max + 1, u64::MAX] {
+        attach.last_byte_offset = overflow;
+        result.current_byte_offset = overflow;
+        session.current_byte_offset = overflow;
+        assert!(to_value(&attach).is_err());
+        assert!(to_value(&result).is_err());
+        assert!(to_value(&session).is_err());
+        request["last_byte_offset"] = json!(overflow);
+        response["current_byte_offset"] = json!(overflow);
+        summary["current_byte_offset"] = json!(overflow);
+        assert!(from_value::<PtyAttachParams>(request.clone()).is_err());
+        assert!(from_value::<PtyAttachResult>(response.clone()).is_err());
+        assert!(from_value::<PtySessionSummary>(summary.clone()).is_err());
+    }
 }
 
 #[test]

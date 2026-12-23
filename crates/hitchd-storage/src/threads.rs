@@ -1,11 +1,11 @@
-use crate::{Result, Storage, StorageError, adapter_slot};
+use crate::{Result, Storage, StorageError, adapter_slot, parse_adapter_slot};
 use hitchd_protocol::{
     BotId, IssueId, ItemId, NodeId, ProjectId, ThreadEvent, ThreadEventKind, ThreadId,
     ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
 };
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 
 const THREADS: &str = "SELECT thread_id, origin_node_id, trace_id, thread_kind, project_id,
@@ -21,12 +21,6 @@ fn label(value: impl Serialize) -> Result<String> {
 }
 
 fn thread_row(row: &Row<'_>) -> Result<ThreadSummary> {
-    let slot: String = row.get(7)?;
-    let adapter = if slot.starts_with('{') {
-        serde_json::from_str(&slot)?
-    } else {
-        serde_json::from_value(json!({ "slot": slot }))?
-    };
     Ok(ThreadSummary {
         thread_id: ThreadId(row.get(0)?),
         origin_node_id: NodeId(row.get(1)?),
@@ -35,7 +29,7 @@ fn thread_row(row: &Row<'_>) -> Result<ThreadSummary> {
         project_id: row.get::<_, Option<String>>(4)?.map(ProjectId),
         issue_id: row.get::<_, Option<String>>(5)?.map(IssueId),
         bot_id: row.get::<_, Option<String>>(6)?.map(BotId),
-        adapter,
+        adapter: parse_adapter_slot(row.get(7)?)?,
         workspace_path: row.get(8)?,
         last_seq: row.get(9)?,
         status: serde_json::from_value(Value::String(row.get(10)?))?,

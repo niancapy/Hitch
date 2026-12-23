@@ -9,6 +9,7 @@ members = [
     "crates/hitchd-workspace",
     "crates/hitchd-mesh",
     "crates/hitchd-orchestrator",
+    "crates/hitchd-pty",
 ]
 
 [workspace.package]
