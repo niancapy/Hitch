@@ -13,7 +13,7 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{convert::Infallible, io, path::PathBuf, sync::Arc};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +38,7 @@ pub trait PiPermissionDecider: Send + Sync {
 }
 
 pub struct PermissionBroker {
+    pub(crate) active: watch::Sender<bool>,
     url: String,
     token: String,
     listener: Option<JoinHandle<io::Result<()>>>,
@@ -52,6 +53,7 @@ impl PermissionBroker {
         let url = format!("http://{}", socket.local_addr()?);
         let token = Uuid::new_v4().to_string();
         let bearer = format!("Bearer {token}");
+        let (active, turn) = watch::channel(false);
         let listener = tokio::spawn(async move {
             let mut connections = FuturesUnordered::new();
             loop {
@@ -59,7 +61,7 @@ impl PermissionBroker {
                     accepted = socket.accept() => {
                         let (stream, _) = accepted?;
                         let service = service_fn(|request| async {
-                            let reply = handle(request, &bearer, &prefixes, decider.as_ref()).await;
+                            let reply = handle(request, &bearer, &prefixes, decider.as_ref(), turn.clone()).await;
                             Ok::<_, Infallible>(reply)
                         });
                         connections.push(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
@@ -73,6 +75,7 @@ impl PermissionBroker {
             }
         });
         Ok(Self {
+            active,
             url,
             token,
             listener: Some(listener),
@@ -113,7 +116,10 @@ async fn handle(
     bearer: &str,
     prefixes: &[String],
     decider: &dyn PiPermissionDecider,
+    mut turn: watch::Receiver<bool>,
 ) -> Response<Full<Bytes>> {
+    // A slow HTTP body or a pending approval must never carry over to the next turn.
+    let active = *turn.borrow_and_update();
     let error = |status| {
         Response::builder()
             .status(status)
@@ -138,17 +144,34 @@ async fn handle(
     let Ok(request) = serde_json::from_slice::<PiPermissionRequest>(&body.to_bytes()) else {
         return error(StatusCode::BAD_REQUEST);
     };
-    let decision = if request.tool_name == "bash"
+    let denied = PiPermissionDecision {
+        approved: false,
+        reason: Some("No active turn".into()),
+    };
+    let auto = active
+        && request.tool_name == "bash"
         && request.input["command"]
             .as_str()
-            .is_some_and(|command| allowed(command, prefixes))
-    {
+            .is_some_and(|command| allowed(command, prefixes));
+    let decision = if !active || turn.has_changed().unwrap_or(true) {
+        denied
+    } else if auto {
         PiPermissionDecision {
             approved: true,
             reason: None,
         }
     } else {
-        decider.decide(request).await
+        tokio::select! {
+            biased;
+            decision = decider.decide(request) => {
+                if decision.approved && turn.has_changed().unwrap_or(true) {
+                    denied
+                } else {
+                    decision
+                }
+            },
+            _ = turn.changed() => denied,
+        }
     };
     Response::builder()
         .header(CONTENT_TYPE, "application/json")
@@ -157,15 +180,31 @@ async fn handle(
 }
 
 fn allowed(command: &str, prefixes: &[String]) -> bool {
-    // Only plain arguments qualify. Expansions, redirections and control characters need review.
-    command
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b" -_./:=+@,".contains(&b))
-        && prefixes.iter().any(|prefix| {
-            let prefix = prefix.trim();
-            !prefix.is_empty()
-                && command
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-        })
+    // Opt in to simple flags only. Git accepts abbreviated long options and bundled shorts.
+    let safe = command.split(' ').all(|arg| {
+        if arg.starts_with('-') {
+            return matches!(
+                arg,
+                "-p" | "-r"
+                    | "--stat"
+                    | "--cached"
+                    | "--staged"
+                    | "--name-only"
+                    | "--short"
+                    | "--quiet"
+            );
+        }
+        !arg.starts_with('/')
+            && !arg.contains("..")
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+    });
+    safe && prefixes.iter().any(|prefix| {
+        let prefix = prefix.trim();
+        !prefix.is_empty()
+            && command
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
 }

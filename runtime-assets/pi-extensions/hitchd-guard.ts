@@ -13,8 +13,10 @@ function contains(root: string, candidate: string): boolean {
 }
 
 function inside(root: string, target: unknown): boolean {
-  // Pi expands home paths and strips a leading @ before resolving tool paths.
+  // Only literal local paths qualify. Pi can expand prefixes and decode file URLs.
   if (typeof target !== "string" || !target || /^[@~]/.test(target)) return false;
+  const drivePath = process.platform === "win32" && /^[a-z]:[\\/](?![\\/])/i.test(target);
+  if (!drivePath && /^[a-z][a-z0-9+.-]*:/i.test(target)) return false;
   let candidate = path.resolve(root, target);
   if (!contains(root, candidate)) return false;
   try {

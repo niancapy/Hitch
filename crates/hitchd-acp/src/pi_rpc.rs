@@ -1,5 +1,5 @@
 //! Pi shares one JSONL stream across a single active turn and concurrent control commands.
-//! Only responses have IDs. Keep routing turn events even if the prompt waiter is dropped.
+//! Route command replies by ID and answer extension dialogs even outside a prompt.
 use crate::{
     AdapterKind,
     config::HitchHomePaths,
@@ -21,7 +21,7 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::ChildStdout,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -157,6 +157,9 @@ impl PiRpcTransport {
                 .env("PI_CODING_AGENT_DIR", std::path::absolute(dir)?)
                 .args(&slot.args)
                 .args(extra_args);
+        } else {
+            // SystemPi inherits the user's skills, but Hitch owns session persistence.
+            spec = spec.arg("--no-session");
         }
         let mode = match mode {
             PermissionMode::ReadOnly => "read_only",
@@ -180,6 +183,7 @@ impl PiRpcTransport {
         let stdout = child.take_stdout().unwrap();
         let mut stderr = child.take_stderr().unwrap();
         let (commands, rx) = mpsc::channel(16);
+        let active = broker.active.clone();
         let driver = tokio::spawn(async move {
             let (out, mut frames) = mpsc::unbounded_channel::<Vec<u8>>();
             let write = async {
@@ -189,11 +193,13 @@ impl PiRpcTransport {
                 Ok(())
             };
             let mut sink = tokio::io::sink();
-            tokio::try_join!(
-                dispatch(stdout, rx, out),
+            let result = tokio::try_join!(
+                dispatch(stdout, rx, out, &active),
                 write,
                 tokio::io::copy(&mut stderr, &mut sink)
-            )?;
+            );
+            active.send_replace(false);
+            result?;
             Ok(())
         });
         Ok(Self {
@@ -264,12 +270,18 @@ impl PiRpcTransport {
         Ok(())
     }
 
+    pub(crate) fn approval_gate(&self) -> watch::Sender<bool> {
+        self.broker.active.clone()
+    }
+
     pub async fn abort(&self) -> Result<(), PiRpcError> {
+        self.broker.active.send_replace(false);
         self.request("abort", json!({}), None).await?;
         Ok(())
     }
 
     pub async fn shutdown(mut self) -> Result<(), PiRpcError> {
+        self.broker.active.send_replace(false);
         self.driver.abort();
         let (broker, process) = tokio::join!(self.broker.shutdown(), self.child.terminate());
         process?;
@@ -285,15 +297,24 @@ impl PiRpcTransport {
 
 impl Drop for PiRpcTransport {
     fn drop(&mut self) {
+        self.broker.active.send_replace(false);
         self.driver.abort();
         // ManagedChild owns the kill-on-drop job handle / Unix process group.
     }
+}
+
+fn send_frame(out: &mpsc::UnboundedSender<Vec<u8>>, message: &Value) -> io::Result<()> {
+    let mut frame = serde_json::to_vec(message)?;
+    frame.push(b'\n');
+    out.send(frame)
+        .map_err(|_| io::ErrorKind::BrokenPipe.into())
 }
 
 async fn dispatch(
     stdout: ChildStdout,
     mut commands: mpsc::Receiver<Command>,
     out: mpsc::UnboundedSender<Vec<u8>>,
+    approvals: &watch::Sender<bool>,
 ) -> io::Result<()> {
     let mut lines = BufReader::new(stdout).lines();
     let mut pending = HashMap::<String, (&str, Reply)>::new();
@@ -319,18 +340,35 @@ async fn dispatch(
                         settled: false,
                         wait_for_settled: false,
                     });
+                    approvals.send_replace(true);
+                } else if method == "abort" {
+                    approvals.send_replace(false);
                 }
                 params["type"] = method.into();
                 params["id"] = id.clone().into();
-                let mut frame = serde_json::to_vec(&params)?;
-                frame.push(b'\n');
                 pending.insert(id, (method, reply));
-                out.send(frame).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                send_frame(&out, &params)?;
                 continue;
             }
             line = lines.next_line() => line?.ok_or(io::ErrorKind::UnexpectedEof)?,
         };
         let mut event: Value = serde_json::from_str(&line)?;
+        if event["type"] == "extension_ui_request" {
+            if !event["id"].is_null()
+                && matches!(
+                    event["method"].as_str(),
+                    Some("confirm" | "select" | "input" | "editor")
+                )
+            {
+                send_frame(
+                    &out,
+                    &json!({
+                        "type": "extension_ui_response", "id": event["id"], "cancelled": true
+                    }),
+                )?;
+            }
+            continue;
+        }
         if event["type"] == "response" {
             let id = event["id"].as_str().ok_or(io::ErrorKind::InvalidData)?;
             let (method, reply) = pending.remove(id).ok_or(io::ErrorKind::InvalidData)?;
@@ -344,6 +382,7 @@ async fn dispatch(
             } else {
                 if method == "prompt" {
                     turn = None;
+                    approvals.send_replace(false);
                 }
                 let result = if success {
                     Ok(event["data"].take())
@@ -375,6 +414,7 @@ async fn dispatch(
                 && (!active.wait_for_settled || active.settled)
         }) {
             let finished = turn.take().unwrap();
+            approvals.send_replace(false);
             let _ = finished.reply.unwrap().send(Ok(finished.result.unwrap()));
         }
     }
