@@ -467,6 +467,75 @@ fn common_credentials_and_overlapping_literals() {
 }
 
 #[test]
+fn streaming_literals_mask_immediately_and_preserve_utf8() {
+    let redactor = SecretRedactor::default();
+    let mut stream = StreamingRedactor::default();
+    let live = redactor.clone();
+    live.register_secret("密钥🔐token");
+    for chunks in [
+        vec!["密钥", "🔐token"],
+        vec!["密", "钥🔐", "token"],
+        vec!["密", "钥", "🔐", "t", "o", "k", "e", "n"],
+    ] {
+        assert_eq!(stream.push("普通文本🚀", &redactor), "普通文本🚀");
+        let (last, rest) = chunks.split_last().unwrap();
+        for part in rest {
+            assert!(stream.push(part, &redactor).is_empty());
+        }
+        assert_eq!(stream.push(last, &redactor), "[REDACTED]");
+        assert_eq!(stream.push("完整。密钥", &redactor), "完整。");
+        assert_eq!(stream.push("不是密钥！ghp", &redactor), "密钥不是密钥！");
+        assert_eq!(stream.flush(&redactor), "ghp");
+        assert!(stream.flush(&redactor).is_empty());
+    }
+}
+
+#[test]
+fn streaming_overlapping_secrets_share_one_mask() {
+    let redactor = SecretRedactor::default();
+    redactor.register_secret("abc密钥");
+    redactor.register_secret("密钥🔐end");
+    let mut stream = StreamingRedactor::default();
+    assert_eq!(stream.push("开始abc密钥", &redactor), "开始[REDACTED]");
+    assert!(stream.push("🔐", &redactor).is_empty());
+    assert_eq!(stream.push("end。", &redactor), "。");
+    assert!(stream.flush(&redactor).is_empty());
+}
+
+#[test]
+fn streaming_credentials_mask_every_split_and_continuation() {
+    let redactor = SecretRedactor::default();
+    for token in [
+        "sk-12345678abcdefgh-XYZ",
+        "ghp_123456789012",
+        "gho_12345678",
+        "ghu_12345678",
+        "ghs_12345678",
+        "github_pat_12345678_abc",
+        "AIza1234567890abcdefXYZ",
+        "AKIA1234567890ABCDEF",
+        "xoxb-12345678-90",
+        "bEaReR \tAbcdefgh.1+/==",
+        "-----BEGIN RSA PRIVATE KEY-----\n内容🔑\n-----END RSA PRIVATE KEY-----",
+    ] {
+        let mut stream = StreamingRedactor::default();
+        for (at, _) in token.char_indices().skip(1) {
+            let mut text = stream.push(&token[..at], &redactor);
+            text.push_str(&stream.push(&token[at..], &redactor));
+            assert_eq!(text, "[REDACTED]");
+            assert_eq!(stream.push("。", &redactor), "。");
+            assert!(stream.flush(&redactor).is_empty());
+        }
+        let mut text = String::new();
+        for ch in token.chars() {
+            text.push_str(&stream.push(&ch.to_string(), &redactor));
+        }
+        assert_eq!(text, "[REDACTED]");
+        assert!(stream.flush(&redactor).is_empty());
+    }
+}
+
+#[test]
 fn thread_ids_partition_sequence_keys() {
     let dir = tempdir().unwrap();
     let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();

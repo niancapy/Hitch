@@ -6,7 +6,7 @@ mod redaction;
 mod threads;
 
 pub use hitchd_protocol::ThreadId;
-pub use redaction::SecretRedactor;
+pub use redaction::{SecretRedactor, StreamingRedactor};
 
 use fs4::fs_std::FileExt;
 use hitchd_protocol::AdapterKind;

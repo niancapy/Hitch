@@ -20,6 +20,50 @@ static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+// End-anchored prefixes of CREDENTIAL. Variable-length tokens can still grow
+// after their first match, including the padding of a Bearer token.
+static CREDENTIAL_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:",
+        r"(?-u:\b)(?:s|sk|sk-[A-Za-z0-9_-]*)",
+        r"|A|AI|AIz|AIza[A-Za-z0-9_-]*|AK|AKI|AKIA[A-Z0-9]{0,15}",
+        r"|g|gh|gh[pous]|gi|git|gith|githu|github|github_|github_p|github_pa|github_pat",
+        r"|(?:gh[pous]_|github_pat_)[A-Za-z0-9_]*",
+        r"|x|xo|xox|xox[baprs]|xox[baprs]-[A-Za-z0-9-]*",
+        r"|(?i:\b(?:b|be|bea|bear|beare|bearer(?:[ \t]+(?:[A-Za-z0-9._~+/-]*|[A-Za-z0-9._~+/-]{8,}=+))?))",
+        r"|-{1,5}|-----B|-----BE|-----BEG|-----BEGI|-----BEGIN",
+        r"|-----BEGIN [A-Z ]*(?:PRIVATE KEY(?:-{1,4}|-----[\s\S]*))?",
+        r")\z",
+    ))
+    .unwrap()
+});
+
+/// One logical delta stream. Only a possible credential suffix survives a push.
+#[derive(Default)]
+pub struct StreamingRedactor {
+    pending: String,
+    // Bytes already represented by a mask, retained to recognize continuations.
+    masked: usize,
+}
+
+impl StreamingRedactor {
+    pub fn push(&mut self, chunk: &str, redactor: &SecretRedactor) -> String {
+        self.pending.push_str(chunk);
+        let (output, consumed, masked) = redactor.redact_prefix(&self.pending, self.masked, true);
+        self.pending.drain(..consumed);
+        self.masked = masked;
+        output
+    }
+
+    pub fn flush(&mut self, redactor: &SecretRedactor) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let Self { pending, masked } = std::mem::take(self);
+        redactor.redact_prefix(&pending, masked, false).0
+    }
+}
+
 /// Clones share the same live set of literals, including after Storage::open.
 #[derive(Clone, Default)]
 pub struct SecretRedactor {
@@ -70,25 +114,57 @@ impl SecretRedactor {
     }
 
     pub fn redact_str(&self, input: &str) -> String {
-        let mut matches: Vec<_> = CREDENTIAL.find_iter(input).map(|m| m.range()).collect();
+        self.redact_prefix(input, 0, false).0
+    }
+
+    // Return safe text, bytes to discard and the masked part of the retained suffix.
+    fn redact_prefix(&self, input: &str, masked: usize, streaming: bool) -> (String, usize, usize) {
+        let mut matches = Vec::new();
+        let mut after_pem = 0;
+        for found in CREDENTIAL.find_iter(input) {
+            if found.as_str().starts_with("-----BEGIN ") {
+                after_pem = found.end();
+            }
+            matches.push(found.range());
+        }
+        let mut hold = if streaming {
+            CREDENTIAL_TAIL
+                .find_at(input, after_pem)
+                .map_or(input.len(), |tail| tail.start())
+        } else {
+            input.len()
+        };
         for secret in self.literals.read().unwrap().iter() {
             for (start, _) in input.match_indices(secret) {
                 matches.push(start..start + secret.len());
             }
+            if streaming {
+                let earliest = input.len().saturating_sub(secret.len() - 1);
+                if let Some(start) = (earliest..hold).find(|&start| {
+                    input.is_char_boundary(start) && secret.starts_with(&input[start..])
+                }) {
+                    hold = start;
+                }
+            }
         }
         // Merge overlapping credentials before replacing any part of them.
         matches.sort_unstable_by_key(|range| range.start);
-        let mut output = String::with_capacity(input.len());
-        let mut end = 0;
+        let mut output = String::with_capacity(hold);
+        let mut end = masked;
         for range in matches {
             if range.start >= end {
+                if range.start > hold {
+                    break;
+                }
                 output.push_str(&input[end..range.start]);
                 output.push_str(MASK);
             }
             end = end.max(range.end);
         }
-        output.push_str(&input[end..]);
-        output
+        if end < hold {
+            output.push_str(&input[end..hold]);
+        }
+        (output, hold, end.saturating_sub(hold))
     }
 
     pub fn redact_json(&self, value: &Value) -> Value {

@@ -13,6 +13,7 @@ use hitchd_acp::{
     registry::NodeAgentRegistry,
 };
 use hitchd_protocol::{ThreadEventKind as Kind, *};
+use hitchd_storage::{SecretRedactor, StreamingRedactor};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -283,8 +284,17 @@ impl GatewayState {
         });
         let turn = id.clone();
         tokio::spawn(async move {
-            let _workspace = workspace;
-            let mut result = drive(&mut endpoint, &text, &hub, &thread_id, &turn, rx).await;
+            let mut events = TurnEvents {
+                hub: &hub,
+                thread: &thread_id,
+                turn: &turn,
+                root: &workspace.root,
+                redactor: &session.handler.redactor,
+                thought: StreamingRedactor::default(),
+                assistant: StreamingRedactor::default(),
+            };
+            let result = drive(&mut endpoint, &text, &mut events, rx).await;
+            let mut result = events.flush().and(result);
             *session.handler.turn.lock().unwrap() = None;
             let active = session.active.lock().unwrap().take();
             // AcpEndpoint::prompt borrows the engine exclusively. Apply accepted steering
@@ -377,12 +387,63 @@ impl GatewayState {
     }
 }
 
+struct TurnEvents<'a> {
+    hub: &'a ThreadEventHub,
+    thread: &'a ThreadId,
+    turn: &'a TurnId,
+    root: &'a std::path::Path,
+    redactor: &'a SecretRedactor,
+    thought: StreamingRedactor,
+    assistant: StreamingRedactor,
+}
+
+impl TurnEvents<'_> {
+    fn append_delta(&self, kind: Kind, text: String) -> RpcResult<()> {
+        if !text.is_empty() {
+            self.hub
+                .append(self.thread, self.turn, kind, &json!({"text":text}))
+                .map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> RpcResult<()> {
+        self.redactor
+            .load_workspace_env_files(self.root)
+            .map_err(internal)?;
+        let thought = self.thought.flush(self.redactor);
+        self.append_delta(Kind::ThoughtDelta, thought)?;
+        let assistant = self.assistant.flush(self.redactor);
+        self.append_delta(Kind::AssistantDelta, assistant)
+    }
+
+    fn delta(&mut self, kind: Kind, chunk: &str) -> RpcResult<()> {
+        // A newly created .env must protect even the first, possibly withheld chunk.
+        self.redactor
+            .load_workspace_env_files(self.root)
+            .map_err(internal)?;
+        let (previous, tail, text) = if kind == Kind::ThoughtDelta {
+            (
+                Kind::AssistantDelta,
+                self.assistant.flush(self.redactor),
+                self.thought.push(chunk, self.redactor),
+            )
+        } else {
+            (
+                Kind::ThoughtDelta,
+                self.thought.flush(self.redactor),
+                self.assistant.push(chunk, self.redactor),
+            )
+        };
+        self.append_delta(previous, tail)?;
+        self.append_delta(kind, text)
+    }
+}
+
 async fn drive(
     endpoint: &mut Endpoint,
     text: &str,
-    hub: &ThreadEventHub,
-    thread: &ThreadId,
-    turn: &TurnId,
+    events: &mut TurnEvents<'_>,
     mut cancel: oneshot::Receiver<()>,
 ) -> RpcResult<AcpTurnResult> {
     let engine = endpoint.as_mut().unwrap();
@@ -394,7 +455,7 @@ async fn drive(
                 biased;
                 _ = &mut cancel => break None,
                 result = &mut prompt => break Some(result),
-                Some(event) = rx.recv() => record(hub, thread, turn, event)?,
+                Some(event) = rx.recv() => record(events, event)?,
             }
         }
     };
@@ -416,20 +477,15 @@ async fn drive(
         }
     };
     while let Ok(event) = rx.try_recv() {
-        record(hub, thread, turn, event)?;
+        record(events, event)?;
     }
     result.map_err(internal)
 }
 
-fn record(
-    hub: &ThreadEventHub,
-    thread: &ThreadId,
-    turn: &TurnId,
-    event: AcpTurnEvent,
-) -> RpcResult<()> {
+fn record(events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
     let (kind, payload) = match event {
-        AcpTurnEvent::AssistantDelta { text } => (Kind::AssistantDelta, json!({"text":text})),
-        AcpTurnEvent::ThoughtDelta { text } => (Kind::ThoughtDelta, json!({"text":text})),
+        AcpTurnEvent::AssistantDelta { text } => return events.delta(Kind::AssistantDelta, &text),
+        AcpTurnEvent::ThoughtDelta { text } => return events.delta(Kind::ThoughtDelta, &text),
         AcpTurnEvent::ToolCallStarted {
             call_id,
             tool_name,
@@ -475,16 +531,22 @@ fn record(
         }
         AcpTurnEvent::StderrLine { line } => (Kind::ToolResult, json!({"stderr":line})),
         // The returned result is authoritative and also covers endpoints without a final event.
-        AcpTurnEvent::TurnFinished { .. } => return Ok(()),
+        AcpTurnEvent::TurnFinished { .. } => return events.flush(),
     };
-    hub.append(thread, turn, kind, &payload).map_err(internal)?;
+    events.flush()?;
+    events
+        .hub
+        .append(events.thread, events.turn, kind, &payload)
+        .map_err(internal)?;
     let status = match kind {
         Kind::PermissionRequested => ThreadStatus::AwaitingPermission,
         Kind::PermissionResolved => ThreadStatus::Running,
         _ => return Ok(()),
     };
-    hub.storage
-        .update_thread_status(thread, status, now_ms())
+    events
+        .hub
+        .storage
+        .update_thread_status(events.thread, status, now_ms())
         .map_err(internal)
 }
 

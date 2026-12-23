@@ -25,7 +25,7 @@ struct Server {
     node: String,
     hub: Arc<ThreadEventHub>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
-    dir: TempDir,
+    dir: Arc<TempDir>,
 }
 
 impl Drop for Server {
@@ -57,7 +57,7 @@ impl Server {
         Self::bind(dir, state).await
     }
 
-    async fn bind(dir: TempDir, state: GatewayState) -> Self {
+    async fn bind(dir: impl Into<Arc<TempDir>>, state: GatewayState) -> Self {
         let node = state.registry.config().node_id.clone();
         let hub = state.hub.clone();
         let server = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state)
@@ -68,7 +68,7 @@ impl Server {
             node,
             hub,
             task: tokio::spawn(server.serve()),
-            dir,
+            dir: dir.into(),
         }
     }
 
@@ -552,6 +552,47 @@ impl AcpEndpoint for Engine {
         text: &str,
         tx: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
     ) -> Result<AcpTurnResult, AcpError> {
+        if text == "stream credentials" {
+            let root = self.edit_root.as_ref().unwrap();
+            std::fs::write(root.join(".env.local"), "TOKEN=workspace-密钥-42").unwrap();
+            let tx = tx.unwrap();
+            for text in [
+                "思考🧠：work",
+                "space-密",
+                "钥-42",
+                "，sample-",
+                "provider-42",
+                "。sk-",
+            ] {
+                tx.send(AcpTurnEvent::ThoughtDelta { text: text.into() })
+                    .unwrap();
+            }
+            tx.send(AcpTurnEvent::ToolCallStarted {
+                call_id: "read".into(),
+                tool_name: "read".into(),
+                input: json!({}),
+            })
+            .unwrap();
+            for text in ["回答", "：sample-prov", "ider-42", "。完成🚀", "ghp"] {
+                tx.send(AcpTurnEvent::AssistantDelta { text: text.into() })
+                    .unwrap();
+            }
+            return Ok(AcpTurnResult {
+                stop_reason: AcpStopReason::EndTurn,
+                final_text: "回答：sample-provider-42。完成🚀ghp".into(),
+            });
+        }
+        if matches!(text, "stream then fail" | "stream then cancel") {
+            tx.unwrap()
+                .send(AcpTurnEvent::AssistantDelta {
+                    text: "保留🔑ghp".into(),
+                })
+                .unwrap();
+            if text == "stream then fail" {
+                return Err(AcpError::Protocol("mock failure"));
+            }
+            return std::future::pending().await;
+        }
         if let Some(root) = &self.edit_root {
             if text == "edit before approval" {
                 std::fs::write(root.join("pending.txt"), b"in progress").unwrap();
@@ -983,6 +1024,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     loop {
         let msg = next(&mut observer).await;
         if msg["params"]["event"]["event_kind"] == "assistant_delta" {
+            assert_eq!(msg["params"]["event"]["payload"]["text"], "waitin");
             break;
         }
     }
@@ -993,6 +1035,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     )
     .await;
     assert_eq!(cancel.get("result"), Some(&Value::Null));
+    // The trailing g can still start a GitHub token until the turn ends.
+    let tail = event(&mut observer).await;
+    assert_eq!(tail.event_kind, ThreadEventKind::AssistantDelta);
+    assert_eq!(tail.payload["text"], "g");
     let end = event(&mut observer).await;
     assert_eq!(end.event_kind, ThreadEventKind::TurnCancelled);
     let history = server.hub.storage.query_events_after(&id, 0, None).unwrap();
@@ -1261,6 +1307,123 @@ async fn only_committed_provider_keys_are_redacted_without_corrupting_uuids() {
             persisted[0].payload["key"],
             if key.is_empty() { "" } else { "[REDACTED]" }
         );
+    }
+}
+
+#[tokio::test]
+async fn split_provider_key_is_redacted_live_and_after_restart() {
+    let server = Server::start(Arc::new(Mock {
+        edit_workspace: true,
+        ..Mock::default()
+    }))
+    .await;
+    let mut ws = server.connect().await;
+    let id = server.create(&mut ws).await;
+    let put = call(&mut ws, "node.builtin_pi_providers_put", json!({
+        "target_node_id":server.node,"expected_revision":2,
+        "api_keys":{"sample":"sample-provider-42"},
+        "providers":[{"name":"sample","base_url":"http://localhost","api":"test","models":[],"has_api_key":false}]
+    })).await;
+    assert_eq!(put["result"]["providers"][0]["has_api_key"], true);
+    let mut subscriber = server.connect().await;
+    assert!(subscribe(&mut subscriber, &id, 0).await.is_empty());
+    let prompt = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"stream credentials"}),
+    )
+    .await;
+    assert!(prompt["result"].is_string());
+    let mut live = Vec::new();
+    loop {
+        let next = event(&mut subscriber).await;
+        let completed = next.event_kind == ThreadEventKind::TurnCompleted;
+        live.push(next);
+        if completed {
+            break;
+        }
+    }
+
+    let dir = server.dir.clone();
+    let hub = Arc::downgrade(&server.hub);
+    drop((ws, subscriber, server));
+    timeout(Duration::from_secs(5), async {
+        while hub.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let restarted = Server::bind(dir, state).await;
+    let replay = subscribe(&mut restarted.connect().await, &id, 0).await;
+    assert_eq!(live, replay);
+    for events in [&live, &replay] {
+        let mut thought = String::new();
+        let mut answer = String::new();
+        for event in events {
+            match event.event_kind {
+                ThreadEventKind::ThoughtDelta => {
+                    thought.push_str(event.payload["text"].as_str().unwrap())
+                }
+                ThreadEventKind::ToolCall => {
+                    assert!(thought == "思考🧠：[REDACTED]，[REDACTED]。sk-")
+                }
+                ThreadEventKind::AssistantDelta => {
+                    answer.push_str(event.payload["text"].as_str().unwrap())
+                }
+                ThreadEventKind::TurnCompleted => {
+                    assert!(event.payload["final_text"] == "回答：[REDACTED]。完成🚀ghp")
+                }
+                _ => {}
+            }
+        }
+        assert!(thought == "思考🧠：[REDACTED]，[REDACTED]。sk-");
+        assert!(answer == "回答：[REDACTED]。完成🚀ghp");
+    }
+}
+
+#[tokio::test]
+async fn pending_delta_precedes_turn_failure_and_cancellation() {
+    for (prompt, terminal) in [
+        ("stream then fail", ThreadEventKind::TurnFailed),
+        ("stream then cancel", ThreadEventKind::TurnCancelled),
+    ] {
+        let server = Server::start(Arc::default()).await;
+        let mut ws = server.connect().await;
+        let id = server.create(&mut ws).await;
+        let mut subscriber = server.connect().await;
+        assert!(subscribe(&mut subscriber, &id, 0).await.is_empty());
+        let reply = call(
+            &mut ws,
+            "thread.prompt",
+            json!({"thread_id":id,"text":prompt}),
+        )
+        .await;
+        assert_eq!(
+            event(&mut subscriber).await.event_kind,
+            ThreadEventKind::TurnStarted
+        );
+        assert_eq!(
+            event(&mut subscriber).await.event_kind,
+            ThreadEventKind::UserMessage
+        );
+        let first = event(&mut subscriber).await;
+        assert_eq!(first.event_kind, ThreadEventKind::AssistantDelta);
+        assert_eq!(first.payload["text"], "保留🔑");
+        if terminal == ThreadEventKind::TurnCancelled {
+            let cancel = call(
+                &mut ws,
+                "thread.cancel",
+                json!({"thread_id":id,"turn_id":reply["result"]}),
+            )
+            .await;
+            assert_eq!(cancel.get("result"), Some(&Value::Null));
+        }
+        let tail = event(&mut subscriber).await;
+        assert_eq!(tail.event_kind, ThreadEventKind::AssistantDelta);
+        assert_eq!(tail.payload["text"], "ghp");
+        assert_eq!(event(&mut subscriber).await.event_kind, terminal);
     }
 }
 
