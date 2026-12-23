@@ -95,15 +95,17 @@ impl GatewayState {
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
         let hub = Arc::new(ThreadEventHub::new(storage));
         let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);
-        let workspace = workspace::GitWorkspace::new(&hub.storage)?;
-        let pty =
-            hitchd_pty::PtySessionManager::new(home.clone(), registry.clone(), hub.storage.clone());
+        let pty = Arc::new(hitchd_pty::PtySessionManager::new(
+            home.clone(),
+            registry.clone(),
+            hub.storage.clone(),
+        ));
         let state = Self {
             registry,
             hub,
             spawner: Arc::new(runtime::DefaultSpawner),
-            workspace: Some(Arc::new(workspace)),
-            pty: Some(Arc::new(pty)),
+            workspace: Some(Arc::new(workspace::GitWorkspace::new(pty.clone()))),
+            pty: Some(pty),
             home,
             redactor,
             probes: Mutex::default(),

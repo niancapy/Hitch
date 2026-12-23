@@ -530,6 +530,9 @@ async fn restart_reconciles_running_and_expires_diff_access() {
     assert!(f.manager.is_session_accessible_for_diff(&id).unwrap());
     let mut record = f.storage.get_pty_session(&id).unwrap().unwrap();
     f.manager.kill(&id).await.unwrap();
+    let mut recent = f.storage.get_pty_session(&id).unwrap().unwrap();
+    recent.pty_id = PtySessionId("recent".into());
+    f.storage.upsert_pty_session(&recent).unwrap();
     drop(f.manager);
     f.storage.upsert_pty_session(&record).unwrap();
     record.pty_id = PtySessionId("expired".into());
@@ -538,21 +541,36 @@ async fn restart_reconciles_running_and_expires_diff_access() {
         ended_at_ms: 1,
     };
     f.storage.upsert_pty_session(&record).unwrap();
-    let manager = PtySessionManager::new(f.home, f.registry, f.storage.clone());
+    let manager = PtySessionManager::new(f.home.clone(), f.registry.clone(), f.storage.clone());
     assert!(f.storage.list_pty_sessions(None, true).unwrap().is_empty());
-    assert!(
-        matches!(f.storage.get_pty_session(&id).unwrap().unwrap().status,
-        PtySessionStatus::Exited { exit_code: None, ended_at_ms } if ended_at_ms > record.created_at_ms)
-    );
-    assert!(manager.is_session_accessible_for_diff(&id).unwrap());
+    assert!(matches!(
+        f.storage.get_pty_session(&id).unwrap().unwrap().status,
+        PtySessionStatus::Exited {
+            exit_code: None,
+            ended_at_ms: 0
+        }
+    ));
+    assert!(!manager.is_session_accessible_for_diff(&id).unwrap());
     assert!(f.storage.get_pty_session(&record.pty_id).unwrap().is_none());
     assert!(
         !manager
             .is_session_accessible_for_diff(&record.pty_id)
             .unwrap()
     );
-    sleep(Duration::from_millis(1050)).await;
+    drop(manager);
+    let manager = PtySessionManager::new(f.home, f.registry, f.storage.clone());
     assert!(!manager.is_session_accessible_for_diff(&id).unwrap());
+    assert!(
+        manager
+            .is_session_accessible_for_diff(&recent.pty_id)
+            .unwrap()
+    );
+    sleep(Duration::from_millis(1050)).await;
+    assert!(
+        !manager
+            .is_session_accessible_for_diff(&recent.pty_id)
+            .unwrap()
+    );
 }
 
 #[tokio::test]

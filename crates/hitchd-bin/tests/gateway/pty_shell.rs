@@ -38,12 +38,22 @@ async fn diff_after_restart_rejects_stale_running_and_expired_sessions() {
     };
     previous.hub.storage.upsert_pty_session(&record).unwrap();
     drop(previous);
+    let first = GatewayState::open(home.clone()).unwrap();
+    let storage = &first.hub.storage;
+    assert!(matches!(
+        storage
+            .get_pty_session(&record.pty_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        PtySessionStatus::Exited {
+            exit_code: None,
+            ended_at_ms: 0
+        }
+    ));
+    drop(first);
     let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
     let storage = &server.hub.storage;
-    // Startup reconciliation may have recorded the orphan as just exited.
-    storage
-        .mark_pty_session_exited(&record.pty_id, None, now)
-        .unwrap();
     record.pty_id = PtySessionId("missing".into());
     storage.upsert_pty_session(&record).unwrap();
     for (id, ended_at_ms) in [("expired", now - 60_000), ("recent", now)] {
@@ -68,6 +78,68 @@ async fn diff_after_restart_rejects_stale_running_and_expired_sessions() {
             assert_eq!(diff["error"]["code"], 404, "{id}: {diff}");
         }
     }
+}
+
+#[tokio::test]
+async fn full_pty_writer_returns_input_error_on_the_control_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.terminal_and_surface.default_shell_args = vec![
+        "-e".into(),
+        "console.log('ready');setTimeout(()=>{},60000)".into(),
+    ];
+    config.save_atomic(&home).unwrap();
+    let state = GatewayState::open(home).unwrap();
+    let pty = state.pty.clone().unwrap();
+    let server = Server::bind(dir, state).await;
+    let mut ws = server.connect().await;
+    let spawned = call(
+        &mut ws,
+        "pty.spawn",
+        json!({
+            "target_node_id":server.node, "cwd":server.dir.path(), "create_new_worktree":false,
+            "session_kind":{"kind":"plain_shell","shell_override":"node"},
+            "initial_cols":80,"initial_rows":24
+        }),
+    )
+    .await;
+    let id: PtySessionId = serde_json::from_value(spawned["result"]["pty_id"].clone()).unwrap();
+    let attach = json!({"target_node_id":server.node,"pty_id":id,"last_byte_offset":0});
+    assert_eq!(
+        call(&mut ws, "pty.attach", attach).await["result"]["running"],
+        true
+    );
+    output_until(&mut ws, &id.0, &mut 0, "ready").await;
+
+    // Fill the writer directly so a full WebSocket command queue cannot produce the 429.
+    let bytes = vec![b'x'; 256 * 1024];
+    let mut accepted = 0;
+    for _ in 0..128 {
+        match pty.write_input(&id, "producer", &bytes).await {
+            Ok(()) => accepted += 1,
+            Err(error) => {
+                assert_eq!(error.code, 429);
+                break;
+            }
+        }
+    }
+    assert!((1..128).contains(&accepted));
+    input(&mut ws, &id.0, "x").await;
+    let reply = loop {
+        if let Message::Text(text) = receive(&mut ws).await {
+            break serde_json::from_str::<Value>(&text).unwrap();
+        }
+    };
+    pty.kill(&id).await.unwrap();
+    assert_eq!(
+        reply,
+        json!({
+            "jsonrpc":"2.0","id":null,
+            "error":{"code":429,"message":"PTY input queue full",
+                     "data":{"pty_id":id,"kind":"pty_input_failed"}}
+        })
+    );
 }
 
 async fn input(ws: &mut Client, id: &str, command: &str) {

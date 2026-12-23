@@ -67,10 +67,7 @@ fn pty_error(err: PtyError) -> JsonRpcError {
         PtyError::Exited => error(409, "PTY session has exited"),
         PtyError::Invalid(_) => invalid(),
         PtyError::Registry(err) => disabled(err),
-        // shortcut: the baseline lacks InputBackpressure, match the variant once the PTY queue lands.
-        other if other.to_string() == "PTY input queue is full" => {
-            error(429, "PTY input queue full")
-        }
+        PtyError::InputBackpressure => error(429, "PTY input queue full"),
         other => internal(other),
     }
 }

@@ -6,16 +6,20 @@ Chat、常驻 Bot 和自动派单由 ACP 与编排层通过 JSON-RPC / JSONL 执
 
 `hitchd daemon` 通过 `GatewayState::open` 挂载 [PtySessionManager](../../../crates/hitchd-pty/src/manager.rs)，共享节点注册表和 SQLite 存储。网关校验本机 `target_node_id`。PlainShell 启动交互 Shell，AgentTuiWorker 先检查引擎开关并取得会话租约，再按需创建独立 Git 工作树。
 
-Windows 用 ConPTY 和每会话独立的 JobObject（`KILL_ON_JOB_CLOSE`）。退出时终止 Job、关闭输入，在 `spawn_blocking` 内释放伪控制台，独立读线程持续排空输出。Unix 回收 Shell 和前台命令进程组。断开连接释放视图，`pty.kill` 等待回收，`event.pty_exited` 通知退出。
+Windows 用 ConPTY 挂起创建进程（`CREATE_SUSPENDED`），绑定每会话独立的 JobObject（`KILL_ON_JOB_CLOSE`）后才恢复主线程。退出时终止 Job、关闭输入，在 `spawn_blocking` 内释放伪控制台，独立读线程持续排空输出。Unix 按会话 SID 回收进程组，非阻塞读取输出。断开连接释放视图，`pty.kill` 等待回收，`event.pty_exited` 通知退出。
+
+SystemPi 的 RPC 与 TUI 共用[镜像实现](../../../crates/hitchd-acp/src/system_pi.rs)。每个会话在 `HITCH_HOME/runtimes/pi/system-mirror/` 下隔离用户配置和托管安装包资源，持有 `fs4` 独占文件租约。退出时删除会话副本，启动和新建镜像时只清扫失去租约的遗留副本。
 
 ## 字节流与恢复
 
 [网关](../../../crates/hitchd-bin/src/gateway/pty.rs) 在同一 WebSocket 上复用 JSON-RPC 控制消息和二进制帧。帧头为 `0x01 | ID 字节数 (u16) | UTF-8 pty_id`，整数均为大端。输入帧随后是原始字节，输出帧在原始字节前增加排他结束偏移 `end_byte_offset (u64)`。
 
-每个会话在内存保留默认 2 MiB 的 `PtyRingBuffer`。客户端用已消费的 `last_byte_offset` 调用 `pty.attach`，响应中的 `current_byte_offset` 标记快照末尾，`snapshot_base64` 为空。快照和实时数据都走二进制帧。游标早于窗口时补发整个可用窗口。SQLite 的 `pty_sessions` 仅存元数据，退出后默认保留 3600 秒。
+每个 PTY 有独立写线程和 64 帧有界输入队列，每帧最多 256 KiB。网关从收到输入起限时 100 ms 入队，队列满（`PtyError::InputBackpressure`）返回 429，超时返回 408。失败走高优先级 JSON-RPC 控制通道，`id: null`，`error.data` 为 `{ "pty_id": "<会话 ID>", "kind": "pty_input_failed" }`。客户端按会话恢复粘贴失败的批注草稿。
+
+每个会话在内存保留默认 2 MiB 的 `PtyRingBuffer`（`scrollback_ring_bytes` 范围 4 KiB–64 MiB）。客户端等待旧视图 `pty.detach` 完成后，用已消费的 `last_byte_offset` 调用 `pty.attach`，响应中的 `current_byte_offset` 标记快照末尾，`snapshot_base64` 为空。快照和实时数据都走二进制帧。游标早于窗口时补发整个可用窗口。SQLite 的 `pty_sessions` 仅存元数据，退出后默认保留 3600 秒。
 
 ## 独立终端 Diff
 
-独立终端调用 `workspace.diff` 时将 `thread_id` 和 `turn_id` 都设为 `pty_id`。[处理器](../../../crates/hitchd-bin/src/gateway/workspace.rs) 优先查询线程，仅在线程缺失时按同一 ID 读取 PTY 的 `cwd`。由 `workspace_diff(cwd, None)` 打开 Git 仓库并返回相对 HEAD 的文件与 Hunk。两种记录皆缺失返回 404。回滚和提交审阅仍要求真实线程。
+独立终端调用 `workspace.diff` 时将 `thread_id` 和 `turn_id` 都设为 `pty_id`。[处理器](../../../crates/hitchd-bin/src/gateway/workspace.rs) 优先查询线程，线程缺失时由 `is_session_accessible_for_diff` 校验 PTY。仅当前进程持有的运行会话或仍在保留期内的正常退出记录可访问，其余返回 404。启动对账将遗留的 `running` 持久化为 `exited` 且 `ended_at_ms = 0`，立即失效，下次启动按过期记录清理。由 `workspace_diff(cwd, None)` 打开 Git 仓库并返回相对 HEAD 的文件与 Hunk。回滚和提交审阅仍要求真实线程。
 
 [真实 Shell 回归](../../../crates/hitchd-bin/tests/gateway/pty_shell.rs) 覆盖二进制写入、偏移连续性、断线回放、Diff、进程树回收和 `thread_events` 零写入。

@@ -337,6 +337,9 @@ impl PtySessionManager {
     }
 
     fn expired(&self, ended_at_ms: i64, now: i64) -> bool {
+        if ended_at_ms == 0 {
+            return true;
+        }
         let retention = self
             .registry
             .config()
@@ -350,9 +353,10 @@ impl PtySessionManager {
         for record in self.storage.list_pty_sessions(None, false)? {
             let ended = match record.status {
                 PtySessionStatus::Running => {
+                    // A lost process has no known exit time. Never start a new retention window.
                     self.storage
-                        .mark_pty_session_exited(&record.pty_id, None, now)?;
-                    now
+                        .mark_pty_session_exited(&record.pty_id, None, 0)?;
+                    continue;
                 }
                 PtySessionStatus::Exited { ended_at_ms, .. } => ended_at_ms,
             };
