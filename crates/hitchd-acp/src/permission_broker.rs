@@ -1,0 +1,171 @@
+//! A per-session loopback server. The listener owns every connection and pending decision.
+use async_trait::async_trait;
+use futures::{StreamExt, stream::FuturesUnordered};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    header::{AUTHORIZATION, CONTENT_TYPE},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{convert::Infallible, io, path::PathBuf, sync::Arc};
+use tokio::{net::TcpListener, task::JoinHandle};
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiPermissionRequest {
+    pub pi_variant: String,
+    pub tool_name: String,
+    pub input: Value,
+    pub workspace_root: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PiPermissionDecision {
+    pub approved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[async_trait]
+pub trait PiPermissionDecider: Send + Sync {
+    async fn decide(&self, request: PiPermissionRequest) -> PiPermissionDecision;
+}
+
+pub struct PermissionBroker {
+    url: String,
+    token: String,
+    listener: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl PermissionBroker {
+    pub async fn start(
+        prefixes: Vec<String>,
+        decider: Arc<dyn PiPermissionDecider>,
+    ) -> io::Result<Self> {
+        let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}", socket.local_addr()?);
+        let token = Uuid::new_v4().to_string();
+        let bearer = format!("Bearer {token}");
+        let listener = tokio::spawn(async move {
+            let mut connections = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    accepted = socket.accept() => {
+                        let (stream, _) = accepted?;
+                        let service = service_fn(|request| async {
+                            let reply = handle(request, &bearer, &prefixes, decider.as_ref()).await;
+                            Ok::<_, Infallible>(reply)
+                        });
+                        connections.push(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+                    }
+                    Some(result) = connections.next(), if !connections.is_empty() => {
+                        if let Err(error) = result {
+                            eprintln!("Pi permission connection failed: {error}");
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            url,
+            token,
+            listener: Some(listener),
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        let Some(listener) = self.listener.take() else {
+            return Ok(());
+        };
+        listener.abort();
+        match listener.await {
+            Ok(result) => result,
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+}
+
+impl Drop for PermissionBroker {
+    fn drop(&mut self) {
+        if let Some(listener) = &self.listener {
+            listener.abort();
+        }
+    }
+}
+
+async fn handle(
+    request: Request<Incoming>,
+    bearer: &str,
+    prefixes: &[String],
+    decider: &dyn PiPermissionDecider,
+) -> Response<Full<Bytes>> {
+    let error = |status| {
+        Response::builder()
+            .status(status)
+            .body(Full::default())
+            .unwrap()
+    };
+    let mut auth = request.headers().get_all(AUTHORIZATION).iter();
+    if auth.next().map(|value| value.as_bytes()) != Some(bearer.as_bytes()) || auth.next().is_some()
+    {
+        return error(StatusCode::UNAUTHORIZED);
+    }
+    if request.method() != Method::POST || request.uri().path() != "/internal/pi-permission-request"
+    {
+        return error(StatusCode::NOT_FOUND);
+    }
+    let Ok(body) = Limited::new(request.into_body(), 2 * 1024 * 1024)
+        .collect()
+        .await
+    else {
+        return error(StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    let Ok(request) = serde_json::from_slice::<PiPermissionRequest>(&body.to_bytes()) else {
+        return error(StatusCode::BAD_REQUEST);
+    };
+    let decision = if request.tool_name == "bash"
+        && request.input["command"]
+            .as_str()
+            .is_some_and(|command| allowed(command, prefixes))
+    {
+        PiPermissionDecision {
+            approved: true,
+            reason: None,
+        }
+    } else {
+        decider.decide(request).await
+    };
+    Response::builder()
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(serde_json::to_vec(&decision).unwrap().into()))
+        .unwrap()
+}
+
+fn allowed(command: &str, prefixes: &[String]) -> bool {
+    // Only plain arguments qualify. Expansions, redirections and control characters need review.
+    command
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" -_./:=+@,".contains(&b))
+        && prefixes.iter().any(|prefix| {
+            let prefix = prefix.trim();
+            !prefix.is_empty()
+                && command
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+}

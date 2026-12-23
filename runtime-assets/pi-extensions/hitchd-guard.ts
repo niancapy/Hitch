@@ -1,0 +1,56 @@
+import * as path from "node:path";
+
+type ToolCall = { toolName: string; input: Record<string, unknown> };
+type GuardResult = { block: true; reason: string } | undefined;
+type Pi = { on(event: "tool_call", handler: (event: ToolCall) => Promise<GuardResult>): void };
+
+const exploration = new Set(["read", "grep", "find", "ls"]);
+
+function inside(root: string, target: unknown): boolean {
+  // Pi expands home paths and strips a leading @ before resolving tool paths.
+  if (typeof target !== "string" || !target || /^[@~]/.test(target)) return false;
+  const relative = path.relative(root, path.resolve(root, target));
+  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+}
+
+export default function hitchdGuard(pi: Pi) {
+  const {
+    HITCH_WORKSPACE_ROOT: workspace,
+    HITCH_PERM_MODE: mode,
+    HITCH_BROKER_HTTP_URL: url,
+    HITCH_BROKER_TOKEN: token,
+    HITCH_PI_VARIANT: piVariant,
+  } = process.env;
+  const workspaceRoot = workspace && path.resolve(workspace);
+  const block = (reason: string): GuardResult => ({
+    block: true,
+    reason: `[hitchd:${piVariant}] ${reason}`,
+  });
+
+  pi.on("tool_call", async ({ toolName, input }) => {
+    if (!workspaceRoot || !input) return block("Missing workspace or tool input.");
+    if (exploration.has(toolName) && inside(workspaceRoot, input.path ?? ".")) return;
+    if (mode === "read_only") return block(`Read-only worker cannot use ${toolName} here.`);
+    if (mode === "auto_in_worktree" && (toolName === "write" || toolName === "edit")) {
+      if (inside(workspaceRoot, input.path)) return;
+    }
+
+    if (!token || !url || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url)) {
+      return block("Permission broker is not configured.");
+    }
+    try {
+      const response = await fetch(`${url}/internal/pi-permission-request`, {
+        method: "POST",
+        redirect: "error",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ piVariant, toolName, input, workspaceRoot }),
+      });
+      if (!response.ok) return block(`Permission broker returned HTTP ${response.status}.`);
+      const decision = await response.json();
+      if (decision?.approved === true) return;
+      return block(typeof decision?.reason === "string" ? decision.reason : "Permission denied.");
+    } catch {
+      return block("Permission broker unavailable or invalid response.");
+    }
+  });
+}

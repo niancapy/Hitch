@@ -2,6 +2,8 @@
 
 pub mod config;
 pub mod endpoint;
+pub mod permission_broker;
+pub mod pi_rpc;
 pub mod probe;
 pub mod process_cage;
 pub mod quirks;
