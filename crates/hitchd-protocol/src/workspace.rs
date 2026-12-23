@@ -37,6 +37,8 @@ pub struct VerifyGateReceipt {
     pub git_tree_oid: String,
     pub commands_run: Vec<String>,
     pub exit_code: i32,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub duration_ms: u64,
     pub stderr_tail: Option<String>,
 }

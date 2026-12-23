@@ -2,6 +2,7 @@
 mod board;
 mod node;
 mod rpc;
+mod safe_int;
 mod thread;
 mod workspace;
 

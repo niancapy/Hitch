@@ -2,6 +2,66 @@ use hitchd_protocol::*;
 use serde_json::{from_value, json, to_value};
 
 #[test]
+fn thread_integers_round_trip_at_both_safe_limits() {
+    for created_at_ms in [-9_007_199_254_740_991_i64, 9_007_199_254_740_991] {
+        let wire = json!({
+            "thread_id": "t", "seq": 9_007_199_254_740_991_u64, "turn_id": "u",
+            "item_id": null, "event_kind": "turn_started", "payload": null,
+            "created_at_ms": created_at_ms
+        });
+        let event: ThreadEvent = from_value(wire.clone()).unwrap();
+        assert_eq!(to_value(event).unwrap(), wire);
+        let id = JsonRpcId::Integer(created_at_ms);
+        assert_eq!(to_value(&id).unwrap(), created_at_ms);
+        assert_eq!(from_value::<JsonRpcId>(json!(created_at_ms)).unwrap(), id);
+    }
+}
+
+#[test]
+fn unsafe_cursors_are_rejected_on_send_and_receive() {
+    for after_seq in [9_007_199_254_740_992_u64, 9_007_199_254_740_993, u64::MAX] {
+        let params = ThreadSubscribeParams {
+            thread_id: ThreadId("t".into()),
+            after_seq,
+        };
+        let wire = json!({"thread_id":"t","after_seq":after_seq});
+        let send = to_value(params).unwrap_err();
+        let receive = from_value::<ThreadSubscribeParams>(wire).unwrap_err();
+        for error in [send, receive] {
+            assert!(error.to_string().contains("safe integer"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn unsafe_timestamps_and_rpc_ids_are_rejected_on_send_and_receive() {
+    for timestamp in [
+        i64::MIN,
+        -9_007_199_254_740_992,
+        9_007_199_254_740_992,
+        9_007_199_254_740_993,
+        i64::MAX,
+    ] {
+        let quota = QuotaHealthState::Cooldown {
+            reset_at_ms: timestamp,
+            reason: "limit".into(),
+        };
+        let wire = json!({"state":"cooldown","reset_at_ms":timestamp,"reason":"limit"});
+        let send = to_value(quota).unwrap_err();
+        let receive = from_value::<QuotaHealthState>(wire).unwrap_err();
+        for error in [send, receive] {
+            assert!(error.to_string().contains("safe integer"), "{error}");
+        }
+        assert!(to_value(JsonRpcId::Integer(timestamp)).is_err());
+        let error = from_value::<JsonRpcId>(json!(timestamp)).unwrap_err();
+        assert!(error.to_string().contains("safe integer"), "{error}");
+        let response = json!({"jsonrpc":"2.0","id":timestamp,"result":null});
+        let error = from_value::<JsonRpcResponse>(response).unwrap_err();
+        assert!(error.to_string().contains("safe integer"), "{error}");
+    }
+}
+
+#[test]
 fn pi_slots_and_custom_slots_stay_distinct() {
     for (adapter, wire) in [
         (AdapterKind::BuiltinPi, json!({"slot": "builtin_pi"})),
@@ -33,6 +93,9 @@ fn settings_patch_preserves_target_revision_and_omitted_fields() {
     assert_eq!(params.expected_revision, 7);
     assert_eq!(params.patch.enable_os_sandbox, Some(false));
     assert_eq!(params.patch.daily_api_cap_usd, None);
+    let mut overflow = wire.clone();
+    overflow["params"]["expected_revision"] = json!(9_007_199_254_740_993_u64);
+    assert!(from_value::<JsonRpcRequest>(overflow).is_err());
     let mut missing = wire;
     missing["params"]
         .as_object_mut()

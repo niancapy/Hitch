@@ -1,4 +1,13 @@
-import type { NodeSettingsSnapshot, RpcClient, RpcMethod, RpcMethods } from "../src";
+import type { JsonRpcResponse, NodeSettingsSnapshot, RpcClient, RpcMethod, RpcMethods } from "../src";
+
+const success = { jsonrpc: "2.0", id: 1, result: null } satisfies JsonRpcResponse;
+const failure = {
+  jsonrpc: "2.0",
+  id: 1,
+  error: { code: -32600, message: "Invalid Request" },
+} satisfies JsonRpcResponse;
+// @ts-expect-error A response must contain exactly one of result and error.
+const mixed: JsonRpcResponse = { ...success, ...failure };
 
 declare const client: RpcClient;
 declare const method: RpcMethod;

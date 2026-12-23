@@ -53,8 +53,16 @@ pub enum AgentAuthState {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum QuotaHealthState {
     Healthy,
-    Cooldown { reset_at_ms: i64, reason: String },
-    DailyBudgetReached { cap_usd: f64, spent_usd: f64 },
+    Cooldown {
+        #[serde(with = "crate::safe_int")]
+        #[ts(type = "number")]
+        reset_at_ms: i64,
+        reason: String,
+    },
+    DailyBudgetReached {
+        cap_usd: f64,
+        spent_usd: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -63,12 +71,15 @@ pub struct NodeSettingsSnapshot {
     pub display_name: String,
     pub os_arch: String,
     pub daemon_version: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub config_revision: u64,
     pub worktree_root: String,
     pub daily_api_cap_usd: f64,
     pub today_api_spent_usd: f64,
     pub enable_os_sandbox: bool,
     pub auto_allow_command_prefixes: Vec<String>,
+    // Snapshot producers must redact extra_env values before exposing these slots.
     pub agent_configs: Vec<NodeAgentSlotConfig>,
     pub agent_probes: Vec<NodeAgentProbeStatus>,
     pub builtin_pi_providers: Vec<BuiltinPiProviderConfig>,
@@ -109,6 +120,8 @@ pub struct BuiltinPiProviderConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct BuiltinPiProvidersSnapshot {
     pub node_id: NodeId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub config_revision: u64,
     pub providers: Vec<BuiltinPiProviderConfig>,
 }
@@ -131,6 +144,8 @@ pub struct AccessLinkPayload {
     pub endpoint_url: String,
     pub public_key_hex: String,
     pub nonce: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub expires_at_ms: i64,
 }
 

@@ -49,6 +49,8 @@ pub struct BoardComment {
     pub is_steer: bool,
     pub body_md: String,
     pub artifacts: Vec<ArtifactId>,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub created_at_ms: i64,
 }
 
@@ -100,6 +102,10 @@ pub struct RunArtifact {
     pub origin_node_id: NodeId,
     pub file_name: String,
     pub mime_type: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub byte_size: u64,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub created_at_ms: i64,
 }

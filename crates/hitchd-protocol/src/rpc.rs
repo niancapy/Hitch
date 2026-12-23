@@ -12,9 +12,14 @@ pub enum JsonRpcVersion {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(untagged)]
+#[serde(expecting = "a string, a JavaScript safe integer, or null")]
 pub enum JsonRpcId {
     String(String),
-    Integer(i64),
+    Integer(
+        #[serde(with = "crate::safe_int")]
+        #[ts(type = "number")]
+        i64,
+    ),
     Null,
 }
 
@@ -28,8 +33,13 @@ pub struct JsonRpcRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(untagged)]
+#[serde(
+    expecting = "a JSON-RPC response with a string, safe integer or null ID and exactly one of result or error"
+)]
 pub enum JsonRpcResponse {
+    #[ts(type = "(import('./JsonRpcSuccess').JsonRpcSuccess & { error?: never })")]
     Success(JsonRpcSuccess),
+    #[ts(type = "(import('./JsonRpcFailure').JsonRpcFailure & { result?: never })")]
     Failure(JsonRpcFailure),
 }
 
@@ -153,6 +163,8 @@ pub struct NodeTarget {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct NodeSettingsPatchParams {
     pub target_node_id: NodeId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub expected_revision: u64,
     pub patch: NodeSettingsPatch,
 }
@@ -160,6 +172,8 @@ pub struct NodeSettingsPatchParams {
 #[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct BuiltinPiProvidersPutParams {
     pub target_node_id: NodeId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub expected_revision: u64,
     pub providers: Vec<BuiltinPiProviderConfig>,
     // Write-only secrets, keyed by provider name. Never copy this field into a snapshot.
@@ -225,6 +239,8 @@ pub struct ThreadCreateParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ThreadSubscribeParams {
     pub thread_id: ThreadId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub after_seq: u64,
 }
 
@@ -302,6 +318,8 @@ pub struct BotReleaseParams {
 pub struct SyncWorkspaceParams {
     pub source_mount_id: MountId,
     pub target_mount_id: MountId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub lease_epoch: u64,
     pub hashes: BTreeMap<String, String>,
 }

@@ -39,6 +39,8 @@ pub struct PermissionRequest {
     pub tool_name: String,
     pub summary: String,
     pub options: Vec<PermissionDecision>,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub created_at_ms: i64,
 }
 
@@ -72,11 +74,15 @@ pub enum ThreadEventKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ThreadEvent {
     pub thread_id: ThreadId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub seq: u64,
     pub turn_id: TurnId,
     pub item_id: Option<ItemId>,
     pub event_kind: ThreadEventKind,
     pub payload: Value,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub created_at_ms: i64,
 }
 
@@ -84,8 +90,12 @@ pub struct ThreadEvent {
 pub struct TurnCheckpoint {
     pub thread_id: ThreadId,
     pub turn_id: TurnId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub seq_before_turn: u64,
     pub git_tree_oid: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub created_at_ms: i64,
 }
 
@@ -100,8 +110,14 @@ pub struct ThreadSummary {
     pub bot_id: Option<BotId>,
     pub adapter: AdapterKind,
     pub workspace_path: Option<String>,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub last_seq: u64,
     pub status: ThreadStatus,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub created_at_ms: i64,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
     pub updated_at_ms: i64,
 }

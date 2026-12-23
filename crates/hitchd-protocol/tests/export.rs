@@ -1,5 +1,6 @@
 use hitchd_protocol::{
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, RpcCall, RpcContract, RpcEvent, RpcMethod,
+    JsonRpcFailure, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccess, RpcCall,
+    RpcContract, RpcEvent, RpcMethod,
 };
 use std::{
     collections::BTreeMap,
@@ -33,13 +34,14 @@ fn read_bindings(dir: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
 #[test]
 fn export_bindings() -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
-    let cfg = Config::new()
-        .with_out_dir(temp.path())
-        .with_large_int("number");
+    let cfg = Config::new().with_out_dir(temp.path());
     RpcContract::export_all(&cfg)?;
     RpcMethod::export_all(&cfg)?;
     JsonRpcRequest::export_all(&cfg)?;
     JsonRpcResponse::export_all(&cfg)?;
+    // The response's exclusive TS branches use explicit type imports.
+    JsonRpcSuccess::export_all(&cfg)?;
+    JsonRpcFailure::export_all(&cfg)?;
     JsonRpcNotification::export_all(&cfg)?;
     RpcCall::export_all(&cfg)?;
     RpcEvent::export_all(&cfg)?;

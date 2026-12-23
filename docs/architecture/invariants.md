@@ -12,9 +12,10 @@
 ## 状态归属与协议
 
 - 仓库只存源码和品牌资源。`HITCH_HOME` 默认 `~/.hitch/`。`mind/` 的个人 Markdown 独立维护。`identity.key`、`peers.toml`、`node.local.toml`、`state.sqlite` 属于单机。禁止向 `mesh_oplog` 写入凭证。
-- `target_node_id` 定位设置归属。目标节点核对 `expected_revision`，冲突时拒绝覆盖。临时文件同目录 `fsync + rename` 成功后才热更新注册表。快照中的环境值须脱敏，Provider 只读回 `has_api_key`。写入密钥只走加密点对点通道。
+- `target_node_id` 定位设置归属。目标节点核对 `expected_revision`，冲突时拒绝覆盖。临时文件同目录 `fsync + rename` 成功后才热更新注册表。构造 `NodeSettingsSnapshot` 时须脱敏或过滤 `agent_configs[].extra_env` 的敏感值，Provider 只读回 `has_api_key`。写入密钥只走加密点对点通道。
 - `state.sqlite.lock` 保证单实例。已合入迁移只追加。`ThreadEvent` 按 `(thread_id, seq)` 唯一且递增，订阅只回放大于 `after_seq` 的记录，持久化和广播前统一脱敏。
-- Rust 方法表同时生成请求、方法名及调用方参数和结果映射。JSON 的序号、版本、毫秒时间和字节数使用整数，TS 投影为 `number`，跨端值限制在 JavaScript 安全整数范围内。协议变更随提交更新生成目录。
+- Rust 方法表同时生成请求、方法名及调用方参数和结果映射。JSON-RPC 响应必须且只能包含 `result` 和 `error` 之一。协议变更随提交更新生成目录。
+- JSON 的数字 ID、序号、版本、毫秒时间和字节数投影为 TS `number`。所有 64 位整数字段通过 `hitchd-protocol/src/safe_int.rs` 在序列化和反序列化时校验，绝对值超过 `9_007_199_254_740_991` 即报错。
 
 ## 高风险边界
 
