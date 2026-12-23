@@ -1,4 +1,4 @@
-use super::{GatewayState, WorkspaceService, workspace::Prompt};
+use super::{GatewayState, WorkspaceService, now_ms, workspace::Prompt};
 use hitchd_acp::{endpoint::AcpPermissionResolution, probe::DefaultProbeRunner};
 use hitchd_protocol::*;
 use serde::Serialize;
@@ -76,7 +76,7 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
 }
 
 impl GatewayState {
-    fn local(&self, target: &NodeId) -> RpcResult<()> {
+    pub(super) fn local(&self, target: &NodeId) -> RpcResult<()> {
         if target.0 != self.registry.config().node_id {
             return Err(error(404, "Unknown target node"));
         }
@@ -91,6 +91,30 @@ impl GatewayState {
 
     pub(super) async fn dispatch(&self, call: RpcCall) -> RpcResult<Value> {
         match call {
+            RpcCall::PrefsUiSurfaceGet(_) => encode(
+                self.hub
+                    .storage
+                    .get_workbench_preferences()
+                    .map_err(internal)?,
+            ),
+            RpcCall::PrefsUiSurfacePut(p) => {
+                let prefs = p.prefs;
+                let family = &prefs.terminal_font_family;
+                if family.trim().is_empty()
+                    || family.len() > 256
+                    || family.contains(char::is_control)
+                    || !(6..=72).contains(&prefs.terminal_font_size)
+                    || !(1.0..=3.0).contains(&prefs.terminal_line_height)
+                {
+                    return Err(invalid());
+                }
+                let now = now_ms();
+                self.hub
+                    .storage
+                    .put_workbench_preferences(&prefs, &now.to_string(), now)
+                    .map_err(internal)?;
+                encode(prefs)
+            }
             RpcCall::ThreadList(params) => {
                 let mut threads = self.hub.storage.list_threads().map_err(internal)?;
                 if let Some(project) = params.project_id {

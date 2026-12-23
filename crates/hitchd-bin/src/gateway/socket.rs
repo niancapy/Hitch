@@ -1,12 +1,16 @@
 use super::{
-    GatewayState,
+    GatewayState, pty,
     rpc::{self, RpcResult},
 };
 use axum::extract::ws::{Message, WebSocket};
 use futures::{SinkExt, StreamExt};
 use hitchd_protocol::*;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio::{
     sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
@@ -60,14 +64,14 @@ fn notification(event: RpcEvent) -> Result<Message, ()> {
 }
 
 #[derive(Clone)]
-struct Out {
+pub(super) struct Out {
     // None flushes the automatic pong queued by the WebSocket implementation.
     high_priority_tx: mpsc::Sender<Option<Message>>,
-    bulk_tx: mpsc::Sender<Message>,
+    pub(super) bulk_tx: mpsc::Sender<(Message, Option<Weak<pty::View>>)>,
 }
 
 impl Out {
-    async fn reply(&self, id: JsonRpcId, result: RpcResult<Value>) -> Result<(), ()> {
+    pub(super) async fn reply(&self, id: JsonRpcId, result: RpcResult<Value>) -> Result<(), ()> {
         let response = match result {
             Ok(result) => JsonRpcResponse::Success(JsonRpcSuccess {
                 jsonrpc: JsonRpcVersion::V2,
@@ -82,7 +86,10 @@ impl Out {
         };
         let text = encode_frame(&response)?;
         if text.len() > BULK_THRESHOLD {
-            self.bulk_tx.send(Message::text(text)).await.map_err(|_| ())
+            self.bulk_tx
+                .send((Message::text(text), None))
+                .await
+                .map_err(|_| ())
         } else {
             self.high_priority_tx
                 .send(Some(Message::text(text)))
@@ -102,6 +109,24 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     };
     let mut updates = state.inbox.updates.subscribe();
     let mut jobs = JoinSet::new();
+    let mut client = pty::Client::new();
+    let (pty_tx, pty_rx) = mpsc::channel(32);
+    if let Some(service) = &state.pty {
+        let mut exits = service.subscribe_exits();
+        let control = out.high_priority_tx.clone();
+        jobs.spawn(async move {
+            loop {
+                match exits.recv().await {
+                    Ok(exit) => {
+                        let msg = notification(RpcEvent::PtyExited(exit))?;
+                        control.send(Some(msg)).await.map_err(|_| ())?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        });
+    }
     let mut subscriptions = HashMap::<ThreadId, AbortHandle>::new();
     let writer = async {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
@@ -111,7 +136,12 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 biased;
                 Some(control) = high.recv() => control,
                 _ = heartbeat.tick() => Some(Message::Ping(Default::default())),
-                Some(data) = bulk.recv() => Some(data),
+                Some((data, view)) = bulk.recv() => {
+                    if view.is_some_and(|v| v.upgrade().is_none()) {
+                        continue;
+                    }
+                    Some(data)
+                }
             };
             let result = match frame {
                 Some(message) => timeout(SEND_TIMEOUT, sink.send(message)).await,
@@ -146,12 +176,10 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 }
                 Some(Ok(Message::Pong(_))) => continue,
                 Some(Ok(Message::Text(text))) => text,
-                Some(Ok(Message::Binary(_))) => {
-                    out.reply(
-                        JsonRpcId::Null,
-                        Err(rpc::error(-32600, "Expected JSON text")),
-                    )
-                    .await?;
+                Some(Ok(Message::Binary(bytes))) => {
+                    if let Some(input) = pty::input(bytes) {
+                        pty_tx.send(input).await.map_err(|_| ())?;
+                    }
                     continue;
                 }
                 _ => return Ok(()),
@@ -212,6 +240,22 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 if let Some(previous) = subscriptions.insert(key, task) {
                     previous.abort();
                 }
+            } else if let Ok(rpc::Call::Standard(
+                call @ (RpcCall::PtySpawn(_)
+                | RpcCall::PtyList(_)
+                | RpcCall::PtyAttach(_)
+                | RpcCall::PtyDetach(_)
+                | RpcCall::PtyResize(_)
+                | RpcCall::PtyKill(_)),
+            )) = call
+            {
+                pty_tx
+                    .send(pty::Command::Rpc(
+                        (!notification).then_some(id),
+                        Box::new(call),
+                    ))
+                    .await
+                    .map_err(|_| ())?;
             } else {
                 jobs.spawn(async move {
                     let result = match call {
@@ -232,8 +276,10 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     };
     tokio::select! {
         _ = writer => (),
+        _ = client.run(&state, &out, pty_rx) => (),
         _ = reader => { let _ = timeout(SEND_TIMEOUT, sink.flush()).await; }
     }
+    client.close(&state).await;
 }
 
 async fn history(
@@ -290,9 +336,10 @@ async fn subscribe(
             }
             let seq = event.seq;
             out.bulk_tx
-                .send(notification(RpcEvent::ThreadEvent(
-                    ThreadEventNotification { event },
-                ))?)
+                .send((
+                    notification(RpcEvent::ThreadEvent(ThreadEventNotification { event }))?,
+                    None,
+                ))
                 .await
                 .map_err(|_| ())?;
             cursor = seq;

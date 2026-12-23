@@ -85,7 +85,7 @@ impl Session {
     }
 }
 
-fn disabled(_: impl std::fmt::Debug) -> JsonRpcError {
+pub(super) fn disabled(_: impl std::fmt::Debug) -> JsonRpcError {
     error(403, "Agent disabled")
 }
 
