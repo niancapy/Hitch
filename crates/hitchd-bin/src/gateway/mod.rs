@@ -5,19 +5,23 @@
 //! session lock as prompts and restores workdir bytes without moving HEAD or the index.
 //! Review batches resolve line comments against the current HEAD diff under that lock and
 //! enter the normal prompt flow. Plain directories support prompts without checkpoints.
-//! The local endpoint has no authentication. Browser connections require a matching Origin.
+//! Until pairing is available, bind only to loopback. WebSockets require a loopback Host on
+//! the listening port and, when present, a matching web Origin or a Tauri desktop Origin.
+//! An explicit thread.create workspace_path must resolve to an existing directory.
+//! Rollback publishes a durable rolled_back event carrying the checkpoint cursor and tree.
 //!
 //! A subscription registers its broadcast receiver before querying SQLite. The result contains
 //! the first page of events. Remaining history and live changes use `event.thread_event` with
 //! `{ event }`. Reconnect with the last applied sequence. A lagging receiver resumes from the
 //! same exclusive cursor. Full inbox snapshots use `event.inbox_updated` with `{ pending }`.
-//! Read the initial approval state with `inbox.list`. Request IDs are scoped to a turn.
+//! thread.unsubscribe releases the stream on this socket. Each approval has a fresh ID
+//! shared by inbox.list and the requested and resolved events, independent of ACP wire IDs.
 //!
 //! Settings and managed Pi models have separate revisions after the first provider write.
 //! Use the revision from the corresponding get call. An omitted key preserves the stored
 //! credential for that provider. An empty key clears it. Stale writes return code 409.
 //! A running prompt holds exclusive access to its endpoint. Steering queues until it returns,
-//! model changes while busy return 409, and cancellation interrupts the prompt immediately.
+//! model changes while busy return 409. Cancellation drops an unresponsive engine after 3s.
 mod events;
 mod inbox;
 mod rpc;
@@ -32,8 +36,8 @@ pub use runtime::EndpointSpawner;
 pub use workspace::WorkspaceService;
 
 use axum::{
-    Json, Router,
-    extract::{State, WebSocketUpgrade},
+    Extension, Json, Router,
+    extract::{State, WebSocketUpgrade, ws::rejection::WebSocketUpgradeRejection},
     http::{HeaderMap, StatusCode, Uri, header},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -45,7 +49,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -99,6 +103,15 @@ pub struct GatewayServer {
 
 impl GatewayServer {
     pub async fn bind(addr: SocketAddr, state: GatewayState) -> io::Result<Self> {
+        if !matches!(
+            addr.ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unauthenticated hitchd requires a loopback address (127.0.0.1 or ::1)",
+            ));
+        }
         let listener = TcpListener::bind(addr).await?;
         let state = Arc::new(state);
         if let Some(workspace) = &state.workspace {
@@ -106,7 +119,10 @@ impl GatewayServer {
         }
         let router = Router::new()
             .route("/health", get(health))
-            .route("/ws", get(upgrade))
+            .route(
+                "/ws",
+                get(upgrade).layer(Extension(listener.local_addr()?.port())),
+            )
             .fallback(get(static_file))
             .with_state(state);
         Ok(Self { listener, router })
@@ -124,25 +140,46 @@ impl GatewayServer {
 async fn health(State(state): State<Arc<GatewayState>>) -> Json<Value> {
     let config = state.registry.config();
     Json(
-        json!({"status":"ok","node_id":config.node_id,"display_name":config.display_name,"daemon_version":VERSION}),
+        json!({"status":"ok","service":"hitchd","protocol":"hitch-rpc-v2",
+            "node_id":config.node_id,"display_name":config.display_name,"daemon_version":VERSION}),
     )
 }
 
 async fn upgrade(
     State(state): State<Arc<GatewayState>>,
+    Extension(port): Extension<u16>,
     headers: HeaderMap,
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    // A web page on another origin must not drive the local daemon.
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
-            return StatusCode::FORBIDDEN.into_response();
-        };
-        if *origin != format!("http://{host}") && *origin != format!("https://{host}") {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|h| h.to_str().ok()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if hosts.next().is_some()
+        || !["127.0.0.1", "localhost", "[::1]"]
+            .iter()
+            .any(|name| host == format!("{name}:{port}"))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        if origins.next().is_some()
+            || !(*origin == format!("http://{host}")
+                || *origin == format!("https://{host}")
+                || *origin == "http://tauri.localhost"
+                || *origin == "https://tauri.localhost"
+                || *origin == "tauri://localhost")
+        {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    ws.max_message_size(8 * 1024 * 1024)
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
+    ws.max_message_size(socket::MAX_FRAME_SIZE)
+        .max_frame_size(socket::MAX_FRAME_SIZE)
         .on_upgrade(move |ws| socket::run(ws, state))
 }
 

@@ -3,6 +3,7 @@ use hitchd_acp::{endpoint::AcpPermissionResolution, probe::DefaultProbeRunner};
 use hitchd_protocol::*;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 pub type RpcResult<T> = Result<T, JsonRpcError>;
 
@@ -33,23 +34,45 @@ fn unknown() -> JsonRpcError {
     error(-32601, "Method not found")
 }
 
-fn encode(value: impl Serialize) -> RpcResult<Value> {
+pub(super) fn encode(value: impl Serialize) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(internal)
 }
 
-pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<RpcCall> {
+// M2 socket extensions are local to the gateway until the shared method table includes them.
+pub(super) enum Call {
+    Standard(RpcCall),
+    Create(ThreadCreateParams, Option<PathBuf>),
+    Unsubscribe(ThreadId),
+}
+
+pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
     if value["jsonrpc"] != "2.0" || !value["method"].is_string() {
         return Err(error(-32600, "Invalid Request"));
     }
+    if value["method"] == "thread.unsubscribe" {
+        return serde_json::from_value(value["params"]["thread_id"].clone())
+            .map(Call::Unsubscribe)
+            .map_err(|_| invalid());
+    }
     let method =
         serde_json::from_value::<RpcMethod>(value["method"].clone()).map_err(|_| unknown())?;
+    if method == RpcMethod::ThreadCreate {
+        let path = serde_json::from_value(value["params"]["workspace_path"].clone())
+            .map_err(|_| invalid())?;
+        let params: ThreadCreateParams =
+            serde_json::from_value(value["params"].take()).map_err(|_| invalid())?;
+        state.local(&params.target_node_id)?;
+        return Ok(Call::Create(params, path));
+    }
     if method == RpcMethod::NodeSettingsGet
         && value["params"].is_object()
         && (value["params"]["target_node_id"].is_null() || value["params"]["target_node_id"] == "")
     {
         value["params"]["target_node_id"] = json!(state.registry.config().node_id);
     }
-    serde_json::from_value(value).map_err(|_| invalid())
+    serde_json::from_value(value)
+        .map(Call::Standard)
+        .map_err(|_| invalid())
 }
 
 impl GatewayState {
@@ -117,10 +140,6 @@ impl GatewayState {
             RpcCall::NodeBuiltinPiProvidersPut(p) => {
                 self.local(&p.target_node_id)?;
                 encode(self.providers(Some(p))?)
-            }
-            RpcCall::ThreadCreate(p) => {
-                self.local(&p.target_node_id)?;
-                encode(self.create(p)?)
             }
             RpcCall::ThreadPrompt(p) => {
                 encode(self.prompt(p.thread_id, Prompt::Text(p.text)).await?)

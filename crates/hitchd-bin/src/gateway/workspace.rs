@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use hitchd_protocol::*;
 use hitchd_storage::Storage;
 use hitchd_workspace::{ShadowCheckpointManager, format_review_batch_prompt, workspace_diff};
+use serde_json::json;
 use std::{
     path::Path,
     sync::{Arc, OnceLock, Weak},
@@ -100,6 +101,20 @@ impl WorkspaceService for GitWorkspace {
                 .ok_or_else(|| error(404, "Unknown turn checkpoint"))?;
             ShadowCheckpointManager::new(storage)
                 .rollback_to_checkpoint(root(&thread)?, &checkpoint)
+                .map_err(internal)?;
+            gateway
+                .hub
+                .append(
+                    &params.thread_id,
+                    &params.turn_id,
+                    ThreadEventKind::RolledBack,
+                    &json!({
+                        "kind":"rolled_back",
+                        "rolled_back_to_turn_id":checkpoint.turn_id,
+                        "seq_before_turn":checkpoint.seq_before_turn,
+                        "git_tree_oid":checkpoint.git_tree_oid,
+                    }),
+                )
                 .map_err(internal)?;
             Ok(checkpoint)
         })

@@ -3,7 +3,7 @@
 config_revision = 1
 node_id = "node-linux-devbox"
 display_name = "Linux 开发机"
-listen_addr = "0.0.0.0:9400"
+listen_addr = "127.0.0.1:9400"
 worktree_root = "~/.hitch/worktrees"
 
 [budget_and_safety]

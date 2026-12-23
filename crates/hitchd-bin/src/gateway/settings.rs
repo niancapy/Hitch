@@ -39,9 +39,6 @@ impl GatewayState {
             Err(e) => return Err(e),
         };
         for provider in models.providers.values() {
-            if let Some(key) = &provider.api_key {
-                self.redactor.register_secret(key);
-            }
             if provider.models.iter().any(|m| !m["id"].is_string()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -50,6 +47,18 @@ impl GatewayState {
             }
         }
         Ok(models)
+    }
+
+    fn register_provider_keys(&self, models: &Models) {
+        for key in models
+            .providers
+            .values()
+            .filter_map(|p| p.api_key.as_deref())
+        {
+            if key.trim().chars().count() >= 6 && key.chars().any(char::is_alphanumeric) {
+                self.redactor.register_secret(key);
+            }
+        }
     }
 
     pub(super) fn register_secrets(&self) -> io::Result<()> {
@@ -91,7 +100,7 @@ impl GatewayState {
                 }
             }
         }
-        self.models()?;
+        self.register_provider_keys(&self.models()?);
         Ok(())
     }
 
@@ -152,7 +161,6 @@ impl GatewayState {
                 }
                 let mut entry = old.remove(&name).unwrap_or_default();
                 if let Some(secret) = params.api_keys.remove(&name) {
-                    self.redactor.register_secret(&secret);
                     entry.api_key = (!secret.is_empty()).then_some(secret);
                 }
                 entry.api = provider.api;
@@ -184,6 +192,7 @@ impl GatewayState {
             tmp.persist(dir.join("models.json")).map_err(internal)?;
             probes.retain(|probe| probe.adapter != AdapterKind::BuiltinPi);
         }
+        self.register_provider_keys(&file);
         Ok(BuiltinPiProvidersSnapshot {
             node_id: NodeId(config.node_id.clone()),
             config_revision: revision,

@@ -5,22 +5,40 @@ use super::{
 use axum::extract::ws::{Message, WebSocket};
 use futures::{SinkExt, StreamExt};
 use hitchd_protocol::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
+    time::timeout,
 };
 
+pub(super) const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const PAGE_SIZE: usize = 100;
 const BULK_THRESHOLD: usize = 128 * 1024;
 
+fn encode_frame(value: &impl serde::Serialize) -> Result<String, ()> {
+    let text = serde_json::to_string(value).map_err(|_| ())?;
+    if text.len() > MAX_FRAME_SIZE {
+        return Err(());
+    }
+    Ok(text)
+}
+
+#[test]
+fn outbound_limit_includes_json_encoding() {
+    let text = "x".repeat(MAX_FRAME_SIZE - 2);
+    assert_eq!(encode_frame(&text).unwrap().len(), MAX_FRAME_SIZE);
+    assert!(encode_frame(&(text + "x")).is_err());
+}
+
 fn notification(event: RpcEvent) -> Result<Message, ()> {
-    serde_json::to_string(&JsonRpcNotification {
+    encode_frame(&JsonRpcNotification {
         jsonrpc: JsonRpcVersion::V2,
         event,
     })
     .map(Message::text)
-    .map_err(|_| ())
 }
 
 #[derive(Clone)]
@@ -44,7 +62,7 @@ impl Out {
                 error,
             }),
         };
-        let text = serde_json::to_string(&response).map_err(|_| ())?;
+        let text = encode_frame(&response)?;
         if text.len() > BULK_THRESHOLD {
             self.bulk_tx.send(Message::text(text)).await.map_err(|_| ())
         } else {
@@ -78,10 +96,10 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 Some(data) = bulk.recv() => Some(data),
             };
             let result = match frame {
-                Some(message) => sink.send(message).await,
-                None => sink.flush().await,
+                Some(message) => timeout(SEND_TIMEOUT, sink.send(message)).await,
+                None => timeout(SEND_TIMEOUT, sink.flush()).await,
             };
-            if result.is_err() {
+            if !matches!(result, Ok(Ok(()))) {
                 break;
             }
         }
@@ -148,7 +166,14 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
             let out = out.clone();
             let state = state.clone();
             let call = rpc::parse(value, &state);
-            if let Ok(RpcCall::ThreadSubscribe(p)) = call {
+            if let Ok(rpc::Call::Unsubscribe(key)) = call {
+                if let Some(task) = subscriptions.remove(&key) {
+                    task.abort();
+                }
+                if !notification {
+                    out.reply(id, Ok(json!({"unsubscribed":true}))).await?;
+                }
+            } else if let Ok(rpc::Call::Standard(RpcCall::ThreadSubscribe(p))) = call {
                 if notification {
                     continue;
                 }
@@ -165,7 +190,11 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
             } else {
                 jobs.spawn(async move {
                     let result = match call {
-                        Ok(call) => state.dispatch(call).await,
+                        Ok(rpc::Call::Standard(call)) => state.dispatch(call).await,
+                        Ok(rpc::Call::Create(params, path)) => {
+                            state.create(params, path).and_then(rpc::encode)
+                        }
+                        Ok(rpc::Call::Unsubscribe(_)) => unreachable!(),
                         Err(e) => Err(e),
                     };
                     if notification {
@@ -178,7 +207,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     };
     tokio::select! {
         _ = writer => (),
-        _ = reader => { let _ = sink.flush().await; }
+        _ = reader => { let _ = timeout(SEND_TIMEOUT, sink.flush()).await; }
     }
 }
 
@@ -189,10 +218,12 @@ async fn history(
 ) -> RpcResult<Vec<ThreadEvent>> {
     let id = thread.clone();
     let hub = state.hub.clone();
-    tokio::task::spawn_blocking(move || hub.storage.query_events_after(&id, cursor, None))
-        .await
-        .map_err(rpc::internal)?
-        .map_err(rpc::internal)
+    tokio::task::spawn_blocking(move || {
+        hub.storage.query_events_after(&id, cursor, Some(PAGE_SIZE))
+    })
+    .await
+    .map_err(rpc::internal)?
+    .map_err(rpc::internal)
 }
 
 async fn subscribe(
@@ -224,6 +255,7 @@ async fn subscribe(
         cursor = event.seq;
         initial.push(value);
     }
+    let mut more = replay.len() == PAGE_SIZE;
     replay.drain(..initial.len());
     out.reply(id, Ok(Value::Array(initial))).await?;
     loop {
@@ -239,11 +271,14 @@ async fn subscribe(
                 .await
                 .map_err(|_| ())?;
         }
+        if more {
+            replay = history(&state, &thread, cursor).await.map_err(|_| ())?;
+            more = replay.len() == PAGE_SIZE;
+            continue;
+        }
         match live.recv().await {
             Ok(event) => replay.push(event),
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                replay = history(&state, &thread, cursor).await.map_err(|_| ())?;
-            }
+            Err(broadcast::error::RecvError::Lagged(_)) => more = true,
             Err(broadcast::error::RecvError::Closed) => return Ok(()),
         }
     }

@@ -53,8 +53,12 @@ impl Server {
         if !mounted {
             state.workspace = None;
         }
-        let node = state.registry.config().node_id.clone();
         state.spawner = spawner;
+        Self::bind(dir, state).await
+    }
+
+    async fn bind(dir: TempDir, state: GatewayState) -> Self {
+        let node = state.registry.config().node_id.clone();
         let hub = state.hub.clone();
         let server = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state)
             .await
@@ -184,6 +188,11 @@ async fn live_replay_and_reconnect_match_sqlite_byte_for_byte() {
     writer.await.unwrap();
     let stored = server.hub.storage.query_events_after(&id, 0, None).unwrap();
     assert_eq!(stored.len(), 240);
+    let mut fresh = server.connect().await;
+    assert_eq!(subscribe(&mut fresh, &id, 3).await, stored[3..103]);
+    for expected in &stored[103..] {
+        assert_eq!(&event(&mut fresh).await, expected);
+    }
     assert_eq!(stored[0].payload, json!({"text":"0 [REDACTED]"}));
     assert_eq!(
         serde_json::to_vec(&seen).unwrap(),
@@ -300,7 +309,7 @@ async fn embedded_html_health_spa_and_traversal() {
     assert!(health.contains("content-type: application/json"));
     assert_eq!(
         serde_json::from_str::<Value>(health.split_once("\r\n\r\n").unwrap().1).unwrap(),
-        json!({"status":"ok","node_id":server.node,"display_name":"Hitch","daemon_version":env!("CARGO_PKG_VERSION")})
+        json!({"status":"ok","service":"hitchd","protocol":"hitch-rpc-v2","node_id":server.node,"display_name":"Hitch","daemon_version":env!("CARGO_PKG_VERSION")})
     );
     for path in [
         "/../Cargo.toml",
@@ -310,6 +319,129 @@ async fn embedded_html_health_spa_and_traversal() {
     ] {
         assert!(get(server.addr, path).await.starts_with("HTTP/1.1 400"));
     }
+}
+
+#[tokio::test]
+async fn a_stalled_socket_times_out_and_replay_resumes_on_another_connection() {
+    let server = Server::start(Arc::default()).await;
+    let mut control = server.connect().await;
+    let id = server.create(&mut control).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(8192).unwrap();
+    let stream = socket.connect(server.addr).await.unwrap();
+    let (mut slow, _) = tokio_tungstenite::client_async(
+        format!("ws://{}/ws", server.addr),
+        MaybeTlsStream::Plain(stream),
+    )
+    .await
+    .unwrap();
+    assert!(subscribe(&mut slow, &id, 0).await.is_empty());
+    let payload = json!({"text":"a".repeat(1024 * 1024)});
+    for _ in 0..8 {
+        server
+            .hub
+            .append(
+                &id,
+                &TurnId("t".into()),
+                ThreadEventKind::ToolResult,
+                &payload,
+            )
+            .unwrap();
+    }
+    assert!(subscribe(&mut control, &id, 7).await.is_empty());
+    assert_eq!(event(&mut control).await.seq, 8);
+    // Give the blocked writer its full deadline without draining the receive buffer.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    let received = timeout(Duration::from_secs(5), async {
+        let mut count = 0;
+        loop {
+            match slow.next().await {
+                Some(Ok(Message::Text(_))) => count += 1,
+                Some(Err(_)) | None => return count,
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(received < 8);
+    assert!(subscribe(&mut control, &id, received).await.is_empty());
+    for seq in received + 1..=8 {
+        assert_eq!(event(&mut control).await.seq, seq);
+    }
+}
+
+#[tokio::test]
+async fn websocket_requires_a_loopback_host_and_trusted_origin() {
+    for addr in ["0.0.0.0:0", "[::]:0"] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+        let err = GatewayServer::bind(addr.parse().unwrap(), state)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("loopback"));
+    }
+    let server = Server::start(Arc::default()).await;
+    let port = server.addr.port();
+    for (name, origin, status) in [
+        ("localhost", format!("http://localhost:{port}"), 101),
+        ("[::1]", format!("https://[::1]:{port}"), 101),
+        ("127.0.0.1", "http://tauri.localhost".into(), 101),
+        ("localhost", "https://tauri.localhost".into(), 101),
+        ("localhost", "tauri://localhost".into(), 101),
+        ("localhost", "null".into(), 403),
+        ("localhost", "http://tauri.localhost.evil.test".into(), 403),
+        ("localhost", "http://localhost:0".into(), 403),
+        ("evil.test", format!("http://evil.test:{port}"), 403),
+        ("evil.test", String::new(), 403),
+        ("evil.test", "tauri://localhost".into(), 403),
+        ("localhost", "tauri://localhost\r\nOrigin: null".into(), 403),
+    ] {
+        let mut client = TcpStream::connect(server.addr).await.unwrap();
+        let origin = if origin.is_empty() {
+            origin
+        } else {
+            format!("Origin: {origin}\r\n")
+        };
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: {name}:{port}\r\n{origin}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = [0; 12];
+        timeout(Duration::from_secs(3), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response,
+            format!("HTTP/1.1 {status}").as_bytes(),
+            "{request}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unsubscribe_releases_connection_slots() {
+    let server = Server::start(Arc::default()).await;
+    let mut ws = server.connect().await;
+    let mut id = server.create(&mut ws).await;
+    for _ in 0..141 {
+        assert!(subscribe(&mut ws, &id, 0).await.is_empty());
+        let result = call(&mut ws, "thread.unsubscribe", json!({"thread_id":id})).await;
+        assert_eq!(result["result"], json!({"unsubscribed":true}));
+        let result = call(&mut ws, "thread.create", server.create_params()).await;
+        id = serde_json::from_value(result["result"]["thread_id"].clone()).unwrap();
+    }
+    assert!(subscribe(&mut ws, &id, 0).await.is_empty());
+    assert_eq!(
+        call(&mut ws, "thread.unsubscribe", json!({})).await["error"]["code"],
+        -32602
+    );
 }
 
 #[tokio::test]
@@ -429,8 +561,9 @@ impl AcpEndpoint for Engine {
             });
         }
         let tx = tx.unwrap();
+        let request_id = uuid::Uuid::new_v4().to_string();
         let req = AcpPermissionRequest {
-            request_id: "1".into(),
+            request_id: request_id.clone(),
             tool_name: "edit".into(),
             input: json!({"file":"sk-secret12345678"}),
             options: ["allow_once", "allow_always", "reject_once"]
@@ -452,7 +585,7 @@ impl AcpEndpoint for Engine {
         self.observed.lock().unwrap().push(format!("{decision:?}"));
         let cancelled = decision == AcpPermissionResolution::CancelTurn;
         tx.send(AcpTurnEvent::PermissionResolved {
-            request_id: "1".into(),
+            request_id,
             decision,
         })
         .unwrap();
@@ -484,6 +617,68 @@ impl AcpEndpoint for Engine {
     async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn create_validates_workspace_and_rejects_unregistered_mounts() {
+    let server = Server::start(Arc::default()).await;
+    let mut ws = server.connect().await;
+    server.create(&mut ws).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git2::Repository::init(path).unwrap();
+    let mut params = server.create_params();
+    for invalid in [
+        json!({"mount_id":"unknown"}),
+        json!({"mount_id":"unknown","workspace_path":path}),
+        json!({"workspace_path":path.join("missing")}),
+        json!({"workspace_path":path.join(".git/HEAD")}),
+        json!({"workspace_path":1}),
+    ] {
+        let mut request = params.clone();
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        assert_eq!(
+            call(&mut ws, "thread.create", request).await["error"]["code"],
+            -32602
+        );
+    }
+    params["workspace_path"] = json!(path.join(".git/.."));
+    let response = call(&mut ws, "thread.create", params).await;
+    let id = serde_json::from_value(response["result"]["thread_id"].clone()).unwrap();
+    let thread = server.hub.storage.get_thread(&id).unwrap().unwrap();
+    assert_eq!(
+        thread.workspace_path.as_deref(),
+        path.canonicalize().unwrap().to_str()
+    );
+    assert_eq!(
+        response["result"]["workspace_path"],
+        json!(thread.workspace_path)
+    );
+    let prompt = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"check"}),
+    )
+    .await;
+    let turn: TurnId = serde_json::from_value(prompt["result"].clone()).unwrap();
+    assert!(
+        server
+            .hub
+            .storage
+            .get_turn_checkpoint(&id, &turn)
+            .unwrap()
+            .is_some()
+    );
+    let params = json!({"thread_id":id,"turn_id":turn});
+    let diff = call(&mut ws, "workspace.diff", params.clone()).await;
+    assert_eq!(diff["result"], json!([]), "{diff}");
+    assert_eq!(
+        call(&mut ws, "thread.cancel", params).await.get("result"),
+        Some(&Value::Null)
+    );
 }
 
 #[tokio::test]
@@ -576,6 +771,20 @@ async fn git_review_starts_a_checkpointed_turn_and_rollback_preserves_head() {
     assert!(prompts[1].contains("sample.txt (new lines 2-2)\nRevise this line\n    2 | changed"));
     let rollback = call(&mut ws, "thread.rollback", params).await;
     assert_eq!(rollback["result"], json!(checkpoint));
+    let rolled_back = event(&mut events).await;
+    assert_eq!(rolled_back.event_kind, ThreadEventKind::RolledBack);
+    assert_eq!(rolled_back.turn_id, turn);
+    assert_eq!(
+        rolled_back.payload,
+        json!({
+            "kind":"rolled_back", "rolled_back_to_turn_id":turn,
+            "seq_before_turn":0, "git_tree_oid":checkpoint.git_tree_oid
+        })
+    );
+    assert_eq!(
+        subscribe(&mut ws, &id, rolled_back.seq - 1).await,
+        [rolled_back]
+    );
     assert_eq!(std::fs::read(file).unwrap(), original);
     assert_eq!(repo.head().unwrap().target(), Some(head));
 }
@@ -590,23 +799,170 @@ async fn pending(ws: &mut Client) -> Value {
 }
 
 #[tokio::test]
+async fn reused_acp_ids_cannot_approve_a_later_tool_and_stuck_cancel_drops_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    let script = dir.path().join("agent.cjs");
+    std::fs::write(
+        &script,
+        r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const sessionId = 'session';
+const send = msg => console.log(JSON.stringify({jsonrpc:'2.0', ...msg}));
+const ask = id => send({method:'session/request_permission', id, params:{
+    sessionId, toolCall:{toolCallId:typeof id, name:'write'},
+    options:[{optionId:'yes', name:'Allow', kind:'allow_once'}]
+}});
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+    const {method,id,result,params} = JSON.parse(line);
+    switch (method) {
+        case 'initialize': return send({id,result:{protocolVersion:1}});
+        case 'session/new': return send({id,result:{sessionId}});
+        case 'session/prompt':
+            if (params.prompt[0].text === 'next') {
+                const previous = Number(fs.readFileSync('cancelled', 'utf8'));
+                assert.throws(() => process.kill(previous, 0), {code:'ESRCH'});
+                return send({id,result:{stopReason:'end_turn'}});
+            }
+            return ask(1);
+        case undefined:
+            assert.equal(result.outcome.optionId, 'yes');
+            if (id === 1) return ask('1');
+            assert.equal(id, '1');
+            return send({method:'session/update',params:{sessionId,update:{
+                sessionUpdate:'agent_message_chunk',content:{text:'waiting'}
+            }}});
+        case 'session/cancel':
+            fs.writeFileSync('cancelled', String(process.pid));
+            setTimeout(() => process.exit(1), 30000);
+            return;
+        default: assert.fail(method);
+    }
+});
+"#,
+    )
+    .unwrap();
+    let slot = &mut config.agents.codex;
+    slot.enabled = true;
+    slot.binary_path = Some("node".into());
+    slot.args = vec![script.to_str().unwrap().into()];
+    slot.default_model = Some("  ".into());
+    slot.default_effort = Some("".into());
+    config.save_atomic(&home).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let mut observer = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+    assert!(subscribe(&mut observer, &id, 0).await.is_empty());
+    let prompt = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"first"}),
+    )
+    .await;
+    let turn = &prompt["result"];
+    assert!(turn.is_string(), "{prompt}");
+    let resolve = |request: &Value| json!({"request_id":request,"target_node_id":server.node,"decision":"allow_once"});
+    let first = pending(&mut observer).await[0]["request_id"].clone();
+    assert!(first.is_string());
+    let approved = call(&mut ws, "inbox.resolve_permission", resolve(&first)).await;
+    assert_eq!(approved.get("result"), Some(&Value::Null));
+    let second = loop {
+        let requests = pending(&mut observer).await;
+        if requests[0]["request_id"].is_string() {
+            break requests[0]["request_id"].clone();
+        }
+    };
+    assert_ne!(first, second);
+    let late = call(&mut ws, "inbox.resolve_permission", resolve(&first)).await;
+    assert_eq!(late["error"]["code"], -32602);
+    assert!(
+        late["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expired")
+    );
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"][0]["request_id"],
+        second
+    );
+    let approved = call(&mut ws, "inbox.resolve_permission", resolve(&second)).await;
+    assert_eq!(approved.get("result"), Some(&Value::Null));
+    loop {
+        let msg = next(&mut observer).await;
+        if msg["params"]["event"]["event_kind"] == "assistant_delta" {
+            break;
+        }
+    }
+    let cancel = call(
+        &mut ws,
+        "thread.cancel",
+        json!({"thread_id":id,"turn_id":turn}),
+    )
+    .await;
+    assert_eq!(cancel.get("result"), Some(&Value::Null));
+    let end = event(&mut observer).await;
+    assert_eq!(end.event_kind, ThreadEventKind::TurnCancelled);
+    let history = server.hub.storage.query_events_after(&id, 0, None).unwrap();
+    assert_eq!(history.last(), Some(&end));
+    let ids: Vec<_> = history
+        .iter()
+        .filter_map(|e| e.payload.get("request_id"))
+        .collect();
+    assert_eq!(ids, [&first, &first, &second, &second]);
+    assert_eq!(
+        server.hub.storage.get_thread(&id).unwrap().unwrap().status,
+        ThreadStatus::Cancelled
+    );
+    let next_turn = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"next"}),
+    )
+    .await;
+    assert!(next_turn["result"].is_string(), "{next_turn}");
+    assert_eq!(
+        event(&mut observer).await.event_kind,
+        ThreadEventKind::TurnStarted
+    );
+    assert_eq!(
+        event(&mut observer).await.event_kind,
+        ThreadEventKind::UserMessage
+    );
+    assert_eq!(
+        event(&mut observer).await.event_kind,
+        ThreadEventKind::TurnCompleted
+    );
+}
+
+#[tokio::test]
 async fn hot_disable_permission_resolution_and_cancellation_cross_connections() {
     let mock = Arc::new(Mock::default());
     let server = Server::start(mock.clone()).await;
     let mut ws = server.connect().await;
     let mut approver = server.connect().await;
     let id = server.create(&mut ws).await;
+    let empty = call(
+        &mut ws,
+        "thread.set_model",
+        json!({"thread_id":id,"adapter":{"slot":"codex"},"model":"  ","effort":""}),
+    )
+    .await;
+    assert_eq!(empty["result"]["last_seq"], 0);
     let result = call(
         &mut ws,
         "thread.set_model",
-        json!({"thread_id":id,"adapter":{"slot":"codex"},"model":"model-x"}),
+        json!({"thread_id":id,"adapter":{"slot":"codex"},"model":" model-x ","effort":" "}),
     )
     .await;
     assert_eq!(result["result"]["last_seq"], 1);
-    assert_eq!(
-        subscribe(&mut ws, &id, 0).await[0].event_kind,
-        ThreadEventKind::ModelChanged
-    );
+    let change = &subscribe(&mut ws, &id, 0).await[0];
+    assert_eq!(change.event_kind, ThreadEventKind::ModelChanged);
+    assert_eq!(change.payload["model"], "model-x");
+    assert_eq!(change.payload["effort"], Value::Null);
     for decision in [
         "reject_once",
         "allow_once",
@@ -736,6 +1092,59 @@ async fn hot_disable_permission_resolution_and_cancellation_cross_connections() 
         call(&mut ws, "thread.list", json!({"project_id":"other"})).await["result"],
         json!([])
     );
+}
+
+#[tokio::test]
+async fn only_committed_provider_keys_are_redacted_without_corrupting_uuids() {
+    let server = Server::start(Arc::default()).await;
+    let mut ws = server.connect().await;
+    let id = server.create(&mut ws).await;
+    let put = "node.builtin_pi_providers_put";
+    let mut params = json!({"target_node_id":server.node,"expected_revision":2,
+        "api_keys":{"sample":"rejected-key","unknown":"extra"},
+        "providers":[{"name":"sample","base_url":"http://localhost","api":"test","models":[],"has_api_key":false}]});
+    assert_eq!(
+        call(&mut ws, put, params.clone()).await["error"]["code"],
+        -32602
+    );
+    for (revision, key) in [(2, "stored-key"), (3, "------"), (4, "-")] {
+        params["expected_revision"] = json!(revision);
+        #[cfg(windows)]
+        if revision == 3 {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _deny_replace = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(server.dir.path().join("runtimes/pi/agent-dir/models.json"))
+                .unwrap();
+            params["api_keys"] = json!({"sample":"rejected-key"});
+            assert_eq!(
+                call(&mut ws, put, params.clone()).await["error"]["code"],
+                -32603
+            );
+        }
+        params["api_keys"] = json!({"sample":key});
+        let written = call(&mut ws, put, params.clone()).await;
+        assert_eq!(written["result"]["config_revision"], revision + 1);
+        let read = call(
+            &mut ws,
+            "node.builtin_pi_providers_get",
+            json!({"target_node_id":server.node}),
+        )
+        .await;
+        assert_eq!(read, written);
+        let turn = TurnId(uuid::Uuid::new_v4().to_string());
+        let event = server
+            .hub
+            .append(
+                &id,
+                &turn,
+                ThreadEventKind::UserMessage,
+                &json!({"text":"rejected-key ------ stored-key"}),
+            )
+            .unwrap();
+        assert_eq!(event.payload["text"], "rejected-key ------ [REDACTED]");
+    }
 }
 
 #[tokio::test]

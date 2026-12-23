@@ -51,7 +51,7 @@ fn example_and_home_paths_round_trip() {
     assert_eq!(config.config_revision, 1);
     assert_eq!(config.node_id, "node-linux-devbox");
     assert_eq!(config.display_name, "Linux 开发机");
-    assert_eq!(config.listen_addr, "0.0.0.0:9400");
+    assert_eq!(config.listen_addr, "127.0.0.1:9400");
     assert_eq!(config.worktree_root, "~/.hitch/worktrees");
     let safety = &config.budget_and_safety;
     assert_eq!(safety.daily_api_cap_usd, 15.0);

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot};
 use uuid::Uuid;
@@ -73,13 +74,35 @@ fn disabled(_: impl std::fmt::Debug) -> JsonRpcError {
     error(403, "Agent disabled")
 }
 
+fn nonblank(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
 impl GatewayState {
-    pub(super) fn create(&self, params: ThreadCreateParams) -> RpcResult<ThreadSummary> {
+    pub(super) fn create(
+        &self,
+        params: ThreadCreateParams,
+        path: Option<PathBuf>,
+    ) -> RpcResult<ThreadSummary> {
+        // M2 has no local mount registry to resolve an explicit mount.
+        if params.mount_id.is_some() {
+            return Err(error(-32602, "Unknown mount_id"));
+        }
         self.registry
             .ensure_enabled(&params.adapter)
             .map_err(disabled)?;
         let id = Uuid::new_v4().to_string();
-        let root = PathBuf::from(&self.registry.config().worktree_root).join(&id);
+        let root = match path {
+            Some(path) => {
+                let root = path.canonicalize().map_err(|_| invalid())?;
+                if !root.is_dir() {
+                    return Err(invalid());
+                }
+                root
+            }
+            None => PathBuf::from(&self.registry.config().worktree_root).join(&id),
+        };
         let now = now_ms();
         let thread = ThreadSummary {
             thread_id: ThreadId(id),
@@ -90,7 +113,7 @@ impl GatewayState {
             issue_id: params.issue_id,
             bot_id: params.bot_id,
             adapter: params.adapter,
-            workspace_path: Some(root.to_string_lossy().into_owned()),
+            workspace_path: Some(root.into_os_string().into_string().map_err(|_| invalid())?),
             last_seq: 0,
             status: ThreadStatus::Idle,
             created_at_ms: now,
@@ -153,12 +176,14 @@ impl GatewayState {
             } else {
                 OsSandboxPolicy::Disabled
             };
-            let mut model = slot.default_model;
+            let mut model = slot.default_model.as_deref().and_then(nonblank);
             if matches!(
                 thread.adapter,
                 AdapterKind::BuiltinPi | AdapterKind::SystemPi
             ) {
-                if let (Some(provider), Some(id)) = (slot.default_provider, &model) {
+                if let (Some(provider), Some(id)) =
+                    (slot.default_provider.as_deref().and_then(nonblank), &model)
+                {
                     if !id.contains('/') {
                         model = Some(format!("{provider}/{id}"));
                     }
@@ -170,7 +195,7 @@ impl GatewayState {
                 permission_mode: session.mode,
                 is_trusted_worktree: false,
                 model,
-                effort: slot.default_effort,
+                effort: slot.default_effort.as_deref().and_then(nonblank),
                 extra_args: Vec::new(),
                 os_sandbox,
                 mcp_servers: Vec::new(),
@@ -222,13 +247,12 @@ impl GatewayState {
         });
         let turn = id.clone();
         tokio::spawn(async move {
-            let engine = endpoint.as_mut().unwrap();
-            let mut result = drive(&mut **engine, &text, &hub, &thread_id, &turn, rx).await;
+            let mut result = drive(&mut endpoint, &text, &hub, &thread_id, &turn, rx).await;
             *session.handler.turn.lock().unwrap() = None;
             let active = session.active.lock().unwrap().take();
             // AcpEndpoint::prompt borrows the engine exclusively. Apply accepted steering
             // at the first command boundary, without dropping a live prompt.
-            if let Some(active) = active {
+            if let (Some(active), Some(engine)) = (active, endpoint.as_mut()) {
                 for text in active.steering {
                     if let Err(e) = engine.steer(&text).await {
                         result = Err(internal(e));
@@ -273,11 +297,19 @@ impl GatewayState {
             .map_err(internal)
     }
 
-    pub(super) async fn set_model(&self, params: ThreadSetModelParams) -> RpcResult<ThreadSummary> {
+    pub(super) async fn set_model(
+        &self,
+        mut params: ThreadSetModelParams,
+    ) -> RpcResult<ThreadSummary> {
         let thread = self.thread(&params.thread_id)?;
         if params.adapter != thread.adapter {
             return Err(invalid());
         }
+        let Some(model) = nonblank(&params.model) else {
+            return Ok(thread);
+        };
+        params.model = model;
+        params.effort = params.effort.as_deref().and_then(nonblank);
         let session = self.session(&thread, PermissionMode::ReadOnly);
         let mut endpoint = self.endpoint(&session, &thread).await?;
         endpoint
@@ -309,13 +341,14 @@ impl GatewayState {
 }
 
 async fn drive(
-    engine: &mut dyn AcpEndpoint,
+    endpoint: &mut Endpoint,
     text: &str,
     hub: &ThreadEventHub,
     thread: &ThreadId,
     turn: &TurnId,
     mut cancel: oneshot::Receiver<()>,
 ) -> RpcResult<AcpTurnResult> {
+    let engine = endpoint.as_mut().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let result = {
         let mut prompt = engine.prompt(text, Some(tx));
@@ -330,10 +363,20 @@ async fn drive(
     };
     let result = match result {
         Some(result) => result,
-        None => engine.cancel().await.map(|_| AcpTurnResult {
-            stop_reason: AcpStopReason::Cancelled,
-            final_text: String::new(),
-        }),
+        None => {
+            let cancelled =
+                match tokio::time::timeout(Duration::from_secs(3), engine.cancel()).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        *endpoint = None;
+                        Ok(())
+                    }
+                };
+            cancelled.map(|_| AcpTurnResult {
+                stop_reason: AcpStopReason::Cancelled,
+                final_text: String::new(),
+            })
+        }
     };
     while let Ok(event) = rx.try_recv() {
         record(hub, thread, turn, event)?;
@@ -375,7 +418,7 @@ fn record(
             let options: Vec<_> = options.into_iter().map(|o| o.kind).collect();
             (
                 Kind::PermissionRequested,
-                json!({"request_id":format!("{}:{request_id}", turn.0),"tool_name":tool_name,"input":input,"options":options}),
+                json!({"request_id":request_id,"tool_name":tool_name,"input":input,"options":options}),
             )
         }
         AcpTurnEvent::PermissionResolved {
@@ -390,7 +433,7 @@ fn record(
             };
             (
                 Kind::PermissionResolved,
-                json!({"request_id":format!("{}:{request_id}",turn.0),"decision":decision,"reason":reason}),
+                json!({"request_id":request_id,"decision":decision,"reason":reason}),
             )
         }
         AcpTurnEvent::StderrLine { line } => (Kind::ToolResult, json!({"stderr":line})),

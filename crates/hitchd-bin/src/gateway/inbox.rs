@@ -1,6 +1,6 @@
 use super::{
     now_ms,
-    rpc::{RpcResult, invalid},
+    rpc::{RpcResult, error, invalid},
 };
 use async_trait::async_trait;
 use hitchd_acp::endpoint::{
@@ -41,7 +41,8 @@ impl Inbox {
 
     pub fn resolve(&self, id: &str, decision: Resolution) -> RpcResult<()> {
         let mut pending = self.pending.lock().unwrap();
-        let entry = pending.get(id).ok_or_else(invalid)?;
+        let expired = || error(-32602, "Unknown or expired permission request");
+        let entry = pending.get(id).ok_or_else(expired)?;
         let choice = match &decision {
             Resolution::AllowOnce => Some(PermissionDecision::AllowOnce),
             Resolution::AllowAlways => Some(PermissionDecision::AllowAlways),
@@ -53,7 +54,7 @@ impl Inbox {
         }
         let entry = pending.remove(id).unwrap();
         self.publish(&pending);
-        entry.decision.send(decision).map_err(|_| invalid())
+        entry.decision.send(decision).map_err(|_| expired())
     }
 }
 
@@ -86,11 +87,7 @@ impl AcpPermissionHandler for GatewayPermissionHandler {
         let Some(turn_id) = self.turn.lock().unwrap().clone() else {
             return Resolution::CancelTurn;
         };
-        let id = format!(
-            "{}:{}",
-            turn_id.0,
-            self.redactor.redact_str(&req.request_id)
-        );
+        let id = req.request_id;
         let request = PermissionRequest {
             request_id: id.clone(),
             node_id: self.node.clone(),

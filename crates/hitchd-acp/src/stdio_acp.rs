@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 type Events = mpsc::UnboundedSender<AcpTurnEvent>;
 
@@ -301,11 +302,11 @@ impl StdioAcpEndpoint {
         params: &Value,
         turn: &mut Turn,
     ) -> Result<(), AcpError> {
-        let request_id = match &id {
-            JsonRpcId::String(value) => value.clone(),
-            JsonRpcId::Integer(value) => value.to_string(),
-            JsonRpcId::Null => return Err(AcpError::Protocol("null permission id")),
-        };
+        if id == JsonRpcId::Null {
+            return Err(AcpError::Protocol("null permission id"));
+        }
+        // Peers may reuse a wire id as soon as we reply, even within one turn.
+        let request_id = Uuid::new_v4().to_string();
         let patch = &params["toolCall"];
         let call_id = patch["toolCallId"]
             .as_str()

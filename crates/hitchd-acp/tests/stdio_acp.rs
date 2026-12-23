@@ -420,7 +420,7 @@ async fn check_trusted_worktree(mode: PermissionMode) {
             "alternative"
         );
         let request = handler.0.lock().unwrap().pop().unwrap();
-        assert_eq!(request.request_id, "request-7");
+        assert!(uuid::Uuid::parse_str(&request.request_id).is_ok());
         assert_eq!(request.tool_name, "Write");
     }
     endpoint.shutdown().await.unwrap();
