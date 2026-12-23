@@ -1,0 +1,430 @@
+use super::{
+    GatewayState, ThreadEventHub,
+    inbox::GatewayPermissionHandler,
+    now_ms,
+    rpc::{RpcResult, error, internal, invalid},
+};
+use async_trait::async_trait;
+use hitchd_acp::{
+    AcpEndpoint, AcpError, AcpPermissionHandler, AcpSessionConfig,
+    endpoint::{AcpPermissionResolution, AcpStopReason, AcpTurnEvent, AcpTurnResult},
+    process_cage::OsSandboxPolicy,
+    registry::NodeAgentRegistry,
+};
+use hitchd_protocol::{ThreadEventKind as Kind, *};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot};
+use uuid::Uuid;
+
+#[async_trait]
+pub trait EndpointSpawner: Send + Sync {
+    async fn spawn(
+        &self,
+        registry: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        handler: Arc<dyn AcpPermissionHandler>,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError>;
+}
+
+pub(super) struct DefaultSpawner;
+
+#[async_trait]
+impl EndpointSpawner for DefaultSpawner {
+    async fn spawn(
+        &self,
+        registry: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        handler: Arc<dyn AcpPermissionHandler>,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        hitchd_acp::spawn_endpoint(registry, config, handler).await
+    }
+}
+
+struct Active {
+    id: TurnId,
+    cancel: oneshot::Sender<()>,
+    steering: Vec<String>,
+}
+
+type Endpoint = Option<Box<dyn AcpEndpoint>>;
+
+pub(super) struct Session {
+    mode: PermissionMode,
+    handler: Arc<GatewayPermissionHandler>,
+    endpoint: Arc<AsyncMutex<Endpoint>>,
+    active: Mutex<Option<Active>>,
+}
+
+fn disabled(_: impl std::fmt::Debug) -> JsonRpcError {
+    error(403, "Agent disabled")
+}
+
+impl GatewayState {
+    pub(super) fn create(&self, params: ThreadCreateParams) -> RpcResult<ThreadSummary> {
+        self.registry
+            .ensure_enabled(&params.adapter)
+            .map_err(disabled)?;
+        let id = Uuid::new_v4().to_string();
+        let root = PathBuf::from(&self.registry.config().worktree_root).join(&id);
+        let now = now_ms();
+        let thread = ThreadSummary {
+            thread_id: ThreadId(id),
+            origin_node_id: params.target_node_id,
+            trace_id: TraceId(Uuid::new_v4().to_string()),
+            thread_kind: params.thread_kind,
+            project_id: params.project_id,
+            issue_id: params.issue_id,
+            bot_id: params.bot_id,
+            adapter: params.adapter,
+            workspace_path: Some(root.to_string_lossy().into_owned()),
+            last_seq: 0,
+            status: ThreadStatus::Idle,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        self.hub.storage.create_thread(&thread).map_err(internal)?;
+        self.session(&thread, params.permission_mode);
+        Ok(thread)
+    }
+
+    fn session(&self, thread: &ThreadSummary, mode: PermissionMode) -> Arc<Session> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .entry(thread.thread_id.clone())
+            .or_insert_with(|| {
+                Arc::new(Session {
+                    mode,
+                    handler: Arc::new(GatewayPermissionHandler {
+                        node: thread.origin_node_id.clone(),
+                        thread: thread.thread_id.clone(),
+                        turn: Mutex::default(),
+                        inbox: self.inbox.clone(),
+                        redactor: self.redactor.clone(),
+                    }),
+                    endpoint: Arc::default(),
+                    active: Mutex::default(),
+                })
+            })
+            .clone()
+    }
+
+    pub(super) fn thread(&self, id: &ThreadId) -> RpcResult<ThreadSummary> {
+        self.hub
+            .storage
+            .get_thread(id)
+            .map_err(internal)?
+            .ok_or_else(|| error(404, "Unknown thread"))
+    }
+
+    async fn endpoint(
+        &self,
+        session: &Session,
+        thread: &ThreadSummary,
+    ) -> RpcResult<OwnedMutexGuard<Endpoint>> {
+        let mut endpoint = session
+            .endpoint
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| error(409, "Thread busy"))?;
+        if endpoint.is_none() {
+            let slot = self
+                .registry
+                .ensure_enabled(&thread.adapter)
+                .map_err(disabled)?
+                .config;
+            let root = PathBuf::from(
+                thread
+                    .workspace_path
+                    .as_ref()
+                    .ok_or_else(|| error(409, "Workspace missing"))?,
+            );
+            std::fs::create_dir_all(&root).map_err(internal)?;
+            let os_sandbox = if self.registry.config().budget_and_safety.enable_os_sandbox {
+                OsSandboxPolicy::LinuxBubblewrap {
+                    workspace_root: root.clone(),
+                    extra_ro_binds: Vec::new(),
+                }
+            } else {
+                OsSandboxPolicy::Disabled
+            };
+            let mut model = slot.default_model;
+            if matches!(
+                thread.adapter,
+                AdapterKind::BuiltinPi | AdapterKind::SystemPi
+            ) {
+                if let (Some(provider), Some(id)) = (slot.default_provider, &model) {
+                    if !id.contains('/') {
+                        model = Some(format!("{provider}/{id}"));
+                    }
+                }
+            }
+            let config = AcpSessionConfig {
+                adapter: thread.adapter.clone(),
+                workspace_root: root,
+                permission_mode: session.mode,
+                is_trusted_worktree: false,
+                model,
+                effort: slot.default_effort,
+                extra_args: Vec::new(),
+                os_sandbox,
+                mcp_servers: Vec::new(),
+            };
+            *endpoint = Some(
+                self.spawner
+                    .spawn(&self.registry, config, session.handler.clone())
+                    .await
+                    .map_err(internal)?,
+            );
+        }
+        Ok(endpoint)
+    }
+
+    pub(super) async fn prompt(&self, params: ThreadMessageParams) -> RpcResult<TurnId> {
+        let thread = self.thread(&params.thread_id)?;
+        // M1 ThreadSummary does not persist permission_mode. Reopened sessions start read-only.
+        let session = self.session(&thread, PermissionMode::ReadOnly);
+        let mut endpoint = self.endpoint(&session, &thread).await?;
+        let id = TurnId(Uuid::new_v4().to_string());
+        let hub = self.hub.clone();
+        let thread_id = thread.thread_id;
+        hub.append(&thread_id, &id, Kind::TurnStarted, &json!({}))
+            .map_err(internal)?;
+        hub.append(
+            &thread_id,
+            &id,
+            Kind::UserMessage,
+            &json!({"text":params.text}),
+        )
+        .map_err(internal)?;
+        hub.storage
+            .update_thread_status(&thread_id, ThreadStatus::Running, now_ms())
+            .map_err(internal)?;
+        let (cancel, rx) = oneshot::channel();
+        *session.handler.turn.lock().unwrap() = Some(id.clone());
+        *session.active.lock().unwrap() = Some(Active {
+            id: id.clone(),
+            cancel,
+            steering: Vec::new(),
+        });
+        let turn = id.clone();
+        tokio::spawn(async move {
+            let engine = endpoint.as_mut().unwrap();
+            let mut result = drive(&mut **engine, &params.text, &hub, &thread_id, &turn, rx).await;
+            *session.handler.turn.lock().unwrap() = None;
+            let active = session.active.lock().unwrap().take();
+            // AcpEndpoint::prompt borrows the engine exclusively. Apply accepted steering
+            // at the first command boundary, without dropping a live prompt.
+            if let Some(active) = active {
+                for text in active.steering {
+                    if let Err(e) = engine.steer(&text).await {
+                        result = Err(internal(e));
+                        break;
+                    }
+                }
+            }
+            if result.is_err() {
+                *endpoint = None;
+            }
+            let (kind, status, payload) = terminal(result);
+            if hub.append(&thread_id, &turn, kind, &payload).is_err() {
+                eprintln!("hitchd: failed to persist terminal event");
+            }
+            if hub
+                .storage
+                .update_thread_status(&thread_id, status, now_ms())
+                .is_err()
+            {
+                eprintln!("hitchd: failed to persist thread status");
+            }
+        });
+        Ok(id)
+    }
+
+    pub(super) async fn steer(&self, params: ThreadMessageParams) -> RpcResult<()> {
+        let thread = self.thread(&params.thread_id)?;
+        let session = self.session(&thread, PermissionMode::ReadOnly);
+        if let Some(active) = session.active.lock().unwrap().as_mut() {
+            if active.steering.len() >= 16 {
+                return Err(error(409, "Steering queue full"));
+            }
+            active.steering.push(params.text);
+            return Ok(());
+        }
+        let mut endpoint = self.endpoint(&session, &thread).await?;
+        endpoint
+            .as_mut()
+            .unwrap()
+            .steer(&params.text)
+            .await
+            .map_err(internal)
+    }
+
+    pub(super) async fn set_model(&self, params: ThreadSetModelParams) -> RpcResult<ThreadSummary> {
+        let thread = self.thread(&params.thread_id)?;
+        if params.adapter != thread.adapter {
+            return Err(invalid());
+        }
+        let session = self.session(&thread, PermissionMode::ReadOnly);
+        let mut endpoint = self.endpoint(&session, &thread).await?;
+        endpoint
+            .as_mut()
+            .unwrap()
+            .set_model(&params.model, params.effort.as_deref())
+            .await
+            .map_err(internal)?;
+        self.hub
+            .append(
+                &thread.thread_id,
+                &TurnId(Uuid::new_v4().to_string()),
+                Kind::ModelChanged,
+                &json!(params),
+            )
+            .map_err(internal)?;
+        self.thread(&thread.thread_id)
+    }
+
+    pub(super) fn cancel(&self, params: ThreadTurnParams) -> RpcResult<()> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions.get(&params.thread_id).ok_or_else(invalid)?;
+        let mut active = session.active.lock().unwrap();
+        let turn = active
+            .take_if(|t| t.id == params.turn_id)
+            .ok_or_else(invalid)?;
+        turn.cancel.send(()).map_err(|_| invalid())
+    }
+}
+
+async fn drive(
+    engine: &mut dyn AcpEndpoint,
+    text: &str,
+    hub: &ThreadEventHub,
+    thread: &ThreadId,
+    turn: &TurnId,
+    mut cancel: oneshot::Receiver<()>,
+) -> RpcResult<AcpTurnResult> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let result = {
+        let mut prompt = engine.prompt(text, Some(tx));
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancel => break None,
+                result = &mut prompt => break Some(result),
+                Some(event) = rx.recv() => record(hub, thread, turn, event)?,
+            }
+        }
+    };
+    let result = match result {
+        Some(result) => result,
+        None => engine.cancel().await.map(|_| AcpTurnResult {
+            stop_reason: AcpStopReason::Cancelled,
+            final_text: String::new(),
+        }),
+    };
+    while let Ok(event) = rx.try_recv() {
+        record(hub, thread, turn, event)?;
+    }
+    result.map_err(internal)
+}
+
+fn record(
+    hub: &ThreadEventHub,
+    thread: &ThreadId,
+    turn: &TurnId,
+    event: AcpTurnEvent,
+) -> RpcResult<()> {
+    let (kind, payload) = match event {
+        AcpTurnEvent::AssistantDelta { text } => (Kind::AssistantDelta, json!({"text":text})),
+        AcpTurnEvent::ThoughtDelta { text } => (Kind::ThoughtDelta, json!({"text":text})),
+        AcpTurnEvent::ToolCallStarted {
+            call_id,
+            tool_name,
+            input,
+        } => (
+            Kind::ToolCall,
+            json!({"call_id":call_id,"tool_name":tool_name,"input":input}),
+        ),
+        AcpTurnEvent::ToolCallCompleted {
+            call_id,
+            output,
+            is_error,
+        } => (
+            Kind::ToolResult,
+            json!({"call_id":call_id,"output":output,"is_error":is_error}),
+        ),
+        AcpTurnEvent::PermissionRequested {
+            request_id,
+            tool_name,
+            input,
+            options,
+        } => {
+            let options: Vec<_> = options.into_iter().map(|o| o.kind).collect();
+            (
+                Kind::PermissionRequested,
+                json!({"request_id":format!("{}:{request_id}", turn.0),"tool_name":tool_name,"input":input,"options":options}),
+            )
+        }
+        AcpTurnEvent::PermissionResolved {
+            request_id,
+            decision,
+        } => {
+            let (decision, reason) = match decision {
+                AcpPermissionResolution::AllowOnce => ("allow_once", None),
+                AcpPermissionResolution::AllowAlways => ("allow_always", None),
+                AcpPermissionResolution::RejectOnce { reason } => ("reject_once", reason),
+                AcpPermissionResolution::CancelTurn => ("cancel_turn", None),
+            };
+            (
+                Kind::PermissionResolved,
+                json!({"request_id":format!("{}:{request_id}",turn.0),"decision":decision,"reason":reason}),
+            )
+        }
+        AcpTurnEvent::StderrLine { line } => (Kind::ToolResult, json!({"stderr":line})),
+        // The returned result is authoritative and also covers endpoints without a final event.
+        AcpTurnEvent::TurnFinished { .. } => return Ok(()),
+    };
+    hub.append(thread, turn, kind, &payload).map_err(internal)?;
+    let status = match kind {
+        Kind::PermissionRequested => ThreadStatus::AwaitingPermission,
+        Kind::PermissionResolved => ThreadStatus::Running,
+        _ => return Ok(()),
+    };
+    hub.storage
+        .update_thread_status(thread, status, now_ms())
+        .map_err(internal)
+}
+
+fn terminal(result: RpcResult<AcpTurnResult>) -> (Kind, ThreadStatus, Value) {
+    let Ok(result) = result else {
+        return (
+            Kind::TurnFailed,
+            ThreadStatus::Failed,
+            json!({"message":"ACP turn failed"}),
+        );
+    };
+    let mut payload = json!({"final_text":result.final_text});
+    let (kind, status, reason) = match result.stop_reason {
+        AcpStopReason::Cancelled => (Kind::TurnCancelled, ThreadStatus::Cancelled, "cancelled"),
+        AcpStopReason::Error { message } => {
+            payload["message"] = json!(message);
+            (Kind::TurnFailed, ThreadStatus::Failed, "error")
+        }
+        AcpStopReason::QuotaExhausted {
+            reset_at_ms,
+            reason,
+        } => {
+            payload["reset_at_ms"] = json!(reset_at_ms);
+            payload["reason"] = json!(reason);
+            (Kind::TurnFailed, ThreadStatus::Failed, "quota_exhausted")
+        }
+        AcpStopReason::MaxTokens => (Kind::TurnCompleted, ThreadStatus::Completed, "max_tokens"),
+        AcpStopReason::EndTurn => (Kind::TurnCompleted, ThreadStatus::Completed, "end_turn"),
+    };
+    payload["stop_reason"] = json!(reason);
+    (kind, status, payload)
+}
