@@ -176,7 +176,8 @@ async fn preferences_validate_and_survive_gateway_restart() {
     })
     .await
     .unwrap();
-    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    state.pty = None;
     let restarted = Server::bind(dir, state).await;
     let mut ws = restarted.connect().await;
     assert_eq!(

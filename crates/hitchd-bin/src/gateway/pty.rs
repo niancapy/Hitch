@@ -1,6 +1,6 @@
 use super::{
     GatewayState, RpcResult,
-    rpc::{encode, error, invalid},
+    rpc::{encode, error, internal, invalid},
     runtime::disabled,
     socket::Out,
 };
@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use axum::{body::Bytes, extract::ws::Message};
 use futures::{StreamExt, stream::FuturesUnordered};
 use hitchd_protocol::*;
+use hitchd_pty::{PtyError, PtySessionManager};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -53,6 +54,75 @@ pub trait PtyGatewayService: Send + Sync {
     async fn resize(&self, params: PtyResizeParams, client_id: &str) -> RpcResult<PtyResizeResult>;
     async fn kill(&self, pty_id: &PtySessionId) -> RpcResult<PtyKillResult>;
     fn subscribe_exits(&self) -> broadcast::Receiver<PtyExitedNotification>;
+}
+
+fn pty_error(err: PtyError) -> JsonRpcError {
+    match err {
+        PtyError::NotFound => error(404, "Unknown PTY session"),
+        PtyError::Exited => error(409, "PTY session has exited"),
+        PtyError::Invalid(_) => invalid(),
+        PtyError::Registry(err) => disabled(err),
+        other => internal(other),
+    }
+}
+
+#[async_trait]
+impl PtyGatewayService for PtySessionManager {
+    async fn spawn(
+        &self,
+        request: PtySpawnRequest,
+        client_id: &str,
+    ) -> RpcResult<PtySessionSummary> {
+        self.spawn(request, client_id).await.map_err(pty_error)
+    }
+
+    async fn list(&self, params: PtyListParams) -> RpcResult<Vec<PtySessionSummary>> {
+        self.list(params).await.map_err(pty_error)
+    }
+
+    async fn attach(
+        &self,
+        params: PtyAttachParams,
+        client_id: &str,
+    ) -> RpcResult<PtyAttachSession> {
+        let stream = self.attach(params, client_id).await.map_err(pty_error)?;
+        Ok(PtyAttachSession {
+            snapshot: stream.snapshot_bytes,
+            current_byte_offset: stream.current_byte_offset,
+            cols: stream.cols,
+            rows: stream.rows,
+            running: stream.running,
+            exit_code: stream.exit_code,
+            output_rx: stream.output_rx,
+        })
+    }
+
+    async fn detach(&self, pty_id: &PtySessionId, client_id: &str) -> RpcResult<()> {
+        self.detach(pty_id, client_id).await.map_err(pty_error)
+    }
+
+    async fn write_input(
+        &self,
+        pty_id: &PtySessionId,
+        client_id: &str,
+        data: &[u8],
+    ) -> RpcResult<()> {
+        self.write_input(pty_id, client_id, data)
+            .await
+            .map_err(pty_error)
+    }
+
+    async fn resize(&self, params: PtyResizeParams, client_id: &str) -> RpcResult<PtyResizeResult> {
+        self.resize(params, client_id).await.map_err(pty_error)
+    }
+
+    async fn kill(&self, pty_id: &PtySessionId) -> RpcResult<PtyKillResult> {
+        self.kill(pty_id).await.map_err(pty_error)
+    }
+
+    fn subscribe_exits(&self) -> broadcast::Receiver<PtyExitedNotification> {
+        self.subscribe_exits()
+    }
 }
 
 pub(super) enum Command {

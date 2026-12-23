@@ -72,7 +72,7 @@ fn now_ms() -> i64 {
 }
 
 pub struct GatewayState {
-    pub registry: NodeAgentRegistry,
+    pub registry: Arc<NodeAgentRegistry>,
     pub hub: Arc<ThreadEventHub>,
     pub spawner: Arc<dyn EndpointSpawner>,
     pub workspace: Option<Arc<dyn WorkspaceService>>,
@@ -89,12 +89,16 @@ impl GatewayState {
     pub fn open(home: HitchHomePaths) -> Result<Self, Box<dyn std::error::Error>> {
         let redactor = SecretRedactor::default();
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
+        let hub = Arc::new(ThreadEventHub::new(storage));
+        let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);
+        let pty =
+            hitchd_pty::PtySessionManager::new(home.clone(), registry.clone(), hub.storage.clone());
         let state = Self {
-            registry: NodeAgentRegistry::load(home.clone())?,
-            hub: Arc::new(ThreadEventHub::new(storage)),
+            registry,
+            hub,
             spawner: Arc::new(runtime::DefaultSpawner),
             workspace: Some(Arc::new(workspace::GitWorkspace::default())),
-            pty: None,
+            pty: Some(Arc::new(pty)),
             home,
             redactor,
             probes: Mutex::default(),

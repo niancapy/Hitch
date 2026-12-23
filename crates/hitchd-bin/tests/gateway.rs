@@ -20,6 +20,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 
 #[path = "gateway/pty.rs"]
 mod pty;
+#[path = "gateway/pty_shell.rs"]
+mod pty_shell;
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 

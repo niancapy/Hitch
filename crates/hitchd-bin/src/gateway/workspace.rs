@@ -123,10 +123,20 @@ impl WorkspaceService for GitWorkspace {
     }
 
     async fn diff(&self, params: ThreadTurnParams) -> RpcResult<Vec<DiffFile>> {
-        let thread = self.gateway()?.thread(&params.thread_id)?;
-        tokio::task::spawn_blocking(move || workspace_diff(root(&thread)?, None).map_err(internal))
-            .await
-            .map_err(internal)?
+        let gateway = self.gateway()?;
+        tokio::task::spawn_blocking(move || {
+            let storage = &gateway.hub.storage;
+            if let Some(thread) = storage.get_thread(&params.thread_id).map_err(internal)? {
+                return workspace_diff(root(&thread)?, None).map_err(internal);
+            }
+            let session = storage
+                .get_pty_session(&PtySessionId(params.thread_id.0))
+                .map_err(internal)?
+                .ok_or_else(|| error(404, "Unknown thread"))?;
+            workspace_diff(Path::new(&session.cwd), None).map_err(internal)
+        })
+        .await
+        .map_err(internal)?
     }
 
     async fn submit_review_batch(&self, params: ReviewBatchSubmission) -> RpcResult<TurnId> {

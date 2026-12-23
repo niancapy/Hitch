@@ -2,18 +2,21 @@ use super::now_ms;
 use hitchd_protocol::{ThreadEvent, ThreadEventKind, ThreadId, TurnId};
 use hitchd_storage::{Result, Storage};
 use serde_json::Value;
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::broadcast;
 
 pub struct ThreadEventHub {
-    pub storage: Storage,
+    pub storage: Arc<Storage>,
     streams: Mutex<HashMap<ThreadId, broadcast::Sender<ThreadEvent>>>,
 }
 
 impl ThreadEventHub {
     pub fn new(storage: Storage) -> Self {
         Self {
-            storage,
+            storage: Arc::new(storage),
             streams: Mutex::default(),
         }
     }
