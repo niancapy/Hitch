@@ -435,14 +435,14 @@ async fn system_pi_preserves_assets_and_removes_its_private_copy() {
 
 #[tokio::test]
 async fn configured_ring_and_manager_drop() {
-    let f = Fixture::new(|config, _| config.terminal_and_surface.scrollback_ring_bytes = 32);
+    let f = Fixture::new(|config, _| config.terminal_and_surface.scrollback_ring_bytes = 4096);
     let mut exits = f.manager.subscribe_exits();
-    let req = f.request("console.log('x'.repeat(60)+'ready');setTimeout(()=>{},60000)");
+    let req = f.request("console.log('x'.repeat(5000)+'ready');setTimeout(()=>{},60000)");
     let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
     f.until(&id, "ready").await;
     let stream = f.attach(&id, "B", 0).await;
-    assert_eq!(stream.snapshot_bytes.len(), 32);
-    assert!(stream.current_byte_offset > 32);
+    assert_eq!(stream.snapshot_bytes.len(), 4096);
+    assert!(stream.current_byte_offset > 4096);
     drop(f.manager);
     let exit = timeout(Duration::from_secs(5), exits.recv())
         .await
@@ -485,4 +485,243 @@ async fn batch_shim_and_failed_spawn() {
         Err(PtyError::Io(_))
     ));
     assert_eq!(f.storage.list_pty_sessions(None, false).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn backpressure_does_not_block_kill_or_another_session() {
+    let f = Fixture::new(|_, _| {});
+    let req = f.request("console.log('ready');setTimeout(()=>{},60000)");
+    let id = f.manager.spawn(req.clone(), "A").await.unwrap().pty_id;
+    let other = f.manager.spawn(req, "B").await.unwrap().pty_id;
+    f.until(&id, "ready").await;
+    f.until(&other, "ready").await;
+    let bytes = vec![b'x'; 256 * 1024];
+    let start = std::time::Instant::now();
+    let mut accepted = 0;
+    for _ in 0..128 {
+        match f.manager.write_input(&id, "A", &bytes).await {
+            Ok(()) => accepted += 1,
+            Err(PtyError::InputBackpressure) => break,
+            Err(err) => panic!("{err}"),
+        }
+    }
+    assert!((1..128).contains(&accepted));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    f.manager
+        .write_input(&other, "B", b"hello\r")
+        .await
+        .unwrap();
+    timeout(Duration::from_millis(1000), f.manager.kill(&id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        f.manager.write_input(&id, "A", b"x").await,
+        Err(PtyError::Exited)
+    ));
+    f.manager.kill(&other).await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_reconciles_running_and_expires_diff_access() {
+    let f = Fixture::new(|config, _| config.terminal_and_surface.exited_retention_secs = 1);
+    let req = f.request("setTimeout(()=>{},60000)");
+    let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
+    assert!(f.manager.is_session_accessible_for_diff(&id).unwrap());
+    let mut record = f.storage.get_pty_session(&id).unwrap().unwrap();
+    f.manager.kill(&id).await.unwrap();
+    drop(f.manager);
+    f.storage.upsert_pty_session(&record).unwrap();
+    record.pty_id = PtySessionId("expired".into());
+    record.status = PtySessionStatus::Exited {
+        exit_code: Some(1),
+        ended_at_ms: 1,
+    };
+    f.storage.upsert_pty_session(&record).unwrap();
+    let manager = PtySessionManager::new(f.home, f.registry, f.storage.clone());
+    assert!(f.storage.list_pty_sessions(None, true).unwrap().is_empty());
+    assert!(
+        matches!(f.storage.get_pty_session(&id).unwrap().unwrap().status,
+        PtySessionStatus::Exited { exit_code: None, ended_at_ms } if ended_at_ms > record.created_at_ms)
+    );
+    assert!(manager.is_session_accessible_for_diff(&id).unwrap());
+    assert!(f.storage.get_pty_session(&record.pty_id).unwrap().is_none());
+    assert!(
+        !manager
+            .is_session_accessible_for_diff(&record.pty_id)
+            .unwrap()
+    );
+    sleep(Duration::from_millis(1050)).await;
+    assert!(!manager.is_session_accessible_for_diff(&id).unwrap());
+}
+
+#[tokio::test]
+async fn managed_system_pi_isolates_install_and_sweeps_only_abandoned_mirrors() {
+    let f = Fixture::new(|config, root| {
+        let agent = root.join(".pi/agent");
+        let bin = agent.join("bin");
+        let package =
+            agent.join("install/releases/1.11.0/node_modules/@earendil-works/pi-coding-agent");
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(agent.join("auth.json"), "{}").unwrap();
+        fs::write(agent.join("install/current-version"), "1.11.0\n").unwrap();
+        fs::write(package.join("package.json"), "{}").unwrap();
+        fs::write(
+            bin.join("pi-launcher.js"),
+            r#"
+            const fs = require('node:fs'), path = require('node:path');
+            const pkg = process.env.PI_PACKAGE_DIR, dir = process.env.PI_CODING_AGENT_DIR;
+            if (pkg !== path.join(dir,'package') || !fs.existsSync(path.join(pkg,'package.json'))) {
+                fs.mkdirSync(path.join(__dirname,'../install/update.lock'));
+                process.exit(1);
+            }
+            fs.writeFileSync(path.join(pkg,'package.json'),'edited');
+            fs.writeFileSync('path.txt', dir);
+            console.log('managed-ready');
+            setTimeout(()=>{},60000);
+        "#,
+        )
+        .unwrap();
+        #[cfg(windows)]
+        let program = bin.join("pi.cmd");
+        #[cfg(windows)]
+        fs::write(&program, "@node \"%~dp0pi-launcher.js\" %*\r\n").unwrap();
+        #[cfg(unix)]
+        let program = bin.join("pi");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(
+                &program,
+                "#!/bin/sh\nexec node \"$(dirname \"$0\")/pi-launcher.js\" \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let pi = &mut config.agents.system_pi;
+        pi.enabled = true;
+        pi.tui_command = Some(program.to_str().unwrap().into());
+        let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        pi.extra_env
+            .insert(key.into(), root.to_str().unwrap().into());
+        for name in ["tui-old", "session-crashed"] {
+            let path = root.join("runtimes/pi/system-mirror").join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("auth.json"), "{}").unwrap();
+            if name == "session-crashed" {
+                fs::File::create(path.join(".lease.lock")).unwrap();
+            }
+        }
+    });
+    let root = f.dir.path();
+    let base = root.join("runtimes/pi/system-mirror");
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+    let mut req = f.request("");
+    req.session_kind = PtySessionKind::AgentTuiWorker {
+        adapter: AdapterKind::SystemPi,
+        model: None,
+        effort: None,
+        extra_args: vec![],
+    };
+    let first = f.manager.spawn(req.clone(), "A").await.unwrap().pty_id;
+    f.until(&first, "managed-ready").await;
+    let copy = PathBuf::from(fs::read_to_string(root.join("path.txt")).unwrap());
+    assert!(copy.starts_with(&base));
+    assert!(copy.join(".lease.lock").exists());
+    let second = f.manager.spawn(req, "B").await.unwrap().pty_id;
+    f.until(&second, "managed-ready").await;
+    f.manager.kill(&second).await.unwrap();
+    assert!(copy.join("auth.json").exists());
+    f.manager.kill(&first).await.unwrap();
+    assert!(!copy.exists());
+    let install = root.join(".pi/agent/install");
+    assert!(!install.join("update.lock").exists());
+    assert_eq!(
+        fs::read(
+            install
+                .join("releases/1.11.0/node_modules/@earendil-works/pi-coding-agent/package.json")
+        )
+        .unwrap(),
+        b"{}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kill_reaps_background_group_holding_the_slave() {
+    let f = Fixture::new(|config, _| config.agents.codex.tui_command = Some("/bin/bash".into()));
+    let mut req = f.request("");
+    let PtySessionKind::AgentTuiWorker { extra_args, .. } = &mut req.session_kind else {
+        unreachable!()
+    };
+    *extra_args = vec![
+        "-c".into(),
+        r#"
+        set -m
+        /bin/sh -c 'trap "" HUP; echo "job=$$!"; exec sleep 60' &
+        wait
+    "#
+        .into(),
+    ];
+    let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
+    let output = f.until(&id, "!").await;
+    let pid: u32 = output
+        .split_once("job=")
+        .unwrap()
+        .1
+        .split_once('!')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    use nix::unistd::{Pid, getpgid, getsid};
+    let job = Pid::from_raw(pid as i32);
+    assert_eq!(getpgid(Some(job)).unwrap(), job);
+    assert_ne!(getsid(Some(job)).unwrap(), job);
+    timeout(Duration::from_secs(1), f.manager.kill(&id))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while alive(pid) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kill_finishes_even_when_another_session_keeps_the_slave_open() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::{Pid, getsid},
+    };
+    let f = Fixture::new(|_, _| {});
+    let req = f.request(
+        r#"
+        require('node:child_process').spawn(process.execPath, ['-e',
+            "console.log('sid='+process.pid+'!');setTimeout(()=>{},30000)"
+        ], {detached:true,stdio:'inherit'});
+    "#,
+    );
+    let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
+    let output = f.until(&id, "!").await;
+    let pid = Pid::from_raw(
+        output
+            .split_once("sid=")
+            .unwrap()
+            .1
+            .split_once('!')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(getsid(Some(pid)).unwrap(), pid);
+    let result = timeout(Duration::from_secs(1), f.manager.kill(&id)).await;
+    kill(pid, Signal::SIGKILL).unwrap();
+    result.unwrap().unwrap();
 }

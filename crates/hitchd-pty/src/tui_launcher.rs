@@ -1,6 +1,7 @@
 use crate::PtyError;
 use hitchd_acp::{
-    config::{HitchHomePaths, TerminalAndSurfaceConfig},
+    config::{HitchHomePaths, SystemPiMirror, TerminalAndSurfaceConfig},
+    process_cage::ManagedCommandSpec,
     registry::ActiveSessionLease,
 };
 use hitchd_protocol::{AdapterKind, PtySessionKind, PtySpawnRequest};
@@ -9,7 +10,6 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
 };
-use tempfile::TempDir;
 
 #[cfg(windows)]
 fn shell() -> PathBuf {
@@ -49,85 +49,6 @@ fn program(adapter: &AdapterKind, home: &HitchHomePaths) -> Result<PathBuf, PtyE
     })
 }
 
-// Materialize linked assets as independent files, including linked skill directories.
-fn copy_asset(from: &Path, to: &Path, ancestors: &mut Vec<PathBuf>) -> io::Result<()> {
-    let metadata = from.metadata()?;
-    if metadata.is_file() {
-        fs::copy(from, to)?;
-    } else if metadata.is_dir() {
-        let real = from.canonicalize()?;
-        if ancestors.contains(&real) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "recursive Pi asset",
-            ));
-        }
-        ancestors.push(real);
-        fs::create_dir(to)?;
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            copy_asset(&entry.path(), &to.join(entry.file_name()), ancestors)?;
-        }
-        ancestors.pop();
-    }
-    Ok(())
-}
-
-fn system_mirror(
-    home: &HitchHomePaths,
-    cmd: &mut CommandBuilder,
-    explicit_home: Option<&String>,
-) -> io::Result<TempDir> {
-    let source = match explicit_home {
-        Some(dir) => PathBuf::from(dir).join(".pi/agent"),
-        None => {
-            let path = env::var_os("PI_CODING_AGENT_DIR")
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("~/.pi/agent"));
-            if let Ok(relative) = path.strip_prefix("~") {
-                user_home()?.join(relative)
-            } else {
-                Path::new(cmd.get_cwd().unwrap()).join(path)
-            }
-        }
-    };
-    let base = std::path::absolute(home.builtin_pi_agent_dir().with_file_name("system-mirror"))?;
-    fs::create_dir_all(&base)?;
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    // ACP sweeps session-* under this root. Keep live PTY copies independent.
-    let mirror = builder.prefix("tui-").tempdir_in(base)?;
-    let dir = mirror.path();
-    let mut ancestors = vec![dir.canonicalize()?];
-    for name in [
-        "skills",
-        "extensions",
-        "git",
-        "npm",
-        "prompts",
-        "themes",
-        "models.json",
-        "settings.json",
-        "auth.json",
-    ] {
-        let asset = source.join(name);
-        if asset.try_exists()? {
-            copy_asset(&asset, &dir.join(name), &mut ancestors)?;
-        }
-    }
-    cmd.env("PI_CODING_AGENT_DIR", dir);
-    cmd.env("PI_CODING_AGENT_SESSION_DIR", dir.join("sessions"));
-    cmd.env_remove("PI_MANAGED_INSTALL_ROOT");
-    cmd.env_remove("PI_PACKAGE_DIR");
-    cmd.arg("--no-session");
-    Ok(mirror)
-}
-
 pub(super) fn user_home() -> io::Result<PathBuf> {
     env::home_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing user home"))
 }
@@ -138,7 +59,7 @@ pub(super) fn launch(
     home: &HitchHomePaths,
     config: &TerminalAndSurfaceConfig,
     lease: Option<&ActiveSessionLease>,
-) -> Result<(CommandBuilder, Option<TempDir>), PtyError> {
+) -> Result<(CommandBuilder, Option<SystemPiMirror>), PtyError> {
     if !cwd.metadata()?.is_dir() {
         return Err(PtyError::Invalid("cwd must be a directory"));
     }
@@ -207,13 +128,25 @@ pub(super) fn launch(
                 }
                 AdapterKind::SystemPi => {
                     let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-                    let explicit = slot
+                    let mut spec = ManagedCommandSpec::new(&cmd.get_argv()[0]).cwd(cwd);
+                    if let Some((key, value)) = slot
                         .extra_env
                         .iter()
                         .find(|(key, _)| key.eq_ignore_ascii_case(home_key))
-                        .map(|(_, value)| value);
-                    cmd.cwd(cwd);
-                    mirror = Some(system_mirror(home, &mut cmd, explicit)?);
+                    {
+                        spec = spec.env(key, value);
+                    }
+                    mirror = Some(SystemPiMirror::prepare(
+                        home,
+                        &mut spec,
+                        cmd.get_env("PATH"),
+                    )?);
+                    cmd.get_argv_mut()[0] = spec.program;
+                    cmd.env_remove("PI_MANAGED_INSTALL_ROOT");
+                    for (key, value) in spec.env {
+                        cmd.env(key, value);
+                    }
+                    cmd.arg("--no-session");
                 }
                 _ => {}
             }

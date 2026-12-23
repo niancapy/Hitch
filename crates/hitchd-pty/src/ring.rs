@@ -1,10 +1,13 @@
-use hitchd_acp::config::TerminalAndSurfaceConfig;
-use std::collections::VecDeque;
+use hitchd_acp::config::{
+    MAX_SCROLLBACK_RING_BYTES, MIN_SCROLLBACK_RING_BYTES, TerminalAndSurfaceConfig,
+};
+use std::{collections::VecDeque, io};
 
 const MAX_OFFSET: u64 = (1 << 53) - 1;
 
 pub struct PtyRingBuffer {
     bytes: VecDeque<u8>,
+    capacity: usize,
     total_written_offset: u64,
 }
 
@@ -17,9 +20,25 @@ impl Default for PtyRingBuffer {
 impl PtyRingBuffer {
     pub fn new(capacity: usize) -> Self {
         Self {
-            bytes: VecDeque::with_capacity(capacity),
+            bytes: VecDeque::new(),
+            capacity: capacity.min(MAX_SCROLLBACK_RING_BYTES),
             total_written_offset: 0,
         }
+    }
+
+    /// Reserve the full configured scrollback before starting a process.
+    pub fn try_new(capacity: usize) -> io::Result<Self> {
+        if !(MIN_SCROLLBACK_RING_BYTES..=MAX_SCROLLBACK_RING_BYTES).contains(&capacity) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid scrollback size",
+            ));
+        }
+        let mut ring = Self::new(capacity);
+        ring.bytes
+            .try_reserve_exact(capacity)
+            .map_err(io::Error::other)?;
+        Ok(ring)
     }
 
     pub fn push_chunk(&mut self, data: &[u8]) -> u64 {
@@ -27,7 +46,7 @@ impl PtyRingBuffer {
             .total_written_offset
             .saturating_add(data.len() as u64)
             .min(MAX_OFFSET);
-        let capacity = self.bytes.capacity();
+        let capacity = self.capacity;
         let tail = &data[data.len().saturating_sub(capacity)..];
         self.bytes
             .drain(..self.bytes.len().saturating_sub(capacity - tail.len()));
@@ -46,6 +65,17 @@ impl PtyRingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_capacity_is_fallible_and_bounded() {
+        for size in [0, 4095, 67_108_865, usize::MAX] {
+            assert!(PtyRingBuffer::try_new(size).is_err());
+        }
+        for size in [4096, 67_108_864] {
+            assert!(PtyRingBuffer::try_new(size).unwrap().bytes.capacity() >= size);
+        }
+        assert_eq!(PtyRingBuffer::new(usize::MAX).capacity, 67_108_864);
+    }
 
     #[test]
     fn bounded_even_on_large_chunks_and_wraparound() {

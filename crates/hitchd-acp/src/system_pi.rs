@@ -66,12 +66,47 @@ fn copy_asset(source: &Path, destination: &Path, parents: &mut Vec<PathBuf>) -> 
     Ok(())
 }
 
-pub(crate) struct Mirror {
+/// Holds the exclusive session lease until the isolated agent directory is removed.
+pub struct Mirror {
     pub(crate) dir: TempDir,
     _lease: fs::File,
 }
 
-fn create_mirror(base: &Path) -> io::Result<Mirror> {
+impl Mirror {
+    /// Resolve the exact launcher before a shell shim can replace argv[0].
+    pub fn prepare(
+        home: &HitchHomePaths,
+        spec: &mut ManagedCommandSpec,
+        path: Option<&std::ffi::OsStr>,
+    ) -> io::Result<Self> {
+        let cwd = spec.cwd.as_deref().ok_or(io::ErrorKind::InvalidInput)?;
+        spec.program = which::which_in(&spec.program, path, cwd)
+            .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?
+            .into();
+        let session = mirror(home, spec)?;
+        let dir = session.dir.path();
+        spec.env.insert("PI_CODING_AGENT_DIR".into(), dir.into());
+        spec.env.insert(
+            "PI_CODING_AGENT_SESSION_DIR".into(),
+            dir.join("sessions").into(),
+        );
+        Ok(session)
+    }
+
+    pub fn close(self) -> io::Result<()> {
+        self.dir.close()
+    }
+
+    pub fn sweep(home: &HitchHomePaths) -> io::Result<()> {
+        let base = home.root.join("runtimes/pi/system-mirror");
+        if base.try_exists()? {
+            sweep_and_lock(&base)?;
+        }
+        Ok(())
+    }
+}
+
+fn sweep_and_lock(base: &Path) -> io::Result<fs::File> {
     fs::create_dir_all(base)?;
     // Serialize sweeps with mkdir + lease acquisition, never with asset copying.
     let startup = fs::File::options()
@@ -82,7 +117,9 @@ fn create_mirror(base: &Path) -> io::Result<Mirror> {
     FileExt::lock_exclusive(&startup)?;
     for entry in fs::read_dir(base)? {
         let entry = entry?;
-        if !entry.file_name().to_string_lossy().starts_with("session-")
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("session-") || name.starts_with("tui-"))
             || !entry.file_type()?.is_dir()
         {
             continue;
@@ -107,6 +144,11 @@ fn create_mirror(base: &Path) -> io::Result<Mirror> {
             _ => {}
         }
     }
+    Ok(startup)
+}
+
+fn create_mirror(base: &Path) -> io::Result<Mirror> {
+    let _startup = sweep_and_lock(base)?;
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {

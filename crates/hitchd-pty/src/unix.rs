@@ -1,66 +1,151 @@
-use nix::errno::Errno;
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
-use portable_pty::{Child, MasterPty};
+use crate::manager::Process;
+use nix::{
+    errno::Errno,
+    libc,
+    sys::signal::{Signal, killpg},
+    unistd::{Pid, getpgid, getsid},
+};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
+    collections::HashSet,
     io, thread,
     time::{Duration, Instant},
 };
 
-pub(super) struct ProcessTree(Pid);
+pub(super) type Master = Box<dyn MasterPty + Send>;
+
+pub(super) struct ProcessTree {
+    sid: Pid,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+pub(super) fn open(command: CommandBuilder, size: PtySize) -> io::Result<(Master, Process)> {
+    let pair = native_pty_system()
+        .openpty(size)
+        .map_err(io::Error::other)?;
+    // Both duplicated descriptors share the master's file status flags.
+    let fd = pair
+        .master
+        .as_raw_fd()
+        .ok_or_else(|| io::Error::other("missing PTY fd"))?;
+    unsafe {
+        let flags = Errno::result(libc::fcntl(fd, libc::F_GETFL))?;
+        Errno::result(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK))?;
+    }
+    let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
+    let writer = pair.master.take_writer().map_err(io::Error::other)?;
+    let mut child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(io::Error::other)?;
+    let Some(pid) = child.process_id() else {
+        child.kill()?;
+        child.wait()?;
+        return Err(io::Error::other("missing PTY PID"));
+    };
+    // portable-pty calls setsid() before exec.
+    let tree = ProcessTree {
+        sid: Pid::from_raw(pid as i32),
+        child,
+    };
+    Ok((
+        pair.master,
+        Process {
+            tree,
+            reader,
+            writer,
+        },
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_ids() -> io::Result<Vec<i32>> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        if let Ok(pid) = entry?.file_name().to_string_lossy().parse() {
+            pids.push(pid);
+        }
+    }
+    Ok(pids)
+}
+
+#[cfg(target_os = "macos")]
+fn process_ids() -> io::Result<Vec<i32>> {
+    let count = Errno::result(unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) })?;
+    let mut pids = vec![0i32; count as usize + 64];
+    let used = Errno::result(unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            size_of_val(pids.as_slice()) as i32,
+        )
+    })?;
+    pids.truncate(used as usize);
+    Ok(pids)
+}
+
+impl ProcessTree {
+    pub fn exited(&mut self) -> io::Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+
+    fn session_groups(&self, master: &Master) -> io::Result<HashSet<Pid>> {
+        let mut groups = HashSet::from([self.sid]);
+        if let Some(foreground) = master.process_group_leader() {
+            groups.insert(Pid::from_raw(foreground));
+        }
+        for pid in process_ids()? {
+            let pid = Pid::from_raw(pid);
+            if let Ok(group) = getpgid(Some(pid)) {
+                if getsid(Some(pid)) == Ok(self.sid) {
+                    groups.insert(group);
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    fn stop(&mut self, master: &Master) -> io::Result<()> {
+        let groups = self.session_groups(master)?;
+        for &group in &groups {
+            signal(group, Some(Signal::SIGHUP))?;
+        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < deadline {
+            self.child.try_wait()?;
+            let mut alive = false;
+            for &group in &groups {
+                alive |= signal(group, None)?;
+            }
+            if !alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // A HUP handler can fork another background job during the grace period.
+        for group in self.session_groups(master)? {
+            signal(group, Some(Signal::SIGKILL))?;
+        }
+        Ok(())
+    }
+
+    pub fn terminate(mut self, master: &Master) -> io::Result<i32> {
+        let stopped = self.stop(master);
+        if stopped.is_err() {
+            signal(self.sid, Some(Signal::SIGKILL))?;
+            if let Some(group) = master.process_group_leader() {
+                signal(Pid::from_raw(group), Some(Signal::SIGKILL))?;
+            }
+        }
+        let status = self.child.wait()?;
+        stopped?;
+        Ok(status.exit_code() as i32)
+    }
+}
 
 fn signal(group: Pid, signal: Option<Signal>) -> io::Result<bool> {
     match killpg(group, signal) {
         Ok(()) => Ok(true),
         Err(Errno::ESRCH) => Ok(false),
         Err(error) => Err(error.into()),
-    }
-}
-
-impl ProcessTree {
-    pub fn new() -> io::Result<Self> {
-        Ok(Self(Pid::from_raw(0)))
-    }
-
-    pub fn bind(&mut self, child: &dyn Child) -> io::Result<()> {
-        self.0 = Pid::from_raw(
-            child
-                .process_id()
-                .ok_or_else(|| io::Error::other("missing PTY PID"))? as i32,
-        );
-        Ok(())
-    }
-
-    pub fn terminate(self, child: &mut dyn Child, master: &dyn MasterPty) -> io::Result<()> {
-        // A login shell can move the foreground command into a separate process group.
-        let mut groups = vec![self.0];
-        if let Some(group) = master
-            .process_group_leader()
-            .map(Pid::from_raw)
-            .filter(|id| *id != self.0)
-        {
-            groups.push(group);
-        }
-        for &group in &groups {
-            signal(group, Some(Signal::SIGHUP))?;
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            child.try_wait()?;
-            let mut alive = false;
-            for &group in &groups {
-                alive |= signal(group, None)?;
-            }
-            if !alive {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                for group in groups {
-                    signal(group, Some(Signal::SIGKILL))?;
-                }
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
     }
 }

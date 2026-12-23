@@ -1,18 +1,25 @@
 #[cfg(unix)]
-use crate::unix::ProcessTree;
+use crate::unix as platform;
 #[cfg(windows)]
-use crate::windows::ProcessTree;
+use crate::windows as platform;
 use crate::{PtyError, PtyRingBuffer, tui_launcher};
-use hitchd_acp::{config::HitchHomePaths, registry::NodeAgentRegistry};
+use hitchd_acp::{
+    config::{HitchHomePaths, SystemPiMirror},
+    registry::NodeAgentRegistry,
+};
 use hitchd_protocol::*;
 use hitchd_storage::{PtySessionRecord, PtySessionStatus, PtySessionType, SecretRedactor, Storage};
 use hitchd_workspace::WorktreeManager;
-use portable_pty::{Child, MasterPty, PtySize, native_pty_system};
+use portable_pty::PtySize;
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -25,6 +32,8 @@ use uuid::Uuid;
 const FRAME: Duration = Duration::from_millis(16);
 const FRAME_BYTES: usize = 32 * 1024;
 const QUEUE: usize = 32;
+const INPUT_FRAMES: usize = 64;
+const MAX_INPUT_BYTES: usize = 256 * 1024;
 
 pub struct PtyAttachStream {
     pub pty_id: PtySessionId,
@@ -54,24 +63,21 @@ struct LivePtyHandle {
 
 struct Terminal {
     state: Mutex<State>,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
-    viewport: Mutex<Viewport>,
+    input: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
+    owner: Mutex<Option<String>>,
+    master: Mutex<Option<platform::Master>>,
 }
 
-struct Process {
-    child: Box<dyn Child + Send + Sync>,
-    tree: ProcessTree,
-    reader: Box<dyn Read + Send>,
-}
-
-struct Viewport {
-    master: Option<Box<dyn MasterPty + Send>>,
-    owner: Option<String>,
+pub(super) struct Process {
+    pub tree: platform::ProcessTree,
+    pub reader: Box<dyn Read + Send>,
+    pub writer: Box<dyn Write + Send>,
 }
 
 struct State {
     summary: PtySessionSummary,
     ring: PtyRingBuffer,
+    mirror: Option<SystemPiMirror>,
     pending: Vec<u8>,
     output: Option<broadcast::Sender<(u64, Vec<u8>)>>,
 }
@@ -91,15 +97,62 @@ impl State {
     }
 }
 
-fn read_output(terminal: &Terminal, mut reader: Box<dyn Read + Send>) -> io::Result<()> {
+fn write_input(
+    mut writer: Box<dyn Write + Send>,
+    frames: mpsc::Receiver<Vec<u8>>,
+    stopping: &AtomicBool,
+) -> io::Result<()> {
+    for frame in frames {
+        let mut bytes = frame.as_slice();
+        while !bytes.is_empty() {
+            if stopping.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            match writer.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                #[cfg(unix)]
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(FRAME),
+                Err(_) if stopping.load(Ordering::Acquire) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_output(
+    terminal: &Terminal,
+    mut reader: Box<dyn Read + Send>,
+    #[cfg(unix)] stopped: &AtomicBool,
+) -> io::Result<()> {
     let mut buffer = [0; FRAME_BYTES];
     #[cfg(windows)]
     let mut initial = true;
+    #[cfg(unix)]
+    let mut drain_deadline = None;
     loop {
+        #[cfg(unix)]
+        if stopped.load(Ordering::Acquire) {
+            // Drain buffered output, but a new session may still be writing to the slave.
+            let now = std::time::Instant::now();
+            if now >= *drain_deadline.get_or_insert(now + Duration::from_millis(100)) {
+                return Ok(());
+            }
+        }
         let count = match reader.read(&mut buffer) {
             Ok(0) => return Ok(()),
             Ok(count) => count,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            #[cfg(unix)]
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if drain_deadline.is_some() {
+                    return Ok(());
+                }
+                thread::sleep(FRAME);
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
             Err(e) => return Err(e),
         };
@@ -154,13 +207,18 @@ impl Terminal {
         take_control: bool,
         storage: &Storage,
     ) -> Result<PtyResizeResult, PtyError> {
-        let mut viewport = self.viewport.lock().unwrap();
-        let master = viewport.master.as_ref().ok_or(PtyError::Exited)?;
-        let is_controller =
-            take_control || viewport.owner.as_ref().is_none_or(|owner| owner == &client);
+        let master = self.master.lock().unwrap();
+        let master = master.as_ref().ok_or(PtyError::Exited)?;
+        let previous = self.owner.lock().unwrap().clone();
+        let is_controller = take_control || previous.as_ref().is_none_or(|owner| owner == &client);
         if is_controller {
             master.resize(size).map_err(io::Error::other)?;
-            viewport.owner = Some(client);
+            // A write or detach can take effect while the OS is resizing.
+            let mut owner = self.owner.lock().unwrap();
+            if *owner == previous {
+                *owner = Some(client);
+            }
+            drop(owner);
             {
                 let mut state = self.state.lock().unwrap();
                 state.summary.cols = size.cols;
@@ -181,90 +239,77 @@ impl Terminal {
 
     fn open(
         command: portable_pty::CommandBuilder,
+        mirror: Option<SystemPiMirror>,
         initial: PtySize,
         capacity: usize,
         summary: PtySessionSummary,
         owner: String,
-    ) -> io::Result<(Arc<Self>, Process)> {
-        let ring = PtyRingBuffer::new(capacity);
-        let mut tree = ProcessTree::new()?;
-        let pair = native_pty_system()
-            .openpty(initial)
-            .map_err(io::Error::other)?;
-        let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
-        let writer = pair.master.take_writer().map_err(io::Error::other)?;
-        let mut child = pair.slave.spawn_command(command);
-        let bound = match &mut child {
-            Ok(child) => tree.bind(&**child),
-            Err(_) => Ok(()),
-        };
-        // INHERIT_CURSOR also needs a reply on spawn failure before closing ConPTY.
-        #[cfg(windows)]
-        let (writer, bound) = {
-            let mut writer = writer;
-            let reply = writer.write_all(b"\x1b[1;1R");
-            (writer, bound.and(reply))
-        };
-        let mut child = child.map_err(io::Error::other)?;
-        if let Err(error) = bound {
-            child.kill()?;
-            child.wait()?;
-            return Err(error);
-        }
-        drop(pair.slave);
+    ) -> io::Result<(Arc<Self>, Process, mpsc::Receiver<Vec<u8>>)> {
+        let ring = PtyRingBuffer::try_new(capacity)?;
+        let (master, process) = platform::open(command, initial)?;
+        let (input, frames) = mpsc::sync_channel(INPUT_FRAMES);
         let terminal = Self {
             state: Mutex::new(State {
                 summary,
                 ring,
+                mirror,
                 pending: Vec::new(),
                 output: Some(broadcast::channel(QUEUE).0),
             }),
-            writer: Mutex::new(Some(writer)),
-            viewport: Mutex::new(Viewport {
-                master: Some(pair.master),
-                owner: Some(owner),
-            }),
+            input: Mutex::new(Some(input)),
+            master: Mutex::new(Some(master)),
+            owner: Mutex::new(Some(owner)),
         };
-        Ok((
-            Arc::new(terminal),
-            Process {
-                child,
-                tree,
-                reader,
-            },
-        ))
+        Ok((Arc::new(terminal), process, frames))
     }
 
-    fn supervise(&self, process: Process, stop: mpsc::Receiver<()>) -> io::Result<i32> {
+    fn supervise(
+        &self,
+        process: Process,
+        frames: mpsc::Receiver<Vec<u8>>,
+        stop: mpsc::Receiver<()>,
+    ) -> io::Result<i32> {
         let Process {
-            mut child,
-            tree,
+            mut tree,
             reader,
+            writer,
         } = process;
+        let stopping = AtomicBool::new(false);
+        #[cfg(unix)]
+        let stopped = AtomicBool::new(false);
         thread::scope(|scope| {
-            let drain = scope.spawn(|| read_output(self, reader));
-            let mut poll = Ok(None);
+            let drain = scope.spawn(|| {
+                read_output(
+                    self,
+                    reader,
+                    #[cfg(unix)]
+                    &stopped,
+                )
+            });
+            let input = scope.spawn(|| write_input(writer, frames, &stopping));
+            let mut poll = Ok(false);
             while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(FRAME) {
                 self.state.lock().unwrap().flush();
-                poll = child.try_wait();
-                if !matches!(poll, Ok(None)) || drain.is_finished() {
+                poll = tree.exited();
+                if !matches!(poll, Ok(false)) || drain.is_finished() || input.is_finished() {
                     break;
                 }
             }
-            // Keep draining on a separate thread until ClosePseudoConsole returns.
-            let mut viewport = self.viewport.lock().unwrap();
-            let master = viewport.master.take().unwrap();
-            drop(viewport);
-            let stopped = tree.terminate(&mut *child, &*master);
-            self.writer.lock().unwrap().take();
-            let status = child.wait();
+            stopping.store(true, Ordering::Release);
+            self.input.lock().unwrap().take();
+            let master = self.master.lock().unwrap().take().unwrap();
+            let status = tree.terminate(&master);
+            // Keep draining until ClosePseudoConsole returns and unblocks pending writes.
             drop(master);
+            #[cfg(unix)]
+            stopped.store(true, Ordering::Release);
+            let written = input.join().expect("PTY writer panicked");
             let output = drain.join().expect("PTY reader panicked");
             self.state.lock().unwrap().flush();
-            stopped?;
             poll?;
+            written?;
             output?;
-            Ok(status?.exit_code() as i32)
+            status
         })
     }
 }
@@ -275,13 +320,58 @@ impl PtySessionManager {
         registry: Arc<NodeAgentRegistry>,
         storage: Arc<Storage>,
     ) -> Self {
-        Self {
+        if let Err(error) = SystemPiMirror::sweep(&home) {
+            eprintln!("System Pi startup cleanup failed: {error}");
+        }
+        let manager = Self {
             home,
             registry,
             storage,
             sessions: Arc::default(),
             exits: broadcast::channel(128).0,
+        };
+        if let Err(error) = manager.reconcile() {
+            eprintln!("PTY startup reconciliation failed: {error}");
         }
+        manager
+    }
+
+    fn expired(&self, ended_at_ms: i64, now: i64) -> bool {
+        let retention = self
+            .registry
+            .config()
+            .terminal_and_surface
+            .exited_retention_secs;
+        now.saturating_sub(ended_at_ms).max(0) as u64 >= retention.saturating_mul(1000)
+    }
+
+    fn reconcile(&self) -> Result<(), PtyError> {
+        let now = now_ms();
+        for record in self.storage.list_pty_sessions(None, false)? {
+            let ended = match record.status {
+                PtySessionStatus::Running => {
+                    self.storage
+                        .mark_pty_session_exited(&record.pty_id, None, now)?;
+                    now
+                }
+                PtySessionStatus::Exited { ended_at_ms, .. } => ended_at_ms,
+            };
+            if self.expired(ended, now) {
+                self.storage.delete_pty_session(&record.pty_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Recovered sessions have no in-memory timer. Check their deadline on each diff.
+    pub fn is_session_accessible_for_diff(&self, pty_id: &PtySessionId) -> Result<bool, PtyError> {
+        let Some(record) = self.storage.get_pty_session(pty_id)? else {
+            return Ok(false);
+        };
+        Ok(match record.status {
+            PtySessionStatus::Running => self.sessions.lock().unwrap().contains_key(pty_id),
+            PtySessionStatus::Exited { ended_at_ms, .. } => !self.expired(ended_at_ms, now_ms()),
+        })
     }
 
     fn session(&self, id: &PtySessionId) -> Result<Arc<LivePtyHandle>, PtyError> {
@@ -389,10 +479,9 @@ impl PtySessionManager {
                 running: true,
                 exit_code: None,
             };
-            #[cfg(windows)]
-            let command = crate::windows::resolve_command(command)?;
-            let (terminal, process) = Terminal::open(
+            let (terminal, process, frames) = Terminal::open(
                 command,
+                mirror,
                 initial,
                 settings.scrollback_ring_bytes,
                 summary.clone(),
@@ -407,13 +496,14 @@ impl PtySessionManager {
             };
             if let Err(error) = storage.upsert_pty_session(&record) {
                 drop(handle);
-                terminal.supervise(process, requests)?;
+                terminal.supervise(process, frames, requests)?;
                 return Err(error.into());
             }
             spawn_blocking(move || {
-                let status = terminal.supervise(process, requests);
+                let status = terminal.supervise(process, frames, requests);
                 drop(lease);
-                let cleanup = mirror.map(tempfile::TempDir::close).transpose();
+                let mirror = terminal.state.lock().unwrap().mirror.take();
+                let cleanup = mirror.map(SystemPiMirror::close).transpose();
                 let code = status.as_ref().ok().copied();
                 let saved = storage.mark_pty_session_exited(&id, code, now_ms());
                 let mut state = terminal.state.lock().unwrap();
@@ -509,14 +599,10 @@ impl PtySessionManager {
 
     pub async fn detach(&self, pty_id: &PtySessionId, client_id: &str) -> Result<(), PtyError> {
         let handle = self.session(pty_id)?;
-        let client = client_id.to_owned();
-        spawn_blocking(move || {
-            let mut viewport = handle.terminal.viewport.lock().unwrap();
-            if viewport.owner.as_deref() == Some(&client) {
-                viewport.owner = None;
-            }
-        })
-        .await?;
+        let mut owner = handle.terminal.owner.lock().unwrap();
+        if owner.as_deref() == Some(client_id) {
+            *owner = None;
+        }
         Ok(())
     }
 
@@ -526,18 +612,18 @@ impl PtySessionManager {
         client_id: &str,
         data: &[u8],
     ) -> Result<(), PtyError> {
-        let terminal = self.session(pty_id)?.terminal.clone();
-        let client = client_id.to_owned();
-        let bytes = data.to_vec();
-        spawn_blocking(move || {
-            let mut lock = terminal.writer.lock().unwrap();
-            let writer = lock.as_mut().ok_or(PtyError::Exited)?;
-            writer.write_all(&bytes)?;
-            writer.flush()?;
-            terminal.viewport.lock().unwrap().owner = Some(client);
-            Ok(())
-        })
-        .await?
+        let handle = self.session(pty_id)?;
+        if data.len() > MAX_INPUT_BYTES {
+            return Err(PtyError::InputBackpressure);
+        }
+        let input = handle.terminal.input.lock().unwrap();
+        let sender = input.as_ref().ok_or(PtyError::Exited)?;
+        sender.try_send(data.to_vec()).map_err(|err| match err {
+            mpsc::TrySendError::Full(_) => PtyError::InputBackpressure,
+            mpsc::TrySendError::Disconnected(_) => PtyError::Exited,
+        })?;
+        *handle.terminal.owner.lock().unwrap() = Some(client_id.to_owned());
+        Ok(())
     }
 
     pub async fn resize(

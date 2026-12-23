@@ -1,4 +1,5 @@
 //! Device-local settings. Only a missing file permits initialization.
+pub use crate::system_pi::Mirror as SystemPiMirror;
 use hitchd_protocol::{
     AdapterKind, AgentOpensAs, DEFAULT_PORT, HOME_ENV, NodeAgentSlotConfig, NodeAgentSlotPatch,
     NodeSettingsPatchParams,
@@ -62,6 +63,8 @@ pub enum ConfigError {
     InvalidSlot,
     #[error("invalid daily API cap")]
     InvalidCap,
+    #[error("scrollback_ring_bytes must be between 4096 and 67108864")]
+    InvalidScrollback,
     #[error("configuration revision exceeds the safe integer range")]
     RevisionOverflow,
     #[error("invalid node.local.toml")]
@@ -95,6 +98,9 @@ pub struct TerminalAndSurfaceConfig {
     pub scrollback_ring_bytes: usize,
     pub exited_retention_secs: u64,
 }
+
+pub const MIN_SCROLLBACK_RING_BYTES: usize = 4 * 1024;
+pub const MAX_SCROLLBACK_RING_BYTES: usize = 64 * 1024 * 1024;
 
 impl Default for TerminalAndSurfaceConfig {
     fn default() -> Self {
@@ -216,6 +222,11 @@ impl NodeLocalConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         if self.config_revision > (1 << 53) - 1 {
             return Err(ConfigError::RevisionOverflow);
+        }
+        if !(MIN_SCROLLBACK_RING_BYTES..=MAX_SCROLLBACK_RING_BYTES)
+            .contains(&self.terminal_and_surface.scrollback_ring_bytes)
+        {
+            return Err(ConfigError::InvalidScrollback);
         }
         let cap = self.budget_and_safety.daily_api_cap_usd;
         if !cap.is_finite() || cap < 0.0 {

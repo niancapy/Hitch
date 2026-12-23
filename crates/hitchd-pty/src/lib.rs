@@ -4,6 +4,8 @@
 //! Attach snapshots and live frames share an exclusive end offset. On broadcast
 //! lag, reattach at the last delivered offset. Only lifecycle metadata is durable.
 //! Dropping the manager requests shutdown of all its running process trees.
+//! A successful write means the session accepted the frame into its bounded queue.
+//! On restart only metadata survives. Diff access ends at the retention deadline.
 
 mod manager;
 mod ring;
@@ -23,6 +25,8 @@ pub enum PtyError {
     NotFound,
     #[error("PTY session has exited")]
     Exited,
+    #[error("PTY input queue is full")]
+    InputBackpressure,
     #[error("invalid PTY request: {0}")]
     Invalid(&'static str),
     #[error(transparent)]

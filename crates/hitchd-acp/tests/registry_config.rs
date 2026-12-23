@@ -33,6 +33,32 @@ fn request(revision: u64, patch: NodeSettingsPatch) -> NodeSettingsPatchParams {
 }
 
 #[test]
+fn scrollback_bounds_apply_to_load_and_atomic_updates() {
+    let temp = tempdir().unwrap();
+    let home = HitchHomePaths::new(temp.path());
+    let mut config = example();
+    for limit in [4096, 67_108_864] {
+        config.terminal_and_surface.scrollback_ring_bytes = limit;
+        config.save_atomic(&home).unwrap();
+        assert_eq!(NodeLocalConfig::load_or_default(&home).unwrap(), config);
+    }
+    for rejected in [0, 4095, 67_108_865] {
+        let original = fs::read(home.node_local_toml()).unwrap();
+        config.terminal_and_surface.scrollback_ring_bytes = rejected;
+        assert!(matches!(
+            config.save_atomic(&home),
+            Err(ConfigError::InvalidScrollback)
+        ));
+        assert_eq!(fs::read(home.node_local_toml()).unwrap(), original);
+        fs::write(home.node_local_toml(), toml::to_string(&config).unwrap()).unwrap();
+        assert!(matches!(
+            NodeAgentRegistry::load(home.clone()),
+            Err(ConfigError::InvalidScrollback)
+        ));
+    }
+}
+
+#[test]
 fn v2_config_defaults_to_chat_and_keeps_acp_arguments_local() {
     let legacy = r#"
         config_revision = 7
