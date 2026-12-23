@@ -46,6 +46,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     "inbox.list": [request],
     "inbox.resolve_permission": null,
     "thread.cancel": null,
+    "thread.unsubscribe": { unsubscribed: true },
   };
   const calls: { method: string; params: unknown }[] = [];
   const socket = {
@@ -264,6 +265,24 @@ it("exposes a small Tauri notification event only in the background", async () =
   }
 });
 
+it("sends null when clearing the program path, model and effort", async () => {
+  const { calls, replies } = await mount();
+  await click("设备设置");
+  replies["node.settings_patch"] = settings;
+  fireEvent.click(screen.getAllByText("路径与默认模型")[0]!);
+  const form = within(screen.getByText("保存 Codex").closest("form")!);
+  for (const label of ["程序路径", "默认模型", "默认档位"]) {
+    const input = form.getByLabelText(label);
+    fireEvent.change(input, { target: { value: "previous" } });
+    fireEvent.change(input, { target: { value: label === "默认模型" ? "" : "  " } });
+  }
+  await click("保存 Codex");
+  expect(calls).toContainEqual({ method: "node.settings_patch", params: {
+    target_node_id: "local", expected_revision: 7,
+    patch: { agent_configs: [{ ...codex, binary_path: null, default_model: null, default_effort: null }] },
+  } });
+});
+
 it("uses only enabled engines and immediately reselects after a revisioned patch", async () => {
   const { calls, replies } = await mount();
   expect(screen.queryByRole("option", { name: "Claude" })).toBeNull();
@@ -397,5 +416,49 @@ it("creates and subscribes before prompting, streams responses and removes rolle
   await click("回滚到此轮前");
   await click("确认回滚");
   expect(calls).toContainEqual({ method: "thread.rollback", params: { thread_id: "new", turn_id: "turn" } });
+  expect(screen.getByText("answer")).toBeTruthy();
+  push("event.thread_event", { event: { ...event, seq: 3, event_kind: "rolled_back",
+    payload: { kind: "rolled_back", rolled_back_to_turn_id: "turn", seq_before_turn: 0, git_tree_oid: "abc" } } });
   await waitFor(() => expect(screen.queryByText("answer")).toBeNull());
+});
+
+it("projects a remote rollback identically on replay and keeps the next turn", async () => {
+  const original = { thread_id: "t", turn_id: "old", created_at_ms: 1, item_id: null,
+    seq: 1, event_kind: "user_message", payload: "old prompt" };
+  const rollback = { ...original, seq: 2, turn_id: "marker", event_kind: "rolled_back",
+    payload: { kind: "rolled_back", rolled_back_to_turn_id: "old", seq_before_turn: 0, git_tree_oid: "abc" } };
+  const next = { ...original, seq: 3, turn_id: "new", event_kind: "assistant_delta", payload: "new response" };
+  const live = await mount();
+  live.replies["thread.subscribe"] = [original];
+  await click("codex · t");
+  expect(screen.getByRole("button", { name: "old prompt" })).toBeTruthy();
+  live.push("event.thread_event", { event: rollback });
+  expect(screen.queryAllByText("old prompt")).toHaveLength(0);
+  await click("变更");
+  expect(screen.getByText("此对话暂无可审阅的轮次")).toBeTruthy();
+  await click("对话");
+  live.push("event.thread_event", { event: next });
+  expect(screen.getByText("new response")).toBeTruthy();
+  cleanup();
+  const replay = await mount();
+  replay.replies["thread.subscribe"] = [original, rollback, next];
+  await click("codex · t");
+  expect(replay.calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "t", after_seq: 0 } });
+  expect(screen.queryAllByText("old prompt")).toHaveLength(0);
+  expect(screen.getByText("new response")).toBeTruthy();
+});
+
+it("releases threads when switching or starting a new conversation and resumes at the last event", async () => {
+  const { calls, replies } = await mount(false, undefined, ["t", "other"]);
+  replies["thread.subscribe"] = [{ thread_id: "t", turn_id: "old", seq: 5,
+    created_at_ms: 1, item_id: null, event_kind: "turn_completed", payload: { final_text: "saved" } }];
+  await click("codex · t");
+  replies["thread.subscribe"] = [];
+  await click("codex · other");
+  expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "t" } });
+  await click("新建对话");
+  expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "other" } });
+  await click("codex · t");
+  expect(calls.at(-1)).toEqual({ method: "thread.subscribe", params: { thread_id: "t", after_seq: 5 } });
+  expect(screen.getByText("saved")).toBeTruthy();
 });

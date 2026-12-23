@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
+import { isRollback, projectVisibleEvents } from "@hitch/ui-core";
 import {
   HitchRpcClient, type BuiltinPiProvidersSnapshot, type ClientOptions, type ConnectionState,
   type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
@@ -69,7 +70,11 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     },
     onThreadEvent(event) {
       const id = event.thread_id;
-      setEvents(current => ({ ...current, [id]: [...(current[id] ?? []), event] }));
+      setEvents(current => {
+        const history = [...(current[id] ?? []), event];
+        // The client already orders replay and live events by sequence.
+        return { ...current, [id]: isRollback(event) ? projectVisibleEvents(history) : history };
+      });
     },
   }));
 
@@ -138,7 +143,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   return {
     client, state, error, setError, busy: busy || state !== "connected", run,
-    threads, setThreads, events, setEvents, requests, refreshInbox,
+    threads, setThreads, events, requests, refreshInbox,
     snapshot, setSnapshot, providers, setProviders, loadNode,
     nodes: Array.from(devices, ([id, name]) => ({ id, name })),
   };

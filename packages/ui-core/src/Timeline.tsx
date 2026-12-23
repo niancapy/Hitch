@@ -1,7 +1,34 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Undo2 } from "lucide-react";
 import type { ThreadEvent } from "@hitch/protocol";
 import { Button, Dialog } from "./primitives";
+
+export function isRollback({ event_kind, payload }: ThreadEvent) {
+  return event_kind === "rolled_back" || (payload !== null && typeof payload === "object"
+    && !Array.isArray(payload) && payload.kind === "rolled_back");
+}
+
+export function projectVisibleEvents(events: readonly ThreadEvent[]) {
+  const visible: ThreadEvent[] = [];
+  for (const event of events.toSorted((a, b) => a.seq - b.seq)) {
+    if (isRollback(event)) {
+      const { payload } = event;
+      const before = payload && typeof payload === "object" && !Array.isArray(payload)
+        ? payload.seq_before_turn : undefined;
+      if (typeof before === "number" && Number.isSafeInteger(before) && before >= 0) {
+        while (visible.length && visible.at(-1)!.seq > before) visible.pop();
+      } else if (before === undefined) {
+        // Legacy markers only identified the first turn to remove.
+        const start = visible.findIndex(item => item.turn_id === event.turn_id && !isRollback(item));
+        if (start >= 0) visible.length = start;
+      }
+      visible.push(event.event_kind === "rolled_back" ? event : { ...event, event_kind: "rolled_back" });
+      continue;
+    }
+    visible.push(event);
+  }
+  return visible;
+}
 
 export function eventText({ payload }: ThreadEvent) {
   if (typeof payload === "string") return payload;
@@ -61,15 +88,10 @@ export function Timeline({ events, onRollback, busy }: {
   busy: boolean;
 }) {
   const [selected, setSelected] = useState<string>();
+  const visible = useMemo(() => projectVisibleEvents(events), [events]);
   const turns = new Map<string, ThreadEvent[]>();
-  for (const event of events) {
-    if (event.event_kind === "model_changed") continue;
-    if (event.event_kind === "rolled_back") {
-      const ids = [...turns.keys()];
-      const index = ids.indexOf(event.turn_id);
-      if (index >= 0) for (const id of ids.slice(index)) turns.delete(id);
-      continue;
-    }
+  for (const event of visible) {
+    if (event.event_kind === "model_changed" || event.event_kind === "rolled_back") continue;
     const items = turns.get(event.turn_id) ?? [];
     items.push(event);
     turns.set(event.turn_id, items);

@@ -5,8 +5,9 @@
 ## 会话与投影
 
 - `src/useGateway.ts` 从 `GET /health` 读取本机 ID。其余读写走 `HitchRpcClient`。页面 URL 中可选的 `token` 仅转交同源 WebSocket。主题偏好存储在 `hitch.theme`。
-- 设置与 BuiltinPi 供应商分别使用各自快照中的 `config_revision`。冲突后显式刷新。密钥留空时在 `api_keys` 中省略对应名称，读取只展示 `has_api_key`。
-- 断线拒绝所有在途请求。重连按线程恢复 `thread.subscribe`，回放响应与同时到达的推送按序号合并去重。UI 只消费 `onThreadEvent`，避免再次追加订阅返回值。写入失败后由用户决定是否重试。
+- 设置与 BuiltinPi 供应商分别使用各自快照中的 `config_revision`。程序路径、默认模型和默认档位去掉首尾空白后，空值以 `null` 提交。冲突后显式刷新。密钥留空时在 `api_keys` 中省略对应名称，读取只展示 `has_api_key`。
+- `threadSubscribe` 返回的 Promise 可等待首批回放，也可调用其 `unsubscribe()`。最后一个监听者退出时，在线连接发送 `thread.unsubscribe`。切回线程从本页保留的最后序号补帧。断线拒绝在途请求，重连仅恢复活跃订阅。回放与推送按序号合并去重，UI 只消费 `onThreadEvent`。
+- 回滚成功后，时间线、标题和审阅目标统一按事件流投影。`rolled_back` 的 `payload.seq_before_turn` 给出保留边界，标记本身和后续新轮次继续按序追加。刷新页面从 `after_seq: 0` 重放同一规则。
 - Rust 方法表和通知类型生成 `thread.list({ project_id? })`、`inbox.resolve_permission` 的可选 `reason`、`event.thread_event({ event })` 和 `event.inbox_updated({ pending })`。
 
 ## Diff 与桌面

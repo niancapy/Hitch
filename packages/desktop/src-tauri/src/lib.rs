@@ -120,6 +120,9 @@ fn setup(app: &mut tauri::App) -> Result<()> {
 }
 
 fn desktop_context(address: std::net::SocketAddr) -> Result<tauri::Context<tauri::Wry>> {
+    if !address.ip().is_loopback() {
+        return Err("desktop IPC requires a loopback address".into());
+    }
     let url = tauri::Url::parse(&format!("http://{address}/"))?;
     let mut context = tauri::generate_context!();
     // Tauri uses devUrl or frontendDist to identify the local IPC origin.
@@ -132,8 +135,8 @@ fn desktop_context(address: std::net::SocketAddr) -> Result<tauri::Context<tauri
 
 pub fn run() -> Result<()> {
     let daemon = Daemon::configured()?;
-    let context = desktop_context(daemon.address)?;
     let mut child = tauri::async_runtime::block_on(daemon.ensure())?;
+    let context = desktop_context(daemon.address)?;
     let app = tauri::Builder::default()
         .manage(daemon)
         .plugin(tauri_plugin_notification::init())

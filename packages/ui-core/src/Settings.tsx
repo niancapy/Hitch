@@ -125,9 +125,13 @@ export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefr
             onSubmit={e => {
               e.preventDefault();
               const values = new FormData(e.currentTarget);
-              patch({ ...slot, binary_path: String(values.get("path")).trim(), default_model: String(values.get("model")).trim(),
-                default_effort: String(values.get("effort")).trim(), default_provider: values.has("provider")
-                  ? String(values.get("provider")).trim() : slot.default_provider });
+              patch({
+                ...slot,
+                binary_path: String(values.get("path")).trim() || null,
+                default_model: String(values.get("model")).trim() || null,
+                default_effort: String(values.get("effort")).trim() || null,
+                default_provider: values.has("provider") ? String(values.get("provider")).trim() : slot.default_provider,
+              });
             }}>
             <label>程序路径<Input name="path" placeholder="自动发现" defaultValue={slot.binary_path ?? ""} /></label>
             <label>默认模型<Input name="model" defaultValue={slot.default_model ?? ""} /></label>

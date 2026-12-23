@@ -58,6 +58,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [inspector, setInspector] = useState(() => !window.matchMedia("(max-width: 1000px)").matches);
   const [tab, setTab] = useState("thread");
   const [id, setId] = useState("");
+  const unsubscribe = useRef<() => Promise<void>>(undefined);
   const [message, setMessage] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [reviews, setReviews] = useState<Record<string, ReviewDraft>>({});
@@ -79,7 +80,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return prompt ? eventText(prompt) : adapterKey(t.adapter) + " · " + t.thread_id.slice(0, 8);
   }
 
-  function openThread(next?: ThreadSummary, keepMessage = false) {
+  function openThread(next?: ThreadSummary, keepMessage = false, release?: () => Promise<void>) {
+    unsubscribe.current?.().catch(error => gateway.setError(error.message));
+    unsubscribe.current = release;
     pinned.current = true;
     if (!keepMessage) setMessage("");
     setPage("studio");
@@ -88,8 +91,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   async function selectThread(next: ThreadSummary, keepMessage = false) {
     if (next.origin_node_id !== snapshot?.node_id) await gateway.loadNode(next.origin_node_id);
-    await client.threadSubscribe({ thread_id: next.thread_id, after_seq: 0 });
-    openThread(next, keepMessage);
+    const subscription = client.threadSubscribe({ thread_id: next.thread_id, after_seq: 0 });
+    try {
+      await subscription;
+    } catch (error) {
+      await subscription.unsubscribe();
+      throw error;
+    }
+    openThread(next, keepMessage, subscription.unsubscribe);
   }
 
   function send({ adapter, text, model, effort }: Message) {
@@ -124,10 +133,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function rollback(turn_id: string) {
     void run(async () => {
-      const checkpoint = await client.threadRollback({ thread_id: id, turn_id });
-      gateway.setEvents(all => ({
-        ...all, [id]: all[id]!.filter(event => event.seq <= checkpoint.seq_before_turn),
-      }));
+      await client.threadRollback({ thread_id: id, turn_id });
       await gateway.refreshInbox();
     });
   }

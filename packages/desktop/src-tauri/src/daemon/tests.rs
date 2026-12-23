@@ -41,12 +41,18 @@ fn only_loopback_with_a_fixed_port() {
 async fn reuse_only_healthy_http_200_without_redirects() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let daemon = Daemon::new(listener.local_addr()?)?;
+    let valid = r#"{"status":"ok","service":"hitchd","protocol":"hitch-rpc-v2","node_id":"local","daemon_version":"test-version"}"#;
     for (code, body, healthy) in [
-        (200, r#"{"status":"ok","daemon_version":"2"}"#, true),
-        (200, r#"{"status":"offline"}"#, false),
+        (200, valid, true),
+        (200, r#"{"status":"ok"}"#, false),
+        (200, &valid.replace("ok", "offline"), false),
+        (200, &valid.replace("hitchd", "other"), false),
+        (200, &valid.replace("hitch-rpc-v2", "hitch-rpc-v1"), false),
+        (200, &valid.replace("local", " "), false),
+        (200, &valid.replace("test-version", ""), false),
         (200, "not JSON", false),
-        (302, r#"{"status":"ok"}"#, false),
-        (503, r#"{"status":"ok"}"#, false),
+        (302, valid, false),
+        (503, valid, false),
     ] {
         let serve = async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -68,7 +74,7 @@ async fn reuse_only_healthy_http_200_without_redirects() -> Result<()> {
         if healthy {
             assert!(result?.is_none());
         } else {
-            assert!(result.is_err());
+            assert!(result.is_err(), "unexpected reuse of {code} {body}");
         }
     }
     Ok(())
@@ -94,7 +100,9 @@ async fn hidden_daemon_starts_with_listen_args_and_job_reaps_both_processes() ->
         const child = require('node:child_process').spawn(process.execPath,
           ['-e', 'setTimeout(() => {}, 60000)'], {stdio: 'ignore', windowsHide: true});
         require('node:fs').writeFileSync('child.pid', String(child.pid));
-        require('node:http').createServer((req, res) => res.end('{"status":"ok"}'))
+        require('node:http').createServer((req, res) => res.end(JSON.stringify({
+          status: 'ok', service: 'hitchd', protocol: 'hitch-rpc-v2', node_id: 'local', daemon_version: '2'
+        })))
           .listen(Number(addr.split(':')[1]), '127.0.0.1');
     "#;
     let spec = ManagedCommandSpec::new("node")
