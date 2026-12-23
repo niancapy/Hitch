@@ -63,7 +63,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
   const socket = {
     onmessage: null as null | ((message: { data: string }) => void),
     onopen: null as null | (() => void),
-    onclose: null,
+    onclose: null as null | (() => void),
     close: vi.fn(),
     send(data: string | Uint8Array) {
       if (typeof data !== "string") { input.push(data); return; }
@@ -85,7 +85,12 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
   function push(method: string, params: object) {
     act(() => socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", method, params }) }));
   }
-  return { calls, replies, push, media, input };
+  function failInput(pty_id: string) {
+    act(() => socket.onmessage!({ data: JSON.stringify({
+      jsonrpc: "2.0", id: null, error: { code: -32000, message: "broken pipe", data: { pty_id, kind: "pty_input_failed" } },
+    }) }));
+  }
+  return { calls, replies, push, media, input, socket, failInput };
 }
 
 async function click(label: string) {
@@ -527,15 +532,88 @@ it("saves terminal preferences and follows the global, per-device and per-launch
     patch: { agent_configs: [expect.objectContaining({ adapter: { slot: "system_pi" }, tui_command: null, tui_extra_args: [] })] } } });
 });
 
+const tui = { pty_id: "p", title: "Pi", origin_node_id: "local", cwd: "/example", project_id: null,
+  mount_id: null, running: true, exit_code: null, cols: 80, rows: 24, current_byte_offset: 0,
+  session_kind: { kind: "agent_tui_worker", adapter: { slot: "system_pi" }, model: null, effort: null, extra_args: [] } };
+
+async function draftTerminalReview() {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const gateway = await mount();
+  gateway.replies["workspace.diff"] = changes;
+  gateway.replies["pty.spawn"] = tui;
+  gateway.replies["pty.attach"] = { ...tui, snapshot_base64: "" };
+  await click("新建 Worker");
+  await click(">_ 终端");
+  await click("启动 Worker");
+  await waitFor(() => expect(gateway.calls.some(call => call.method === "pty.attach")).toBe(true));
+  fireEvent.click(screen.getByText("removed"));
+  typeIn("行批注", "first");
+  await click("b.ts");
+  fireEvent.click(screen.getByText("more"));
+  typeIn("行批注", "second");
+  typeIn("总评", "both files");
+  return gateway;
+}
+
+function expectTerminalDraft() {
+  expect(screen.getByText("待发批注 · 2")).toBeTruthy();
+  expect(screen.getByText("a.ts · 旧 1")).toBeTruthy();
+  expect(screen.getByText("first")).toBeTruthy();
+  expect(screen.getAllByText("b.ts · 新 2")).toHaveLength(2);
+  expect((screen.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("second");
+  expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("both files");
+  expect(screen.queryByText("已粘贴到终端输入框")).toBeNull();
+}
+
+it.each([
+  ["disconnect", "连接已断开"], ["exit", "终端已退出"], ["send error", "write failed"],
+])("keeps the full TUI review and explains %s", async (failure, reason) => {
+  const { socket, push, input } = await draftTerminalReview();
+  if (failure === "disconnect") act(() => socket.onclose!());
+  if (failure === "exit") {
+    await act(async () => push("event.pty_exited", { pty_id: "p", origin_node_id: "local", exit_code: 3 }));
+  }
+  if (failure === "send error") vi.spyOn(socket, "send").mockImplementationOnce(() => { throw new Error("write failed"); });
+  await click("粘贴批注到 TUI");
+  expect(input).toHaveLength(0);
+  expectTerminalDraft();
+  expect(screen.getByRole("alert").textContent).toContain(reason);
+  expect(screen.getByRole("alert").textContent).toContain("批注");
+});
+
+it("restores the full TUI review only for a matching null-id input failure", async () => {
+  const { failInput, input } = await draftTerminalReview();
+  await click("粘贴批注到 TUI");
+  expect(input).toHaveLength(1);
+  expect(screen.getByText("待发批注 · 0")).toBeTruthy();
+  failInput("other");
+  expect(screen.getByText("待发批注 · 0")).toBeTruthy();
+  failInput("p");
+  expectTerminalDraft();
+  expect(screen.getByRole("alert").textContent).toContain("批注");
+  expect(screen.getByRole("alert").textContent).toContain("broken pipe");
+});
+
+it("preserves newer edits when a late PTY error restores the submitted review", async () => {
+  const { failInput } = await draftTerminalReview();
+  await click("粘贴批注到 TUI");
+  fireEvent.click(screen.getByText("added"));
+  typeIn("行批注", "newer");
+  typeIn("总评", "more feedback");
+  failInput("p");
+  expect(screen.getByText("待发批注 · 3")).toBeTruthy();
+  expect(screen.getByText("first")).toBeTruthy();
+  expect(screen.getByText("second")).toBeTruthy();
+  expect((screen.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("newer");
+  expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("more feedback\n\nboth files");
+});
+
 it("splits Chat, TUI and Shell, sends a review only to the active TUI and detaches on close", async () => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   const { calls, replies, input, push } = await mount();
   replies["thread.subscribe"] = [{ thread_id: "t", turn_id: "turn", seq: 1, created_at_ms: 1,
     event_kind: "turn_completed", payload: { final_text: "chat text" } }];
   replies["workspace.diff"] = changes;
-  const tui = { pty_id: "p", title: "Pi", origin_node_id: "local", cwd: "/example", project_id: null,
-    mount_id: null, running: true, exit_code: null, cols: 80, rows: 24, current_byte_offset: 0,
-    session_kind: { kind: "agent_tui_worker", adapter: { slot: "system_pi" }, model: null, effort: null, extra_args: [] } };
   replies["pty.spawn"] = tui;
   replies["pty.attach"] = { ...tui, snapshot_base64: "" };
   await click("codex · t");

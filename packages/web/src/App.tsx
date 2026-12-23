@@ -17,7 +17,7 @@ import { useTheme } from "./theme";
 const TerminalSession = lazy(() => import("./TerminalSession"));
 const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
 
-function terminalKey(session: PtySessionSummary) { return "pty/" + session.pty_id; }
+function terminalKey(session: Pick<PtySessionSummary, "pty_id">) { return "pty/" + session.pty_id; }
 
 function turnActive(last?: ThreadEvent) {
   return last && !["turn_cancelled", "turn_failed", "turn_completed", "rolled_back", "model_changed"].includes(last.event_kind);
@@ -59,7 +59,9 @@ function WorkspaceReview({ client, thread_id, turn_id, live, ...props }: ReviewP
   const [files, setFiles] = useState<DiffFile[]>();
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
+  const connected = client.state === "connected";
   useEffect(() => {
+    if (!connected) return;
     let current = true;
     setError("");
     setFiles(undefined);
@@ -73,7 +75,7 @@ function WorkspaceReview({ client, thread_id, turn_id, live, ...props }: ReviewP
     }
     read();
     return () => { current = false; clearTimeout(timer); };
-  }, [client, thread_id, turn_id, refresh, live]);
+  }, [client, connected, thread_id, turn_id, refresh, live]);
   const reload = () => setRefresh(value => value + 1);
   if (error) return <div role="alert">{error}<Button onClick={reload}>刷新变更</Button></div>;
   if (!files) return <div className="page" role="status">正在读取变更…</div>;
@@ -86,7 +88,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   onBackgroundPermission?: (request: PermissionRequest) => void;
 }) {
   const gateway = useGateway(socketFactory, onBackgroundPermission);
-  const { client, run, snapshot, providers, requests, threads, busy, state, nodes, prefs, terminals } = gateway;
+  const { client, run, snapshot, providers, requests, threads, busy, state, nodes, prefs, terminals, setError } = gateway;
   const { dark, toggleTheme } = useTheme();
   const [page, setPage] = useState("studio");
   const [inspector, setInspector] = useState(() => !window.matchMedia("(max-width: 1000px)").matches);
@@ -104,10 +106,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function setMessage(text: string) { setMessages(current => ({ ...current, [id]: text })); }
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [reviews, setReviews] = useState<Record<string, ReviewDraft>>({});
+  const pastedReviews = useRef(new Map<string, ReviewDraft>());
   const [sent, setSent] = useState("");
   const review = reviews[id] ?? { annotations: [], summary: "" };
   const thread = threads.find(t => t.thread_id === id);
   const terminal = terminals.find(t => terminalKey(t) === id);
+  const terminalIssue = terminal?.session_kind.kind === "agent_tui_worker" &&
+    (!terminal.running ? "终端已退出" : state !== "connected" ? "连接已断开" : "");
   const workspace = terminal?.cwd ?? thread?.workspace_path;
   const project = terminal?.project_id ?? thread?.project_id ?? null;
   const nodeId = terminal?.origin_node_id ?? thread?.origin_node_id ?? snapshot?.node_id;
@@ -299,14 +304,43 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setTab("thread");
   }
 
+  useEffect(() => client.onPtyInputError((pty_id, error) => {
+    const key = terminalKey({ pty_id });
+    const draft = pastedReviews.current.get(key);
+    if (!draft) {
+      setError("终端输入失败 · " + error.message);
+      return;
+    }
+    pastedReviews.current.delete(key);
+    setSent(current => current === key ? "" : current);
+    setReviews(current => {
+      const newer = current[key];
+      if (!newer || newer === draft) return { ...current, [key]: draft };
+      return { ...current, [key]: {
+        ...newer, annotations: [...newer.annotations, ...draft.annotations],
+        summary: [newer.summary, draft.summary].filter(Boolean).join("\n\n"),
+      } };
+    });
+    setError("粘贴批注失败，已恢复草稿 · " + error.message);
+  }), [client, setError]);
+
   function submitReview(batch: ReviewBatchSubmission) {
     void run(async () => {
       if (terminal) {
-        if (!terminal.running || terminal.session_kind.kind !== "agent_tui_worker") throw new Error("请选择运行中的 TUI");
+        if (terminal.session_kind.kind !== "agent_tui_worker") throw new Error("请选择运行中的 TUI");
+        if (terminalIssue) throw new Error(terminalIssue + "，批注草稿已保留");
         // Keep pasted reviews in the input editor. Never submit a newline or terminal control sequence.
         const notes = batch.annotations.map(({ path, side, start_line, end_line, body_md }) =>
           `${path} (${side} ${start_line}-${end_line}) ${body_md}`);
-        client.ptyWriteInput(terminal.pty_id, "请处理以下审阅意见 " + notes.join(" · ").replace(/[\x00-\x1f\x7f-\x9f]/g, " "));
+        // Binary input has no success reply. Keep the original draft for a late PTY error.
+        pastedReviews.current.set(id, review);
+        try {
+          client.ptyWriteInput(terminal.pty_id, "请处理以下审阅意见 " + notes.join(" · ").replace(/[\x00-\x1f\x7f-\x9f]/g, " "));
+        } catch (error) {
+          pastedReviews.current.delete(id);
+          throw new Error("粘贴批注失败，草稿已保留 · " + (error as Error).message);
+        }
+        if (!pastedReviews.current.has(id)) return;
       } else {
         await client.workspaceSubmitReviewBatch(batch);
       }
@@ -332,7 +366,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
           setReviews(current => ({ ...current, [id]: next }));
         }} onSubmitReviewBatch={submitReview} />;
 
-  const feedback = sent && sent === id && <div className="row review-sent" role="status">
+  const feedback = terminalIssue && review.annotations.length > 0
+    ? <div role="alert">{terminalIssue}，批注草稿已保留</div>
+    : sent && sent === id && <div className="row review-sent" role="status">
     <span className="grow">{terminal ? "已粘贴到终端输入框" : "已打回原会话"}</span>
     <Button onClick={() => {
       pinned.current = true;

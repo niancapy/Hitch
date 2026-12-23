@@ -14,9 +14,10 @@
 
 - 「新建 Worker」按单次选择、目标设备 Agent 的 `opens_as`、全局默认顺序显示打开方式。启用记忆时，启动成功后按设备与工程保存手选值，无工程时按工作目录保存。Chat 通过 `thread.create` 的 `workspace_path` 指定已有目录。Terminal 通过 `pty.spawn` 传入 `cwd` 和 `create_new_worktree`，隔离工作树由目标设备创建。
 - 全局偏好读写走 `prefs.ui_surface_get` 和 `prefs.ui_surface_put`。设备设置沿用修订号，跟随全局发送 `opens_as: "follow_default"`。清空 TUI 命令发送 `tui_command: null`，附加参数每行一个，清空发送空数组。
-- 单视图、左右和上下分屏共享会话标签。Ctrl + 反引号打开或收起 Shell 抽屉。关闭终端视图发送 `pty.detach`，可从设备的 `pty.list` 重新打开。新画布从偏移 0 读取，保留的画布重连时从实际收到的最后字节续传。网关返回空 `snapshot_base64` 时，历史内容由后续二进制帧发送。
+- 单视图、左右和上下分屏共享会话标签。Ctrl + 反引号打开或收起 Shell 抽屉。关闭最后一个视图时立即停止接收该终端的输出并发送 `pty.detach`，可从设备的 `pty.list` 重新打开。同一终端重新挂载要等待解绑确认，`pty.attach` 响应前的旧尾帧会被丢弃。新画布从偏移 0 读取，保留的画布重连时从实际收到的最后字节续传。网关返回空 `snapshot_base64` 时，历史内容由后续二进制帧发送。
 - 浏览器只在打开终端时加载 `@hitch/ui-terminal`。窄屏默认保持远端行列数，点「适配本机宽度」才以 `take_control: true` 请求调整。退出横幅可重新启动或关闭。
 - 终端检查器每两秒读取 `workspace.diff`。同设备同目录复用已有线程，独立终端的 `thread_id` 和 `turn_id` 均取 `pty_id`，由网关查找 PTY 的工作目录。变更批注按文件、版本和行号拼成单行，经 `ptyWriteInput` 粘贴到运行中的 TUI，用户确认后自行提交。普通 Shell 只提供审阅。
+- 批注写入要求 WebSocket 已连接、终端已挂载且仍在运行。断线、退出或发送失败时保留草稿并提示原因。二进制输入只有失败回执，页面为每个终端保留最近一次粘贴的草稿。收到 `id: null` 且 `data.kind` 为 `pty_input_failed` 的错误时，按 `data.pty_id` 恢复批注和总评，保留发送后新增的编辑。
 
 ## Diff 与桌面
 
