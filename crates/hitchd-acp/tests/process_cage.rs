@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use hitchd_acp::probe::{DefaultProbeRunner, ProbeCommandRunner, ProbeProgram};
 use hitchd_acp::process_cage::{
     ManagedChild, ManagedCommandSpec, OsSandboxPolicy, ProcessCageError, StdioMode,
     build_bwrap_command, effective_windows_creation_flags, spawn_and_capture,
@@ -116,6 +117,36 @@ async fn timeout_tree() {
     assert!(matches!(result, Err(ProcessCageError::Timeout(t)) if t == limit));
     assert!(start.elapsed() >= limit);
     assert_gone("timeout", start, parent, grandchild).await;
+}
+
+#[tokio::test]
+async fn probe_timeout_kills_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids.json");
+    let script = r#"
+        // Avoid Node's own Windows job so only the probe runner owns the tree.
+        const child = require('node:child_process').spawn(
+            process.execPath, ['-e', 'setTimeout(() => {}, 6000)'],
+            {stdio: 'ignore', windowsHide: true, detached: process.platform === 'win32'}
+        );
+        require('node:fs').writeFileSync(process.argv[1], JSON.stringify([process.pid, child.pid]));
+    "#;
+    let node = which::which("node").unwrap();
+    let program = ProbeProgram {
+        path: &node,
+        isolated_agent_dir: None,
+    };
+    let result = DefaultProbeRunner
+        .run(
+            program,
+            &["-e", script, pids.to_str().unwrap()],
+            Duration::from_secs(1),
+        )
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::TimedOut));
+    let [parent, grandchild]: [u32; 2] =
+        serde_json::from_slice(&std::fs::read(pids).unwrap()).unwrap();
+    assert_gone("probe timeout", Instant::now(), parent, grandchild).await;
 }
 
 #[cfg(unix)]

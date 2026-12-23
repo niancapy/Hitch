@@ -1,5 +1,9 @@
 //! Read-only CLI health checks. Never return raw command output or provider secrets.
-use crate::{config::HitchHomePaths, registry::NodeAgentRegistry};
+use crate::{
+    config::HitchHomePaths,
+    process_cage::{ManagedCommandSpec, ProcessCageError, StdioMode, spawn_and_capture},
+    registry::NodeAgentRegistry,
+};
 use async_trait::async_trait;
 use futures::future::join_all;
 use hitchd_protocol::{
@@ -11,10 +15,9 @@ use std::{
     collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
-use tokio::{process::Command, time::timeout};
+use tokio::time::timeout;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -50,17 +53,19 @@ impl ProbeCommandRunner for DefaultProbeRunner {
         args: &[&str],
         limit: Duration,
     ) -> io::Result<ProbeCommandOutput> {
-        // shortcut: only the direct child is killed until ManagedChild lands.
-        let mut command = Command::new(program.path);
-        command.args(args).stdin(Stdio::null()).kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::BACKGROUND_CREATION_FLAGS);
+        let mut spec = ManagedCommandSpec::new(program.path)
+            .args(args.iter().copied())
+            .stdin(StdioMode::Null);
         if let Some(dir) = program.isolated_agent_dir {
-            command.env("PI_CODING_AGENT_DIR", dir);
+            spec = spec.env("PI_CODING_AGENT_DIR", dir);
         }
-        let output = timeout(limit, command.output())
+        let output = spawn_and_capture(spec, limit)
             .await
-            .map_err(|_| io::ErrorKind::TimedOut)??;
+            .map_err(|error| match error {
+                ProcessCageError::Io(source) => source,
+                ProcessCageError::Timeout(_) => io::ErrorKind::TimedOut.into(),
+                other => io::Error::other(other),
+            })?;
         Ok(ProbeCommandOutput {
             exit_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
