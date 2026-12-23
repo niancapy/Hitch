@@ -9,17 +9,17 @@ hitchd-protocol.workspace = true
 arc-swap = "1"
 async-trait = "0.1"
 futures = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "sync"] }
 toml = "1"
 uuid = { version = "1", features = ["v4"] }
 which = "8"
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["sync"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["process", "signal"] }

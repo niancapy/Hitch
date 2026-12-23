@@ -1,0 +1,523 @@
+use async_trait::async_trait;
+use hitchd_acp::{
+    AdapterKind,
+    config::{HitchHomePaths, NodeLocalConfig},
+    permission_broker::{PiPermissionDecider, PiPermissionDecision, PiPermissionRequest},
+    pi_rpc::{PiRpcError, PiRpcTransport},
+    process_cage::{ManagedChild, ManagedCommandSpec},
+    registry::{NodeAgentRegistry, RegistryError},
+};
+use hitchd_protocol::PermissionMode;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+use tempfile::tempdir;
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+const LIMIT: Duration = Duration::from_secs(10);
+const MOCK: &str = r#"
+import fs from "node:fs";
+import path from "node:path";
+import {pathToFileURL} from "node:url";
+import {spawn} from "node:child_process";
+import {createInterface} from "node:readline";
+import {strict as assert} from "node:assert";
+
+const env = process.env;
+fs.writeFileSync("started", "yes");
+const args = process.argv.slice(2);
+assert.deepEqual(args.slice(0, 3), ["--mode", "rpc", "--extension"]);
+const {default: guard} = await import(pathToFileURL(args[3]));
+let call;
+const pi = {on(name, handler) {
+  assert.equal(name, "tool_call");
+  call = handler;
+}};
+guard(pi);
+const send = obj => console.log(JSON.stringify(obj));
+const end = result => send({type:"agent_end", messages:[result]});
+const model = {};
+process.stderr.write("x".repeat(256 * 1024));
+for await (const line of createInterface({input:process.stdin})) {
+  const {type, id, message, provider, modelId, level} = JSON.parse(line);
+  const response = {id, type:"response", command:type, success:true};
+  if (type === "set_model" && modelId === "missing") {
+    send({...response, success:false, error:"unknown model"});
+    continue;
+  }
+  if (type === "set_model" && modelId === "wrong-command") {
+    send({...response, command:"abort"});
+    continue;
+  }
+  if (type === "prompt" && message === "handled") {
+    send({...response, data:{disposition:"handled"}});
+    continue;
+  }
+  if (type === "prompt" && message === "late-response") {
+    send({type:"message_update", assistantMessageEvent:{type:"text_delta", delta:message}});
+    end({message});
+    send(response);
+    continue;
+  }
+  if (type === "set_model") Object.assign(model, {provider, modelId});
+  if (type === "set_thinking_level") model.level = level;
+  if (type === "steer") model.steer = message;
+  if (type === "abort") end({aborted:true, ...model});
+  if (message === "modern") response.data = {disposition:"started"};
+  send(response);
+  if (type !== "prompt") continue;
+  send({type:"message_update", assistantMessageEvent:{type:"text_delta", delta:message}});
+  if (message === "hold") continue;
+  if (message === "modern") {
+    end({retry:true});
+    end(model);
+    send({type:"agent_settled"});
+  } else if (message === "info") {
+    if (env.HITCH_PI_VARIANT === "system_pi") assert.equal(env.PI_CODING_AGENT_DIR, undefined);
+    const dir = env.PI_CODING_AGENT_DIR ?? path.join(env.HOME, ".pi", "agent");
+    const skills = path.join(dir, "skills");
+    const names = fs.existsSync(skills)
+      ? fs.readdirSync(skills).map(name => fs.readFileSync(path.join(skills, name, "SKILL.md"), "utf8"))
+      : [];
+    end({args, names, agentDir:env.PI_CODING_AGENT_DIR ?? null, variant:env.HITCH_PI_VARIANT});
+  } else if (message === "tree") {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {stdio:"ignore", windowsHide:true});
+    end({pids:[process.pid, child.pid], url:env.HITCH_BROKER_HTTP_URL});
+  } else if (message === "offline" || message === "unauthorized") {
+    if (message === "offline") env.HITCH_BROKER_HTTP_URL = "http://127.0.0.1:1";
+    else env.HITCH_BROKER_TOKEN = "wrong";
+    guard(pi);
+    end(await call({toolName:"bash",input:{command:"cargo test"}}));
+  } else if (message.startsWith("{")) {
+    const event = JSON.parse(message);
+    send({type:"tool_execution_start", toolName:event.toolName});
+    const result = await call(event);
+    send({type:"tool_execution_end", toolName:event.toolName});
+    end(result ?? "allowed");
+  } else {
+    end({message, ...model});
+  }
+}
+"#;
+
+type Approval = (PiPermissionRequest, oneshot::Sender<PiPermissionDecision>);
+struct Inbox(mpsc::UnboundedSender<Approval>);
+
+#[async_trait]
+impl PiPermissionDecider for Inbox {
+    async fn decide(&self, request: PiPermissionRequest) -> PiPermissionDecision {
+        let (tx, rx) = oneshot::channel();
+        self.0.send((request, tx)).unwrap();
+        rx.await.unwrap()
+    }
+}
+
+fn registry(root: &Path, enabled: bool) -> NodeAgentRegistry {
+    let home = HitchHomePaths::new(root.join(".hitch"));
+    let mut cfg = NodeLocalConfig::load_or_default(&home).unwrap();
+    fs::write(root.join("pi.mjs"), MOCK).unwrap();
+    #[cfg(windows)]
+    let binary = {
+        let path = root.join("pi.cmd");
+        fs::write(&path, "@node \"%~dp0pi.mjs\" %*\r\n").unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let binary = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("pi");
+        fs::write(&path, "#!/bin/sh\nexec node \"$HOME/pi.mjs\" \"$@\"\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    cfg.budget_and_safety.auto_allow_command_prefixes = vec!["cargo test".into(), "".into()];
+    for slot in [&mut cfg.agents.builtin_pi, &mut cfg.agents.system_pi] {
+        slot.enabled = enabled;
+        slot.binary_path = Some(binary.to_str().unwrap().into());
+        for key in ["HOME", "USERPROFILE"] {
+            slot.extra_env
+                .insert(key.into(), root.to_str().unwrap().into());
+        }
+        slot.extra_env
+            .insert("PI_CODING_AGENT_DIR".into(), "forbidden".into());
+        slot.extra_env
+            .insert("hitch_perm_mode".into(), "auto_in_worktree".into());
+    }
+    cfg.agents.builtin_pi.args = vec!["--no-session".into()];
+    NodeAgentRegistry::new(home, cfg)
+}
+
+async fn launch(
+    registry: &NodeAgentRegistry,
+    root: &Path,
+    adapter: AdapterKind,
+    mode: PermissionMode,
+) -> (PiRpcTransport, mpsc::UnboundedReceiver<Approval>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let pi = PiRpcTransport::spawn(registry, adapter, root, mode, Arc::new(Inbox(tx)))
+        .await
+        .unwrap();
+    (pi, rx)
+}
+
+async fn prompt(pi: &PiRpcTransport, text: &str) -> Value {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let result = timeout(LIMIT, pi.prompt(text, tx)).await.unwrap().unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap()["assistantMessageEvent"]["delta"],
+        text
+    );
+    if text.starts_with('{') {
+        assert_eq!(rx.recv().await.unwrap()["type"], "tool_execution_start");
+        assert_eq!(rx.recv().await.unwrap()["type"], "tool_execution_end");
+    }
+    assert_eq!(rx.recv().await.unwrap()["type"], "agent_end");
+    result.messages[0].clone()
+}
+
+fn snapshot(dir: &Path, entries: &mut BTreeMap<std::path::PathBuf, (SystemTime, Vec<u8>)>) {
+    let bytes = if dir.is_dir() {
+        for entry in fs::read_dir(dir).unwrap() {
+            snapshot(&entry.unwrap().path(), entries);
+        }
+        Vec::new()
+    } else {
+        fs::read(dir).unwrap()
+    };
+    entries.insert(
+        dir.into(),
+        (dir.metadata().unwrap().modified().unwrap(), bytes),
+    );
+}
+
+#[tokio::test]
+async fn system_skills_are_untouched_and_builtin_has_its_own_agent_dir() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = registry(root, true);
+    let agent = root.join(".pi/agent");
+    let skill = agent.join("skills/demo-skill");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "demo-skill").unwrap();
+    let mut before = BTreeMap::new();
+    snapshot(&agent, &mut before);
+    let runtimes = root.join(".hitch").join("runtimes");
+    let guard = runtimes.join("extensions").join("hitchd-guard.ts");
+    fs::create_dir_all(guard.parent().unwrap()).unwrap();
+    fs::write(&guard, "old guard").unwrap();
+
+    let (system, _) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
+    assert_eq!(registry.active_session_count(), 1);
+    let info = prompt(&system, "info").await;
+    assert_eq!(info["args"], json!(["--mode", "rpc", "--extension", guard]));
+    assert_eq!(info["variant"], "system_pi");
+    assert_eq!(info["agentDir"], Value::Null);
+    assert_eq!(info["names"], json!(["demo-skill"]));
+    system.shutdown().await.unwrap();
+    let modified = guard.metadata().unwrap().modified().unwrap();
+    assert_eq!(
+        fs::read_to_string(&guard).unwrap(),
+        include_str!("../../../runtime-assets/pi-extensions/hitchd-guard.ts")
+    );
+
+    let (builtin, _) = launch(
+        &registry,
+        root,
+        AdapterKind::BuiltinPi,
+        PermissionMode::Auto,
+    )
+    .await;
+    let info = prompt(&builtin, "info").await;
+    let isolated = runtimes.join("pi").join("agent-dir");
+    assert!(isolated.is_dir());
+    assert_eq!(info["agentDir"], json!(isolated));
+    assert_eq!(info["variant"], "builtin_pi");
+    assert_eq!(info["names"], json!([]));
+    assert_eq!(
+        info["args"],
+        json!(["--mode", "rpc", "--extension", guard, "--no-session"])
+    );
+    builtin.shutdown().await.unwrap();
+    assert_eq!(guard.metadata().unwrap().modified().unwrap(), modified);
+    let mut after = BTreeMap::new();
+    snapshot(&agent, &mut after);
+    assert_eq!(before, after);
+    assert_eq!(registry.active_session_count(), 0);
+}
+
+async fn review(
+    pi: &PiRpcTransport,
+    inbox: &mut mpsc::UnboundedReceiver<Approval>,
+    root: &Path,
+    event: Value,
+    approve: bool,
+) {
+    let text = event.to_string();
+    let turn = prompt(pi, &text);
+    tokio::pin!(turn);
+    let (request, reply) = tokio::select! {
+        result = &mut turn => panic!("bypassed approval: {result}"),
+        request = inbox.recv() => request.unwrap(),
+    };
+    assert_eq!(request.tool_name, event["toolName"]);
+    assert_eq!(request.input, event["input"]);
+    assert_eq!(request.workspace_root, root);
+    assert!(matches!(
+        request.pi_variant.as_str(),
+        "builtin_pi" | "system_pi"
+    ));
+    reply
+        .send(PiPermissionDecision {
+            approved: approve,
+            reason: (!approve).then(|| "denied by inbox".into()),
+        })
+        .unwrap();
+    let result = turn.await;
+    if approve {
+        assert_eq!(result, "allowed");
+    } else {
+        assert_eq!(result["block"], true);
+        assert!(
+            result["reason"]
+                .as_str()
+                .unwrap()
+                .contains("denied by inbox")
+        );
+    }
+}
+
+#[tokio::test]
+async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = registry(root, true);
+    let bash = |command: &str| json!({"toolName":"bash","input":{"command":command}});
+    let edit = json!({"toolName":"edit","input":{"path":"src/../file"}});
+    for adapter in [AdapterKind::BuiltinPi, AdapterKind::SystemPi] {
+        let (pi, mut inbox) = launch(&registry, root, adapter, PermissionMode::Auto).await;
+        assert_eq!(prompt(&pi, &edit.to_string()).await, "allowed");
+        #[cfg(windows)]
+        {
+            let path = root.join("child").to_str().unwrap().to_uppercase();
+            assert_eq!(
+                prompt(
+                    &pi,
+                    &json!({"toolName":"write","input":{"path":path}}).to_string()
+                )
+                .await,
+                "allowed"
+            );
+        }
+        for command in ["cargo test", "cargo test -p example"] {
+            assert_eq!(prompt(&pi, &bash(command).to_string()).await, "allowed");
+        }
+        assert!(inbox.is_empty());
+        let outside = json!({"toolName":"write","input":{"path":"../outside.txt"}});
+        review(&pi, &mut inbox, root, outside.clone(), false).await;
+        review(&pi, &mut inbox, root, outside, true).await;
+        for suffix in [
+            " && rm -rf /",
+            " || other",
+            "; other",
+            " | other",
+            " >file",
+            " $(other)",
+            " \x60other\x60",
+            "\nother",
+            "ing",
+            " & other",
+            " <file",
+        ] {
+            review(
+                &pi,
+                &mut inbox,
+                root,
+                bash(&format!("cargo test{suffix}")),
+                false,
+            )
+            .await;
+        }
+        let denied = prompt(&pi, "unauthorized").await;
+        assert_eq!(denied["block"], true);
+        assert!(denied["reason"].as_str().unwrap().contains("401"));
+        assert_eq!(prompt(&pi, "offline").await["block"], true);
+        assert!(inbox.is_empty());
+        pi.shutdown().await.unwrap();
+    }
+    let (pi, mut inbox) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
+    review(&pi, &mut inbox, root, edit, false).await;
+    pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_only_blocks_writes_shell_and_escaped_reads_locally() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = registry(root, true);
+    let (pi, inbox) = launch(
+        &registry,
+        root,
+        AdapterKind::SystemPi,
+        PermissionMode::ReadOnly,
+    )
+    .await;
+    for tool in ["read", "grep", "find", "ls"] {
+        let event = json!({"toolName":tool, "input":{"path":"./file"}});
+        assert_eq!(prompt(&pi, &event.to_string()).await, "allowed");
+    }
+    for event in [
+        json!({"toolName":"write","input":{"path":"file"}}),
+        json!({"toolName":"bash","input":{"command":"cargo test"}}),
+        json!({"toolName":"read","input":{"path":"../file"}}),
+        json!({"toolName":"read","input":{"path":format!("{}-sibling",root.display())}}),
+        json!({"toolName":"read","input":{"path":"~/file"}}),
+        json!({"toolName":"read","input":{"path":"@../file"}}),
+    ] {
+        let result = prompt(&pi, &event.to_string()).await;
+        assert_eq!(result["block"], true);
+        assert!(
+            result["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("[hitchd:system_pi]")
+        );
+    }
+    assert!(inbox.is_empty());
+    pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_commands_match_responses_and_do_not_steal_turn_events() {
+    let dir = tempdir().unwrap();
+    let registry = registry(dir.path(), true);
+    let (pi, _) = launch(
+        &registry,
+        dir.path(),
+        AdapterKind::BuiltinPi,
+        PermissionMode::Auto,
+    )
+    .await;
+    assert_eq!(prompt(&pi, "first").await, json!({"message":"first"}));
+    timeout(LIMIT, async {
+        assert!(matches!(pi.set_model("demo", "missing").await, Err(PiRpcError::Rpc(reason)) if reason == "unknown model"));
+        assert!(matches!(pi.set_model("demo", "wrong-command").await, Err(PiRpcError::Rpc(_))));
+        assert_eq!(prompt(&pi, "late-response").await["message"], "late-response");
+        let handled = pi.prompt("handled", mpsc::unbounded_channel().0).await.unwrap();
+        assert!(handled.messages.is_empty());
+        pi.set_model("demo", "second").await.unwrap();
+        pi.set_thinking_level("high").await.unwrap();
+        let model = json!({"provider":"demo","modelId":"second","level":"high"});
+        assert_eq!(prompt(&pi, "modern").await, model);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (result, ()) = tokio::join!(pi.prompt("hold", tx), async {
+            assert_eq!(rx.recv().await.unwrap()["type"], "message_update");
+            assert!(matches!(pi.prompt("overlap", mpsc::unbounded_channel().0).await, Err(PiRpcError::Busy)));
+            pi.steer("change").await.unwrap();
+            pi.abort().await.unwrap();
+        });
+        let result = result.unwrap();
+        assert_eq!(result.messages[0]["aborted"], true);
+        assert_eq!(result.messages[0]["steer"], "change");
+    })
+    .await
+    .unwrap();
+    pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn disabled_or_non_pi_slots_never_launch_or_install_the_guard() {
+    let dir = tempdir().unwrap();
+    let registry = registry(dir.path(), false);
+    for adapter in [
+        AdapterKind::BuiltinPi,
+        AdapterKind::SystemPi,
+        AdapterKind::Codex,
+    ] {
+        let result = PiRpcTransport::spawn(
+            &registry,
+            adapter.clone(),
+            dir.path(),
+            PermissionMode::Auto,
+            Arc::new(Inbox(mpsc::unbounded_channel().0)),
+        )
+        .await;
+        if adapter == AdapterKind::Codex {
+            assert!(matches!(result, Err(PiRpcError::InvalidAdapter)));
+        } else {
+            assert!(
+                matches!(result, Err(PiRpcError::Registry(RegistryError::AdapterDisabled(kind))) if kind == adapter)
+            );
+        }
+    }
+    assert!(!dir.path().join("started").exists());
+    assert!(!dir.path().join(".hitch/runtimes").exists());
+    assert_eq!(registry.active_session_count(), 0);
+}
+
+#[tokio::test]
+async fn shutdown_and_drop_reap_tree_broker_and_pending_approvals() {
+    let dir = tempdir().unwrap();
+    let registry = registry(dir.path(), true);
+    for explicit in [true, false] {
+        let (pi, mut inbox) = launch(
+            &registry,
+            dir.path(),
+            AdapterKind::BuiltinPi,
+            PermissionMode::Auto,
+        )
+        .await;
+        let info = prompt(&pi, "tree").await;
+        let port = info["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let endpoint = ("127.0.0.1", port);
+        TcpStream::connect(endpoint).await.unwrap();
+        let mut answer = {
+            let event = r#"{"toolName":"bash","input":{"command":"ask"}}"#;
+            tokio::select! {
+                result = prompt(&pi,event) => panic!("expected pending approval: {result}"),
+                request = inbox.recv() => request.unwrap().1,
+            }
+        };
+        if explicit {
+            pi.shutdown().await.unwrap();
+        } else {
+            drop(pi);
+        }
+        timeout(LIMIT, answer.closed()).await.unwrap();
+        assert!(TcpStream::connect(endpoint).await.is_err());
+        assert_eq!(registry.active_session_count(), 0);
+        let check = r#"
+            const pids = JSON.parse(process.argv[1]);
+            const alive = pid => {
+              try { process.kill(pid, 0); return true; }
+              catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+            };
+            const deadline = Date.now() + 5000;
+            const timer = setInterval(() => {
+              if (!pids.some(alive)) clearInterval(timer);
+              else if (Date.now() > deadline) process.exit(1);
+            }, 20);
+        "#;
+        let mut check = ManagedChild::spawn(ManagedCommandSpec::new("node").args([
+            "-e",
+            check,
+            &info["pids"].to_string(),
+        ]))
+        .unwrap();
+        assert!(check.wait().await.unwrap().success());
+    }
+}

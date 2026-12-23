@@ -1,6 +1,8 @@
 //! Agent registry, ACP endpoints and managed process trees.
 
 pub mod config;
+pub mod permission_broker;
+pub mod pi_rpc;
 pub mod probe;
 pub mod process_cage;
 pub mod registry;
