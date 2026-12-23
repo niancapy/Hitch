@@ -3,6 +3,8 @@
 > **读取时机**：定位职责、调整模块边界或派发跨包任务前
 > **适用路径**：`crates/**`、`packages/**`、`runtime-assets/**`、`ARCHITECTURE.md`
 
+[M1 内核与引擎接入](m1-kernel-acp.md) 记录协议、存储、六类引擎与 CLI 的实现边界和验收入口。
+
 | 子系统与入口 | 职责 | 约束 |
 | --- | --- | --- |
 | [hitchd-protocol](../../../crates/hitchd-protocol/src/lib.rs) | 领域模型、JSON-RPC 方法、TS 导出 | [导出验证](../../rules/test-standards.md) |

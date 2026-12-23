@@ -1,27 +1,89 @@
-use std::{env, process::ExitCode};
+mod self_test;
 
-const USAGE: &str =
-    "Usage: hitchd <daemon|stdio-bridge|promote|self-test|peer|service> | --version";
+use hitchd_acp::{config::HitchHomePaths, probe::DefaultProbeRunner, registry::NodeAgentRegistry};
+use std::{env, error::Error, process::ExitCode};
 
-fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
+const USAGE: &str = "Usage: hitchd <daemon|stdio-bridge|promote|self-test|peer|service> | --version
+       hitchd probe [--home <dir>] [--json]";
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("hitchd: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<ExitCode, Box<dyn Error>> {
+    let mut args = env::args_os().skip(1);
+    match args.next().as_ref().and_then(|arg| arg.to_str()) {
         Some("--version" | "-V") if args.next().is_none() => {
             println!("hitchd {}", env!("CARGO_PKG_VERSION"));
         }
         Some("--help" | "-h") => {
             println!("{USAGE}\nDefault port: {}", hitchd_protocol::DEFAULT_PORT)
         }
-        Some(
-            command @ ("daemon" | "stdio-bridge" | "promote" | "self-test" | "peer" | "service"),
-        ) => {
+        Some("self-test") if args.next().is_none() => self_test::run()?,
+        Some("probe") => {
+            let mut home = None;
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                match arg.to_str() {
+                    Some("--json") if !json => json = true,
+                    Some("--home") if home.is_none() => {
+                        let Some(path) = args
+                            .next()
+                            .filter(|p| !p.is_empty() && !p.to_string_lossy().starts_with("--"))
+                        else {
+                            return Ok(usage());
+                        };
+                        home = Some(HitchHomePaths::new(path));
+                    }
+                    _ => return Ok(usage()),
+                }
+            }
+            let registry = NodeAgentRegistry::load(match home {
+                Some(home) => home,
+                None => HitchHomePaths::from_env()?,
+            })?;
+            let statuses = registry.probe_all_agents(&DefaultProbeRunner, None).await;
+            if json {
+                println!("{}", serde_json::to_string(&statuses)?);
+            } else {
+                for status in statuses {
+                    let enabled = if status.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    };
+                    let binary = if status.binary_found {
+                        "found"
+                    } else {
+                        "missing"
+                    };
+                    println!(
+                        "{:?} {enabled}  binary={binary}  version={}  auth={:?}  {}",
+                        status.adapter,
+                        status.version.as_deref().unwrap_or("-"),
+                        status.auth_state,
+                        status.detail_note.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        Some(command @ ("daemon" | "stdio-bridge" | "promote" | "peer" | "service")) => {
             eprintln!("hitchd {command} is not implemented yet");
-            return ExitCode::FAILURE;
+            return Ok(ExitCode::FAILURE);
         }
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        _ => return Ok(usage()),
     }
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
+}
+
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
 }

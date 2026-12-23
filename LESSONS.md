@@ -12,19 +12,23 @@
 
 ## 活跃条目
 
-以下证据来自 Hitch v1，计数沿用历史记录。做法按 v2 的 Rust 内核与 Web 交互边界调整。
+### 在 Rust 收发边界验证 TS 契约
 
-### Windows 路径比较要区分链接与目标身份
+- **证据**：`2668f75`、`c09b2d7`。生成类型可通过编译，但 64 位数字可能超出 JS 精度，响应也可能同时携带结果和错误。
+- **做法**：新增数字字段复用 `safe_int`，响应保持互斥联合。运行 `cargo test -p hitchd-protocol`，同时覆盖安全整数上下界、双向越界和两种非法响应组合。
+- **计数**：Seen 1× (2026-12-23) | 状态：active
 
-- **证据**：`8a5c6be`、`915186e`。扩展路径前缀和父目录解析会令同一位置产生不同字符串。
-- **做法**：逐级检查链接和重解析点，打开后按句柄核对文件身份。在 Windows 覆盖扩展路径与目录链接。
-- **计数**：Seen 2× (2026-12-21, 2026-12-21) | 状态：active
+### 对已有配置做原子替换，落盘成功后发布版本
 
-### 分开等待 Worker 状态和进程树退出
+- **证据**：`0a83943` 的 `conflict_replacement_and_failed_persist_preserve_consistency` 和 `competing_patches_publish_one_revision`。只测试首次创建会漏掉覆盖失败和并发旧版本写入。
+- **做法**：在写锁内校验版本，同目录临时文件 `sync_all` 后用 `persist` 替换，再更新注册表。Windows 复测连续覆盖、失败后读回和同版本竞争。
+- **计数**：Seen 1× (2026-12-23) | 状态：active
 
-- **证据**：`44e9f3c`、`204cd90`。报告任务取消后，孙进程可能仍在退出。
-- **做法**：`ManagedChild` 测试分别断言任务终态与整棵进程树退出，设置超时并核验清理。
-- **计数**：Seen 2× (2026-12-21, 2026-12-21) | 状态：active
+### 分开等待 Pi 命令响应与轮次结束
+
+- **证据**：`0be3778` 的 `live_commands_match_responses_and_do_not_steal_turn_events` 覆盖结束事件先到和重试。M1 的 `pi_factory_controls_and_cancellation_during_approval` 复现审批阻塞时取消超时。
+- **做法**：按 ID 匹配命令，保留最后一次 `agent_end`。按 `disposition` 区分直接处理和等待 `agent_settled` 的轮次。取消时先关闭审批入口并解除待决审批，再等待 `abort` 回复，覆盖取消期间迟到的请求。
+- **计数**：Seen 1× (2026-12-23) | 状态：active
 
 ### 按审批 ID 保留选择和驳回草稿
 

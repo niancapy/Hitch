@@ -9,4 +9,9 @@ name = "hitchd"
 path = "src/main.rs"
 
 [dependencies]
+hitchd-acp.workspace = true
 hitchd-protocol.workspace = true
+hitchd-storage.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

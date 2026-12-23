@@ -3,7 +3,7 @@ use hitchd_acp::config::{AgentSlotConfig, CustomAcpSlotConfig, HitchHomePaths, N
 use hitchd_acp::endpoint::*;
 use hitchd_acp::process_cage::OsSandboxPolicy;
 use hitchd_acp::registry::{NodeAgentRegistry, RegistryError};
-use hitchd_acp::stdio_acp::StdioAcpEndpoint;
+use hitchd_acp::spawn_endpoint;
 use hitchd_protocol::{AdapterKind, PermissionMode};
 use serde_json::json;
 use std::fs;
@@ -233,12 +233,10 @@ async fn start(
     config: AcpSessionConfig,
     handler: Arc<dyn AcpPermissionHandler>,
 ) -> Box<dyn AcpEndpoint> {
-    Box::new(
-        timeout(LIMIT, StdioAcpEndpoint::spawn(registry, config, handler))
-            .await
-            .unwrap()
-            .unwrap(),
-    )
+    timeout(LIMIT, spawn_endpoint(registry, config, handler))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 async fn prompt(endpoint: &mut dyn AcpEndpoint, text: &str) -> (AcpTurnResult, Vec<AcpTurnEvent>) {
@@ -419,7 +417,7 @@ async fn quota_is_specific_to_zero_tool_antigravity_turns() {
 async fn disabled_slot_never_starts_node() {
     let root = tempdir().unwrap();
     let (registry, config) = fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, false);
-    let result = StdioAcpEndpoint::spawn(&registry, config, Arc::new(Handler::default())).await;
+    let result = spawn_endpoint(&registry, config, Arc::new(Handler::default())).await;
     assert!(matches!(
         result,
         Err(AcpError::Registry(RegistryError::AdapterDisabled(

@@ -295,7 +295,12 @@ dependencies = [
 name = "hitchd-bin"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "hitchd-acp",
  "hitchd-protocol",
+ "hitchd-storage",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -1,3 +1,4 @@
+import { lstatSync, realpathSync } from "node:fs";
 import * as path from "node:path";
 
 type ToolCall = { toolName: string; input: Record<string, unknown> };
@@ -6,11 +7,29 @@ type Pi = { on(event: "tool_call", handler: (event: ToolCall) => Promise<GuardRe
 
 const exploration = new Set(["read", "grep", "find", "ls"]);
 
+function contains(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+}
+
 function inside(root: string, target: unknown): boolean {
   // Pi expands home paths and strips a leading @ before resolving tool paths.
   if (typeof target !== "string" || !target || /^[@~]/.test(target)) return false;
-  const relative = path.relative(root, path.resolve(root, target));
-  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+  let candidate = path.resolve(root, target);
+  if (!contains(root, candidate)) return false;
+  try {
+    const realRoot = realpathSync.native(root);
+    // lstat stops at dangling links so they cannot inherit a parent's approval.
+    while (!lstatSync(candidate, { throwIfNoEntry: false })) {
+      const parent = path.dirname(candidate);
+      if (parent === candidate) return false;
+      candidate = parent;
+    }
+    return contains(realRoot, realpathSync.native(candidate));
+  } catch (error) {
+    if (error instanceof Error && "code" in error) return false;
+    throw error;
+  }
 }
 
 export default function hitchdGuard(pi: Pi) {

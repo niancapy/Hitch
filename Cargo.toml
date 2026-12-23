@@ -16,7 +16,9 @@ edition = "2024"
 rust-version = "1.85"
 
 [workspace.dependencies]
+hitchd-acp = { path = "crates/hitchd-acp" }
 hitchd-protocol = { path = "crates/hitchd-protocol" }
+hitchd-storage = { path = "crates/hitchd-storage" }
 
 fs4 = "0.13"
 regex = "1"

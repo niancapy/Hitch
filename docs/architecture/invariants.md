@@ -20,6 +20,8 @@
 ## 高风险边界
 
 - 所有进程都用 `ManagedChild`，Windows 交互会话与后台窗口控制分开。默认 CLI 探针通过 `spawn_and_capture` 执行，超时或取消时回收整棵进程树，超时返回 `io::ErrorKind::TimedOut`。
+- Windows 创建时挂起进程，绑定 JobObject 后才恢复。任务终态和孙进程退出分别断言，见 [进程树与探针回归](../../crates/hitchd-acp/tests/process_cage.rs)（`44e9f3c`、`204cd90`、`88c9a3a`、`a3efc2f`）。
+- 文件路径授权须核对链接目标。Pi 自动放行前同时检查词法范围与真实路径，目标尚未创建时解析最近已存在的父目录。持有文件句柄的操作按句柄核对身份。见 [目录联接越界回归](../../crates/hitchd-acp/tests/pi_rpc.rs)（`8a5c6be`、`915186e`、M1 守卫加固）。
 - 子 Worker 不得获得编排 MCP，Bot 操作同时受 `visible_nodes` 与能力令牌限制。
 - 目标宿主拒绝过期 `lease_epoch`。每轮先保存 Git 树，回滚不得移动分支 HEAD。挂载节点独立执行 `verify_commands`，仅退出码 0 且树哈希匹配时放行审阅。自动返工达到 3 次转 `Blocked`。
 - SSH 自举先验证主机，二进制校验通过再自检切槽。SSH 与直接配对共享节点身份。跨机同步按内容哈希更新，保留构建缓存。

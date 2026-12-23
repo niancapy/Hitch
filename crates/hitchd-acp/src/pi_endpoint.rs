@@ -1,0 +1,283 @@
+//! Translate Pi JSONL turns and loopback approvals into the shared ACP contract.
+use crate::{
+    AdapterKind,
+    endpoint::*,
+    permission_broker::{PiPermissionDecider, PiPermissionDecision, PiPermissionRequest},
+    pi_rpc::{PiRpcError, PiRpcTransport},
+    registry::NodeAgentRegistry,
+};
+use async_trait::async_trait;
+use hitchd_protocol::PermissionMode;
+use serde_json::Value;
+use std::sync::Arc;
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+type Events = mpsc::UnboundedSender<AcpTurnEvent>;
+
+enum ApprovalScope {
+    Idle,
+    Active(Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>),
+}
+
+struct Permissions {
+    handler: Arc<dyn AcpPermissionHandler>,
+    scope: watch::Sender<ApprovalScope>,
+}
+
+#[async_trait]
+impl PiPermissionDecider for Permissions {
+    async fn decide(&self, request: PiPermissionRequest) -> PiPermissionDecision {
+        let mut turn = self.scope.subscribe();
+        let events = match &*turn.borrow_and_update() {
+            ApprovalScope::Active(events) => events.as_ref().and_then(|tx| tx.upgrade()),
+            ApprovalScope::Idle => {
+                return PiPermissionDecision {
+                    approved: false,
+                    reason: Some("No active turn".into()),
+                };
+            }
+        };
+        let request_id = Uuid::new_v4().to_string();
+        let req = AcpPermissionRequest {
+            request_id: request_id.clone(),
+            tool_name: request.tool_name,
+            input: request.input,
+            options: ["allow_once", "allow_always", "reject_once"]
+                .into_iter()
+                .map(|kind| AcpPermissionOption {
+                    option_id: kind.into(),
+                    kind: kind.into(),
+                    name: kind.replace('_', " "),
+                })
+                .collect(),
+        };
+        if let Some(tx) = &events {
+            let _ = tx.send(AcpTurnEvent::PermissionRequested {
+                request_id: request_id.clone(),
+                tool_name: req.tool_name.clone(),
+                input: req.input.clone(),
+                options: req.options.clone(),
+            });
+        }
+        // Pi may be waiting on this HTTP reply before it can process abort.
+        let decision = tokio::select! {
+            biased;
+            _ = turn.changed() => AcpPermissionResolution::CancelTurn,
+            decision = self.handler.resolve(req) => decision,
+        };
+        if let Some(tx) = events {
+            let _ = tx.send(AcpTurnEvent::PermissionResolved {
+                request_id,
+                decision: decision.clone(),
+            });
+        }
+        let reason = match decision {
+            AcpPermissionResolution::AllowOnce | AcpPermissionResolution::AllowAlways => None,
+            AcpPermissionResolution::RejectOnce { reason } => {
+                Some(reason.unwrap_or_else(|| "Permission denied".into()))
+            }
+            AcpPermissionResolution::CancelTurn => Some("Turn cancelled".into()),
+        };
+        PiPermissionDecision {
+            approved: reason.is_none(),
+            reason,
+        }
+    }
+}
+
+pub(crate) struct PiAcpEndpoint {
+    transport: PiRpcTransport,
+    permissions: Arc<Permissions>,
+    adapter: AdapterKind,
+    session_id: String,
+    provider: Option<String>,
+}
+
+impl PiAcpEndpoint {
+    pub(crate) async fn spawn(
+        registry: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        handler: Arc<dyn AcpPermissionHandler>,
+    ) -> Result<Self, AcpError> {
+        let permissions = Arc::new(Permissions {
+            handler,
+            scope: watch::channel(ApprovalScope::Idle).0,
+        });
+        let mode = match config.permission_mode {
+            PermissionMode::Auto if !config.is_trusted_worktree => PermissionMode::Ask,
+            mode => mode,
+        };
+        let transport = PiRpcTransport::spawn_with_options(
+            registry,
+            config.adapter.clone(),
+            &config.workspace_root,
+            mode,
+            permissions.clone(),
+            config.os_sandbox,
+            &config.extra_args,
+        )
+        .await
+        .map_err(|error| match error {
+            PiRpcError::Registry(error) => AcpError::Registry(error),
+            other => AcpError::Pi(other),
+        })?;
+        let state = transport.state().await?;
+        let mut endpoint = Self {
+            transport,
+            permissions,
+            adapter: config.adapter,
+            session_id: field(&state, "sessionId")?,
+            provider: state["model"]["provider"].as_str().map(str::to_owned),
+        };
+        if let Some(model) = config.model {
+            endpoint.set_model(&model, config.effort.as_deref()).await?;
+        } else if let Some(level) = config.effort {
+            endpoint.transport.set_thinking_level(&level).await?;
+        }
+        Ok(endpoint)
+    }
+}
+
+fn field(value: &Value, key: &'static str) -> Result<String, AcpError> {
+    value[key]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(AcpError::Protocol(key))
+}
+
+fn turn_event(mut event: Value) -> Result<Option<AcpTurnEvent>, AcpError> {
+    let update = &event["assistantMessageEvent"];
+    Ok(Some(match event["type"].as_str() {
+        Some("message_update") => match update["type"].as_str() {
+            Some("text_delta") => AcpTurnEvent::AssistantDelta {
+                text: field(update, "delta")?,
+            },
+            Some("thinking_delta") => AcpTurnEvent::ThoughtDelta {
+                text: field(update, "delta")?,
+            },
+            _ => return Ok(None),
+        },
+        Some("tool_execution_start") => AcpTurnEvent::ToolCallStarted {
+            call_id: field(&event, "toolCallId")?,
+            tool_name: field(&event, "toolName")?,
+            input: event["args"].take(),
+        },
+        Some("tool_execution_end") => AcpTurnEvent::ToolCallCompleted {
+            call_id: field(&event, "toolCallId")?,
+            output: event["result"].take(),
+            is_error: event["isError"]
+                .as_bool()
+                .ok_or(AcpError::Protocol("missing isError"))?,
+        },
+        _ => return Ok(None),
+    }))
+}
+
+#[async_trait]
+impl AcpEndpoint for PiAcpEndpoint {
+    fn adapter(&self) -> &AdapterKind {
+        &self.adapter
+    }
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    async fn prompt(
+        &mut self,
+        text: &str,
+        events: Option<Events>,
+    ) -> Result<AcpTurnResult, AcpError> {
+        self.permissions.scope.send_replace(ApprovalScope::Active(
+            events.as_ref().map(Events::downgrade),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut final_text = String::new();
+        let forward = async {
+            while let Some(raw) = rx.recv().await {
+                if let Some(event) = turn_event(raw)? {
+                    if let AcpTurnEvent::AssistantDelta { text } = &event {
+                        final_text.push_str(text);
+                    }
+                    if let Some(tx) = &events {
+                        let _ = tx.send(event);
+                    }
+                }
+            }
+            Ok::<_, AcpError>(())
+        };
+        let (result, forwarded) = tokio::join!(self.transport.prompt(text, tx), forward);
+        self.permissions.scope.send_replace(ApprovalScope::Idle);
+        forwarded?;
+        let result = result?;
+        // A retry can supersede streamed text. Prefer the settled assistant blocks.
+        let mut stop_reason = AcpStopReason::EndTurn;
+        let mut settled = String::new();
+        for msg in result
+            .messages
+            .iter()
+            .filter(|msg| msg["role"] == "assistant")
+        {
+            for block in msg["content"].as_array().into_iter().flatten() {
+                if block["type"] == "text" {
+                    settled.push_str(&field(block, "text")?);
+                }
+            }
+            stop_reason = match msg["stopReason"].as_str() {
+                Some("aborted") => AcpStopReason::Cancelled,
+                Some("length") => AcpStopReason::MaxTokens,
+                Some("error") => AcpStopReason::Error {
+                    message: field(msg, "errorMessage")?,
+                },
+                _ => AcpStopReason::EndTurn,
+            };
+        }
+        if !settled.is_empty() {
+            final_text = settled;
+        }
+        if let Some(tx) = events {
+            let _ = tx.send(AcpTurnEvent::TurnFinished {
+                stop_reason: stop_reason.clone(),
+                final_text: final_text.clone(),
+            });
+        }
+        Ok(AcpTurnResult {
+            stop_reason,
+            final_text,
+        })
+    }
+
+    async fn steer(&mut self, text: &str) -> Result<(), AcpError> {
+        Ok(self.transport.steer(text).await?)
+    }
+
+    async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<(), AcpError> {
+        let (provider, id) = match model.split_once('/') {
+            Some(parts) => parts,
+            None => (
+                self.provider
+                    .as_deref()
+                    .ok_or(AcpError::Protocol("Pi model requires a provider"))?,
+                model,
+            ),
+        };
+        if provider.is_empty() || id.is_empty() {
+            return Err(AcpError::Protocol("empty Pi provider or model"));
+        }
+        self.transport.set_model(provider, id).await?;
+        self.provider = Some(provider.to_owned());
+        if let Some(level) = effort {
+            self.transport.set_thinking_level(level).await?;
+        }
+        Ok(())
+    }
+
+    async fn cancel(&mut self) -> Result<(), AcpError> {
+        self.permissions.scope.send_replace(ApprovalScope::Idle);
+        Ok(self.transport.abort().await?)
+    }
+
+    async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
+        Ok(self.transport.shutdown().await?)
+    }
+}

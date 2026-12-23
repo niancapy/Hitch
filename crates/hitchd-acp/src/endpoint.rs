@@ -109,6 +109,8 @@ pub enum AcpTurnEvent {
 #[derive(Debug, Error)]
 pub enum AcpError {
     #[error(transparent)]
+    Pi(#[from] crate::pi_rpc::PiRpcError),
+    #[error(transparent)]
     Registry(#[from] RegistryError),
     #[error(transparent)]
     Process(#[from] ProcessCageError),

@@ -2,10 +2,12 @@ use async_trait::async_trait;
 use hitchd_acp::{
     AdapterKind,
     config::{HitchHomePaths, NodeLocalConfig},
+    endpoint::*,
     permission_broker::{PiPermissionDecider, PiPermissionDecision, PiPermissionRequest},
     pi_rpc::{PiRpcError, PiRpcTransport},
     process_cage::{ManagedChild, ManagedCommandSpec},
     registry::{NodeAgentRegistry, RegistryError},
+    spawn_endpoint,
 };
 use hitchd_protocol::PermissionMode;
 use serde_json::{Value, json};
@@ -50,6 +52,7 @@ process.stderr.write("x".repeat(256 * 1024));
 for await (const line of createInterface({input:process.stdin})) {
   const {type, id, message, provider, modelId, level} = JSON.parse(line);
   const response = {id, type:"response", command:type, success:true};
+  if (type === "get_state") response.data = {sessionId:"pi-session",model:{provider:"current"}};
   if (type === "set_model" && modelId === "missing") {
     send({...response, success:false, error:"unknown model"});
     continue;
@@ -75,6 +78,26 @@ for await (const line of createInterface({input:process.stdin})) {
   if (message === "modern") response.data = {disposition:"started"};
   send(response);
   if (type !== "prompt") continue;
+  if (message === "endpoint" || message === "pending") {
+    send({type:"message_update", assistantMessageEvent:{type:"thinking_delta", delta:"private"}});
+    send({type:"message_update", assistantMessageEvent:{type:"text_delta", delta:"answer"}});
+    const args = {path:"file"};
+    send({type:"tool_execution_start", toolCallId:"edit", toolName:"write", args});
+    const result = await call({toolName:"write",input:args});
+    if (message === "pending") {
+      assert.equal(result.block, true);
+      // Another tool can reach the broker while Pi is still processing abort.
+      const late = await call({toolName:"write",input:args});
+      assert.equal(late.block, true);
+    }
+    send({type:"tool_execution_end", toolCallId:"edit", result:result ?? "allowed", isError:!!result});
+    end({role:"assistant", stopReason:"length",content:[{type:"thinking",thinking:"private"},{type:"text",text:"answer"}]});
+    continue;
+  }
+  if (message === "settings") {
+    end({role:"assistant", stopReason:"stop", content:[{type:"text",text:JSON.stringify(model)}]});
+    continue;
+  }
   send({type:"message_update", assistantMessageEvent:{type:"text_delta", delta:message}});
   if (message === "hold") continue;
   if (message === "modern") {
@@ -110,6 +133,178 @@ for await (const line of createInterface({input:process.stdin})) {
 "#;
 
 type Approval = (PiPermissionRequest, oneshot::Sender<PiPermissionDecision>);
+
+struct Handler(AcpPermissionResolution);
+
+#[async_trait]
+impl AcpPermissionHandler for Handler {
+    async fn resolve(&self, req: AcpPermissionRequest) -> AcpPermissionResolution {
+        assert_eq!(req.tool_name, "write");
+        assert_eq!(req.input, json!({"path":"file"}));
+        assert!(
+            req.options
+                .iter()
+                .any(|option| option.kind == "reject_once")
+        );
+        self.0.clone()
+    }
+}
+
+fn session(root: &Path, adapter: AdapterKind) -> AcpSessionConfig {
+    AcpSessionConfig {
+        adapter,
+        workspace_root: root.into(),
+        permission_mode: PermissionMode::Auto,
+        is_trusted_worktree: false,
+        model: Some("initial".into()),
+        effort: Some("low".into()),
+        extra_args: vec![],
+        os_sandbox: Default::default(),
+        mcp_servers: vec![],
+    }
+}
+
+struct Pending;
+
+#[async_trait]
+impl AcpPermissionHandler for Pending {
+    async fn resolve(&self, _: AcpPermissionRequest) -> AcpPermissionResolution {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn pi_factory_controls_and_cancellation_during_approval() {
+    let dir = tempdir().unwrap();
+    let registry = registry(dir.path(), true);
+    let config = session(dir.path(), AdapterKind::BuiltinPi);
+    let mut endpoint = timeout(LIMIT, spawn_endpoint(&registry, config, Arc::new(Pending)))
+        .await
+        .unwrap()
+        .unwrap();
+    let initial = endpoint.prompt("settings", None).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&initial.final_text).unwrap(),
+        json!({"provider":"current","modelId":"initial","level":"low"})
+    );
+    endpoint
+        .set_model("demo/first", Some("high"))
+        .await
+        .unwrap();
+    endpoint.set_model("second", None).await.unwrap();
+    endpoint.steer("change").await.unwrap();
+    let updated = endpoint.prompt("settings", None).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&updated.final_text).unwrap(),
+        json!({"provider":"demo","modelId":"second","level":"high","steer":"change"})
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    timeout(LIMIT, async {
+        let turn = endpoint.prompt("pending", Some(tx));
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                result = &mut turn => panic!("unexpected result: {result:?}"),
+                event = rx.recv() => if matches!(event.unwrap(), AcpTurnEvent::PermissionRequested {..}) {
+                    break;
+                }
+            }
+        }
+    }).await.unwrap();
+    timeout(LIMIT, endpoint.cancel()).await.unwrap().unwrap();
+    let next = endpoint.prompt("late-response", None).await.unwrap();
+    assert_eq!(next.final_text, "late-response");
+    endpoint.shutdown().await.unwrap();
+    assert_eq!(registry.active_session_count(), 0);
+}
+
+#[tokio::test]
+async fn pi_factory_streams_turns_and_bridges_approvals() {
+    use AcpPermissionResolution::*;
+    for (adapter, decision, denied) in [
+        (
+            AdapterKind::BuiltinPi,
+            RejectOnce {
+                reason: Some("denied by user".into()),
+            },
+            Some("denied by user"),
+        ),
+        (AdapterKind::SystemPi, CancelTurn, Some("Turn cancelled")),
+        (AdapterKind::BuiltinPi, AllowOnce, None),
+        (AdapterKind::SystemPi, AllowAlways, None),
+    ] {
+        let dir = tempdir().unwrap();
+        let registry = registry(dir.path(), true);
+        let spawn = spawn_endpoint(
+            &registry,
+            session(dir.path(), adapter.clone()),
+            Arc::new(Handler(decision.clone())),
+        );
+        let mut endpoint = timeout(LIMIT, spawn).await.unwrap().unwrap();
+        assert_eq!(registry.active_session_count(), 1);
+        assert_eq!(endpoint.adapter(), &adapter);
+        assert_eq!(endpoint.session_id(), "pi-session");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let turn = timeout(LIMIT, endpoint.prompt("endpoint", Some(tx)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.final_text, "answer");
+        assert_eq!(turn.stop_reason, AcpStopReason::MaxTokens);
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(events.contains(&AcpTurnEvent::ThoughtDelta {
+            text: "private".into()
+        }));
+        assert!(events.contains(&AcpTurnEvent::AssistantDelta {
+            text: "answer".into()
+        }));
+        assert!(events.contains(&AcpTurnEvent::ToolCallStarted {
+            call_id: "edit".into(),
+            tool_name: "write".into(),
+            input: json!({"path":"file"})
+        }));
+        let id = events
+            .iter()
+            .find_map(|event| match event {
+                AcpTurnEvent::PermissionRequested { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(events.contains(&AcpTurnEvent::PermissionResolved {
+            request_id: id,
+            decision
+        }));
+        let (output, is_error) = events
+            .iter()
+            .find_map(|event| match event {
+                AcpTurnEvent::ToolCallCompleted {
+                    call_id,
+                    output,
+                    is_error,
+                } if call_id == "edit" => Some((output, *is_error)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(is_error, denied.is_some());
+        match denied {
+            Some(reason) => assert!(output["reason"].as_str().unwrap().ends_with(reason)),
+            None => assert_eq!(output, "allowed"),
+        }
+        assert_eq!(
+            events.last(),
+            Some(&AcpTurnEvent::TurnFinished {
+                stop_reason: AcpStopReason::MaxTokens,
+                final_text: "answer".into()
+            })
+        );
+        endpoint.shutdown().await.unwrap();
+        assert_eq!(registry.active_session_count(), 0);
+    }
+}
+
 struct Inbox(mpsc::UnboundedSender<Approval>);
 
 #[async_trait]
@@ -396,6 +591,51 @@ async fn read_only_blocks_writes_shell_and_escaped_reads_locally() {
 }
 
 #[tokio::test]
+async fn guard_checks_existing_targets_and_missing_children_of_directory_links() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("work");
+    let outside = dir.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "outside").unwrap();
+    let setup = ManagedCommandSpec::new("node")
+        .cwd(&root)
+        .args(["-e", "require('node:fs').symlinkSync(require('node:path').resolve('../outside'), 'link', 'junction')"]);
+    let output = hitchd_acp::process_cage::spawn_and_capture(setup, LIMIT)
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let registry = registry(&root, true);
+    let (pi, inbox) = launch(
+        &registry,
+        &root,
+        AdapterKind::SystemPi,
+        PermissionMode::ReadOnly,
+    )
+    .await;
+    for path in ["link/file", "link/new/sub/file"] {
+        let read = json!({"toolName":"read","input":{"path":path}});
+        assert_eq!(prompt(&pi, &read.to_string()).await["block"], true);
+    }
+    assert!(inbox.is_empty());
+    pi.shutdown().await.unwrap();
+    let (pi, mut inbox) = launch(
+        &registry,
+        &root,
+        AdapterKind::BuiltinPi,
+        PermissionMode::Auto,
+    )
+    .await;
+    let write = json!({"toolName":"write","input":{"path":"link/new/sub/file"}});
+    review(&pi, &mut inbox, &root, write, false).await;
+    pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn live_commands_match_responses_and_do_not_steal_turn_events() {
     let dir = tempdir().unwrap();
     let registry = registry(dir.path(), true);
@@ -453,6 +693,15 @@ async fn disabled_or_non_pi_slots_never_launch_or_install_the_guard() {
         if adapter == AdapterKind::Codex {
             assert!(matches!(result, Err(PiRpcError::InvalidAdapter)));
         } else {
+            let denied = spawn_endpoint(
+                &registry,
+                session(dir.path(), adapter.clone()),
+                Arc::new(Handler(AcpPermissionResolution::AllowOnce)),
+            )
+            .await;
+            assert!(
+                matches!(denied, Err(AcpError::Registry(RegistryError::AdapterDisabled(kind))) if kind == adapter)
+            );
             assert!(
                 matches!(result, Err(PiRpcError::Registry(RegistryError::AdapterDisabled(kind))) if kind == adapter)
             );
