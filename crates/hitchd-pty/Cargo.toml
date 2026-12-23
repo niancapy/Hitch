@@ -5,4 +5,28 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+hitchd-acp.workspace = true
 hitchd-protocol.workspace = true
+hitchd-storage.workspace = true
+hitchd-workspace.workspace = true
+portable-pty.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+uuid = { version = "1", features = ["v7"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["signal"] }
+
+[target.'cfg(windows)'.dependencies]
+which = "8"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+git2.workspace = true
+rusqlite.workspace = true
