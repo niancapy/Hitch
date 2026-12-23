@@ -1,0 +1,207 @@
+use super::{
+    GatewayState, VERSION,
+    rpc::{RpcResult, conflict, internal, invalid},
+};
+use hitchd_acp::config::ConfigError;
+use hitchd_protocol::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs, io, time::SystemTime};
+use tempfile::NamedTempFile;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Models {
+    config_revision: Option<u64>,
+    providers: BTreeMap<String, Provider>,
+    #[serde(flatten)]
+    other: BTreeMap<String, Value>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Provider {
+    base_url: String,
+    api: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_key: Option<String>,
+    models: Vec<Value>,
+    #[serde(flatten)]
+    other: BTreeMap<String, Value>,
+}
+
+impl GatewayState {
+    fn models(&self) -> io::Result<Models> {
+        let path = self.home.builtin_pi_agent_dir().join("models.json");
+        let models: Models = match fs::File::open(path) {
+            Ok(file) => serde_json::from_reader(file)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Models::default(),
+            Err(e) => return Err(e),
+        };
+        for provider in models.providers.values() {
+            if let Some(key) = &provider.api_key {
+                self.redactor.register_secret(key);
+            }
+            if provider.models.iter().any(|m| !m["id"].is_string()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Pi model id",
+                ));
+            }
+        }
+        Ok(models)
+    }
+
+    pub(super) fn register_secrets(&self) -> io::Result<()> {
+        let config = self.registry.config();
+        let agents = &config.agents;
+        for env in [
+            &agents.codex,
+            &agents.claude,
+            &agents.antigravity,
+            &agents.system_pi,
+            &agents.builtin_pi,
+        ]
+        .map(|slot| &slot.extra_env)
+        .into_iter()
+        .chain(agents.custom_acp.iter().map(|slot| &slot.extra_env))
+        {
+            for (name, value) in env {
+                // Registering ordinary flags like NO_COLOR=1 would invalidate UUIDs in storage.
+                let sensitive = name.to_ascii_uppercase().split('_').any(|part| {
+                    matches!(
+                        part,
+                        "KEY"
+                            | "APIKEY"
+                            | "TOKEN"
+                            | "SECRET"
+                            | "PASSWORD"
+                            | "PASS"
+                            | "PASSWD"
+                            | "PASSPHRASE"
+                            | "PIN"
+                            | "AUTH"
+                            | "AUTHORIZATION"
+                            | "CREDENTIALS"
+                            | "PRIVATE"
+                    )
+                });
+                if sensitive || value.len() >= 8 {
+                    self.redactor.register_secret(value);
+                }
+            }
+        }
+        self.models()?;
+        Ok(())
+    }
+
+    pub(super) fn settings(
+        &self,
+        patch: Option<NodeSettingsPatchParams>,
+    ) -> RpcResult<NodeSettingsSnapshot> {
+        let date = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        let spent = self
+            .hub
+            .storage
+            .get_daily_api_cost_usd(&date[..10])
+            .map_err(internal)?;
+        let mut probes = self.probes.lock().unwrap();
+        if let Some(params) = patch {
+            self.registry.patch_settings(params).map_err(|e| match e {
+                ConfigError::RevisionConflict { actual, .. } => conflict(actual),
+                ConfigError::Io(_) | ConfigError::Serialize(_) => internal(e),
+                _ => invalid(),
+            })?;
+            probes.clear();
+        }
+        let mut snapshot = self.registry.build_settings_snapshot(
+            format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            VERSION,
+            spent,
+            probes.clone(),
+        );
+        for slot in &mut snapshot.agent_configs {
+            for arg in &mut slot.args {
+                *arg = self.redactor.redact_str(arg);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    pub(super) fn providers(
+        &self,
+        put: Option<BuiltinPiProvidersPutParams>,
+    ) -> RpcResult<BuiltinPiProvidersSnapshot> {
+        // The key and its revision live in the same atomic replacement.
+        let mut probes = self.probes.lock().unwrap();
+        let mut file = self.models().map_err(internal)?;
+        let config = self.registry.config();
+        let mut revision = file.config_revision.unwrap_or(config.config_revision);
+        if let Some(mut params) = put {
+            if params.expected_revision != revision {
+                return Err(conflict(revision));
+            }
+            if revision >= (1 << 53) - 1 {
+                return Err(invalid());
+            }
+            let mut old = std::mem::take(&mut file.providers);
+            for provider in params.providers {
+                let name = provider.name;
+                if name.trim().is_empty() || file.providers.contains_key(&name) {
+                    return Err(invalid());
+                }
+                let mut entry = old.remove(&name).unwrap_or_default();
+                if let Some(secret) = params.api_keys.remove(&name) {
+                    self.redactor.register_secret(&secret);
+                    entry.api_key = (!secret.is_empty()).then_some(secret);
+                }
+                entry.api = provider.api;
+                entry.base_url = provider.base_url;
+                entry.models = provider
+                    .models
+                    .into_iter()
+                    .map(|id| {
+                        entry
+                            .models
+                            .iter()
+                            .find(|m| m["id"] == id)
+                            .cloned()
+                            .unwrap_or_else(|| json!({"id":id}))
+                    })
+                    .collect();
+                file.providers.insert(name, entry);
+            }
+            if !params.api_keys.is_empty() {
+                return Err(invalid());
+            }
+            revision += 1;
+            file.config_revision = Some(revision);
+            let dir = self.home.builtin_pi_agent_dir();
+            fs::create_dir_all(&dir).map_err(internal)?;
+            let mut tmp = NamedTempFile::new_in(&dir).map_err(internal)?;
+            serde_json::to_writer(&mut tmp, &file).map_err(internal)?;
+            tmp.as_file().sync_all().map_err(internal)?;
+            tmp.persist(dir.join("models.json")).map_err(internal)?;
+            probes.retain(|probe| probe.adapter != AdapterKind::BuiltinPi);
+        }
+        Ok(BuiltinPiProvidersSnapshot {
+            node_id: NodeId(config.node_id.clone()),
+            config_revision: revision,
+            providers: file
+                .providers
+                .into_iter()
+                .map(|(name, p)| BuiltinPiProviderConfig {
+                    name,
+                    base_url: p.base_url,
+                    api: p.api,
+                    has_api_key: p.api_key.is_some_and(|k| !k.is_empty()),
+                    models: p
+                        .models
+                        .into_iter()
+                        .map(|m| m["id"].as_str().unwrap().to_owned())
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+}

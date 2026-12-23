@@ -1,12 +1,14 @@
 mod self_test;
 
 use hitchd_acp::{config::HitchHomePaths, probe::DefaultProbeRunner, registry::NodeAgentRegistry};
+use hitchd_bin::gateway::{GatewayServer, GatewayState};
 use std::{env, error::Error, process::ExitCode};
 
 const USAGE: &str = "Usage: hitchd <daemon|stdio-bridge|promote|self-test|peer|service> | --version
+       hitchd daemon [--listen <addr>] [--home <dir>]
        hitchd probe [--home <dir>] [--json]";
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
         Ok(code) => code,
@@ -27,6 +29,36 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             println!("{USAGE}\nDefault port: {}", hitchd_protocol::DEFAULT_PORT)
         }
         Some("self-test") if args.next().is_none() => self_test::run()?,
+        Some("daemon") => {
+            let mut home = None;
+            let mut listen = None;
+            while let Some(arg) = args.next() {
+                let Some(value) = args
+                    .next()
+                    .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
+                else {
+                    return Ok(usage());
+                };
+                match arg.to_str() {
+                    Some("--home") if home.is_none() => home = Some(HitchHomePaths::new(value)),
+                    Some("--listen") if listen.is_none() => {
+                        listen = Some(value.to_str().ok_or("invalid listen address")?.parse()?);
+                    }
+                    _ => return Ok(usage()),
+                }
+            }
+            let state = GatewayState::open(match home {
+                Some(home) => home,
+                None => HitchHomePaths::from_env()?,
+            })?;
+            let addr = match listen {
+                Some(addr) => addr,
+                None => state.registry.config().listen_addr.parse()?,
+            };
+            let server = GatewayServer::bind(addr, state).await?;
+            println!("hitchd listening on {}", server.local_addr()?);
+            server.serve().await?;
+        }
         Some("probe") => {
             let mut home = None;
             let mut json = false;
@@ -74,7 +106,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
                 }
             }
         }
-        Some(command @ ("daemon" | "stdio-bridge" | "promote" | "peer" | "service")) => {
+        Some(command @ ("stdio-bridge" | "promote" | "peer" | "service")) => {
             eprintln!("hitchd {command} is not implemented yet");
             return Ok(ExitCode::FAILURE);
         }
