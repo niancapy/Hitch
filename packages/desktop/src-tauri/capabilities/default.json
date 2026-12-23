@@ -1,0 +1,7 @@
+{
+  "identifier": "desktop",
+  "description": "Allow the Hitch main window to report daemon health and post Inbox notifications.",
+  "windows": ["main"],
+  "local": true,
+  "permissions": ["allow-notify-inbox", "allow-get-daemon-status"]
+}
