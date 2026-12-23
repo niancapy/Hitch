@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { HitchRpcClient, type ThreadEvent } from "../src";
+import { decodePtyOutputFrame, encodePtyInputFrame, HitchRpcClient, resolveWorkerSurfaceMode, type ThreadEvent } from "../src";
 
 class Socket {
   sent: { id: number; method: string; params: unknown }[] = [];
@@ -32,6 +32,98 @@ function setup() {
 }
 
 afterEach(() => { vi.useRealTimers(); });
+
+const output = new Uint8Array([1, 0, 3, 0xe4, 0xb8, 0xad, 0, 0, 0, 0, 0, 0, 0, 4, 0xfe, 0x1b]);
+
+it("frames UTF-8 input by byte count and preserves raw output and big-endian offsets", () => {
+  expect(encodePtyInputFrame("中", "😀")).toEqual(new Uint8Array([1, 0, 3, 0xe4, 0xb8, 0xad, 240, 159, 152, 128]));
+  expect(decodePtyOutputFrame(output.buffer)).toEqual({ ptyId: "中", endByteOffset: 4, data: new Uint8Array([254, 27]) });
+  const large = output.slice();
+  new DataView(large.buffer).setBigUint64(6, 9007199254740991n);
+  expect(decodePtyOutputFrame(large.buffer).endByteOffset).toBe(Number.MAX_SAFE_INTEGER);
+  large[6] = 1;
+  expect(() => decodePtyOutputFrame(large.buffer)).toThrow();
+});
+
+it("rejects invalid frame lengths, UTF-8, tag and offsets", () => {
+  for (let length = 0; length < 14; length++) expect(() => decodePtyOutputFrame(output.slice(0, length).buffer)).toThrow();
+  for (const [index, byte] of [[0, 2], [2, 0], [2, 20], [3, 255], [13, 1]] as const) {
+    const bad = output.slice();
+    bad[index] = byte;
+    expect(() => decodePtyOutputFrame(bad.buffer)).toThrow();
+  }
+  expect(() => encodePtyInputFrame("", "x")).toThrow();
+  expect(() => encodePtyInputFrame("中".repeat(21846), "x")).toThrow();
+});
+
+it("resolves all launch override, agent and global combinations", () => {
+  for (const global of ["chat", "terminal"] as const) {
+    for (const agent of ["follow_default", "chat", "terminal"] as const) {
+      expect(resolveWorkerSurfaceMode("chat", agent, global)).toBe("chat");
+      expect(resolveWorkerSurfaceMode("terminal", agent, global)).toBe("terminal");
+    }
+    expect(resolveWorkerSurfaceMode(undefined, "chat", global)).toBe("chat");
+    expect(resolveWorkerSurfaceMode(undefined, "terminal", global)).toBe("terminal");
+    expect(resolveWorkerSurfaceMode(null, "follow_default", global)).toBe(global);
+  }
+});
+
+it("merges replay with live frames once, resumes after disconnect and retains detached cursors", async () => {
+  vi.useFakeTimers();
+  const send = vi.fn();
+  const socket = {
+    binaryType: "blob", send, close: vi.fn(), onmessage: null as null | ((event: { data: string | ArrayBuffer }) => void),
+    onopen: null as null | (() => void), onclose: null as null | (() => void),
+  };
+  const client = new HitchRpcClient("ws://test", { socketFactory: vi.fn().mockReturnValue(socket) });
+  const params = { pty_id: "中", target_node_id: "node" };
+  const received: number[] = [];
+  const exit = vi.fn();
+  const push = (body: object) => socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", ...body }) });
+  const last = () => JSON.parse(send.mock.lastCall![0]);
+  const snapshot = { pty_id: "中", current_byte_offset: 3, snapshot_base64: "YWJj", running: true, cols: 80, rows: 24 };
+  client.connect();
+  expect(socket.binaryType).toBe("arraybuffer");
+  socket.onopen!();
+  const stop = client.onPtyExited(exit);
+  const release = client.ptyAttach(params, bytes => received.push(...bytes));
+  expect(last()).toMatchObject({ method: "pty.attach", params: { ...params, last_byte_offset: 0 } });
+  socket.onmessage!({ data: output.buffer });
+  push({ id: last().id, result: snapshot });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(received).toEqual([97, 98, 99, 27]);
+  client.ptyWriteInput("中", "\x03");
+  expect(send.mock.lastCall![0]).toEqual(new Uint8Array([1, 0, 3, 228, 184, 173, 3]));
+  client.ptyWriteInput("中", "a".repeat(262144) + "中");
+  expect(send.mock.calls.at(-2)![0].byteLength).toBe(262150);
+  expect(send.mock.lastCall![0]).toEqual(new Uint8Array([1, 0, 3, 228, 184, 173, 228, 184, 173]));
+  socket.onclose!();
+  await vi.advanceTimersByTimeAsync(500);
+  socket.onopen!();
+  expect(last()).toMatchObject({ method: "pty.attach", params: { ...params, last_byte_offset: 4 } });
+  push({ id: last().id, result: { ...snapshot, current_byte_offset: 5, snapshot_base64: "ZA==" } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(received).toEqual([97, 98, 99, 27, 100]);
+  const detached = release();
+  expect(last()).toMatchObject({ method: "pty.detach", params });
+  push({ id: last().id, result: null });
+  await detached;
+  client.ptyAttach(params, vi.fn());
+  expect(last()).toMatchObject({ method: "pty.attach", params: { ...params, last_byte_offset: 5 } });
+  const replay = vi.fn();
+  client.ptyAttach(params, replay);
+  push({ id: last().id, result: { ...snapshot, current_byte_offset: 7, snapshot_base64: "" } });
+  await vi.advanceTimersByTimeAsync(0);
+  const binary = output.slice();
+  binary[13] = 7;
+  socket.onmessage!({ data: binary.buffer });
+  expect(replay).toHaveBeenCalledWith(new Uint8Array([254, 27]));
+  const exited = { origin_node_id: "node", pty_id: "中", exit_code: 7 };
+  push({ method: "event.pty_exited", params: exited });
+  expect(exit).toHaveBeenCalledWith(exited);
+  stop();
+  client.disconnect();
+});
 
 it("switches 140 threads under a 128-slot limit and catches up from the retained cursor", async () => {
   const { client, first, events } = setup();

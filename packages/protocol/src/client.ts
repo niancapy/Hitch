@@ -1,12 +1,15 @@
 import type {
-  JsonRpcNotification, JsonRpcResponse, PermissionRequest, ThreadEvent, ThreadSubscribeParams,
+  JsonRpcNotification, JsonRpcResponse, PermissionRequest, PtyAttachResult, PtyDetachParams,
+  PtyExitedNotification, ThreadEvent, ThreadSubscribeParams,
 } from "./generated";
+import { decodePtyOutputFrame, encodePtyInputFrame } from "./binary";
 import type { RpcClient, RpcMethods } from "./index";
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "disconnected";
 
 export interface ClientOptions {
-  socketFactory?: (url: string) => Pick<WebSocket, "onopen" | "onmessage" | "onclose" | "close" | "send">;
+  socketFactory?: (url: string) => Pick<WebSocket, "onopen" | "onmessage" | "onclose" | "close" | "send">
+    & Partial<Pick<WebSocket, "binaryType">>;
   timeoutMs?: number;
   onStateChange?: (state: ConnectionState) => void;
   onThreadEvent?: (event: ThreadEvent) => void;
@@ -16,6 +19,14 @@ export interface ClientOptions {
 }
 
 type Params<M extends keyof RpcMethods> = RpcMethods[M]["params"];
+type PtyFrame = ReturnType<typeof decodePtyOutputFrame>;
+type PtyListener = { write: (data: Uint8Array) => void; attached?: (result: PtyAttachResult) => void };
+type PtySubscription = {
+  params: PtyDetachParams;
+  listeners: Set<PtyListener>;
+  offset: number;
+  buffer?: PtyFrame[];
+};
 type Subscription = { listeners: number; lastSeq: number; buffer?: ThreadEvent[]; replay?: Promise<ThreadEvent[]> };
 type Pending = {
   timer: ReturnType<typeof setTimeout>;
@@ -31,6 +42,9 @@ export class HitchRpcClient implements RpcClient {
   private pending = new Map<number, Pending>();
   private subscriptions = new Map<string, Subscription>();
   private lastSeqByThread = new Map<string, number>();
+  private terminals = new Map<string, PtySubscription>();
+  private offsets = new Map<string, number>();
+  private exitListeners = new Set<(event: PtyExitedNotification) => void>();
   private status: ConnectionState = "disconnected";
 
   constructor(private readonly url: string, private readonly options: ClientOptions = {}) {}
@@ -48,10 +62,14 @@ export class HitchRpcClient implements RpcClient {
     if (this.status === "disconnected") this.setState("connecting");
     const socket = this.options.socketFactory?.(this.url) ?? new WebSocket(this.url);
     this.socket = socket;
+    socket.binaryType = "arraybuffer";
     socket.onopen = () => {
       if (this.socket !== socket) return;
       this.delay = 500;
       this.setState("connected");
+      for (const sub of this.terminals.values()) {
+        if (!sub.buffer) this.attachTerminal(sub);
+      }
       for (const [thread_id, sub] of this.subscriptions) {
         if (sub.replay) continue;
         this.replay(thread_id, sub).catch(error => {
@@ -62,7 +80,8 @@ export class HitchRpcClient implements RpcClient {
     socket.onmessage = ({ data }) => {
       if (this.socket !== socket) return;
       try {
-        this.receive(JSON.parse(data));
+        if (typeof data === "string") this.receive(JSON.parse(data));
+        else this.receiveOutput(decodePtyOutputFrame(data));
       } catch (error) {
         this.options.onError?.(error as Error);
         socket.close();
@@ -84,6 +103,7 @@ export class HitchRpcClient implements RpcClient {
       request.reject(new Error("WebSocket disconnected"));
     }
     this.pending.clear();
+    for (const sub of this.terminals.values()) sub.buffer = undefined;
     for (const sub of this.subscriptions.values()) {
       sub.replay = undefined;
       sub.buffer = undefined;
@@ -96,6 +116,9 @@ export class HitchRpcClient implements RpcClient {
     this.detach();
     this.subscriptions.clear();
     this.lastSeqByThread.clear();
+    this.terminals.clear();
+    this.offsets.clear();
+    this.exitListeners.clear();
     socket?.close();
     this.setState("disconnected");
   }
@@ -104,6 +127,9 @@ export class HitchRpcClient implements RpcClient {
     if (frame.jsonrpc !== "2.0") throw new Error("Invalid JSON-RPC version");
     if ("method" in frame) {
       switch (frame.method) {
+        case "event.pty_exited":
+          for (const notify of this.exitListeners) notify(frame.params);
+          return;
         case "event.thread_event": return this.deliver(frame.params.event);
         case "event.thread": return this.deliver(frame.params);
         case "event.inbox_updated": return this.options.onInboxUpdated?.(frame.params.pending);
@@ -237,6 +263,100 @@ export class HitchRpcClient implements RpcClient {
     return sub.replay;
   }
 
+  ptySpawn(params: Params<"pty.spawn">) { return this.call("pty.spawn", params); }
+  ptyList(params: Params<"pty.list">) { return this.call("pty.list", params); }
+  ptyResize(params: Params<"pty.resize">) { return this.call("pty.resize", params); }
+  ptyKill(params: Params<"pty.kill">) { return this.call("pty.kill", params); }
+  prefsUiSurfaceGet() { return this.call("prefs.ui_surface_get", {}); }
+  prefsUiSurfacePut(params: Params<"prefs.ui_surface_put">) { return this.call("prefs.ui_surface_put", params); }
+
+  ptyWriteInput(ptyId: string, data: string | Uint8Array) {
+    if (!this.socket || this.status !== "connected") throw new Error("WebSocket disconnected");
+    const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+    // The gateway accepts at most 256 KiB of PTY input per frame.
+    const limit = 256 * 1024;
+    for (let start = 0; start < bytes.length; start += limit) {
+      this.socket.send(encodePtyInputFrame(ptyId, bytes.subarray(start, start + limit)));
+    }
+  }
+
+  onPtyExited(listener: (event: PtyExitedNotification) => void) {
+    this.exitListeners.add(listener);
+    return () => { this.exitListeners.delete(listener); };
+  }
+
+  // A new screen requests 0, a retained screen resumes from the last delivered byte.
+  ptyAttach({ target_node_id, pty_id, last_byte_offset }: PtyDetachParams & { last_byte_offset?: number },
+    write: PtyListener["write"], attached?: PtyListener["attached"]) {
+    const listener = { write, attached };
+    let sub = this.terminals.get(pty_id);
+    if (sub) {
+      if (sub.params.target_node_id !== target_node_id) throw new Error("Conflicting PTY target");
+      sub.listeners.add(listener);
+    } else {
+      const offset = last_byte_offset ?? this.offsets.get(pty_id) ?? 0;
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError("Invalid PTY offset");
+      sub = { params: { target_node_id, pty_id }, offset, listeners: new Set([listener]) };
+      this.terminals.set(pty_id, sub);
+      if (this.status === "connected") this.attachTerminal(sub);
+    }
+    return async () => {
+      if (this.terminals.get(pty_id) !== sub || !sub.listeners.delete(listener)) return;
+      if (!sub.listeners.size) await this.ptyDetach(sub.params);
+    };
+  }
+
+  async ptyDetach(params: PtyDetachParams) {
+    const sub = this.terminals.get(params.pty_id);
+    if (sub) {
+      sub.buffer = undefined;
+      this.offsets.set(params.pty_id, sub.offset);
+      this.terminals.delete(params.pty_id);
+    }
+    if (this.status === "connected") await this.call("pty.detach", params);
+  }
+
+  private receiveOutput(frame: PtyFrame) {
+    const sub = this.terminals.get(frame.ptyId);
+    if (!sub || frame.endByteOffset <= sub.offset) return;
+    if (sub.buffer) {
+      sub.buffer.push(frame);
+      return;
+    }
+    const start = frame.endByteOffset - frame.data.length;
+    const bytes = frame.data.subarray(Math.max(0, sub.offset - start));
+    for (const listener of sub.listeners) listener.write(bytes);
+    sub.offset = frame.endByteOffset;
+  }
+
+  private attachTerminal(sub: PtySubscription) {
+    // The live stream may overlap the ring buffer snapshot on the same socket.
+    const buffer: PtyFrame[] = [];
+    sub.buffer = buffer;
+    const { pty_id, target_node_id } = sub.params;
+    this.call("pty.attach", { ...sub.params, last_byte_offset: sub.offset }).then(result => {
+      if (sub.buffer !== buffer) return;
+      const endByteOffset = result.current_byte_offset;
+      const data = Uint8Array.from(atob(result.snapshot_base64), c => c.charCodeAt(0));
+      if (result.pty_id !== pty_id || !Number.isSafeInteger(endByteOffset) || endByteOffset < data.length) {
+        throw new Error("Invalid PTY snapshot");
+      }
+      for (const listener of sub.listeners) listener.attached?.(result);
+      sub.buffer = undefined;
+      // An empty JSON snapshot announces the offset of subsequent binary replay frames.
+      if (data.length) this.receiveOutput({ ptyId: pty_id, endByteOffset, data });
+      for (const frame of buffer) this.receiveOutput(frame);
+      if (!result.running) {
+        for (const notify of this.exitListeners) notify({ pty_id, origin_node_id: target_node_id, exit_code: result.exit_code });
+      }
+    }).catch(error => {
+      if (sub.buffer !== buffer) return;
+      sub.buffer = undefined;
+      this.options.onError?.(error);
+      if (typeof error.code !== "number") this.socket?.close();
+    });
+  }
+
   nodeSettingsGet(params: Params<"node.settings_get">) {
     return this.call("node.settings_get", params);
   }
@@ -257,7 +377,7 @@ export class HitchRpcClient implements RpcClient {
     return this.call("node.builtin_pi_providers_put", params);
   }
 
-  threadCreate(params: Params<"thread.create">) {
+  threadCreate(params: Params<"thread.create"> & { workspace_path?: string }) {
     return this.call("thread.create", params);
   }
 

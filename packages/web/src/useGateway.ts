@@ -4,6 +4,7 @@ import { isRollback, projectVisibleEvents } from "@hitch/ui-core";
 import {
   HitchRpcClient, type BuiltinPiProvidersSnapshot, type ClientOptions, type ConnectionState,
   type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
+  type PtySessionSummary, type UiSurfacePreferences,
 } from "@hitch/protocol";
 
 function socketUrl() {
@@ -32,6 +33,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [prefs, setPrefs] = useState<UiSurfacePreferences>();
+  const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
   const [requests, setRequests] = useState<PermissionRequest[]>([]);
   const [snapshot, setSnapshot] = useState<NodeSettingsSnapshot>();
@@ -94,12 +97,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   async function loadNode(id: string) {
     const params = { target_node_id: id };
-    const [settings, config] = await Promise.all([
-      client.nodeSettingsGet(params), client.builtinPiProvidersGet(params),
+    const [settings, config, sessions] = await Promise.all([
+      client.nodeSettingsGet(params), client.builtinPiProvidersGet(params), client.ptyList(params).catch(report),
     ]);
     target.current = id;
     setSnapshot({ ...settings, builtin_pi_providers: config.providers });
     setProviders(config);
+    if (sessions) setTerminals(current => [...current.filter(t => t.origin_node_id !== id), ...sessions]);
   }
 
   async function refreshInbox() {
@@ -117,6 +121,12 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }, [client]);
 
   useEffect(() => {
+    return client.onPtyExited(({ pty_id, exit_code }) => {
+      setTerminals(current => current.map(t => t.pty_id === pty_id ? { ...t, running: false, exit_code } : t));
+    });
+  }, [client]);
+
+  useEffect(() => {
     if (state !== "connected") return;
     const controller = new AbortController();
     void run(async () => {
@@ -128,6 +138,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       await Promise.all([
         loadNode(target.current || health.node_id),
         client.threadList().then(setThreads),
+        client.prefsUiSurfaceGet().then(setPrefs),
         refreshInbox(),
       ]);
     });
@@ -144,6 +155,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   return {
     client, state, error, setError, busy: busy || state !== "connected", run,
     threads, setThreads, events, requests, refreshInbox,
+    prefs, setPrefs, terminals, setTerminals,
     snapshot, setSnapshot, providers, setProviders, loadNode,
     nodes: Array.from(devices, ([id, name]) => ({ id, name })),
   };

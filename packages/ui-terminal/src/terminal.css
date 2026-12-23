@@ -1,0 +1,25 @@
+.terminal-pane { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.terminal-screen { flex: 1; min-height: 0; margin: 4px; overflow: auto; }
+.terminal-screen .xterm { padding: 0; min-width: min-content; }
+.terminal-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  overflow-x: auto;
+  background: var(--bar);
+  padding: 3px 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.terminal-bar button { padding: 4px 8px; border-radius: 5px; color: var(--accent); }
+.terminal-bar.keys { gap: 2px; padding-inline: 3px; font-size: 11px; }
+.terminal-bar.keys button {
+  flex-shrink: 0;
+  padding-inline: 3px;
+  min-width: 31px;
+  min-height: 36px;
+  background: var(--surface);
+  color: var(--text);
+}
+.terminal-bar button:hover, .terminal-bar.keys button:active { background: var(--selected); }

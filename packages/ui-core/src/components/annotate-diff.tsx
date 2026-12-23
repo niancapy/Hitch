@@ -17,6 +17,9 @@ type Props = {
   onRefresh: () => void;
   onSubmitReviewBatch: (submission: ReviewBatchSubmission) => void;
   busy?: boolean;
+  initialPath?: string;
+  submitLabel?: string;
+  readOnly?: boolean;
 };
 
 function lineLabel(note: DiffReviewAnnotation) {
@@ -67,16 +70,18 @@ function matches(file: DiffFile, note: DiffReviewAnnotation) {
   return (note.side === "old" ? file.old_path : file.new_path) === note.path;
 }
 
-export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onSubmitReviewBatch, busy }: Props) {
+export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onSubmitReviewBatch, busy,
+  initialPath, submitLabel = "发送批注打回", readOnly }: Props) {
   const { annotations, editing, summary } = draft;
-  const [path, setPath] = useState<string>();
+  const [path, setPath] = useState(initialPath);
   const [selection, setSelection] = useState<DiffReviewAnnotation>();
   const [drag, setDrag] = useState<DiffReviewAnnotation>();
   const [warning, setWarning] = useState("");
   const anchor = useRef<DiffLine | null>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
   const note = editing === undefined ? selection : annotations[editing];
-  const file = note ? files.find(f => matches(f, note)) : files.find(f => filePath(f) === path) ?? files[0];
+  const file = note ? files.find(f => matches(f, note))
+    : path ? files.find(f => filePath(f) === path || f.old_path === path) : files[0];
   const highlight = drag ?? note;
   const notes = file ? annotations.filter(item => matches(file, item)) : [];
   const hasLine = note && file?.hunks.some(h => h.lines.some(line => numberOn(line, note.side) === note.end_line));
@@ -165,6 +170,7 @@ export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onS
       </nav>
       <div className="diff-source" key={file && filePath(file)}>
         {!files.length && <p className="meta">暂无工作区变更</p>}
+        {path && !note && !file && !!files.length && <p className="meta">当前变更中找不到 {path}</p>}
         {file && <>
           <div className="diff-heading">
             <strong>{file.old_path && file.new_path && file.old_path !== file.new_path && file.old_path + " → "}{filePath(file)}</strong>
@@ -226,8 +232,8 @@ export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onS
         <Textarea aria-label="总评" placeholder="总评（可选）" rows={3} disabled={busy}
           value={summary} onChange={event => onDraft({ ...draft, summary: event.target.value })} />
         <Button className="primary" onClick={send} title="Send Review Batch"
-          disabled={busy || !annotations.length || annotations.some(item => !item.body_md.trim())}>
-          <Send />发送批注打回
+          disabled={busy || readOnly || !annotations.length || annotations.some(item => !item.body_md.trim())}>
+          <Send />{submitLabel}
         </Button>
       </aside>
     </div>
