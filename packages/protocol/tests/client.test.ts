@@ -2,9 +2,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import { decodePtyOutputFrame, encodePtyInputFrame, HitchRpcClient, resolveWorkerSurfaceMode, type ThreadEvent } from "../src";
 
 class Socket {
+  readyState = 1;
   sent: { id: number; method: string; params: unknown }[] = [];
   onopen: (() => void) | null = null;
-  onmessage: ((message: { data: string }) => void) | null = null;
+  onmessage: ((message: { data: string | ArrayBuffer }) => void) | null = null;
   onclose: (() => void) | null = null;
   close() { this.onclose?.(); }
   send(data: string) { this.sent.push(JSON.parse(data)); }
@@ -122,6 +123,103 @@ it("merges replay with live frames once, resumes after disconnect and retains de
   push({ method: "event.pty_exited", params: exited });
   expect(exit).toHaveBeenCalledWith(exited);
   stop();
+  client.disconnect();
+});
+
+const target = { pty_id: "p", target_node_id: "node" };
+const attached = { pty_id: "p", current_byte_offset: 4, snapshot_base64: "", running: true, cols: 80, rows: 24 };
+
+it("waits for detach and replays all of abcd from zero despite stale PTY tails", async () => {
+  const { client, first } = setup();
+  const old = vi.fn();
+  const release = client.ptyAttach(target, old);
+  first.receive({ id: 1, result: { ...attached, current_byte_offset: 2, snapshot_base64: "YWI=" } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(old).toHaveBeenCalledWith(new Uint8Array([97, 98]));
+  const detached = release();
+  const received: string[] = [];
+  client.ptyAttach({ ...target, last_byte_offset: 0 }, bytes => received.push(new TextDecoder().decode(bytes)));
+  // A lone 'c' from the old stream would advance the new cursor to 3.
+  const tail = new Uint8Array([1, 0, 1, 112, 0, 0, 0, 0, 0, 0, 0, 3, 99]).buffer;
+  first.onmessage!({ data: tail });
+  expect.soft(first.sent.map(call => call.method)).toEqual(["pty.attach", "pty.detach"]);
+  first.receive({ id: 2, result: null });
+  await detached;
+  expect(first.sent.at(-1)).toEqual({ jsonrpc: "2.0", id: 3, method: "pty.attach", params: { ...target, last_byte_offset: 0 } });
+  first.onmessage!({ data: tail });
+  first.receive({ id: 3, result: attached });
+  first.onmessage!({ data: new Uint8Array([1, 0, 1, 112, 0, 0, 0, 0, 0, 0, 0, 4, 97, 98, 99, 100]).buffer });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(received).toEqual(["abcd"]);
+  expect(old).toHaveBeenCalledTimes(1);
+  client.disconnect();
+});
+
+it("routes null-id PTY input failures by id and reports other protocol errors", () => {
+  const first = new Socket();
+  const onError = vi.fn();
+  const client = new HitchRpcClient("ws://test", { socketFactory: vi.fn().mockReturnValue(first), onError });
+  client.connect();
+  first.onopen!();
+  const listener = vi.fn();
+  const stop = client.onPtyInputError(listener);
+  const data = { pty_id: "p", kind: "pty_input_failed" };
+  first.receive({ id: null, error: { code: -32000, message: "closed", data } });
+  expect(listener).toHaveBeenCalledWith("p", expect.objectContaining({ code: -32000, message: "closed", data }));
+  first.receive({ id: null, error: { code: -32600, message: "bad frame" } });
+  expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: -32600, message: "bad frame" }));
+  stop();
+  first.receive({ id: null, error: { code: -32000, message: "other", data } });
+  expect(listener).toHaveBeenCalledTimes(1);
+  expect(onError).toHaveBeenLastCalledWith(expect.objectContaining({ message: "other" }));
+  expect(client.state).toBe("connected");
+  client.disconnect();
+});
+
+it("cancels a queued remount and recovers a failed detach on a fresh socket", async () => {
+  const { client, first, second } = setup();
+  const release = client.ptyAttach(target, vi.fn());
+  first.receive({ id: 1, result: attached });
+  await vi.advanceTimersByTimeAsync(0);
+  const detached = release();
+  const cancelled = client.ptyAttach(target, vi.fn())();
+  first.receive({ id: 2, result: null });
+  await Promise.all([detached, cancelled]);
+  expect(first.sent.map(call => call.method)).toEqual(["pty.attach", "pty.detach"]);
+
+  const stop = client.ptyAttach(target, vi.fn());
+  first.receive({ id: 3, result: attached });
+  await vi.advanceTimersByTimeAsync(0);
+  const failed = stop();
+  client.ptyAttach({ ...target, last_byte_offset: 1 }, vi.fn());
+  first.receive({ id: 4, error: { code: -32000, message: "detach failed" } });
+  await expect(failed).rejects.toThrow("detach failed");
+  expect(client.state).toBe("reconnecting");
+  await vi.advanceTimersByTimeAsync(500);
+  second.onopen!();
+  expect(second.sent).toEqual([{ jsonrpc: "2.0", id: 5, method: "pty.attach",
+    params: { ...target, last_byte_offset: 1 } }]);
+  client.disconnect();
+});
+
+it("rejects PTY input before attach, during socket closure, after exit and after detach", async () => {
+  const { client, first } = setup();
+  const send = vi.spyOn(first, "send");
+  const write = () => client.ptyWriteInput("p", "x");
+  const release = client.ptyAttach(target, vi.fn());
+  expect(write).toThrow(/PTY/);
+  first.receive({ id: 1, result: attached });
+  await vi.advanceTimersByTimeAsync(0);
+  first.readyState = 2;
+  expect(write).toThrow(/WebSocket/);
+  first.readyState = 1;
+  first.receive({ method: "event.pty_exited", params: { pty_id: "p", origin_node_id: "node", exit_code: 0 } });
+  expect(write).toThrow(/PTY/);
+  const detached = release();
+  expect(write).toThrow(/PTY/);
+  expect(send.mock.calls.map(([data]) => JSON.parse(data).method)).toEqual(["pty.attach", "pty.detach"]);
+  first.receive({ id: 2, result: null });
+  await detached;
   client.disconnect();
 });
 
