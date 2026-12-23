@@ -1,6 +1,39 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { PanelLeft, PanelRight } from "lucide-react";
-import { Button, Sheet } from "./primitives";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Columns2, PanelLeft, PanelRight, Rows2, Square, X } from "lucide-react";
+import { Badge, Button, Sheet } from "./primitives";
+
+export type Layout = "single" | "right" | "down";
+export type SessionTab = { id: string; label: string; status: string };
+
+export function SessionTabs({ tabs, selected, layout, onLayout, onSelect, onClose }: {
+  tabs: SessionTab[];
+  selected: string;
+  layout: Layout;
+  onLayout: (layout: Layout) => void;
+  onSelect: (id: string) => void;
+  onClose: (id: string) => void;
+}) {
+  const active = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const reveal = () => active.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    reveal();
+    window.addEventListener("resize", reveal);
+    return () => window.removeEventListener("resize", reveal);
+  }, [selected]);
+  return <div className="row session-tabs">
+    <nav className="row grow" aria-label="会话标签">
+      {tabs.map(({ id, label, status }) => <div className="row session-tab" key={id} ref={selected === id ? active : null}>
+        <Button title={label} aria-pressed={selected === id} onClick={() => onSelect(id)}>
+          <span className="truncate">{label}</span><Badge>{status}</Badge>
+        </Button>
+        <Button aria-label={"关闭 " + label} onClick={() => onClose(id)}><X /></Button>
+      </div>)}
+    </nav>
+    {([["single", "Single", Square], ["right", "Split Right", Columns2], ["down", "Split Down", Rows2]] as const)
+      .map(([mode, label, Icon]) => <Button key={mode} title={label} aria-label={label}
+        aria-pressed={layout === mode} onClick={() => onLayout(mode)}><Icon /></Button>)}
+  </div>;
+}
 
 type WorkbenchProps = {
   rail: ReactNode;

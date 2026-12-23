@@ -31,6 +31,7 @@ const request: PermissionRequest = {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   document.head.innerHTML = "";
 });
 
@@ -38,9 +39,17 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
   const storage = new Map<string, string>();
   vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ node_id: "local", display_name: "Local" }) }));
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   const media = Object.assign(new EventTarget(), { matches: compact });
-  vi.stubGlobal("matchMedia", (query: string) => query.includes("max-width") ? media : { matches: false });
+  vi.stubGlobal("matchMedia", (query: string) => query.includes("max-width") ? media :
+    Object.assign(new EventTarget(), { matches: false, addListener: vi.fn(), removeListener: vi.fn() }));
   const replies: Record<string, unknown> = {
+    "prefs.ui_surface_get": {
+      default_worker_surface: "chat", auto_open_project_shell: false, remember_last_launch_choice_per_project: true,
+      terminal_font_family: "monospace", terminal_font_size: 13, terminal_line_height: 1.25, terminal_copy_on_select: false,
+    },
+    "pty.list": [],
+    "pty.detach": null,
     "node.settings_get": settings,
     "node.builtin_pi_providers_get": { node_id: "local", config_revision: 5, providers: [] },
     "thread.list": ids.map(thread_id => ({ thread_id, adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" })),
@@ -50,16 +59,19 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     "thread.unsubscribe": { unsubscribed: true },
   };
   const calls: { method: string; params: unknown }[] = [];
+  const input: Uint8Array[] = [];
   const socket = {
     onmessage: null as null | ((message: { data: string }) => void),
     onopen: null as null | (() => void),
     onclose: null,
     close: vi.fn(),
-    send(data: string) {
+    send(data: string | Uint8Array) {
+      if (typeof data !== "string") { input.push(data); return; }
       const { id, method, params } = JSON.parse(data);
       calls.push({ method, params });
       if (!(method in replies)) throw new Error("Unexpected call " + method);
-      const result = replies[method];
+      const reply = replies[method];
+      const result = typeof reply === "function" ? reply(params) : reply;
       const body = result instanceof Error ? { error: { code: 409, message: result.message } } : { result };
       socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, ...body }) });
     },
@@ -73,7 +85,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
   function push(method: string, params: object) {
     act(() => socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", method, params }) }));
   }
-  return { calls, replies, push, media };
+  return { calls, replies, push, media, input };
 }
 
 async function click(label: string) {
@@ -471,4 +483,142 @@ it("releases threads when switching or starting a new conversation and resumes a
   await click("codex · t");
   expect(calls.at(-1)).toEqual({ method: "thread.subscribe", params: { thread_id: "t", after_seq: 5 } });
   expect(screen.getByText("saved")).toBeTruthy();
+});
+
+it("saves terminal preferences and follows the global, per-device and per-launch modes", async () => {
+  const { calls, replies } = await mount();
+  await click("设备设置");
+  typeIn("默认 Worker 打开方式", "terminal");
+  typeIn("终端字体", "Test Mono");
+  typeIn("字号", "16");
+  typeIn("行高", "1.5");
+  fireEvent.click(screen.getByRole("switch", { name: "选中即复制" }));
+  fireEvent.click(screen.getByRole("switch", { name: "记住每个工作区的手选偏好" }));
+  const prefs = { default_worker_surface: "terminal", auto_open_project_shell: false,
+    remember_last_launch_choice_per_project: false, terminal_font_family: "Test Mono",
+    terminal_font_size: 16, terminal_line_height: 1.5, terminal_copy_on_select: true };
+  replies["prefs.ui_surface_put"] = prefs;
+  await click("保存工作台偏好");
+  expect(calls.at(-1)).toEqual({ method: "prefs.ui_surface_put", params: { prefs } });
+  await click("新建 Worker");
+  expect(screen.getByText(">_ 终端").getAttribute("aria-pressed")).toBe("true");
+  await click("关闭");
+  const pi = { ...settings.agent_configs[1]!, opens_as: "terminal", tui_command: "pi", tui_extra_args: ["--flag"] };
+  const updated = { ...settings, config_revision: 8, agent_configs: [codex, pi] };
+  replies["node.settings_patch"] = updated;
+  await act(async () => typeIn("SystemPi 默认打开方式", "terminal"));
+  expect(calls).toContainEqual({ method: "node.settings_patch", params: { target_node_id: "local", expected_revision: 7,
+    patch: { agent_configs: [{ adapter: { slot: "system_pi" }, opens_as: "terminal" }] } } });
+  replies["node.settings_patch"] = { ...updated, config_revision: 9, agent_configs: [{ ...codex, opens_as: "chat" }, pi] };
+  await act(async () => typeIn("Codex 默认打开方式", "chat"));
+  await click("新建 Worker");
+  expect(screen.getByText("💬 聊天").getAttribute("aria-pressed")).toBe("true");
+  typeIn("Agent", "system_pi");
+  expect(screen.getByText(">_ 终端").getAttribute("aria-pressed")).toBe("true");
+  await click("💬 聊天");
+  expect(screen.getByText("💬 聊天").getAttribute("aria-pressed")).toBe("true");
+  await click("关闭");
+  fireEvent.click(screen.getAllByText("路径与默认模型")[1]!);
+  const form = within(screen.getByText("保存 SystemPi").closest("form")!);
+  fireEvent.change(form.getByLabelText("启动命令"), { target: { value: "  " } });
+  fireEvent.change(form.getByLabelText("附加参数（每行一个）"), { target: { value: "" } });
+  await click("保存 SystemPi");
+  expect(calls).toContainEqual({ method: "node.settings_patch", params: { target_node_id: "local", expected_revision: 9,
+    patch: { agent_configs: [expect.objectContaining({ adapter: { slot: "system_pi" }, tui_command: null, tui_extra_args: [] })] } } });
+});
+
+it("splits Chat, TUI and Shell, sends a review only to the active TUI and detaches on close", async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const { calls, replies, input, push } = await mount();
+  replies["thread.subscribe"] = [{ thread_id: "t", turn_id: "turn", seq: 1, created_at_ms: 1,
+    event_kind: "turn_completed", payload: { final_text: "chat text" } }];
+  replies["workspace.diff"] = changes;
+  const tui = { pty_id: "p", title: "Pi", origin_node_id: "local", cwd: "/example", project_id: null,
+    mount_id: null, running: true, exit_code: null, cols: 80, rows: 24, current_byte_offset: 0,
+    session_kind: { kind: "agent_tui_worker", adapter: { slot: "system_pi" }, model: null, effort: null, extra_args: [] } };
+  replies["pty.spawn"] = tui;
+  replies["pty.attach"] = { ...tui, snapshot_base64: "" };
+  await click("codex · t");
+  await click("新建 Worker");
+  typeIn("Agent", "system_pi");
+  await click(">_ 终端");
+  await click("启动 Worker");
+  expect(calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({
+    target_node_id: "local", cwd: "/example", create_new_worktree: false, session_kind: tui.session_kind,
+  }) });
+  await waitFor(() => expect(calls).toContainEqual({ method: "pty.attach",
+    params: { pty_id: "p", target_node_id: "local", last_byte_offset: 0 } }));
+  const tabs = screen.getByRole("navigation", { name: "会话标签" }).parentElement!;
+  fireEvent.click(within(tabs).getByRole("button", { name: "Split Right" }));
+  expect(screen.getByText("chat text")).toBeTruthy();
+  const shell = { ...tui, pty_id: "s", title: "bash", session_kind: { kind: "plain_shell", shell_override: null } };
+  replies["pty.spawn"] = shell;
+  replies["pty.attach"] = { ...shell, snapshot_base64: "" };
+  await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, code: "Backquote" }); });
+  const drawer = screen.getByLabelText("终端抽屉");
+  expect(drawer.querySelector(".xterm")).toBeTruthy();
+  expect(calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({ cwd: "/example", session_kind: shell.session_kind }) });
+  expect(document.querySelectorAll(".xterm")).toHaveLength(2);
+  fireEvent.click(within(tabs).getByRole("button", { name: "Split Down" }));
+  expect(screen.getByLabelText("Split Down").getAttribute("aria-pressed")).toBe("true");
+  expect(calls).toContainEqual({ method: "workspace.diff", params: { thread_id: "t", turn_id: "turn" } });
+  const review = within(screen.getByLabelText("工作区变更"));
+  fireEvent.click(review.getByText("added"));
+  fireEvent.change(review.getByLabelText("行批注"), { target: { value: "检查\n输入" } });
+  await act(async () => { fireEvent.click(review.getByRole("button", { name: "粘贴批注到 TUI" })); });
+  expect(input).toHaveLength(1);
+  expect(Array.from(input[0]!.subarray(0, 4))).toEqual([1, 0, 1, 112]);
+  expect(new TextDecoder().decode(input[0]!.subarray(4))).toBe("请处理以下审阅意见 a.ts (new 1-1) 检查 输入");
+  expect(calls.some(c => c.method === "workspace.submit_review_batch")).toBe(false);
+  push("event.pty_exited", { pty_id: "p", origin_node_id: "local", exit_code: 3 });
+  expect(screen.getByText(/Exited \(3\)/)).toBeTruthy();
+  await act(async () => { fireEvent.click(within(tabs).getByRole("button", { name: "关闭 >_ Terminal Worker · Pi" })); });
+  expect(calls).toContainEqual({ method: "pty.detach", params: { pty_id: "p", target_node_id: "local" } });
+  expect(calls.some(c => c.method === "pty.kill")).toBe(false);
+});
+
+it("sends an isolated worktree request with an explicit working directory", async () => {
+  const { calls, replies } = await mount();
+  replies["pty.spawn"] = new Error("No repository");
+  await click("新建 Worker");
+  typeIn("工作目录", "/repo");
+  await click(">_ 终端");
+  typeIn("目录策略", "new");
+  await click("启动 Worker");
+  expect(calls.at(-1)).toMatchObject({ method: "pty.spawn", params: { cwd: "/repo", create_new_worktree: true } });
+  expect(within(screen.getByRole("dialog")).getByRole("alert").textContent).toContain("No repository");
+});
+
+it("addresses the standalone PTY worktree and opens a single automatic shell there", async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const { calls, replies } = await mount();
+  await click("设备设置");
+  fireEvent.click(screen.getByRole("switch", { name: "进入工作区自动打开 Shell 抽屉" }));
+  replies["prefs.ui_surface_put"] = { ...replies["prefs.ui_surface_get"] as object, auto_open_project_shell: true };
+  await click("保存工作台偏好");
+  const tui = { pty_id: "worker", title: "Codex", origin_node_id: "local", cwd: "/repo-isolated", project_id: null,
+    mount_id: null, running: true, exit_code: null, cols: 80, rows: 24, current_byte_offset: 0,
+    session_kind: { kind: "agent_tui_worker", adapter: { slot: "codex" }, model: null, effort: null, extra_args: [] } };
+  const shell = { ...tui, pty_id: "shell", title: "bash", session_kind: { kind: "plain_shell", shell_override: null } };
+  replies["workspace.diff"] = changes;
+  replies["pty.spawn"] = vi.fn().mockReturnValueOnce(tui).mockReturnValueOnce(shell);
+  replies["pty.attach"] = ({ pty_id }: { pty_id: string }) => ({ ...tui, pty_id, snapshot_base64: "" });
+  replies["pty.resize"] = { cols: 80, rows: 24, is_controller: true };
+  await click("新建 Worker");
+  typeIn("工作目录", "/repo");
+  await click(">_ 终端");
+  typeIn("目录策略", "new");
+  await click("启动 Worker");
+  const drawer = await screen.findByLabelText("终端抽屉");
+  expect(calls).toContainEqual({ method: "workspace.diff", params: { thread_id: "worker", turn_id: "worker" } });
+  expect(calls.filter(c => c.method === "pty.spawn").map(c => c.params)).toEqual([
+    expect.objectContaining({ cwd: "/repo", create_new_worktree: true }),
+    expect.objectContaining({ cwd: "/repo-isolated", create_new_worktree: false, session_kind: shell.session_kind }),
+  ]);
+  await act(async () => { fireEvent.click(await within(drawer).findByText("适配本机宽度")); });
+  expect(calls).toContainEqual({ method: "pty.resize", params: {
+    target_node_id: "local", pty_id: "shell", cols: 80, rows: 24, take_control: true,
+  } });
+  fireEvent.click(within(drawer).getByRole("button", { name: ">_ bash · 收起终端" }));
+  expect(within(drawer).getByRole("button", { name: ">_ bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
 });

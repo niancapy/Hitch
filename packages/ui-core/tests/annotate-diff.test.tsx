@@ -23,9 +23,9 @@ const files: DiffFile[] = [
   { old_path: null, new_path: "image.png", binary: true, hunks: [] },
 ];
 const submit = vi.fn();
-function Review({ changes = files }: { changes?: DiffFile[] }) {
+function Review({ changes = files, initialPath }: { changes?: DiffFile[]; initialPath?: string }) {
   const [draft, setDraft] = useState<ReviewDraft>({ annotations: [], summary: "" });
-  return <AnnotateDiffView files={changes} draft={draft} onDraft={setDraft}
+  return <AnnotateDiffView files={changes} draft={draft} onDraft={setDraft} initialPath={initialPath}
     target={{ thread_id: "thread", turn_id: "turn", git_tree_oid: "tree" }}
     onSubmitReviewBatch={submit} onRefresh={vi.fn()} />;
 }
@@ -38,6 +38,14 @@ afterEach(() => {
 function comment(value: string) {
   fireEvent.change(screen.getByLabelText("行批注"), { target: { value } });
 }
+
+it("opens a terminal file link on the matching change and allows further navigation", () => {
+  render(<Review initialPath="lib/b.ts" />);
+  expect(screen.getByRole("button", { name: "lib/b.ts" }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByText("second")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "new.ts" }));
+  expect(screen.getByText("insert")).toBeTruthy();
+});
 
 it("reviews renamed old lines, reverse drags and Shift ranges across files", () => {
   render(<Review />);

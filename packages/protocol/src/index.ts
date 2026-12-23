@@ -1,8 +1,17 @@
-import type { RpcContract } from "./generated";
+import type { AgentOpensAs, RpcContract, WorkerSurfaceMode } from "./generated";
 
 export type * from "./generated";
 export type { InboxResolvePermissionParams as ResolvePermissionParams } from "./generated";
 export * from "./client";
+export * from "./binary";
+
+export function resolveWorkerSurfaceMode(
+  perLaunchOverride: WorkerSurfaceMode | null | undefined,
+  agentOpensAs: AgentOpensAs,
+  globalDefault: WorkerSurfaceMode,
+): WorkerSurfaceMode {
+  return perLaunchOverride ?? (agentOpensAs === "follow_default" ? globalDefault : agentOpensAs);
+}
 
 export type RpcMethods = {
   [Entry in RpcContract as Entry["method"]]: Pick<Entry, "params" | "result">;

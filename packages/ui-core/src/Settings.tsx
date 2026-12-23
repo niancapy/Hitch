@@ -2,10 +2,10 @@ import { Plus, RefreshCw, ScanSearch } from "lucide-react";
 import { useState } from "react";
 import type {
   BuiltinPiProviderConfig, BuiltinPiProvidersPutParams, BuiltinPiProvidersSnapshot,
-  NodeAgentProbeStatus, NodeAgentSlotPatch, NodeSettingsPatchParams, NodeSettingsSnapshot,
+  NodeAgentProbeStatus, NodeAgentSlotPatch, NodeSettingsPatchParams, NodeSettingsSnapshot, UiSurfacePreferences,
 } from "@hitch/protocol";
 import { adapterKey } from "./Composer";
-import { Badge, Button, Card, Input, Switch } from "./primitives";
+import { Badge, Button, Card, Input, Switch, Textarea } from "./primitives";
 
 const presets = {
   Anthropic: { name: "anthropic", api: "anthropic-messages", base_url: "https://api.anthropic.com" },
@@ -84,6 +84,10 @@ function Probe({ probe }: { probe?: NodeAgentProbeStatus }) {
 
 type SettingsProps = {
   snapshot: NodeSettingsSnapshot;
+  prefs: UiSurfacePreferences;
+  onSavePrefs: (prefs: UiSurfacePreferences) => void;
+  nodes: { id: string; name: string }[];
+  onNodeChange: (id: string) => void;
   providers?: BuiltinPiProvidersSnapshot;
   onPatch: (params: NodeSettingsPatchParams) => void;
   onSave: ProviderProps["onSave"];
@@ -92,7 +96,39 @@ type SettingsProps = {
   busy: boolean;
 };
 
-export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefresh, busy }: SettingsProps) {
+function WorkbenchSettings({ prefs, onSavePrefs, busy }: Pick<SettingsProps, "prefs" | "onSavePrefs" | "busy">) {
+  const [draft, setDraft] = useState(prefs);
+  return <Card>
+    <h2>工作台与终端 · Workbench &amp; Terminal</h2>
+    <form className="stack" onSubmit={event => { event.preventDefault(); onSavePrefs(draft); }}>
+      <fieldset className="fields" disabled={busy}>
+        <label>默认 Worker 打开方式<select value={draft.default_worker_surface}
+          onChange={e => setDraft({ ...draft, default_worker_surface: e.target.value as UiSurfacePreferences["default_worker_surface"] })}>
+          <option value="chat">聊天 · Chat</option>
+          <option value="terminal">终端 · Terminal</option>
+        </select></label>
+        <label>终端字体<Input required maxLength={256} value={draft.terminal_font_family}
+          onChange={e => setDraft({ ...draft, terminal_font_family: e.target.value })} /></label>
+        <label>字号<Input required type="number" min="6" max="72" value={draft.terminal_font_size || ""}
+          onChange={e => setDraft({ ...draft, terminal_font_size: Number(e.target.value) })} /></label>
+        <label>行高<Input required type="number" min="1" max="3" step="any" value={draft.terminal_line_height || ""}
+          onChange={e => setDraft({ ...draft, terminal_line_height: Number(e.target.value) })} /></label>
+      </fieldset>
+      {([
+        ["auto_open_project_shell", "进入工作区自动打开 Shell 抽屉"],
+        ["remember_last_launch_choice_per_project", "记住每个工作区的手选偏好"],
+        ["terminal_copy_on_select", "选中即复制"],
+      ] as const).map(([field, label]) => <label className="row" key={field}>
+        <Switch aria-label={label} checked={draft[field]} disabled={busy}
+          onCheckedChange={value => setDraft({ ...draft, [field]: value })} />{label}
+      </label>)}
+      <Button type="submit" className="primary self-end" disabled={busy}>保存工作台偏好</Button>
+    </form>
+  </Card>;
+}
+
+export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefresh, busy,
+  prefs, onSavePrefs, nodes, onNodeChange }: SettingsProps) {
   function patch(slot: NodeAgentSlotPatch) {
     onPatch({
       target_node_id: snapshot.node_id, expected_revision: snapshot.config_revision,
@@ -100,10 +136,14 @@ export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefr
     });
   }
   return <div className="page">
+    <WorkbenchSettings key={JSON.stringify(prefs)} prefs={prefs} onSavePrefs={onSavePrefs} busy={busy} />
     <div className="row flex-wrap">
       <div className="grow"><h1>{snapshot.display_name}</h1>
         <p className="meta">{snapshot.os_arch} · hitchd {snapshot.daemon_version} · 修订 {snapshot.config_revision}</p>
       </div>
+      <select aria-label="设置设备" value={snapshot.node_id} disabled={busy} onChange={e => onNodeChange(e.target.value)}>
+        {nodes.map(node => <option key={node.id} value={node.id}>{node.name}</option>)}
+      </select>
       <Button disabled={busy} onClick={onRefresh}><RefreshCw /> 刷新</Button>
       <Button disabled={busy} onClick={onProbe}><ScanSearch /> 重新探测</Button>
     </div>
@@ -119,26 +159,47 @@ export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefr
             onCheckedChange={enabled => patch({ adapter: slot.adapter, enabled })} />
         </div>
         <Probe probe={probe} />
+        <label className="row flex-wrap">默认打开方式 (Opens as)
+          <select aria-label={slot.label + " 默认打开方式"} value={slot.opens_as} disabled={busy}
+            onChange={e => patch({ adapter: slot.adapter, opens_as: e.target.value as NodeAgentSlotPatch["opens_as"] })}>
+            <option value="follow_default">跟随全局默认</option>
+            <option value="chat">聊天形式</option>
+            <option value="terminal">终端形式</option>
+          </select>
+        </label>
         <details>
           <summary>路径与默认模型</summary>
-          <form className="fields" key={[slot.binary_path, slot.default_model, slot.default_effort, slot.default_provider].join("/")}
+          <form className="fields agent-options" key={JSON.stringify([slot.binary_path, slot.default_model,
+            slot.default_effort, slot.default_provider, slot.tui_command, slot.tui_extra_args])}
             onSubmit={e => {
               e.preventDefault();
               const values = new FormData(e.currentTarget);
+              const command = String(values.get("command")).trim() || null;
+              const args = String(values.get("arguments")).split(/\r?\n/).filter(Boolean);
               patch({
                 adapter: slot.adapter,
                 binary_path: String(values.get("path")).trim() || null,
                 default_model: String(values.get("model")).trim() || null,
                 default_effort: String(values.get("effort")).trim() || null,
+                ...(command !== slot.tui_command && { tui_command: command }),
+                ...(JSON.stringify(args) !== JSON.stringify(slot.tui_extra_args) && { tui_extra_args: args }),
                 ...(values.has("provider") && { default_provider: String(values.get("provider")).trim() || null }),
               });
             }}>
-            <label>程序路径<Input name="path" required={slot.adapter.slot === "custom_acp"}
-              placeholder={slot.adapter.slot === "custom_acp" ? "必填" : "自动发现"} defaultValue={slot.binary_path ?? ""} /></label>
-            <label>默认模型<Input name="model" defaultValue={slot.default_model ?? ""} /></label>
-            <label>默认档位<Input name="effort" defaultValue={slot.default_effort ?? ""} /></label>
-            {key === "builtin_pi" && <label>默认供应商<Input name="provider" defaultValue={slot.default_provider ?? ""} /></label>}
-            <Button type="submit" disabled={busy}>保存 {slot.label}</Button>
+            <fieldset className="stack" disabled={busy}>
+              <legend>Chat (ACP) 驱动参数</legend>
+              <label>程序路径<Input name="path" required={slot.adapter.slot === "custom_acp"}
+                placeholder={slot.adapter.slot === "custom_acp" ? "必填" : "自动发现"} defaultValue={slot.binary_path ?? ""} /></label>
+              <label>默认模型<Input name="model" defaultValue={slot.default_model ?? ""} /></label>
+              <label>默认档位<Input name="effort" defaultValue={slot.default_effort ?? ""} /></label>
+              {key === "builtin_pi" && <label>默认供应商<Input name="provider" defaultValue={slot.default_provider ?? ""} /></label>}
+            </fieldset>
+            <fieldset className="stack" disabled={busy}>
+              <legend>Terminal (TUI) 启动参数</legend>
+              <label>启动命令<Input name="command" placeholder="使用默认命令" defaultValue={slot.tui_command ?? ""} /></label>
+              <label>附加参数（每行一个）<Textarea name="arguments" rows={4} defaultValue={slot.tui_extra_args.join("\n")} /></label>
+            </fieldset>
+            <Button type="submit" className="col-span-full" disabled={busy}>保存 {slot.label}</Button>
           </form>
         </details>
       </Card>;

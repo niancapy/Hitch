@@ -1,16 +1,41 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   FileDiff, Inbox as InboxIcon, MessageSquare, MessagesSquare, Moon, Plus, Settings2, Sun, X,
 } from "lucide-react";
 import type {
-  ClientOptions, DiffFile, HitchRpcClient, PermissionRequest, ReviewBatchSubmission, ThreadSummary, ThreadTurnParams,
+  ClientOptions, DiffFile, HitchRpcClient, PermissionRequest, PtySessionKind, PtySessionSummary,
+  ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams,
 } from "@hitch/protocol";
 import {
   adapterKey, AnnotateDiffView, Badge, Button, Composer, eventText, Inbox, type Message, type ReviewDraft,
-  Settings, Tabs, Timeline, Workbench,
+  Dialog, type Layout, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
+  type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
 import { useGateway } from "./useGateway";
 import { useTheme } from "./theme";
+
+const TerminalSession = lazy(() => import("./TerminalSession"));
+const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
+
+function terminalKey(session: PtySessionSummary) { return "pty/" + session.pty_id; }
+
+function turnActive(last?: ThreadEvent) {
+  return last && !["turn_cancelled", "turn_failed", "turn_completed", "rolled_back", "model_changed"].includes(last.event_kind);
+}
+
+function BackgroundChat({ client, id, events, onError, onSelect }: {
+  client: HitchRpcClient; id: string; events: ThreadEvent[]; onError: (message: string) => void; onSelect: () => void;
+}) {
+  useEffect(() => {
+    const sub = client.threadSubscribe({ thread_id: id, after_seq: 0 });
+    sub.catch(error => onError(error.message));
+    return () => { sub.unsubscribe().catch(error => onError(error.message)); };
+  }, [client, id, onError]);
+  return <>
+    <div className="history"><Timeline events={events} busy onRollback={onSelect} /></div>
+    <Button onClick={onSelect}>切换到此对话</Button>
+  </>;
+}
 
 const navigation = [
   ["studio", "对话", MessagesSquare], ["inbox", "审批", InboxIcon],
@@ -22,11 +47,15 @@ type ReviewProps = ThreadTurnParams & {
   client: HitchRpcClient;
   draft: ReviewDraft;
   busy: boolean;
+  live: boolean;
+  readOnly: boolean;
+  initialPath?: string;
+  submitLabel?: string;
   onDraft: (draft: ReviewDraft) => void;
   onSubmitReviewBatch: (batch: ReviewBatchSubmission) => void;
 };
 
-function WorkspaceReview({ client, thread_id, turn_id, ...props }: ReviewProps) {
+function WorkspaceReview({ client, thread_id, turn_id, live, ...props }: ReviewProps) {
   const [files, setFiles] = useState<DiffFile[]>();
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -34,12 +63,17 @@ function WorkspaceReview({ client, thread_id, turn_id, ...props }: ReviewProps) 
     let current = true;
     setError("");
     setFiles(undefined);
-    client.workspaceDiff({ thread_id, turn_id }).then(
-      result => { if (current) setFiles(result); },
-      cause => { if (current) setError(cause.message); },
-    );
-    return () => { current = false; };
-  }, [client, thread_id, turn_id, refresh]);
+    let timer: ReturnType<typeof setTimeout>;
+    function read() {
+      client.workspaceDiff({ thread_id, turn_id }).then(result => {
+        if (!current) return;
+        setFiles(result);
+        if (live) timer = setTimeout(read, 2000);
+      }, cause => { if (current) setError(cause.message); });
+    }
+    read();
+    return () => { current = false; clearTimeout(timer); };
+  }, [client, thread_id, turn_id, refresh, live]);
   const reload = () => setRefresh(value => value + 1);
   if (error) return <div role="alert">{error}<Button onClick={reload}>刷新变更</Button></div>;
   if (!files) return <div className="page" role="status">正在读取变更…</div>;
@@ -52,23 +86,38 @@ export function App({ socketFactory, onBackgroundPermission }: {
   onBackgroundPermission?: (request: PermissionRequest) => void;
 }) {
   const gateway = useGateway(socketFactory, onBackgroundPermission);
-  const { client, run, snapshot, providers, requests, threads, busy, state, nodes } = gateway;
+  const { client, run, snapshot, providers, requests, threads, busy, state, nodes, prefs, terminals } = gateway;
   const { dark, toggleTheme } = useTheme();
   const [page, setPage] = useState("studio");
   const [inspector, setInspector] = useState(() => !window.matchMedia("(max-width: 1000px)").matches);
   const [tab, setTab] = useState("thread");
   const [id, setId] = useState("");
+  const [openIds, setOpenIds] = useState<string[]>([]);
+  const [layout, setLayout] = useState<Layout>("single");
+  const [launcher, setLauncher] = useState(false);
+  const [drawer, setDrawer] = useState("");
+  const [collapsed, setCollapsed] = useState(false);
+  const [file, setFile] = useState<{ path: string; request: number }>();
   const unsubscribe = useRef<() => Promise<void>>(undefined);
-  const [message, setMessage] = useState("");
+  const [messages, setMessages] = useState<Record<string, string>>({});
+  const message = messages[id] ?? "";
+  function setMessage(text: string) { setMessages(current => ({ ...current, [id]: text })); }
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [reviews, setReviews] = useState<Record<string, ReviewDraft>>({});
   const [sent, setSent] = useState("");
   const review = reviews[id] ?? { annotations: [], summary: "" };
   const thread = threads.find(t => t.thread_id === id);
+  const terminal = terminals.find(t => terminalKey(t) === id);
+  const workspace = terminal?.cwd ?? thread?.workspace_path;
+  const project = terminal?.project_id ?? thread?.project_id ?? null;
+  const nodeId = terminal?.origin_node_id ?? thread?.origin_node_id ?? snapshot?.node_id;
   const events = gateway.events[id] ?? [];
   const last = events.at(-1);
-  const turn = events.findLast(event => event.event_kind !== "model_changed" && event.event_kind !== "rolled_back");
-  const active = last && !["turn_cancelled", "turn_failed", "turn_completed", "rolled_back", "model_changed"].includes(last.event_kind);
+  const reviewThread = thread ?? (terminal && threads.find(t =>
+    t.origin_node_id === terminal.origin_node_id && t.workspace_path === terminal.cwd));
+  const turn = reviewThread && gateway.events[reviewThread.thread_id]?.findLast(event =>
+    event.event_kind !== "model_changed" && event.event_kind !== "rolled_back");
+  const active = turnActive(last);
   const scroll = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   useEffect(() => {
@@ -80,13 +129,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return prompt ? eventText(prompt) : adapterKey(t.adapter) + " · " + t.thread_id.slice(0, 8);
   }
 
-  function openThread(next?: ThreadSummary, keepMessage = false, release?: () => Promise<void>) {
+  function activate(key: string, release?: () => Promise<void>) {
     unsubscribe.current?.().catch(error => gateway.setError(error.message));
     unsubscribe.current = release;
     pinned.current = true;
-    if (!keepMessage) setMessage("");
+    if (key) setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
+    if (drawer === key) setDrawer("");
+    setFile(undefined);
     setPage("studio");
-    setId(next?.thread_id ?? "");
+    setId(key);
+    if (key.startsWith("pty/")) setTab("diff");
   }
 
   async function selectThread(next: ThreadSummary, keepMessage = false) {
@@ -98,7 +150,109 @@ export function App({ socketFactory, onBackgroundPermission }: {
       await subscription.unsubscribe();
       throw error;
     }
-    openThread(next, keepMessage, subscription.unsubscribe);
+    if (keepMessage) setMessages(current => ({ ...current, [id]: "", [next.thread_id]: message }));
+    activate(next.thread_id, subscription.unsubscribe);
+  }
+
+  function select(key: string) {
+    if (id === key) { setPage("studio"); return; }
+    const chat = threads.find(t => t.thread_id === key);
+    if (chat) void run(() => selectThread(chat));
+    else activate(key);
+  }
+
+  function close(key: string) {
+    const remaining = openIds.filter(other => other !== key);
+    setOpenIds(remaining);
+    if (key === drawer) setDrawer("");
+    if (key === id) select(remaining.filter(other => other !== drawer).at(-1) ?? "");
+  }
+
+  const directories = new Map<string, WorkerDirectory>();
+  if (workspace && nodeId === snapshot?.node_id) {
+    directories.set(workspace, { cwd: workspace, project_id: project, mount_id: terminal?.mount_id ?? null });
+  }
+  for (const t of threads) {
+    if (t.origin_node_id === snapshot?.node_id && t.workspace_path && !directories.has(t.workspace_path)) {
+      directories.set(t.workspace_path, { cwd: t.workspace_path, project_id: t.project_id, mount_id: null });
+    }
+  }
+  for (const t of terminals) {
+    if (t.origin_node_id === snapshot?.node_id) {
+      directories.set(t.cwd, { cwd: t.cwd, project_id: t.project_id, mount_id: t.mount_id });
+    }
+  }
+
+  function showShell(key: string) {
+    setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
+    setDrawer(key);
+    setCollapsed(false);
+    setPage("studio");
+  }
+
+  async function spawn(target_node_id: string, session_kind: PtySessionKind, directory: WorkerDirectory,
+    create_new_worktree = false, inDrawer = false, replace?: string) {
+    const created = await client.ptySpawn({
+      target_node_id, session_kind, title: null, issue_id: null, project_id: directory.project_id,
+      mount_id: directory.mount_id, cwd: directory.cwd || null, create_new_worktree, initial_cols: 100, initial_rows: 30,
+    });
+    gateway.setTerminals(rows => [created, ...rows.filter(t => t.pty_id !== created.pty_id)]);
+    if (replace) setOpenIds(ids => ids.filter(key => key !== replace));
+    if (inDrawer) showShell(terminalKey(created));
+    else activate(terminalKey(created));
+  }
+
+  function openShell() {
+    if (!nodeId || busy) return;
+    void run(() => spawn(nodeId, shell, { cwd: workspace ?? "", project_id: project, mount_id: terminal?.mount_id ?? null }, false, true));
+  }
+
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (e.ctrlKey && (e.code === "Backquote" || e.key === "`")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (drawer) { setPage("studio"); setCollapsed(!collapsed); }
+        else openShell();
+      }
+    }
+    window.addEventListener("keydown", shortcut, true);
+    return () => window.removeEventListener("keydown", shortcut, true);
+  });
+
+  const entered = useRef("");
+  useEffect(() => {
+    if (!workspace || !prefs?.auto_open_project_shell) {
+      entered.current = "";
+      return;
+    }
+    if (busy || page !== "studio" || !nodeId) return;
+    const key = JSON.stringify([nodeId, workspace]);
+    if (entered.current === key) return;
+    entered.current = key;
+    const existing = terminals.find(t => t.running && t.origin_node_id === nodeId && t.cwd === workspace
+      && t.session_kind.kind === "plain_shell");
+    if (!existing) openShell();
+    else if (terminalKey(existing) !== id) showShell(terminalKey(existing));
+  }, [busy, page, prefs?.auto_open_project_shell, workspace, nodeId]);
+
+  function launch({ slot, mode, create_new_worktree, ...directory }: WorkerLaunch) {
+    return run(async () => {
+      const target_node_id = snapshot!.node_id;
+      if (mode === "chat") {
+        const created = await client.threadCreate({
+          target_node_id, adapter: slot.adapter, thread_kind: "direct", permission_mode: "ask",
+          mount_id: null, project_id: directory.project_id, issue_id: null, bot_id: null,
+          workspace_path: directory.cwd || undefined,
+        });
+        gateway.setThreads(rows => [created, ...rows]);
+        await selectThread(created);
+      } else {
+        await spawn(target_node_id, { kind: "agent_tui_worker", adapter: slot.adapter,
+          model: slot.default_model, effort: slot.default_effort, extra_args: [] }, directory, create_new_worktree);
+      }
+      setLauncher(false);
+    });
   }
 
   function send({ adapter, text, model, effort }: Message) {
@@ -121,6 +275,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       const thread_id = current.thread_id;
       if (model) await client.threadSetModel({ thread_id, adapter, model, effort });
       await client.threadPrompt({ thread_id, text });
+      setMessages(previous => ({ ...previous, [thread_id]: "" }));
     });
   }
 
@@ -146,34 +301,46 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function submitReview(batch: ReviewBatchSubmission) {
     void run(async () => {
-      await client.workspaceSubmitReviewBatch(batch);
+      if (terminal) {
+        if (!terminal.running || terminal.session_kind.kind !== "agent_tui_worker") throw new Error("请选择运行中的 TUI");
+        // Keep pasted reviews in the input editor. Never submit a newline or terminal control sequence.
+        const notes = batch.annotations.map(({ path, side, start_line, end_line, body_md }) =>
+          `${path} (${side} ${start_line}-${end_line}) ${body_md}`);
+        client.ptyWriteInput(terminal.pty_id, "请处理以下审阅意见 " + notes.join(" · ").replace(/[\x00-\x1f\x7f-\x9f]/g, " "));
+      } else {
+        await client.workspaceSubmitReviewBatch(batch);
+      }
       setReviews(current => {
         const next = { ...current };
-        delete next[batch.thread_id];
+        delete next[id];
         return next;
       });
-      setSent(batch.thread_id);
+      setSent(id);
     });
   }
 
-  const diff = !thread ? <p className="page meta">选择对话以查看变更</p>
-    : !turn ? <p className="page meta">此对话暂无可审阅的轮次</p>
-    : <WorkspaceReview key={id + "/" + turn.turn_id} client={client} thread_id={id}
-        turn_id={turn.turn_id} busy={busy} draft={review}
+  // Standalone PTYs address their workspace by PTY id in both fields.
+  const diff = !terminal && !thread ? <p className="page meta">选择对话以查看变更</p>
+    : !terminal && !turn ? <p className="page meta">此对话暂无可审阅的轮次</p>
+    : <WorkspaceReview key={id + "/" + turn?.turn_id + "/" + file?.request} client={client}
+        thread_id={reviewThread?.thread_id ?? terminal!.pty_id} turn_id={turn?.turn_id ?? terminal!.pty_id}
+        live={!!terminal?.running} initialPath={file?.path}
+        submitLabel={terminal && "粘贴批注到 TUI"} busy={busy} draft={review}
+        readOnly={!!terminal && (!terminal.running || terminal.session_kind.kind === "plain_shell")}
         onDraft={next => {
           setSent("");
           setReviews(current => ({ ...current, [id]: next }));
         }} onSubmitReviewBatch={submitReview} />;
 
   const feedback = sent && sent === id && <div className="row review-sent" role="status">
-    <span className="grow">已打回原会话</span>
+    <span className="grow">{terminal ? "已粘贴到终端输入框" : "已打回原会话"}</span>
     <Button onClick={() => {
       pinned.current = true;
       setSent("");
       setPage("studio");
       setInspector(false);
       setTab("thread");
-    }}>查看对话</Button>
+    }}>{terminal ? "查看终端" : "查看对话"}</Button>
   </div>;
 
   const error = gateway.error && <div role="alert" className="row">
@@ -187,7 +354,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {navigation.map(([key, label, Icon]) => <Button key={key} aria-label={label} title={label}
       aria-pressed={page === key || (key === "diff" && inspector && tab === "diff")}
       onClick={() => {
-        if (key === "diff" && thread) {
+        if (key === "diff" && (thread || terminal)) {
           showDiff();
         } else if (key === "diff") {
           setInspector(true);
@@ -205,13 +372,23 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   const sidebar = <>
     <div className="row brand">Hitch</div>
-    <Button className="new" onClick={() => openThread()} disabled={busy}><Plus /> 新建对话</Button>
+    <Button className="new" onClick={() => activate("")} disabled={busy}><Plus /> 新建对话</Button>
     <h2 className="meta">最近对话</h2>
     {threads.map(t => <Button key={t.thread_id} className="thread" aria-pressed={t.thread_id === id}
       disabled={busy} onClick={() => run(() => selectThread(t))}>
       <MessageSquare /><span className="truncate">{title(t)}</span>
     </Button>)}
     {!threads.length && <p className="meta">暂无对话</p>}
+    {!!terminals.length && <h2 className="meta">终端会话</h2>}
+    {terminals.map(t => <Button key={t.pty_id} className="thread" aria-pressed={terminalKey(t) === id}
+      title={t.cwd} disabled={busy} onClick={() => select(terminalKey(t))}>
+      &gt;_ <span className="truncate">{t.title}</span><Badge>{t.running ? "运行中" : "已退出"}</Badge>
+    </Button>)}
+    <h2 className="meta">设备</h2>
+    {nodes.map(node => <Button key={node.id} className="thread" disabled={busy}
+      onClick={() => run(() => spawn(node.id, shell, { cwd: "", project_id: null, mount_id: null }, false, true))}>
+      &gt;_ {node.name} 主机终端
+    </Button>)}
   </>;
 
   const details = <Tabs.Root value={tab} onValueChange={setTab}>
@@ -221,6 +398,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     </Tabs.List>
     <Tabs.Content value="thread">
       {snapshot && <><h2>目标设备</h2><p>{snapshot.display_name} · {snapshot.os_arch}</p></>}
+      {terminal && <><h2>终端</h2><p>{terminal.title}</p><h2>工作区</h2><p>{terminal.cwd}</p></>}
       {thread && <>
         <h2>线程</h2><p>{thread.thread_id}</p>
         <h2>引擎</h2><p>{adapterKey(thread.adapter)}</p>
@@ -228,18 +406,81 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </>}
     </Tabs.Content>
     <Tabs.Content value="diff" className="review-inspector">
-      {thread && <Button onClick={showDiff}><FileDiff />展开审阅</Button>}
+      {(thread || terminal) && <Button onClick={showDiff}><FileDiff />展开审阅</Button>}
       {reviewingInInspector && <>{diff}{error}{feedback}</>}
     </Tabs.Content>
   </Tabs.Root>;
 
+  const sessions = openIds.map(key => {
+    const chat = threads.find(t => t.thread_id === key);
+    const pty = terminals.find(t => terminalKey(t) === key);
+    if (pty) {
+      const kind = pty.session_kind.kind === "plain_shell" ? "Shell" : "Terminal Worker";
+      return { id: key, label: ">_ " + kind + " · " + pty.title, status: pty.running ? "运行中" : "已退出", pty };
+    }
+    const lastEvent = gateway.events[key]?.at(-1);
+    const running = turnActive(lastEvent) ?? chat?.status === "running";
+    const failed = lastEvent ? lastEvent.event_kind === "turn_failed" : chat?.status === "failed";
+    return { id: key, label: "💬 Chat Worker · " + (chat ? title(chat) : key),
+      status: running ? "运行中" : failed ? "失败" : "空闲", chat };
+  }).filter(item => item.chat || item.pty);
+  const bottom = sessions.find(s => s.id === drawer)?.pty;
+
+  function terminalPane(t: PtySessionSummary) {
+    const key = terminalKey(t);
+    return prefs && <Suspense fallback={<p role="status">正在载入终端…</p>}>
+      <TerminalSession key={key} session={t} client={client} prefs={prefs} dark={dark} onError={gateway.setError}
+        onClose={() => close(key)} onRestart={() => run(() => spawn(t.origin_node_id, t.session_kind, t, false, key === drawer, key))}
+        onOpenFilePath={path => {
+          if (id !== key) activate(key);
+          const normalized = path.replaceAll("\\", "/");
+          const root = t.cwd.replaceAll("\\", "/") + "/";
+          const relativePath = normalized.startsWith(root) ? normalized.slice(root.length) : normalized.replace(/^\.\//, "");
+          setFile(previous => ({ path: relativePath, request: (previous?.request ?? 0) + 1 }));
+          setReviews(current => ({ ...current, [key]: { ...(current[key] ?? { annotations: [], summary: "" }), editing: undefined } }));
+          setInspector(true);
+          setTab("diff");
+        }} />
+    </Suspense>;
+  }
+
+  const chatPane = <>
+      {thread ? <div className="history" ref={scroll} onScroll={e => {
+        const view = e.currentTarget;
+        pinned.current = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
+      }}>
+        <Timeline key={id} events={events} onRollback={rollback} busy={busy || !!active} />
+      </div> : <div className="welcome">
+        <img src="/icon.svg" width="44" height="44" alt="" />
+        <h1>新建对话</h1>
+        {snapshot && <Badge>{snapshot.display_name}</Badge>}
+      </div>}
+      {snapshot && <Composer key={snapshot.node_id + "/" + id} snapshot={snapshot} nodes={nodes}
+        modelEvent={events.findLast(event => event.event_kind === "model_changed")}
+        adapter={thread?.adapter} text={message} onTextChange={setMessage} busy={busy} onNodeChange={node => run(async () => {
+          await gateway.loadNode(node);
+          activate("");
+          setMessages(current => ({ ...current, "": message }));
+        })} onSend={send} onCancel={active && last ? () => cancel({ thread_id: id, turn_id: last.turn_id }) : undefined} />}
+  </>;
+
   return <Workbench rail={rail} sidebar={sidebar} inspector={details} inspectorOpen={inspector}
     onInspectorChange={setInspector}
     topbar={<>
-      <h2 className="grow truncate">{page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1]}</h2>
+      <h2 className="grow truncate">{page === "studio" && terminal ? terminal.title
+        : page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1]}</h2>
+      <Button disabled={busy || !prefs || !snapshot} onClick={() => setLauncher(true)}><Plus />新建 Worker</Button>
+      <Button disabled={busy || !nodeId || !prefs} onClick={openShell} title="Ctrl + `">&gt;_ 打开终端</Button>
       <span className={"connection " + state}>{status[state]}</span>
     </>}>
-    {!reviewingInInspector && error}
+    <Dialog title="新建 Worker" open={launcher} onOpenChange={setLauncher}>
+      {launcher && snapshot && prefs && <WorkerLauncher key={snapshot.node_id} snapshot={snapshot} prefs={prefs}
+        initialCwd={snapshot.node_id === nodeId ? workspace ?? undefined : undefined}
+        directories={Array.from(directories.values())} nodes={nodes} busy={busy}
+        onNodeChange={node => run(() => gateway.loadNode(node))} onLaunch={launch} />}
+      {launcher && error}
+    </Dialog>
+    {!launcher && !reviewingInInspector && error}
     {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
       drafts={drafts} onDraft={(key, value) => setDrafts({ ...drafts, [key]: value })}
@@ -252,7 +493,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         });
         await gateway.refreshInbox();
       })} />}
-    {page === "settings" && snapshot && <Settings key={snapshot.node_id} snapshot={snapshot} providers={providers}
+    {page === "settings" && snapshot && prefs && <Settings key={snapshot.node_id} snapshot={snapshot} providers={providers}
+      prefs={prefs} nodes={nodes} onNodeChange={node => run(() => gateway.loadNode(node))}
+      onSavePrefs={prefs => run(async () => { gateway.setPrefs(await client.prefsUiSurfacePut({ prefs })); })}
       busy={busy} onRefresh={() => run(() => gateway.loadNode(snapshot.node_id))}
       onPatch={params => run(async () => {
         gateway.setSnapshot(await client.nodeSettingsPatch(params));
@@ -268,22 +511,30 @@ export function App({ socketFactory, onBackgroundPermission }: {
         gateway.setSnapshot({ ...snapshot, builtin_pi_providers: updated.providers });
       })} />}
     <div className="studio" hidden={page !== "studio"}>
-      {thread ? <div className="history" ref={scroll} onScroll={e => {
-        const view = e.currentTarget;
-        pinned.current = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
-      }}>
-        <Timeline key={id} events={events} onRollback={rollback} busy={busy || !!active} />
-      </div> : <div className="welcome">
-        <img src="/icon.svg" width="44" height="44" alt="" />
-        <h1>新建对话</h1>
-        {snapshot && <Badge>{snapshot.display_name}</Badge>}
-      </div>}
-      {snapshot && <Composer key={snapshot.node_id + "/" + id} snapshot={snapshot} nodes={nodes}
-        modelEvent={events.findLast(event => event.event_kind === "model_changed")}
-        adapter={thread?.adapter} text={message} onTextChange={setMessage} busy={busy} onNodeChange={node => run(async () => {
-          await gateway.loadNode(node);
-          openThread(undefined, true);
-        })} onSend={send} onCancel={active ? () => cancel({ thread_id: id, turn_id: last.turn_id }) : undefined} />}
+      {!!sessions.length && <SessionTabs tabs={sessions} selected={id} layout={layout}
+        onSelect={select} onClose={close} onLayout={setLayout} />}
+      <div className={"session-grid " + layout}>
+        {!id && <div className="studio session-pane">{chatPane}</div>}
+        {sessions.map(item => {
+          const selected = item.id === id;
+          const hidden = layout === "single" && !selected;
+          if (item.id === drawer || (item.chat && hidden)) return null;
+          return <section key={item.id} aria-label={item.label} className="studio session-pane" hidden={hidden}
+            onFocusCapture={() => { if (item.pty && !selected) select(item.id); }}>
+            {layout !== "single" && <Button className="pane-title" aria-pressed={selected}
+              onClick={() => select(item.id)}>{item.label}</Button>}
+            {item.pty ? terminalPane(item.pty) : selected ? chatPane :
+              <BackgroundChat client={client} id={item.id} events={gateway.events[item.id] ?? []}
+                onError={gateway.setError} onSelect={() => select(item.id)} />}
+          </section>;
+        })}
+      </div>
+      {bottom && <section className="terminal-drawer" aria-label="终端抽屉" data-collapsed={collapsed}>
+        <Button aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
+          &gt;_ {bottom.title} · {collapsed ? "展开终端" : "收起终端"}
+        </Button>
+        <div hidden={collapsed}>{terminalPane(bottom)}</div>
+      </section>}
     </div>
   </Workbench>;
 }

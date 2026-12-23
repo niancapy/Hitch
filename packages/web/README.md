@@ -10,6 +10,14 @@
 - 回滚成功后，时间线、标题和审阅目标统一按事件流投影。`rolled_back` 的 `payload.seq_before_turn` 给出保留边界，标记本身和后续新轮次继续按序追加。刷新页面从 `after_seq: 0` 重放同一规则。
 - Rust 方法表和通知类型生成 `thread.list({ project_id? })`、`inbox.resolve_permission` 的可选 `reason`、`event.thread_event({ event })` 和 `event.inbox_updated({ pending })`。
 
+## 双模工作台
+
+- 「新建 Worker」按单次选择、目标设备 Agent 的 `opens_as`、全局默认顺序显示打开方式。启用记忆时，启动成功后按设备与工程保存手选值，无工程时按工作目录保存。Chat 通过 `thread.create` 的 `workspace_path` 指定已有目录。Terminal 通过 `pty.spawn` 传入 `cwd` 和 `create_new_worktree`，隔离工作树由目标设备创建。
+- 全局偏好读写走 `prefs.ui_surface_get` 和 `prefs.ui_surface_put`。设备设置沿用修订号，跟随全局发送 `opens_as: "follow_default"`。清空 TUI 命令发送 `tui_command: null`，附加参数每行一个，清空发送空数组。
+- 单视图、左右和上下分屏共享会话标签。Ctrl + 反引号打开或收起 Shell 抽屉。关闭终端视图发送 `pty.detach`，可从设备的 `pty.list` 重新打开。新画布从偏移 0 读取，保留的画布重连时从实际收到的最后字节续传。网关返回空 `snapshot_base64` 时，历史内容由后续二进制帧发送。
+- 浏览器只在打开终端时加载 `@hitch/ui-terminal`。窄屏默认保持远端行列数，点「适配本机宽度」才以 `take_control: true` 请求调整。退出横幅可重新启动或关闭。
+- 终端检查器每两秒读取 `workspace.diff`。同设备同目录复用已有线程，独立终端的 `thread_id` 和 `turn_id` 均取 `pty_id`，由网关查找 PTY 的工作目录。变更批注按文件、版本和行号拼成单行，经 `ptyWriteInput` 粘贴到运行中的 TUI，用户确认后自行提交。普通 Shell 只提供审阅。
+
 ## Diff 与桌面
 
 - 选中对话后从「变更」打开整页审阅，也可在检查器的 Diff 标签页直接批注或展开。进入页面、切换轮次或点击「刷新变更」时，`workspace.diff` 使用已订阅的 `thread_id` 和最近一轮 `turn_id`。切换视图后丢弃旧读取响应。

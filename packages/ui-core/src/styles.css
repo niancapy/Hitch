@@ -114,6 +114,41 @@ main, .studio { flex: 1; min-width: 0; min-height: 0; }
 .card { gap: 9px; }
 .fields { margin-top: 8px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 10px; align-items: end; }
 .fields .btn { border: 1px solid var(--line); }
+.fields label select, .launcher select { width: 100%; margin-top: 4px; color: var(--text); }
+.agent-options { align-items: start; }
+.agent-options fieldset { min-width: 0; gap: 6px; }
+.agent-options legend { font-weight: 600; margin-bottom: 6px; }
+.surface-choice {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 24px;
+  background: var(--bar);
+}
+.surface-choice .btn { flex: 1; border-radius: 20px; }
+.session-tabs { flex-shrink: 0; min-width: 0; padding: 3px 6px; border-bottom: 1px solid var(--line); gap: 2px; }
+.session-tabs nav { overflow-x: auto; gap: 4px; }
+.session-tab { gap: 0; border-right: 1px solid var(--line); }
+.session-tab .truncate { max-width: 31ch; }
+.session-tab .badge { padding: 1px 4px; font-size: 11px; }
+.session-tab .btn:last-child { padding-inline: 5px; }
+.session-tab .btn svg { width: 13px; }
+.session-grid {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  grid-auto-rows: minmax(0, 1fr);
+  grid-auto-columns: minmax(0, 1fr);
+  background: var(--line);
+  gap: 1px;
+  overflow: auto;
+}
+.session-grid.right { grid-auto-flow: column; grid-auto-columns: minmax(270px, 1fr); }
+.session-grid.down { grid-auto-rows: minmax(260px, 1fr); }
+.session-pane { background: var(--canvas); overflow: auto; }
+.session-pane .pane-title { justify-content: start; overflow: hidden; flex-shrink: 0; border-radius: 0; }
+.terminal-drawer { flex-shrink: 0; border-top: 1px solid var(--line); background: var(--bar); }
+.terminal-drawer > div { height: min(33dvh, 360px); }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); background: var(--sidebar); padding: 10px; }
 .history { flex: 1; }
 .turn { padding-bottom: 20px; border-bottom: 1px solid var(--line); margin-bottom: 16px; overflow-wrap: anywhere; }
@@ -145,6 +180,11 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono)
 .sheet.right { right: 0; }
 .modal { top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(92vw, 400px); max-height: 95dvh; }
 @media (max-width: 650px) {
+  .topbar { gap: 2px; padding-inline: 4px; }
+  .topbar .connection { font-size: 0; }
+  .topbar .connection::before { margin: 4px; }
+  .session-grid.right { scroll-snap-type: x mandatory; }
+  .session-grid.right .session-pane { scroll-snap-align: start; }
   .workbench { flex-direction: column-reverse; padding-top: env(safe-area-inset-top); }
   .rail {
     flex-direction: row;
