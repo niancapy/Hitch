@@ -217,6 +217,33 @@ it("notifies the background host only once per new permission across both push c
   expect(notify.mock.calls).toEqual([[next]]);
 });
 
+it("skips browser notifications and sends one native notification per new background approval", async () => {
+  const invoke = vi.fn().mockResolvedValue(undefined);
+  const errors = vi.spyOn(console, "error");
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  try {
+    const { push } = await mount();
+    await act(async () => push("event.permission_requested", { ...request, request_id: "browser" }));
+    expect(screen.getByRole("button", { name: "审批" }).textContent).toBe("2");
+    expect(errors).not.toHaveBeenCalled();
+
+    vi.stubGlobal("__TAURI__", { core: { invoke } });
+    focus.mockReturnValue(true);
+    push("event.permission_requested", { ...request, request_id: "foreground" });
+    expect(invoke).not.toHaveBeenCalled();
+    focus.mockReturnValue(false);
+    const next = { ...request, request_id: "next" };
+    push("event.inbox_updated", { pending: [request, next] });
+    push("event.permission_requested", next);
+    expect(invoke.mock.calls).toEqual([
+      ["notify_inbox", { title: "Hitch · 待审批", body: "Read 请求权限，请在 Inbox 中处理。" }],
+    ]);
+  } finally {
+    focus.mockRestore();
+    errors.mockRestore();
+  }
+});
+
 it("exposes a small Tauri notification event only in the background", async () => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   const host = vi.fn();

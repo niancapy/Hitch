@@ -5,6 +5,8 @@
 
 [M1 内核与引擎接入](m1-kernel-acp.md) 记录协议、存储、六类引擎与 CLI 的实现边界和验收入口。
 
+[M2 网关、工作区与客户端](m2-gateway-workspace-surfaces.md) 记录事件续订、Git 快照、Diff 批注和桌面通知的实现边界与验收入口。
+
 | 子系统与入口 | 职责 | 约束 |
 | --- | --- | --- |
 | [hitchd-protocol](../../../crates/hitchd-protocol/src/lib.rs) | 领域模型、JSON-RPC 方法、TS 导出 | [导出验证](../../rules/test-standards.md) |

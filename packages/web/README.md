@@ -15,4 +15,4 @@
 - 点击行、按住 Shift 点击或拖选。删除行按旧路径与旧行号定位，新增行按新路径与新行号定位，纯上下文默认取新侧。起止行必须属于同一侧。批注随输入更新，`App` 按线程在内存中保存批注、正在编辑的条目及总评。重新加载浏览器会结束这次编辑。
 - `workspace.submit_review_batch` 发送生成类型 `ReviewBatchSubmission`。当前网关从 HEAD 比较工作区，读取结果仅含 `DiffFile[]`，提交时 `git_tree_oid` 暂用符号引用 `HEAD`，无法标识不可变快照。总评随首条 `body_md` 末尾的独立段落发送。失败保留原稿，成功清空对应线程并可点击「查看对话」跟进同一订阅的新轮次。
 - 桌面可复用 `@hitch/ui-core` 的 Workbench、Timeline、Inbox、Composer、Settings 和 AnnotateDiffView，引入 `@hitch/ui-core/styles.css`，在 Tailwind 构建中扫描共享组件源码。WebView 可通过 `HitchRpcClient` 的 `socketFactory` 适配传输。
-- 后台权限推送按 `request_id` 去重。宿主可传入 `<App onBackgroundPermission={callback} />` 接收 `PermissionRequest`。默认在带有 `__TAURI_INTERNALS__` 的窗口派发 `hitch:background-permission`，事件 `detail` 只包含 `request_id`、`thread_id`、`tool_name`。
+- 后台权限推送按 `request_id` 去重。默认在 Tauri 窗口派发 `hitch:background-permission`，事件 `detail` 只包含 `request_id`、`thread_id`、`tool_name`。检测到 `__TAURI__.core.invoke` 时，通过 `@hitch/desktop` 的 `notifyInbox` 发送工具名和审批提示。浏览器和 PWA 只更新 Inbox。宿主可传入 `<App onBackgroundPermission={callback} />` 接管通知并接收 `PermissionRequest`。

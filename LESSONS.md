@@ -12,6 +12,18 @@
 
 ## 活跃条目
 
+### 用入口文件判断 Web 产物是否可嵌入
+
+- **证据**：`4230cd0`、`df1d344`。空的 `dist` 目录缺少首页，恢复旧产物又可能保留原时间戳。只看目录存在或只监听产物内部文件会漏掉占位页与真实首页的切换。
+- **做法**：`build.rs` 检查 `dist/index.html`。缺失时监听 Web 父目录和占位资源，存在时监听产物目录与首页。移出再原样放回 `dist`，两次运行 `cargo test -p hitchd-bin --test gateway embedded_html_health_spa_and_traversal` 核对响应内容。
+- **计数**：Seen 1× (2026-12-23) | 状态：active
+
+### 区分回环端口拒绝连接与已占用但健康检查失败
+
+- **证据**：`2f1122e` 的 `reuse_only_healthy_http_200_without_redirects` 和 `hidden_daemon_starts_with_listen_args_and_job_reaps_both_processes`。Windows 回环连接被拒时可能重试约两秒，超时、重定向或错误响应也可能来自已占用端口。
+- **做法**：探测禁用代理与重定向，给连接重试留足时间。仅在连接失败且未超时时用 `ManagedChild` 拉起服务。等待 HTTP 200 且 JSON 的 `status` 为 `ok`，退出时验证自启动的父子进程一起回收。
+- **计数**：Seen 1× (2026-12-23) | 状态：active
+
 ### 按工具实际解析的路径授权
 
 - **证据**：`adfddd7`、`89c6657`。目录链接和 Pi 解码的 `file://` URL 都可能让看似位于工作树内的路径指向树外。

@@ -252,6 +252,9 @@ importers:
 
   packages/web:
     dependencies:
+      '@hitch/desktop':
+        specifier: workspace:*
+        version: link:../desktop
       '@hitch/protocol':
         specifier: workspace:*
         version: link:../protocol

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
 import {
   HitchRpcClient, type BuiltinPiProvidersSnapshot, type ClientOptions, type ConnectionState,
   type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
@@ -13,10 +14,15 @@ function socketUrl() {
 }
 
 function notifyDesktop({ request_id, thread_id, tool_name }: PermissionRequest) {
-  if ("__TAURI_INTERNALS__" in window) {
+  const desktop = isTauriDesktop();
+  if (desktop || "__TAURI_INTERNALS__" in window) {
     window.dispatchEvent(new CustomEvent("hitch:background-permission", {
       detail: { request_id, thread_id, tool_name },
     }));
+  }
+  if (desktop) {
+    void notifyInbox("Hitch · 待审批", `${tool_name} 请求权限，请在 Inbox 中处理。`)
+      .catch(error => console.error("Hitch 桌面通知失败", error));
   }
 }
 
