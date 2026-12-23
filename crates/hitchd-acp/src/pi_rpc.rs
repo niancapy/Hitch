@@ -73,7 +73,7 @@ pub struct PiRpcTransport {
     commands: mpsc::Sender<Command>,
     driver: JoinHandle<io::Result<()>>,
     // Drop after ManagedChild, including on cancellation.
-    mirror: Option<tempfile::TempDir>,
+    mirror: Option<crate::system_pi::Mirror>,
     _lease: ActiveSessionLease,
 }
 
@@ -170,10 +170,10 @@ impl PiRpcTransport {
             let session = crate::system_pi::mirror(home, &mut spec)?;
             spec = spec
                 .arg("--no-session")
-                .env("PI_CODING_AGENT_DIR", session.path())
+                .env("PI_CODING_AGENT_DIR", session.dir.path())
                 .env(
                     "PI_CODING_AGENT_SESSION_DIR",
-                    session.path().join("sessions"),
+                    session.dir.path().join("sessions"),
                 );
             mirror = Some(session);
         }
@@ -303,7 +303,7 @@ impl PiRpcTransport {
         let (broker, process) = tokio::join!(self.broker.shutdown(), self.child.terminate());
         process?;
         if let Some(mirror) = self.mirror.take() {
-            mirror.close()?;
+            mirror.dir.close()?;
         }
         broker?;
         match (&mut self.driver).await {

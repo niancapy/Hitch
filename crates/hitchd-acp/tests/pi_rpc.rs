@@ -465,6 +465,43 @@ fn snapshot(dir: &Path, entries: &mut BTreeMap<std::path::PathBuf, (SystemTime, 
 }
 
 #[tokio::test]
+async fn system_pi_reclaims_abandoned_mirrors_and_preserves_live_leases() {
+    use fs4::fs_std::FileExt;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let registry = registry(root, true);
+    let base = root.join(".hitch/runtimes/pi/system-mirror");
+    let orphan = base.join("session-crashed");
+    let legacy = base.join("session-legacy");
+    let active = base.join("session-active");
+    for path in [&orphan, &legacy, &active] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("auth.json"), "{}").unwrap();
+    }
+    fs::File::create(orphan.join(".lease.lock")).unwrap();
+    let lease = fs::File::create(active.join(".lease.lock")).unwrap();
+    assert!(FileExt::try_lock_exclusive(&lease).unwrap());
+
+    let (system, _) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
+    let info = prompt(&system, "info").await;
+    let mirror = Path::new(info["agentDir"].as_str().unwrap());
+    let (other, _) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
+    let other_info = prompt(&other, "info").await;
+    let other_mirror = Path::new(other_info["agentDir"].as_str().unwrap());
+    assert_ne!(mirror, other_mirror);
+    other.shutdown().await.unwrap();
+    assert!(!other_mirror.exists());
+    assert!(mirror.join("auth.json").is_file());
+    system.shutdown().await.unwrap();
+    assert!(!orphan.exists());
+    assert!(!legacy.exists());
+    assert!(!mirror.exists());
+    assert_eq!(fs::read(active.join("auth.json")).unwrap(), b"{}");
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn system_skills_are_untouched_and_builtin_has_its_own_agent_dir() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -517,6 +554,23 @@ async fn system_skills_are_untouched_and_builtin_has_its_own_agent_dir() {
     fs::write(skill.join("SKILL.md"), "demo-skill").unwrap();
     fs::create_dir(agent.join("extensions")).unwrap();
     fs::write(agent.join("extensions/demo.ts"), "export default 1").unwrap();
+    fs::create_dir(agent.join("cache")).unwrap();
+    fs::write(agent.join("cache/unrelated"), "cached").unwrap();
+    fs::write(
+        agent.join("settings.json"),
+        r#"{"packages":["git:github.com/example/demo","npm:demo"]}"#,
+    )
+    .unwrap();
+    for package in ["git/github.com/example/demo", "npm/node_modules/demo"] {
+        let path = agent.join(package);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("package.json"),
+            r#"{"name":"demo","pi":{"extensions":["./index.ts"]}}"#,
+        )
+        .unwrap();
+        fs::write(path.join("index.ts"), "export default function demo() {}").unwrap();
+    }
     fs::write(agent.join("models.json"), r#"{"providers":{}}"#).unwrap();
     fs::write(
         agent.join("legacy.jsonl"),
@@ -557,9 +611,16 @@ async fn system_skills_are_untouched_and_builtin_has_its_own_agent_dir() {
     assert_eq!(before, during);
     let mirror = Path::new(info["agentDir"].as_str().unwrap());
     assert_eq!(mirror.parent().unwrap(), runtimes.join("pi/system-mirror"));
+    assert!(!mirror.join("cache").exists());
+    assert!(!mirror.join("legacy.jsonl").exists());
     assert_eq!(fs::read(mirror.join("auth.json")).unwrap(), b"{}");
     for name in [
         "extensions/demo.ts",
+        "settings.json",
+        "git/github.com/example/demo/package.json",
+        "git/github.com/example/demo/index.ts",
+        "npm/node_modules/demo/package.json",
+        "npm/node_modules/demo/index.ts",
         "models.json",
         "skills/demo-skill/SKILL.md",
     ] {

@@ -11,7 +11,6 @@ pub use redaction::SecretRedactor;
 use fs4::fs_std::FileExt;
 use hitchd_protocol::AdapterKind;
 use rusqlite::{Connection, TransactionBehavior, params};
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -52,7 +51,6 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 pub struct Storage {
     connection: Mutex<Connection>,
     redactor: SecretRedactor,
-    loaded_workspaces: Mutex<HashMap<PathBuf, redaction::EnvFingerprint>>,
     // Fields drop in order. Keep the OS lock until SQLite has closed.
     _lock: File,
 }
@@ -107,7 +105,6 @@ impl Storage {
         Ok(Self {
             connection: Mutex::new(db),
             redactor,
-            loaded_workspaces: Mutex::default(),
             _lock: lock,
         })
     }

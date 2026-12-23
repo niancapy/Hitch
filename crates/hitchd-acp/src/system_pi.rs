@@ -1,5 +1,6 @@
 //! Pi runs migrations and takes auth locks even for --no-session.
 use crate::{config::HitchHomePaths, process_cage::ManagedCommandSpec};
+use fs4::fs_std::FileExt;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -65,7 +66,62 @@ fn copy_asset(source: &Path, destination: &Path, parents: &mut Vec<PathBuf>) -> 
     Ok(())
 }
 
-pub(crate) fn mirror(home: &HitchHomePaths, spec: &mut ManagedCommandSpec) -> io::Result<TempDir> {
+pub(crate) struct Mirror {
+    pub(crate) dir: TempDir,
+    _lease: fs::File,
+}
+
+fn create_mirror(base: &Path) -> io::Result<Mirror> {
+    fs::create_dir_all(base)?;
+    // Serialize sweeps with mkdir + lease acquisition, never with asset copying.
+    let startup = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(base.with_extension("lock"))?;
+    FileExt::lock_exclusive(&startup)?;
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with("session-")
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let path = entry.path();
+        let lease = match fs::File::options()
+            .write(true)
+            .open(path.join(".lease.lock"))
+        {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(file) = &lease {
+            if !FileExt::try_lock_exclusive(file)? {
+                continue;
+            }
+        }
+        // A concurrent shutdown may already have removed this directory.
+        match fs::remove_dir_all(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.prefix("session-").tempdir_in(base)?;
+    let lease = fs::File::create_new(dir.path().join(".lease.lock"))?;
+    if !FileExt::try_lock_exclusive(&lease)? {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(Mirror { dir, _lease: lease })
+}
+
+pub(crate) fn mirror(home: &HitchHomePaths, spec: &mut ManagedCommandSpec) -> io::Result<Mirror> {
     let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let source = if let Some((_, dir)) = spec
         .env
@@ -88,19 +144,14 @@ pub(crate) fn mirror(home: &HitchHomePaths, spec: &mut ManagedCommandSpec) -> io
         }
     };
     let base = std::path::absolute(home.root.join("runtimes/pi/system-mirror"))?;
-    fs::create_dir_all(&base)?;
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let mirror = builder.prefix("session-").tempdir_in(base)?;
-    let dir = mirror.path();
+    let mirror = create_mirror(&base)?;
+    let dir = mirror.dir.path();
     let mut parents = vec![dir.canonicalize()?];
     for name in [
         "skills",
         "extensions",
+        "git",
+        "npm",
         "prompts",
         "themes",
         "models.json",

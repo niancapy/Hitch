@@ -123,8 +123,7 @@ impl AdapterQuirkHandler {
             "end_turn"
                 if self.config.adapter == AdapterKind::Antigravity
                     && tool_call_count == 0
-                    && QUOTA.is_match(text)
-                    && !EXPLANATION.is_match(text) =>
+                    && is_quota_error(text) =>
             {
                 AcpStopReason::QuotaExhausted {
                     reset_at_ms: reset_at(text, SystemTime::now()),
@@ -213,7 +212,9 @@ static QUOTA: LazyLock<Regex> = LazyLock::new(|| {
         r"配额已用尽|请求过于频繁|已触发限流)(?:$|[.,:!。！：，\n]| for | on | in )|",
         r"^\s*(?:(?:(?:api )?error[: ]+)?(?:http )?429[: ]+too many requests|",
         r"(?:api )?error[: ]+(?:http )?429)",
-        r"(?:[.!,:\s]+(?:please )?(?:retry|try again|rate limit|quota|reset)\b[^\n]*)?[.!]?\s*$"
+        r"(?:[.!,:\s]+(?:please )?(?:(?:retry|try again)(?: (?:later|now)\b| (?:after|in) \d|[.!]?\s*$)|",
+        r"retry-after:\s*\d|(?:rate limit|quota) (?:exceeded|exhausted|reached)\b|",
+        r"resets? (?:in|at) \d)[^\n]*)?[.!]?\s*$"
     ))
     .unwrap()
 });
@@ -226,6 +227,18 @@ static EXPLANATION: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+
+fn is_quota_error(text: &str) -> bool {
+    static DOC_FOOTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\s+see (?:the )?documentation(?: for (?:more )?details)?",
+            r"[.:]?(?:\s+https?://\S+)?\s*$"
+        ))
+        .unwrap()
+    });
+    let message = DOC_FOOTER.replace(text, "");
+    QUOTA.is_match(&message) && !EXPLANATION.is_match(&message)
+}
 
 fn reset_at(text: &str, now: SystemTime) -> Option<i64> {
     static ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| {
@@ -310,9 +323,8 @@ mod tests {
         assert_eq!(outcome(&CancelTurn, &options).unwrap(), cancelled);
     }
 
-    #[test]
-    fn quota_requires_a_service_error_not_an_explanation() {
-        let quirks = AdapterQuirkHandler::new(AcpSessionConfig {
+    fn antigravity() -> AdapterQuirkHandler {
+        AdapterQuirkHandler::new(AcpSessionConfig {
             adapter: AdapterKind::Antigravity,
             workspace_root: ".".into(),
             permission_mode: PermissionMode::Ask,
@@ -322,10 +334,38 @@ mod tests {
             extra_args: vec![],
             os_sandbox: crate::process_cage::OsSandboxPolicy::Disabled,
             mcp_servers: vec![],
-        });
+        })
+    }
+
+    #[test]
+    fn retry_instructions_retain_reset_time_with_documentation_footer() {
+        let quirks = antigravity();
+        for text in [
+            "HTTP 429 Too Many Requests. Please retry after 30 seconds.",
+            "HTTP 429 Too Many Requests. Please retry after 30 seconds. See documentation for details.",
+            "HTTP 429 Too Many Requests. Try again in 30s.\nSee documentation: https://example.org/limits",
+        ] {
+            assert!(
+                matches!(
+                    quirks.stop_reason("end_turn", 0, text),
+                    AcpStopReason::QuotaExhausted {
+                        reset_at_ms: Some(_),
+                        ..
+                    }
+                ),
+                "{text}"
+            );
+            assert_eq!(reset_at(text, UNIX_EPOCH), Some(30_000));
+        }
+    }
+
+    #[test]
+    fn quota_requires_a_service_error_not_an_explanation() {
+        let quirks = antigravity();
         for text in [
             "HTTP 429",
             "HTTP 429 Too Many Requests: how to implement backoff",
+            "HTTP 429 Too Many Requests: Retry-After header syntax",
             "HTTP 429 Too Many Requests: a history of this status code",
             "Error 429 means the server is busy.",
             "Error 429: example response",
@@ -346,6 +386,8 @@ mod tests {
         for text in [
             "Quota exceeded. Try again in 2 minutes.",
             "Rate limit exceeded",
+            "HTTP 429 Too Many Requests: quota exceeded. See documentation for details.",
+            "HTTP 429 Too Many Requests: rate limit exceeded.",
             "Error 429: retry later",
             "HTTP 429 Too Many Requests",
             "HTTP 429 Too Many Requests. Please retry after 30 seconds.",

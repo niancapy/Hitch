@@ -272,6 +272,7 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "fs4",
  "futures",
  "hitchd-protocol",
  "http-body-util",

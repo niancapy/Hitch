@@ -297,6 +297,87 @@ fn workspace_secrets_refresh_on_creation_and_rotation() {
 }
 
 #[test]
+fn rotation_with_identical_length_and_mtime_masks_both_tokens_in_sqlite() {
+    let dir = tempdir().unwrap();
+    let env = dir.path().join(".env");
+    fs::write(&env, "TOKEN=first-token").unwrap();
+    let modified = env.metadata().unwrap().modified().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let mut summary = thread("rotation");
+    summary.workspace_path = Some(dir.path().to_str().unwrap().into());
+    storage.create_thread(&summary).unwrap();
+    fs::write(&env, "TOKEN=other-token").unwrap();
+    File::options()
+        .write(true)
+        .open(&env)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(env.metadata().unwrap().modified().unwrap(), modified);
+    storage
+        .append_thread_event(
+            &summary.thread_id,
+            &TurnId("turn".into()),
+            None,
+            ThreadEventKind::ToolResult,
+            &json!(["first-token", "other-token"]),
+            1,
+        )
+        .unwrap();
+    let raw: String = storage
+        .db()
+        .unwrap()
+        .query_row("SELECT payload_json FROM thread_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(raw, r#"["[REDACTED]","[REDACTED]"]"#);
+}
+
+#[test]
+fn pin_segments_mask_secrets_without_rejecting_counter_ids() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".env"),
+        "PING_INTERVAL=1\nAPI_PIN=246810\nSPIN_LOCK=spin\nMAPPING=maps\nMONKEY=apes\nBYPASS=path\nAUTH_ENABLED=0\nPIN=123\nUSER-PIN=4567\nPASSWORD=word",
+    ).unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let mut summary = thread("counter");
+    summary.workspace_path = Some(dir.path().to_str().unwrap().into());
+    storage.create_thread(&summary).unwrap();
+    storage
+        .append_thread_event(
+            &summary.thread_id,
+            &TurnId("turn-1".into()),
+            None,
+            ThreadEventKind::ToolResult,
+            &json!([
+                "PING_INTERVAL=1",
+                246810,
+                "246810",
+                "spin maps apes path",
+                0,
+                123,
+                4567,
+                "word"
+            ]),
+            1,
+        )
+        .unwrap();
+    let raw: String = storage
+        .db()
+        .unwrap()
+        .query_row("SELECT payload_json FROM thread_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        raw,
+        r#"["PING_INTERVAL=1","[REDACTED]","[REDACTED]","spin maps apes path",0,123,"[REDACTED]","[REDACTED]"]"#
+    );
+}
+
+#[test]
 fn sensitive_short_pins_are_masked_in_sqlite() {
     let dir = tempdir().unwrap();
     fs::write(

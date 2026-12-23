@@ -8,6 +8,7 @@ rust-version.workspace = true
 hitchd-protocol.workspace = true
 arc-swap = "1"
 async-trait = "0.1"
+fs4.workspace = true
 futures = "0.3"
 http-body-util = "0.1"
 humantime = "2"

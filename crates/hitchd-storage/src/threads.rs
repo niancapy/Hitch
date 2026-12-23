@@ -55,21 +55,11 @@ fn checkpoint_row(row: &Row<'_>) -> rusqlite::Result<TurnCheckpoint> {
 }
 
 impl Storage {
-    // A workspace may be provisioned after its thread. Cache only successful scans.
+    // Workspaces can appear later, and rotations can preserve size and mtime.
     fn load_workspace_secrets(&self, workspace: Option<&str>) -> Result<()> {
         if let Some(root) = workspace.map(Path::new) {
-            let mut loaded = self
-                .loaded_workspaces
-                .lock()
-                .map_err(|_| StorageError::Poisoned)?;
-            if !root.try_exists()? {
-                loaded.remove(root);
-                return Ok(());
-            }
-            let files = crate::redaction::workspace_env_files(root)?;
-            if loaded.get(root) != Some(&files) {
-                self.redactor.load_env_files(&files)?;
-                loaded.insert(root.to_owned(), files);
+            if root.try_exists()? {
+                self.redactor.load_workspace_env_files(root)?;
             }
         }
         Ok(())
