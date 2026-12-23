@@ -3,6 +3,7 @@ use super::{
     inbox::GatewayPermissionHandler,
     now_ms,
     rpc::{RpcResult, error, internal, invalid},
+    workspace::{self, Prompt},
 };
 use async_trait::async_trait;
 use hitchd_acp::{
@@ -57,6 +58,15 @@ pub(super) struct Session {
     handler: Arc<GatewayPermissionHandler>,
     endpoint: Arc<AsyncMutex<Endpoint>>,
     active: Mutex<Option<Active>>,
+}
+
+impl Session {
+    fn try_lock(&self) -> RpcResult<OwnedMutexGuard<Endpoint>> {
+        self.endpoint
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| error(409, "Thread busy"))
+    }
 }
 
 fn disabled(_: impl std::fmt::Debug) -> JsonRpcError {
@@ -126,23 +136,14 @@ impl GatewayState {
         session: &Session,
         thread: &ThreadSummary,
     ) -> RpcResult<OwnedMutexGuard<Endpoint>> {
-        let mut endpoint = session
-            .endpoint
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| error(409, "Thread busy"))?;
+        let mut endpoint = session.try_lock()?;
         if endpoint.is_none() {
             let slot = self
                 .registry
                 .ensure_enabled(&thread.adapter)
                 .map_err(disabled)?
                 .config;
-            let root = PathBuf::from(
-                thread
-                    .workspace_path
-                    .as_ref()
-                    .ok_or_else(|| error(409, "Workspace missing"))?,
-            );
+            let root = workspace::root(thread)?.to_owned();
             std::fs::create_dir_all(&root).map_err(internal)?;
             let os_sandbox = if self.registry.config().budget_and_safety.enable_os_sandbox {
                 OsSandboxPolicy::LinuxBubblewrap {
@@ -184,23 +185,31 @@ impl GatewayState {
         Ok(endpoint)
     }
 
-    pub(super) async fn prompt(&self, params: ThreadMessageParams) -> RpcResult<TurnId> {
-        let thread = self.thread(&params.thread_id)?;
+    pub(super) fn lock_workspace(
+        &self,
+        thread: &ThreadSummary,
+    ) -> RpcResult<OwnedMutexGuard<Endpoint>> {
+        self.session(thread, PermissionMode::ReadOnly).try_lock()
+    }
+
+    pub(super) async fn prompt(&self, thread_id: ThreadId, prompt: Prompt) -> RpcResult<TurnId> {
+        let thread = self.thread(&thread_id)?;
         // M1 ThreadSummary does not persist permission_mode. Reopened sessions start read-only.
         let session = self.session(&thread, PermissionMode::ReadOnly);
-        let mut endpoint = self.endpoint(&session, &thread).await?;
+        let endpoint = self.endpoint(&session, &thread).await?;
         let id = TurnId(Uuid::new_v4().to_string());
         let hub = self.hub.clone();
-        let thread_id = thread.thread_id;
+        let (mut endpoint, id, text) = tokio::task::spawn_blocking(move || {
+            let text = prompt.prepare(&hub.storage, &thread, &id)?;
+            Ok::<_, JsonRpcError>((endpoint, id, text))
+        })
+        .await
+        .map_err(internal)??;
+        let hub = self.hub.clone();
         hub.append(&thread_id, &id, Kind::TurnStarted, &json!({}))
             .map_err(internal)?;
-        hub.append(
-            &thread_id,
-            &id,
-            Kind::UserMessage,
-            &json!({"text":params.text}),
-        )
-        .map_err(internal)?;
+        hub.append(&thread_id, &id, Kind::UserMessage, &json!({"text":text}))
+            .map_err(internal)?;
         hub.storage
             .update_thread_status(&thread_id, ThreadStatus::Running, now_ms())
             .map_err(internal)?;
@@ -214,7 +223,7 @@ impl GatewayState {
         let turn = id.clone();
         tokio::spawn(async move {
             let engine = endpoint.as_mut().unwrap();
-            let mut result = drive(&mut **engine, &params.text, &hub, &thread_id, &turn, rx).await;
+            let mut result = drive(&mut **engine, &text, &hub, &thread_id, &turn, rx).await;
             *session.handler.turn.lock().unwrap() = None;
             let active = session.active.lock().unwrap().take();
             // AcpEndpoint::prompt borrows the engine exclusively. Apply accepted steering

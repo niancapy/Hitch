@@ -2,4 +2,4 @@
 import type { NodeId } from "./NodeId";
 import type { PermissionDecision } from "./PermissionDecision";
 
-export type ResolvePermissionParams = { target_node_id: NodeId, request_id: string, decision: PermissionDecision, };
+export type InboxResolvePermissionParams = { target_node_id: NodeId, request_id: string, decision: PermissionDecision, reason?: string, };

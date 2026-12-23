@@ -15,6 +15,7 @@ futures = "0.3"
 hitchd-acp.workspace = true
 hitchd-protocol.workspace = true
 hitchd-storage.workspace = true
+hitchd-workspace = { path = "../hitchd-workspace" }
 humantime = "2"
 mime_guess = "2"
 rust-embed = { version = "8", features = ["debug-embed"] }
@@ -25,4 +26,5 @@ tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+git2.workspace = true
 tokio-tungstenite = "0.29"

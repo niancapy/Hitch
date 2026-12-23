@@ -2,6 +2,32 @@ use hitchd_protocol::*;
 use serde_json::{from_value, json, to_value};
 
 #[test]
+fn gateway_extensions_round_trip_with_optional_fields_and_safe_sequences() {
+    for wire in [
+        json!({"method":"thread.list","params":{}}),
+        json!({"method":"thread.list","params":{"project_id":"p"}}),
+        json!({"method":"inbox.resolve_permission","params":{
+            "target_node_id":"n","request_id":"r","decision":"cancel_turn"}}),
+        json!({"method":"inbox.resolve_permission","params":{
+            "target_node_id":"n","request_id":"r","decision":"reject_once","reason":"retry"}}),
+    ] {
+        let call = from_value::<RpcCall>(wire.clone()).unwrap();
+        assert_eq!(to_value(call).unwrap(), wire);
+    }
+    let mut thread = json!({"jsonrpc":"2.0","method":"event.thread_event","params":{"event":{
+        "thread_id":"t","seq":1,"turn_id":"u","item_id":null,"event_kind":"turn_started",
+        "payload":null,"created_at_ms":1
+    }}});
+    let inbox = json!({"jsonrpc":"2.0","method":"event.inbox_updated","params":{"pending":[]}});
+    for wire in [&thread, &inbox] {
+        let event = from_value::<JsonRpcNotification>(wire.clone()).unwrap();
+        assert_eq!(&to_value(event).unwrap(), wire);
+    }
+    thread["params"]["event"]["seq"] = json!(9_007_199_254_740_992_u64);
+    assert!(from_value::<JsonRpcNotification>(thread).is_err());
+}
+
+#[test]
 fn thread_integers_round_trip_at_both_safe_limits() {
     for created_at_ms in [-9_007_199_254_740_991_i64, 9_007_199_254_740_991] {
         let wire = json!({

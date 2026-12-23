@@ -4,15 +4,6 @@ import type {
 import type { RpcClient, RpcMethods } from "./index";
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "disconnected";
-type GatewayNotification = JsonRpcNotification | {
-  jsonrpc: "2.0";
-  method: "event.thread_event";
-  params: { event: ThreadEvent };
-} | {
-  jsonrpc: "2.0";
-  method: "event.inbox_updated";
-  params: { pending: PermissionRequest[] };
-};
 
 export interface ClientOptions {
   socketFactory?: (url: string) => Pick<WebSocket, "onopen" | "onmessage" | "onclose" | "close" | "send">;
@@ -106,7 +97,7 @@ export class HitchRpcClient implements RpcClient {
     this.setState("disconnected");
   }
 
-  private receive(frame: JsonRpcResponse | GatewayNotification) {
+  private receive(frame: JsonRpcResponse | JsonRpcNotification) {
     if (frame.jsonrpc !== "2.0") throw new Error("Invalid JSON-RPC version");
     if ("method" in frame) {
       switch (frame.method) {

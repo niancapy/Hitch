@@ -1,11 +1,11 @@
 use super::{
     GatewayState,
-    rpc::{self, Call, RpcResult},
+    rpc::{self, RpcResult},
 };
 use axum::extract::ws::{Message, WebSocket};
 use futures::{SinkExt, StreamExt};
 use hitchd_protocol::*;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::{broadcast, mpsc},
@@ -13,6 +13,15 @@ use tokio::{
 };
 
 const BULK_THRESHOLD: usize = 128 * 1024;
+
+fn notification(event: RpcEvent) -> Result<Message, ()> {
+    serde_json::to_string(&JsonRpcNotification {
+        jsonrpc: JsonRpcVersion::V2,
+        event,
+    })
+    .map(Message::text)
+    .map_err(|_| ())
+}
 
 #[derive(Clone)]
 struct Out {
@@ -86,11 +95,10 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     _ => return Err(()),
                 },
                 Ok(()) = updates.changed() => {
-                    let msg = json!({
-                        "jsonrpc":"2.0", "method":"event.inbox_updated",
-                        "params":{"pending":*updates.borrow_and_update()}
-                    });
-                    out.high_priority_tx.send(Some(Message::text(msg.to_string()))).await.map_err(|_| ())?;
+                    let msg = notification(RpcEvent::InboxUpdated(InboxUpdatedNotification {
+                        pending: updates.borrow_and_update().clone(),
+                    }))?;
+                    out.high_priority_tx.send(Some(msg)).await.map_err(|_| ())?;
                     continue;
                 }
                 frame = incoming.next() => frame,
@@ -140,7 +148,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
             let out = out.clone();
             let state = state.clone();
             let call = rpc::parse(value, &state);
-            if let Ok(Call::Protocol(RpcCall::ThreadSubscribe(p))) = call {
+            if let Ok(RpcCall::ThreadSubscribe(p)) = call {
                 if notification {
                     continue;
                 }
@@ -224,10 +232,10 @@ async fn subscribe(
                 continue;
             }
             cursor = event.seq;
-            let notification =
-                json!({"jsonrpc":"2.0","method":"event.thread_event","params":{"event":event}});
             out.bulk_tx
-                .send(Message::text(notification.to_string()))
+                .send(notification(RpcEvent::ThreadEvent(
+                    ThreadEventNotification { event },
+                ))?)
                 .await
                 .map_err(|_| ())?;
         }

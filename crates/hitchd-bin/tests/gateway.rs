@@ -36,6 +36,10 @@ impl Drop for Server {
 
 impl Server {
     async fn start(spawner: Arc<Mock>) -> Self {
+        Self::start_with_workspace(spawner, true).await
+    }
+
+    async fn start_with_workspace(spawner: Arc<Mock>, mounted: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = HitchHomePaths::new(dir.path());
         let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
@@ -46,6 +50,9 @@ impl Server {
         .into();
         config.save_atomic(&home).unwrap();
         let mut state = GatewayState::open(home).unwrap();
+        if !mounted {
+            state.workspace = None;
+        }
         let node = state.registry.config().node_id.clone();
         state.spawner = spawner;
         let hub = state.hub.clone();
@@ -254,6 +261,32 @@ async fn embedded_html_health_spa_and_traversal() {
     let index = get(server.addr, "/").await;
     assert!(index.starts_with("HTTP/1.1 200"));
     assert!(index.contains("content-type: text/html"));
+    let body = index.split_once("\r\n\r\n").unwrap().1;
+    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/web/dist");
+    if dist.join("index.html").is_file() {
+        assert_eq!(
+            body,
+            std::fs::read_to_string(dist.join("index.html")).unwrap()
+        );
+        let script = body
+            .split_once("src=\"/assets/")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let asset = get(server.addr, &format!("/assets/{script}")).await;
+        assert!(
+            asset.contains("content-type: text/javascript")
+                || asset.contains("content-type: application/javascript")
+        );
+        assert_eq!(
+            asset.split_once("\r\n\r\n").unwrap().1,
+            std::fs::read_to_string(dist.join("assets").join(script)).unwrap()
+        );
+    } else {
+        assert_eq!(body, include_str!("../placeholder/index.html"));
+    }
     assert_eq!(
         index.split_once("\r\n\r\n").unwrap().1,
         get(server.addr, "/thread/id")
@@ -347,11 +380,13 @@ async fn lagged_subscriber_recovers_then_resumes_live_delivery() {
 #[derive(Default)]
 struct Mock {
     observed: Arc<Mutex<Vec<String>>>,
+    edit_workspace: bool,
 }
 
 struct Engine {
     handler: Arc<dyn AcpPermissionHandler>,
     observed: Arc<Mutex<Vec<String>>>,
+    edit_root: Option<std::path::PathBuf>,
 }
 
 #[async_trait]
@@ -367,6 +402,7 @@ impl EndpointSpawner for Mock {
         Ok(Box::new(Engine {
             handler,
             observed: self.observed.clone(),
+            edit_root: self.edit_workspace.then_some(config.workspace_root),
         }))
     }
 }
@@ -381,9 +417,17 @@ impl AcpEndpoint for Engine {
     }
     async fn prompt(
         &mut self,
-        _: &str,
+        text: &str,
         tx: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
     ) -> Result<AcpTurnResult, AcpError> {
+        if let Some(root) = &self.edit_root {
+            self.observed.lock().unwrap().push(text.into());
+            std::fs::write(root.join("sample.txt"), b"first\nchanged\n").unwrap();
+            return Ok(AcpTurnResult {
+                stop_reason: AcpStopReason::EndTurn,
+                final_text: "done".into(),
+            });
+        }
         let tx = tx.unwrap();
         let req = AcpPermissionRequest {
             request_id: "1".into(),
@@ -442,6 +486,100 @@ impl AcpEndpoint for Engine {
     }
 }
 
+#[tokio::test]
+async fn git_review_starts_a_checkpointed_turn_and_rollback_preserves_head() {
+    let mock = Arc::new(Mock {
+        edit_workspace: true,
+        ..Mock::default()
+    });
+    let server = Server::start(mock.clone()).await;
+    let mut ws = server.connect().await;
+    let id = server.create(&mut ws).await;
+    let thread = server.hub.storage.get_thread(&id).unwrap().unwrap();
+    let root = std::path::PathBuf::from(thread.workspace_path.unwrap());
+    assert!(root.starts_with(server.dir.path()));
+    let repo = git2::Repository::init(&root).unwrap();
+    let file = root.join("sample.txt");
+    std::fs::write(&file, b"first\nbase\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new("sample.txt")).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let author = git2::Signature::now("Test", "test@example.invalid").unwrap();
+    let head = repo
+        .commit(Some("HEAD"), &author, &author, "base", &tree, &[])
+        .unwrap();
+    let original = b"first\r\nlocal edit\r\n";
+    std::fs::write(&file, original).unwrap();
+    let mut events = server.connect().await;
+    assert!(subscribe(&mut events, &id, 0).await.is_empty());
+    let response = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"edit"}),
+    )
+    .await;
+    let turn: TurnId = serde_json::from_value(response["result"].clone()).unwrap();
+    let mut last = event(&mut events).await;
+    while last.event_kind != ThreadEventKind::TurnCompleted {
+        last = event(&mut events).await;
+    }
+    assert_eq!(last.turn_id, turn);
+    let checkpoint = server
+        .hub
+        .storage
+        .get_turn_checkpoint(&id, &turn)
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.seq_before_turn, 0);
+    let params = json!({"thread_id":id,"turn_id":turn});
+    let missing = call(
+        &mut ws,
+        "thread.rollback",
+        json!({"thread_id":id,"turn_id":"missing"}),
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], 404);
+    assert_eq!(std::fs::read(&file).unwrap(), b"first\nchanged\n");
+    let diff = call(&mut ws, "workspace.diff", params.clone()).await;
+    let entry = &diff["result"][0];
+    assert_eq!(entry["new_path"], "sample.txt");
+    let lines = entry["hunks"][0]["lines"].as_array().unwrap();
+    assert!(lines.iter().any(|line| line["kind"] == "addition"
+        && line["new_line"] == 2
+        && line["content"] == "changed"));
+    let review = json!({
+        "thread_id":id,"turn_id":turn,"git_tree_oid":checkpoint.git_tree_oid,
+        "annotations":[{"path":"sample.txt","side":"new","start_line":2,"end_line":2,"body_md":"Revise this line"}]
+    });
+    let response = call(&mut ws, "workspace.submit_review_batch", review).await;
+    let second: TurnId = serde_json::from_value(response["result"].clone()).unwrap();
+    assert_ne!(second, turn);
+    loop {
+        let msg = event(&mut events).await;
+        assert_eq!(msg.thread_id, id);
+        assert_eq!(msg.turn_id, second);
+        if msg.event_kind == ThreadEventKind::TurnCompleted {
+            break;
+        }
+    }
+    let second_checkpoint = server
+        .hub
+        .storage
+        .get_turn_checkpoint(&id, &second)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_checkpoint.seq_before_turn, last.seq);
+    assert_ne!(second_checkpoint.git_tree_oid, checkpoint.git_tree_oid);
+    let prompts = mock.observed.lock().unwrap().clone();
+    assert_eq!(prompts[0], "edit");
+    assert!(prompts[1].contains("sample.txt (new lines 2-2)\nRevise this line\n    2 | changed"));
+    let rollback = call(&mut ws, "thread.rollback", params).await;
+    assert_eq!(rollback["result"], json!(checkpoint));
+    assert_eq!(std::fs::read(file).unwrap(), original);
+    assert_eq!(repo.head().unwrap().target(), Some(head));
+}
+
 async fn pending(ws: &mut Client) -> Value {
     loop {
         let msg = next(ws).await;
@@ -492,6 +630,13 @@ async fn hot_disable_permission_resolution_and_cancellation_cross_connections() 
             requests
         );
         if decision == "reject_once" {
+            let rollback = call(
+                &mut approver,
+                "thread.rollback",
+                json!({"thread_id":id,"turn_id":turn}),
+            )
+            .await;
+            assert_eq!(rollback["error"]["code"], 409);
             let settings = call(
                 &mut approver,
                 "node.settings_get",
@@ -595,7 +740,7 @@ async fn hot_disable_permission_resolution_and_cancellation_cross_connections() 
 
 #[tokio::test]
 async fn provider_secrets_revision_and_rpc_errors() {
-    let server = Server::start(Arc::default()).await;
+    let server = Server::start_with_workspace(Arc::default(), false).await;
     let mut ws = server.connect().await;
     let node = json!({"target_node_id":server.node});
     let put = "node.builtin_pi_providers_put";

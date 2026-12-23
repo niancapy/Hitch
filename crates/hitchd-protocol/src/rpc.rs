@@ -79,12 +79,26 @@ pub struct JsonRpcNotification {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "method", content = "params")]
 pub enum RpcEvent {
+    #[serde(rename = "event.thread_event")]
+    ThreadEvent(ThreadEventNotification),
+    #[serde(rename = "event.inbox_updated")]
+    InboxUpdated(InboxUpdatedNotification),
     #[serde(rename = "event.thread")]
     Thread(ThreadEvent),
     #[serde(rename = "event.ssh_bootstrap_progress")]
     SshBootstrapProgress(SshBootstrapProgressEvent),
     #[serde(rename = "event.permission_requested")]
     PermissionRequested(PermissionRequest),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadEventNotification {
+    pub event: ThreadEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct InboxUpdatedNotification {
+    pub pending: Vec<PermissionRequest>,
 }
 
 // One table drives wire names, dispatch payloads and the client method map.
@@ -124,6 +138,7 @@ methods! {
     HostsSshTargetRestore: "hosts.ssh_target_restore" (SshAliasParams) -> (),
     HostsSshConnectBootstrap: "hosts.ssh_connect_bootstrap" (SshConnectBootstrapParams) -> SshBootstrapCompleted,
     ThreadCreate: "thread.create" (ThreadCreateParams) -> ThreadSummary,
+    ThreadList: "thread.list" (ThreadListParams) -> Vec<ThreadSummary>,
     ThreadSubscribe: "thread.subscribe" (ThreadSubscribeParams) -> Vec<ThreadEvent>,
     ThreadPrompt: "thread.prompt" (ThreadMessageParams) -> TurnId,
     ThreadSteer: "thread.steer" (ThreadMessageParams) -> (),
@@ -131,7 +146,7 @@ methods! {
     ThreadCancel: "thread.cancel" (ThreadTurnParams) -> (),
     ThreadRollback: "thread.rollback" (ThreadTurnParams) -> TurnCheckpoint,
     InboxList: "inbox.list" (EmptyParams) -> Vec<PermissionRequest>,
-    InboxResolvePermission: "inbox.resolve_permission" (ResolvePermissionParams) -> (),
+    InboxResolvePermission: "inbox.resolve_permission" (InboxResolvePermissionParams) -> (),
     WorkspaceDiff: "workspace.diff" (ThreadTurnParams) -> Vec<DiffFile>,
     WorkspaceSubmitReviewBatch: "workspace.submit_review_batch" (ReviewBatchSubmission) -> TurnId,
     ProjectUpsert: "project.upsert" (Project) -> Project,
@@ -237,6 +252,14 @@ pub struct ThreadCreateParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadListParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ThreadSubscribeParams {
     pub thread_id: ThreadId,
     #[serde(with = "crate::safe_int")]
@@ -265,11 +288,16 @@ pub struct ThreadTurnParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct ResolvePermissionParams {
+pub struct InboxResolvePermissionParams {
     pub target_node_id: NodeId,
     pub request_id: String,
     pub decision: PermissionDecision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<String>,
 }
+
+pub type ResolvePermissionParams = InboxResolvePermissionParams;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProjectParams {

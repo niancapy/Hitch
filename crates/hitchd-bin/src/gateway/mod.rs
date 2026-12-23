@@ -1,7 +1,10 @@
 //! Local daemon gateway. The durable event log is authoritative for both replay and live delivery.
 //!
 //! Bind a configured [GatewayState] with [GatewayServer::bind], then run [GatewayServer::serve].
-//! Install [WorkspaceService] on the state before binding to enable rollback, diff and review.
+//! Git workspaces capture a pinned tree before each turn. Rollback takes the same exclusive
+//! session lock as prompts and restores workdir bytes without moving HEAD or the index.
+//! Review batches resolve line comments against the current HEAD diff under that lock and
+//! enter the normal prompt flow. Plain directories support prompts without checkpoints.
 //! The local endpoint has no authentication. Browser connections require a matching Origin.
 //!
 //! A subscription registers its broadcast receiver before querying SQLite. The result contains
@@ -21,10 +24,12 @@ mod rpc;
 mod runtime;
 mod settings;
 mod socket;
+mod workspace;
 
 pub use events::ThreadEventHub;
-pub use rpc::{RpcResult, WorkspaceService};
+pub use rpc::RpcResult;
 pub use runtime::EndpointSpawner;
+pub use workspace::WorkspaceService;
 
 use axum::{
     Json, Router,
@@ -75,7 +80,7 @@ impl GatewayState {
             registry: NodeAgentRegistry::load(home.clone())?,
             hub: Arc::new(ThreadEventHub::new(storage)),
             spawner: Arc::new(runtime::DefaultSpawner),
-            workspace: None,
+            workspace: Some(Arc::new(workspace::GitWorkspace::default())),
             home,
             redactor,
             probes: Mutex::default(),
@@ -95,11 +100,15 @@ pub struct GatewayServer {
 impl GatewayServer {
     pub async fn bind(addr: SocketAddr, state: GatewayState) -> io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
+        let state = Arc::new(state);
+        if let Some(workspace) = &state.workspace {
+            workspace.bind(Arc::downgrade(&state))?;
+        }
         let router = Router::new()
             .route("/health", get(health))
             .route("/ws", get(upgrade))
             .fallback(get(static_file))
-            .with_state(Arc::new(state));
+            .with_state(state);
         Ok(Self { listener, router })
     }
 

@@ -1,4 +1,4 @@
-import type { PermissionRequest, ResolvePermissionParams, ThreadSummary, ThreadTurnParams } from "@hitch/protocol";
+import type { InboxResolvePermissionParams, PermissionRequest, ThreadSummary, ThreadTurnParams } from "@hitch/protocol";
 import { Badge, Button, Card, Textarea } from "./primitives";
 import { adapterKey } from "./Composer";
 
@@ -7,7 +7,7 @@ type InboxProps = {
   threads: ThreadSummary[];
   drafts: Record<string, string>;
   onDraft: (id: string, reason: string) => void;
-  onResolve: (params: ResolvePermissionParams & { reason?: string }) => void;
+  onResolve: (params: InboxResolvePermissionParams) => void;
   onCancel: (params: ThreadTurnParams) => void;
   busy: boolean;
 };

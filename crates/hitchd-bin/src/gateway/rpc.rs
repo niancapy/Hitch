@@ -1,18 +1,10 @@
-use super::GatewayState;
-use async_trait::async_trait;
+use super::{GatewayState, WorkspaceService, workspace::Prompt};
 use hitchd_acp::{endpoint::AcpPermissionResolution, probe::DefaultProbeRunner};
 use hitchd_protocol::*;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 pub type RpcResult<T> = Result<T, JsonRpcError>;
-
-#[async_trait]
-pub trait WorkspaceService: Send + Sync {
-    async fn rollback(&self, params: ThreadTurnParams) -> RpcResult<TurnCheckpoint>;
-    async fn diff(&self, params: ThreadTurnParams) -> RpcResult<Vec<DiffFile>>;
-    async fn submit_review_batch(&self, params: ReviewBatchSubmission) -> RpcResult<TurnId>;
-}
 
 pub(super) fn error(code: i32, message: &str) -> JsonRpcError {
     JsonRpcError {
@@ -45,57 +37,19 @@ fn encode(value: impl Serialize) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(internal)
 }
 
-// Wave 1 extensions stay local until the shared method table includes them.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct List {
-    project_id: Option<ProjectId>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Resolve {
-    target_node_id: NodeId,
-    request_id: String,
-    decision: String,
-    reason: Option<String>,
-}
-
-pub(super) enum Call {
-    List(List),
-    Resolve(Resolve),
-    Protocol(RpcCall),
-}
-
-pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
+pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<RpcCall> {
     if value["jsonrpc"] != "2.0" || !value["method"].is_string() {
         return Err(error(-32600, "Invalid Request"));
     }
-    let method = value["method"].as_str().unwrap();
-    match method {
-        "thread.list" => {
-            return serde_json::from_value(value["params"].take())
-                .map(Call::List)
-                .map_err(|_| invalid());
-        }
-        "inbox.resolve_permission" => {
-            return serde_json::from_value(value["params"].take())
-                .map(Call::Resolve)
-                .map_err(|_| invalid());
-        }
-        "node.settings_get"
-            if value["params"].is_object()
-                && (value["params"]["target_node_id"].is_null()
-                    || value["params"]["target_node_id"] == "") =>
-        {
-            value["params"]["target_node_id"] = json!(state.registry.config().node_id);
-        }
-        _ => {
-            serde_json::from_value::<RpcMethod>(value["method"].clone()).map_err(|_| unknown())?;
-        }
+    let method =
+        serde_json::from_value::<RpcMethod>(value["method"].clone()).map_err(|_| unknown())?;
+    if method == RpcMethod::NodeSettingsGet
+        && value["params"].is_object()
+        && (value["params"]["target_node_id"].is_null() || value["params"]["target_node_id"] == "")
+    {
+        value["params"]["target_node_id"] = json!(state.registry.config().node_id);
     }
-    serde_json::from_value(value)
-        .map(Call::Protocol)
-        .map_err(|_| invalid())
+    serde_json::from_value(value).map_err(|_| invalid())
 }
 
 impl GatewayState {
@@ -112,32 +66,29 @@ impl GatewayState {
             .ok_or_else(|| error(-32001, "Workspace service not mounted"))
     }
 
-    pub(super) async fn dispatch(&self, request: Call) -> RpcResult<Value> {
-        let call = match request {
-            Call::List(params) => {
+    pub(super) async fn dispatch(&self, call: RpcCall) -> RpcResult<Value> {
+        match call {
+            RpcCall::ThreadList(params) => {
                 let mut threads = self.hub.storage.list_threads().map_err(internal)?;
                 if let Some(project) = params.project_id {
                     threads.retain(|thread| thread.project_id.as_ref() == Some(&project));
                 }
-                return encode(threads);
+                encode(threads)
             }
-            Call::Resolve(params) => {
+            RpcCall::InboxResolvePermission(params) => {
                 self.local(&params.target_node_id)?;
-                let decision = match params.decision.as_str() {
-                    "allow_once" => AcpPermissionResolution::AllowOnce,
-                    "allow_always" => AcpPermissionResolution::AllowAlways,
-                    "reject_once" => AcpPermissionResolution::RejectOnce {
+                let decision = match params.decision {
+                    PermissionDecision::AllowOnce => AcpPermissionResolution::AllowOnce,
+                    PermissionDecision::AllowAlways => AcpPermissionResolution::AllowAlways,
+                    PermissionDecision::RejectOnce => AcpPermissionResolution::RejectOnce {
                         reason: params.reason,
                     },
-                    "cancel_turn" => AcpPermissionResolution::CancelTurn,
-                    _ => return Err(invalid()),
+                    PermissionDecision::CancelTurn => AcpPermissionResolution::CancelTurn,
+                    PermissionDecision::RejectAlways => return Err(invalid()),
                 };
                 self.inbox.resolve(&params.request_id, decision)?;
-                return Ok(Value::Null);
+                Ok(Value::Null)
             }
-            Call::Protocol(call) => call,
-        };
-        match call {
             RpcCall::NodeSettingsGet(p) => {
                 self.local(&p.target_node_id)?;
                 encode(self.settings(None)?)
@@ -171,7 +122,9 @@ impl GatewayState {
                 self.local(&p.target_node_id)?;
                 encode(self.create(p)?)
             }
-            RpcCall::ThreadPrompt(p) => encode(self.prompt(p).await?),
+            RpcCall::ThreadPrompt(p) => {
+                encode(self.prompt(p.thread_id, Prompt::Text(p.text)).await?)
+            }
             RpcCall::ThreadSteer(p) => {
                 self.steer(p).await?;
                 Ok(Value::Null)

@@ -3,7 +3,7 @@
 ## 协议与存储
 
 - [hitchd-protocol](../../../crates/hitchd-protocol/src/rpc.rs) 的 Rust 方法表同时生成请求、方法名和 TS 参数与结果映射。[导出测试](../../../crates/hitchd-protocol/tests/export.rs) 逐文件核对生成目录。JSON-RPC 响应在 `result` 与 `error` 中二选一，64 位数字在收发两端限制为 JS 安全整数。
-- [hitchd-storage](../../../crates/hitchd-storage/src/lib.rs) 的 `Storage::open` 先独占 `state.sqlite.lock`，再检查 WAL 模式并运行迁移。创建线程或追加事件时，按工作区根目录 `.env*` 普通文件的文件名、长度和修改时间核对缓存，集合或指纹变化后重新加载，跳过 `.env.example`、`.env.sample` 和 `.env.template`。
+- [hitchd-storage](../../../crates/hitchd-storage/src/lib.rs) 的 `Storage::open` 先独占 `state.sqlite.lock`，再检查 WAL 模式并运行迁移。
 - [线程事件](../../../crates/hitchd-storage/src/threads.rs)在事务内分配递增序号，写入前由 `SecretRedactor` 脱敏。创建线程和追加事件时都重读工作区根目录的 `.env*` 常规文件，跳过示例和模板。即使文件长度与修改时间相同，也会登记新密值并保留已见密值。敏感键按完整词段匹配（如 `API_PIN`），纯数字至少 4 位，其他非空、非占位值沿用短密钥规则。与密值完全匹配的 JSON 数字也替换为掩码。广播使用已提交的事件，回放只取 `seq > after_seq`。
 
 ## 进程、注册表与会话

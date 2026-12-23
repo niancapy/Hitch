@@ -51,6 +51,7 @@ pub enum PermissionDecision {
     AllowAlways,
     RejectOnce,
     RejectAlways,
+    CancelTurn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
