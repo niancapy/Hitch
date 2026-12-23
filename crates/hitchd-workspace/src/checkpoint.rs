@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use git2::{
-    Delta, DiffOptions, FileMode, Index, IndexEntry, IndexTime, Oid, Repository,
-    build::CheckoutBuilder,
+    Delta, DiffOptions, FileMode, Index, IndexEntry, IndexEntryExtendedFlag, IndexEntryFlag,
+    IndexTime, Oid, Repository, build::CheckoutBuilder,
 };
 use hitchd_protocol::{ThreadId, TurnCheckpoint, TurnId};
 use hitchd_storage::Storage;
@@ -54,6 +54,7 @@ fn workdir_files(repo: &Repository) -> Result<git2::Diff<'_>> {
 fn snapshot(repo: &Repository) -> Result<Oid> {
     let root = repo.workdir().ok_or(WorkspaceError::UnsafePath)?;
     let files = workdir_files(repo)?;
+    let index = repo.index()?;
     let odb = repo.odb()?;
     let mut shadow = Index::new()?;
     for delta in files.deltas() {
@@ -70,9 +71,14 @@ fn snapshot(repo: &Repository) -> Result<Oid> {
             }
             FileMode::Commit if delta.status() == Delta::Untracked => continue,
             FileMode::Commit => indexed,
-            // A clean CRLF file can be larger than its normalized Git blob.
+            // Both flags can hide same-size edits. CRLF normalization can also change size.
             FileMode::Blob | FileMode::BlobExecutable
                 if delta.status() == Delta::Unmodified
+                    && index.get_path(path, 0).is_some_and(|entry| {
+                        entry.flags & IndexEntryFlag::VALID.bits() == 0
+                            && entry.flags_extended & IndexEntryExtendedFlag::SKIP_WORKTREE.bits()
+                                == 0
+                    })
                     && odb.read_header(indexed)?.0 as u64 == file.size() =>
             {
                 indexed
