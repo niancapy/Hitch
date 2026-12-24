@@ -27,6 +27,7 @@ use tokio_tungstenite::{
     tungstenite::{Bytes, Message, protocol::WebSocketConfig},
 };
 use tokio_util::codec::LengthDelimitedCodec;
+use uuid::Uuid;
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RECORD: usize = 65535;
@@ -54,13 +55,50 @@ pub enum MeshFrame {
         target_node_id: NodeId,
         busy: bool,
     },
+    PtyRouteFailed {
+        target_node_id: NodeId,
+        busy: bool,
+        pty_id: PtySessionId,
+        #[serde(with = "view_uuid")]
+        view_id: Uuid,
+        stream_dir: StreamDir,
+    },
     Event(serde_json::Value),
     PtyBinary {
         pty_id: PtySessionId,
         stream_dir: StreamDir,
+        /// The gateway prefixes both directions with the 16-byte view UUID.
         #[serde(skip)]
         payload: Vec<u8>,
     },
+}
+
+mod view_uuid {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        view: &Uuid,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        view.as_bytes().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Uuid, D::Error> {
+        <[u8; 16]>::deserialize(deserializer).map(Uuid::from_bytes)
+    }
+}
+
+impl MeshFrame {
+    pub fn view_id(&self) -> Option<Uuid> {
+        match self {
+            Self::PtyBinary { payload, .. } => Some(Uuid::from_bytes(*payload.first_chunk()?)),
+            Self::PtyRouteFailed { view_id, .. } => Some(*view_id),
+            Self::Event(event) => Uuid::parse_str(event.get("view")?.as_str()?).ok(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

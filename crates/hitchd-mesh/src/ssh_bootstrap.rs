@@ -1,7 +1,8 @@
 //! A successful SSH probe precedes deployment. Only a checked next slot is
-//! promoted. The caller pins the peer in its shared trust store before service
-//! startup, then attaches the stdio bridge for the first node.agents_probe.
+//! promoted under the transfer lock. Check the pin before starting the service,
+//! then commit trust and target binding together under one SQLite writer lock.
 use crate::{
+    identity::{MeshError, NodeIdentity},
     peer_store::{PeerSource, PeerTrustStore, TrustedPeer},
     ssh_scanner::{Result, SshCommandRunner, SshConfigScanner, SshError, ssh, validate},
 };
@@ -112,21 +113,56 @@ pub struct RemotePeer {
 }
 
 impl RemotePeer {
-    /// Use inside the bootstrap callback so a pin conflict stops service startup.
     pub fn trust(&self, store: &PeerTrustStore, alias: &str, reconnect: bool) -> Result<()> {
-        store
-            .trust_upsert(&TrustedPeer {
-                peer_node_id: self.node_id.clone(),
-                alias: alias.into(),
-                public_key_hex: self.public_key_hex.clone(),
-                endpoints: self.endpoints.clone(),
-                peer_source: PeerSource::SshBootstrap,
-                reconnect_launch: reconnect,
-                last_physical_ms: 0,
-                last_logical: 0,
-                updated_at_ms: 0,
-            })
-            .map_err(|error| SshError::Trust(error.to_string()))
+        Ok(store.trust_upsert(&self.pin(alias, reconnect))?)
+    }
+
+    fn pin(&self, alias: &str, reconnect: bool) -> TrustedPeer {
+        TrustedPeer {
+            peer_node_id: self.node_id.clone(),
+            alias: alias.into(),
+            public_key_hex: self.public_key_hex.clone(),
+            endpoints: self.endpoints.clone(),
+            peer_source: PeerSource::SshBootstrap,
+            reconnect_launch: reconnect,
+            last_physical_ms: 0,
+            last_logical: 0,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+impl From<MeshError> for SshError {
+    fn from(error: MeshError) -> Self {
+        Self::Trust(error.to_string())
+    }
+}
+
+/// A checked pin stays private to this attempt until the binding commits.
+pub struct BootstrapPeer<'a> {
+    peer: RemotePeer,
+    pending: Option<(&'a PeerTrustStore, TrustedPeer)>,
+}
+
+impl std::ops::Deref for BootstrapPeer<'_> {
+    type Target = RemotePeer;
+
+    fn deref(&self) -> &RemotePeer {
+        &self.peer
+    }
+}
+
+impl<'a> BootstrapPeer<'a> {
+    pub fn trust(&mut self, store: &'a PeerTrustStore, alias: &str, reconnect: bool) -> Result<()> {
+        NodeIdentity::public_key(&self.public_key_hex)?;
+        if store
+            .get_peer(&self.node_id)?
+            .is_some_and(|stored| stored.public_key_hex != self.public_key_hex)
+        {
+            return Err(MeshError::Auth.into());
+        }
+        self.pending = Some((store, self.peer.pin(alias, reconnect)));
+        Ok(())
     }
 }
 
@@ -249,12 +285,15 @@ cd ~/.hitch/bin
 tmp=hitchd-next.tmp
 mkdir .hitchd-deploy-lock
 trap 'rm -f "$tmp"; rmdir .hitchd-deploy-lock' EXIT
+trap 'exit 1' HUP INT TERM
 rm -f "$tmp"
 {transfer}
 if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$tmp")
 else actual=$(shasum -a 256 "$tmp"); fi
 test "$(printf '%s' "$actual" | cut -d ' ' -f 1)" = '{}' || exit 65
-chmod +x "$tmp" && mv -f "$tmp" hitchd-next"#,
+chmod +x "$tmp"
+mv -f "$tmp" hitchd-next
+./hitchd-next promote --self-test"#,
             digest.to_ascii_lowercase()
         );
         match self
@@ -299,12 +338,12 @@ chmod +x "$tmp" && mv -f "$tmp" hitchd-next"#,
         self.install_next(target, &digest, None, Some(file)).await
     }
 
-    /// The trust callback must verify existing pins before recording a peer.
-    pub async fn bootstrap(
+    /// Use BootstrapPeer::trust to stage the shared store pin.
+    pub async fn bootstrap<'a>(
         &self,
         target_id: &str,
         mut progress: impl FnMut(SshBootstrapProgressEvent),
-        trust: impl FnOnce(&RemotePeer) -> Result<()>,
+        trust: impl FnOnce(&mut BootstrapPeer<'a>) -> Result<()>,
     ) -> Result<RemotePeer> {
         let target = self.scanner.target(target_id)?;
         if !hex32(self.local_pubkey_hex)
@@ -350,37 +389,37 @@ chmod +x "$tmp" && mv -f "$tmp" hitchd-next"#,
         emit(
             Stage::PromotingWithSelfTest,
             if upgrade {
-                "Testing next slot"
+                "Self-test and promotion complete"
             } else {
                 "Keeping stable slot"
             },
         );
-        if upgrade {
-            self.remote(
-                &target,
-                "~/.hitch/bin/hitchd-next promote --self-test",
-                None,
-            )
-            .await?;
-        }
         emit(
             Stage::ExchangingMeshTrustKeys,
             "Exchanging node public keys",
         );
+        if self.scanner.target(target_id)? != target {
+            return Err(SshError::TargetChanged);
+        }
         let trust_command = format!(
             "~/.hitch/bin/hitchd-stable peer trust-upsert --node-id {} --pubkey {} --print-self",
             quote(&self.local_node_id.0),
             quote(self.local_pubkey_hex)
         );
         let peer = parse_peer(&self.remote(&target, &trust_command, None).await?)?;
-        if target
-            .bound_node_id
-            .as_ref()
-            .is_some_and(|id| id != &peer.node_id)
+        if self.scanner.target(target_id)? != target
+            || target
+                .bound_node_id
+                .as_ref()
+                .is_some_and(|id| id != &peer.node_id)
         {
             return Err(SshError::TargetChanged);
         }
-        trust(&peer)?;
+        let mut attempt = BootstrapPeer {
+            peer,
+            pending: None,
+        };
+        trust(&mut attempt)?;
         emit(Stage::StartingServiceAndProbingAgents, service);
         self.remote(
             &target,
@@ -392,16 +431,23 @@ chmod +x "$tmp" && mv -f "$tmp" hitchd-next"#,
             .duration_since(UNIX_EPOCH)
             .map_err(std::io::Error::other)?
             .as_millis() as i64;
-        self.scanner.bind_target(
-            &target,
-            &peer.node_id,
-            if upgrade {
-                self.expected_version
-            } else {
-                installed
-            },
-            connected_ms,
-        )?;
+        let version = if upgrade {
+            self.expected_version
+        } else {
+            installed
+        };
+        let peer = attempt.peer;
+        let bind = |db: &rusqlite::Connection| {
+            SshConfigScanner::bind_target(db, &target, &peer.node_id, version, connected_ms)
+        };
+        if let Some((store, pin)) = attempt.pending {
+            store.update::<SshError>(|tx| {
+                PeerTrustStore::upsert_in(tx, &pin)?;
+                bind(tx)
+            })?;
+        } else {
+            bind(&*self.scanner.db()?)?;
+        }
         Ok(peer)
     }
 }

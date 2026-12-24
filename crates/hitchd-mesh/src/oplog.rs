@@ -1,5 +1,7 @@
 //! The log retains losing writes and tombstones so a third peer can replay them.
-//! Exchange ascending pages per actor. A vector acknowledges an entire prefix.
+//! HLC ticks can jump, so each operation names its preceding actor tick.
+//! Only contiguous operations enter SQLite. Unacknowledged pages can be
+//! fetched again after a restart, including from a third peer.
 //! Only paired rows receive watermarks. Receiving an op never establishes trust.
 use std::{
     collections::BTreeMap,
@@ -22,6 +24,8 @@ pub type VersionVector = BTreeMap<NodeId, (u64, u32)>;
 pub struct MeshOpRecord {
     pub op_id: String,
     pub hlc: HlcTimestamp,
+    /// (0, 0) marks the first operation by this actor.
+    pub previous_hlc: (u64, u32),
     pub entity_kind: String,
     pub entity_id: String,
     pub op_action: String,
@@ -56,6 +60,7 @@ pub struct MeshOplogStore<'a> {
     _storage: &'a Storage,
     clock: HlcClock,
     redactor: SecretRedactor,
+    pending: Vec<MeshOpRecord>,
 }
 
 impl<'a> MeshOplogStore<'a> {
@@ -76,6 +81,7 @@ impl<'a> MeshOplogStore<'a> {
             _storage: storage,
             clock: HlcClock::new(actor, 300_000),
             redactor,
+            pending: Vec::new(),
         })
     }
 
@@ -93,6 +99,7 @@ impl<'a> MeshOplogStore<'a> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         let mut op = MeshOpRecord {
             op_id: Uuid::now_v7().to_string(),
+            previous_hlc: actor_head(&tx, clock.actor())?,
             hlc: clock.tick(now)?,
             entity_kind: entity_kind.into(),
             entity_id: entity_id.into(),
@@ -100,7 +107,7 @@ impl<'a> MeshOplogStore<'a> {
             payload_json,
             created_at_ms: now,
         };
-        append(&tx, &mut op, &self.redactor)?;
+        append(&tx, &mut op, &self.redactor, None)?;
         tx.commit()?;
         self.clock = clock;
         Ok(op)
@@ -113,7 +120,10 @@ impl<'a> MeshOplogStore<'a> {
         let mut clock = restored_clock(&tx, &self.clock)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         let mut report = ApplyOpsReport::default();
-        let mut ordered: Vec<_> = ops.iter().collect();
+        // On rollback refetch unacknowledged pages instead of retrying a bad page forever.
+        let buffered = std::mem::take(&mut self.pending);
+        let mut pending = Vec::new();
+        let mut ordered: Vec<_> = buffered.iter().chain(ops).collect();
         ordered.sort_by_key(|op| &op.hlc);
         for op in ordered {
             if tx
@@ -123,8 +133,19 @@ impl<'a> MeshOplogStore<'a> {
                 report.duplicates += 1;
                 continue;
             }
+            let head = actor_head(&tx, &op.hlc.actor_node_id)?;
+            if op.previous_hlc >= (op.hlc.physical_ms, op.hlc.logical) || op.previous_hlc < head {
+                return Err(OplogError::InvalidOp);
+            }
+            if op.previous_hlc != head {
+                // Overflow stays unacknowledged and will be fetched via the vector.
+                if pending.len() < 4096 && pending.last() != Some(op) {
+                    pending.push(op.clone());
+                }
+                continue;
+            }
             clock.receive(&op.hlc, now)?;
-            if append(&tx, &mut op.clone(), &self.redactor)? {
+            if append(&tx, &mut op.clone(), &self.redactor, Some(clock.actor()))? {
                 report.applied += 1;
             } else {
                 report.stale += 1;
@@ -136,6 +157,7 @@ impl<'a> MeshOplogStore<'a> {
             )?;
         }
         tx.commit()?;
+        self.pending = pending;
         self.clock = clock;
         Ok(report)
     }
@@ -157,8 +179,13 @@ impl<'a> MeshOplogStore<'a> {
         limit: usize,
     ) -> Result<Vec<MeshOpRecord>> {
         let mut stmt = self.db.prepare(
-            "SELECT op_id,hlc_physical_ms,hlc_logical,actor_node_id,entity_kind,entity_id,op_action,payload_json,created_at_ms
-             FROM mesh_oplog LEFT JOIN json_each(?1) v ON v.key=actor_node_id
+            "WITH ordered AS (
+                SELECT *,lag(hlc_physical_ms,1,0) OVER actor AS prev_ms,
+                         lag(hlc_logical,1,0) OVER actor AS prev_logical
+                FROM mesh_oplog WINDOW actor AS (PARTITION BY actor_node_id ORDER BY hlc_physical_ms,hlc_logical)
+             )
+             SELECT op_id,hlc_physical_ms,hlc_logical,actor_node_id,entity_kind,entity_id,op_action,payload_json,created_at_ms,prev_ms,prev_logical
+             FROM ordered LEFT JOIN json_each(?1) v ON v.key=actor_node_id
              WHERE v.key IS NULL OR (hlc_physical_ms,hlc_logical) > (v.value ->> 0,v.value ->> 1)
              ORDER BY hlc_physical_ms,hlc_logical,actor_node_id LIMIT ?2")?;
         let mut rows = stmt.query(params![serde_json::to_string(version_vector)?, limit])?;
@@ -167,6 +194,7 @@ impl<'a> MeshOplogStore<'a> {
             result.push(MeshOpRecord {
                 op_id: row.get(0)?,
                 hlc: timestamp(row)?,
+                previous_hlc: (row.get(9)?, row.get(10)?),
                 entity_kind: row.get(4)?,
                 entity_id: row.get(5)?,
                 op_action: row.get(6)?,
@@ -176,6 +204,17 @@ impl<'a> MeshOplogStore<'a> {
         }
         Ok(result)
     }
+}
+
+fn actor_head(db: &Connection, actor: &NodeId) -> Result<(u64, u32)> {
+    Ok(db
+        .prepare_cached(
+            "SELECT hlc_physical_ms,hlc_logical FROM mesh_oplog WHERE actor_node_id=?1
+         ORDER BY hlc_physical_ms DESC,hlc_logical DESC LIMIT 1",
+        )?
+        .query_row([&actor.0], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or_default())
 }
 
 fn timestamp(row: &Row<'_>) -> rusqlite::Result<HlcTimestamp> {
@@ -224,7 +263,12 @@ fn mask_credentials(value: &mut Value) {
     }
 }
 
-fn append(db: &Connection, op: &mut MeshOpRecord, redactor: &SecretRedactor) -> Result<bool> {
+fn append(
+    db: &Connection,
+    op: &mut MeshOpRecord,
+    redactor: &SecretRedactor,
+    receiving_node: Option<&NodeId>,
+) -> Result<bool> {
     let actor = &op.hlc.actor_node_id.0;
     if !matches!(op.op_action.as_str(), "upsert" | "delete")
         || !matches!(Uuid::parse_str(&op.op_id), Ok(id) if id.get_version_num() == 7 && id.to_string() == op.op_id)
@@ -253,6 +297,20 @@ fn append(db: &Connection, op: &mut MeshOpRecord, redactor: &SecretRedactor) -> 
             op.entity_kind, op.entity_id, op.op_action, payload, op.created_at_ms
         ],
     )?;
+    if let Some(local) = receiving_node.filter(|_| op.entity_kind == "mount") {
+        if op.op_action == "upsert" && !op.payload_json["node_id"].is_string() {
+            return Err(OplogError::InvalidOp);
+        }
+        // Check both owners so a reassignment or a tombstone cannot bypass the fence.
+        if op.payload_json["node_id"] == local.0
+            || db
+                .prepare_cached("SELECT 1 FROM project_mounts WHERE mount_id=?1 AND node_id=?2")?
+                .exists(params![op.entity_id, local.0])?
+        {
+            db.execute("UPDATE mount_exclusive_leases SET expires_at_ms=0, lease_epoch=lease_epoch+1 WHERE mount_id=?1", [&op.entity_id])?;
+            return Ok(false);
+        }
+    }
     if db.prepare_cached(
         "SELECT 1 FROM mesh_oplog WHERE (hlc_physical_ms,hlc_logical,actor_node_id) > (?1,?2,?3)
          AND entity_kind=?4 AND entity_id=?5",
@@ -334,4 +392,87 @@ fn project(db: &Connection, op: &MeshOpRecord, payload: &str) -> Result<bool> {
         db.execute(&sql, params![op.entity_id, payload, key])?
     };
     Ok(count == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn memory_store<'a>(storage: &'a Storage, actor: &str) -> MeshOplogStore<'a> {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../hitchd-storage/migrations/0001_initial.sql"
+        ))
+        .unwrap();
+        MeshOplogStore {
+            db,
+            _storage: storage,
+            clock: HlcClock::new(NodeId(actor.into()), 300_000),
+            redactor: SecretRedactor::default(),
+            pending: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn late_page_cannot_acknowledge_missing_actor_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        let mut src = memory_store(&storage, "a");
+        let mut dst = memory_store(&storage, "b");
+        dst.db.execute("INSERT INTO mesh_peers(peer_node_id,alias,peer_source,public_key_hex,endpoints_json,updated_at_ms)
+            VALUES ('a','peer','access_link','abcd','[]',1)", []).unwrap();
+        for id in ["one", "two", "three"] {
+            src.record_local_op("project", id, "upsert", json!({"name":id}))
+                .unwrap();
+        }
+        let all = src.export_ops_since(&VersionVector::new(), 3).unwrap();
+        dst.apply_remote_ops(&all[2..]).unwrap();
+        assert!(dst.version_vector().unwrap().is_empty());
+        assert_eq!(
+            dst.db
+                .query_row("SELECT last_physical_ms FROM mesh_peers", [], |r| r
+                    .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        for op in &all[..2] {
+            let next = src
+                .export_ops_since(&dst.version_vector().unwrap(), 1)
+                .unwrap();
+            assert_eq!(&next[0], op);
+            dst.apply_remote_ops(&next).unwrap();
+        }
+        assert_eq!(dst.version_vector().unwrap(), src.version_vector().unwrap());
+        assert_eq!(dst.export_ops_since(&VersionVector::new(), 3).unwrap(), all);
+    }
+
+    #[test]
+    fn remote_mount_cannot_replace_local_path_or_reuse_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        let mut src = memory_store(&storage, "a");
+        let mut dst = memory_store(&storage, "b");
+        let project = dst
+            .record_local_op("project", "p", "upsert", json!({"name":"app"}))
+            .unwrap();
+        let mut payload = json!({"project_id":"p","node_id":"b","role":"primary-dev","local_path":"mine","strategy_kind":"git_worktree"});
+        let mount = dst
+            .record_local_op("mount", "m", "upsert", payload.clone())
+            .unwrap();
+        dst.db
+            .execute(
+                "INSERT INTO mount_exclusive_leases VALUES('m','run','a',7,9999999999999)",
+                [],
+            )
+            .unwrap();
+        src.apply_remote_ops(&[project, mount]).unwrap();
+        payload["local_path"] = json!("theirs");
+        let attack = src
+            .record_local_op("mount", "m", "upsert", payload)
+            .unwrap();
+        assert_eq!(dst.apply_remote_ops(&[attack]).unwrap().applied, 0);
+        let row: (String, i64, i64) = dst.db.query_row("SELECT local_path,lease_epoch,expires_at_ms FROM project_mounts JOIN mount_exclusive_leases USING(mount_id)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(row, ("mine".into(), 8, 0));
+    }
 }

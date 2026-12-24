@@ -5,7 +5,8 @@ use hitchd_mesh::{
     hlc::{HlcClock, HlcTimestamp},
     oplog::{MeshOplogStore, VersionVector},
     workspace_sync::{
-        SyncOptions, SyncPlan, apply_sync_patch, build_workspace_manifest, compute_sync_diff,
+        SyncError, SyncOptions, SyncPlan, apply_sync_patch, build_workspace_manifest,
+        compute_sync_diff,
     },
 };
 use hitchd_protocol::{IssueId, NodeId, RpcCall, ThreadId};
@@ -226,6 +227,69 @@ fn replays_related_entities_in_causal_order_and_redacts_remote_values() {
         )
         .unwrap();
     assert!(!persisted.contains("remote-only-secret"));
+}
+
+#[test]
+fn case_only_rename_preserves_bytes_and_disk_spelling() {
+    for contents in ["original", "updated"] {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        fs::write(src.path().join("foo.rs"), contents).unwrap();
+        fs::write(dst.path().join("Foo.rs"), "original").unwrap();
+        let options = SyncOptions::default();
+        let source = build_workspace_manifest(src.path(), &options).unwrap();
+        let target = build_workspace_manifest(dst.path(), &options).unwrap();
+        let plan = compute_sync_diff(&source, &target);
+        let blobs = BTreeMap::from([("foo.rs".into(), contents.as_bytes().to_vec())]);
+        for _ in 0..2 {
+            apply_sync_patch(dst.path(), &plan, &blobs, &options).unwrap();
+            let names: Vec<_> = fs::read_dir(dst.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["foo.rs"]);
+            assert_eq!(
+                fs::read_to_string(dst.path().join("foo.rs")).unwrap(),
+                contents
+            );
+        }
+    }
+}
+
+#[test]
+fn folded_source_collision_including_unchanged_file_is_rejected_before_writes() {
+    let dst = tempdir().unwrap();
+    fs::write(dst.path().join("A.txt"), "old").unwrap();
+    let insensitive = dst.path().join("a.txt").exists();
+    #[cfg(windows)]
+    assert!(insensitive);
+    let options = SyncOptions::default();
+    let target = build_workspace_manifest(dst.path(), &options).unwrap();
+    let mut source = build_workspace_manifest(dst.path(), &options).unwrap();
+    let mut blobs = BTreeMap::new();
+    for name in ["0.txt", "a.txt"] {
+        let mut entry = source.files["A.txt"].clone();
+        entry.rel_path = name.into();
+        source.files.insert(name.into(), entry);
+        blobs.insert(name.into(), b"old".to_vec());
+    }
+    let plan = compute_sync_diff(&source, &target);
+    let result = apply_sync_patch(dst.path(), &plan, &blobs, &options);
+    if insensitive {
+        assert!(matches!(result, Err(SyncError::CaseConflict)));
+        let empty = tempdir().unwrap();
+        let plan = compute_sync_diff(&source, &Default::default());
+        blobs.insert("A.txt".into(), b"old".to_vec());
+        assert!(matches!(
+            apply_sync_patch(empty.path(), &plan, &blobs, &options),
+            Err(SyncError::CaseConflict)
+        ));
+        assert_eq!(fs::read_dir(empty.path()).unwrap().count(), 0);
+    } else {
+        result.unwrap();
+    }
+    assert_eq!(dst.path().join("0.txt").exists(), !insensitive);
+    assert_eq!(fs::read_to_string(dst.path().join("A.txt")).unwrap(), "old");
 }
 
 #[test]

@@ -40,6 +40,8 @@ impl Node {
             identity.clone(),
             trust.clone(),
             move |route, request| async move {
+                assert!(route.is_origin_verified());
+                assert_eq!(route.is_direct(), route.hop_count < 2);
                 let RpcCall::NodeSettingsGet(target) = request.call else {
                     panic!("wrong method")
                 };
@@ -281,10 +283,12 @@ async fn ssh_bootstrap_cannot_replace_an_access_link_pin() {
 }
 
 fn pty(dir: StreamDir, bytes: &[u8]) -> MeshFrame {
+    let mut payload = vec![0x42; 16];
+    payload.extend_from_slice(bytes);
     MeshFrame::PtyBinary {
         pty_id: PtySessionId("pty-终端".into()),
         stream_dir: dir,
-        payload: bytes.to_vec(),
+        payload,
     }
 }
 
@@ -299,7 +303,8 @@ fn assert_pty(frame: MeshFrame, dir: StreamDir, expected: &[u8]) {
     };
     assert_eq!(pty_id.0, "pty-终端");
     assert_eq!(stream_dir, dir);
-    assert_eq!(payload, expected);
+    assert_eq!(payload[..16], [0x42; 16]);
+    assert_eq!(&payload[16..], expected);
 }
 
 async fn round_trip(a: &Node, c: &Node, via: Option<&Node>) {
@@ -349,6 +354,9 @@ async fn three_node_websocket_mesh_routes_both_ways_and_stops_at_two_edges() {
     a.path(&c, Some(&b)).await;
     c.path(&a, Some(&b)).await;
     assert!(a.trust.get_peer(c.id()).unwrap().is_none());
+    assert!(!a.router.route_to(c.id()).unwrap().is_origin_verified());
+    a.trust_ssh(&c);
+    c.trust_ssh(&a);
     tokio::join!(
         a.rpc(&c, 2, Some(&b)),
         c.rpc(&a, 2, Some(&b)),
@@ -456,6 +464,8 @@ async fn gateway_upgrade_and_revocation_withdraw_the_relay_route() {
     let server = tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
     b.router.pair(&raw).await.unwrap();
     assert_eq!(result.recv().await.unwrap().unwrap(), *b.id());
+    a.trust_ssh(&c);
+    c.trust_ssh(&a);
     a.path(&c, Some(&b)).await;
     a.rpc(&c, 2, Some(&b)).await;
     let mut at_a = a.router.subscribe();
@@ -491,4 +501,56 @@ async fn gateway_upgrade_and_revocation_withdraw_the_relay_route() {
     assert!(matches!(result.recv().await.unwrap(), Err(MeshError::Auth)));
     a.rpc(&b, 1, None).await;
     server.abort();
+}
+
+#[tokio::test]
+async fn relay_failure_identifies_one_pty_view_and_direction() {
+    let a = Node::new("A");
+    let b = Node::new("B");
+    let c = Node::new("C");
+    a.pair(&b).await;
+    b.pair(&c).await;
+    a.trust_ssh(&c);
+    c.trust_ssh(&a);
+    let mut at_a = a.router.subscribe();
+    c.path(&a, Some(&b)).await;
+    c.router
+        .route_binary_stream(a.id(), MeshFrame::Event(json!(1)))
+        .unwrap();
+    let (stale, _) = timeout(Duration::from_secs(1), at_a.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    b.trust.remove_peer(c.id()).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while b.router.route_to(c.id()).is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let first = uuid::Uuid::new_v4();
+    for (id, key, dir) in [
+        ("pty1", first, StreamDir::Input),
+        ("pty1", uuid::Uuid::new_v4(), StreamDir::Input),
+        ("pty2", first, StreamDir::Input),
+        ("pty1", first, StreamDir::Output),
+    ] {
+        let frame = MeshFrame::PtyBinary {
+            pty_id: PtySessionId(id.into()),
+            stream_dir: dir,
+            payload: key.as_bytes().to_vec(),
+        };
+        assert_eq!(frame.view_id(), Some(key));
+        a.router.reply_stream(&stale, frame).unwrap();
+        let (_, failure) = timeout(Duration::from_secs(1), at_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(failure, MeshFrame::PtyRouteFailed {
+            target_node_id, busy:false, pty_id, view_id, stream_dir,
+        } if target_node_id == *c.id() && pty_id.0 == id && view_id == key && stream_dir == dir));
+        assert!(at_a.is_empty());
+    }
+    a.rpc(&b, 1, None).await;
 }

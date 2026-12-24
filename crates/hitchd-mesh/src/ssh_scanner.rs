@@ -384,7 +384,7 @@ impl<'a> SshConfigScanner<'a> {
         })
     }
 
-    fn db(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(crate) fn db(&self) -> Result<MutexGuard<'_, Connection>> {
         self.db
             .lock()
             .map_err(|_| io::Error::other("SSH database mutex poisoned").into())
@@ -541,17 +541,13 @@ impl<'a> SshConfigScanner<'a> {
         version: &str,
         connected_ms: i64,
     ) -> Result<()> {
-        self.bind_target(
-            &self.target(target_id)?,
-            remote_node_id,
-            version,
-            connected_ms,
-        )
+        let target = self.target(target_id)?;
+        Self::bind_target(&*self.db()?, &target, remote_node_id, version, connected_ms)
     }
 
     // The user can edit or dismiss a target during the network round trips.
     pub(crate) fn bind_target(
-        &self,
+        db: &Connection,
         target: &SshHostTarget,
         remote_node_id: &NodeId,
         version: &str,
@@ -561,12 +557,13 @@ impl<'a> SshConfigScanner<'a> {
             SshTargetSource::Manual => None,
             SshTargetSource::SshConfig { alias } => Some(alias),
         };
-        if self.db()?.execute(
+        if db.execute(
             "UPDATE ssh_host_targets SET bound_node_id=?2,
             last_bootstrapped_ver=?3, last_connected_ms=?4
             WHERE target_id=?1 AND (bound_node_id IS NULL OR bound_node_id=?2)
             AND username=?5 AND hostname=?6 AND port=?7 AND proxy_jump IS ?8
             AND ssh_config_alias IS ?9 AND identity_file IS ?10
+            AND label=?11 AND reconnect_on_launch=?12 AND use_multiplexing=?13
             AND NOT EXISTS (SELECT 1 FROM dismissed_ssh_aliases WHERE ssh_alias=?9)",
             params![
                 target.target_id,
@@ -578,7 +575,10 @@ impl<'a> SshConfigScanner<'a> {
                 target.port,
                 target.proxy_jump,
                 alias,
-                target.identity_file
+                target.identity_file,
+                target.label,
+                target.reconnect_on_launch,
+                target.use_multiplexing
             ],
         )? == 0
         {

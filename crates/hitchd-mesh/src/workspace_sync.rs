@@ -2,6 +2,8 @@
 //! both filters allow it. The host holds the exclusive mount lease during apply.
 //! Validate the complete patch before I/O mutations. Each replacement is atomic
 //! and a retry skips completed writes and already absent deletions.
+//! On case-insensitive volumes a folded write/delete pair is a rename, even
+//! for identical bytes. An existing alias without that deletion is a conflict.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -35,6 +37,8 @@ pub enum SyncError {
     UnsafePath,
     #[error("missing or corrupt patch payload")]
     InvalidPayload,
+    #[error("workspace paths collide on the target volume")]
+    CaseConflict,
 }
 type Result<T> = std::result::Result<T, SyncError>;
 
@@ -110,19 +114,23 @@ fn checked_root(root: &Path) -> Result<PathBuf> {
 
 #[derive(Default, Debug)]
 struct Filters {
+    insensitive: bool,
     protected: BTreeSet<String>,
     ignores: BTreeMap<PathBuf, Gitignore>,
 }
 
 impl Filters {
-    fn new(options: &SyncOptions) -> Result<Self> {
-        let mut filters = Self::default();
+    fn new(options: &SyncOptions, insensitive: bool) -> Result<Self> {
+        let mut filters = Self {
+            insensitive,
+            ..Self::default()
+        };
         for path in &options.protected_paths {
             let path = path.trim_end_matches('/');
             if !path.split('/').all(safe_name) {
                 return Err(SyncError::UnsafePath);
             }
-            filters.protected.insert(path_key(path));
+            filters.protected.insert(path_key(path, insensitive));
         }
         Ok(filters)
     }
@@ -133,7 +141,7 @@ impl Filters {
         }
         let path = root.join(parent).join(".gitignore");
         let mut builder = GitignoreBuilder::new(parent);
-        builder.case_insensitive(cfg!(windows))?;
+        builder.case_insensitive(self.insensitive)?;
         match path.symlink_metadata() {
             Ok(meta) if is_link(&meta) || !meta.is_file() => return Err(SyncError::UnsafePath),
             Ok(_) => {
@@ -151,9 +159,10 @@ impl Filters {
     fn excluded(&self, path: &Path, is_dir: bool) -> bool {
         let name = path.file_name().unwrap().to_str().unwrap();
         if PROTECTED.iter().any(|p| name.eq_ignore_ascii_case(p))
-            || self
-                .protected
-                .contains(&path_key(&path.to_str().unwrap().replace('\\', "/")))
+            || self.protected.contains(&path_key(
+                &path.to_str().unwrap().replace('\\', "/"),
+                self.insensitive,
+            ))
         {
             return true;
         }
@@ -179,7 +188,7 @@ impl Filters {
 
 pub fn build_workspace_manifest(root: &Path, options: &SyncOptions) -> Result<WorkspaceManifest> {
     let root = checked_root(root)?;
-    let mut filters = Filters::new(options)?;
+    let mut filters = Filters::new(options, cfg!(windows))?;
     let mut files = BTreeMap::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(parent) = pending.pop() {
@@ -331,7 +340,13 @@ fn checked_target(root: &Path, path: &str, filters: &mut Filters) -> Result<Opti
                     return Err(SyncError::UnsafePath);
                 }
                 #[cfg(windows)]
-                if full.canonicalize()? != full {
+                let resolved = full.canonicalize()?;
+                #[cfg(windows)]
+                if resolved != full
+                    && (!filters.insensitive
+                        || resolved.to_string_lossy().to_lowercase()
+                            != full.to_string_lossy().to_lowercase())
+                {
                     return Err(SyncError::UnsafePath);
                 }
                 Some(m)
@@ -343,12 +358,35 @@ fn checked_target(root: &Path, path: &str, filters: &mut Filters) -> Result<Opti
     Ok(meta)
 }
 
-fn path_key(name: &str) -> String {
-    if cfg!(windows) {
+fn path_key(name: &str, insensitive: bool) -> String {
+    if insensitive {
         name.to_lowercase()
     } else {
         name.to_owned()
     }
+}
+
+fn case_insensitive(root: &Path) -> io::Result<bool> {
+    let probe = tempfile::Builder::new()
+        .prefix(".hitch-case-")
+        .tempfile_in(root)?;
+    let name = probe.path().file_name().unwrap().to_string_lossy();
+    let insensitive = root.join(name.replacen("case", "CASE", 1)).try_exists()?;
+    probe.close()?;
+    Ok(insensitive)
+}
+
+fn rename_case(old: &Path, new: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let (_dir, ref old) = pinned_target(old)?;
+    let new = old.with_file_name(new.file_name().unwrap());
+    let temp = old.with_file_name(format!(".hitch-{}", uuid::Uuid::new_v4()));
+    fs::rename(old, &temp)?;
+    if let Err(error) = fs::rename(&temp, new) {
+        fs::rename(temp, old)?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn apply_sync_patch(
@@ -358,16 +396,50 @@ pub fn apply_sync_patch(
     options: &SyncOptions,
 ) -> Result<SyncApplyReport> {
     let root = checked_root(target_root)?;
-    let mut filters = Filters::new(options)?;
+    let insensitive = case_insensitive(&root)?;
+    let mut filters = Filters::new(options, insensitive)?;
+    let mut removals = BTreeMap::new();
+    for name in &plan.files_to_delete {
+        checked_target(&root, name, &mut filters)?;
+        if removals.insert(path_key(name, insensitive), name).is_some() {
+            return Err(SyncError::CaseConflict);
+        }
+    }
     let mut seen = BTreeSet::new();
+    let mut renames = Vec::new();
+    let mut spellings = BTreeMap::new();
     let mut writes = Vec::new();
-    let mut deletes = Vec::new();
     for entry in &plan.files_to_write {
         let name = &entry.rel_path;
+        let key = path_key(name, insensitive);
+        if !seen.insert(key.clone()) {
+            return Err(SyncError::CaseConflict);
+        }
+        let old = removals.remove(&key);
+        if old == Some(name) {
+            return Err(SyncError::UnsafePath);
+        }
         let current = checked_target(&root, name, &mut filters)?;
+        if insensitive && current.is_some() {
+            let path = root.join(name);
+            let parent = path.parent().unwrap();
+            if !spellings.contains_key(parent) {
+                let names = fs::read_dir(parent)?
+                    .map(|entry| entry.map(|e| e.file_name()))
+                    .collect::<io::Result<BTreeSet<_>>>()?;
+                spellings.insert(parent.to_owned(), names);
+            }
+            let names = &spellings[parent];
+            if !names.contains(path.file_name().unwrap()) {
+                let before = root.join(old.ok_or(SyncError::CaseConflict)?);
+                if !names.contains(before.file_name().unwrap()) {
+                    return Err(SyncError::CaseConflict);
+                }
+                renames.push((before, path));
+            }
+        }
         let bytes = payload_blobs.get(name).ok_or(SyncError::InvalidPayload)?;
-        if !seen.insert(path_key(name))
-            || bytes.len() as u64 != entry.byte_size
+        if bytes.len() as u64 != entry.byte_size
             || digest_hex(Sha256::digest(bytes)) != entry.sha256_hex
         {
             return Err(SyncError::InvalidPayload);
@@ -379,13 +451,8 @@ pub fn apply_sync_patch(
         }
         writes.push((name, bytes));
     }
-    for name in &plan.files_to_delete {
-        if !seen.insert(path_key(name)) {
-            return Err(SyncError::UnsafePath);
-        }
-        if checked_target(&root, name, &mut filters)?.is_some() {
-            deletes.push(name);
-        }
+    for (old, new) in renames {
+        rename_case(&old, &new)?;
     }
     for (name, bytes) in &writes {
         let path = root.join(name);
@@ -393,15 +460,19 @@ pub fn apply_sync_patch(
         fs::create_dir_all(path.parent().unwrap())?;
         atomic_write(&path, bytes)?;
     }
-    for name in &deletes {
-        checked_target(&root, name, &mut filters)?;
+    let mut deleted = 0;
+    for name in removals.into_values() {
+        if checked_target(&root, name, &mut filters)?.is_none() {
+            continue;
+        }
         let path = root.join(name);
         #[cfg(target_os = "linux")]
         let (_dir, path) = pinned_target(&path)?;
         fs::remove_file(path)?;
+        deleted += 1;
     }
     Ok(SyncApplyReport {
         written: writes.len(),
-        deleted: deletes.len(),
+        deleted,
     })
 }

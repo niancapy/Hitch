@@ -33,6 +33,10 @@ pub struct HlcClock {
 }
 
 impl HlcClock {
+    pub(crate) fn actor(&self) -> &NodeId {
+        &self.last.actor_node_id
+    }
+
     pub fn new(actor_node_id: NodeId, max_drift_ms: u64) -> Self {
         Self {
             last: HlcTimestamp {

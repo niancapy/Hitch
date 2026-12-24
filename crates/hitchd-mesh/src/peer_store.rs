@@ -56,7 +56,7 @@ impl PeerTrustStore {
             revoked: broadcast::channel(64).0,
             _storage: storage,
         };
-        store.update(|_| Ok(()))?;
+        store.update::<MeshError>(|_| Ok(()))?;
         Ok(store)
     }
 
@@ -75,7 +75,13 @@ impl PeerTrustStore {
         Ok(())
     }
 
-    fn update(&self, change: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+    pub(crate) fn update<E>(
+        &self,
+        change: impl FnOnce(&Connection) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<MeshError> + From<rusqlite::Error>,
+    {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         change(&tx)?;
@@ -89,6 +95,10 @@ impl PeerTrustStore {
 
     /// Key rotation requires explicit removal. A re-pair never resets the sync cursor.
     pub fn trust_upsert(&self, peer: &TrustedPeer) -> Result<()> {
+        self.update(|tx| Self::upsert_in(tx, peer))
+    }
+
+    pub(crate) fn upsert_in(tx: &Connection, peer: &TrustedPeer) -> Result<()> {
         NodeIdentity::public_key(&peer.public_key_hex)?;
         if peer.peer_node_id.0.trim().is_empty()
             || peer.peer_node_id.0.len() > 256
@@ -108,8 +118,7 @@ impl PeerTrustStore {
             }
             PeerSource::SshBootstrap => "ssh_bootstrap",
         };
-        self.update(|tx| {
-            let count = tx.execute(
+        let count = tx.execute(
                 "INSERT INTO mesh_peers (peer_node_id,alias,peer_source,public_key_hex,endpoints_json,reconnect_launch,updated_at_ms)
                  VALUES (?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(peer_node_id) DO UPDATE SET alias=excluded.alias,peer_source=excluded.peer_source,
@@ -118,11 +127,10 @@ impl PeerTrustStore {
                  WHERE mesh_peers.public_key_hex=excluded.public_key_hex",
                 params![peer.peer_node_id.0,peer.alias,source,peer.public_key_hex,serde_json::to_string(&peer.endpoints)?,peer.reconnect_launch,now_ms()],
             )?;
-            if count != 1 {
-                return Err(MeshError::Auth);
-            }
-            Ok(())
-        })
+        if count != 1 {
+            return Err(MeshError::Auth);
+        }
+        Ok(())
     }
 
     fn read(db: &Connection, id: Option<&NodeId>) -> Result<Vec<TrustedPeer>> {
@@ -162,7 +170,7 @@ impl PeerTrustStore {
     }
 
     pub fn remove_peer(&self, id: &NodeId) -> Result<()> {
-        self.update(|tx| {
+        self.update::<MeshError>(|tx| {
             tx.execute("DELETE FROM mesh_peers WHERE peer_node_id=?1", [&id.0])?;
             Ok(())
         })?;

@@ -1,12 +1,13 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
 use hitchd_acp::process_cage::{ManagedCommandSpec, ProcessCageError};
 use hitchd_mesh::{
+    peer_store::PeerTrustStore,
     ssh_bootstrap::{
         BinarySourceProvider, ReleaseBinary, SshBootstrapper, build_stdio_bridge_spec,
     },
@@ -269,6 +270,23 @@ impl SshCommandRunner for Remote {
             assert!(script.contains("systemctl --user") && script.contains("launchctl"));
             "probe"
         } else if script.contains("hitchd-next.tmp") {
+            let lock = script.find("mkdir .hitchd-deploy-lock").unwrap();
+            let trap = script.find("trap ").unwrap();
+            let transfer = script
+                .find(if script.contains("curl ") {
+                    "curl "
+                } else {
+                    "cat >"
+                })
+                .unwrap();
+            assert!(lock < trap && trap < transfer && transfer < script.find(SHA).unwrap());
+            assert!(script[trap..transfer].contains("rmdir .hitchd-deploy-lock"));
+            assert!(
+                script.find("mv -f").unwrap()
+                    < script
+                        .find("hitchd-next promote --self-test")
+                        .expect("promote inside lock")
+            );
             assert!(script.contains("sha256sum") && script.contains("shasum -a 256"));
             assert!(script.find(SHA).unwrap() < script.find("chmod +x").unwrap());
             assert!(script.find("chmod +x").unwrap() < script.find("mv -f").unwrap());
@@ -287,8 +305,6 @@ impl SshCommandRunner for Remote {
                 )
             );
             "trust"
-        } else if script == "~/.hitch/bin/hitchd-next promote --self-test" {
-            "promote"
         } else {
             assert_eq!(script, "~/.hitch/bin/hitchd-stable service ensure-running");
             "start"
@@ -301,6 +317,9 @@ impl SshCommandRunner for Remote {
             assert!(stdin.is_none());
         }
         self.calls.lock().unwrap().push(name);
+        if name == "upload" && self.fail == "promote" {
+            return Err(SshError::Exit(Some(1)));
+        }
         if name == self.fail {
             return Err(SshError::Exit(Some(match name {
                 "upload" => 65,
@@ -339,6 +358,105 @@ fn engine<'a>(
         local_node_id: id,
         local_pubkey_hex: KEY,
         provider: None,
+    }
+}
+
+#[tokio::test]
+async fn deployment_holds_lock_through_promote() {
+    let dir = tempdir().unwrap();
+    cache(dir.path());
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let scanner = SshConfigScanner::open(dir.path(), &storage).unwrap();
+    scanner.upsert_manual_target(manual()).unwrap();
+    let remote = Remote::new("Linux|x86_64|none|nohup", "");
+    engine(
+        &scanner,
+        dir.path(),
+        &remote,
+        &NodeId("local';echo bad".into()),
+    )
+    .bootstrap("one", |_| {}, |_| Ok(()))
+    .await
+    .unwrap();
+    assert_eq!(
+        *remote.calls.lock().unwrap(),
+        ["probe", "upload", "trust", "start"]
+    );
+}
+
+#[tokio::test]
+async fn target_conflict_rolls_back_only_new_pins() {
+    use hitchd_acp::config::HitchHomePaths;
+    use hitchd_mesh::ssh_bootstrap::RemotePeer;
+    for existing in [false, true] {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(Storage::open(dir.path(), SecretRedactor::default()).unwrap());
+        let scanner = SshConfigScanner::open(dir.path(), &storage).unwrap();
+        let store =
+            PeerTrustStore::open(&HitchHomePaths::new(dir.path()), storage.clone()).unwrap();
+        let id = NodeId("remote".into());
+        if existing {
+            RemotePeer {
+                node_id: id.clone(),
+                public_key_hex: "bb".repeat(32),
+                endpoints: vec![],
+            }
+            .trust(&store, "original", false)
+            .unwrap();
+        }
+        let original = store.get_peer(&id).unwrap();
+        let mirror = fs::read(dir.path().join("peers.toml")).unwrap();
+        for stage in [
+            Stage::ExchangingMeshTrustKeys,
+            Stage::StartingServiceAndProbingAgents,
+        ] {
+            scanner.upsert_manual_target(manual()).unwrap();
+            let remote = Remote::new("Linux|x86_64|2.0.0|nohup", "");
+            let mut called = false;
+            let result = engine(
+                &scanner,
+                dir.path(),
+                &remote,
+                &NodeId("local';echo bad".into()),
+            )
+            .bootstrap(
+                "one",
+                |e| {
+                    if e.stage == stage {
+                        let mut changed = manual();
+                        changed.hostname = "other.invalid".into();
+                        scanner.upsert_manual_target(changed).unwrap();
+                    }
+                },
+                |peer| {
+                    called = true;
+                    peer.trust(&store, "new", true)
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(SshError::TargetChanged)), "{result:?}");
+            assert_eq!(store.get_peer(&id).unwrap(), original);
+            assert_eq!(fs::read(dir.path().join("peers.toml")).unwrap(), mirror);
+            assert_eq!(called, stage == Stage::StartingServiceAndProbingAgents);
+        }
+        scanner.upsert_manual_target(manual()).unwrap();
+        let local = NodeId("local';echo bad".into());
+        let failed = Remote::new("Linux|x86_64|2.0.0|nohup", "start");
+        let result = engine(&scanner, dir.path(), &failed, &local)
+            .bootstrap("one", |_| {}, |peer| peer.trust(&store, "new", true))
+            .await;
+        assert!(matches!(result, Err(SshError::Exit(Some(1)))));
+        assert_eq!(store.get_peer(&id).unwrap(), original);
+        let success = Remote::new("Linux|x86_64|2.0.0|nohup", "");
+        engine(&scanner, dir.path(), &success, &local)
+            .bootstrap("one", |_| {}, |peer| peer.trust(&store, "new", true))
+            .await
+            .unwrap();
+        assert_eq!(store.get_peer(&id).unwrap().unwrap().alias, "new");
+        assert_eq!(
+            scanner.list_ssh_targets().unwrap()[0].bound_node_id,
+            Some(id)
+        );
     }
 }
 
@@ -390,7 +508,7 @@ async fn bootstrap_pins_before_service_and_binds_after_success() {
             ]
         );
         let expected: &[&str] = if deploy {
-            &["probe", "upload", "promote", "trust", "pin", "start"]
+            &["probe", "upload", "trust", "pin", "start"]
         } else {
             &["probe", "trust", "pin", "start"]
         };
@@ -435,7 +553,10 @@ async fn failures_stop_before_binding_or_promoting_unverified_bytes() {
             }
             _ => {
                 assert!(matches!(err, SshError::Exit(Some(1))));
-                assert_eq!(*calls.last().unwrap(), fail);
+                assert_eq!(
+                    *calls.last().unwrap(),
+                    if fail == "promote" { "upload" } else { fail }
+                );
             }
         }
         assert_eq!(scanner.list_ssh_targets().unwrap()[0].bound_node_id, None);
@@ -490,9 +611,6 @@ async fn posix_upload_script_checks_the_received_stream_before_replacing_next() 
             if script.contains("uname -s") {
                 return Ok("Linux|x86_64|none|nohup".into());
             }
-            if script.contains("promote --self-test") {
-                return Err(SshError::Exit(Some(42)));
-            }
             assert!(script.contains("hitchd-next.tmp"));
             let input = if self.1 {
                 Some(File::open(self.0.join("wrong")).await?)
@@ -522,6 +640,13 @@ async fn posix_upload_script_checks_the_received_stream_before_replacing_next() 
     scanner.upsert_manual_target(manual()).unwrap();
     let local = NodeId("local".into());
     cache(dir.path());
+    let executable = b"#!/bin/sh\nset -e\ntest -d .hitchd-deploy-lock\ntest \"$*\" = 'promote --self-test'\nexit 42\n";
+    fs::write(
+        dir.path()
+            .join("cache/bins/hitchd-x86_64-unknown-linux-musl"),
+        executable,
+    )
+    .unwrap();
     let bin = dir.path().join(".hitch/bin");
     fs::create_dir_all(&bin).unwrap();
     fs::write(bin.join("hitchd-next"), b"old").unwrap();
@@ -546,9 +671,10 @@ async fn posix_upload_script_checks_the_received_stream_before_replacing_next() 
             assert_eq!(fs::read(bin.join("hitchd-next")).unwrap(), b"old");
         } else {
             assert!(matches!(err, SshError::Exit(Some(42))), "{err:?}");
-            assert_eq!(fs::read(bin.join("hitchd-next")).unwrap(), BINARY);
+            assert_eq!(fs::read(bin.join("hitchd-next")).unwrap(), executable);
         }
         assert!(!bin.join("hitchd-next.tmp").exists());
+        assert!(!bin.join(".hitchd-deploy-lock").exists());
     }
 }
 

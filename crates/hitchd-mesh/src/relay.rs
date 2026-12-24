@@ -1,19 +1,22 @@
 //! A route is either local, direct, or names exactly one trusted relay.
 //! Replies reverse the recorded path even if a shorter path has since appeared.
 //! A relay terminates each encrypted hop and can see the forwarded payload.
+//! Endpoints pin each other independently. Every forwarded frame has a fresh
+//! signed nonce, even when a stream reuses the original RPC trace for replies.
 use crate::{
     access_link::{parse_pair, validate_endpoint},
-    identity::{MeshError, NodeIdentity, Result},
+    identity::{MeshError, NodeIdentity, Result, now_ms},
     peer_store::PeerTrustStore,
-    transport::{Channels, HANDSHAKE_TIMEOUT, MeshFrame, Mode, Packet, Wire},
+    transport::{Channels, HANDSHAKE_TIMEOUT, MeshFrame, Mode, Packet, StreamDir, Wire},
 };
 use futures::future::BoxFuture;
 use hitchd_protocol::{
     JsonRpcError, JsonRpcFailure, JsonRpcRequest, JsonRpcResponse, JsonRpcVersion, NodeId, TraceId,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -26,6 +29,14 @@ use tokio::{
 };
 
 const MAX_HOPS: u8 = 2;
+const REPLAY_WINDOW_MS: u64 = 60_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct OriginProof {
+    issued_ms: i64,
+    nonce: [u8; 16],
+    signature: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Route {
@@ -35,14 +46,62 @@ pub struct Route {
     pub hop_count: u8,
     pub max_hops: u8,
     pub via: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<OriginProof>,
+    #[serde(skip)]
+    verified: bool,
 }
 
 impl Route {
+    pub fn is_direct(&self) -> bool {
+        self.via.is_none()
+    }
+
+    pub fn is_origin_verified(&self) -> bool {
+        self.verified
+    }
+
+    fn signing_bytes(
+        &self,
+        frame: &MeshFrame,
+        issued_ms: i64,
+        nonce: &[u8; 16],
+    ) -> Result<Vec<u8>> {
+        let mut digest = Sha256::new();
+        digest.update(serde_json::to_vec(frame)?);
+        if let MeshFrame::PtyBinary { payload, .. } = frame {
+            digest.update(payload);
+        }
+        Ok(serde_json::to_vec(&(
+            "hitch/relay/v1",
+            &self.origin_node_id,
+            &self.target_node_id,
+            &self.via,
+            &self.trace_id,
+            issued_ms,
+            nonce,
+            hex::encode(digest.finalize()),
+        ))?)
+    }
+
+    fn sign(&mut self, identity: &NodeIdentity, frame: &MeshFrame, issued_ms: i64) -> Result<()> {
+        let nonce = rand::random();
+        let bytes = self.signing_bytes(frame, issued_ms, &nonce)?;
+        self.proof = Some(OriginProof {
+            issued_ms,
+            nonce,
+            signature: hex::encode(identity.sign(&bytes)),
+        });
+        Ok(())
+    }
+
     fn reversed(&self) -> Self {
         Self {
             origin_node_id: self.target_node_id.clone(),
             target_node_id: self.origin_node_id.clone(),
             hop_count: 0,
+            proof: None,
+            verified: false,
             ..self.clone()
         }
     }
@@ -81,6 +140,7 @@ pub struct MeshRouter {
     neighbors: Mutex<BTreeMap<NodeId, Neighbor>>,
     topology: watch::Sender<Vec<NodeId>>,
     pending: Mutex<Pending>,
+    received: Mutex<BTreeSet<(i64, [u8; 16])>>,
     handler: Box<Handler>,
     capacity: Arc<Semaphore>,
     streams: broadcast::Sender<(Route, MeshFrame)>,
@@ -102,6 +162,7 @@ impl MeshRouter {
             neighbors: Mutex::default(),
             topology: watch::channel(Vec::new()).0,
             pending: Mutex::default(),
+            received: Mutex::default(),
             handler: Box::new(move |route, request| Box::pin(handler(route, request))),
             capacity: Arc::new(Semaphore::new(128)),
             streams: broadcast::channel(64).0,
@@ -185,10 +246,15 @@ impl MeshRouter {
         let peer = id.clone();
         tokio::spawn(async move {
             let run = session.run(queues, topology, |packet| {
-                router
+                match router
                     .upgrade()
                     .ok_or(MeshError::Offline)?
                     .incoming(&peer, packet)
+                {
+                    // A bad origin must not disconnect unrelated users of this relay.
+                    Err(MeshError::Auth) => Ok(()),
+                    result => result,
+                }
             });
             tokio::pin!(run);
             let result = loop {
@@ -231,13 +297,18 @@ impl MeshRouter {
             origin_node_id: self.node_id().clone(),
             target_node_id: target.clone(),
             trace_id: TraceId(hex::encode(rand::random::<[u8; 16]>())),
+            verified: via.is_none(),
             via,
             hop_count: 0,
             max_hops: MAX_HOPS,
+            proof: None,
         })
     }
 
     fn send(&self, mut route: Route, frame: MeshFrame) -> Result<()> {
+        if route.via.is_some() && route.hop_count == 0 {
+            route.sign(&self.identity, &frame, now_ms())?;
+        }
         let next = match (&route.via, route.hop_count) {
             (Some(via), 0) => via,
             (None, 0) | (Some(_), 1) => &route.target_node_id,
@@ -314,6 +385,12 @@ impl MeshRouter {
         if !matches!(frame, MeshFrame::Event(_) | MeshFrame::PtyBinary { .. }) {
             return Err(MeshError::Frame);
         }
+        if !route.is_direct()
+            && matches!(frame, MeshFrame::PtyBinary { .. })
+            && frame.view_id().is_none()
+        {
+            return Err(MeshError::Frame);
+        }
         if &route.target_node_id == self.node_id() {
             self.streams
                 .send((route, frame))
@@ -324,8 +401,30 @@ impl MeshRouter {
         }
     }
 
+    fn verify_origin(&self, route: &Route, frame: &MeshFrame, now: i64) -> Result<()> {
+        let proof = route.proof.as_ref().ok_or(MeshError::Auth)?;
+        if now.abs_diff(proof.issued_ms) > REPLAY_WINDOW_MS || proof.signature.len() != 128 {
+            return Err(MeshError::Auth);
+        }
+        let bytes = route.signing_bytes(frame, proof.issued_ms, &proof.nonce)?;
+        let signature = hex::decode(&proof.signature).map_err(|_| MeshError::Auth)?;
+        self.store
+            .verify_peer_signature(&route.origin_node_id, &bytes, &signature)?;
+        let mut received = self.received.lock().unwrap();
+        while received
+            .first()
+            .is_some_and(|(ms, _)| *ms < now.saturating_sub_unsigned(REPLAY_WINDOW_MS))
+        {
+            received.pop_first();
+        }
+        if received.len() >= 131_072 || !received.insert((proof.issued_ms, proof.nonce)) {
+            return Err(MeshError::Auth);
+        }
+        Ok(())
+    }
+
     fn incoming(self: &Arc<Self>, from: &NodeId, packet: Packet) -> Result<()> {
-        let Some(route) = packet.route else {
+        let Some(mut route) = packet.route else {
             let mut neighbors = self.neighbors.lock().unwrap();
             let peer = neighbors.get_mut(from).ok_or(MeshError::Offline)?;
             return match packet.frame {
@@ -346,17 +445,52 @@ impl MeshRouter {
             failure.origin_node_id = self.node_id().clone();
             failure.via = None;
             let target_node_id = route.target_node_id.clone();
+            let stream = match &packet.frame {
+                MeshFrame::PtyBinary {
+                    pty_id, stream_dir, ..
+                } => Some((
+                    pty_id.clone(),
+                    packet.frame.view_id().ok_or(MeshError::Frame)?,
+                    *stream_dir,
+                )),
+                MeshFrame::Event(event) => packet
+                    .frame
+                    .view_id()
+                    .zip(event["pty_id"].as_str())
+                    .map(|(view, id)| {
+                        (
+                            hitchd_protocol::PtySessionId(id.into()),
+                            view,
+                            StreamDir::Output,
+                        )
+                    }),
+                _ => None,
+            };
             return match self.send(route, packet.frame) {
-                Err(error @ (MeshError::Busy | MeshError::Offline)) => self.send(
-                    failure,
-                    MeshFrame::RouteFailed {
-                        target_node_id,
-                        busy: matches!(error, MeshError::Busy),
-                    },
-                ),
+                Err(error @ (MeshError::Busy | MeshError::Offline)) => {
+                    let busy = matches!(error, MeshError::Busy);
+                    let frame = match stream {
+                        Some((pty_id, view_id, stream_dir)) => MeshFrame::PtyRouteFailed {
+                            target_node_id,
+                            busy,
+                            pty_id,
+                            view_id,
+                            stream_dir,
+                        },
+                        None => MeshFrame::RouteFailed {
+                            target_node_id,
+                            busy,
+                        },
+                    };
+                    self.send(failure, frame)
+                }
                 result => result,
             };
         }
+        if !route.is_direct() {
+            self.verify_origin(&route, &packet.frame, now_ms())?;
+        }
+        route.verified = true;
         match packet.frame {
             MeshFrame::RpcRequest(request) => {
                 let reply = route.reversed();
@@ -421,7 +555,10 @@ impl MeshRouter {
                 }
                 Ok(())
             }
-            MeshFrame::PtyBinary { .. } | MeshFrame::Event(_) => {
+            MeshFrame::PtyRouteFailed { .. } if !route.is_direct() => Err(MeshError::Frame),
+            MeshFrame::PtyBinary { .. }
+            | MeshFrame::Event(_)
+            | MeshFrame::PtyRouteFailed { .. } => {
                 // The last subscriber can detach while a frame is in flight.
                 let _ = self.streams.send((route, packet.frame));
                 Ok(())
@@ -434,6 +571,79 @@ impl MeshRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hitchd_acp::config::HitchHomePaths;
+    use hitchd_protocol::{JsonRpcId, NodeTarget, RpcCall};
+    use hitchd_storage::{SecretRedactor, Storage};
+
+    #[tokio::test]
+    async fn neighbor_cannot_impersonate_relay_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = HitchHomePaths::new(dir.path());
+        let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        let store = Arc::new(PeerTrustStore::open(&home, Arc::new(storage)).unwrap());
+        let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+        let router = MeshRouter::new(identity, store.clone(), |_, _| async {
+            panic!("forged RPC dispatched")
+        });
+        let neighbor = NodeId("B".into());
+        let mut route = router.route_to(router.node_id()).unwrap();
+        route.origin_node_id = NodeId("A".into());
+        route.via = Some(neighbor.clone());
+        route.hop_count = 2;
+        let frame = MeshFrame::RpcRequest(Box::new(JsonRpcRequest {
+            jsonrpc: JsonRpcVersion::V2,
+            id: JsonRpcId::Integer(17),
+            call: RpcCall::NodeSettingsGet(NodeTarget {
+                target_node_id: router.node_id().clone(),
+            }),
+        }));
+        let result = router.incoming(
+            &neighbor,
+            Packet {
+                route: Some(route.clone()),
+                frame: frame.clone(),
+            },
+        );
+        assert!(matches!(result, Err(MeshError::Auth)));
+        let origin_dir = tempfile::tempdir().unwrap();
+        let origin =
+            NodeIdentity::load_or_generate(&HitchHomePaths::new(origin_dir.path())).unwrap();
+        route.sign(&origin, &frame, 100_000).unwrap();
+        assert!(matches!(
+            router.verify_origin(&route, &frame, 100_000),
+            Err(MeshError::Auth)
+        ));
+        crate::ssh_bootstrap::RemotePeer {
+            node_id: route.origin_node_id.clone(),
+            public_key_hex: origin.public_key_hex(),
+            endpoints: vec![],
+        }
+        .trust(&store, "origin", false)
+        .unwrap();
+        let mut forged = route.clone();
+        forged.sign(&router.identity, &frame, 100_000).unwrap();
+        assert!(matches!(
+            router.verify_origin(&forged, &frame, 100_000),
+            Err(MeshError::Auth)
+        ));
+        assert!(matches!(
+            router.verify_origin(&route, &frame, 160_001),
+            Err(MeshError::Auth)
+        ));
+        let mut tampered = frame.clone();
+        if let MeshFrame::RpcRequest(request) = &mut tampered {
+            request.id = JsonRpcId::Integer(18);
+        }
+        assert!(matches!(
+            router.verify_origin(&route, &tampered, 100_000),
+            Err(MeshError::Auth)
+        ));
+        router.verify_origin(&route, &frame, 100_000).unwrap();
+        assert!(matches!(
+            router.verify_origin(&route, &frame, 100_000),
+            Err(MeshError::Auth)
+        ));
+    }
 
     #[test]
     fn rejects_forged_hops_and_return_to_origin() {
@@ -447,6 +657,8 @@ mod tests {
             trace_id: TraceId("0".repeat(32)),
             hop_count: 1,
             max_hops: 2,
+            proof: None,
+            verified: false,
         };
         assert!(route.validate(&a, &b).is_ok());
         assert!(route.validate(&c, &b).is_err());
