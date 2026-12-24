@@ -4,7 +4,8 @@ import { isRollback, projectVisibleEvents, type Device, type SshBootstrapByTarge
 import {
   HitchRpcClient, type BuiltinPiProvidersSnapshot, type HostsListResult, type ClientOptions, type ConnectionState,
   type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
-  type PtySessionSummary, type UiSurfacePreferences,
+  type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
+  type ArenaSession, type ArenaAdoptResult, type ArenaDiscardResult, type ArenaCreateParams, type ArenaAdoptParams,
 } from "@hitch/protocol";
 
 function socketUrl() {
@@ -33,6 +34,11 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [profiles, setProfiles] = useState<WorkerProfile[]>([]);
+  const [quotaByNode, setQuotaByNode] = useState(new Map<string, NodeQuotaSummary>());
+  const quotaVersion = useRef(new Map<string, number>());
+  const [arenas, setArenas] = useState<ArenaSession[]>([]);
+  const [arenaResults, setArenaResults] = useState<Record<string, ArenaAdoptResult | ArenaDiscardResult>>({});
   const [prefs, setPrefs] = useState<UiSurfacePreferences>();
   const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
@@ -63,10 +69,32 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     setError(/revision conflict/i.test(error.message) ? "配置版本冲突，请刷新设备设置后重试。" : error.message);
   }
 
+  function updateQuota(quota: NodeQuotaSummary) {
+    const id = quota.node_id;
+    if (quota.budget.node_id !== id || quota.cooldowns.some(c => c.node_id !== id)) {
+      throw new Error("配额明细与目标设备不匹配");
+    }
+    quotaVersion.current.set(id, (quotaVersion.current.get(id) ?? 0) + 1);
+    setQuotaByNode(current => new Map(current).set(id, quota));
+  }
+
+  function updateArena(arena: ArenaSession) {
+    setArenas(rows => {
+      const previous = rows.find(a => a.arena_id === arena.arena_id);
+      if (!previous) return [...rows, arena];
+      if (previous.updated_at_ms > arena.updated_at_ms) return rows;
+      return rows.map(a => a === previous ? arena : a);
+    });
+  }
+
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
     socketFactory,
     onStateChange: setState,
     onError: report,
+    onQuotaUpdated(quota) {
+      try { updateQuota(quota); } catch (error) { report(error as Error); }
+    },
+    onArenaUpdated: updateArena,
     onSshBootstrapProgress({ target_id, stage, detail }) {
       setBootstrap(current => current[target_id]?.inFlight
         ? { ...current, [target_id]: { inFlight: true, stage, detail } } : current);
@@ -116,6 +144,56 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return { node: { ...settings, builtin_pi_providers: config.providers }, config };
   }
 
+  async function readQuota(id: string, clear?: AdapterKind) {
+    const version = (quotaVersion.current.get(id) ?? 0) + 1;
+    quotaVersion.current.set(id, version);
+    const params = { target_node_id: id };
+    const quota = clear ? await client.quotaCooldownClear({ ...params, adapter: clear })
+      : await client.quotaStatusGet(params);
+    if (quota.node_id !== id) throw new Error("配额快照与请求目标不匹配");
+    if (version === quotaVersion.current.get(id)) updateQuota(quota);
+  }
+
+  function saveProfile(profile: WorkerProfile) {
+    return run(async () => {
+      const saved = await client.profileUpsert(profile);
+      setProfiles(rows => [saved, ...rows.filter(p => p.profile_id !== saved.profile_id)]);
+    });
+  }
+
+  function deleteProfile(profile_id: string) {
+    return run(async () => {
+      const result = await client.profileDelete({ profile_id });
+      if (!result.deleted) throw new Error("工种删除失败，请刷新后重试");
+      setProfiles(rows => rows.filter(p => p.profile_id !== profile_id));
+    });
+  }
+
+  async function createArena(params: ArenaCreateParams) {
+    let created: ArenaSession | undefined;
+    await run(async () => {
+      created = await client.arenaCreate(params);
+      updateArena(created);
+    });
+    return created;
+  }
+
+  function adopt(params: ArenaAdoptParams) {
+    return run(async () => {
+      const result = await client.arenaAdopt(params);
+      updateArena(result.arena);
+      setArenaResults(current => ({ ...current, [params.arena_id]: result }));
+    });
+  }
+
+  function discard(arena_id: string) {
+    return run(async () => {
+      const result = await client.arenaDiscard({ arena_id });
+      if (!result.discarded) throw new Error("竞技场未能放弃，请检查清理状态");
+      setArenaResults(current => ({ ...current, [arena_id]: result }));
+    });
+  }
+
   function updateSettings(node: NodeSettingsSnapshot, config?: BuiltinPiProvidersSnapshot) {
     setSettings(node);
     if (config) setProviders(config);
@@ -129,6 +207,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     setSettings(undefined);
     setProviders(undefined);
     setError("");
+    void readQuota(id).catch(error => { if (version === selection.current) report(error); });
     try {
       const { node, config } = await readNode(id);
       if (version === selection.current) updateSettings(node, config);
@@ -144,6 +223,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     if (!settingsId || settingsId === id) {
       setSettingsId(id);
       updateSettings(node, config);
+      void readQuota(id).catch(report);
     }
   }
 
@@ -192,6 +272,16 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   useEffect(() => {
     if (state !== "connected") return;
     const controller = new AbortController();
+    // Rebuild the list on reconnect, preserving any pushes that race the snapshot.
+    const before = new Set(arenas);
+    void client.arenaList().then(list => {
+      if (controller.signal.aborted) return;
+      setArenas(current => {
+        const newer = current.filter(a => !before.has(a) &&
+          !list.some(b => a.arena_id === b.arena_id && b.updated_at_ms > a.updated_at_ms));
+        return [...newer, ...list.filter(a => !newer.some(b => a.arena_id === b.arena_id))];
+      });
+    }, report);
     void run(async () => {
       const response = await fetch("/health", { signal: controller.signal });
       if (!response.ok) throw new Error("设备信息读取失败 · " + response.status);
@@ -202,6 +292,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         loadNode(target.current || health.node_id),
         settingsId && settingsId !== target.current && selectSettings(settingsId),
         refreshHosts(),
+        client.profileList().then(setProfiles),
         client.threadList().then(setThreads),
         client.prefsUiSurfaceGet().then(setPrefs),
         refreshInbox(),
@@ -242,6 +333,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   return {
     client, state, error, setError, busy: busy || state !== "connected", run,
+    profiles, saveProfile, deleteProfile, quotaByNode, readQuota,
+    arenas, arenaResults, createArena, adopt, discard,
     threads, setThreads, events, requests, refreshInbox,
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, nodes, online, local, hosts, refreshHosts,

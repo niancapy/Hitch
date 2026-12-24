@@ -1,4 +1,5 @@
 @import "./components/annotate-diff.css";
+@import "./components/operate.css";
 
 :root {
   color-scheme: light;
