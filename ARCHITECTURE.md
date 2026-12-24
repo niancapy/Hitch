@@ -13,4 +13,10 @@ Hitch 在每台设备运行一个 `hitchd`。Web 和桌面端通过 JSON-RPC 2.0
 - **节点与个人数据**分别保存在设备运行目录和 `mind/`。跨机关联通过配对、公钥信任和授权路由完成。控制面同步工程、看板与 Bot 变更，单机密钥和路径留在所属设备。
 - **编排**限制 Bot 的可见节点和子 Worker 能力，按 `WorkerProfile` 选择引擎和降级链。配额冷却、每日成本上限、验收失败计数由内核裁决。
 
+## M3 对等网络契约
+
+- `hosts.list` 接收空对象，一次返回 `local_node_id`、`local_display_name`、`servers` 和 `ssh_targets`。SSH 自举通过 `event.ssh_bootstrap_progress` 推送阶段。服务启动前，自举回调用 `RemotePeer::trust` 向共享的 `PeerTrustStore` 登记密钥，遇到已有节点的公钥冲突即中止。
+- `pty.write_input` 与 `ThreadTurnParams`（Diff、取消、回滚）可带 `target_node_id`，省略时沿用本机语义。客户端从已挂载终端获取写入目标。网关在接入远端转发前对非本机目标返回 404，避免误操作本地同名会话。
+- `mesh.push_artifact` 和 `mesh.list_artifacts` 共用 `RunArtifact`。元数据与 `run_artifacts` 的公开字段一致，包含 `sha256_hex`，不包含 `run_id` 和本地缓存路径。列表可指定目标节点，并按 `issue_id`、`thread_id` 取交集。文件内容单独传输，接收端核验长度和摘要后入库。
+
 见 [架构不变量](docs/architecture/invariants.md)、[测试规范](docs/rules/test-standards.md) 与 [里程碑](ROADMAP.md)。

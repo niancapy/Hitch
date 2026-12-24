@@ -2,8 +2,10 @@ use hitchd_acp::config::{HitchHomePaths, NodeLocalConfig};
 use hitchd_mesh::{
     access_link::{create_access_link, parse_access_link},
     identity::{MeshError, NodeIdentity},
-    peer_store::{PeerSource, PeerTrustStore, TrustedPeer},
+    peer_store::{PeerSource, PeerTrustStore},
     relay::{MeshRouter, Route},
+    ssh_bootstrap::RemotePeer,
+    ssh_scanner::SshError,
     transport::{MeshFrame, StreamDir},
 };
 use hitchd_protocol::{
@@ -63,19 +65,13 @@ impl Node {
     }
 
     fn trust_ssh(&self, other: &Node) {
-        self.trust
-            .trust_upsert(&TrustedPeer {
-                peer_node_id: other.id().clone(),
-                alias: other.id().0.clone(),
-                public_key_hex: other.identity.public_key_hex(),
-                peer_source: PeerSource::SshBootstrap,
-                endpoints: vec!["ssh-target".into()],
-                reconnect_launch: true,
-                last_physical_ms: 0,
-                last_logical: 0,
-                updated_at_ms: 0,
-            })
-            .unwrap();
+        RemotePeer {
+            node_id: other.id().clone(),
+            public_key_hex: other.identity.public_key_hex(),
+            endpoints: vec!["ssh-target".into()],
+        }
+        .trust(&self.trust, &other.id().0, true)
+        .unwrap();
     }
 
     async fn link(&self) -> (TcpListener, String) {
@@ -179,6 +175,10 @@ fn persistent_identity_and_atomic_trust_mirror() {
     .unwrap();
     a.trust_ssh(&b);
     let mut peer = a.trust.get_peer(b.id()).unwrap().unwrap();
+    assert_eq!(peer.peer_source, PeerSource::SshBootstrap);
+    assert_eq!(peer.alias, b.id().0);
+    assert_eq!(peer.endpoints, ["ssh-target"]);
+    assert!(peer.reconnect_launch);
     assert_eq!((peer.last_physical_ms, peer.last_logical), (123, 9));
     peer.public_key_hex = loaded.public_key_hex();
     assert!(matches!(a.trust.trust_upsert(&peer), Err(MeshError::Auth)));
@@ -259,6 +259,25 @@ async fn signed_pairing_consumes_ticket_and_rejects_impersonation() {
     assert!(matches!(server, Err(MeshError::Auth)));
     assert_eq!(a.trust.list_peers().unwrap().len(), 1);
     b.rpc(&a, 1, None).await;
+}
+
+#[tokio::test]
+async fn ssh_bootstrap_cannot_replace_an_access_link_pin() {
+    let local = Node::new("local");
+    let remote = Node::new("remote");
+    local.pair(&remote).await;
+    let original = local.trust.get_peer(remote.id()).unwrap().unwrap();
+    assert_eq!(original.peer_source, PeerSource::AccessLink);
+    let impostor = RemotePeer {
+        node_id: remote.id().clone(),
+        public_key_hex: local.identity.public_key_hex(),
+        endpoints: vec!["other:9400".into()],
+    };
+    assert!(matches!(
+        impostor.trust(&local.trust, "other", false),
+        Err(SshError::Trust(_))
+    ));
+    assert_eq!(local.trust.get_peer(remote.id()).unwrap(), Some(original));
 }
 
 fn pty(dir: StreamDir, bytes: &[u8]) -> MeshFrame {

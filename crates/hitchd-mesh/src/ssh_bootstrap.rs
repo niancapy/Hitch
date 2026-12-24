@@ -1,7 +1,10 @@
 //! A successful SSH probe precedes deployment. Only a checked next slot is
 //! promoted. The caller pins the peer in its shared trust store before service
 //! startup, then attaches the stdio bridge for the first node.agents_probe.
-use crate::ssh_scanner::{Result, SshCommandRunner, SshConfigScanner, SshError, ssh, validate};
+use crate::{
+    peer_store::{PeerSource, PeerTrustStore, TrustedPeer},
+    ssh_scanner::{Result, SshCommandRunner, SshConfigScanner, SshError, ssh, validate},
+};
 use async_trait::async_trait;
 use hitchd_acp::process_cage::ManagedCommandSpec;
 use hitchd_protocol::{
@@ -106,6 +109,25 @@ pub struct RemotePeer {
     pub node_id: NodeId,
     pub public_key_hex: String,
     pub endpoints: Vec<String>,
+}
+
+impl RemotePeer {
+    /// Use inside the bootstrap callback so a pin conflict stops service startup.
+    pub fn trust(&self, store: &PeerTrustStore, alias: &str, reconnect: bool) -> Result<()> {
+        store
+            .trust_upsert(&TrustedPeer {
+                peer_node_id: self.node_id.clone(),
+                alias: alias.into(),
+                public_key_hex: self.public_key_hex.clone(),
+                endpoints: self.endpoints.clone(),
+                peer_source: PeerSource::SshBootstrap,
+                reconnect_launch: reconnect,
+                last_physical_ms: 0,
+                last_logical: 0,
+                updated_at_ms: 0,
+            })
+            .map_err(|error| SshError::Trust(error.to_string()))
+    }
 }
 
 fn hex32(value: &str) -> bool {

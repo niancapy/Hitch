@@ -269,6 +269,50 @@ fn json_rpc_envelopes_enforce_version_and_exclusive_outcomes() {
 }
 
 #[test]
+fn mesh_calls_preserve_routes_filters_and_legacy_local_requests() {
+    for wire in [
+        json!({"method":"hosts.list","params":{}}),
+        json!({"method":"mesh.list_artifacts","params":{}}),
+        json!({"method":"mesh.list_artifacts","params":{"target_node_id":"n","thread_id":"t","issue_id":"i"}}),
+        json!({"method":"workspace.diff","params":{"thread_id":"t","turn_id":"u"}}),
+        json!({"method":"workspace.diff","params":{"thread_id":"t","turn_id":"u","target_node_id":"n"}}),
+        json!({"method":"pty.write_input","params":{"pty_id":"p","data":"x","target_node_id":"n"}}),
+    ] {
+        assert_eq!(
+            to_value(from_value::<RpcCall>(wire.clone()).unwrap()).unwrap(),
+            wire
+        );
+    }
+    let hosts =
+        json!({"local_node_id":"n","local_display_name":"Laptop","servers":[],"ssh_targets":[]});
+    assert_eq!(
+        to_value(from_value::<HostsListResult>(hosts.clone()).unwrap()).unwrap(),
+        hosts
+    );
+}
+
+#[test]
+fn artifact_metadata_round_trips_with_digest_and_safe_integers() {
+    let mut wire = json!({
+        "artifact_id":"a","issue_id":null,"thread_id":"t","origin_node_id":"n",
+        "file_name":"a.txt","mime_type":"text/plain","sha256_hex":"ab".repeat(32),
+        "byte_size":9_007_199_254_740_991_u64,"created_at_ms":-9_007_199_254_740_991_i64
+    });
+    let mut artifact = from_value::<RunArtifact>(wire.clone()).unwrap();
+    assert_eq!(to_value(&artifact).unwrap(), wire);
+    artifact.byte_size += 1;
+    assert!(to_value(&artifact).is_err());
+    wire["byte_size"] = json!(artifact.byte_size);
+    assert!(from_value::<RunArtifact>(wire.clone()).is_err());
+    artifact.byte_size = 1;
+    artifact.created_at_ms -= 1;
+    assert!(to_value(&artifact).is_err());
+    wire["byte_size"] = json!(1);
+    wire["created_at_ms"] = json!(artifact.created_at_ms);
+    assert!(from_value::<RunArtifact>(wire).is_err());
+}
+
+#[test]
 fn ssh_notifications_round_trip_without_request_ids() {
     let mut event = json!({
         "jsonrpc":"2.0", "method":"event.ssh_bootstrap_progress",

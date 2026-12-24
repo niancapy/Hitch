@@ -165,6 +165,9 @@ pub struct PtyDetachParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct PtyWriteInputParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
     pub pty_id: PtySessionId,
     pub data: String,
 }

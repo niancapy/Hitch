@@ -1,6 +1,6 @@
 use hitchd_protocol::{
     JsonRpcFailure, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccess, RpcCall,
-    RpcContract, RpcEvent, RpcMethod,
+    RpcContract, RpcEvent, RpcMethod, RunId,
 };
 use std::{
     collections::BTreeMap,
@@ -36,6 +36,8 @@ fn export_bindings() -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
     let cfg = Config::new().with_out_dir(temp.path());
     RpcContract::export_all(&cfg)?;
+    // Keep the public identifier available independently of artifact metadata.
+    RunId::export_all(&cfg)?;
     RpcMethod::export_all(&cfg)?;
     JsonRpcRequest::export_all(&cfg)?;
     JsonRpcResponse::export_all(&cfg)?;

@@ -8,7 +8,7 @@ use hitchd_mesh::{
         SyncOptions, SyncPlan, apply_sync_patch, build_workspace_manifest, compute_sync_diff,
     },
 };
-use hitchd_protocol::{IssueId, NodeId, ThreadId};
+use hitchd_protocol::{IssueId, NodeId, RpcCall, ThreadId};
 use hitchd_storage::{SecretRedactor, Storage};
 use rusqlite::Connection;
 use serde_json::json;
@@ -390,6 +390,29 @@ fn rejects_traversal_and_directory_links() {
         assert!(apply_sync_patch(&root, &write, &blobs, &options).is_err());
     }
     assert_eq!(fs::read(dir.path().join("escape.txt")).unwrap(), b"safe");
+}
+
+#[test]
+fn pushed_artifact_lists_the_same_wire_metadata_without_local_paths() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let mut store = ArtifactStore::open(dir.path(), &storage).unwrap();
+    let metadata = json!({
+        "artifact_id":"a","thread_id":"t","issue_id":null,"origin_node_id":"src",
+        "file_name":"test.txt","mime_type":"text/plain","byte_size":3,"created_at_ms":123,
+        "sha256_hex":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    });
+    let call = json!({"method":"mesh.push_artifact","params":{"target_node_id":"dst","artifact":metadata}});
+    let RpcCall::MeshPushArtifact(push) = serde_json::from_value(call).unwrap() else {
+        panic!("expected mesh.push_artifact");
+    };
+    store
+        .receive_remote_artifact(&push.artifact, b"abc")
+        .unwrap();
+    let listed = store
+        .list_artifacts(None, Some(&ThreadId("t".into())))
+        .unwrap();
+    assert_eq!(serde_json::to_value(listed).unwrap(), json!([metadata]));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use crate::{
     AdapterKind, ArtifactId, BotId, CommentId, IssueId, MountId, NodeId, PermissionMode, ProjectId,
-    RunId, TakeoverId, ThreadId, VerifyGateReceipt,
+    TakeoverId, ThreadId, VerifyGateReceipt,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -93,10 +93,9 @@ pub struct WorkerProfile {
     pub fallback_chain: Vec<AdapterKind>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RunArtifact {
     pub artifact_id: ArtifactId,
-    pub run_id: RunId,
     pub issue_id: Option<IssueId>,
     pub thread_id: Option<ThreadId>,
     pub origin_node_id: NodeId,
@@ -105,6 +104,7 @@ pub struct RunArtifact {
     #[serde(with = "crate::safe_int")]
     #[ts(type = "number")]
     pub byte_size: u64,
+    pub sha256_hex: String,
     #[serde(with = "crate::safe_int")]
     #[ts(type = "number")]
     pub created_at_ms: i64,

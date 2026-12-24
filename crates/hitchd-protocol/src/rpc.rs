@@ -141,6 +141,7 @@ methods! {
     NodeBuiltinPiProvidersGet: "node.builtin_pi_providers_get" (NodeTarget) -> BuiltinPiProvidersSnapshot,
     NodeBuiltinPiProvidersPut: "node.builtin_pi_providers_put" (BuiltinPiProvidersPutParams) -> BuiltinPiProvidersSnapshot,
     NodeSelfUpgrade: "node.self_upgrade" (NodeSelfUpgradeParams) -> (),
+    HostsList: "hosts.list" (EmptyParams) -> HostsListResult,
     HostsAdvertiseLinkCreate: "hosts.advertise_link_create" (AdvertiseLinkCreateParams) -> AccessLinkResult,
     HostsServerPairAdd: "hosts.server_pair_add" (ServerPairAddParams) -> RemoteDaemonServerEntry,
     HostsSshScanConfig: "hosts.ssh_scan_config" (EmptyParams) -> Vec<SshHostTarget>,
@@ -174,6 +175,7 @@ methods! {
     BotProfileUpsert: "bot.profile_upsert" (WorkerProfile) -> WorkerProfile,
     MeshSyncWorkspace: "mesh.sync_workspace" (SyncWorkspaceParams) -> SyncWorkspaceResult,
     MeshPushArtifact: "mesh.push_artifact" (PushArtifactParams) -> RunArtifact,
+    MeshListArtifacts: "mesh.list_artifacts" (ListArtifactsParams) -> Vec<RunArtifact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -210,6 +212,14 @@ pub struct BuiltinPiProvidersPutParams {
 pub struct NodeSelfUpgradeParams {
     pub target_node_id: NodeId,
     pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct HostsListResult {
+    pub local_node_id: NodeId,
+    pub local_display_name: String,
+    pub servers: Vec<RemoteDaemonServerEntry>,
+    pub ssh_targets: Vec<SshHostTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -294,6 +304,9 @@ pub struct ThreadSetModelParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ThreadTurnParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
     pub thread_id: ThreadId,
     pub turn_id: TurnId,
 }
@@ -372,4 +385,17 @@ pub struct SyncWorkspaceResult {
 pub struct PushArtifactParams {
     pub target_node_id: NodeId,
     pub artifact: RunArtifact,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ListArtifactsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub issue_id: Option<IssueId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread_id: Option<ThreadId>,
 }

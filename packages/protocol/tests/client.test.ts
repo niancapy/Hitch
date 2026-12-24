@@ -155,6 +155,29 @@ it("waits for detach and replays all of abcd from zero despite stale PTY tails",
   client.disconnect();
 });
 
+it("delivers SSH bootstrap progress to the requesting client", () => {
+  const socket = new Socket();
+  const onSshBootstrapProgress = vi.fn();
+  const client = new HitchRpcClient("ws://test", { socketFactory: vi.fn().mockReturnValue(socket), onSshBootstrapProgress });
+  client.connect();
+  socket.onopen!();
+  const params = { target_id: "box", stage: "deploying_hitchd_binary", detail: "copy" };
+  socket.receive({ method: "event.ssh_bootstrap_progress", params });
+  expect(onSshBootstrapProgress).toHaveBeenCalledExactlyOnceWith(params);
+  client.disconnect();
+});
+
+it("routes confirmed PTY input to the attached node", async () => {
+  const { client, first } = setup();
+  client.ptyAttach(target, vi.fn());
+  first.receive({ id: 1, result: attached });
+  const write = client.ptyWriteInputConfirmed("p", "x");
+  expect(first.sent.at(-1)?.params).toEqual({ ...target, data: "x" });
+  first.receive({ id: 2, result: { written_bytes: 1 } });
+  await expect(write).resolves.toEqual({ written_bytes: 1 });
+  client.disconnect();
+});
+
 it("matches confirmed PTY writes by request id despite reversed replies and keyboard errors", async () => {
   const { client, first } = setup();
   const keyboardError = vi.fn();

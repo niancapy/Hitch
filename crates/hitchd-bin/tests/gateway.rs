@@ -1648,6 +1648,11 @@ async fn provider_secrets_revision_and_rpc_errors() {
     for (method, params, code) in [
         ("node.settings_get", json!({"target_node_id":"remote"}), 404),
         (
+            "workspace.diff",
+            json!({"turn_id":"t","thread_id":"t","target_node_id":"remote"}),
+            404,
+        ),
+        (
             "thread.subscribe",
             json!({"after_seq":9007199254740992u64,"thread_id":"t"}),
             -32602,

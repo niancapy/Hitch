@@ -1,6 +1,6 @@
 import type {
   JsonRpcNotification, JsonRpcResponse, PermissionRequest, PtyAttachResult, PtyDetachParams,
-  PtyExitedNotification, PtySessionId, PtyWriteInputResult, ThreadEvent, ThreadSubscribeParams,
+  PtyExitedNotification, PtySessionId, PtyWriteInputResult, SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams,
 } from "./generated";
 import { decodePtyOutputFrame, encodePtyInputFrame } from "./binary";
 import type { RpcClient, RpcMethods } from "./index";
@@ -15,6 +15,7 @@ export interface ClientOptions {
   onThreadEvent?: (event: ThreadEvent) => void;
   onInboxUpdated?: (pending: PermissionRequest[]) => void;
   onPermissionRequested?: (request: PermissionRequest) => void;
+  onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
   onError?: (error: Error) => void;
 }
 
@@ -145,6 +146,7 @@ export class HitchRpcClient implements RpcClient {
         case "event.thread": return this.deliver(frame.params);
         case "event.inbox_updated": return this.options.onInboxUpdated?.(frame.params.pending);
         case "event.permission_requested": return this.options.onPermissionRequested?.(frame.params);
+        case "event.ssh_bootstrap_progress": return this.options.onSshBootstrapProgress?.(frame.params);
       }
       return;
     }
@@ -297,7 +299,8 @@ export class HitchRpcClient implements RpcClient {
   prefsUiSurfacePut(params: Params<"prefs.ui_surface_put">) { return this.call("prefs.ui_surface_put", params); }
 
   async ptyWriteInputConfirmed(ptyId: PtySessionId, data: string): Promise<PtyWriteInputResult> {
-    const result = await this.call("pty.write_input", { pty_id: ptyId, data });
+    const target_node_id = this.terminals.get(ptyId)?.params.target_node_id;
+    const result = await this.call("pty.write_input", { pty_id: ptyId, target_node_id, data });
     if (result?.written_bytes !== new TextEncoder().encode(data).byteLength) {
       throw new Error("Invalid PTY write acknowledgement");
     }

@@ -1,15 +1,14 @@
 //! Sidecar metadata mirrors run_artifacts without exposing a local cache path.
-//! The RPC RunArtifact lacks a digest and requires a run_id absent from this table.
 use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
 };
 
+pub use hitchd_protocol::RunArtifact;
 use hitchd_protocol::{ArtifactId, IssueId, NodeId, ThreadId};
 use hitchd_storage::Storage;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -17,19 +16,6 @@ use crate::workspace_sync::{atomic_write, digest_hex, hash_file, is_link, open_f
 
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
 const SELECT: &str = "SELECT artifact_id,issue_id,thread_id,origin_node_id,file_name,mime_type,byte_size,sha256_hex,created_at_ms FROM run_artifacts";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunArtifact {
-    pub artifact_id: ArtifactId,
-    pub issue_id: Option<IssueId>,
-    pub thread_id: Option<ThreadId>,
-    pub origin_node_id: NodeId,
-    pub file_name: String,
-    pub mime_type: String,
-    pub byte_size: u64,
-    pub sha256_hex: String,
-    pub created_at_ms: i64,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArtifactError {

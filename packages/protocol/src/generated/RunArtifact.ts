@@ -2,7 +2,6 @@
 import type { ArtifactId } from "./ArtifactId";
 import type { IssueId } from "./IssueId";
 import type { NodeId } from "./NodeId";
-import type { RunId } from "./RunId";
 import type { ThreadId } from "./ThreadId";
 
-export type RunArtifact = { artifact_id: ArtifactId, run_id: RunId, issue_id: IssueId | null, thread_id: ThreadId | null, origin_node_id: NodeId, file_name: string, mime_type: string, byte_size: number, created_at_ms: number, };
+export type RunArtifact = { artifact_id: ArtifactId, issue_id: IssueId | null, thread_id: ThreadId | null, origin_node_id: NodeId, file_name: string, mime_type: string, byte_size: number, sha256_hex: string, created_at_ms: number, };

@@ -315,6 +315,11 @@ async fn confirmed_input_replies_by_request_id_and_counts_utf8_bytes() {
     assert_eq!(detached["error"]["code"], 409, "{detached}");
 
     attach(&server, &mut ws, 0, 0).await;
+    let remote = json!({"target_node_id":"elsewhere","pty_id":ID,"data":"wrong terminal"});
+    assert_eq!(
+        call(&mut ws, "pty.write_input", remote).await["error"]["code"],
+        404
+    );
     let oversized = json!({"pty_id":ID,"data":"x".repeat(256 * 1024 + 1)});
     let rejected = call(&mut ws, "pty.write_input", oversized).await;
     assert_eq!(rejected["error"]["code"], 429, "{rejected}");
