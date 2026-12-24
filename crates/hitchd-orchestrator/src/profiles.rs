@@ -39,9 +39,7 @@ impl WorkerProfileRegistry {
     pub fn upsert(&self, profile: WorkerProfile) -> Result<()> {
         if profile.profile_id.0.trim().is_empty()
             || profile.name.trim().is_empty()
-            || profile
-                .max_turn_budget_usd
-                .is_some_and(|value| !value.is_finite() || value <= 0.0)
+            || crate::TurnBudget::new(profile.max_turn_budget_usd).is_err()
         {
             return Err(OrchestratorError::Invalid(
                 "invalid profile id, name or turn budget",

@@ -73,6 +73,8 @@ pub enum AcpPermissionResolution {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AcpTurnEvent {
     ApiUsage {
+        /// Cumulative ACP snapshots are estimates until the response settles.
+        provisional: bool,
         provider_name: String,
         input_tokens: u64,
         output_tokens: u64,
@@ -152,6 +154,7 @@ impl AcpTurnEvent {
             None => 0.0,
         };
         Ok(Some(Self::ApiUsage {
+            provisional: false,
             provider_name: message["provider"]
                 .as_str()
                 .or_else(|| usage["provider"].as_str())

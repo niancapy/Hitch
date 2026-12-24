@@ -161,7 +161,8 @@ fn report_for(run: &WorkerRunSummary) -> WorkerTaskReport {
 
 pub(crate) struct Plan {
     pub target: ResolvedCandidate,
-    profile: Option<WorkerProfile>,
+    pub fallbacks: Vec<ResolvedCandidate>,
+    pub profile: Option<WorkerProfile>,
     pub request: WorkerSpawnRequest,
 }
 
@@ -245,8 +246,10 @@ impl WorkerOrchestrator {
                 ));
             }
         };
+        let mut candidates = candidates.into_iter();
         Ok(Plan {
-            target: candidates.into_iter().next().unwrap(),
+            target: candidates.next().unwrap(),
+            fallbacks: candidates.collect(),
             profile,
             request,
         })
@@ -290,6 +293,7 @@ impl WorkerOrchestrator {
         let plan = self.plan(scope, request).await?;
         self.start(scope, plan, WorkerRunId(id()), ThreadId(id()))
             .await
+            .map(|(run, _)| run)
     }
 
     pub(crate) async fn start(
@@ -298,7 +302,8 @@ impl WorkerOrchestrator {
         plan: Plan,
         run_id: WorkerRunId,
         thread_id: ThreadId,
-    ) -> Result<WorkerRunSummary> {
+    ) -> Result<(WorkerRunSummary, watch::Receiver<ResolvedCandidate>)> {
+        let (target, selected) = watch::channel(plan.target.clone());
         let mut active = self.active.lock().await;
         let mut run = WorkerRunSummary {
             run_id: run_id.clone(),
@@ -320,7 +325,7 @@ impl WorkerOrchestrator {
         let scope = scope.clone();
         let mut running = run.clone();
         let task = tokio::spawn(async move {
-            let result = service.execute(&scope, &mut running, plan).await;
+            let result = service.execute(&scope, &mut running, plan, target).await;
             let mut active = service.active.lock().await;
             let Some(entry) = active.get_mut(&running.run_id) else {
                 return;
@@ -346,7 +351,7 @@ impl WorkerOrchestrator {
                 persistence_error: None,
             },
         );
-        Ok(run)
+        Ok((run, selected))
     }
 
     async fn execute(
@@ -354,11 +359,13 @@ impl WorkerOrchestrator {
         scope: &CallerScope,
         run: &mut WorkerRunSummary,
         plan: Plan,
+        selected: watch::Sender<ResolvedCandidate>,
     ) -> Result<WorkerRawOutcome> {
         let Plan {
             mut target,
             request,
             profile,
+            ..
         } = plan;
         // Time can pass in the queue, especially while preparing an arena worktree.
         let breaker = QuotaCircuitBreaker::new(self.storage.clone());
@@ -378,6 +385,8 @@ impl WorkerOrchestrator {
                 .resolve_execution_candidates(profile, request.node_id.as_ref())?
                 .remove(0);
         }
+        let max_turn_budget_usd = profile.as_ref().and_then(|p| p.max_turn_budget_usd);
+        let mut budget = TurnBudget::new(max_turn_budget_usd)?;
         let mut attempted = vec![];
         loop {
             {
@@ -385,6 +394,7 @@ impl WorkerOrchestrator {
                 if !active.contains_key(&run.run_id) {
                     return Ok(WorkerRawOutcome::Cancelled);
                 }
+                selected.send_replace(target.clone());
                 run.node_id = target.node_id.clone();
                 run.adapter = target.adapter.clone();
                 run.status = WorkerRunStatus::Running;
@@ -406,7 +416,7 @@ impl WorkerOrchestrator {
                 system_prompt_prefix: profile
                     .as_ref()
                     .and_then(|p| p.system_prompt_prefix.clone()),
-                max_turn_budget_usd: profile.as_ref().and_then(|p| p.max_turn_budget_usd),
+                max_turn_budget_usd,
                 workspace_path: run.workspace_path.clone(),
                 depth: 1,
                 strip_orchestration_mcp: true,
@@ -462,6 +472,7 @@ impl WorkerOrchestrator {
                         usage.est_cost_usd,
                         self.daily_cap_usd,
                     )?;
+                    budget.charge(usage.est_cost_usd)?;
                     return Ok(outcome);
                 }
                 _ => return Ok(outcome),

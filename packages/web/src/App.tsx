@@ -20,8 +20,13 @@ const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
 
 function terminalKey(session: Pick<PtySessionSummary, "pty_id">) { return "pty/" + session.pty_id; }
 
+function handoffTargetChanged({ event_kind, payload }: ThreadEvent) {
+  return event_kind === "model_changed" && !!payload && typeof payload === "object" && "origin_node_id" in payload;
+}
+
 function turnActive(last?: ThreadEvent) {
-  return last && !["turn_cancelled", "turn_failed", "turn_completed", "rolled_back", "model_changed"].includes(last.event_kind);
+  return last && (handoffTargetChanged(last) ||
+    !["turn_cancelled", "turn_failed", "turn_completed", "rolled_back", "model_changed"].includes(last.event_kind));
 }
 
 function BackgroundChat({ client, id, events, onError, onSelect }: {
@@ -131,6 +136,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const activeDevice = nodes.find(node => node.id === nodeId);
   function deviceName(id: string) { return nodes.find(node => node.id === id)?.name ?? id; }
   const events = gateway.events[id] ?? [];
+  const switched = events.findLast(handoffTargetChanged);
+  useEffect(() => {
+    if (!switched) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void client.threadList().then(async rows => {
+      const target = rows.find(t => t.thread_id === id);
+      if (signal.aborted || !target) return;
+      gateway.setThreads(current => current.map(t => t.thread_id === id ? target : t));
+      if (snapshot?.node_id !== target.origin_node_id) await gateway.loadNode(target.origin_node_id, signal);
+    }).catch(error => { if (!signal.aborted) setError(error.message); });
+    return () => controller.abort();
+  }, [id, switched]);
   const last = events.at(-1);
   const reviewThread = thread ?? (terminal && threads.find(t =>
     t.origin_node_id === terminal.origin_node_id && t.workspace_path === terminal.cwd));
@@ -533,7 +551,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   const chatPane = <>
-      {handoff && <HandoffSummary result={handoff} deviceName={deviceName} />}
+      {handoff && thread && <HandoffSummary result={{ ...handoff, to_node_id: thread.origin_node_id,
+        to_adapter: thread.adapter }} deviceName={deviceName} />}
       {thread ? <div className="history" ref={scroll} onScroll={e => {
         const view = e.currentTarget;
         pinned.current = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
@@ -544,7 +563,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
         <h1>新建对话</h1>
         {snapshot && <Badge>{snapshot.display_name}</Badge>}
       </div>}
-      {snapshot && <Composer key={snapshot.node_id + "/" + id} snapshot={snapshot} nodes={online}
+      {snapshot && <Composer key={[snapshot.node_id, id, thread && adapterKey(thread.adapter)].join("/")}
+        snapshot={snapshot} nodes={online}
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
         adapter={thread?.adapter} text={message} onTextChange={setMessage} busy={busy} onNodeChange={node => run(async () => {
           await gateway.loadNode(node);

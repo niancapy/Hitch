@@ -26,8 +26,14 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     if (type) {
         send({type:"response",id,command:type,success:true,data:{sessionId:"pi"}});
         if (type === "prompt") {
-            send({type:"agent_end", messages:[{role:"assistant", provider:"lab", usage:{input:17, output:4, cost:{total:1.5}},content:[{type:"text",text:"paid"}]}]});
+            const paid = {role:"assistant", provider:"lab", usage:{input:17, output:4, cost:{total:1.5}},content:[{type:"text",text:"paid"}]};
+            send({type:"agent_end", messages: JSON.parse(line).message === "batch" ? [paid, paid] : [paid]});
         }
+        return;
+    }
+    if (!method && id === "permission") {
+        if (JSON.parse(line).result.outcome.optionId !== "yes") process.exit(2);
+        send({jsonrpc:"2.0",id:pending,result:{stopReason:"end_turn"}});
         return;
     }
     let result = {};
@@ -44,12 +50,25 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
             send({jsonrpc:"2.0",id,error:{code:429,message:"quota exhausted",data:{reset_at_ms:4102444800000}}});
             return;
         }
+        if (text === "report") {
+            fs.writeFileSync("sample.txt", "updated\n");
+            fs.writeFileSync("added.txt", "new\n");
+            fs.unlinkSync("deleted.txt");
+        }
         if (text === "edit") {
             if (process.argv.includes("worker-mcp") || process.env.HITCH_BOARD_MCP || !fs.existsSync("sample.txt")) process.exit(2);
             fs.writeFileSync("sample.txt", model + "\n");
         }
         if (text === "hang") {
             fs.writeFileSync("running", String(process.pid));
+            return;
+        }
+        if (text === "ask") {
+            pending = id;
+            send({jsonrpc:"2.0",method:"session/request_permission",id:"permission",params:{
+                sessionId:"s",toolCall:{toolCallId:"write",name:"write"},
+                options:[{optionId:"yes",name:"Allow",kind:"allow_once"}]
+            }});
             return;
         }
         if (text === "in progress") {
@@ -59,6 +78,14 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         const reply = text.startsWith("<handoff_context>") ? model + " resumed " + text : "done";
         send({jsonrpc:"2.0",method:"session/update",params:{sessionId:"s",update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:reply}}}});
         result = {stopReason:"end_turn"};
+        if (text === "live budget") {
+            for (const costUsd of [0.03, 0.06]) {
+                const usage = {inputTokens:3,outputTokens:1,costUsd,provider:"test"};
+                send({jsonrpc:"2.0",method:"session/update",params:{sessionId:"s",update:{sessionUpdate:"usage_update",usage}}});
+            }
+            return;
+        }
+        if (text === "budget") result.usage = {inputTokens:3,outputTokens:1,costUsd:0.06,provider:"test"};
         if (text === "meter") {
             result.usage = {inputTokens:100,outputTokens:5,costUsd:0.5,provider:"test"};
             send({jsonrpc:"2.0",method:"session/update",params:{sessionId:"s",update:{sessionUpdate:"usage_update",usage:result.usage}}});
@@ -235,6 +262,224 @@ async fn remote_cooldown_clear_and_probe() {
 }
 
 #[tokio::test]
+async fn mcp_process_replies_and_releases_during_wait() {
+    use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = fixture(false);
+    let mut child = ManagedChild::spawn(
+        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .cwd(dir.path())
+            .env("HITCH_HOME", dir.path())
+            .args(["worker-mcp"]),
+    )
+    .unwrap();
+    let mut input = child.take_stdin().unwrap();
+    let mut lines = BufReader::new(child.take_stdout().unwrap()).lines();
+    let frame = |name: &str, arguments: Value| {
+        let msg = json!({"jsonrpc":"2.0","id":name,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        format!("{msg}\n")
+    };
+    macro_rules! call {
+        ($method:expr, $args:expr) => {{
+            input
+                .write_all(frame($method, $args).as_bytes())
+                .await
+                .unwrap();
+            let line = timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], $method);
+            assert_ne!(response["result"]["isError"], true, "{response}");
+            response["result"]["structuredContent"].clone()
+        }};
+    }
+    let asking = call!(
+        "worker_spawn",
+        json!({"prompt":"ask","adapter":{"slot":"codex"}})
+    );
+    let asking_id = &asking["run_id"];
+    let question = call!(
+        "worker_wait",
+        json!({"run_ids":[asking_id],"timeout_ms":5000})
+    );
+    let question_id = &question["reports"][0]["pending_question"]["question_id"];
+    assert!(question_id.is_string(), "{question}");
+    let blocked = call!(
+        "worker_spawn",
+        json!({"prompt":"in progress","adapter":{"slot":"codex"}})
+    );
+    let id = &blocked["run_id"];
+    assert!(id.is_string(), "{blocked}");
+    let reply = frame(
+        "worker_reply",
+        json!({"run_id":asking_id,"question_id":question_id,"reply":"allow_once"}),
+    );
+    let wait = frame("worker_wait", json!({"run_ids":[id],"timeout_ms":5000}));
+    let release = frame("worker_release", json!({"run_id":id}));
+    input
+        .write_all(format!("{wait}{reply}{release}").as_bytes())
+        .await
+        .unwrap();
+    let mut replies = std::collections::BTreeMap::new();
+    timeout(Duration::from_millis(500), async {
+        for _ in 0..3 {
+            let msg: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            replies.insert(
+                msg["id"].as_str().unwrap().to_owned(),
+                msg["result"]["structuredContent"].clone(),
+            );
+        }
+    })
+    .await
+    .expect("worker_wait blocked release");
+    assert_eq!(replies["worker_reply"]["replied"], true);
+    assert_eq!(replies["worker_release"]["released"], true);
+    assert_eq!(replies["worker_wait"]["reports"][0]["status"], "cancelled");
+    let done = call!(
+        "worker_wait",
+        json!({"run_ids":[asking_id],"timeout_ms":5000})
+    );
+    assert_eq!(done["reports"][0]["status"], "completed", "{done}");
+    drop(input);
+    assert!(
+        child
+            .wait_with_output_timeout(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn worker_report_and_budget() {
+    use hitchd_orchestrator::{CallerScope, WorkerSpawnRequest};
+    let dir = fixture(false);
+    let state = Arc::new(GatewayState::open(HitchHomePaths::new(dir.path())).unwrap());
+    let service = state.orchestrator();
+    let mut limited = profile();
+    limited["primary_adapter"] = json!({"slot":"codex"});
+    limited["max_turn_budget_usd"] = json!(0.05);
+    state
+        .hub
+        .storage
+        .upsert_worker_profile(&serde_json::from_value(limited).unwrap())
+        .unwrap();
+    let scope = CallerScope::default();
+    let root = dir.path().join("worker");
+    git2::Repository::init(&root).unwrap();
+    for file in ["sample.txt", "deleted.txt", "unrelated.txt"] {
+        fs::write(root.join(file), "original\n").unwrap();
+    }
+    for prompt in ["budget", "report", "live budget"] {
+        let run = service
+            .worker_spawn(
+                &scope,
+                WorkerSpawnRequest {
+                    profile_id: Some(ProfileId("review".into())),
+                    prompt: prompt.into(),
+                    workspace_path: Some(root.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let report = service
+            .worker_wait(&scope, &[run.run_id], 5000)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        if prompt == "report" {
+            assert_eq!(report.status, WorkerRunStatus::Completed, "{report:?}");
+            assert_eq!(
+                report.changed_files,
+                ["added.txt", "deleted.txt", "sample.txt"]
+            );
+            assert!(
+                report
+                    .diff_stats
+                    .as_ref()
+                    .is_some_and(|stats| stats.contains("+2") && stats.contains("-2")),
+                "{report:?}"
+            );
+        } else {
+            assert_eq!(report.status, WorkerRunStatus::Failed, "{report:?}");
+            let error = report.error_summary.unwrap();
+            assert!(
+                error.contains("TurnBudgetReached")
+                    && error.contains("spent_micros=60000")
+                    && error.contains("cap_micros=50000"),
+                "{error}"
+            );
+            let day = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string();
+            assert_eq!(
+                state
+                    .hub
+                    .storage
+                    .get_daily_api_cost_usd(&day[..10])
+                    .unwrap(),
+                if prompt == "budget" { 0.06 } else { 0.12 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pi_turn_budget_bills_all_settled_messages() {
+    use hitchd_orchestrator::{CallerScope, WorkerSpawnRequest};
+    let dir = fixture(true);
+    let state = Arc::new(GatewayState::open(HitchHomePaths::new(dir.path())).unwrap());
+    let service = state.orchestrator();
+    let mut limited = profile();
+    limited["primary_adapter"] = json!({"slot":"builtin_pi"});
+    limited["max_turn_budget_usd"] = json!(1.0);
+    state
+        .hub
+        .storage
+        .upsert_worker_profile(&serde_json::from_value(limited).unwrap())
+        .unwrap();
+    let scope = CallerScope::default();
+    let run = service
+        .worker_spawn(
+            &scope,
+            WorkerSpawnRequest {
+                profile_id: Some(ProfileId("review".into())),
+                prompt: "batch".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let report = service
+        .worker_wait(&scope, &[run.run_id], 5000)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(report.status, WorkerRunStatus::Failed, "{report:?}");
+    assert!(
+        report
+            .error_summary
+            .unwrap()
+            .contains("spent_micros=3000000")
+    );
+    let day = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string();
+    assert_eq!(
+        state
+            .hub
+            .storage
+            .get_daily_api_cost_usd(&day[..10])
+            .unwrap(),
+        3.0
+    );
+}
+
+#[tokio::test]
 async fn pi_cost_hits_daily_cap_before_second_spawn() {
     let server = start(fixture(true)).await;
     let mut ws = server.connect().await;
@@ -288,7 +533,7 @@ async fn arena_real_worktrees_diff_adopt_and_discard() {
     fallback["profile_id"] = json!("limited");
     fallback["default_model"] = json!("limited");
     fallback["fallback_chain"] =
-        json!([{"node_id":server.node,"adapter":{"slot":"codex"},"model":"left"}]);
+        json!([{"node_id":server.node,"adapter":{"slot":"codex"},"model":"left","effort":"high"}]);
     rpc(&mut ws, "profile.upsert", fallback).await;
     let created = rpc(&mut ws, "arena.create", create.clone()).await;
     let params = json!({"arena_id":created["arena_id"]});
@@ -307,6 +552,8 @@ async fn arena_real_worktrees_diff_adopt_and_discard() {
     assert_eq!(rows[0]["node_id"], server.node);
     assert_eq!(rows[1]["node_id"], peer.node);
     assert_eq!(rows[0]["adapter"]["slot"], "codex");
+    assert_eq!(rows[0]["model"], "left");
+    assert_eq!(rows[0]["effort"], "high");
     let quota = rpc(&mut ws, "quota.status_get", json!({})).await;
     assert_eq!(quota["cooldowns"][0]["adapter"]["slot"], "claude");
     for (row, expected) in rows.iter().zip(["left", "right"]) {
@@ -323,6 +570,43 @@ async fn arena_real_worktrees_diff_adopt_and_discard() {
             rpc(&mut ws, "workspace.diff", json!({"thread_id":id})).await,
             diff
         );
+    }
+    let mut thread_params = server.create_params();
+    thread_params["workspace_path"] = json!(root.join("."));
+    let owner = rpc(&mut ws, "thread.create", thread_params).await;
+    let thread_id = &owner["thread_id"];
+    let turn = rpc(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":thread_id,"text":"in progress"}),
+    )
+    .await;
+    let denied = call(
+        &mut ws,
+        "arena.adopt",
+        json!({"arena_id":arena["arena_id"],"candidate_id":rows[1]["candidate_id"]}),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], 409, "{denied}");
+    assert_eq!(
+        fs::read_to_string(root.join("sample.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(rpc(&mut ws, "arena.get", params.clone()).await, arena);
+    rpc(
+        &mut ws,
+        "thread.cancel",
+        json!({"thread_id":thread_id,"turn_id":turn}),
+    )
+    .await;
+    let owner_id: ThreadId = serde_json::from_value(thread_id.clone()).unwrap();
+    let mut stream = server.connect().await;
+    let mut history = subscribe(&mut stream, &owner_id, 0).await;
+    while !history
+        .iter()
+        .any(|event| event.event_kind == ThreadEventKind::TurnCancelled)
+    {
+        history.push(event(&mut stream).await);
     }
     let adopted = rpc(
         &mut ws,
@@ -385,6 +669,66 @@ async fn arena_real_worktrees_diff_adopt_and_discard() {
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[tokio::test]
+async fn handoff_retries_after_first_turn_quota() {
+    let dir = fixture(false);
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.claude = config.agents.codex.clone();
+    config.save_atomic(&home).unwrap();
+    let server = start(dir).await;
+    let mut ws = server.connect().await;
+    let mut events = server.connect().await;
+    let mut params = server.create_params();
+    params["workspace_path"] = json!(repo(&server));
+    let thread = rpc(&mut ws, "thread.create", params).await;
+    let mut limited = profile();
+    limited["default_model"] = json!("limited");
+    rpc(&mut ws, "profile.upsert", limited).await;
+    let handoff = rpc(&mut ws, "thread.handoff", json!({"thread_id":thread["thread_id"],"target_profile_id":"review","extra_instruction":"continue"})).await;
+    let id = serde_json::from_value(handoff["to_thread_id"].clone()).unwrap();
+    let quota = update(&mut events, "event.quota_updated").await;
+    assert_eq!(quota["cooldowns"][0]["adapter"]["slot"], "claude");
+    let mut history = subscribe(&mut ws, &id, 0).await;
+    while !history.iter().any(|e| {
+        matches!(
+            e.event_kind,
+            ThreadEventKind::TurnCompleted | ThreadEventKind::TurnFailed
+        )
+    }) {
+        history.push(event(&mut ws).await);
+    }
+    let last = history.last().unwrap();
+    assert_eq!(
+        last.event_kind,
+        ThreadEventKind::TurnCompleted,
+        "{history:?}"
+    );
+    assert!(
+        last.payload["final_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("alternate resumed")
+    );
+    let changed = history
+        .iter()
+        .find(|e| e.event_kind == ThreadEventKind::ModelChanged)
+        .unwrap();
+    assert_eq!(changed.payload["model"], "alternate");
+    assert_eq!(changed.payload["origin_node_id"], server.node);
+    assert_eq!(
+        server.hub.storage.get_thread(&id).unwrap().unwrap().adapter,
+        AdapterKind::Codex
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.event_kind == ThreadEventKind::UserMessage)
+            .count(),
+        1
     );
 }
 

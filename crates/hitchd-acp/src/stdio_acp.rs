@@ -60,7 +60,12 @@ impl Turn {
 
     fn update(&mut self, update: &Value) -> Result<(), AcpError> {
         if let Some(usage) = AcpTurnEvent::usage(update)? {
-            self.usage = Some(usage);
+            self.usage = Some(usage.clone());
+            let mut estimate = usage;
+            if let AcpTurnEvent::ApiUsage { provisional, .. } = &mut estimate {
+                *provisional = true;
+            }
+            self.emit(estimate);
         }
         match update["sessionUpdate"].as_str() {
             Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {

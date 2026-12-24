@@ -131,6 +131,16 @@ impl HandoffEngine {
         params: ThreadHandoffParams,
         workspace_diff: Option<&str>,
     ) -> Result<ThreadHandoffResult> {
+        self.execute_handoff_with_fallbacks(params, workspace_diff)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    pub async fn execute_handoff_with_fallbacks(
+        &self,
+        params: ThreadHandoffParams,
+        workspace_diff: Option<&str>,
+    ) -> Result<(ThreadHandoffResult, Vec<ResolvedCandidate>)> {
         let storage = &self.0.storage;
         let handoff_context = build_handoff_context(
             &params.thread_id,
@@ -172,13 +182,17 @@ impl HandoffEngine {
         let turn = TurnId(id());
         storage.append_thread_event(&thread.thread_id,&turn,None,ThreadEventKind::UserMessage,
             &json!({"text":format_handoff_prompt(&handoff_context),"from_thread_id":params.thread_id,
-                "model":target.model,"effort":target.effort,"profile_id":plan.request.profile_id}),now)?;
-        Ok(ThreadHandoffResult {
-            from_thread_id: params.thread_id,
-            to_thread_id: thread.thread_id,
-            to_node_id: thread.origin_node_id,
-            to_adapter: thread.adapter,
-            handoff_context,
-        })
+                "model":target.model,"effort":target.effort,"profile_id":plan.request.profile_id,
+                "max_turn_budget_usd":plan.profile.and_then(|profile| profile.max_turn_budget_usd)}),now)?;
+        Ok((
+            ThreadHandoffResult {
+                from_thread_id: params.thread_id,
+                to_thread_id: thread.thread_id,
+                to_node_id: thread.origin_node_id,
+                to_adapter: thread.adapter,
+                handoff_context,
+            },
+            plan.fallbacks,
+        ))
     }
 }

@@ -114,6 +114,8 @@ export function ArenaPanel({ nodes, profiles, arenas, busy, onCreate, onDiscard,
   const [id, setId] = useState("");
   const arena = arenas.find(a => a.arena_id === id) ?? arenas[0];
   const result = arena && results?.[arena.arena_id];
+  const winner = arena?.adopted_candidate_id;
+  const remaining = arena?.candidates.flatMap(c => c.worktree_path ? [c.worktree_path] : []) ?? [];
   const discarded = result && "discarded" in result && result.discarded;
   const closed = result || arena?.adopted_candidate_id || arena?.candidates.every(c => c.status === "discarded");
   return <div className="page arena">
@@ -137,6 +139,13 @@ export function ArenaPanel({ nodes, profiles, arenas, busy, onCreate, onDiscard,
         </div>
         {!closed && <Button disabled={busy} onClick={() => onDiscard(arena.arena_id)}><Trash2 />放弃并清理 Worktree</Button>}
       </div>
+      {winner && remaining.length > 0 && <div className="cleanup">
+        <p>待清理 Worktree · {remaining.length}</p>
+        {remaining.map(path => <code className="block" key={path}>{path}</code>)}
+        <Button disabled={busy} onClick={() => onAdopt({ arena_id: arena.arena_id, candidate_id: winner })}>
+          重试清理剩余 Worktree
+        </Button>
+      </div>}
       {result && <div role="status" className="cleanup">
         <strong>{"applied_files" in result ? "已采纳 · 已应用 " + result.applied_files.length + " 个文件" : "已放弃"}</strong>
         <p>已清理 Worktree · {result.cleaned_worktrees.length}</p>

@@ -1,6 +1,6 @@
 use crate::{OrchestratorError, Result};
 use hitchd_protocol::*;
-use hitchd_storage::{ApiCostSlot, Storage};
+use hitchd_storage::{ApiCostSlot, Storage, micros_to_usd, usd_to_micros};
 use std::sync::Arc;
 
 fn slot(adapter: &AdapterKind) -> Result<String> {
@@ -16,11 +16,36 @@ pub struct DailyBudgetCheckResult {
     pub budget_reached: bool,
 }
 
-fn validate_cap(cap: f64) -> Result<()> {
-    if !cap.is_finite() || cap < 0.0 {
-        return Err(OrchestratorError::Invalid("invalid daily budget"));
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnBudget {
+    cap: Option<i64>,
+    spent: i64,
+}
+
+impl TurnBudget {
+    pub fn new(limit: Option<f64>) -> Result<Self> {
+        let cap = limit.map(usd_to_micros).transpose()?;
+        if cap == Some(0) {
+            return Err(OrchestratorError::Invalid(
+                "turn budget below one microdollar",
+            ));
+        }
+        Ok(Self { cap, spent: 0 })
     }
-    Ok(())
+
+    pub fn charge(&mut self, cost: f64) -> Result<()> {
+        self.spent = self
+            .spent
+            .checked_add(usd_to_micros(cost)?)
+            .ok_or(OrchestratorError::Invalid("turn cost overflow"))?;
+        if let Some(cap) = self.cap.filter(|cap| self.spent >= *cap) {
+            return Err(OrchestratorError::TurnBudgetReached {
+                spent_micros: self.spent,
+                cap_micros: cap,
+            });
+        }
+        Ok(())
+    }
 }
 
 pub struct DailyBudgetGuard(Arc<Storage>);
@@ -42,8 +67,8 @@ impl DailyBudgetGuard {
         est_cost_usd: f64,
         daily_cap_usd: f64,
     ) -> Result<DailyBudgetCheckResult> {
-        validate_cap(daily_cap_usd)?;
-        let spent_usd = self.0.record_api_cost(
+        let cap = usd_to_micros(daily_cap_usd)?;
+        let spent = self.0.record_api_cost_micros(
             utc_date,
             &slot(adapter)?,
             provider_name,
@@ -52,8 +77,8 @@ impl DailyBudgetGuard {
             est_cost_usd,
         )?;
         Ok(DailyBudgetCheckResult {
-            spent_usd,
-            budget_reached: daily_cap_usd > 0.0 && spent_usd >= daily_cap_usd,
+            spent_usd: micros_to_usd(spent),
+            budget_reached: daily_cap_usd > 0.0 && spent >= cap,
         })
     }
 }
@@ -96,7 +121,7 @@ impl QuotaCircuitBreaker {
         utc_date: &str,
         now_ms: i64,
     ) -> Result<QuotaHealthState> {
-        validate_cap(daily_cap_usd)?;
+        let cap = usd_to_micros(daily_cap_usd)?;
         self.0.prune_expired_quota_cooldowns(now_ms)?;
         if let Some(c) = self
             .0
@@ -111,11 +136,11 @@ impl QuotaCircuitBreaker {
         }
         if daily_cap_usd > 0.0 && matches!(adapter, AdapterKind::BuiltinPi | AdapterKind::SystemPi)
         {
-            let spent_usd = self.0.get_daily_api_cost_usd(utc_date)?;
-            if spent_usd >= daily_cap_usd {
+            let spent = self.0.get_daily_api_cost_micros(utc_date)?;
+            if spent >= cap {
                 return Ok(QuotaHealthState::DailyBudgetReached {
                     cap_usd: daily_cap_usd,
-                    spent_usd,
+                    spent_usd: micros_to_usd(spent),
                 });
             }
         }
@@ -128,10 +153,9 @@ impl QuotaCircuitBreaker {
         utc_date: &str,
         now_ms: i64,
     ) -> Result<NodeQuotaSummary> {
-        validate_cap(daily_cap_usd)?;
+        let cap = usd_to_micros(daily_cap_usd)?;
         self.0.prune_expired_quota_cooldowns(now_ms)?;
-        let entries = self.0.list_daily_api_costs(utc_date)?;
-        let today_spent_usd = entries.iter().map(|entry| entry.est_cost_usd).sum();
+        let (spent, entries) = self.0.daily_api_costs(utc_date)?;
         Ok(NodeQuotaSummary {
             node_id: node.clone(),
             cooldowns: self.0.list_active_quota_cooldowns(node, now_ms)?,
@@ -139,8 +163,8 @@ impl QuotaCircuitBreaker {
                 node_id: node.clone(),
                 utc_date: utc_date.into(),
                 daily_cap_usd,
-                today_spent_usd,
-                budget_reached: daily_cap_usd > 0.0 && today_spent_usd >= daily_cap_usd,
+                today_spent_usd: micros_to_usd(spent),
+                budget_reached: daily_cap_usd > 0.0 && spent >= cap,
                 entries,
             },
         })

@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { NodeQuotaSummary, WorkerProfile } from "@hitch/protocol";
+import type { ArenaSession, NodeQuotaSummary, WorkerProfile } from "@hitch/protocol";
 import { ArenaPanel, HandoffDialog, QuotaPanel, WorkerProfilesPanel } from "../src";
 
 const nodes = [{ id: "lab", name: "Lab", online: true }];
@@ -11,6 +11,30 @@ const profile: WorkerProfile = {
 };
 
 afterEach(cleanup);
+
+it("retries only the winner's remaining cleanup and hides the action once clean", () => {
+  const onAdopt = vi.fn();
+  const arena: ArenaSession = {
+    arena_id: "race", title: "Race", prompt: "fix", source_repo_path: "/repo", base_ref: "HEAD",
+    adopted_candidate_id: "winner", created_at_ms: 1, updated_at_ms: 2,
+    candidates: ["winner", "other"].map(id => ({
+      candidate_id: id, profile_id: null, label: id, node_id: "lab", adapter: { slot: "codex" },
+      model: null, effort: null, thread_id: id, worktree_path: id === "other" ? "/tree/other" : null,
+      status: id === "other" ? "discarded" : "adopted", summary: null, error: null,
+    })),
+  };
+  const props = { profiles: [profile], nodes, busy: false, onAdopt, onCreate: vi.fn(),
+    onDiscard: vi.fn(), renderDiff: vi.fn() };
+  const { rerender } = render(<ArenaPanel {...props} arenas={[arena]} />);
+  expect(screen.getByText("/tree/other")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "重试清理剩余 Worktree" }));
+  expect(onAdopt).toHaveBeenCalledWith({ arena_id: "race", candidate_id: "winner" });
+  const clean = { ...arena, candidates: arena.candidates.map(c => ({ ...c, worktree_path: null })) };
+  rerender(<ArenaPanel {...props} arenas={[clean]} results={{ race: { arena: clean,
+    adopted_candidate_id: "winner", applied_files: [], cleaned_worktrees: ["/tree/other"] } }} />);
+  expect(screen.queryByText(/重试清理/)).toBeNull();
+  expect(screen.getByRole("status").textContent).toContain("已清理 Worktree · 1");
+});
 
 it("validates a positive turn budget and preserves custom slots and models when reordering fallbacks", () => {
   const save = vi.fn().mockResolvedValue(false);

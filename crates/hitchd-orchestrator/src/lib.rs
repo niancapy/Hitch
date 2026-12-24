@@ -31,6 +31,8 @@ pub enum OrchestratorError {
     Invalid(&'static str),
     #[error("no available worker: {0}")]
     Unavailable(String),
+    #[error("TurnBudgetReached: spent_micros={spent_micros}, cap_micros={cap_micros}")]
+    TurnBudgetReached { spent_micros: i64, cap_micros: i64 },
     #[error("worker backend: {0}")]
     Backend(String),
     #[error(transparent)]

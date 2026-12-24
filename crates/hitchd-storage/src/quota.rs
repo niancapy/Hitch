@@ -27,16 +27,24 @@ impl ApiCostSlot for String {
     }
 }
 
-fn daily_total(db: &Connection, utc_date: &str) -> Result<f64> {
-    let total: f64 = db.query_row(
-        "SELECT total(est_cost_usd) FROM daily_api_cost_ledger WHERE utc_date = ?1",
-        [utc_date],
-        |row| row.get(0),
-    )?;
-    if !total.is_finite() {
+pub fn usd_to_micros(usd: f64) -> Result<i64> {
+    let micros = (usd * 1_000_000.0).round();
+    if !micros.is_finite() || usd < 0.0 || micros >= i64::MAX as f64 {
         return Err(StorageError::InvalidCost);
     }
-    Ok(total)
+    Ok(micros as i64)
+}
+
+pub fn micros_to_usd(micros: i64) -> f64 {
+    micros as f64 / 1_000_000.0
+}
+
+fn daily_total(db: &Connection, utc_date: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(sum(cost_micros), 0) FROM daily_api_cost_ledger WHERE utc_date = ?1",
+        [utc_date],
+        |row| row.get(0),
+    )?)
 }
 
 impl Storage {
@@ -50,20 +58,38 @@ impl Storage {
         output_tokens: u64,
         est_cost_usd: f64,
     ) -> Result<f64> {
-        if !est_cost_usd.is_finite() || est_cost_usd < 0.0 {
-            return Err(StorageError::InvalidCost);
-        }
+        self.record_api_cost_micros(
+            utc_date,
+            adapter_slot,
+            provider_name,
+            input_tokens,
+            output_tokens,
+            est_cost_usd,
+        )
+        .map(micros_to_usd)
+    }
+
+    pub fn record_api_cost_micros(
+        &self,
+        utc_date: &str,
+        adapter_slot: &(impl ApiCostSlot + ?Sized),
+        provider_name: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        est_cost_usd: f64,
+    ) -> Result<i64> {
+        let cost_micros = usd_to_micros(est_cost_usd)?;
         let slot = adapter_slot.slot_name()?;
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (input, output): (u64, u64) = tx.query_row(
             "INSERT INTO daily_api_cost_ledger
-             (utc_date, adapter_slot, provider_name, input_tokens, output_tokens, est_cost_usd)
+             (utc_date, adapter_slot, provider_name, input_tokens, output_tokens, cost_micros)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (utc_date, adapter_slot, provider_name) DO UPDATE SET
                 input_tokens = input_tokens + excluded.input_tokens,
                 output_tokens = output_tokens + excluded.output_tokens,
-                est_cost_usd = est_cost_usd + excluded.est_cost_usd
+                cost_micros = cost_micros + excluded.cost_micros
              RETURNING input_tokens, output_tokens",
             params![
                 utc_date,
@@ -71,7 +97,7 @@ impl Storage {
                 provider_name,
                 input_tokens,
                 output_tokens,
-                est_cost_usd
+                cost_micros
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -84,14 +110,22 @@ impl Storage {
     }
 
     pub fn get_daily_api_cost_usd(&self, utc_date: &str) -> Result<f64> {
+        self.get_daily_api_cost_micros(utc_date).map(micros_to_usd)
+    }
+
+    pub fn get_daily_api_cost_micros(&self, utc_date: &str) -> Result<i64> {
         daily_total(&*self.db()?, utc_date)
     }
 
     pub fn list_daily_api_costs(&self, utc_date: &str) -> Result<Vec<DailyApiCostEntry>> {
-        Ok(self
-            .db()?
-            .prepare(
-                "SELECT adapter_slot, provider_name, input_tokens, output_tokens, est_cost_usd
+        Ok(self.daily_api_costs(utc_date)?.1)
+    }
+
+    pub fn daily_api_costs(&self, utc_date: &str) -> Result<(i64, Vec<DailyApiCostEntry>)> {
+        let db = self.db()?;
+        let total = daily_total(&db, utc_date)?;
+        let entries = db.prepare(
+                "SELECT adapter_slot, provider_name, input_tokens, output_tokens, cost_micros
                  FROM daily_api_cost_ledger WHERE utc_date = ?1 ORDER BY adapter_slot, provider_name",
             )?
             .query_map([utc_date], |row| {
@@ -100,10 +134,11 @@ impl Storage {
                     provider_name: row.get(1)?,
                     input_tokens: row.get(2)?,
                     output_tokens: row.get(3)?,
-                    est_cost_usd: row.get(4)?,
+                    est_cost_usd: micros_to_usd(row.get(4)?),
                 })
             })?
-            .collect::<rusqlite::Result<_>>()?)
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((total, entries))
     }
 
     /// Keys match the UI's adapterKey, including custom_acp:<slot_id>.

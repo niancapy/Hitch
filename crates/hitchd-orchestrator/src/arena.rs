@@ -37,9 +37,9 @@ impl ArenaManager {
         self.updates.subscribe()
     }
 
-    fn manager(&self, arena: &ArenaSession) -> WorktreeManager {
+    fn manager(&self, source: &str) -> WorktreeManager {
         WorktreeManager {
-            source: arena.source_repo_path.clone().into(),
+            source: source.into(),
             worktree_root: self.root.clone(),
             redactor: self.service.redactor.clone(),
             setup_timeout: Duration::ZERO,
@@ -166,7 +166,8 @@ impl ArenaManager {
         }
         let _guard = self.gate.lock().await;
         self.save(&mut arena)?;
-        let manager = self.manager(&arena);
+        let manager = self.manager(&arena.source_repo_path);
+        let mut targets = BTreeMap::new();
         for (candidate, plan) in arena.candidates.iter_mut().zip(plans) {
             let Some(mut plan) = plan else { continue };
             let name = &candidate.candidate_id;
@@ -189,7 +190,8 @@ impl ArenaManager {
                 })
                 .await??;
                 plan.request.workspace_path = candidate.worktree_path.clone();
-                self.service
+                let (_, selected) = self
+                    .service
                     .start(
                         &CallerScope::default(),
                         plan,
@@ -197,6 +199,7 @@ impl ArenaManager {
                         candidate.thread_id.clone(),
                     )
                     .await?;
+                targets.insert(name.clone(), selected);
                 Ok(())
             }
             .await;
@@ -210,6 +213,8 @@ impl ArenaManager {
                         &self.service.redactor,
                         &mut false,
                     ));
+                    self.clean_failed(&arena.source_repo_path, candidate)
+                        .await?;
                 }
             }
         }
@@ -217,7 +222,7 @@ impl ArenaManager {
         let service = self.clone();
         let arena_id = arena.arena_id.clone();
         tokio::spawn(async move {
-            if let Err(error) = service.track(&arena_id).await {
+            if let Err(error) = service.track(&arena_id, targets).await {
                 eprintln!(
                     "arena update failed: {}",
                     service.service.redactor.redact_str(&error.to_string())
@@ -227,7 +232,27 @@ impl ArenaManager {
         Ok(arena)
     }
 
-    async fn track(&self, id: &ArenaId) -> Result<()> {
+    async fn clean_failed(&self, source: &str, candidate: &mut ArenaCandidate) -> Result<()> {
+        let manager = self.manager(source);
+        let failed = candidate.clone();
+        match spawn_blocking(move || remove_candidate(&manager, &failed)).await? {
+            Ok(_) => candidate.worktree_path = None,
+            Err(err) => {
+                let message = format!(
+                    "{}; cleanup failed: {err}",
+                    candidate.error.as_deref().unwrap_or("worker failed")
+                );
+                candidate.error = Some(bounded(&message, 4096, &self.service.redactor, &mut false));
+            }
+        }
+        Ok(())
+    }
+
+    async fn track(
+        &self,
+        id: &ArenaId,
+        targets: BTreeMap<String, tokio::sync::watch::Receiver<ResolvedCandidate>>,
+    ) -> Result<()> {
         let mut changes = self.service.changes.subscribe();
         loop {
             {
@@ -248,6 +273,18 @@ impl ArenaManager {
                             &WorkerRunId(c.candidate_id.clone()),
                         )
                         .await?;
+                    let selected = targets[&c.candidate_id].borrow().clone();
+                    if c.node_id != selected.node_id
+                        || c.adapter != selected.adapter
+                        || c.model != selected.model
+                        || c.effort != selected.effort
+                    {
+                        c.node_id = selected.node_id;
+                        c.adapter = selected.adapter;
+                        c.model = selected.model;
+                        c.effort = selected.effort;
+                        changed = true;
+                    }
                     c.status = match run.status {
                         WorkerRunStatus::Completed => ArenaCandidateStatus::Completed,
                         WorkerRunStatus::Cancelled | WorkerRunStatus::Failed => {
@@ -255,11 +292,12 @@ impl ArenaManager {
                         }
                         _ => continue,
                     };
-                    c.node_id = run.node_id;
-                    c.adapter = run.adapter;
                     if let Some(report) = run.report {
                         c.summary = Some(report.summary);
                         c.error = report.error_summary;
+                    }
+                    if c.status == ArenaCandidateStatus::Failed {
+                        self.clean_failed(&arena.source_repo_path, c).await?;
                     }
                     changed = true;
                 }
@@ -284,7 +322,7 @@ impl ArenaManager {
     pub async fn candidate_diffs(&self, id: &ArenaId) -> Result<BTreeMap<String, Vec<DiffFile>>> {
         let _guard = self.gate.lock().await;
         let arena = self.get(id)?;
-        let manager = self.manager(&arena);
+        let manager = self.manager(&arena.source_repo_path);
         spawn_blocking(move || {
             let repo = Repository::open(&manager.source)?;
             let base = repo
@@ -330,17 +368,17 @@ impl ArenaManager {
         if arena.adopted_candidate_id.as_deref() == Some(candidate_id)
             && arena.candidates.iter().any(|c| c.worktree_path.is_some())
         {
-            let manager = self.manager(&arena);
+            let manager = self.manager(&arena.source_repo_path);
             let service = self.clone();
             return spawn_blocking(move || {
                 let _guard = guard;
-                let cleaned_worktrees = cleanup(&manager, &mut arena)?;
+                let cleaned_worktrees = cleanup(&manager, &mut arena);
                 service.save(&mut arena)?;
                 Ok(ArenaAdoptResult {
                     adopted_candidate_id: arena.adopted_candidate_id.clone().unwrap(),
                     arena,
                     applied_files: vec![],
-                    cleaned_worktrees,
+                    cleaned_worktrees: cleaned_worktrees?,
                 })
             })
             .await?;
@@ -355,7 +393,7 @@ impl ArenaManager {
             .ok_or(OrchestratorError::Invalid("winner must be completed"))?
             .clone();
         let service = self.clone();
-        let manager = self.manager(&arena);
+        let manager = self.manager(&arena.source_repo_path);
         validate_source(&Repository::open(&manager.source)?)?;
         for candidate in &arena.candidates {
             if candidate.worktree_path.is_some() {
@@ -374,13 +412,13 @@ impl ArenaManager {
                 };
             }
             let applied_files = apply(&manager, &mut arena, &winner, &service)?;
-            let cleaned_worktrees = cleanup(&manager, &mut arena)?;
+            let cleaned_worktrees = cleanup(&manager, &mut arena);
             service.save(&mut arena)?;
             Ok(ArenaAdoptResult {
                 arena,
                 adopted_candidate_id: winner.candidate_id,
                 applied_files,
-                cleaned_worktrees,
+                cleaned_worktrees: cleaned_worktrees?,
             })
         })
         .await?
@@ -396,7 +434,7 @@ impl ArenaManager {
         let service = self.clone();
         spawn_blocking(move || {
             let _guard = guard;
-            let cleaned_worktrees = cleanup(&service.manager(&arena), &mut arena)?;
+            let cleaned_worktrees = cleanup(&service.manager(&arena.source_repo_path), &mut arena)?;
             for candidate in &mut arena.candidates {
                 candidate.status = ArenaCandidateStatus::Discarded;
             }
@@ -449,24 +487,37 @@ fn owned_worktree(manager: &WorktreeManager, c: &ArenaCandidate) -> Result<Repos
     Ok(linked)
 }
 
+fn remove_candidate(
+    manager: &WorktreeManager,
+    candidate: &ArenaCandidate,
+) -> Result<Option<String>> {
+    if candidate.worktree_path.is_none() {
+        return Ok(None);
+    }
+    let path = manager.worktree_root.join(&candidate.candidate_id);
+    if path.try_exists()? {
+        let repo = owned_worktree(manager, candidate)?;
+        let head = repo.head()?.peel_to_commit()?;
+        repo.set_head_detached(head.id())?;
+        repo.reset(
+            head.as_object(),
+            ResetType::Hard,
+            Some(CheckoutBuilder::new().force().remove_untracked(true)),
+        )?;
+        repo.checkout_head(Some(CheckoutBuilder::new().force().remove_untracked(true)))?;
+        drop(head);
+        drop(repo);
+        manager.remove_worktree(&candidate.candidate_id)?;
+        return Ok(Some(path.to_string_lossy().into_owned()));
+    }
+    Ok(None)
+}
+
 fn cleanup(manager: &WorktreeManager, arena: &mut ArenaSession) -> Result<Vec<String>> {
     let mut cleaned = vec![];
     for candidate in &mut arena.candidates {
-        let path = manager.worktree_root.join(&candidate.candidate_id);
-        if path.try_exists()? {
-            let repo = owned_worktree(manager, candidate)?;
-            let head = repo.head()?.peel_to_commit()?;
-            repo.set_head_detached(head.id())?;
-            repo.reset(
-                head.as_object(),
-                ResetType::Hard,
-                Some(CheckoutBuilder::new().force().remove_untracked(true)),
-            )?;
-            repo.checkout_head(Some(CheckoutBuilder::new().force().remove_untracked(true)))?;
-            drop(head);
-            drop(repo);
-            manager.remove_worktree(&candidate.candidate_id)?;
-            cleaned.push(path.to_string_lossy().into_owned());
+        if let Some(path) = remove_candidate(manager, candidate)? {
+            cleaned.push(path);
         }
         candidate.worktree_path = None;
     }

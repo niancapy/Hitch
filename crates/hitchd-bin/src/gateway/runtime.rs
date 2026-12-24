@@ -148,7 +148,7 @@ impl GatewayState {
                 Arc::new(Session {
                     mode,
                     handler: Arc::new(GatewayPermissionHandler {
-                        node: thread.origin_node_id.clone(),
+                        node: self.mesh.identity.node_id().clone(),
                         thread: thread.thread_id.clone(),
                         turn: Mutex::default(),
                         inbox: self.inbox.clone(),
@@ -278,22 +278,26 @@ impl GatewayState {
     pub(super) async fn prompt(
         self: &Arc<Self>,
         thread_id: ThreadId,
-        prompt: Prompt,
+        mut prompt: Prompt,
     ) -> RpcResult<TurnId> {
         let thread = self.thread(&thread_id)?;
         // M1 ThreadSummary does not persist permission_mode. Reopened sessions start read-only.
         let session = self.session(&thread, PermissionMode::ReadOnly);
-        let (id, model, effort) = match &prompt {
-            Prompt::Handoff(event) => (
+        let (id, mut model, mut effort, max_turn_budget_usd, fallbacks) = match &mut prompt {
+            Prompt::Handoff(event, fallbacks) => (
                 event.turn_id.clone(),
                 event.payload["model"].as_str().map(str::to_owned),
                 event.payload["effort"].as_str().map(str::to_owned),
+                event.payload["max_turn_budget_usd"].as_f64(),
+                std::mem::take(fallbacks),
             ),
-            _ => (TurnId(Uuid::new_v4().to_string()), None, None),
+            _ => (TurnId(Uuid::new_v4().to_string()), None, None, None, vec![]),
         };
-        let handoff = matches!(prompt, Prompt::Handoff(_));
-        let target = thread.origin_node_id.clone();
-        let adapter = thread.adapter.clone();
+        let mut budget = hitchd_orchestrator::TurnBudget::new(max_turn_budget_usd)
+            .map_err(super::orchestration::orchestration_error)?;
+        let handoff = matches!(prompt, Prompt::Handoff(..));
+        let mut target = thread.origin_node_id.clone();
+        let mut adapter = thread.adapter.clone();
         let remote = self.remote(&target);
         let (endpoint, workspace) = if remote {
             std::fs::create_dir_all(workspace::root(&thread)?).map_err(internal)?;
@@ -319,7 +323,7 @@ impl GatewayState {
         hub.storage
             .update_thread_status(&thread_id, ThreadStatus::Running, now_ms())
             .map_err(internal)?;
-        let (cancel, rx) = oneshot::channel();
+        let (cancel, mut rx) = oneshot::channel();
         *session.handler.turn.lock().unwrap() = Some(id.clone());
         *session.active.lock().unwrap() = Some(Active {
             id: id.clone(),
@@ -338,31 +342,60 @@ impl GatewayState {
                 thought: StreamingRedactor::default(),
                 assistant: StreamingRedactor::default(),
             };
-            let result = if remote {
-                let launch = super::orchestration::Launch {
-                    adapter,
-                    model,
-                    effort,
-                    text,
-                };
-                tokio::select! {
-                    _ = rx => Ok(AcpTurnResult{stop_reason:AcpStopReason::Cancelled,final_text:String::new()}),
-                    result = state.remote_turn(&target,launch,None) => result.and_then(|r|{
-                        events.delta(Kind::AssistantDelta,&r.final_text)?;
-                        Ok(r)
-                    })
+            let result = async {
+                let mut remaining = fallbacks.into_iter();
+                loop {
+                    let result = if state.remote(&target) {
+                        let launch = super::orchestration::Launch {
+                            adapter: adapter.clone(),
+                            model: model.clone(),
+                            effort: effort.clone(),
+                            max_turn_budget_usd,
+                            text: text.clone(),
+                        };
+                        tokio::select! {
+                            _ = &mut rx => AcpTurnResult{stop_reason:AcpStopReason::Cancelled,final_text:String::new()},
+                            result = state.remote_turn(&target,launch,None) => {
+                                let (turn, _) = result?;
+                                events.delta(Kind::AssistantDelta,&turn.final_text)?;
+                                turn
+                            }
+                        }
+                    } else {
+                        let result = drive(&mut endpoint, &text, &mut rx, |event| {
+                            state.charge(&adapter, &event, &mut budget)?;
+                            record(&mut events, event)
+                        }).await?;
+                        state.cooldown(&adapter, &result.stop_reason)?;
+                        result
+                    };
+                    if !matches!(result.stop_reason, AcpStopReason::QuotaExhausted { .. }) || remaining.len() == 0 {
+                        return Ok(result);
+                    }
+                    *endpoint = None;
+                    events.flush()?;
+                    let catalog = state.orchestrator().worker_catalog(&Default::default()).await.map_err(internal)?;
+                    let Some(next) = remaining.find(|candidate| catalog.iter().any(|entry|
+                        entry.available && entry.node_id == candidate.node_id && entry.adapter == candidate.adapter
+                    )) else {
+                        return Ok(result);
+                    };
+                    target = next.node_id;
+                    adapter = next.adapter;
+                    model = next.model;
+                    effort = next.effort;
+                    if !state.remote(&target) {
+                        let slot = state.registry.ensure_enabled(&adapter).map_err(disabled)?.config;
+                        state.check_quota(&adapter)?;
+                        let config = state.session_config(slot, workspace.root.clone(), session.mode, model.clone(), effort.clone());
+                        *endpoint = Some(state.spawner.spawn(&state.registry, config, session.handler.clone()).await.map_err(internal)?);
+                    }
+                    hub.storage.update_thread_target(&thread_id, &target, &adapter).map_err(internal)?;
+                    hub.append(&thread_id, &turn, Kind::ModelChanged, &json!({
+                        "thread_id": thread_id, "origin_node_id":target, "adapter":adapter, "model":model, "effort":effort
+                    })).map_err(internal)?;
                 }
-            } else {
-                drive(&mut endpoint, &text, rx, |event| {
-                    state.charge(&adapter, &event)?;
-                    record(&mut events, event)
-                })
-                .await
-                .and_then(|r| {
-                    state.cooldown(&adapter, &r.stop_reason)?;
-                    Ok(r)
-                })
-            };
+            }.await;
             let mut result = events.flush().and(result);
             *session.handler.turn.lock().unwrap() = None;
             let active = session.active.lock().unwrap().take();
@@ -549,7 +582,7 @@ impl TurnEvents<'_> {
 pub(super) async fn drive(
     endpoint: &mut Endpoint,
     text: &str,
-    mut cancel: oneshot::Receiver<()>,
+    cancel: &mut oneshot::Receiver<()>,
     mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<()>,
 ) -> RpcResult<AcpTurnResult> {
     let engine = endpoint.as_mut().unwrap();
@@ -573,7 +606,7 @@ pub(super) async fn drive(
         loop {
             tokio::select! {
                 biased;
-                _ = &mut cancel => break None,
+                _ = &mut *cancel => break None,
                 result = &mut prompt => break Some(result),
                 Some(event) = rx.recv() => if let Some(stop) = receive(event)? {break Some(Ok(stop))},
             }
@@ -596,10 +629,28 @@ pub(super) async fn drive(
             })
         }
     };
+    // Pi can settle several billable messages together. Drain every charge before failing.
+    let mut budget_error = None;
     while let Ok(event) = rx.try_recv() {
-        if let Some(stop) = receive(event)? {
-            return Ok(stop);
+        let settled = matches!(
+            event,
+            AcpTurnEvent::ApiUsage {
+                provisional: false,
+                ..
+            }
+        );
+        if budget_error.is_some() && !settled {
+            continue;
         }
+        match receive(event) {
+            Err(err) if settled && err.code == 429 => budget_error = Some(err),
+            Err(err) => return Err(err),
+            Ok(Some(stop)) => return Ok(stop),
+            Ok(None) => {}
+        }
+    }
+    if let Some(err) = budget_error {
+        return Err(err);
     }
     match result {
         Err(AcpError::Rpc { code: 429, message }) => Ok(AcpTurnResult {
@@ -689,12 +740,21 @@ fn record(events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
 }
 
 pub(super) fn terminal(result: RpcResult<AcpTurnResult>) -> (Kind, ThreadStatus, Value) {
-    let Ok(result) = result else {
-        return (
-            Kind::TurnFailed,
-            ThreadStatus::Failed,
-            json!({"message":"ACP turn failed"}),
-        );
+    let result = match result {
+        Ok(result) => result,
+        Err(err) if err.code == 429 => AcpTurnResult {
+            stop_reason: AcpStopReason::Error {
+                message: err.message,
+            },
+            final_text: String::new(),
+        },
+        Err(_) => {
+            return (
+                Kind::TurnFailed,
+                ThreadStatus::Failed,
+                json!({"message":"ACP turn failed"}),
+            );
+        }
     };
     let mut payload = json!({"final_text":result.final_text});
     let (kind, status, reason) = match result.stop_reason {

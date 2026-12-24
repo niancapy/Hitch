@@ -4,6 +4,29 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 
 #[test]
+fn ledger_rounds_each_charge_and_preserves_totals_across_reopen() {
+    let dir = tempdir().unwrap();
+    let day = "2026-12-24";
+    for provider in ["one", "two"] {
+        let store = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        for _ in 0..5 {
+            store
+                .record_api_cost(day, "codex", provider, 1, 2, 0.0999999)
+                .unwrap();
+        }
+    }
+    let store = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    assert_eq!(store.get_daily_api_cost_usd(day).unwrap(), 1.0);
+    for cost in [-0.0000001, f64::INFINITY, f64::MAX] {
+        assert!(matches!(
+            store.record_api_cost(day, "codex", "one", 1, 2, cost),
+            Err(StorageError::InvalidCost)
+        ));
+    }
+    assert_eq!(store.get_daily_api_cost_micros(day).unwrap(), 1_000_000);
+}
+
+#[test]
 fn concurrent_cost_increments_each_return_their_committed_total() {
     let dir = tempdir().unwrap();
     let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
@@ -98,7 +121,7 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
         .unwrap();

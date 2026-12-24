@@ -17,7 +17,7 @@ use hitchd_acp::{
 };
 use hitchd_orchestrator::{
     ArenaManager, DailyBudgetGuard, HandoffEngine, OrchestratorBackend, OrchestratorError,
-    QuotaCircuitBreaker, WorkerLaunchRequest, WorkerMailboxHandle, WorkerOrchestrator,
+    QuotaCircuitBreaker, TurnBudget, WorkerLaunchRequest, WorkerMailboxHandle, WorkerOrchestrator,
     WorkerRawOutcome, strip_orchestration_args, strip_orchestration_env,
 };
 use hitchd_protocol::*;
@@ -105,14 +105,26 @@ impl GatewayState {
         Err(error(429, reason))
     }
 
-    pub(super) fn charge(&self, adapter: &AdapterKind, event: &AcpTurnEvent) -> RpcResult<()> {
+    pub(super) fn charge(
+        &self,
+        adapter: &AdapterKind,
+        event: &AcpTurnEvent,
+        budget: &mut TurnBudget,
+    ) -> RpcResult<()> {
         if let AcpTurnEvent::ApiUsage {
+            provisional,
             provider_name,
             input_tokens,
             output_tokens,
             est_cost_usd,
         } = event
         {
+            // Snapshots replace each other. Only settle one early when it stops this worker.
+            let mut next = *budget;
+            let allowed = next.charge(*est_cost_usd);
+            if *provisional && allowed.is_ok() {
+                return Ok(());
+            }
             DailyBudgetGuard::new(self.hub.storage.clone())
                 .record_api_usage(
                     &today(),
@@ -125,6 +137,8 @@ impl GatewayState {
                 )
                 .map_err(internal)?;
             self.publish_quota()?;
+            *budget = next;
+            allowed.map_err(|err| error(429, &err.to_string()))?;
         }
         Ok(())
     }
@@ -204,8 +218,8 @@ impl GatewayState {
         } else {
             None
         };
-        let result = HandoffEngine::new(self.orchestrator())
-            .execute_handoff(params, diff.as_deref())
+        let (result, fallbacks) = HandoffEngine::new(self.orchestrator())
+            .execute_handoff_with_fallbacks(params, diff.as_deref())
             .await
             .map_err(orchestration_error)?;
         let id = &result.to_thread_id;
@@ -219,7 +233,8 @@ impl GatewayState {
         let turn = event.turn_id.clone();
         let resume = async {
             self.release_for_handoff(&source, active).await?;
-            self.prompt(id.clone(), Prompt::Handoff(event)).await
+            self.prompt(id.clone(), Prompt::Handoff(event, fallbacks))
+                .await
         };
         if let Err(err) = resume.await {
             self.hub
@@ -320,13 +335,14 @@ impl OrchestratorBackend for GatewayOrchestratorBackend {
             adapter: req.adapter,
             model: req.model,
             effort: req.effort,
+            max_turn_budget_usd: req.max_turn_budget_usd,
             text,
         };
         let arena = state
             .candidate(&req.thread_id)
             .map_err(backend_error)?
             .is_some();
-        let result = if state.remote(&req.node_id) {
+        let (result, changes) = if state.remote(&req.node_id) {
             state
                 .remote_turn(&req.node_id, launch, arena.then_some(root.as_path()))
                 .await
@@ -364,8 +380,8 @@ impl OrchestratorBackend for GatewayOrchestratorBackend {
             AcpStopReason::Error { message } => WorkerRawOutcome::Failed { error: message },
             _ => WorkerRawOutcome::Completed {
                 summary: result.final_text,
-                changed_files: Vec::new(),
-                diff_stats: None,
+                changed_files: changes.files,
+                diff_stats: changes.stats,
                 api_usage: None,
             },
         })
@@ -410,6 +426,53 @@ pub(super) struct Launch {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub text: String,
+    pub max_turn_budget_usd: Option<f64>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(in crate::gateway) struct Changes {
+    files: Vec<String>,
+    stats: Option<String>,
+}
+
+enum Baseline {
+    Git(hitchd_workspace::checkpoint::WorktreeSnapshot),
+    Files(hitchd_mesh::workspace_sync::WorkspaceManifest),
+}
+
+impl Baseline {
+    fn capture(root: &Path) -> RpcResult<Self> {
+        if root.join(".git").try_exists().map_err(internal)? {
+            Ok(Self::Git(
+                hitchd_workspace::checkpoint::WorktreeSnapshot::capture(root).map_err(internal)?,
+            ))
+        } else {
+            Ok(Self::Files(remote::snapshot(root)?))
+        }
+    }
+
+    fn changes(self, root: &Path) -> RpcResult<Changes> {
+        let (files, stats) = match self {
+            Self::Git(tree) => tree.changes(root).map_err(internal)?,
+            Self::Files(before) => {
+                let after = remote::snapshot(root)?;
+                let diff = hitchd_mesh::workspace_sync::compute_sync_diff(&after, &before);
+                let stats = format!(
+                    "{} written, {} deleted",
+                    diff.files_to_write.len(),
+                    diff.files_to_delete.len()
+                );
+                let mut files = diff.files_to_delete;
+                files.extend(diff.files_to_write.into_iter().map(|f| f.rel_path));
+                files.sort();
+                (files, stats)
+            }
+        };
+        Ok(Changes {
+            files,
+            stats: Some(stats),
+        })
+    }
 }
 
 struct WorkerPermission(Option<WorkerMailboxHandle>);
@@ -458,7 +521,9 @@ impl GatewayState {
         root: &Path,
         strip: bool,
         handler: Arc<dyn AcpPermissionHandler>,
-    ) -> RpcResult<AcpTurnResult> {
+    ) -> RpcResult<(AcpTurnResult, Changes)> {
+        let mut budget =
+            TurnBudget::new(launch.max_turn_budget_usd).map_err(orchestration_error)?;
         self.registry
             .ensure_enabled(&launch.adapter)
             .map_err(disabled)?;
@@ -468,6 +533,10 @@ impl GatewayState {
         self.redactor
             .load_workspace_env_files(root)
             .map_err(internal)?;
+        let path = root.to_owned();
+        let baseline = tokio::task::spawn_blocking(move || Baseline::capture(&path))
+            .await
+            .map_err(internal)??;
         let restricted;
         let registry = if strip {
             restricted = child_registry(&self.registry);
@@ -492,10 +561,10 @@ impl GatewayState {
                 .await
                 .map_err(internal)?,
         );
-        let (_cancel, rx) = oneshot::channel();
+        let (_cancel, mut rx) = oneshot::channel();
         let mut streamed = String::new();
-        let mut result = runtime::drive(&mut engine, &launch.text, rx, |event| {
-            self.charge(&launch.adapter, &event)?;
+        let mut result = runtime::drive(&mut engine, &launch.text, &mut rx, |event| {
+            self.charge(&launch.adapter, &event, &mut budget)?;
             if let AcpTurnEvent::AssistantDelta { text } = event {
                 streamed.push_str(&text);
             }
@@ -510,6 +579,17 @@ impl GatewayState {
             .load_workspace_env_files(root)
             .map_err(internal)?;
         result.final_text = self.redactor.redact_str(&result.final_text);
-        Ok(result)
+        let changes = if matches!(
+            result.stop_reason,
+            AcpStopReason::EndTurn | AcpStopReason::MaxTokens
+        ) {
+            let path = root.to_owned();
+            tokio::task::spawn_blocking(move || baseline.changes(&path))
+                .await
+                .map_err(internal)??
+        } else {
+            Changes::default()
+        };
+        Ok((result, changes))
     }
 }

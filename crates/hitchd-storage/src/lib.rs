@@ -12,7 +12,7 @@ mod workers;
 
 pub use hitchd_protocol::ThreadId;
 pub use pty::{PtySessionRecord, PtySessionStatus, PtySessionType};
-pub use quota::ApiCostSlot;
+pub use quota::{ApiCostSlot, micros_to_usd, usd_to_micros};
 pub use redaction::{SecretRedactor, StreamingRedactor};
 
 use fs4::fs_std::FileExt;
@@ -110,7 +110,7 @@ impl Storage {
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if !(0..=3).contains(&version) {
+        if !(0..=4).contains(&version) {
             return Err(StorageError::UnsupportedVersion(version));
         }
         if version == 0 {
@@ -123,7 +123,10 @@ impl Storage {
         }
         if version < 3 {
             tx.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))?;
-            tx.execute_batch("PRAGMA user_version = 3;")?;
+        }
+        if version < 4 {
+            tx.execute_batch(include_str!("../migrations/0004_api_cost_micros.sql"))?;
+            tx.execute_batch("PRAGMA user_version = 4;")?;
         }
         tx.commit()?;
         Ok(Self {

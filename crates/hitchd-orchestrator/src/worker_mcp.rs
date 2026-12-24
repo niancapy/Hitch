@@ -189,29 +189,73 @@ pub async fn serve_stdio(
     scope: CallerScope,
 ) -> Result<()> {
     const LIMIT: u64 = 1024 * 1024;
-    let mut reader = BufReader::new(reader);
-    let mut line = vec![];
-    loop {
-        line.clear();
-        let n = (&mut reader)
-            .take(LIMIT + 1)
-            .read_until(b'\n', &mut line)
-            .await?;
-        if n == 0 {
-            return Ok(());
+    let (tx, mut responses) = tokio::sync::mpsc::channel::<Value>(32);
+    let dispatch = async move {
+        let mut reader = BufReader::new(reader);
+        let mut waits = tokio::task::JoinSet::new();
+        let mut line = vec![];
+        loop {
+            while let Some(done) = waits.try_join_next() {
+                done??;
+            }
+            line.clear();
+            let n = (&mut reader)
+                .take(LIMIT + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
+            if n == 0 {
+                break;
+            }
+            if n as u64 > LIMIT {
+                return Err(OrchestratorError::Invalid("MCP message too large"));
+            }
+            let request = serde_json::from_slice::<Value>(&line);
+            let wait = matches!(&request, Ok(value) if value["params"]["name"] == "worker_wait");
+            if wait && waits.len() >= 64 {
+                let value = request?;
+                if let Some(id) = value.get("id") {
+                    tx.send(error(id, -32000, "Too many concurrent waits"))
+                        .await
+                        .map_err(|_| OrchestratorError::Invalid("MCP writer closed"))?;
+                }
+                continue;
+            }
+            let service = service.clone();
+            let scope = scope.clone();
+            let tx = tx.clone();
+            let respond = async move {
+                let response = match request {
+                    Ok(value) => handle_mcp_request(value, &service, &scope).await,
+                    Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+                };
+                if let Some(value) = response {
+                    tx.send(value)
+                        .await
+                        .map_err(|_| OrchestratorError::Invalid("MCP writer closed"))?;
+                }
+                Ok::<_, OrchestratorError>(())
+            };
+            // Keep control mutations in input order while long waits run independently.
+            if wait {
+                waits.spawn(respond);
+            } else {
+                respond.await?;
+            }
         }
-        if n as u64 > LIMIT {
-            return Err(OrchestratorError::Invalid("MCP message too large"));
+        while let Some(done) = waits.join_next().await {
+            done??;
         }
-        let response = match serde_json::from_slice(&line) {
-            Ok(value) => handle_mcp_request(value, &service, &scope).await,
-            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
-        };
-        if let Some(value) = response {
+        Ok(())
+    };
+    let write = async {
+        while let Some(value) = responses.recv().await {
             let mut bytes = serde_json::to_vec(&value)?;
             bytes.push(b'\n');
             writer.write_all(&bytes).await?;
             writer.flush().await?;
         }
-    }
+        Ok(())
+    };
+    tokio::try_join!(dispatch, write)?;
+    Ok(())
 }

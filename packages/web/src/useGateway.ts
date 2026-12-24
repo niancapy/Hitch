@@ -216,8 +216,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     }
   }
 
-  async function loadNode(id: string) {
+  async function loadNode(id: string, signal?: AbortSignal) {
     const { node, config } = await readNode(id);
+    if (signal?.aborted) return;
     target.current = id;
     setSnapshot(node);
     if (!settingsId || settingsId === id) {

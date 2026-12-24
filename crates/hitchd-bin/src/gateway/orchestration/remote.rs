@@ -35,7 +35,7 @@ fn allowed(path: &str) -> bool {
         .any(|s| s.to_ascii_lowercase().starts_with(".env"))
 }
 
-fn snapshot(root: &Path) -> RpcResult<WorkspaceManifest> {
+pub(super) fn snapshot(root: &Path) -> RpcResult<WorkspaceManifest> {
     let mut tree = build_workspace_manifest(root, &SyncOptions::default()).map_err(internal)?;
     tree.files.retain(|name, _| allowed(name));
     Ok(tree)
@@ -60,7 +60,7 @@ impl GatewayState {
         peer: &NodeId,
         launch: Launch,
         arena: Option<&Path>,
-    ) -> RpcResult<AcpTurnResult> {
+    ) -> RpcResult<(AcpTurnResult, Changes)> {
         let router = &self.mesh.router;
         let (_, mut link) = self.mesh.link(peer)?;
         let run = RemoteRun {
@@ -121,14 +121,24 @@ impl GatewayState {
                 reason: result["reason"].as_str().ok_or_else(invalid)?.into(),
             },
             Some("cancelled") => AcpStopReason::Cancelled,
+            Some("error") => AcpStopReason::Error {
+                message: result["message"].as_str().ok_or_else(invalid)?.into(),
+            },
             _ => AcpStopReason::Error {
                 message: "Remote worker failed".into(),
             },
         };
-        Ok(AcpTurnResult {
-            stop_reason,
-            final_text: result["final_text"].as_str().unwrap_or_default().to_owned(),
-        })
+        let changes = match response.get("changes") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| invalid())?,
+            None => Changes::default(),
+        };
+        Ok((
+            AcpTurnResult {
+                stop_reason,
+                final_text: result["final_text"].as_str().unwrap_or_default().to_owned(),
+            },
+            changes,
+        ))
     }
 
     pub(in crate::gateway) fn receive_worker(self: &Arc<Self>, route: Route, mut value: Value) {
@@ -179,9 +189,15 @@ impl GatewayState {
                         .await
                 }
                 .await;
-                let (kind, _, payload) = runtime::terminal(result);
+                let mut changes = Changes::default();
+                let (kind, _, payload) = runtime::terminal(result.map(|(turn, report)| {
+                    changes = report;
+                    turn
+                }));
                 let quota = state.quota_summary()?;
-                let outcome = json!({"quota_changed":quota!=initial,"quota":quota,"result":state.redactor.redact_json(&payload)});
+                let outcome = json!({"quota_changed":quota!=initial,"quota":quota,
+                    "changes":state.redactor.redact_json(&json!(changes)),
+                    "result":state.redactor.redact_json(&payload)});
                 router
                     .route_binary_stream(
                         &peer,

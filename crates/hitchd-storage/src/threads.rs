@@ -103,6 +103,22 @@ impl Storage {
             .collect()
     }
 
+    pub fn update_thread_target(
+        &self,
+        id: &ThreadId,
+        node: &NodeId,
+        adapter: &hitchd_protocol::AdapterKind,
+    ) -> Result<()> {
+        let count = self.db()?.execute(
+            "UPDATE threads SET origin_node_id = ?2, adapter_slot = ?3 WHERE thread_id = ?1",
+            params![id.0, node.0, adapter_slot(adapter)?],
+        )?;
+        if count == 0 {
+            return Err(StorageError::ThreadNotFound);
+        }
+        Ok(())
+    }
+
     pub fn update_thread_status(
         &self,
         id: &ThreadId,

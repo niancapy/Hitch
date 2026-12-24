@@ -110,6 +110,42 @@ fn snapshot(repo: &Repository) -> Result<Oid> {
     Ok(shadow.write_tree_to(repo)?)
 }
 
+pub struct WorktreeSnapshot(Oid);
+
+impl WorktreeSnapshot {
+    pub fn capture(root: &Path) -> Result<Self> {
+        Ok(Self(snapshot(&Repository::open(root)?)?))
+    }
+
+    pub fn changes(&self, root: &Path) -> Result<(Vec<String>, String)> {
+        let repo = Repository::open(root)?;
+        let before = repo.find_tree(self.0)?;
+        let after = repo.find_tree(snapshot(&repo)?)?;
+        let diff = repo.diff_tree_to_tree(Some(&before), Some(&after), None)?;
+        let paths = diff
+            .deltas()
+            .map(|delta| {
+                delta
+                    .new_file()
+                    .path()
+                    .and_then(Path::to_str)
+                    .map(str::to_owned)
+                    .ok_or(WorkspaceError::UnsafePath)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let stats = diff.stats()?;
+        Ok((
+            paths,
+            format!(
+                "{} files, +{} -{}",
+                stats.files_changed(),
+                stats.insertions(),
+                stats.deletions()
+            ),
+        ))
+    }
+}
+
 impl<'a> ShadowCheckpointManager<'a> {
     pub fn new(storage: &'a Storage) -> Self {
         Self { storage }

@@ -55,7 +55,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 3),
+        ("user_version", 4),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -81,10 +81,10 @@ fn migration_and_thread_roundtrip() {
         23
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=4").unwrap();
+    conn.execute_batch("PRAGMA user_version=5").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(4))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(5))));
 }
 
 #[test]
@@ -115,9 +115,14 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
         for sql in &old_tables {
+            if sql.contains("CREATE TABLE daily_api_cost_ledger") {
+                let column: String = db.query_row("SELECT type FROM pragma_table_info('daily_api_cost_ledger') WHERE name='cost_micros'", [], |r| r.get(0)).unwrap();
+                assert_eq!(column, "INTEGER");
+                continue;
+            }
             assert!(
                 db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE sql = ?1)",
@@ -873,8 +878,8 @@ fn checkpoints_and_daily_cost() {
             .is_err()
     );
     assert_eq!(storage.get_daily_api_cost_usd(day).unwrap(), 1.75);
-    let totals: (u64,u64,f64) = storage.connection.lock().unwrap().query_row(
-        "SELECT input_tokens, output_tokens, est_cost_usd FROM daily_api_cost_ledger WHERE adapter_slot='builtin_pi'",
+    let totals: (u64,u64,i64) = storage.connection.lock().unwrap().query_row(
+        "SELECT input_tokens, output_tokens, cost_micros FROM daily_api_cost_ledger WHERE adapter_slot='builtin_pi'",
         [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
-    assert_eq!(totals, (14, 4, 0.75));
+    assert_eq!(totals, (14, 4, 750_000));
 }

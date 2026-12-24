@@ -211,12 +211,26 @@ impl GatewayState {
                     .map_err(internal)?
                     .ok_or_else(|| error(404, "Unknown arena"))?,
             ),
-            RpcCall::ArenaAdopt(p) => encode(
-                self.arenas()
-                    .adopt_candidate(&p.arena_id, &p.candidate_id)
-                    .await
-                    .map_err(orchestration_error)?,
-            ),
+            RpcCall::ArenaAdopt(p) => {
+                let arena = self
+                    .hub
+                    .storage
+                    .get_arena_session(&p.arena_id)
+                    .map_err(internal)?
+                    .ok_or_else(|| error(404, "Unknown arena"))?;
+                let root = std::fs::canonicalize(arena.source_repo_path).map_err(internal)?;
+                let guard = self.claim_root(&root, ThreadId(p.arena_id.0.clone()))?;
+                let manager = self.arenas().clone();
+                // The blocking apply must keep ownership even if the RPC disconnects.
+                let adopted = tokio::spawn(async move {
+                    let _guard = guard;
+                    manager.adopt_candidate(&p.arena_id, &p.candidate_id).await
+                })
+                .await
+                .map_err(internal)?
+                .map_err(orchestration_error)?;
+                encode(adopted)
+            }
             RpcCall::ArenaDiscard(p) => encode(
                 self.arenas()
                     .discard_arena(&p.arena_id)

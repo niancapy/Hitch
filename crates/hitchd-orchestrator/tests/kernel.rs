@@ -73,6 +73,11 @@ impl OrchestratorBackend for Backend {
                 self.0.wait().await;
                 fs::read_to_string(dir.join("edit"))?
             }
+            "fail" => {
+                return Ok(WorkerRawOutcome::Failed {
+                    error: "failed".into(),
+                });
+            }
             "block" => std::future::pending().await,
             "cost" => "billed".into(),
             _ => "done".into(),
@@ -168,6 +173,58 @@ async fn quota_fallback_and_cooldown_are_persistent() {
         Some(report)
     );
     assert!(registry.delete(&profile().profile_id).unwrap());
+}
+
+#[tokio::test]
+async fn decimal_usage_reaches_the_daily_cap_exactly() {
+    let (_dir, store, _) = setup(1);
+    let day = "2026-12-24";
+    let guard = DailyBudgetGuard::new(store.clone());
+    for i in 1..=10 {
+        let charge = guard
+            .record_api_usage(day, &AdapterKind::BuiltinPi, "lab", 1, 1, 0.1, 1.0)
+            .unwrap();
+        assert_eq!(charge.budget_reached, i == 10, "{charge:?}");
+    }
+    assert_eq!(store.get_daily_api_cost_usd(day).unwrap(), 1.0);
+    let breaker = QuotaCircuitBreaker::new(store);
+    let budget = breaker
+        .node_quota_summary(&node("c"), 1.0, day, 1)
+        .unwrap()
+        .budget;
+    assert!(budget.budget_reached);
+    assert_eq!(budget.today_spent_usd, 1.0);
+    assert!(matches!(
+        breaker
+            .evaluate_quota_health(&node("c"), &AdapterKind::SystemPi, 1.0, day, 1)
+            .unwrap(),
+        QuotaHealthState::DailyBudgetReached { spent_usd: 1.0, .. }
+    ));
+}
+
+#[tokio::test]
+async fn worker_turn_budget_charges_before_failure() {
+    let (_dir, store, svc) = setup(1);
+    let mut limited = profile();
+    limited.primary_adapter = AdapterKind::Codex;
+    limited.max_turn_budget_usd = Some(0.5);
+    store.upsert_worker_profile(&limited).unwrap();
+    let run = svc
+        .worker_spawn(
+            &CallerScope::default(),
+            WorkerSpawnRequest {
+                profile_id: Some(limited.profile_id),
+                prompt: "cost".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let report = wait(&svc, &run.run_id).await;
+    assert_eq!(report.status, WorkerRunStatus::Failed);
+    assert!(report.error_summary.unwrap().contains("TurnBudgetReached"));
+    let date = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string();
+    assert_eq!(store.get_daily_api_cost_usd(&date[..10]).unwrap(), 0.5);
 }
 
 #[tokio::test]
@@ -320,6 +377,66 @@ fn no_terminal_dependency() {
 }
 
 #[tokio::test]
+async fn mcp_long_wait_allows_reply_and_release() {
+    let (_dir, _store, svc) = setup(1);
+    let scope = CallerScope::default();
+    let blocked = svc
+        .worker_spawn(&scope, request("block"))
+        .await
+        .unwrap()
+        .run_id;
+    let asking = svc
+        .worker_spawn(&scope, request("question"))
+        .await
+        .unwrap()
+        .run_id;
+    let question = wait(&svc, &asking).await.pending_question.unwrap();
+    let (client, server) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(server);
+    let task = tokio::spawn(serve_stdio(read, write, svc.clone(), scope));
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let messages = [
+        (
+            "worker_wait",
+            json!({"run_ids":[blocked],"timeout_ms":5000}),
+        ),
+        (
+            "worker_reply",
+            json!({"run_id":asking,"question_id":question.question_id,"reply":"yes"}),
+        ),
+        ("worker_inspect", json!({"run_id":blocked})),
+        ("worker_release", json!({"run_id":blocked})),
+    ];
+    for (name, arguments) in messages {
+        let msg = json!({"jsonrpc":"2.0","id":name,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        write
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    write.shutdown().await.unwrap();
+    let mut replies = BTreeMap::new();
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            assert_ne!(frame["result"]["isError"], true, "{line}");
+            replies.insert(
+                frame["id"].as_str().unwrap().to_owned(),
+                frame["result"]["structuredContent"].clone(),
+            );
+        }
+    })
+    .await
+    .expect("wait blocked control requests");
+    task.await.unwrap().unwrap();
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies["worker_wait"]["reports"][0]["status"], "cancelled");
+    assert_eq!(replies["worker_reply"]["replied"], true);
+    assert_eq!(wait(&svc, &asking).await.summary, "yes");
+}
+
+#[tokio::test]
 async fn mcp_stdio_three_parallel_nodes() {
     let (_dir, _store, svc) = setup(3);
     let (client, server) = tokio::io::duplex(4096);
@@ -435,10 +552,105 @@ fn arena_params(path: &Path) -> ArenaCreateParams {
 }
 
 #[tokio::test]
-async fn arena_isolated_git_adopts_and_discards() {
-    let (dir, store, svc) = setup(2);
+async fn arena_failed_candidates_release_their_trees() {
+    let (dir, store, svc) = setup(1);
     let source = dir.path().join("repo");
-    let repo = Repository::init(&source).unwrap();
+    let _repo = arena_repo(&source);
+    let manager = ArenaManager::new(svc, dir.path().join("trees"));
+    let mut updates = manager.subscribe();
+    let mut params = arena_params(&source);
+    params.prompt = "fail".into();
+    let started = manager.create_arena(params).await.unwrap();
+    let failed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = updates.recv().await.unwrap();
+            if state
+                .candidates
+                .iter()
+                .all(|c| c.status == ArenaCandidateStatus::Failed)
+            {
+                break state;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        store.get_arena_session(&started.arena_id).unwrap().unwrap(),
+        failed
+    );
+    for (before, after) in started.candidates.iter().zip(&failed.candidates) {
+        assert!(after.worktree_path.is_none());
+        assert!(!Path::new(before.worktree_path.as_ref().unwrap()).exists());
+    }
+}
+
+#[tokio::test]
+async fn arena_retry_cleans_only_recorded_paths_without_reapplying() {
+    let (dir, store, svc) = setup(1);
+    let source = dir.path().join("repo");
+    let _repo = arena_repo(&source);
+    let manager = ArenaManager::new(svc, dir.path().join("trees"));
+    let mut updates = manager.subscribe();
+    manager.create_arena(arena_params(&source)).await.unwrap();
+    let mut arena = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = updates.recv().await.unwrap();
+            if state
+                .candidates
+                .iter()
+                .all(|c| c.status == ArenaCandidateStatus::Completed)
+            {
+                break state;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let winner = arena.candidates[0].candidate_id.clone();
+    arena.adopted_candidate_id = Some(winner.clone());
+    arena.candidates[0].status = ArenaCandidateStatus::Adopted;
+    arena.candidates[1].status = ArenaCandidateStatus::Discarded;
+    let remaining = arena.candidates[1].worktree_path.clone().unwrap();
+    // A previously cleaned directory may have been reused.
+    let reused = arena.candidates[0].worktree_path.take().unwrap();
+    fs::write(source.join("edit"), "after adoption").unwrap();
+    store.upsert_arena_session(&arena).unwrap();
+    assert!(
+        manager
+            .adopt_candidate(&arena.arena_id, &arena.candidates[1].candidate_id)
+            .await
+            .is_err()
+    );
+    let result = manager
+        .adopt_candidate(&arena.arena_id, &winner)
+        .await
+        .unwrap();
+    assert!(result.applied_files.is_empty());
+    assert_eq!(result.cleaned_worktrees, [remaining.clone()]);
+    assert_eq!(
+        fs::read_to_string(source.join("edit")).unwrap(),
+        "after adoption"
+    );
+    assert!(Path::new(&reused).exists());
+    assert!(!Path::new(&remaining).exists());
+    assert!(
+        result
+            .arena
+            .candidates
+            .iter()
+            .all(|c| c.worktree_path.is_none())
+    );
+    assert!(
+        manager
+            .adopt_candidate(&arena.arena_id, &winner)
+            .await
+            .is_err()
+    );
+}
+
+fn arena_repo(source: &Path) -> Repository {
+    let repo = Repository::init(source).unwrap();
     let mut index = repo.index().unwrap();
     for name in ["edit", "delete"] {
         fs::write(source.join(name), "base").unwrap();
@@ -447,9 +659,18 @@ async fn arena_isolated_git_adopts_and_discards() {
     index.write().unwrap();
     let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
     let sig = Signature::now("test", "test@example.invalid").unwrap();
-    let head = repo
-        .commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+    repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
         .unwrap();
+    drop(tree);
+    repo
+}
+
+#[tokio::test]
+async fn arena_isolated_git_adopts_and_discards() {
+    let (dir, store, svc) = setup(2);
+    let source = dir.path().join("repo");
+    let repo = arena_repo(&source);
+    let head = repo.head().unwrap().target().unwrap();
     let manager = ArenaManager::new(svc.clone(), dir.path().join("trees"));
     let mut updates = manager.subscribe();
     let arena = manager.create_arena(arena_params(&source)).await.unwrap();

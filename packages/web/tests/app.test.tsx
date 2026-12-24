@@ -552,47 +552,60 @@ const tui = { pty_id: "p", title: "Pi", origin_node_id: "local", cwd: "/example"
   mount_id: null, running: true, exit_code: null, cols: 80, rows: 24, current_byte_offset: 0,
   session_kind: { kind: "agent_tui_worker", adapter: { slot: "system_pi" }, model: null, effort: null, extra_args: [] } };
 
-async function draftTerminalReview() {
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
-  const gateway = await mount();
-  gateway.replies["workspace.diff"] = changes;
-  gateway.replies["pty.spawn"] = tui;
-  gateway.replies["pty.attach"] = { ...tui, snapshot_base64: "" };
-  await click("新建 Worker");
-  await click(">_ 终端");
-  await click("启动 Worker");
-  await waitFor(() => expect(gateway.calls.some(call => call.method === "pty.attach")).toBe(true));
-  fireEvent.click(screen.getByText("removed"));
-  typeIn("行批注", "first");
-  await click("b.ts");
-  fireEvent.click(screen.getByText("more"));
-  typeIn("行批注", "second");
-  typeIn("总评", "both files");
-  return gateway;
+// Limit repeated lookups to the named control while the terminal DOM is mounted.
+async function clickReviewButton(label: string) {
+  await act(async () => { fireEvent.click(screen.getByText(label, { selector: "button" })); });
 }
 
-function expectTerminalDraft() {
-  expect(screen.getByText("待发批注 · 2")).toBeTruthy();
-  expect(screen.getByText("a.ts · 旧 1")).toBeTruthy();
-  expect(screen.getByText("first")).toBeTruthy();
-  expect(screen.getAllByText("b.ts · 新 2")).toHaveLength(2);
-  expect((screen.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("second");
-  expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("both files");
+async function draftTerminalReview() {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const [gateway] = await Promise.all([mount(), import("../src/TerminalSession")]);
+  gateway.replies["workspace.diff"] = changes;
+  gateway.replies["pty.spawn"] = tui;
+  const attached = new Promise<void>(resolve => {
+    gateway.replies["pty.attach"] = () => {
+      resolve();
+      return { ...tui, snapshot_base64: "" };
+    };
+  });
+  fireEvent.click(screen.getByLabelText("新建 Worker"));
+  await clickReviewButton(">_ 终端");
+  await clickReviewButton("启动 Worker");
+  await attached;
+  expect(gateway.calls).toContainEqual({ method: "pty.attach",
+    params: { pty_id: "p", target_node_id: "local", last_byte_offset: 0 } });
+  const review = within(screen.getByLabelText("工作区变更"));
+  fireEvent.click(review.getByText("removed"));
+  fireEvent.change(review.getByLabelText("行批注"), { target: { value: "first" } });
+  fireEvent.click(review.getByLabelText("b.ts", { selector: "button" }));
+  fireEvent.click(review.getByText("more"));
+  fireEvent.change(review.getByLabelText("行批注"), { target: { value: "second" } });
+  fireEvent.change(review.getByLabelText("总评"), { target: { value: "both files" } });
+  return { ...gateway, review };
+}
+
+function expectTerminalDraft(review: ReturnType<typeof within>) {
+  expect(review.getByText("待发批注 · 2")).toBeTruthy();
+  expect(review.getByText("a.ts · 旧 1")).toBeTruthy();
+  expect(review.getByText("first")).toBeTruthy();
+  expect(review.getAllByText("b.ts · 新 2")).toHaveLength(2);
+  expect((review.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("second");
+  expect((review.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("both files");
   expect(screen.queryByText("已粘贴到终端输入框")).toBeNull();
 }
 
 it.each([
   ["disconnect", "连接已断开"], ["exit", "终端已退出"], ["send error", "write failed"],
 ])("keeps the full TUI review and explains %s", async (failure, reason) => {
-  const { socket, push, input } = await draftTerminalReview();
+  const { socket, push, input, review } = await draftTerminalReview();
   if (failure === "disconnect") act(() => socket.onclose!());
   if (failure === "exit") {
     await act(async () => push("event.pty_exited", { pty_id: "p", origin_node_id: "local", exit_code: 3 }));
   }
   if (failure === "send error") vi.spyOn(socket, "send").mockImplementationOnce(() => { throw new Error("write failed"); });
-  await click("粘贴批注到 TUI");
+  await clickReviewButton("粘贴批注到 TUI");
   expect(input).toHaveLength(0);
-  expectTerminalDraft();
+  expectTerminalDraft(review);
   expect(screen.getByRole("alert").textContent).toContain(reason);
   expect(screen.getByRole("alert").textContent).toContain("批注");
 });
@@ -600,7 +613,7 @@ it.each([
 it("never restores a confirmed TUI review on a later null-id keyboard failure", async () => {
   const { failInput, replies, input } = await draftTerminalReview();
   replies["pty.write_input"] = { written_bytes: 94 };
-  await click("粘贴批注到 TUI");
+  await clickReviewButton("粘贴批注到 TUI");
   expect(screen.getByText("已粘贴到终端输入框")).toBeTruthy();
   expect(screen.getByText("待发批注 · 0")).toBeTruthy();
   failInput("other");
@@ -613,22 +626,22 @@ it("never restores a confirmed TUI review on a later null-id keyboard failure", 
 });
 
 it("retains both files, the summary and newer notes across two failed TUI submissions", async () => {
-  const { replies, calls } = await draftTerminalReview();
+  const { replies, calls, review } = await draftTerminalReview();
   replies["pty.write_input"] = new Error("queue full");
-  await click("粘贴批注到 TUI");
-  expectTerminalDraft();
+  await clickReviewButton("粘贴批注到 TUI");
+  expectTerminalDraft(review);
   expect(screen.getByRole("alert").textContent).toContain("粘贴批注失败，草稿已保留 · queue full");
-  fireEvent.click(screen.getByText("added"));
-  typeIn("行批注", "newer");
-  typeIn("总评", "both files\nmore feedback");
+  fireEvent.click(review.getByText("added"));
+  fireEvent.change(review.getByLabelText("行批注"), { target: { value: "newer" } });
+  fireEvent.change(review.getByLabelText("总评"), { target: { value: "both files\nmore feedback" } });
   replies["pty.write_input"] = new Error("timed out");
-  await click("粘贴批注到 TUI");
+  await clickReviewButton("粘贴批注到 TUI");
   expect(screen.getByRole("alert").textContent).toContain("粘贴批注失败，草稿已保留 · timed out");
-  expect(screen.getByText("待发批注 · 3")).toBeTruthy();
-  expect(screen.getByText("first")).toBeTruthy();
-  expect(screen.getByText("second")).toBeTruthy();
-  expect((screen.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("newer");
-  expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("both files\nmore feedback");
+  expect(review.getByText("待发批注 · 3")).toBeTruthy();
+  expect(review.getByText("first")).toBeTruthy();
+  expect(review.getByText("second")).toBeTruthy();
+  expect((review.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("newer");
+  expect((review.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("both files\nmore feedback");
   expect(calls.filter(c => c.method === "pty.write_input").map(c => c.params)).toEqual([
     { pty_id: "p", target_node_id: "local", data: "请处理以下审阅意见 a.ts (old 1-1) first  总评：both files · b.ts (new 2-2) second" },
     { pty_id: "p", target_node_id: "local", data: "请处理以下审阅意见 a.ts (old 1-1) first  总评：both files more feedback · b.ts (new 2-2) second · b.ts (new 1-1) newer" },
@@ -636,11 +649,11 @@ it("retains both files, the summary and newer notes across two failed TUI submis
 });
 
 it("clears only unchanged TUI notes when the write is acknowledged", { timeout: 15_000 }, async () => {
-  const { socket, replies } = await draftTerminalReview();
+  const { socket, replies, review } = await draftTerminalReview();
   let id: number;
   vi.spyOn(socket, "send").mockImplementationOnce(data => { id = JSON.parse(String(data)).id; });
-  await click("粘贴批注到 TUI");
-  expectTerminalDraft();
+  await clickReviewButton("粘贴批注到 TUI");
+  expectTerminalDraft(review);
   expect((screen.getByRole("button", { name: "粘贴批注到 TUI" }) as HTMLButtonElement).disabled).toBe(true);
   typeIn("行批注", "edited");
   fireEvent.click(screen.getByText("added"));
@@ -653,7 +666,7 @@ it("clears only unchanged TUI notes when the write is acknowledged", { timeout: 
   expect((screen.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("newer");
   expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("more feedback");
   replies["pty.write_input"] = new Error("queue full");
-  await click("粘贴批注到 TUI");
+  await clickReviewButton("粘贴批注到 TUI");
   expect(screen.getByRole("alert").textContent).toContain("queue full");
   expect(screen.queryByText("已粘贴到终端输入框")).toBeNull();
   expect(screen.getByText("待发批注 · 2")).toBeTruthy();
@@ -1101,6 +1114,16 @@ it("retains a rejected handoff and subscribes to the new device thread with stru
   push("event.thread_event", { event: { thread_id: "new", turn_id: "turn", seq: 1, item_id: null,
     event_kind: "assistant_delta", payload: { text: "resuming" }, created_at_ms: 1 } });
   expect(screen.getByText("resuming")).toBeTruthy();
+  const target = { thread_id: "new", origin_node_id: "local", adapter: { slot: "system_pi" } };
+  replies["thread.list"] = [target];
+  await act(async () => push("event.thread_event", { event: { thread_id: "new", turn_id: "turn", seq: 2,
+    event_kind: "model_changed", payload: { ...target, model: "alternate", effort: "high" }, created_at_ms: 2 } }));
+  expect(screen.getByText(/Local.*→.*Local.*system_pi/)).toBeTruthy();
+  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("local");
+  expect((screen.getByLabelText("引擎") as HTMLSelectElement).value).toBe("system_pi");
+  expect(screen.getByDisplayValue("alternate")).toBeTruthy();
+  expect(screen.getByDisplayValue("high")).toBeTruthy();
+  expect(screen.getByLabelText("中止本轮")).toBeTruthy();
 });
 
 const race = {
@@ -1136,19 +1159,36 @@ it("creates a race, switches comparison threads and adopts a completed candidate
   expect(screen.getByText("thread-Three")).toBeTruthy();
   expect(screen.queryByText("thread-One")).toBeNull();
   push("event.arena_updated", { ...race, updated_at_ms: 5, candidates: race.candidates.map(c =>
-    c.label === "Two" ? { ...c, status: "failed", error: "compile failed" } : c) });
+    c.label === "Two" ? { ...c, status: "failed", error: "compile failed", worktree_path: null } : c) });
   push("event.arena_updated", race);
   expect(screen.getByText("compile failed")).toBeTruthy();
   expect(screen.queryByLabelText("采纳此方案 Two")).toBeNull();
-  replies["arena.adopt"] = { adopted_candidate_id: "Three", applied_files: ["a", "b"], cleaned_worktrees: ["/tree/One"],
+  replies["arena.adopt"] = { adopted_candidate_id: "Three", applied_files: ["a", "b"], cleaned_worktrees: ["/tree/One", "/tree/Three"],
     arena: { ...race, updated_at_ms: 6, adopted_candidate_id: "Three", candidates: race.candidates.map(c =>
-      ({ ...c, status: c.label === "Three" ? "adopted" : "discarded" })) } };
+      ({ ...c, worktree_path: null, status: c.label === "Three" ? "adopted" : "discarded" })) } };
   await click("采纳此方案 Three");
   expect(calls.at(-1)).toEqual({ method: "arena.adopt", params: { arena_id: "a", candidate_id: "Three" } });
   expect(screen.getByText(/已应用 2 个文件/)).toBeTruthy();
   expect(screen.getByText("/tree/One")).toBeTruthy();
   expect(screen.getAllByText("Discarded")).toHaveLength(2);
   expect(screen.queryByText("放弃并清理 Worktree")).toBeNull();
+  expect(screen.queryByText(/重试清理/)).toBeNull();
+});
+
+it("retries cleanup for the saved winner after a partial adoption update", async () => {
+  const { calls, push, replies } = await mount(false, undefined, []);
+  const partial = { ...race, adopted_candidate_id: "Three", candidates: race.candidates.map(c => ({
+    ...c, status: c.label === "Three" ? "adopted" : "discarded", worktree_path: c.label === "Two" ? c.worktree_path : null,
+  })) };
+  push("event.arena_updated", partial);
+  await click("竞技场");
+  expect(screen.getByText("/tree/Two")).toBeTruthy();
+  replies["arena.adopt"] = { adopted_candidate_id: "Three", applied_files: [], cleaned_worktrees: ["/tree/Two"],
+    arena: { ...partial, updated_at_ms: 2, candidates: partial.candidates.map(c => ({ ...c, worktree_path: null })) } };
+  await click("重试清理剩余 Worktree");
+  expect(calls.at(-1)).toEqual({ method: "arena.adopt", params: { arena_id: "a", candidate_id: "Three" } });
+  expect(screen.getByText("已清理 Worktree · 1")).toBeTruthy();
+  expect(screen.queryByText(/重试清理/)).toBeNull();
 });
 
 it("refreshes profiles, quota and arenas on reconnect and scopes discard receipts to one arena", async () => {
