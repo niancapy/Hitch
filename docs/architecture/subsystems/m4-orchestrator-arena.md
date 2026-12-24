@@ -8,11 +8,15 @@
 
 目标节点在拉起子进程前重新校验 ensure_enabled。子 Worker 的独立注册表剔除编排参数、槽位环境和父进程继承的编排变量。会话仅使用 AcpEndpoint，Pi 使用 RPC。普通子任务的权限问询通过 mailbox 传递，明确回复 allow_once 才可单次授权。本地 Arena 使用 Inbox。执行节点在根锁内对比 Worker 运行前后的工作区。Git 目录比较两棵临时树，报告相对路径、增删行数。普通目录复用文件清单，报告写入和删除数量。报告经 sanitize_task_report 脱敏和截断。执行 future 持有 endpoint，取消会释放 ManagedChild 的作业或进程组。
 
+一个 run_id 对应一个执行器。首次本地执行在根锁内捕获 Git 树或普通目录清单，429 降级期间保留根锁、初始路径和快照。成功时仅比较初始与最终状态，计入主选遗留的改动，剔除后续还原的文件。失败、取消、释放及降级链耗尽时随执行器销毁快照并释放根锁。
+
 ## 配额与账单
 
 quota.status_get 与 quota.cooldown_clear 省略 target_node_id 时查询本机，指定其他节点时由目标处理。每次探测和设置快照都重新计算冷却状态。普通轮次和 Worker 在实际执行节点检查冷却及 Pi 日预算，正数上限达到后返回 429。配置热更新作用于下次检查。
 
 标准 ACP 的终态 usage 优先于同轮更新快照，Pi 按结束消息中的 assistant 用量计费。迁移 0004 将历史美元余额四舍五入为整数微美元。DailyBudgetGuard 校验金额有限且非负，按每笔 1 USD = 1,000,000 微美元取整，按 UTC 日、槽位和 Provider 原子累计，目标节点独自入账。日硬顶以 spent_micros >= cap_micros 判定，零表示未设置，对外仍返回美元。工种 max_turn_budget_usd 随本机与远端启动请求传递。累计快照只在触顶终止时提前入账，已结算用量按增量累计。达到单轮上限后返回 TurnBudgetReached，报告已用和上限微美元。node.settings_get 从账本读取 today_api_spent_usd。限流终态写入冷却，缺失或已过期的重置时间使用内核的一分钟冷却。用量、冷却、上限变更与拦截通过 event.quota_updated 发送 NodeQuotaSummary。
+
+同一 Worker Run 的所有尝试共享单轮上限。执行节点在成功和配额耗尽时通过尝试报告的 spent_micros 返回本次已结算费用，编排层只累计预算，待结算用量才写入账本。每次 429 后先按微美元扣减本次费用，达到或超出上限即以 TurnBudgetReached 终止。下一候选的 max_turn_budget_usd 仅包含剩余额度。
 
 ## Arena 与跨节点执行
 

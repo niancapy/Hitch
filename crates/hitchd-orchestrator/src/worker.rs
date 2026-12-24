@@ -54,11 +54,15 @@ pub struct WorkerLaunchRequest {
 }
 
 #[derive(Debug)]
-pub struct ApiUsage {
-    pub provider_name: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub est_cost_usd: f64,
+pub enum ApiUsage {
+    Pending {
+        provider_name: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        est_cost_usd: f64,
+    },
+    /// The execution node has already billed the individual usage events.
+    Settled { spent_micros: i64 },
 }
 
 #[derive(Debug)]
@@ -72,6 +76,7 @@ pub enum WorkerRawOutcome {
     QuotaExhausted {
         reset_at_ms: i64,
         reason: String,
+        api_usage: Option<ApiUsage>,
     },
     Failed {
         error: String,
@@ -83,9 +88,15 @@ pub enum WorkerRawOutcome {
 pub trait OrchestratorBackend: Send + Sync {
     /// Supply only enabled slots. Report probe availability and target-node quota state.
     async fn catalog(&self, visible_nodes: Option<&[NodeId]>) -> Result<Vec<WorkerCatalogEntry>>;
+    /// One executor per run, dropped on any terminal result or cancellation.
+    fn start_run(&self) -> Box<dyn WorkerExecutor + '_>;
+}
+
+#[async_trait]
+pub trait WorkerExecutor: Send {
     /// Recheck ensure_enabled, strip orchestration tools and stop the turn on future drop.
     async fn execute_worker_turn(
-        &self,
+        &mut self,
         req: WorkerLaunchRequest,
         mailbox: WorkerMailboxHandle,
     ) -> Result<WorkerRawOutcome>;
@@ -387,6 +398,7 @@ impl WorkerOrchestrator {
         }
         let max_turn_budget_usd = profile.as_ref().and_then(|p| p.max_turn_budget_usd);
         let mut budget = TurnBudget::new(max_turn_budget_usd)?;
+        let mut executor = self.backend.start_run();
         let mut attempted = vec![];
         loop {
             {
@@ -416,7 +428,7 @@ impl WorkerOrchestrator {
                 system_prompt_prefix: profile
                     .as_ref()
                     .and_then(|p| p.system_prompt_prefix.clone()),
-                max_turn_budget_usd,
+                max_turn_budget_usd: budget.remaining_usd(),
                 workspace_path: run.workspace_path.clone(),
                 depth: 1,
                 strip_orchestration_mcp: true,
@@ -425,11 +437,12 @@ impl WorkerOrchestrator {
                 service: self.clone(),
                 run_id: run.run_id.clone(),
             };
-            let outcome = self.backend.execute_worker_turn(launch, mailbox).await?;
+            let outcome = executor.execute_worker_turn(launch, mailbox).await?;
             match outcome {
                 WorkerRawOutcome::QuotaExhausted {
                     reset_at_ms,
                     reason,
+                    api_usage,
                 } => {
                     breaker.record_quota_exhausted(
                         &run.node_id,
@@ -438,6 +451,7 @@ impl WorkerOrchestrator {
                         bounded(&reason, 4096, &self.redactor, &mut false),
                         now_ms(),
                     )?;
+                    self.charge_attempt(&run.adapter, &mut budget, api_usage.as_ref())?;
                     let Some(profile) = &profile else {
                         return Err(OrchestratorError::Unavailable(format!(
                             "QuotaExhausted: {reason}"
@@ -459,23 +473,40 @@ impl WorkerOrchestrator {
                             OrchestratorError::Unavailable(format!("QuotaExhausted: {reason}"))
                         })?;
                 }
-                WorkerRawOutcome::Completed {
-                    api_usage: Some(ref usage),
-                    ..
-                } => {
-                    DailyBudgetGuard::new(self.storage.clone()).record_api_usage(
-                        &utc_date(),
-                        &run.adapter,
-                        &usage.provider_name,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.est_cost_usd,
-                        self.daily_cap_usd,
-                    )?;
-                    budget.charge(usage.est_cost_usd)?;
+                WorkerRawOutcome::Completed { ref api_usage, .. } => {
+                    self.charge_attempt(&run.adapter, &mut budget, api_usage.as_ref())?;
                     return Ok(outcome);
                 }
                 _ => return Ok(outcome),
+            }
+        }
+    }
+
+    fn charge_attempt(
+        &self,
+        adapter: &AdapterKind,
+        budget: &mut TurnBudget,
+        usage: Option<&ApiUsage>,
+    ) -> Result<()> {
+        match usage {
+            None => Ok(()),
+            Some(ApiUsage::Settled { spent_micros }) => budget.charge_micros(*spent_micros),
+            Some(ApiUsage::Pending {
+                provider_name,
+                input_tokens,
+                output_tokens,
+                est_cost_usd,
+            }) => {
+                DailyBudgetGuard::new(self.storage.clone()).record_api_usage(
+                    &utc_date(),
+                    adapter,
+                    provider_name,
+                    *input_tokens,
+                    *output_tokens,
+                    *est_cost_usd,
+                    self.daily_cap_usd,
+                )?;
+                budget.charge(*est_cost_usd)
             }
         }
     }

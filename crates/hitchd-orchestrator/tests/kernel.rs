@@ -41,8 +41,15 @@ impl OrchestratorBackend for Backend {
         })
         .collect())
     }
+    fn start_run(&self) -> Box<dyn WorkerExecutor + '_> {
+        Box::new(self)
+    }
+}
+
+#[async_trait]
+impl WorkerExecutor for &Backend {
     async fn execute_worker_turn(
-        &self,
+        &mut self,
         req: WorkerLaunchRequest,
         mailbox: WorkerMailboxHandle,
     ) -> Result<WorkerRawOutcome> {
@@ -52,6 +59,12 @@ impl OrchestratorBackend for Backend {
             return Ok(WorkerRawOutcome::QuotaExhausted {
                 reset_at_ms: 0,
                 reason: "exhausted".into(),
+                api_usage: (req.prompt == "paid quota").then(|| ApiUsage::Pending {
+                    provider_name: "test".into(),
+                    input_tokens: 1,
+                    output_tokens: 2,
+                    est_cost_usd: 0.05,
+                }),
             });
         }
         let mut changed_files = vec![];
@@ -86,7 +99,7 @@ impl OrchestratorBackend for Backend {
             summary,
             changed_files,
             diff_stats: Some(SECRET.into()),
-            api_usage: (req.prompt == "cost").then(|| ApiUsage {
+            api_usage: (req.prompt == "cost").then(|| ApiUsage::Pending {
                 provider_name: "test".into(),
                 input_tokens: 1,
                 output_tokens: 2,
@@ -173,6 +186,33 @@ async fn quota_fallback_and_cooldown_are_persistent() {
         Some(report)
     );
     assert!(registry.delete(&profile().profile_id).unwrap());
+}
+
+#[tokio::test]
+async fn paid_quota_at_or_over_budget_never_selects_a_fallback() {
+    for limit in [0.05, 0.04] {
+        let (_dir, store, svc) = setup(1);
+        let mut limited = profile();
+        limited.max_turn_budget_usd = Some(limit);
+        store.upsert_worker_profile(&limited).unwrap();
+        let run = svc
+            .worker_spawn(
+                &CallerScope::default(),
+                WorkerSpawnRequest {
+                    profile_id: Some(limited.profile_id),
+                    prompt: "paid quota".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let report = wait(&svc, &run.run_id).await;
+        assert_eq!(report.status, WorkerRunStatus::Failed, "{report:?}");
+        assert!(!report.fallback_used);
+        assert!(report.error_summary.unwrap().contains("TurnBudgetReached"));
+        let day = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string();
+        assert_eq!(store.get_daily_api_cost_usd(&day[..10]).unwrap(), 0.05);
+    }
 }
 
 #[tokio::test]

@@ -60,7 +60,7 @@ impl GatewayState {
         peer: &NodeId,
         launch: Launch,
         arena: Option<&Path>,
-    ) -> RpcResult<(AcpTurnResult, Changes)> {
+    ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
         let router = &self.mesh.router;
         let (_, mut link) = self.mesh.link(peer)?;
         let run = RemoteRun {
@@ -130,7 +130,7 @@ impl GatewayState {
         };
         let changes = match response.get("changes") {
             Some(value) => serde_json::from_value(value.clone()).map_err(|_| invalid())?,
-            None => Changes::default(),
+            None => AttemptReport::default(),
         };
         Ok((
             AcpTurnResult {
@@ -185,11 +185,17 @@ impl GatewayState {
                         receive_tree(&mut wire, root, &WorkspaceManifest::default()).await?;
                     }
                     state
-                        .local_turn(launch, root, true, Arc::new(WorkerPermission(None)))
+                        .local_turn(
+                            launch,
+                            root,
+                            true,
+                            Arc::new(WorkerPermission(None)),
+                            &mut None,
+                        )
                         .await
                 }
                 .await;
-                let mut changes = Changes::default();
+                let mut changes = AttemptReport::default();
                 let (kind, _, payload) = runtime::terminal(result.map(|(turn, report)| {
                     changes = report;
                     turn

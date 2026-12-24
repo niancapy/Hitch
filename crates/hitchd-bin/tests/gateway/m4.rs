@@ -46,6 +46,16 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     if (method === "session/set_model") model = params.modelId;
     if (method === "session/prompt") {
         const text = params.prompt[0].text;
+        if (text.startsWith("retry ")) {
+            const primary = model === "limited";
+            fs.writeFileSync(primary ? "a.txt" : "b.txt", "new\n");
+            if (!primary && text === "retry restore") fs.unlinkSync("a.txt");
+            if (text === "retry budget" || text === "retry cap") {
+                const costUsd = text === "retry cap" ? 0.05 : 0.03;
+                const usage = {inputTokens:3,outputTokens:1,costUsd,provider:"test"};
+                send({jsonrpc:"2.0",method:"session/update",params:{sessionId:"s",update:{sessionUpdate:"usage_update",usage}}});
+            }
+        }
         if (text === "throttle" || model === "limited") {
             send({jsonrpc:"2.0",id,error:{code:429,message:"quota exhausted",data:{reset_at_ms:4102444800000}}});
             return;
@@ -353,6 +363,115 @@ async fn mcp_process_replies_and_releases_during_wait() {
             .status
             .success()
     );
+}
+
+async fn retry_worker(prompt: &str, git: bool, expected_cost: f64) -> WorkerTaskReport {
+    use hitchd_orchestrator::{CallerScope, WorkerSpawnRequest};
+    let dir = fixture(false);
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.claude = config.agents.codex.clone();
+    config.save_atomic(&home).unwrap();
+    let root = dir.path().join("worker");
+    if git {
+        git2::Repository::init(&root).unwrap();
+    }
+    let state = Arc::new(GatewayState::open(home).unwrap());
+    let mut limited = profile();
+    limited["default_model"] = json!("limited");
+    limited["max_turn_budget_usd"] = json!(0.05);
+    state
+        .hub
+        .storage
+        .upsert_worker_profile(&serde_json::from_value(limited).unwrap())
+        .unwrap();
+    let scope = CallerScope::default();
+    let service = state.orchestrator();
+    let run = service
+        .worker_spawn(
+            &scope,
+            WorkerSpawnRequest {
+                profile_id: Some(ProfileId("review".into())),
+                prompt: prompt.into(),
+                workspace_path: Some(root.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let report = service
+        .worker_wait(&scope, &[run.run_id], 5000)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let day = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string();
+    assert_eq!(
+        state
+            .hub
+            .storage
+            .get_daily_api_cost_usd(&day[..10])
+            .unwrap(),
+        expected_cost,
+        "{report:?}"
+    );
+    assert_eq!(
+        root.join("b.txt").exists(),
+        prompt != "retry cap",
+        "{report:?}"
+    );
+    report
+}
+
+#[tokio::test]
+async fn worker_429_charges_fallback_against_remaining_budget() {
+    let report = retry_worker("retry budget", false, 0.06).await;
+    assert_eq!(report.status, WorkerRunStatus::Failed, "{report:?}");
+    assert!(report.fallback_used);
+    let error = report.error_summary.unwrap();
+    assert!(
+        error.contains("TurnBudgetReached") && error.contains("cap_micros=20000"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn worker_429_at_cap_stops_before_fallback() {
+    let report = retry_worker("retry cap", false, 0.05).await;
+    assert_eq!(report.status, WorkerRunStatus::Failed, "{report:?}");
+    assert!(!report.fallback_used);
+    assert!(report.error_summary.unwrap().contains("TurnBudgetReached"));
+}
+
+#[tokio::test]
+async fn worker_429_git_net_changes() {
+    let report = retry_worker("retry files", true, 0.0).await;
+    assert_eq!(report.status, WorkerRunStatus::Completed, "{report:?}");
+    assert_eq!(report.changed_files, ["a.txt", "b.txt"]);
+    assert_eq!(report.diff_stats.as_deref(), Some("2 files, +2 -0"));
+}
+
+#[tokio::test]
+async fn worker_429_plain_net_changes() {
+    let report = retry_worker("retry files", false, 0.0).await;
+    assert_eq!(report.status, WorkerRunStatus::Completed, "{report:?}");
+    assert_eq!(report.changed_files, ["a.txt", "b.txt"]);
+    assert_eq!(report.diff_stats.as_deref(), Some("2 written, 0 deleted"));
+}
+
+#[tokio::test]
+async fn worker_429_excludes_reverted_files() {
+    for git in [false, true] {
+        let report = retry_worker("retry restore", git, 0.0).await;
+        assert_eq!(report.status, WorkerRunStatus::Completed, "{report:?}");
+        assert_eq!(report.changed_files, ["b.txt"]);
+        let stats = if git {
+            "1 files, +1 -0"
+        } else {
+            "1 written, 0 deleted"
+        };
+        assert_eq!(report.diff_stats.as_deref(), Some(stats));
+    }
 }
 
 #[tokio::test]

@@ -34,9 +34,24 @@ impl TurnBudget {
     }
 
     pub fn charge(&mut self, cost: f64) -> Result<()> {
+        self.charge_micros(usd_to_micros(cost)?)
+    }
+
+    pub fn spent_micros(&self) -> i64 {
+        self.spent
+    }
+
+    pub(crate) fn remaining_usd(&self) -> Option<f64> {
+        self.cap.map(|cap| micros_to_usd(cap - self.spent))
+    }
+
+    pub(crate) fn charge_micros(&mut self, micros: i64) -> Result<()> {
+        if micros < 0 {
+            return Err(OrchestratorError::Invalid("negative turn cost"));
+        }
         self.spent = self
             .spent
-            .checked_add(usd_to_micros(cost)?)
+            .checked_add(micros)
             .ok_or(OrchestratorError::Invalid("turn cost overflow"))?;
         if let Some(cap) = self.cap.filter(|cap| self.spent >= *cap) {
             return Err(OrchestratorError::TurnBudgetReached {

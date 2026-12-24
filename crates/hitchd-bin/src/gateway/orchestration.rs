@@ -16,9 +16,10 @@ use hitchd_acp::{
     registry::NodeAgentRegistry,
 };
 use hitchd_orchestrator::{
-    ArenaManager, DailyBudgetGuard, HandoffEngine, OrchestratorBackend, OrchestratorError,
-    QuotaCircuitBreaker, TurnBudget, WorkerLaunchRequest, WorkerMailboxHandle, WorkerOrchestrator,
-    WorkerRawOutcome, strip_orchestration_args, strip_orchestration_env,
+    ApiUsage, ArenaManager, DailyBudgetGuard, HandoffEngine, OrchestratorBackend,
+    OrchestratorError, QuotaCircuitBreaker, TurnBudget, WorkerExecutor, WorkerLaunchRequest,
+    WorkerMailboxHandle, WorkerOrchestrator, WorkerRawOutcome, strip_orchestration_args,
+    strip_orchestration_env,
 };
 use hitchd_protocol::*;
 use serde_json::json;
@@ -318,12 +319,27 @@ impl OrchestratorBackend for GatewayOrchestratorBackend {
         Ok(entries)
     }
 
+    fn start_run(&self) -> Box<dyn WorkerExecutor + '_> {
+        Box::new(GatewayWorker {
+            backend: self,
+            workspace: None,
+        })
+    }
+}
+
+struct GatewayWorker<'a> {
+    backend: &'a GatewayOrchestratorBackend,
+    workspace: Option<WorkerWorkspace>,
+}
+
+#[async_trait]
+impl WorkerExecutor for GatewayWorker<'_> {
     async fn execute_worker_turn(
-        &self,
+        &mut self,
         req: WorkerLaunchRequest,
         mailbox: WorkerMailboxHandle,
     ) -> hitchd_orchestrator::Result<WorkerRawOutcome> {
-        let state = self.state()?;
+        let state = self.backend.state()?;
         let text = match req.system_prompt_prefix {
             Some(prefix) => format!("{prefix}\n{}", req.prompt),
             None => req.prompt,
@@ -342,7 +358,7 @@ impl OrchestratorBackend for GatewayOrchestratorBackend {
             .candidate(&req.thread_id)
             .map_err(backend_error)?
             .is_some();
-        let (result, changes) = if state.remote(&req.node_id) {
+        let (result, mut report) = if state.remote(&req.node_id) {
             state
                 .remote_turn(&req.node_id, launch, arena.then_some(root.as_path()))
                 .await
@@ -364,10 +380,14 @@ impl OrchestratorBackend for GatewayOrchestratorBackend {
                     &root,
                     req.strip_orchestration_mcp || req.depth >= 1,
                     handler,
+                    &mut self.workspace,
                 )
                 .await
         }
         .map_err(backend_error)?;
+        let api_usage = (report.spent_micros != 0).then_some(ApiUsage::Settled {
+            spent_micros: report.spent_micros,
+        });
         Ok(match result.stop_reason {
             AcpStopReason::QuotaExhausted {
                 reset_at_ms,
@@ -375,15 +395,25 @@ impl OrchestratorBackend for GatewayOrchestratorBackend {
             } => WorkerRawOutcome::QuotaExhausted {
                 reset_at_ms: reset_at_ms.unwrap_or(0),
                 reason,
+                api_usage,
             },
             AcpStopReason::Cancelled => WorkerRawOutcome::Cancelled,
             AcpStopReason::Error { message } => WorkerRawOutcome::Failed { error: message },
-            _ => WorkerRawOutcome::Completed {
-                summary: result.final_text,
-                changed_files: changes.files,
-                diff_stats: changes.stats,
-                api_usage: None,
-            },
+            _ => {
+                // A remote Arena fallback syncs its final tree back to the local worktree.
+                if let Some(workspace) = self.workspace.take().filter(|_| arena) {
+                    workspace
+                        .fill_changes(&mut report)
+                        .await
+                        .map_err(backend_error)?;
+                }
+                WorkerRawOutcome::Completed {
+                    summary: result.final_text,
+                    changed_files: report.files,
+                    diff_stats: report.stats,
+                    api_usage,
+                }
+            }
         })
     }
 }
@@ -430,9 +460,28 @@ pub(super) struct Launch {
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(in crate::gateway) struct Changes {
+pub(in crate::gateway) struct AttemptReport {
     files: Vec<String>,
     stats: Option<String>,
+    #[serde(default)]
+    spent_micros: i64,
+}
+
+struct WorkerWorkspace {
+    _guard: runtime::WorkspaceGuard,
+    root: PathBuf,
+    baseline: Baseline,
+}
+
+impl WorkerWorkspace {
+    async fn fill_changes(self, report: &mut AttemptReport) -> RpcResult<()> {
+        let (files, stats) = tokio::task::spawn_blocking(move || self.baseline.changes(&self.root))
+            .await
+            .map_err(internal)??;
+        report.files = files;
+        report.stats = Some(stats);
+        Ok(())
+    }
 }
 
 enum Baseline {
@@ -451,9 +500,9 @@ impl Baseline {
         }
     }
 
-    fn changes(self, root: &Path) -> RpcResult<Changes> {
-        let (files, stats) = match self {
-            Self::Git(tree) => tree.changes(root).map_err(internal)?,
+    fn changes(self, root: &Path) -> RpcResult<(Vec<String>, String)> {
+        match self {
+            Self::Git(tree) => tree.changes(root).map_err(internal),
             Self::Files(before) => {
                 let after = remote::snapshot(root)?;
                 let diff = hitchd_mesh::workspace_sync::compute_sync_diff(&after, &before);
@@ -465,13 +514,9 @@ impl Baseline {
                 let mut files = diff.files_to_delete;
                 files.extend(diff.files_to_write.into_iter().map(|f| f.rel_path));
                 files.sort();
-                (files, stats)
+                Ok((files, stats))
             }
-        };
-        Ok(Changes {
-            files,
-            stats: Some(stats),
-        })
+        }
     }
 }
 
@@ -521,22 +566,31 @@ impl GatewayState {
         root: &Path,
         strip: bool,
         handler: Arc<dyn AcpPermissionHandler>,
-    ) -> RpcResult<(AcpTurnResult, Changes)> {
+        workspace: &mut Option<WorkerWorkspace>,
+    ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
         let mut budget =
             TurnBudget::new(launch.max_turn_budget_usd).map_err(orchestration_error)?;
         self.registry
             .ensure_enabled(&launch.adapter)
             .map_err(disabled)?;
         self.check_quota(&launch.adapter)?;
-        std::fs::create_dir_all(root).map_err(internal)?;
-        let _workspace = self.claim_root(root, ThreadId(uuid::Uuid::new_v4().to_string()))?;
+        if workspace.is_none() {
+            std::fs::create_dir_all(root).map_err(internal)?;
+            let guard = self.claim_root(root, ThreadId(uuid::Uuid::new_v4().to_string()))?;
+            let path = root.to_owned();
+            let baseline = tokio::task::spawn_blocking(move || Baseline::capture(&path))
+                .await
+                .map_err(internal)??;
+            *workspace = Some(WorkerWorkspace {
+                _guard: guard,
+                root: root.to_owned(),
+                baseline,
+            });
+        }
+        let root = workspace.as_ref().unwrap().root.as_path();
         self.redactor
             .load_workspace_env_files(root)
             .map_err(internal)?;
-        let path = root.to_owned();
-        let baseline = tokio::task::spawn_blocking(move || Baseline::capture(&path))
-            .await
-            .map_err(internal)??;
         let restricted;
         let registry = if strip {
             restricted = child_registry(&self.registry);
@@ -579,17 +633,16 @@ impl GatewayState {
             .load_workspace_env_files(root)
             .map_err(internal)?;
         result.final_text = self.redactor.redact_str(&result.final_text);
-        let changes = if matches!(
+        let mut report = AttemptReport {
+            spent_micros: budget.spent_micros(),
+            ..Default::default()
+        };
+        if matches!(
             result.stop_reason,
             AcpStopReason::EndTurn | AcpStopReason::MaxTokens
         ) {
-            let path = root.to_owned();
-            tokio::task::spawn_blocking(move || baseline.changes(&path))
-                .await
-                .map_err(internal)??
-        } else {
-            Changes::default()
-        };
-        Ok((result, changes))
+            workspace.take().unwrap().fill_changes(&mut report).await?;
+        }
+        Ok((result, report))
     }
 }
