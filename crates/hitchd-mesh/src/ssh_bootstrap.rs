@@ -112,6 +112,25 @@ pub struct RemotePeer {
     pub endpoints: Vec<String>,
 }
 
+// Keep the existing null / [ticket, rollback] daemon requests readable.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum SshTrustOperation<'a> {
+    Confirm { ticket: &'a str },
+    Upsert(#[serde(borrow)] Option<(&'a str, bool)>),
+}
+
+impl SshTrustOperation<'_> {
+    pub fn apply(self, peer: &RemotePeer, store: &PeerTrustStore, alias: &str) -> Result<()> {
+        match self {
+            Self::Confirm { ticket } => {
+                Ok(store.confirm_ssh_trust(&peer.node_id, &peer.public_key_hex, ticket)?)
+            }
+            Self::Upsert(attempt) => peer.apply_ssh_trust(store, alias, attempt),
+        }
+    }
+}
+
 impl RemotePeer {
     pub fn trust(&self, store: &PeerTrustStore, alias: &str, reconnect: bool) -> Result<()> {
         Ok(store.trust_upsert(&self.pin(alias, reconnect))?)
@@ -212,6 +231,12 @@ enum Identifier<'a> {
 }
 
 fn version(value: &str) -> Result<([u64; 3], Vec<Identifier<'_>>)> {
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+    {
+        return Err(SshError::Invalid("hitchd version"));
+    }
     let value = value.split('+').next().unwrap();
     let (core, pre) = value.split_once('-').unwrap_or((value, ""));
     let numbers = core
@@ -371,13 +396,6 @@ HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --
         {
             return Err(SshError::Invalid("local identity"));
         }
-        if !self
-            .expected_version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
-        {
-            return Err(SshError::Invalid("expected version"));
-        }
         let expected = version(self.expected_version)?;
         let mut emit = |stage, detail: &str| {
             progress(SshBootstrapProgressEvent {
@@ -409,9 +427,12 @@ HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --
                 "Already up to date"
             },
         );
-        if upgrade {
+        let effective_version = if upgrade {
             self.deploy(&target, platform).await?;
-        }
+            self.expected_version
+        } else {
+            installed
+        };
         emit(
             Stage::PromotingWithSelfTest,
             if upgrade {
@@ -460,8 +481,7 @@ HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --
         let result = async {
             self.remote(&target, &trust_command, None).await?;
             let start = format!(
-                "~/.hitch/bin/hitchd-stable service ensure-running --expected-version {}",
-                self.expected_version
+                "~/.hitch/bin/hitchd-stable service ensure-running --expected-version {effective_version}"
             );
             self.remote(&target, &start, None).await?;
             let connected_ms = SystemTime::now()
@@ -473,7 +493,7 @@ HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --
                     db,
                     &target,
                     &peer.node_id,
-                    self.expected_version,
+                    effective_version,
                     connected_ms,
                 )
             };
@@ -496,6 +516,8 @@ HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --
                 })?;
             return Err(error);
         }
+        self.remote(&target, &format!("{trust_command} --confirm"), None)
+            .await?;
         Ok(peer)
     }
 }

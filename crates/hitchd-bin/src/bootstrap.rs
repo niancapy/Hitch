@@ -3,7 +3,11 @@ use hitchd_acp::{
     config::{HitchHomePaths, NodeLocalConfig},
     process_cage::{ManagedCommandSpec, spawn_and_capture},
 };
-use hitchd_mesh::{identity::NodeIdentity, peer_store::PeerTrustStore, ssh_bootstrap::RemotePeer};
+use hitchd_mesh::{
+    identity::NodeIdentity,
+    peer_store::PeerTrustStore,
+    ssh_bootstrap::{RemotePeer, SshTrustOperation},
+};
 use hitchd_protocol::NodeId;
 use hitchd_storage::{SecretRedactor, Storage, StorageError};
 use std::{
@@ -36,6 +40,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
     let mut expected_key = None;
     let mut attempt = None;
     let mut rollback = false;
+    let mut confirm = false;
     let mut identity_only = false;
     let expected = match command {
         "peer" => {
@@ -74,7 +79,8 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
                     uuid::Uuid::parse_str(value()?.to_str().ok_or("invalid attempt")?)?.to_string(),
                 );
             }
-            ("peer", Some("--rollback")) if !rollback => rollback = true,
+            ("peer", Some("--rollback")) if !rollback && !confirm => rollback = true,
+            ("peer", Some("--confirm")) if !rollback && !confirm => confirm = true,
             ("peer", Some("--node-id")) if node.is_none() => {
                 node = Some(NodeId(
                     value()?.into_string().map_err(|_| "invalid node id")?,
@@ -137,10 +143,11 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
             if expected_key.is_some_and(|key| key != identity.public_key_hex()) {
                 return Err("remote identity changed".into());
             }
-            if rollback && attempt.is_none() {
-                return Err("missing --attempt".into());
-            }
-            let operation = attempt.as_deref().map(|ticket| (ticket, rollback));
+            let operation = match attempt.as_deref() {
+                None if confirm || rollback => return Err("missing --attempt".into()),
+                Some(ticket) if confirm => SshTrustOperation::Confirm { ticket },
+                ticket => SshTrustOperation::Upsert(ticket.map(|id| (id, rollback))),
+            };
             let node_id = node.ok_or("missing --node-id")?;
             let alias = alias.unwrap_or_else(|| node_id.0.clone());
             let peer = RemotePeer {
@@ -155,10 +162,10 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
                 home.state_sqlite().parent().unwrap(),
                 SecretRedactor::default(),
             ) {
-                Ok(storage) => peer.apply_ssh_trust(
+                Ok(storage) => operation.apply(
+                    &peer,
                     &PeerTrustStore::open(&home, Arc::new(storage))?,
                     &alias,
-                    operation,
                 )?,
                 Err(StorageError::InstanceAlreadyLocked { .. }) => {
                     let (addr, node) = endpoint(&home)?;

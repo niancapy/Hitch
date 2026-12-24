@@ -238,6 +238,7 @@ const KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 struct Remote {
     probe: &'static str,
+    service_version: &'static str,
     fail: &'static str,
     calls: Mutex<Vec<&'static str>>,
     scripts: Mutex<Vec<String>>,
@@ -247,6 +248,7 @@ impl Remote {
     fn new(probe: &'static str, fail: &'static str) -> Self {
         Self {
             probe,
+            service_version: "2.0.0",
             fail,
             calls: Mutex::new(Vec::new()),
             scripts: Mutex::default(),
@@ -309,13 +311,18 @@ impl SshCommandRunner for Remote {
             assert!(script.contains(&format!("--expected-key {}", "bb".repeat(32))));
             if script.ends_with("--rollback") {
                 "rollback"
+            } else if script.ends_with("--confirm") {
+                "confirm"
             } else {
                 "trust"
             }
         } else {
             assert_eq!(
                 script,
-                "~/.hitch/bin/hitchd-stable service ensure-running --expected-version 2.0.0"
+                format!(
+                    "~/.hitch/bin/hitchd-stable service ensure-running --expected-version {}",
+                    self.service_version
+                )
             );
             "start"
         };
@@ -390,9 +397,10 @@ async fn deployment_holds_lock_through_promote() {
     .unwrap();
     assert_eq!(
         *remote.calls.lock().unwrap(),
-        ["probe", "upload", "identity", "trust", "start"]
+        ["probe", "upload", "identity", "trust", "start", "confirm"]
     );
     let scripts = remote.scripts.lock().unwrap();
+    assert_eq!(scripts[5], format!("{} --confirm", scripts[3]));
     for command in ["promote --self-test", "service ensure-running"] {
         assert!(
             scripts
@@ -477,6 +485,86 @@ async fn target_conflict_rolls_back_only_new_pins() {
             Some(id)
         );
     }
+}
+
+fn rollback_overlapping_pins(first: &str, last: &str) {
+    use hitchd_acp::config::HitchHomePaths;
+    use hitchd_mesh::{identity::NodeIdentity, ssh_bootstrap::RemotePeer};
+    let dir = tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let storage = Arc::new(Storage::open(dir.path(), SecretRedactor::default()).unwrap());
+    let store = PeerTrustStore::open(&home, storage.clone()).unwrap();
+    let peer = RemotePeer {
+        node_id: NodeId("local".into()),
+        public_key_hex: NodeIdentity::load_or_generate(&home)
+            .unwrap()
+            .public_key_hex(),
+        endpoints: vec![],
+    };
+    for ticket in ["A", "B", "B"] {
+        peer.apply_ssh_trust(&store, "local", Some((ticket, false)))
+            .unwrap();
+    }
+    let reopened = PeerTrustStore::open(&home, storage).unwrap();
+    peer.apply_ssh_trust(&reopened, "local", Some((first, true)))
+        .unwrap();
+    assert!(store.get_peer(&peer.node_id).unwrap().is_some());
+    peer.apply_ssh_trust(&store, "local", Some((last, true)))
+        .unwrap();
+    assert!(reopened.get_peer(&peer.node_id).unwrap().is_none());
+}
+
+#[test]
+fn overlapping_pins_rollback_in_order() {
+    rollback_overlapping_pins("A", "B");
+}
+
+#[test]
+fn overlapping_pins_rollback_in_reverse_order() {
+    rollback_overlapping_pins("B", "A");
+}
+
+#[test]
+fn legacy_ticket_survives_migration_and_rejects_unrelated_confirmation() {
+    use hitchd_acp::config::HitchHomePaths;
+    use hitchd_mesh::ssh_bootstrap::{RemotePeer, SshTrustOperation};
+    let dir = tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let storage = Arc::new(Storage::open(dir.path(), SecretRedactor::default()).unwrap());
+    let peer = RemotePeer {
+        node_id: NodeId("remote".into()),
+        public_key_hex: "bb".repeat(32),
+        endpoints: vec![],
+    };
+    let db = rusqlite::Connection::open(home.state_sqlite()).unwrap();
+    db.execute_batch(
+        "CREATE TABLE mesh_ssh_attempts (peer_node_id TEXT PRIMARY KEY, attempt TEXT NOT NULL);
+         INSERT INTO mesh_ssh_attempts VALUES ('remote','A');",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO mesh_peers (peer_node_id,alias,peer_source,public_key_hex,endpoints_json,updated_at_ms)
+         VALUES ('remote','original','ssh_bootstrap',?1,'[]',1)",
+        [&peer.public_key_hex],
+    )
+    .unwrap();
+    let store = PeerTrustStore::open(&home, storage).unwrap();
+    peer.apply_ssh_trust(&store, "second", Some(("B", false)))
+        .unwrap();
+    peer.apply_ssh_trust(&store, "second", Some(("B", true)))
+        .unwrap();
+    assert!(
+        SshTrustOperation::Confirm { ticket: "B" }
+            .apply(&peer, &store, "second")
+            .is_err()
+    );
+    assert_eq!(
+        store.get_peer(&peer.node_id).unwrap().unwrap().alias,
+        "original"
+    );
+    peer.apply_ssh_trust(&store, "original", Some(("A", true)))
+        .unwrap();
+    assert!(store.list_peers().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -583,14 +671,16 @@ async fn bootstrap_pins_before_service_and_binds_after_success() {
     let scanner = SshConfigScanner::open(dir.path(), &storage).unwrap();
     scanner.upsert_manual_target(manual()).unwrap();
     let local = NodeId("local';echo bad".into());
-    for (probe, deploy) in [
-        ("Linux|x86_64|none|systemd", true),
-        ("Linux|x86_64|hitchd 2.0.0-alpha.1|systemd", true),
-        ("Darwin|arm64|hitchd 2.0.0|launchctl", false),
-        ("Darwin|x86_64|12.0.0|launchctl", false),
-        ("Linux|aarch64|2.0.10|nohup", false),
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite")).unwrap();
+    for (probe, deploy, service_version) in [
+        ("Darwin|x86_64|hitchd 12.0.0|launchctl", false, "12.0.0"),
+        ("Linux|aarch64|2.0.10|nohup", false, "2.0.10"),
+        ("Linux|x86_64|none|systemd", true, "2.0.0"),
+        ("Linux|x86_64|hitchd 2.0.0-alpha.1|systemd", true, "2.0.0"),
+        ("Darwin|arm64|hitchd 2.0.0|launchctl", false, "2.0.0"),
     ] {
-        let remote = Remote::new(probe, "");
+        let mut remote = Remote::new(probe, "");
+        remote.service_version = service_version;
         let mut stages = Vec::new();
         let peer = engine(&scanner, &home, &remote, &local)
             .bootstrap(
@@ -622,11 +712,21 @@ async fn bootstrap_pins_before_service_and_binds_after_success() {
             ]
         );
         let expected: &[&str] = if deploy {
-            &["probe", "upload", "identity", "pin", "trust", "start"]
+            &[
+                "probe", "upload", "identity", "pin", "trust", "start", "confirm",
+            ]
         } else {
-            &["probe", "identity", "pin", "trust", "start"]
+            &["probe", "identity", "pin", "trust", "start", "confirm"]
         };
         assert_eq!(*remote.calls.lock().unwrap(), expected);
+        let bound: String = db
+            .query_row(
+                "SELECT last_bootstrapped_ver FROM ssh_host_targets WHERE target_id='one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, service_version);
         assert_eq!(
             scanner.list_ssh_targets().unwrap()[0].bound_node_id,
             Some(peer.node_id)
@@ -643,6 +743,7 @@ async fn failures_stop_before_binding_or_promoting_unverified_bytes() {
     let local = NodeId("local';echo bad".into());
     for (probe, fail) in [
         ("Linux|riscv64|none|nohup", "unsupported"),
+        ("Linux|x86_64|12.0.0+bad argument|nohup", "invalid-version"),
         ("Linux|aarch64|none|nohup", "missing"),
         ("Linux|x86_64|none|nohup", "upload"),
         ("Linux|x86_64|none|nohup", "promote"),
@@ -656,6 +757,10 @@ async fn failures_stop_before_binding_or_promoting_unverified_bytes() {
             .unwrap_err();
         let calls = remote.calls.lock().unwrap();
         match fail {
+            "invalid-version" => {
+                assert!(matches!(err, SshError::Invalid("hitchd version")));
+                assert_eq!(*calls, ["probe"]);
+            }
             "unsupported" => assert!(matches!(err, SshError::UnsupportedPlatform(_, _))),
             "missing" => assert!(
                 err.to_string()

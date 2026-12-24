@@ -344,8 +344,8 @@ fn checked_target(root: &Path, path: &str, filters: &mut Filters) -> Result<Opti
                 #[cfg(windows)]
                 if resolved != full
                     && (!filters.insensitive
-                        || resolved.to_string_lossy().to_lowercase()
-                            != full.to_string_lossy().to_lowercase())
+                        || path_key(&resolved.to_string_lossy(), true)
+                            != path_key(&full.to_string_lossy(), true))
                 {
                     return Err(SyncError::UnsafePath);
                 }
@@ -360,7 +360,8 @@ fn checked_target(root: &Path, path: &str, filters: &mut Filters) -> Result<Opti
 
 fn path_key(name: &str, insensitive: bool) -> String {
     if insensitive {
-        name.to_lowercase()
+        // Lowercase joins e.g. ẞ/ß, then uppercase joins final and medial sigma (ς/σ).
+        name.to_lowercase().to_uppercase()
     } else {
         name.to_owned()
     }
@@ -446,26 +447,38 @@ pub fn apply_sync_patch(
         if seen.insert(key.clone(), (name.as_str(), false)).is_some() {
             return Err(SyncError::CaseConflict);
         }
-        let old = removals.remove(&key);
-        if old == Some(name) {
+        if removals.get(&key) == Some(&name) {
             return Err(SyncError::UnsafePath);
         }
         let current = checked_target(&root, name, &mut filters)?;
+        // Unicode expansion can merge names the volume keeps distinct (ß and SS).
+        let mut old = None;
+        if let Some(before) = removals.get(&key) {
+            let path = root.join(before);
+            if !path.try_exists()?
+                || (current.is_some() && path.canonicalize()? == root.join(name).canonicalize()?)
+            {
+                old = removals.remove(&key);
+            }
+        }
         if insensitive {
             for (end, _) in name.match_indices('/') {
                 let parent = root.join(&name[..end]);
                 if !directories.contains_key(&parent) && parent.try_exists()? {
                     let wanted = parent.file_name().unwrap().to_str().unwrap();
+                    let wanted_key = path_key(wanted, true);
                     let mut actual = None;
                     for entry in fs::read_dir(parent.parent().unwrap())? {
                         let entry = entry?;
                         if entry
                             .file_name()
                             .to_str()
-                            .is_some_and(|n| n.to_lowercase() == wanted.to_lowercase())
+                            .is_some_and(|n| path_key(n, true) == wanted_key)
                         {
+                            if actual.is_some() {
+                                return Err(SyncError::CaseConflict);
+                            }
                             actual = Some(entry.path());
-                            break;
                         }
                     }
                     directories.insert(parent, actual.ok_or(SyncError::CaseConflict)?);
@@ -514,7 +527,7 @@ pub fn apply_sync_patch(
             for (end, _) in name.match_indices('/') {
                 let parent = &name[..end];
                 if seen
-                    .get(&parent.to_lowercase())
+                    .get(&path_key(parent, true))
                     .is_some_and(|entry| *entry != (parent, true))
                 {
                     return Err(SyncError::CaseConflict);

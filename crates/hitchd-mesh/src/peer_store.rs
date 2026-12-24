@@ -62,9 +62,21 @@ impl PeerTrustStore {
                 origin_node_id TEXT NOT NULL, nonce BLOB NOT NULL, expires_at_ms INTEGER NOT NULL,
                 PRIMARY KEY(origin_node_id, nonce)) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS mesh_relay_expiry ON mesh_relay_seen(expires_at_ms);
-                CREATE TABLE IF NOT EXISTS mesh_ssh_attempts (
-                    peer_node_id TEXT PRIMARY KEY, attempt TEXT NOT NULL);",
+                CREATE TABLE IF NOT EXISTS mesh_ssh_tickets (
+                    peer_node_id TEXT NOT NULL, attempt TEXT NOT NULL,
+                    PRIMARY KEY(peer_node_id, attempt)) WITHOUT ROWID;",
             )?;
+            let legacy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mesh_ssh_attempts')",
+                [],
+                |row| row.get(0),
+            )?;
+            if legacy {
+                tx.execute_batch(
+                    "INSERT INTO mesh_ssh_tickets SELECT peer_node_id, attempt FROM mesh_ssh_attempts;
+                     DROP TABLE mesh_ssh_attempts;",
+                )?;
+            }
             tx.execute(
                 "DELETE FROM mesh_relay_seen WHERE expires_at_ms < ?1",
                 [now_ms()],
@@ -144,28 +156,32 @@ impl PeerTrustStore {
         self.update::<MeshError>(|tx| {
             if rollback {
                 let owned = tx.execute(
-                    "DELETE FROM mesh_ssh_attempts WHERE peer_node_id=?1 AND attempt=?2",
-                    params![id.0, attempt],
+                    "DELETE FROM mesh_ssh_tickets WHERE peer_node_id=?1 AND attempt=?2
+                     AND EXISTS (SELECT 1 FROM mesh_peers WHERE peer_node_id=?1 AND public_key_hex=?3)",
+                    params![id.0, attempt, pin.public_key_hex],
                 )?;
                 if owned == 1 {
                     removed = tx.execute(
-                        "DELETE FROM mesh_peers WHERE peer_node_id=?1 AND public_key_hex=?2",
-                        params![id.0, pin.public_key_hex],
+                        "DELETE FROM mesh_peers WHERE peer_node_id=?1
+                         AND NOT EXISTS (SELECT 1 FROM mesh_ssh_tickets WHERE peer_node_id=?1)",
+                        [&id.0],
                     )? == 1;
                 }
             } else if let Some(existing) = Self::read(tx, Some(id))?.pop() {
                 if existing.public_key_hex != pin.public_key_hex {
                     return Err(MeshError::Auth);
                 }
-                // Another successful pin has adopted this peer.
+                // No tickets means this pin has already been confirmed.
                 tx.execute(
-                    "DELETE FROM mesh_ssh_attempts WHERE peer_node_id=?1 AND attempt<>?2",
+                    "INSERT INTO mesh_ssh_tickets SELECT ?1,?2
+                     WHERE EXISTS (SELECT 1 FROM mesh_ssh_tickets WHERE peer_node_id=?1)
+                     ON CONFLICT DO NOTHING",
                     params![id.0, attempt],
                 )?;
             } else {
                 Self::upsert_in(tx, pin)?;
                 tx.execute(
-                    "INSERT INTO mesh_ssh_attempts VALUES (?1,?2)",
+                    "INSERT INTO mesh_ssh_tickets VALUES (?1,?2)",
                     params![id.0, attempt],
                 )?;
             }
@@ -175,6 +191,23 @@ impl PeerTrustStore {
             let _ = self.revoked.send(id.clone());
         }
         Ok(())
+    }
+
+    pub(crate) fn confirm_ssh_trust(&self, id: &NodeId, key: &str, ticket: &str) -> Result<()> {
+        self.update(|tx| {
+            let confirmed: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mesh_peers WHERE peer_node_id=?1 AND public_key_hex=?2)
+                 AND (NOT EXISTS (SELECT 1 FROM mesh_ssh_tickets WHERE peer_node_id=?1)
+                      OR EXISTS (SELECT 1 FROM mesh_ssh_tickets WHERE peer_node_id=?1 AND attempt=?3))",
+                params![id.0, key, ticket],
+                |row| row.get(0),
+            )?;
+            if !confirmed {
+                return Err(MeshError::Auth);
+            }
+            tx.execute("DELETE FROM mesh_ssh_tickets WHERE peer_node_id=?1", [&id.0])?;
+            Ok(())
+        })
     }
 
     pub(crate) fn upsert_in(tx: &Connection, peer: &TrustedPeer) -> Result<()> {
@@ -198,7 +231,7 @@ impl PeerTrustStore {
             PeerSource::SshBootstrap => "ssh_bootstrap",
         };
         tx.execute(
-            "DELETE FROM mesh_ssh_attempts WHERE peer_node_id=?1",
+            "DELETE FROM mesh_ssh_tickets WHERE peer_node_id=?1",
             [&peer.peer_node_id.0],
         )?;
         let count = tx.execute(
@@ -255,7 +288,7 @@ impl PeerTrustStore {
     pub fn remove_peer(&self, id: &NodeId) -> Result<()> {
         self.update::<MeshError>(|tx| {
             tx.execute(
-                "DELETE FROM mesh_ssh_attempts WHERE peer_node_id=?1",
+                "DELETE FROM mesh_ssh_tickets WHERE peer_node_id=?1",
                 [&id.0],
             )?;
             tx.execute("DELETE FROM mesh_peers WHERE peer_node_id=?1", [&id.0])?;

@@ -257,6 +257,22 @@ fn case_only_rename_preserves_bytes_and_disk_spelling() {
 }
 
 #[test]
+fn unicode_fold_expansion_keeps_distinct_disk_deletion() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    fs::write(src.path().join("STRASSE"), "new").unwrap();
+    fs::write(dst.path().join("Straße"), "old").unwrap();
+    let options = SyncOptions::default();
+    let source = build_workspace_manifest(src.path(), &options).unwrap();
+    let target = build_workspace_manifest(dst.path(), &options).unwrap();
+    let plan = compute_sync_diff(&source, &target);
+    let blobs = BTreeMap::from([("STRASSE".into(), b"new".to_vec())]);
+    apply_sync_patch(dst.path(), &plan, &blobs, &options).unwrap();
+    assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(dst.path().join("STRASSE")).unwrap(), b"new");
+}
+
+#[test]
 fn folded_source_collision_including_unchanged_file_is_rejected_before_writes() {
     let dst = tempdir().unwrap();
     fs::write(dst.path().join("A.txt"), "old").unwrap();
@@ -294,6 +310,20 @@ fn folded_source_collision_including_unchanged_file_is_rejected_before_writes() 
 
 #[test]
 fn folded_parent_conflict_is_atomic() {
+    assert_atomic_conflict(["Foo", "foo/child"]);
+}
+
+#[test]
+fn unicode_file_conflict_is_atomic() {
+    assert_atomic_conflict(["ΟΣ", "οσ"]);
+}
+
+#[test]
+fn unicode_parent_conflict_is_atomic() {
+    assert_atomic_conflict(["ΟΣ/child", "οσ"]);
+}
+
+fn assert_atomic_conflict(names: [&str; 2]) {
     let dst = tempdir().unwrap();
     let src = tempdir().unwrap();
     fs::write(dst.path().join("good.txt"), "old").unwrap();
@@ -302,15 +332,18 @@ fn folded_parent_conflict_is_atomic() {
     let target = build_workspace_manifest(dst.path(), &options).unwrap();
     let mut source = build_workspace_manifest(src.path(), &options).unwrap();
     let mut blobs = BTreeMap::from([("good.txt".into(), b"new".to_vec())]);
-    for name in ["Foo", "foo/child"] {
+    for name in names {
         let mut entry = source.files["good.txt"].clone();
         entry.rel_path = name.into();
         source.files.insert(name.into(), entry);
         blobs.insert(name.into(), b"new".to_vec());
     }
     let mut plan = compute_sync_diff(&source, &target);
-    plan.files_to_write.rotate_right(1);
+    plan.files_to_write
+        .sort_by_key(|entry| entry.rel_path != "good.txt");
     let result = apply_sync_patch(dst.path(), &plan, &blobs, &options);
+    #[cfg(windows)]
+    assert!(dst.path().join("GOOD.TXT").exists());
     if dst.path().join("GOOD.TXT").exists() {
         assert_eq!(fs::read(dst.path().join("good.txt")).unwrap(), b"old");
         assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 1);
@@ -329,13 +362,23 @@ fn case_only_directory_rename_changes_disk_spelling() {
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("file"), "original").unwrap();
     }
+    for (dir, folder, file) in [(&src, "οσ", "οσ"), (&dst, "ΟΣ", "ΟΣ")] {
+        let path = dir.path().join(folder);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(file), "same").unwrap();
+    }
     let options = SyncOptions::default();
     let source = build_workspace_manifest(src.path(), &options).unwrap();
     let target = build_workspace_manifest(dst.path(), &options).unwrap();
     let plan = compute_sync_diff(&source, &target);
-    let blobs = BTreeMap::from([("src/sub/file".into(), b"original".to_vec())]);
+    let blobs = BTreeMap::from([
+        ("src/sub/file".into(), b"original".to_vec()),
+        ("οσ/οσ".into(), b"same".to_vec()),
+    ]);
     apply_sync_patch(dst.path(), &plan, &blobs, &options).unwrap();
     let disk = build_workspace_manifest(dst.path(), &options).unwrap();
+    assert!(disk.files.contains_key("οσ/οσ"));
+    assert_eq!(fs::read(dst.path().join("οσ/οσ")).unwrap(), b"same");
     assert!(disk.files.contains_key("src/sub/file"));
     assert_eq!(
         fs::read(dst.path().join("src/sub/file")).unwrap(),

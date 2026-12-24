@@ -211,7 +211,12 @@ async fn promote_and_ssh_trust_bridge_round_trip() {
         "--home",
         "remote",
     ];
-    let output = run(root, &trust).await;
+    let mut first = trust.to_vec();
+    let mut second = trust.to_vec();
+    first.extend(["--attempt", "00000000-0000-4000-8000-000000000001"]);
+    second.extend(["--attempt", "00000000-0000-4000-8000-000000000002"]);
+    let output = run(root, &first).await;
+    assert_eq!(run(root, &second).await, output);
     let (node, key) = output.trim().split_once('|').unwrap();
     let remote = HitchHomePaths::new(root.join("remote"));
     let mut config = NodeLocalConfig::load_or_default(&remote).unwrap();
@@ -240,6 +245,21 @@ async fn promote_and_ssh_trust_bridge_round_trip() {
     config.listen_addr = server.local_addr().unwrap().to_string();
     config.save_atomic(&remote).unwrap();
     let task = tokio::spawn(server.serve());
+    first.push("--confirm");
+    assert_eq!(run(root, &first).await, output);
+    second.push("--rollback");
+    assert_eq!(run(root, &second).await, output);
+    *first.last_mut().unwrap() = "--rollback";
+    assert_eq!(run(root, &first).await, output);
+    let db = rusqlite::Connection::open(remote.state_sqlite()).unwrap();
+    let pinned: String = db
+        .query_row(
+            "SELECT public_key_hex FROM mesh_peers WHERE peer_node_id=?1",
+            [&identity.node_id().0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pinned, identity.public_key_hex());
     assert_eq!(run(root, &trust).await, output);
     assert!(
         run(root, &["service", "ensure-running", "--home", "remote"])

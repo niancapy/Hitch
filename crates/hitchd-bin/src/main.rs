@@ -8,7 +8,7 @@ use std::{env, error::Error, process::ExitCode};
 const USAGE: &str = "Usage: hitchd <daemon|stdio-bridge|promote|self-test|peer|service> | --version
        hitchd daemon [--listen <addr>] [--mesh-listen <addr>] [--home <dir>]
        hitchd peer identity [--home <dir>]
-       hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback]] [--expected-key <hex>] [--home <dir>]
+       hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback|--confirm]] [--expected-key <hex>] [--home <dir>]
        hitchd [mesh] stdio-bridge [--home <dir>]
        hitchd service ensure-running [--expected-version <ver>] [--home <dir>]
        hitchd promote --self-test [--expected-version <ver>] [--home <dir>]

@@ -141,6 +141,7 @@ pub(super) async fn trust_ticket(
     axum::extract::Path(ticket): axum::extract::Path<String>,
 ) -> axum::http::StatusCode {
     use axum::http::StatusCode;
+    use hitchd_mesh::ssh_bootstrap::SshTrustOperation;
     let Ok(ticket) = uuid::Uuid::parse_str(&ticket) else {
         return StatusCode::BAD_REQUEST;
     };
@@ -152,7 +153,7 @@ pub(super) async fn trust_ticket(
         return StatusCode::FORBIDDEN;
     }
     let Ok((node_id, public_key_hex, alias, operation)) =
-        serde_json::from_slice::<(NodeId, String, String, Option<(&str, bool)>)>(&contents)
+        serde_json::from_slice::<(NodeId, String, String, SshTrustOperation)>(&contents)
     else {
         return StatusCode::BAD_REQUEST;
     };
@@ -161,7 +162,7 @@ pub(super) async fn trust_ticket(
         public_key_hex,
         endpoints: vec![],
     };
-    match peer.apply_ssh_trust(&state.mesh.peers, &alias, operation) {
+    match operation.apply(&peer, &state.mesh.peers, &alias) {
         Ok(()) => StatusCode::OK,
         Err(_) => StatusCode::CONFLICT,
     }
