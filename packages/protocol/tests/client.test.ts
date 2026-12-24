@@ -155,6 +155,57 @@ it("waits for detach and replays all of abcd from zero despite stale PTY tails",
   client.disconnect();
 });
 
+it("sends hosts and mesh requests with the generated parameter shapes", async () => {
+  const { client, first } = setup();
+  const target = { target_id: "", label: "dev", source: { kind: "manual" }, hostname: "dev.test", port: 22,
+    username: "dev", identity_file: null, proxy_jump: null, use_multiplexing: true, reconnect_on_launch: true,
+    bound_node_id: null, connection_state: { status: "disconnected" } } as const;
+  const artifact = { artifact_id: "a", thread_id: "t", issue_id: null, origin_node_id: "local",
+    file_name: "a.txt", mime_type: "text/plain", byte_size: 1, sha256_hex: "0".repeat(64), created_at_ms: 1 };
+  const requests = [
+    client.hostsList(), client.hostsAdvertiseLinkCreate({ bind_addr: "dev.test:9400" }),
+    client.hostsServerPairAdd({ alias: "dev", access_link: "hitch://pair?test" }),
+    client.hostsSshScanConfig(), client.hostsSshTargetUpsert({ target }),
+    client.hostsSshTargetDismiss({ ssh_alias: "dev" }), client.hostsSshTargetRestore({ ssh_alias: "dev" }),
+    client.hostsSshConnectBootstrap({ target_id: "ssh" }),
+    client.meshSyncWorkspace({ source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }),
+    client.meshPushArtifact({ target_node_id: "dev", artifact }),
+    client.meshListArtifacts({ target_node_id: "dev", thread_id: "t" }),
+  ];
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["hosts.list", {}], ["hosts.advertise_link_create", { bind_addr: "dev.test:9400" }],
+    ["hosts.server_pair_add", { alias: "dev", access_link: "hitch://pair?test" }],
+    ["hosts.ssh_scan_config", {}], ["hosts.ssh_target_upsert", { target }],
+    ["hosts.ssh_target_dismiss", { ssh_alias: "dev" }], ["hosts.ssh_target_restore", { ssh_alias: "dev" }],
+    ["hosts.ssh_connect_bootstrap", { target_id: "ssh" }],
+    ["mesh.sync_workspace", { source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }],
+    ["mesh.push_artifact", { target_node_id: "dev", artifact }],
+    ["mesh.list_artifacts", { target_node_id: "dev", thread_id: "t" }],
+  ]);
+  for (const { id } of first.sent) first.receive({ id, result: null });
+  await Promise.all(requests);
+});
+
+it("resumes two remote targets independently and isolates detached offsets", async () => {
+  const { client, first, second } = setup();
+  client.ptyAttach({ target_node_id: "east", pty_id: "a", last_byte_offset: 12 }, vi.fn());
+  client.ptyAttach({ target_node_id: "west", pty_id: "b", last_byte_offset: 6 }, vi.fn());
+  first.close();
+  await vi.advanceTimersByTimeAsync(500);
+  second.onopen!();
+  expect(second.sent.map(call => call.params)).toEqual([
+    { target_node_id: "east", pty_id: "a", last_byte_offset: 12 },
+    { target_node_id: "west", pty_id: "b", last_byte_offset: 6 },
+  ]);
+  const detach = client.ptyDetach({ target_node_id: "east", pty_id: "a" });
+  second.receive({ id: second.sent.at(-1)!.id, result: null });
+  await detach;
+  client.ptyAttach({ target_node_id: "west", pty_id: "a" }, vi.fn());
+  expect(second.sent.at(-1)).toMatchObject({ method: "pty.attach",
+    params: { target_node_id: "west", pty_id: "a", last_byte_offset: 0 } });
+  client.disconnect();
+});
+
 it("delivers SSH bootstrap progress to the requesting client", () => {
   const socket = new Socket();
   const onSshBootstrapProgress = vi.fn();

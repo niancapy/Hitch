@@ -46,7 +46,7 @@ export class HitchRpcClient implements RpcClient {
   private lastSeqByThread = new Map<string, number>();
   private terminals = new Map<string, PtySubscription>();
   private pendingDetaches = new Map<string, Promise<void>>();
-  private offsets = new Map<string, number>();
+  private offsets = new Map<string, { target_node_id: string; offset: number }>();
   private exitListeners = new Set<(event: PtyExitedNotification) => void>();
   private inputErrorListeners = new Set<(ptyId: string, error: Error) => void>();
   private status: ConnectionState = "disconnected";
@@ -191,7 +191,7 @@ export class HitchRpcClient implements RpcClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(method + " timeout"));
-      }, this.options.timeoutMs ?? 30_000);
+      }, this.options.timeoutMs ?? (method === "hosts.ssh_connect_bootstrap" ? 300_000 : 30_000));
       this.pending.set(id, {
         timer, reject,
         resolve(value) {
@@ -340,7 +340,8 @@ export class HitchRpcClient implements RpcClient {
       if (sub.params.target_node_id !== target_node_id) throw new Error("Conflicting PTY target");
       sub.listeners.add(listener);
     } else {
-      const offset = last_byte_offset ?? this.offsets.get(pty_id) ?? 0;
+      const cursor = this.offsets.get(pty_id);
+      const offset = last_byte_offset ?? (cursor?.target_node_id === target_node_id ? cursor.offset : 0);
       if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError("Invalid PTY offset");
       sub = { params: { target_node_id, pty_id }, offset, listeners: new Set([listener]) };
       this.terminals.set(pty_id, sub);
@@ -355,8 +356,9 @@ export class HitchRpcClient implements RpcClient {
   async ptyDetach(params: PtyDetachParams) {
     const sub = this.terminals.get(params.pty_id);
     if (sub) {
+      if (sub.params.target_node_id !== params.target_node_id) throw new Error("Conflicting PTY target");
       sub.buffer = undefined;
-      this.offsets.set(params.pty_id, sub.offset);
+      this.offsets.set(params.pty_id, { target_node_id: params.target_node_id, offset: sub.offset });
       this.terminals.delete(params.pty_id);
     }
     const pending = this.pendingDetaches.get(params.pty_id);
@@ -424,6 +426,32 @@ export class HitchRpcClient implements RpcClient {
       if (typeof error.code !== "number") this.socket?.close();
     });
   }
+
+  hostsList() { return this.call("hosts.list", {}); }
+  hostsAdvertiseLinkCreate(params: Params<"hosts.advertise_link_create">) {
+    return this.call("hosts.advertise_link_create", params);
+  }
+  hostsServerPairAdd(params: Params<"hosts.server_pair_add">) {
+    return this.call("hosts.server_pair_add", params);
+  }
+  hostsSshScanConfig() { return this.call("hosts.ssh_scan_config", {}); }
+  hostsSshTargetUpsert(params: Params<"hosts.ssh_target_upsert">) {
+    return this.call("hosts.ssh_target_upsert", params);
+  }
+  hostsSshTargetDismiss(params: Params<"hosts.ssh_target_dismiss">) {
+    return this.call("hosts.ssh_target_dismiss", params);
+  }
+  hostsSshTargetRestore(params: Params<"hosts.ssh_target_restore">) {
+    return this.call("hosts.ssh_target_restore", params);
+  }
+  hostsSshConnectBootstrap(params: Params<"hosts.ssh_connect_bootstrap">) {
+    return this.call("hosts.ssh_connect_bootstrap", params);
+  }
+  meshSyncWorkspace(params: Params<"mesh.sync_workspace">) {
+    return this.call("mesh.sync_workspace", params);
+  }
+  meshPushArtifact(params: Params<"mesh.push_artifact">) { return this.call("mesh.push_artifact", params); }
+  meshListArtifacts(params: Params<"mesh.list_artifacts">) { return this.call("mesh.list_artifacts", params); }
 
   nodeSettingsGet(params: Params<"node.settings_get">) {
     return this.call("node.settings_get", params);

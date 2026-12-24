@@ -17,17 +17,30 @@ const presets = {
 type ProviderProps = {
   providers: BuiltinPiProvidersSnapshot;
   onSave: (params: BuiltinPiProvidersPutParams) => void;
+  onClone?: () => Promise<BuiltinPiProvidersSnapshot | undefined>;
   busy: boolean;
 };
 
-export function ProviderEditor({ providers, onSave, busy }: ProviderProps) {
+export function ProviderEditor({ providers, onSave, onClone, busy }: ProviderProps) {
   const [entries, setEntries] = useState(providers.providers);
+  const [cloning, setCloning] = useState(false);
   const [preset, setPreset] = useState<keyof typeof presets>("Anthropic");
   function update(index: number, patch: Partial<BuiltinPiProviderConfig>) {
     setEntries(entries.map((entry, i) => i === index ? { ...entry, ...patch } : entry));
   }
   const duplicate = new Set(entries.map(p => p.name.trim())).size !== entries.length;
-  return <form className="stack" onSubmit={e => {
+  async function clone() {
+    const local = await onClone!();
+    if (!local) return;
+    const configs = new Map(providers.providers.map(p => [p.name, p]));
+    for (const p of local.providers) {
+      const remote = configs.get(p.name);
+      configs.set(p.name, { ...p, has_api_key: remote?.has_api_key ?? false });
+    }
+    setEntries([...configs.values()]);
+    setCloning(true);
+  }
+  return <form key={String(cloning)} className="stack" onSubmit={e => {
     e.preventDefault();
     const data = new FormData(e.currentTarget);
     const api_keys: Record<string, string> = Object.create(null);
@@ -49,24 +62,36 @@ export function ProviderEditor({ providers, onSave, busy }: ProviderProps) {
         <Plus /> 添加供应商
       </Button>
     </div>
-    {entries.map((entry, i) => <Card key={i}>
-      <fieldset className="fields" disabled={busy}>
-        <label>名称<Input required readOnly={i < providers.providers.length} value={entry.name}
-          onChange={e => update(i, { name: e.target.value })} /></label>
-        <label>API 类型<Input required value={entry.api} onChange={e => update(i, { api: e.target.value })} /></label>
-        <label className="col-span-full">Base URL<Input type="url" required value={entry.base_url}
-          onChange={e => update(i, { base_url: e.target.value })} /></label>
-        <label>模型列表<Input name={"models-" + i} defaultValue={entry.models.join(", ")} placeholder="用逗号分隔" /></label>
-        <label>API Key {entry.has_api_key && <Badge>已配置</Badge>}
-          <Input name={"secret-" + i} aria-label="API Key" type="password" autoComplete="new-password"
-            placeholder={entry.has_api_key ? "留空保留原密钥" : "输入密钥"} />
-        </label>
-      </fieldset>
-    </Card>)}
+    {onClone && !cloning && <Button className="self-start" disabled={busy} onClick={clone}>
+      从本机克隆 Provider 配置到此设备
+    </Button>}
+    {cloning && <p role="status">请核对同名供应商的地址和模型。本机密钥不可读，请重新输入要同步的密钥。地址相同时留空保留远端密钥。</p>}
+    {entries.map((entry, i) => {
+      const original = providers.providers[i];
+      const changedEndpoint = cloning && original?.has_api_key && entry.base_url !== original.base_url;
+      return <Card key={i}>
+        <fieldset className="fields" disabled={busy}>
+          <label>名称<Input required readOnly={i < providers.providers.length} value={entry.name}
+            onChange={e => update(i, { name: e.target.value })} /></label>
+          <label>API 类型<Input required value={entry.api} onChange={e => update(i, { api: e.target.value })} /></label>
+          <label className="col-span-full">Base URL<Input type="url" required value={entry.base_url}
+            onChange={e => update(i, { base_url: e.target.value })} /></label>
+          <label>模型列表<Input name={"models-" + i} defaultValue={entry.models.join(", ")} placeholder="用逗号分隔" /></label>
+          <label>API Key {entry.has_api_key && <Badge>已配置</Badge>}
+            {changedEndpoint && <span> 地址已更改，请输入新密钥</span>}
+            <Input name={"secret-" + i} aria-label="API Key" type="password" autoComplete="new-password" required={changedEndpoint}
+              pattern={changedEndpoint ? ".*\\S.*" : undefined}
+              placeholder={entry.has_api_key && !changedEndpoint ? "留空保留原密钥" : "输入密钥"} />
+          </label>
+        </fieldset>
+      </Card>;
+    })}
     {entries.length > providers.providers.length &&
       <Button className="self-end" disabled={busy} onClick={() => setEntries(entries.slice(0, -1))}>撤销上次添加</Button>}
     {duplicate && <p role="alert">供应商名称重复</p>}
-    {!!entries.length && <Button className="primary self-end" type="submit" disabled={busy || duplicate}>保存供应商</Button>}
+    {!!entries.length && <Button className="primary self-end" type="submit" disabled={busy || duplicate}>
+      {cloning ? "确认克隆并保存" : "保存供应商"}
+    </Button>}
   </form>;
 }
 
@@ -82,12 +107,35 @@ function Probe({ probe }: { probe?: NodeAgentProbeStatus }) {
   </div>;
 }
 
+export type Device = {
+  id: string;
+  name: string;
+  online: boolean;
+  latency?: number | null;
+  version?: string | null;
+  os?: string;
+};
+
+export function NodeSwitcherBar({ nodes, local, selected, onChange, busy }: {
+  nodes: Device[]; local: string; selected: string; onChange: (id: string) => void; busy: boolean;
+}) {
+  return <nav className="node-switcher" aria-label="设置设备">
+    {nodes.map(node => <Button key={node.id} aria-pressed={node.id === selected} disabled={busy}
+      onClick={() => onChange(node.id)}>
+      <span className="row"><strong>{node.name}</strong>{node.id === local && <Badge>本机</Badge>}</span>
+      <span className={"connection" + (node.online ? " connected" : "")}>
+        {node.online ? "在线" : "离线"}{node.latency != null && " · " + node.latency + " ms"}
+      </span>
+      {(node.os || node.version) && <span className="meta">{[node.os, node.version && "hitchd " + node.version].filter(Boolean).join(" · ")}</span>}
+    </Button>)}
+  </nav>;
+}
+
 type SettingsProps = {
   snapshot: NodeSettingsSnapshot;
   prefs: UiSurfacePreferences;
   onSavePrefs: (prefs: UiSurfacePreferences) => void;
-  nodes: { id: string; name: string }[];
-  onNodeChange: (id: string) => void;
+  onClone?: ProviderProps["onClone"];
   providers?: BuiltinPiProvidersSnapshot;
   onPatch: (params: NodeSettingsPatchParams) => void;
   onSave: ProviderProps["onSave"];
@@ -128,25 +176,33 @@ function WorkbenchSettings({ prefs, onSavePrefs, busy }: Pick<SettingsProps, "pr
 }
 
 export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefresh, busy,
-  prefs, onSavePrefs, nodes, onNodeChange }: SettingsProps) {
+  prefs, onSavePrefs, onClone }: SettingsProps) {
   function patch(slot: NodeAgentSlotPatch) {
     onPatch({
       target_node_id: snapshot.node_id, expected_revision: snapshot.config_revision,
       patch: { agent_configs: [slot] },
     });
   }
-  return <div className="page">
-    <WorkbenchSettings key={JSON.stringify(prefs)} prefs={prefs} onSavePrefs={onSavePrefs} busy={busy} />
+  return <>
     <div className="row flex-wrap">
       <div className="grow"><h1>{snapshot.display_name}</h1>
         <p className="meta">{snapshot.os_arch} · hitchd {snapshot.daemon_version} · 修订 {snapshot.config_revision}</p>
       </div>
-      <select aria-label="设置设备" value={snapshot.node_id} disabled={busy} onChange={e => onNodeChange(e.target.value)}>
-        {nodes.map(node => <option key={node.id} value={node.id}>{node.name}</option>)}
-      </select>
       <Button disabled={busy} onClick={onRefresh}><RefreshCw /> 刷新</Button>
       <Button disabled={busy} onClick={onProbe}><ScanSearch /> 重新探测</Button>
     </div>
+    <form className="fields" key={JSON.stringify([snapshot.worktree_root, snapshot.daily_api_cap_usd])}
+      onSubmit={event => {
+        event.preventDefault();
+        const values = new FormData(event.currentTarget);
+        onPatch({ target_node_id: snapshot.node_id, expected_revision: snapshot.config_revision,
+          patch: { worktree_root: String(values.get("root")).trim(), daily_api_cap_usd: Number(values.get("cap")) } });
+      }}>
+      <label>Worktree 根目录<Input required disabled={busy} name="root" defaultValue={snapshot.worktree_root} /></label>
+      <label>每日 API 上限（USD）<Input required disabled={busy} type="number" min="0" step="any" name="cap"
+        defaultValue={snapshot.daily_api_cap_usd} /></label>
+      <Button type="submit" disabled={busy}>保存设备设置</Button>
+    </form>
     {snapshot.agent_configs.map(slot => {
       const key = adapterKey(slot.adapter);
       const probe = snapshot.agent_probes.find(p => adapterKey(p.adapter) === key);
@@ -204,6 +260,7 @@ export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefr
         </details>
       </Card>;
     })}
-    {providers && <ProviderEditor key={providers.config_revision} providers={providers} busy={busy} onSave={onSave} />}
-  </div>;
+    {providers && <ProviderEditor key={providers.config_revision} providers={providers} busy={busy} onSave={onSave} onClone={onClone} />}
+    <WorkbenchSettings key={JSON.stringify(prefs)} prefs={prefs} onSavePrefs={onSavePrefs} busy={busy} />
+  </>;
 }

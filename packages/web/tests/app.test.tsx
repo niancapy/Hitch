@@ -30,12 +30,14 @@ const request: PermissionRequest = {
 
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   document.head.innerHTML = "";
 });
 
-async function mount(compact = false, onBackgroundPermission?: (request: PermissionRequest) => void, ids = ["t"]) {
+async function mount(compact = false, onBackgroundPermission?: (request: PermissionRequest) => void, ids = ["t"],
+  initial: Record<string, unknown> = {}) {
   const storage = new Map<string, string>();
   vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ node_id: "local", display_name: "Local" }) }));
@@ -49,6 +51,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
       terminal_font_family: "monospace", terminal_font_size: 13, terminal_line_height: 1.25, terminal_copy_on_select: false,
     },
     "pty.list": [],
+    "hosts.list": { local_node_id: "local", local_display_name: "Local", servers: [], ssh_targets: [] },
     "pty.detach": null,
     "node.settings_get": settings,
     "node.builtin_pi_providers_get": { node_id: "local", config_revision: 5, providers: [] },
@@ -57,6 +60,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     "inbox.resolve_permission": null,
     "thread.cancel": null,
     "thread.unsubscribe": { unsubscribed: true },
+    ...initial,
   };
   const calls: { method: string; params: unknown }[] = [];
   const input: Uint8Array[] = [];
@@ -72,6 +76,10 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
       if (!(method in replies)) throw new Error("Unexpected call " + method);
       const reply = replies[method];
       const result = typeof reply === "function" ? reply(params) : reply;
+      if (result instanceof Promise) {
+        void result.then(value => socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result: value }) }));
+        return;
+      }
       const body = result instanceof Error ? { error: { code: 409, message: result.message } } : { result };
       socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, ...body }) });
     },
@@ -614,8 +622,8 @@ it("retains both files, the summary and newer notes across two failed TUI submis
   expect((screen.getByLabelText("行批注") as HTMLTextAreaElement).value).toBe("newer");
   expect((screen.getByLabelText("总评") as HTMLTextAreaElement).value).toBe("both files\nmore feedback");
   expect(calls.filter(c => c.method === "pty.write_input").map(c => c.params)).toEqual([
-    { pty_id: "p", data: "请处理以下审阅意见 a.ts (old 1-1) first  总评：both files · b.ts (new 2-2) second" },
-    { pty_id: "p", data: "请处理以下审阅意见 a.ts (old 1-1) first  总评：both files more feedback · b.ts (new 2-2) second · b.ts (new 1-1) newer" },
+    { pty_id: "p", target_node_id: "local", data: "请处理以下审阅意见 a.ts (old 1-1) first  总评：both files · b.ts (new 2-2) second" },
+    { pty_id: "p", target_node_id: "local", data: "请处理以下审阅意见 a.ts (old 1-1) first  总评：both files more feedback · b.ts (new 2-2) second · b.ts (new 1-1) newer" },
   ]);
 });
 
@@ -682,7 +690,7 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   await act(async () => { fireEvent.click(review.getByRole("button", { name: "粘贴批注到 TUI" })); });
   expect(input).toHaveLength(0);
   expect(calls).toContainEqual({ method: "pty.write_input", params: {
-    pty_id: "p", data: "请处理以下审阅意见 a.ts (new 1-1) 检查 输入",
+    pty_id: "p", target_node_id: "local", data: "请处理以下审阅意见 a.ts (new 1-1) 检查 输入",
   } });
   expect(review.getByText("待发批注 · 0")).toBeTruthy();
   expect(calls.some(c => c.method === "workspace.submit_review_batch")).toBe(false);
@@ -737,4 +745,178 @@ it("addresses the standalone PTY worktree and opens a single automatic shell the
   } });
   fireEvent.click(within(drawer).getByRole("button", { name: ">_ bash · 收起终端" }));
   expect(within(drawer).getByRole("button", { name: ">_ bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
+});
+
+const server = { node_id: "remote", alias: "DevBox", endpoint_url: "ws://dev.test:9400/mesh",
+  online: true, latency_ms: 14, daemon_version: "3", enabled_agents: [{ slot: "codex" }], reconnect_on_launch: true };
+const hosts = { local_node_id: "local", local_display_name: "Local", servers: [server], ssh_targets: [] };
+const remote = { ...settings, node_id: "remote", display_name: "DevBox", os_arch: "Linux arm64",
+  config_revision: 42, agent_configs: [{ ...codex, label: "Remote Codex" }] };
+const provider = { name: "example", api: "openai-completions", base_url: "https://example.test", models: ["one"], has_api_key: true };
+const remoteReplies = {
+  "hosts.list": hosts,
+  "node.settings_get": ({ target_node_id }: { target_node_id: string }) => target_node_id === "local" ? settings : remote,
+  "node.builtin_pi_providers_get": ({ target_node_id }: { target_node_id: string }) => target_node_id === "local"
+    ? { node_id: "local", config_revision: 7, providers: [provider] }
+    : { node_id: "remote", config_revision: 21, providers: [] },
+};
+
+it("discards late device snapshots, handles remote revision conflicts and clones only public provider fields", async () => {
+  const { calls, replies } = await mount(false, undefined, [], remoteReplies);
+  await click("设备设置");
+  let finish!: (node: NodeSettingsSnapshot) => void;
+  const delayed = new Promise<NodeSettingsSnapshot>(resolve => { finish = resolve; });
+  replies["node.settings_get"] = vi.fn().mockReturnValueOnce(delayed).mockImplementation(remoteReplies["node.settings_get"]);
+  async function choose(name: RegExp) {
+    const bar = screen.getByRole("navigation", { name: "设置设备" });
+    await act(async () => { fireEvent.click(within(bar).getByRole("button", { name })); });
+  }
+  await choose(/DevBox/);
+  await choose(/Local/);
+  expect(screen.queryByText("从本机克隆 Provider 配置到此设备")).toBeNull();
+  await choose(/DevBox/);
+  await act(async () => finish({ ...remote, display_name: "stale", config_revision: 3 }));
+  expect(screen.getByText(/修订 42/)).toBeTruthy();
+  replies["node.settings_patch"] = new Error("Conflict");
+  const toggle = () => fireEvent.click(screen.getByRole("switch", { name: "Remote Codex" }));
+  await act(async () => { toggle(); });
+  expect(calls.at(-1)).toEqual({ method: "node.settings_patch", params: { target_node_id: "remote",
+    expected_revision: 42, patch: { agent_configs: [{ adapter: { slot: "codex" }, enabled: false }] } } });
+  expect(screen.getByRole("alert").textContent).toContain("配置版本冲突");
+  await click("刷新");
+  expect(calls.slice(-2)).toEqual(["node.settings_get", "node.builtin_pi_providers_get"].map(method =>
+    ({ method, params: { target_node_id: "remote" } })));
+  replies["node.settings_patch"] = { ...remote, config_revision: 43 };
+  typeIn("Worktree 根目录", "/dev/repo");
+  typeIn("每日 API 上限（USD）", "12.5");
+  await click("保存设备设置");
+  expect(calls).toContainEqual({ method: "node.settings_patch", params: { target_node_id: "remote",
+    expected_revision: 42, patch: { worktree_root: "/dev/repo", daily_api_cap_usd: 12.5 } } });
+  replies["node.agents_probe"] = [];
+  await click("重新探测");
+  expect(calls.at(-1)).toEqual({ method: "node.agents_probe", params: { target_node_id: "remote" } });
+  await click("从本机克隆 Provider 配置到此设备");
+  expect(calls.at(-1)).toEqual({ method: "node.builtin_pi_providers_get", params: { target_node_id: "local" } });
+  expect(screen.getByText(/本机密钥不可读/)).toBeTruthy();
+  expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
+  typeIn("API Key", "new-test-key");
+  replies["node.builtin_pi_providers_put"] = { node_id: "remote", config_revision: 22, providers: [provider] };
+  await click("确认克隆并保存");
+  expect(calls.at(-1)).toEqual({ method: "node.builtin_pi_providers_put", params: {
+    target_node_id: "remote", expected_revision: 21, api_keys: { example: "new-test-key" },
+    providers: [{ ...provider, has_api_key: false }],
+  } });
+  expect(screen.getByText(/DevBox 的 Provider 配置已保存/)).toBeTruthy();
+});
+
+it("pairs, scans, dismisses, restores, adds and bootstraps an SSH host through all six events", async () => {
+  const { calls, replies, push } = await mount();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  await click("网格主机");
+  const access_link = "hitch://pair?test";
+  replies["hosts.advertise_link_create"] = { access_link, payload: { expires_at_ms: 12345, endpoint_url: "ws://local.test" } };
+  await click("生成配对链接");
+  await click("复制");
+  expect(writeText).toHaveBeenCalledWith(access_link);
+  expect(screen.getByText(/过期/)).toBeTruthy();
+  replies["hosts.server_pair_add"] = server;
+  replies["hosts.list"] = hosts;
+  typeIn("服务器别名", "DevBox");
+  typeIn("远端配对链接", access_link);
+  await click("配对");
+  expect(calls).toContainEqual({ method: "hosts.server_pair_add", params: { alias: "DevBox", access_link } });
+  expect(screen.getByText(server.endpoint_url)).toBeTruthy();
+  const scanned = { target_id: "ssh", label: "Lab", source: { kind: "ssh_config", alias: "lab" },
+    hostname: "lab.test", port: 22, username: "user", identity_file: null, proxy_jump: null, use_multiplexing: false,
+    reconnect_on_launch: false, bound_node_id: null, connection_state: { status: "disconnected" } };
+  replies["hosts.ssh_scan_config"] = [scanned];
+  replies["hosts.list"] = { ...hosts, ssh_targets: [scanned] };
+  await click("扫描 ~/.ssh/config");
+  expect(calls).toContainEqual({ method: "hosts.ssh_scan_config", params: {} });
+  expect(screen.getByText("user@lab.test:22")).toBeTruthy();
+  replies["hosts.ssh_target_dismiss"] = null;
+  replies["hosts.list"] = hosts;
+  await click("忽略");
+  expect(screen.queryByText("user@lab.test:22")).toBeNull();
+  fireEvent.click(screen.getByText("已忽略别名（可恢复）"));
+  replies["hosts.ssh_target_restore"] = null;
+  replies["hosts.list"] = { ...hosts, ssh_targets: [scanned] };
+  await click("恢复");
+  for (const action of ["dismiss", "restore"]) {
+    expect(calls).toContainEqual({ method: "hosts.ssh_target_" + action, params: { ssh_alias: "lab" } });
+  }
+  const manual = { ...scanned, target_id: "", label: "Work", source: { kind: "manual" }, hostname: "work.test",
+    port: 2222, username: "dev", identity_file: "/test/key", proxy_jump: "jump", use_multiplexing: true, reconnect_on_launch: true };
+  await click("手动添加 SSH 主机");
+  for (const [label, value] of [["别名", "Work"], ["Host", "work.test"], ["端口", "2222"], ["用户名", "dev"],
+    ["私钥路径", "/test/key"], ["ProxyJump", "jump"]] as const) typeIn(label, value);
+  for (const name of ["ControlMaster", "启动时重连"]) fireEvent.click(screen.getByRole("switch", { name }));
+  const added = { ...manual, target_id: "work" };
+  replies["hosts.ssh_target_upsert"] = added;
+  replies["hosts.list"] = { ...hosts, ssh_targets: [scanned, added] };
+  await click("添加主机");
+  expect(calls).toContainEqual({ method: "hosts.ssh_target_upsert", params: { target: manual } });
+  expect(screen.getByText(/dev@work.test:2222.*jump/)).toBeTruthy();
+  const card = () => within(screen.getByText(/dev@work.test:2222/).closest("section")!);
+  await click("隐藏");
+  expect(screen.queryByText(/dev@work.test:2222/)).toBeNull();
+  await click("恢复");
+  expect(card().getByText("手动")).toBeTruthy();
+  replies["hosts.ssh_connect_bootstrap"] = new Error("SSH unavailable");
+  await act(async () => { fireEvent.click(card().getByText("Connect")); });
+  expect(card().getByRole("alert").textContent).toContain("SSH unavailable");
+  let connected!: (result: unknown) => void;
+  replies["hosts.ssh_connect_bootstrap"] = new Promise(resolve => { connected = resolve; });
+  await click("重试");
+  expect(calls.at(-1)).toEqual({ method: "hosts.ssh_connect_bootstrap", params: { target_id: "work" } });
+  const stages = ["verifying_ssh_and_host_key", "probing_remote_platform", "deploying_hitchd_binary",
+    "promoting_with_self_test", "exchanging_mesh_trust_keys", "starting_service_and_probing_agents"];
+  stages.forEach((stage, index) => {
+    push("event.ssh_bootstrap_progress", { stage, detail: "working", target_id: "work" });
+    expect((card().getByRole("progressbar") as HTMLProgressElement).value).toBe(index + 1);
+  });
+  replies["hosts.list"] = { ...hosts, ssh_targets: [scanned, { ...added, bound_node_id: "work-node",
+    connection_state: { status: "connected", daemon_version: "3" } }] };
+  await act(async () => connected({ node_id: "work-node", detected_agents: [] }));
+  expect(card().getByText(/已连接/)).toBeTruthy();
+  expect(card().getByText(">_ 远程终端")).toBeTruthy();
+  replies["node.settings_get"] = { ...remote, node_id: "work-node" };
+  replies["node.builtin_pi_providers_get"] = { node_id: "work-node", providers: [], config_revision: 2 };
+  await act(async () => { fireEvent.click(card().getByText("管理设置")); });
+  expect(calls).toContainEqual({ method: "node.settings_get", params: { target_node_id: "work-node" } });
+  expect(screen.getByRole("button", { name: /Work.*在线/ }).getAttribute("aria-pressed")).toBe("true");
+});
+
+it("routes remote Shell tabs, reload, detach, shell menu and enabled Worker choices to the selected node", async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const shell = { ...tui, origin_node_id: "remote", title: "zsh", session_kind: { kind: "plain_shell", shell_override: null } };
+  const initial = { ...remoteReplies, "pty.spawn": shell, "pty.attach": { ...shell, snapshot_base64: "" }, "workspace.diff": [] };
+  const first = await mount(false, undefined, [], initial);
+  await click("网格主机");
+  await click(">_ 远程终端");
+  expect(first.calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({
+    target_node_id: "remote", session_kind: shell.session_kind, cwd: null }) });
+  const attach = { method: "pty.attach", params: { target_node_id: "remote", pty_id: "p", last_byte_offset: 0 } };
+  await waitFor(() => expect(first.calls).toContainEqual(attach));
+  expect(within(screen.getByLabelText("会话标签")).getByText("DevBox · >_ zsh")).toBeTruthy();
+  cleanup();
+  const { calls, replies } = await mount(false, undefined, [], { ...initial,
+    "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote" ? [shell] : [] });
+  await waitFor(() => expect(calls).toContainEqual(attach));
+  await click("关闭 DevBox · >_ zsh");
+  expect(calls).toContainEqual({ method: "pty.detach", params: { target_node_id: "remote", pty_id: "p" } });
+  await click(">_ 打开终端");
+  await click(">_ DevBox");
+  expect(calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({ target_node_id: "remote", cwd: null }) });
+  await click("新建 Worker");
+  const dialog = within(screen.getByRole("dialog"));
+  await act(async () => { fireEvent.change(dialog.getByLabelText("目标设备"), { target: { value: "remote" } }); });
+  expect(dialog.getByRole("option", { name: "Remote Codex" })).toBeTruthy();
+  expect(dialog.queryByRole("option", { name: "SystemPi" })).toBeNull();
+  replies["pty.spawn"] = new Error("test stop");
+  await click(">_ 终端");
+  await click("启动 Worker");
+  expect(calls.at(-1)).toMatchObject({ method: "pty.spawn", params: { target_node_id: "remote",
+    session_kind: { kind: "agent_tui_worker", adapter: { slot: "codex" } } } });
 });

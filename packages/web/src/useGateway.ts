@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
-import { isRollback, projectVisibleEvents } from "@hitch/ui-core";
+import { isRollback, projectVisibleEvents, type Device } from "@hitch/ui-core";
 import {
-  HitchRpcClient, type BuiltinPiProvidersSnapshot, type ClientOptions, type ConnectionState,
+  HitchRpcClient, type BuiltinPiProvidersSnapshot, type HostsListResult, type ClientOptions, type ConnectionState,
+  type SshBootstrapProgressEvent,
   type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences,
 } from "@hitch/protocol";
@@ -38,13 +39,22 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
   const [requests, setRequests] = useState<PermissionRequest[]>([]);
   const [snapshot, setSnapshot] = useState<NodeSettingsSnapshot>();
+  const [settings, setSettings] = useState<NodeSettingsSnapshot>();
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
+  const [settingsId, setSettingsId] = useState("");
+  const [metadata, setMetadata] = useState(() => new Map<string, Pick<Device, "os" | "version">>());
+  const selection = useRef(0);
+  const [hosts, setHosts] = useState<HostsListResult>();
+  const [progress, setProgress] = useState<SshBootstrapProgressEvent>();
+  const [connecting, setConnecting] = useState("");
+  const [failure, setFailure] = useState<{ id: string; message: string }>();
   const [local, setLocal] = useState<{ node_id: string; display_name: string }>();
   const inboxVersion = useRef(0);
   const pendingIds = useRef(new Set<string>());
   const notify = useRef(onBackgroundPermission);
   useEffect(() => { notify.current = onBackgroundPermission; }, [onBackgroundPermission]);
   const target = useRef("");
+  const hostVersion = useRef(0);
 
   function notifyNew(request: PermissionRequest) {
     if (pendingIds.current.has(request.request_id)) return;
@@ -60,6 +70,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     socketFactory,
     onStateChange: setState,
     onError: report,
+    onSshBootstrapProgress: setProgress,
     onInboxUpdated(pending) {
       inboxVersion.current++;
       setRequests(pending);
@@ -81,29 +92,80 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     },
   }));
 
-  async function run(action: () => Promise<void>) {
+  async function run(action: () => Promise<void>, revisioned = false) {
     setError("");
     setBusy(true);
     try {
       await action();
       return true;
     } catch (error) {
-      report(error as Error);
+      if (revisioned && (error as { code?: number }).code === 409) setError("配置版本冲突，请刷新设备设置后重试。");
+      else report(error as Error);
       return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function loadNode(id: string) {
+  async function readNode(id: string) {
     const params = { target_node_id: id };
-    const [settings, config, sessions] = await Promise.all([
-      client.nodeSettingsGet(params), client.builtinPiProvidersGet(params), client.ptyList(params).catch(report),
+    const [settings, config] = await Promise.all([
+      client.nodeSettingsGet(params), client.builtinPiProvidersGet(params),
     ]);
+    if (settings.node_id !== id || config.node_id !== id) throw new Error("设备快照与请求目标不匹配");
+    return { node: { ...settings, builtin_pi_providers: config.providers }, config };
+  }
+
+  function updateSettings(node: NodeSettingsSnapshot, config?: BuiltinPiProvidersSnapshot) {
+    setSettings(node);
+    if (config) setProviders(config);
+    setSnapshot(current => current?.node_id === node.node_id ? node : current);
+    setMetadata(current => new Map(current).set(node.node_id, { os: node.os_arch, version: node.daemon_version }));
+  }
+
+  async function selectSettings(id: string) {
+    const version = ++selection.current;
+    setSettingsId(id);
+    setSettings(undefined);
+    setProviders(undefined);
+    setError("");
+    try {
+      const { node, config } = await readNode(id);
+      if (version === selection.current) updateSettings(node, config);
+    } catch (error) {
+      if (version === selection.current) report(error as Error);
+    }
+  }
+
+  async function loadNode(id: string) {
+    const { node, config } = await readNode(id);
     target.current = id;
-    setSnapshot({ ...settings, builtin_pi_providers: config.providers });
-    setProviders(config);
-    if (sessions) setTerminals(current => [...current.filter(t => t.origin_node_id !== id), ...sessions]);
+    setSnapshot(node);
+    if (!settingsId || settingsId === id) {
+      setSettingsId(id);
+      updateSettings(node, config);
+    }
+  }
+
+  async function refreshHosts() {
+    const version = ++hostVersion.current;
+    const result = await client.hostsList();
+    if (version === hostVersion.current) setHosts(result);
+  }
+
+  async function connect(target_id: string) {
+    setConnecting(target_id);
+    setFailure(undefined);
+    setProgress(undefined);
+    try {
+      await client.hostsSshConnectBootstrap({ target_id });
+      await refreshHosts().catch(report);
+    } catch (error) {
+      setFailure({ id: target_id, message: (error as Error).message });
+    } finally {
+      setConnecting("");
+      setProgress(undefined);
+    }
   }
 
   async function refreshInbox() {
@@ -137,6 +199,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       setLocal(health);
       await Promise.all([
         loadNode(target.current || health.node_id),
+        settingsId && settingsId !== target.current && selectSettings(settingsId),
+        refreshHosts(),
         client.threadList().then(setThreads),
         client.prefsUiSurfaceGet().then(setPrefs),
         refreshInbox(),
@@ -145,18 +209,41 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return () => controller.abort();
   }, [state, client]);
 
-  const devices = new Map<string, string>();
-  if (local) devices.set(local.node_id, local.display_name);
-  for (const thread of threads) {
-    if (!devices.has(thread.origin_node_id)) devices.set(thread.origin_node_id, thread.origin_node_id);
-  }
-  if (snapshot) devices.set(snapshot.node_id, snapshot.display_name);
+  const devices = useMemo(() => {
+    const items = new Map<string, Device>();
+    if (local) items.set(local.node_id, { id: local.node_id, name: local.display_name, online: true });
+    for (const server of hosts?.servers ?? []) {
+      items.set(server.node_id, { id: server.node_id, name: server.alias, online: server.online,
+        latency: server.latency_ms, version: server.daemon_version });
+    }
+    for (const { bound_node_id: id, label, connection_state: connection } of hosts?.ssh_targets ?? []) {
+      if (!id || items.get(id)?.online) continue;
+      items.set(id, { id, name: label, online: connection.status === "connected",
+        version: connection.status === "connected" ? connection.daemon_version : undefined });
+    }
+    return Array.from(items.values());
+  }, [local, hosts]);
+  const nodes = devices.map(node => ({ ...node, ...metadata.get(node.id) }));
+  const online = nodes.filter(node => node.online);
+  useEffect(() => {
+    if (state !== "connected") return;
+    let active = true;
+    for (const { id, online } of devices) {
+      if (!online) continue;
+      client.ptyList({ target_node_id: id }).then(sessions => {
+        if (!active) return;
+        setTerminals(current => [...current.filter(t => t.origin_node_id !== id ||
+          !sessions.some(s => s.pty_id === t.pty_id)), ...sessions]);
+      }, error => { if (active) report(error); });
+    }
+    return () => { active = false; };
+  }, [client, state, devices]);
 
   return {
     client, state, error, setError, busy: busy || state !== "connected", run,
     threads, setThreads, events, requests, refreshInbox,
     prefs, setPrefs, terminals, setTerminals,
-    snapshot, setSnapshot, providers, setProviders, loadNode,
-    nodes: Array.from(devices, ([id, name]) => ({ id, name })),
+    snapshot, loadNode, nodes, online, local, hosts, refreshHosts, progress, connecting, failure, connect,
+    settings, settingsId, providers, setProviders, selectSettings, updateSettings,
   };
 }
