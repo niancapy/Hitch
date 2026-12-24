@@ -217,11 +217,15 @@ impl Client {
     ) -> Result<(), ()> {
         // Poll lag recovery here so a reattach cannot run concurrently with detach.
         let mut streams = FuturesUnordered::new();
-        let mut peers = FuturesUnordered::new();
+        let mut peers = remote::Streams::new();
         loop {
             let command = tokio::select! {
                 Some(result) = peers.next(), if !peers.is_empty() => {
-                    result?;
+                    if let Some((id, lifetime)) = result? {
+                        if self.remote.get(&id).is_some_and(|slot| slot.matches(&lifetime)) {
+                            self.remote.remove(&id);
+                        }
+                    }
                     continue;
                 },
                 Some(result) = streams.next(), if !streams.is_empty() => {

@@ -1,6 +1,6 @@
 use super::{
     GatewayState, VERSION,
-    rpc::{RpcResult, conflict, internal, invalid},
+    rpc::{RpcResult, conflict, error, internal, invalid},
 };
 use hitchd_acp::config::ConfigError;
 use hitchd_protocol::*;
@@ -158,7 +158,22 @@ impl GatewayState {
                     return Err(invalid());
                 }
                 let mut entry = old.remove(&name).unwrap_or_default();
-                if let Some(secret) = params.api_keys.remove(&name) {
+                let replacement = params.api_keys.remove(&name);
+                if entry.base_url.trim().trim_end_matches('/')
+                    != provider.base_url.trim().trim_end_matches('/')
+                    && entry.api_key.as_ref().is_some_and(|stored| {
+                        !stored.is_empty()
+                            && replacement
+                                .as_ref()
+                                .is_none_or(|key| !key.is_empty() && key.trim() == stored.trim())
+                    })
+                {
+                    return Err(error(
+                        -32602,
+                        "Changing base_url requires a new api_key or an explicit empty key",
+                    ));
+                }
+                if let Some(secret) = replacement {
                     if !secret.is_empty()
                         && (secret.trim().chars().count() < 6
                             || !secret.chars().any(char::is_alphanumeric))

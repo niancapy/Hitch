@@ -73,6 +73,52 @@ async fn probe_uses_explicit_home_and_reports_all_default_slots() {
 }
 
 #[tokio::test]
+async fn ensure_running_rejects_old_daemon_version() {
+    use hitchd_acp::config::{HitchHomePaths, NodeLocalConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.listen_addr = listener.local_addr().unwrap().to_string();
+    config.save_atomic(&home).unwrap();
+    let health = json!({"status":"ok","service":"hitchd","protocol":"hitch-rpc-v2",
+        "node_id":config.node_id,"daemon_version":"0.1.0"});
+    let app = axum::Router::new().route(
+        "/health",
+        axum::routing::get(async move || axum::Json(health)),
+    );
+    let task = tokio::spawn(axum::serve(listener, app).into_future());
+    let cmd = ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+        .env("HITCH_HOME", dir.path())
+        .args(["service", "ensure-running"]);
+    let output = spawn_and_capture(cmd, Duration::from_secs(5))
+        .await
+        .unwrap();
+    task.abort();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon version mismatch"));
+}
+
+#[tokio::test]
+async fn promote_respects_deploy_lock_before_self_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(bin.join(".hitchd-deploy-lock")).unwrap();
+    let cmd = ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+        .env("HITCH_HOME", dir.path())
+        .args(["promote", "--self-test"]);
+    let output = spawn_and_capture(cmd, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        !bin.join(format!("hitchd-stable{}", std::env::consts::EXE_SUFFIX))
+            .exists()
+    );
+}
+
+#[tokio::test]
 async fn promote_and_ssh_trust_bridge_round_trip() {
     use hitchd_acp::{
         config::{HitchHomePaths, NodeLocalConfig},

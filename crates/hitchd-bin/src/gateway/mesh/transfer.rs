@@ -11,6 +11,17 @@ use uuid::Uuid;
 
 const CHUNK: usize = 256 * 1024;
 
+// Route::validate binds a one-hop origin to the authenticated neighbor. Only
+// extend this gate to relays once Route::is_origin_verified() is available.
+fn authorize_transfer(route: &Route) -> RpcResult<()> {
+    let local = route.hop_count == 0 && route.origin_node_id == route.target_node_id;
+    if route.via.is_none() && (local || route.hop_count == 1) {
+        Ok(())
+    } else {
+        Err(error(403, "Transfer requires a direct authenticated peer"))
+    }
+}
+
 struct Transfer<'a> {
     router: &'a MeshRouter,
     peer: &'a NodeId,
@@ -39,6 +50,7 @@ impl<'a> Transfer<'a> {
             }
             if let MeshFrame::Event(mut event) = frame {
                 if event["transfer"] == self.token && event.get(field).is_some() {
+                    authorize_transfer(&route)?;
                     return Ok(event[field].take());
                 }
             }
@@ -67,6 +79,28 @@ impl<'a> Transfer<'a> {
 
 fn manifest(path: &std::path::Path) -> RpcResult<WorkspaceManifest> {
     build_workspace_manifest(path, &SyncOptions::default()).map_err(internal)
+}
+
+#[tokio::test]
+async fn relayed_origin_cannot_claim_workspace_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let local = state.mesh.identity.node_id().clone();
+    let mut route = state.mesh.router.route_to(&local).unwrap();
+    route.origin_node_id = NodeId("lease-holder".into());
+    route.via = Some(NodeId("relay".into()));
+    route.hop_count = 2;
+    let call = RpcCall::MeshSyncWorkspace(SyncWorkspaceParams {
+        source_mount_id: MountId("src".into()),
+        target_mount_id: MountId("dst".into()),
+        target_node_id: Some(local),
+        lease_epoch: 1,
+        hashes: Default::default(),
+    });
+    let id = JsonRpcId::String(Uuid::new_v4().to_string());
+    let err = state.receive_transfer(route, &id, call).await.unwrap_err();
+    assert_eq!(err.code, 403);
+    assert!(err.message.contains("direct authenticated peer"));
 }
 
 // compute_sync_diff expects relative paths from a locally built manifest.
@@ -114,6 +148,16 @@ impl GatewayState {
         node: &NodeId,
         call: RpcCall,
     ) -> RpcResult<Value> {
+        if self
+            .mesh
+            .router
+            .route_to(node)
+            .map_err(mesh_error)?
+            .via
+            .is_some()
+        {
+            return Err(error(403, "Transfer requires a direct authenticated peer"));
+        }
         let mut source = None;
         let mut data = vec![];
         match &call {
@@ -190,6 +234,7 @@ impl GatewayState {
         id: &JsonRpcId,
         call: RpcCall,
     ) -> RpcResult<Value> {
+        authorize_transfer(&route)?;
         let JsonRpcId::String(token) = id else {
             return Err(invalid());
         };

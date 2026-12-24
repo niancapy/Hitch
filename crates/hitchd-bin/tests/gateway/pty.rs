@@ -159,6 +159,162 @@ async fn attach(server: &Server, ws: &mut Client, last: u64, end: u64) {
 }
 
 #[tokio::test]
+async fn relay_disconnect_releases_both_ends_and_invalidates_attached_view() {
+    let (a, _, mut ws) = Terminal::start(8).await;
+    let (c, terminal, mut target_ws) = Terminal::start(1).await;
+    let relay = mesh::node().await;
+    mesh::trust_relay_endpoints(&a, &c);
+    mesh::pair(&mut ws, &relay).await;
+    mesh::pair(&mut target_ws, &relay).await;
+    let params = json!({"target_node_id":c.node,"pty_id":ID,"last_byte_offset":0});
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = call(&mut ws, "pty.attach", params.clone()).await;
+            if reply["result"]["running"] == true {
+                break;
+            }
+            assert_eq!(reply["error"]["code"], 404, "{reply}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(terminal.clients.lock().unwrap().len(), 1);
+    terminal.emit(b"old");
+    assert_eq!(&receive(&mut ws).await.into_data()[13..], b"old");
+    // Overflow the backend receiver before it can poll again.
+    terminal.emit(b"missed");
+    terminal.emit(b"live");
+    assert_eq!(&receive(&mut ws).await.into_data()[13..], b"missedlive");
+    assert_eq!(*terminal.cursors.lock().unwrap(), [0, 3]);
+    drop(relay);
+    let event = next(&mut ws).await;
+    assert_eq!(event["method"], "event.pty_exited");
+    assert_eq!(
+        event["params"],
+        json!({"origin_node_id":c.node,"pty_id":ID,
+        "exit_code":null,"reason":"disconnected"})
+    );
+    // This socket can reuse the same PTY id on a different node.
+    attach(&a, &mut ws, 0, 0).await;
+    timeout(Duration::from_secs(3), async {
+        while !terminal.clients.lock().unwrap().is_empty() || terminal.output.receiver_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!*terminal.killed.lock().unwrap());
+}
+
+#[tokio::test]
+async fn peer_view_limit_and_per_view_output_replay() {
+    use hitchd_mesh::{
+        identity::NodeIdentity,
+        peer_store::PeerTrustStore,
+        relay::MeshRouter,
+        transport::{MeshFrame, StreamDir},
+    };
+    let (target, terminal, mut ws) = Terminal::start(1).await;
+    let invite = call(
+        &mut ws,
+        "hosts.advertise_link_create",
+        json!({"bind_addr":target.addr.to_string()}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+    let storage = Arc::new(hitchd_storage::Storage::open(dir.path(), Default::default()).unwrap());
+    let peers = Arc::new(PeerTrustStore::open(&home, storage).unwrap());
+    let router = MeshRouter::new(identity, peers, |_, _| async {
+        panic!("unexpected request")
+    });
+    let node = router
+        .pair(invite["result"]["access_link"].as_str().unwrap())
+        .await
+        .unwrap();
+    let request = |key: uuid::Uuid, last_byte_offset| JsonRpcRequest {
+        jsonrpc: JsonRpcVersion::V2,
+        id: JsonRpcId::String(key.to_string()),
+        call: RpcCall::PtyAttach(PtyAttachParams {
+            target_node_id: node.clone(),
+            pty_id: PtySessionId(ID.into()),
+            last_byte_offset,
+        }),
+    };
+    let mut frames = router.subscribe();
+    let stalled = uuid::Uuid::new_v4();
+    let healthy = uuid::Uuid::new_v4();
+    for key in [stalled, healthy] {
+        assert!(matches!(
+            router.route_rpc(&node, request(key, 0)).await.unwrap(),
+            JsonRpcResponse::Success(_)
+        ));
+    }
+    terminal.emit(b"first");
+    let mut seen = Vec::new();
+    timeout(Duration::from_secs(4), async {
+        while seen.len() < 3 {
+            let (route, frame) = frames.recv().await.unwrap();
+            let MeshFrame::PtyBinary {
+                pty_id,
+                stream_dir: StreamDir::Output,
+                payload,
+            } = frame
+            else {
+                continue;
+            };
+            let key = uuid::Uuid::from_slice(&payload[..16]).unwrap();
+            assert_eq!(&payload[16..], b"\0\0\0\0\0\0\0\x05first");
+            if key == healthy || seen.contains(&key) {
+                let ack = json!({"view":key.to_string(),"pty_id":pty_id,"output_ack":5});
+                router.reply_stream(&route, MeshFrame::Event(ack)).unwrap();
+            }
+            seen.push(key);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen.iter().filter(|key| **key == stalled).count(), 2);
+    assert_eq!(seen.iter().filter(|key| **key == healthy).count(), 1);
+    for _ in 2..128 {
+        let result = router
+            .route_rpc(&node, request(uuid::Uuid::new_v4(), 5))
+            .await
+            .unwrap();
+        assert!(matches!(result, JsonRpcResponse::Success(_)));
+    }
+    assert!(matches!(
+        router.route_rpc(&node, request(healthy, 5)).await.unwrap(),
+        JsonRpcResponse::Success(_)
+    ));
+    let response = router
+        .route_rpc(&node, request(uuid::Uuid::new_v4(), 5))
+        .await
+        .unwrap();
+    let JsonRpcResponse::Failure(failure) = response else {
+        panic!("peer bypassed view limit")
+    };
+    assert_eq!(failure.error.code, -32000);
+    assert!(
+        failure
+            .error
+            .message
+            .contains("Too many terminal subscriptions")
+    );
+    assert_eq!(terminal.clients.lock().unwrap().len(), 128);
+    drop(router);
+    timeout(Duration::from_secs(3), async {
+        while !terminal.clients.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn preferences_validate_and_survive_gateway_restart() {
     let server = Server::start(Arc::default()).await;
     let mut ws = server.connect().await;
