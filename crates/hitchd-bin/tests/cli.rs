@@ -71,3 +71,114 @@ async fn probe_uses_explicit_home_and_reports_all_default_slots() {
         slots
     );
 }
+
+#[tokio::test]
+async fn promote_and_ssh_trust_bridge_round_trip() {
+    use hitchd_acp::{
+        config::{HitchHomePaths, NodeLocalConfig},
+        process_cage::ManagedChild,
+    };
+    use hitchd_bin::gateway::{GatewayServer, GatewayState};
+    use hitchd_mesh::{
+        identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter,
+        ssh_bootstrap::RemotePeer,
+    };
+    use hitchd_protocol::*;
+    use hitchd_storage::{SecretRedactor, Storage};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let promoted = run(root, &["promote", "--self-test", "--home", "remote"]).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&promoted).unwrap()["sqlite_wal"],
+        true
+    );
+    let stable = root
+        .join("remote/bin")
+        .join(format!("hitchd-stable{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(
+        std::fs::metadata(&stable).unwrap().len(),
+        std::fs::metadata(env!("CARGO_BIN_EXE_hitchd"))
+            .unwrap()
+            .len()
+    );
+
+    let home = HitchHomePaths::new(root.join("local"));
+    let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+    let storage = Arc::new(Storage::open(root.join("local"), SecretRedactor::default()).unwrap());
+    let store = Arc::new(PeerTrustStore::open(&home, storage).unwrap());
+    let key = identity.public_key_hex();
+    let trust = [
+        "peer",
+        "trust-upsert",
+        "--node-id",
+        &identity.node_id().0,
+        "--pubkey",
+        &key,
+        "--alias",
+        "local",
+        "--print-self",
+        "--home",
+        "remote",
+    ];
+    let output = run(root, &trust).await;
+    let (node, key) = output.trim().split_once('|').unwrap();
+    let remote = HitchHomePaths::new(root.join("remote"));
+    let mut config = NodeLocalConfig::load_or_default(&remote).unwrap();
+    assert_eq!(node, config.node_id);
+    assert_eq!(
+        key,
+        NodeIdentity::load_or_generate(&remote)
+            .unwrap()
+            .public_key_hex()
+    );
+    let peer = RemotePeer {
+        node_id: NodeId(node.to_owned()),
+        public_key_hex: key.to_owned(),
+        endpoints: vec![],
+    };
+    peer.trust(&store, "remote", false).unwrap();
+    let router = MeshRouter::new(identity.clone(), store, |_, _| async {
+        panic!("unexpected inbound request")
+    });
+    let server = GatewayServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        GatewayState::open(remote.clone()).unwrap(),
+    )
+    .await
+    .unwrap();
+    config.listen_addr = server.local_addr().unwrap().to_string();
+    config.save_atomic(&remote).unwrap();
+    let task = tokio::spawn(server.serve());
+    assert_eq!(run(root, &trust).await, output);
+    assert!(
+        run(root, &["service", "ensure-running", "--home", "remote"])
+            .await
+            .is_empty()
+    );
+    let mut child = ManagedChild::spawn(ManagedCommandSpec::new(stable).cwd(root).args([
+        "stdio-bridge",
+        "--home",
+        "remote",
+    ]))
+    .unwrap();
+    let stream = tokio::io::join(child.take_stdout().unwrap(), child.take_stdin().unwrap());
+    let target = router
+        .attach_stream(stream, Some(&peer.node_id))
+        .await
+        .unwrap();
+    let req = JsonRpcRequest {
+        jsonrpc: JsonRpcVersion::V2,
+        id: JsonRpcId::Integer(31),
+        call: RpcCall::NodeSettingsGet(NodeTarget {
+            target_node_id: target.clone(),
+        }),
+    };
+    let reply = router.route_rpc(&target, req).await.unwrap();
+    let JsonRpcResponse::Success(reply) = reply else {
+        panic!("unexpected RPC error")
+    };
+    assert_eq!(reply.result["node_id"], node);
+    child.terminate().await.unwrap();
+    task.abort();
+}

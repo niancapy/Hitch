@@ -82,9 +82,19 @@ async fn diff_after_restart_rejects_stale_running_and_expired_sessions() {
 
 #[tokio::test]
 async fn full_pty_writer_returns_input_error_on_the_control_channel() {
+    full_writer(false).await;
+}
+
+#[tokio::test]
+async fn remote_full_writer_reports_binary_and_confirmed_input_errors() {
+    full_writer(true).await;
+}
+
+async fn full_writer(remote: bool) {
     let dir = tempfile::tempdir().unwrap();
     let home = HitchHomePaths::new(dir.path());
     let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = remote;
     config.terminal_and_surface.default_shell_args = vec![
         "-e".into(),
         "console.log('ready');setTimeout(()=>{},60000)".into(),
@@ -93,7 +103,15 @@ async fn full_pty_writer_returns_input_error_on_the_control_channel() {
     let state = GatewayState::open(home).unwrap();
     let pty = state.pty.clone().unwrap();
     let server = Server::bind(dir, state).await;
-    let mut ws = server.connect().await;
+    let source;
+    let mut ws = if remote {
+        source = Server::start(Arc::default()).await;
+        let mut client = source.connect().await;
+        mesh::pair(&mut client, &server).await;
+        client
+    } else {
+        server.connect().await
+    };
     let spawned = call(
         &mut ws,
         "pty.spawn",
@@ -148,7 +166,7 @@ async fn full_pty_writer_returns_input_error_on_the_control_channel() {
     );
 }
 
-async fn input(ws: &mut Client, id: &str, command: &str) {
+pub(super) async fn input(ws: &mut Client, id: &str, command: &str) {
     let mut frame = vec![0x01];
     frame.extend_from_slice(&(id.len() as u16).to_be_bytes());
     frame.extend_from_slice(id.as_bytes());
@@ -157,7 +175,12 @@ async fn input(ws: &mut Client, id: &str, command: &str) {
     ws.send(Message::binary(frame)).await.unwrap();
 }
 
-async fn output_until(ws: &mut Client, id: &str, offset: &mut u64, marker: &str) -> Vec<u8> {
+pub(super) async fn output_until(
+    ws: &mut Client,
+    id: &str,
+    offset: &mut u64,
+    marker: &str,
+) -> Vec<u8> {
     let mut output = Vec::new();
     while !String::from_utf8_lossy(&output).contains(marker) {
         let Message::Binary(bytes) = receive(ws).await else {

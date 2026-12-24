@@ -13,6 +13,9 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 futures = "0.3"
 hitchd-acp.workspace = true
+hitchd-mesh = { path = "../hitchd-mesh" }
+hex.workspace = true
+rusqlite.workspace = true
 hitchd-protocol.workspace = true
 hitchd-pty = { path = "../hitchd-pty" }
 hitchd-storage.workspace = true
@@ -22,12 +25,13 @@ mime_guess = "2"
 rust-embed = { version = "8", features = ["debug-embed"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 tempfile.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread", "io-std"] }
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 git2.workspace = true
-rusqlite.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tokio-tungstenite = "0.29"

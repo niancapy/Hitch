@@ -7,6 +7,40 @@ use std::path::PathBuf;
 
 pub type RpcResult<T> = Result<T, JsonRpcError>;
 
+pub(super) fn response(id: JsonRpcId, result: RpcResult<Value>) -> JsonRpcResponse {
+    let jsonrpc = JsonRpcVersion::V2;
+    match result {
+        Ok(result) => JsonRpcResponse::Success(JsonRpcSuccess {
+            jsonrpc,
+            id,
+            result,
+        }),
+        Err(error) => JsonRpcResponse::Failure(JsonRpcFailure { jsonrpc, id, error }),
+    }
+}
+
+// This is also the inbound mesh allowlist. Host administration stays on /ws.
+pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
+    Ok(match call {
+        RpcCall::NodeSettingsGet(p) | RpcCall::NodeAgentsProbe(p) => Some(&p.target_node_id),
+        RpcCall::NodeSettingsPatch(p) => Some(&p.target_node_id),
+        RpcCall::NodeBuiltinPiProvidersGet(p) => Some(&p.target_node_id),
+        RpcCall::NodeBuiltinPiProvidersPut(p) => Some(&p.target_node_id),
+        RpcCall::WorkspaceDiff(p) => p.target_node_id.as_ref(),
+        RpcCall::MeshSyncWorkspace(_) => None,
+        RpcCall::MeshPushArtifact(p) => Some(&p.target_node_id),
+        RpcCall::MeshListArtifacts(p) => p.target_node_id.as_ref(),
+        RpcCall::PtySpawn(p) => Some(&p.target_node_id),
+        RpcCall::PtyList(p) => Some(&p.target_node_id),
+        RpcCall::PtyAttach(p) => Some(&p.target_node_id),
+        RpcCall::PtyDetach(p) => Some(&p.target_node_id),
+        RpcCall::PtyResize(p) => Some(&p.target_node_id),
+        RpcCall::PtyKill(p) => Some(&p.target_node_id),
+        RpcCall::PtyWriteInput(p) => p.target_node_id.as_ref(),
+        _ => return Err(unknown()),
+    })
+}
+
 pub(super) fn error(code: i32, message: &str) -> JsonRpcError {
     JsonRpcError {
         code,
@@ -41,6 +75,7 @@ pub(super) fn encode(value: impl Serialize) -> RpcResult<Value> {
 // M2 socket extensions are local to the gateway until the shared method table includes them.
 pub(super) enum Call {
     Standard(RpcCall),
+    Remote(NodeId, RpcCall),
     Create(ThreadCreateParams, Option<PathBuf>),
     Unsubscribe(ThreadId),
 }
@@ -70,16 +105,34 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
     {
         value["params"]["target_node_id"] = json!(state.registry.config().node_id);
     }
-    let call = serde_json::from_value(value).map_err(|_| invalid())?;
-    let target = match &call {
-        RpcCall::PtyWriteInput(p) => p.target_node_id.as_ref(),
-        RpcCall::WorkspaceDiff(p) | RpcCall::ThreadCancel(p) | RpcCall::ThreadRollback(p) => {
-            p.target_node_id.as_ref()
-        }
-        _ => None,
+    // The shared SyncWorkspaceParams only carries mount IDs.
+    let sync_target: Option<NodeId> = if method == RpcMethod::MeshSyncWorkspace {
+        serde_json::from_value(value["params"]["target_node_id"].clone()).map_err(|_| invalid())?
+    } else {
+        None
     };
-    if let Some(target) = target {
-        state.local(target)?;
+    let call: RpcCall = serde_json::from_value(value).map_err(|_| invalid())?;
+    match &call {
+        RpcCall::ThreadCancel(p) | RpcCall::ThreadRollback(p) => {
+            if let Some(id) = &p.target_node_id {
+                state.local(id)?;
+            }
+        }
+        // Terminal commands must stay in wire order with binary input.
+        RpcCall::PtySpawn(_)
+        | RpcCall::PtyList(_)
+        | RpcCall::PtyAttach(_)
+        | RpcCall::PtyDetach(_)
+        | RpcCall::PtyResize(_)
+        | RpcCall::PtyKill(_)
+        | RpcCall::PtyWriteInput(_) => {}
+        _ => {
+            if let Ok(dest) = target(&call) {
+                if let Some(id) = dest.or(sync_target.as_ref()).filter(|id| state.remote(id)) {
+                    return Ok(Call::Remote(id.clone(), call));
+                }
+            }
+        }
     }
     // A confirmed paste must fit in one bounded input frame.
     if matches!(&call, RpcCall::PtyWriteInput(p) if p.data.len() > super::pty::MAX_PAYLOAD) {
@@ -89,6 +142,10 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
 }
 
 impl GatewayState {
+    pub(super) fn remote(&self, target: &NodeId) -> bool {
+        !target.0.is_empty() && target != self.mesh.identity.node_id()
+    }
+
     pub(super) fn local(&self, target: &NodeId) -> RpcResult<()> {
         if target.0 != self.registry.config().node_id {
             return Err(error(404, "Unknown target node"));
@@ -104,6 +161,22 @@ impl GatewayState {
 
     pub(super) async fn dispatch(&self, call: RpcCall) -> RpcResult<Value> {
         match call {
+            RpcCall::MeshListArtifacts(p) => encode(
+                self.artifacts()?
+                    .list_artifacts(p.issue_id.as_ref(), p.thread_id.as_ref())
+                    .map_err(internal)?,
+            ),
+            RpcCall::MeshPushArtifact(_) | RpcCall::MeshSyncWorkspace(_) => {
+                self.transfer(self.mesh.identity.node_id(), call).await
+            }
+            RpcCall::HostsList(_)
+            | RpcCall::HostsAdvertiseLinkCreate(_)
+            | RpcCall::HostsServerPairAdd(_)
+            | RpcCall::HostsSshScanConfig(_)
+            | RpcCall::HostsSshTargetUpsert(_)
+            | RpcCall::HostsSshTargetDismiss(_)
+            | RpcCall::HostsSshTargetRestore(_)
+            | RpcCall::HostsSshConnectBootstrap(_) => self.hosts(call).await,
             RpcCall::PrefsUiSurfaceGet(_) => encode(
                 self.hub
                     .storage

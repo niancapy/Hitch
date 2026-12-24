@@ -5,7 +5,7 @@
 //! workspace and session locks as prompts and restores bytes without moving HEAD or the index.
 //! Review batches resolve line comments against the current HEAD diff under that lock and
 //! enter the normal prompt flow. Plain directories support prompts without checkpoints.
-//! Until pairing is available, bind only to loopback. WebSockets require a loopback Host on
+//! The client listener binds only to loopback. WebSockets require a loopback Host on
 //! the listening port and, when present, a matching web Origin or a Tauri desktop Origin.
 //! An explicit thread.create workspace_path must resolve to an existing directory.
 //! Rollback publishes a durable rolled_back event carrying the checkpoint cursor and tree.
@@ -34,6 +34,7 @@
 //! Standalone terminal diffs require a live session or an exit within the configured retention.
 mod events;
 mod inbox;
+mod mesh;
 mod pty;
 mod rpc;
 mod runtime;
@@ -88,6 +89,7 @@ pub struct GatewayState {
     inbox: Arc<inbox::Inbox>,
     sessions: Mutex<HashMap<ThreadId, Arc<runtime::Session>>>,
     workspaces: runtime::ActiveWorkspaces,
+    mesh: mesh::Mesh,
 }
 
 impl GatewayState {
@@ -102,6 +104,7 @@ impl GatewayState {
             hub.storage.clone(),
         ));
         let state = Self {
+            mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
             registry,
             hub,
             spawner: Arc::new(runtime::DefaultSpawner),
@@ -122,10 +125,20 @@ impl GatewayState {
 pub struct GatewayServer {
     listener: TcpListener,
     router: Router,
+    mesh: Option<(TcpListener, Router)>,
 }
 
 impl GatewayServer {
     pub async fn bind(addr: SocketAddr, state: GatewayState) -> io::Result<Self> {
+        Self::bind_with_mesh(addr, None, state).await
+    }
+
+    /// Only the authenticated /mesh endpoint is exposed on the optional second listener.
+    pub async fn bind_with_mesh(
+        addr: SocketAddr,
+        mesh_addr: Option<SocketAddr>,
+        mut state: GatewayState,
+    ) -> io::Result<Self> {
         if !matches!(
             addr.ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
@@ -136,19 +149,37 @@ impl GatewayServer {
             ));
         }
         let listener = TcpListener::bind(addr).await?;
+        let peer_listener = match mesh_addr {
+            Some(address) => Some(TcpListener::bind(address).await?),
+            None => None,
+        };
+        state.mesh.listen = peer_listener.as_ref().unwrap_or(&listener).local_addr()?;
         let state = Arc::new(state);
+        state.mesh.bind(&state);
         if let Some(workspace) = &state.workspace {
             workspace.bind(Arc::downgrade(&state))?;
         }
+        let peers = Router::new()
+            .route("/mesh", get(mesh::upgrade))
+            .with_state(state.clone());
         let router = Router::new()
             .route("/health", get(health))
+            .route(
+                "/local/trust/{ticket}",
+                axum::routing::post(mesh::trust_ticket),
+            )
             .route(
                 "/ws",
                 get(upgrade).layer(Extension(listener.local_addr()?.port())),
             )
             .fallback(get(static_file))
-            .with_state(state);
-        Ok(Self { listener, router })
+            .with_state(state)
+            .merge(peers.clone());
+        Ok(Self {
+            listener,
+            router,
+            mesh: peer_listener.map(|l| (l, peers)),
+        })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -156,7 +187,15 @@ impl GatewayServer {
     }
 
     pub async fn serve(self) -> io::Result<()> {
-        axum::serve(self.listener, self.router).await
+        let local = axum::serve(self.listener, self.router);
+        if let Some((listener, router)) = self.mesh {
+            tokio::select! {
+                result = local.into_future() => result,
+                result = axum::serve(listener,router).into_future() => result,
+            }
+        } else {
+            local.await
+        }
     }
 }
 

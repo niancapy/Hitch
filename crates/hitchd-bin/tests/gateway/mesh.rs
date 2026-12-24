@@ -1,0 +1,355 @@
+use super::*;
+use hitchd_acp::config::NodeLocalConfig;
+use pty_shell::{input, output_until};
+
+async fn node() -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    #[cfg(windows)]
+    {
+        config.terminal_and_surface.default_shell_args = vec!["/d".into(), "/q".into()];
+    }
+    config.save_atomic(&home).unwrap();
+    Server::bind(dir, GatewayState::open(home).unwrap()).await
+}
+
+pub(super) async fn pair(a: &mut Client, b: &Server) {
+    let mut ws = b.connect().await;
+    let ticket = call(
+        &mut ws,
+        "hosts.advertise_link_create",
+        json!({"bind_addr":b.addr.to_string()}),
+    )
+    .await;
+    assert_eq!(ticket["result"]["payload"]["node_id"], b.node);
+    let pair = call(
+        a,
+        "hosts.server_pair_add",
+        json!({"alias":"lab","access_link":ticket["result"]["access_link"]}),
+    )
+    .await;
+    assert_eq!(pair["result"]["node_id"], b.node, "{pair}");
+    assert_eq!(pair["result"]["online"], true);
+    assert_eq!(pair["result"]["alias"], "lab");
+    assert!(pair["result"]["latency_ms"].is_number());
+    assert_eq!(pair["result"]["enabled_agents"], json!([{"slot":"codex"}]));
+}
+
+#[tokio::test]
+async fn paired_settings_probe_and_untrusted_mesh() {
+    let (a, b) = (node().await, node().await);
+    let mut client = a.connect().await;
+    let mut stranger = connect_async(format!("ws://{}/mesh", b.addr))
+        .await
+        .unwrap()
+        .0;
+    stranger
+        .send(Message::binary(
+            br#"{"method":"node.settings_get","id":1}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(3), stranger.next())
+            .await
+            .unwrap(),
+        None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+    ));
+    let mut local = b.connect().await;
+    assert_eq!(
+        call(&mut local, "hosts.list", json!({})).await["result"]["servers"],
+        json!([])
+    );
+    pair(&mut client, &b).await;
+    let target = json!({"target_node_id":b.node});
+    let settings = call(&mut client, "node.settings_get", target.clone()).await;
+    assert_eq!(settings["result"]["node_id"], b.node);
+    assert_eq!(settings["result"]["config_revision"], 1);
+    let patch = json!({"target_node_id":b.node,"expected_revision":1,"patch":{"agent_configs":[{"adapter":{"slot":"codex"},"enabled":false}]}});
+    let updated = call(&mut client, "node.settings_patch", patch.clone()).await;
+    assert_eq!(updated["result"]["config_revision"], 2, "{updated}");
+    assert_eq!(
+        call(&mut client, "node.settings_patch", patch).await["error"]["code"],
+        409
+    );
+    let probes = call(&mut client, "node.agents_probe", target.clone()).await;
+    assert_eq!(probes["result"].as_array().unwrap().len(), 5);
+    assert!(
+        probes["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["enabled"] == false)
+    );
+    let fresh = call(&mut local, "node.settings_get", target).await;
+    assert_eq!(fresh["result"]["agent_probes"], probes["result"]);
+    let disk =
+        NodeLocalConfig::load_readonly_or_default(&HitchHomePaths::new(b.dir.path())).unwrap();
+    assert_eq!(disk.config_revision, 2);
+    assert!(!disk.agents.codex.enabled);
+    let hosts = call(&mut client, "hosts.list", json!({})).await;
+    assert_eq!(hosts["result"]["local_node_id"], a.node);
+    assert_eq!(hosts["result"]["servers"][0]["enabled_agents"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_shell_relay_resume_and_exit() {
+    let (a, b, c) = (node().await, node().await, node().await);
+    let mut ws = a.connect().await;
+    pair(&mut ws, &b).await;
+    pair(&mut b.connect().await, &c).await;
+    let hosts = call(&mut ws, "hosts.list", json!({})).await;
+    assert_eq!(hosts["result"]["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(hosts["result"]["servers"][0]["node_id"], b.node);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = call(&mut ws, "pty.list", json!({"target_node_id":c.node})).await;
+            if reply["result"] == json!([]) {
+                break;
+            }
+            assert_eq!(reply["error"]["code"], 404);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+    let spawned=call(&mut ws,"pty.spawn",json!({
+        "target_node_id":c.node,"cwd":c.dir.path(),"create_new_worktree":false,
+        "session_kind":{"kind":"plain_shell","shell_override":shell},"initial_cols":120,"initial_rows":30
+    })).await;
+    assert_eq!(spawned["result"]["running"], true, "{spawned}");
+    let id = spawned["result"]["pty_id"].as_str().unwrap();
+    let target = json!({"target_node_id":c.node,"pty_id":id});
+    let mut attach = target.clone();
+    attach["last_byte_offset"] = json!(0);
+    assert_eq!(
+        call(&mut ws, "pty.attach", attach.clone()).await["result"]["running"],
+        true
+    );
+    let mut cursor = 0;
+    input(&mut ws, id, "echo READY").await;
+    output_until(&mut ws, id, &mut cursor, "READY").await;
+    let saved = cursor;
+    input(&mut ws, id, "node -e \"console.log(12345+67890)\"").await;
+    let original = output_until(&mut ws, id, &mut cursor, "80235").await;
+    ws.close(None).await.unwrap();
+    drop(ws);
+    let mut ws = a.connect().await;
+    attach["last_byte_offset"] = json!(saved);
+    let resumed = call(&mut ws, "pty.attach", attach).await;
+    assert!(resumed["result"]["current_byte_offset"].as_u64().unwrap() >= cursor);
+    let mut offset = saved;
+    let replay = output_until(&mut ws, id, &mut offset, "80235").await;
+    assert!(replay.starts_with(&original));
+    input(&mut ws, id, "echo ALIVE").await;
+    output_until(&mut ws, id, &mut offset, "ALIVE").await;
+    let mut control = a.connect().await;
+    let killed = call(&mut control, "pty.kill", target).await;
+    assert_eq!(killed["result"]["pty_id"], id, "{killed}");
+    loop {
+        if let Message::Text(msg) = receive(&mut ws).await {
+            let event: Value = serde_json::from_str(&msg).unwrap();
+            assert_eq!(event["method"], "event.pty_exited", "{event}");
+            assert_eq!(event["params"]["origin_node_id"], c.node);
+            assert_eq!(event["params"]["pty_id"], id);
+            assert_eq!(event["params"]["exit_code"], killed["result"]["exit_code"]);
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ssh_targets_and_bootstrap_validation() {
+    let server = node().await;
+    let mut ws = server.connect().await;
+    let target = json!({"target_id":"","source":{"kind":"manual"},"label":"dev","hostname":"example.invalid",
+        "username":"tester","port":22,"use_multiplexing":false,"reconnect_on_launch":false,"connection_state":{"status":"disconnected"}});
+    let saved = call(&mut ws, "hosts.ssh_target_upsert", json!({"target":target})).await;
+    let id = saved["result"]["target_id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    let db = rusqlite::Connection::open(server.dir.path().join("state.sqlite")).unwrap();
+    db.execute(
+        "UPDATE ssh_host_targets SET ssh_config_alias='lab' WHERE target_id=?1",
+        [id],
+    )
+    .unwrap();
+    let alias = json!({"ssh_alias":"lab"});
+    assert!(
+        call(&mut ws, "hosts.ssh_target_dismiss", alias.clone())
+            .await
+            .get("result")
+            .is_some()
+    );
+    assert_eq!(
+        call(&mut ws, "hosts.list", json!({})).await["result"]["ssh_targets"],
+        json!([])
+    );
+    assert_eq!(
+        call(
+            &mut ws,
+            "hosts.ssh_connect_bootstrap",
+            json!({"target_id":id})
+        )
+        .await["error"]["code"],
+        404
+    );
+    assert!(
+        call(&mut ws, "hosts.ssh_target_restore", alias)
+            .await
+            .get("result")
+            .is_some()
+    );
+    let hosts = call(&mut ws, "hosts.list", json!({})).await;
+    assert_eq!(hosts["result"]["ssh_targets"][0]["target_id"], id);
+}
+
+#[tokio::test]
+async fn verified_artifact_and_leased_incremental_workspace() {
+    use hitchd_mesh::artifacts::ArtifactStore;
+    use std::fs;
+    let (a, b) = (node().await, node().await);
+    let mut ws = a.connect().await;
+    pair(&mut ws, &b).await;
+    let data = vec![41; 300_000];
+    let meta = ArtifactStore::open(a.dir.path(), &a.hub.storage)
+        .unwrap()
+        .store_artifact(
+            NodeId(a.node.clone()),
+            None,
+            None,
+            "log.txt",
+            "text/plain",
+            &data,
+            123,
+        )
+        .unwrap();
+    let pushed = call(
+        &mut ws,
+        "mesh.push_artifact",
+        json!({"target_node_id":b.node,"artifact":meta}),
+    )
+    .await;
+    assert_eq!(pushed["result"], json!(meta), "{pushed}");
+    let listed = call(
+        &mut ws,
+        "mesh.list_artifacts",
+        json!({"target_node_id":b.node}),
+    )
+    .await;
+    assert_eq!(listed["result"], json!([meta]));
+    let received = ArtifactStore::open(b.dir.path(), &b.hub.storage)
+        .unwrap()
+        .read_artifact_bytes(&meta.artifact_id)
+        .unwrap();
+    assert_eq!(received.1, data);
+    for (server, id) in [(&a, "src"), (&b, "dst")] {
+        let root = server.dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let db = rusqlite::Connection::open(server.dir.path().join("state.sqlite")).unwrap();
+        db.execute("INSERT INTO projects(project_id,name,board_cfg_json,last_hlc_key) VALUES('p','project','{}','1')",[]).unwrap();
+        db.execute("INSERT INTO project_mounts(mount_id,project_id,node_id,role,local_path,strategy_kind,strategy_json,last_hlc_key)
+            VALUES(?1,'p',?2,'primary-dev',?3,'in_place_exclusive','{}','1')",rusqlite::params![id,server.node,root.to_str().unwrap()]).unwrap();
+    }
+    let db = rusqlite::Connection::open(b.dir.path().join("state.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO mount_exclusive_leases VALUES('dst','run',?1,2,9999999999999)",
+        [&a.node],
+    )
+    .unwrap();
+    let dest = b.dir.path().join("repo");
+    fs::create_dir(dest.join("target")).unwrap();
+    fs::write(dest.join("target/cache"), b"keep").unwrap();
+    fs::write(dest.join("old"), b"old").unwrap();
+    fs::write(a.dir.path().join("repo/file"), b"contents").unwrap();
+    let mut sync = json!({"source_mount_id":"src","target_mount_id":"dst","target_node_id":b.node,"lease_epoch":1,"hashes":{}});
+    assert_eq!(
+        call(&mut ws, "mesh.sync_workspace", sync.clone()).await["error"]["code"],
+        409
+    );
+    assert!(dest.join("old").exists());
+    sync["lease_epoch"] = json!(2);
+    let reply = call(&mut ws, "mesh.sync_workspace", sync.clone()).await;
+    assert_eq!(
+        reply["result"]["changed_paths"],
+        json!(["old", "file"]),
+        "{reply}"
+    );
+    assert_eq!(fs::read(dest.join("file")).unwrap(), b"contents");
+    assert!(!dest.join("old").exists());
+    let mtime = fs::metadata(dest.join("file")).unwrap().modified().unwrap();
+    assert_eq!(
+        call(&mut ws, "mesh.sync_workspace", sync).await["result"]["changed_paths"],
+        json!([])
+    );
+    assert_eq!(
+        fs::metadata(dest.join("file")).unwrap().modified().unwrap(),
+        mtime
+    );
+    assert_eq!(fs::read(dest.join("target/cache")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn dedicated_mesh_listener_isolated_from_loopback_controls() {
+    use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".ssh")).unwrap();
+    let mut child = ManagedChild::spawn(
+        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .cwd(dir.path())
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .args([
+                "daemon",
+                "--listen",
+                "127.0.0.1:0",
+                "--mesh-listen",
+                "127.0.0.1:0",
+                "--home",
+                "node",
+            ]),
+    )
+    .unwrap();
+    let mut stdout = BufReader::new(child.take_stdout().unwrap()).lines();
+    let line = timeout(Duration::from_secs(5), stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let addr = line.strip_prefix("hitchd listening on ").unwrap();
+    let mut client = connect_async(format!("ws://{addr}/ws")).await.unwrap().0;
+    let scan = call(&mut client, "hosts.ssh_scan_config", json!({})).await;
+    assert_eq!(scan["result"], json!([]));
+    let invite = call(
+        &mut client,
+        "hosts.advertise_link_create",
+        json!({"bind_addr":""}),
+    )
+    .await;
+    let endpoint = invite["result"]["payload"]["endpoint_url"]
+        .as_str()
+        .unwrap();
+    let mesh: SocketAddr = endpoint
+        .strip_prefix("ws://")
+        .unwrap()
+        .strip_suffix("/mesh")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(mesh.to_string(), addr);
+    for path in ["/ws", "/health", "/"] {
+        assert!(get(mesh, path).await.starts_with("HTTP/1.1 404"));
+    }
+    let peer = node().await;
+    let paired = call(
+        &mut peer.connect().await,
+        "hosts.server_pair_add",
+        json!({"alias":"separate","access_link":invite["result"]["access_link"]}),
+    )
+    .await;
+    assert_eq!(paired["result"]["online"], true, "{paired}");
+    child.terminate().await.unwrap();
+}

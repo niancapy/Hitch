@@ -15,6 +15,8 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
+mod remote;
+pub(super) use remote::{RemoteViews, incoming};
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     time::{Instant, timeout_at},
@@ -133,7 +135,13 @@ impl PtyGatewayService for PtySessionManager {
 
 pub(super) enum Command {
     Rpc(Option<JsonRpcId>, Box<RpcCall>),
-    Input(PtySessionId, Bytes, Instant, Option<JsonRpcId>),
+    Input(
+        PtySessionId,
+        Bytes,
+        Instant,
+        Option<JsonRpcId>,
+        Option<NodeId>,
+    ),
 }
 
 pub(super) async fn enqueue_input(
@@ -142,10 +150,11 @@ pub(super) async fn enqueue_input(
     id: PtySessionId,
     bytes: Bytes,
     request: Option<JsonRpcId>,
+    target: Option<NodeId>,
 ) -> Result<(), ()> {
     let deadline = Instant::now() + INPUT_TIMEOUT;
     match tx.try_reserve() {
-        Ok(slot) => slot.send(Command::Input(id, bytes, deadline, request)),
+        Ok(slot) => slot.send(Command::Input(id, bytes, deadline, request, target)),
         Err(mpsc::error::TrySendError::Full(_)) => {
             out.input_result(id, request, Err(pty_error(PtyError::InputBackpressure)))
                 .await?;
@@ -175,6 +184,7 @@ pub(super) struct Client {
     id: String,
     // Spawn can grant the viewport before the first attach.
     views: HashMap<PtySessionId, Option<Arc<View>>>,
+    remote: HashMap<PtySessionId, remote::ViewSlot>,
 }
 
 impl Client {
@@ -182,10 +192,13 @@ impl Client {
         Self {
             id: Uuid::new_v4().to_string(),
             views: HashMap::new(),
+            remote: HashMap::new(),
         }
     }
 
     pub(super) async fn close(&mut self, state: &GatewayState) {
+        futures::future::join_all(self.remote.drain().map(|(id, slot)| slot.detach(state, id)))
+            .await;
         if let Some(service) = &state.pty {
             for id in self.views.keys() {
                 if service.detach(id, &self.id).await.is_err() {
@@ -204,8 +217,13 @@ impl Client {
     ) -> Result<(), ()> {
         // Poll lag recovery here so a reattach cannot run concurrently with detach.
         let mut streams = FuturesUnordered::new();
+        let mut peers = FuturesUnordered::new();
         loop {
             let command = tokio::select! {
+                Some(result) = peers.next(), if !peers.is_empty() => {
+                    result?;
+                    continue;
+                },
                 Some(result) = streams.next(), if !streams.is_empty() => {
                     result?;
                     continue;
@@ -213,14 +231,38 @@ impl Client {
                 command = rx.recv() => command.ok_or(())?,
             };
             let (id, call) = match command {
-                Command::Input(id, bytes, deadline, request) => {
-                    let result = self.write_input(state, &id, &bytes, deadline).await;
+                Command::Input(id, bytes, deadline, request, target) => {
+                    let result = match self.remote.get(&id) {
+                        Some(slot) if target.as_ref().is_none_or(|node| node == &slot.node) => {
+                            slot.input(state, &id, &bytes, deadline, request.is_some())
+                                .await
+                        }
+                        _ if target.as_ref().is_some_and(|node| state.remote(node)) => {
+                            Err(error(404, "Unknown remote PTY view"))
+                        }
+                        _ => self.write_input(state, &id, &bytes, deadline).await,
+                    };
                     out.input_result(id, request, result.map(|()| bytes.len() as u64))
                         .await?;
                     continue;
                 }
                 Command::Rpc(id, call) => (id, *call),
             };
+            if id.is_none() && matches!(call, RpcCall::PtyAttach(_)) {
+                continue;
+            }
+            if let Some(node) = super::rpc::target(&call)
+                .unwrap()
+                .filter(|node| state.remote(node))
+            {
+                let result = self
+                    .route_pty(state, node.clone(), call, &mut peers, out)
+                    .await;
+                if let Some(id) = id {
+                    out.reply(id, result).await?;
+                }
+                continue;
+            }
             let Some(service) = &state.pty else {
                 if let Some(id) = id {
                     out.reply(id, Err(error(-32001, "Terminal service not mounted")))
@@ -237,13 +279,22 @@ impl Client {
                         let view = Arc::new(view);
                         let lifetime = Arc::downgrade(&view);
                         self.views.insert(params.pty_id.clone(), Some(view));
+                        let pty_id = params.pty_id.clone();
                         let output = forward(
                             service.as_ref(),
                             self.id.clone(),
                             params,
                             session,
-                            out,
-                            lifetime,
+                            move |offset, chunk: &[u8]| {
+                                let frame = output_frame(&pty_id, offset, chunk);
+                                let lifetime = lifetime.clone();
+                                async move {
+                                    out.bulk_tx
+                                        .send((frame, Some(lifetime)))
+                                        .await
+                                        .map_err(|_| ())
+                                }
+                            },
                         );
                         streams.push(async move {
                             tokio::select! {
@@ -278,18 +329,11 @@ impl Client {
         if !matches!(self.views.get(id), Some(Some(_))) {
             return Err(error(409, "PTY session is not attached"));
         }
-        // Queueing counts against the same deadline. Never start a stale write.
-        let timed_out = || error(408, "PTY input timed out");
-        if Instant::now() >= deadline {
-            return Err(timed_out());
-        }
-        timeout_at(deadline, service.write_input(id, &self.id, bytes))
-            .await
-            .map_err(|_| timed_out())?
+        write(service.as_ref(), &self.id, id, bytes, deadline).await
     }
 
     fn check_capacity(&self) -> RpcResult<()> {
-        if self.views.len() >= MAX_VIEWS {
+        if self.views.len() + self.remote.len() >= MAX_VIEWS {
             return Err(error(-32000, "Too many terminal subscriptions"));
         }
         Ok(())
@@ -302,7 +346,7 @@ impl Client {
         p: &PtyAttachParams,
     ) -> RpcResult<(Value, PtyAttachSession)> {
         state.local(&p.target_node_id)?;
-        if !(1..=MAX_ID).contains(&p.pty_id.0.len()) {
+        if !(1..=MAX_ID).contains(&p.pty_id.0.len()) || self.remote.contains_key(&p.pty_id) {
             return Err(invalid());
         }
         if !self.views.contains_key(&p.pty_id) {
@@ -310,15 +354,7 @@ impl Client {
         }
         let session = service.attach(p.clone(), &self.id).await?;
         self.views.insert(p.pty_id.clone(), None);
-        let reply = encode(PtyAttachResult {
-            pty_id: p.pty_id.clone(),
-            snapshot_base64: String::new(),
-            current_byte_offset: session.current_byte_offset,
-            cols: session.cols,
-            rows: session.rows,
-            running: session.running,
-            exit_code: session.exit_code,
-        })?;
+        let reply = attach_reply(p, &session)?;
         Ok((reply, session))
     }
 
@@ -364,15 +400,55 @@ impl Client {
     }
 }
 
-async fn forward(
+async fn write(
+    service: &dyn PtyGatewayService,
+    client: &str,
+    id: &PtySessionId,
+    bytes: &[u8],
+    deadline: Instant,
+) -> RpcResult<()> {
+    if bytes.len() > MAX_PAYLOAD {
+        return Err(error(429, "PTY input exceeds 256 KiB"));
+    }
+    let timed_out = || error(408, "PTY input timed out");
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    timeout_at(deadline, service.write_input(id, client, bytes))
+        .await
+        .map_err(|_| timed_out())?
+}
+
+fn attach_reply(p: &PtyAttachParams, session: &PtyAttachSession) -> RpcResult<Value> {
+    encode(PtyAttachResult {
+        pty_id: p.pty_id.clone(),
+        snapshot_base64: String::new(),
+        current_byte_offset: session.current_byte_offset,
+        cols: session.cols,
+        rows: session.rows,
+        running: session.running,
+        exit_code: session.exit_code,
+    })
+}
+
+fn output_frame(pty_id: &PtySessionId, offset: u64, chunk: &[u8]) -> Message {
+    let id = pty_id.0.as_bytes();
+    let mut frame = Vec::with_capacity(11 + id.len() + chunk.len());
+    frame.push(PTY_BINARY_FRAME_TAG);
+    frame.extend_from_slice(&(id.len() as u16).to_be_bytes());
+    frame.extend_from_slice(id);
+    frame.extend_from_slice(&offset.to_be_bytes());
+    frame.extend_from_slice(chunk);
+    Message::binary(frame)
+}
+
+async fn forward<F: Future<Output = Result<(), ()>>>(
     service: &dyn PtyGatewayService,
     client_id: String,
     mut params: PtyAttachParams,
     mut session: PtyAttachSession,
-    out: &Out,
-    lifetime: Weak<View>,
+    mut send: impl FnMut(u64, &[u8]) -> F,
 ) -> Result<(), ()> {
-    let id = params.pty_id.0.as_bytes();
     loop {
         let (end, data) = if !session.snapshot.is_empty() {
             (
@@ -400,16 +476,7 @@ async fn forward(
         let mut offset = end.checked_sub(data.len() as u64).ok_or(())?;
         for chunk in data.chunks(MAX_PAYLOAD) {
             offset += chunk.len() as u64;
-            let mut frame = Vec::with_capacity(11 + id.len() + chunk.len());
-            frame.push(PTY_BINARY_FRAME_TAG);
-            frame.extend_from_slice(&(id.len() as u16).to_be_bytes());
-            frame.extend_from_slice(id);
-            frame.extend_from_slice(&offset.to_be_bytes());
-            frame.extend_from_slice(chunk);
-            out.bulk_tx
-                .send((Message::binary(frame), Some(lifetime.clone())))
-                .await
-                .map_err(|_| ())?;
+            send(offset, chunk).await?;
         }
         session.current_byte_offset = end;
     }

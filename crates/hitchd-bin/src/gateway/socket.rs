@@ -38,7 +38,7 @@ fn outbound_limit_includes_json_encoding() {
     assert!(encode_frame(&(text + "x")).is_err());
 }
 
-fn notification(event: RpcEvent) -> Result<Message, ()> {
+pub(super) fn notification(event: RpcEvent) -> Result<Message, ()> {
     let mut notification = JsonRpcNotification {
         jsonrpc: JsonRpcVersion::V2,
         event,
@@ -66,7 +66,7 @@ fn notification(event: RpcEvent) -> Result<Message, ()> {
 #[derive(Clone)]
 pub(super) struct Out {
     // None flushes the automatic pong queued by the WebSocket implementation.
-    high_priority_tx: mpsc::Sender<Option<Message>>,
+    pub(super) high_priority_tx: mpsc::Sender<Option<Message>>,
     pub(super) bulk_tx: mpsc::Sender<(Message, Option<Weak<pty::View>>)>,
 }
 
@@ -90,18 +90,7 @@ impl Out {
     }
 
     pub(super) async fn reply(&self, id: JsonRpcId, result: RpcResult<Value>) -> Result<(), ()> {
-        let response = match result {
-            Ok(result) => JsonRpcResponse::Success(JsonRpcSuccess {
-                jsonrpc: JsonRpcVersion::V2,
-                id,
-                result,
-            }),
-            Err(error) => JsonRpcResponse::Failure(JsonRpcFailure {
-                jsonrpc: JsonRpcVersion::V2,
-                id,
-                error,
-            }),
-        };
+        let response = rpc::response(id, result);
         let text = encode_frame(&response)?;
         if text.len() > BULK_THRESHOLD && matches!(response, JsonRpcResponse::Success(_)) {
             self.bulk_tx
@@ -126,6 +115,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
         bulk_tx,
     };
     let mut updates = state.inbox.updates.subscribe();
+    let mut progress = state.mesh.progress.subscribe();
     let mut jobs = JoinSet::new();
     let mut client = pty::Client::new();
     let (pty_tx, pty_rx) = mpsc::channel(32);
@@ -178,6 +168,11 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     Err(e) if e.is_cancelled() => continue,
                     _ => return Err(()),
                 },
+                Ok(event) = progress.recv() => {
+                    let message = notification(RpcEvent::SshBootstrapProgress(event))?;
+                    out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                    continue;
+                }
                 Ok(()) = updates.changed() => {
                     let msg = notification(RpcEvent::InboxUpdated(InboxUpdatedNotification {
                         pending: updates.borrow_and_update().clone(),
@@ -196,7 +191,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 Some(Ok(Message::Text(text))) => text,
                 Some(Ok(Message::Binary(bytes))) => {
                     if let Some((id, payload)) = pty::input(bytes) {
-                        pty::enqueue_input(&pty_tx, &out, id, payload, None).await?;
+                        pty::enqueue_input(&pty_tx, &out, id, payload, None, None).await?;
                     }
                     continue;
                 }
@@ -260,7 +255,15 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 }
             } else if let Ok(rpc::Call::Standard(RpcCall::PtyWriteInput(p))) = call {
                 if !notification {
-                    pty::enqueue_input(&pty_tx, &out, p.pty_id, p.data.into(), Some(id)).await?;
+                    pty::enqueue_input(
+                        &pty_tx,
+                        &out,
+                        p.pty_id,
+                        p.data.into(),
+                        Some(id),
+                        p.target_node_id,
+                    )
+                    .await?;
                 }
             } else if let Ok(rpc::Call::Standard(
                 call @ (RpcCall::PtySpawn(_)
@@ -282,6 +285,9 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 jobs.spawn(async move {
                     let result = match call {
                         Ok(rpc::Call::Standard(call)) => state.dispatch(call).await,
+                        Ok(rpc::Call::Remote(target, call)) => {
+                            state.route(&target, id.clone(), call).await
+                        }
                         Ok(rpc::Call::Create(params, path)) => {
                             state.create(params, path).and_then(rpc::encode)
                         }
