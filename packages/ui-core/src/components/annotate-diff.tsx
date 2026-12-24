@@ -31,6 +31,34 @@ function filePath(file: DiffFile) {
   return file.new_path ?? file.old_path!;
 }
 
+function LineContent({ line }: { line: DiffLine }) {
+  return <>
+    <span>{line.old_line}</span><span>{line.new_line}</span>
+    <b>{line.kind === "addition" ? "+" : line.kind === "deletion" ? "−" : " "}</b>
+    <code>{line.content}</code>
+  </>;
+}
+
+export function ComparisonDiff({ files, onRefresh }: Pick<Props, "files" | "onRefresh">) {
+  return <div className="diff-source">
+    <div className="row">
+      <strong className="grow">文件 · {files.length}</strong>
+      <Button onClick={onRefresh} aria-label="刷新变更"><RefreshCw /></Button>
+    </div>
+    {!files.length && <p className="meta">暂无工作区变更</p>}
+    {files.map(file => <details key={filePath(file)} open>
+      <summary>{file.old_path && file.new_path && file.old_path !== file.new_path && file.old_path + " → "}{filePath(file)}</summary>
+      {file.binary ? <p className="meta">二进制文件</p> : !file.hunks.length && <p className="meta">没有文本变更</p>}
+      {file.hunks.map(hunk => <div key={hunk.header}>
+        <div className="diff-header">{hunk.header}</div>
+        {hunk.lines.map(line => <div key={line.old_line + "/" + line.new_line} className={"diff-line " + line.kind}>
+          <LineContent line={line} />
+        </div>)}
+      </div>)}
+    </details>)}
+  </div>;
+}
+
 function FileTree({ files, selected, busy, onSelect }: {
   files: DiffFile[];
   selected?: DiffFile;
@@ -202,9 +230,7 @@ export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onS
                     if (event.shiftKey && anchor.current) select(anchor.current, line, true);
                     else select(line, line);
                   }}>
-                  <span>{line.old_line}</span><span>{line.new_line}</span>
-                  <b>{line.kind === "addition" ? "+" : line.kind === "deletion" ? "−" : " "}</b>
-                  <code>{line.content}</code>
+                  <LineContent line={line} />
                 </button>
                 {note && numberOn(line, note.side) === note.end_line && input}
               </Fragment>;

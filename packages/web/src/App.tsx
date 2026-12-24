@@ -1,13 +1,14 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
-  FileDiff, Inbox as InboxIcon, MessageSquare, MessagesSquare, Moon, Plus, Server, Settings2, Sun, X,
+  ArrowRightLeft, Columns2, FileDiff, Inbox as InboxIcon, MessageSquare, MessagesSquare, Moon, Plus, Server, Settings2, Sun, X,
 } from "lucide-react";
 import type {
   ClientOptions, DiffFile, HitchRpcClient, PermissionRequest, PtySessionKind, PtySessionSummary,
-  NodeSettingsSnapshot, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams,
+  NodeSettingsSnapshot, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
   adapterKey, AnnotateDiffView, Badge, Button, Composer, eventText, Inbox, type Message, type ReviewDraft,
+  ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
@@ -39,21 +40,23 @@ function BackgroundChat({ client, id, events, onError, onSelect }: {
 
 const navigation = [
   ["studio", "对话", MessagesSquare], ["inbox", "审批", InboxIcon],
-  ["diff", "变更", FileDiff], ["hosts", "网格主机", Server], ["settings", "设备设置", Settings2],
+  ["diff", "变更", FileDiff], ["arena", "竞技场", Columns2], ["hosts", "网格主机", Server], ["settings", "设备设置", Settings2],
 ] as const;
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
 
 type ReviewProps = ThreadTurnParams & {
   client: HitchRpcClient;
+  live: boolean;
+} & ({ comparison: true } | {
+  comparison?: false;
   draft: ReviewDraft;
   busy: boolean;
-  live: boolean;
   readOnly: boolean;
   initialPath?: string;
   submitLabel?: string;
   onDraft: (draft: ReviewDraft) => void;
   onSubmitReviewBatch: (batch: ReviewBatchSubmission) => void;
-};
+});
 
 function WorkspaceReview({ client, thread_id, turn_id, target_node_id, live, ...props }: ReviewProps) {
   const [files, setFiles] = useState<DiffFile[]>();
@@ -79,6 +82,7 @@ function WorkspaceReview({ client, thread_id, turn_id, target_node_id, live, ...
   const reload = () => setRefresh(value => value + 1);
   if (error) return <div role="alert">{error}<Button onClick={reload}>刷新变更</Button></div>;
   if (!files) return <div className="page" role="status">正在读取变更…</div>;
+  if (props.comparison) return <ComparisonDiff files={files} onRefresh={reload} />;
   // workspace.diff compares with HEAD and exposes no checkpoint OID.
   return <AnnotateDiffView {...props} files={files} onRefresh={reload} target={{ thread_id, turn_id, git_tree_oid: "HEAD" }} />;
 }
@@ -98,6 +102,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [openIds, setOpenIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<Layout>("single");
   const [launcher, setLauncher] = useState<NodeSettingsSnapshot>();
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  const [handoffs, setHandoffs] = useState<Record<string, ThreadHandoffResult>>({});
+  const [pendingHandoff, setPendingHandoff] = useState<ThreadHandoffResult>();
   const [shellMenu, setShellMenu] = useState(false);
   const [savedProvider, setSavedProvider] = useState("");
   const [drawer, setDrawer] = useState("");
@@ -112,6 +119,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [sent, setSent] = useState("");
   const review = reviews[id] ?? { annotations: [], summary: "" };
   const thread = threads.find(t => t.thread_id === id);
+  const handoff = handoffs[id];
+  const quota = gateway.quotaByNode.get(settingsId);
   const terminal = terminals.find(t => terminalKey(t) === id);
   const terminalIssue = terminal?.session_kind.kind === "agent_tui_worker" &&
     (!terminal.running ? "终端已退出" : state !== "connected" ? "连接已断开" : "");
@@ -172,16 +181,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }, [id, terminal, terminals, local, remoteId]);
 
   async function selectThread(next: ThreadSummary, keepMessage = false) {
-    if (next.origin_node_id !== snapshot?.node_id) await gateway.loadNode(next.origin_node_id);
     const subscription = client.threadSubscribe({ thread_id: next.thread_id, after_seq: 0 });
     try {
       await subscription;
+      if (next.origin_node_id !== snapshot?.node_id) await gateway.loadNode(next.origin_node_id);
     } catch (error) {
       await subscription.unsubscribe();
       throw error;
     }
     if (keepMessage) setMessages(current => ({ ...current, [id]: "", [next.thread_id]: message }));
     activate(next.thread_id, subscription.unsubscribe);
+  }
+
+  async function openHandoff(result: ThreadHandoffResult) {
+    const rows = await client.threadList();
+    const next = rows.find(t => t.thread_id === result.to_thread_id);
+    if (!next) throw new Error("接力会话已创建，正在等待目标线程可用");
+    await selectThread(next);
+    gateway.setThreads(current => [next, ...current.filter(t => t.thread_id !== next.thread_id)]);
+    setPendingHandoff(undefined);
+    setHandoffOpen(false);
   }
 
   function select(key: string) {
@@ -514,6 +533,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   const chatPane = <>
+      {handoff && <HandoffSummary result={handoff} deviceName={deviceName} />}
       {thread ? <div className="history" ref={scroll} onScroll={e => {
         const view = e.currentTarget;
         pinned.current = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
@@ -538,10 +558,33 @@ export function App({ socketFactory, onBackgroundPermission }: {
     topbar={<>
       <h2 className="grow truncate">{page === "studio" && terminal ? terminal.title
         : page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1]}</h2>
-      <Button disabled={busy || !prefs || !snapshot} onClick={() => setLauncher(snapshot)}><Plus />新建 Worker</Button>
-      <Button disabled={busy || !nodeId || !prefs} onClick={() => online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()} title="Ctrl + `">&gt;_ 打开终端</Button>
+      {page === "studio" && thread && <Button aria-label="换引擎接力" title="换引擎接力" disabled={busy || !snapshot}
+        onClick={() => { setError(""); setHandoffOpen(true); }}><ArrowRightLeft /><span>接力</span></Button>}
+      <Button aria-label="新建 Worker" title="新建 Worker" disabled={busy || !prefs || !snapshot}
+        onClick={() => setLauncher(snapshot)}><Plus /><span>新建 Worker</span></Button>
+      <Button aria-label=">_ 打开终端" disabled={busy || !nodeId || !prefs}
+        onClick={() => online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()} title="Ctrl + `">&gt;_<span>打开终端</span></Button>
       <span className={"connection " + state}>{status[state]}</span>
     </>}>
+    {handoffOpen && snapshot && thread && <HandoffDialog nodes={online} current={snapshot} profiles={gateway.profiles}
+      busy={busy} error={gateway.error}
+      onClose={() => { setHandoffOpen(false); setPendingHandoff(undefined); setError(""); }}
+      onLoadNode={async target_node_id => {
+        let next: NodeSettingsSnapshot | undefined;
+        await run(async () => {
+          const node = await client.nodeSettingsGet({ target_node_id });
+          if (node.node_id !== target_node_id) throw new Error("设备快照与请求目标不匹配");
+          next = node;
+        });
+        return next;
+      }}
+      onResume={pendingHandoff && (() => run(() => openHandoff(pendingHandoff)))}
+      onSubmit={params => run(async () => {
+        const result = await client.threadHandoff({ thread_id: id, ...params });
+        setPendingHandoff(result);
+        setHandoffs(current => ({ ...current, [result.to_thread_id]: result }));
+        await openHandoff(result);
+      })} />}
     <Dialog title="打开终端" open={shellMenu} onOpenChange={setShellMenu}>
       {online.map(node => <Button key={node.id} disabled={busy} onClick={() => openShell(node.id)}>
         &gt;_ <span className="truncate">{node.name}</span>
@@ -558,7 +601,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
         })} onLaunch={launch} />}
       {launcher && error}
     </Dialog>
-    {!launcher && !shellMenu && !reviewingInInspector && error}
+    {!launcher && !shellMenu && !handoffOpen && !reviewingInInspector && error}
+    {page === "arena" && <ArenaPanel nodes={online} profiles={gateway.profiles} arenas={gateway.arenas} busy={busy}
+      onCreate={gateway.createArena} onAdopt={gateway.adopt} onDiscard={gateway.discard} results={gateway.arenaResults}
+      renderDiff={candidate =>
+        // Arena has no turn ID. The gateway resolves the workspace by thread ID alone.
+        <WorkspaceReview comparison client={client} thread_id={candidate.thread_id} turn_id={candidate.thread_id}
+          target_node_id={candidate.node_id} live={candidate.status === "running"} />} />}
     {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
       drafts={drafts} onDraft={(key, value) => setDrafts({ ...drafts, [key]: value })}
@@ -578,6 +627,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       : <Button disabled={busy} onClick={() => run(gateway.refreshHosts)}>刷新主机列表</Button>)}
     {page === "settings" && local && <div className="page">
       <NodeSwitcherBar nodes={nodes} local={local.node_id} selected={settingsId} onChange={manage} busy={busy} />
+      {quota && <QuotaPanel quota={quota} busy={busy} onClear={adapter => run(() => gateway.readQuota(settingsId, adapter))} />}
+      <WorkerProfilesPanel nodes={nodes} profiles={gateway.profiles} busy={busy}
+        onSave={gateway.saveProfile} onDelete={gateway.deleteProfile} />
       {settings && providers && prefs ? <Settings key={settings.node_id} snapshot={settings} providers={providers}
         prefs={prefs} onSavePrefs={prefs => run(async () => { gateway.setPrefs(await client.prefsUiSurfacePut({ prefs })); })}
         busy={busy} onRefresh={() => manage(settingsId)}
@@ -585,6 +637,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           const updated = await client.nodeSettingsPatch(params);
           gateway.updateSettings(updated);
           gateway.setProviders(await client.builtinPiProvidersGet({ target_node_id: settingsId }));
+          if (params.patch.daily_api_cap_usd !== undefined) await gateway.readQuota(settingsId);
         }, true)}
         onProbe={() => run(async () => {
           const agent_probes = await client.nodeAgentsProbe({ target_node_id: settingsId });

@@ -51,6 +51,9 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
       terminal_font_family: "monospace", terminal_font_size: 13, terminal_line_height: 1.25, terminal_copy_on_select: false,
     },
     "pty.list": [],
+    "profile.list": [],
+    "arena.list": [],
+    "quota.status_get": ({ target_node_id }: { target_node_id: string }) => quota(target_node_id),
     "hosts.list": { local_node_id: "local", local_display_name: "Local", servers: [], ssh_targets: [] },
     "pty.detach": null,
     "node.settings_get": settings,
@@ -103,6 +106,11 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
 
 async function click(label: string) {
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: label })); });
+}
+
+function quota(node_id: string, spent = 0) {
+  return { node_id, cooldowns: [], budget: { node_id, utc_date: "2026-12-24",
+    today_spent_usd: spent, daily_cap_usd: 10, budget_reached: spent >= 10, entries: [] } };
 }
 
 const changes: DiffFile[] = ["a.ts", "b.ts"].map(path => ({
@@ -990,4 +998,183 @@ it("routes remote Shell tabs, reload, detach, shell menu and enabled Worker choi
   await click("启动 Worker");
   expect(calls.at(-1)).toMatchObject({ method: "pty.spawn", params: { target_node_id: "remote",
     session_kind: { kind: "agent_tui_worker", adapter: { slot: "codex" } } } });
+});
+
+const reviewer = {
+  profile_id: "review", name: "Reviewer", description: "", primary_adapter: { slot: "codex" },
+  default_node_id: null, default_model: null, default_effort: null, system_prompt_prefix: null,
+  fallback_chain: [], max_turn_budget_usd: null, updated_at_ms: 1,
+};
+
+it("creates, edits and confirms deletion of global profiles, keeping failed input", async () => {
+  const { calls, replies } = await mount(false, undefined, [], { "profile.list": [reviewer] });
+  await click("设备设置");
+  expect(screen.getByText("Reviewer")).toBeTruthy();
+  await click("新建工种");
+  typeIn("工种名称", "Builder");
+  typeIn("单轮预算上限（USD）", "3.5");
+  replies["profile.upsert"] = new Error("save refused");
+  await click("保存工种");
+  expect(screen.getByRole("alert").textContent).toContain("save refused");
+  expect(screen.getByDisplayValue("Builder")).toBeTruthy();
+  replies["profile.upsert"] = (params: unknown) => params;
+  await click("保存工种");
+  const created = calls.at(-1)!.params;
+  expect(created).toMatchObject({ name: "Builder", max_turn_budget_usd: 3.5, profile_id: expect.any(String) });
+  const card = () => within(screen.getByText("Builder").closest("section")!);
+  fireEvent.click(card().getByText("编辑"));
+  typeIn("描述", "build it");
+  await click("保存工种");
+  expect(calls.at(-1)!.params).toMatchObject({ ...(created as object), description: "build it", updated_at_ms: expect.any(Number) });
+  fireEvent.click(card().getByText("删除"));
+  expect(calls.at(-1)!.method).toBe("profile.upsert");
+  replies["profile.delete"] = { deleted: false };
+  await click("确认删除");
+  expect(screen.getByText(/工种删除失败/)).toBeTruthy();
+  replies["profile.delete"] = { deleted: true };
+  await click("确认删除");
+  expect(calls.at(-1)).toEqual({ method: "profile.delete", params: { profile_id: (created as typeof reviewer).profile_id } });
+  expect(screen.queryByText("Builder")).toBeNull();
+});
+
+it("isolates quota pushes by device and ignores late reads after a cooldown is cleared", async () => {
+  const { calls, replies, push } = await mount(false, undefined, [], remoteReplies);
+  await click("设备设置");
+  let finish!: (value: unknown) => void;
+  replies["quota.status_get"] = new Promise(resolve => { finish = resolve; });
+  const bar = within(screen.getByRole("navigation", { name: "设置设备" }));
+  await act(async () => { fireEvent.click(bar.getByRole("button", { name: /DevBox/ })); });
+  expect(calls).toContainEqual({ method: "quota.status_get", params: { target_node_id: "remote" } });
+  push("event.quota_updated", { ...quota("remote", 12), cooldowns: [
+    { node_id: "remote", adapter: codex.adapter, reset_at_ms: 1234, reason: "remote limit" },
+  ] });
+  push("event.quota_updated", quota("local", 4));
+  expect(screen.getByText("$12 / $10")).toBeTruthy();
+  expect(screen.queryByText("$4 / $10")).toBeNull();
+  replies["quota.cooldown_clear"] = quota("remote", 13);
+  await click("解除冷却");
+  expect(calls.at(-1)).toEqual({ method: "quota.cooldown_clear", params: { target_node_id: "remote", adapter: codex.adapter } });
+  await act(async () => finish(quota("remote", 1)));
+  expect(screen.getByText("$13 / $10")).toBeTruthy();
+  expect(screen.queryByText("解除冷却")).toBeNull();
+});
+
+const handoff = {
+  from_thread_id: "t", to_thread_id: "new", to_node_id: "remote", to_adapter: codex.adapter,
+  handoff_context: { from_thread_id: "t", from_node_id: "local", from_adapter: codex.adapter, goal_summary: "Ship feature",
+    completed_steps: ["Audit"], touched_files: ["src/feature.ts"], diff_excerpt: null, next_instruction: "Test" },
+};
+
+it("retains a rejected handoff and subscribes to the new device thread with structured context", async () => {
+  const { calls, replies, push } = await mount(false, undefined, ["t"], { ...remoteReplies, "thread.subscribe": [] });
+  await click("codex · t");
+  await click("换引擎接力");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.queryByRole("option", { name: "Claude" })).toBeNull();
+  await act(async () => { fireEvent.change(dialog.getByLabelText("目标设备"), { target: { value: "remote" } }); });
+  expect(dialog.getByRole("option", { name: "Remote Codex" })).toBeTruthy();
+  fireEvent.change(dialog.getByLabelText("模型"), { target: { value: "fast" } });
+  typeIn("交接补充指令", "keep tests");
+  replies["thread.handoff"] = new Error("engine busy");
+  await click("开始接力");
+  expect(dialog.getByRole("alert").textContent).toBe("engine busy");
+  expect(dialog.getByDisplayValue("keep tests")).toBeTruthy();
+  expect(calls.at(-1)).toEqual({ method: "thread.handoff", params: { thread_id: "t", target_node_id: "remote",
+    target_adapter: codex.adapter, model: "fast", extra_instruction: "keep tests" } });
+  replies["thread.handoff"] = handoff;
+  await click("开始接力");
+  expect(dialog.getByText(/正在等待目标线程/)).toBeTruthy();
+  replies["thread.list"] = [{ thread_id: "new", origin_node_id: "remote", adapter: codex.adapter }];
+  replies["thread.subscribe"] = new Error("cannot subscribe");
+  await click("打开已创建的接力会话");
+  expect(dialog.getByRole("alert").textContent).toBe("cannot subscribe");
+  expect(dialog.getByDisplayValue("keep tests")).toBeTruthy();
+  replies["thread.subscribe"] = [];
+  await click("打开已创建的接力会话");
+  expect(calls.filter(c => c.method === "thread.handoff")).toHaveLength(2);
+  expect(calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "new", after_seq: 0 } });
+  expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "t" } });
+  expect(screen.getByText(/Local.*→.*DevBox/)).toBeTruthy();
+  expect(screen.getByText(/Ship feature/)).toBeTruthy();
+  expect(screen.getByText(/Audit/)).toBeTruthy();
+  expect(screen.getByText(/src\/feature.ts/)).toBeTruthy();
+  push("event.thread_event", { event: { thread_id: "new", turn_id: "turn", seq: 1, item_id: null,
+    event_kind: "assistant_delta", payload: { text: "resuming" }, created_at_ms: 1 } });
+  expect(screen.getByText("resuming")).toBeTruthy();
+});
+
+const race = {
+  arena_id: "a", title: "Race", source_repo_path: "/repo", base_ref: "HEAD", prompt: "Fix it",
+  adopted_candidate_id: null, created_at_ms: 1, updated_at_ms: 1,
+  candidates: ["One", "Two", "Three"].map(label => ({
+    candidate_id: label, label, status: "completed", adapter: codex.adapter, thread_id: "thread-" + label,
+    node_id: label === "Two" ? "remote" : "local", worktree_path: "/tree/" + label, profile_id: null,
+    model: null, effort: null, summary: null, error: null,
+  })),
+};
+
+it("creates a race, switches comparison threads and adopts a completed candidate", async () => {
+  const { calls, push, replies } = await mount(false, undefined, [], { ...remoteReplies,
+    "profile.list": [reviewer, { ...reviewer, profile_id: "build", name: "Builder" }],
+    "arena.create": race,
+    "workspace.diff": ({ thread_id }: { thread_id: string }) => [{ ...changes[0], new_path: thread_id, old_path: null }],
+  });
+  await click("竞技场");
+  await click("新建竞技场");
+  typeIn("标题", "Race");
+  typeIn("源仓库路径", "/repo");
+  typeIn("任务提示词", "Fix it");
+  for (const input of screen.getAllByRole("checkbox")) fireEvent.click(input);
+  await click("发起比选");
+  expect(calls).toContainEqual({ method: "arena.create", params: { title: "Race", source_repo_path: "/repo",
+    prompt: "Fix it", base_ref: "HEAD", candidates: [{ profile_id: "review" }, { profile_id: "build" }] } });
+  expect(calls).toContainEqual({ method: "workspace.diff", params: { thread_id: "thread-Two", turn_id: "thread-Two",
+    target_node_id: "remote" } });
+  expect(within(screen.getByLabelText("One Diff")).getByText("thread-One")).toBeTruthy();
+  expect(within(screen.getByLabelText("Two Diff")).getByText("added")).toBeTruthy();
+  await act(async () => typeIn("左侧候选", "Three"));
+  expect(screen.getByText("thread-Three")).toBeTruthy();
+  expect(screen.queryByText("thread-One")).toBeNull();
+  push("event.arena_updated", { ...race, updated_at_ms: 5, candidates: race.candidates.map(c =>
+    c.label === "Two" ? { ...c, status: "failed", error: "compile failed" } : c) });
+  push("event.arena_updated", race);
+  expect(screen.getByText("compile failed")).toBeTruthy();
+  expect(screen.queryByLabelText("采纳此方案 Two")).toBeNull();
+  replies["arena.adopt"] = { adopted_candidate_id: "Three", applied_files: ["a", "b"], cleaned_worktrees: ["/tree/One"],
+    arena: { ...race, updated_at_ms: 6, adopted_candidate_id: "Three", candidates: race.candidates.map(c =>
+      ({ ...c, status: c.label === "Three" ? "adopted" : "discarded" })) } };
+  await click("采纳此方案 Three");
+  expect(calls.at(-1)).toEqual({ method: "arena.adopt", params: { arena_id: "a", candidate_id: "Three" } });
+  expect(screen.getByText(/已应用 2 个文件/)).toBeTruthy();
+  expect(screen.getByText("/tree/One")).toBeTruthy();
+  expect(screen.getAllByText("Discarded")).toHaveLength(2);
+  expect(screen.queryByText("放弃并清理 Worktree")).toBeNull();
+});
+
+it("refreshes profiles, quota and arenas on reconnect and scopes discard receipts to one arena", async () => {
+  const { calls, socket, replies, push } = await mount(false, undefined, []);
+  replies["arena.list"] = [race];
+  replies["workspace.diff"] = [];
+  replies["quota.status_get"] = quota("local", 7);
+  replies["profile.list"] = [reviewer];
+  vi.useFakeTimers();
+  try {
+    act(() => socket.onclose!());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  } finally { vi.useRealTimers(); }
+  await click("设备设置");
+  expect(screen.getByText("Reviewer")).toBeTruthy();
+  expect(screen.getByText("$7 / $10")).toBeTruthy();
+  await click("竞技场");
+  replies["arena.discard"] = { discarded: true, cleaned_worktrees: ["/tree/Two", "/tree/Three"] };
+  await click("放弃并清理 Worktree");
+  expect(calls.at(-1)).toEqual({ method: "arena.discard", params: { arena_id: "a" } });
+  expect(screen.getByText("/tree/Two")).toBeTruthy();
+  expect(screen.getByText("/tree/Three")).toBeTruthy();
+  expect(screen.queryByText("采纳此方案")).toBeNull();
+  push("event.arena_updated", { ...race, arena_id: "b", title: "Another" });
+  expect(screen.getByText("/tree/Three")).toBeTruthy();
+  await act(async () => typeIn("竞技场列表", "b"));
+  expect(screen.queryByText("/tree/Three")).toBeNull();
+  expect(screen.getByText("放弃并清理 Worktree")).toBeTruthy();
 });

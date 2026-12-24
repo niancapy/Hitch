@@ -1,0 +1,38 @@
+import type { AdapterKind, NodeQuotaSummary } from "@hitch/protocol";
+import { adapterKey } from "../Composer";
+import { Badge, Button, Card } from "../primitives";
+
+export function QuotaPanel({ quota, busy, onClear }: {
+  quota: NodeQuotaSummary; busy: boolean; onClear: (adapter: AdapterKind) => void;
+}) {
+  const { budget, cooldowns } = quota;
+  const { today_spent_usd: spent, daily_cap_usd: cap } = budget;
+  return <div className="quota">
+    <Card>
+      <div className="row flex-wrap">
+        <h2 className="grow">每日 API 花费</h2>
+        {budget.budget_reached && <span className="warning"><Badge>已达预算上限</Badge></span>}
+        <strong>${spent} / {cap > 0 ? "$" + cap : "未设硬顶"}</strong>
+      </div>
+      {cap > 0 && <progress aria-label="每日 API 花费" max={cap} value={Math.min(cap, spent)} />}
+      {!!budget.entries.length && <details key={String(budget.budget_reached)} open={budget.budget_reached}>
+        <summary>{budget.utc_date} UTC · 用量明细</summary>
+        {budget.entries.map(entry => <div className="row flex-wrap usage" key={JSON.stringify([entry.adapter_slot, entry.provider_name])}>
+          <span className="grow">{entry.adapter_slot} · {entry.provider_name}</span>
+          <span className="meta">输入 {entry.input_tokens} · 输出 {entry.output_tokens} Tokens</span>
+          <strong>${entry.est_cost_usd}</strong>
+        </div>)}
+      </details>}
+      <div className="row"><strong className="grow">引擎冷却</strong>
+        {!cooldowns.length && <span className="meta">无活跃冷却</span>}
+      </div>
+      {cooldowns.map(({ adapter, reason, reset_at_ms }) => <div key={adapterKey(adapter)} className="row flex-wrap usage">
+        <div className="grow">
+          <span className="warning"><Badge>{adapterKey(adapter)}</Badge></span> {reason}
+          <p className="meta">预计恢复 · {new Date(reset_at_ms).toLocaleString()}</p>
+        </div>
+        <Button disabled={busy} onClick={() => onClear(adapter)}>解除冷却</Button>
+      </div>)}
+    </Card>
+  </div>;
+}
