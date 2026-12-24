@@ -8,7 +8,8 @@ struct Terminal {
     id: Mutex<String>,
     input_gate: tokio::sync::Mutex<()>,
     bytes: Mutex<Vec<u8>>,
-    output: broadcast::Sender<(u64, Vec<u8>)>,
+    output: Mutex<Option<broadcast::Sender<(u64, Vec<u8>)>>>,
+    spawn_gate: tokio::sync::Mutex<()>,
     exits: broadcast::Sender<PtyExitedNotification>,
     clients: Mutex<Vec<String>>,
     cursors: Mutex<Vec<u64>>,
@@ -18,12 +19,17 @@ struct Terminal {
 impl Terminal {
     async fn start(capacity: usize) -> (Server, Arc<Self>, Client) {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+        let home = HitchHomePaths::new(dir.path());
+        let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+        config.agents.codex.enabled = true;
+        config.save_atomic(&home).unwrap();
+        let mut state = GatewayState::open(home).unwrap();
         let terminal = Arc::new(Self {
             id: Mutex::new(ID.into()),
             input_gate: tokio::sync::Mutex::default(),
             bytes: Mutex::default(),
-            output: broadcast::channel(capacity).0,
+            output: Mutex::new(Some(broadcast::channel(capacity).0)),
+            spawn_gate: Default::default(),
             exits: broadcast::channel(8).0,
             clients: Mutex::default(),
             cursors: Mutex::default(),
@@ -35,13 +41,22 @@ impl Terminal {
         (server, terminal, ws)
     }
 
+    fn receivers(&self) -> usize {
+        self.output
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .receiver_count()
+    }
+
     fn emit(&self, data: &[u8]) {
         let mut bytes = self.bytes.lock().unwrap();
         bytes.extend(data);
-        if self.output.receiver_count() > 0 {
-            self.output
-                .send((bytes.len() as u64, data.to_vec()))
-                .unwrap();
+        let output = self.output.lock().unwrap();
+        let output = output.as_ref().unwrap();
+        if output.receiver_count() > 0 {
+            output.send((bytes.len() as u64, data.to_vec())).unwrap();
         }
     }
 }
@@ -49,8 +64,13 @@ impl Terminal {
 #[async_trait]
 impl PtyGatewayService for Terminal {
     async fn spawn(&self, p: PtySpawnRequest, client_id: &str) -> RpcResult<PtySessionSummary> {
-        uuid::Uuid::parse_str(client_id).unwrap();
+        let key = match client_id.strip_prefix("mesh:") {
+            Some(mesh) => mesh.rsplit_once(':').unwrap().1,
+            None => client_id,
+        };
+        uuid::Uuid::parse_str(key).unwrap();
         self.clients.lock().unwrap().push(client_id.into());
+        let _guard = self.spawn_gate.lock().await;
         Ok(PtySessionSummary {
             pty_id: PtySessionId(ID.into()),
             origin_node_id: p.target_node_id,
@@ -80,7 +100,7 @@ impl PtyGatewayService for Terminal {
         }
         self.cursors.lock().unwrap().push(p.last_byte_offset);
         let bytes = self.bytes.lock().unwrap();
-        let output_rx = self.output.subscribe();
+        let output_rx = self.output.lock().unwrap().as_ref().unwrap().subscribe();
         Ok(PtyAttachSession {
             snapshot: bytes[p.last_byte_offset as usize..].to_vec(),
             current_byte_offset: bytes.len() as u64,
@@ -159,6 +179,148 @@ async fn attach(server: &Server, ws: &mut Client, last: u64, end: u64) {
 }
 
 #[tokio::test]
+async fn close_during_remote_spawn_releases_late_view() {
+    let (_source, local, mut ws) = Terminal::start(8).await;
+    let (target, terminal, _) = Terminal::start(8).await;
+    mesh::pair(&mut ws, &target).await;
+    let gate = terminal.spawn_gate.lock().await;
+    send(
+        &mut ws,
+        "pty.spawn",
+        json!({"target_node_id":target.node,
+        "session_kind":{"kind":"plain_shell"}, "initial_cols":80,"initial_rows":24,
+        "create_new_worktree":false}),
+    )
+    .await;
+    timeout(Duration::from_secs(3), async {
+        while terminal.clients.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    ws.close(None).await.unwrap();
+    assert!(receive(&mut ws).await.is_close());
+    timeout(Duration::from_secs(3), async {
+        while local.exits.receiver_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("socket task still owns the source view");
+    drop(gate);
+    timeout(Duration::from_secs(3), async {
+        while !terminal.clients.lock().unwrap().is_empty() || terminal.exits.receiver_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("spawn-owned target view leaked");
+}
+
+#[tokio::test]
+async fn remote_exit_follows_all_tail_bytes() {
+    let (_source, _, mut ws) = Terminal::start(8).await;
+    let (target, terminal, _) = Terminal::start(8).await;
+    mesh::pair(&mut ws, &target).await;
+    attach(&target, &mut ws, 0, 0).await;
+    terminal.emit(b"01234567");
+    terminal.emit(b"89abcdef");
+    terminal.output.lock().unwrap().take();
+    terminal
+        .exits
+        .send(PtyExitedNotification {
+            origin_node_id: NodeId(target.node.clone()),
+            pty_id: PtySessionId(ID.into()),
+            exit_code: Some(7),
+        })
+        .unwrap();
+    let mut bytes = Vec::new();
+    loop {
+        let msg = receive(&mut ws).await;
+        if msg.is_binary() {
+            bytes.extend_from_slice(&msg.into_data()[13..]);
+        } else {
+            let event: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(event["method"], "event.pty_exited");
+            assert_eq!(event["params"]["exit_code"], 7);
+            assert_eq!(bytes, b"0123456789abcdef");
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn same_relay_fast_reconnect_invalidates_both_views() {
+    use hitchd_mesh::{identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter};
+    let (a, _, mut ws) = Terminal::start(8).await;
+    let (c, terminal, mut target_ws) = Terminal::start(8).await;
+    mesh::trust_relay_endpoints(&a, &c);
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+    let storage = Arc::new(hitchd_storage::Storage::open(dir.path(), Default::default()).unwrap());
+    let peers = Arc::new(PeerTrustStore::open(&home, storage).unwrap());
+    let relay = MeshRouter::new(identity, peers.clone(), |_, _| async { unreachable!() });
+    for (server, client) in [(&a, &mut ws), (&c, &mut target_ws)] {
+        let invite = call(
+            client,
+            "hosts.advertise_link_create",
+            json!({"bind_addr":server.addr.to_string()}),
+        )
+        .await;
+        relay
+            .pair(invite["result"]["access_link"].as_str().unwrap())
+            .await
+            .unwrap();
+    }
+    let params = json!({"target_node_id":c.node,"pty_id":ID,"last_byte_offset":0});
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = call(&mut ws, "pty.attach", params.clone()).await;
+            if reply["result"]["running"] == true {
+                break;
+            }
+            assert_eq!(reply["error"]["code"], 404, "{reply}");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let id = NodeId(a.node.clone());
+    let pin = peers.get_peer(&id).unwrap().unwrap();
+    // Keep both edges inside one polling interval even on a slow test host.
+    tokio::time::pause();
+    let spin = tokio::spawn(async {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            tokio::task::yield_now().await;
+        }
+    });
+    peers.remove_peer(&id).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while relay.route_to(&id).is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    peers.trust_upsert(&pin).unwrap();
+    relay.connect_ws(&pin.endpoints[0], &id).await.unwrap();
+    spin.abort();
+    tokio::time::resume();
+    assert_eq!(next(&mut ws).await["params"]["reason"], "disconnected");
+    attach(&a, &mut ws, 0, 0).await;
+    timeout(Duration::from_secs(2), async {
+        while !terminal.clients.lock().unwrap().is_empty() || terminal.receivers() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old relay view survived reconnect");
+}
+
+#[tokio::test]
 async fn relay_disconnect_releases_both_ends_and_invalidates_attached_view() {
     let (a, _, mut ws) = Terminal::start(8).await;
     let (c, terminal, mut target_ws) = Terminal::start(1).await;
@@ -198,7 +360,7 @@ async fn relay_disconnect_releases_both_ends_and_invalidates_attached_view() {
     // This socket can reuse the same PTY id on a different node.
     attach(&a, &mut ws, 0, 0).await;
     timeout(Duration::from_secs(3), async {
-        while !terminal.clients.lock().unwrap().is_empty() || terminal.output.receiver_count() > 0 {
+        while !terminal.clients.lock().unwrap().is_empty() || terminal.receivers() > 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -455,7 +617,7 @@ async fn detach_expired_sessions_releases_all_subscription_slots() {
         assert_eq!(detached.get("result"), Some(&Value::Null), "{detached}");
     }
     timeout(Duration::from_secs(1), async {
-        while terminal.output.receiver_count() != 0 {
+        while terminal.receivers() != 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -574,7 +736,7 @@ async fn disconnect_detaches_reconnect_replays_and_exit_reaches_online_sockets()
     assert_eq!(&receive(&mut ws).await.into_data()[13..], b"old");
     drop(ws);
     timeout(Duration::from_secs(3), async {
-        while !terminal.clients.lock().unwrap().is_empty() || terminal.output.receiver_count() > 0 {
+        while !terminal.clients.lock().unwrap().is_empty() || terminal.receivers() > 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -589,7 +751,14 @@ async fn disconnect_detaches_reconnect_replays_and_exit_reaches_online_sockets()
         &receive(&mut ws).await.into_data()[5..],
         b"\0\0\0\0\0\0\0\x09missed"
     );
-    terminal.output.send((9, b"missed".to_vec())).unwrap();
+    terminal
+        .output
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .send((9, b"missed".to_vec()))
+        .unwrap();
     terminal.emit(b"live");
     assert_eq!(
         &receive(&mut ws).await.into_data()[5..],

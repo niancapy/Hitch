@@ -16,7 +16,7 @@ use hitchd_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -128,7 +128,15 @@ impl Route {
 
 struct Neighbor {
     channels: Channels,
-    direct_peers: Vec<NodeId>,
+    link_epoch: u64,
+    direct_peers: BTreeMap<NodeId, u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LinkEpoch {
+    pub via: Option<NodeId>,
+    first: u64,
+    second: u64,
 }
 
 type Handler = dyn Fn(Route, JsonRpcRequest) -> BoxFuture<'static, JsonRpcResponse> + Send + Sync;
@@ -138,9 +146,9 @@ pub struct MeshRouter {
     identity: Arc<NodeIdentity>,
     store: Arc<PeerTrustStore>,
     neighbors: Mutex<BTreeMap<NodeId, Neighbor>>,
-    topology: watch::Sender<Vec<NodeId>>,
+    topology: watch::Sender<MeshFrame>,
+    changes: watch::Sender<u64>,
     pending: Mutex<Pending>,
-    received: Mutex<BTreeSet<(i64, [u8; 16])>>,
     handler: Box<Handler>,
     capacity: Arc<Semaphore>,
     streams: broadcast::Sender<(Route, MeshFrame)>,
@@ -160,9 +168,13 @@ impl MeshRouter {
             identity,
             store,
             neighbors: Mutex::default(),
-            topology: watch::channel(Vec::new()).0,
+            topology: watch::channel(MeshFrame::NeighborTable {
+                direct_peers: vec![],
+                link_epochs: vec![],
+            })
+            .0,
+            changes: watch::channel(0).0,
             pending: Mutex::default(),
-            received: Mutex::default(),
             handler: Box::new(move |route, request| Box::pin(handler(route, request))),
             capacity: Arc::new(Semaphore::new(128)),
             streams: broadcast::channel(64).0,
@@ -235,11 +247,11 @@ impl MeshRouter {
                 id.clone(),
                 Neighbor {
                     channels,
-                    direct_peers: vec![],
+                    link_epoch: *self.changes.borrow() + 1,
+                    direct_peers: BTreeMap::new(),
                 },
             );
-            self.topology
-                .send_replace(neighbors.keys().cloned().collect());
+            self.publish_links(&neighbors);
         }
         let router = Arc::downgrade(self);
         let topology = self.topology.subscribe();
@@ -270,9 +282,7 @@ impl MeshRouter {
             if let Some(router) = router.upgrade() {
                 let mut neighbors = router.neighbors.lock().unwrap();
                 neighbors.remove(&peer);
-                router
-                    .topology
-                    .send_replace(neighbors.keys().cloned().collect());
+                router.publish_links(&neighbors);
                 router.pending.lock().unwrap().retain(|_, (route, _)| {
                     route.via.as_ref().unwrap_or(&route.target_node_id) != &peer
                 });
@@ -282,16 +292,44 @@ impl MeshRouter {
         Ok(id)
     }
 
-    pub fn route_to(&self, target: &NodeId) -> Result<Route> {
+    fn publish_links(&self, neighbors: &BTreeMap<NodeId, Neighbor>) {
+        self.topology.send_replace(MeshFrame::NeighborTable {
+            direct_peers: neighbors.keys().cloned().collect(),
+            link_epochs: neighbors.values().map(|peer| peer.link_epoch).collect(),
+        });
+        self.changes.send_modify(|epoch| *epoch += 1);
+    }
+
+    pub fn link_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub fn link_epoch(&self, target: &NodeId) -> Result<LinkEpoch> {
         let neighbors = self.neighbors.lock().unwrap();
-        let via = if target == self.node_id() || neighbors.contains_key(target) {
+        if let Some(peer) = neighbors.get(target) {
+            return Ok(LinkEpoch {
+                via: None,
+                first: peer.link_epoch,
+                second: 0,
+            });
+        }
+        for (via, peer) in neighbors.iter() {
+            if let Some(second) = peer.direct_peers.get(target) {
+                return Ok(LinkEpoch {
+                    via: Some(via.clone()),
+                    first: peer.link_epoch,
+                    second: *second,
+                });
+            }
+        }
+        Err(MeshError::Offline)
+    }
+
+    pub fn route_to(&self, target: &NodeId) -> Result<Route> {
+        let via = if target == self.node_id() {
             None
         } else {
-            let (id, _) = neighbors
-                .iter()
-                .find(|(_, peer)| peer.direct_peers.contains(target))
-                .ok_or(MeshError::Offline)?;
-            Some(id.clone())
+            self.link_epoch(target)?.via
         };
         Ok(Route {
             origin_node_id: self.node_id().clone(),
@@ -410,17 +448,12 @@ impl MeshRouter {
         let signature = hex::decode(&proof.signature).map_err(|_| MeshError::Auth)?;
         self.store
             .verify_peer_signature(&route.origin_node_id, &bytes, &signature)?;
-        let mut received = self.received.lock().unwrap();
-        while received
-            .first()
-            .is_some_and(|(ms, _)| *ms < now.saturating_sub_unsigned(REPLAY_WINDOW_MS))
-        {
-            received.pop_first();
-        }
-        if received.len() >= 131_072 || !received.insert((proof.issued_ms, proof.nonce)) {
-            return Err(MeshError::Auth);
-        }
-        Ok(())
+        self.store.record_relay(
+            &route.origin_node_id,
+            &proof.nonce,
+            now,
+            proof.issued_ms.saturating_add_unsigned(REPLAY_WINDOW_MS),
+        )
     }
 
     fn incoming(self: &Arc<Self>, from: &NodeId, packet: Packet) -> Result<()> {
@@ -428,8 +461,18 @@ impl MeshRouter {
             let mut neighbors = self.neighbors.lock().unwrap();
             let peer = neighbors.get_mut(from).ok_or(MeshError::Offline)?;
             return match packet.frame {
-                MeshFrame::NeighborTable { direct_peers } => {
-                    peer.direct_peers = direct_peers;
+                MeshFrame::NeighborTable {
+                    direct_peers,
+                    link_epochs,
+                } => {
+                    if !link_epochs.is_empty() && link_epochs.len() != direct_peers.len() {
+                        return Err(MeshError::Frame);
+                    }
+                    peer.direct_peers = direct_peers
+                        .into_iter()
+                        .zip(link_epochs.into_iter().chain(std::iter::repeat(0)))
+                        .collect();
+                    self.changes.send_modify(|epoch| *epoch += 1);
                     Ok(())
                 }
                 MeshFrame::Ping => peer.channels.send(Packet::control(MeshFrame::Pong)),
@@ -644,6 +687,50 @@ mod tests {
             router.verify_origin(&route, &frame, 100_000),
             Err(MeshError::Auth)
         ));
+    }
+
+    #[test]
+    fn signed_relay_replay_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = HitchHomePaths::new(dir.path());
+        let restart = || {
+            let storage = Arc::new(Storage::open(dir.path(), SecretRedactor::default()).unwrap());
+            let store = Arc::new(PeerTrustStore::open(&home, storage).unwrap());
+            let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+            MeshRouter::new(identity, store, |_, _| async { unreachable!() })
+        };
+        let router = restart();
+        let origin_dir = tempfile::tempdir().unwrap();
+        let origin =
+            NodeIdentity::load_or_generate(&HitchHomePaths::new(origin_dir.path())).unwrap();
+        crate::ssh_bootstrap::RemotePeer {
+            node_id: origin.node_id().clone(),
+            public_key_hex: origin.public_key_hex(),
+            endpoints: vec![],
+        }
+        .trust(&router.store, "A", false)
+        .unwrap();
+        let relay = NodeId("B".into());
+        let mut route = router.route_to(router.node_id()).unwrap();
+        route.origin_node_id = origin.node_id().clone();
+        route.via = Some(relay.clone());
+        route.hop_count = 2;
+        let frame = MeshFrame::Event(serde_json::json!({"event":"test"}));
+        route.sign(&origin, &frame, now_ms()).unwrap();
+        let deliver = |r: &Arc<MeshRouter>| {
+            r.incoming(
+                &relay,
+                Packet {
+                    route: Some(route.clone()),
+                    frame: frame.clone(),
+                },
+            )
+        };
+        let mut events = router.subscribe();
+        deliver(&router).unwrap();
+        assert!(events.try_recv().is_ok());
+        drop(router);
+        assert!(matches!(deliver(&restart()), Err(MeshError::Auth)));
     }
 
     #[test]

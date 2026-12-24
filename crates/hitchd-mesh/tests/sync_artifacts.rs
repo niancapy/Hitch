@@ -293,6 +293,57 @@ fn folded_source_collision_including_unchanged_file_is_rejected_before_writes() 
 }
 
 #[test]
+fn folded_parent_conflict_is_atomic() {
+    let dst = tempdir().unwrap();
+    let src = tempdir().unwrap();
+    fs::write(dst.path().join("good.txt"), "old").unwrap();
+    fs::write(src.path().join("good.txt"), "new").unwrap();
+    let options = SyncOptions::default();
+    let target = build_workspace_manifest(dst.path(), &options).unwrap();
+    let mut source = build_workspace_manifest(src.path(), &options).unwrap();
+    let mut blobs = BTreeMap::from([("good.txt".into(), b"new".to_vec())]);
+    for name in ["Foo", "foo/child"] {
+        let mut entry = source.files["good.txt"].clone();
+        entry.rel_path = name.into();
+        source.files.insert(name.into(), entry);
+        blobs.insert(name.into(), b"new".to_vec());
+    }
+    let mut plan = compute_sync_diff(&source, &target);
+    plan.files_to_write.rotate_right(1);
+    let result = apply_sync_patch(dst.path(), &plan, &blobs, &options);
+    if dst.path().join("GOOD.TXT").exists() {
+        assert_eq!(fs::read(dst.path().join("good.txt")).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 1);
+        assert!(matches!(result, Err(SyncError::CaseConflict)));
+    } else {
+        result.unwrap();
+    }
+}
+
+#[test]
+fn case_only_directory_rename_changes_disk_spelling() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    for (dir, name) in [(&src, "src/sub"), (&dst, "Src/Sub")] {
+        let path = dir.path().join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("file"), "original").unwrap();
+    }
+    let options = SyncOptions::default();
+    let source = build_workspace_manifest(src.path(), &options).unwrap();
+    let target = build_workspace_manifest(dst.path(), &options).unwrap();
+    let plan = compute_sync_diff(&source, &target);
+    let blobs = BTreeMap::from([("src/sub/file".into(), b"original".to_vec())]);
+    apply_sync_patch(dst.path(), &plan, &blobs, &options).unwrap();
+    let disk = build_workspace_manifest(dst.path(), &options).unwrap();
+    assert!(disk.files.contains_key("src/sub/file"));
+    assert_eq!(
+        fs::read(dst.path().join("src/sub/file")).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
 fn sparse_patch_preserves_48_mtimes_and_all_caches() {
     let src = tempdir().unwrap();
     let dst = tempdir().unwrap();

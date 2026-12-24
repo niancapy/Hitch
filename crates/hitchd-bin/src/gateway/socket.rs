@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, oneshot},
     task::{AbortHandle, JoinSet},
     time::timeout,
 };
@@ -63,11 +63,17 @@ pub(super) fn notification(event: RpcEvent) -> Result<Message, ()> {
     encode_frame(&notification).map(Message::text)
 }
 
+type BulkFrame = (
+    Message,
+    Option<Weak<pty::View>>,
+    Option<oneshot::Sender<()>>,
+);
+
 #[derive(Clone)]
 pub(super) struct Out {
     // None flushes the automatic pong queued by the WebSocket implementation.
     pub(super) high_priority_tx: mpsc::Sender<Option<Message>>,
-    pub(super) bulk_tx: mpsc::Sender<(Message, Option<Weak<pty::View>>)>,
+    pub(super) bulk_tx: mpsc::Sender<BulkFrame>,
 }
 
 impl Out {
@@ -94,7 +100,7 @@ impl Out {
         let text = encode_frame(&response)?;
         if text.len() > BULK_THRESHOLD && matches!(response, JsonRpcResponse::Success(_)) {
             self.bulk_tx
-                .send((Message::text(text), None))
+                .send((Message::text(text), None, None))
                 .await
                 .map_err(|_| ())
         } else {
@@ -140,14 +146,16 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
         heartbeat.tick().await;
         loop {
+            let mut flushed = None;
             let frame = tokio::select! {
                 biased;
                 Some(control) = high.recv() => control,
                 _ = heartbeat.tick() => Some(Message::Ping(Default::default())),
-                Some((data, view)) = bulk.recv() => {
+                Some((data, view, completion)) = bulk.recv() => {
                     if view.is_some_and(|v| v.upgrade().is_none()) {
                         continue;
                     }
+                    flushed = completion;
                     Some(data)
                 }
             };
@@ -157,6 +165,9 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
             };
             if !matches!(result, Ok(Ok(()))) {
                 break;
+            }
+            if let Some(done) = flushed {
+                let _ = done.send(());
             }
         }
     };
@@ -366,6 +377,7 @@ async fn subscribe(
             out.bulk_tx
                 .send((
                     notification(RpcEvent::ThreadEvent(ThreadEventNotification { event }))?,
+                    None,
                     None,
                 ))
                 .await

@@ -48,6 +48,8 @@ pub enum MeshFrame {
     Pong,
     NeighborTable {
         direct_peers: Vec<NodeId>,
+        #[serde(default)]
+        link_epochs: Vec<u64>,
     },
     RpcRequest(Box<JsonRpcRequest>),
     RpcResponse(JsonRpcResponse),
@@ -452,7 +454,7 @@ impl Session {
     pub async fn run(
         self,
         queues: Queues,
-        topology: watch::Receiver<Vec<NodeId>>,
+        topology: watch::Receiver<MeshFrame>,
         on_packet: impl Fn(Packet) -> Result<()>,
     ) -> Result<()> {
         let Self {
@@ -472,7 +474,7 @@ async fn write_loop(
     mut tx: Sender,
     cipher: &Cipher,
     mut queues: Queues,
-    mut topology: watch::Receiver<Vec<NodeId>>,
+    mut topology: watch::Receiver<MeshFrame>,
 ) -> Result<()> {
     let mut current = None;
     let mut offset = 0;
@@ -483,7 +485,7 @@ async fn write_loop(
             biased;
             changed = topology.changed() => {
                 changed.map_err(|_| MeshError::Offline)?;
-                Packet::control(MeshFrame::NeighborTable { direct_peers: topology.borrow_and_update().clone() }).encode()?
+                Packet::control(topology.borrow_and_update().clone()).encode()?
             }
             _ = heartbeat.tick() => Packet::control(MeshFrame::Ping).encode()?,
             record = queues.control.recv() => record.ok_or(MeshError::Offline)?,

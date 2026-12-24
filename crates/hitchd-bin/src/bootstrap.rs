@@ -32,8 +32,20 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
     let mut alias = None;
     let mut print_self = false;
     let mut self_test = false;
+    let mut expected_version = None;
+    let mut expected_key = None;
+    let mut attempt = None;
+    let mut rollback = false;
+    let mut identity_only = false;
     let expected = match command {
-        "peer" => Some("trust-upsert"),
+        "peer" => {
+            match args.next().as_deref().and_then(|arg| arg.to_str()) {
+                Some("identity") => identity_only = true,
+                Some("trust-upsert") => {}
+                _ => return Err("invalid peer subcommand".into()),
+            }
+            None
+        }
         "service" => Some("ensure-running"),
         _ => None,
     };
@@ -50,6 +62,19 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
         };
         match (command, arg.to_str()) {
             (_, Some("--home")) if home.is_none() => home = Some(HitchHomePaths::new(value()?)),
+            ("service" | "promote", Some("--expected-version")) if expected_version.is_none() => {
+                expected_version = Some(value()?.into_string().map_err(|_| "invalid version")?);
+            }
+            ("peer", _) if identity_only => return Err("invalid identity argument".into()),
+            ("peer", Some("--expected-key")) if expected_key.is_none() => {
+                expected_key = Some(value()?.into_string().map_err(|_| "invalid key")?);
+            }
+            ("peer", Some("--attempt")) if attempt.is_none() => {
+                attempt = Some(
+                    uuid::Uuid::parse_str(value()?.to_str().ok_or("invalid attempt")?)?.to_string(),
+                );
+            }
+            ("peer", Some("--rollback")) if !rollback => rollback = true,
             ("peer", Some("--node-id")) if node.is_none() => {
                 node = Some(NodeId(
                     value()?.into_string().map_err(|_| "invalid node id")?,
@@ -70,6 +95,15 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
         Some(home) => home,
         None => HitchHomePaths::from_env()?,
     };
+    if let Some(expected) = expected_version {
+        let spec = ManagedCommandSpec::new(env::current_exe()?).arg("--version");
+        let version = spawn_and_capture(spec, Duration::from_secs(5)).await?;
+        if !version.status.success()
+            || std::str::from_utf8(&version.stdout)?.trim() != format!("hitchd {expected}")
+        {
+            return Err(format!("version mismatch, expected {expected}").into());
+        }
+    }
     match command {
         "promote" if self_test => {
             let bin = home.state_sqlite().with_file_name("bin");
@@ -95,6 +129,18 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
             tmp.persist(bin.join(format!("hitchd-stable{}", env::consts::EXE_SUFFIX)))?;
         }
         "peer" => {
+            let identity = NodeIdentity::load_or_generate(&home)?;
+            if identity_only {
+                println!("{}|{}", identity.node_id().0, identity.public_key_hex());
+                return Ok(());
+            }
+            if expected_key.is_some_and(|key| key != identity.public_key_hex()) {
+                return Err("remote identity changed".into());
+            }
+            if rollback && attempt.is_none() {
+                return Err("missing --attempt".into());
+            }
+            let operation = attempt.as_deref().map(|ticket| (ticket, rollback));
             let node_id = node.ok_or("missing --node-id")?;
             let alias = alias.unwrap_or_else(|| node_id.0.clone());
             let peer = RemotePeer {
@@ -102,7 +148,6 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
                 public_key_hex: key.ok_or("missing --pubkey")?,
                 endpoints: vec![],
             };
-            let identity = NodeIdentity::load_or_generate(&home)?;
             if identity.node_id() == &peer.node_id {
                 return Err("cannot trust self".into());
             }
@@ -110,10 +155,10 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
                 home.state_sqlite().parent().unwrap(),
                 SecretRedactor::default(),
             ) {
-                Ok(storage) => peer.trust(
+                Ok(storage) => peer.apply_ssh_trust(
                     &PeerTrustStore::open(&home, Arc::new(storage))?,
                     &alias,
-                    false,
+                    operation,
                 )?,
                 Err(StorageError::InstanceAlreadyLocked { .. }) => {
                     let (addr, node) = endpoint(&home)?;
@@ -129,6 +174,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
                         peer.node_id,
                         peer.public_key_hex,
                         alias,
+                        operation,
                     ))?)?;
                     tmp.into_temp_path().persist_noclobber(&path)?;
                     let result = http(addr, &format!("POST /local/trust/{ticket}")).await;

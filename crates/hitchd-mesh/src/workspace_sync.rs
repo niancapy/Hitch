@@ -367,20 +367,42 @@ fn path_key(name: &str, insensitive: bool) -> String {
 }
 
 fn case_insensitive(root: &Path) -> io::Result<bool> {
-    let probe = tempfile::Builder::new()
-        .prefix(".hitch-case-")
-        .tempfile_in(root)?;
-    let name = probe.path().file_name().unwrap().to_string_lossy();
-    let insensitive = root.join(name.replacen("case", "CASE", 1)).try_exists()?;
-    probe.close()?;
-    Ok(insensitive)
+    // Probe an existing entry or the workspace itself without touching its mtime.
+    let entries = fs::read_dir(root)?.map(|entry| entry.map(|e| e.path()));
+    for path in entries.chain(root.ancestors().map(|p| Ok(p.to_owned()))) {
+        let path = path?;
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let alternate = if name.bytes().any(|c| c.is_ascii_uppercase()) {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_ascii_uppercase()
+        };
+        if alternate == name {
+            continue;
+        }
+        match path.with_file_name(&alternate).symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+            Ok(_) => {}
+        }
+        // Both spellings can be separate entries on a sensitive filesystem.
+        for entry in fs::read_dir(path.parent().unwrap())? {
+            if entry?.file_name() == std::ffi::OsStr::new(&alternate) {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(cfg!(windows))
 }
 
 fn rename_case(old: &Path, new: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let (_dir, ref old) = pinned_target(old)?;
     let new = old.with_file_name(new.file_name().unwrap());
-    let temp = old.with_file_name(format!(".hitch-{}", uuid::Uuid::new_v4()));
+    let temp = old.with_file_name(format!(".hitch-rename-{}", uuid::Uuid::new_v4()));
     fs::rename(old, &temp)?;
     if let Err(error) = fs::rename(&temp, new) {
         fs::rename(temp, old)?;
@@ -405,14 +427,23 @@ pub fn apply_sync_patch(
             return Err(SyncError::CaseConflict);
         }
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeMap::new();
+    let mut directories = BTreeMap::new();
     let mut renames = Vec::new();
     let mut spellings = BTreeMap::new();
     let mut writes = Vec::new();
     for entry in &plan.files_to_write {
         let name = &entry.rel_path;
         let key = path_key(name, insensitive);
-        if !seen.insert(key.clone()) {
+        for (end, _) in name.match_indices('/') {
+            let parent = &name[..end];
+            if let Some(previous) = seen.insert(path_key(parent, insensitive), (parent, true)) {
+                if previous != (parent, true) {
+                    return Err(SyncError::CaseConflict);
+                }
+            }
+        }
+        if seen.insert(key.clone(), (name.as_str(), false)).is_some() {
             return Err(SyncError::CaseConflict);
         }
         let old = removals.remove(&key);
@@ -420,6 +451,27 @@ pub fn apply_sync_patch(
             return Err(SyncError::UnsafePath);
         }
         let current = checked_target(&root, name, &mut filters)?;
+        if insensitive {
+            for (end, _) in name.match_indices('/') {
+                let parent = root.join(&name[..end]);
+                if !directories.contains_key(&parent) && parent.try_exists()? {
+                    let wanted = parent.file_name().unwrap().to_str().unwrap();
+                    let mut actual = None;
+                    for entry in fs::read_dir(parent.parent().unwrap())? {
+                        let entry = entry?;
+                        if entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| n.to_lowercase() == wanted.to_lowercase())
+                        {
+                            actual = Some(entry.path());
+                            break;
+                        }
+                    }
+                    directories.insert(parent, actual.ok_or(SyncError::CaseConflict)?);
+                }
+            }
+        }
         if insensitive && current.is_some() {
             let path = root.join(name);
             let parent = path.parent().unwrap();
@@ -450,6 +502,28 @@ pub fn apply_sync_patch(
             continue;
         }
         writes.push((name, bytes));
+    }
+    directories.retain(|new, old| old.file_name() != new.file_name());
+    if !directories.is_empty() {
+        // Unchanged source files were omitted from the sparse patch.
+        let removed: BTreeSet<_> = plan.files_to_delete.iter().collect();
+        for name in build_workspace_manifest(&root, options)?.files.keys() {
+            if removed.contains(name) {
+                continue;
+            }
+            for (end, _) in name.match_indices('/') {
+                let parent = &name[..end];
+                if seen
+                    .get(&parent.to_lowercase())
+                    .is_some_and(|entry| *entry != (parent, true))
+                {
+                    return Err(SyncError::CaseConflict);
+                }
+            }
+        }
+    }
+    for (new, old) in directories {
+        rename_case(&old, &new)?;
     }
     for (old, new) in renames {
         rename_case(&old, &new)?;

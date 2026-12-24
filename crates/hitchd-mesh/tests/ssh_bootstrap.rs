@@ -111,7 +111,7 @@ async fn recursive_scan_merges_by_endpoint_and_persists_visibility() {
     assert!(arguments(&bridge).ends_with(&[
         "--",
         "first",
-        "~/.hitch/bin/hitchd-stable stdio-bridge"
+        "~/.hitch/bin/hitchd-stable mesh stdio-bridge"
     ]));
     scanner
         .bind_remote_node(&first.target_id, &NodeId("bound".into()), "1.0.0", 42)
@@ -173,7 +173,7 @@ async fn manual_targets_keep_settings_and_reject_injection() {
         "-v",
         "--",
         "User@box.example",
-        "~/.hitch/bin/hitchd-stable stdio-bridge"
+        "~/.hitch/bin/hitchd-stable mesh stdio-bridge"
     ]));
     assert_eq!(args.contains(&"-oControlMaster=auto"), cfg!(unix));
     scanner
@@ -240,6 +240,7 @@ struct Remote {
     probe: &'static str,
     fail: &'static str,
     calls: Mutex<Vec<&'static str>>,
+    scripts: Mutex<Vec<String>>,
 }
 
 impl Remote {
@@ -248,6 +249,7 @@ impl Remote {
             probe,
             fail,
             calls: Mutex::new(Vec::new()),
+            scripts: Mutex::default(),
         }
     }
 }
@@ -265,6 +267,7 @@ impl SshCommandRunner for Remote {
             ["--", "User@box.example"]
         );
         let script = *args.last().unwrap();
+        self.scripts.lock().unwrap().push(script.to_owned());
         let name = if script.contains("uname -s") {
             assert!(script.contains("uname -m") && script.contains("hitchd-stable --version"));
             assert!(script.contains("systemctl --user") && script.contains("launchctl"));
@@ -297,16 +300,23 @@ impl SshCommandRunner for Remote {
                 assert!(script.contains("cat >"));
                 "upload"
             }
+        } else if script.ends_with("peer identity") {
+            "identity"
         } else if script.contains("trust-upsert") {
+            assert!(script.starts_with(&format!(
+                "~/.hitch/bin/hitchd-stable peer trust-upsert --node-id 'local'\"'\"';echo bad' --pubkey '{KEY}' --attempt "
+            )));
+            assert!(script.contains(&format!("--expected-key {}", "bb".repeat(32))));
+            if script.ends_with("--rollback") {
+                "rollback"
+            } else {
+                "trust"
+            }
+        } else {
             assert_eq!(
                 script,
-                format!(
-                    "~/.hitch/bin/hitchd-stable peer trust-upsert --node-id 'local'\"'\"';echo bad' --pubkey '{KEY}' --print-self"
-                )
+                "~/.hitch/bin/hitchd-stable service ensure-running --expected-version 2.0.0"
             );
-            "trust"
-        } else {
-            assert_eq!(script, "~/.hitch/bin/hitchd-stable service ensure-running");
             "start"
         };
         if name == "upload" {
@@ -329,7 +339,7 @@ impl SshCommandRunner for Remote {
         }
         Ok(match name {
             "probe" => self.probe.into(),
-            "trust" => format!("remote | {} | host:9400,host2:9400\n", "bb".repeat(32)),
+            "identity" => format!("remote | {} | host:9400,host2:9400\n", "bb".repeat(32)),
             _ => String::new(),
         })
     }
@@ -347,7 +357,7 @@ fn cache(home: &Path) {
 fn engine<'a>(
     scanner: &'a SshConfigScanner<'a>,
     home: &'a Path,
-    remote: &'a Remote,
+    remote: &'a dyn SshCommandRunner,
     id: &'a NodeId,
 ) -> SshBootstrapper<'a> {
     SshBootstrapper {
@@ -380,8 +390,16 @@ async fn deployment_holds_lock_through_promote() {
     .unwrap();
     assert_eq!(
         *remote.calls.lock().unwrap(),
-        ["probe", "upload", "trust", "start"]
+        ["probe", "upload", "identity", "trust", "start"]
     );
+    let scripts = remote.scripts.lock().unwrap();
+    for command in ["promote --self-test", "service ensure-running"] {
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s.contains(&format!("{command} --expected-version 2.0.0")))
+        );
+    }
 }
 
 #[tokio::test]
@@ -399,7 +417,7 @@ async fn target_conflict_rolls_back_only_new_pins() {
             RemotePeer {
                 node_id: id.clone(),
                 public_key_hex: "bb".repeat(32),
-                endpoints: vec![],
+                endpoints: vec!["ws://original:9400".into()],
             }
             .trust(&store, "original", false)
             .unwrap();
@@ -438,6 +456,7 @@ async fn target_conflict_rolls_back_only_new_pins() {
             assert_eq!(store.get_peer(&id).unwrap(), original);
             assert_eq!(fs::read(dir.path().join("peers.toml")).unwrap(), mirror);
             assert_eq!(called, stage == Stage::StartingServiceAndProbingAgents);
+            assert!(!remote.calls.lock().unwrap().contains(&"trust"));
         }
         scanner.upsert_manual_target(manual()).unwrap();
         let local = NodeId("local';echo bad".into());
@@ -456,6 +475,101 @@ async fn target_conflict_rolls_back_only_new_pins() {
         assert_eq!(
             scanner.list_ssh_targets().unwrap()[0].bound_node_id,
             Some(id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_target_conflict_restores_remote_trust_and_local_endpoints() {
+    use hitchd_acp::config::HitchHomePaths;
+    use hitchd_mesh::ssh_bootstrap::RemotePeer;
+    struct Race<'a> {
+        scanner: &'a SshConfigScanner<'a>,
+        peers: PeerTrustStore,
+        local: RemotePeer,
+    }
+    #[async_trait]
+    impl SshCommandRunner for Race<'_> {
+        async fn run(&self, spec: ManagedCommandSpec, _: Option<File>) -> Result<String> {
+            let args = arguments(&spec);
+            let script = args.last().unwrap();
+            if script.contains("uname -s") {
+                return Ok("Linux|x86_64|2.0.0|systemd".into());
+            }
+            if script.ends_with("peer identity") {
+                return Ok(format!("remote|{}|ws://new:9400", "bb".repeat(32)));
+            }
+            if script.contains("ensure-running") {
+                assert_eq!(self.peers.list_peers().unwrap().len(), 1);
+                let mut changed = manual();
+                changed.hostname = "other.invalid".into();
+                self.scanner.upsert_manual_target(changed)?;
+            } else {
+                let ticket = script
+                    .split_once("--attempt ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                self.local.apply_ssh_trust(
+                    &self.peers,
+                    "attempt",
+                    Some((ticket, script.ends_with("--rollback"))),
+                )?;
+            }
+            Ok(String::new())
+        }
+    }
+    for existing in [false, true] {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(Storage::open(dir.path(), SecretRedactor::default()).unwrap());
+        let scanner = SshConfigScanner::open(dir.path(), &storage).unwrap();
+        scanner.upsert_manual_target(manual()).unwrap();
+        let home = HitchHomePaths::new(dir.path());
+        let store = PeerTrustStore::open(&home, storage.clone()).unwrap();
+        RemotePeer {
+            node_id: NodeId("remote".into()),
+            public_key_hex: "bb".repeat(32),
+            endpoints: vec!["ws://original:9400".into()],
+        }
+        .trust(&store, "existing", true)
+        .unwrap();
+        let other = tempdir().unwrap();
+        let remote = Race {
+            scanner: &scanner,
+            peers: PeerTrustStore::open(
+                &HitchHomePaths::new(other.path()),
+                Arc::new(Storage::open(other.path(), SecretRedactor::default()).unwrap()),
+            )
+            .unwrap(),
+            local: RemotePeer {
+                node_id: NodeId("local".into()),
+                public_key_hex: hitchd_mesh::identity::NodeIdentity::load_or_generate(&home)
+                    .unwrap()
+                    .public_key_hex(),
+                endpoints: vec![],
+            },
+        };
+        if existing {
+            remote.local.trust(&remote.peers, "original", true).unwrap();
+        }
+        let before = (
+            store.list_peers().unwrap(),
+            remote.peers.list_peers().unwrap(),
+        );
+        let mut bootstrap = engine(&scanner, dir.path(), &remote, &remote.local.node_id);
+        bootstrap.local_pubkey_hex = &remote.local.public_key_hex;
+        let result = bootstrap
+            .bootstrap("one", |_| {}, |p| p.trust(&store, "new", true))
+            .await;
+        assert!(matches!(result, Err(SshError::TargetChanged)), "{result:?}");
+        assert_eq!(
+            (
+                store.list_peers().unwrap(),
+                remote.peers.list_peers().unwrap()
+            ),
+            before
         );
     }
 }
@@ -508,9 +622,9 @@ async fn bootstrap_pins_before_service_and_binds_after_success() {
             ]
         );
         let expected: &[&str] = if deploy {
-            &["probe", "upload", "trust", "pin", "start"]
+            &["probe", "upload", "identity", "pin", "trust", "start"]
         } else {
-            &["probe", "trust", "pin", "start"]
+            &["probe", "identity", "pin", "trust", "start"]
         };
         assert_eq!(*remote.calls.lock().unwrap(), expected);
         assert_eq!(
@@ -553,10 +667,11 @@ async fn failures_stop_before_binding_or_promoting_unverified_bytes() {
             }
             _ => {
                 assert!(matches!(err, SshError::Exit(Some(1))));
-                assert_eq!(
-                    *calls.last().unwrap(),
-                    if fail == "promote" { "upload" } else { fail }
-                );
+                if fail == "start" {
+                    assert!(calls.ends_with(&["start", "rollback"]));
+                } else {
+                    assert_eq!(*calls.last().unwrap(), "upload");
+                }
             }
         }
         assert_eq!(scanner.list_ssh_targets().unwrap()[0].bound_node_id, None);
@@ -580,7 +695,7 @@ async fn concurrent_edit_and_rejected_pin_prevent_binding() {
         )
         .await;
     assert!(matches!(result, Err(SshError::Trust(_))));
-    assert_eq!(*remote.calls.lock().unwrap(), ["probe", "trust"]);
+    assert_eq!(*remote.calls.lock().unwrap(), ["probe", "identity"]);
     let result = engine
         .bootstrap(
             "one",
@@ -642,10 +757,11 @@ async fn posix_upload_script_checks_the_received_stream_before_replacing_next() 
     cache(dir.path());
     let executable = br#"#!/bin/sh
 set -eu
+if test "$*" = --version; then echo "hitchd 2.0.0"; exit 0; fi
 test -d .hitchd-deploy-lock
 test "$HITCH_HOME/bin" = "$PWD"
 test -f ".hitchd-deploy-lock/$HITCH_DEPLOY_TICKET"
-test "$*" = 'promote --self-test'
+test "$*" = 'promote --self-test --expected-version 2.0.0'
 exit 42
 "#;
     fs::write(
@@ -658,13 +774,14 @@ exit 42
     fs::create_dir_all(&bin).unwrap();
     fs::write(bin.join("hitchd-next"), b"old").unwrap();
     fs::write(dir.path().join("wrong"), b"corrupt").unwrap();
-    for corrupt in [true, false] {
+    fs::write(bin.join("hitchd-stable"), b"stable").unwrap();
+    for (corrupt, expected_version) in [(true, "2.0.0"), (false, "2.1.0"), (false, "2.0.0")] {
         let shell = LocalShell(dir.path(), corrupt);
         let engine = SshBootstrapper {
             scanner: &scanner,
             runner: &shell,
             hitch_home: dir.path(),
-            expected_version: "2.0.0",
+            expected_version,
             local_node_id: &local,
             local_pubkey_hex: KEY,
             provider: None,
@@ -676,10 +793,13 @@ exit 42
         if corrupt {
             assert!(matches!(err, SshError::ChecksumMismatch), "{err:?}");
             assert_eq!(fs::read(bin.join("hitchd-next")).unwrap(), b"old");
+        } else if expected_version == "2.1.0" {
+            assert!(matches!(err, SshError::Exit(Some(66))), "{err:?}");
         } else {
             assert!(matches!(err, SshError::Exit(Some(42))), "{err:?}");
             assert_eq!(fs::read(bin.join("hitchd-next")).unwrap(), executable);
         }
+        assert_eq!(fs::read(bin.join("hitchd-stable")).unwrap(), b"stable");
         assert!(!bin.join("hitchd-next.tmp").exists());
         assert!(!bin.join(".hitchd-deploy-lock").exists());
     }

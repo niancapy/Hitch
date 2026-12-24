@@ -8,23 +8,25 @@
 
 中继两端须预先互信公钥，可以没有直连端点。来源节点逐帧用 Ed25519 签署路由、内容、时间戳和随机数，目标节点核验签名、60 秒时间窗和重放记录后才分发。验签状态仅由接收端设置。工作区和制品传输在处理 RPC 和每次取块前都要求直连或来源已验签，外发中继也须已有目标公钥。
 
+验签后，目标在同一 SQLite 写事务中清理过期项，按来源节点和随机数唯一登记到 `mesh_relay_seen`，提交成功才分发。到期时间取签发时间加 60 秒，窗口端点仍拒绝重放。重启和共享库实例沿用记录，达到 131072 条时拒绝新包。
+
 ## SSH 发现与自举
 
 `SshConfigScanner` 递归展开 `Include`，过滤通配符和已忽略别名，通过 `ManagedChild` 静默并发执行 `ssh -G`，按用户名、主机、端口和 ProxyJump 去重。`dismissed_ssh_aliases` 持久化忽略项，恢复按 `ssh_alias` 操作。手动目标按 `target_id` 更新。
 
 [SshBootstrapper](../../../crates/hitchd-mesh/src/ssh_bootstrap.rs) 依次核验 SSH 主机密钥、探测平台和版本、部署二进制、自检切槽、交换 Mesh 公钥、启动服务并由网关探测引擎。SSH 使用 `BatchMode=yes` 和 `StrictHostKeyChecking=accept-new`，首次接受新主机，密钥变更即失败。互信沿 SSH 建立，免输配对码。
 
-目标支持 Linux 和 macOS 的 x86_64、arm64。需要升级时，网关从 `HITCH_HOME/cache/bins/hitchd-<triple>` 读取文件，经 SSH stdin 流式传输，缺少缓存返回 404。远端以原子建目录取得 `~/.hitch/bin/.hitchd-deploy-lock`，持锁完成上传、SHA-256 核验、安装 next 和 `promote --self-test`。子进程删除锁内的一次性 UUID 票据取得切槽权，独立运行时自行获取同一目录锁。自检成功才原子替换 stable。
+目标支持 Linux 和 macOS 的 x86_64、arm64。需要升级时，网关从 `HITCH_HOME/cache/bins/hitchd-<triple>` 读取文件，经 SSH stdin 流式传输，缺少缓存返回 404。远端以原子建目录取得 `~/.hitch/bin/.hitchd-deploy-lock`，持锁完成上传、SHA-256 核验、安装 next 和 `promote --self-test --expected-version <ver>`。上传脚本和切槽命令都运行候选程序的 `--version`，与本次部署目标严格比对。子进程删除锁内的一次性 UUID 票据取得切槽权，独立运行时自行获取同一目录锁。自检成功才原子替换 stable。
 
-`peer trust-upsert --print-self` 后复查目标和已有公钥，`service ensure-running` 核验运行节点及版本，需要时启动 `stdio-bridge`。本地在同一 SQLite 事务内复查目标与忽略状态、写入互信并绑定目标，失败时回滚。
+`peer identity` 返回远端身份。先核对目标绑定、忽略状态和公钥，再用 `peer trust-upsert` 核验预期远端公钥并登记本次尝试的 UUID。预存信任保留原端点和属性。`service ensure-running --expected-version <ver>` 按同一部署目标核对 stable，再检查运行节点和守护进程版本。本地在同一 SQLite 事务内复查并绑定目标、提交信任和端点。失败时按 UUID 撤回远端本次新增的信任，后续独立配对使旧撤回票据失效。撤回失败显式报错。
 
 ## 操作日志、工作区与产物
 
-`HlcClock` 恢复持久化时钟并限制远端时间漂移。`MeshOplogStore` 在写入前脱敏，按 `op_id` 去重，在事务内更新投影。启动时按配置重连 WebSocket 对端，失败按 250 毫秒至 30 秒退避。直连建立时及每 15 秒按版本向量同步，每页最多 64 条。每条操作携带同一来源的前序 HLC，仅连续历史推进向量，缺页可在重启后补取。远端操作涉及原属或拟属本机的挂载时保留本机投影，并使已有租约失效、递增世代。
+`HlcClock` 恢复持久化时钟并限制远端时间漂移。`MeshOplogStore` 在写入前脱敏，按 `op_id` 去重，在事务内更新投影。启动时按配置重连 WebSocket 对端。没有 WebSocket 端点时，按节点 ID 查找允许自动重连的已绑定 SSH 目标，经受管的 `ssh … hitchd-stable mesh stdio-bridge` 恢复认证直连。失败按 250 毫秒至 30 秒退避。直连建立时及每 15 秒按版本向量同步，每页最多 64 条。每条操作携带同一来源的前序 HLC，仅连续历史推进向量，缺页可在重启后补取。远端操作涉及原属或拟属本机的挂载时保留本机投影，并使已有租约失效、递增世代。
 
 `mesh.sync_workspace` 的 `source_mount_id` 指向本机源目录，`target_node_id` 省略时目标也在本机。目标节点按 `target_mount_id` 核对租约持有人、`lease_epoch` 和有效期，落盘前复核租约与目标清单。两端按 SHA-256 计算差异并遵守忽略规则，保护 `.git`、`target`、`node_modules` 等目录。只替换变更文件，保留相同文件的 mtime 和编译缓存。
 
-在大小写不敏感的文件系统上，写入前检查完整源清单的同名冲突，仅大小写变化的重命名保留文件内容和目标拼写。`ArtifactStore` 分开传输 `RunArtifact` 元数据与内容，接收时核验长度和摘要，单件上限 50 MiB。列表按工程事项和线程取交集，本机缓存路径只留在所属节点。
+在大小写不敏感的文件系统上，写入前按每级目录和文件展开源路径，检查折叠后的拼写及文件与目录冲突，包含稀疏补丁省略的未变更文件。先核对实际磁盘拼写，再从父目录到子目录、最后到文件，经同父目录临时名两步改名。`ArtifactStore` 分开传输 `RunArtifact` 元数据与内容，接收时核验长度和摘要，单件上限 50 MiB。列表按工程事项和线程取交集，本机缓存路径只留在所属节点。
 
 ## 网关与客户端
 
@@ -34,5 +36,7 @@
 - 设置顶栏按 `target_node_id` 切换设备。设置与 BuiltinPi Provider 各使用自己的 `config_revision` 作为 `expected_revision`，冲突返回 409。读取 Provider 仅返回 `has_api_key` 表示密钥状态。修改已有密钥的 `base_url`（含克隆）须换新密钥或显式传空串清除，遗漏或复用旧密钥返回 `-32602`。仅无查询和片段的地址忽略尾斜杠。探针在目标机执行。
 - 一键远程终端从 `pty.spawn` 取得所属节点与会话 ID。`pty.attach` 按 `last_byte_offset` 续传。浏览器输入帧为 `0x01 | u16 大端 ID 字节数 | UTF-8 ID | 输入`，输出在 ID 后增加 u64 大端结束偏移。Mesh 以视图标识隔离挂载，目标节点的内存环形缓冲区负责回放，原始字节禁止进入事件库。批注经 `pty.write_input` 确认写入字节数，退出按 `event.pty_exited` 的 `origin_node_id` 和 `pty_id` 匹配。
 - 每个对端最多 128 个终端视图，逐视图确认输出偏移并重发未确认块。仅接受当前中继发来的 `PtyRouteFailed`，按目标节点、`pty_id`、`view_id` 和方向匹配。输入失败回报客户端，输出拥塞限时重试，离线释放对应视图。通用 `RouteFailed` 只处理 RPC。链路或中继断开时两端清理旧挂载，重连后重新挂载。
+- 每次直连建立或断开都推进路由器代次。邻居表携带每条直连的代次，两端通过 watch 核对第一跳和中继第二跳的代次，即使断开和重连合并为一次通知也清理旧挂载。
+- WS 发起远端 spawn 或 attach 前按视图 UUID 登记待确认请求。关闭连接时撤销登记，迟到的成功响应触发对应 detach。目标收到退出通知后等待输出流结束并逐块收到确认。源网关在 WS 写入完成后才确认字节偏移，保证尾部输出先于退出事件送达。
 
 验收见 [中继](../../../crates/hitchd-mesh/tests/mesh_relay.rs)、[SSH 替身](../../../crates/hitchd-mesh/tests/ssh_bootstrap.rs)、[同步与产物](../../../crates/hitchd-mesh/tests/sync_artifacts.rs)、[网关联调](../../../crates/hitchd-bin/tests/gateway/mesh.rs) 和 [Web 交互](../../../packages/web/tests/app.test.tsx)。

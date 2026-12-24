@@ -185,6 +185,8 @@ pub(super) struct Client {
     // Spawn can grant the viewport before the first attach.
     views: HashMap<PtySessionId, Option<Arc<View>>>,
     remote: HashMap<PtySessionId, remote::ViewSlot>,
+    // Commands run serially per socket, so at most one view is awaiting its ID.
+    pending: Option<remote::PendingView>,
 }
 
 impl Client {
@@ -193,10 +195,12 @@ impl Client {
             id: Uuid::new_v4().to_string(),
             views: HashMap::new(),
             remote: HashMap::new(),
+            pending: None,
         }
     }
 
     pub(super) async fn close(&mut self, state: &GatewayState) {
+        self.pending.take();
         futures::future::join_all(self.remote.drain().map(|(id, slot)| slot.detach(state, id)))
             .await;
         if let Some(service) = &state.pty {
@@ -211,7 +215,7 @@ impl Client {
     // Preserve wire order for input, attach and detach independently of the control reader.
     pub(super) async fn run(
         &mut self,
-        state: &GatewayState,
+        state: &Arc<GatewayState>,
         out: &Out,
         mut rx: mpsc::Receiver<Command>,
     ) -> Result<(), ()> {
@@ -294,7 +298,7 @@ impl Client {
                                 let lifetime = lifetime.clone();
                                 async move {
                                     out.bulk_tx
-                                        .send((frame, Some(lifetime)))
+                                        .send((frame, Some(lifetime), None))
                                         .await
                                         .map_err(|_| ())
                                 }

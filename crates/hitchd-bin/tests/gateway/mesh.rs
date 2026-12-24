@@ -58,9 +58,48 @@ pub(super) fn trust_relay_endpoints(a: &Server, c: &Server) {
 
 #[tokio::test]
 async fn restart_reconnects_and_syncs_offline_oplog_pages() {
+    check_offline_sync(false).await;
+}
+
+#[tokio::test]
+async fn restart_reconnects_bound_ssh_and_syncs_offline_pages() {
+    check_offline_sync(true).await;
+}
+
+async fn check_offline_sync(ssh: bool) {
     use hitchd_mesh::oplog::MeshOplogStore;
     let (a, b) = (node().await, node().await);
     pair(&mut a.connect().await, &b).await;
+    if ssh {
+        use hitchd_mesh::{peer_store::PeerTrustStore, ssh_scanner::SshConfigScanner};
+        let home = HitchHomePaths::new(a.dir.path());
+        let peers = PeerTrustStore::open(&home, a.hub.storage.clone()).unwrap();
+        let node = NodeId(b.node.clone());
+        let mut peer = peers.get_peer(&node).unwrap().unwrap();
+        peer.endpoints.clear();
+        peer.peer_source = hitchd_mesh::peer_store::PeerSource::SshBootstrap;
+        // The SSH target controls reconnect even if it was enabled after pairing.
+        peer.reconnect_launch = false;
+        peers.trust_upsert(&peer).unwrap();
+        let scanner = SshConfigScanner::open(a.dir.path(), &a.hub.storage).unwrap();
+        scanner
+            .upsert_manual_target(SshHostTarget {
+                target_id: "ssh".into(),
+                label: "remote".into(),
+                source: SshTargetSource::Manual,
+                hostname: "box.invalid".into(),
+                username: "tester".into(),
+                port: 22,
+                identity_file: None,
+                proxy_jump: None,
+                use_multiplexing: false,
+                reconnect_on_launch: true,
+                bound_node_id: None,
+                connection_state: SshConnectionState::Disconnected,
+            })
+            .unwrap();
+        scanner.bind_remote_node("ssh", &node, "2.0.0", 1).unwrap();
+    }
     let dir = a.dir.clone();
     let storage = Arc::downgrade(&a.hub.storage);
     drop(a);
@@ -71,7 +110,27 @@ async fn restart_reconnects_and_syncs_offline_oplog_pages() {
     })
     .await
     .unwrap();
-    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    if ssh {
+        use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};
+        let remote = HitchHomePaths::new(b.dir.path());
+        let mut config = NodeLocalConfig::load_or_default(&remote).unwrap();
+        config.listen_addr = b.addr.to_string();
+        config.save_atomic(&remote).unwrap();
+        let home = b.dir.clone();
+        state.ssh_bridge = Arc::new(move |spec| {
+            assert_eq!(
+                spec.args.last().unwrap(),
+                "~/.hitch/bin/hitchd-stable mesh stdio-bridge"
+            );
+            assert!(spec.args.iter().any(|arg| arg == "tester@box.invalid"));
+            ManagedChild::spawn(
+                ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+                    .args(["mesh", "stdio-bridge", "--home"])
+                    .arg(home.path()),
+            )
+        });
+    }
     let mut left = MeshOplogStore::open(
         dir.path(),
         &state.hub.storage,

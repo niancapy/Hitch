@@ -54,6 +54,12 @@ pub(crate) struct TargetView {
 type Finished = Option<(PtySessionId, Weak<View>)>;
 pub(super) type Streams<'a> = FuturesUnordered<BoxFuture<'a, Result<Finished, ()>>>;
 
+pub(super) struct PendingView {
+    slot: ViewSlot,
+    accepted: oneshot::Sender<()>,
+}
+
+#[derive(Clone)]
 pub(super) struct ViewSlot {
     pub node: NodeId,
     key: Uuid,
@@ -138,7 +144,7 @@ impl ViewSlot {
 impl Client {
     pub(super) async fn route_pty<'a>(
         &mut self,
-        state: &GatewayState,
+        state: &Arc<GatewayState>,
         node: NodeId,
         call: RpcCall,
         streams: &mut Streams<'a>,
@@ -188,30 +194,44 @@ impl Client {
         let mut frames = state.mesh.router.subscribe();
         let router = state.mesh.router.clone();
         let via = router.route_to(&node).map_err(mesh_error)?.via;
-        let (id, reply) = match attach_id {
-            Some(id) => {
-                // Socket close must be able to detach even while the RPC is pending.
-                let previous = self.remote.insert(id.clone(), slot);
-                match self.remote[&id].request(state, call).await {
-                    Ok(reply) => (id, reply),
-                    Err(err) => {
-                        if let Some(previous) = previous {
-                            self.remote.insert(id, previous);
-                        } else {
-                            self.remote.remove(&id);
-                        }
-                        return Err(err);
-                    }
+        // The task owns the RPC until the socket claims the reply. Dropping the
+        // registration also covers a close after send but before receive.
+        let (accepted, cancelled) = oneshot::channel();
+        let (send, response) = oneshot::channel();
+        let request = slot.clone();
+        self.pending = Some(PendingView { slot, accepted });
+        let owner = state.clone();
+        tokio::spawn(async move {
+            let result = request.request(&owner, call).await.and_then(|reply| {
+                let id = match &attach_id {
+                    Some(id) => id.clone(),
+                    None => serde_json::from_value(reply["pty_id"].clone()).map_err(internal)?,
+                };
+                Ok((id, reply))
+            });
+            let late_id = match &result {
+                Ok((id, _)) => Some(id.clone()),
+                // A timed-out spawn may still own a target slot without a known PTY ID.
+                Err(err) if err.code == 408 => {
+                    Some(attach_id.unwrap_or_else(|| PtySessionId(String::new())))
+                }
+                Err(_) => None,
+            };
+            let _ = send.send(result);
+            if let Some(id) = late_id {
+                if cancelled.await.is_err() {
+                    request.detach(&owner, id).await;
                 }
             }
-            None => {
-                let reply = slot.request(state, call).await?;
-                let id: PtySessionId =
-                    serde_json::from_value(reply["pty_id"].clone()).map_err(internal)?;
-                self.remote.insert(id.clone(), slot);
-                (id, reply)
-            }
-        };
+        });
+        let result = response.await;
+        let pending = self.pending.take().unwrap();
+        let (id, reply) = result.map_err(internal)??;
+        self.remote.insert(id.clone(), pending.slot);
+        pending
+            .accepted
+            .send(())
+            .map_err(|_| error(503, "PTY view closed"))?;
         let (view, detached) = oneshot::channel();
         let view = Arc::new(view);
         let lifetime = Arc::downgrade(&view);
@@ -243,8 +263,10 @@ impl Client {
                                 break;
                             }
                             if delivered.is_none_or(|end| offset > end) {
-                                out.bulk_tx.send((output_frame(&id, offset, data), Some(lifetime.clone())))
+                                let (flushed, written) = oneshot::channel();
+                                out.bulk_tx.send((output_frame(&id, offset, data), Some(lifetime.clone()), Some(flushed)))
                                     .await.map_err(|_| ())?;
+                                written.await.map_err(|_| ())?;
                                 delivered = Some(offset);
                             }
                             let ack = json!({"view":key.to_string(),"pty_id":id,"output_ack":offset});
@@ -312,6 +334,7 @@ pub(crate) async fn incoming(
         id: format!("mesh:{}:{epoch}:{key}", origin.0),
         views: HashMap::new(),
         remote: HashMap::new(),
+        pending: None,
     };
     let requested = match &call {
         RpcCall::PtyAttach(p) => Some(&p.pty_id),
@@ -342,6 +365,7 @@ pub(crate) async fn incoming(
             });
         }
         RpcCall::PtyDetach(p) => {
+            let mut p = p.clone();
             {
                 let mut views = state.mesh.views.lock().unwrap();
                 let Some(view) = views.get_mut(&index).filter(|v| v.epoch == epoch) else {
@@ -351,12 +375,17 @@ pub(crate) async fn incoming(
                     view.detach_pending = true;
                     return Ok(Value::Null);
                 }
+                if !view.attached && p.pty_id.0.is_empty() {
+                    p.pty_id = view.id.clone().unwrap();
+                }
                 if view.id.as_ref() != Some(&p.pty_id) {
                     return Ok(Value::Null);
                 }
                 views.remove(&index);
             }
-            return client.dispatch(state, service.as_ref(), call).await;
+            return client
+                .dispatch(state, service.as_ref(), RpcCall::PtyDetach(p))
+                .await;
         }
         _ => return client.dispatch(state, service.as_ref(), call).await,
     };
@@ -470,6 +499,9 @@ pub(crate) async fn incoming(
                     event = exits.recv() => {
                         let exit = event.map_err(|_| ())?;
                         if exit.pty_id == id {
+                            if !ended {
+                                output.as_mut().await?;
+                            }
                             let event = json!({"view":key.to_string(),"pty_id":id,"exit":exit});
                             router.upgrade().ok_or(())?.reply_stream(&route, MeshFrame::Event(event)).map_err(|_| ())?;
                             return Ok::<(),()>(())
@@ -525,7 +557,7 @@ pub(crate) async fn incoming(
     Ok(reply)
 }
 
-// A view advances only after the source has queued this chunk. Lost frames,
+// A view advances only after the source has flushed this chunk. Lost frames,
 // acknowledgements and lagged subscriptions replay just its in-flight bytes.
 async fn send_output(
     router: &hitchd_mesh::relay::MeshRouter,

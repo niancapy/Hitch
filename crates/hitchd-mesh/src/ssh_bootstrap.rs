@@ -87,7 +87,7 @@ pub fn build_stdio_bridge_spec(
     command(
         target,
         ssh_extra_args,
-        "~/.hitch/bin/hitchd-stable stdio-bridge",
+        "~/.hitch/bin/hitchd-stable mesh stdio-bridge",
     )
 }
 
@@ -115,6 +115,20 @@ pub struct RemotePeer {
 impl RemotePeer {
     pub fn trust(&self, store: &PeerTrustStore, alias: &str, reconnect: bool) -> Result<()> {
         Ok(store.trust_upsert(&self.pin(alias, reconnect))?)
+    }
+
+    pub fn apply_ssh_trust(
+        &self,
+        store: &PeerTrustStore,
+        alias: &str,
+        attempt: Option<(&str, bool)>,
+    ) -> Result<()> {
+        match attempt {
+            Some((ticket, rollback)) => {
+                Ok(store.ssh_trust(&self.pin(alias, false), ticket, rollback)?)
+            }
+            None => self.trust(store, alias, false),
+        }
     }
 
     fn pin(&self, alias: &str, reconnect: bool) -> TrustedPeer {
@@ -295,9 +309,11 @@ test "$(printf '%s' "$actual" | cut -d ' ' -f 1)" = '{}' || exit 65
 chmod +x "$tmp"
 mv -f "$tmp" hitchd-next
 : > ".hitchd-deploy-lock/$ticket"
-HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --self-test"#,
+test "$(./hitchd-next --version)" = "hitchd {expected}" || {{ echo "candidate version mismatch, expected {expected}" >&2; exit 66; }}
+HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --self-test --expected-version {expected}"#,
             digest.to_ascii_lowercase(),
             ticket = uuid::Uuid::new_v4(),
+            expected = self.expected_version,
         );
         match self
             .remote(target, &format!("sh -c {}", quote(&script)), file)
@@ -355,6 +371,13 @@ HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --
         {
             return Err(SshError::Invalid("local identity"));
         }
+        if !self
+            .expected_version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+        {
+            return Err(SshError::Invalid("expected version"));
+        }
         let expected = version(self.expected_version)?;
         let mut emit = |stage, detail: &str| {
             progress(SshBootstrapProgressEvent {
@@ -404,12 +427,11 @@ HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --
         if self.scanner.target(target_id)? != target {
             return Err(SshError::TargetChanged);
         }
-        let trust_command = format!(
-            "~/.hitch/bin/hitchd-stable peer trust-upsert --node-id {} --pubkey {} --print-self",
-            quote(&self.local_node_id.0),
-            quote(self.local_pubkey_hex)
-        );
-        let peer = parse_peer(&self.remote(&target, &trust_command, None).await?)?;
+        let peer = parse_peer(
+            &self
+                .remote(&target, "~/.hitch/bin/hitchd-stable peer identity", None)
+                .await?,
+        )?;
         if self.scanner.target(target_id)? != target
             || target
                 .bound_node_id
@@ -424,32 +446,55 @@ HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --
         };
         trust(&mut attempt)?;
         emit(Stage::StartingServiceAndProbingAgents, service);
-        self.remote(
-            &target,
-            "~/.hitch/bin/hitchd-stable service ensure-running",
-            None,
-        )
-        .await?;
-        let connected_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(std::io::Error::other)?
-            .as_millis() as i64;
-        let version = if upgrade {
-            self.expected_version
-        } else {
-            installed
-        };
+        if self.scanner.target(target_id)? != target {
+            return Err(SshError::TargetChanged);
+        }
         let peer = attempt.peer;
-        let bind = |db: &rusqlite::Connection| {
-            SshConfigScanner::bind_target(db, &target, &peer.node_id, version, connected_ms)
-        };
-        if let Some((store, pin)) = attempt.pending {
-            store.update::<SshError>(|tx| {
-                PeerTrustStore::upsert_in(tx, &pin)?;
-                bind(tx)
-            })?;
-        } else {
-            bind(&*self.scanner.db()?)?;
+        let ticket = uuid::Uuid::new_v4();
+        let trust_command = format!(
+            "~/.hitch/bin/hitchd-stable peer trust-upsert --node-id {} --pubkey {} --attempt {ticket} --expected-key {}",
+            quote(&self.local_node_id.0),
+            quote(self.local_pubkey_hex),
+            peer.public_key_hex
+        );
+        let result = async {
+            self.remote(&target, &trust_command, None).await?;
+            let start = format!(
+                "~/.hitch/bin/hitchd-stable service ensure-running --expected-version {}",
+                self.expected_version
+            );
+            self.remote(&target, &start, None).await?;
+            let connected_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(std::io::Error::other)?
+                .as_millis() as i64;
+            let bind = |db: &rusqlite::Connection| {
+                SshConfigScanner::bind_target(
+                    db,
+                    &target,
+                    &peer.node_id,
+                    self.expected_version,
+                    connected_ms,
+                )
+            };
+            if let Some((store, pin)) = attempt.pending {
+                store.update::<SshError>(|tx| {
+                    bind(tx)?;
+                    PeerTrustStore::upsert_in(tx, &pin)?;
+                    Ok(())
+                })
+            } else {
+                bind(&*self.scanner.db()?)
+            }
+        }
+        .await;
+        if let Err(error) = result {
+            self.remote(&target, &format!("{trust_command} --rollback"), None)
+                .await
+                .map_err(|rollback| {
+                    SshError::Trust(format!("{error}; rollback failed: {rollback}"))
+                })?;
+            return Err(error);
         }
         Ok(peer)
     }

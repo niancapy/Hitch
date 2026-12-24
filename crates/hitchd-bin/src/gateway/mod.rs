@@ -55,7 +55,11 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use hitchd_acp::{config::HitchHomePaths, registry::NodeAgentRegistry};
+use hitchd_acp::{
+    config::HitchHomePaths,
+    process_cage::{ManagedChild, ManagedCommandSpec, ProcessCageError},
+    registry::NodeAgentRegistry,
+};
 use hitchd_protocol::{NodeAgentProbeStatus, ThreadId};
 use hitchd_storage::{SecretRedactor, Storage};
 use serde_json::{Value, json};
@@ -77,7 +81,11 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+type BridgeLauncher =
+    dyn Fn(ManagedCommandSpec) -> Result<ManagedChild, ProcessCageError> + Send + Sync;
+
 pub struct GatewayState {
+    pub ssh_bridge: Arc<BridgeLauncher>,
     pub registry: Arc<NodeAgentRegistry>,
     pub hub: Arc<ThreadEventHub>,
     pub spawner: Arc<dyn EndpointSpawner>,
@@ -104,6 +112,7 @@ impl GatewayState {
             hub.storage.clone(),
         ));
         let state = Self {
+            ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
             registry,
             hub,

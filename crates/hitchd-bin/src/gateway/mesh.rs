@@ -10,10 +10,7 @@ use axum::{
     extract::{State, WebSocketUpgrade},
     response::Response,
 };
-use hitchd_acp::{
-    config::HitchHomePaths,
-    process_cage::{ManagedChild, StdioMode},
-};
+use hitchd_acp::{config::HitchHomePaths, process_cage::StdioMode};
 use hitchd_mesh::{
     access_link::create_access_link,
     identity::{MeshError, NodeIdentity},
@@ -92,7 +89,7 @@ impl Mesh {
     }
     pub fn bind(&self, state: &Arc<GatewayState>) -> std::io::Result<()> {
         self.owner.set(Arc::downgrade(state)).unwrap();
-        self.start_links()
+        self.start_links(state)
     }
     pub async fn request(&self, target: &NodeId, id: JsonRpcId, call: RpcCall) -> RpcResult<Value> {
         let req = JsonRpcRequest {
@@ -154,8 +151,8 @@ pub(super) async fn trust_ticket(
     if std::fs::remove_file(path).is_err() {
         return StatusCode::FORBIDDEN;
     }
-    let Ok((node_id, public_key_hex, alias)) =
-        serde_json::from_slice::<(NodeId, String, String)>(&contents)
+    let Ok((node_id, public_key_hex, alias, operation)) =
+        serde_json::from_slice::<(NodeId, String, String, Option<(&str, bool)>)>(&contents)
     else {
         return StatusCode::BAD_REQUEST;
     };
@@ -164,7 +161,7 @@ pub(super) async fn trust_ticket(
         public_key_hex,
         endpoints: vec![],
     };
-    match peer.trust(&state.mesh.peers, &alias, false) {
+    match peer.apply_ssh_trust(&state.mesh.peers, &alias, operation) {
         Ok(()) => StatusCode::OK,
         Err(_) => StatusCode::CONFLICT,
     }
@@ -208,6 +205,26 @@ impl GatewayState {
             }
             _ => self.dispatch(call).await,
         }
+    }
+
+    async fn connect_ssh(&self, target: &SshHostTarget, node: &NodeId) -> RpcResult<()> {
+        let spec = build_stdio_bridge_spec(target, &[])
+            .map_err(internal)?
+            .stderr(StdioMode::Null);
+        let mut child = (self.ssh_bridge)(spec).map_err(internal)?;
+        let stream = tokio::io::join(child.take_stdout().unwrap(), child.take_stdin().unwrap());
+        self.mesh
+            .router
+            .attach_stream(stream, Some(node))
+            .await
+            .map_err(mesh_error)?;
+        self.mesh.connected(node.clone());
+        tokio::spawn(async move {
+            if !matches!(child.wait().await, Ok(status) if status.success()) {
+                eprintln!("SSH bridge stopped unexpectedly");
+            }
+        });
+        Ok(())
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -389,27 +406,12 @@ impl GatewayState {
                         SshError::TargetChanged => error(409, "SSH target changed"),
                         SshError::Trust(_) => error(403, "SSH trust rejected"),
                         SshError::ChecksumMismatch => error(502, "SSH binary checksum mismatch"),
+                        SshError::Exit(Some(66)) => error(502, "SSH candidate version mismatch"),
                         _ => error(502, "SSH bootstrap failed"),
                     })?;
                 let node_id = peer.node_id;
                 if !matches!(self.mesh.router.route_to(&node_id),Ok(route) if route.via.is_none()) {
-                    let spec = build_stdio_bridge_spec(&target, &[])
-                        .map_err(internal)?
-                        .stderr(StdioMode::Null);
-                    let mut child = ManagedChild::spawn(spec).map_err(internal)?;
-                    let stream =
-                        tokio::io::join(child.take_stdout().unwrap(), child.take_stdin().unwrap());
-                    self.mesh
-                        .router
-                        .attach_stream(stream, Some(&node_id))
-                        .await
-                        .map_err(mesh_error)?;
-                    self.mesh.connected(node_id.clone());
-                    tokio::spawn(async move {
-                        if !matches!(child.wait().await,Ok(status) if status.success()) {
-                            eprintln!("SSH bridge stopped unexpectedly");
-                        }
-                    });
+                    self.connect_ssh(&target, &node_id).await?;
                 }
                 let probes = self
                     .mesh

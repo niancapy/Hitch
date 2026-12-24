@@ -100,6 +100,24 @@ async fn ensure_running_rejects_old_daemon_version() {
 }
 
 #[tokio::test]
+async fn promote_rejects_wrong_candidate_version_before_replacing_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let stable = bin.join(format!("hitchd-stable{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&stable, b"original").unwrap();
+    let spec = ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+        .env("HITCH_HOME", dir.path())
+        .args(["promote", "--self-test", "--expected-version", "99.0.0"]);
+    let output = spawn_and_capture(spec, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read(stable).unwrap(), b"original");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("version mismatch, expected 99.0.0"));
+}
+
+#[tokio::test]
 async fn promote_respects_deploy_lock_before_self_test() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");

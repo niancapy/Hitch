@@ -56,8 +56,48 @@ impl PeerTrustStore {
             revoked: broadcast::channel(64).0,
             _storage: storage,
         };
-        store.update::<MeshError>(|_| Ok(()))?;
+        store.update::<MeshError>(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS mesh_relay_seen (
+                origin_node_id TEXT NOT NULL, nonce BLOB NOT NULL, expires_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(origin_node_id, nonce)) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS mesh_relay_expiry ON mesh_relay_seen(expires_at_ms);
+                CREATE TABLE IF NOT EXISTS mesh_ssh_attempts (
+                    peer_node_id TEXT PRIMARY KEY, attempt TEXT NOT NULL);",
+            )?;
+            tx.execute(
+                "DELETE FROM mesh_relay_seen WHERE expires_at_ms < ?1",
+                [now_ms()],
+            )?;
+            Ok(())
+        })?;
         Ok(store)
+    }
+
+    pub(crate) fn record_relay(
+        &self,
+        origin: &NodeId,
+        nonce: &[u8; 16],
+        now: i64,
+        expires: i64,
+    ) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM mesh_relay_seen WHERE expires_at_ms < ?1",
+            [now],
+        )?;
+        let inserted = tx.execute(
+            "INSERT INTO mesh_relay_seen SELECT ?1, ?2, ?3
+             WHERE (SELECT count(*) FROM mesh_relay_seen) < 131072
+             ON CONFLICT(origin_node_id, nonce) DO NOTHING",
+            params![origin.0, nonce, expires],
+        )?;
+        tx.commit()?;
+        if inserted == 0 {
+            return Err(MeshError::Auth);
+        }
+        Ok(())
     }
 
     fn write_mirror(&self, db: &Connection) -> Result<()> {
@@ -98,6 +138,45 @@ impl PeerTrustStore {
         self.update(|tx| Self::upsert_in(tx, peer))
     }
 
+    pub(crate) fn ssh_trust(&self, pin: &TrustedPeer, attempt: &str, rollback: bool) -> Result<()> {
+        let id = &pin.peer_node_id;
+        let mut removed = false;
+        self.update::<MeshError>(|tx| {
+            if rollback {
+                let owned = tx.execute(
+                    "DELETE FROM mesh_ssh_attempts WHERE peer_node_id=?1 AND attempt=?2",
+                    params![id.0, attempt],
+                )?;
+                if owned == 1 {
+                    removed = tx.execute(
+                        "DELETE FROM mesh_peers WHERE peer_node_id=?1 AND public_key_hex=?2",
+                        params![id.0, pin.public_key_hex],
+                    )? == 1;
+                }
+            } else if let Some(existing) = Self::read(tx, Some(id))?.pop() {
+                if existing.public_key_hex != pin.public_key_hex {
+                    return Err(MeshError::Auth);
+                }
+                // Another successful pin has adopted this peer.
+                tx.execute(
+                    "DELETE FROM mesh_ssh_attempts WHERE peer_node_id=?1 AND attempt<>?2",
+                    params![id.0, attempt],
+                )?;
+            } else {
+                Self::upsert_in(tx, pin)?;
+                tx.execute(
+                    "INSERT INTO mesh_ssh_attempts VALUES (?1,?2)",
+                    params![id.0, attempt],
+                )?;
+            }
+            Ok(())
+        })?;
+        if removed {
+            let _ = self.revoked.send(id.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) fn upsert_in(tx: &Connection, peer: &TrustedPeer) -> Result<()> {
         NodeIdentity::public_key(&peer.public_key_hex)?;
         if peer.peer_node_id.0.trim().is_empty()
@@ -118,6 +197,10 @@ impl PeerTrustStore {
             }
             PeerSource::SshBootstrap => "ssh_bootstrap",
         };
+        tx.execute(
+            "DELETE FROM mesh_ssh_attempts WHERE peer_node_id=?1",
+            [&peer.peer_node_id.0],
+        )?;
         let count = tx.execute(
                 "INSERT INTO mesh_peers (peer_node_id,alias,peer_source,public_key_hex,endpoints_json,reconnect_launch,updated_at_ms)
                  VALUES (?1,?2,?3,?4,?5,?6,?7)
@@ -171,6 +254,10 @@ impl PeerTrustStore {
 
     pub fn remove_peer(&self, id: &NodeId) -> Result<()> {
         self.update::<MeshError>(|tx| {
+            tx.execute(
+                "DELETE FROM mesh_ssh_attempts WHERE peer_node_id=?1",
+                [&id.0],
+            )?;
             tx.execute("DELETE FROM mesh_peers WHERE peer_node_id=?1", [&id.0])?;
             Ok(())
         })?;

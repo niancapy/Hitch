@@ -4,6 +4,7 @@
 use super::*;
 use hitchd_mesh::{
     oplog::{MeshOpRecord, VersionVector},
+    relay::LinkEpoch,
     transport::MeshFrame,
 };
 use serde::{Deserialize, Serialize};
@@ -19,16 +20,16 @@ pub(super) struct Links {
 }
 
 struct Link {
-    via: Option<NodeId>,
+    path: LinkEpoch,
     epoch: u64,
     lifetime: watch::Sender<()>,
 }
 
 impl Links {
-    fn insert(&mut self, peer: NodeId, via: Option<NodeId>) -> &Link {
+    fn insert(&mut self, peer: NodeId, path: LinkEpoch) -> &Link {
         self.next_epoch += 1;
         let link = Link {
-            via,
+            path,
             epoch: self.next_epoch,
             lifetime: watch::channel(()).0,
         };
@@ -49,21 +50,18 @@ const PAGE_SIZE: usize = 64;
 impl Mesh {
     pub(in crate::gateway) fn link(&self, peer: &NodeId) -> RpcResult<(u64, watch::Receiver<()>)> {
         let mut links = self.links.lock().unwrap();
-        let via = self.router.route_to(peer).map_err(mesh_error)?.via;
+        let path = self.router.link_epoch(peer).map_err(mesh_error)?;
         let link = match links.active.get(peer) {
-            Some(link) if link.via == via => link,
-            _ => links.insert(peer.clone(), via),
+            Some(link) if link.path == path => link,
+            _ => links.insert(peer.clone(), path),
         };
         Ok((link.epoch, link.lifetime.subscribe()))
     }
 
     pub(super) fn connected(&self, peer: NodeId) {
-        let mut links = self.links.lock().unwrap();
-        links
-            .active
-            .retain(|_, link| link.via.as_ref() != Some(&peer));
-        links.insert(peer.clone(), None);
-        drop(links);
+        if self.link(&peer).is_err() {
+            return;
+        }
         if let Some(state) = self.owner.get().unwrap().upgrade() {
             if state.oplog_sync(&peer, None).is_err() {
                 eprintln!("Initial mesh oplog exchange failed");
@@ -71,34 +69,43 @@ impl Mesh {
         }
     }
 
-    pub(super) fn start_links(&self) -> std::io::Result<()> {
+    pub(super) fn start_links(&self, state: &GatewayState) -> std::io::Result<()> {
         let mut frames = self.router.subscribe();
+        let mut changes = self.router.link_changes();
         let peers = self.peers.list_peers().map_err(std::io::Error::other)?;
+        let targets = SshConfigScanner::open(&state.data_dir(), &state.hub.storage)
+            .and_then(|scanner| scanner.list_ssh_targets())
+            .map_err(std::io::Error::other)?;
+        let ssh_nodes: std::collections::HashSet<_> = targets
+            .into_iter()
+            .filter(|t| t.reconnect_on_launch)
+            .filter_map(|t| t.bound_node_id)
+            .collect();
         for peer in peers {
-            if peer.reconnect_launch && peer.endpoints.iter().any(|url| url.starts_with("ws://")) {
+            let ws = peer.endpoints.iter().any(|url| url.starts_with("ws://"));
+            if (ws && peer.reconnect_launch) || (!ws && ssh_nodes.contains(&peer.peer_node_id)) {
                 self.reconnect(peer.peer_node_id);
             }
         }
         let owner = self.owner.get().unwrap().clone();
         let mut shutdown = self.shutdown.subscribe();
         tokio::spawn(async move {
-            // This router exposes route snapshots, but no disconnect callback.
-            let mut check = interval(Duration::from_millis(50));
             let mut sync = interval(Duration::from_secs(15));
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    _ = check.tick() => {
+                    changed = changes.changed() => {
+                        if changed.is_err() { break; }
                         let Some(state) = owner.upgrade() else { break };
                         let mesh = &state.mesh;
                         mesh.links.lock().unwrap().active.retain(|id, link| {
-                            mesh.router.route_to(id).is_ok_and(|route| route.via == link.via)
+                            mesh.router.link_epoch(id).is_ok_and(|path| path == link.path)
                         });
                     }
                     _ = sync.tick() => {
                         let Some(state) = owner.upgrade() else { break };
                         for (peer, link) in &state.mesh.links.lock().unwrap().active {
-                            if link.via.is_none() && state.oplog_sync(peer, None).is_err() {
+                            if link.path.via.is_none() && state.oplog_sync(peer, None).is_err() {
                                 eprintln!("Mesh oplog exchange failed");
                             }
                         }
@@ -132,21 +139,47 @@ impl Mesh {
                 loop {
                     let Some(state) = owner.upgrade() else { return };
                     let mesh = &state.mesh;
-                    let endpoints = match mesh.peers.get_peer(&peer) {
-                        Ok(Some(p)) if p.reconnect_launch => p.endpoints,
-                        Ok(_) => return,
+                    let pin = match mesh.peers.get_peer(&peer) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => return,
                         Err(_) => {
                             eprintln!("Cannot read reconnect settings");
                             return;
                         }
                     };
                     let router = mesh.router.clone();
-                    drop(state);
-                    for endpoint in endpoints.iter().filter(|url| url.starts_with("ws://")) {
-                        if router.route_to(&peer).is_ok_and(|r| r.via.is_none()) {
+                    if router.route_to(&peer).is_ok_and(|r| r.via.is_none()) {
+                        return;
+                    }
+                    let ws: Vec<_> = pin
+                        .endpoints
+                        .into_iter()
+                        .filter(|url| url.starts_with("ws://"))
+                        .collect();
+                    if ws.is_empty() {
+                        let targets = SshConfigScanner::open(&state.data_dir(), &state.hub.storage)
+                            .and_then(|scanner| scanner.list_ssh_targets());
+                        let targets = match targets {
+                            Ok(targets) => targets,
+                            Err(_) => {
+                                eprintln!("Cannot read SSH reconnect settings");
+                                return;
+                            }
+                        };
+                        let Some(target) = targets.iter().find(|t| {
+                            t.reconnect_on_launch && t.bound_node_id.as_ref() == Some(&peer)
+                        }) else {
+                            return;
+                        };
+                        if state.connect_ssh(target, &peer).await.is_ok() {
                             return;
                         }
-                        if router.connect_ws(endpoint, &peer).await.is_ok() {
+                    } else if !pin.reconnect_launch {
+                        return;
+                    }
+                    drop(state);
+                    for endpoint in ws {
+                        if router.connect_ws(&endpoint, &peer).await.is_ok() {
                             if let Some(state) = owner.upgrade() {
                                 state.mesh.connected(peer);
                             }
