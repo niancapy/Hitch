@@ -1,5 +1,6 @@
 //! The client listener also provides a loopback bridge for SSH. Both /mesh
 //! routes hand the untouched socket to the same authenticated transport.
+mod links;
 mod transfer;
 use super::{
     GatewayState, RpcResult, ThreadEventHub, VERSION, pty,
@@ -41,6 +42,8 @@ pub(super) struct Mesh {
     pub listen: SocketAddr,
     pub progress: broadcast::Sender<SshBootstrapProgressEvent>,
     pub views: Mutex<pty::RemoteViews>,
+    links: Mutex<links::Links>,
+    shutdown: tokio::sync::watch::Sender<()>,
     owner: Arc<OnceLock<Weak<GatewayState>>>,
     cache: Mutex<HashMap<NodeId, (String, Vec<AdapterKind>)>>,
 }
@@ -82,11 +85,14 @@ impl Mesh {
             listen: ([127, 0, 0, 1], 0).into(),
             progress: broadcast::channel(64).0,
             views: Mutex::default(),
+            links: Mutex::default(),
+            shutdown: tokio::sync::watch::channel(()).0,
             cache: Mutex::default(),
         })
     }
-    pub fn bind(&self, state: &Arc<GatewayState>) {
+    pub fn bind(&self, state: &Arc<GatewayState>) -> std::io::Result<()> {
         self.owner.set(Arc::downgrade(state)).unwrap();
+        self.start_links()
     }
     pub async fn request(&self, target: &NodeId, id: JsonRpcId, call: RpcCall) -> RpcResult<Value> {
         let req = JsonRpcRequest {
@@ -124,8 +130,9 @@ pub(super) async fn upgrade(
     ws.max_message_size(65535)
         .max_frame_size(65535)
         .on_upgrade(move |socket| async move {
-            if state.mesh.router.accept_upgraded_ws(socket).await.is_err() {
-                eprintln!("Rejected mesh connection");
+            match state.mesh.router.accept_upgraded_ws(socket).await {
+                Ok(peer) => state.mesh.connected(peer),
+                Err(_) => eprintln!("Rejected mesh connection"),
             }
         })
 }
@@ -315,6 +322,7 @@ impl GatewayState {
                     .pair(&p.access_link)
                     .await
                     .map_err(mesh_error)?;
+                self.mesh.connected(node.clone());
                 let mut peer = self
                     .mesh
                     .peers
@@ -396,6 +404,7 @@ impl GatewayState {
                         .attach_stream(stream, Some(&node_id))
                         .await
                         .map_err(mesh_error)?;
+                    self.mesh.connected(node_id.clone());
                     tokio::spawn(async move {
                         if !matches!(child.wait().await,Ok(status) if status.success()) {
                             eprintln!("SSH bridge stopped unexpectedly");

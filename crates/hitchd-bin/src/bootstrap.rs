@@ -72,9 +72,14 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
     };
     match command {
         "promote" if self_test => {
-            crate::self_test::run()?;
             let bin = home.state_sqlite().with_file_name("bin");
             fs::create_dir_all(&bin)?;
+            // Share the atomic mkdir lock used by the SSH uploader.
+            let _lock = tempfile::Builder::new()
+                .prefix(".hitchd-deploy-lock")
+                .rand_bytes(0)
+                .tempdir_in(&bin)?;
+            crate::self_test::run()?;
             let tmp = tempfile::NamedTempFile::new_in(&bin)?;
             fs::copy(env::current_exe()?, tmp.path())?;
             tmp.as_file().sync_all()?;
@@ -196,11 +201,15 @@ async fn healthy(addr: SocketAddr, node: &str) -> Result<bool> {
         || health["service"] != "hitchd"
         || health["protocol"] != "hitch-rpc-v2"
         || health["node_id"] != node
-        || health["daemon_version"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty())
     {
         return Err("daemon identity mismatch".into());
+    }
+    if health["daemon_version"] != env!("CARGO_PKG_VERSION") {
+        return Err(concat!(
+            "daemon version mismatch, expected ",
+            env!("CARGO_PKG_VERSION")
+        )
+        .into());
     }
     Ok(true)
 }

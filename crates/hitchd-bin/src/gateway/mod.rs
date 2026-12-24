@@ -18,8 +18,8 @@
 //! shared by inbox.list and the requested and resolved events, independent of ACP wire IDs.
 //!
 //! Settings and managed Pi models have separate revisions after the first provider write.
-//! Use the revision from the corresponding get call. An omitted key preserves the stored
-//! credential for that provider. An empty key clears it. Stale writes return code 409.
+//! An omitted key preserves the stored credential only at the same base URL. Changing
+//! endpoints requires a new key or an empty key to clear it. Stale writes return 409.
 //! A running prompt holds exclusive access to its endpoint. Steering queues until it returns,
 //! model changes while busy return 409. Cancellation drops an unresponsive engine after 3s.
 //!
@@ -155,7 +155,7 @@ impl GatewayServer {
         };
         state.mesh.listen = peer_listener.as_ref().unwrap_or(&listener).local_addr()?;
         let state = Arc::new(state);
-        state.mesh.bind(&state);
+        state.mesh.bind(&state)?;
         if let Some(workspace) = &state.workspace {
             workspace.bind(Arc::downgrade(&state))?;
         }

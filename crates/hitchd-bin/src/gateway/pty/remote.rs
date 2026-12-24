@@ -10,18 +10,65 @@ use hitchd_mesh::{
     transport::{MeshFrame, StreamDir},
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
-pub(crate) type RemoteViews = HashMap<(NodeId, PtySessionId, Uuid), Arc<View>>;
-type Streams<'a> = FuturesUnordered<BoxFuture<'a, Result<(), ()>>>;
+pub(crate) type RemoteViews = HashMap<(NodeId, Uuid), TargetView>;
+
+// The legacy relay only echoes a trace. Bind it to exactly one directed view.
+fn stream_trace(id: &PtySessionId, key: Uuid, direction: StreamDir) -> TraceId {
+    let mut digest = Sha256::new();
+    digest.update(key.as_bytes());
+    digest.update([direction as u8]);
+    digest.update(id.0.as_bytes());
+    TraceId(hex::encode(&digest.finalize()[..16]))
+}
+
+fn route_failure(
+    frame: &MeshFrame,
+    route: &Route,
+    peer: &NodeId,
+    trace: &TraceId,
+) -> Option<MeshError> {
+    match frame {
+        MeshFrame::RouteFailed {
+            target_node_id,
+            busy,
+        } if target_node_id == peer && route.trace_id == *trace => Some(if *busy {
+            MeshError::Busy
+        } else {
+            MeshError::Offline
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) struct TargetView {
+    epoch: u64,
+    id: Option<PtySessionId>,
+    attached: bool,
+    detach_pending: bool,
+    lifetime: Arc<View>,
+}
+
+type Finished = Option<(PtySessionId, Weak<View>)>;
+pub(super) type Streams<'a> = FuturesUnordered<BoxFuture<'a, Result<Finished, ()>>>;
 
 pub(super) struct ViewSlot {
     pub node: NodeId,
     key: Uuid,
     view: Option<Arc<View>>,
+    attached: bool,
+    epoch: u64,
 }
 
 impl ViewSlot {
+    pub fn matches(&self, lifetime: &Weak<View>) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|v| Weak::ptr_eq(&Arc::downgrade(v), lifetime))
+    }
+
     async fn request(&self, state: &GatewayState, call: RpcCall) -> RpcResult<Value> {
         state
             .mesh
@@ -49,7 +96,10 @@ impl ViewSlot {
         deadline: Instant,
         confirmed: bool,
     ) -> RpcResult<()> {
-        if self.view.as_ref().is_none_or(|view| view.is_closed()) {
+        if !self.attached
+            || self.view.as_ref().is_none_or(|view| view.is_closed())
+            || state.mesh.link(&self.node)?.0 != self.epoch
+        {
             return Err(error(409, "PTY session is not attached"));
         }
         if Instant::now() >= deadline {
@@ -70,11 +120,14 @@ impl ViewSlot {
         }
         let mut payload = self.key.as_bytes().to_vec();
         payload.extend_from_slice(bytes);
-        state
-            .mesh
-            .router
-            .route_binary_stream(
-                &self.node,
+        // reply_stream preserves our trace through a relay's RouteFailed.
+        let router = &state.mesh.router;
+        let mut route = router.route_to(&self.node).map_err(mesh_error)?;
+        std::mem::swap(&mut route.origin_node_id, &mut route.target_node_id);
+        route.trace_id = stream_trace(id, self.key, StreamDir::Input);
+        router
+            .reply_stream(
+                &route,
                 MeshFrame::PtyBinary {
                     pty_id: id.clone(),
                     stream_dir: StreamDir::Input,
@@ -109,121 +162,132 @@ impl Client {
         if slot.is_none() && matches!(call, RpcCall::PtyAttach(_) | RpcCall::PtySpawn(_)) {
             self.check_capacity()?;
         }
-        let key = slot.map_or_else(Uuid::new_v4, |s| s.key);
+        let (epoch, mut closed) = state.mesh.link(&node)?;
+        let key = slot
+            .filter(|s| s.epoch == epoch)
+            .map_or_else(Uuid::new_v4, |s| s.key);
+        let attached = matches!(call, RpcCall::PtyAttach(_));
         let slot = ViewSlot {
             node: node.clone(),
             key,
             view: None,
+            attached,
+            epoch,
         };
-        if let RpcCall::PtyAttach(p) = &call {
-            let id = p.pty_id.clone();
-            if !(1..=MAX_ID).contains(&id.0.len()) {
-                return Err(invalid());
-            }
-            let mut frames = state.mesh.router.subscribe();
-            self.remote.insert(id.clone(), slot);
-            let slot = self.remote.get_mut(&id).unwrap();
-            let reply = match slot.request(state, call).await {
-                Ok(reply) => reply,
-                Err(err) => {
-                    self.remote.remove(&id);
-                    return Err(err);
+        let attach_id = match &call {
+            RpcCall::PtyAttach(p) => {
+                if !(1..=MAX_ID).contains(&p.pty_id.0.len()) {
+                    return Err(invalid());
                 }
-            };
-            let (view, mut detached) = oneshot::channel();
-            let view = Arc::new(view);
-            let lifetime = Arc::downgrade(&view);
-            slot.view = Some(view);
-            streams.push(Box::pin(async move {
-                loop {
-                    let (route, frame) = tokio::select! {
-                        biased;
-                        _ = &mut detached => return Ok(()),
-                        frame = frames.recv() => frame.map_err(|_| ())?,
-                    };
-                    if let MeshFrame::RouteFailed {
-                        target_node_id,
-                        busy,
-                    } = frame
-                    {
-                        if target_node_id == node {
-                            let err = if busy {
-                                MeshError::Busy
-                            } else {
-                                MeshError::Offline
-                            };
-                            out.input_result(id.clone(), None, Err(mesh_error(err)))
-                                .await?;
+                Some(p.pty_id.clone())
+            }
+            RpcCall::PtySpawn(_) => None,
+            RpcCall::PtyDetach(p) => {
+                self.remote.remove(&p.pty_id);
+                return slot.request(state, call).await;
+            }
+            _ => return slot.request(state, call).await,
+        };
+        let mut frames = state.mesh.router.subscribe();
+        let router = state.mesh.router.clone();
+        let (id, reply) = match attach_id {
+            Some(id) => {
+                // Socket close must be able to detach even while the RPC is pending.
+                let previous = self.remote.insert(id.clone(), slot);
+                match self.remote[&id].request(state, call).await {
+                    Ok(reply) => (id, reply),
+                    Err(err) => {
+                        if let Some(previous) = previous {
+                            self.remote.insert(id, previous);
+                        } else {
+                            self.remote.remove(&id);
                         }
+                        return Err(err);
+                    }
+                }
+            }
+            None => {
+                let reply = slot.request(state, call).await?;
+                let id: PtySessionId =
+                    serde_json::from_value(reply["pty_id"].clone()).map_err(internal)?;
+                self.remote.insert(id.clone(), slot);
+                (id, reply)
+            }
+        };
+        let (view, detached) = oneshot::channel();
+        let view = Arc::new(view);
+        let lifetime = Arc::downgrade(&view);
+        self.remote.get_mut(&id).unwrap().view = Some(view);
+        streams.push(Box::pin(async move {
+            let pump = async {
+                let mut delivered = None;
+                let input = stream_trace(&id, key, StreamDir::Input);
+                loop {
+                    let (route, frame) = match frames.recv().await {
+                        Ok(frame) => frame,
+                        // Target retransmits just the unacknowledged output chunk.
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    if let Some(err) = route_failure(&frame, &route, &node, &input) {
+                        out.input_result(id.clone(), None, Err(mesh_error(err))).await?;
                         continue;
                     }
-                    if route.origin_node_id != node {
-                        continue;
-                    }
+                    if route.origin_node_id != node { continue; }
                     match frame {
-                        MeshFrame::PtyBinary {
-                            pty_id,
-                            stream_dir: StreamDir::Output,
-                            payload,
-                        } if pty_id == id && payload.starts_with(key.as_bytes()) => {
-                            let offset = u64::from_be_bytes(
-                                payload.get(16..24).ok_or(())?.try_into().unwrap(),
-                            );
+                        MeshFrame::PtyBinary { pty_id, stream_dir: StreamDir::Output, payload }
+                            if pty_id == id && payload.starts_with(key.as_bytes()) => {
+                            let Some(bytes) = payload.get(16..24) else {break};
+                            let offset = u64::from_be_bytes(bytes.try_into().unwrap());
                             let data = &payload[24..];
-                            if offset > MAX_SAFE_OFFSET
-                                || data.len() > MAX_PAYLOAD
-                                || offset < data.len() as u64
-                            {
-                                return Err(());
+                            if offset > MAX_SAFE_OFFSET || data.len() > MAX_PAYLOAD || offset < data.len() as u64 {
+                                break;
                             }
-                            out.bulk_tx
-                                .send((output_frame(&id, offset, data), Some(lifetime.clone())))
-                                .await
-                                .map_err(|_| ())?;
+                            if delivered.is_none_or(|end| offset > end) {
+                                out.bulk_tx.send((output_frame(&id, offset, data), Some(lifetime.clone())))
+                                    .await.map_err(|_| ())?;
+                                delivered = Some(offset);
+                            }
+                            let ack = json!({"view":key.to_string(),"pty_id":id,"output_ack":offset});
+                            match router.reply_stream(&route, MeshFrame::Event(ack)) {
+                                Ok(()) | Err(MeshError::Busy) => {}
+                                Err(_) => break,
+                            }
                         }
                         MeshFrame::Event(value)
-                            if value["view"] == key.to_string() && value["pty_id"] == id.0 =>
-                        {
+                            if value["view"] == key.to_string() && value["pty_id"] == id.0 => {
                             if let Some(err) = value.get("input_error") {
-                                out.input_result(
-                                    id.clone(),
-                                    None,
-                                    Err(serde_json::from_value(err.clone()).map_err(|_| ())?),
-                                )
-                                .await?;
+                                let Ok(err) = serde_json::from_value(err.clone()) else { break };
+                                out.input_result(id.clone(), None, Err(err)).await?;
                             } else if let Some(exit) = value.get("exit") {
-                                let event: PtyExitedNotification =
-                                    serde_json::from_value(exit.clone()).map_err(|_| ())?;
-                                if event.pty_id != id || event.origin_node_id != node {
-                                    return Err(());
-                                }
-                                out.high_priority_tx
-                                    .send(Some(notification(RpcEvent::PtyExited(event))?))
-                                    .await
-                                    .map_err(|_| ())?;
-                                return Ok(());
-                            } else {
-                                return Err(());
+                                let Ok(event) = serde_json::from_value::<PtyExitedNotification>(exit.clone()) else {break};
+                                if event.pty_id != id || event.origin_node_id != node {break;}
+                                return Ok::<_, ()>(Some(event));
+                            } else if value["disconnected"] == true {
+                                break;
                             }
                         }
                         _ => {}
                     }
                 }
-            }));
-            return Ok(reply);
-        }
-        if let RpcCall::PtyDetach(p) = &call {
-            let id = p.pty_id.clone();
-            let result = slot.request(state, call).await;
-            self.remote.remove(&id);
-            return result;
-        }
-        let spawn = matches!(call, RpcCall::PtySpawn(_));
-        let reply = slot.request(state, call).await?;
-        if spawn {
-            let id = serde_json::from_value(reply["pty_id"].clone()).map_err(internal)?;
-            self.remote.insert(id, slot);
-        }
+                Ok(None)
+            };
+            let exit = tokio::select! {
+                biased;
+                _ = detached => return Ok(None),
+                _ = closed.changed() => None,
+                result = pump => result?,
+            };
+            if attached {
+                let message = match exit {
+                    Some(event) => notification(RpcEvent::PtyExited(event))?,
+                    None => Message::text(json!({"jsonrpc":"2.0","method":"event.pty_exited",
+                        "params":{"origin_node_id":node,"pty_id":id,"exit_code":null,"reason":"disconnected"}}).to_string()),
+                };
+                out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+            }
+            Ok(Some((id, lifetime)))
+        }));
         Ok(reply)
     }
 }
@@ -243,126 +307,27 @@ pub(crate) async fn incoming(
     };
     let key = Uuid::parse_str(key).map_err(|_| invalid())?;
     let origin = &route.origin_node_id;
-    let mut client = Client::new();
-    client.id = format!("mesh:{}:{key}", origin.0);
-    match call {
-        RpcCall::PtyAttach(p) => {
-            let mut exits = service.subscribe_exits();
-            let mut frames = state.mesh.router.subscribe();
-            let (reply, session) = client.attach(state, service.as_ref(), &p).await?;
-            let id = p.pty_id.clone();
-            let index = (origin.clone(), id.clone(), key);
-            let (view, detached) = oneshot::channel();
-            let view = Arc::new(view);
-            let lifetime = Arc::downgrade(&view);
-            state.mesh.views.lock().unwrap().insert(index.clone(), view);
-            let owner = Arc::downgrade(state);
-            let router = Arc::downgrade(&state.mesh.router);
-            let service = service.clone();
-            tokio::spawn(async move {
-                let output = forward(
-                    service.as_ref(),
-                    client.id.clone(),
-                    p,
-                    session,
-                    |offset, chunk: &[u8]| {
-                        let mut payload = key.as_bytes().to_vec();
-                        payload.extend_from_slice(&offset.to_be_bytes());
-                        payload.extend_from_slice(chunk);
-                        let frame = MeshFrame::PtyBinary {
-                            pty_id: id.clone(),
-                            stream_dir: StreamDir::Output,
-                            payload,
-                        };
-                        let router = &router;
-                        let route = &route;
-                        async move {
-                            let until = Instant::now() + Duration::from_secs(5);
-                            loop {
-                                match router
-                                    .upgrade()
-                                    .ok_or(())?
-                                    .reply_stream(route, frame.clone())
-                                {
-                                    Ok(()) => return Ok(()),
-                                    Err(MeshError::Busy) if Instant::now() < until => {
-                                        tokio::time::sleep(Duration::from_millis(5)).await
-                                    }
-                                    _ => return Err(()),
-                                }
-                            }
-                        }
-                    },
-                );
-                tokio::pin!(output);
-                let pump = async {
-                    let mut health = tokio::time::interval(Duration::from_secs(5));
-                    let mut ended = false;
-                    loop {
-                        tokio::select! {
-                            result = &mut output, if !ended => {
-                                result?;
-                                ended = true;
-                            }
-                            _ = health.tick() => {
-                                router.upgrade().ok_or(())?.route_to(&route.origin_node_id).map_err(|_| ())?;
-                            }
-                            event = exits.recv() => {
-                                let exit = event.map_err(|_| ())?;
-                                if exit.pty_id == id {
-                                    let event = json!({"view":key.to_string(),"pty_id":id,"exit":exit});
-                                    router.upgrade().ok_or(())?.reply_stream(&route, MeshFrame::Event(event)).map_err(|_| ())?;
-                                    return Ok::<(),()>(())
-                                }
-                            }
-                            frame = frames.recv() => {
-                                let (from, frame) = frame.map_err(|_| ())?;
-                                let MeshFrame::PtyBinary{pty_id, stream_dir:StreamDir::Input, payload} = frame else {continue};
-                                if from.origin_node_id != route.origin_node_id || pty_id != id || !payload.starts_with(key.as_bytes()) {
-                                    continue;
-                                }
-                                let deadline = Instant::now() + INPUT_TIMEOUT;
-                                if let Err(err) = write(service.as_ref(), &client.id, &id, &payload[16..], deadline).await {
-                                    let event = json!({"view":key.to_string(),"pty_id":id,"input_error":err});
-                                    router.upgrade().ok_or(())?.reply_stream(&route, MeshFrame::Event(event)).map_err(|_| ())?;
-                                }
-                            }
-                        }
-                    }
-                };
-                tokio::select! {
-                    _ = detached => return,
-                    result = pump => if result.is_err() {
-                        if let Some(router) = router.upgrade() {
-                            let event = json!({"view":key.to_string(),"pty_id":id,"disconnected":true});
-                            if router.reply_stream(&route,MeshFrame::Event(event)).is_err() {
-                                eprintln!("Remote terminal connection lost");
-                            }
-                        }
-                    }
-                }
-                if let Some(state) = owner.upgrade() {
-                    let mut views = state.mesh.views.lock().unwrap();
-                    if views
-                        .get(&index)
-                        .is_none_or(|v| !Weak::ptr_eq(&Arc::downgrade(v), &lifetime))
-                    {
-                        return;
-                    }
-                    views.remove(&index);
-                }
-                if service.detach(&id, &client.id).await.is_err() {
-                    eprintln!("Failed to release remote terminal view");
-                }
-            });
-            Ok(reply)
-        }
+    let (epoch, mut closed) = state.mesh.link(origin)?;
+    let index = (origin.clone(), key);
+    let mut client = Client {
+        id: format!("mesh:{}:{epoch}:{key}", origin.0),
+        views: HashMap::new(),
+        remote: HashMap::new(),
+    };
+    let requested = match &call {
+        RpcCall::PtyAttach(p) => Some(&p.pty_id),
+        RpcCall::PtySpawn(_) => None,
         RpcCall::PtyWriteInput(p) => {
-            if !state.mesh.views.lock().unwrap().contains_key(&(
-                origin.clone(),
-                p.pty_id.clone(),
-                key,
-            )) {
+            let attached = state
+                .mesh
+                .views
+                .lock()
+                .unwrap()
+                .get(&index)
+                .is_some_and(|v| {
+                    v.epoch == epoch && v.attached && v.id.as_ref() == Some(&p.pty_id)
+                });
+            if !attached {
                 return Err(error(409, "PTY session is not attached"));
             }
             write(
@@ -373,19 +338,276 @@ pub(crate) async fn incoming(
                 Instant::now() + INPUT_TIMEOUT,
             )
             .await?;
-            encode(PtyWriteInputResult {
+            return encode(PtyWriteInputResult {
                 written_bytes: p.data.len() as u64,
-            })
+            });
         }
-        RpcCall::PtyDetach(ref p) => {
-            state
-                .mesh
-                .views
-                .lock()
-                .unwrap()
-                .remove(&(origin.clone(), p.pty_id.clone(), key));
-            client.dispatch(state, service.as_ref(), call).await
+        RpcCall::PtyDetach(p) => {
+            {
+                let mut views = state.mesh.views.lock().unwrap();
+                let Some(view) = views.get_mut(&index).filter(|v| v.epoch == epoch) else {
+                    return Ok(Value::Null);
+                };
+                if view.id.is_none() {
+                    view.detach_pending = true;
+                    return Ok(Value::Null);
+                }
+                if view.id.as_ref() != Some(&p.pty_id) {
+                    return Ok(Value::Null);
+                }
+                views.remove(&index);
+            }
+            return client.dispatch(state, service.as_ref(), call).await;
         }
-        _ => client.dispatch(state, service.as_ref(), call).await,
+        _ => return client.dispatch(state, service.as_ref(), call).await,
+    };
+
+    // Count pending attaches and spawn-owned viewports before yielding to the service.
+    let (view, detached) = oneshot::channel();
+    let view = Arc::new(view);
+    let lifetime = Arc::downgrade(&view);
+    let previous = {
+        let mut views = state.mesh.views.lock().unwrap();
+        if let Some(current) = views.get(&index) {
+            if current.epoch != epoch || requested.is_none() || current.id.as_ref() != requested {
+                return Err(error(409, "Remote PTY view is already in use"));
+            }
+        } else if views.keys().filter(|(peer, _)| peer == origin).count() >= MAX_VIEWS {
+            return Err(error(-32000, "Too many terminal subscriptions for peer"));
+        }
+        views.insert(
+            index.clone(),
+            TargetView {
+                epoch,
+                id: None,
+                attached: false,
+                detach_pending: false,
+                lifetime: view,
+            },
+        )
+    };
+    let mut exits = service.subscribe_exits();
+    let mut frames = state.mesh.router.subscribe();
+    let result = match call {
+        RpcCall::PtyAttach(p) => client
+            .attach(state, service.as_ref(), &p)
+            .await
+            .map(|(reply, session)| (reply, p.pty_id.clone(), Some((p, session)))),
+        _ => client
+            .dispatch(state, service.as_ref(), call)
+            .await
+            .and_then(|reply| {
+                let id = serde_json::from_value(reply["pty_id"].clone()).map_err(internal)?;
+                Ok((reply, id, None))
+            }),
+    };
+    let (reply, id, session) = match result {
+        Ok(value) => value,
+        Err(err) => {
+            let mut views = state.mesh.views.lock().unwrap();
+            if let Some(previous) = previous {
+                views.insert(index, previous);
+            } else {
+                views.remove(&index);
+            }
+            return Err(err);
+        }
+    };
+    drop(previous);
+    let attached = session.is_some();
+    let detach_pending = {
+        let mut views = state.mesh.views.lock().unwrap();
+        let slot = views.get_mut(&index).unwrap();
+        slot.id = Some(id.clone());
+        slot.attached = attached;
+        slot.detach_pending
+    };
+    let owner = Arc::downgrade(state);
+    let router = Arc::downgrade(&state.mesh.router);
+    let service = service.clone();
+    tokio::spawn(async move {
+        let output = async {
+            let Some((p, session)) = session else {
+                return Ok(());
+            };
+            forward(
+                service.as_ref(),
+                client.id.clone(),
+                p,
+                session,
+                |offset, chunk| {
+                    let mut payload = key.as_bytes().to_vec();
+                    payload.extend_from_slice(&offset.to_be_bytes());
+                    payload.extend_from_slice(chunk);
+                    let frame = MeshFrame::PtyBinary {
+                        pty_id: id.clone(),
+                        stream_dir: StreamDir::Output,
+                        payload,
+                    };
+                    let router = router.upgrade();
+                    let route = &route;
+                    async move {
+                        let router = router.ok_or(())?;
+                        timeout(
+                            Duration::from_secs(5),
+                            send_output(&router, route, key, frame, offset),
+                        )
+                        .await
+                        .map_err(|_| ())?
+                    }
+                },
+            )
+            .await
+        };
+        tokio::pin!(output);
+        let pump = async {
+            let mut ended = false;
+            loop {
+                tokio::select! {
+                    result = &mut output, if !ended => {
+                        result?;
+                        ended = true;
+                    }
+                    event = exits.recv() => {
+                        let exit = event.map_err(|_| ())?;
+                        if exit.pty_id == id {
+                            let event = json!({"view":key.to_string(),"pty_id":id,"exit":exit});
+                            router.upgrade().ok_or(())?.reply_stream(&route, MeshFrame::Event(event)).map_err(|_| ())?;
+                            return Ok::<(),()>(())
+                        }
+                    }
+                    frame = frames.recv(), if attached => {
+                        let (from, frame) = match frame {
+                            Ok(frame) => frame,
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => return Err(()),
+                        };
+                        let MeshFrame::PtyBinary{pty_id, stream_dir:StreamDir::Input, payload} = frame else {continue};
+                        if from.origin_node_id != route.origin_node_id || pty_id != id || !payload.starts_with(key.as_bytes()) {
+                            continue;
+                        }
+                        let deadline = Instant::now() + INPUT_TIMEOUT;
+                        if let Err(err) = write(service.as_ref(), &client.id, &id, &payload[16..], deadline).await {
+                            let event = json!({"view":key.to_string(),"pty_id":id,"input_error":err});
+                            router.upgrade().ok_or(())?.reply_stream(&route, MeshFrame::Event(event)).map_err(|_| ())?;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = detached => return,
+            _ = std::future::ready(()), if detach_pending => {},
+            _ = closed.changed() => {},
+            result = pump => if result.is_err() {
+                if let Some(router) = router.upgrade() {
+                    let event = json!({"view":key.to_string(),"pty_id":id,"disconnected":true});
+                    if router.reply_stream(&route,MeshFrame::Event(event)).is_err() {
+                        eprintln!("Remote terminal connection lost");
+                    }
+                }
+            }
+        }
+        if let Some(state) = owner.upgrade() {
+            let mut views = state.mesh.views.lock().unwrap();
+            if views.get(&index).is_none_or(|v| {
+                v.epoch != epoch || !Weak::ptr_eq(&Arc::downgrade(&v.lifetime), &lifetime)
+            }) {
+                return;
+            }
+            views.remove(&index);
+        }
+        if service.detach(&id, &client.id).await.is_err() {
+            eprintln!("Failed to release remote terminal view");
+        }
+    });
+    Ok(reply)
+}
+
+// A view advances only after the source has queued this chunk. Lost frames,
+// acknowledgements and lagged subscriptions replay just its in-flight bytes.
+async fn send_output(
+    router: &hitchd_mesh::relay::MeshRouter,
+    route: &Route,
+    key: Uuid,
+    frame: MeshFrame,
+    offset: u64,
+) -> Result<(), ()> {
+    let MeshFrame::PtyBinary { pty_id, .. } = &frame else {
+        unreachable!()
+    };
+    let mut route = route.clone();
+    route.trace_id = stream_trace(pty_id, key, StreamDir::Output);
+    let mut replies = router.subscribe();
+    loop {
+        match router.reply_stream(&route, frame.clone()) {
+            Ok(()) => {}
+            Err(MeshError::Busy) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            Err(_) => return Err(()),
+        }
+        let retry = tokio::time::sleep(Duration::from_millis(250));
+        tokio::pin!(retry);
+        loop {
+            let item = tokio::select! {
+                _ = &mut retry => break,
+                item = replies.recv() => item,
+            };
+            let (from, reply) = match item {
+                Ok(item) => item,
+                Err(broadcast::error::RecvError::Lagged(_)) => break,
+                Err(broadcast::error::RecvError::Closed) => return Err(()),
+            };
+            if route_failure(&reply, &from, &route.origin_node_id, &route.trace_id).is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                break;
+            }
+            if from.trace_id != route.trace_id {
+                continue;
+            }
+            match reply {
+                MeshFrame::Event(value)
+                    if from.origin_node_id == route.origin_node_id
+                        && value["pty_id"] == pty_id.0
+                        && value["view"] == key.to_string()
+                        && value["output_ack"] == offset =>
+                {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
     }
+}
+
+#[test]
+fn route_failure_matches_only_the_failed_directed_view() {
+    let node = NodeId("peer".into());
+    let id = PtySessionId("first".into());
+    let key = Uuid::new_v4();
+    let frame = MeshFrame::RouteFailed {
+        target_node_id: node.clone(),
+        busy: true,
+    };
+    let route = Route {
+        origin_node_id: NodeId("relay".into()),
+        target_node_id: NodeId("local".into()),
+        trace_id: stream_trace(&id, key, StreamDir::Input),
+        hop_count: 1,
+        max_hops: 2,
+        via: None,
+    };
+    let failure = |pty, view, direction| {
+        route_failure(&frame, &route, &node, &stream_trace(pty, view, direction))
+    };
+    assert!(matches!(
+        failure(&id, key, StreamDir::Input),
+        Some(MeshError::Busy)
+    ));
+    assert!(failure(&id, key, StreamDir::Output).is_none());
+    assert!(failure(&id, Uuid::new_v4(), StreamDir::Input).is_none());
+    assert!(failure(&PtySessionId("second".into()), key, StreamDir::Input).is_none());
 }

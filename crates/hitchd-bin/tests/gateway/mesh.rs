@@ -2,7 +2,7 @@ use super::*;
 use hitchd_acp::config::NodeLocalConfig;
 use pty_shell::{input, output_until};
 
-async fn node() -> Server {
+pub(super) async fn node() -> Server {
     let dir = tempfile::tempdir().unwrap();
     let home = HitchHomePaths::new(dir.path());
     let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
@@ -37,6 +37,96 @@ pub(super) async fn pair(a: &mut Client, b: &Server) {
     assert_eq!(pair["result"]["enabled_agents"], json!([{"slot":"codex"}]));
 }
 
+pub(super) fn trust_relay_endpoints(a: &Server, c: &Server) {
+    use hitchd_mesh::{
+        identity::NodeIdentity, peer_store::PeerTrustStore, ssh_bootstrap::RemotePeer,
+    };
+    for (local, remote) in [(a, c), (c, a)] {
+        let home = HitchHomePaths::new(local.dir.path());
+        let peers = PeerTrustStore::open(&home, local.hub.storage.clone()).unwrap();
+        let identity =
+            NodeIdentity::load_or_generate(&HitchHomePaths::new(remote.dir.path())).unwrap();
+        RemotePeer {
+            node_id: identity.node_id().clone(),
+            public_key_hex: identity.public_key_hex(),
+            endpoints: vec![],
+        }
+        .trust(&peers, "relay endpoint", false)
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn restart_reconnects_and_syncs_offline_oplog_pages() {
+    use hitchd_mesh::oplog::MeshOplogStore;
+    let (a, b) = (node().await, node().await);
+    pair(&mut a.connect().await, &b).await;
+    let dir = a.dir.clone();
+    let storage = Arc::downgrade(&a.hub.storage);
+    drop(a);
+    timeout(Duration::from_secs(5), async {
+        while storage.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let mut left = MeshOplogStore::open(
+        dir.path(),
+        &state.hub.storage,
+        NodeId(state.registry.config().node_id.clone()),
+        Default::default(),
+    )
+    .unwrap();
+    left.record_local_op("project", "offline", "upsert", json!({"name":"offline"}))
+        .unwrap();
+    drop(left);
+    let mut right = MeshOplogStore::open(
+        b.dir.path(),
+        &b.hub.storage,
+        NodeId(b.node.clone()),
+        Default::default(),
+    )
+    .unwrap();
+    for i in 0..65 {
+        right
+            .record_local_op(
+                "project",
+                &format!("project-{i}"),
+                "upsert",
+                json!({"name":"test"}),
+            )
+            .unwrap();
+    }
+    let restarted = Server::bind(dir, state).await;
+    let left = MeshOplogStore::open(
+        restarted.dir.path(),
+        &restarted.hub.storage,
+        NodeId(restarted.node.clone()),
+        Default::default(),
+    )
+    .unwrap();
+    timeout(Duration::from_secs(6), async {
+        loop {
+            let ops = left.export_ops_since(&Default::default(), 67).unwrap();
+            if ops.len() == 66 && ops == right.export_ops_since(&Default::default(), 67).unwrap() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let result = call(
+        &mut restarted.connect().await,
+        "node.settings_get",
+        json!({"target_node_id":b.node}),
+    )
+    .await;
+    assert_eq!(result["result"]["node_id"], b.node);
+}
+
 #[tokio::test]
 async fn paired_settings_probe_and_untrusted_mesh() {
     let (a, b) = (node().await, node().await);
@@ -67,6 +157,21 @@ async fn paired_settings_probe_and_untrusted_mesh() {
     let settings = call(&mut client, "node.settings_get", target.clone()).await;
     assert_eq!(settings["result"]["node_id"], b.node);
     assert_eq!(settings["result"]["config_revision"], 1);
+    let put = "node.builtin_pi_providers_put";
+    let mut provider = json!({"target_node_id":b.node, "expected_revision":1,
+        "api_keys":{"test":"sample-secret"},
+        "providers":[{"name":"test","base_url":"https://one.test","api":"test","models":[],"has_api_key":false}]});
+    assert_eq!(
+        call(&mut client, put, provider.clone()).await["result"]["config_revision"],
+        2
+    );
+    provider["providers"][0]["base_url"] = json!("https://two.test");
+    provider["api_keys"] = json!({});
+    provider["expected_revision"] = json!(2);
+    assert_eq!(
+        call(&mut client, put, provider).await["error"]["code"],
+        -32602
+    );
     let patch = json!({"target_node_id":b.node,"expected_revision":1,"patch":{"agent_configs":[{"adapter":{"slot":"codex"},"enabled":false}]}});
     let updated = call(&mut client, "node.settings_patch", patch.clone()).await;
     assert_eq!(updated["result"]["config_revision"], 2, "{updated}");
@@ -103,6 +208,7 @@ async fn real_shell_relay_resume_and_exit() {
     let hosts = call(&mut ws, "hosts.list", json!({})).await;
     assert_eq!(hosts["result"]["servers"].as_array().unwrap().len(), 1);
     assert_eq!(hosts["result"]["servers"][0]["node_id"], b.node);
+    trust_relay_endpoints(&a, &c);
     timeout(Duration::from_secs(5), async {
         loop {
             let reply = call(&mut ws, "pty.list", json!({"target_node_id":c.node})).await;

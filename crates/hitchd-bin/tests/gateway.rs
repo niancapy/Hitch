@@ -1602,6 +1602,74 @@ async fn settings_patch_omission_preserves_and_null_clears_slot_values() {
 }
 
 #[tokio::test]
+async fn provider_endpoint_change_requires_replacement_or_clear() {
+    let server = Server::start_with_workspace(Arc::default(), false).await;
+    let mut ws = server.connect().await;
+    let path = server.dir.path().join("runtimes/pi/agent-dir/models.json");
+    let put = "node.builtin_pi_providers_put";
+    let mut params = json!({"target_node_id":server.node, "expected_revision":1,
+        "api_keys":{"sample":"first-secret"},
+        "providers":[{"name":"sample","base_url":"https://one.test/v1","api":"test",
+                      "models":[],"has_api_key":false}]});
+    assert_eq!(
+        call(&mut ws, put, params.clone()).await["result"]["config_revision"],
+        2
+    );
+    let before = std::fs::read(&path).unwrap();
+    params["expected_revision"] = json!(2);
+    params["providers"][0]["base_url"] = json!("https://two.test/v1");
+    for keys in [json!({}), json!({"sample":"first-secret"})] {
+        params["api_keys"] = keys;
+        let rejected = call(&mut ws, put, params.clone()).await;
+        assert_eq!(rejected["error"]["code"], -32602);
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("base_url")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    params["providers"][0]["base_url"] = json!("https://one.test/v1/");
+    params["providers"][0]["models"] = json!(["other"]);
+    params["api_keys"] = json!({});
+    let updated = call(&mut ws, put, params.clone()).await;
+    assert_eq!(
+        updated["result"]["providers"][0]["models"],
+        json!(["other"])
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("first-secret")
+    );
+    params["expected_revision"] = json!(3);
+    params["providers"][0]["base_url"] = json!("https://two.test/v1");
+    params["api_keys"] = json!({"sample":"second-secret"});
+    assert_eq!(
+        call(&mut ws, put, params.clone()).await["result"]["config_revision"],
+        4
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("second-secret")
+    );
+    params["expected_revision"] = json!(4);
+    params["providers"][0]["base_url"] = json!("https://three.test/v1");
+    params["api_keys"] = json!({"sample":""});
+    assert_eq!(
+        call(&mut ws, put, params).await["result"]["providers"][0]["has_api_key"],
+        false
+    );
+    assert!(
+        !std::fs::read_to_string(path)
+            .unwrap()
+            .contains("second-secret")
+    );
+}
+
+#[tokio::test]
 async fn provider_secrets_revision_and_rpc_errors() {
     let server = Server::start_with_workspace(Arc::default(), false).await;
     let mut ws = server.connect().await;
