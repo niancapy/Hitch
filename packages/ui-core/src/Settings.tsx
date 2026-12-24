@@ -21,18 +21,32 @@ type ProviderProps = {
   busy: boolean;
 };
 
+type ProviderDraft = BuiltinPiProviderConfig & { keyAction?: "replace" | "clear" };
+
+function endpoint(url: string) {
+  return /[?#]/.test(url) ? url.trim() : url.trim().replace(/\/+$/, "");
+}
+
 export function ProviderEditor({ providers, onSave, onClone, busy }: ProviderProps) {
-  const [entries, setEntries] = useState(providers.providers);
+  const [entries, setEntries] = useState<ProviderDraft[]>(providers.providers);
   const [cloning, setCloning] = useState(false);
   const [preset, setPreset] = useState<keyof typeof presets>("Anthropic");
-  function update(index: number, patch: Partial<BuiltinPiProviderConfig>) {
+  function update(index: number, patch: Partial<ProviderDraft>) {
     setEntries(entries.map((entry, i) => i === index ? { ...entry, ...patch } : entry));
   }
-  const duplicate = new Set(entries.map(p => p.name.trim())).size !== entries.length;
+  const originals = new Map(providers.providers.map(p => [p.name, p]));
+  const rows = entries.map(entry => {
+    const name = entry.name.trim();
+    const original = originals.get(name);
+    const changedEndpoint = original?.has_api_key && endpoint(entry.base_url) !== endpoint(original.base_url);
+    return { entry, name, original, changedEndpoint };
+  });
+  const duplicate = new Set(rows.map(row => row.name)).size !== rows.length;
+  const blocked = busy || duplicate || rows.some(({ entry, changedEndpoint }) => changedEndpoint && !entry.keyAction);
   async function clone() {
     const local = await onClone!();
     if (!local) return;
-    const configs = new Map(providers.providers.map(p => [p.name, p]));
+    const configs = new Map(originals);
     for (const p of local.providers) {
       const remote = configs.get(p.name);
       configs.set(p.name, { ...p, has_api_key: remote?.has_api_key ?? false });
@@ -42,14 +56,16 @@ export function ProviderEditor({ providers, onSave, onClone, busy }: ProviderPro
   }
   return <form key={String(cloning)} className="stack" onSubmit={e => {
     e.preventDefault();
+    if (blocked || !e.currentTarget.checkValidity()) return;
     const data = new FormData(e.currentTarget);
     const api_keys: Record<string, string> = Object.create(null);
-    const configs = entries.map((entry, i) => {
-      const name = entry.name.trim();
+    const configs = rows.map(({ entry, name, original, changedEndpoint }, i) => {
       const secret = String(data.get("secret-" + i) ?? "").trim();
-      if (secret) api_keys[name] = secret;
+      if (entry.keyAction === "clear") api_keys[name] = "";
+      else if (secret) api_keys[name] = secret;
       const models = String(data.get("models-" + i)).split(",").map(m => m.trim()).filter(Boolean);
-      return { ...entry, name, models };
+      const base_url = original?.has_api_key && !changedEndpoint ? original.base_url : entry.base_url.trim();
+      return { name, api: entry.api, base_url, models, has_api_key: entry.has_api_key };
     });
     onSave({ target_node_id: providers.node_id, expected_revision: providers.config_revision, providers: configs, api_keys });
   }}>
@@ -66,30 +82,37 @@ export function ProviderEditor({ providers, onSave, onClone, busy }: ProviderPro
       从本机克隆 Provider 配置到此设备
     </Button>}
     {cloning && <p role="status">请核对同名供应商的地址和模型。本机密钥不可读，请重新输入要同步的密钥。地址相同时留空保留远端密钥。</p>}
-    {entries.map((entry, i) => {
-      const original = providers.providers[i];
-      const changedEndpoint = cloning && original?.has_api_key && entry.base_url !== original.base_url;
+    {rows.map(({ entry, changedEndpoint }, i) => {
+      const clear = entry.keyAction === "clear";
       return <Card key={i}>
         <fieldset className="fields" disabled={busy}>
           <label>名称<Input required readOnly={i < providers.providers.length} value={entry.name}
             onChange={e => update(i, { name: e.target.value })} /></label>
           <label>API 类型<Input required value={entry.api} onChange={e => update(i, { api: e.target.value })} /></label>
           <label className="col-span-full">Base URL<Input type="url" required value={entry.base_url}
-            onChange={e => update(i, { base_url: e.target.value })} /></label>
+            onChange={e => update(i, { base_url: e.target.value, keyAction: undefined })} /></label>
           <label>模型列表<Input name={"models-" + i} defaultValue={entry.models.join(", ")} placeholder="用逗号分隔" /></label>
           <label>API Key {entry.has_api_key && <Badge>已配置</Badge>}
-            {changedEndpoint && <span> 地址已更改，请输入新密钥</span>}
-            <Input name={"secret-" + i} aria-label="API Key" type="password" autoComplete="new-password" required={changedEndpoint}
+            <Input key={clear ? "clear" : entry.base_url} name={"secret-" + i} aria-label="API Key" type="password" autoComplete="new-password"
+              required={changedEndpoint && !clear} disabled={clear}
+              onChange={e => update(i, { keyAction: e.target.value.trim() ? "replace" : undefined })}
               pattern={changedEndpoint ? ".*\\S.*" : undefined}
               placeholder={entry.has_api_key && !changedEndpoint ? "留空保留原密钥" : "输入密钥"} />
           </label>
+          {changedEndpoint && <label className="row">
+            <Switch aria-label="清空旧密钥" checked={clear}
+              onCheckedChange={checked => update(i, { keyAction: checked ? "clear" : undefined })} />清空旧密钥
+          </label>}
+          {changedEndpoint && !entry.keyAction && <p className="col-span-full" role="alert">
+            为防止旧密钥泄露到新地址，请输入新密钥或选择清空旧密钥。
+          </p>}
         </fieldset>
       </Card>;
     })}
     {entries.length > providers.providers.length &&
       <Button className="self-end" disabled={busy} onClick={() => setEntries(entries.slice(0, -1))}>撤销上次添加</Button>}
     {duplicate && <p role="alert">供应商名称重复</p>}
-    {!!entries.length && <Button className="primary self-end" type="submit" disabled={busy || duplicate}>
+    {!!entries.length && <Button className="primary self-end" type="submit" disabled={blocked}>
       {cloning ? "确认克隆并保存" : "保存供应商"}
     </Button>}
   </form>;

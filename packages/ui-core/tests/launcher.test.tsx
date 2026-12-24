@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { NodeAgentSlotConfig, NodeSettingsSnapshot, UiSurfacePreferences } from "@hitch/protocol";
 import { NodeSwitcherBar, ProviderEditor, WorkerLauncher } from "../src";
 
@@ -23,7 +23,43 @@ const prefs: UiSurfacePreferences = {
   terminal_font_family: "monospace", terminal_font_size: 13, terminal_line_height: 1.25, terminal_copy_on_select: false,
 };
 
+beforeEach(() => { vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} }); });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it("blocks a provider URL change until the user replaces or explicitly clears its key", () => {
+  const provider = { name: "one", api: "test", base_url: "https://old.test/v1", models: ["one"], has_api_key: true };
+  const onSave = vi.fn();
+  render(<ProviderEditor busy={false} onSave={onSave}
+    providers={{ node_id: "local", config_revision: 3, providers: [provider] }} />);
+  const save = screen.getByText("保存供应商");
+  const changeUrl = (value: string) => fireEvent.change(screen.getByLabelText("Base URL"), { target: { value } });
+  const typeKey = (value: string) => fireEvent.change(screen.getByLabelText("API Key"), { target: { value } });
+  changeUrl("https://new.test/v1");
+  expect(screen.getByRole("alert").textContent).toMatch(/旧密钥.*新地址.*新密钥.*清空/);
+  typeKey("   ");
+  fireEvent.click(save);
+  fireEvent.submit(save.closest("form")!);
+  expect(onSave).not.toHaveBeenCalled();
+  typeKey("new-test-key");
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(save);
+  expect(onSave).toHaveBeenLastCalledWith({ target_node_id: "local", expected_revision: 3,
+    providers: [{ ...provider, base_url: "https://new.test/v1" }], api_keys: { one: "new-test-key" } });
+
+  changeUrl("https://another.test/v1");
+  expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
+  fireEvent.click(screen.getByLabelText("清空旧密钥"));
+  fireEvent.click(save);
+  expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ api_keys: { one: "" } }));
+  changeUrl(provider.base_url);
+  fireEvent.click(save);
+  expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ providers: [provider], api_keys: {} }));
+  changeUrl(provider.base_url + "/");
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(save);
+  expect(onSave).toHaveBeenCalledTimes(4);
+  expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ providers: [provider], api_keys: {} }));
+});
 
 it("keeps remote-only providers and requires a new key before redirecting a configured endpoint", async () => {
   const existing = { name: "one", api: "test", base_url: "https://remote.test", models: ["old"], has_api_key: true };
@@ -33,8 +69,11 @@ it("keeps remote-only providers and requires a new key before redirecting a conf
   render(<ProviderEditor busy={false} onSave={onSave}
     providers={{ node_id: "remote", config_revision: 8, providers: [existing, other] }}
     onClone={async () => ({ node_id: "local", config_revision: 3, providers: [changed] })} />);
+  fireEvent.change(screen.getAllByLabelText("API Key")[0]!, { target: { value: "before-clone" } });
   fireEvent.click(screen.getByText("从本机克隆 Provider 配置到此设备"));
   const confirm = await screen.findByText("确认克隆并保存");
+  expect((screen.getAllByLabelText("API Key")[0] as HTMLInputElement).value).toBe("");
+  expect(screen.getByRole("alert").textContent).toContain("旧密钥");
   fireEvent.click(confirm);
   expect(onSave).not.toHaveBeenCalled();
   fireEvent.change(screen.getAllByLabelText("API Key")[0]!, { target: { value: "test-only" } });

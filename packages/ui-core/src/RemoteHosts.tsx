@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Copy, Link2, Plus, RefreshCw, ScanSearch, Settings2 } from "lucide-react";
 import type {
-  AccessLinkResult, HitchRpcClient, HostsListResult, SshBootstrapProgressEvent, SshBootstrapStage, SshHostTarget,
+  AccessLinkResult, HitchRpcClient, HostsListResult, SshBootstrapStage, SshHostTarget,
 } from "@hitch/protocol";
 import { adapterKey } from "./Composer";
 import { Badge, Button, Card, Dialog, Input, Switch } from "./primitives";
@@ -15,7 +15,14 @@ const stages = [
   ["starting_service_and_probing_agents", "启动服务与探针"],
 ] as const satisfies readonly [SshBootstrapStage, string][];
 
-function BootstrapProgress({ stage, detail }: { stage: SshBootstrapStage; detail: string }) {
+export type SshBootstrapByTarget = Record<string, {
+  inFlight: boolean;
+  stage?: SshBootstrapStage;
+  detail?: string;
+  error?: string;
+}>;
+
+function BootstrapProgress({ stage, detail }: { stage: SshBootstrapStage; detail?: string }) {
   const step = stages.findIndex(([key]) => key === stage) + 1;
   return <div className="bootstrap" role="status">
     <progress value={step} max={stages.length} aria-label="SSH 自举进度" />
@@ -29,9 +36,7 @@ type Props = {
   busy: boolean;
   run: (action: () => Promise<void>) => Promise<boolean>;
   refresh: () => Promise<void>;
-  progress?: SshBootstrapProgressEvent;
-  connecting: string;
-  failure?: { id: string; message: string };
+  bootstrap: SshBootstrapByTarget;
   connect: (id: string) => void;
   onManage: (id: string) => void;
   onTerminal: (id: string) => void;
@@ -72,7 +77,7 @@ function ManualHost({ onAdd, busy }: {
   </form>;
 }
 
-export function RemoteHosts({ hosts, client, busy, run, refresh, progress, connecting, failure, connect, onManage, onTerminal }: Props) {
+export function RemoteHosts({ hosts, client, busy, run, refresh, bootstrap, connect, onManage, onTerminal }: Props) {
   const [link, setLink] = useState<AccessLinkResult>();
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);
@@ -191,9 +196,12 @@ export function RemoteHosts({ hosts, client, busy, run, refresh, progress, conne
     {hosts.ssh_targets.map(target => {
       const { source, connection_state: state, target_id: id } = target;
       if (hidden.includes(id)) return null;
-      const connected = state.status === "connected";
-      const current = progress?.target_id === id ? progress : state.status === "bootstrapping" ? state : undefined;
-      const error = failure?.id === id ? failure.message : state.status === "error" && state.message;
+      const attempt = bootstrap[id];
+      const connecting = attempt?.inFlight ?? state.status === "bootstrapping";
+      const connected = state.status === "connected" && !connecting;
+      const nodeId = connected && target.bound_node_id;
+      const current = attempt ?? (state.status === "bootstrapping" ? state : undefined);
+      const error = attempt ? attempt.error : state.status === "error" && state.message;
       return <Card key={id}>
         <div className="row flex-wrap">
           <div className="grow">
@@ -201,21 +209,23 @@ export function RemoteHosts({ hosts, client, busy, run, refresh, progress, conne
               <strong>{target.label}</strong>
               <Badge>{source.kind === "manual" ? "手动" : ".ssh/config"}</Badge>
               <span className={connected ? "connection connected" : "connection"}>
-                {connected ? "已连接 · hitchd " + state.daemon_version : connecting === id || current ? "连接中" : "未连接"}
+                {connected ? "已连接 · hitchd " + state.daemon_version : connecting ? "连接中" : "未连接"}
               </span>
             </div>
             <code className="meta">{target.username}@{target.hostname}:{target.port}
               {target.proxy_jump && " · 经 " + target.proxy_jump}</code>
           </div>
           <div className="row flex-wrap">
-            {connected && target.bound_node_id ? actions(target.bound_node_id, true)
-              : <Button className="primary" disabled={busy || !!connecting || !!current} onClick={() => connect(id)}>{error ? "重试" : "Connect"}</Button>}
+            {nodeId && actions(nodeId, true)}
+            {(!nodeId || error) && <Button className="primary" disabled={busy || connecting}
+              onClick={() => connect(id)}>{error ? "重试" : "Connect"}</Button>}
             {source.kind === "ssh_config"
-              ? <Button disabled={busy || connecting === id} onClick={() => toggleAlias(source.alias, false)}>忽略</Button>
-              : <Button disabled={busy || connecting === id} onClick={() => hideManual([...hidden, id])}>隐藏</Button>}
+              ? <Button disabled={busy || connecting} onClick={() => toggleAlias(source.alias, false)}>忽略</Button>
+              : <Button disabled={busy || connecting} onClick={() => hideManual([...hidden, id])}>隐藏</Button>}
           </div>
         </div>
-        {current ? <BootstrapProgress {...current} /> : error && <p role="alert">{error}</p>}
+        {current?.stage ? <BootstrapProgress stage={current.stage} detail={current.detail} />
+          : error && <p role="alert">{error}</p>}
       </Card>;
     })}
     <details>

@@ -76,12 +76,12 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
       if (!(method in replies)) throw new Error("Unexpected call " + method);
       const reply = replies[method];
       const result = typeof reply === "function" ? reply(params) : reply;
-      if (result instanceof Promise) {
-        void result.then(value => socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result: value }) }));
-        return;
+      function respond(value: unknown) {
+        const body = value instanceof Error ? { error: { code: 409, message: value.message } } : { result: value };
+        socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, ...body }) });
       }
-      const body = result instanceof Error ? { error: { code: 409, message: result.message } } : { result };
-      socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, ...body }) });
+      if (result instanceof Promise) void result.then(respond);
+      else respond(result);
     },
   };
   const factory = vi.fn().mockReturnValue(socket);
@@ -809,6 +809,73 @@ it("discards late device snapshots, handles remote revision conflicts and clones
     providers: [{ ...provider, has_api_key: false }],
   } });
   expect(screen.getByText(/DevBox 的 Provider 配置已保存/)).toBeTruthy();
+});
+
+it("never sends a provider update that would reuse a key at a new URL", async () => {
+  const { calls, replies } = await mount(false, undefined, [], remoteReplies);
+  await click("设备设置");
+  const changed = { ...provider, base_url: "https://other.test" };
+  const method = "node.builtin_pi_providers_put";
+  replies[method] = { node_id: "local", config_revision: 8, providers: [changed] };
+  typeIn("Base URL", changed.base_url);
+  await click("保存供应商");
+  expect(calls.filter(call => call.method === method)).toEqual([]);
+  expect(screen.getByRole("alert").textContent).toContain("旧密钥");
+  typeIn("API Key", "replacement");
+  await click("保存供应商");
+  expect(calls.at(-1)).toEqual({ method, params: { target_node_id: "local", expected_revision: 7,
+    providers: [changed], api_keys: { example: "replacement" } } });
+});
+
+it("keeps interleaved SSH bootstraps independent when host-a fails and host-b connects", async () => {
+  const ssh_targets = ["host-a", "host-b"].map(target_id => ({
+    target_id, label: target_id, hostname: target_id, port: 22, username: "user", source: { kind: "manual" },
+    identity_file: null, proxy_jump: null, use_multiplexing: false, reconnect_on_launch: false,
+    bound_node_id: null, connection_state: { status: "disconnected" },
+  }));
+  const finish = new Map<string, (value: unknown) => void>();
+  const method = "hosts.ssh_connect_bootstrap";
+  const { calls, replies, push } = await mount(false, undefined, [], {
+    "hosts.list": { ...hosts, ssh_targets },
+    [method]: ({ target_id }: { target_id: string }) => new Promise(resolve => finish.set(target_id, resolve)),
+  });
+  await click("网格主机");
+  const a = within(screen.getByText("host-a").closest("section")!);
+  const b = within(screen.getByText("host-b").closest("section")!);
+  fireEvent.click(a.getByText("Connect"));
+  fireEvent.click(b.getByText("Connect"));
+  fireEvent.click(a.getByText("Connect"));
+  expect(calls.filter(call => call.method === method)).toEqual([
+    { method, params: { target_id: "host-a" } }, { method, params: { target_id: "host-b" } },
+  ]);
+  const progress = (target_id: string, stage: string, detail: string) =>
+    push("event.ssh_bootstrap_progress", { target_id, stage, detail });
+  progress("host-a", "verifying_ssh_and_host_key", "verify A");
+  progress("host-b", "probing_remote_platform", "probe B");
+  progress("host-a", "deploying_hitchd_binary", "deploy A");
+  expect(a.getByRole("progressbar").getAttribute("value")).toBe("3");
+  expect(a.getByText("deploy A")).toBeTruthy();
+  expect(b.getByRole("progressbar").getAttribute("value")).toBe("2");
+  expect(b.getByText("probe B")).toBeTruthy();
+  await act(async () => finish.get("host-a")!(new Error("A failed")));
+  progress("host-a", "promoting_with_self_test", "late A");
+  progress("host-b", "starting_service_and_probing_agents", "start B");
+  expect(a.getByRole("alert").textContent).toBe("A failed");
+  expect(a.queryByRole("progressbar")).toBeNull();
+  expect(b.getByRole("progressbar").getAttribute("value")).toBe("6");
+  expect(b.getByText("Connect").hasAttribute("disabled")).toBe(true);
+  replies["hosts.list"] = { ...hosts, ssh_targets: [ssh_targets[0], { ...ssh_targets[1], bound_node_id: "b",
+    connection_state: { status: "connected", daemon_version: "3" } }] };
+  await act(async () => finish.get("host-b")!({ node_id: "b", detected_agents: [] }));
+  expect(b.getByText(/已连接 · hitchd 3/)).toBeTruthy();
+  expect(b.queryByRole("progressbar")).toBeNull();
+  expect(b.queryByRole("alert")).toBeNull();
+  expect(a.getByRole("alert").textContent).toBe("A failed");
+  fireEvent.click(a.getByText("重试"));
+  expect(a.queryByRole("alert")).toBeNull();
+  expect(calls.at(-1)).toEqual({ method, params: { target_id: "host-a" } });
+  expect(b.getByText(/已连接 · hitchd 3/)).toBeTruthy();
+  await act(async () => finish.get("host-a")!(new Error("retry failed")));
 });
 
 it("pairs, scans, dismisses, restores, adds and bootstraps an SSH host through all six events", async () => {

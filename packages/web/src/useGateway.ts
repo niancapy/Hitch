@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
-import { isRollback, projectVisibleEvents, type Device } from "@hitch/ui-core";
+import { isRollback, projectVisibleEvents, type Device, type SshBootstrapByTarget } from "@hitch/ui-core";
 import {
   HitchRpcClient, type BuiltinPiProvidersSnapshot, type HostsListResult, type ClientOptions, type ConnectionState,
-  type SshBootstrapProgressEvent,
   type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences,
 } from "@hitch/protocol";
@@ -45,8 +44,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [metadata, setMetadata] = useState(() => new Map<string, Pick<Device, "os" | "version">>());
   const selection = useRef(0);
   const [hosts, setHosts] = useState<HostsListResult>();
-  const [bootstrap, setBootstrap] = useState<{ target_id: string; progress?: SshBootstrapProgressEvent }>();
-  const [failure, setFailure] = useState<{ id: string; message: string }>();
+  const [bootstrap, setBootstrap] = useState<SshBootstrapByTarget>({});
   const [local, setLocal] = useState<{ node_id: string; display_name: string }>();
   const inboxVersion = useRef(0);
   const pendingIds = useRef(new Set<string>());
@@ -69,8 +67,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     socketFactory,
     onStateChange: setState,
     onError: report,
-    onSshBootstrapProgress(progress) {
-      setBootstrap(current => current?.target_id === progress.target_id ? { ...current, progress } : current);
+    onSshBootstrapProgress({ target_id, stage, detail }) {
+      setBootstrap(current => current[target_id]?.inFlight
+        ? { ...current, [target_id]: { inFlight: true, stage, detail } } : current);
     },
     onInboxUpdated(pending) {
       inboxVersion.current++;
@@ -155,15 +154,17 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }
 
   async function connect(target_id: string) {
-    setBootstrap({ target_id });
-    setFailure(undefined);
+    setBootstrap(current => ({ ...current, [target_id]: { inFlight: true } }));
     try {
       await client.hostsSshConnectBootstrap({ target_id });
       await refreshHosts().catch(report);
+      setBootstrap(current => {
+        const next = { ...current };
+        delete next[target_id];
+        return next;
+      });
     } catch (error) {
-      setFailure({ id: target_id, message: (error as Error).message });
-    } finally {
-      setBootstrap(undefined);
+      setBootstrap(current => ({ ...current, [target_id]: { inFlight: false, error: (error as Error).message } }));
     }
   }
 
@@ -244,7 +245,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     threads, setThreads, events, requests, refreshInbox,
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, nodes, online, local, hosts, refreshHosts,
-    progress: bootstrap?.progress, connecting: bootstrap?.target_id ?? "", failure, connect,
+    bootstrap, connect,
     settings, settingsId, providers, setProviders, selectSettings, updateSettings,
   };
 }

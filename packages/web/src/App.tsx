@@ -572,7 +572,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         await gateway.refreshInbox();
       })} />}
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}
-      progress={gateway.progress} connecting={gateway.connecting} failure={gateway.failure} connect={gateway.connect}
+      bootstrap={gateway.bootstrap} connect={gateway.connect}
       refresh={gateway.refreshHosts} onManage={manage}
       onTerminal={id => run(() => spawn(id, shell, { cwd: "", project_id: null, mount_id: null }))} />
       : <Button disabled={busy} onClick={() => run(gateway.refreshHosts)}>刷新主机列表</Button>)}
