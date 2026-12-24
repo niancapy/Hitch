@@ -138,7 +138,9 @@ export class HitchRpcClient implements RpcClient {
       switch (frame.method) {
         case "event.pty_exited": {
           const sub = this.terminals.get(frame.params.pty_id);
-          if (sub?.buffer || sub?.running) sub.running = false;
+          if (sub && sub.params.target_node_id === frame.params.origin_node_id && (sub.buffer || sub.running)) {
+            sub.running = false;
+          }
           for (const notify of this.exitListeners) notify(frame.params);
           return;
         }

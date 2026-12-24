@@ -27,7 +27,7 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::NodeBuiltinPiProvidersGet(p) => Some(&p.target_node_id),
         RpcCall::NodeBuiltinPiProvidersPut(p) => Some(&p.target_node_id),
         RpcCall::WorkspaceDiff(p) => p.target_node_id.as_ref(),
-        RpcCall::MeshSyncWorkspace(_) => None,
+        RpcCall::MeshSyncWorkspace(p) => p.target_node_id.as_ref(),
         RpcCall::MeshPushArtifact(p) => Some(&p.target_node_id),
         RpcCall::MeshListArtifacts(p) => p.target_node_id.as_ref(),
         RpcCall::PtySpawn(p) => Some(&p.target_node_id),
@@ -105,12 +105,6 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
     {
         value["params"]["target_node_id"] = json!(state.registry.config().node_id);
     }
-    // The shared SyncWorkspaceParams only carries mount IDs.
-    let sync_target: Option<NodeId> = if method == RpcMethod::MeshSyncWorkspace {
-        serde_json::from_value(value["params"]["target_node_id"].clone()).map_err(|_| invalid())?
-    } else {
-        None
-    };
     let call: RpcCall = serde_json::from_value(value).map_err(|_| invalid())?;
     match &call {
         RpcCall::ThreadCancel(p) | RpcCall::ThreadRollback(p) => {
@@ -128,7 +122,7 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
         | RpcCall::PtyWriteInput(_) => {}
         _ => {
             if let Ok(dest) = target(&call) {
-                if let Some(id) = dest.or(sync_target.as_ref()).filter(|id| state.remote(id)) {
+                if let Some(id) = dest.filter(|id| state.remote(id)) {
                     return Ok(Call::Remote(id.clone(), call));
                 }
             }

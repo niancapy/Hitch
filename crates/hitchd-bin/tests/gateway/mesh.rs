@@ -170,10 +170,11 @@ async fn ssh_targets_and_bootstrap_validation() {
     let saved = call(&mut ws, "hosts.ssh_target_upsert", json!({"target":target})).await;
     let id = saved["result"]["target_id"].as_str().unwrap();
     assert!(!id.is_empty());
+    let remote = node().await;
     let db = rusqlite::Connection::open(server.dir.path().join("state.sqlite")).unwrap();
     db.execute(
-        "UPDATE ssh_host_targets SET ssh_config_alias='lab' WHERE target_id=?1",
-        [id],
+        "UPDATE ssh_host_targets SET ssh_config_alias='lab', bound_node_id=?2 WHERE target_id=?1",
+        [id, &remote.node],
     )
     .unwrap();
     let alias = json!({"ssh_alias":"lab"});
@@ -204,6 +205,16 @@ async fn ssh_targets_and_bootstrap_validation() {
     );
     let hosts = call(&mut ws, "hosts.list", json!({})).await;
     assert_eq!(hosts["result"]["ssh_targets"][0]["target_id"], id);
+    assert_eq!(
+        hosts["result"]["ssh_targets"][0]["connection_state"],
+        json!({"status":"disconnected"})
+    );
+    pair(&mut ws, &remote).await;
+    let hosts = call(&mut ws, "hosts.list", json!({})).await;
+    assert_eq!(
+        hosts["result"]["ssh_targets"][0]["connection_state"],
+        json!({"status":"connected","daemon_version":env!("CARGO_PKG_VERSION")})
+    );
 }
 
 #[tokio::test]

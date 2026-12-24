@@ -259,11 +259,26 @@ impl GatewayState {
                     peers.into_iter().map(|peer| self.server_entry(peer)),
                 )
                 .await;
+                let mut ssh_targets = scanner.list_ssh_targets().map_err(internal)?;
+                for target in &mut ssh_targets {
+                    let Some(node) = &target.bound_node_id else {
+                        continue;
+                    };
+                    if let Some(version) = servers
+                        .iter()
+                        .find(|server| server.online && &server.node_id == node)
+                        .and_then(|server| server.daemon_version.as_ref())
+                    {
+                        target.connection_state = SshConnectionState::Connected {
+                            daemon_version: version.clone(),
+                        };
+                    }
+                }
                 encode(HostsListResult {
                     local_node_id: self.mesh.identity.node_id().clone(),
                     local_display_name: config.display_name.clone(),
                     servers,
-                    ssh_targets: scanner.list_ssh_targets().map_err(internal)?,
+                    ssh_targets,
                 })
             }
             RpcCall::HostsAdvertiseLinkCreate(p) => {

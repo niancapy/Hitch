@@ -9,6 +9,8 @@
 
 [EXT-01 交互终端与双轨执行](ext01-terminal-and-dual-mode.md) 记录人工启动选项、终端生命周期、二进制续传和独立 PTY Diff。
 
+[M3 对等网络、SSH 与远程终端](m3-mesh-ssh-remote.md) 记录身份互信、一跳中继、SSH 自举、增量同步与跨设备设置。
+
 | 子系统与入口 | 职责 | 约束 |
 | --- | --- | --- |
 | [hitchd-protocol](../../../crates/hitchd-protocol/src/lib.rs) | 领域模型、JSON-RPC 方法、TS 导出 | [导出验证](../../rules/test-standards.md) |

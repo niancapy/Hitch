@@ -93,6 +93,7 @@ it("merges replay with live frames once, resumes after disconnect and retains de
   push({ id: last().id, result: snapshot });
   await vi.advanceTimersByTimeAsync(0);
   expect(received).toEqual([97, 98, 99, 27]);
+  push({ method: "event.pty_exited", params: { origin_node_id: "other", pty_id: "中", exit_code: 1 } });
   client.ptyWriteInput("中", "\x03");
   expect(send.mock.lastCall![0]).toEqual(new Uint8Array([1, 0, 3, 228, 184, 173, 3]));
   client.ptyWriteInput("中", "a".repeat(262144) + "中");
@@ -163,22 +164,24 @@ it("sends hosts and mesh requests with the generated parameter shapes", async ()
   const artifact = { artifact_id: "a", thread_id: "t", issue_id: null, origin_node_id: "local",
     file_name: "a.txt", mime_type: "text/plain", byte_size: 1, sha256_hex: "0".repeat(64), created_at_ms: 1 };
   const requests = [
-    client.hostsList(), client.hostsAdvertiseLinkCreate({ bind_addr: "dev.test:9400" }),
+    client.hostsList(), client.hostsAdvertiseLinkCreate({ bind_addr: "127.0.0.1:9400" }),
     client.hostsServerPairAdd({ alias: "dev", access_link: "hitch://pair?test" }),
     client.hostsSshScanConfig(), client.hostsSshTargetUpsert({ target }),
     client.hostsSshTargetDismiss({ ssh_alias: "dev" }), client.hostsSshTargetRestore({ ssh_alias: "dev" }),
     client.hostsSshConnectBootstrap({ target_id: "ssh" }),
     client.meshSyncWorkspace({ source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }),
+    client.meshSyncWorkspace({ target_node_id: "dev", source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }),
     client.meshPushArtifact({ target_node_id: "dev", artifact }),
     client.meshListArtifacts({ target_node_id: "dev", thread_id: "t" }),
   ];
   expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
-    ["hosts.list", {}], ["hosts.advertise_link_create", { bind_addr: "dev.test:9400" }],
+    ["hosts.list", {}], ["hosts.advertise_link_create", { bind_addr: "127.0.0.1:9400" }],
     ["hosts.server_pair_add", { alias: "dev", access_link: "hitch://pair?test" }],
     ["hosts.ssh_scan_config", {}], ["hosts.ssh_target_upsert", { target }],
     ["hosts.ssh_target_dismiss", { ssh_alias: "dev" }], ["hosts.ssh_target_restore", { ssh_alias: "dev" }],
     ["hosts.ssh_connect_bootstrap", { target_id: "ssh" }],
     ["mesh.sync_workspace", { source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }],
+    ["mesh.sync_workspace", { target_node_id: "dev", source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }],
     ["mesh.push_artifact", { target_node_id: "dev", artifact }],
     ["mesh.list_artifacts", { target_node_id: "dev", thread_id: "t" }],
   ]);

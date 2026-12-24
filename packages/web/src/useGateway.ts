@@ -45,8 +45,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [metadata, setMetadata] = useState(() => new Map<string, Pick<Device, "os" | "version">>());
   const selection = useRef(0);
   const [hosts, setHosts] = useState<HostsListResult>();
-  const [progress, setProgress] = useState<SshBootstrapProgressEvent>();
-  const [connecting, setConnecting] = useState("");
+  const [bootstrap, setBootstrap] = useState<{ target_id: string; progress?: SshBootstrapProgressEvent }>();
   const [failure, setFailure] = useState<{ id: string; message: string }>();
   const [local, setLocal] = useState<{ node_id: string; display_name: string }>();
   const inboxVersion = useRef(0);
@@ -70,7 +69,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     socketFactory,
     onStateChange: setState,
     onError: report,
-    onSshBootstrapProgress: setProgress,
+    onSshBootstrapProgress(progress) {
+      setBootstrap(current => current?.target_id === progress.target_id ? { ...current, progress } : current);
+    },
     onInboxUpdated(pending) {
       inboxVersion.current++;
       setRequests(pending);
@@ -154,17 +155,15 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }
 
   async function connect(target_id: string) {
-    setConnecting(target_id);
+    setBootstrap({ target_id });
     setFailure(undefined);
-    setProgress(undefined);
     try {
       await client.hostsSshConnectBootstrap({ target_id });
       await refreshHosts().catch(report);
     } catch (error) {
       setFailure({ id: target_id, message: (error as Error).message });
     } finally {
-      setConnecting("");
-      setProgress(undefined);
+      setBootstrap(undefined);
     }
   }
 
@@ -183,8 +182,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }, [client]);
 
   useEffect(() => {
-    return client.onPtyExited(({ pty_id, exit_code }) => {
-      setTerminals(current => current.map(t => t.pty_id === pty_id ? { ...t, running: false, exit_code } : t));
+    return client.onPtyExited(({ origin_node_id, pty_id, exit_code }) => {
+      setTerminals(current => current.map(t => t.origin_node_id === origin_node_id && t.pty_id === pty_id
+        ? { ...t, running: false, exit_code } : t));
     });
   }, [client]);
 
@@ -243,7 +243,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     client, state, error, setError, busy: busy || state !== "connected", run,
     threads, setThreads, events, requests, refreshInbox,
     prefs, setPrefs, terminals, setTerminals,
-    snapshot, loadNode, nodes, online, local, hosts, refreshHosts, progress, connecting, failure, connect,
+    snapshot, loadNode, nodes, online, local, hosts, refreshHosts,
+    progress: bootstrap?.progress, connecting: bootstrap?.target_id ?? "", failure, connect,
     settings, settingsId, providers, setProviders, selectSettings, updateSettings,
   };
 }

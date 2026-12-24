@@ -694,6 +694,8 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   } });
   expect(review.getByText("待发批注 · 0")).toBeTruthy();
   expect(calls.some(c => c.method === "workspace.submit_review_batch")).toBe(false);
+  push("event.pty_exited", { pty_id: "p", origin_node_id: "remote", exit_code: 9 });
+  expect(screen.queryByText(/Exited \(9\)/)).toBeNull();
   push("event.pty_exited", { pty_id: "p", origin_node_id: "local", exit_code: 3 });
   expect(screen.getByText(/Exited \(3\)/)).toBeTruthy();
   await act(async () => { fireEvent.click(within(tabs).getByRole("button", { name: "关闭 >_ Terminal Worker · Pi" })); });
@@ -874,6 +876,8 @@ it("pairs, scans, dismisses, restores, adds and bootstraps an SSH host through a
     "promoting_with_self_test", "exchanging_mesh_trust_keys", "starting_service_and_probing_agents"];
   stages.forEach((stage, index) => {
     push("event.ssh_bootstrap_progress", { stage, detail: "working", target_id: "work" });
+    push("event.ssh_bootstrap_progress", { stage, detail: "unrelated", target_id: "ssh" });
+    expect(screen.queryByText(/unrelated/)).toBeNull();
     expect((card().getByRole("progressbar") as HTMLProgressElement).value).toBe(index + 1);
   });
   replies["hosts.list"] = { ...hosts, ssh_targets: [scanned, { ...added, bound_node_id: "work-node",

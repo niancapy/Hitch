@@ -368,6 +368,9 @@ pub struct BotReleaseParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct SyncWorkspaceParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
     pub source_mount_id: MountId,
     pub target_mount_id: MountId,
     #[serde(with = "crate::safe_int")]

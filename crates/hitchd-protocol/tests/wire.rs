@@ -272,6 +272,8 @@ fn json_rpc_envelopes_enforce_version_and_exclusive_outcomes() {
 fn mesh_calls_preserve_routes_filters_and_legacy_local_requests() {
     for wire in [
         json!({"method":"hosts.list","params":{}}),
+        json!({"method":"mesh.sync_workspace","params":{"source_mount_id":"s","target_mount_id":"d","lease_epoch":2,"hashes":{}}}),
+        json!({"method":"mesh.sync_workspace","params":{"target_node_id":"n","source_mount_id":"s","target_mount_id":"d","lease_epoch":2,"hashes":{}}}),
         json!({"method":"mesh.list_artifacts","params":{}}),
         json!({"method":"mesh.list_artifacts","params":{"target_node_id":"n","thread_id":"t","issue_id":"i"}}),
         json!({"method":"workspace.diff","params":{"thread_id":"t","turn_id":"u"}}),
