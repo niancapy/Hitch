@@ -76,6 +76,7 @@ pub enum WorkerRawOutcome {
     QuotaExhausted {
         reset_at_ms: i64,
         reason: String,
+        /// None means unknown cost. A free attempt reports Settled with zero.
         api_usage: Option<ApiUsage>,
     },
     Failed {
@@ -451,6 +452,11 @@ impl WorkerOrchestrator {
                         bounded(&reason, 4096, &self.redactor, &mut false),
                         now_ms(),
                     )?;
+                    if max_turn_budget_usd.is_some() && api_usage.is_none() {
+                        return Err(OrchestratorError::Backend(
+                            "remote worker omitted spent_micros for settled costs. Cannot verify remaining turn budget, refusing fallback".into(),
+                        ));
+                    }
                     self.charge_attempt(&run.adapter, &mut budget, api_usage.as_ref())?;
                     let Some(profile) = &profile else {
                         return Err(OrchestratorError::Unavailable(format!(

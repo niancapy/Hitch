@@ -8,6 +8,9 @@ use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+#[cfg(test)]
+mod tests;
+
 struct RemoteRun<'a> {
     state: &'a GatewayState,
     peer: &'a NodeId,

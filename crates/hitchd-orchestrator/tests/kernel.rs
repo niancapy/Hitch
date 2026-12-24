@@ -59,11 +59,15 @@ impl WorkerExecutor for &Backend {
             return Ok(WorkerRawOutcome::QuotaExhausted {
                 reset_at_ms: 0,
                 reason: "exhausted".into(),
-                api_usage: (req.prompt == "paid quota").then(|| ApiUsage::Pending {
-                    provider_name: "test".into(),
-                    input_tokens: 1,
-                    output_tokens: 2,
-                    est_cost_usd: 0.05,
+                api_usage: Some(if req.prompt == "paid quota" {
+                    ApiUsage::Pending {
+                        provider_name: "test".into(),
+                        input_tokens: 1,
+                        output_tokens: 2,
+                        est_cost_usd: 0.05,
+                    }
+                } else {
+                    ApiUsage::Settled { spent_micros: 0 }
                 }),
             });
         }

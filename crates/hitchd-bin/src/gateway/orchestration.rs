@@ -385,9 +385,9 @@ impl WorkerExecutor for GatewayWorker<'_> {
                 .await
         }
         .map_err(backend_error)?;
-        let api_usage = (report.spent_micros != 0).then_some(ApiUsage::Settled {
-            spent_micros: report.spent_micros,
-        });
+        let api_usage = report
+            .spent_micros
+            .map(|spent_micros| ApiUsage::Settled { spent_micros });
         Ok(match result.stop_reason {
             AcpStopReason::QuotaExhausted {
                 reset_at_ms,
@@ -463,8 +463,8 @@ pub(super) struct Launch {
 pub(in crate::gateway) struct AttemptReport {
     files: Vec<String>,
     stats: Option<String>,
-    #[serde(default)]
-    spent_micros: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spent_micros: Option<i64>,
 }
 
 struct WorkerWorkspace {
@@ -634,7 +634,7 @@ impl GatewayState {
             .map_err(internal)?;
         result.final_text = self.redactor.redact_str(&result.final_text);
         let mut report = AttemptReport {
-            spent_micros: budget.spent_micros(),
+            spent_micros: Some(budget.spent_micros()),
             ..Default::default()
         };
         if matches!(

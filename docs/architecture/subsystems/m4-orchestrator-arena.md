@@ -18,6 +18,8 @@ quota.status_get 与 quota.cooldown_clear 省略 target_node_id 时查询本机�
 
 同一 Worker Run 的所有尝试共享单轮上限。执行节点在成功和配额耗尽时通过尝试报告的 spent_micros 返回本次已结算费用，编排层只累计预算，待结算用量才写入账本。每次 429 后先按微美元扣减本次费用，达到或超出上限即以 TurnBudgetReached 终止。下一候选的 max_turn_budget_usd 仅包含剩余额度。
 
+零费用时执行节点显式发送 spent_micros = 0，备选沿用本次尝试前的剩余额度。旧版远端 429 回执缺少该字段时，主控先记录节点冷却。已设置 max_turn_budget_usd 时，主控因无法核验剩余额度而报错并终止降级。未设置单轮上限时仍可降级。
+
 ## Arena 与跨节点执行
 
 arena.create 固定 base_ref 对应的提交，ArenaManager 用 WorktreeManager 为每个候选准备独立目录。arena.list、arena.get 用于恢复快照，event.arena_updated 携带完整 ArenaSession。workspace.diff 以候选 thread_id 定位发起端的工作树，支持同值 turn_id、latest 或省略。即使前端传入远端候选的 target_node_id，仍在发起端校验工作树归属并对固定基线生成 DiffFile。候选按实际执行节点、引擎、模型和推理强度更新，失败即回收独立工作树。arena.adopt 与普通轮次、审批、回滚共用规范化源仓根锁，冲突返回 409，锁覆盖阻塞应用和落盘。arena.discard 取消在跑任务。两种操作均清理工作树。采纳落盘后若清理中断，已清理路径置空，仅同一胜者可重试剩余路径，applied_files 为空。
