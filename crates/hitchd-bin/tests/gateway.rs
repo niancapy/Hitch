@@ -1644,7 +1644,7 @@ async fn provider_endpoint_change_requires_replacement_or_clear() {
             .contains("first-secret")
     );
     params["expected_revision"] = json!(3);
-    params["providers"][0]["base_url"] = json!("https://two.test/v1");
+    params["providers"][0]["base_url"] = json!("https://two.test/v1?path=a");
     params["api_keys"] = json!({"sample":"second-secret"});
     assert_eq!(
         call(&mut ws, put, params.clone()).await["result"]["config_revision"],
@@ -1656,6 +1656,12 @@ async fn provider_endpoint_change_requires_replacement_or_clear() {
             .contains("second-secret")
     );
     params["expected_revision"] = json!(4);
+    params["providers"][0]["base_url"] = json!("https://two.test/v1?path=a/");
+    params["api_keys"] = json!({});
+    assert_eq!(
+        call(&mut ws, put, params.clone()).await["error"]["code"],
+        -32602
+    );
     params["providers"][0]["base_url"] = json!("https://three.test/v1");
     params["api_keys"] = json!({"sample":""});
     assert_eq!(

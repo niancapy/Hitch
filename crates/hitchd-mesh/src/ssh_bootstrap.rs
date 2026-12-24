@@ -283,8 +283,9 @@ umask 077
 mkdir -p ~/.hitch/bin
 cd ~/.hitch/bin
 tmp=hitchd-next.tmp
+ticket={ticket}
 mkdir .hitchd-deploy-lock
-trap 'rm -f "$tmp"; rmdir .hitchd-deploy-lock' EXIT
+trap 'rm -f "$tmp" ".hitchd-deploy-lock/$ticket"; rmdir .hitchd-deploy-lock' EXIT
 trap 'exit 1' HUP INT TERM
 rm -f "$tmp"
 {transfer}
@@ -293,8 +294,10 @@ else actual=$(shasum -a 256 "$tmp"); fi
 test "$(printf '%s' "$actual" | cut -d ' ' -f 1)" = '{}' || exit 65
 chmod +x "$tmp"
 mv -f "$tmp" hitchd-next
-./hitchd-next promote --self-test"#,
-            digest.to_ascii_lowercase()
+: > ".hitchd-deploy-lock/$ticket"
+HITCH_HOME="$HOME/.hitch" HITCH_DEPLOY_TICKET="$ticket" ./hitchd-next promote --self-test"#,
+            digest.to_ascii_lowercase(),
+            ticket = uuid::Uuid::new_v4(),
         );
         match self
             .remote(target, &format!("sh -c {}", quote(&script)), file)

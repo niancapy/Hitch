@@ -11,14 +11,11 @@ use uuid::Uuid;
 
 const CHUNK: usize = 256 * 1024;
 
-// Route::validate binds a one-hop origin to the authenticated neighbor. Only
-// extend this gate to relays once Route::is_origin_verified() is available.
 fn authorize_transfer(route: &Route) -> RpcResult<()> {
-    let local = route.hop_count == 0 && route.origin_node_id == route.target_node_id;
-    if route.via.is_none() && (local || route.hop_count == 1) {
+    if route.is_direct() || route.is_origin_verified() {
         Ok(())
     } else {
-        Err(error(403, "Transfer requires a direct authenticated peer"))
+        Err(error(403, "Transfer requires an authenticated origin"))
     }
 }
 
@@ -86,10 +83,13 @@ async fn relayed_origin_cannot_claim_workspace_lease() {
     let dir = tempfile::tempdir().unwrap();
     let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
     let local = state.mesh.identity.node_id().clone();
-    let mut route = state.mesh.router.route_to(&local).unwrap();
-    route.origin_node_id = NodeId("lease-holder".into());
-    route.via = Some(NodeId("relay".into()));
-    route.hop_count = 2;
+    let route: Route = serde_json::from_value(json!({
+        "origin_node_id":"lease-holder", "target_node_id":local,
+        "trace_id":"0".repeat(32), "via":"relay", "hop_count":2, "max_hops":2,
+        "verified":true
+    }))
+    .unwrap();
+    assert!(!route.is_origin_verified());
     let call = RpcCall::MeshSyncWorkspace(SyncWorkspaceParams {
         source_mount_id: MountId("src".into()),
         target_mount_id: MountId("dst".into()),
@@ -100,7 +100,7 @@ async fn relayed_origin_cannot_claim_workspace_lease() {
     let id = JsonRpcId::String(Uuid::new_v4().to_string());
     let err = state.receive_transfer(route, &id, call).await.unwrap_err();
     assert_eq!(err.code, 403);
-    assert!(err.message.contains("direct authenticated peer"));
+    assert!(err.message.contains("authenticated origin"));
 }
 
 // compute_sync_diff expects relative paths from a locally built manifest.
@@ -148,15 +148,16 @@ impl GatewayState {
         node: &NodeId,
         call: RpcCall,
     ) -> RpcResult<Value> {
-        if self
-            .mesh
-            .router
-            .route_to(node)
-            .map_err(mesh_error)?
-            .via
-            .is_some()
+        let route = self.mesh.router.route_to(node).map_err(mesh_error)?;
+        if !route.is_direct()
+            && self
+                .mesh
+                .peers
+                .get_peer(node)
+                .map_err(mesh_error)?
+                .is_none()
         {
-            return Err(error(403, "Transfer requires a direct authenticated peer"));
+            return Err(error(403, "Transfer requires a trusted destination"));
         }
         let mut source = None;
         let mut data = vec![];

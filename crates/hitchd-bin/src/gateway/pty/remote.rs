@@ -10,35 +10,35 @@ use hitchd_mesh::{
     transport::{MeshFrame, StreamDir},
 };
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
 pub(crate) type RemoteViews = HashMap<(NodeId, Uuid), TargetView>;
 
-// The legacy relay only echoes a trace. Bind it to exactly one directed view.
-fn stream_trace(id: &PtySessionId, key: Uuid, direction: StreamDir) -> TraceId {
-    let mut digest = Sha256::new();
-    digest.update(key.as_bytes());
-    digest.update([direction as u8]);
-    digest.update(id.0.as_bytes());
-    TraceId(hex::encode(&digest.finalize()[..16]))
-}
-
 fn route_failure(
     frame: &MeshFrame,
-    route: &Route,
     peer: &NodeId,
-    trace: &TraceId,
+    id: &PtySessionId,
+    key: Uuid,
+    direction: StreamDir,
 ) -> Option<MeshError> {
     match frame {
-        MeshFrame::RouteFailed {
+        MeshFrame::PtyRouteFailed {
             target_node_id,
             busy,
-        } if target_node_id == peer && route.trace_id == *trace => Some(if *busy {
-            MeshError::Busy
-        } else {
-            MeshError::Offline
-        }),
+            pty_id,
+            view_id,
+            stream_dir,
+        } if target_node_id == peer
+            && pty_id == id
+            && *view_id == key
+            && *stream_dir == direction =>
+        {
+            Some(if *busy {
+                MeshError::Busy
+            } else {
+                MeshError::Offline
+            })
+        }
         _ => None,
     }
 }
@@ -120,14 +120,11 @@ impl ViewSlot {
         }
         let mut payload = self.key.as_bytes().to_vec();
         payload.extend_from_slice(bytes);
-        // reply_stream preserves our trace through a relay's RouteFailed.
-        let router = &state.mesh.router;
-        let mut route = router.route_to(&self.node).map_err(mesh_error)?;
-        std::mem::swap(&mut route.origin_node_id, &mut route.target_node_id);
-        route.trace_id = stream_trace(id, self.key, StreamDir::Input);
-        router
-            .reply_stream(
-                &route,
+        state
+            .mesh
+            .router
+            .route_binary_stream(
+                &self.node,
                 MeshFrame::PtyBinary {
                     pty_id: id.clone(),
                     stream_dir: StreamDir::Input,
@@ -190,6 +187,7 @@ impl Client {
         };
         let mut frames = state.mesh.router.subscribe();
         let router = state.mesh.router.clone();
+        let via = router.route_to(&node).map_err(mesh_error)?.via;
         let (id, reply) = match attach_id {
             Some(id) => {
                 // Socket close must be able to detach even while the RPC is pending.
@@ -221,7 +219,6 @@ impl Client {
         streams.push(Box::pin(async move {
             let pump = async {
                 let mut delivered = None;
-                let input = stream_trace(&id, key, StreamDir::Input);
                 loop {
                     let (route, frame) = match frames.recv().await {
                         Ok(frame) => frame,
@@ -229,14 +226,16 @@ impl Client {
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,
                     };
-                    if let Some(err) = route_failure(&frame, &route, &node, &input) {
-                        out.input_result(id.clone(), None, Err(mesh_error(err))).await?;
+                    if via.as_ref() == Some(&route.origin_node_id) {
+                        if let Some(err) = route_failure(&frame, &node, &id, key, StreamDir::Input) {
+                            out.input_result(id.clone(), None, Err(mesh_error(err))).await?;
+                        }
                         continue;
                     }
-                    if route.origin_node_id != node { continue; }
+                    if route.origin_node_id != node || frame.view_id() != Some(key) { continue; }
                     match frame {
                         MeshFrame::PtyBinary { pty_id, stream_dir: StreamDir::Output, payload }
-                            if pty_id == id && payload.starts_with(key.as_bytes()) => {
+                            if pty_id == id => {
                             let Some(bytes) = payload.get(16..24) else {break};
                             let offset = u64::from_be_bytes(bytes.try_into().unwrap());
                             let data = &payload[24..];
@@ -255,7 +254,7 @@ impl Client {
                             }
                         }
                         MeshFrame::Event(value)
-                            if value["view"] == key.to_string() && value["pty_id"] == id.0 => {
+                            if value["pty_id"] == id.0 => {
                             if let Some(err) = value.get("input_error") {
                                 let Ok(err) = serde_json::from_value(err.clone()) else { break };
                                 out.input_result(id.clone(), None, Err(err)).await?;
@@ -482,10 +481,11 @@ pub(crate) async fn incoming(
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => return Err(()),
                         };
-                        let MeshFrame::PtyBinary{pty_id, stream_dir:StreamDir::Input, payload} = frame else {continue};
-                        if from.origin_node_id != route.origin_node_id || pty_id != id || !payload.starts_with(key.as_bytes()) {
+                        if from.origin_node_id != route.origin_node_id || frame.view_id() != Some(key) {
                             continue;
                         }
+                        let MeshFrame::PtyBinary{pty_id, stream_dir:StreamDir::Input, payload} = frame else {continue};
+                        if pty_id != id {continue;}
                         let deadline = Instant::now() + INPUT_TIMEOUT;
                         if let Err(err) = write(service.as_ref(), &client.id, &id, &payload[16..], deadline).await {
                             let event = json!({"view":key.to_string(),"pty_id":id,"input_error":err});
@@ -537,11 +537,9 @@ async fn send_output(
     let MeshFrame::PtyBinary { pty_id, .. } = &frame else {
         unreachable!()
     };
-    let mut route = route.clone();
-    route.trace_id = stream_trace(pty_id, key, StreamDir::Output);
     let mut replies = router.subscribe();
     loop {
-        match router.reply_stream(&route, frame.clone()) {
+        match router.reply_stream(route, frame.clone()) {
             Ok(()) => {}
             Err(MeshError::Busy) => {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -561,19 +559,28 @@ async fn send_output(
                 Err(broadcast::error::RecvError::Lagged(_)) => break,
                 Err(broadcast::error::RecvError::Closed) => return Err(()),
             };
-            if route_failure(&reply, &from, &route.origin_node_id, &route.trace_id).is_some() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                break;
+            if route.via.as_ref() == Some(&from.origin_node_id) {
+                match route_failure(
+                    &reply,
+                    &route.origin_node_id,
+                    pty_id,
+                    key,
+                    StreamDir::Output,
+                ) {
+                    Some(MeshError::Busy) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        break;
+                    }
+                    Some(_) => return Err(()),
+                    None => continue,
+                }
             }
-            if from.trace_id != route.trace_id {
+            if from.origin_node_id != route.origin_node_id || reply.view_id() != Some(key) {
                 continue;
             }
             match reply {
                 MeshFrame::Event(value)
-                    if from.origin_node_id == route.origin_node_id
-                        && value["pty_id"] == pty_id.0
-                        && value["view"] == key.to_string()
-                        && value["output_ack"] == offset =>
+                    if value["pty_id"] == pty_id.0 && value["output_ack"] == offset =>
                 {
                     return Ok(());
                 }
@@ -588,21 +595,21 @@ fn route_failure_matches_only_the_failed_directed_view() {
     let node = NodeId("peer".into());
     let id = PtySessionId("first".into());
     let key = Uuid::new_v4();
-    let frame = MeshFrame::RouteFailed {
+    let generic = MeshFrame::RouteFailed {
         target_node_id: node.clone(),
         busy: true,
     };
-    let route = Route {
-        origin_node_id: NodeId("relay".into()),
-        target_node_id: NodeId("local".into()),
-        trace_id: stream_trace(&id, key, StreamDir::Input),
-        hop_count: 1,
-        max_hops: 2,
-        via: None,
+    for direction in [StreamDir::Input, StreamDir::Output] {
+        assert!(route_failure(&generic, &node, &id, key, direction).is_none());
+    }
+    let frame = MeshFrame::PtyRouteFailed {
+        target_node_id: node.clone(),
+        busy: true,
+        pty_id: id.clone(),
+        view_id: key,
+        stream_dir: StreamDir::Input,
     };
-    let failure = |pty, view, direction| {
-        route_failure(&frame, &route, &node, &stream_trace(pty, view, direction))
-    };
+    let failure = |pty, view, direction| route_failure(&frame, &node, pty, view, direction);
     assert!(matches!(
         failure(&id, key, StreamDir::Input),
         Some(MeshError::Busy)
@@ -610,4 +617,17 @@ fn route_failure_matches_only_the_failed_directed_view() {
     assert!(failure(&id, key, StreamDir::Output).is_none());
     assert!(failure(&id, Uuid::new_v4(), StreamDir::Input).is_none());
     assert!(failure(&PtySessionId("second".into()), key, StreamDir::Input).is_none());
+    assert!(route_failure(&frame, &NodeId("other".into()), &id, key, StreamDir::Input).is_none());
+    let output = MeshFrame::PtyRouteFailed {
+        target_node_id: node.clone(),
+        busy: false,
+        pty_id: id.clone(),
+        view_id: key,
+        stream_dir: StreamDir::Output,
+    };
+    assert!(matches!(
+        route_failure(&output, &node, &id, key, StreamDir::Output),
+        Some(MeshError::Offline)
+    ));
+    assert!(route_failure(&output, &node, &id, key, StreamDir::Input).is_none());
 }

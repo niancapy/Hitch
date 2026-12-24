@@ -74,11 +74,20 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
         "promote" if self_test => {
             let bin = home.state_sqlite().with_file_name("bin");
             fs::create_dir_all(&bin)?;
-            // Share the atomic mkdir lock used by the SSH uploader.
-            let _lock = tempfile::Builder::new()
-                .prefix(".hitchd-deploy-lock")
-                .rand_bytes(0)
-                .tempdir_in(&bin)?;
+            // SSH owns the directory through promotion. Consume its single-use ticket atomically.
+            const DEPLOY_LOCK: &str = ".hitchd-deploy-lock";
+            let _guard = if let Some(ticket) = env::var_os("HITCH_DEPLOY_TICKET") {
+                let id = uuid::Uuid::parse_str(ticket.to_str().ok_or("invalid deploy ticket")?)?;
+                fs::remove_file(bin.join(DEPLOY_LOCK).join(id.to_string()))?;
+                None
+            } else {
+                Some(
+                    tempfile::Builder::new()
+                        .prefix(DEPLOY_LOCK)
+                        .rand_bytes(0)
+                        .tempdir_in(&bin)?,
+                )
+            };
             crate::self_test::run()?;
             let tmp = tempfile::NamedTempFile::new_in(&bin)?;
             fs::copy(env::current_exe()?, tmp.path())?;

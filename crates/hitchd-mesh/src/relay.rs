@@ -58,7 +58,7 @@ impl Route {
     }
 
     pub fn is_origin_verified(&self) -> bool {
-        self.verified
+        self.verified && (self.is_direct() || self.proof.is_some())
     }
 
     fn signing_bytes(
@@ -590,6 +590,7 @@ mod tests {
         route.origin_node_id = NodeId("A".into());
         route.via = Some(neighbor.clone());
         route.hop_count = 2;
+        assert!(!route.is_origin_verified());
         let frame = MeshFrame::RpcRequest(Box::new(JsonRpcRequest {
             jsonrpc: JsonRpcVersion::V2,
             id: JsonRpcId::Integer(17),

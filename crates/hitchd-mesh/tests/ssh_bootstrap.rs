@@ -640,7 +640,14 @@ async fn posix_upload_script_checks_the_received_stream_before_replacing_next() 
     scanner.upsert_manual_target(manual()).unwrap();
     let local = NodeId("local".into());
     cache(dir.path());
-    let executable = b"#!/bin/sh\nset -e\ntest -d .hitchd-deploy-lock\ntest \"$*\" = 'promote --self-test'\nexit 42\n";
+    let executable = br#"#!/bin/sh
+set -eu
+test -d .hitchd-deploy-lock
+test "$HITCH_HOME/bin" = "$PWD"
+test -f ".hitchd-deploy-lock/$HITCH_DEPLOY_TICKET"
+test "$*" = 'promote --self-test'
+exit 42
+"#;
     fs::write(
         dir.path()
             .join("cache/bins/hitchd-x86_64-unknown-linux-musl"),

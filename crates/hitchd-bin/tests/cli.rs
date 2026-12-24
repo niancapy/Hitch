@@ -119,6 +119,32 @@ async fn promote_respects_deploy_lock_before_self_test() {
 }
 
 #[tokio::test]
+async fn promote_consumes_ssh_deploy_ticket_once_under_the_upload_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let lock = bin.join(".hitchd-deploy-lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    let ticket = uuid::Uuid::new_v4().to_string();
+    std::fs::write(lock.join(&ticket), []).unwrap();
+    for expected in [true, false] {
+        let cmd = ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .env("HITCH_HOME", dir.path())
+            .env("HITCH_DEPLOY_TICKET", &ticket)
+            .args(["promote", "--self-test"]);
+        let output = spawn_and_capture(cmd, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(output.status.success(), expected, "{output:?}");
+        assert!(lock.is_dir());
+        assert!(!lock.join(&ticket).exists());
+        assert!(
+            bin.join(format!("hitchd-stable{}", std::env::consts::EXE_SUFFIX))
+                .is_file()
+        );
+    }
+}
+
+#[tokio::test]
 async fn promote_and_ssh_trust_bridge_round_trip() {
     use hitchd_acp::{
         config::{HitchHomePaths, NodeLocalConfig},

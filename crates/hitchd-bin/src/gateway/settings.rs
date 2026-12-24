@@ -30,6 +30,15 @@ struct Provider {
     other: BTreeMap<String, Value>,
 }
 
+fn endpoint(url: &str) -> &str {
+    let url = url.trim();
+    if url.contains(['?', '#']) {
+        url
+    } else {
+        url.trim_end_matches('/')
+    }
+}
+
 impl GatewayState {
     fn models(&self) -> io::Result<Models> {
         let path = self.home.builtin_pi_agent_dir().join("models.json");
@@ -159,8 +168,7 @@ impl GatewayState {
                 }
                 let mut entry = old.remove(&name).unwrap_or_default();
                 let replacement = params.api_keys.remove(&name);
-                if entry.base_url.trim().trim_end_matches('/')
-                    != provider.base_url.trim().trim_end_matches('/')
+                if endpoint(&entry.base_url) != endpoint(&provider.base_url)
                     && entry.api_key.as_ref().is_some_and(|stored| {
                         !stored.is_empty()
                             && replacement

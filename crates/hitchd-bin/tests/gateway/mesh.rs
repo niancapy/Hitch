@@ -199,16 +199,14 @@ async fn paired_settings_probe_and_untrusted_mesh() {
     assert_eq!(hosts["result"]["servers"][0]["enabled_agents"], json!([]));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn real_shell_relay_resume_and_exit() {
-    let (a, b, c) = (node().await, node().await, node().await);
+async fn relay_client(a: &Server, b: &Server, c: &Server) -> Client {
     let mut ws = a.connect().await;
-    pair(&mut ws, &b).await;
-    pair(&mut b.connect().await, &c).await;
+    pair(&mut ws, b).await;
+    pair(&mut b.connect().await, c).await;
     let hosts = call(&mut ws, "hosts.list", json!({})).await;
     assert_eq!(hosts["result"]["servers"].as_array().unwrap().len(), 1);
     assert_eq!(hosts["result"]["servers"][0]["node_id"], b.node);
-    trust_relay_endpoints(&a, &c);
+    trust_relay_endpoints(a, c);
     timeout(Duration::from_secs(5), async {
         loop {
             let reply = call(&mut ws, "pty.list", json!({"target_node_id":c.node})).await;
@@ -221,6 +219,19 @@ async fn real_shell_relay_resume_and_exit() {
     })
     .await
     .unwrap();
+    let hosts = call(&mut ws, "hosts.list", json!({})).await;
+    let servers = hosts["result"]["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
+    let remote = servers.iter().find(|s| s["node_id"] == c.node).unwrap();
+    assert_eq!(remote["endpoint_url"], "");
+    assert_eq!(remote["online"], true);
+    ws
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_shell_relay_resume_and_exit() {
+    let (a, b, c) = (node().await, node().await, node().await);
+    let mut ws = relay_client(&a, &b, &c).await;
     let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
     let spawned=call(&mut ws,"pty.spawn",json!({
         "target_node_id":c.node,"cwd":c.dir.path(),"create_new_worktree":false,
@@ -325,11 +336,22 @@ async fn ssh_targets_and_bootstrap_validation() {
 
 #[tokio::test]
 async fn verified_artifact_and_leased_incremental_workspace() {
-    use hitchd_mesh::artifacts::ArtifactStore;
-    use std::fs;
     let (a, b) = (node().await, node().await);
     let mut ws = a.connect().await;
     pair(&mut ws, &b).await;
+    check_transfer(&a, &b, ws).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_relay_transfers_artifact_and_leased_workspace() {
+    let (a, b, c) = (node().await, node().await, node().await);
+    let ws = relay_client(&a, &b, &c).await;
+    check_transfer(&a, &c, ws).await;
+}
+
+async fn check_transfer(a: &Server, b: &Server, mut ws: Client) {
+    use hitchd_mesh::artifacts::ArtifactStore;
+    use std::fs;
     let data = vec![41; 300_000];
     let meta = ArtifactStore::open(a.dir.path(), &a.hub.storage)
         .unwrap()
@@ -362,7 +384,7 @@ async fn verified_artifact_and_leased_incremental_workspace() {
         .read_artifact_bytes(&meta.artifact_id)
         .unwrap();
     assert_eq!(received.1, data);
-    for (server, id) in [(&a, "src"), (&b, "dst")] {
+    for (server, id) in [(a, "src"), (b, "dst")] {
         let root = server.dir.path().join("repo");
         fs::create_dir(&root).unwrap();
         let db = rusqlite::Connection::open(server.dir.path().join("state.sqlite")).unwrap();
