@@ -1,5 +1,10 @@
 //! Peer routing, SSH bootstrap and workspace synchronization.
 
+pub mod artifacts;
+pub mod hlc;
+pub mod oplog;
+pub mod workspace_sync;
+
 pub use hitchd_protocol::{DEFAULT_PORT, PAIR_LINK_PREFIX};
 
 #[cfg(test)]
