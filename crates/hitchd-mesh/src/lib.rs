@@ -1,5 +1,8 @@
 //! Peer routing, SSH bootstrap and workspace synchronization.
 
+pub mod ssh_bootstrap;
+pub mod ssh_scanner;
+
 pub use hitchd_protocol::{DEFAULT_PORT, PAIR_LINK_PREFIX};
 
 #[cfg(test)]

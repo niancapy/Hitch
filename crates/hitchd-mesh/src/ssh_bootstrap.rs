@@ -1,0 +1,385 @@
+//! A successful SSH probe precedes deployment. Only a checked next slot is
+//! promoted. The caller pins the peer in its shared trust store before service
+//! startup, then attaches the stdio bridge for the first node.agents_probe.
+use crate::ssh_scanner::{Result, SshCommandRunner, SshConfigScanner, SshError, ssh, validate};
+use async_trait::async_trait;
+use hitchd_acp::process_cage::ManagedCommandSpec;
+use hitchd_protocol::{
+    NodeId, SshBootstrapProgressEvent, SshBootstrapStage as Stage, SshHostTarget, SshTargetSource,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncSeekExt},
+};
+
+const PROBE: &str = r#"set -e
+os=$(uname -s)
+arch=$(uname -m)
+version=none
+if test -x ~/.hitch/bin/hitchd-stable; then version=$(~/.hitch/bin/hitchd-stable --version); fi
+service=nohup
+if systemctl --user show-environment >/dev/null 2>&1; then service=systemd
+elif command -v launchctl >/dev/null 2>&1; then service=launchctl; fi
+printf '%s|%s|%s|%s\n' "$os" "$arch" "$version" "$service""#;
+
+fn triple(os: &str, arch: &str) -> Result<&'static str> {
+    match (os.to_ascii_lowercase().as_str(), arch) {
+        ("linux", "x86_64" | "amd64") => Ok("x86_64-unknown-linux-musl"),
+        ("linux", "aarch64" | "arm64") => Ok("aarch64-unknown-linux-musl"),
+        ("darwin", "arm64" | "aarch64") => Ok("aarch64-apple-darwin"),
+        ("darwin", "x86_64") => Ok("x86_64-apple-darwin"),
+        _ => Err(SshError::UnsupportedPlatform(os.into(), arch.into())),
+    }
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn command(target: &SshHostTarget, extra: &[String], remote: &str) -> Result<ManagedCommandSpec> {
+    validate(target)?;
+    let mut spec = ssh().args([
+        "-T",
+        "-oBatchMode=yes",
+        "-oStrictHostKeyChecking=accept-new",
+        "-oServerAliveInterval=15",
+        "-oConnectTimeout=15",
+        "-oClearAllForwardings=yes",
+    ]);
+    #[cfg(unix)]
+    if target.use_multiplexing {
+        spec = spec.args([
+            "-oControlMaster=auto",
+            "-oControlPersist=60",
+            "-oControlPath=~/.ssh/hitch-%C",
+        ]);
+    }
+    let dest = match &target.source {
+        SshTargetSource::SshConfig { alias } => alias.clone(),
+        SshTargetSource::Manual => {
+            spec = spec.arg("-p").arg(target.port.to_string());
+            if let Some(path) = &target.identity_file {
+                spec = spec.arg("-i").arg(path);
+            }
+            if let Some(jump) = &target.proxy_jump {
+                spec = spec.arg("-J").arg(jump);
+            }
+            format!("{}@{}", target.username, target.hostname)
+        }
+    };
+    Ok(spec.args(extra).arg("--").arg(dest).arg(remote))
+}
+
+/// Extra arguments are trusted local SSH options supplied by the transport.
+pub fn build_stdio_bridge_spec(
+    target: &SshHostTarget,
+    ssh_extra_args: &[String],
+) -> Result<ManagedCommandSpec> {
+    command(
+        target,
+        ssh_extra_args,
+        "~/.hitch/bin/hitchd-stable stdio-bridge",
+    )
+}
+
+#[derive(Debug)]
+pub struct ReleaseBinary {
+    pub url: String,
+    pub sha256: String,
+}
+
+#[async_trait]
+pub trait BinarySourceProvider: Sync {
+    /// Return a trusted Release digest and HTTPS URL, or None for relay only.
+    async fn release(&self, triple: &str, version: &str) -> Result<Option<ReleaseBinary>>;
+    /// Open a verified local download when the remote cannot reach the release.
+    async fn relay(&self, triple: &str, version: &str) -> Result<File>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemotePeer {
+    pub node_id: NodeId,
+    pub public_key_hex: String,
+    pub endpoints: Vec<String>,
+}
+
+fn hex32(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_peer(response: &str) -> Result<RemotePeer> {
+    let mut fields = response.trim().split('|').map(str::trim);
+    let id = fields.next().unwrap_or_default();
+    let key = fields.next().ok_or(SshError::Invalid("peer response"))?;
+    if id.is_empty() || id.contains(char::is_control) || !hex32(key) {
+        return Err(SshError::Invalid("peer identity"));
+    }
+    Ok(RemotePeer {
+        node_id: NodeId(id.into()),
+        public_key_hex: key.into(),
+        endpoints: fields
+            .flat_map(|f| f.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+    })
+}
+
+// Compare numeric components and prerelease identifiers, ignoring build metadata.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Identifier<'a> {
+    Numeric(u64),
+    Text(&'a str),
+    Stable,
+}
+
+fn version(value: &str) -> Result<([u64; 3], Vec<Identifier<'_>>)> {
+    let value = value.split('+').next().unwrap();
+    let (core, pre) = value.split_once('-').unwrap_or((value, ""));
+    let numbers = core
+        .split('.')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<u64>, _>>()
+        .map_err(|_| SshError::Invalid("hitchd version"))?;
+    let parts = numbers
+        .try_into()
+        .map_err(|_| SshError::Invalid("hitchd version"))?;
+    let identifiers = if pre.is_empty() {
+        vec![Identifier::Stable]
+    } else {
+        pre.split('.')
+            .map(|part| match part.parse() {
+                Ok(n) => Identifier::Numeric(n),
+                Err(_) => Identifier::Text(part),
+            })
+            .collect()
+    };
+    Ok((parts, identifiers))
+}
+
+async fn checksum(file: &mut File) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    file.rewind().await?;
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+pub struct SshBootstrapper<'a> {
+    pub scanner: &'a SshConfigScanner<'a>,
+    pub runner: &'a dyn SshCommandRunner,
+    pub hitch_home: &'a Path,
+    pub expected_version: &'a str,
+    pub local_node_id: &'a NodeId,
+    pub local_pubkey_hex: &'a str,
+    pub provider: Option<&'a dyn BinarySourceProvider>,
+}
+
+impl SshBootstrapper<'_> {
+    async fn remote(
+        &self,
+        target: &SshHostTarget,
+        script: &str,
+        stdin: Option<File>,
+    ) -> Result<String> {
+        self.runner.run(command(target, &[], script)?, stdin).await
+    }
+
+    async fn install_next(
+        &self,
+        target: &SshHostTarget,
+        digest: &str,
+        url: Option<&str>,
+        file: Option<File>,
+    ) -> Result<()> {
+        if !hex32(digest) {
+            return Err(SshError::Invalid("Release SHA-256"));
+        }
+        let transfer = match url {
+            Some(url) if url.starts_with("https://") => format!(
+                "curl --proto '=https' -fsSL -- {} > \"$tmp\" || exit 69",
+                quote(url)
+            ),
+            Some(_) => return Err(SshError::Invalid("Release URL")),
+            None => "cat > \"$tmp\"".to_owned(),
+        };
+        let script = format!(
+            r#"set -eu
+umask 077
+mkdir -p ~/.hitch/bin
+cd ~/.hitch/bin
+tmp=hitchd-next.tmp
+mkdir .hitchd-deploy-lock
+trap 'rm -f "$tmp"; rmdir .hitchd-deploy-lock' EXIT
+rm -f "$tmp"
+{transfer}
+if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$tmp")
+else actual=$(shasum -a 256 "$tmp"); fi
+test "$(printf '%s' "$actual" | cut -d ' ' -f 1)" = '{}' || exit 65
+chmod +x "$tmp" && mv -f "$tmp" hitchd-next"#,
+            digest.to_ascii_lowercase()
+        );
+        match self
+            .remote(target, &format!("sh -c {}", quote(&script)), file)
+            .await
+        {
+            Err(SshError::Exit(Some(65))) => Err(SshError::ChecksumMismatch),
+            result => result.map(|_| ()),
+        }
+    }
+
+    async fn deploy(&self, target: &SshHostTarget, triple: &str) -> Result<()> {
+        let cache = self
+            .hitch_home
+            .join("cache/bins")
+            .join(format!("hitchd-{triple}"));
+        let mut release = None;
+        let mut file = match File::open(cache).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let provider = self
+                    .provider
+                    .ok_or_else(|| SshError::MissingBinary(triple.into()))?;
+                release = provider.release(triple, self.expected_version).await?;
+                if let Some(binary) = &release {
+                    match self
+                        .install_next(target, &binary.sha256, Some(&binary.url), None)
+                        .await
+                    {
+                        Err(SshError::Exit(Some(69))) => {}
+                        result => return result,
+                    }
+                }
+                provider.relay(triple, self.expected_version).await?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let digest = checksum(&mut file).await?;
+        if release.is_some_and(|r| !r.sha256.eq_ignore_ascii_case(&digest)) {
+            return Err(SshError::ChecksumMismatch);
+        }
+        self.install_next(target, &digest, None, Some(file)).await
+    }
+
+    /// The trust callback must verify existing pins before recording a peer.
+    pub async fn bootstrap(
+        &self,
+        target_id: &str,
+        mut progress: impl FnMut(SshBootstrapProgressEvent),
+        trust: impl FnOnce(&RemotePeer) -> Result<()>,
+    ) -> Result<RemotePeer> {
+        let target = self.scanner.target(target_id)?;
+        if !hex32(self.local_pubkey_hex)
+            || self.local_node_id.0.is_empty()
+            || self.local_node_id.0.contains(char::is_control)
+        {
+            return Err(SshError::Invalid("local identity"));
+        }
+        let expected = version(self.expected_version)?;
+        let mut emit = |stage, detail: &str| {
+            progress(SshBootstrapProgressEvent {
+                target_id: target_id.into(),
+                stage,
+                detail: detail.into(),
+            })
+        };
+        emit(Stage::VerifyingSshAndHostKey, "Verifying SSH host key");
+        let probe = self
+            .remote(&target, &format!("sh -c {}", quote(PROBE)), None)
+            .await?;
+        emit(
+            Stage::ProbingRemotePlatform,
+            "Checking platform and installed version",
+        );
+        let fields: Vec<_> = probe.trim().split('|').collect();
+        let [os, arch, installed, service] = fields.as_slice() else {
+            return Err(SshError::Invalid("platform probe"));
+        };
+        let platform = triple(os, arch)?;
+        let installed = installed.strip_prefix("hitchd ").unwrap_or(installed);
+        let upgrade = installed == "none" || version(installed)? < expected;
+        emit(
+            Stage::DeployingHitchdBinary,
+            if upgrade {
+                platform
+            } else {
+                "Already up to date"
+            },
+        );
+        if upgrade {
+            self.deploy(&target, platform).await?;
+        }
+        emit(
+            Stage::PromotingWithSelfTest,
+            if upgrade {
+                "Testing next slot"
+            } else {
+                "Keeping stable slot"
+            },
+        );
+        if upgrade {
+            self.remote(
+                &target,
+                "~/.hitch/bin/hitchd-next promote --self-test",
+                None,
+            )
+            .await?;
+        }
+        emit(
+            Stage::ExchangingMeshTrustKeys,
+            "Exchanging node public keys",
+        );
+        let trust_command = format!(
+            "~/.hitch/bin/hitchd-stable peer trust-upsert --node-id {} --pubkey {} --print-self",
+            quote(&self.local_node_id.0),
+            quote(self.local_pubkey_hex)
+        );
+        let peer = parse_peer(&self.remote(&target, &trust_command, None).await?)?;
+        if target
+            .bound_node_id
+            .as_ref()
+            .is_some_and(|id| id != &peer.node_id)
+        {
+            return Err(SshError::TargetChanged);
+        }
+        trust(&peer)?;
+        emit(Stage::StartingServiceAndProbingAgents, service);
+        self.remote(
+            &target,
+            "~/.hitch/bin/hitchd-stable service ensure-running",
+            None,
+        )
+        .await?;
+        let connected_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_millis() as i64;
+        self.scanner.bind_target(
+            &target,
+            &peer.node_id,
+            if upgrade {
+                self.expected_version
+            } else {
+                installed
+            },
+            connected_ms,
+        )?;
+        Ok(peer)
+    }
+}

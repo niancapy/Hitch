@@ -5,4 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait = "0.1"
+globset.workspace = true
+hitchd-acp.workspace = true
 hitchd-protocol.workspace = true
+hitchd-storage.workspace = true
+rusqlite.workspace = true
+sha2 = "0.11"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true
