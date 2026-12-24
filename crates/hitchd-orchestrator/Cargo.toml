@@ -5,4 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait = "0.1"
+git2.workspace = true
 hitchd-protocol.workspace = true
+hitchd-storage.workspace = true
+hitchd-workspace.workspace = true
+humantime = "2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true
