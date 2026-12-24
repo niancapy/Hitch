@@ -114,6 +114,40 @@ main, .studio { flex: 1; min-width: 0; min-height: 0; }
 .card { gap: 9px; }
 .fields { margin-top: 8px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 10px; align-items: end; }
 .fields .btn { border: 1px solid var(--line); }
+.node-switcher {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  gap: 8px;
+}
+.node-switcher .btn {
+  flex-direction: column;
+  align-items: start;
+  gap: 2px;
+  border: 1px solid var(--line);
+  padding: 9px 12px;
+  white-space: normal;
+  text-align: left;
+}
+.node-switcher .btn[aria-pressed="true"] { border-color: var(--accent); }
+.node-switcher .row { flex-wrap: wrap; }
+.hosts .card > .row > .grow { min-width: 0; }
+.hosts input[name="bind"] { width: 15em; }
+.pair-form {
+  display: grid;
+  grid-template-columns: 1fr 2fr auto;
+  align-items: end;
+  gap: 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.ssh-port { width: 84px; }
+.ssh-tools { padding-top: 10px; }
+.bootstrap progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.hosts details form { margin-top: 10px; }
+.page fieldset, .modal fieldset { min-width: 0; }
+/* Keep the switch's invisible form control inside the scrolling page. */
+.page:has(.node-switcher) { position: relative; }
+:root[data-theme="dark"] .node-switcher .btn[aria-pressed="true"] { color: var(--text); }
 .fields label select, .launcher select { width: 100%; margin-top: 4px; color: var(--text); }
 .agent-options { align-items: start; }
 .agent-options fieldset { min-width: 0; gap: 6px; }
@@ -180,6 +214,10 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono)
 .sheet.right { right: 0; }
 .modal { top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(92vw, 400px); max-height: 95dvh; }
 @media (max-width: 650px) {
+  .pair-form { grid-template-columns: 1fr; }
+  .node-switcher { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .node-switcher .btn { padding: 7px; }
+  .ssh-tools h2 { width: 100%; }
   .topbar { gap: 2px; padding-inline: 4px; }
   .topbar .connection { font-size: 0; }
   .topbar .connection::before { margin: 4px; }
