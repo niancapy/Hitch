@@ -326,6 +326,63 @@ fn ntfs_folded_siblings_rename_the_matching_directory_and_remove_empty_peer() {
 }
 
 #[test]
+#[cfg(windows)]
+fn ntfs_sparse_patch_rejects_retained_file_against_renamed_parent() {
+    assert_retained_file_conflict("Straße", "new");
+}
+
+#[test]
+#[cfg(windows)]
+fn ntfs_sparse_patch_rejects_retained_file_against_unchanged_parent() {
+    assert_retained_file_conflict("straße", "old");
+}
+
+#[test]
+#[cfg(windows)]
+fn ntfs_sparse_patch_rejects_conflict_between_two_unchanged_entries() {
+    assert_retained_file_conflict("straße", "new");
+}
+
+#[cfg(windows)]
+fn assert_retained_file_conflict(target_dir: &str, target_doc: &str) {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    for (root, dir, doc) in [
+        (src.path(), "straße", "new"),
+        (dst.path(), target_dir, target_doc),
+    ] {
+        fs::write(root.join("STRASSE"), "same").unwrap();
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("doc"), doc).unwrap();
+    }
+    fs::write(src.path().join("good.txt"), "new").unwrap();
+    fs::write(dst.path().join("good.txt"), "old").unwrap();
+    let options = SyncOptions::default();
+    let source = build_workspace_manifest(src.path(), &options).unwrap();
+    let target = build_workspace_manifest(dst.path(), &options).unwrap();
+    let plan = compute_sync_diff(&source, &target);
+    let mut blobs = BTreeMap::from([("good.txt".into(), b"new".to_vec())]);
+    if target_dir == "Straße" || target_doc == "old" {
+        blobs.insert("straße/doc".into(), b"new".to_vec());
+    }
+    assert_eq!(plan.files_to_write.len(), blobs.len());
+    assert!(!plan.files_to_delete.iter().any(|path| path == "STRASSE"));
+    let result = apply_sync_patch(dst.path(), &plan, &blobs, &options);
+    let good = fs::read_to_string(dst.path().join("good.txt")).unwrap();
+    assert!(
+        matches!(result, Err(SyncError::CaseConflict)),
+        "{result:?}, good.txt={good}"
+    );
+    assert_eq!(good, "old");
+    assert_eq!(
+        build_workspace_manifest(dst.path(), &options)
+            .unwrap()
+            .files,
+        target.files
+    );
+}
+
+#[test]
 fn folded_source_collision_including_unchanged_file_is_rejected_before_writes() {
     let dst = tempdir().unwrap();
     fs::write(dst.path().join("A.txt"), "old").unwrap();

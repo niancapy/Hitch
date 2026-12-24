@@ -190,9 +190,29 @@ pub fn build_workspace_manifest(root: &Path, options: &SyncOptions) -> Result<Wo
     let root = checked_root(root)?;
     let mut filters = Filters::new(options, cfg!(windows))?;
     let mut files = BTreeMap::new();
+    visit_workspace_files(&root, &mut filters, |rel_path, entry| {
+        let (byte_size, sha256_hex) = hash_file(&entry.path())?;
+        files.insert(
+            rel_path.clone(),
+            ManifestEntry {
+                rel_path,
+                byte_size,
+                sha256_hex,
+            },
+        );
+        Ok(())
+    })?;
+    Ok(WorkspaceManifest { files, filters })
+}
+
+fn visit_workspace_files(
+    root: &Path,
+    filters: &mut Filters,
+    mut visit: impl FnMut(String, &fs::DirEntry) -> Result<()>,
+) -> Result<()> {
     let mut pending = vec![PathBuf::new()];
     while let Some(parent) = pending.pop() {
-        filters.load(&root, &parent)?;
+        filters.load(root, &parent)?;
         for item in fs::read_dir(root.join(&parent))? {
             let entry = item?;
             let name = entry.file_name();
@@ -211,20 +231,11 @@ pub fn build_workspace_manifest(root: &Path, options: &SyncOptions) -> Result<Wo
             if kind.is_dir() {
                 pending.push(relative);
             } else if kind.is_file() {
-                let rel_path = relative.to_str().unwrap().replace('\\', "/");
-                let (byte_size, sha256_hex) = hash_file(&entry.path())?;
-                files.insert(
-                    rel_path.clone(),
-                    ManifestEntry {
-                        rel_path,
-                        byte_size,
-                        sha256_hex,
-                    },
-                );
+                visit(relative.to_str().unwrap().replace('\\', "/"), &entry)?;
             }
         }
     }
-    Ok(WorkspaceManifest { files, filters })
+    Ok(())
 }
 
 pub fn compute_sync_diff(source: &WorkspaceManifest, target: &WorkspaceManifest) -> SyncPlan {
@@ -412,6 +423,48 @@ fn rename_case(old: &Path, new: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_retained_paths(
+    root: &Path,
+    plan: &SyncPlan,
+    removed: &BTreeSet<&String>,
+    filters: &mut Filters,
+) -> Result<()> {
+    let mut retained = BTreeSet::new();
+    for entry in &plan.files_to_write {
+        if !retained.insert(entry.rel_path.clone()) {
+            return Err(SyncError::CaseConflict);
+        }
+    }
+    // Sparse patches omit unchanged files. Only surviving files imply directories.
+    if filters.insensitive {
+        visit_workspace_files(root, filters, |name, _| {
+            if !removed.contains(&name) {
+                retained.insert(name);
+            }
+            Ok(())
+        })?;
+    }
+    let mut seen = BTreeMap::new();
+    for name in &retained {
+        for (end, _) in name.match_indices('/') {
+            let parent = &name[..end];
+            if seen
+                .insert(path_key(parent, filters.insensitive), (parent, true))
+                .is_some_and(|previous| previous != (parent, true))
+            {
+                return Err(SyncError::CaseConflict);
+            }
+        }
+        if seen
+            .insert(path_key(name, filters.insensitive), (name.as_str(), false))
+            .is_some()
+        {
+            return Err(SyncError::CaseConflict);
+        }
+    }
+    Ok(())
+}
+
 pub fn apply_sync_patch(
     target_root: &Path,
     plan: &SyncPlan,
@@ -434,7 +487,7 @@ pub fn apply_sync_patch(
                 .push(name);
         }
     }
-    let mut seen = BTreeMap::new();
+    validate_retained_paths(&root, plan, &removed, &mut filters)?;
     let mut directories = BTreeMap::new();
     let mut empty_peers = Vec::new();
     let mut renames = Vec::new();
@@ -442,18 +495,6 @@ pub fn apply_sync_patch(
     let mut writes = Vec::new();
     for entry in &plan.files_to_write {
         let name = &entry.rel_path;
-        let key = path_key(name, insensitive);
-        for (end, _) in name.match_indices('/') {
-            let parent = &name[..end];
-            if let Some(previous) = seen.insert(path_key(parent, insensitive), (parent, true)) {
-                if previous != (parent, true) {
-                    return Err(SyncError::CaseConflict);
-                }
-            }
-        }
-        if seen.insert(key.clone(), (name.as_str(), false)).is_some() {
-            return Err(SyncError::CaseConflict);
-        }
         if removed.contains(name) {
             return Err(SyncError::UnsafePath);
         }
@@ -497,7 +538,7 @@ pub fn apply_sync_patch(
         if insensitive && current.is_some() {
             let path = root.join(name);
             let mut old = None;
-            if let Some(candidates) = removals.get_mut(&key) {
+            if let Some(candidates) = removals.get_mut(&path_key(name, true)) {
                 let resolved = path.canonicalize()?;
                 for &before in candidates.iter() {
                     if root.join(before).canonicalize()? != resolved {
@@ -540,23 +581,6 @@ pub fn apply_sync_patch(
         writes.push((name, bytes));
     }
     directories.retain(|new, old| old.file_name() != new.file_name());
-    if !directories.is_empty() {
-        // Unchanged source files were omitted from the sparse patch.
-        for name in build_workspace_manifest(&root, options)?.files.keys() {
-            if removed.contains(name) {
-                continue;
-            }
-            for (end, _) in name.match_indices('/') {
-                let parent = &name[..end];
-                if seen
-                    .get(&path_key(parent, true))
-                    .is_some_and(|entry| *entry != (parent, true))
-                {
-                    return Err(SyncError::CaseConflict);
-                }
-            }
-        }
-    }
     for peer in empty_peers {
         fs::remove_dir(peer)?;
     }
