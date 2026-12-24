@@ -35,6 +35,7 @@
 mod events;
 mod inbox;
 mod mesh;
+mod orchestration;
 mod pty;
 mod rpc;
 mod runtime;
@@ -98,6 +99,8 @@ pub struct GatewayState {
     sessions: Mutex<HashMap<ThreadId, Arc<runtime::Session>>>,
     workspaces: runtime::ActiveWorkspaces,
     mesh: mesh::Mesh,
+    arenas: std::sync::OnceLock<hitchd_orchestrator::ArenaManager>,
+    quota_updates: tokio::sync::broadcast::Sender<hitchd_protocol::NodeQuotaSummary>,
 }
 
 impl GatewayState {
@@ -114,6 +117,8 @@ impl GatewayState {
         let state = Self {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
+            arenas: Default::default(),
+            quota_updates: tokio::sync::broadcast::channel(64).0,
             registry,
             hub,
             spawner: Arc::new(runtime::DefaultSpawner),

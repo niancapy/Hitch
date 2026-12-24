@@ -11,6 +11,8 @@
 
 [M3 对等网络、SSH 与远程终端](m3-mesh-ssh-remote.md) 记录身份互信、一跳中继、SSH 自举、增量同步与跨设备设置。
 
+[M4 Worker 编排、配额、Arena 与交接](m4-orchestrator-arena.md) 记录设备目录、用量结算、候选工作树、跨节点执行与续推。
+
 | 子系统与入口 | 职责 | 约束 |
 | --- | --- | --- |
 | [hitchd-protocol](../../../crates/hitchd-protocol/src/lib.rs) | 领域模型、JSON-RPC 方法、TS 导出 | [导出验证](../../rules/test-standards.md) |
@@ -19,7 +21,7 @@
 | [hitchd-pty](../../../crates/hitchd-pty/src/lib.rs) | 交互 Shell、TUI 会话与字节回放 | [双轨隔离](../invariants.md) |
 | [hitchd-workspace](../../../crates/hitchd-workspace/src/lib.rs) | 挂载、租约、快照与 Diff | [工作区契约](../../../crates/hitchd-protocol/src/workspace.rs) |
 | [hitchd-mesh](../../../crates/hitchd-mesh/src/lib.rs) | 互信、SSH 自举、路由与增量同步 | [主机契约](../../../crates/hitchd-protocol/src/node.rs) |
-| [hitchd-orchestrator](../../../crates/hitchd-orchestrator/src/lib.rs) | Worker 调度、Bot、配额和门禁 | [看板契约](../../../crates/hitchd-protocol/src/board.rs) |
+| [hitchd-orchestrator](../../../crates/hitchd-orchestrator/src/lib.rs) | Worker 调度、配额、Arena 和交接 | [编排契约](../../../crates/hitchd-protocol/src/orchestration.rs) |
 | [hitchd-bin](../../../crates/hitchd-bin/src/main.rs) | CLI、服务入口和升级 | [架构](../../../ARCHITECTURE.md) |
 | [@hitch/protocol](../../../packages/protocol/src/index.ts) | 生成类型与客户端接口 | [RPC 方法表](../../../crates/hitchd-protocol/src/rpc.rs) |
 | [@hitch/ui-core](../../../packages/ui-core/src/index.ts) | 共享状态投影与交互 | [依赖边界](../invariants.md) |

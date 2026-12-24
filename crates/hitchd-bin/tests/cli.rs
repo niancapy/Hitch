@@ -2,6 +2,89 @@ use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
+#[tokio::test]
+async fn worker_mcp_stdio_scopes_catalog_and_denies_nested_spawn() {
+    use hitchd_acp::{
+        config::{HitchHomePaths, NodeLocalConfig},
+        process_cage::ManagedChild,
+    };
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.agents.codex.binary_path = Some(dir.path().join("missing-cli").display().to_string());
+    config.save_atomic(&home).unwrap();
+    let mut child = ManagedChild::spawn(
+        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .cwd(dir.path())
+            .env("HITCH_HOME", dir.path())
+            .env("PI_CODING_AGENT_DIR", dir.path().join("pi"))
+            .args([
+                "worker-mcp",
+                "--depth",
+                "1",
+                "--parent-thread",
+                "parent",
+                "--visible-nodes",
+                &config.node_id,
+            ]),
+    )
+    .unwrap();
+    let mut stdin = child.take_stdin().unwrap();
+    for (id, method, params) in [
+        (1, "initialize", json!({})),
+        (2, "tools/list", json!({})),
+        (
+            3,
+            "tools/call",
+            json!({"name":"worker_catalog","arguments":{}}),
+        ),
+        (
+            4,
+            "tools/call",
+            json!({"name":"worker_spawn","arguments":{"adapter":{"slot":"codex"},"prompt":"nested"}}),
+        ),
+    ] {
+        let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        stdin
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(stdin);
+    let output = child
+        .wait_with_output_timeout(Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let messages: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["result"]["serverInfo"]["name"], "worker-mcp");
+    assert_eq!(messages[1]["result"]["tools"].as_array().unwrap().len(), 6);
+    let entries = messages[2]["result"]["structuredContent"]["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["node_id"], config.node_id);
+    assert_eq!(entries[0]["available"], false);
+    assert_eq!(messages[3]["result"]["isError"], true);
+    assert!(
+        messages[3]["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("MaxDepthExceeded")
+    );
+}
+
 async fn run(root: &Path, args: &[&str]) -> String {
     let command = ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
         .cwd(root)

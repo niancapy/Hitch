@@ -1,0 +1,515 @@
+mod remote;
+
+use super::{
+    GatewayState, RpcResult, now_ms,
+    rpc::{error, internal, invalid},
+    runtime::{self, disabled},
+    workspace::{self, Prompt},
+};
+use async_trait::async_trait;
+use hitchd_acp::{
+    AcpPermissionHandler,
+    endpoint::{
+        AcpPermissionRequest, AcpPermissionResolution, AcpStopReason, AcpTurnEvent, AcpTurnResult,
+    },
+    probe::DefaultProbeRunner,
+    registry::NodeAgentRegistry,
+};
+use hitchd_orchestrator::{
+    ArenaManager, DailyBudgetGuard, HandoffEngine, OrchestratorBackend, OrchestratorError,
+    QuotaCircuitBreaker, WorkerLaunchRequest, WorkerMailboxHandle, WorkerOrchestrator,
+    WorkerRawOutcome, strip_orchestration_args, strip_orchestration_env,
+};
+use hitchd_protocol::*;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+    time::SystemTime,
+};
+use tokio::sync::oneshot;
+
+pub(super) fn orchestration_error(err: OrchestratorError) -> JsonRpcError {
+    match err {
+        OrchestratorError::Invalid(message) => error(-32602, message),
+        OrchestratorError::Unavailable(_) => error(409, "No available worker"),
+        OrchestratorError::MaxDepthExceeded => error(403, "MaxDepthExceeded"),
+        _ => internal(err),
+    }
+}
+
+fn today() -> String {
+    humantime::format_rfc3339_seconds(SystemTime::now()).to_string()[..10].to_owned()
+}
+
+impl GatewayState {
+    pub fn orchestrator(self: &Arc<Self>) -> WorkerOrchestrator {
+        // Each target checks its live cap. A fixed local cap would also penalize remote Pi.
+        WorkerOrchestrator::new(
+            self.hub.storage.clone(),
+            Arc::new(GatewayOrchestratorBackend(Arc::downgrade(self))),
+            self.redactor.clone(),
+            0.0,
+        )
+    }
+
+    pub(super) fn arenas(self: &Arc<Self>) -> &ArenaManager {
+        self.arenas.get_or_init(|| {
+            ArenaManager::new(
+                self.orchestrator(),
+                PathBuf::from(&self.registry.config().worktree_root),
+            )
+        })
+    }
+
+    fn cap(&self) -> f64 {
+        self.registry.config().budget_and_safety.daily_api_cap_usd
+    }
+
+    pub(super) fn breaker(&self) -> QuotaCircuitBreaker {
+        QuotaCircuitBreaker::new(self.hub.storage.clone())
+    }
+
+    pub(super) fn quota_summary(&self) -> RpcResult<NodeQuotaSummary> {
+        self.breaker()
+            .node_quota_summary(self.mesh.identity.node_id(), self.cap(), &today(), now_ms())
+            .map_err(internal)
+    }
+
+    pub(super) fn publish_quota(&self) -> RpcResult<NodeQuotaSummary> {
+        let summary = self.quota_summary()?;
+        let _ = self.quota_updates.send(summary.clone());
+        Ok(summary)
+    }
+
+    pub(super) fn health(&self, adapter: &AdapterKind) -> RpcResult<QuotaHealthState> {
+        self.breaker()
+            .evaluate_quota_health(
+                self.mesh.identity.node_id(),
+                adapter,
+                self.cap(),
+                &today(),
+                now_ms(),
+            )
+            .map_err(internal)
+    }
+
+    pub(super) fn check_quota(&self, adapter: &AdapterKind) -> RpcResult<()> {
+        let reason = match self.health(adapter)? {
+            QuotaHealthState::Healthy => return Ok(()),
+            QuotaHealthState::Cooldown { .. } => "QuotaExhausted",
+            QuotaHealthState::DailyBudgetReached { .. } => "DailyBudgetReached",
+        };
+        self.publish_quota()?;
+        Err(error(429, reason))
+    }
+
+    pub(super) fn charge(&self, adapter: &AdapterKind, event: &AcpTurnEvent) -> RpcResult<()> {
+        if let AcpTurnEvent::ApiUsage {
+            provider_name,
+            input_tokens,
+            output_tokens,
+            est_cost_usd,
+        } = event
+        {
+            DailyBudgetGuard::new(self.hub.storage.clone())
+                .record_api_usage(
+                    &today(),
+                    adapter,
+                    &self.redactor.redact_str(provider_name),
+                    *input_tokens,
+                    *output_tokens,
+                    *est_cost_usd,
+                    self.cap(),
+                )
+                .map_err(internal)?;
+            self.publish_quota()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cooldown(&self, adapter: &AdapterKind, stop: &AcpStopReason) -> RpcResult<()> {
+        if let AcpStopReason::QuotaExhausted {
+            reset_at_ms,
+            reason,
+        } = stop
+        {
+            if reset_at_ms.is_some_and(|reset| reset > 9_007_199_254_740_991) {
+                return Err(invalid());
+            }
+            self.breaker()
+                .record_quota_exhausted(
+                    self.mesh.identity.node_id(),
+                    adapter,
+                    reset_at_ms.unwrap_or(0),
+                    self.redactor.redact_str(reason),
+                    now_ms(),
+                )
+                .map_err(internal)?;
+            self.publish_quota()?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn probe_agents(&self) -> RpcResult<Vec<NodeAgentProbeStatus>> {
+        let revision = self.registry.config().config_revision;
+        let mut probes = self
+            .registry
+            .probe_all_agents(&DefaultProbeRunner, None)
+            .await;
+        for probe in &mut probes {
+            if let QuotaHealthState::Cooldown {
+                reset_at_ms,
+                reason,
+            } = &probe.quota_state
+            {
+                if *reset_at_ms > now_ms() && self.health(&probe.adapter)? != probe.quota_state {
+                    self.cooldown(
+                        &probe.adapter,
+                        &AcpStopReason::QuotaExhausted {
+                            reset_at_ms: Some(*reset_at_ms),
+                            reason: reason.clone(),
+                        },
+                    )?;
+                }
+            }
+            probe.quota_state = self.health(&probe.adapter)?;
+        }
+        let mut cache = self.probes.lock().unwrap();
+        if revision == self.registry.config().config_revision {
+            *cache = probes.clone();
+        }
+        Ok(probes)
+    }
+
+    pub(super) async fn handoff(
+        self: &Arc<Self>,
+        params: ThreadHandoffParams,
+    ) -> RpcResult<ThreadHandoffResult> {
+        let source = self.thread(&params.thread_id)?;
+        let active = self.active_turn(&source);
+        let root = workspace::root(&source)?.to_owned();
+        let diff = if root.join(".git").try_exists().map_err(internal)? {
+            let files =
+                tokio::task::spawn_blocking(move || hitchd_workspace::workspace_diff(&root, None))
+                    .await
+                    .map_err(internal)?
+                    .map_err(internal)?;
+            if files.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&files).map_err(internal)?)
+            }
+        } else {
+            None
+        };
+        let result = HandoffEngine::new(self.orchestrator())
+            .execute_handoff(params, diff.as_deref())
+            .await
+            .map_err(orchestration_error)?;
+        let id = &result.to_thread_id;
+        let event = self
+            .hub
+            .storage
+            .query_events_after(id, 0, Some(1))
+            .map_err(internal)?
+            .pop()
+            .ok_or_else(invalid)?;
+        let turn = event.turn_id.clone();
+        let resume = async {
+            self.release_for_handoff(&source, active).await?;
+            self.prompt(id.clone(), Prompt::Handoff(event)).await
+        };
+        if let Err(err) = resume.await {
+            self.hub
+                .append(
+                    id,
+                    &turn,
+                    ThreadEventKind::TurnFailed,
+                    &json!({"message":err.message}),
+                )
+                .map_err(internal)?;
+            self.hub
+                .storage
+                .update_thread_status(id, ThreadStatus::Failed, now_ms())
+                .map_err(internal)?;
+            return Err(err);
+        }
+        Ok(result)
+    }
+}
+
+struct GatewayOrchestratorBackend(Weak<GatewayState>);
+
+impl GatewayOrchestratorBackend {
+    fn state(&self) -> hitchd_orchestrator::Result<Arc<GatewayState>> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| OrchestratorError::Backend("Gateway closed".into()))
+    }
+}
+
+#[async_trait]
+impl OrchestratorBackend for GatewayOrchestratorBackend {
+    async fn catalog(
+        &self,
+        visible_nodes: Option<&[NodeId]>,
+    ) -> hitchd_orchestrator::Result<Vec<WorkerCatalogEntry>> {
+        let state = self.state()?;
+        let visible = |node: &NodeId| visible_nodes.is_none_or(|nodes| nodes.contains(node));
+        let local = state.mesh.identity.node_id();
+        let mut entries = vec![];
+        if visible(local) {
+            let probes = state.probe_agents().await.map_err(backend_error)?;
+            let mut settings = state.settings(None).map_err(backend_error)?;
+            settings
+                .agent_configs
+                .retain(|slot| state.registry.ensure_enabled(&slot.adapter).is_ok());
+            entries.extend(catalog_entries(settings, probes));
+        }
+        for peer in state
+            .mesh
+            .peers
+            .list_peers()
+            .map_err(|e| OrchestratorError::Backend(e.to_string()))?
+        {
+            let node = peer.peer_node_id;
+            if !visible(&node) || state.mesh.router.route_to(&node).is_err() {
+                continue;
+            }
+            let target = NodeTarget {
+                target_node_id: node.clone(),
+            };
+            let (Ok(settings), Ok(probes)) = tokio::join!(
+                state.mesh.request(
+                    &node,
+                    JsonRpcId::Null,
+                    RpcCall::NodeSettingsGet(target.clone())
+                ),
+                state
+                    .mesh
+                    .request(&node, JsonRpcId::Null, RpcCall::NodeAgentsProbe(target))
+            ) else {
+                eprintln!("hitchd: peer unavailable during worker discovery");
+                continue;
+            };
+            let settings: NodeSettingsSnapshot = serde_json::from_value(settings)?;
+            if settings.node_id != node {
+                return Err(OrchestratorError::Invalid("mismatched catalog node"));
+            }
+            entries.extend(catalog_entries(settings, serde_json::from_value(probes)?));
+        }
+        Ok(entries)
+    }
+
+    async fn execute_worker_turn(
+        &self,
+        req: WorkerLaunchRequest,
+        mailbox: WorkerMailboxHandle,
+    ) -> hitchd_orchestrator::Result<WorkerRawOutcome> {
+        let state = self.state()?;
+        let text = match req.system_prompt_prefix {
+            Some(prefix) => format!("{prefix}\n{}", req.prompt),
+            None => req.prompt,
+        };
+        let root = req.workspace_path.map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(&state.registry.config().worktree_root).join(&req.thread_id.0)
+        });
+        let launch = Launch {
+            adapter: req.adapter,
+            model: req.model,
+            effort: req.effort,
+            text,
+        };
+        let arena = state
+            .candidate(&req.thread_id)
+            .map_err(backend_error)?
+            .is_some();
+        let result = if state.remote(&req.node_id) {
+            state
+                .remote_turn(&req.node_id, launch, arena.then_some(root.as_path()))
+                .await
+        } else {
+            let handler: Arc<dyn AcpPermissionHandler> = if arena {
+                Arc::new(super::inbox::GatewayPermissionHandler {
+                    node: req.node_id,
+                    thread: req.thread_id,
+                    turn: std::sync::Mutex::new(Some(TurnId(req.run_id.0))),
+                    inbox: state.inbox.clone(),
+                    redactor: state.redactor.clone(),
+                })
+            } else {
+                Arc::new(WorkerPermission(Some(mailbox)))
+            };
+            state
+                .local_turn(
+                    launch,
+                    &root,
+                    req.strip_orchestration_mcp || req.depth >= 1,
+                    handler,
+                )
+                .await
+        }
+        .map_err(backend_error)?;
+        Ok(match result.stop_reason {
+            AcpStopReason::QuotaExhausted {
+                reset_at_ms,
+                reason,
+            } => WorkerRawOutcome::QuotaExhausted {
+                reset_at_ms: reset_at_ms.unwrap_or(0),
+                reason,
+            },
+            AcpStopReason::Cancelled => WorkerRawOutcome::Cancelled,
+            AcpStopReason::Error { message } => WorkerRawOutcome::Failed { error: message },
+            _ => WorkerRawOutcome::Completed {
+                summary: result.final_text,
+                changed_files: Vec::new(),
+                diff_stats: None,
+                api_usage: None,
+            },
+        })
+    }
+}
+
+fn backend_error(err: JsonRpcError) -> OrchestratorError {
+    OrchestratorError::Backend(err.message)
+}
+
+fn catalog_entries(
+    settings: NodeSettingsSnapshot,
+    probes: Vec<NodeAgentProbeStatus>,
+) -> Vec<WorkerCatalogEntry> {
+    settings
+        .agent_configs
+        .into_iter()
+        .filter(|s| s.enabled)
+        .filter_map(|slot| {
+            let probe = probes
+                .iter()
+                .find(|p| p.enabled && p.adapter == slot.adapter)?;
+            Some(WorkerCatalogEntry {
+                node_id: settings.node_id.clone(),
+                node_name: settings.display_name.clone(),
+                adapter: slot.adapter,
+                label: slot.label,
+                default_model: slot.default_model,
+                default_effort: slot.default_effort,
+                available: probe.binary_found
+                    && probe.auth_state == AgentAuthState::Ready
+                    && probe.quota_state == QuotaHealthState::Healthy,
+                quota_state: probe.quota_state.clone(),
+            })
+        })
+        .collect()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Launch {
+    pub adapter: AdapterKind,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub text: String,
+}
+
+struct WorkerPermission(Option<WorkerMailboxHandle>);
+
+#[async_trait]
+impl AcpPermissionHandler for WorkerPermission {
+    async fn resolve(&self, request: AcpPermissionRequest) -> AcpPermissionResolution {
+        if let Some(mailbox) = &self.0 {
+            let question = format!("Allow once? {} {}", request.tool_name, request.input);
+            match mailbox.ask(question).await {
+                Ok(reply) if reply.trim() == "allow_once" => {
+                    return AcpPermissionResolution::AllowOnce;
+                }
+                Err(_) => return AcpPermissionResolution::CancelTurn,
+                _ => {}
+            }
+        }
+        AcpPermissionResolution::RejectOnce { reason: None }
+    }
+}
+
+fn child_registry(registry: &NodeAgentRegistry) -> NodeAgentRegistry {
+    let mut inherited: BTreeMap<_, _> = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok().map(|k| (k, String::new())))
+        .collect();
+    let names: Vec<_> = inherited.keys().cloned().collect();
+    strip_orchestration_env(&mut inherited);
+    let remove = names
+        .into_iter()
+        .filter(|k| !inherited.contains_key(k))
+        .map(Into::into)
+        .collect();
+    registry.scoped(
+        |slot| {
+            strip_orchestration_env(&mut slot.extra_env);
+            strip_orchestration_args(&mut slot.args);
+        },
+        remove,
+    )
+}
+
+impl GatewayState {
+    async fn local_turn(
+        &self,
+        launch: Launch,
+        root: &Path,
+        strip: bool,
+        handler: Arc<dyn AcpPermissionHandler>,
+    ) -> RpcResult<AcpTurnResult> {
+        self.registry
+            .ensure_enabled(&launch.adapter)
+            .map_err(disabled)?;
+        self.check_quota(&launch.adapter)?;
+        std::fs::create_dir_all(root).map_err(internal)?;
+        let _workspace = self.claim_root(root, ThreadId(uuid::Uuid::new_v4().to_string()))?;
+        self.redactor
+            .load_workspace_env_files(root)
+            .map_err(internal)?;
+        let restricted;
+        let registry = if strip {
+            restricted = child_registry(&self.registry);
+            &restricted
+        } else {
+            &self.registry
+        };
+        let slot = registry
+            .ensure_enabled(&launch.adapter)
+            .map_err(disabled)?
+            .config;
+        let config = self.session_config(
+            slot,
+            root.to_owned(),
+            PermissionMode::Ask,
+            launch.model,
+            launch.effort,
+        );
+        let mut engine = Some(
+            self.spawner
+                .spawn(registry, config, handler)
+                .await
+                .map_err(internal)?,
+        );
+        let (_cancel, rx) = oneshot::channel();
+        let mut streamed = String::new();
+        let mut result = runtime::drive(&mut engine, &launch.text, rx, |event| {
+            self.charge(&launch.adapter, &event)?;
+            if let AcpTurnEvent::AssistantDelta { text } = event {
+                streamed.push_str(&text);
+            }
+            Ok(())
+        })
+        .await?;
+        self.cooldown(&launch.adapter, &result.stop_reason)?;
+        if result.final_text.is_empty() {
+            result.final_text = streamed;
+        }
+        self.redactor
+            .load_workspace_env_files(root)
+            .map_err(internal)?;
+        result.final_text = self.redactor.redact_str(&result.final_text);
+        Ok(result)
+    }
+}

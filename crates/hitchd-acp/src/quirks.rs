@@ -228,6 +228,19 @@ static EXPLANATION: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+pub(crate) fn quota_stop(
+    message: &str,
+    reset: Option<i64>,
+    explicit: bool,
+) -> Option<AcpStopReason> {
+    (explicit || reset.is_some() || is_quota_error(message)).then(|| {
+        AcpStopReason::QuotaExhausted {
+            reset_at_ms: reset.or_else(|| reset_at(message, SystemTime::now())),
+            reason: message.to_owned(),
+        }
+    })
+}
+
 fn is_quota_error(text: &str) -> bool {
     static DOC_FOOTER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(

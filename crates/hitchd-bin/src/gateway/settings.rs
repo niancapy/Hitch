@@ -130,6 +130,9 @@ impl GatewayState {
             })?;
             probes.clear();
         }
+        for probe in probes.iter_mut() {
+            probe.quota_state = self.health(&probe.adapter)?;
+        }
         let mut snapshot = self.registry.build_settings_snapshot(
             format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             VERSION,

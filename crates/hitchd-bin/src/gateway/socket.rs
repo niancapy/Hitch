@@ -122,6 +122,8 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     };
     let mut updates = state.inbox.updates.subscribe();
     let mut progress = state.mesh.progress.subscribe();
+    let mut arenas = state.arenas().subscribe();
+    let mut quotas = state.quota_updates.subscribe();
     let mut jobs = JoinSet::new();
     let mut client = pty::Client::new();
     let (pty_tx, pty_rx) = mpsc::channel(32);
@@ -179,6 +181,16 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     Err(e) if e.is_cancelled() => continue,
                     _ => return Err(()),
                 },
+                event = arenas.recv() => {
+                    let message = notification(RpcEvent::ArenaUpdated(event.map_err(|_| ())?))?;
+                    out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                    continue;
+                }
+                event = quotas.recv() => {
+                    let message = notification(RpcEvent::QuotaUpdated(event.map_err(|_| ())?))?;
+                    out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                    continue;
+                }
                 Ok(event) = progress.recv() => {
                     let message = notification(RpcEvent::SshBootstrapProgress(event))?;
                     out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;

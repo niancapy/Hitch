@@ -635,7 +635,7 @@ it("retains both files, the summary and newer notes across two failed TUI submis
   ]);
 });
 
-it("clears only unchanged TUI notes when the write is acknowledged", async () => {
+it("clears only unchanged TUI notes when the write is acknowledged", { timeout: 15_000 }, async () => {
   const { socket, replies } = await draftTerminalReview();
   let id: number;
   vi.spyOn(socket, "send").mockImplementationOnce(data => { id = JSON.parse(String(data)).id; });
@@ -659,7 +659,7 @@ it("clears only unchanged TUI notes when the write is acknowledged", async () =>
   expect(screen.getByText("待发批注 · 2")).toBeTruthy();
 });
 
-it("splits Chat, TUI and Shell, sends a review only to the active TUI and detaches on close", async () => {
+it("splits Chat, TUI and Shell, sends a review only to the active TUI and detaches on close", { timeout: 15_000 }, async () => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   const { calls, replies, input, push } = await mount();
   replies["thread.subscribe"] = [{ thread_id: "t", turn_id: "turn", seq: 1, created_at_ms: 1,

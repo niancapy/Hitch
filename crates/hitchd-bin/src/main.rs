@@ -5,7 +5,8 @@ use hitchd_acp::{config::HitchHomePaths, probe::DefaultProbeRunner, registry::No
 use hitchd_bin::gateway::{GatewayServer, GatewayState};
 use std::{env, error::Error, process::ExitCode};
 
-const USAGE: &str = "Usage: hitchd <daemon|stdio-bridge|promote|self-test|peer|service> | --version
+const USAGE: &str = "Usage: hitchd <daemon|worker-mcp|stdio-bridge|promote|self-test|peer|service> | --version
+       hitchd worker-mcp [--depth <u8>] [--parent-thread <id>] [--visible-nodes <id1,id2>]
        hitchd daemon [--listen <addr>] [--mesh-listen <addr>] [--home <dir>]
        hitchd peer identity [--home <dir>]
        hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback|--confirm]] [--expected-key <hex>] [--home <dir>]
@@ -35,6 +36,44 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             println!("{USAGE}\nDefault port: {}", hitchd_protocol::DEFAULT_PORT)
         }
         Some("self-test") if args.next().is_none() => self_test::run()?,
+        Some("worker-mcp") => {
+            use hitchd_orchestrator::{CallerScope, serve_stdio};
+            use hitchd_protocol::{NodeId, ThreadId};
+            let mut scope = CallerScope::default();
+            let mut depth = None;
+            while let Some(arg) = args.next() {
+                let Some(value) = args
+                    .next()
+                    .and_then(|s| s.into_string().ok())
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
+                else {
+                    return Ok(usage());
+                };
+                match arg.to_str() {
+                    Some("--depth") if depth.is_none() => depth = Some(value.parse()?),
+                    Some("--parent-thread") if scope.parent_thread_id.is_none() => {
+                        scope.parent_thread_id = Some(ThreadId(value))
+                    }
+                    Some("--visible-nodes") if scope.visible_nodes.is_none() => {
+                        if value.split(',').any(|s| s.trim().is_empty()) {
+                            return Ok(usage());
+                        }
+                        scope.visible_nodes =
+                            Some(value.split(',').map(|s| NodeId(s.trim().into())).collect());
+                    }
+                    _ => return Ok(usage()),
+                }
+            }
+            scope.depth = depth.unwrap_or(0);
+            let state = std::sync::Arc::new(GatewayState::open(HitchHomePaths::from_env()?)?);
+            serve_stdio(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                state.orchestrator(),
+                scope,
+            )
+            .await?;
+        }
         Some("daemon") => {
             let mut home = None;
             let mut listen = None;

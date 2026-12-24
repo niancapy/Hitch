@@ -1,7 +1,7 @@
 //! The client listener also provides a loopback bridge for SSH. Both /mesh
 //! routes hand the untouched socket to the same authenticated transport.
 mod links;
-mod transfer;
+pub(super) mod transfer;
 use super::{
     GatewayState, RpcResult, ThreadEventHub, VERSION, pty,
     rpc::{self, encode, error, internal, invalid},
@@ -179,6 +179,20 @@ impl GatewayState {
             RpcCall::MeshPushArtifact(_) | RpcCall::MeshSyncWorkspace(_) => {
                 self.transfer(target, call).await
             }
+            RpcCall::QuotaCooldownClear(ref p) => {
+                let adapter = p.adapter.clone();
+                let result = self.mesh.request(target, id, call).await?;
+                let summary: NodeQuotaSummary =
+                    serde_json::from_value(result.clone()).map_err(internal)?;
+                if summary.node_id != *target {
+                    return Err(invalid());
+                }
+                self.breaker()
+                    .clear_cooldown(target, &adapter)
+                    .map_err(internal)?;
+                let _ = self.quota_updates.send(summary);
+                Ok(result)
+            }
             _ => self.mesh.request(target, id, call).await,
         }
     }
@@ -194,6 +208,15 @@ impl GatewayState {
             self.local(target)?;
         }
         match call {
+            RpcCall::ProfileList(_)
+            | RpcCall::ProfileUpsert(_)
+            | RpcCall::ProfileDelete(_)
+            | RpcCall::ArenaCreate(_)
+            | RpcCall::ArenaList(_)
+            | RpcCall::ArenaGet(_)
+            | RpcCall::ArenaAdopt(_)
+            | RpcCall::ArenaDiscard(_)
+            | RpcCall::ThreadHandoff(_) => Err(error(403, "Local orchestration only")),
             RpcCall::PtySpawn(_)
             | RpcCall::PtyList(_)
             | RpcCall::PtyAttach(_)

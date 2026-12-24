@@ -35,6 +35,8 @@ pub struct StdioAcpEndpoint {
 #[derive(Default)]
 struct Turn {
     events: Option<Events>,
+    usage: Option<AcpTurnEvent>,
+    quota: Option<AcpStopReason>,
     text: String,
     tools: HashMap<String, Value>,
     cancelling: bool,
@@ -57,6 +59,9 @@ impl Turn {
     }
 
     fn update(&mut self, update: &Value) -> Result<(), AcpError> {
+        if let Some(usage) = AcpTurnEvent::usage(update)? {
+            self.usage = Some(usage);
+        }
         match update["sessionUpdate"].as_str() {
             Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
                 if let Some(chunk) = update["content"]["text"].as_str() {
@@ -132,7 +137,8 @@ impl StdioAcpEndpoint {
         let lease = registry.acquire_session(&config.adapter)?;
         config.workspace_root = std::path::absolute(config.workspace_root)?;
         let quirks = AdapterQuirkHandler::new(config);
-        let spec = quirks.command(&lease)?;
+        let mut spec = quirks.command(&lease)?;
+        spec.env_remove.extend_from_slice(&registry.env_remove);
         let mut child = ManagedChild::spawn(spec)?;
         let stdin = child.take_stdin().expect("piped stdin");
         let stdout = BufReader::new(child.take_stdout().expect("piped stdout")).lines();
@@ -265,6 +271,21 @@ impl StdioAcpEndpoint {
                         Ok(ok.result)
                     }
                     JsonRpcResponse::Failure(err) if err.id == JsonRpcId::Integer(id) => {
+                        if self.pending_prompt == Some(id) {
+                            let reset = err.error.data.as_ref().and_then(|data| {
+                                data["reset_at_ms"]
+                                    .as_i64()
+                                    .or_else(|| data["resetAtMs"].as_i64())
+                            });
+                            if let Some(stop) = crate::quirks::quota_stop(
+                                &err.error.message,
+                                reset,
+                                err.error.code == 429,
+                            ) {
+                                turn.quota = Some(stop);
+                                return Ok(json!({"stopReason":"quota_exhausted"}));
+                            }
+                        }
                         Err(AcpError::Rpc {
                             code: err.error.code,
                             message: err.error.message,
@@ -412,12 +433,30 @@ impl AcpEndpoint for StdioAcpEndpoint {
             .await;
         self.stderr_events.send_replace(None);
         let response = result?;
+        // A final usage snapshot supersedes cumulative updates from the same turn.
+        if let Some(usage) = AcpTurnEvent::usage(&response)?.or(turn.usage.take()) {
+            turn.emit(usage);
+        }
         let reason = response["stopReason"]
             .as_str()
             .ok_or(AcpError::Protocol("missing stopReason"))?;
-        let stop_reason = self
-            .quirks
-            .stop_reason(reason, turn.tools.len(), &turn.text);
+        let reset = response["resetAtMs"]
+            .as_i64()
+            .or_else(|| response["reset_at_ms"].as_i64());
+        let stop_reason = turn
+            .quota
+            .take()
+            .or_else(|| {
+                crate::quirks::quota_stop(
+                    response["reason"].as_str().unwrap_or(reason),
+                    reset,
+                    matches!(reason, "quota_exhausted" | "rate_limited"),
+                )
+            })
+            .unwrap_or_else(|| {
+                self.quirks
+                    .stop_reason(reason, turn.tools.len(), &turn.text)
+            });
         turn.emit(AcpTurnEvent::TurnFinished {
             stop_reason: stop_reason.clone(),
             final_text: turn.text.clone(),

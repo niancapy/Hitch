@@ -117,6 +117,11 @@ impl Mesh {
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => break,
                         };
+                        if value.get("worker").is_some() {
+                            let Some(state) = owner.upgrade() else { break };
+                            state.receive_worker(route, value);
+                            continue;
+                        }
                         if route.hop_count != 1 || route.via.is_some() { continue; }
                         let Ok(message) = serde_json::from_value::<Sync>(value) else { continue };
                         let Some(state) = owner.upgrade() else { break };

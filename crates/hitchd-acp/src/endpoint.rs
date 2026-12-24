@@ -72,6 +72,12 @@ pub enum AcpPermissionResolution {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AcpTurnEvent {
+    ApiUsage {
+        provider_name: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        est_cost_usd: f64,
+    },
     AssistantDelta {
         text: String,
     },
@@ -105,6 +111,57 @@ pub enum AcpTurnEvent {
         stop_reason: AcpStopReason,
         final_text: String,
     },
+}
+
+impl AcpTurnEvent {
+    pub(crate) fn usage(message: &Value) -> Result<Option<Self>, AcpError> {
+        let usage = match message.get("usage") {
+            Some(value) if !value.is_null() => value,
+            _ if message["sessionUpdate"] == "usage_update" => message,
+            _ => return Ok(None),
+        };
+        let tokens = |keys: &[&str]| match keys.iter().find_map(|key| usage.get(key)) {
+            Some(value) => value
+                .as_u64()
+                .ok_or(AcpError::Protocol("invalid token count")),
+            None => Ok(0),
+        };
+        let cost = &usage["cost"];
+        let usd = if cost["currency"]
+            .as_str()
+            .is_some_and(|s| !s.eq_ignore_ascii_case("USD"))
+        {
+            None
+        } else {
+            cost.get("total")
+                .or_else(|| cost.get("amount"))
+                .or_else(|| usage.get("est_cost_usd"))
+                .or_else(|| usage.get("costUsd"))
+                .or_else(|| usage.get("cost"))
+        };
+        let input_tokens = tokens(&["input", "inputTokens", "input_tokens"])?;
+        let output_tokens = tokens(&["output", "outputTokens", "output_tokens"])?;
+        if usd.is_none() && input_tokens == 0 && output_tokens == 0 {
+            return Ok(None);
+        }
+        let est_cost_usd = match usd {
+            Some(value) => value
+                .as_f64()
+                .filter(|v| *v >= 0.0)
+                .ok_or(AcpError::Protocol("invalid usage cost"))?,
+            None => 0.0,
+        };
+        Ok(Some(Self::ApiUsage {
+            provider_name: message["provider"]
+                .as_str()
+                .or_else(|| usage["provider"].as_str())
+                .unwrap_or("unknown")
+                .into(),
+            input_tokens,
+            output_tokens,
+            est_cost_usd,
+        }))
+    }
 }
 
 #[derive(Debug, Error)]

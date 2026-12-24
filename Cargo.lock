@@ -786,6 +786,7 @@ dependencies = [
  "hex",
  "hitchd-acp",
  "hitchd-mesh",
+ "hitchd-orchestrator",
  "hitchd-protocol",
  "hitchd-pty",
  "hitchd-storage",
@@ -839,7 +840,18 @@ dependencies = [
 name = "hitchd-orchestrator"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "async-trait",
+ "git2",
  "hitchd-protocol",
+ "hitchd-storage",
+ "hitchd-workspace",
+ "humantime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

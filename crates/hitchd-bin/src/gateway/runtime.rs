@@ -170,7 +170,14 @@ impl GatewayState {
     }
 
     fn claim_workspace(&self, thread: &ThreadSummary) -> RpcResult<WorkspaceGuard> {
-        let path = workspace::root(thread)?;
+        self.claim_root(workspace::root(thread)?, thread.thread_id.clone())
+    }
+
+    pub(super) fn claim_root(
+        &self,
+        path: &std::path::Path,
+        thread_id: ThreadId,
+    ) -> RpcResult<WorkspaceGuard> {
         let root = path
             .canonicalize()
             .or_else(|_| std::path::absolute(path))
@@ -179,7 +186,7 @@ impl GatewayState {
         if let Some(owner) = owners.get(&root) {
             return Err(error(409, &format!("Workspace busy by thread {}", owner.0)));
         }
-        owners.insert(root.clone(), thread.thread_id.clone());
+        owners.insert(root.clone(), thread_id);
         Ok(WorkspaceGuard {
             owners: self.workspaces.clone(),
             root,
@@ -190,8 +197,14 @@ impl GatewayState {
         &self,
         session: &Session,
         thread: &ThreadSummary,
+        model: Option<String>,
+        effort: Option<String>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
         let mut endpoint = session.try_lock()?;
+        if self.remote(&thread.origin_node_id) {
+            return Err(error(409, "Remote command unavailable"));
+        }
+        self.check_quota(&thread.adapter)?;
         let workspace = if endpoint.is_none() {
             let slot = self
                 .registry
@@ -201,38 +214,7 @@ impl GatewayState {
             let root = workspace::root(thread)?.to_owned();
             std::fs::create_dir_all(&root).map_err(internal)?;
             let workspace = self.claim_workspace(thread)?;
-            let os_sandbox = if self.registry.config().budget_and_safety.enable_os_sandbox {
-                OsSandboxPolicy::LinuxBubblewrap {
-                    workspace_root: root.clone(),
-                    extra_ro_binds: Vec::new(),
-                }
-            } else {
-                OsSandboxPolicy::Disabled
-            };
-            let mut model = slot.default_model.as_deref().and_then(nonblank);
-            if matches!(
-                thread.adapter,
-                AdapterKind::BuiltinPi | AdapterKind::SystemPi
-            ) {
-                if let (Some(provider), Some(id)) =
-                    (slot.default_provider.as_deref().and_then(nonblank), &model)
-                {
-                    if !id.contains('/') {
-                        model = Some(format!("{provider}/{id}"));
-                    }
-                }
-            }
-            let config = AcpSessionConfig {
-                adapter: thread.adapter.clone(),
-                workspace_root: root,
-                permission_mode: session.mode,
-                is_trusted_worktree: false,
-                model,
-                effort: slot.default_effort.as_deref().and_then(nonblank),
-                extra_args: Vec::new(),
-                os_sandbox,
-                mcp_servers: Vec::new(),
-            };
+            let config = self.session_config(slot, root, session.mode, model, effort);
             *endpoint = Some(
                 self.spawner
                     .spawn(&self.registry, config, session.handler.clone())
@@ -246,6 +228,45 @@ impl GatewayState {
         Ok((endpoint, workspace))
     }
 
+    pub(super) fn session_config(
+        &self,
+        slot: NodeAgentSlotConfig,
+        root: PathBuf,
+        mode: PermissionMode,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> AcpSessionConfig {
+        let os_sandbox = if self.registry.config().budget_and_safety.enable_os_sandbox {
+            OsSandboxPolicy::LinuxBubblewrap {
+                workspace_root: root.clone(),
+                extra_ro_binds: Vec::new(),
+            }
+        } else {
+            OsSandboxPolicy::Disabled
+        };
+        let mut model = model.or_else(|| slot.default_model.as_deref().and_then(nonblank));
+        if matches!(slot.adapter, AdapterKind::BuiltinPi | AdapterKind::SystemPi) {
+            if let (Some(provider), Some(id)) =
+                (slot.default_provider.as_deref().and_then(nonblank), &model)
+            {
+                if !id.contains('/') {
+                    model = Some(format!("{provider}/{id}"));
+                }
+            }
+        }
+        AcpSessionConfig {
+            adapter: slot.adapter,
+            workspace_root: root,
+            permission_mode: mode,
+            is_trusted_worktree: false,
+            model,
+            effort: effort.or_else(|| slot.default_effort.as_deref().and_then(nonblank)),
+            extra_args: Vec::new(),
+            os_sandbox,
+            mcp_servers: Vec::new(),
+        }
+    }
+
     pub(super) fn lock_workspace(
         &self,
         thread: &ThreadSummary,
@@ -254,12 +275,33 @@ impl GatewayState {
         Ok((endpoint, self.claim_workspace(thread)?))
     }
 
-    pub(super) async fn prompt(&self, thread_id: ThreadId, prompt: Prompt) -> RpcResult<TurnId> {
+    pub(super) async fn prompt(
+        self: &Arc<Self>,
+        thread_id: ThreadId,
+        prompt: Prompt,
+    ) -> RpcResult<TurnId> {
         let thread = self.thread(&thread_id)?;
         // M1 ThreadSummary does not persist permission_mode. Reopened sessions start read-only.
         let session = self.session(&thread, PermissionMode::ReadOnly);
-        let (endpoint, workspace) = self.endpoint(&session, &thread).await?;
-        let id = TurnId(Uuid::new_v4().to_string());
+        let (id, model, effort) = match &prompt {
+            Prompt::Handoff(event) => (
+                event.turn_id.clone(),
+                event.payload["model"].as_str().map(str::to_owned),
+                event.payload["effort"].as_str().map(str::to_owned),
+            ),
+            _ => (TurnId(Uuid::new_v4().to_string()), None, None),
+        };
+        let handoff = matches!(prompt, Prompt::Handoff(_));
+        let target = thread.origin_node_id.clone();
+        let adapter = thread.adapter.clone();
+        let remote = self.remote(&target);
+        let (endpoint, workspace) = if remote {
+            std::fs::create_dir_all(workspace::root(&thread)?).map_err(internal)?;
+            (session.try_lock()?, self.claim_workspace(&thread)?)
+        } else {
+            self.endpoint(&session, &thread, model.clone(), effort.clone())
+                .await?
+        };
         let hub = self.hub.clone();
         let (mut endpoint, workspace, id, text) = tokio::task::spawn_blocking(move || {
             let text = prompt.prepare(&hub.storage, &thread, &id)?;
@@ -270,8 +312,10 @@ impl GatewayState {
         let hub = self.hub.clone();
         hub.append(&thread_id, &id, Kind::TurnStarted, &json!({}))
             .map_err(internal)?;
-        hub.append(&thread_id, &id, Kind::UserMessage, &json!({"text":text}))
-            .map_err(internal)?;
+        if !handoff {
+            hub.append(&thread_id, &id, Kind::UserMessage, &json!({"text":text}))
+                .map_err(internal)?;
+        }
         hub.storage
             .update_thread_status(&thread_id, ThreadStatus::Running, now_ms())
             .map_err(internal)?;
@@ -283,6 +327,7 @@ impl GatewayState {
             steering: Vec::new(),
         });
         let turn = id.clone();
+        let state = self.clone();
         tokio::spawn(async move {
             let mut events = TurnEvents {
                 hub: &hub,
@@ -293,7 +338,31 @@ impl GatewayState {
                 thought: StreamingRedactor::default(),
                 assistant: StreamingRedactor::default(),
             };
-            let result = drive(&mut endpoint, &text, &mut events, rx).await;
+            let result = if remote {
+                let launch = super::orchestration::Launch {
+                    adapter,
+                    model,
+                    effort,
+                    text,
+                };
+                tokio::select! {
+                    _ = rx => Ok(AcpTurnResult{stop_reason:AcpStopReason::Cancelled,final_text:String::new()}),
+                    result = state.remote_turn(&target,launch,None) => result.and_then(|r|{
+                        events.delta(Kind::AssistantDelta,&r.final_text)?;
+                        Ok(r)
+                    })
+                }
+            } else {
+                drive(&mut endpoint, &text, rx, |event| {
+                    state.charge(&adapter, &event)?;
+                    record(&mut events, event)
+                })
+                .await
+                .and_then(|r| {
+                    state.cooldown(&adapter, &r.stop_reason)?;
+                    Ok(r)
+                })
+            };
             let mut result = events.flush().and(result);
             *session.handler.turn.lock().unwrap() = None;
             let active = session.active.lock().unwrap().take();
@@ -307,7 +376,9 @@ impl GatewayState {
                     }
                 }
             }
-            if result.is_err() {
+            if result.is_err()
+                || matches!(&result,Ok(r) if matches!(r.stop_reason,AcpStopReason::QuotaExhausted{..}))
+            {
                 *endpoint = None;
             }
             let (kind, status, payload) = terminal(result);
@@ -327,6 +398,7 @@ impl GatewayState {
 
     pub(super) async fn steer(&self, params: ThreadMessageParams) -> RpcResult<()> {
         let thread = self.thread(&params.thread_id)?;
+        self.local(&thread.origin_node_id)?;
         let session = self.session(&thread, PermissionMode::ReadOnly);
         if let Some(active) = session.active.lock().unwrap().as_mut() {
             if active.steering.len() >= 16 {
@@ -335,7 +407,7 @@ impl GatewayState {
             active.steering.push(params.text);
             return Ok(());
         }
-        let (mut endpoint, _workspace) = self.endpoint(&session, &thread).await?;
+        let (mut endpoint, _workspace) = self.endpoint(&session, &thread, None, None).await?;
         endpoint
             .as_mut()
             .unwrap()
@@ -358,7 +430,7 @@ impl GatewayState {
         params.model = model;
         params.effort = params.effort.as_deref().and_then(nonblank);
         let session = self.session(&thread, PermissionMode::ReadOnly);
-        let (mut endpoint, _workspace) = self.endpoint(&session, &thread).await?;
+        let (mut endpoint, _workspace) = self.endpoint(&session, &thread, None, None).await?;
         endpoint
             .as_mut()
             .unwrap()
@@ -384,6 +456,40 @@ impl GatewayState {
             .take_if(|t| t.id == params.turn_id)
             .ok_or_else(invalid)?;
         turn.cancel.send(()).map_err(|_| invalid())
+    }
+
+    pub(super) fn active_turn(&self, source: &ThreadSummary) -> Option<TurnId> {
+        self.session(source, PermissionMode::ReadOnly)
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|turn| turn.id.clone())
+    }
+
+    pub(super) async fn release_for_handoff(
+        &self,
+        source: &ThreadSummary,
+        expected: Option<TurnId>,
+    ) -> RpcResult<()> {
+        let session = self.session(source, PermissionMode::ReadOnly);
+        {
+            let mut active = session.active.lock().unwrap();
+            if active
+                .as_ref()
+                .is_some_and(|turn| Some(&turn.id) != expected.as_ref())
+            {
+                return Err(error(409, "Source turn changed"));
+            }
+            if let Some(turn) = active.take() {
+                let _ = turn.cancel.send(());
+            }
+        }
+        // Wait for the cancelled turn's terminal event and workspace guard.
+        let _endpoint = tokio::time::timeout(Duration::from_secs(5), session.endpoint.lock())
+            .await
+            .map_err(|_| error(409, "Source thread busy"))?;
+        Ok(())
     }
 }
 
@@ -440,14 +546,28 @@ impl TurnEvents<'_> {
     }
 }
 
-async fn drive(
+pub(super) async fn drive(
     endpoint: &mut Endpoint,
     text: &str,
-    events: &mut TurnEvents<'_>,
     mut cancel: oneshot::Receiver<()>,
+    mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<()>,
 ) -> RpcResult<AcpTurnResult> {
     let engine = endpoint.as_mut().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut receive = |event: AcpTurnEvent| {
+        if let AcpTurnEvent::TurnFinished {
+            stop_reason: reason @ AcpStopReason::QuotaExhausted { .. },
+            final_text,
+        } = event
+        {
+            return Ok(Some(AcpTurnResult {
+                stop_reason: reason,
+                final_text,
+            }));
+        }
+        observe(event)?;
+        Ok::<_, JsonRpcError>(None)
+    };
     let result = {
         let mut prompt = engine.prompt(text, Some(tx));
         loop {
@@ -455,7 +575,7 @@ async fn drive(
                 biased;
                 _ = &mut cancel => break None,
                 result = &mut prompt => break Some(result),
-                Some(event) = rx.recv() => record(events, event)?,
+                Some(event) = rx.recv() => if let Some(stop) = receive(event)? {break Some(Ok(stop))},
             }
         }
     };
@@ -477,9 +597,20 @@ async fn drive(
         }
     };
     while let Ok(event) = rx.try_recv() {
-        record(events, event)?;
+        if let Some(stop) = receive(event)? {
+            return Ok(stop);
+        }
     }
-    result.map_err(internal)
+    match result {
+        Err(AcpError::Rpc { code: 429, message }) => Ok(AcpTurnResult {
+            stop_reason: AcpStopReason::QuotaExhausted {
+                reset_at_ms: None,
+                reason: message,
+            },
+            final_text: String::new(),
+        }),
+        result => result.map_err(internal),
+    }
 }
 
 fn record(events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
@@ -491,6 +622,7 @@ fn record(events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
         events.flush()?;
     }
     let (kind, payload) = match event {
+        AcpTurnEvent::ApiUsage { .. } => return Ok(()),
         AcpTurnEvent::AssistantDelta { text } => return events.delta(Kind::AssistantDelta, &text),
         AcpTurnEvent::ThoughtDelta { text } => return events.delta(Kind::ThoughtDelta, &text),
         AcpTurnEvent::ToolCallStarted {
@@ -556,7 +688,7 @@ fn record(events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
         .map_err(internal)
 }
 
-fn terminal(result: RpcResult<AcpTurnResult>) -> (Kind, ThreadStatus, Value) {
+pub(super) fn terminal(result: RpcResult<AcpTurnResult>) -> (Kind, ThreadStatus, Value) {
     let Ok(result) = result else {
         return (
             Kind::TurnFailed,

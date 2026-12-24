@@ -1,5 +1,7 @@
+use super::orchestration::orchestration_error;
 use super::{GatewayState, WorkspaceService, now_ms, workspace::Prompt};
-use hitchd_acp::{endpoint::AcpPermissionResolution, probe::DefaultProbeRunner};
+use hitchd_acp::endpoint::AcpPermissionResolution;
+use hitchd_orchestrator::WorkerProfileRegistry;
 use hitchd_protocol::*;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -27,6 +29,8 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::NodeBuiltinPiProvidersGet(p) => Some(&p.target_node_id),
         RpcCall::NodeBuiltinPiProvidersPut(p) => Some(&p.target_node_id),
         RpcCall::WorkspaceDiff(p) => p.target_node_id.as_ref(),
+        RpcCall::QuotaStatusGet(p) => p.target_node_id.as_ref(),
+        RpcCall::QuotaCooldownClear(p) => p.target_node_id.as_ref(),
         RpcCall::MeshSyncWorkspace(p) => p.target_node_id.as_ref(),
         RpcCall::MeshPushArtifact(p) => Some(&p.target_node_id),
         RpcCall::MeshListArtifacts(p) => p.target_node_id.as_ref(),
@@ -105,8 +109,20 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
     {
         value["params"]["target_node_id"] = json!(state.registry.config().node_id);
     }
+    if method == RpcMethod::WorkspaceDiff
+        && value["params"].is_object()
+        && value["params"]["turn_id"].is_null()
+    {
+        value["params"]["turn_id"] = json!("latest");
+    }
     let call: RpcCall = serde_json::from_value(value).map_err(|_| invalid())?;
     match &call {
+        // A remote Arena worker returns its edits to the initiating node's worktree.
+        RpcCall::WorkspaceDiff(p)
+            if p.target_node_id.as_ref().is_some_and(|n| state.remote(n))
+                && state
+                    .candidate(&p.thread_id)?
+                    .is_some_and(|(_, c)| Some(c.node_id) == p.target_node_id) => {}
         RpcCall::ThreadCancel(p) | RpcCall::ThreadRollback(p) => {
             if let Some(id) = &p.target_node_id {
                 state.local(id)?;
@@ -153,8 +169,61 @@ impl GatewayState {
             .ok_or_else(|| error(-32001, "Workspace service not mounted"))
     }
 
-    pub(super) async fn dispatch(&self, call: RpcCall) -> RpcResult<Value> {
+    pub(super) async fn dispatch(self: &std::sync::Arc<Self>, call: RpcCall) -> RpcResult<Value> {
+        let profiles = WorkerProfileRegistry::new(self.hub.storage.clone());
         match call {
+            RpcCall::ProfileList(_) => encode(profiles.list().map_err(orchestration_error)?),
+            RpcCall::ProfileUpsert(p) => {
+                let id = p.profile_id.clone();
+                profiles.upsert(p).map_err(orchestration_error)?;
+                encode(
+                    profiles
+                        .get(&id)
+                        .map_err(orchestration_error)?
+                        .ok_or_else(invalid)?,
+                )
+            }
+            RpcCall::ProfileDelete(p) => encode(ProfileDeleteResult {
+                deleted: profiles
+                    .delete(&p.profile_id)
+                    .map_err(orchestration_error)?,
+            }),
+            RpcCall::QuotaStatusGet(_) => encode(self.quota_summary()?),
+            RpcCall::QuotaCooldownClear(p) => {
+                self.breaker()
+                    .clear_cooldown(self.mesh.identity.node_id(), &p.adapter)
+                    .map_err(internal)?;
+                encode(self.publish_quota()?)
+            }
+            RpcCall::ArenaCreate(p) => encode(
+                self.arenas()
+                    .create_arena(p)
+                    .await
+                    .map_err(orchestration_error)?,
+            ),
+            RpcCall::ArenaList(_) => {
+                encode(self.hub.storage.list_arena_sessions().map_err(internal)?)
+            }
+            RpcCall::ArenaGet(p) => encode(
+                self.hub
+                    .storage
+                    .get_arena_session(&p.arena_id)
+                    .map_err(internal)?
+                    .ok_or_else(|| error(404, "Unknown arena"))?,
+            ),
+            RpcCall::ArenaAdopt(p) => encode(
+                self.arenas()
+                    .adopt_candidate(&p.arena_id, &p.candidate_id)
+                    .await
+                    .map_err(orchestration_error)?,
+            ),
+            RpcCall::ArenaDiscard(p) => encode(
+                self.arenas()
+                    .discard_arena(&p.arena_id)
+                    .await
+                    .map_err(orchestration_error)?,
+            ),
+            RpcCall::ThreadHandoff(p) => encode(self.handoff(p).await?),
             RpcCall::MeshListArtifacts(p) => encode(
                 self.artifacts()?
                     .list_artifacts(p.issue_id.as_ref(), p.thread_id.as_ref())
@@ -222,20 +291,16 @@ impl GatewayState {
             }
             RpcCall::NodeSettingsPatch(p) => {
                 self.local(&p.target_node_id)?;
-                encode(self.settings(Some(p))?)
+                let changed = p.patch.daily_api_cap_usd.is_some();
+                let snapshot = self.settings(Some(p))?;
+                if changed {
+                    self.publish_quota()?;
+                }
+                encode(snapshot)
             }
             RpcCall::NodeAgentsProbe(p) => {
                 self.local(&p.target_node_id)?;
-                let revision = self.registry.config().config_revision;
-                let probes = self
-                    .registry
-                    .probe_all_agents(&DefaultProbeRunner, None)
-                    .await;
-                let mut cache = self.probes.lock().unwrap();
-                if revision == self.registry.config().config_revision {
-                    *cache = probes.clone();
-                }
-                encode(probes)
+                encode(self.probe_agents().await?)
             }
             RpcCall::NodeBuiltinPiProvidersGet(p) => {
                 self.local(&p.target_node_id)?;

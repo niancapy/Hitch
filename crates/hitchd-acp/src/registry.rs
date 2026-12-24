@@ -30,6 +30,8 @@ pub struct ActiveSessionLease {
 
 pub struct NodeAgentRegistry {
     pub(crate) home: HitchHomePaths,
+    pub(crate) env_remove: Vec<std::ffi::OsString>,
+    filter: Option<fn(&mut NodeAgentSlotConfig)>,
     current: Arc<ArcSwap<NodeLocalConfig>>,
     writer: Mutex<()>,
     active: Arc<()>,
@@ -49,6 +51,8 @@ impl NodeAgentRegistry {
     pub fn new(home: HitchHomePaths, config: NodeLocalConfig) -> Self {
         Self {
             home,
+            env_remove: Vec::new(),
+            filter: None,
             current: Arc::new(ArcSwap::from_pointee(config)),
             writer: Mutex::new(()),
             active: Arc::new(()),
@@ -57,6 +61,18 @@ impl NodeAgentRegistry {
 
     pub fn config(&self) -> Arc<NodeLocalConfig> {
         self.current.load_full()
+    }
+
+    /// Scope child launch settings without publishing them to other sessions.
+    pub fn scoped(
+        &self,
+        filter: fn(&mut NodeAgentSlotConfig),
+        env_remove: Vec<std::ffi::OsString>,
+    ) -> Self {
+        let mut scoped = Self::new(self.home.clone(), (*self.config()).clone());
+        scoped.filter = Some(filter);
+        scoped.env_remove = env_remove;
+        scoped
     }
 
     pub fn patch_settings(
@@ -74,13 +90,16 @@ impl NodeAgentRegistry {
         &self,
         adapter: &AdapterKind,
     ) -> Result<ResolvedAgentSlot, RegistryError> {
-        let config = self
+        let mut config = self
             .current
             .load()
             .agents
             .slots()
             .find(|slot| &slot.adapter == adapter && slot.enabled)
             .ok_or_else(|| RegistryError::AdapterDisabled(adapter.clone()))?;
+        if let Some(filter) = self.filter {
+            filter(&mut config);
+        }
         Ok(ResolvedAgentSlot {
             config,
             isolated_agent_dir: (*adapter == AdapterKind::BuiltinPi)

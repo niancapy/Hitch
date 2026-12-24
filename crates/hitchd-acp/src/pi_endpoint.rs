@@ -237,7 +237,18 @@ impl AcpEndpoint for PiAcpEndpoint {
         let cancelled = matches!(*scope.borrow(), ApprovalScope::Cancelled);
         self.permissions.scope.send_replace(ApprovalScope::Idle);
         forwarded?;
-        let result = result?;
+        let result = match result {
+            Err(PiRpcError::Rpc(message)) => {
+                if let Some(stop_reason) = crate::quirks::quota_stop(&message, None, false) {
+                    return Ok(AcpTurnResult {
+                        stop_reason,
+                        final_text,
+                    });
+                }
+                return Err(PiRpcError::Rpc(message).into());
+            }
+            other => other?,
+        };
         // A retry can supersede streamed text. Prefer the settled assistant blocks.
         let mut stop_reason = AcpStopReason::EndTurn;
         let mut settled = String::new();
@@ -246,6 +257,9 @@ impl AcpEndpoint for PiAcpEndpoint {
             .iter()
             .filter(|msg| msg["role"] == "assistant")
         {
+            if let (Some(tx), Some(usage)) = (&events, AcpTurnEvent::usage(msg)?) {
+                let _ = tx.send(usage);
+            }
             for block in msg["content"].as_array().into_iter().flatten() {
                 if block["type"] == "text" {
                     settled.push_str(&field(block, "text")?);
@@ -254,9 +268,11 @@ impl AcpEndpoint for PiAcpEndpoint {
             stop_reason = match msg["stopReason"].as_str() {
                 Some("aborted") => AcpStopReason::Cancelled,
                 Some("length") => AcpStopReason::MaxTokens,
-                Some("error") => AcpStopReason::Error {
-                    message: field(msg, "errorMessage")?,
-                },
+                Some("error") => {
+                    let message = field(msg, "errorMessage")?;
+                    crate::quirks::quota_stop(&message, msg["resetAtMs"].as_i64(), false)
+                        .unwrap_or(AcpStopReason::Error { message })
+                }
                 _ => AcpStopReason::EndTurn,
             };
         }

@@ -55,7 +55,26 @@ pub(super) fn root(thread: &ThreadSummary) -> RpcResult<&Path> {
 
 pub(super) enum Prompt {
     Text(String),
+    Handoff(ThreadEvent),
     Review(ReviewBatchSubmission),
+}
+
+impl GatewayState {
+    pub(super) fn candidate(
+        &self,
+        thread: &ThreadId,
+    ) -> RpcResult<Option<(ArenaId, ArenaCandidate)>> {
+        for arena in self.hub.storage.list_arena_sessions().map_err(internal)? {
+            if let Some(candidate) = arena
+                .candidates
+                .into_iter()
+                .find(|c| &c.thread_id == thread)
+            {
+                return Ok(Some((arena.arena_id, candidate)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl Prompt {
@@ -68,6 +87,10 @@ impl Prompt {
         let path = root(thread)?;
         let text = match self {
             Self::Text(text) => text,
+            Self::Handoff(event) => event.payload["text"]
+                .as_str()
+                .ok_or_else(super::rpc::invalid)?
+                .to_owned(),
             Self::Review(batch) => {
                 let files = workspace_diff(path, None).map_err(internal)?;
                 format_review_batch_prompt(&batch, &files)
@@ -135,9 +158,21 @@ impl WorkspaceService for GitWorkspace {
     async fn diff(&self, params: ThreadTurnParams) -> RpcResult<Vec<DiffFile>> {
         let gateway = self.gateway()?;
         let storage = gateway.hub.storage.clone();
+        let thread = storage.get_thread(&params.thread_id).map_err(internal)?;
+        if thread.is_none() {
+            if let Some((arena_id, candidate)) = gateway.candidate(&params.thread_id)? {
+                return gateway
+                    .arenas()
+                    .candidate_diffs(&arena_id)
+                    .await
+                    .map_err(super::orchestration::orchestration_error)?
+                    .remove(&candidate.candidate_id)
+                    .ok_or_else(|| error(404, "Candidate worktree unavailable"));
+            }
+        }
         let pty = self.pty.clone();
         tokio::task::spawn_blocking(move || {
-            if let Some(thread) = storage.get_thread(&params.thread_id).map_err(internal)? {
+            if let Some(thread) = thread {
                 return workspace_diff(root(&thread)?, None).map_err(internal);
             }
             let id = PtySessionId(params.thread_id.0);

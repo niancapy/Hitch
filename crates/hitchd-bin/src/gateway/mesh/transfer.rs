@@ -19,30 +19,30 @@ fn authorize_transfer(route: &Route) -> RpcResult<()> {
     }
 }
 
-struct Transfer<'a> {
-    router: &'a MeshRouter,
-    peer: &'a NodeId,
-    token: &'a str,
+pub(in crate::gateway) struct Transfer {
+    router: Arc<MeshRouter>,
+    peer: NodeId,
+    token: String,
     frames: broadcast::Receiver<(Route, MeshFrame)>,
 }
 
-impl<'a> Transfer<'a> {
-    fn new(router: &'a MeshRouter, peer: &'a NodeId, token: &'a str) -> Self {
+impl Transfer {
+    pub(in crate::gateway) fn new(router: &Arc<MeshRouter>, peer: &NodeId, token: &str) -> Self {
         Self {
-            router,
-            peer,
-            token,
+            router: router.clone(),
+            peer: peer.clone(),
+            token: token.into(),
             frames: router.subscribe(),
         }
     }
-    async fn next(&mut self, field: &str) -> RpcResult<Value> {
+    pub(in crate::gateway) async fn next(&mut self, field: &str) -> RpcResult<Value> {
         loop {
             let (route, frame) = self
                 .frames
                 .recv()
                 .await
                 .map_err(|_| error(502, "Transfer interrupted"))?;
-            if route.origin_node_id != *self.peer {
+            if route.origin_node_id != self.peer {
                 continue;
             }
             if let MeshFrame::Event(mut event) = frame {
@@ -53,10 +53,79 @@ impl<'a> Transfer<'a> {
             }
         }
     }
+    pub(in crate::gateway) async fn serve(
+        &mut self,
+        source: Option<&(PathBuf, WorkspaceManifest)>,
+        mut data: Vec<u8>,
+    ) -> RpcResult<Value> {
+        let mut current = String::new();
+        loop {
+            let mut request = self.next("request").await?;
+            let payload = if let Some(files) = request.get_mut("manifest") {
+                let (_, source) = source.ok_or_else(invalid)?;
+                let mut target = WorkspaceManifest::default();
+                target.files = serde_json::from_value(files.take()).map_err(|_| invalid())?;
+                if target.files.keys().any(|k| invalid_path(k)) {
+                    return Err(invalid());
+                }
+                encode(compute_sync_diff(source, &target))?
+            } else {
+                let name = request["name"].as_str().ok_or_else(invalid)?;
+                if let Some((root, tree)) = source {
+                    let entry = tree.files.get(name).ok_or_else(invalid)?;
+                    if name != current {
+                        data = tokio::fs::read(root.join(name)).await.map_err(internal)?;
+                        if hex::encode(Sha256::digest(&data)) != entry.sha256_hex {
+                            return Err(error(409, "Workspace file changed"));
+                        }
+                        current = name.to_owned();
+                    }
+                }
+                let offset = request["offset"].as_u64().ok_or_else(invalid)? as usize;
+                let bytes = data.get(offset..).ok_or_else(invalid)?;
+                Value::String(hex::encode(&bytes[..bytes.len().min(CHUNK)]))
+            };
+            let frame = MeshFrame::Event(json!({"transfer":self.token,"payload":payload}));
+            self.router
+                .route_binary_stream(&self.peer, frame)
+                .map_err(mesh_error)?;
+        }
+    }
+    pub(in crate::gateway) async fn patch(
+        &mut self,
+        target: &WorkspaceManifest,
+    ) -> RpcResult<(SyncPlan, BTreeMap<String, Vec<u8>>)> {
+        let value = self.pull(json!({"manifest":target.files})).await?;
+        let mut plan: SyncPlan = serde_json::from_value(value).map_err(|_| invalid())?;
+        // Respect ignores on both ends. Only the source knows its deletion exclusions.
+        let mut source = WorkspaceManifest::default();
+        for entry in &plan.files_to_write {
+            if invalid_path(&entry.rel_path) {
+                return Err(invalid());
+            }
+            source.files.insert(entry.rel_path.clone(), entry.clone());
+        }
+        if plan
+            .files_to_delete
+            .iter()
+            .any(|name| !target.files.contains_key(name))
+        {
+            return Err(invalid());
+        }
+        plan.files_to_write = compute_sync_diff(&source, target).files_to_write;
+        let mut blobs = BTreeMap::new();
+        for entry in &plan.files_to_write {
+            blobs.insert(
+                entry.rel_path.clone(),
+                self.bytes(&entry.rel_path, entry.byte_size).await?,
+            );
+        }
+        Ok((plan, blobs))
+    }
     async fn pull(&mut self, request: Value) -> RpcResult<Value> {
         let frame = MeshFrame::Event(json!({"transfer":self.token,"request":request}));
         self.router
-            .route_binary_stream(self.peer, frame)
+            .route_binary_stream(&self.peer, frame)
             .map_err(mesh_error)?;
         self.next("payload").await
     }
@@ -188,44 +257,9 @@ impl GatewayState {
         }
         let token = Uuid::new_v4().to_string();
         let mut wire = Transfer::new(&self.mesh.router, node, &token);
-        let serve = async {
-            let mut current = String::new();
-            loop {
-                let mut request = wire.next("request").await?;
-                let payload = if let Some(files) = request.get_mut("manifest") {
-                    let (_, source) = source.as_ref().ok_or_else(invalid)?;
-                    let mut target = WorkspaceManifest::default();
-                    target.files = serde_json::from_value(files.take()).map_err(|_| invalid())?;
-                    if target.files.keys().any(|k| invalid_path(k)) {
-                        return Err(invalid());
-                    }
-                    encode(compute_sync_diff(source, &target))?
-                } else {
-                    let name = request["name"].as_str().ok_or_else(invalid)?;
-                    if let Some((root, tree)) = &source {
-                        let entry = tree.files.get(name).ok_or_else(invalid)?;
-                        if name != current {
-                            data = tokio::fs::read(root.join(name)).await.map_err(internal)?;
-                            if hex::encode(Sha256::digest(&data)) != entry.sha256_hex {
-                                return Err(error(409, "Workspace file changed"));
-                            }
-                            current = name.to_owned();
-                        }
-                    }
-                    let offset = request["offset"].as_u64().ok_or_else(invalid)? as usize;
-                    let bytes = data.get(offset..).ok_or_else(invalid)?;
-                    Value::String(hex::encode(&bytes[..bytes.len().min(CHUNK)]))
-                };
-                let frame = MeshFrame::Event(json!({"transfer":token,"payload":payload}));
-                self.mesh
-                    .router
-                    .route_binary_stream(node, frame)
-                    .map_err(mesh_error)?;
-            }
-        };
         tokio::select! {
             result = self.mesh.request(node, JsonRpcId::String(token.clone()), call) => result,
-            result = serve => result,
+            result = wire.serve(source.as_ref(),data) => result,
         }
     }
 
@@ -257,38 +291,13 @@ impl GatewayState {
                 RpcCall::MeshSyncWorkspace(p) => {
                     let mut db = Connection::open(self.home.state_sqlite()).map_err(internal)?;
                     let local = self.mesh.identity.node_id();
-                    let path = leased_mount(&db, &p, local, wire.peer)?;
+                    let path = leased_mount(&db, &p, local, &wire.peer)?;
                     let target = manifest(&path)?;
-                    let value = wire.pull(json!({"manifest":target.files})).await?;
-                    let mut plan: SyncPlan =
-                        serde_json::from_value(value).map_err(|_| invalid())?;
-                    // Respect ignores on both ends. Only the source knows its deletion exclusions.
-                    let mut source = WorkspaceManifest::default();
-                    for entry in &plan.files_to_write {
-                        if invalid_path(&entry.rel_path) {
-                            return Err(invalid());
-                        }
-                        source.files.insert(entry.rel_path.clone(), entry.clone());
-                    }
-                    if plan
-                        .files_to_delete
-                        .iter()
-                        .any(|name| !target.files.contains_key(name))
-                    {
-                        return Err(invalid());
-                    }
-                    plan.files_to_write = compute_sync_diff(&source, &target).files_to_write;
-                    let mut blobs = BTreeMap::new();
-                    for entry in &plan.files_to_write {
-                        blobs.insert(
-                            entry.rel_path.clone(),
-                            wire.bytes(&entry.rel_path, entry.byte_size).await?,
-                        );
-                    }
+                    let (plan, blobs) = wire.patch(&target).await?;
                     let tx = db
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                         .map_err(internal)?;
-                    if leased_mount(&tx, &p, local, wire.peer)? != path {
+                    if leased_mount(&tx, &p, local, &wire.peer)? != path {
                         return Err(error(409, "Workspace mount changed"));
                     }
                     if manifest(&path)?.files != target.files {
