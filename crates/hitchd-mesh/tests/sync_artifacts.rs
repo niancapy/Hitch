@@ -273,6 +273,59 @@ fn unicode_fold_expansion_keeps_distinct_disk_deletion() {
 }
 
 #[test]
+#[cfg(windows)]
+fn ntfs_folded_siblings_rename_only_the_matching_file() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    fs::write(src.path().join("straße"), "new").unwrap();
+    fs::write(dst.path().join("Straße"), "old").unwrap();
+    fs::write(dst.path().join("STRASSE"), "other").unwrap();
+    let options = SyncOptions::default();
+    let source = build_workspace_manifest(src.path(), &options).unwrap();
+    let target = build_workspace_manifest(dst.path(), &options).unwrap();
+    assert_eq!(target.files.len(), 2);
+    let plan = compute_sync_diff(&source, &target);
+    let blobs = BTreeMap::from([("straße".into(), b"new".to_vec())]);
+    let report = apply_sync_patch(dst.path(), &plan, &blobs, &options).unwrap();
+    assert_eq!(report.deleted, 1);
+    assert_eq!(
+        build_workspace_manifest(dst.path(), &options)
+            .unwrap()
+            .files,
+        source.files
+    );
+    assert_eq!(fs::read(dst.path().join("straße")).unwrap(), b"new");
+    assert!(!dst.path().join("STRASSE").try_exists().unwrap());
+}
+
+#[test]
+#[cfg(windows)]
+fn ntfs_folded_siblings_rename_the_matching_directory_and_remove_empty_peer() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    fs::create_dir(src.path().join("straße")).unwrap();
+    fs::write(src.path().join("straße/doc"), "same").unwrap();
+    fs::create_dir(dst.path().join("Straße")).unwrap();
+    fs::write(dst.path().join("Straße/doc"), "same").unwrap();
+    fs::create_dir(dst.path().join("STRASSE")).unwrap();
+    let options = SyncOptions::default();
+    let source = build_workspace_manifest(src.path(), &options).unwrap();
+    let target = build_workspace_manifest(dst.path(), &options).unwrap();
+    let plan = compute_sync_diff(&source, &target);
+    let blobs = BTreeMap::from([("straße/doc".into(), b"same".to_vec())]);
+    let report = apply_sync_patch(dst.path(), &plan, &blobs, &options).unwrap();
+    assert_eq!(report.written, 0);
+    assert_eq!(
+        build_workspace_manifest(dst.path(), &options)
+            .unwrap()
+            .files,
+        source.files
+    );
+    assert_eq!(fs::read(dst.path().join("straße/doc")).unwrap(), b"same");
+    assert!(!dst.path().join("STRASSE").try_exists().unwrap());
+}
+
+#[test]
 fn folded_source_collision_including_unchanged_file_is_rejected_before_writes() {
     let dst = tempdir().unwrap();
     fs::write(dst.path().join("A.txt"), "old").unwrap();

@@ -2,8 +2,8 @@
 //! both filters allow it. The host holds the exclusive mount lease during apply.
 //! Validate the complete patch before I/O mutations. Each replacement is atomic
 //! and a retry skips completed writes and already absent deletions.
-//! On case-insensitive volumes a folded write/delete pair is a rename, even
-//! for identical bytes. An existing alias without that deletion is a conflict.
+//! On case-insensitive volumes a folded write/delete pair is a rename only
+//! if both resolve to the same entry. An alias without that deletion conflicts.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -421,15 +421,22 @@ pub fn apply_sync_patch(
     let root = checked_root(target_root)?;
     let insensitive = case_insensitive(&root)?;
     let mut filters = Filters::new(options, insensitive)?;
-    let mut removals = BTreeMap::new();
+    let removed: BTreeSet<_> = plan.files_to_delete.iter().collect();
+    if removed.len() != plan.files_to_delete.len() {
+        return Err(SyncError::CaseConflict);
+    }
+    let mut removals = BTreeMap::<_, Vec<_>>::new();
     for name in &plan.files_to_delete {
-        checked_target(&root, name, &mut filters)?;
-        if removals.insert(path_key(name, insensitive), name).is_some() {
-            return Err(SyncError::CaseConflict);
+        if checked_target(&root, name, &mut filters)?.is_some() {
+            removals
+                .entry(path_key(name, insensitive))
+                .or_default()
+                .push(name);
         }
     }
     let mut seen = BTreeMap::new();
     let mut directories = BTreeMap::new();
+    let mut empty_peers = Vec::new();
     let mut renames = Vec::new();
     let mut spellings = BTreeMap::new();
     let mut writes = Vec::new();
@@ -447,38 +454,40 @@ pub fn apply_sync_patch(
         if seen.insert(key.clone(), (name.as_str(), false)).is_some() {
             return Err(SyncError::CaseConflict);
         }
-        if removals.get(&key) == Some(&name) {
+        if removed.contains(name) {
             return Err(SyncError::UnsafePath);
         }
         let current = checked_target(&root, name, &mut filters)?;
         // Unicode expansion can merge names the volume keeps distinct (ß and SS).
-        let mut old = None;
-        if let Some(before) = removals.get(&key) {
-            let path = root.join(before);
-            if !path.try_exists()?
-                || (current.is_some() && path.canonicalize()? == root.join(name).canonicalize()?)
-            {
-                old = removals.remove(&key);
-            }
-        }
         if insensitive {
             for (end, _) in name.match_indices('/') {
                 let parent = root.join(&name[..end]);
                 if !directories.contains_key(&parent) && parent.try_exists()? {
                     let wanted = parent.file_name().unwrap().to_str().unwrap();
                     let wanted_key = path_key(wanted, true);
+                    let resolved = parent.canonicalize()?;
                     let mut actual = None;
                     for entry in fs::read_dir(parent.parent().unwrap())? {
                         let entry = entry?;
-                        if entry
+                        if !entry
                             .file_name()
                             .to_str()
                             .is_some_and(|n| path_key(n, true) == wanted_key)
                         {
-                            if actual.is_some() {
-                                return Err(SyncError::CaseConflict);
-                            }
-                            actual = Some(entry.path());
+                            continue;
+                        }
+                        let meta = entry.metadata()?;
+                        if !meta.is_dir() || is_link(&meta) {
+                            continue;
+                        }
+                        let candidate = entry.path();
+                        if candidate.canonicalize()? == resolved {
+                            actual = Some(candidate);
+                        } else if resolved.file_name() != parent.file_name()
+                            && !filters.excluded(candidate.strip_prefix(&root).unwrap(), true)
+                            && fs::read_dir(&candidate)?.next().transpose()?.is_none()
+                        {
+                            empty_peers.push(candidate);
                         }
                     }
                     directories.insert(parent, actual.ok_or(SyncError::CaseConflict)?);
@@ -487,6 +496,20 @@ pub fn apply_sync_patch(
         }
         if insensitive && current.is_some() {
             let path = root.join(name);
+            let mut old = None;
+            if let Some(candidates) = removals.get_mut(&key) {
+                let resolved = path.canonicalize()?;
+                for &before in candidates.iter() {
+                    if root.join(before).canonicalize()? != resolved {
+                        continue;
+                    }
+                    if old.is_some() {
+                        return Err(SyncError::CaseConflict);
+                    }
+                    old = Some(before);
+                }
+                candidates.retain(|before| Some(*before) != old);
+            }
             let parent = path.parent().unwrap();
             if !spellings.contains_key(parent) {
                 let names = fs::read_dir(parent)?
@@ -519,7 +542,6 @@ pub fn apply_sync_patch(
     directories.retain(|new, old| old.file_name() != new.file_name());
     if !directories.is_empty() {
         // Unchanged source files were omitted from the sparse patch.
-        let removed: BTreeSet<_> = plan.files_to_delete.iter().collect();
         for name in build_workspace_manifest(&root, options)?.files.keys() {
             if removed.contains(name) {
                 continue;
@@ -535,6 +557,9 @@ pub fn apply_sync_patch(
             }
         }
     }
+    for peer in empty_peers {
+        fs::remove_dir(peer)?;
+    }
     for (new, old) in directories {
         rename_case(&old, &new)?;
     }
@@ -548,7 +573,7 @@ pub fn apply_sync_patch(
         atomic_write(&path, bytes)?;
     }
     let mut deleted = 0;
-    for name in removals.into_values() {
+    for name in removals.into_values().flatten() {
         if checked_target(&root, name, &mut filters)?.is_none() {
             continue;
         }
