@@ -4,6 +4,8 @@ pub mod access_link;
 pub mod identity;
 pub mod peer_store;
 pub mod relay;
+pub mod ssh_bootstrap;
+pub mod ssh_scanner;
 pub mod transport;
 
 pub use hitchd_protocol::{DEFAULT_PORT, PAIR_LINK_PREFIX};
