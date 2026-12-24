@@ -1,7 +1,7 @@
 //! JSON numbers shared with JavaScript must survive a round trip through Number.
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const RANGE_ERROR: &str =
     "integer outside JavaScript safe integer range (-9007199254740991..=9007199254740991)";
 

@@ -84,7 +84,7 @@ pub struct ProjectTakeover {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct WorkerProfile {
+pub struct BotProfile {
     pub name: String,
     pub adapter: AdapterKind,
     pub model: Option<String>,

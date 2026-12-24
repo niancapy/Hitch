@@ -1,0 +1,218 @@
+//! Worker selection, quota snapshots and the bounded child-to-parent report.
+use crate::*;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ProfileFallbackStep {
+    pub adapter: AdapterKind,
+    pub node_id: Option<NodeId>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkerProfile {
+    pub profile_id: ProfileId,
+    pub name: String,
+    pub description: String,
+    pub primary_adapter: AdapterKind,
+    pub default_node_id: Option<NodeId>,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub system_prompt_prefix: Option<String>,
+    pub fallback_chain: Vec<ProfileFallbackStep>,
+    pub max_turn_budget_usd: Option<f64>,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct QuotaCooldownRecord {
+    pub node_id: NodeId,
+    pub adapter: AdapterKind,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub reset_at_ms: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct DailyApiCostEntry {
+    pub adapter_slot: String,
+    pub provider_name: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub input_tokens: u64,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub output_tokens: u64,
+    pub est_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct DailyBudgetStatus {
+    pub node_id: NodeId,
+    pub utc_date: String,
+    pub daily_cap_usd: f64,
+    pub today_spent_usd: f64,
+    pub budget_reached: bool,
+    pub entries: Vec<DailyApiCostEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct NodeQuotaSummary {
+    pub node_id: NodeId,
+    pub cooldowns: Vec<QuotaCooldownRecord>,
+    pub budget: DailyBudgetStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRunStatus {
+    Queued,
+    Running,
+    WaitingReply,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkerCatalogEntry {
+    pub node_id: NodeId,
+    pub node_name: String,
+    pub adapter: AdapterKind,
+    pub label: String,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub quota_state: QuotaHealthState,
+    // Requires an enabled slot, a detected binary, ready authentication and healthy quota.
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkerQuestion {
+    pub question_id: String,
+    pub prompt: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkerTaskReport {
+    pub run_id: WorkerRunId,
+    pub status: WorkerRunStatus,
+    pub executed_node_id: NodeId,
+    pub executed_adapter: AdapterKind,
+    pub fallback_used: bool,
+    // Up to 8192 UTF-8 bytes. Producers set truncated when shortening the report.
+    #[serde(with = "report_bounds")]
+    #[ts(type = "string")]
+    pub summary: String,
+    // Up to 128 paths of at most 4096 UTF-8 bytes each.
+    #[serde(with = "report_bounds")]
+    #[ts(type = "Array<string>")]
+    pub changed_files: Vec<String>,
+    pub diff_stats: Option<String>,
+    pub error_summary: Option<String>,
+    pub pending_question: Option<WorkerQuestion>,
+    pub truncated: bool,
+    #[serde(default, with = "crate::safe_int")]
+    #[ts(type = "number | null")]
+    pub finished_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkerRunSummary {
+    pub run_id: WorkerRunId,
+    pub parent_thread_id: Option<ThreadId>,
+    pub thread_id: ThreadId,
+    pub profile_id: Option<ProfileId>,
+    pub node_id: NodeId,
+    pub adapter: AdapterKind,
+    pub depth: u8,
+    pub status: WorkerRunStatus,
+    pub workspace_path: Option<String>,
+    // Live mailbox projection. The report records a point-in-time snapshot.
+    pub pending_question: Option<WorkerQuestion>,
+    pub report: Option<WorkerTaskReport>,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileDeleteParams {
+    pub profile_id: ProfileId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ProfileDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaStatusGetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaCooldownClearParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub adapter: AdapterKind,
+}
+
+mod report_bounds {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) trait Bounded {
+        fn within_limit(&self) -> bool;
+    }
+
+    impl Bounded for String {
+        fn within_limit(&self) -> bool {
+            self.len() <= 8192
+        }
+    }
+
+    impl Bounded for Vec<String> {
+        fn within_limit(&self) -> bool {
+            self.len() <= 128 && self.iter().all(|path| path.len() <= 4096)
+        }
+    }
+
+    const ERROR: &str = "worker report summary or changed files exceed limit";
+
+    pub(super) fn serialize<T: Bounded + Serialize, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if !value.within_limit() {
+            return Err(serde::ser::Error::custom(ERROR));
+        }
+        value.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, T: Bounded + Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        let value = T::deserialize(deserializer)?;
+        if !value.within_limit() {
+            return Err(serde::de::Error::custom(ERROR));
+        }
+        Ok(value)
+    }
+}

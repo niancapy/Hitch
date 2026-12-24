@@ -91,6 +91,10 @@ pub enum RpcEvent {
     SshBootstrapProgress(SshBootstrapProgressEvent),
     #[serde(rename = "event.permission_requested")]
     PermissionRequested(PermissionRequest),
+    #[serde(rename = "event.quota_updated")]
+    QuotaUpdated(NodeQuotaSummary),
+    #[serde(rename = "event.arena_updated")]
+    ArenaUpdated(ArenaSession),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -172,7 +176,18 @@ methods! {
     BotUpsert: "bot.upsert" (BotDefinition) -> BotDefinition,
     BotTakeover: "bot.takeover" (ProjectTakeover) -> ProjectTakeover,
     BotRelease: "bot.release" (BotReleaseParams) -> (),
-    BotProfileUpsert: "bot.profile_upsert" (WorkerProfile) -> WorkerProfile,
+    BotProfileUpsert: "bot.profile_upsert" (BotProfile) -> BotProfile,
+    ProfileList: "profile.list" (EmptyParams) -> Vec<WorkerProfile>,
+    ProfileUpsert: "profile.upsert" (WorkerProfile) -> WorkerProfile,
+    ProfileDelete: "profile.delete" (ProfileDeleteParams) -> ProfileDeleteResult,
+    QuotaStatusGet: "quota.status_get" (QuotaStatusGetParams) -> NodeQuotaSummary,
+    QuotaCooldownClear: "quota.cooldown_clear" (QuotaCooldownClearParams) -> NodeQuotaSummary,
+    ArenaCreate: "arena.create" (ArenaCreateParams) -> ArenaSession,
+    ArenaList: "arena.list" (EmptyParams) -> Vec<ArenaSession>,
+    ArenaGet: "arena.get" (ArenaParams) -> ArenaSession,
+    ArenaAdopt: "arena.adopt" (ArenaAdoptParams) -> ArenaAdoptResult,
+    ArenaDiscard: "arena.discard" (ArenaParams) -> ArenaDiscardResult,
+    ThreadHandoff: "thread.handoff" (ThreadHandoffParams) -> ThreadHandoffResult,
     MeshSyncWorkspace: "mesh.sync_workspace" (SyncWorkspaceParams) -> SyncWorkspaceResult,
     MeshPushArtifact: "mesh.push_artifact" (PushArtifactParams) -> RunArtifact,
     MeshListArtifacts: "mesh.list_artifacts" (ListArtifactsParams) -> Vec<RunArtifact>,

@@ -16,7 +16,7 @@ const CHECKPOINTS: &str = "SELECT thread_id, turn_id, seq_before_turn, git_tree_
     FROM turn_checkpoints WHERE thread_id = ?1";
 
 // Unit enums use the same snake_case labels as the protocol.
-fn label(value: impl Serialize) -> Result<String> {
+pub(super) fn label(value: impl Serialize) -> Result<String> {
     Ok(serde_json::to_value(value)?.as_str().unwrap().to_owned())
 }
 
@@ -50,7 +50,7 @@ fn checkpoint_row(row: &Row<'_>) -> rusqlite::Result<TurnCheckpoint> {
 
 impl Storage {
     // Workspaces can appear later, and rotations can preserve size and mtime.
-    fn load_workspace_secrets(&self, workspace: Option<&str>) -> Result<()> {
+    pub(super) fn load_workspace_secrets(&self, workspace: Option<&str>) -> Result<()> {
         if let Some(root) = workspace.map(Path::new) {
             if root.try_exists()? {
                 self.redactor.load_workspace_env_files(root)?;

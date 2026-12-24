@@ -1,5 +1,5 @@
 import type {
-  JsonRpcNotification, JsonRpcResponse, PermissionRequest, PtyAttachResult, PtyDetachParams,
+  ArenaSession, JsonRpcNotification, JsonRpcResponse, NodeQuotaSummary, PermissionRequest, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtySessionId, PtyWriteInputResult, SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams,
 } from "./generated";
 import { decodePtyOutputFrame, encodePtyInputFrame } from "./binary";
@@ -16,6 +16,8 @@ export interface ClientOptions {
   onInboxUpdated?: (pending: PermissionRequest[]) => void;
   onPermissionRequested?: (request: PermissionRequest) => void;
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
+  onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
+  onArenaUpdated?: (arena: ArenaSession) => void;
   onError?: (error: Error) => void;
 }
 
@@ -48,6 +50,8 @@ export class HitchRpcClient implements RpcClient {
   private pendingDetaches = new Map<string, Promise<void>>();
   private offsets = new Map<string, { target_node_id: string; offset: number }>();
   private exitListeners = new Set<(event: PtyExitedNotification) => void>();
+  private quotaListeners = new Set<(quota: NodeQuotaSummary) => void>();
+  private arenaListeners = new Set<(arena: ArenaSession) => void>();
   private inputErrorListeners = new Set<(ptyId: string, error: Error) => void>();
   private status: ConnectionState = "disconnected";
 
@@ -127,6 +131,8 @@ export class HitchRpcClient implements RpcClient {
     this.terminals.clear();
     this.offsets.clear();
     this.exitListeners.clear();
+    this.quotaListeners.clear();
+    this.arenaListeners.clear();
     this.inputErrorListeners.clear();
     socket?.close();
     this.setState("disconnected");
@@ -149,6 +155,14 @@ export class HitchRpcClient implements RpcClient {
         case "event.inbox_updated": return this.options.onInboxUpdated?.(frame.params.pending);
         case "event.permission_requested": return this.options.onPermissionRequested?.(frame.params);
         case "event.ssh_bootstrap_progress": return this.options.onSshBootstrapProgress?.(frame.params);
+        case "event.quota_updated":
+          this.options.onQuotaUpdated?.(frame.params);
+          for (const notify of this.quotaListeners) notify(frame.params);
+          return;
+        case "event.arena_updated":
+          this.options.onArenaUpdated?.(frame.params);
+          for (const notify of this.arenaListeners) notify(frame.params);
+          return;
       }
       return;
     }
@@ -473,6 +487,60 @@ export class HitchRpcClient implements RpcClient {
 
   builtinPiProvidersPut(params: Params<"node.builtin_pi_providers_put">) {
     return this.call("node.builtin_pi_providers_put", params);
+  }
+
+  onQuotaUpdated(listener: (quota: NodeQuotaSummary) => void) {
+    this.quotaListeners.add(listener);
+    return () => { this.quotaListeners.delete(listener); };
+  }
+
+  onArenaUpdated(listener: (arena: ArenaSession) => void) {
+    this.arenaListeners.add(listener);
+    return () => { this.arenaListeners.delete(listener); };
+  }
+
+  profileList(params: Params<"profile.list"> = {}) {
+    return this.call("profile.list", params);
+  }
+
+  profileUpsert(params: Params<"profile.upsert">) {
+    return this.call("profile.upsert", params);
+  }
+
+  profileDelete(params: Params<"profile.delete">) {
+    return this.call("profile.delete", params);
+  }
+
+  quotaStatusGet(params: Params<"quota.status_get"> = {}) {
+    return this.call("quota.status_get", params);
+  }
+
+  quotaCooldownClear(params: Params<"quota.cooldown_clear">) {
+    return this.call("quota.cooldown_clear", params);
+  }
+
+  arenaCreate(params: Params<"arena.create">) {
+    return this.call("arena.create", params);
+  }
+
+  arenaList(params: Params<"arena.list"> = {}) {
+    return this.call("arena.list", params);
+  }
+
+  arenaGet(params: Params<"arena.get">) {
+    return this.call("arena.get", params);
+  }
+
+  arenaAdopt(params: Params<"arena.adopt">) {
+    return this.call("arena.adopt", params);
+  }
+
+  arenaDiscard(params: Params<"arena.discard">) {
+    return this.call("arena.discard", params);
+  }
+
+  threadHandoff(params: Params<"thread.handoff">) {
+    return this.call("thread.handoff", params);
   }
 
   threadCreate(params: Params<"thread.create"> & { workspace_path?: string }) {

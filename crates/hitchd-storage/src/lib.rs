@@ -2,17 +2,22 @@
 //! Calls are synchronous. Use a blocking thread when calling from async tasks.
 //! Only committed, redacted events are returned for broadcast and replay.
 
+mod arena;
+mod profiles;
 mod pty;
+mod quota;
 mod redaction;
 mod threads;
+mod workers;
 
 pub use hitchd_protocol::ThreadId;
 pub use pty::{PtySessionRecord, PtySessionStatus, PtySessionType};
+pub use quota::ApiCostSlot;
 pub use redaction::{SecretRedactor, StreamingRedactor};
 
 use fs4::fs_std::FileExt;
 use hitchd_protocol::AdapterKind;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -44,6 +49,10 @@ pub enum StorageError {
     SensitiveIdentifier,
     #[error("API cost must be finite and nonnegative")]
     InvalidCost,
+    #[error("API token count exceeds JavaScript safe integer range")]
+    InvalidTokenCount,
+    #[error("worker question conflicts with an existing or answered question")]
+    WorkerQuestionConflict,
     #[error("storage mutex poisoned")]
     Poisoned,
     #[error(transparent)]
@@ -101,18 +110,20 @@ impl Storage {
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        match version {
-            0 | 1 => {
-                if version == 0 {
-                    tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
-                }
-                tx.execute_batch(include_str!(
-                    "../migrations/0002_ext_pty_and_surface_mode.sql"
-                ))?;
-                tx.execute_batch("PRAGMA user_version = 2;")?;
-            }
-            2 => {}
-            version => return Err(StorageError::UnsupportedVersion(version)),
+        if !(0..=3).contains(&version) {
+            return Err(StorageError::UnsupportedVersion(version));
+        }
+        if version == 0 {
+            tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!(
+                "../migrations/0002_ext_pty_and_surface_mode.sql"
+            ))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))?;
+            tx.execute_batch("PRAGMA user_version = 3;")?;
         }
         tx.commit()?;
         Ok(Self {
@@ -126,46 +137,14 @@ impl Storage {
         self.connection.lock().map_err(|_| StorageError::Poisoned)
     }
 
-    /// Add one usage increment to a UTC day (YYYY-MM-DD), slot and provider.
-    pub fn record_api_cost(
+    fn redacted_json<T: serde::Serialize + serde::de::DeserializeOwned>(
         &self,
-        utc_date: &str,
-        adapter: &AdapterKind,
-        provider_name: &str,
-        input_tokens: u64,
-        output_tokens: u64,
-        est_cost_usd: f64,
-    ) -> Result<()> {
-        if !est_cost_usd.is_finite() || est_cost_usd < 0.0 {
-            return Err(StorageError::InvalidCost);
-        }
-        self.db()?.execute(
-            "INSERT INTO daily_api_cost_ledger
-             (utc_date, adapter_slot, provider_name, input_tokens, output_tokens, est_cost_usd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (utc_date, adapter_slot, provider_name) DO UPDATE SET
-                input_tokens = input_tokens + excluded.input_tokens,
-                output_tokens = output_tokens + excluded.output_tokens,
-                est_cost_usd = est_cost_usd + excluded.est_cost_usd",
-            params![
-                utc_date,
-                adapter_slot(adapter)?,
-                provider_name,
-                input_tokens,
-                output_tokens,
-                est_cost_usd
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Total across providers and slots for the daily spending cap.
-    pub fn get_daily_api_cost_usd(&self, utc_date: &str) -> Result<f64> {
-        Ok(self.db()?.query_row(
-            "SELECT total(est_cost_usd) FROM daily_api_cost_ledger WHERE utc_date = ?1",
-            [utc_date],
-            |row| row.get(0),
-        )?)
+        value: &T,
+    ) -> Result<String> {
+        let redacted = self.redactor.redact_json(&serde_json::to_value(value)?);
+        // A mask can change a typed field or expand a bounded string. Check before commit.
+        let checked: T = serde_json::from_value(redacted)?;
+        Ok(serde_json::to_string(&checked)?)
     }
 }
 
