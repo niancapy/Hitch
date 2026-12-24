@@ -1,0 +1,632 @@
+use crate::{context_firewall::bounded, *};
+use async_trait::async_trait;
+use hitchd_protocol::*;
+use hitchd_storage::{SecretRedactor, Storage};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{
+    sync::{Mutex, oneshot, watch},
+    task::JoinHandle,
+};
+
+#[derive(Clone, Default, Debug)]
+pub struct CallerScope {
+    pub depth: u8,
+    pub parent_thread_id: Option<ThreadId>,
+    pub visible_nodes: Option<Vec<NodeId>>,
+}
+
+impl CallerScope {
+    fn visible(&self, node: &NodeId) -> bool {
+        self.visible_nodes
+            .as_ref()
+            .is_none_or(|nodes| nodes.contains(node))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSpawnRequest {
+    pub prompt: String,
+    pub profile_id: Option<ProfileId>,
+    pub node_id: Option<NodeId>,
+    pub adapter: Option<AdapterKind>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub workspace_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerLaunchRequest {
+    pub run_id: WorkerRunId,
+    pub thread_id: ThreadId,
+    pub parent_thread_id: Option<ThreadId>,
+    pub node_id: NodeId,
+    pub adapter: AdapterKind,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub prompt: String,
+    pub system_prompt_prefix: Option<String>,
+    pub max_turn_budget_usd: Option<f64>,
+    pub workspace_path: Option<String>,
+    pub depth: u8,
+    pub strip_orchestration_mcp: bool,
+}
+
+#[derive(Debug)]
+pub struct ApiUsage {
+    pub provider_name: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub est_cost_usd: f64,
+}
+
+#[derive(Debug)]
+pub enum WorkerRawOutcome {
+    Completed {
+        summary: String,
+        changed_files: Vec<String>,
+        diff_stats: Option<String>,
+        api_usage: Option<ApiUsage>,
+    },
+    QuotaExhausted {
+        reset_at_ms: i64,
+        reason: String,
+    },
+    Failed {
+        error: String,
+    },
+    Cancelled,
+}
+
+#[async_trait]
+pub trait OrchestratorBackend: Send + Sync {
+    /// Supply only enabled slots. Report probe availability and target-node quota state.
+    async fn catalog(&self, visible_nodes: Option<&[NodeId]>) -> Result<Vec<WorkerCatalogEntry>>;
+    /// Recheck ensure_enabled, strip orchestration tools and stop the turn on future drop.
+    async fn execute_worker_turn(
+        &self,
+        req: WorkerLaunchRequest,
+        mailbox: WorkerMailboxHandle,
+    ) -> Result<WorkerRawOutcome>;
+}
+
+struct ActiveRun {
+    task: JoinHandle<()>,
+    reply: Option<oneshot::Sender<String>>,
+    persistence_error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct WorkerOrchestrator {
+    pub(crate) storage: Arc<Storage>,
+    pub(crate) redactor: SecretRedactor,
+    backend: Arc<dyn OrchestratorBackend>,
+    daily_cap_usd: f64,
+    active: Arc<Mutex<HashMap<WorkerRunId, ActiveRun>>>,
+    pub(crate) changes: watch::Sender<()>,
+}
+
+pub struct WorkerMailboxHandle {
+    service: WorkerOrchestrator,
+    run_id: WorkerRunId,
+}
+
+impl WorkerMailboxHandle {
+    pub async fn ask(&self, prompt: impl Into<String>) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut active = self.service.active.lock().await;
+            let entry = active
+                .get_mut(&self.run_id)
+                .ok_or(OrchestratorError::Invalid("inactive worker"))?;
+            let mut run = self.service.load(&self.run_id)?;
+            if run.status != WorkerRunStatus::Running {
+                return Err(OrchestratorError::Invalid("worker is not running"));
+            }
+            run.status = WorkerRunStatus::WaitingReply;
+            let mut report = report_for(&run);
+            report.pending_question = Some(WorkerQuestion {
+                question_id: id(),
+                prompt: prompt.into(),
+                created_at_ms: now_ms(),
+            });
+            let report = sanitize_task_report(report, &self.service.redactor);
+            run.pending_question = report.pending_question.clone();
+            run.report = Some(report);
+            self.service.save(&mut run)?;
+            entry.reply = Some(tx);
+        }
+        rx.await
+            .map_err(|_| OrchestratorError::Invalid("worker cancelled"))
+    }
+}
+
+fn report_for(run: &WorkerRunSummary) -> WorkerTaskReport {
+    WorkerTaskReport {
+        run_id: run.run_id.clone(),
+        status: run.status,
+        executed_node_id: run.node_id.clone(),
+        executed_adapter: run.adapter.clone(),
+        fallback_used: run.report.as_ref().is_some_and(|r| r.fallback_used),
+        summary: String::new(),
+        changed_files: vec![],
+        diff_stats: None,
+        error_summary: None,
+        pending_question: None,
+        truncated: false,
+        finished_at_ms: None,
+    }
+}
+
+pub(crate) struct Plan {
+    pub target: ResolvedCandidate,
+    profile: Option<WorkerProfile>,
+    pub request: WorkerSpawnRequest,
+}
+
+impl WorkerOrchestrator {
+    pub fn new(
+        storage: Arc<Storage>,
+        backend: Arc<dyn OrchestratorBackend>,
+        redactor: SecretRedactor,
+        daily_cap_usd: f64,
+    ) -> Self {
+        Self {
+            storage,
+            backend,
+            redactor,
+            daily_cap_usd,
+            active: Default::default(),
+            changes: watch::channel(()).0,
+        }
+    }
+
+    pub async fn worker_catalog(&self, scope: &CallerScope) -> Result<Vec<WorkerCatalogEntry>> {
+        let mut entries = self.backend.catalog(scope.visible_nodes.as_deref()).await?;
+        entries.retain(|e| scope.visible(&e.node_id));
+        let breaker = QuotaCircuitBreaker::new(self.storage.clone());
+        let date = utc_date();
+        let now = now_ms();
+        for entry in &mut entries {
+            let local = breaker.evaluate_quota_health(
+                &entry.node_id,
+                &entry.adapter,
+                self.daily_cap_usd,
+                &date,
+                now,
+            )?;
+            if local != QuotaHealthState::Healthy {
+                entry.quota_state = local
+            }
+            if let QuotaHealthState::Cooldown { reason, .. } = &mut entry.quota_state {
+                *reason = bounded(reason, 4096, &self.redactor, &mut false);
+            }
+            entry.available &= entry.quota_state == QuotaHealthState::Healthy;
+        }
+        Ok(entries)
+    }
+
+    pub(crate) async fn plan(
+        &self,
+        scope: &CallerScope,
+        request: WorkerSpawnRequest,
+    ) -> Result<Plan> {
+        let registry = WorkerProfileRegistry::new(self.storage.clone())
+            .with_catalog(self.worker_catalog(scope).await?);
+        let (candidates, profile) = match (&request.profile_id, &request.adapter) {
+            (Some(id), None) => {
+                let mut profile = registry
+                    .get(id)?
+                    .ok_or(OrchestratorError::Invalid("unknown profile"))?;
+                if request.model.is_some() {
+                    profile.default_model = request.model.clone();
+                }
+                if request.effort.is_some() {
+                    profile.default_effort = request.effort.clone();
+                }
+                (
+                    registry.resolve_execution_candidates(&profile, request.node_id.as_ref())?,
+                    Some(profile),
+                )
+            }
+            (None, Some(adapter)) => {
+                let step = ProfileFallbackStep {
+                    adapter: adapter.clone(),
+                    node_id: request.node_id.clone(),
+                    model: request.model.clone(),
+                    effort: request.effort.clone(),
+                };
+                (registry.resolve(&step, &[])?, None)
+            }
+            _ => {
+                return Err(OrchestratorError::Invalid(
+                    "specify either profile_id or adapter",
+                ));
+            }
+        };
+        Ok(Plan {
+            target: candidates.into_iter().next().unwrap(),
+            profile,
+            request,
+        })
+    }
+
+    fn load(&self, id: &WorkerRunId) -> Result<WorkerRunSummary> {
+        self.storage
+            .get_worker_run(id)?
+            .ok_or(OrchestratorError::Invalid("unknown worker run"))
+    }
+
+    fn authorized(&self, scope: &CallerScope, id: &WorkerRunId) -> Result<WorkerRunSummary> {
+        let run = self.load(id)?;
+        if scope.depth != 0
+            || scope.parent_thread_id != run.parent_thread_id
+            || !scope.visible(&run.node_id)
+        {
+            return Err(OrchestratorError::Invalid("worker outside caller scope"));
+        }
+        Ok(run)
+    }
+
+    fn save(&self, run: &mut WorkerRunSummary) -> Result<()> {
+        run.updated_at_ms = now_ms();
+        self.storage.upsert_worker_run(run)?;
+        self.changes.send_replace(());
+        Ok(())
+    }
+
+    pub async fn worker_spawn(
+        &self,
+        scope: &CallerScope,
+        request: WorkerSpawnRequest,
+    ) -> Result<WorkerRunSummary> {
+        if scope.depth != 0 {
+            return Err(OrchestratorError::MaxDepthExceeded);
+        }
+        if request.prompt.trim().is_empty() {
+            return Err(OrchestratorError::Invalid("empty prompt"));
+        }
+        let plan = self.plan(scope, request).await?;
+        self.start(scope, plan, WorkerRunId(id()), ThreadId(id()))
+            .await
+    }
+
+    pub(crate) async fn start(
+        &self,
+        scope: &CallerScope,
+        plan: Plan,
+        run_id: WorkerRunId,
+        thread_id: ThreadId,
+    ) -> Result<WorkerRunSummary> {
+        let mut active = self.active.lock().await;
+        let mut run = WorkerRunSummary {
+            run_id: run_id.clone(),
+            thread_id,
+            parent_thread_id: scope.parent_thread_id.clone(),
+            profile_id: plan.request.profile_id.clone(),
+            node_id: plan.target.node_id.clone(),
+            adapter: plan.target.adapter.clone(),
+            depth: 1,
+            status: WorkerRunStatus::Queued,
+            workspace_path: plan.request.workspace_path.clone(),
+            pending_question: None,
+            report: None,
+            created_at_ms: now_ms(),
+            updated_at_ms: 0,
+        };
+        self.save(&mut run)?;
+        let service = self.clone();
+        let scope = scope.clone();
+        let mut running = run.clone();
+        let task = tokio::spawn(async move {
+            let result = service.execute(&scope, &mut running, plan).await;
+            let mut active = service.active.lock().await;
+            let Some(entry) = active.get_mut(&running.run_id) else {
+                return;
+            };
+            let outcome = result.unwrap_or_else(|error| WorkerRawOutcome::Failed {
+                error: error.to_string(),
+            });
+            match service.finish(&mut running, outcome) {
+                Ok(()) => {
+                    active.remove(&running.run_id);
+                }
+                Err(error) => {
+                    entry.persistence_error = Some(error.to_string());
+                    service.changes.send_replace(());
+                }
+            }
+        });
+        active.insert(
+            run_id,
+            ActiveRun {
+                task,
+                reply: None,
+                persistence_error: None,
+            },
+        );
+        Ok(run)
+    }
+
+    async fn execute(
+        &self,
+        scope: &CallerScope,
+        run: &mut WorkerRunSummary,
+        plan: Plan,
+    ) -> Result<WorkerRawOutcome> {
+        let Plan {
+            mut target,
+            request,
+            profile,
+        } = plan;
+        // Time can pass in the queue, especially while preparing an arena worktree.
+        let breaker = QuotaCircuitBreaker::new(self.storage.clone());
+        let current = breaker.evaluate_quota_health(
+            &target.node_id,
+            &target.adapter,
+            self.daily_cap_usd,
+            &utc_date(),
+            now_ms(),
+        )?;
+        if current != QuotaHealthState::Healthy {
+            let Some(profile) = &profile else {
+                return Err(OrchestratorError::Unavailable(format!("{current:?}")));
+            };
+            target = WorkerProfileRegistry::new(self.storage.clone())
+                .with_catalog(self.worker_catalog(scope).await?)
+                .resolve_execution_candidates(profile, request.node_id.as_ref())?
+                .remove(0);
+        }
+        let mut attempted = vec![];
+        loop {
+            {
+                let active = self.active.lock().await;
+                if !active.contains_key(&run.run_id) {
+                    return Ok(WorkerRawOutcome::Cancelled);
+                }
+                run.node_id = target.node_id.clone();
+                run.adapter = target.adapter.clone();
+                run.status = WorkerRunStatus::Running;
+                run.report = Some(WorkerTaskReport {
+                    fallback_used: target.fallback_used,
+                    ..report_for(run)
+                });
+                self.save(run)?;
+            }
+            let launch = WorkerLaunchRequest {
+                run_id: run.run_id.clone(),
+                thread_id: run.thread_id.clone(),
+                parent_thread_id: run.parent_thread_id.clone(),
+                node_id: target.node_id,
+                adapter: target.adapter,
+                model: target.model,
+                effort: target.effort,
+                prompt: request.prompt.clone(),
+                system_prompt_prefix: profile
+                    .as_ref()
+                    .and_then(|p| p.system_prompt_prefix.clone()),
+                max_turn_budget_usd: profile.as_ref().and_then(|p| p.max_turn_budget_usd),
+                workspace_path: run.workspace_path.clone(),
+                depth: 1,
+                strip_orchestration_mcp: true,
+            };
+            let mailbox = WorkerMailboxHandle {
+                service: self.clone(),
+                run_id: run.run_id.clone(),
+            };
+            let outcome = self.backend.execute_worker_turn(launch, mailbox).await?;
+            match outcome {
+                WorkerRawOutcome::QuotaExhausted {
+                    reset_at_ms,
+                    reason,
+                } => {
+                    breaker.record_quota_exhausted(
+                        &run.node_id,
+                        &run.adapter,
+                        reset_at_ms,
+                        bounded(&reason, 4096, &self.redactor, &mut false),
+                        now_ms(),
+                    )?;
+                    let Some(profile) = &profile else {
+                        return Err(OrchestratorError::Unavailable(format!(
+                            "QuotaExhausted: {reason}"
+                        )));
+                    };
+                    attempted.push((run.node_id.clone(), run.adapter.clone()));
+                    let mut catalog = self.worker_catalog(scope).await?;
+                    for entry in &mut catalog {
+                        if attempted.contains(&(entry.node_id.clone(), entry.adapter.clone())) {
+                            entry.available = false;
+                        }
+                    }
+                    target = WorkerProfileRegistry::new(self.storage.clone())
+                        .with_catalog(catalog)
+                        .resolve_execution_candidates(profile, request.node_id.as_ref())?
+                        .into_iter()
+                        .find(|c| c.fallback_used)
+                        .ok_or_else(|| {
+                            OrchestratorError::Unavailable(format!("QuotaExhausted: {reason}"))
+                        })?;
+                }
+                WorkerRawOutcome::Completed {
+                    api_usage: Some(ref usage),
+                    ..
+                } => {
+                    DailyBudgetGuard::new(self.storage.clone()).record_api_usage(
+                        &utc_date(),
+                        &run.adapter,
+                        &usage.provider_name,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.est_cost_usd,
+                        self.daily_cap_usd,
+                    )?;
+                    return Ok(outcome);
+                }
+                _ => return Ok(outcome),
+            }
+        }
+    }
+
+    fn finish(&self, run: &mut WorkerRunSummary, outcome: WorkerRawOutcome) -> Result<()> {
+        let mut report = report_for(run);
+        report.status = match outcome {
+            WorkerRawOutcome::Completed {
+                summary,
+                changed_files,
+                diff_stats,
+                ..
+            } => {
+                report.summary = summary;
+                report.changed_files = changed_files;
+                report.diff_stats = diff_stats;
+                WorkerRunStatus::Completed
+            }
+            WorkerRawOutcome::Cancelled => WorkerRunStatus::Cancelled,
+            WorkerRawOutcome::Failed { error }
+            | WorkerRawOutcome::QuotaExhausted { reason: error, .. } => {
+                report.error_summary = Some(error);
+                WorkerRunStatus::Failed
+            }
+        };
+        if let Some(question) = self.storage.get_pending_worker_question(&run.run_id)? {
+            self.storage
+                .reply_worker_question(&question.question_id, "[cancelled]", now_ms())?;
+        }
+        report.finished_at_ms = Some(now_ms());
+        run.pending_question = None;
+        run.status = report.status;
+        run.report = Some(sanitize_task_report(report, &self.redactor));
+        self.save(run)
+    }
+
+    pub async fn worker_inspect(
+        &self,
+        scope: &CallerScope,
+        id: &WorkerRunId,
+    ) -> Result<WorkerRunSummary> {
+        let active = self.active.lock().await;
+        let mut run = self.authorized(scope, id)?;
+        if let Some(error) = active.get(id).and_then(|a| a.persistence_error.as_ref()) {
+            return Err(OrchestratorError::Backend(error.clone()));
+        }
+        if let Some(report) = run.report.take() {
+            run.report = Some(sanitize_task_report(report, &self.redactor));
+        }
+        if let Some(q) = &mut run.pending_question {
+            q.prompt = bounded(&q.prompt, 4096, &self.redactor, &mut false);
+        }
+        run.workspace_path = run.workspace_path.map(|s| self.redactor.redact_str(&s));
+        Ok(run)
+    }
+
+    pub async fn worker_wait(
+        &self,
+        scope: &CallerScope,
+        run_ids: &[WorkerRunId],
+        timeout_ms: u64,
+    ) -> Result<Vec<WorkerTaskReport>> {
+        let mut changes = self.changes.subscribe();
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .ok_or(OrchestratorError::Invalid("timeout out of range"))?;
+        loop {
+            let mut reports = vec![];
+            let any;
+            let ids = if run_ids.is_empty() {
+                any = self
+                    .storage
+                    .list_worker_runs()?
+                    .into_iter()
+                    .filter(|r| {
+                        r.parent_thread_id == scope.parent_thread_id && scope.visible(&r.node_id)
+                    })
+                    .map(|r| r.run_id)
+                    .collect::<Vec<_>>();
+                &any[..]
+            } else {
+                run_ids
+            };
+            for id in ids {
+                let run = self.worker_inspect(scope, id).await?;
+                if !matches!(
+                    run.status,
+                    WorkerRunStatus::Running | WorkerRunStatus::Queued
+                ) {
+                    reports.push(
+                        run.report
+                            .ok_or(OrchestratorError::Invalid("missing worker report"))?,
+                    );
+                }
+            }
+            if !reports.is_empty() || tokio::time::Instant::now() >= deadline {
+                return Ok(reports);
+            }
+            if tokio::time::timeout_at(deadline, changes.changed())
+                .await
+                .is_err()
+            {
+                return Ok(vec![]);
+            }
+        }
+    }
+
+    pub async fn worker_reply(
+        &self,
+        scope: &CallerScope,
+        id: &WorkerRunId,
+        question_id: &str,
+        reply: &str,
+    ) -> Result<()> {
+        let mut active = self.active.lock().await;
+        let mut run = self.authorized(scope, id)?;
+        let sender = active
+            .get_mut(id)
+            .ok_or(OrchestratorError::Invalid("inactive worker"))?;
+        let reply = self.redactor.redact_str(reply);
+        if run
+            .pending_question
+            .as_ref()
+            .is_none_or(|q| q.question_id != question_id)
+            || sender.reply.is_none()
+            || !self
+                .storage
+                .reply_worker_question(question_id, &reply, now_ms())?
+        {
+            return Err(OrchestratorError::Invalid("no matching pending question"));
+        }
+        run.status = WorkerRunStatus::Running;
+        run.pending_question = None;
+        run.report = Some(report_for(&run));
+        let persisted = self.save(&mut run);
+        sender
+            .reply
+            .take()
+            .unwrap()
+            .send(reply)
+            .map_err(|_| OrchestratorError::Invalid("mailbox closed"))?;
+        persisted
+    }
+
+    pub async fn worker_release(&self, scope: &CallerScope, id: &WorkerRunId) -> Result<()> {
+        let mut active = self.active.lock().await;
+        let mut run = self.authorized(scope, id)?;
+        if !matches!(
+            run.status,
+            WorkerRunStatus::Completed | WorkerRunStatus::Failed | WorkerRunStatus::Cancelled
+        ) {
+            self.finish(&mut run, WorkerRawOutcome::Cancelled)?;
+        }
+        if let Some(entry) = active.remove(id) {
+            entry.task.abort();
+            drop(active);
+            if let Err(error) = entry.task.await {
+                if !error.is_cancelled() {
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
