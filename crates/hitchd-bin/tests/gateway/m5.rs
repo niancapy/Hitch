@@ -1690,6 +1690,23 @@ async fn p0_4_bot_token_issuer_and_bot_id_checks_reject_spoofing_and_replay() {
     assert_eq!(replay_verify.code, 403, "{replay_verify:?}");
 }
 
+fn write_codex_probe_stub(dir: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        let program = dir.join("fake-codex.cmd");
+        std::fs::write(&program, "@echo off\r\necho logged in 1.0.0\r\n").unwrap();
+        program.display().to_string()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("fake-codex");
+        std::fs::write(&program, "#!/bin/sh\necho 'logged in 1.0.0'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program.display().to_string()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p0_4_real_cross_node_worker_spawn_enforces_bot_capability_token_end_to_end() {
     use hitchd_acp::config::NodeLocalConfig;
@@ -1699,6 +1716,7 @@ async fn p0_4_real_cross_node_worker_spawn_enforces_bot_capability_token_end_to_
     let home_a = HitchHomePaths::new(dir_a.path());
     let mut cfg_a = NodeLocalConfig::load_or_default(&home_a).unwrap();
     cfg_a.agents.codex.enabled = true;
+    cfg_a.agents.codex.binary_path = Some(write_codex_probe_stub(dir_a.path()));
     cfg_a.save_atomic(&home_a).unwrap();
     let a = Server::bind(dir_a, GatewayState::open(home_a).unwrap()).await;
 
@@ -1706,6 +1724,7 @@ async fn p0_4_real_cross_node_worker_spawn_enforces_bot_capability_token_end_to_
     let home_b = HitchHomePaths::new(dir_b.path());
     let mut cfg_b = NodeLocalConfig::load_or_default(&home_b).unwrap();
     cfg_b.agents.codex.enabled = true;
+    cfg_b.agents.codex.binary_path = Some(write_codex_probe_stub(dir_b.path()));
     cfg_b.save_atomic(&home_b).unwrap();
     let mut state_b = GatewayState::open(home_b).unwrap();
     state_b.spawner = Arc::new(Mock::default());
