@@ -236,7 +236,7 @@ export class HitchRpcClient implements RpcClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(method + " timeout"));
-      }, this.options.timeoutMs ?? (method === "hosts.ssh_connect_bootstrap" ? 300_000 : 30_000));
+      }, this.options.timeoutMs ?? (method === "hosts.ssh_connect_bootstrap" || method === "node.self_upgrade" ? 300_000 : 30_000));
       this.pending.set(id, {
         timer, reject,
         resolve(value) {
@@ -516,6 +516,18 @@ export class HitchRpcClient implements RpcClient {
 
   builtinPiProvidersPut(params: Params<"node.builtin_pi_providers_put">) {
     return this.call("node.builtin_pi_providers_put", params);
+  }
+
+  nodeSelfUpgrade(params: Params<"node.self_upgrade">) {
+    return this.call("node.self_upgrade", params);
+  }
+
+  observabilityTraceWaterfall(params: Params<"observability.trace_waterfall">) {
+    return this.call("observability.trace_waterfall", params);
+  }
+
+  observabilityMeshDashboard(params: Params<"observability.mesh_dashboard"> = {}) {
+    return this.call("observability.mesh_dashboard", params);
   }
 
   onQuotaUpdated(listener: (quota: NodeQuotaSummary) => void) {

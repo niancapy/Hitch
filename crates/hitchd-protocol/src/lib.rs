@@ -2,6 +2,7 @@
 mod arena;
 mod board;
 mod node;
+mod observability;
 mod orchestration;
 mod pty_and_surface;
 mod rpc;
@@ -12,6 +13,7 @@ mod workspace;
 pub use arena::*;
 pub use board::*;
 pub use node::*;
+pub use observability::*;
 pub use orchestration::*;
 pub use pty_and_surface::*;
 pub use rpc::*;
