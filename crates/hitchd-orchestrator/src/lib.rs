@@ -5,13 +5,15 @@
 mod arena;
 pub mod board;
 pub mod board_mcp;
+pub mod bot_host;
+pub mod bot_mind;
 mod context_firewall;
 mod handoff;
 mod profiles;
 mod quota;
+pub mod takeover;
 mod worker;
 pub mod worker_mcp;
-pub mod bot_mind;
 
 pub use arena::*;
 pub use context_firewall::*;
