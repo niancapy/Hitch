@@ -91,7 +91,6 @@ async fn drain_available_stderr(
     let fd = stderr.as_raw_fd();
     let mut chunk = [0u8; 8192];
     let mut drained = 0usize;
-    let mut waited_in_flight = false;
     while drained < MAX_SYNC_STDERR_DRAIN_BYTES {
         let immediate = tokio::select! {
             biased;
