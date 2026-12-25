@@ -421,3 +421,265 @@ export function IconLayoutSplitDown(props: IconProps) {
     </svg>
   );
 }
+
+export function IconChevronUp(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="m18 15-6-6-6 6" />
+    </svg>
+  );
+}
+
+export function IconArrowUp(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M12 19V5" />
+      <path d="m6.5 10.5 5.5-5.5 5.5 5.5" />
+    </svg>
+  );
+}
+
+export function IconArrowUpCircle(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 16V8.5" />
+      <path d="m8.75 11.75 3.25-3.25 3.25 3.25" />
+    </svg>
+  );
+}
+
+export function IconFolderGit(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M3.5 6.5A2 2 0 0 1 5.5 4.5h4l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-11Z" />
+      <circle cx="9.5" cy="12" r="1.4" />
+      <circle cx="14.5" cy="15" r="1.4" />
+      <path d="M10.8 12.7 13.2 14.3" />
+    </svg>
+  );
+}
+
+export function IconGitBranch(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="7" cy="6" r="2" />
+      <circle cx="7" cy="18" r="2" />
+      <circle cx="17" cy="9" r="2" />
+      <path d="M7 8v8" />
+      <path d="M17 11a5 5 0 0 1-5 5H9" />
+    </svg>
+  );
+}
+
+export function IconLayers(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="m12 4 8.5 4.5L12 13 3.5 8.5 12 4Z" />
+      <path d="m3.5 12.5 8.5 4.5 8.5-4.5" />
+      <path d="m3.5 16.5 8.5 4.5 8.5-4.5" />
+    </svg>
+  );
+}
+
+export function IconPlay(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M7.5 5.5 18 12l-10.5 6.5V5.5Z" />
+    </svg>
+  );
+}
+
+export function IconRocket(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M5 19c1.5-1.5 2-3.5 2-5.5 0-4.2 3.8-8.5 11.5-9.5-1 7.7-5.3 11.5-9.5 11.5-2 0-4 .5-5.5 2" />
+      <path d="M9.5 14.5 5 19" />
+      <circle cx="14.25" cy="9.75" r="1.4" />
+    </svg>
+  );
+}
+
+export function IconShieldAlert(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M12 3.5 5 6.5v5.2c0 4.2 2.9 7.8 7 8.8 4.1-1 7-4.6 7-8.8V6.5l-7-3Z" />
+      <path d="M12 8.5v4" />
+      <path d="M12 15.5h.01" />
+    </svg>
+  );
+}
+
+export function IconShieldCheck(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M12 3.5 5 6.5v5.2c0 4.2 2.9 7.8 7 8.8 4.1-1 7-4.6 7-8.8V6.5l-7-3Z" />
+      <path d="m9 12.2 2 2 4-4.2" />
+    </svg>
+  );
+}
+
+export function IconSave(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Z" />
+      <path d="M8 4v5h7V4" />
+      <path d="M8 20v-6h8v6" />
+    </svg>
+  );
+}
+
+export function IconUnlink(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="m14.5 9.5 2-2a3.2 3.2 0 1 0-4.5-4.5l-2 2" />
+      <path d="m9.5 14.5-2 2a3.2 3.2 0 1 0 4.5 4.5l2-2" />
+      <path d="M8 8 5.5 5.5" />
+      <path d="M16 16l2.5 2.5" />
+    </svg>
+  );
+}
+
+export function IconUserCheck(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="9.5" cy="8" r="3.5" />
+      <path d="M3.5 19.5a6 6 0 0 1 12 0" />
+      <path d="m15.5 12.5 1.8 1.8 3.7-3.8" />
+    </svg>
+  );
+}
+
+export function IconClock(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 7.5v4.8l3.2 1.9" />
+    </svg>
+  );
+}
+
+export function IconCoins(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <ellipse cx="9.5" cy="7.5" rx="5.5" ry="2.5" />
+      <path d="M4 7.5v5c0 1.4 2.5 2.5 5.5 2.5s5.5-1.1 5.5-2.5v-5" />
+      <path d="M15 11.5c2.8.2 5 1.2 5 2.5v3.5c0 1.4-2.5 2.5-5.5 2.5-2.5 0-4.6-.8-5.3-1.9" />
+    </svg>
+  );
+}
+
+export function IconCpu(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <rect x="7" y="7" width="10" height="10" rx="2" />
+      <rect x="10" y="10" width="4" height="4" rx="0.6" />
+      <path d="M9.5 3.5V7M14.5 3.5V7M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5" />
+    </svg>
+  );
+}
+
+export function IconLink(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M10.5 13.5a3.8 3.8 0 0 0 5.4 0l2.5-2.5a3.8 3.8 0 0 0-5.4-5.4l-1.3 1.3" />
+      <path d="M13.5 10.5a3.8 3.8 0 0 0-5.4 0l-2.5 2.5a3.8 3.8 0 0 0 5.4 5.4l1.3-1.3" />
+    </svg>
+  );
+}
+
+export function IconScanSearch(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8" />
+      <path d="M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8" />
+      <path d="M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16" />
+      <path d="M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16" />
+      <circle cx="11.5" cy="11.5" r="3.2" />
+      <path d="m14 14 2.2 2.2" />
+    </svg>
+  );
+}
+
+export function IconExternalLink(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M14 4.5h5.5V10" />
+      <path d="M19.5 4.5 11.5 12.5" />
+      <path d="M17.5 13.5v4.5a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V8A1.5 1.5 0 0 1 6 6.5h4.5" />
+    </svg>
+  );
+}
+
+export function IconPencil(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M15.5 5.5 18.5 8.5 8.5 18.5H5.5v-3L15.5 5.5Z" />
+      <path d="m13.5 7.5 3 3" />
+    </svg>
+  );
+}
+
+export function IconFileImage(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5L14 3.5Z" />
+      <path d="M14 3.5v5h5" />
+      <circle cx="9.5" cy="12" r="1.25" />
+      <path d="m6.5 18 3.5-3.5 2.5 2.5 2-2 2.5 3" />
+    </svg>
+  );
+}
+
+export function IconMessagePlus(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M5.5 18.5 3 21v-4.5A7.5 7.5 0 0 1 10.5 4h3A7.5 7.5 0 0 1 21 11.5v0A7.5 7.5 0 0 1 13.5 19h-8Z" />
+      <path d="M12 8.5v5" />
+      <path d="M9.5 11h5" />
+    </svg>
+  );
+}
+
+export function IconCircleDashed(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="12" cy="12" r="8" strokeDasharray="3.2 3.2" />
+    </svg>
+  );
+}
+
+export function IconCircle(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="12" cy="12" r="8" />
+    </svg>
+  );
+}
+
+export function IconCircleDot(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="12" cy="12" r="8" />
+      <circle cx="12" cy="12" r="2.5" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function IconEye(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" />
+      <circle cx="12" cy="12" r="2.5" />
+    </svg>
+  );
+}
+
+export function IconKeyboard(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <rect x="3" y="6" width="18" height="12" rx="2" />
+      <path d="M7 10h.01M10.5 10h.01M14 10h.01M17 10h.01M8 14h8" />
+    </svg>
+  );
+}

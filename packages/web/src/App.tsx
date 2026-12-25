@@ -9,7 +9,7 @@ import {
   IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconSun, IconTerminal, Inbox, type Message, type ReviewDraft,
   ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
-  type SidebarThreadItem, TraceWaterfallPanel, WelcomeEmptyState, WorkerProfilesPanel,
+  type SettingsSection, type SidebarThreadItem, TraceWaterfallPanel, WelcomeEmptyState, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
@@ -104,6 +104,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     nodes, online, local, hosts, prefs, terminals, setError } = gateway;
   const { dark, toggleTheme } = useTheme();
   const [page, setPage] = useState("studio");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("all");
   const [obsTab, setObsTab] = useState<"dashboard" | "trace">("dashboard");
   const [traceSeed, setTraceSeed] = useState<{ trace_id?: string; issue_id?: string }>({});
   const [boardProjectId, setBoardProjectId] = useState("");
@@ -962,45 +963,74 @@ export function App({ socketFactory, onBackgroundPermission }: {
       refresh={gateway.refreshHosts} onManage={manage}
       onTerminal={id => run(() => spawn(id, shell, { cwd: "", project_id: null, mount_id: null }))} />
       : <Button disabled={busy} onClick={() => run(gateway.refreshHosts)}>刷新主机列表</Button>)}
-    {page === "settings" && local && <div className="page">
+    {page === "settings" && local && <div className="page settings-page">
       <NodeSwitcherBar nodes={nodes} local={local.node_id} selected={settingsId} onChange={manage} busy={busy} />
-      {quota && <QuotaPanel quota={quota} busy={busy} onClear={adapter => run(() => gateway.readQuota(settingsId, adapter))} />}
-      <WorkerProfilesPanel nodes={nodes} profiles={gateway.profiles} busy={busy}
-        onSave={gateway.saveProfile} onDelete={gateway.deleteProfile} />
-      {settings && providers && prefs ? <Settings key={settings.node_id} snapshot={settings} localNodeId={local.node_id}
-        providers={providers}
-        prefs={prefs} onSavePrefs={prefs => run(async () => { gateway.setPrefs(await client.prefsUiSurfacePut({ prefs })); })}
-        busy={busy} onRefresh={() => manage(settingsId)}
-        onSelfUpgrade={gateway.selfUpgrade}
-        upgradeResult={gateway.upgradeResults[settings.node_id]}
-        upgradeError={gateway.upgradeErrors[settings.node_id]}
-        upgrading={gateway.upgradingNodeId === settings.node_id}
-        onPatch={params => run(async () => {
-          const updated = await client.nodeSettingsPatch(params);
-          gateway.updateSettings(updated);
-          gateway.setProviders(await client.builtinPiProvidersGet({ target_node_id: settingsId }));
-          if (params.patch.daily_api_cap_usd !== undefined) await gateway.readQuota(settingsId);
-        }, true)}
-        onProbe={() => run(async () => {
-          const agent_probes = await client.nodeAgentsProbe({ target_node_id: settingsId });
-          gateway.updateSettings({ ...settings, agent_probes });
-        })}
-        onClone={settingsId !== local.node_id && online.some(n => n.id === settingsId) ? async () => {
-          let source;
-          await run(async () => {
-            const config = await client.builtinPiProvidersGet({ target_node_id: local.node_id });
-            if (!config.providers.length) throw new Error("本机暂无 Provider 配置");
-            source = config;
-          });
-          return source;
-        } : undefined}
-        onSave={params => run(async () => {
-          setSavedProvider("");
-          const updated = await client.builtinPiProvidersPut(params);
-          gateway.updateSettings({ ...settings, builtin_pi_providers: updated.providers }, updated);
-          setSavedProvider(settings.display_name + " 的 Provider 配置已保存");
-        }, true)} /> : <Button disabled={busy} onClick={() => manage(settingsId)}>刷新设备设置</Button>}
-      {savedProvider && <p role="status">{savedProvider}</p>}
+      <div className="settings-shell">
+        <nav className="settings-nav" aria-label="设置分组">
+          {([
+            ["all", "全部设置"],
+            ["models", "模型与供应商"],
+            ["profiles", "Worker Profiles"],
+            ["quota", "配额与预算"],
+            ["upgrade", "节点自升级"],
+            ["appearance", "外观与快捷键"],
+          ] as const).map(([key, label]) => (
+            <Button
+              key={key}
+              className="settings-nav-item"
+              aria-pressed={settingsSection === key}
+              onClick={() => setSettingsSection(key)}
+            >
+              {label}
+            </Button>
+          ))}
+        </nav>
+        <div className="settings-content stack">
+          {(settingsSection === "all" || settingsSection === "quota") && quota && (
+            <QuotaPanel quota={quota} busy={busy} onClear={adapter => run(() => gateway.readQuota(settingsId, adapter))} />
+          )}
+          {(settingsSection === "all" || settingsSection === "profiles") && (
+            <WorkerProfilesPanel nodes={nodes} profiles={gateway.profiles} busy={busy}
+              onSave={gateway.saveProfile} onDelete={gateway.deleteProfile} />
+          )}
+          {settingsSection !== "profiles" && (settings && providers && prefs ? <Settings key={settings.node_id}
+            snapshot={settings} localNodeId={local.node_id} section={settingsSection}
+            dark={dark} onToggleTheme={toggleTheme}
+            providers={providers}
+            prefs={prefs} onSavePrefs={prefs => run(async () => { gateway.setPrefs(await client.prefsUiSurfacePut({ prefs })); })}
+            busy={busy} onRefresh={() => manage(settingsId)}
+            onSelfUpgrade={gateway.selfUpgrade}
+            upgradeResult={gateway.upgradeResults[settings.node_id]}
+            upgradeError={gateway.upgradeErrors[settings.node_id]}
+            upgrading={gateway.upgradingNodeId === settings.node_id}
+            onPatch={params => run(async () => {
+              const updated = await client.nodeSettingsPatch(params);
+              gateway.updateSettings(updated);
+              gateway.setProviders(await client.builtinPiProvidersGet({ target_node_id: settingsId }));
+              if (params.patch.daily_api_cap_usd !== undefined) await gateway.readQuota(settingsId);
+            }, true)}
+            onProbe={() => run(async () => {
+              const agent_probes = await client.nodeAgentsProbe({ target_node_id: settingsId });
+              gateway.updateSettings({ ...settings, agent_probes });
+            })}
+            onClone={settingsId !== local.node_id && online.some(n => n.id === settingsId) ? async () => {
+              let source;
+              await run(async () => {
+                const config = await client.builtinPiProvidersGet({ target_node_id: local.node_id });
+                if (!config.providers.length) throw new Error("本机暂无 Provider 配置");
+                source = config;
+              });
+              return source;
+            } : undefined}
+            onSave={params => run(async () => {
+              setSavedProvider("");
+              const updated = await client.builtinPiProvidersPut(params);
+              gateway.updateSettings({ ...settings, builtin_pi_providers: updated.providers }, updated);
+              setSavedProvider(settings.display_name + " 的 Provider 配置已保存");
+            }, true)} /> : <Button disabled={busy} onClick={() => manage(settingsId)}>刷新设备设置</Button>)}
+          {savedProvider && <p role="status">{savedProvider}</p>}
+        </div>
+      </div>
     </div>}
     <div className="studio" hidden={page !== "studio"}>
       {!!sessions.length && <SessionTabs tabs={sessions} selected={id} layout={layout}
