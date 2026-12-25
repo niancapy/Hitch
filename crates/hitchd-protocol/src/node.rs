@@ -258,3 +258,47 @@ pub struct SshBootstrapProgressEvent {
     pub stage: SshBootstrapStage,
     pub detail: String,
 }
+
+pub const DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSelfUpgradeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_version: Option<String>,
+    #[serde(
+        default,
+        with = "crate::safe_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "number")]
+    pub observation_window_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfUpgradeOutcomeKind {
+    Promoted,
+    RolledBack,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NodeSelfUpgradeResult {
+    pub node_id: NodeId,
+    pub outcome: SelfUpgradeOutcomeKind,
+    pub previous_version: String,
+    pub active_version: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub observed_ms: u64,
+    pub rollback_reason: Option<String>,
+}

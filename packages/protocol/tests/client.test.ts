@@ -648,3 +648,120 @@ it("correlates out-of-order replies, rejects mixed envelopes, timeouts and inter
   await expect(write).rejects.toThrow(/disconnect/);
   client.disconnect();
 });
+
+it("sends M6 self_upgrade, trace_waterfall and mesh_dashboard methods with typed results", async () => {
+  const { client, first } = setup();
+  const upgradeParams = {
+    target_node_id: "node-b",
+    source: "https://releases.example.com/hitchd-0.6.0",
+    expected_sha256: "a".repeat(64),
+    expected_version: "0.6.0",
+    observation_window_ms: 30_000,
+  } satisfies import("../src").NodeSelfUpgradeParams;
+  const localUpgradeParams = {
+    source: "/tmp/hitchd-next",
+  } satisfies import("../src").NodeSelfUpgradeParams;
+  const upgradeResult = {
+    node_id: "node-b",
+    outcome: "promoted",
+    previous_version: "0.5.0",
+    active_version: "0.6.0",
+    observed_ms: 30_000,
+    rollback_reason: null,
+  } satisfies import("../src").NodeSelfUpgradeResult;
+  const waterfallParams = {
+    issue_id: "iss-1",
+    include_remote_nodes: true,
+  } satisfies import("../src").TraceWaterfallParams;
+  const waterfallResult = {
+    trace_id: "tr-1",
+    issue_id: "iss-1",
+    started_at_ms: 1_000,
+    ended_at_ms: 2_500,
+    total_duration_ms: 1_500,
+    nodes_involved: ["node-a", "node-b"],
+    spans: [
+      {
+        span_id: "sp-1",
+        parent_span_id: null,
+        node_id: "node-a",
+        kind: "worker_run",
+        label: "codex worker",
+        adapter: { slot: "codex" },
+        status: "completed",
+        started_at_ms: 1_000,
+        ended_at_ms: 2_500,
+        duration_ms: 1_500,
+        detail: "ok",
+      },
+    ],
+  } satisfies import("../src").TraceWaterfall;
+  const dashboardResult = {
+    utc_date: "2026-12-25",
+    total_spent_usd: 4.25,
+    total_spent_micros: 4_250_000,
+    online_nodes: 2,
+    total_nodes: 2,
+    alert_slots: [
+      {
+        node_id: "node-b",
+        node_name: "Build Box",
+        adapter: { slot: "claude" },
+        kind: "cooldown",
+        reason: "429 rate limited",
+        remaining_cooldown_ms: 12_000,
+        spent_usd: 4.25,
+        cap_usd: 10.0,
+      },
+    ],
+    nodes: [
+      {
+        node_id: "node-b",
+        display_name: "Build Box",
+        online: true,
+        utc_date: "2026-12-25",
+        daily_cap_usd: 10.0,
+        today_spent_usd: 4.25,
+        spent_micros: 4_250_000,
+        cap_micros: 10_000_000,
+        budget_reached: false,
+        cost_entries: [],
+        cooldowns: [],
+        workload: {
+          active_threads: 1,
+          running_workers: 1,
+          open_issues: 3,
+        },
+      },
+    ],
+  } satisfies import("../src").MeshResourceDashboard;
+
+  const calls = [
+    client.nodeSelfUpgrade(localUpgradeParams),
+    client.nodeSelfUpgrade(upgradeParams),
+    client.observabilityTraceWaterfall(waterfallParams),
+    client.observabilityMeshDashboard(),
+    client.observabilityMeshDashboard({ utc_date: "2026-12-25" }),
+  ];
+
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["node.self_upgrade", localUpgradeParams],
+    ["node.self_upgrade", upgradeParams],
+    ["observability.trace_waterfall", waterfallParams],
+    ["observability.mesh_dashboard", {}],
+    ["observability.mesh_dashboard", { utc_date: "2026-12-25" }],
+  ]);
+
+  const results = [
+    { ...upgradeResult, node_id: "local", outcome: "rolled_back" as const, rollback_reason: "health failed" },
+    upgradeResult,
+    waterfallResult,
+    dashboardResult,
+    dashboardResult,
+  ];
+  for (const [i, { id }] of Array.from(first.sent.entries()).reverse()) {
+    first.receive({ id, result: results[i] });
+  }
+  await expect(Promise.all(calls)).resolves.toEqual(results);
+  client.disconnect();
+});

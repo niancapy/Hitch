@@ -152,7 +152,7 @@ methods! {
     NodeAgentsProbe: "node.agents_probe" (NodeTarget) -> Vec<NodeAgentProbeStatus>,
     NodeBuiltinPiProvidersGet: "node.builtin_pi_providers_get" (NodeTarget) -> BuiltinPiProvidersSnapshot,
     NodeBuiltinPiProvidersPut: "node.builtin_pi_providers_put" (BuiltinPiProvidersPutParams) -> BuiltinPiProvidersSnapshot,
-    NodeSelfUpgrade: "node.self_upgrade" (NodeSelfUpgradeParams) -> (),
+    NodeSelfUpgrade: "node.self_upgrade" (NodeSelfUpgradeParams) -> NodeSelfUpgradeResult,
     HostsList: "hosts.list" (EmptyParams) -> HostsListResult,
     HostsAdvertiseLinkCreate: "hosts.advertise_link_create" (AdvertiseLinkCreateParams) -> AccessLinkResult,
     HostsServerPairAdd: "hosts.server_pair_add" (ServerPairAddParams) -> RemoteDaemonServerEntry,
@@ -224,6 +224,8 @@ methods! {
     MeshSyncWorkspace: "mesh.sync_workspace" (SyncWorkspaceParams) -> SyncWorkspaceResult,
     MeshPushArtifact: "mesh.push_artifact" (PushArtifactParams) -> RunArtifact,
     MeshListArtifacts: "mesh.list_artifacts" (ListArtifactsParams) -> Vec<RunArtifact>,
+    ObservabilityTraceWaterfall: "observability.trace_waterfall" (TraceWaterfallParams) -> TraceWaterfall,
+    ObservabilityMeshDashboard: "observability.mesh_dashboard" (MeshDashboardParams) -> MeshResourceDashboard,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -254,12 +256,6 @@ pub struct BuiltinPiProvidersPutParams {
     pub providers: Vec<BuiltinPiProviderConfig>,
     // Write-only secrets, keyed by provider name. Never copy this field into a snapshot.
     pub api_keys: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct NodeSelfUpgradeParams {
-    pub target_node_id: NodeId,
-    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

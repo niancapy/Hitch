@@ -1,6 +1,7 @@
 import type {
-  BoardColumn, BoardIssueMoveResult, BotCapabilityToken, JsonRpcResponse, MountStrategy,
-  NodeSettingsSnapshot, RpcClient, RpcMethod, RpcMethods, TakeoverAutonomyMode,
+  BoardColumn, BoardIssueMoveResult, BotCapabilityToken, JsonRpcResponse,
+  MeshResourceDashboard, MountStrategy, NodeSelfUpgradeResult, NodeSettingsSnapshot,
+  RpcClient, RpcMethod, RpcMethods, TakeoverAutonomyMode, TraceWaterfall,
 } from "../src";
 
 const success = { jsonrpc: "2.0", id: 1, result: null } satisfies JsonRpcResponse;
@@ -52,3 +53,21 @@ client.call("thread.subscribe", { thread_id: "t", after_seq: "1" });
 client.call("hosts.ssh_scan_config", { target_node_id: "remote" });
 // @ts-expect-error Mount lease epoch must be a JSON number.
 client.call("mount.lease_verify", { mount_id: "m", run_id: "r", lease_epoch: "1" });
+
+const upgrade: Promise<NodeSelfUpgradeResult> = client.call("node.self_upgrade", {
+  source: "/tmp/hitchd-next",
+  observation_window_ms: 30_000,
+});
+const waterfall: Promise<TraceWaterfall> = client.call("observability.trace_waterfall", {
+  trace_id: "tr-1",
+  include_remote_nodes: true,
+});
+const dashboard: Promise<MeshResourceDashboard> = client.call("observability.mesh_dashboard", {});
+void upgrade;
+void waterfall;
+void dashboard;
+
+// @ts-expect-error observation_window_ms must be a JSON number.
+client.call("node.self_upgrade", { source: "/tmp/hitchd", observation_window_ms: "30000" });
+// @ts-expect-error include_remote_nodes must be a boolean.
+client.call("observability.trace_waterfall", { trace_id: "tr-1", include_remote_nodes: "yes" });
