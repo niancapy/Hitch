@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use hitchd_protocol::{MountId, NodeId, RunId};
 use hitchd_storage::Storage;
@@ -6,13 +7,21 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 
 use crate::{Result, WorkspaceError};
 
-#[derive(Debug, PartialEq, Eq)]
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountLease {
     pub mount_id: MountId,
     pub holder_run_id: RunId,
     pub holder_node_id: NodeId,
     pub lease_epoch: u64,
     pub expires_at_ms: i64,
+}
+
+impl MountLease {
+    pub fn is_active(&self, now_ms: i64) -> bool {
+        self.expires_at_ms > now_ms
+    }
 }
 
 fn lease_row(row: &Row<'_>) -> rusqlite::Result<MountLease> {
@@ -32,6 +41,10 @@ fn expiry(ttl_ms: i64, now_ms: i64) -> Result<i64> {
         .ok_or(WorkspaceError::InvalidExpiry)
 }
 
+fn epoch_sql(epoch: u64) -> Result<i64> {
+    i64::try_from(epoch).map_err(|_| WorkspaceError::StaleLease)
+}
+
 /// Keep the single-instance lock alive while accessing the migrated database.
 pub struct LeaseStore<'a> {
     db: Connection,
@@ -45,10 +58,42 @@ impl<'a> LeaseStore<'a> {
             data_dir.join("state.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
         Ok(Self {
             db,
             _storage: storage,
         })
+    }
+
+    /// Return the latest lease row for `mount` (including expired or released
+    /// tombstones that preserve the monotonic `lease_epoch` high-water mark),
+    /// or `None` if the mount has never been leased.
+    pub fn get_lease(&self, mount: &MountId) -> Result<Option<MountLease>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms
+                 FROM mount_exclusive_leases WHERE mount_id = ?1",
+                [&mount.0],
+                lease_row,
+            )
+            .optional()?)
+    }
+
+    /// List all leases strictly unexpired at `now_ms`, ordered by `mount_id`.
+    pub fn list_active_leases(&self, now_ms: i64) -> Result<Vec<MountLease>> {
+        let mut stmt = self.db.prepare(
+            "SELECT mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms
+             FROM mount_exclusive_leases
+             WHERE expires_at_ms > ?1
+             ORDER BY mount_id ASC",
+        )?;
+        let rows = stmt.query_map([now_ms], lease_row)?;
+        let mut leases = Vec::new();
+        for row in rows {
+            leases.push(row?);
+        }
+        Ok(leases)
     }
 
     /// Acquisition never doubles as renewal, even for a repeated run ID.
@@ -72,7 +117,7 @@ impl<'a> LeaseStore<'a> {
                 lease_row,
             )
             .optional()?;
-        let mut epoch = 1;
+        let mut epoch: u64 = 1;
         if let Some(lease) = previous {
             if lease.expires_at_ms > now_ms {
                 return Err(WorkspaceError::MountLocked {
@@ -82,8 +127,12 @@ impl<'a> LeaseStore<'a> {
                     expires_at_ms: lease.expires_at_ms,
                 });
             }
-            // SQLite INTEGER fits in i64. Binding a larger epoch fails before writing.
-            epoch = lease.lease_epoch + 1;
+            // SQLite INTEGER fits in i64. Reject overflow before writing.
+            epoch = lease
+                .lease_epoch
+                .checked_add(1)
+                .filter(|next| i64::try_from(*next).is_ok())
+                .ok_or(WorkspaceError::InvalidExpiry)?;
         }
         tx.execute(
             "INSERT INTO mount_exclusive_leases
@@ -92,7 +141,7 @@ impl<'a> LeaseStore<'a> {
              ON CONFLICT(mount_id) DO UPDATE SET holder_run_id=excluded.holder_run_id,
              holder_node_id=excluded.holder_node_id, lease_epoch=excluded.lease_epoch,
              expires_at_ms=excluded.expires_at_ms",
-            params![mount.0, run.0, node.0, epoch, end],
+            params![mount.0, run.0, node.0, epoch as i64, end],
         )?;
         tx.commit()?;
         Ok(MountLease {
@@ -113,12 +162,13 @@ impl<'a> LeaseStore<'a> {
         now_ms: i64,
     ) -> Result<MountLease> {
         let end = expiry(ttl_ms, now_ms)?;
+        let epoch_i64 = epoch_sql(epoch)?;
         self.db
             .query_row(
                 "UPDATE mount_exclusive_leases SET expires_at_ms=?4
              WHERE mount_id=?1 AND holder_run_id=?2 AND lease_epoch=?3 AND expires_at_ms>?5
              RETURNING mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms",
-                params![mount.0, run.0, epoch, end, now_ms],
+                params![mount.0, run.0, epoch_i64, end, now_ms],
                 lease_row,
             )
             .optional()?
@@ -127,10 +177,11 @@ impl<'a> LeaseStore<'a> {
 
     /// An expired tombstone preserves the high-water mark across restarts.
     pub fn release_lease(&self, mount: &MountId, run: &RunId, epoch: u64) -> Result<()> {
+        let epoch_i64 = epoch_sql(epoch)?;
         let changed = self.db.execute(
             "UPDATE mount_exclusive_leases SET expires_at_ms=?4
              WHERE mount_id=?1 AND holder_run_id=?2 AND lease_epoch=?3 AND expires_at_ms>?4",
-            params![mount.0, run.0, epoch, i64::MIN],
+            params![mount.0, run.0, epoch_i64, i64::MIN],
         )?;
         if changed == 0 {
             return Err(WorkspaceError::StaleLease);
@@ -145,11 +196,12 @@ impl<'a> LeaseStore<'a> {
         epoch: u64,
         now_ms: i64,
     ) -> Result<()> {
+        let epoch_i64 = epoch_sql(epoch)?;
         self.db
             .query_row(
                 "SELECT 1 FROM mount_exclusive_leases WHERE mount_id=?1 AND holder_run_id=?2
              AND lease_epoch=?3 AND expires_at_ms>?4",
-                params![mount.0, run.0, epoch, now_ms],
+                params![mount.0, run.0, epoch_i64, now_ms],
                 |_| Ok(()),
             )
             .optional()?
