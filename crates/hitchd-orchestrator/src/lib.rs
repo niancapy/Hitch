@@ -9,6 +9,7 @@ mod profiles;
 mod quota;
 mod worker;
 pub mod worker_mcp;
+pub mod bot_mind;
 
 pub use arena::*;
 pub use context_firewall::*;
