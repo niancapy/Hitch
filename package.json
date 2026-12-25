@@ -1,6 +1,7 @@
 {
   "name": "hitch",
   "version": "2.0.0-alpha.1",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.30.1",
