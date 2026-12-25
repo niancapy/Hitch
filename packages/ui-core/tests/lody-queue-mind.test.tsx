@@ -566,3 +566,292 @@ it("protects new Lody CSS button classes against .btn cascade and hides queue di
   expect(workbenchesCss).toMatch(/\.btn\.mind-rollback-confirm/);
   expect(workbenchesCss).toMatch(/\.btn\.mind-rollback-cancel/);
 });
+
+it("P0: Composer isolates queue edit state from parent draft so unmounting mid-edit never overwrites or loses unsent draft", async () => {
+  const onSend = vi.fn().mockResolvedValue(true);
+  const onSaveQueueEdit = vi.fn().mockResolvedValue(true);
+  let parentDraft = "Original unsent draft";
+  const onTextChange = vi.fn((next: string) => {
+    parentDraft = next;
+  });
+
+  const queuedItem = makeQueued({
+    queue_id: "q-p0",
+    position: 1,
+    text: "Queued item content",
+    frozen_config: { agent_slot: "claude", model: "sonnet-4", effort: "low", permission_mode: "read_only" },
+  });
+
+  function renderComposer() {
+    return render(
+      <Composer
+        nodes={nodes}
+        snapshot={snapshot}
+        adapter={{ slot: "codex" }}
+        busy={true}
+        text={parentDraft}
+        onTextChange={onTextChange}
+        onNodeChange={vi.fn()}
+        onSend={onSend}
+        queueItems={[queuedItem]}
+        onEnqueue={vi.fn().mockResolvedValue(true)}
+        onSaveQueueEdit={onSaveQueueEdit}
+      />,
+    );
+  }
+
+  const view = renderComposer();
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Original unsent draft");
+
+  // Entering queue edit mode and typing inside the edit buffer MUST NOT call parent onTextChange
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Queued item content");
+  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Mid-edit temporary change" } });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Mid-edit temporary change");
+  expect(onTextChange).not.toHaveBeenCalled();
+  expect(parentDraft).toBe("Original unsent draft");
+
+  // Unmount mid-edit (simulating switching threads where Composer key changes) and remount
+  view.unmount();
+  renderComposer();
+  expect(parentDraft).toBe("Original unsent draft");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Original unsent draft");
+});
+
+it("P1-1: Composer skips onSaveQueueEdit on no-op save and preserves or removes queued attachments accurately", async () => {
+  const onSaveQueueEdit = vi.fn().mockResolvedValue(true);
+  const initialItem = makeQueued({
+    queue_id: "q-att",
+    position: 1,
+    text: "Inspect spec and code",
+    frozen_config: { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
+    attachments: ["docs/spec.md", "src/main.rs"],
+  });
+
+  function Harness() {
+    const [text, setText] = useState("Untouched draft");
+    const [queue, setQueue] = useState<QueuedMessage[]>([initialItem]);
+    return (
+      <Composer
+        nodes={nodes}
+        snapshot={snapshot}
+        adapter={{ slot: "codex" }}
+        busy={true}
+        text={text}
+        onTextChange={setText}
+        onNodeChange={vi.fn()}
+        onSend={vi.fn().mockResolvedValue(true)}
+        queueItems={queue}
+        onEnqueue={vi.fn().mockResolvedValue(true)}
+        onSaveQueueEdit={async (queueId, nextText, frozenConfig, attachments) => {
+          const ok = await onSaveQueueEdit(queueId, nextText, frozenConfig, attachments);
+          if (ok) {
+            setQueue(prev =>
+              prev.map(item =>
+                item.queue_id === queueId
+                  ? { ...item, text: nextText, frozen_config: frozenConfig, attachments }
+                  : item,
+              ),
+            );
+          }
+          return ok;
+        }}
+      />
+    );
+  }
+
+  const { container } = render(<Harness />);
+
+  // 1. Open edit and click Save without any modifications -> MUST NOT call onSaveQueueEdit
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  expect(screen.getByText("docs/spec.md")).toBeTruthy();
+  expect(screen.getByText("src/main.rs")).toBeTruthy();
+  assertCleanSvgIconsAndNoEmoji(container);
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
+  });
+  expect(onSaveQueueEdit).not.toHaveBeenCalled();
+  expect(screen.queryByText(/正在编辑第/)).toBeNull();
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Untouched draft");
+
+  // 2. Edit text only -> MUST preserve both existing attachments
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Inspect spec and code thoroughly" } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
+  });
+  expect(onSaveQueueEdit).toHaveBeenCalledTimes(1);
+  expect(onSaveQueueEdit).toHaveBeenLastCalledWith(
+    "q-att",
+    "Inspect spec and code thoroughly",
+    { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
+    ["docs/spec.md", "src/main.rs"],
+  );
+
+  // 3. Remove one attachment without editing text -> counts as a change and passes remaining attachments
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  fireEvent.click(screen.getByRole("button", { name: "移除附件 docs/spec.md" }));
+  expect(screen.queryByText("docs/spec.md")).toBeNull();
+  expect(screen.getByText("src/main.rs")).toBeTruthy();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
+  });
+  expect(onSaveQueueEdit).toHaveBeenCalledTimes(2);
+  expect(onSaveQueueEdit).toHaveBeenLastCalledWith(
+    "q-att",
+    "Inspect spec and code thoroughly",
+    { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
+    ["src/main.rs"],
+  );
+});
+
+it("P1-3: BotStudioPanel guards cross-bot async history/rollback races and distinguishes post-rollback refresh failure from rollback failure", async () => {
+  const botA: BotRecord = {
+    bot_id: "bot-a",
+    name: "Alpha-Bot",
+    host_node_id: "local",
+    visible_nodes: ["local"],
+    default_profile: "prof-lead",
+    soul_sha256: "aaaa1111",
+    memory_sha256: "aaaa2222",
+    home_thread_id: null,
+    sleep_status: "awake",
+    last_active_at_ms: 100,
+    last_hlc_key: "1",
+    deleted: false,
+  };
+  const botB: BotRecord = {
+    ...botA,
+    bot_id: "bot-b",
+    name: "Beta-Bot",
+    soul_sha256: "bbbb1111",
+    memory_sha256: "bbbb2222",
+  };
+
+  const historyA: BotMindHistoryResult = {
+    bot_id: "bot-a",
+    session_frozen: true,
+    commits: [
+      { commit_oid: "aaaa111222333444", message: "Alpha commit", timestamp_ms: Date.now() - 60_000, changed_paths: ["SOUL.md"] },
+    ],
+  };
+  const historyB: BotMindHistoryResult = {
+    bot_id: "bot-b",
+    session_frozen: false,
+    commits: [
+      { commit_oid: "bbbb999888777666", message: "Beta commit", timestamp_ms: Date.now() - 120_000, changed_paths: ["MEMORY.md"] },
+    ],
+  };
+
+  let rejectStaleRefreshA!: (err: Error) => void;
+  let rejectStaleRollbackA!: (err: Error) => void;
+  let mindGetFailForB = false;
+  let historyCallsA = 0;
+
+  const onMindGet = vi.fn(async (botId: string): Promise<BotMindDocuments> => {
+    if (botId === "bot-b" && mindGetFailForB) {
+      throw new Error("network timeout on refresh");
+    }
+    return {
+      bot_id: botId,
+      soul_md: `# Soul of ${botId}`,
+      memory_md: `# Memory of ${botId}`,
+      soul_sha256: botId === "bot-a" ? "aaaa1111" : "bbbb1111",
+      memory_sha256: botId === "bot-a" ? "aaaa2222" : "bbbb2222",
+    };
+  });
+
+  const onMindHistory = vi.fn(async (botId: string): Promise<BotMindHistoryResult> => {
+    if (botId === "bot-a") {
+      historyCallsA += 1;
+      if (historyCallsA === 1) return historyA;
+      return new Promise<BotMindHistoryResult>((_resolve, reject) => {
+        rejectStaleRefreshA = reject;
+      });
+    }
+    return historyB;
+  });
+
+  const onMindRollback = vi.fn(async ({ bot_id, commit_oid }: { bot_id: string; commit_oid: string }): Promise<BotMindRollbackResult> => {
+    if (bot_id === "bot-a") {
+      return new Promise<BotMindRollbackResult>((_resolve, reject) => {
+        rejectStaleRollbackA = reject;
+      });
+    }
+    return {
+      bot_id,
+      rolled_back_to: commit_oid,
+      new_commit_oid: "fedcba9876543210",
+      session_frozen: false,
+    };
+  });
+
+  render(
+    <BotStudioPanel
+      bots={[botA, botB]}
+      nodes={nodes}
+      profiles={profiles}
+      projects={[]}
+      takeovers={[]}
+      busy={false}
+      onBotUpsert={vi.fn().mockResolvedValue(undefined)}
+      onBotDelete={vi.fn().mockResolvedValue(true)}
+      onBotWake={vi.fn().mockResolvedValue(true)}
+      onBotSleep={vi.fn().mockResolvedValue(true)}
+      onMindGet={onMindGet}
+      onMindPut={vi.fn().mockResolvedValue(undefined)}
+      onMindHistory={onMindHistory}
+      onMindRollback={onMindRollback}
+      onTakeoverBind={vi.fn().mockResolvedValue(true)}
+      onTakeoverUnbind={vi.fn().mockResolvedValue(true)}
+    />,
+  );
+  await act(async () => { await Promise.resolve(); });
+
+  // Alpha-Bot is selected and shows frozen badge + Alpha commit
+  expect(screen.getByText("Alpha commit")).toBeTruthy();
+  expect(screen.getByText(/当前常驻会话已冻结记忆快照/)).toBeTruthy();
+
+  // Start async refresh AND rollback on Alpha-Bot, then switch to Beta-Bot before either settles
+  fireEvent.click(screen.getByRole("button", { name: "刷新历史" }));
+  fireEvent.click(screen.getByRole("button", { name: "回滚至 aaaa111" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认回滚至 aaaa111" }));
+
+  // Switch to Beta-Bot
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /Beta-Bot/ }));
+    await Promise.resolve();
+  });
+
+  // Beta-Bot should immediately have clean state (not frozen, no pending confirm/loading, Beta commit shown)
+  expect(screen.getByText("Beta commit")).toBeTruthy();
+  expect(screen.queryByText(/当前常驻会话已冻结记忆快照/)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  const betaRollbackBtn = screen.getByRole("button", { name: "回滚至 bbbb999" }) as HTMLButtonElement;
+  expect(betaRollbackBtn.disabled).toBe(false);
+
+  // Now reject Alpha-Bot's stale refresh and rollback promises -> MUST NOT pollute Beta-Bot!
+  await act(async () => {
+    rejectStaleRefreshA(new Error("stale alpha history error"));
+    rejectStaleRollbackA(new Error("stale alpha rollback error"));
+    await Promise.resolve();
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("Beta commit")).toBeTruthy();
+  expect(screen.queryByText(/当前常驻会话已冻结记忆快照/)).toBeNull();
+
+  // On Beta-Bot: rollback RPC succeeds, but subsequent mind_get refresh fails ->
+  // MUST NOT misreport as "回滚失败", must report rollback succeeded + refresh failed!
+  mindGetFailForB = true;
+  fireEvent.click(screen.getByRole("button", { name: "回滚至 bbbb999" }));
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "确认回滚至 bbbb999" }));
+    await Promise.resolve();
+  });
+
+  const alertText = screen.getByRole("alert").textContent ?? "";
+  expect(alertText).not.toContain("回滚失败");
+  expect(alertText).toContain("已回滚至 bbbb999");
+  expect(alertText).toContain("刷新视图失败");
+});

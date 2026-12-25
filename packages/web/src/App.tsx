@@ -136,6 +136,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [sent, setSent] = useState("");
   const review = reviews[id] ?? { annotations: [], summary: "" };
   const thread = threads.find(t => t.thread_id === id);
+  useEffect(() => {
+    gateway.setActiveQueueThread(thread?.thread_id ?? "");
+  }, [thread?.thread_id]);
   const handoff = handoffs[id];
   const quota = gateway.quotaByNode.get(settingsId);
   const terminal = terminals.find(t => terminalKey(t) === id);
@@ -829,13 +832,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
             frozen_config,
             attachments: [],
           }) : undefined}
-        onSaveQueueEdit={thread ? (queue_id, editedText, frozen_config) =>
+        onSaveQueueEdit={thread ? (queue_id, editedText, frozen_config, attachments) =>
           gateway.editThreadQueueItem({
             thread_id: thread.thread_id,
             queue_id,
             text: editedText,
             frozen_config,
-            attachments: [],
+            attachments,
           }) : undefined}
         onRemoveQueueItem={thread ? queue_id =>
           gateway.removeThreadQueueItem({ thread_id: thread.thread_id, queue_id }) : undefined}

@@ -116,6 +116,11 @@ export function MessageQueueTray({
                   <span className="queue-row-text" title={item.text}>
                     {item.text}
                   </span>
+                  {item.attachments.length > 0 && (
+                    <span className="badge tabular queue-attachment-count" title={item.attachments.join(", ")}>
+                      {`附件 ${item.attachments.length}`}
+                    </span>
+                  )}
                   {isEditing && <span className="badge badge-accent">编辑中</span>}
                   {diffs.length > 0 && (
                     <div className="queue-diff-tags" aria-label="冻结配置差异">

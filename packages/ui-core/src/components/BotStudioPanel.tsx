@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AutonomyMode, BotMindDocuments, BotMindHistoryResult, BotMindRollbackParams, BotMindRollbackResult,
   BotMindUpdateParams, BotRecord, BotUpsertParams, ProjectSummary, ProjectTakeover, TakeoverBindParams,
@@ -201,6 +201,12 @@ export function BotStudioPanel({
 
   const selectedBot = activeBots.find(b => b.bot_id === selectedBotId) ?? activeBots[0];
   const activeBotId = selectedBot?.bot_id ?? "";
+  const selectedBotIdRef = useRef(activeBotId);
+  selectedBotIdRef.current = activeBotId;
+  const mindLoadSeqRef = useRef(0);
+  const historyReqSeqRef = useRef(0);
+  const rollbackReqSeqRef = useRef(0);
+
   const effectiveBindProjectId = projects.some(p => p.project_id === bindProjectId)
     ? bindProjectId : (projects[0]?.project_id ?? "");
 
@@ -213,39 +219,54 @@ export function BotStudioPanel({
   }, [takeovers]);
 
   useEffect(() => {
-    if (!activeBotId) return;
-    let current = true;
+    const mindSeq = ++mindLoadSeqRef.current;
+    const historySeq = ++historyReqSeqRef.current;
+    rollbackReqSeqRef.current++;
+
     setMindStatus("");
     setMindError("");
     setHistoryError("");
     setConfirmRollbackOid("");
+    setRollingBackOid("");
+    setMindLoading(false);
+    setHistoryLoading(false);
+
+    if (!activeBotId) return;
+
+    const targetBotId = activeBotId;
     setMindLoading(true);
-    void onMindGet(activeBotId).then(docs => {
-      if (!current || !docs) return;
-      setMindByBot(prev => ({ ...prev, [activeBotId]: docs }));
+    void onMindGet(targetBotId).then(docs => {
+      if (selectedBotIdRef.current !== targetBotId || mindLoadSeqRef.current !== mindSeq || !docs) return;
+      setMindByBot(prev => ({ ...prev, [targetBotId]: docs }));
       setMindDrafts(prev => {
-        if (prev[activeBotId]?.dirty) return prev;
-        return { ...prev, [activeBotId]: { soul_md: docs.soul_md, memory_md: docs.memory_md, dirty: false } };
+        if (prev[targetBotId]?.dirty) return prev;
+        return { ...prev, [targetBotId]: { soul_md: docs.soul_md, memory_md: docs.memory_md, dirty: false } };
       });
     }).catch(error => {
-      if (current) setMindError((error as Error).message);
+      if (selectedBotIdRef.current === targetBotId && mindLoadSeqRef.current === mindSeq) {
+        setMindError((error as Error).message);
+      }
     }).finally(() => {
-      if (current) setMindLoading(false);
+      if (selectedBotIdRef.current === targetBotId && mindLoadSeqRef.current === mindSeq) {
+        setMindLoading(false);
+      }
     });
 
     if (onMindHistory) {
       setHistoryLoading(true);
-      void onMindHistory(activeBotId).then(history => {
-        if (!current || !history) return;
-        setHistoryByBot(prev => ({ ...prev, [activeBotId]: history }));
+      void onMindHistory(targetBotId).then(history => {
+        if (selectedBotIdRef.current !== targetBotId || historyReqSeqRef.current !== historySeq || !history) return;
+        setHistoryByBot(prev => ({ ...prev, [targetBotId]: history }));
       }).catch(error => {
-        if (current) setHistoryError("版本历史读取失败 · " + (error as Error).message);
+        if (selectedBotIdRef.current === targetBotId && historyReqSeqRef.current === historySeq) {
+          setHistoryError("版本历史读取失败 · " + (error as Error).message);
+        }
       }).finally(() => {
-        if (current) setHistoryLoading(false);
+        if (selectedBotIdRef.current === targetBotId && historyReqSeqRef.current === historySeq) {
+          setHistoryLoading(false);
+        }
       });
     }
-
-    return () => { current = false; };
   }, [activeBotId]);
 
   function nodeName(id: string) { return nodes.find(n => n.id === id)?.name ?? id; }
@@ -268,84 +289,134 @@ export function BotStudioPanel({
 
   async function refreshMindHistory(botId: string) {
     if (!onMindHistory) return;
+    const historySeq = ++historyReqSeqRef.current;
     setHistoryError("");
     setHistoryLoading(true);
     try {
       const history = await onMindHistory(botId);
+      if (selectedBotIdRef.current !== botId || historyReqSeqRef.current !== historySeq) return;
       if (history) {
         setHistoryByBot(prev => ({ ...prev, [botId]: history }));
       }
     } catch (error) {
+      if (selectedBotIdRef.current !== botId || historyReqSeqRef.current !== historySeq) return;
       setHistoryError("版本历史读取失败 · " + (error as Error).message);
     } finally {
-      setHistoryLoading(false);
+      if (selectedBotIdRef.current === botId && historyReqSeqRef.current === historySeq) {
+        setHistoryLoading(false);
+      }
     }
   }
 
   async function saveMind() {
     if (!selectedBot || busy) return;
+    const targetBotId = selectedBot.bot_id;
     setMindStatus("");
     setMindError("");
     try {
       const updated = await onMindPut({
-        bot_id: selectedBot.bot_id,
+        bot_id: targetBotId,
         soul_md: currentDraft.soul_md,
         memory_md: currentDraft.memory_md,
       });
+      if (selectedBotIdRef.current !== targetBotId) return;
       if (!updated) {
         setMindError("保存 SOUL.md / MEMORY.md 失败，当前编辑内容已保留。");
         return;
       }
-      setMindByBot(prev => ({ ...prev, [selectedBot.bot_id]: updated }));
+      setMindByBot(prev => ({ ...prev, [targetBotId]: updated }));
       setMindDrafts(prev => ({
         ...prev,
-        [selectedBot.bot_id]: { soul_md: updated.soul_md, memory_md: updated.memory_md, dirty: false },
+        [targetBotId]: { soul_md: updated.soul_md, memory_md: updated.memory_md, dirty: false },
       }));
       setMindStatus("已保存 SOUL.md 与 MEMORY.md");
-      if (onMindHistory) void refreshMindHistory(selectedBot.bot_id);
+      if (onMindHistory) void refreshMindHistory(targetBotId);
     } catch (error) {
+      if (selectedBotIdRef.current !== targetBotId) return;
       setMindError("保存失败，编辑内容已保留 · " + (error as Error).message);
     }
   }
 
   async function handleMindRollback(commitOid: string) {
     if (!selectedBot || !onMindRollback || busy || rollingBackOid) return;
+    const targetBotId = selectedBot.bot_id;
+    const rollbackSeq = ++rollbackReqSeqRef.current;
     setHistoryError("");
     setMindStatus("");
     setRollingBackOid(commitOid);
     try {
-      const result = await onMindRollback({ bot_id: selectedBot.bot_id, commit_oid: commitOid });
+      let result: BotMindRollbackResult | undefined;
+      try {
+        result = await onMindRollback({ bot_id: targetBotId, commit_oid: commitOid });
+      } catch (error) {
+        if (selectedBotIdRef.current !== targetBotId || rollbackReqSeqRef.current !== rollbackSeq) return;
+        setHistoryError("回滚失败 · " + (error as Error).message);
+        return;
+      }
+
+      if (selectedBotIdRef.current !== targetBotId || rollbackReqSeqRef.current !== rollbackSeq) return;
       if (!result) {
         setHistoryError("回滚失败，未收到服务端确认。");
         return;
       }
       setConfirmRollbackOid("");
-      const [docs, history] = await Promise.all([
-        onMindGet(selectedBot.bot_id),
-        onMindHistory ? onMindHistory(selectedBot.bot_id) : Promise.resolve(undefined),
+
+      const shortOid = result.rolled_back_to.slice(0, 7);
+      const newShortOid = result.new_commit_oid.slice(0, 7);
+      const mindSeq = ++mindLoadSeqRef.current;
+      const historySeq = ++historyReqSeqRef.current;
+
+      const [docsRes, historyRes] = await Promise.allSettled([
+        onMindGet(targetBotId),
+        onMindHistory ? onMindHistory(targetBotId) : Promise.resolve(undefined),
       ]);
-      if (docs) {
-        setMindByBot(prev => ({ ...prev, [selectedBot.bot_id]: docs }));
-        setMindDrafts(prev => ({
-          ...prev,
-          [selectedBot.bot_id]: { soul_md: docs.soul_md, memory_md: docs.memory_md, dirty: false },
-        }));
+
+      if (selectedBotIdRef.current !== targetBotId || rollbackReqSeqRef.current !== rollbackSeq) return;
+
+      const refreshErrors: string[] = [];
+      if (docsRes.status === "fulfilled") {
+        if (docsRes.value && mindLoadSeqRef.current === mindSeq) {
+          setMindByBot(prev => ({ ...prev, [targetBotId]: docsRes.value! }));
+          setMindDrafts(prev => ({
+            ...prev,
+            [targetBotId]: { soul_md: docsRes.value!.soul_md, memory_md: docsRes.value!.memory_md, dirty: false },
+          }));
+        }
+      } else {
+        refreshErrors.push((docsRes.reason as Error)?.message ?? String(docsRes.reason));
       }
-      if (history) {
-        setHistoryByBot(prev => ({ ...prev, [selectedBot.bot_id]: history }));
+
+      if (historyRes.status === "fulfilled") {
+        if (historyRes.value && historyReqSeqRef.current === historySeq) {
+          setHistoryByBot(prev => ({ ...prev, [targetBotId]: historyRes.value! }));
+        } else {
+          setHistoryByBot(prev => {
+            const existing = prev[targetBotId];
+            return existing
+              ? { ...prev, [targetBotId]: { ...existing, session_frozen: result!.session_frozen } }
+              : prev;
+          });
+        }
       } else {
         setHistoryByBot(prev => {
-          const existing = prev[selectedBot.bot_id];
+          const existing = prev[targetBotId];
           return existing
-            ? { ...prev, [selectedBot.bot_id]: { ...existing, session_frozen: result.session_frozen } }
+            ? { ...prev, [targetBotId]: { ...existing, session_frozen: result!.session_frozen } }
             : prev;
         });
+        refreshErrors.push((historyRes.reason as Error)?.message ?? String(historyRes.reason));
       }
-      setMindStatus(`已回滚至 ${result.rolled_back_to.slice(0, 7)}（新提交 ${result.new_commit_oid.slice(0, 7)}）`);
-    } catch (error) {
-      setHistoryError("回滚失败 · " + (error as Error).message);
+
+      if (refreshErrors.length > 0) {
+        setMindStatus(`已回滚至 ${shortOid}（新提交 ${newShortOid}），但刷新视图失败，请手动刷新`);
+        setHistoryError(`已回滚至 ${shortOid}，但刷新视图失败，请手动刷新 · ${refreshErrors.join("；")}`);
+      } else {
+        setMindStatus(`已回滚至 ${shortOid}（新提交 ${newShortOid}）`);
+      }
     } finally {
-      setRollingBackOid("");
+      if (selectedBotIdRef.current === targetBotId && rollbackReqSeqRef.current === rollbackSeq) {
+        setRollingBackOid("");
+      }
     }
   }
 

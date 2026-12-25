@@ -1615,8 +1615,8 @@ pre {
 
 .composer-edit-banner {
   display: flex;
-  align-items: center;
-  gap: 7px;
+  flex-direction: column;
+  gap: 6px;
   padding: 6px 10px;
   margin-bottom: 6px;
   border-radius: var(--radius-sm);
@@ -1628,9 +1628,59 @@ pre {
   min-width: 0;
 }
 
+.composer-edit-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
 .composer-edit-banner-text {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.composer-edit-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.composer-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 4px 1px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-subtle));
+  color: var(--text-primary);
+  font: 11px/1.4 var(--mono);
+}
+
+.composer-attachment-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn.composer-attachment-remove {
+  min-height: 18px;
+  width: 18px;
+  padding: 0;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.btn.composer-attachment-remove:hover:not(:disabled) {
+  color: var(--status-danger);
+  background: var(--status-danger-soft);
 }
 
 /* Lody Collapsible Message Queue Tray */
