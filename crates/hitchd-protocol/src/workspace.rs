@@ -1,4 +1,4 @@
-use crate::{MountId, NodeId, ProjectId, ThreadId, TurnId};
+use crate::{MountId, NodeId, ProjectId, RunId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -18,6 +18,18 @@ pub enum WorkspaceStrategyKind {
     ReadOnly,
 }
 
+pub type MountStrategy = WorkspaceStrategyKind;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MountStrategyConfig {
+    #[serde(default)]
+    pub worktree_include: Vec<String>,
+    #[serde(default)]
+    pub setup_commands: Vec<String>,
+    #[serde(default)]
+    pub verify_commands: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProjectMount {
     pub mount_id: MountId,
@@ -26,8 +38,140 @@ pub struct ProjectMount {
     pub role: MountRole,
     pub local_path: String,
     pub strategy_kind: WorkspaceStrategyKind,
+    #[serde(default)]
+    pub worktree_include: Vec<String>,
+    #[serde(default)]
     pub setup_commands: Vec<String>,
+    #[serde(default)]
     pub verify_commands: Vec<String>,
+    #[serde(default)]
+    pub last_hlc_key: String,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+impl ProjectMount {
+    pub fn strategy_config(&self) -> MountStrategyConfig {
+        MountStrategyConfig {
+            worktree_include: self.worktree_include.clone(),
+            setup_commands: self.setup_commands.clone(),
+            verify_commands: self.verify_commands.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct MountUpsertParams {
+    pub mount_id: MountId,
+    pub project_id: ProjectId,
+    pub node_id: NodeId,
+    pub role: MountRole,
+    pub local_path: String,
+    pub strategy_kind: WorkspaceStrategyKind,
+    #[serde(default)]
+    pub worktree_include: Vec<String>,
+    #[serde(default)]
+    pub setup_commands: Vec<String>,
+    #[serde(default)]
+    pub verify_commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct MountDeleteParams {
+    pub mount_id: MountId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MountDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct MountListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MountLease {
+    pub mount_id: MountId,
+    pub holder_run_id: RunId,
+    pub holder_node_id: NodeId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub lease_epoch: u64,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct MountLeaseAcquireParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub mount_id: MountId,
+    pub run_id: RunId,
+    pub holder_node_id: NodeId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub ttl_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct MountLeaseRenewParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub mount_id: MountId,
+    pub run_id: RunId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub lease_epoch: u64,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub ttl_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct MountLeaseReleaseParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub mount_id: MountId,
+    pub run_id: RunId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub lease_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct MountLeaseVerifyParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub mount_id: MountId,
+    pub run_id: RunId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub lease_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MountLeaseVerifyResult {
+    pub valid: bool,
+    #[serde(default, with = "crate::safe_int")]
+    #[ts(type = "number | null")]
+    pub current_epoch: Option<u64>,
+    pub holder_run_id: Option<RunId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

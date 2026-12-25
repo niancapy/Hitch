@@ -1,0 +1,178 @@
+use crate::{Result, Storage, threads::label};
+use hitchd_protocol::{
+    BotId, BotRecord, NodeId, ProfileId, ProjectId, ProjectTakeover, TakeoverId, ThreadId,
+};
+use rusqlite::{Row, params};
+use serde_json::Value;
+
+const BOTS: &str = "SELECT bot_id, name, host_node_id, visible_nodes, default_profile,
+    soul_sha256, memory_sha256, home_thread_id, sleep_status, last_active_at_ms,
+    last_hlc_key, deleted
+    FROM bots WHERE deleted = 0";
+
+const TAKEOVERS: &str = "SELECT takeover_id, project_id, bot_id, role, autonomy_mode,
+    allowed_profiles, active, last_hlc_key
+    FROM project_takeovers";
+
+fn bot_row(row: &Row<'_>) -> Result<BotRecord> {
+    Ok(BotRecord {
+        bot_id: BotId(row.get(0)?),
+        name: row.get(1)?,
+        host_node_id: NodeId(row.get(2)?),
+        visible_nodes: serde_json::from_str(&row.get::<_, String>(3)?)?,
+        default_profile: ProfileId(row.get(4)?),
+        soul_sha256: row.get(5)?,
+        memory_sha256: row.get(6)?,
+        home_thread_id: row.get::<_, Option<String>>(7)?.map(ThreadId),
+        sleep_status: serde_json::from_value(Value::String(row.get(8)?))?,
+        last_active_at_ms: row.get(9)?,
+        last_hlc_key: row.get(10)?,
+        deleted: row.get::<_, i64>(11)? != 0,
+    })
+}
+
+fn takeover_row(row: &Row<'_>) -> Result<ProjectTakeover> {
+    Ok(ProjectTakeover {
+        takeover_id: TakeoverId(row.get(0)?),
+        project_id: ProjectId(row.get(1)?),
+        bot_id: BotId(row.get(2)?),
+        role: row.get(3)?,
+        autonomy_mode: serde_json::from_value(Value::String(row.get(4)?))?,
+        allowed_profiles: serde_json::from_str(&row.get::<_, String>(5)?)?,
+        active: row.get::<_, i64>(6)? != 0,
+        last_hlc_key: row.get(7)?,
+    })
+}
+
+impl Storage {
+    pub fn upsert_bot(&self, bot: &BotRecord) -> Result<()> {
+        self.db()?.execute(
+            "INSERT INTO bots
+             (bot_id, name, host_node_id, visible_nodes, default_profile, soul_sha256,
+              memory_sha256, home_thread_id, sleep_status, last_active_at_ms, last_hlc_key, deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
+             ON CONFLICT (bot_id) DO UPDATE SET
+                name = excluded.name,
+                host_node_id = excluded.host_node_id,
+                visible_nodes = excluded.visible_nodes,
+                default_profile = excluded.default_profile,
+                soul_sha256 = excluded.soul_sha256,
+                memory_sha256 = excluded.memory_sha256,
+                home_thread_id = excluded.home_thread_id,
+                sleep_status = excluded.sleep_status,
+                last_active_at_ms = excluded.last_active_at_ms,
+                last_hlc_key = excluded.last_hlc_key,
+                deleted = 0",
+            params![
+                bot.bot_id.0,
+                self.redactor.redact_str(&bot.name),
+                bot.host_node_id.0,
+                serde_json::to_string(&bot.visible_nodes)?,
+                bot.default_profile.0,
+                bot.soul_sha256,
+                bot.memory_sha256,
+                bot.home_thread_id.as_ref().map(|id| &id.0),
+                label(bot.sleep_status)?,
+                bot.last_active_at_ms,
+                bot.last_hlc_key,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_bot(&self, id: &BotId) -> Result<Option<BotRecord>> {
+        self.db()?
+            .prepare(&format!("{BOTS} AND bot_id = ?1"))?
+            .query_and_then([&id.0], bot_row)?
+            .next()
+            .transpose()
+    }
+
+    pub fn list_bots(&self) -> Result<Vec<BotRecord>> {
+        self.db()?
+            .prepare(&format!("{BOTS} ORDER BY name ASC, bot_id ASC"))?
+            .query_and_then([], bot_row)?
+            .collect()
+    }
+
+    pub fn delete_bot(&self, id: &BotId) -> Result<bool> {
+        Ok(self.db()?.execute(
+            "UPDATE bots SET deleted = 1 WHERE bot_id = ?1 AND deleted = 0",
+            [&id.0],
+        )? != 0)
+    }
+
+    pub fn upsert_project_takeover(&self, takeover: &ProjectTakeover) -> Result<()> {
+        self.db()?.execute(
+            "INSERT INTO project_takeovers
+             (takeover_id, project_id, bot_id, role, autonomy_mode, allowed_profiles,
+              active, last_hlc_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (takeover_id) DO UPDATE SET
+                project_id = excluded.project_id,
+                bot_id = excluded.bot_id,
+                role = excluded.role,
+                autonomy_mode = excluded.autonomy_mode,
+                allowed_profiles = excluded.allowed_profiles,
+                active = excluded.active,
+                last_hlc_key = excluded.last_hlc_key",
+            params![
+                takeover.takeover_id.0,
+                takeover.project_id.0,
+                takeover.bot_id.0,
+                self.redactor.redact_str(&takeover.role),
+                label(takeover.autonomy_mode)?,
+                serde_json::to_string(&takeover.allowed_profiles)?,
+                i64::from(takeover.active),
+                takeover.last_hlc_key,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_project_takeover(&self, id: &TakeoverId) -> Result<Option<ProjectTakeover>> {
+        self.db()?
+            .prepare(&format!("{TAKEOVERS} WHERE takeover_id = ?1"))?
+            .query_and_then([&id.0], takeover_row)?
+            .next()
+            .transpose()
+    }
+
+    pub fn list_project_takeovers(
+        &self,
+        project_id: Option<&ProjectId>,
+        bot_id: Option<&BotId>,
+    ) -> Result<Vec<ProjectTakeover>> {
+        let mut values: Vec<&str> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        if let Some(pid) = project_id {
+            values.push(&pid.0);
+            clauses.push(format!("project_id = ?{}", values.len()));
+        }
+        if let Some(bid) = bot_id {
+            values.push(&bid.0);
+            clauses.push(format!("bot_id = ?{}", values.len()));
+        }
+        let where_clause = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        self.db()?
+            .prepare(&format!("{TAKEOVERS}{where_clause} ORDER BY takeover_id ASC"))?
+            .query_and_then(rusqlite::params_from_iter(values.iter()), takeover_row)?
+            .collect()
+    }
+
+    pub fn deactivate_project_takeover(
+        &self,
+        takeover_id: &str,
+        last_hlc_key: &str,
+    ) -> Result<bool> {
+        Ok(self.db()?.execute(
+            "UPDATE project_takeovers SET active = 0, last_hlc_key = ?2
+             WHERE takeover_id = ?1 AND active = 1",
+            params![takeover_id, last_hlc_key],
+        )? != 0)
+    }
+}

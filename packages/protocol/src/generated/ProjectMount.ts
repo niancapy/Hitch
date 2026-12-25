@@ -5,4 +5,4 @@ import type { NodeId } from "./NodeId";
 import type { ProjectId } from "./ProjectId";
 import type { WorkspaceStrategyKind } from "./WorkspaceStrategyKind";
 
-export type ProjectMount = { mount_id: MountId, project_id: ProjectId, node_id: NodeId, role: MountRole, local_path: string, strategy_kind: WorkspaceStrategyKind, setup_commands: Array<string>, verify_commands: Array<string>, };
+export type ProjectMount = { mount_id: MountId, project_id: ProjectId, node_id: NodeId, role: MountRole, local_path: string, strategy_kind: WorkspaceStrategyKind, worktree_include: Array<string>, setup_commands: Array<string>, verify_commands: Array<string>, last_hlc_key: string, deleted: boolean, };

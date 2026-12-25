@@ -55,7 +55,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 4),
+        ("user_version", 5),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -81,10 +81,10 @@ fn migration_and_thread_roundtrip() {
         23
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=5").unwrap();
+    conn.execute_batch("PRAGMA user_version=6").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(5))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(6))));
 }
 
 #[test]
@@ -115,12 +115,23 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            4
+            5
         );
         for sql in &old_tables {
             if sql.contains("CREATE TABLE daily_api_cost_ledger") {
                 let column: String = db.query_row("SELECT type FROM pragma_table_info('daily_api_cost_ledger') WHERE name='cost_micros'", [], |r| r.get(0)).unwrap();
                 assert_eq!(column, "INTEGER");
+                continue;
+            }
+            if sql.contains("CREATE TABLE bots") {
+                let added: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM pragma_table_info('bots') WHERE name IN ('sleep_status','last_active_at_ms')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(added, 2);
                 continue;
             }
             assert!(

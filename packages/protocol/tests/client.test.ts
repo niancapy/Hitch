@@ -94,6 +94,134 @@ it("routes quota and arena updates independently and releases listeners", () => 
   expect(arena.mock.calls).toEqual([[{ arena_id: "a" }]]);
 });
 
+it("sends all M5 project, mount, lease, board, bot and takeover methods", async () => {
+  const { client, first } = setup();
+  const project = {
+    project_id: "p", name: "Hitch", conventions_path: "AGENTS.md", max_auto_cycles: 3,
+    verify_commands: ["cargo test"], last_hlc_key: "1", deleted: false,
+  } satisfies import("../src").Project;
+  const mount = {
+    mount_id: "m", project_id: "p", node_id: "n", role: "primary-dev", local_path: "/repo",
+    strategy_kind: "git_worktree", worktree_include: [".env"], setup_commands: [], verify_commands: [],
+    last_hlc_key: "2", deleted: false,
+  } satisfies import("../src").ProjectMount;
+  const lease = {
+    mount_id: "m", holder_run_id: "r", holder_node_id: "n", lease_epoch: 1, expires_at_ms: 9999,
+  } satisfies import("../src").MountLease;
+  const issue = {
+    issue_id: "i", project_id: "p", parent_issue_id: null, title: "Task", description_md: "Body",
+    column_state: "todo", target_mount_id: "m", blocked_by: [], assigned_profile: "prof",
+    auto_retry_count: 0, verify_receipt: null, last_hlc_key: "3", deleted: false,
+  } satisfies import("../src").BoardIssue;
+  const comment = {
+    comment_id: "c", issue_id: "i", author_kind: "human", author_id: "owner",
+    is_steer: true, body_md: "go", artifact_ids: ["a1"], created_at_ms: 10,
+  } satisfies import("../src").BoardComment;
+  const receipt = {
+    mount_id: "m", executed_on_node: "n", git_tree_oid: "a".repeat(40),
+    commands_run: ["cargo test"], exit_code: 0, duration_ms: 12, stderr_tail: null,
+  } satisfies import("../src").VerifyGateReceipt;
+  const bot = {
+    bot_id: "b", name: "Keeper", host_node_id: "n", visible_nodes: ["n"], default_profile: "prof",
+    soul_sha256: null, memory_sha256: null, home_thread_id: null, sleep_status: "awake",
+    last_active_at_ms: 10, last_hlc_key: "4", deleted: false,
+  } satisfies import("../src").BotRecord;
+  const mind = {
+    bot_id: "b", soul_md: "# Soul", memory_md: "# Mem",
+    soul_sha256: "1".repeat(64), memory_sha256: "2".repeat(64),
+  } satisfies import("../src").BotMindDocuments;
+  const takeover = {
+    takeover_id: "tk", project_id: "p", bot_id: "b", role: "maintainer",
+    autonomy_mode: "supervised", allowed_profiles: ["prof"], active: true, last_hlc_key: "5",
+  } satisfies import("../src").ProjectTakeover;
+
+  const calls = [
+    client.projectList(),
+    client.projectGet({ project_id: "p" }),
+    client.projectUpsert({ project_id: "p", name: "Hitch", conventions_path: "AGENTS.md", max_auto_cycles: 3, verify_commands: ["cargo test"] }),
+    client.projectDelete({ project_id: "p" }),
+    client.mountList({ project_id: "p" }),
+    client.mountUpsert({ mount_id: "m", project_id: "p", node_id: "n", role: "primary-dev", local_path: "/repo", strategy_kind: "git_worktree", worktree_include: [".env"], setup_commands: [], verify_commands: [] }),
+    client.mountDelete({ mount_id: "m" }),
+    client.mountLeaseAcquire({ target_node_id: "n", mount_id: "m", run_id: "r", holder_node_id: "n", ttl_ms: 5000 }),
+    client.mountLeaseRenew({ mount_id: "m", run_id: "r", lease_epoch: 1, ttl_ms: 5000 }),
+    client.mountLeaseRelease({ mount_id: "m", run_id: "r", lease_epoch: 1 }),
+    client.mountLeaseVerify({ mount_id: "m", run_id: "r", lease_epoch: 1 }),
+    client.boardIssueList({ project_id: "p", column_state: "todo" }),
+    client.boardIssueGet({ issue_id: "i" }),
+    client.boardIssueCreate({ project_id: "p", issue_id: "i", parent_issue_id: null, title: "Task", description_md: "Body", column_state: "todo", target_mount_id: "m", blocked_by: [], assigned_profile: "prof" }),
+    client.boardIssueUpdate({ issue_id: "i", title: "Renamed", assigned_profile: null }),
+    client.boardIssueMove({ issue_id: "i", target_column: "in_review", bypass_gate_by_human: false }),
+    client.boardIssueDelete({ issue_id: "i" }),
+    client.boardCommentList({ issue_id: "i" }),
+    client.boardCommentAdd({ issue_id: "i", author_kind: "human", author_id: "owner", is_steer: true, body_md: "go", artifact_ids: ["a1"] }),
+    client.boardVerifyRun({ issue_id: "i" }),
+    client.botList(),
+    client.botGet({ bot_id: "b" }),
+    client.botUpsert({ bot_id: "b", name: "Keeper", host_node_id: "n", visible_nodes: ["n"], default_profile: "prof", home_thread_id: null }),
+    client.botDelete({ bot_id: "b" }),
+    client.botMindGet({ bot_id: "b" }),
+    client.botMindPut({ bot_id: "b", soul_md: "# Soul" }),
+    client.botWake({ bot_id: "b" }),
+    client.botSleep({ bot_id: "b" }),
+    client.takeoverList({ project_id: "p" }),
+    client.takeoverBind({ takeover_id: "tk", project_id: "p", bot_id: "b", role: "maintainer", autonomy_mode: "supervised", allowed_profiles: ["prof"] }),
+    client.takeoverUnbind({ takeover_id: "tk" }),
+  ];
+
+  expect(first.sent.map(c => c.method)).toEqual([
+    "project.list", "project.get", "project.upsert", "project.delete",
+    "mount.list", "mount.upsert", "mount.delete",
+    "mount.lease_acquire", "mount.lease_renew", "mount.lease_release", "mount.lease_verify",
+    "board.issue_list", "board.issue_get", "board.issue_create", "board.issue_update",
+    "board.issue_move", "board.issue_delete", "board.comment_list", "board.comment_add", "board.verify_run",
+    "bot.list", "bot.get", "bot.upsert", "bot.delete", "bot.mind_get", "bot.mind_put", "bot.wake", "bot.sleep",
+    "takeover.list", "takeover.bind", "takeover.unbind",
+  ]);
+
+  const results = [
+    [{ ...project, mount_count: 1, active_issue_count: 1 }], project, project, { deleted: true },
+    [mount], mount, { deleted: true },
+    lease, lease, null, { valid: true, current_epoch: 1, holder_run_id: "r" },
+    [issue], issue, issue, issue, { issue, gate_passed: true, receipt, loop_halted: false, unlocked_issue_ids: [] },
+    { deleted: true }, [comment], comment, receipt,
+    [bot], bot, bot, { deleted: true }, mind, mind, bot, bot,
+    [takeover], takeover, { unbound: true },
+  ];
+  for (const [i, { id }] of Array.from(first.sent.entries()).reverse()) {
+    first.receive({ id, result: results[i] });
+  }
+  await expect(Promise.all(calls)).resolves.toEqual(results);
+});
+
+it("routes board, bot, takeover and inbox item notifications and releases listeners", () => {
+  const { client, first } = setup();
+  const board = vi.fn();
+  const bot = vi.fn();
+  const takeover = vi.fn();
+  const inboxItem = vi.fn();
+  const offBoard = client.onBoardUpdated(board);
+  const offBot = client.onBotUpdated(bot);
+  const offTakeover = client.onTakeoverUpdated(takeover);
+  const offInbox = client.onInboxItem(inboxItem);
+  first.receive({ method: "event.board_updated", params: { project_id: "p", issue: { issue_id: "i" } } });
+  first.receive({ method: "event.bot_updated", params: { bot_id: "b" } });
+  first.receive({ method: "event.takeover_updated", params: { takeover_id: "tk" } });
+  first.receive({ method: "event.inbox_item", params: { kind: "loop_halted", issue_id: "i", project_id: "p", title: "T", auto_retry_count: 3, reason: "3x", created_at_ms: 1 } });
+  offBoard();
+  offBot();
+  offTakeover();
+  offInbox();
+  first.receive({ method: "event.board_updated", params: { project_id: "p2", issue: { issue_id: "i2" } } });
+  first.receive({ method: "event.bot_updated", params: { bot_id: "b2" } });
+  first.receive({ method: "event.takeover_updated", params: { takeover_id: "tk2" } });
+  first.receive({ method: "event.inbox_item", params: { kind: "review_ready", issue_id: "i2", project_id: "p2", title: "T2", verify_receipt: null, created_at_ms: 2 } });
+  expect(board.mock.calls).toEqual([[{ project_id: "p", issue: { issue_id: "i" } }]]);
+  expect(bot.mock.calls).toEqual([[{ bot_id: "b" }]]);
+  expect(takeover.mock.calls).toEqual([[{ takeover_id: "tk" }]]);
+  expect(inboxItem.mock.calls).toEqual([[{ kind: "loop_halted", issue_id: "i", project_id: "p", title: "T", auto_retry_count: 3, reason: "3x", created_at_ms: 1 }]]);
+});
+
 const output = new Uint8Array([1, 0, 3, 0xe4, 0xb8, 0xad, 0, 0, 0, 0, 0, 0, 0, 4, 0xfe, 0x1b]);
 
 it("frames UTF-8 input by byte count and preserves raw output and big-endian offsets", () => {

@@ -2,7 +2,8 @@
 import type { BoardColumnState } from "./BoardColumnState";
 import type { IssueId } from "./IssueId";
 import type { MountId } from "./MountId";
+import type { ProfileId } from "./ProfileId";
 import type { ProjectId } from "./ProjectId";
 import type { VerifyGateReceipt } from "./VerifyGateReceipt";
 
-export type BoardIssue = { issue_id: IssueId, project_id: ProjectId, parent_issue_id: IssueId | null, title: string, description_md: string, column_state: BoardColumnState, target_mount_id: MountId | null, blocked_by: Array<IssueId>, assigned_profile: string | null, auto_retry_count: number, verify_receipt: VerifyGateReceipt | null, };
+export type BoardIssue = { issue_id: IssueId, project_id: ProjectId, parent_issue_id: IssueId | null, title: string, description_md: string, column_state: BoardColumnState, target_mount_id: MountId | null, blocked_by: Array<IssueId>, assigned_profile: ProfileId | null, auto_retry_count: number, verify_receipt: VerifyGateReceipt | null, last_hlc_key: string, deleted: boolean, };

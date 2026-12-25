@@ -2,4 +2,4 @@
 import type { BoardColumnState } from "./BoardColumnState";
 import type { IssueId } from "./IssueId";
 
-export type BoardIssueMoveParams = { issue_id: IssueId, column_state: BoardColumnState, };
+export type BoardIssueMoveParams = { issue_id: IssueId, target_column: BoardColumnState, bypass_gate_by_human?: boolean, reason?: string, };

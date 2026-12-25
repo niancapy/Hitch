@@ -85,6 +85,8 @@ pub enum RpcEvent {
     ThreadEvent(ThreadEventNotification),
     #[serde(rename = "event.inbox_updated")]
     InboxUpdated(InboxUpdatedNotification),
+    #[serde(rename = "event.inbox_item")]
+    InboxItem(InboxItem),
     #[serde(rename = "event.thread")]
     Thread(ThreadEvent),
     #[serde(rename = "event.ssh_bootstrap_progress")]
@@ -95,6 +97,12 @@ pub enum RpcEvent {
     QuotaUpdated(NodeQuotaSummary),
     #[serde(rename = "event.arena_updated")]
     ArenaUpdated(ArenaSession),
+    #[serde(rename = "event.board_updated")]
+    BoardUpdated(Box<BoardUpdateEvent>),
+    #[serde(rename = "event.bot_updated")]
+    BotUpdated(BotRecord),
+    #[serde(rename = "event.takeover_updated")]
+    TakeoverUpdated(ProjectTakeover),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -165,18 +173,43 @@ methods! {
     InboxResolvePermission: "inbox.resolve_permission" (InboxResolvePermissionParams) -> (),
     WorkspaceDiff: "workspace.diff" (ThreadTurnParams) -> Vec<DiffFile>,
     WorkspaceSubmitReviewBatch: "workspace.submit_review_batch" (ReviewBatchSubmission) -> TurnId,
-    ProjectUpsert: "project.upsert" (Project) -> Project,
-    MountUpsert: "mount.upsert" (ProjectMount) -> ProjectMount,
+    ProjectList: "project.list" (EmptyParams) -> Vec<ProjectSummary>,
+    ProjectGet: "project.get" (ProjectGetParams) -> Project,
+    ProjectUpsert: "project.upsert" (ProjectUpsertParams) -> Project,
+    ProjectDelete: "project.delete" (ProjectDeleteParams) -> ProjectDeleteResult,
+    MountList: "mount.list" (MountListParams) -> Vec<ProjectMount>,
+    MountUpsert: "mount.upsert" (MountUpsertParams) -> ProjectMount,
+    MountDelete: "mount.delete" (MountDeleteParams) -> MountDeleteResult,
+    MountLeaseAcquire: "mount.lease_acquire" (MountLeaseAcquireParams) -> MountLease,
+    MountLeaseRenew: "mount.lease_renew" (MountLeaseRenewParams) -> MountLease,
+    MountLeaseRelease: "mount.lease_release" (MountLeaseReleaseParams) -> (),
+    MountLeaseVerify: "mount.lease_verify" (MountLeaseVerifyParams) -> MountLeaseVerifyResult,
     BoardList: "board.list" (ProjectParams) -> Vec<BoardIssue>,
+    BoardIssueList: "board.issue_list" (BoardIssueListParams) -> Vec<BoardIssue>,
+    BoardIssueGet: "board.issue_get" (BoardIssueGetParams) -> BoardIssue,
+    BoardIssueCreate: "board.issue_create" (BoardIssueCreateParams) -> BoardIssue,
+    BoardIssueUpdate: "board.issue_update" (BoardIssueUpdateParams) -> BoardIssue,
     BoardIssueUpsert: "board.issue_upsert" (BoardIssueUpsertParams) -> BoardIssue,
-    BoardIssueMove: "board.issue_move" (BoardIssueMoveParams) -> BoardIssue,
+    BoardIssueMove: "board.issue_move" (BoardIssueMoveParams) -> BoardIssueMoveResult,
+    BoardIssueDelete: "board.issue_delete" (BoardIssueDeleteParams) -> BoardIssueDeleteResult,
+    BoardCommentList: "board.comment_list" (BoardCommentListParams) -> Vec<BoardComment>,
     BoardCommentAdd: "board.comment_add" (BoardCommentAddParams) -> BoardComment,
     BoardCommentsList: "board.comments_list" (IssueParams) -> Vec<BoardComment>,
-    BotList: "bot.list" (EmptyParams) -> Vec<BotDefinition>,
-    BotUpsert: "bot.upsert" (BotDefinition) -> BotDefinition,
+    BoardVerifyRun: "board.verify_run" (BoardVerifyRunParams) -> VerifyGateReceipt,
+    BotList: "bot.list" (EmptyParams) -> Vec<BotRecord>,
+    BotGet: "bot.get" (BotGetParams) -> BotRecord,
+    BotUpsert: "bot.upsert" (BotUpsertParams) -> BotRecord,
+    BotDelete: "bot.delete" (BotDeleteParams) -> BotDeleteResult,
+    BotMindGet: "bot.mind_get" (BotGetParams) -> BotMindDocuments,
+    BotMindPut: "bot.mind_put" (BotMindUpdateParams) -> BotMindDocuments,
+    BotWake: "bot.wake" (BotWakeParams) -> BotRecord,
+    BotSleep: "bot.sleep" (BotSleepParams) -> BotRecord,
     BotTakeover: "bot.takeover" (ProjectTakeover) -> ProjectTakeover,
     BotRelease: "bot.release" (BotReleaseParams) -> (),
     BotProfileUpsert: "bot.profile_upsert" (BotProfile) -> BotProfile,
+    TakeoverList: "takeover.list" (TakeoverListParams) -> Vec<ProjectTakeover>,
+    TakeoverBind: "takeover.bind" (TakeoverBindParams) -> ProjectTakeover,
+    TakeoverUnbind: "takeover.unbind" (TakeoverUnbindParams) -> TakeoverUnbindResult,
     ProfileList: "profile.list" (EmptyParams) -> Vec<WorkerProfile>,
     ProfileUpsert: "profile.upsert" (WorkerProfile) -> WorkerProfile,
     ProfileDelete: "profile.delete" (ProfileDeleteParams) -> ProfileDeleteResult,
@@ -359,21 +392,7 @@ pub struct BoardIssueUpsertParams {
     pub description_md: String,
     pub target_mount_id: Option<MountId>,
     pub blocked_by: Vec<IssueId>,
-    pub assigned_profile: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct BoardIssueMoveParams {
-    pub issue_id: IssueId,
-    pub column_state: BoardColumnState,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct BoardCommentAddParams {
-    pub issue_id: IssueId,
-    pub body_md: String,
-    pub is_steer: bool,
-    pub artifacts: Vec<ArtifactId>,
+    pub assigned_profile: Option<ProfileId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

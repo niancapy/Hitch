@@ -1,5 +1,6 @@
 import type {
-  ArenaSession, JsonRpcNotification, JsonRpcResponse, NodeQuotaSummary, PermissionRequest, PtyAttachResult, PtyDetachParams,
+  ArenaSession, BoardUpdateEvent, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse,
+  NodeQuotaSummary, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtySessionId, PtyWriteInputResult, SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams,
 } from "./generated";
 import { decodePtyOutputFrame, encodePtyInputFrame } from "./binary";
@@ -14,10 +15,14 @@ export interface ClientOptions {
   onStateChange?: (state: ConnectionState) => void;
   onThreadEvent?: (event: ThreadEvent) => void;
   onInboxUpdated?: (pending: PermissionRequest[]) => void;
+  onInboxItem?: (item: InboxItem) => void;
   onPermissionRequested?: (request: PermissionRequest) => void;
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
   onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
   onArenaUpdated?: (arena: ArenaSession) => void;
+  onBoardUpdated?: (event: BoardUpdateEvent) => void;
+  onBotUpdated?: (bot: BotRecord) => void;
+  onTakeoverUpdated?: (takeover: ProjectTakeover) => void;
   onError?: (error: Error) => void;
 }
 
@@ -52,6 +57,10 @@ export class HitchRpcClient implements RpcClient {
   private exitListeners = new Set<(event: PtyExitedNotification) => void>();
   private quotaListeners = new Set<(quota: NodeQuotaSummary) => void>();
   private arenaListeners = new Set<(arena: ArenaSession) => void>();
+  private inboxItemListeners = new Set<(item: InboxItem) => void>();
+  private boardListeners = new Set<(event: BoardUpdateEvent) => void>();
+  private botListeners = new Set<(bot: BotRecord) => void>();
+  private takeoverListeners = new Set<(takeover: ProjectTakeover) => void>();
   private inputErrorListeners = new Set<(ptyId: string, error: Error) => void>();
   private status: ConnectionState = "disconnected";
 
@@ -133,6 +142,10 @@ export class HitchRpcClient implements RpcClient {
     this.exitListeners.clear();
     this.quotaListeners.clear();
     this.arenaListeners.clear();
+    this.inboxItemListeners.clear();
+    this.boardListeners.clear();
+    this.botListeners.clear();
+    this.takeoverListeners.clear();
     this.inputErrorListeners.clear();
     socket?.close();
     this.setState("disconnected");
@@ -153,6 +166,10 @@ export class HitchRpcClient implements RpcClient {
         case "event.thread_event": return this.deliver(frame.params.event);
         case "event.thread": return this.deliver(frame.params);
         case "event.inbox_updated": return this.options.onInboxUpdated?.(frame.params.pending);
+        case "event.inbox_item":
+          this.options.onInboxItem?.(frame.params);
+          for (const notify of this.inboxItemListeners) notify(frame.params);
+          return;
         case "event.permission_requested": return this.options.onPermissionRequested?.(frame.params);
         case "event.ssh_bootstrap_progress": return this.options.onSshBootstrapProgress?.(frame.params);
         case "event.quota_updated":
@@ -162,6 +179,18 @@ export class HitchRpcClient implements RpcClient {
         case "event.arena_updated":
           this.options.onArenaUpdated?.(frame.params);
           for (const notify of this.arenaListeners) notify(frame.params);
+          return;
+        case "event.board_updated":
+          this.options.onBoardUpdated?.(frame.params);
+          for (const notify of this.boardListeners) notify(frame.params);
+          return;
+        case "event.bot_updated":
+          this.options.onBotUpdated?.(frame.params);
+          for (const notify of this.botListeners) notify(frame.params);
+          return;
+        case "event.takeover_updated":
+          this.options.onTakeoverUpdated?.(frame.params);
+          for (const notify of this.takeoverListeners) notify(frame.params);
           return;
       }
       return;
@@ -497,6 +526,150 @@ export class HitchRpcClient implements RpcClient {
   onArenaUpdated(listener: (arena: ArenaSession) => void) {
     this.arenaListeners.add(listener);
     return () => { this.arenaListeners.delete(listener); };
+  }
+
+  onInboxItem(listener: (item: InboxItem) => void) {
+    this.inboxItemListeners.add(listener);
+    return () => { this.inboxItemListeners.delete(listener); };
+  }
+
+  onBoardUpdated(listener: (event: BoardUpdateEvent) => void) {
+    this.boardListeners.add(listener);
+    return () => { this.boardListeners.delete(listener); };
+  }
+
+  onBotUpdated(listener: (bot: BotRecord) => void) {
+    this.botListeners.add(listener);
+    return () => { this.botListeners.delete(listener); };
+  }
+
+  onTakeoverUpdated(listener: (takeover: ProjectTakeover) => void) {
+    this.takeoverListeners.add(listener);
+    return () => { this.takeoverListeners.delete(listener); };
+  }
+
+  projectList(params: Params<"project.list"> = {}) {
+    return this.call("project.list", params);
+  }
+
+  projectGet(params: Params<"project.get">) {
+    return this.call("project.get", params);
+  }
+
+  projectUpsert(params: Params<"project.upsert">) {
+    return this.call("project.upsert", params);
+  }
+
+  projectDelete(params: Params<"project.delete">) {
+    return this.call("project.delete", params);
+  }
+
+  mountList(params: Params<"mount.list"> = {}) {
+    return this.call("mount.list", params);
+  }
+
+  mountUpsert(params: Params<"mount.upsert">) {
+    return this.call("mount.upsert", params);
+  }
+
+  mountDelete(params: Params<"mount.delete">) {
+    return this.call("mount.delete", params);
+  }
+
+  mountLeaseAcquire(params: Params<"mount.lease_acquire">) {
+    return this.call("mount.lease_acquire", params);
+  }
+
+  mountLeaseRenew(params: Params<"mount.lease_renew">) {
+    return this.call("mount.lease_renew", params);
+  }
+
+  mountLeaseRelease(params: Params<"mount.lease_release">) {
+    return this.call("mount.lease_release", params);
+  }
+
+  mountLeaseVerify(params: Params<"mount.lease_verify">) {
+    return this.call("mount.lease_verify", params);
+  }
+
+  boardIssueList(params: Params<"board.issue_list"> = {}) {
+    return this.call("board.issue_list", params);
+  }
+
+  boardIssueGet(params: Params<"board.issue_get">) {
+    return this.call("board.issue_get", params);
+  }
+
+  boardIssueCreate(params: Params<"board.issue_create">) {
+    return this.call("board.issue_create", params);
+  }
+
+  boardIssueUpdate(params: Params<"board.issue_update">) {
+    return this.call("board.issue_update", params);
+  }
+
+  boardIssueMove(params: Params<"board.issue_move">) {
+    return this.call("board.issue_move", params);
+  }
+
+  boardIssueDelete(params: Params<"board.issue_delete">) {
+    return this.call("board.issue_delete", params);
+  }
+
+  boardCommentList(params: Params<"board.comment_list">) {
+    return this.call("board.comment_list", params);
+  }
+
+  boardCommentAdd(params: Params<"board.comment_add">) {
+    return this.call("board.comment_add", params);
+  }
+
+  boardVerifyRun(params: Params<"board.verify_run">) {
+    return this.call("board.verify_run", params);
+  }
+
+  botList(params: Params<"bot.list"> = {}) {
+    return this.call("bot.list", params);
+  }
+
+  botGet(params: Params<"bot.get">) {
+    return this.call("bot.get", params);
+  }
+
+  botUpsert(params: Params<"bot.upsert">) {
+    return this.call("bot.upsert", params);
+  }
+
+  botDelete(params: Params<"bot.delete">) {
+    return this.call("bot.delete", params);
+  }
+
+  botMindGet(params: Params<"bot.mind_get">) {
+    return this.call("bot.mind_get", params);
+  }
+
+  botMindPut(params: Params<"bot.mind_put">) {
+    return this.call("bot.mind_put", params);
+  }
+
+  botWake(params: Params<"bot.wake">) {
+    return this.call("bot.wake", params);
+  }
+
+  botSleep(params: Params<"bot.sleep">) {
+    return this.call("bot.sleep", params);
+  }
+
+  takeoverList(params: Params<"takeover.list"> = {}) {
+    return this.call("takeover.list", params);
+  }
+
+  takeoverBind(params: Params<"takeover.bind">) {
+    return this.call("takeover.bind", params);
+  }
+
+  takeoverUnbind(params: Params<"takeover.unbind">) {
+    return this.call("takeover.unbind", params);
   }
 
   profileList(params: Params<"profile.list"> = {}) {

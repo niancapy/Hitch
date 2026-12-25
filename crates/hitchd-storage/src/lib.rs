@@ -3,7 +3,10 @@
 //! Only committed, redacted events are returned for broadcast and replay.
 
 mod arena;
+mod board;
+mod bots;
 mod profiles;
+mod projects;
 mod pty;
 mod quota;
 mod redaction;
@@ -53,6 +56,8 @@ pub enum StorageError {
     InvalidTokenCount,
     #[error("worker question conflicts with an existing or answered question")]
     WorkerQuestionConflict,
+    #[error("mount lease epoch is negative")]
+    InvalidLeaseEpoch,
     #[error("storage mutex poisoned")]
     Poisoned,
     #[error(transparent)]
@@ -110,7 +115,7 @@ impl Storage {
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if !(0..=4).contains(&version) {
+        if !(0..=5).contains(&version) {
             return Err(StorageError::UnsupportedVersion(version));
         }
         if version == 0 {
@@ -126,7 +131,12 @@ impl Storage {
         }
         if version < 4 {
             tx.execute_batch(include_str!("../migrations/0004_api_cost_micros.sql"))?;
-            tx.execute_batch("PRAGMA user_version = 4;")?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!(
+                "../migrations/0005_m5_board_bots_takeovers.sql"
+            ))?;
+            tx.execute_batch("PRAGMA user_version = 5;")?;
         }
         tx.commit()?;
         Ok(Self {
