@@ -1,0 +1,559 @@
+use hitchd_orchestrator::OrchestratorError;
+use hitchd_orchestrator::bot_mind::{
+    BotIdleTracker, BotMindStore, BotMountSummary, DEFAULT_IDLE_SLEEP_MS,
+    ProgressiveContextBuilder, evaluate_wake_injection, sha256_hex,
+};
+use hitchd_protocol::{BotId, MountId, MountRole, NodeId, ProjectId, WorkspaceStrategyKind};
+use hitchd_storage::SecretRedactor;
+use std::fs;
+use tempfile::TempDir;
+
+#[test]
+fn atomic_mind_and_topic_roundtrip_and_path_traversal_rejected() {
+    let dir = TempDir::new().unwrap();
+    let store = BotMindStore::new(dir.path().join("mind"), SecretRedactor::default());
+    let bot_id = BotId("bot_alpha-01".into());
+
+    // Reading an uninitialized bot returns empty content with canonical empty SHA-256.
+    let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let initial = store.read_mind(&bot_id).unwrap();
+    assert_eq!(initial.soul_md, "");
+    assert_eq!(initial.memory_md, "");
+    assert_eq!(initial.soul_sha256, empty_sha);
+    assert_eq!(initial.memory_sha256, empty_sha);
+    assert!(initial.topic_files.is_empty());
+
+    // Atomic creation and overwrite of SOUL.md, MEMORY.md, and topic notes.
+    let bot_dir = store.ensure_bot_dir(&bot_id).unwrap();
+    assert_eq!(bot_dir, dir.path().join("mind").join("bots").join("bot_alpha-01"));
+
+    let snap1 = store
+        .write_mind(
+            &bot_id,
+            Some("# Soul v1\nStay concise."),
+            Some("# Memory v1\nTrack M5."),
+        )
+        .unwrap();
+    assert_eq!(snap1.soul_md, "# Soul v1\nStay concise.");
+    assert_eq!(snap1.memory_md, "# Memory v1\nTrack M5.");
+    assert_eq!(snap1.soul_sha256, sha256_hex(b"# Soul v1\nStay concise."));
+    assert_eq!(snap1.memory_sha256, sha256_hex(b"# Memory v1\nTrack M5."));
+
+    // Overwriting only MEMORY.md preserves SOUL.md and leaves no stray temp files.
+    let snap2 = store
+        .write_mind(&bot_id, None, Some("# Memory v2\nUpdated index."))
+        .unwrap();
+    assert_eq!(snap2.soul_md, "# Soul v1\nStay concise.");
+    assert_eq!(snap2.soul_sha256, snap1.soul_sha256);
+    assert_eq!(snap2.memory_md, "# Memory v2\nUpdated index.");
+    assert_ne!(snap2.memory_sha256, snap1.memory_sha256);
+
+    let topic_a = store
+        .write_topic(&bot_id, "rust_style", "Prefer small pure functions.")
+        .unwrap();
+    assert_eq!(topic_a.topic, "rust_style");
+    assert_eq!(
+        topic_a.sha256,
+        sha256_hex(b"Prefer small pure functions.")
+    );
+    store
+        .write_topic(&bot_id, "architecture", "Zero PTY in orchestrator.")
+        .unwrap();
+    // Overwrite an existing topic atomically.
+    store
+        .write_topic(&bot_id, "architecture", "Zero PTY in orchestrator v2.")
+        .unwrap();
+
+    assert_eq!(
+        store.read_topic(&bot_id, "architecture").unwrap().as_deref(),
+        Some("Zero PTY in orchestrator v2.")
+    );
+    assert_eq!(store.read_topic(&bot_id, "missing_topic").unwrap(), None);
+
+    let snap3 = store.read_mind(&bot_id).unwrap();
+    assert_eq!(snap3.topic_files, vec!["architecture", "rust_style"]);
+
+    // Verify no leftover .tmp-* files in bot dir or memory subdir.
+    for subdir in [bot_dir.clone(), bot_dir.join("memory")] {
+        for entry in fs::read_dir(&subdir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".tmp-"),
+                "unexpected leftover temp file: {name}"
+            );
+        }
+    }
+
+    // Path traversal, separators, hidden names, empty strings, and OS reserved names are rejected.
+    let invalid_names = [
+        "",
+        "..",
+        ".",
+        ".hidden",
+        "../etc",
+        "..\\windows",
+        "a/b",
+        r"a\b",
+        "nested/topic",
+        "foo.md",
+        "bot with spaces",
+        "CON",
+        "nul",
+        "COM1",
+        "LPT2",
+    ];
+    for bad in invalid_names {
+        let bad_bot = BotId(bad.into());
+        assert!(
+            matches!(store.ensure_bot_dir(&bad_bot), Err(OrchestratorError::Invalid(_))),
+            "ensure_bot_dir should reject {bad:?}"
+        );
+        assert!(
+            matches!(store.read_mind(&bad_bot), Err(OrchestratorError::Invalid(_))),
+            "read_mind should reject {bad:?}"
+        );
+        assert!(
+            matches!(
+                store.write_mind(&bad_bot, Some("x"), None),
+                Err(OrchestratorError::Invalid(_))
+            ),
+            "write_mind should reject {bad:?}"
+        );
+        assert!(
+            matches!(
+                store.read_topic(&bot_id, bad),
+                Err(OrchestratorError::Invalid(_))
+            ),
+            "read_topic should reject {bad:?}"
+        );
+        assert!(
+            matches!(
+                store.write_topic(&bot_id, bad, "x"),
+                Err(OrchestratorError::Invalid(_))
+            ),
+            "write_topic should reject {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn writes_redact_credentials_before_persisting_to_disk() {
+    let dir = TempDir::new().unwrap();
+    let redactor = SecretRedactor::default();
+    redactor.register_secret("my-custom-internal-secret-998877");
+    let store = BotMindStore::new(dir.path().join("mind"), redactor);
+    let bot_id = BotId("bot_sec".into());
+
+    let raw_soul = "OpenAI key: sk-liveSecretToken1234567890\nCustom: my-custom-internal-secret-998877";
+    let raw_memory = "Auth: Bearer abcdefghijklmnop123456==\nGH: ghp_1234567890abcdef";
+    let raw_topic = "AWS: AKIAIOSFODNN7EXAMPLE\nCustom: my-custom-internal-secret-998877";
+
+    let snap = store
+        .write_mind(&bot_id, Some(raw_soul), Some(raw_memory))
+        .unwrap();
+    let topic = store.write_topic(&bot_id, "secrets", raw_topic).unwrap();
+
+    // Check both in-memory snapshot and actual raw files on disk.
+    let bot_dir = dir.path().join("mind").join("bots").join("bot_sec");
+    let soul_disk = fs::read_to_string(bot_dir.join("SOUL.md")).unwrap();
+    let memory_disk = fs::read_to_string(bot_dir.join("MEMORY.md")).unwrap();
+    let topic_disk = fs::read_to_string(bot_dir.join("memory").join("secrets.md")).unwrap();
+
+    for (label, text) in [
+        ("soul_snap", snap.soul_md.as_str()),
+        ("soul_disk", soul_disk.as_str()),
+        ("memory_snap", snap.memory_md.as_str()),
+        ("memory_disk", memory_disk.as_str()),
+        ("topic_snap", topic.content_md.as_str()),
+        ("topic_disk", topic_disk.as_str()),
+    ] {
+        assert!(
+            text.contains("[REDACTED]"),
+            "{label} should contain redaction marker: {text}"
+        );
+        for leaked in [
+            "sk-liveSecretToken1234567890",
+            "my-custom-internal-secret-998877",
+            "abcdefghijklmnop123456==",
+            "ghp_1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+        ] {
+            assert!(
+                !text.contains(leaked),
+                "{label} leaked secret {leaked:?}: {text}"
+            );
+        }
+    }
+
+    // Fingerprints match the redacted persisted bytes.
+    assert_eq!(snap.soul_sha256, sha256_hex(soul_disk.as_bytes()));
+    assert_eq!(snap.memory_sha256, sha256_hex(memory_disk.as_bytes()));
+    assert_eq!(topic.sha256, sha256_hex(topic_disk.as_bytes()));
+}
+
+#[test]
+fn wake_injection_deduplicates_unchanged_mind_and_tracks_partial_updates() {
+    let dir = TempDir::new().unwrap();
+    let store = BotMindStore::new(dir.path().join("mind"), SecretRedactor::default());
+    let builder = ProgressiveContextBuilder::new(store.clone());
+    let bot_id = BotId("bot_wake".into());
+
+    store
+        .write_topic(&bot_id, "deploy", "SECRET_TOPIC_BODY_NEVER_IN_L0")
+        .unwrap();
+    let snap1 = store
+        .write_mind(
+            &bot_id,
+            Some("Soul persona content."),
+            Some("Memory index v1."),
+        )
+        .unwrap();
+
+    // 1. First wake: both SOUL and MEMORY must be injected.
+    let first = evaluate_wake_injection(&snap1, None, None);
+    assert!(first.inject_soul);
+    assert!(first.inject_memory);
+    assert!(first.needs_injection());
+
+    let l0_first = builder.build_l0(&snap1, &first);
+    assert!(l0_first.contains("Soul persona content."));
+    assert!(l0_first.contains("Memory index v1."));
+    assert!(l0_first.contains("memory/deploy.md"));
+    assert!(
+        !l0_first.contains("SECRET_TOPIC_BODY_NEVER_IN_L0"),
+        "L0 must not expand topic file bodies"
+    );
+
+    // 2. Wake again without changes: neither SOUL nor MEMORY is injected; L0 is empty.
+    let second = evaluate_wake_injection(
+        &snap1,
+        Some(&first.next_soul_sha256),
+        Some(&first.next_memory_sha256),
+    );
+    assert!(!second.inject_soul);
+    assert!(!second.inject_memory);
+    assert!(!second.needs_injection());
+    assert_eq!(builder.build_l0(&snap1, &second), "");
+
+    // 3. Modify only MEMORY.md: only inject_memory is true, SOUL.md is omitted.
+    let snap2 = store
+        .write_mind(&bot_id, None, Some("Memory index v2 with new item."))
+        .unwrap();
+    let third = evaluate_wake_injection(
+        &snap2,
+        Some(&second.next_soul_sha256),
+        Some(&second.next_memory_sha256),
+    );
+    assert!(!third.inject_soul);
+    assert!(third.inject_memory);
+    assert!(third.needs_injection());
+
+    let l0_third = builder.build_l0(&snap2, &third);
+    assert!(!l0_third.contains("Soul persona content."));
+    assert!(l0_third.contains("Memory index v2 with new item."));
+    assert!(l0_third.contains("memory/deploy.md"));
+    assert!(!l0_third.contains("SECRET_TOPIC_BODY_NEVER_IN_L0"));
+
+    // 4. Modify only SOUL.md: only inject_soul is true, MEMORY.md is omitted.
+    let snap3 = store
+        .write_mind(&bot_id, Some("Soul persona v2."), None)
+        .unwrap();
+    let fourth = evaluate_wake_injection(
+        &snap3,
+        Some(&third.next_soul_sha256),
+        Some(&third.next_memory_sha256),
+    );
+    assert!(fourth.inject_soul);
+    assert!(!fourth.inject_memory);
+    assert!(fourth.needs_injection());
+
+    let l0_fourth = builder.build_l0(&snap3, &fourth);
+    assert!(l0_fourth.contains("Soul persona v2."));
+    assert!(!l0_fourth.contains("Memory index v2 with new item."));
+}
+
+#[test]
+fn progressive_context_l0_l1_l2_bounds_utf8_truncation_and_visible_nodes_filter() {
+    let dir = TempDir::new().unwrap();
+    let redactor = SecretRedactor::default();
+    let store = BotMindStore::new(dir.path().join("mind"), redactor);
+    let bot_id = BotId("bot_ctx".into());
+
+    // Hand-write a raw secret directly to disk (simulating external edit) to verify
+    // L0/L2 still redact on read/build.
+    let bot_dir = store.ensure_bot_dir(&bot_id).unwrap();
+    fs::write(
+        bot_dir.join("SOUL.md"),
+        "中文人格设定：保持简洁。密钥 sk-externalManualEdit1234567890",
+    )
+    .unwrap();
+    fs::write(bot_dir.join("MEMORY.md"), "长期记忆：持续演进。").unwrap();
+    fs::write(
+        bot_dir.join("memory").join("notes.md"),
+        "专题正文：🚀汉字多字节测试内容，包含敏感令牌 ghp_TopicSecretToken9876543210 以及后续长文本。",
+    )
+    .unwrap();
+
+    let snapshot = store.read_mind(&bot_id).unwrap();
+    let decision = evaluate_wake_injection(&snapshot, None, None);
+
+    let builder = ProgressiveContextBuilder::new(store)
+        .with_visible_nodes(vec![NodeId("node-mac".into()), NodeId("node-win".into())])
+        .with_l0_max_bytes(96)
+        .with_l1_max_bytes(1024);
+
+    // L0: bounded by 96 UTF-8 bytes, redacted, valid UTF-8.
+    let l0 = builder.build_l0(&snapshot, &decision);
+    assert!(l0.len() <= 96, "L0 exceeded byte cap: {}", l0.len());
+    assert!(!l0.contains("sk-externalManualEdit1234567890"));
+    assert!(std::str::from_utf8(l0.as_bytes()).is_ok());
+
+    // L1: filters out invisible nodes and inactive mounts, redacts path summaries.
+    let mounts = vec![
+        BotMountSummary {
+            mount_id: MountId("mnt-1".into()),
+            project_id: ProjectId("proj-hitch".into()),
+            node_id: NodeId("node-mac".into()),
+            role: MountRole::PrimaryDev,
+            strategy_kind: WorkspaceStrategyKind::GitWorktree,
+            path_summary: "/Users/dev/hitch".into(),
+            active: true,
+        },
+        BotMountSummary {
+            mount_id: MountId("mnt-2".into()),
+            project_id: ProjectId("proj-hitch".into()),
+            node_id: NodeId("node-win".into()),
+            role: MountRole::WindowsDebug,
+            strategy_kind: WorkspaceStrategyKind::InPlaceExclusive,
+            path_summary: "E:/WorkSpace/hitch".into(),
+            active: true,
+        },
+        BotMountSummary {
+            mount_id: MountId("mnt-hidden".into()),
+            project_id: ProjectId("proj-secret".into()),
+            node_id: NodeId("node-private".into()),
+            role: MountRole::ReadonlySpec,
+            strategy_kind: WorkspaceStrategyKind::ReadOnly,
+            path_summary: "/srv/private".into(),
+            active: true,
+        },
+        BotMountSummary {
+            mount_id: MountId("mnt-inactive".into()),
+            project_id: ProjectId("proj-old".into()),
+            node_id: NodeId("node-mac".into()),
+            role: MountRole::ReadonlySpec,
+            strategy_kind: WorkspaceStrategyKind::ReadOnly,
+            path_summary: "/Users/dev/old".into(),
+            active: false,
+        },
+    ];
+
+    let l1 = builder.build_l1(&mounts);
+    assert!(l1.contains("node=node-mac"));
+    assert!(l1.contains("role=primary-dev"));
+    assert!(l1.contains("strategy=git_worktree"));
+    assert!(l1.contains("node=node-win"));
+    assert!(l1.contains("role=windows-debug"));
+    assert!(l1.contains("strategy=in_place_exclusive"));
+    assert!(!l1.contains("node-private"));
+    assert!(!l1.contains("mnt-hidden"));
+    assert!(!l1.contains("mnt-inactive"));
+
+    // L2: loads requested topic + diff excerpt, redacts secrets, safely truncates multi-byte UTF-8.
+    let diff = "+const token = \"Bearer diffSecretBearerToken123456==\";\n+println!(\"你好世界🚀\");";
+    let l2_full = builder
+        .build_l2(&snapshot, &["notes".into(), "notes".into()], Some(diff), 4096)
+        .unwrap();
+    assert!(l2_full.contains("## L2 Topic: memory/notes.md"));
+    assert!(l2_full.contains("## L2 Local Diff Excerpt"));
+    assert!(l2_full.contains("[REDACTED]"));
+    assert!(!l2_full.contains("ghp_TopicSecretToken9876543210"));
+    assert!(!l2_full.contains("diffSecretBearerToken123456=="));
+    // Duplicate requested topic should only appear once.
+    assert_eq!(l2_full.matches("## L2 Topic: memory/notes.md").count(), 1);
+
+    // Test every byte boundary from 0..=80 across multi-byte UTF-8 characters (Chinese + emoji).
+    for limit in 0..=80 {
+        let truncated = builder
+            .build_l2(&snapshot, &["notes".into()], Some(diff), limit)
+            .unwrap();
+        assert!(
+            truncated.len() <= limit,
+            "L2 exceeded limit {limit}: got {} bytes",
+            truncated.len()
+        );
+        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+        assert!(!truncated.contains("ghp_TopicSecretToken9876543210"));
+    }
+
+    // L2 also rejects traversal topic names even when max_bytes == 0.
+    let err = builder.build_l2(&snapshot, &["../SOUL".into()], None, 0);
+    assert!(matches!(err, Err(OrchestratorError::Invalid(_))));
+}
+
+#[test]
+fn idle_tracker_enforces_30_minute_default_and_resets_on_activity() {
+    assert_eq!(DEFAULT_IDLE_SLEEP_MS, 30 * 60 * 1000);
+    assert!(matches!(
+        BotIdleTracker::new(0),
+        Err(OrchestratorError::Invalid(_))
+    ));
+    assert!(matches!(
+        BotIdleTracker::new(-100),
+        Err(OrchestratorError::Invalid(_))
+    ));
+
+    let mut tracker = BotIdleTracker::default();
+    assert_eq!(tracker.idle_timeout_ms(), DEFAULT_IDLE_SLEEP_MS);
+
+    let bot_a = BotId("bot_a".into());
+    let bot_b = BotId("bot_b".into());
+    let t0: i64 = 1_700_000_000_000;
+
+    assert!(!tracker.is_awake(&bot_a));
+    tracker.wake(&bot_a, t0);
+    tracker.wake(&bot_b, t0);
+    assert!(tracker.is_awake(&bot_a));
+    assert!(tracker.is_awake(&bot_b));
+
+    // Activity heartbeat on bot_b at +10 min extends its idle deadline.
+    tracker.mark_active(&bot_b, t0 + 10 * 60 * 1000);
+
+    // 1 ms before the 30-minute threshold: neither bot sleeps.
+    let just_before = tracker.collect_idle_bots(t0 + DEFAULT_IDLE_SLEEP_MS - 1);
+    assert!(just_before.is_empty());
+    assert!(tracker.is_awake(&bot_a));
+    assert!(tracker.is_awake(&bot_b));
+
+    // Exactly at 30 minutes: bot_a sleeps, bot_b stays awake.
+    let at_threshold = tracker.collect_idle_bots(t0 + DEFAULT_IDLE_SLEEP_MS);
+    assert_eq!(at_threshold, vec![bot_a.clone()]);
+    assert!(!tracker.is_awake(&bot_a));
+    assert!(tracker.is_awake(&bot_b));
+
+    // Repeated collection does not report already-sleeping bot_a again.
+    assert!(tracker.collect_idle_bots(t0 + DEFAULT_IDLE_SLEEP_MS + 1000).is_empty());
+
+    // At +40 minutes (30 min after bot_b's heartbeat): bot_b sleeps.
+    let bot_b_idle = tracker.collect_idle_bots(t0 + 40 * 60 * 1000);
+    assert_eq!(bot_b_idle, vec![bot_b.clone()]);
+    assert!(!tracker.is_awake(&bot_b));
+
+    // Wake bot_a again and test force_sleep.
+    tracker.wake(&bot_a, t0 + 41 * 60 * 1000);
+    assert!(tracker.is_awake(&bot_a));
+    tracker.force_sleep(&bot_a);
+    assert!(!tracker.is_awake(&bot_a));
+    assert!(tracker.collect_idle_bots(t0 + 100 * 60 * 1000).is_empty());
+
+    // Custom timeout, mark_active waking a sleeping bot, and backward clock tolerance.
+    let mut custom = BotIdleTracker::new(5_000).unwrap();
+    assert_eq!(custom.idle_timeout_ms(), 5_000);
+    custom.mark_active(&bot_a, 10_000);
+    assert!(custom.is_awake(&bot_a));
+    assert!(custom.collect_idle_bots(9_000).is_empty());
+    assert!(custom.collect_idle_bots(14_999).is_empty());
+    assert_eq!(custom.collect_idle_bots(15_000), vec![bot_a.clone()]);
+    assert!(!custom.is_awake(&bot_a));
+    custom.mark_active(&bot_a, 16_000);
+    assert!(custom.is_awake(&bot_a));
+    assert_eq!(custom.state(&bot_a).unwrap().last_active_at_ms, 16_000);
+}
+
+#[test]
+fn l0_redacts_secret_crossing_truncation_boundary_and_empty_visible_nodes_hides_all_mounts() {
+    let dir = TempDir::new().unwrap();
+    let store = BotMindStore::new(dir.path().join("mind"), SecretRedactor::default());
+    let bot_id = BotId("bot_boundary".into());
+
+    // Simulate external disk edit placing a secret right across the truncation cut.
+    let bot_dir = store.ensure_bot_dir(&bot_id).unwrap();
+    fs::write(
+        bot_dir.join("SOUL.md"),
+        "0123456789sk-BoundarySecret1234567890tail",
+    )
+    .unwrap();
+    fs::write(bot_dir.join("memory").join(".tmp-ignored.md"), "ignored").unwrap();
+    fs::write(bot_dir.join("memory").join("readme.txt"), "ignored").unwrap();
+    fs::create_dir_all(bot_dir.join("memory").join("subdir")).unwrap();
+    store
+        .write_topic(&bot_id, "valid_note", "Actual topic body.")
+        .unwrap();
+
+    let snapshot = store.read_mind(&bot_id).unwrap();
+    assert_eq!(snapshot.topic_files, vec!["valid_note"]);
+
+    let decision = evaluate_wake_injection(&snapshot, None, None);
+    let builder = ProgressiveContextBuilder::new(store)
+        .with_visible_nodes(vec![])
+        .with_l0_max_bytes(28);
+
+    let l0 = builder.build_l0(&snapshot, &decision);
+    assert!(l0.len() <= 28);
+    assert!(!l0.contains("sk-Boundary"));
+
+    let mount = hitchd_protocol::ProjectMount {
+        mount_id: MountId("mnt-a".into()),
+        project_id: ProjectId("proj-a".into()),
+        node_id: NodeId("node-a".into()),
+        role: MountRole::PrimaryDev,
+        local_path: "/repo/a".into(),
+        strategy_kind: WorkspaceStrategyKind::GitWorktree,
+        setup_commands: vec![],
+        verify_commands: vec![],
+    };
+    let summary = BotMountSummary::from(&mount);
+    assert!(summary.active);
+    assert_eq!(builder.build_l1(&[summary]), "");
+}
+
+#[test]
+fn symlink_or_junction_inside_mind_root_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("leak.md"), "TOP_SECRET_OUTSIDE").unwrap();
+
+    let mind_root = dir.path().join("mind");
+    let store = BotMindStore::new(mind_root.clone(), SecretRedactor::default());
+    let bot_id = BotId("bot_link".into());
+    let bot_dir = mind_root.join("bots").join("bot_link");
+    fs::create_dir_all(&bot_dir).unwrap();
+    let memory_link = bot_dir.join("memory");
+
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                memory_link.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, &memory_link).unwrap();
+    }
+
+    assert!(matches!(
+        store.read_mind(&bot_id),
+        Err(OrchestratorError::Invalid(_))
+    ));
+    assert!(matches!(
+        store.read_topic(&bot_id, "leak"),
+        Err(OrchestratorError::Invalid(_))
+    ));
+    assert!(matches!(
+        store.write_topic(&bot_id, "leak", "overwrite"),
+        Err(OrchestratorError::Invalid(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(outside.join("leak.md")).unwrap(),
+        "TOP_SECRET_OUTSIDE"
+    );
+}
