@@ -2327,3 +2327,295 @@ async fn p1_7_bot_on_sleep_releases_idle_home_thread_acp_endpoint() {
         "on_sleep must release the bot's idle home_thread_id ACP endpoint"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_5_ws_broadcasts_carry_monotonic_canonical_hlc_keys_for_bot_and_takeover() {
+    fn assert_canonical_hlc(key: &str, expected_node: &str, ctx: &str) {
+        let parts: Vec<&str> = key.split(':').collect();
+        assert_eq!(
+            parts.len(),
+            3,
+            "{ctx}: last_hlc_key must be canonical 3-part HLC, got {key:?}"
+        );
+        assert!(
+            u64::from_str_radix(parts[0], 16).is_ok()
+                && u32::from_str_radix(parts[1], 16).is_ok(),
+            "{ctx}: invalid hex HLC components in {key:?}"
+        );
+        assert_eq!(
+            parts[2], expected_node,
+            "{ctx}: unexpected actor node in {key:?}"
+        );
+    }
+
+    let a = node().await;
+    let mut ws = a.connect().await;
+    let mut events = a.connect().await;
+
+    call(
+        &mut ws,
+        "project.upsert",
+        json!({"project_id": "proj-ws-hlc", "name": "WS HLC Project"}),
+    )
+    .await;
+
+    // 1. Create bot -> first WS event.bot_updated carries canonical non-empty HLC matching snapshot.
+    let created = call(
+        &mut ws,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-ws-hlc",
+            "name": "Bot v1",
+            "host_node_id": a.node,
+            "visible_nodes": [a.node],
+            "default_profile": "prof-rust"
+        }),
+    )
+    .await;
+    let ev1 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-hlc"
+    })
+    .await;
+    let hlc_bot_1 = ev1["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_canonical_hlc(&hlc_bot_1, &a.node, "bot create");
+    assert_eq!(created["result"]["last_hlc_key"], hlc_bot_1);
+
+    // 2. Rename bot -> next WS event.bot_updated has strictly greater canonical HLC (no empty pre-broadcast).
+    let renamed = call(
+        &mut ws,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-ws-hlc",
+            "name": "Bot v2",
+            "host_node_id": a.node,
+            "visible_nodes": [a.node],
+            "default_profile": "prof-rust"
+        }),
+    )
+    .await;
+    let ev2 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-hlc"
+    })
+    .await;
+    let hlc_bot_2 = ev2["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_eq!(ev2["params"]["name"], "Bot v2");
+    assert_canonical_hlc(&hlc_bot_2, &a.node, "bot update");
+    assert!(
+        hlc_bot_2 > hlc_bot_1,
+        "bot update HLC {hlc_bot_2:?} must be strictly greater than {hlc_bot_1:?}"
+    );
+    assert_eq!(renamed["result"]["last_hlc_key"], hlc_bot_2);
+
+    // 3. Update mind while awake -> strictly greater canonical HLC.
+    call(
+        &mut ws,
+        "bot.mind_put",
+        json!({
+            "bot_id": "bot-ws-hlc",
+            "soul_md": "# Soul updated"
+        }),
+    )
+    .await;
+    let ev3 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-hlc"
+    })
+    .await;
+    let hlc_bot_3 = ev3["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_canonical_hlc(&hlc_bot_3, &a.node, "bot mind_put");
+    assert!(
+        hlc_bot_3 > hlc_bot_2,
+        "bot mind_put HLC {hlc_bot_3:?} must be strictly greater than {hlc_bot_2:?}"
+    );
+
+    // 4. Sleep bot -> strictly greater canonical HLC.
+    let slept = call(&mut ws, "bot.sleep", json!({"bot_id": "bot-ws-hlc"})).await;
+    let ev4 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-hlc"
+    })
+    .await;
+    let hlc_bot_4 = ev4["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_eq!(ev4["params"]["sleep_status"], "sleeping");
+    assert_canonical_hlc(&hlc_bot_4, &a.node, "bot sleep");
+    assert!(
+        hlc_bot_4 > hlc_bot_3,
+        "bot sleep HLC {hlc_bot_4:?} must be strictly greater than {hlc_bot_3:?}"
+    );
+    assert_eq!(slept["result"]["last_hlc_key"], hlc_bot_4);
+
+    // 5. Wake bot -> strictly greater canonical HLC.
+    let woke = call(&mut ws, "bot.wake", json!({"bot_id": "bot-ws-hlc"})).await;
+    let ev5 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-hlc"
+    })
+    .await;
+    let hlc_bot_5 = ev5["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_eq!(ev5["params"]["sleep_status"], "awake");
+    assert_canonical_hlc(&hlc_bot_5, &a.node, "bot wake");
+    assert!(
+        hlc_bot_5 > hlc_bot_4,
+        "bot wake HLC {hlc_bot_5:?} must be strictly greater than {hlc_bot_4:?}"
+    );
+    assert_eq!(woke["result"]["last_hlc_key"], hlc_bot_5);
+
+    // 6. Bind takeover -> canonical HLC.
+    let tk1 = call(
+        &mut ws,
+        "takeover.bind",
+        json!({
+            "takeover_id": "tk-ws-1",
+            "project_id": "proj-ws-hlc",
+            "bot_id": "bot-ws-hlc",
+            "role": "lead",
+            "autonomy_mode": "supervised",
+            "allowed_profiles": ["prof-rust"]
+        }),
+    )
+    .await;
+    let tk_ev1 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.takeover_updated" && msg["params"]["takeover_id"] == "tk-ws-1"
+    })
+    .await;
+    let hlc_tk1_1 = tk_ev1["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_canonical_hlc(&hlc_tk1_1, &a.node, "takeover bind");
+    assert_eq!(tk1["result"]["last_hlc_key"], hlc_tk1_1);
+
+    // 7. Update takeover -> strictly greater canonical HLC.
+    let tk1_upd = call(
+        &mut ws,
+        "takeover.bind",
+        json!({
+            "takeover_id": "tk-ws-1",
+            "project_id": "proj-ws-hlc",
+            "bot_id": "bot-ws-hlc",
+            "role": "lead",
+            "autonomy_mode": "autonomous",
+            "allowed_profiles": ["prof-rust"]
+        }),
+    )
+    .await;
+    let tk_ev2 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.takeover_updated" && msg["params"]["takeover_id"] == "tk-ws-1"
+    })
+    .await;
+    let hlc_tk1_2 = tk_ev2["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_eq!(tk_ev2["params"]["autonomy_mode"], "autonomous");
+    assert_canonical_hlc(&hlc_tk1_2, &a.node, "takeover update");
+    assert!(
+        hlc_tk1_2 > hlc_tk1_1,
+        "takeover update HLC {hlc_tk1_2:?} must be strictly greater than {hlc_tk1_1:?}"
+    );
+    assert_eq!(tk1_upd["result"]["last_hlc_key"], hlc_tk1_2);
+
+    // 8. Unbind takeover -> active=false with strictly greater canonical HLC.
+    let unbound = call(
+        &mut ws,
+        "takeover.unbind",
+        json!({"takeover_id": "tk-ws-1"}),
+    )
+    .await;
+    assert_eq!(unbound["result"]["unbound"], true);
+    let tk_ev3 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.takeover_updated" && msg["params"]["takeover_id"] == "tk-ws-1"
+    })
+    .await;
+    let hlc_tk1_3 = tk_ev3["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_eq!(tk_ev3["params"]["active"], false);
+    assert_canonical_hlc(&hlc_tk1_3, &a.node, "takeover unbind");
+    assert!(
+        hlc_tk1_3 > hlc_tk1_2,
+        "takeover unbind HLC {hlc_tk1_3:?} must be strictly greater than {hlc_tk1_2:?}"
+    );
+
+    // 9. Bind second takeover, then delete bot -> both deactivated takeover and deleted bot carry strictly greater canonical HLCs.
+    call(
+        &mut ws,
+        "takeover.bind",
+        json!({
+            "takeover_id": "tk-ws-2",
+            "project_id": "proj-ws-hlc",
+            "bot_id": "bot-ws-hlc",
+            "role": "reviewer",
+            "autonomy_mode": "supervised",
+            "allowed_profiles": ["prof-rust"]
+        }),
+    )
+    .await;
+    let tk2_ev1 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.takeover_updated" && msg["params"]["takeover_id"] == "tk-ws-2"
+    })
+    .await;
+    let hlc_tk2_1 = tk2_ev1["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_canonical_hlc(&hlc_tk2_1, &a.node, "takeover2 bind");
+
+    let del = call(&mut ws, "bot.delete", json!({"bot_id": "bot-ws-hlc"})).await;
+    assert_eq!(del["result"]["deleted"], true);
+
+    let tk2_ev2 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.takeover_updated" && msg["params"]["takeover_id"] == "tk-ws-2"
+    })
+    .await;
+    let hlc_tk2_2 = tk2_ev2["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_eq!(tk2_ev2["params"]["active"], false);
+    assert_canonical_hlc(&hlc_tk2_2, &a.node, "takeover2 deactivated by bot.delete");
+    assert!(
+        hlc_tk2_2 > hlc_tk2_1,
+        "deactivated takeover HLC {hlc_tk2_2:?} must be strictly greater than {hlc_tk2_1:?}"
+    );
+
+    let bot_del_ev = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-hlc"
+    })
+    .await;
+    let hlc_bot_del = bot_del_ev["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_eq!(bot_del_ev["params"]["deleted"], true);
+    assert_canonical_hlc(&hlc_bot_del, &a.node, "bot delete");
+    assert!(
+        hlc_bot_del > hlc_bot_5,
+        "bot delete HLC {hlc_bot_del:?} must be strictly greater than {hlc_bot_5:?}"
+    );
+
+    // 10. Idle sweep -> sleeping broadcast carries strictly greater canonical HLC.
+    call(
+        &mut ws,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-ws-sweep",
+            "name": "Sweep Bot",
+            "host_node_id": a.node,
+            "visible_nodes": [a.node],
+            "default_profile": "prof-rust"
+        }),
+    )
+    .await;
+    let sweep_ev1 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-sweep"
+    })
+    .await;
+    let hlc_sweep_1 = sweep_ev1["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_canonical_hlc(&hlc_sweep_1, &a.node, "sweep bot create");
+
+    let last_active = a
+        .state
+        .bots()
+        .get_bot(&BotId("bot-ws-sweep".into()))
+        .unwrap()
+        .unwrap()
+        .last_active_at_ms;
+    let swept = a
+        .state
+        .sweep_idle_bots(last_active + 31 * 60 * 1000)
+        .unwrap();
+    assert!(swept.contains(&BotId("bot-ws-sweep".into())));
+
+    let sweep_ev2 = recv_event_matching(&mut events, |msg| {
+        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-sweep"
+    })
+    .await;
+    let hlc_sweep_2 = sweep_ev2["params"]["last_hlc_key"].as_str().unwrap().to_owned();
+    assert_eq!(sweep_ev2["params"]["sleep_status"], "sleeping");
+    assert_canonical_hlc(&hlc_sweep_2, &a.node, "sweep bot sleep");
+    assert!(
+        hlc_sweep_2 > hlc_sweep_1,
+        "sweep bot HLC {hlc_sweep_2:?} must be strictly greater than {hlc_sweep_1:?}"
+    );
+}

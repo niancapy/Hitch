@@ -1622,3 +1622,136 @@ it("reconciles stale review_ready and loop_halted inbox alerts against authorita
   expect(screen.queryByText("Deleted Offline")).toBeNull();
   expect(screen.getByText("Still Halted")).toBeTruthy();
 });
+
+it("retains live canonical-HLC bot and takeover updates when stale reconnect snapshots resolve later", async () => {
+  const proj = {
+    project_id: "p1", name: "Hitch v2", conventions_path: null,
+    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 0, last_hlc_key: "0000019b00000001:00000001:local",
+  };
+  const oldBot = {
+    bot_id: "b-hlc", name: "Bot Stale Snapshot", host_node_id: "local", visible_nodes: ["local"],
+    default_profile: "review", soul_sha256: null, memory_sha256: null,
+    home_thread_id: null, sleep_status: "sleeping", last_active_at_ms: 1,
+    last_hlc_key: "0000019b00000001:00000001:local", deleted: false,
+  };
+  const oldTakeover = {
+    takeover_id: "tk-hlc", project_id: "p1", bot_id: "b-hlc", role: "stale-role",
+    autonomy_mode: "supervised", allowed_profiles: [], active: true,
+    last_hlc_key: "0000019b00000001:00000002:local",
+  };
+
+  const { replies, push, socket } = await mount(false, undefined, [], {
+    "project.list": [proj],
+    "bot.list": [oldBot],
+    "takeover.list": [oldTakeover],
+    "bot.mind_get": { bot_id: "b-hlc", soul_md: "", memory_md: "", soul_sha256: "", memory_sha256: "" },
+  });
+
+  let resolveBots!: (value: unknown) => void;
+  let resolveTakeovers!: (value: unknown) => void;
+  replies["bot.list"] = () => new Promise(resolve => { resolveBots = resolve; });
+  replies["takeover.list"] = () => new Promise(resolve => { resolveTakeovers = resolve; });
+
+  vi.useFakeTimers();
+  try {
+    act(() => socket.onclose!());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  } finally { vi.useRealTimers(); }
+
+  // Live updates with strictly greater canonical HLC keys arrive during reconnect
+  push("event.bot_updated", {
+    ...oldBot,
+    name: "Bot Live Canonical",
+    sleep_status: "awake",
+    last_hlc_key: "0000019b00000002:00000001:local",
+  });
+  push("event.takeover_updated", {
+    ...oldTakeover,
+    role: "live-canonical-role",
+    autonomy_mode: "autonomous",
+    last_hlc_key: "0000019b00000002:00000002:local",
+  });
+
+  // Stale snapshots resolve afterwards -> must NOT roll back live canonical updates
+  await act(async () => {
+    resolveBots([oldBot]);
+    resolveTakeovers([oldTakeover]);
+  });
+
+  await click("Bots");
+  expect(screen.getAllByText("Bot Live Canonical").length).toBeGreaterThanOrEqual(1);
+  expect(screen.queryByText("Bot Stale Snapshot")).toBeNull();
+  expect(screen.getByText(/live-canonical-role/)).toBeTruthy();
+  expect(screen.getByText("autonomous")).toBeTruthy();
+  expect(screen.queryByText(/stale-role/)).toBeNull();
+});
+
+it("records remote bot.deleted tombstone during reconnect so stale takeoverList cannot resurrect deleted bot or its takeover", async () => {
+  const proj = {
+    project_id: "p1", name: "Hitch v2", conventions_path: null,
+    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 0, last_hlc_key: "0000019b00000001:00000001:local",
+  };
+  const doomedBot = {
+    bot_id: "b-doomed", name: "Doomed Bot", host_node_id: "local", visible_nodes: ["local"],
+    default_profile: "review", soul_sha256: null, memory_sha256: null,
+    home_thread_id: null, sleep_status: "awake", last_active_at_ms: 1,
+    last_hlc_key: "0000019b00000001:00000001:local", deleted: false,
+  };
+  const survivorBot = {
+    ...doomedBot, bot_id: "b-survivor", name: "Survivor Bot",
+    last_hlc_key: "0000019b00000001:00000002:local",
+  };
+  const doomedTakeover = {
+    takeover_id: "tk-doomed", project_id: "p1", bot_id: "b-doomed", role: "lead",
+    autonomy_mode: "autonomous", allowed_profiles: [], active: true,
+    last_hlc_key: "0000019b00000001:00000003:local",
+  };
+  const survivorTakeover = {
+    takeover_id: "tk-survivor", project_id: "p1", bot_id: "b-survivor", role: "survivor-reviewer",
+    autonomy_mode: "supervised", allowed_profiles: [], active: true,
+    last_hlc_key: "0000019b00000001:00000004:local",
+  };
+
+  const { replies, push, socket } = await mount(false, undefined, [], {
+    "project.list": [proj],
+    "bot.list": [doomedBot, survivorBot],
+    "takeover.list": [doomedTakeover, survivorTakeover],
+    "bot.mind_get": { bot_id: "b-survivor", soul_md: "", memory_md: "", soul_sha256: "", memory_sha256: "" },
+  });
+
+  let resolveBots!: (value: unknown) => void;
+  let resolveTakeovers!: (value: unknown) => void;
+  replies["bot.list"] = () => new Promise(resolve => { resolveBots = resolve; });
+  replies["takeover.list"] = () => new Promise(resolve => { resolveTakeovers = resolve; });
+
+  vi.useFakeTimers();
+  try {
+    act(() => socket.onclose!());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  } finally { vi.useRealTimers(); }
+
+  // Even if bot.list resolves first (releasing inFlightBotOverlay) before the remote delete arrives,
+  // receiving event.bot_updated({ deleted: true }) while takeover.list is still in flight
+  // must record the tombstone in inFlightDeletedBots and clear the deleted bot's takeover!
+  await act(async () => {
+    resolveBots([doomedBot, survivorBot]);
+  });
+
+  push("event.bot_updated", {
+    ...doomedBot,
+    deleted: true,
+    last_hlc_key: "0000019b00000003:00000001:remote",
+  });
+
+  // Stale takeover.list containing doomedTakeover(active=true) resolves afterwards
+  await act(async () => {
+    resolveTakeovers([doomedTakeover, survivorTakeover]);
+  });
+
+  await click("Bots");
+  expect(screen.queryByText("Doomed Bot")).toBeNull();
+  expect(screen.queryByText(/绑定将换帅/)).toBeNull();
+  expect(screen.queryByText(/b-doomed/)).toBeNull();
+  expect(screen.getAllByText("Survivor Bot").length).toBeGreaterThanOrEqual(1);
+  expect(screen.getByText(/survivor-reviewer/)).toBeTruthy();
+});

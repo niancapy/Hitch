@@ -263,7 +263,7 @@ impl GatewayState {
         ProjectTakeoverManager,
         Arc<GatewayBotLifecycle>,
     ) {
-        let takeovers = ProjectTakeoverManager::new(storage.clone());
+        let takeovers = ProjectTakeoverManager::new(storage.clone()).with_deferred_broadcast();
         let lifecycle = Arc::new(GatewayBotLifecycle::default());
         let mind_store = BotMindStore::new(home.mind_dir(), redactor);
         let bots = BotHostManager::new(
@@ -271,7 +271,8 @@ impl GatewayState {
             Arc::new(StoreBotMindProvider::new(mind_store)),
             lifecycle.clone(),
         )
-        .with_takeover_updates(takeovers.update_sender());
+        .with_takeover_updates(takeovers.update_sender())
+        .with_deferred_broadcast();
         (bots, takeovers, lifecycle)
     }
 
@@ -312,6 +313,9 @@ impl GatewayState {
         for bot_id in &slept {
             if let Some(bot) = self.hub.storage.get_bot(bot_id).map_err(internal)? {
                 self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
+                if let Some(saved) = self.hub.storage.get_bot(bot_id).map_err(internal)? {
+                    self.bots.publish_update(saved);
+                }
             }
         }
         Ok(slept)
@@ -1100,6 +1104,7 @@ impl GatewayState {
                     .get_bot(&bot.bot_id)
                     .map_err(internal)?
                     .unwrap_or(bot);
+                self.bots.publish_update(saved.clone());
                 encode(saved)
             }
             RpcCall::BotDelete(p) => {
@@ -1115,8 +1120,24 @@ impl GatewayState {
                             "delete",
                             json!({}),
                         )?;
+                        if let Some(updated) = self
+                            .hub
+                            .storage
+                            .get_project_takeover(&takeover.takeover_id)
+                            .map_err(internal)?
+                        {
+                            self.takeovers.publish_update(updated);
+                        }
                     }
                     self.record_and_broadcast_op("bot", &p.bot_id.0, "delete", json!({}))?;
+                    if let Some(deleted_bot) = self
+                        .hub
+                        .storage
+                        .get_bot_including_deleted(&p.bot_id)
+                        .map_err(internal)?
+                    {
+                        self.bots.publish_update(deleted_bot);
+                    }
                 }
                 encode(BotDeleteResult { deleted })
             }
@@ -1128,6 +1149,9 @@ impl GatewayState {
                     && bot.sleep_status == BotSleepStatus::Awake
                 {
                     self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
+                    if let Some(saved) = self.hub.storage.get_bot(&bot_id).map_err(internal)? {
+                        self.bots.publish_update(saved);
+                    }
                 }
                 encode(docs)
             }
@@ -1145,6 +1169,7 @@ impl GatewayState {
                     .get_bot(&outcome.bot.bot_id)
                     .map_err(internal)?
                     .unwrap_or(outcome.bot);
+                self.bots.publish_update(saved.clone());
                 encode(saved)
             }
             RpcCall::BotSleep(p) => {
@@ -1156,6 +1181,7 @@ impl GatewayState {
                     .get_bot(&bot.bot_id)
                     .map_err(internal)?
                     .unwrap_or(bot);
+                self.bots.publish_update(saved.clone());
                 encode(saved)
             }
             RpcCall::TakeoverList(p) => encode(self.takeovers.list(p).map_err(board_error)?),
@@ -1165,6 +1191,14 @@ impl GatewayState {
                 let unbound = self.takeovers.unbind(p, now_ms()).map_err(board_error)?;
                 if unbound {
                     self.record_and_broadcast_op("takeover", &tid.0, "delete", json!({}))?;
+                    if let Some(updated) = self
+                        .hub
+                        .storage
+                        .get_project_takeover(&tid)
+                        .map_err(internal)?
+                    {
+                        self.takeovers.publish_update(updated);
+                    }
                 }
                 encode(TakeoverUnbindResult { unbound })
             }
@@ -1187,6 +1221,14 @@ impl GatewayState {
                     .map_err(board_error)?;
                 if unbound {
                     self.record_and_broadcast_op("takeover", &tid.0, "delete", json!({}))?;
+                    if let Some(updated) = self
+                        .hub
+                        .storage
+                        .get_project_takeover(&tid)
+                        .map_err(internal)?
+                    {
+                        self.takeovers.publish_update(updated);
+                    }
                 }
                 Ok(Value::Null)
             }
@@ -1201,6 +1243,14 @@ impl GatewayState {
             .map_err(board_error)?;
         for old in deactivated {
             self.record_and_broadcast_op("takeover", &old.takeover_id.0, "delete", json!({}))?;
+            if let Some(updated) = self
+                .hub
+                .storage
+                .get_project_takeover(&old.takeover_id)
+                .map_err(internal)?
+            {
+                self.takeovers.publish_update(updated);
+            }
         }
         self.record_and_broadcast_op(
             "takeover",
@@ -1214,6 +1264,7 @@ impl GatewayState {
             .get_project_takeover(&takeover.takeover_id)
             .map_err(internal)?
             .unwrap_or(takeover);
+        self.takeovers.publish_update(saved.clone());
         Ok(saved)
     }
 

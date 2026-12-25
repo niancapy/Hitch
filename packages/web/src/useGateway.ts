@@ -183,11 +183,14 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }
 
   function upsertBotState(bot: BotRecord) {
+    if (bot.deleted) {
+      inFlightDeletedBots.current?.add(bot.bot_id);
+      inFlightBotMind.current?.delete(bot.bot_id);
+    }
     const overlay = inFlightBotOverlay.current;
     if (overlay) {
       if (bot.deleted) {
         overlay.set(bot.bot_id, { deleted: true });
-        inFlightBotMind.current?.delete(bot.bot_id);
       } else {
         const prev = overlay.get(bot.bot_id);
         if (!prev || (!prev.deleted && bot.last_hlc_key >= prev.bot.last_hlc_key)) {
@@ -200,9 +203,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const exists = rows.some(b => b.bot_id === bot.bot_id);
       return exists ? rows.map(b => b.bot_id === bot.bot_id ? bot : b) : [...rows, bot];
     });
+    if (bot.deleted) {
+      setTakeovers(rows => rows.filter(t => t.bot_id !== bot.bot_id));
+    }
   }
 
   function upsertTakeoverState(takeover: ProjectTakeover) {
+    if (inFlightDeletedBots.current?.has(takeover.bot_id)) return;
     const overlay = inFlightTakeoverOverlay.current;
     if (overlay) {
       const prev = overlay.get(takeover.takeover_id);
@@ -728,7 +735,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           }),
           client.botList().then(list => {
             if (controller.signal.aborted) return;
-            const map = new Map(list.filter(b => !b.deleted).map(b => [b.bot_id, b]));
+            const map = new Map(
+              list.filter(b => !b.deleted && !deletedBots.has(b.bot_id)).map(b => [b.bot_id, b]),
+            );
             for (const [id, entry] of botOverlay) {
               if (entry.deleted) {
                 map.delete(id);
