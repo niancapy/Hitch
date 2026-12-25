@@ -1,11 +1,21 @@
-import { useMemo, useState } from "react";
-import { Undo2 } from "lucide-react";
-import type { ThreadEvent } from "@hitch/protocol";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { JsonValue, ThreadEvent } from "@hitch/protocol";
+import {
+  IconCheck,
+  IconChevronRight,
+  IconCopy,
+  IconFileCode,
+  IconHandoff,
+  IconRollback,
+  IconTrace,
+} from "./icons";
 import { Button, Dialog } from "./primitives";
 
 export function isRollback({ event_kind, payload }: ThreadEvent) {
-  return event_kind === "rolled_back" || (payload !== null && typeof payload === "object"
-    && !Array.isArray(payload) && payload.kind === "rolled_back");
+  return (
+    event_kind === "rolled_back" ||
+    (payload !== null && typeof payload === "object" && !Array.isArray(payload) && payload.kind === "rolled_back")
+  );
 }
 
 export function projectVisibleEvents(events: readonly ThreadEvent[]) {
@@ -13,8 +23,8 @@ export function projectVisibleEvents(events: readonly ThreadEvent[]) {
   for (const event of events.toSorted((a, b) => a.seq - b.seq)) {
     if (isRollback(event)) {
       const { payload } = event;
-      const before = payload && typeof payload === "object" && !Array.isArray(payload)
-        ? payload.seq_before_turn : undefined;
+      const before =
+        payload && typeof payload === "object" && !Array.isArray(payload) ? payload.seq_before_turn : undefined;
       if (typeof before === "number" && Number.isSafeInteger(before) && before >= 0) {
         while (visible.length && visible.at(-1)!.seq > before) visible.pop();
       } else if (before === undefined) {
@@ -39,83 +49,458 @@ export function eventText({ payload }: ThreadEvent) {
   return JSON.stringify(payload);
 }
 
-function TurnContent({ events }: { events: ThreadEvent[] }) {
-  const blocks: { event: ThreadEvent; text: string }[] = [];
+type ActivityItem =
+  | { kind: "thought"; key: number; text: string }
+  | { kind: "tool_call" | "tool_result"; key: number; text: string; payload: JsonValue }
+  | { kind: "permission"; key: number; text: string };
+
+type RenderBlock =
+  | { kind: "user"; key: number; text: string }
+  | { kind: "assistant"; key: number; text: string }
+  | { kind: "activity"; groupId: string; items: ActivityItem[]; thoughtCount: number; toolCount: number }
+  | { kind: "failed"; key: number; event: ThreadEvent; text: string }
+  | { kind: "cancelled"; key: number };
+
+const ACTIVITY_EVENT_KINDS = new Set<ThreadEvent["event_kind"]>([
+  "thought_delta",
+  "tool_call",
+  "tool_result",
+  "permission_requested",
+]);
+
+function buildTurnBlocks(turnId: string, events: ThreadEvent[]): RenderBlock[] {
+  const blocks: RenderBlock[] = [];
+  const hasAssistantDelta = events.some(e => e.event_kind === "assistant_delta");
+
   for (const event of events) {
-    const last = blocks.at(-1);
-    const kind = event.event_kind;
-    if ((kind === "assistant_delta" || kind === "thought_delta") && last?.event.event_kind === kind) {
-      last.text += eventText(event);
-    } else {
-      blocks.push({ event, text: eventText(event) });
-    }
-  }
-  return blocks.map(({ event, text }) => {
-    const key = event.seq;
-    switch (event.event_kind) {
-      case "user_message": return <p key={key} className="message user">{text}</p>;
-      case "assistant_delta": return <p key={key} className="message">{text}</p>;
-      case "thought_delta": return <details key={key}><summary>思考过程</summary><p className="message">{text}</p></details>;
-      case "tool_call":
-      case "tool_result": return <details key={key} className="tool">
-        <summary>{event.event_kind === "tool_call" ? "工具调用" : "工具结果"} · {text.slice(0, 72)}</summary>
-        <pre>{JSON.stringify(event.payload, null, 2)}</pre>
-      </details>;
-      case "turn_failed": {
-        const p = event.payload;
-        if (p && typeof p === "object" && !Array.isArray(p) && p.stop_reason === "quota_exhausted") {
-          return <p role="alert" key={key}>配额已耗尽 · {String(p.reason)}</p>;
+    const text = eventText(event);
+    if (ACTIVITY_EVENT_KINDS.has(event.event_kind)) {
+      let last = blocks.at(-1);
+      if (!last || last.kind !== "activity") {
+        const groupId = `${turnId}:${event.item_id ?? event.seq}`;
+        last = { kind: "activity", groupId, items: [], thoughtCount: 0, toolCount: 0 };
+        blocks.push(last);
+      }
+      if (event.event_kind === "thought_delta") {
+        const prevItem = last.items.at(-1);
+        if (prevItem && prevItem.kind === "thought") {
+          prevItem.text += text;
+        } else {
+          last.items.push({ kind: "thought", key: event.seq, text });
+          last.thoughtCount += 1;
         }
-        return <p role="alert" key={key}>执行失败 · {text}</p>;
+      } else if (event.event_kind === "tool_call" || event.event_kind === "tool_result") {
+        last.items.push({ kind: event.event_kind, key: event.seq, text, payload: event.payload });
+        last.toolCount += 1;
+      } else if (event.event_kind === "permission_requested") {
+        last.items.push({ kind: "permission", key: event.seq, text });
+        last.toolCount += 1;
+      }
+      continue;
+    }
+
+    switch (event.event_kind) {
+      case "user_message":
+        blocks.push({ kind: "user", key: event.seq, text });
+        break;
+      case "assistant_delta": {
+        const prev = blocks.at(-1);
+        if (prev && prev.kind === "assistant") prev.text += text;
+        else blocks.push({ kind: "assistant", key: event.seq, text });
+        break;
       }
       case "turn_completed": {
         const p = event.payload;
-        if (!events.some(e => e.event_kind === "assistant_delta") && p && typeof p === "object"
-          && !Array.isArray(p) && typeof p.final_text === "string") {
-          return <p key={key} className="message">{p.final_text}</p>;
+        if (!hasAssistantDelta && p && typeof p === "object" && !Array.isArray(p) && typeof p.final_text === "string") {
+          blocks.push({ kind: "assistant", key: event.seq, text: p.final_text });
         }
-        return null;
+        break;
       }
-      case "turn_cancelled": return <p className="meta" key={key}>本轮已中止</p>;
-      case "permission_requested": return <p className="meta" key={key}>请求权限 · {text}</p>;
+      case "turn_failed":
+        blocks.push({ kind: "failed", key: event.seq, event, text });
+        break;
+      case "turn_cancelled":
+        blocks.push({ kind: "cancelled", key: event.seq });
+        break;
     }
-  });
+  }
+
+  return blocks;
 }
 
-export function Timeline({ events, onRollback, busy }: {
+function collectPathsFromObject(obj: Record<string, JsonValue | undefined>, out: Set<string>) {
+  const singleKeys = ["path", "file_path", "filePath", "target_file", "new_path"];
+  for (const key of singleKeys) {
+    const val = obj[key];
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed && !trimmed.includes("\n") && trimmed.length <= 240) out.add(trimmed);
+    }
+  }
+  const arrayKeys = ["files", "edited_files", "touched_files", "paths"];
+  for (const key of arrayKeys) {
+    const val = obj[key];
+    if (Array.isArray(val)) {
+      for (const entry of val) {
+        if (typeof entry === "string") {
+          const trimmed = entry.trim();
+          if (trimmed && !trimmed.includes("\n") && trimmed.length <= 240) out.add(trimmed);
+        }
+      }
+    }
+  }
+}
+
+export function extractTouchedFiles(events: readonly ThreadEvent[]): string[] {
+  const paths = new Set<string>();
+  for (const event of events) {
+    if (event.event_kind !== "tool_call" && event.event_kind !== "tool_result") continue;
+    const p = event.payload;
+    if (!p || typeof p !== "object" || Array.isArray(p)) continue;
+    collectPathsFromObject(p, paths);
+    for (const nestedKey of ["arguments", "input", "params", "result"]) {
+      const nested = p[nestedKey];
+      if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+        collectPathsFromObject(nested, paths);
+      }
+    }
+  }
+  return Array.from(paths);
+}
+
+function activitySummaryLabel(block: Extract<RenderBlock, { kind: "activity" }>, live: boolean): string {
+  const { thoughtCount, toolCount } = block;
+  if (live) {
+    if (thoughtCount > 0 && toolCount > 0) return `正在思考并执行 · ${toolCount} 项操作`;
+    if (toolCount > 0) return `正在执行 ${toolCount} 项操作…`;
+    return "正在思考…";
+  }
+  if (thoughtCount > 0 && toolCount > 0) return `已思考并执行 ${toolCount} 项操作`;
+  if (toolCount > 0) return `已执行 ${toolCount} 项操作`;
+  return "已思考";
+}
+
+function extractTurnMarkdown(events: readonly ThreadEvent[]): string {
+  const assistantParts: string[] = [];
+  for (const event of events) {
+    if (event.event_kind === "assistant_delta") {
+      assistantParts.push(eventText(event));
+    } else if (event.event_kind === "turn_completed") {
+      const p = event.payload;
+      if (!assistantParts.length && p && typeof p === "object" && !Array.isArray(p) && typeof p.final_text === "string") {
+        assistantParts.push(p.final_text);
+      }
+    }
+  }
+  if (assistantParts.length) return assistantParts.join("");
+  const userParts = events.filter(e => e.event_kind === "user_message").map(eventText);
+  return userParts.join("\n\n");
+}
+
+function turnPromptPreview(events: readonly ThreadEvent[], index: number): string {
+  const user = events.find(e => e.event_kind === "user_message");
+  if (user) {
+    const text = eventText(user).replace(/\s+/g, " ").trim();
+    if (text) return text.length > 64 ? text.slice(0, 64) + "…" : text;
+  }
+  const assistant = events.find(e => e.event_kind === "assistant_delta" || e.event_kind === "turn_completed");
+  if (assistant) {
+    const text = eventText(assistant).replace(/\s+/g, " ").trim();
+    if (text) return text.length > 64 ? text.slice(0, 64) + "…" : text;
+  }
+  return `第 ${index + 1} 轮`;
+}
+
+function isTurnLive(events: readonly ThreadEvent[]): boolean {
+  const last = events.at(-1);
+  if (!last) return false;
+  return !["turn_completed", "turn_failed", "turn_cancelled", "rolled_back"].includes(last.event_kind);
+}
+
+export type TimelineProps = {
   events: ThreadEvent[];
   onRollback: (turnId: string) => void;
   busy: boolean;
-}) {
+  onOpenDiff?: (path?: string) => void;
+  onHandoff?: () => void;
+  onInspectTrace?: (turnId: string) => void;
+};
+
+export function Timeline({ events, onRollback, busy, onOpenDiff, onHandoff, onInspectTrace }: TimelineProps) {
   const [selected, setSelected] = useState<string>();
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [copiedTurnId, setCopiedTurnId] = useState<string>("");
+  const [activeTurnId, setActiveTurnId] = useState<string>("");
+  const [hoveredTurnId, setHoveredTurnId] = useState<string>("");
+  const turnRefs = useRef(new Map<string, HTMLElement>());
+
   const visible = useMemo(() => projectVisibleEvents(events), [events]);
-  const turns = new Map<string, ThreadEvent[]>();
-  for (const event of visible) {
-    if (event.event_kind === "model_changed" || event.event_kind === "rolled_back") continue;
-    const items = turns.get(event.turn_id) ?? [];
-    items.push(event);
-    turns.set(event.turn_id, items);
+
+  const turns = useMemo(() => {
+    const map = new Map<string, ThreadEvent[]>();
+    for (const event of visible) {
+      if (event.event_kind === "model_changed" || event.event_kind === "rolled_back") continue;
+      const items = map.get(event.turn_id) ?? [];
+      items.push(event);
+      map.set(event.turn_id, items);
+    }
+    return Array.from(map.entries());
+  }, [visible]);
+
+  const turnIdSet = useMemo(() => new Set(turns.map(([id]) => id)), [turns]);
+
+  useEffect(() => {
+    if (!turns.length) {
+      setActiveTurnId("");
+      return;
+    }
+    if (!activeTurnId || !turnIdSet.has(activeTurnId)) {
+      setActiveTurnId(turns[turns.length - 1]![0]);
+    }
+  }, [turns, turnIdSet, activeTurnId]);
+
+  useEffect(() => {
+    if (turns.length < 2 || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      entries => {
+        const visibleEntry = entries
+          .filter(entry => entry.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+        const turnId = visibleEntry?.target.getAttribute("data-turn-id");
+        if (turnId) setActiveTurnId(turnId);
+      },
+      { threshold: [0.15, 0.5] },
+    );
+    for (const [id] of turns) {
+      const el = turnRefs.current.get(id);
+      if (el) observer.observe(el);
+    }
+    return () => observer.disconnect();
+  }, [turns]);
+
+  function toggleGroup(groupId: string) {
+    setExpandedGroups(current => ({ ...current, [groupId]: !current[groupId] }));
   }
-  return <>
-    {[...turns].map(([id, items]) => {
-      const date = new Date(items[0]!.created_at_ms);
-      return <article key={id} className="turn">
-        <div className="row meta">
-          <time className="grow" dateTime={date.toISOString()}>{date.toLocaleString()}</time>
-          <Button disabled={busy} onClick={() => setSelected(id)}><Undo2 /> 回滚到此轮前</Button>
-        </div>
-        <TurnContent events={items} />
-      </article>;
-    })}
-    <Dialog title="回滚到此轮前？" open={!!selected && turns.has(selected)} onOpenChange={() => setSelected(undefined)}>
-      <p>工作区将恢复到该轮开始前的快照，此轮及后续对话将从时间线移除。</p>
-      <div className="row justify-end">
-        <Button onClick={() => setSelected(undefined)}>取消</Button>
-        <Button className="primary" disabled={busy} onClick={() => {
-          onRollback(selected!);
-          setSelected(undefined);
-        }}>确认回滚</Button>
+
+  function copyTurn(turnId: string, items: ThreadEvent[]) {
+    const markdown = extractTurnMarkdown(items);
+    if (!markdown) return;
+    void navigator.clipboard?.writeText(markdown).catch(() => {});
+    setCopiedTurnId(turnId);
+    setTimeout(() => {
+      setCopiedTurnId(current => (current === turnId ? "" : current));
+    }, 1600);
+  }
+
+  return (
+    <div className="timeline-shell">
+      <div className="timeline-stream">
+        {turns.map(([id, items], turnIndex) => {
+          const date = new Date(items[0]!.created_at_ms);
+          const blocks = buildTurnBlocks(id, items);
+          const touchedFiles = extractTouchedFiles(items);
+          const live = turnIndex === turns.length - 1 && isTurnLive(items);
+          const lastActivityIdx = blocks.reduce((acc, b, idx) => (b.kind === "activity" ? idx : acc), -1);
+          const hasCopyable = extractTurnMarkdown(items).length > 0;
+
+          return (
+            <article
+              key={id}
+              className="turn"
+              data-turn-id={id}
+              ref={el => {
+                if (el) turnRefs.current.set(id, el);
+                else turnRefs.current.delete(id);
+              }}
+            >
+              <div className="turn-meta">
+                <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>
+                <span className="tabular">#{turnIndex + 1}</span>
+              </div>
+
+              {blocks.map((block, blockIdx) => {
+                if (block.kind === "user") {
+                  return (
+                    <p key={block.key} className="message user">
+                      {block.text}
+                    </p>
+                  );
+                }
+                if (block.kind === "assistant") {
+                  return (
+                    <p key={block.key} className="message">
+                      {block.text}
+                    </p>
+                  );
+                }
+                if (block.kind === "activity") {
+                  const isOpen = Boolean(expandedGroups[block.groupId]);
+                  const groupLive = live && blockIdx === lastActivityIdx;
+                  return (
+                    <details key={block.groupId} className="activity-group" open={isOpen}>
+                      <summary
+                        className="activity-summary"
+                        onClick={e => {
+                          e.preventDefault();
+                          toggleGroup(block.groupId);
+                        }}
+                      >
+                        <IconChevronRight className="activity-chevron" size={14} />
+                        {groupLive && <span className="status-dot running" aria-hidden="true" />}
+                        <span className="activity-count">{activitySummaryLabel(block, groupLive)}</span>
+                      </summary>
+                      <div className="activity-body">
+                        {block.items.map(item => {
+                          if (item.kind === "thought") {
+                            return (
+                              <p key={item.key} className="activity-thought">
+                                {item.text}
+                              </p>
+                            );
+                          }
+                          if (item.kind === "permission") {
+                            return (
+                              <p key={item.key} className="meta">
+                                请求权限 · {item.text}
+                              </p>
+                            );
+                          }
+                          return (
+                            <div key={item.key} className="tool-entry">
+                              <div className="tool-entry-head">
+                                <span>
+                                  {item.kind === "tool_call" ? "工具调用" : "工具结果"} · {item.text.slice(0, 72)}
+                                </span>
+                              </div>
+                              <pre>{JSON.stringify(item.payload, null, 2)}</pre>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </details>
+                  );
+                }
+                if (block.kind === "failed") {
+                  const p = block.event.payload;
+                  if (p && typeof p === "object" && !Array.isArray(p) && p.stop_reason === "quota_exhausted") {
+                    return (
+                      <p role="alert" key={block.key}>
+                        配额已耗尽 · {String(p.reason)}
+                      </p>
+                    );
+                  }
+                  return (
+                    <p role="alert" key={block.key}>
+                      执行失败 · {block.text}
+                    </p>
+                  );
+                }
+                return (
+                  <p className="meta" key={block.key}>
+                    本轮已中止
+                  </p>
+                );
+              })}
+
+              {touchedFiles.length > 0 && (
+                <div className="edited-files-bar" aria-label="本轮触达文件">
+                  <span className="edited-files-label">
+                    <IconFileCode size={13} />
+                    已触达文件
+                  </span>
+                  {touchedFiles.map(filePath => (
+                    <Button
+                      key={filePath}
+                      className="edited-file-pill"
+                      onClick={() => onOpenDiff?.(filePath)}
+                    >
+                      <IconFileCode size={12} />
+                      <span>{filePath}</span>
+                    </Button>
+                  ))}
+                </div>
+              )}
+
+              <div className="turn-actions" role="toolbar" aria-label={`第 ${turnIndex + 1} 轮操作`}>
+                {hasCopyable && (
+                  <Button onClick={() => copyTurn(id, items)}>
+                    {copiedTurnId === id ? <IconCheck size={13.5} /> : <IconCopy size={13.5} />}
+                    {copiedTurnId === id ? "已复制" : "复制"}
+                  </Button>
+                )}
+                <Button disabled={busy} onClick={() => setSelected(id)}>
+                  <IconRollback size={13.5} /> 回滚到此轮前
+                </Button>
+                {onInspectTrace && (
+                  <Button disabled={busy} onClick={() => onInspectTrace(id)}>
+                    <IconTrace size={13.5} /> 查看 Trace
+                  </Button>
+                )}
+                {onHandoff && (
+                  <Button disabled={busy} aria-label="从此处换引擎接力" onClick={onHandoff}>
+                    <IconHandoff size={13.5} /> 接力
+                  </Button>
+                )}
+              </div>
+            </article>
+          );
+        })}
       </div>
-    </Dialog>
-  </>;
+
+      {turns.length >= 2 && (
+        <nav className="outline-rail" aria-label="对话大纲">
+          {turns.map(([id, items], index) => {
+            const preview = turnPromptPreview(items, index);
+            const current = activeTurnId === id;
+            const hovered = hoveredTurnId === id;
+            return (
+              <div
+                key={id}
+                className="outline-tick-wrap"
+                onMouseEnter={() => setHoveredTurnId(id)}
+                onMouseLeave={() => setHoveredTurnId(cur => (cur === id ? "" : cur))}
+              >
+                <button
+                  type="button"
+                  className="outline-tick"
+                  title={preview}
+                  aria-label={`跳转到第 ${index + 1} 轮：${preview}`}
+                  aria-current={current ? "true" : undefined}
+                  onFocus={() => setHoveredTurnId(id)}
+                  onBlur={() => setHoveredTurnId(cur => (cur === id ? "" : cur))}
+                  onClick={() => {
+                    setActiveTurnId(id);
+                    turnRefs.current.get(id)?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+                  }}
+                />
+                {hovered && (
+                  <div className="outline-preview" role="tooltip">
+                    <span className="outline-preview-index">#{index + 1}</span>
+                    <span className="outline-preview-text">{preview}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </nav>
+      )}
+
+      <Dialog title="回滚到此轮前？" open={!!selected && turnIdSet.has(selected)} onOpenChange={() => setSelected(undefined)}>
+        <p>工作区将恢复到该轮开始前的快照，此轮及后续对话将从时间线移除。</p>
+        <div className="row justify-end">
+          <Button onClick={() => setSelected(undefined)}>取消</Button>
+          <Button
+            className="primary"
+            disabled={busy}
+            onClick={() => {
+              onRollback(selected!);
+              setSelected(undefined);
+            }}
+          >
+            确认回滚
+          </Button>
+        </div>
+      </Dialog>
+    </div>
+  );
 }

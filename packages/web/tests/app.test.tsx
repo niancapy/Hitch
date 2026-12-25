@@ -529,7 +529,7 @@ it("saves terminal preferences and follows the global, per-device and per-launch
   await click("保存工作台偏好");
   expect(calls.at(-1)).toEqual({ method: "prefs.ui_surface_put", params: { prefs } });
   await click("新建 Worker");
-  expect(screen.getByText(">_ 终端").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByText("终端").getAttribute("aria-pressed")).toBe("true");
   await click("关闭");
   const pi = { ...settings.agent_configs[1]!, opens_as: "terminal", tui_command: "pi", tui_extra_args: ["--flag"] };
   const updated = { ...settings, config_revision: 8, agent_configs: [codex, pi] };
@@ -540,11 +540,11 @@ it("saves terminal preferences and follows the global, per-device and per-launch
   replies["node.settings_patch"] = { ...updated, config_revision: 9, agent_configs: [{ ...codex, opens_as: "chat" }, pi] };
   await act(async () => typeIn("Codex 默认打开方式", "chat"));
   await click("新建 Worker");
-  expect(screen.getByText("💬 聊天").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByText("聊天").getAttribute("aria-pressed")).toBe("true");
   typeIn("Agent", "system_pi");
-  expect(screen.getByText(">_ 终端").getAttribute("aria-pressed")).toBe("true");
-  await click("💬 聊天");
-  expect(screen.getByText("💬 聊天").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByText("终端").getAttribute("aria-pressed")).toBe("true");
+  await click("聊天");
+  expect(screen.getByText("聊天").getAttribute("aria-pressed")).toBe("true");
   await click("关闭");
   fireEvent.click(screen.getAllByText("路径与默认模型")[1]!);
   const form = within(screen.getByText("保存 SystemPi").closest("form")!);
@@ -576,7 +576,7 @@ async function draftTerminalReview() {
     };
   });
   fireEvent.click(screen.getByLabelText("新建 Worker"));
-  await clickReviewButton(">_ 终端");
+  await clickReviewButton("终端");
   await clickReviewButton("启动 Worker");
   await attached;
   expect(gateway.calls).toContainEqual({ method: "pty.attach",
@@ -690,7 +690,7 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   await click("codex · t");
   await click("新建 Worker");
   typeIn("Agent", "system_pi");
-  await click(">_ 终端");
+  await click("终端");
   await click("启动 Worker");
   expect(calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({
     target_node_id: "local", cwd: "/example", create_new_worktree: false, session_kind: tui.session_kind,
@@ -726,7 +726,7 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   expect(screen.queryByText(/Exited \(9\)/)).toBeNull();
   push("event.pty_exited", { pty_id: "p", origin_node_id: "local", exit_code: 3 });
   expect(screen.getByText(/Exited \(3\)/)).toBeTruthy();
-  await act(async () => { fireEvent.click(within(tabs).getByRole("button", { name: "关闭 >_ Terminal Worker · Pi" })); });
+  await act(async () => { fireEvent.click(within(tabs).getByRole("button", { name: "关闭 Terminal Worker · Pi" })); });
   expect(calls).toContainEqual({ method: "pty.detach", params: { pty_id: "p", target_node_id: "local" } });
   expect(calls.some(c => c.method === "pty.kill")).toBe(false);
 });
@@ -736,7 +736,7 @@ it("sends an isolated worktree request with an explicit working directory", asyn
   replies["pty.spawn"] = new Error("No repository");
   await click("新建 Worker");
   typeIn("工作目录", "/repo");
-  await click(">_ 终端");
+  await click("终端");
   typeIn("目录策略", "new");
   await click("启动 Worker");
   expect(calls.at(-1)).toMatchObject({ method: "pty.spawn", params: { cwd: "/repo", create_new_worktree: true } });
@@ -760,7 +760,7 @@ it("addresses the standalone PTY worktree and opens a single automatic shell the
   replies["pty.resize"] = { cols: 80, rows: 24, is_controller: true };
   await click("新建 Worker");
   typeIn("工作目录", "/repo");
-  await click(">_ 终端");
+  await click("终端");
   typeIn("目录策略", "new");
   await click("启动 Worker");
   const drawer = await screen.findByLabelText("终端抽屉");
@@ -773,8 +773,8 @@ it("addresses the standalone PTY worktree and opens a single automatic shell the
   expect(calls).toContainEqual({ method: "pty.resize", params: {
     target_node_id: "local", pty_id: "shell", cols: 80, rows: 24, take_control: true,
   } });
-  fireEvent.click(within(drawer).getByRole("button", { name: ">_ bash · 收起终端" }));
-  expect(within(drawer).getByRole("button", { name: ">_ bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(within(drawer).getByRole("button", { name: "bash · 收起终端" }));
+  expect(within(drawer).getByRole("button", { name: "bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
 });
 
 const server = { node_id: "remote", alias: "DevBox", endpoint_url: "ws://dev.test:9400/mesh",
@@ -979,7 +979,7 @@ it("pairs, scans, dismisses, restores, adds and bootstraps an SSH host through a
     connection_state: { status: "connected", daemon_version: "3" } }] };
   await act(async () => connected({ node_id: "work-node", detected_agents: [] }));
   expect(card().getByText(/已连接/)).toBeTruthy();
-  expect(card().getByText(">_ 远程终端")).toBeTruthy();
+  expect(card().getByText("远程终端")).toBeTruthy();
   replies["node.settings_get"] = { ...remote, node_id: "work-node" };
   replies["node.builtin_pi_providers_get"] = { node_id: "work-node", providers: [], config_revision: 2 };
   await act(async () => { fireEvent.click(card().getByText("管理设置")); });
@@ -993,20 +993,20 @@ it("routes remote Shell tabs, reload, detach, shell menu and enabled Worker choi
   const initial = { ...remoteReplies, "pty.spawn": shell, "pty.attach": { ...shell, snapshot_base64: "" }, "workspace.diff": [] };
   const first = await mount(false, undefined, [], initial);
   await click("网格主机");
-  await click(">_ 远程终端");
+  await click("远程终端");
   expect(first.calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({
     target_node_id: "remote", session_kind: shell.session_kind, cwd: null }) });
   const attach = { method: "pty.attach", params: { target_node_id: "remote", pty_id: "p", last_byte_offset: 0 } };
   await waitFor(() => expect(first.calls).toContainEqual(attach));
-  expect(within(screen.getByLabelText("会话标签")).getByText("DevBox · >_ zsh")).toBeTruthy();
+  expect(within(screen.getByLabelText("会话标签")).getByText("DevBox · zsh")).toBeTruthy();
   cleanup();
   const { calls, replies } = await mount(false, undefined, [], { ...initial,
     "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote" ? [shell] : [] });
   await waitFor(() => expect(calls).toContainEqual(attach));
-  await click("关闭 DevBox · >_ zsh");
+  await click("关闭 DevBox · zsh");
   expect(calls).toContainEqual({ method: "pty.detach", params: { target_node_id: "remote", pty_id: "p" } });
-  await click(">_ 打开终端");
-  await click(">_ DevBox");
+  await click("打开终端");
+  await click("DevBox");
   expect(calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({ target_node_id: "remote", cwd: null }) });
   await click("新建 Worker");
   const dialog = within(screen.getByRole("dialog"));
@@ -1014,7 +1014,7 @@ it("routes remote Shell tabs, reload, detach, shell menu and enabled Worker choi
   expect(dialog.getByRole("option", { name: "Remote Codex" })).toBeTruthy();
   expect(dialog.queryByRole("option", { name: "SystemPi" })).toBeNull();
   replies["pty.spawn"] = new Error("test stop");
-  await click(">_ 终端");
+  await click("终端");
   await click("启动 Worker");
   expect(calls.at(-1)).toMatchObject({ method: "pty.spawn", params: { target_node_id: "remote",
     session_kind: { kind: "agent_tui_worker", adapter: { slot: "codex" } } } });
@@ -1975,4 +1975,105 @@ it("records remote bot.deleted tombstone during reconnect so stale takeoverList 
   expect(screen.queryByText(/b-doomed/)).toBeNull();
   expect(screen.getAllByText("Survivor Bot").length).toBeGreaterThanOrEqual(1);
   expect(screen.getByText(/survivor-reviewer/)).toBeTruthy();
+});
+
+it("supports Ctrl+K CommandPalette, Ctrl+B sidebar collapse, Ctrl+, settings and guided empty state actions", async () => {
+  const { replies } = await mount(false, undefined, ["t"]);
+  replies["thread.subscribe"] = [{
+    thread_id: "t", turn_id: "turn-1", seq: 1, item_id: null,
+    event_kind: "tool_call", payload: { tool_name: "edit", path: "src/index.ts" }, created_at_ms: 1000,
+  }, {
+    thread_id: "t", turn_id: "turn-1", seq: 2, item_id: null,
+    event_kind: "assistant_delta", payload: { text: "Done editing" }, created_at_ms: 1001,
+  }, {
+    thread_id: "t", turn_id: "turn-1", seq: 3, item_id: null,
+    event_kind: "turn_completed", payload: {}, created_at_ms: 1002,
+  }];
+  replies["workspace.diff"] = changes;
+
+  // Empty state exposes real quick actions
+  expect(screen.getByRole("button", { name: /发起编码对话/ })).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /打开项目看板/ })); });
+  expect(screen.getByRole("heading", { name: "看板" })).toBeTruthy();
+
+  // Ctrl+B collapses and restores the desktop sidebar
+  expect(screen.getByLabelText("筛选对话")).toBeTruthy();
+  await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "b" }); });
+  expect(screen.queryByLabelText("筛选对话")).toBeNull();
+  await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "b" }); });
+  expect(screen.getByLabelText("筛选对话")).toBeTruthy();
+
+  // Ctrl+, navigates straight to Settings
+  await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "," }); });
+  expect(screen.getByRole("heading", { name: "设备设置" })).toBeTruthy();
+
+  // Ctrl+K opens CommandPalette, filters for dark theme, and executes via Enter
+  await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "k" }); });
+  const palette = screen.getByRole("dialog", { name: "命令面板" });
+  const search = within(palette).getByLabelText("搜索命令");
+  fireEvent.change(search, { target: { value: "深色主题" } });
+  await act(async () => { fireEvent.keyDown(search, { key: "Enter" }); });
+  expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+  expect(document.documentElement.dataset.theme).toBe("dark");
+
+  // Ctrl+K jumps directly to a thread and Timeline edited-file capsule opens Diff
+  await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "k" }); });
+  const palette2 = screen.getByRole("dialog", { name: "命令面板" });
+  const search2 = within(palette2).getByLabelText("搜索命令");
+  fireEvent.change(search2, { target: { value: "codex · t" } });
+  await act(async () => { fireEvent.keyDown(search2, { key: "Enter" }); });
+  expect(await screen.findByText("Done editing")).toBeTruthy();
+  await click("src/index.ts");
+  expect(screen.getByLabelText("工作区变更")).toBeTruthy();
+});
+
+it("P1-6: lets Ctrl+B, Ctrl+K and Ctrl+, pass through to @xterm/xterm while keeping Ctrl+` and Meta shortcuts", async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const [{ replies }] = await Promise.all([mount(), import("../src/TerminalSession")]);
+  const shellPty = {
+    ...tui, pty_id: "s-keys", title: "bash",
+    session_kind: { kind: "plain_shell", shell_override: null },
+  };
+  replies["pty.spawn"] = shellPty;
+  replies["pty.attach"] = { ...shellPty, snapshot_base64: "" };
+
+  // Open terminal drawer with Ctrl+`
+  await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, code: "Backquote" }); });
+  const drawer = screen.getByLabelText("终端抽屉");
+  const xtermRoot = drawer.querySelector(".xterm") as HTMLElement;
+  expect(xtermRoot).toBeTruthy();
+  const xtermInput = (xtermRoot.querySelector("textarea") ?? xtermRoot) as HTMLElement;
+
+  // Ctrl+B inside .xterm must NOT collapse sidebar and must NOT be prevented
+  const ctrlB = new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true, cancelable: true });
+  await act(async () => { xtermInput.dispatchEvent(ctrlB); });
+  expect(ctrlB.defaultPrevented).toBe(false);
+  expect(screen.getByLabelText("筛选对话")).toBeTruthy();
+
+  // Ctrl+K inside .xterm must NOT open CommandPalette and must NOT be prevented
+  const ctrlK = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true });
+  await act(async () => { xtermInput.dispatchEvent(ctrlK); });
+  expect(ctrlK.defaultPrevented).toBe(false);
+  expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+
+  // Ctrl+, inside .xterm must NOT jump to Settings and must NOT be prevented
+  const ctrlComma = new KeyboardEvent("keydown", { key: ",", ctrlKey: true, bubbles: true, cancelable: true });
+  await act(async () => { xtermInput.dispatchEvent(ctrlComma); });
+  expect(ctrlComma.defaultPrevented).toBe(false);
+  expect(screen.queryByRole("heading", { name: "设备设置" })).toBeNull();
+
+  // Meta+K (macOS Cmd+K) inside .xterm still toggles CommandPalette
+  const metaK = new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true });
+  await act(async () => { xtermInput.dispatchEvent(metaK); });
+  expect(metaK.defaultPrevented).toBe(true);
+  expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
+  await act(async () => { fireEvent.keyDown(window, { key: "Escape" }); });
+
+  // Ctrl+` inside .xterm still toggles the terminal drawer
+  const ctrlBackquote = new KeyboardEvent("keydown", {
+    key: "`", code: "Backquote", ctrlKey: true, bubbles: true, cancelable: true,
+  });
+  await act(async () => { xtermInput.dispatchEvent(ctrlBackquote); });
+  expect(ctrlBackquote.defaultPrevented).toBe(true);
+  expect(within(drawer).getByRole("button", { name: "bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
 });

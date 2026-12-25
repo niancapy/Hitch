@@ -1,4 +1,5 @@
 export type { NodeSettingsSnapshot, ThreadSummary } from "@hitch/protocol";
+export * from "./icons";
 export * from "./primitives";
 export * from "./Workbench";
 export * from "./WorkerLauncher";
@@ -7,6 +8,7 @@ export * from "./Settings";
 export * from "./RemoteHosts";
 export * from "./Inbox";
 export * from "./Timeline";
+export * from "./components/CommandPalette";
 export * from "./components/annotate-diff";
 export * from "./components/WorkerProfilesPanel";
 export * from "./components/QuotaPanel";

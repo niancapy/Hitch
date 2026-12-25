@@ -1,8 +1,8 @@
-import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import type { ProfileFallbackStep, WorkerProfile } from "@hitch/protocol";
-import type { Device } from "../Settings";
 import { adapterKey } from "../Composer";
+import { IconArrowDown, IconArrowUp, IconLayers, IconPlus, IconTrash } from "../icons";
+import type { Device } from "../Settings";
 import { Badge, Button, Card, Input, Textarea } from "../primitives";
 import { field, readTarget, TargetFields } from "./TargetFields";
 
@@ -61,14 +61,16 @@ function ProfileEditor({ profile, nodes, busy, onSave, close }: Pick<Props, "nod
       <TargetFields nodes={nodes} prefix="primary" initial={profile && primary(profile)} />
       <label>系统提示词前缀<Textarea name="prompt" defaultValue={profile?.system_prompt_prefix ?? ""} /></label>
       <div className="row"><strong className="grow">降级链</strong>
-        <Button onClick={() => setSteps([...steps, { key: nextKey.current++ }])}><Plus />添加备选</Button>
+        <Button className="subtle-outline" onClick={() => setSteps([...steps, { key: nextKey.current++ }])}>
+          <IconPlus size={14} />添加备选
+        </Button>
       </div>
       {steps.map(({ key, initial }, i) => <fieldset className="profile-step" key={key} aria-label={"备选 " + (i + 1)}>
         <div className="row">
-          <strong className="grow">备选 {i + 1}</strong>
-          <Button aria-label="上移" disabled={!i} onClick={() => move(i, i - 1)}><ArrowUp /></Button>
-          <Button aria-label="下移" disabled={i === steps.length - 1} onClick={() => move(i, i + 1)}><ArrowDown /></Button>
-          <Button aria-label="删除备选" onClick={() => setSteps(steps.filter(step => step.key !== key))}><Trash2 /></Button>
+          <strong className="grow tabular">备选 {i + 1}</strong>
+          <Button aria-label="上移" disabled={!i} onClick={() => move(i, i - 1)}><IconArrowUp size={13.5} /></Button>
+          <Button aria-label="下移" disabled={i === steps.length - 1} onClick={() => move(i, i + 1)}><IconArrowDown size={13.5} /></Button>
+          <Button aria-label="删除备选" onClick={() => setSteps(steps.filter(step => step.key !== key))}><IconTrash size={13.5} /></Button>
         </div>
         <TargetFields nodes={nodes} prefix={"step" + key} initial={initial} />
       </fieldset>)}
@@ -88,31 +90,33 @@ export function WorkerProfilesPanel({ profiles, nodes, busy, onSave, onDelete }:
     return [adapterKey(step.adapter), device, step.model || "默认模型", step.effort || "默认档位"].join(" · ");
   }
   return <section className="profiles stack">
-    <div className="row">
+    <div className="row flex-wrap">
+      <IconLayers size={16} />
       <h2 className="grow">工种画像</h2>
-      <Button disabled={busy || !!editing} onClick={() => { setEditing("new"); setDeleting(undefined); }}>
-        <Plus />新建工种
+      <Button className="subtle-outline" disabled={busy || !!editing} onClick={() => { setEditing("new"); setDeleting(undefined); }}>
+        <IconPlus size={14} />新建工种
       </Button>
     </div>
     {editing && <Card><ProfileEditor profile={editing === "new" ? undefined : editing}
       nodes={nodes} busy={busy} onSave={onSave} close={() => setEditing(undefined)} /></Card>}
+    {!editing && !profiles.length && <p className="meta">暂无工种画像，可点击“新建工种”配置模型与降级链。</p>}
     {!editing && profiles.map(profile => <Card key={profile.profile_id}>
       <div className="row flex-wrap">
         <strong className="grow">{profile.name}</strong>
         <Badge>{profile.max_turn_budget_usd === null ? "单轮不限" : "$" + profile.max_turn_budget_usd + " / 轮"}</Badge>
         {deleting === profile.profile_id ? <>
           <Button disabled={busy} onClick={() => setDeleting(undefined)}>取消</Button>
-          <Button className="danger" disabled={busy} onClick={async () => {
+          <Button className="danger danger-outline" disabled={busy} onClick={async () => {
             if (await onDelete(profile.profile_id)) setDeleting(undefined);
           }}>确认删除</Button>
         </> : <>
-          <Button disabled={busy} onClick={() => { setEditing(profile); setDeleting(undefined); }}>编辑</Button>
+          <Button className="subtle-outline" disabled={busy} onClick={() => { setEditing(profile); setDeleting(undefined); }}>编辑</Button>
           <Button disabled={busy} onClick={() => setDeleting(profile.profile_id)}>删除</Button>
         </>}
       </div>
-      {profile.description && <p>{profile.description}</p>}
-      <p>{describe(primary(profile))}</p>
-      <p className="meta">降级链 · {profile.fallback_chain.map(describe).join(" → ") || "未设置"}</p>
+      {profile.description && <p className="meta">{profile.description}</p>}
+      <p className="tabular">{describe(primary(profile))}</p>
+      <p className="meta tabular">降级链 · {profile.fallback_chain.map(describe).join(" → ") || "未设置"}</p>
     </Card>)}
   </section>;
 }

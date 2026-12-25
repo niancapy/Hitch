@@ -1,12 +1,18 @@
-import { AlertTriangle, CheckCircle2, ExternalLink, Rocket } from "lucide-react";
+import { useState } from "react";
 import type {
   InboxItem, InboxResolvePermissionParams, PermissionRequest, ProjectSummary, ThreadSummary, ThreadTurnParams,
 } from "@hitch/protocol";
+import { adapterKey } from "./Composer";
+import {
+  IconAlertTriangle, IconCheck, IconCheckCircle, IconExternalLink, IconInbox, IconRocket,
+  IconShieldAlert,
+} from "./icons";
 import type { Device } from "./Settings";
 import { Badge, Button, Card, Textarea } from "./primitives";
-import { adapterKey } from "./Composer";
 
 export type InboxAlertItem = Exclude<InboxItem, { kind: "permission" }>;
+
+type InboxFilter = "all" | "permission" | "loop_halted" | "review_ready";
 
 type InboxProps = {
   requests: PermissionRequest[];
@@ -26,6 +32,7 @@ export function Inbox({
   requests, drafts, threads, onDraft, onResolve, onCancel, busy,
   alerts = [], projects = [], nodes = [], onJumpToIssue,
 }: InboxProps) {
+  const [filter, setFilter] = useState<InboxFilter>("all");
   const haltedAlerts = alerts.filter(
     (item): item is Extract<InboxAlertItem, { kind: "loop_halted" }> => item.kind === "loop_halted",
   );
@@ -36,64 +43,116 @@ export function Inbox({
   const projectName = (id: string) => projects.find(p => p.project_id === id)?.name ?? id;
   const nodeName = (id: string) => nodes.find(n => n.id === id)?.name ?? id;
 
-  return <div className="page">
-    <div className="row flex-wrap">
-      <h1 className="grow">待审批与全局待办 <Badge>{totalCount}</Badge></h1>
-      <div className="row flex-wrap">
-        <Badge>权限审批 {requests.length}</Badge>
-        <span className={"badge" + (haltedAlerts.length ? " badge-danger" : "")}>
-          返工熔断 {haltedAlerts.length}
-        </span>
-        <span className={"badge" + (reviewAlerts.length ? " badge-success" : "")}>
-          门禁待放行 {reviewAlerts.length}
-        </span>
+  const visibleRequests = filter === "all" || filter === "permission" ? requests : [];
+  const visibleHalted = filter === "all" || filter === "loop_halted" ? haltedAlerts : [];
+  const visibleReview = filter === "all" || filter === "review_ready" ? reviewAlerts : [];
+  const visibleCount = visibleRequests.length + visibleHalted.length + visibleReview.length;
+
+  return <div className="page inbox-page">
+    <header className="wb-header row flex-wrap">
+      <div className="row grow">
+        <span className="wb-header-icon" aria-hidden="true"><IconInbox size={18} /></span>
+        <h1>待审批与全局待办</h1>
+        <Badge>{totalCount}</Badge>
       </div>
-    </div>
+      <div className="inbox-filters row flex-wrap" role="group" aria-label="收件箱筛选">
+        <Button
+          className="inbox-filter-pill"
+          aria-pressed={filter === "all"}
+          onClick={() => setFilter("all")}
+        >
+          全部 {totalCount}
+        </Button>
+        <Button
+          className="inbox-filter-pill"
+          aria-pressed={filter === "permission"}
+          onClick={() => setFilter("permission")}
+        >
+          <span className={"status-dot " + (requests.length ? "warn" : "")} aria-hidden="true" />
+          权限审批 {requests.length}
+        </Button>
+        <Button
+          className="inbox-filter-pill"
+          aria-pressed={filter === "loop_halted"}
+          onClick={() => setFilter("loop_halted")}
+        >
+          <span className={"status-dot " + (haltedAlerts.length ? "danger" : "")} aria-hidden="true" />
+          返工熔断 {haltedAlerts.length}
+        </Button>
+        <Button
+          className="inbox-filter-pill"
+          aria-pressed={filter === "review_ready"}
+          onClick={() => setFilter("review_ready")}
+        >
+          <span className={"status-dot " + (reviewAlerts.length ? "success" : "")} aria-hidden="true" />
+          门禁待放行 {reviewAlerts.length}
+        </Button>
+      </div>
+    </header>
 
-    {!totalCount && <p>当前没有待处理的权限请求或看板告警</p>}
+    {!totalCount && <div className="wb-empty">
+      <IconCheckCircle size={24} />
+      <p>当前没有待处理的权限请求或看板告警</p>
+    </div>}
 
-    {requests.map(request => {
+    {totalCount > 0 && visibleCount === 0 && <div className="wb-empty">
+      <IconInbox size={22} />
+      <p className="meta">当前筛选分类下暂无待办项。</p>
+    </div>}
+
+    {visibleRequests.map(request => {
       const { request_id, thread_id, node_id, turn_id, options } = request;
       const thread = threads.find(t => t.thread_id === thread_id);
       const reason = drafts[request_id]?.trim();
       const target = { target_node_id: node_id, request_id };
       return <Card key={request_id}>
         <div className="row flex-wrap">
+          <span className="status-dot warn" aria-hidden="true" />
           <h2 className="grow">{request.tool_name}</h2>
-          <Badge>Permission</Badge>
+          <span className="badge badge-warn"><IconShieldAlert size={12} /> Permission</span>
         </div>
-        <p className="meta">{node_id} / {thread_id} · {thread && adapterKey(thread.adapter)} {thread?.workspace_path}</p>
+        <p className="meta tabular">
+          {node_id} / {thread_id} · {thread && adapterKey(thread.adapter)} {thread?.workspace_path}
+        </p>
         <pre>{request.summary}</pre>
         <Textarea aria-label={"拒绝理由 " + request_id} placeholder="拒绝理由（可选）" rows={2}
           value={drafts[request_id] ?? ""} onChange={e => onDraft(request_id, e.target.value)} />
         <div className="row flex-wrap">
           <Button className="primary" disabled={busy || !options.includes("allow_once")}
-            onClick={() => onResolve({ ...target, decision: "allow_once" })}>允许本次</Button>
-          <Button disabled={busy || !options.includes("reject_once")}
-            onClick={() => onResolve({ ...target, decision: "reject_once", ...(reason && { reason }) })}>拒绝并继续</Button>
-          <Button className="danger" disabled={busy} onClick={() => onCancel({ thread_id, turn_id })}>中止本轮</Button>
+            onClick={() => onResolve({ ...target, decision: "allow_once" })}>
+            <IconCheck size={14} />允许本次
+          </Button>
+          <Button className="subtle-outline" disabled={busy || !options.includes("reject_once")}
+            onClick={() => onResolve({ ...target, decision: "reject_once", ...(reason && { reason }) })}>
+            拒绝并继续
+          </Button>
+          <Button className="danger danger-outline" disabled={busy} onClick={() => onCancel({ thread_id, turn_id })}>
+            中止本轮
+          </Button>
         </div>
       </Card>;
     })}
 
-    {haltedAlerts.map(item => <Card key={"loop_halted:" + item.issue_id}>
+    {visibleHalted.map(item => <Card key={"loop_halted:" + item.issue_id}>
       <div className="row flex-wrap">
+        <span className="status-dot danger" aria-hidden="true" />
         <h2 className="grow">{item.title}</h2>
-        <span className="badge badge-danger"><AlertTriangle /> Loop Halted · 返工 {item.auto_retry_count} 次</span>
+        <span className="badge badge-danger"><IconAlertTriangle size={12} /> Loop Halted · 返工 {item.auto_retry_count} 次</span>
       </div>
       <p className="meta">工程：{projectName(item.project_id)} · 卡片：{item.issue_id}</p>
       <pre>{item.reason}</pre>
       <div className="row flex-wrap">
         <Button className="primary" onClick={() => onJumpToIssue?.(item.project_id, item.issue_id)}>
-          <ExternalLink />跳转到该看板卡片
+          <IconExternalLink size={14} />跳转到该看板卡片
         </Button>
       </div>
     </Card>)}
 
-    {reviewAlerts.map(item => <Card key={"review_ready:" + item.issue_id}>
+    {visibleReview.map(item => <Card key={"review_ready:" + item.issue_id}>
       <div className="row flex-wrap">
+        <span className="status-dot success" aria-hidden="true" />
         <h2 className="grow">{item.title}</h2>
-        <span className="badge badge-success"><CheckCircle2 /> Review Ready · 门禁已通过</span>
+        <span className="badge badge-success"><IconCheckCircle size={12} /> Review Ready · 门禁已通过</span>
       </div>
       <p className="meta">工程：{projectName(item.project_id)} · 卡片：{item.issue_id}</p>
       {item.verify_receipt && <div className="row flex-wrap">
@@ -106,7 +165,7 @@ export function Inbox({
       </div>}
       <div className="row flex-wrap">
         <Button className="primary" onClick={() => onJumpToIssue?.(item.project_id, item.issue_id)}>
-          <Rocket />前往看板 Ship &amp; Done
+          <IconRocket size={14} />前往看板 Ship &amp; Done
         </Button>
       </div>
     </Card>)}

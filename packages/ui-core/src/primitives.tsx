@@ -1,7 +1,7 @@
 import * as Modal from "@radix-ui/react-dialog";
 import * as Toggle from "@radix-ui/react-switch";
 import * as Tab from "@radix-ui/react-tabs";
-import { X } from "lucide-react";
+import { IconClose } from "./icons";
 import type { ComponentProps, ReactNode } from "react";
 
 export function Button({ className = "", type = "button", ...props }: ComponentProps<"button">) {
@@ -40,7 +40,7 @@ export function Dialog({ title, open, onOpenChange, children, side }: DialogProp
       <Modal.Content className={side ? "sheet " + side : "modal"} aria-describedby={undefined}>
         <div className="row">
           <Modal.Title className="grow">{title}</Modal.Title>
-          <Modal.Close asChild><Button aria-label="关闭"><X /></Button></Modal.Close>
+          <Modal.Close asChild><Button aria-label="关闭"><IconClose size={15} /></Button></Modal.Close>
         </div>
         {children}
       </Modal.Content>

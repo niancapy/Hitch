@@ -1,14 +1,16 @@
-import {
-  Activity, AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, FolderGit2, GitBranch,
-  Layers, MessageSquarePlus, Play, Plus, Rocket, RotateCcw, Send, ShieldAlert, Trash2, X,
-} from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ComponentType } from "react";
 import type {
   BoardColumnState, BoardComment, BoardCommentAddParams, BoardIssue, BoardIssueCreateParams,
   BoardIssueMoveParams, BoardIssueMoveResult, BoardIssueUpdateParams, MountRole, MountUpsertParams,
   ProjectMount, ProjectSummary, ProjectUpsertParams, RunArtifact, VerifyGateReceipt, WorkerProfile,
   WorkspaceStrategyKind,
 } from "@hitch/protocol";
+import {
+  IconAlertTriangle, IconCheckCircle, IconChevronDown, IconChevronUp, IconCircle, IconCircleDashed,
+  IconCircleDot, IconClose, IconEye, IconFolderGit, IconGitBranch, IconLayers, IconMessagePlus,
+  IconPlay, IconPlus, IconRocket, IconRollback, IconSend, IconShieldAlert, IconTrace, IconTrash,
+  type IconProps,
+} from "../icons";
 import type { Device } from "../Settings";
 import { Badge, Button, Card, Input, Textarea } from "../primitives";
 
@@ -42,13 +44,13 @@ export type BoardWorkbenchProps = {
   authorId?: string;
 };
 
-const COLUMNS: { key: BoardColumnState; label: string }[] = [
-  { key: "backlog", label: "Backlog" },
-  { key: "todo", label: "Todo" },
-  { key: "in_progress", label: "InProgress" },
-  { key: "blocked", label: "Blocked" },
-  { key: "in_review", label: "InReview" },
-  { key: "done", label: "Done" },
+const COLUMNS: { key: BoardColumnState; label: string; Icon: ComponentType<IconProps>; tone: string }[] = [
+  { key: "backlog", label: "Backlog", Icon: IconCircleDashed, tone: "muted" },
+  { key: "todo", label: "Todo", Icon: IconCircle, tone: "secondary" },
+  { key: "in_progress", label: "InProgress", Icon: IconCircleDot, tone: "accent" },
+  { key: "blocked", label: "Blocked", Icon: IconShieldAlert, tone: "danger" },
+  { key: "in_review", label: "InReview", Icon: IconEye, tone: "warn" },
+  { key: "done", label: "Done", Icon: IconCheckCircle, tone: "success" },
 ];
 
 const MOUNT_ROLES: { value: MountRole; label: string }[] = [
@@ -132,7 +134,7 @@ function ProjectForm({ initial, busy, onSave, onCancel }: {
     }}>
       <div className="row">
         <h2 className="grow">{initial ? "编辑工程" : "新建工程"}</h2>
-        <Button aria-label="取消工程表单" onClick={onCancel}><X /></Button>
+        <Button aria-label="取消工程表单" onClick={onCancel}><IconClose size={15} /></Button>
       </div>
       <fieldset className="stack" disabled={busy}>
         <div className="fields">
@@ -179,7 +181,7 @@ function MountForm({ projectId, initial, nodes, busy, onSave, onCancel }: {
     return [{ id: nodeId, name: nodeId, online: false }, ...nodes];
   }, [nodes, nodeId]);
 
-  return <Card>
+  return <div className="wb-inline-form">
     <form className="stack" onSubmit={async event => {
       event.preventDefault();
       if (busy || !nodeId.trim() || !localPath.trim()) return;
@@ -198,7 +200,7 @@ function MountForm({ projectId, initial, nodes, busy, onSave, onCancel }: {
     }}>
       <div className="row">
         <h2 className="grow">{initial ? "编辑挂载点" : "添加挂载点"}</h2>
-        <Button aria-label="取消挂载表单" onClick={onCancel}><X /></Button>
+        <Button aria-label="取消挂载表单" onClick={onCancel}><IconClose size={15} /></Button>
       </div>
       <fieldset className="stack" disabled={busy}>
         <div className="fields">
@@ -241,12 +243,13 @@ function MountForm({ projectId, initial, nodes, busy, onSave, onCancel }: {
         </div>
       </fieldset>
     </form>
-  </Card>;
+  </div>;
 }
 
-function IssueForm({ projectId, initial, mounts, issues, profiles, nodes, busy, onCreate, onUpdate, onCancel }: {
+function IssueForm({ projectId, initial, initialColumn, mounts, issues, profiles, nodes, busy, onCreate, onUpdate, onCancel }: {
   projectId: string;
   initial?: BoardIssue;
+  initialColumn?: BoardColumnState;
   mounts: ProjectMount[];
   issues: BoardIssue[];
   profiles: WorkerProfile[];
@@ -258,7 +261,7 @@ function IssueForm({ projectId, initial, mounts, issues, profiles, nodes, busy, 
 }) {
   const [title, setTitle] = useState(initial?.title ?? "");
   const [description, setDescription] = useState(initial?.description_md ?? "");
-  const [columnState, setColumnState] = useState<BoardColumnState>(initial?.column_state ?? "backlog");
+  const [columnState, setColumnState] = useState<BoardColumnState>(initial?.column_state ?? initialColumn ?? "backlog");
   const [targetMountId, setTargetMountId] = useState(initial?.target_mount_id ?? "");
   const [parentIssueId, setParentIssueId] = useState(initial?.parent_issue_id ?? "");
   const [assignedProfile, setAssignedProfile] = useState(initial?.assigned_profile ?? "");
@@ -299,7 +302,7 @@ function IssueForm({ projectId, initial, mounts, issues, profiles, nodes, busy, 
     }}>
       <div className="row">
         <h2 className="grow">{initial ? "编辑看板卡片" : "新建看板卡片"}</h2>
-        <Button aria-label="取消卡片表单" onClick={onCancel}><X /></Button>
+        <Button aria-label="取消卡片表单" onClick={onCancel}><IconClose size={15} /></Button>
       </div>
       <fieldset className="stack" disabled={busy}>
         <div className="fields">
@@ -375,7 +378,7 @@ function ArtifactChip({ artifactId, artifact, url }: {
         <strong>{artifact.file_name}</strong>
         <Badge>{isImage ? "图片产物" : artifact.mime_type}</Badge>
       </div>
-      <p className="meta">
+      <p className="meta tabular">
         {formatBytes(artifact.byte_size)} · {artifact.origin_node_id} · sha256:{artifact.sha256_hex.slice(0, 12)}
       </p>
     </div>
@@ -395,6 +398,7 @@ export function BoardWorkbench({
   const [mountForm, setMountForm] = useState<"new" | ProjectMount | null>(null);
   const [deletingMountId, setDeletingMountId] = useState("");
   const [issueForm, setIssueForm] = useState<"new" | BoardIssue | null>(null);
+  const [newIssueColumn, setNewIssueColumn] = useState<BoardColumnState>("backlog");
   const [confirmDeleteIssue, setConfirmDeleteIssue] = useState(false);
   const [moveFeedbackByIssue, setMoveFeedbackByIssue] = useState<Record<string, MoveFeedbackEntry>>({});
   const [verifyReceiptByIssue, setVerifyReceiptByIssue] = useState<Record<string, VerifyReceiptEntry>>({});
@@ -535,9 +539,9 @@ export function BoardWorkbench({
     : [];
 
   return <div className="page board">
-    <header className="board-toolbar row flex-wrap">
+    <header className="wb-header board-toolbar row flex-wrap">
       <div className="row grow flex-wrap">
-        <FolderGit2 />
+        <span className="wb-header-icon" aria-hidden="true"><IconFolderGit size={18} /></span>
         <h1>工程与看板</h1>
         {!!projects.length && <select aria-label="当前工程" value={activeProjectId} disabled={busy}
           onChange={e => {
@@ -554,22 +558,22 @@ export function BoardWorkbench({
         </select>}
       </div>
       <div className="row flex-wrap">
-        <Button className="primary" disabled={busy} onClick={() => { setProjectForm("new"); setConfirmDeleteProject(false); }}>
-          <Plus />新建工程
+        <Button className="subtle-outline" disabled={busy} onClick={() => { setProjectForm("new"); setConfirmDeleteProject(false); }}>
+          <IconPlus size={14} />新建工程
         </Button>
         {selectedProject && <>
           <Button disabled={busy} onClick={() => { setProjectForm("edit"); setConfirmDeleteProject(false); }}>编辑工程</Button>
           {confirmDeleteProject ? <>
             <Button disabled={busy} onClick={() => setConfirmDeleteProject(false)}>取消</Button>
-            <Button className="danger" disabled={busy} onClick={async () => {
+            <Button className="danger danger-outline" disabled={busy} onClick={async () => {
               if (await onProjectDelete(selectedProject.project_id)) {
                 setConfirmDeleteProject(false);
                 onSelectIssue("");
               }
             }}>确认删除工程</Button>
           </> : <Button disabled={busy} onClick={() => setConfirmDeleteProject(true)}>删除工程</Button>}
-          <Button className="primary" disabled={busy} onClick={() => setIssueForm("new")}>
-            <Plus />新建卡片
+          <Button className="primary" disabled={busy} onClick={() => { setNewIssueColumn("backlog"); setIssueForm("new"); }}>
+            <IconPlus size={14} />新建卡片
           </Button>
         </>}
       </div>
@@ -587,12 +591,13 @@ export function BoardWorkbench({
       onCancel={() => setProjectForm(null)}
     />}
 
-    {!selectedProject ? <Card>
+    {!selectedProject ? <div className="wb-empty">
+      <IconFolderGit size={24} />
       <p className="meta">暂无工程。点击“新建工程”创建跨设备多挂载点项目与看板。</p>
-    </Card> : <>
-      <section className="card mounts-section" aria-label="工程与跨设备挂载矩阵">
+    </div> : <>
+      <section className="wb-panel mounts-section stack" aria-label="工程与跨设备挂载矩阵">
         <div className="row flex-wrap">
-          <div className="grow">
+          <div className="grow stack" style={{ gap: "4px" }}>
             <div className="row flex-wrap">
               <h2>{selectedProject.name} · 跨设备挂载矩阵</h2>
               <Badge>{projectMounts.length} 挂载点</Badge>
@@ -603,12 +608,14 @@ export function BoardWorkbench({
               工程默认门禁：<code>{selectedProject.verify_commands.join(" && ")}</code>
             </p>}
           </div>
-          <Button disabled={busy} onClick={() => { setMountsExpanded(true); setMountForm("new"); }}>
-            <Plus />添加挂载点
-          </Button>
-          <Button aria-expanded={mountsExpanded} onClick={() => setMountsExpanded(v => !v)}>
-            {mountsExpanded ? <><ChevronUp />收起挂载</> : <><ChevronDown />展开挂载</>}
-          </Button>
+          <div className="row flex-wrap">
+            <Button className="subtle-outline" disabled={busy} onClick={() => { setMountsExpanded(true); setMountForm("new"); }}>
+              <IconPlus size={14} />添加挂载点
+            </Button>
+            <Button aria-expanded={mountsExpanded} onClick={() => setMountsExpanded(v => !v)}>
+              {mountsExpanded ? <><IconChevronUp size={14} />收起挂载</> : <><IconChevronDown size={14} />展开挂载</>}
+            </Button>
+          </div>
         </div>
 
         {mountForm && <MountForm
@@ -638,7 +645,7 @@ export function BoardWorkbench({
               <div className="row justify-end">
                 {deletingMountId === mount.mount_id ? <>
                   <Button disabled={busy} onClick={() => setDeletingMountId("")}>取消</Button>
-                  <Button className="danger" disabled={busy} onClick={async () => {
+                  <Button className="danger danger-outline" disabled={busy} onClick={async () => {
                     if (await onMountDelete(mount.mount_id)) setDeletingMountId("");
                   }}>确认删除</Button>
                 </> : <>
@@ -651,9 +658,10 @@ export function BoardWorkbench({
       </section>
 
       {issueForm && <IssueForm
-        key={issueForm === "new" ? "new-issue" : issueForm.issue_id}
+        key={issueForm === "new" ? `new-issue-${newIssueColumn}` : issueForm.issue_id}
         projectId={selectedProject.project_id}
         initial={issueForm === "new" ? undefined : issueForm}
+        initialColumn={issueForm === "new" ? newIssueColumn : undefined}
         mounts={projectMounts}
         issues={projectIssues}
         profiles={profiles}
@@ -671,10 +679,23 @@ export function BoardWorkbench({
       <section className="kanban-board" aria-label="Kanban 看板">
         {COLUMNS.map(col => {
           const colIssues = projectIssues.filter(i => i.column_state === col.key);
+          const ColIcon = col.Icon;
           return <div className="kanban-col" key={col.key} data-column={col.key} aria-label={col.label}>
             <header className="kanban-col-header row">
-              <strong className="grow">{col.label}</strong>
-              <Badge>{colIssues.length}</Badge>
+              <span className={"kanban-col-icon tone-" + col.tone} aria-hidden="true">
+                <ColIcon size={14} />
+              </span>
+              <strong className="kanban-col-title grow">{col.label}</strong>
+              <span className="kanban-col-count tabular">{colIssues.length}</span>
+              <Button
+                className="kanban-col-add"
+                aria-label={`在 ${col.label} 新建卡片`}
+                title={`在 ${col.label} 新建卡片`}
+                disabled={busy}
+                onClick={() => { setNewIssueColumn(col.key); setIssueForm("new"); }}
+              >
+                <IconPlus size={13} />
+              </Button>
             </header>
             <div className="kanban-col-body stack">
               {!colIssues.length && <p className="meta kanban-empty">空</p>}
@@ -686,26 +707,34 @@ export function BoardWorkbench({
                   className={"kanban-card" + (halted ? " halted" : "")}
                   data-selected={selectedIssue?.issue_id === issue.issue_id}
                   data-halted={halted}>
-                  <button type="button" className="kanban-card-title"
-                    aria-pressed={selectedIssue?.issue_id === issue.issue_id}
-                    onClick={() => { onSelectIssue(issue.issue_id); setConfirmDeleteIssue(false); }}>
-                    {issue.title}
-                  </button>
-                  <div className="row flex-wrap kanban-badges">
-                    {halted && <span className="badge badge-danger"><AlertTriangle /> Loop Halted（已熔断）</span>}
-                    {issue.parent_issue_id && <Badge>
-                      <GitBranch /> 父卡: {parent?.title ?? issue.parent_issue_id.slice(0, 8)}
-                    </Badge>}
-                    {childCount > 0 && <Badge><Layers /> 子卡 {childCount}</Badge>}
-                    {issue.assigned_profile && <Badge>工种: {profileName(issue.assigned_profile)}</Badge>}
-                    {issue.target_mount_id && <Badge>挂载: {mountLabel(issue.target_mount_id)}</Badge>}
-                    {issue.auto_retry_count > 0 && <span className={"badge" + (halted ? " badge-danger" : "")}>
-                      返工 {issue.auto_retry_count}/{selectedProject.max_auto_cycles}
-                    </span>}
-                    {issue.verify_receipt && <span className={"badge " + (issue.verify_receipt.exit_code === 0 ? "badge-success" : "badge-danger")}>
-                      {issue.verify_receipt.exit_code === 0 ? "门禁通过" : `门禁失败 (${issue.verify_receipt.exit_code})`}
-                    </span>}
+                  <div className="kanban-card-top">
+                    <button type="button" className="kanban-card-title"
+                      aria-pressed={selectedIssue?.issue_id === issue.issue_id}
+                      onClick={() => { onSelectIssue(issue.issue_id); setConfirmDeleteIssue(false); }}>
+                      {issue.title}
+                    </button>
+                    {(halted || issue.verify_receipt) && <div className="row flex-wrap kanban-status-row">
+                      {halted && <span className="badge badge-danger"><IconAlertTriangle size={12} /> Loop Halted（已熔断）</span>}
+                      {issue.verify_receipt && <span className={"badge " + (issue.verify_receipt.exit_code === 0 ? "badge-success" : "badge-danger")}>
+                        {issue.verify_receipt.exit_code === 0
+                          ? <><IconCheckCircle size={12} /> 门禁通过</>
+                          : <><IconAlertTriangle size={12} /> 门禁失败 ({issue.verify_receipt.exit_code})</>}
+                      </span>}
+                    </div>}
                   </div>
+                  {(issue.parent_issue_id || childCount > 0 || issue.assigned_profile || issue.target_mount_id || issue.auto_retry_count > 0) && (
+                    <div className="row flex-wrap kanban-badges">
+                      {issue.assigned_profile && <Badge>工种: {profileName(issue.assigned_profile)}</Badge>}
+                      {issue.target_mount_id && <Badge>挂载: {mountLabel(issue.target_mount_id)}</Badge>}
+                      {issue.parent_issue_id && <Badge>
+                        <IconGitBranch size={11} /> 父卡: {parent?.title ?? issue.parent_issue_id.slice(0, 8)}
+                      </Badge>}
+                      {childCount > 0 && <Badge><IconLayers size={11} /> 子卡 {childCount}</Badge>}
+                      {issue.auto_retry_count > 0 && <span className={"badge" + (halted ? " badge-danger" : "")}>
+                        返工 {issue.auto_retry_count}/{selectedProject.max_auto_cycles}
+                      </span>}
+                    </div>
+                  )}
                   {!!issue.blocked_by.length && <div className="row flex-wrap kanban-deps">
                     {issue.blocked_by.map(depId => {
                       const dep = issueById.get(depId);
@@ -722,39 +751,41 @@ export function BoardWorkbench({
         })}
       </section>
 
-      {selectedIssue && <section className="card board-detail" aria-label="卡片详情">
-        <header className="row flex-wrap">
-          <div className="grow">
+      {selectedIssue && <section className="wb-panel board-detail stack" aria-label="卡片详情">
+        <header className="board-detail-header row flex-wrap">
+          <div className="grow stack" style={{ gap: "4px" }}>
             <div className="row flex-wrap">
               <h2>{selectedIssue.title}</h2>
               <Badge>{selectedIssue.column_state}</Badge>
               <Badge>{selectedIssue.issue_id}</Badge>
               {isLoopHalted(selectedIssue, selectedProject.max_auto_cycles) && <span className="badge badge-danger">
-                <AlertTriangle /> Loop Halted（已熔断 · 返工 {selectedIssue.auto_retry_count} 次）
+                <IconAlertTriangle size={12} /> Loop Halted（已熔断 · 返工 {selectedIssue.auto_retry_count} 次）
               </span>}
             </div>
-            <p className="meta">
+            <p className="meta tabular">
               {selectedIssue.target_mount_id ? `挂载点：${mountLabel(selectedIssue.target_mount_id)}` : "未指定挂载点"}
               {" · "}
               {selectedIssue.assigned_profile ? `工种：${profileName(selectedIssue.assigned_profile)}` : "未指派工种"}
               {" · "}返工计数：{selectedIssue.auto_retry_count}
             </p>
           </div>
-          {onInspectTrace && <Button className="primary" disabled={busy}
-            onClick={() => onInspectTrace(selectedIssue.issue_id)}>
-            <Activity />展开执行追踪瀑布流（Trace）
-          </Button>}
-          <Button disabled={busy} onClick={() => setIssueForm(selectedIssue)}>编辑卡片</Button>
-          {confirmDeleteIssue ? <>
-            <Button disabled={busy} onClick={() => setConfirmDeleteIssue(false)}>取消</Button>
-            <Button className="danger" disabled={busy} onClick={async () => {
-              if (await onIssueDelete(selectedIssue.issue_id)) {
-                setConfirmDeleteIssue(false);
-                onSelectIssue("");
-              }
-            }}>确认删除</Button>
-          </> : <Button disabled={busy} onClick={() => setConfirmDeleteIssue(true)}><Trash2 />删除</Button>}
-          <Button aria-label="关闭卡片详情" onClick={() => onSelectIssue("")}><X /></Button>
+          <div className="row flex-wrap">
+            {onInspectTrace && <Button className="primary" disabled={busy}
+              onClick={() => onInspectTrace(selectedIssue.issue_id)}>
+              <IconTrace size={14} />展开执行追踪瀑布流（Trace）
+            </Button>}
+            <Button className="subtle-outline" disabled={busy} onClick={() => setIssueForm(selectedIssue)}>编辑卡片</Button>
+            {confirmDeleteIssue ? <>
+              <Button disabled={busy} onClick={() => setConfirmDeleteIssue(false)}>取消</Button>
+              <Button className="danger danger-outline" disabled={busy} onClick={async () => {
+                if (await onIssueDelete(selectedIssue.issue_id)) {
+                  setConfirmDeleteIssue(false);
+                  onSelectIssue("");
+                }
+              }}>确认删除</Button>
+            </> : <Button disabled={busy} onClick={() => setConfirmDeleteIssue(true)}><IconTrash size={14} />删除</Button>}
+            <Button aria-label="关闭卡片详情" onClick={() => onSelectIssue("")}><IconClose size={15} /></Button>
+          </div>
         </header>
 
         {selectedIssue.description_md && <pre className="issue-desc">{selectedIssue.description_md}</pre>}
@@ -762,16 +793,16 @@ export function BoardWorkbench({
         {(selectedIssue.parent_issue_id || selectedChildren.length > 0 || selectedIssue.blocked_by.length > 0) && (
           <div className="row flex-wrap detail-relations">
             {selectedIssue.parent_issue_id && <Button onClick={() => onSelectIssue(selectedIssue.parent_issue_id!)}>
-              <GitBranch />父卡片：{issueById.get(selectedIssue.parent_issue_id)?.title ?? selectedIssue.parent_issue_id}
+              <IconGitBranch size={13} />父卡片：{issueById.get(selectedIssue.parent_issue_id)?.title ?? selectedIssue.parent_issue_id}
             </Button>}
             {selectedChildren.map(child => <Button key={child.issue_id} onClick={() => onSelectIssue(child.issue_id)}>
-              <Layers />子卡片：{child.title} <Badge>{child.column_state}</Badge>
+              <IconLayers size={13} />子卡片：{child.title} <Badge>{child.column_state}</Badge>
             </Button>)}
             {selectedIssue.blocked_by.map(depId => {
               const dep = issueById.get(depId);
               const done = dep?.column_state === "done";
               return <Button key={depId} onClick={() => dep && onSelectIssue(dep.issue_id)}>
-                {done ? <CheckCircle2 /> : <ShieldAlert />}
+                {done ? <IconCheckCircle size={13} /> : <IconShieldAlert size={13} />}
                 依赖：{dep?.title ?? depId} <Badge>{done ? "已完成" : dep?.column_state ?? "未知"}</Badge>
               </Button>;
             })}
@@ -827,9 +858,9 @@ export function BoardWorkbench({
                   bypass_gate_by_human: true,
                   reason: reasonDrafts[selectedIssue.issue_id]?.trim() || "人工介入重置熔断",
                 })}>
-                <RotateCcw />人工介入重置（解除熔断）
+                <IconRollback size={14} />人工介入重置（解除熔断）
               </Button>
-              <Button disabled={busy}
+              <Button className="subtle-outline" disabled={busy}
                 onClick={() => handleMove({
                   issue_id: selectedIssue.issue_id,
                   target_column: "in_review",
@@ -854,15 +885,15 @@ export function BoardWorkbench({
               <Button className="primary ship-btn" disabled={busy}
                 onClick={() => handleMove({ issue_id: selectedIssue.issue_id, target_column: "done",
                   reason: reasonDrafts[selectedIssue.issue_id]?.trim() || undefined })}>
-                <Rocket />Ship &amp; Done
+                <IconRocket size={14} />Ship &amp; Done
               </Button>
-              <Button disabled={busy}
+              <Button className="subtle-outline" disabled={busy}
                 onClick={() => handleMove({ issue_id: selectedIssue.issue_id, target_column: "in_progress",
                   reason: reasonDrafts[selectedIssue.issue_id]?.trim() || undefined })}>
                 打回修改 (InProgress)
               </Button>
             </>}
-            {selectedIssue.column_state === "done" && <Button disabled={busy}
+            {selectedIssue.column_state === "done" && <Button className="subtle-outline" disabled={busy}
               onClick={() => handleMove({ issue_id: selectedIssue.issue_id, target_column: "todo",
                 reason: reasonDrafts[selectedIssue.issue_id]?.trim() || undefined })}>
               重新打开 (Todo)
@@ -870,8 +901,9 @@ export function BoardWorkbench({
           </div>
 
           {selectedMoveFeedback?.gate_passed === false && <div role="alert" className="stack">
-            <strong>
-              确定性门禁未通过{selectedMoveFeedback.loop_halted ? ` · 已触发 ${selectedProject.max_auto_cycles || 3} 次返工熔断（Loop Halted）` : ""}
+            <strong className="row">
+              <IconAlertTriangle size={15} />
+              <span>确定性门禁未通过{selectedMoveFeedback.loop_halted ? ` · 已触发 ${selectedProject.max_auto_cycles || 3} 次返工熔断（Loop Halted）` : ""}</span>
             </strong>
             {selectedMoveFeedback.receipt?.stderr_tail && <pre>{selectedMoveFeedback.receipt.stderr_tail}</pre>}
           </div>}
@@ -889,14 +921,16 @@ export function BoardWorkbench({
         <section className="receipt-panel stack" aria-label="确定性门禁回执">
           <div className="row flex-wrap">
             <h3 className="grow">确定性门禁回执（VerifyGateReceipt）</h3>
-            <Button disabled={busy} onClick={() => handleVerify(selectedIssue.issue_id)}>
-              <Play />手动运行验证
+            <Button className="subtle-outline" disabled={busy} onClick={() => handleVerify(selectedIssue.issue_id)}>
+              <IconPlay size={13} />手动运行验证
             </Button>
           </div>
-          {activeReceipt ? <div className="stack">
+          {activeReceipt ? <div className={"verify-banner stack " + (activeReceipt.exit_code === 0 ? "pass" : "fail")}>
             <div className="row flex-wrap">
               <span className={"badge " + (activeReceipt.exit_code === 0 ? "badge-success" : "badge-danger")}>
-                {activeReceipt.exit_code === 0 ? "通过 · exit 0" : `失败 · exit ${activeReceipt.exit_code}`}
+                {activeReceipt.exit_code === 0
+                  ? <><IconCheckCircle size={12} /> 通过 · exit 0</>
+                  : <><IconAlertTriangle size={12} /> 失败 · exit {activeReceipt.exit_code}</>}
               </span>
               <Badge>执行节点: {nodeName(activeReceipt.executed_on_node)}</Badge>
               <span className="badge" title={activeReceipt.git_tree_oid}>
@@ -911,7 +945,7 @@ export function BoardWorkbench({
           </div> : <p className="meta">暂无门禁回执，可点击“手动运行验证”或提交审阅触发确定性验证。</p>}
         </section>
 
-        {!!selectedArtifacts.length && <section className="stack" aria-label="卡片产物">
+        {!!selectedArtifacts.length && <section className="detail-subpanel stack" aria-label="卡片产物">
           <h3>关联产物（{selectedArtifacts.length}）</h3>
           <div className="artifact-grid">
             {selectedArtifacts.map(art => <ArtifactChip key={art.artifact_id} artifactId={art.artifact_id}
@@ -929,7 +963,7 @@ export function BoardWorkbench({
                   <Badge>{comment.author_kind}</Badge>
                   <strong>{comment.author_id}</strong>
                   {comment.is_steer && <span className="badge badge-accent">Steer 纠偏</span>}
-                  <span className="meta grow">{new Date(comment.created_at_ms).toLocaleString()}</span>
+                  <span className="meta grow tabular">{new Date(comment.created_at_ms).toLocaleString()}</span>
                 </div>
                 <p className="comment-body">{comment.body_md}</p>
                 {!!comment.artifact_ids.length && <div className="artifact-grid">
@@ -980,7 +1014,7 @@ export function BoardWorkbench({
                 <span>Steer（运行中纠偏注入）</span>
               </label>
               <Button type="submit" className="primary" disabled={busy || !issueDraft.body.trim()}>
-                {issueDraft.isSteer ? <><Send />发送 Steer 纠偏</> : <><MessageSquarePlus />发表评论</>}
+                {issueDraft.isSteer ? <><IconSend size={14} />发送 Steer 纠偏</> : <><IconMessagePlus size={14} />发表评论</>}
               </Button>
             </div>
           </form>

@@ -1,9 +1,12 @@
-import { Bot, Moon, Plus, Save, ShieldCheck, Sun, Trash2, Unlink, UserCheck, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type {
   AutonomyMode, BotMindDocuments, BotMindUpdateParams, BotRecord, BotUpsertParams,
   ProjectSummary, ProjectTakeover, TakeoverBindParams, WorkerProfile,
 } from "@hitch/protocol";
+import {
+  IconBots, IconClose, IconMoon, IconPlus, IconSave, IconShieldCheck, IconSun, IconTrash,
+  IconUnlink, IconUserCheck,
+} from "../icons";
 import type { Device } from "../Settings";
 import { Badge, Button, Card, Input, Textarea } from "../primitives";
 
@@ -23,6 +26,15 @@ export type BotStudioPanelProps = {
   onTakeoverBind: (params: TakeoverBindParams) => Promise<boolean>;
   onTakeoverUnbind: (takeoverId: string) => Promise<boolean>;
 };
+
+type BotDetailTab = "all" | "overview" | "mind" | "permissions";
+
+const DETAIL_TABS: { key: BotDetailTab; label: string }[] = [
+  { key: "all", label: "全部视图" },
+  { key: "overview", label: "概览与接管" },
+  { key: "mind", label: "SOUL / MEMORY 记忆编辑" },
+  { key: "permissions", label: "可见节点与 Profile 权限" },
+];
 
 const AUTONOMY_MODES: { value: AutonomyMode; label: string }[] = [
   { value: "manual", label: "manual · 手动确认" },
@@ -86,7 +98,7 @@ function BotForm({ initial, nodes, profiles, busy, onSave, onCancel }: {
     }}>
       <div className="row">
         <h2 className="grow">{initial ? "编辑常驻 Bot" : "新建常驻 Bot"}</h2>
-        <Button aria-label="取消 Bot 表单" onClick={onCancel}><X /></Button>
+        <Button aria-label="取消 Bot 表单" onClick={onCancel}><IconClose size={15} /></Button>
       </div>
       <fieldset className="stack" disabled={busy}>
         <div className="fields">
@@ -111,8 +123,9 @@ function BotForm({ initial, nodes, profiles, busy, onSave, onCancel }: {
 
         <fieldset className="stack" aria-label="可见设备围栏">
           <div className="row flex-wrap">
-            <legend className="meta grow">
-              <ShieldCheck /> 可见设备围栏（visible_nodes · 已选 {visibleNodes.length} 台）
+            <legend className="meta grow row">
+              <IconShieldCheck size={14} />
+              <span>可见设备围栏（visible_nodes · 已选 {visibleNodes.length} 台）</span>
             </legend>
             <Button onClick={() => setVisibleNodes(fenceNodes.map(n => n.id))}>全选设备</Button>
             <Button onClick={() => setVisibleNodes(hostNodeId ? [hostNodeId] : [])}>仅宿主节点</Button>
@@ -147,6 +160,7 @@ export function BotStudioPanel({
 }: BotStudioPanelProps) {
   const activeBots = useMemo(() => bots.filter(b => !b.deleted), [bots]);
   const [selectedBotId, setSelectedBotId] = useState("");
+  const [detailTab, setDetailTab] = useState<BotDetailTab>("all");
   const [editing, setEditing] = useState<"new" | BotRecord | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -165,6 +179,14 @@ export function BotStudioPanel({
   const activeBotId = selectedBot?.bot_id ?? "";
   const effectiveBindProjectId = projects.some(p => p.project_id === bindProjectId)
     ? bindProjectId : (projects[0]?.project_id ?? "");
+
+  const takeoversByBot = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of takeovers) {
+      if (t.active) counts.set(t.bot_id, (counts.get(t.bot_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [takeovers]);
 
   useEffect(() => {
     if (!activeBotId) return;
@@ -229,37 +251,50 @@ export function BotStudioPanel({
     }
   }
 
+  const showOverview = detailTab === "all" || detailTab === "overview";
+  const showMind = detailTab === "all" || detailTab === "mind";
+  const showPermissions = detailTab === "all" || detailTab === "permissions";
+
   return <div className="page bot-studio">
-    <header className="row flex-wrap">
+    <header className="wb-header row flex-wrap">
       <div className="row grow">
-        <Bot />
+        <span className="wb-header-icon" aria-hidden="true"><IconBots size={18} /></span>
         <h1>Bot Studio · 常驻智能体舰队</h1>
         <Badge>{activeBots.length} Bot</Badge>
       </div>
       <Button className="primary" disabled={busy} onClick={() => { setEditing("new"); setConfirmDelete(false); }}>
-        <Plus />新建 Bot
+        <IconPlus size={14} />新建 Bot
       </Button>
     </header>
 
     <div className="bot-studio-layout">
-      <aside className="card bot-fleet-list" aria-label="常驻 Bot 列表">
-        <h2>舰队成员</h2>
+      <aside className="wb-panel bot-fleet-list stack" aria-label="常驻 Bot 列表">
+        <div className="row">
+          <h2 className="grow">舰队成员</h2>
+          <span className="meta tabular">{activeBots.length}</span>
+        </div>
         {!activeBots.length ? <p className="meta">暂无常驻 Bot，请点击“新建 Bot”创建。</p>
           : <div className="stack bot-items">
-            {activeBots.map(bot => <button key={bot.bot_id} type="button"
-              className="btn bot-item"
-              aria-pressed={bot.bot_id === activeBotId}
-              onClick={() => { setSelectedBotId(bot.bot_id); setEditing(null); setConfirmDelete(false); }}>
-              <div className="row">
-                <strong className="grow truncate">{bot.name}</strong>
-                <span className={"badge " + (bot.sleep_status === "awake" ? "badge-success" : "")}>
-                  {bot.sleep_status === "awake" ? "Awake" : "Sleeping"}
+            {activeBots.map(bot => {
+              const awake = bot.sleep_status === "awake";
+              const tkCount = takeoversByBot.get(bot.bot_id) ?? 0;
+              return <button key={bot.bot_id} type="button"
+                className="btn bot-item"
+                aria-pressed={bot.bot_id === activeBotId}
+                onClick={() => { setSelectedBotId(bot.bot_id); setEditing(null); setConfirmDelete(false); }}>
+                <div className="row">
+                  <span className={"status-dot " + (awake ? "success" : "")} aria-hidden="true" />
+                  <strong className="grow truncate">{bot.name}</strong>
+                  {tkCount > 0 && <span className="badge badge-accent">接管 {tkCount}</span>}
+                  <span className={"badge " + (awake ? "badge-success" : "")}>
+                    {awake ? "Awake" : "Sleeping"}
+                  </span>
+                </div>
+                <span className="meta truncate tabular">
+                  {nodeName(bot.host_node_id)} · {profileName(bot.default_profile)} · 可见节点 {bot.visible_nodes.length}
                 </span>
-              </div>
-              <span className="meta truncate">
-                {nodeName(bot.host_node_id)} · {profileName(bot.default_profile)} · 可见节点 {bot.visible_nodes.length}
-              </span>
-            </button>)}
+              </button>;
+            })}
           </div>}
       </aside>
 
@@ -278,13 +313,15 @@ export function BotStudioPanel({
           onCancel={() => setEditing(null)}
         />}
 
-        {!selectedBot ? (!editing && <Card>
+        {!selectedBot ? (!editing && <div className="wb-empty">
+          <IconBots size={24} />
           <p className="meta">选择左侧常驻 Bot 或新建 Bot，以配置设备围栏、编辑 SOUL/MEMORY 并接管工程。</p>
-        </Card>) : <>
-          <Card>
+        </div>) : <>
+          <div className="wb-panel stack">
             <div className="row flex-wrap">
-              <div className="grow">
+              <div className="grow stack" style={{ gap: "4px" }}>
                 <div className="row flex-wrap">
+                  <span className={"status-dot " + (selectedBot.sleep_status === "awake" ? "success" : "")} aria-hidden="true" />
                   <h2>{selectedBot.name}</h2>
                   <span className={"badge " + (selectedBot.sleep_status === "awake" ? "badge-success" : "")}>
                     {selectedBot.sleep_status === "awake" ? "Awake" : "Sleeping"}
@@ -298,159 +335,191 @@ export function BotStudioPanel({
               <div className="row flex-wrap">
                 <Button className="primary" disabled={busy || selectedBot.sleep_status === "awake"}
                   onClick={() => onBotWake(selectedBot.bot_id)}>
-                  <Sun />唤醒 (Wake)
+                  <IconSun size={14} />唤醒 (Wake)
                 </Button>
-                <Button disabled={busy || selectedBot.sleep_status === "sleeping"}
+                <Button className="subtle-outline" disabled={busy || selectedBot.sleep_status === "sleeping"}
                   onClick={() => onBotSleep(selectedBot.bot_id)}>
-                  <Moon />休眠 (Sleep)
+                  <IconMoon size={14} />休眠 (Sleep)
                 </Button>
-                <Button disabled={busy} onClick={() => setEditing(selectedBot)}>编辑 Bot</Button>
+                <Button className="subtle-outline" disabled={busy} onClick={() => setEditing(selectedBot)}>编辑 Bot</Button>
                 {confirmDelete ? <>
                   <Button disabled={busy} onClick={() => setConfirmDelete(false)}>取消</Button>
-                  <Button className="danger" disabled={busy} onClick={async () => {
+                  <Button className="danger danger-outline" disabled={busy} onClick={async () => {
                     if (await onBotDelete(selectedBot.bot_id)) {
                       setConfirmDelete(false);
                       setSelectedBotId("");
                     }
                   }}>确认删除</Button>
-                </> : <Button disabled={busy} onClick={() => setConfirmDelete(true)}><Trash2 />删除</Button>}
+                </> : <Button disabled={busy} onClick={() => setConfirmDelete(true)}><IconTrash size={14} />删除</Button>}
               </div>
             </div>
-            <div className="row flex-wrap">
-              <span className="meta">可见设备围栏（{selectedBot.visible_nodes.length}）：</span>
-              {selectedBot.visible_nodes.length === 0 ? <Badge>未授权任何设备</Badge>
-                : selectedBot.visible_nodes.map(nid => <Badge key={nid}>{nodeName(nid)}</Badge>)}
-            </div>
-          </Card>
 
-          <Card>
-            <div className="row flex-wrap">
-              <h2 className="grow">人格与记忆（SOUL.md &amp; MEMORY.md）</h2>
-              {mindLoading && <span className="meta">正在读取…</span>}
-              <Button className="primary" disabled={busy} onClick={saveMind}>
-                <Save />保存 SOUL &amp; MEMORY
-              </Button>
-            </div>
-            <div className="row flex-wrap">
-              <span className="badge" title={soulHash || "未写入"}>
-                SOUL SHA-256: {soulHash ? soulHash.slice(0, 12) : "未写入"}
-              </span>
-              <span className="badge" title={memoryHash || "未写入"}>
-                MEMORY SHA-256: {memoryHash ? memoryHash.slice(0, 12) : "未写入"}
-              </span>
-            </div>
-            {mindError && <div role="alert">{mindError}</div>}
-            {mindStatus && <div role="status" className="cleanup">{mindStatus}</div>}
-            <div className="mind-editors">
-              <label className="stack">
-                <span>SOUL.md</span>
-                <Textarea aria-label="SOUL.md" rows={8} value={currentDraft.soul_md}
-                  onChange={e => setMindDrafts(prev => ({
-                    ...prev,
-                    [selectedBot.bot_id]: { ...currentDraft, soul_md: e.target.value, dirty: true },
-                  }))}
-                  placeholder="# SOUL\n定义该常驻 Bot 的职责、决策边界与沟通风格…" />
-              </label>
-              <label className="stack">
-                <span>MEMORY.md</span>
-                <Textarea aria-label="MEMORY.md" rows={8} value={currentDraft.memory_md}
-                  onChange={e => setMindDrafts(prev => ({
-                    ...prev,
-                    [selectedBot.bot_id]: { ...currentDraft, memory_md: e.target.value, dirty: true },
-                  }))}
-                  placeholder="# MEMORY\n记录跨会话长期记忆、工程偏好与避坑摘要…" />
-              </label>
-            </div>
-          </Card>
+            <nav className="wb-subtabs" aria-label="Bot 工作区导航">
+              {DETAIL_TABS.map(tab => (
+                <Button
+                  key={tab.key}
+                  className="wb-subtab"
+                  aria-pressed={detailTab === tab.key}
+                  onClick={() => setDetailTab(tab.key)}
+                >
+                  {tab.label}
+                  {tab.key === "mind" && currentDraft.dirty && <span className="status-dot warn" aria-label="未保存" />}
+                </Button>
+              ))}
+            </nav>
 
-          <Card>
-            <div className="row flex-wrap">
-              <h2 className="grow">工程接管（Project Takeovers）</h2>
-              <Badge>{activeTakeovers.length} 活跃接管</Badge>
-            </div>
+            {showPermissions && (
+              <section className="wb-subsection stack" aria-label="可见节点与 Profile 权限">
+                <div className="row flex-wrap">
+                  <IconShieldCheck size={15} />
+                  <h3 className="grow">可见设备围栏与默认权限</h3>
+                  <Badge>可见节点 {selectedBot.visible_nodes.length}</Badge>
+                </div>
+                <div className="row flex-wrap">
+                  <span className="meta">可见设备围栏（{selectedBot.visible_nodes.length}）：</span>
+                  {selectedBot.visible_nodes.length === 0 ? <Badge>未授权任何设备</Badge>
+                    : selectedBot.visible_nodes.map(nid => <Badge key={nid}>{nodeName(nid)}</Badge>)}
+                </div>
+                <p className="meta">
+                  默认派发工种：<strong>{profileName(selectedBot.default_profile)}</strong> · 宿主节点：<strong>{nodeName(selectedBot.host_node_id)}</strong>
+                </p>
+              </section>
+            )}
 
-            {!activeTakeovers.length ? <p className="meta">该 Bot 尚未接管任何工程。</p>
-              : <div className="stack">
-                {activeTakeovers.map(t => <article key={t.takeover_id} className="takeover-row row flex-wrap">
-                  <div className="grow">
-                    <div className="row flex-wrap">
-                      <strong>{projectName(t.project_id)}</strong>
-                      <Badge>角色: {t.role}</Badge>
-                      <Badge>{t.autonomy_mode}</Badge>
-                    </div>
-                    <p className="meta">
-                      允许派发工种：{t.allowed_profiles.length
-                        ? t.allowed_profiles.map(profileName).join("、")
-                        : "未限制（全部可用工种）"}
-                    </p>
-                  </div>
-                  <Button className="danger" disabled={busy} onClick={() => onTakeoverUnbind(t.takeover_id)}>
-                    <Unlink />解除接管
+            {showMind && (
+              <section className="wb-subsection stack" aria-label="SOUL 与 MEMORY 记忆编辑">
+                <div className="row flex-wrap">
+                  <h2 className="grow">人格与记忆（SOUL.md &amp; MEMORY.md）</h2>
+                  {currentDraft.dirty && <span className="badge badge-warn">未保存更改</span>}
+                  {mindLoading && <span className="meta">正在读取…</span>}
+                  <Button className="primary" disabled={busy} onClick={saveMind}>
+                    <IconSave size={14} />保存 SOUL &amp; MEMORY
                   </Button>
-                </article>)}
-              </div>}
+                </div>
+                <div className="row flex-wrap">
+                  <span className="badge" title={soulHash || "未写入"}>
+                    SOUL SHA-256: {soulHash ? soulHash.slice(0, 12) : "未写入"}
+                  </span>
+                  <span className="badge" title={memoryHash || "未写入"}>
+                    MEMORY SHA-256: {memoryHash ? memoryHash.slice(0, 12) : "未写入"}
+                  </span>
+                </div>
+                {mindError && <div role="alert">{mindError}</div>}
+                {mindStatus && <div role="status" className="cleanup">{mindStatus}</div>}
+                <div className="mind-editors">
+                  <label className="stack">
+                    <span>SOUL.md</span>
+                    <Textarea aria-label="SOUL.md" rows={detailTab === "mind" ? 14 : 8} value={currentDraft.soul_md}
+                      onChange={e => setMindDrafts(prev => ({
+                        ...prev,
+                        [selectedBot.bot_id]: { ...currentDraft, soul_md: e.target.value, dirty: true },
+                      }))}
+                      placeholder="# SOUL\n定义该常驻 Bot 的职责、决策边界与沟通风格…" />
+                  </label>
+                  <label className="stack">
+                    <span>MEMORY.md</span>
+                    <Textarea aria-label="MEMORY.md" rows={detailTab === "mind" ? 14 : 8} value={currentDraft.memory_md}
+                      onChange={e => setMindDrafts(prev => ({
+                        ...prev,
+                        [selectedBot.bot_id]: { ...currentDraft, memory_md: e.target.value, dirty: true },
+                      }))}
+                      placeholder="# MEMORY\n记录跨会话长期记忆、工程偏好与避坑摘要…" />
+                  </label>
+                </div>
+              </section>
+            )}
 
-            <form className="stack takeover-form" onSubmit={async event => {
-              event.preventDefault();
-              if (busy || !effectiveBindProjectId || !bindRole.trim()) return;
-              const ok = await onTakeoverBind({
-                takeover_id: null,
-                project_id: effectiveBindProjectId,
-                bot_id: selectedBot.bot_id,
-                role: bindRole.trim(),
-                autonomy_mode: bindAutonomy,
-                allowed_profiles: bindAllowedProfiles,
-              });
-              if (ok) setBindAllowedProfiles([]);
-            }}>
-              <h3>接管工程 / 换帅绑定</h3>
-              {!projects.length ? <p className="meta">请先在“工程与看板”创建至少一个工程后再绑定接管。</p> : <>
-                <fieldset className="stack" disabled={busy}>
-                  <div className="fields">
-                    <label>目标工程
-                      <select aria-label="目标工程" value={effectiveBindProjectId}
-                        onChange={e => setBindProjectId(e.target.value)}>
-                        {projects.map(p => {
-                          const existing = takeovers.find(t =>
-                            t.active && t.project_id === p.project_id && t.role === bindRole.trim(),
-                          );
-                          const suffix = existing && existing.bot_id !== selectedBot.bot_id
-                            ? `（当前由 ${botName(existing.bot_id)} 接管 · 绑定将换帅）`
-                            : existing ? "（当前已由本 Bot 接管）" : "";
-                          return <option key={p.project_id} value={p.project_id}>{p.name}{suffix}</option>;
-                        })}
-                      </select>
-                    </label>
-                    <label>接管角色<Input required pattern=".*\S.*" value={bindRole}
-                      onChange={e => setBindRole(e.target.value)} placeholder="lead" /></label>
-                    <label>自治模式
-                      <select aria-label="自治模式" value={bindAutonomy}
-                        onChange={e => setBindAutonomy(e.target.value as AutonomyMode)}>
-                        {AUTONOMY_MODES.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
-                      </select>
-                    </label>
-                  </div>
-                  {!!profiles.length && <fieldset className="stack" aria-label="允许工种白名单">
-                    <legend className="meta">允许派发的工种白名单（allowed_profiles）</legend>
-                    <div className="row flex-wrap">
-                      {profiles.map(p => <label className="row profile-choice" key={p.profile_id}>
-                        <Input type="checkbox" checked={bindAllowedProfiles.includes(p.profile_id)}
-                          onChange={e => setBindAllowedProfiles(current => e.target.checked
-                            ? [...current, p.profile_id]
-                            : current.filter(id => id !== p.profile_id))} />
-                        <span>{p.name}</span>
-                      </label>)}
-                    </div>
-                  </fieldset>}
-                  <div className="row justify-end">
-                    <Button type="submit" className="primary" disabled={!effectiveBindProjectId || !bindRole.trim()}>
-                      <UserCheck />接管工程 / 换帅绑定
-                    </Button>
-                  </div>
-                </fieldset>
-              </>}
-            </form>
-          </Card>
+            {showOverview && (
+              <section className="wb-subsection stack" aria-label="工程接管">
+                <div className="row flex-wrap">
+                  <h2 className="grow">工程接管（Project Takeovers）</h2>
+                  <Badge>{activeTakeovers.length} 活跃接管</Badge>
+                </div>
+
+                {!activeTakeovers.length ? <p className="meta">该 Bot 尚未接管任何工程。</p>
+                  : <div className="stack">
+                    {activeTakeovers.map(t => <article key={t.takeover_id} className="takeover-row row flex-wrap">
+                      <div className="grow">
+                        <div className="row flex-wrap">
+                          <strong>{projectName(t.project_id)}</strong>
+                          <Badge>角色: {t.role}</Badge>
+                          <Badge>{t.autonomy_mode}</Badge>
+                        </div>
+                        <p className="meta">
+                          允许派发工种：{t.allowed_profiles.length
+                            ? t.allowed_profiles.map(profileName).join("、")
+                            : "未限制（全部可用工种）"}
+                        </p>
+                      </div>
+                      <Button className="danger danger-outline" disabled={busy} onClick={() => onTakeoverUnbind(t.takeover_id)}>
+                        <IconUnlink size={14} />解除接管
+                      </Button>
+                    </article>)}
+                  </div>}
+
+                <form className="stack takeover-form" onSubmit={async event => {
+                  event.preventDefault();
+                  if (busy || !effectiveBindProjectId || !bindRole.trim()) return;
+                  const ok = await onTakeoverBind({
+                    takeover_id: null,
+                    project_id: effectiveBindProjectId,
+                    bot_id: selectedBot.bot_id,
+                    role: bindRole.trim(),
+                    autonomy_mode: bindAutonomy,
+                    allowed_profiles: bindAllowedProfiles,
+                  });
+                  if (ok) setBindAllowedProfiles([]);
+                }}>
+                  <h3>接管工程 / 换帅绑定</h3>
+                  {!projects.length ? <p className="meta">请先在“工程与看板”创建至少一个工程后再绑定接管。</p> : <>
+                    <fieldset className="stack" disabled={busy}>
+                      <div className="fields">
+                        <label>目标工程
+                          <select aria-label="目标工程" value={effectiveBindProjectId}
+                            onChange={e => setBindProjectId(e.target.value)}>
+                            {projects.map(p => {
+                              const existing = takeovers.find(t =>
+                                t.active && t.project_id === p.project_id && t.role === bindRole.trim(),
+                              );
+                              const suffix = existing && existing.bot_id !== selectedBot.bot_id
+                                ? `（当前由 ${botName(existing.bot_id)} 接管 · 绑定将换帅）`
+                                : existing ? "（当前已由本 Bot 接管）" : "";
+                              return <option key={p.project_id} value={p.project_id}>{p.name}{suffix}</option>;
+                            })}
+                          </select>
+                        </label>
+                        <label>接管角色<Input required pattern=".*\S.*" value={bindRole}
+                          onChange={e => setBindRole(e.target.value)} placeholder="lead" /></label>
+                        <label>自治模式
+                          <select aria-label="自治模式" value={bindAutonomy}
+                            onChange={e => setBindAutonomy(e.target.value as AutonomyMode)}>
+                            {AUTONOMY_MODES.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+                          </select>
+                        </label>
+                      </div>
+                      {!!profiles.length && <fieldset className="stack" aria-label="允许工种白名单">
+                        <legend className="meta">允许派发的工种白名单（allowed_profiles）</legend>
+                        <div className="row flex-wrap">
+                          {profiles.map(p => <label className="row profile-choice" key={p.profile_id}>
+                            <Input type="checkbox" checked={bindAllowedProfiles.includes(p.profile_id)}
+                              onChange={e => setBindAllowedProfiles(current => e.target.checked
+                                ? [...current, p.profile_id]
+                                : current.filter(id => id !== p.profile_id))} />
+                            <span>{p.name}</span>
+                          </label>)}
+                        </div>
+                      </fieldset>}
+                      <div className="row justify-end">
+                        <Button type="submit" className="primary" disabled={!effectiveBindProjectId || !bindRole.trim()}>
+                          <IconUserCheck size={14} />接管工程 / 换帅绑定
+                        </Button>
+                      </div>
+                    </fieldset>
+                  </>}
+                </form>
+              </section>
+            )}
+          </div>
         </>}
       </section>
     </div>

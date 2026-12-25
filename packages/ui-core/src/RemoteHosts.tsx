@@ -1,9 +1,12 @@
 import { useState } from "react";
-import { Copy, Link2, Plus, RefreshCw, ScanSearch, Settings2 } from "lucide-react";
 import type {
   AccessLinkResult, HitchRpcClient, HostsListResult, SshBootstrapStage, SshHostTarget,
 } from "@hitch/protocol";
 import { adapterKey } from "./Composer";
+import {
+  IconCheck, IconCopy, IconLink, IconPlus, IconRefresh, IconScanSearch, IconServer, IconSettings,
+  IconTerminal,
+} from "./icons";
 import { Badge, Button, Card, Dialog, Input, Switch } from "./primitives";
 
 const stages = [
@@ -26,7 +29,7 @@ function BootstrapProgress({ stage, detail }: { stage: SshBootstrapStage; detail
   const step = stages.findIndex(([key]) => key === stage) + 1;
   return <div className="bootstrap" role="status">
     <progress value={step} max={stages.length} aria-label="SSH 自举进度" />
-    <p>{step} / {stages.length} · {stages[step - 1]![1]} <span className="meta">{detail}</span></p>
+    <p className="tabular">{step} / {stages.length} · {stages[step - 1]![1]} <span className="meta">{detail}</span></p>
   </div>;
 }
 
@@ -106,16 +109,19 @@ export function RemoteHosts({ hosts, client, busy, run, refresh, bootstrap, conn
 
   function actions(id: string, online: boolean) {
     return <div className="row flex-wrap">
-      <Button disabled={busy} onClick={() => onManage(id)}><Settings2 />管理设置</Button>
-      <Button disabled={busy || !online} onClick={() => onTerminal(id)}>&gt;_ 远程终端</Button>
+      <Button className="subtle-outline" disabled={busy} onClick={() => onManage(id)}><IconSettings size={14} />管理设置</Button>
+      <Button className="subtle-outline" disabled={busy || !online} onClick={() => onTerminal(id)}><IconTerminal size={14} />远程终端</Button>
     </div>;
   }
 
   return <div className="page hosts">
-    <div className="row">
-      <h1 className="grow">Remote Hosts</h1>
-      <Button disabled={busy} onClick={() => run(refresh)}><RefreshCw />刷新主机列表</Button>
-    </div>
+    <header className="wb-header row flex-wrap">
+      <div className="row grow">
+        <span className="wb-header-icon" aria-hidden="true"><IconServer size={18} /></span>
+        <h1>Remote Hosts</h1>
+      </div>
+      <Button className="subtle-outline" disabled={busy} onClick={() => run(refresh)}><IconRefresh size={14} />刷新主机列表</Button>
+    </header>
     <h2>常驻节点服务器</h2>
     <Card>
       <div className="row flex-wrap">
@@ -129,18 +135,18 @@ export function RemoteHosts({ hosts, client, busy, run, refresh, bootstrap, conn
           });
         }}>
           <Input aria-label="发布地址" name="bind" placeholder="自动选择地址" />
-          <Button type="submit" disabled={busy}><Link2 />生成配对链接</Button>
+          <Button type="submit" className="subtle-outline" disabled={busy}><IconLink size={14} />生成配对链接</Button>
         </form>
       </div>
       {link && <>
         <div className="row">
           <Input aria-label="本机配对链接" readOnly value={link.access_link} onFocus={e => e.target.select()} />
-          <Button disabled={busy} onClick={() => run(async () => {
+          <Button className="subtle-outline" disabled={busy} onClick={() => run(async () => {
             await navigator.clipboard.writeText(link.access_link);
             setCopied(true);
-          })}><Copy />{copied ? "已复制" : "复制"}</Button>
+          })}>{copied ? <IconCheck size={14} /> : <IconCopy size={14} />}{copied ? "已复制" : "复制"}</Button>
         </div>
-        <p className="meta">{link.payload.endpoint_url} · {new Date(link.payload.expires_at_ms).toLocaleString()} 过期</p>
+        <p className="meta tabular">{link.payload.endpoint_url} · {new Date(link.payload.expires_at_ms).toLocaleString()} 过期</p>
       </>}
       <form className="pair-form" onSubmit={event => {
         event.preventDefault();
@@ -163,8 +169,8 @@ export function RemoteHosts({ hosts, client, busy, run, refresh, bootstrap, conn
           <div className="row flex-wrap">
             <strong>{server.alias}</strong>
             <span className={server.online ? "connection connected" : "connection"}>{server.online ? "在线" : "离线"}</span>
-            {server.latency_ms != null && <span className="meta">{server.latency_ms} ms</span>}
-            {server.daemon_version && <span className="meta">hitchd {server.daemon_version}</span>}
+            {server.latency_ms != null && <span className="meta tabular">{server.latency_ms} ms</span>}
+            {server.daemon_version && <span className="meta tabular">hitchd {server.daemon_version}</span>}
           </div>
           <code className="meta">{server.endpoint_url}</code>
         </div>
@@ -176,11 +182,11 @@ export function RemoteHosts({ hosts, client, busy, run, refresh, bootstrap, conn
     </Card>)}
     <div className="row flex-wrap ssh-tools">
       <h2 className="grow">SSH 远程主机</h2>
-      <Button disabled={busy} onClick={() => run(async () => {
+      <Button className="subtle-outline" disabled={busy} onClick={() => run(async () => {
         await client.hostsSshScanConfig();
         await refresh();
-      })}><ScanSearch />扫描 ~/.ssh/config</Button>
-      <Button disabled={busy} onClick={() => setManual(true)}><Plus />手动添加 SSH 主机</Button>
+      })}><IconScanSearch size={14} />扫描 ~/.ssh/config</Button>
+      <Button className="subtle-outline" disabled={busy} onClick={() => setManual(true)}><IconPlus size={14} />手动添加 SSH 主机</Button>
     </div>
     <Dialog open={manual} title="手动添加 SSH 主机" onOpenChange={setManual}>
       <ManualHost busy={adding} onAdd={async target => {
@@ -228,7 +234,7 @@ export function RemoteHosts({ hosts, client, busy, run, refresh, bootstrap, conn
           : error && <p role="alert">{error}</p>}
       </Card>;
     })}
-    <details>
+    <details className="hosts-dismissed">
       <summary>已忽略别名（可恢复）</summary>
       {hosts.ssh_targets.filter(t => hidden.includes(t.target_id)).map(t => <div className="row" key={t.target_id}>
         <span className="grow">{t.label} <Badge>本标签页隐藏</Badge></span>
@@ -243,7 +249,7 @@ export function RemoteHosts({ hosts, client, busy, run, refresh, bootstrap, conn
         toggleAlias(String(new FormData(event.currentTarget).get("alias")).trim(), true);
       }}>
         <Input required aria-label="已忽略的 SSH 别名" name="alias" placeholder="输入之前忽略的别名" />
-        <Button disabled={busy} type="submit">按别名恢复</Button>
+        <Button className="subtle-outline" disabled={busy} type="submit">按别名恢复</Button>
       </form>
     </details>
   </div>;

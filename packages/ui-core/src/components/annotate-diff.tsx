@@ -1,6 +1,8 @@
 import { Fragment, useRef, useState } from "react";
-import { FileCode, FileImage, Pencil, RefreshCw, Send, Trash2 } from "lucide-react";
 import type { DiffFile, DiffLine, DiffReviewAnnotation, DiffSide, ReviewBatchSubmission } from "@hitch/protocol";
+import {
+  IconCheck, IconFileCode, IconFileImage, IconPencil, IconRefresh, IconSend, IconTrash,
+} from "../icons";
 import { Button, Textarea } from "../primitives";
 
 export type ReviewDraft = {
@@ -31,6 +33,18 @@ function filePath(file: DiffFile) {
   return file.new_path ?? file.old_path!;
 }
 
+function countDiffStats(file: DiffFile) {
+  let additions = 0;
+  let deletions = 0;
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.kind === "addition") additions++;
+      else if (line.kind === "deletion") deletions++;
+    }
+  }
+  return { additions, deletions };
+}
+
 function LineContent({ line }: { line: DiffLine }) {
   return <>
     <span>{line.old_line}</span><span>{line.new_line}</span>
@@ -40,22 +54,48 @@ function LineContent({ line }: { line: DiffLine }) {
 }
 
 export function ComparisonDiff({ files, onRefresh }: Pick<Props, "files" | "onRefresh">) {
+  const totals = files.reduce(
+    (acc, file) => {
+      const s = countDiffStats(file);
+      return { additions: acc.additions + s.additions, deletions: acc.deletions + s.deletions };
+    },
+    { additions: 0, deletions: 0 },
+  );
   return <div className="diff-source">
-    <div className="row">
-      <strong className="grow">文件 · {files.length}</strong>
-      <Button onClick={onRefresh} aria-label="刷新变更"><RefreshCw /></Button>
+    <div className="row diff-comparison-bar">
+      <strong className="grow tabular">文件 · {files.length}</strong>
+      {(totals.additions > 0 || totals.deletions > 0) && (
+        <span className="diff-stat tabular">
+          <span className="diff-stat-add">+{totals.additions}</span>
+          <span className="diff-stat-del">−{totals.deletions}</span>
+        </span>
+      )}
+      <Button onClick={onRefresh} aria-label="刷新变更"><IconRefresh size={14} /></Button>
     </div>
     {!files.length && <p className="meta">暂无工作区变更</p>}
-    {files.map(file => <details key={filePath(file)} open>
-      <summary>{file.old_path && file.new_path && file.old_path !== file.new_path && file.old_path + " → "}{filePath(file)}</summary>
-      {file.binary ? <p className="meta">二进制文件</p> : !file.hunks.length && <p className="meta">没有文本变更</p>}
-      {file.hunks.map(hunk => <div key={hunk.header}>
-        <div className="diff-header">{hunk.header}</div>
-        {hunk.lines.map(line => <div key={line.old_line + "/" + line.new_line} className={"diff-line " + line.kind}>
-          <LineContent line={line} />
+    {files.map(file => {
+      const stats = countDiffStats(file);
+      return <details key={filePath(file)} open>
+        <summary className="diff-file-summary">
+          <span className="grow">
+            {file.old_path && file.new_path && file.old_path !== file.new_path && file.old_path + " → "}{filePath(file)}
+          </span>
+          {!file.binary && (stats.additions > 0 || stats.deletions > 0) && (
+            <span className="diff-stat tabular">
+              {stats.additions > 0 && <span className="diff-stat-add">+{stats.additions}</span>}
+              {stats.deletions > 0 && <span className="diff-stat-del">−{stats.deletions}</span>}
+            </span>
+          )}
+        </summary>
+        {file.binary ? <p className="meta">二进制文件</p> : !file.hunks.length && <p className="meta">没有文本变更</p>}
+        {file.hunks.map(hunk => <div key={hunk.header}>
+          <div className="diff-header">{hunk.header}</div>
+          {hunk.lines.map(line => <div key={line.old_line + "/" + line.new_line} className={"diff-line " + line.kind}>
+            <LineContent line={line} />
+          </div>)}
         </div>)}
-      </div>)}
-    </details>)}
+      </details>;
+    })}
   </div>;
 }
 
@@ -77,8 +117,8 @@ function FileTree({ files, selected, busy, onSelect }: {
       const path = filePath(item);
       return <Button key={path} aria-pressed={item === selected} aria-label={path}
         title={path} onClick={() => onSelect(item)} disabled={busy}>
-        {item.binary ? <FileImage /> : <FileCode />}
-        <span>{path.slice(folder.length)}</span>
+        {item.binary ? <IconFileImage size={14} /> : <IconFileCode size={14} />}
+        <span className="truncate">{path.slice(folder.length)}</span>
       </Button>;
     });
     return folder ? <details open key={folder}><summary>{folder}</summary>{buttons}</details> : buttons;
@@ -113,6 +153,7 @@ export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onS
   const highlight = drag ?? note;
   const notes = file ? annotations.filter(item => matches(file, item)) : [];
   const hasLine = note && file?.hunks.some(h => h.lines.some(line => numberOn(line, note.side) === note.end_line));
+  const fileStats = file ? countDiffStats(file) : { additions: 0, deletions: 0 };
 
   function range(first: DiffLine, last: DiffLine): DiffReviewAnnotation | undefined {
     const side = first.new_line === null || last.new_line === null ? "old" : "new";
@@ -180,8 +221,10 @@ export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onS
 
   const input = note && <div className="diff-editor">
     <div className="row">
-      <strong className="grow">{lineLabel(note)}</strong>
-      <Button onClick={() => openFile(file)} disabled={busy}>完成批注</Button>
+      <strong className="grow tabular">{lineLabel(note)}</strong>
+      <Button className="subtle-outline" onClick={() => openFile(file)} disabled={busy}>
+        <IconCheck size={13} />完成批注
+      </Button>
     </div>
     <Textarea ref={editor} aria-label="行批注" placeholder="需要 Worker 修改什么？" rows={2}
       value={note.body_md} disabled={busy} onChange={event => update(event.target.value)} />
@@ -191,8 +234,10 @@ export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onS
     <div className="review-grid">
       <nav className="diff-files" aria-label="变更文件">
         <div className="row">
-          <strong className="grow">文件 · {files.length}</strong>
-          <Button disabled={busy} onClick={onRefresh} title="Refresh Diff"><RefreshCw />刷新变更</Button>
+          <strong className="grow tabular">文件 · {files.length}</strong>
+          <Button disabled={busy} onClick={onRefresh} title="Refresh Diff">
+            <IconRefresh size={14} />刷新变更
+          </Button>
         </div>
         <FileTree files={files} selected={file} busy={busy} onSelect={openFile} />
       </nav>
@@ -201,7 +246,15 @@ export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onS
         {path && !note && !file && !!files.length && <p className="meta">当前变更中找不到 {path}</p>}
         {file && <>
           <div className="diff-heading">
-            <strong>{file.old_path && file.new_path && file.old_path !== file.new_path && file.old_path + " → "}{filePath(file)}</strong>
+            <div className="row flex-wrap">
+              <strong>{file.old_path && file.new_path && file.old_path !== file.new_path && file.old_path + " → "}{filePath(file)}</strong>
+              {!file.binary && (fileStats.additions > 0 || fileStats.deletions > 0) && (
+                <span className="diff-stat tabular">
+                  {fileStats.additions > 0 && <span className="diff-stat-add">+{fileStats.additions}</span>}
+                  {fileStats.deletions > 0 && <span className="diff-stat-del">−{fileStats.deletions}</span>}
+                </span>
+              )}
+            </div>
             {!file.binary && file.hunks.length > 0 && <span className="meta">点击行批注，按 Shift 或拖动多选</span>}
           </div>
           {file.binary ? <p className="meta">二进制文件，无法逐行批注</p> :
@@ -243,23 +296,23 @@ export function AnnotateDiffView({ files, target, draft, onDraft, onRefresh, onS
         </>}
       </div>
       <aside className="diff-review">
-        <strong aria-live="polite">待发批注 · {annotations.length}</strong>
+        <strong className="tabular" aria-live="polite">待发批注 · {annotations.length}</strong>
         {annotations.map((item, index) => {
           const edit = () => openFile(files.find(f => matches(f, item)), index);
           return <div className="row diff-preview" key={index}>
             <Button className="grow" onClick={edit} disabled={busy}>
-              <span className="meta">{lineLabel(item)}</span>
+              <span className="meta tabular">{lineLabel(item)}</span>
               <span>{item.body_md || "请填写批注"}</span>
             </Button>
-            <Button aria-label={"编辑批注 " + (index + 1)} disabled={busy} onClick={edit}><Pencil /></Button>
-            <Button aria-label={"删除批注 " + (index + 1)} disabled={busy} onClick={() => remove(index)}><Trash2 /></Button>
+            <Button aria-label={"编辑批注 " + (index + 1)} disabled={busy} onClick={edit}><IconPencil size={13.5} /></Button>
+            <Button aria-label={"删除批注 " + (index + 1)} disabled={busy} onClick={() => remove(index)}><IconTrash size={13.5} /></Button>
           </div>;
         })}
         <Textarea aria-label="总评" placeholder="总评（可选）" rows={3} disabled={busy}
           value={summary} onChange={event => onDraft({ ...draft, summary: event.target.value })} />
         <Button className="primary" onClick={send} title="Send Review Batch"
           disabled={busy || readOnly || !annotations.length || annotations.some(item => !item.body_md.trim())}>
-          <Send />{submitLabel}
+          <IconSend size={14} />{submitLabel}
         </Button>
       </aside>
     </div>

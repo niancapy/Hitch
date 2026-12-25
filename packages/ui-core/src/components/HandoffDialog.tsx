@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { NodeSettingsSnapshot, ThreadHandoffParams, ThreadHandoffResult, WorkerProfile } from "@hitch/protocol";
 import { adapterKey } from "../Composer";
+import { IconHandoff } from "../icons";
 import type { Device } from "../Settings";
 import { Button, Dialog, Input, Textarea } from "../primitives";
 import { field } from "./TargetFields";
@@ -64,7 +65,7 @@ export function HandoffDialog({ profiles, nodes, current, busy, error, onLoadNod
       </fieldset>
       {error && <p role="alert">{error}</p>}
       <Button className="primary" type="submit" disabled={busy || (!onResume && !(manual ? enabled : profiles).length)}>
-        {onResume ? "打开已创建的接力会话" : "开始接力"}
+        <IconHandoff size={14} />{onResume ? "打开已创建的接力会话" : "开始接力"}
       </Button>
     </form>
   </Dialog>;
@@ -75,11 +76,18 @@ export function HandoffSummary({ result, deviceName }: {
 }) {
   const { handoff_context: context, to_node_id, to_adapter } = result;
   return <details open className="handoff-summary">
-    <summary>接力上下文 · {deviceName(context.from_node_id)} / {adapterKey(context.from_adapter)}
-      {" → "}{deviceName(to_node_id)} / {adapterKey(to_adapter)}</summary>
-    <p><strong>目标</strong>　{context.goal_summary}</p>
-    <p><strong>已完成</strong>　{context.completed_steps.join(" · ") || "暂无"}</p>
-    <p><strong>触达文件</strong>　{context.touched_files.join(" · ") || "暂无"}</p>
-    {context.next_instruction && <p><strong>下一步</strong>　{context.next_instruction}</p>}
+    <summary className="row">
+      <IconHandoff size={14} />
+      <span>
+        接力上下文 · {deviceName(context.from_node_id)} / {adapterKey(context.from_adapter)}
+        {" → "}{deviceName(to_node_id)} / {adapterKey(to_adapter)}
+      </span>
+    </summary>
+    <div className="handoff-rows">
+      <p><strong>目标</strong><span>{context.goal_summary}</span></p>
+      <p><strong>已完成</strong><span>{context.completed_steps.join(" · ") || "暂无"}</span></p>
+      <p><strong>触达文件</strong><span>{context.touched_files.join(" · ") || "暂无"}</span></p>
+      {context.next_instruction && <p><strong>下一步</strong><span>{context.next_instruction}</span></p>}
+    </div>
   </details>;
 }
