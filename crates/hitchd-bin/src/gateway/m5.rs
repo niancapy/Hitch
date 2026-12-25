@@ -1136,6 +1136,10 @@ impl GatewayState {
                         .get_bot_including_deleted(&p.bot_id)
                         .map_err(internal)?
                     {
+                        if let Some(ref home_thread_id) = deleted_bot.home_thread_id {
+                            let _ =
+                                self.cancel_pending_continuations(home_thread_id, "thread_deleted");
+                        }
                         self.bots.publish_update(deleted_bot);
                     }
                 }

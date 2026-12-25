@@ -49,6 +49,7 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::PtyResize(p) => Some(&p.target_node_id),
         RpcCall::PtyKill(p) => Some(&p.target_node_id),
         RpcCall::PtyWriteInput(p) => p.target_node_id.as_ref(),
+        RpcCall::AgentCapabilitiesRefresh(p) => p.node_id.as_ref(),
         _ => return Err(unknown()),
     })
 }
@@ -249,7 +250,10 @@ impl GatewayState {
                     .await
                     .map_err(orchestration_error)?,
             ),
-            RpcCall::ThreadHandoff(p) => encode(self.handoff(p).await?),
+            RpcCall::ThreadHandoff(p) => {
+                let _ = self.cancel_pending_continuations(&p.thread_id, "user_handoff");
+                encode(self.handoff(p).await?)
+            }
             RpcCall::MeshListArtifacts(p) => encode(
                 self.artifacts()?
                     .list_artifacts(p.issue_id.as_ref(), p.thread_id.as_ref())
@@ -340,23 +344,43 @@ impl GatewayState {
             RpcCall::ObservabilityTraceWaterfall(p) => encode(self.trace_waterfall(p).await?),
             RpcCall::ObservabilityMeshDashboard(p) => encode(self.mesh_dashboard(p, true).await?),
             RpcCall::ThreadPrompt(p) => {
+                let _ = self.cancel_pending_continuations(&p.thread_id, "user_message");
                 encode(self.prompt(p.thread_id, Prompt::Text(p.text)).await?)
             }
             RpcCall::ThreadSteer(p) => {
+                let _ = self.cancel_pending_continuations(&p.thread_id, "user_steer");
                 self.steer(p).await?;
                 Ok(Value::Null)
             }
             RpcCall::ThreadSetModel(p) => encode(self.set_model(p).await?),
             RpcCall::ThreadCancel(p) => {
-                self.cancel(p)?;
-                Ok(Value::Null)
+                let cancelled_cont =
+                    self.cancel_pending_continuations(&p.thread_id, "user_cancelled")?;
+                match self.cancel(p) {
+                    Ok(()) => Ok(Value::Null),
+                    Err(_) if !cancelled_cont.is_empty() => Ok(Value::Null),
+                    Err(err) => Err(err),
+                }
             }
             RpcCall::InboxList(_) => encode(&*self.inbox.updates.borrow()),
-            RpcCall::ThreadRollback(p) => encode(self.workspace()?.rollback(p).await?),
+            RpcCall::ThreadRollback(p) => {
+                let _ = self.cancel_pending_continuations(&p.thread_id, "user_rollback");
+                encode(self.workspace()?.rollback(p).await?)
+            }
             RpcCall::WorkspaceDiff(p) => encode(self.workspace()?.diff(p).await?),
             RpcCall::WorkspaceSubmitReviewBatch(p) => {
+                let _ = self.cancel_pending_continuations(&p.thread_id, "user_review");
                 encode(self.workspace()?.submit_review_batch(p).await?)
             }
+            RpcCall::ThreadQueueList(_)
+            | RpcCall::ThreadQueueEnqueue(_)
+            | RpcCall::ThreadQueueEdit(_)
+            | RpcCall::ThreadQueueRemove(_)
+            | RpcCall::TurnContinuationList(_)
+            | RpcCall::TurnContinuationCancel(_)
+            | RpcCall::AgentCapabilitiesRefresh(_)
+            | RpcCall::BotMindHistory(_)
+            | RpcCall::BotMindRollback(_) => self.dispatch_lody(call).await,
             RpcCall::ProjectList(_)
             | RpcCall::ProjectGet(_)
             | RpcCall::ProjectUpsert(_)

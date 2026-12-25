@@ -1,0 +1,1178 @@
+use super::{Client, Server, call, next};
+use async_trait::async_trait;
+use hitchd_acp::{
+    AcpEndpoint, AcpError, AcpPermissionHandler, AcpSessionConfig,
+    endpoint::{AcpStopReason, AcpTurnEvent, AcpTurnResult},
+    registry::NodeAgentRegistry,
+};
+use hitchd_bin::gateway::{
+    CONTINUATION_RECOVERY_WINDOW_MS, CapabilityProbeProvider, EndpointSpawner, GatewayState,
+};
+use hitchd_protocol::*;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tempfile::TempDir;
+use tokio::{
+    sync::{Notify, mpsc},
+    time::timeout,
+};
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+async fn next_notification(ws: &mut Client, method: &str) -> Value {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = next(ws).await;
+            if msg["method"] == method {
+                return msg;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for expected notification")
+}
+
+async fn enable_slots(server: &Server, ws: &mut Client, slots: &[AdapterKind]) {
+    let settings = call(ws, "node.settings_get", json!({"target_node_id": null})).await;
+    let rev = settings["result"]["config_revision"].as_u64().unwrap();
+    let mut configs: Vec<Value> = settings["result"]["agent_configs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut patches = Vec::new();
+    for cfg in &mut configs {
+        let adapter: AdapterKind = serde_json::from_value(cfg["adapter"].clone()).unwrap();
+        if slots.contains(&adapter) {
+            cfg["enabled"] = json!(true);
+            patches.push(json!({
+                "adapter": adapter,
+                "enabled": true,
+            }));
+        }
+    }
+    let resp = call(
+        ws,
+        "node.settings_patch",
+        json!({
+            "target_node_id": server.node,
+            "expected_revision": rev,
+            "patch": { "agent_configs": patches },
+        }),
+    )
+    .await;
+    assert!(resp.get("result").is_some(), "settings_patch failed: {resp}");
+}
+
+#[derive(Clone, Debug)]
+struct SpawnRecord {
+    adapter: AdapterKind,
+    permission_mode: PermissionMode,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+enum PromptAction {
+    ImmediateOk(String),
+    WaitThenOk(Arc<Notify>, String),
+    HangUntilCancel,
+    SimulateCrash,
+}
+
+#[derive(Default)]
+struct ScriptedSpawner {
+    spawns: Arc<Mutex<Vec<SpawnRecord>>>,
+    prompts: Arc<Mutex<Vec<String>>>,
+    set_models: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    actions: Arc<Mutex<VecDeque<PromptAction>>>,
+    prompt_entered: Arc<Notify>,
+}
+
+impl ScriptedSpawner {
+    fn push_action(&self, action: PromptAction) {
+        self.actions.lock().unwrap().push_back(action);
+    }
+}
+
+struct ScriptedEndpoint {
+    adapter: AdapterKind,
+    prompts: Arc<Mutex<Vec<String>>>,
+    set_models: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    actions: Arc<Mutex<VecDeque<PromptAction>>>,
+    prompt_entered: Arc<Notify>,
+}
+
+#[async_trait]
+impl EndpointSpawner for ScriptedSpawner {
+    async fn spawn(
+        &self,
+        _registry: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        _handler: Arc<dyn AcpPermissionHandler>,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        self.spawns.lock().unwrap().push(SpawnRecord {
+            adapter: config.adapter.clone(),
+            permission_mode: config.permission_mode,
+            model: config.model.clone(),
+            effort: config.effort.clone(),
+        });
+        Ok(Box::new(ScriptedEndpoint {
+            adapter: config.adapter,
+            prompts: self.prompts.clone(),
+            set_models: self.set_models.clone(),
+            actions: self.actions.clone(),
+            prompt_entered: self.prompt_entered.clone(),
+        }))
+    }
+}
+
+#[async_trait]
+impl AcpEndpoint for ScriptedEndpoint {
+    fn adapter(&self) -> &AdapterKind {
+        &self.adapter
+    }
+
+    fn session_id(&self) -> &str {
+        "scripted"
+    }
+
+    async fn prompt(
+        &mut self,
+        text: &str,
+        tx: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
+    ) -> Result<AcpTurnResult, AcpError> {
+        self.prompts.lock().unwrap().push(text.to_owned());
+        self.prompt_entered.notify_waiters();
+        let action = self
+            .actions
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| PromptAction::ImmediateOk(format!("ack:{text}")));
+        match action {
+            PromptAction::ImmediateOk(reply) => {
+                if let Some(tx) = tx {
+                    let _ = tx.send(AcpTurnEvent::AssistantDelta {
+                        text: reply.clone(),
+                    });
+                }
+                Ok(AcpTurnResult {
+                    stop_reason: AcpStopReason::EndTurn,
+                    final_text: reply,
+                })
+            }
+            PromptAction::WaitThenOk(gate, reply) => {
+                gate.notified().await;
+                if let Some(tx) = tx {
+                    let _ = tx.send(AcpTurnEvent::AssistantDelta {
+                        text: reply.clone(),
+                    });
+                }
+                Ok(AcpTurnResult {
+                    stop_reason: AcpStopReason::EndTurn,
+                    final_text: reply,
+                })
+            }
+            PromptAction::HangUntilCancel => std::future::pending().await,
+            PromptAction::SimulateCrash => {
+                // Unwinds the spawned turn task without writing a terminal event,
+                // leaving SQLite in the exact interrupted Running state while releasing Arc<GatewayState>.
+                panic!("simulated daemon crash during continuation turn");
+            }
+        }
+    }
+
+    async fn steer(&mut self, _text: &str) -> Result<(), AcpError> {
+        Ok(())
+    }
+
+    async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<(), AcpError> {
+        self.set_models
+            .lock()
+            .unwrap()
+            .push((model.to_owned(), effort.map(str::to_owned)));
+        Ok(())
+    }
+
+    async fn cancel(&mut self) -> Result<(), AcpError> {
+        Ok(())
+    }
+
+    async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
+        Ok(())
+    }
+}
+
+async fn start_scripted(dir: Arc<TempDir>, spawner: Arc<ScriptedSpawner>) -> Server {
+    start_scripted_with_delay(dir, spawner, Duration::from_millis(250)).await
+}
+
+async fn start_scripted_with_delay(
+    dir: Arc<TempDir>,
+    spawner: Arc<ScriptedSpawner>,
+    continuation_delay: Duration,
+) -> Server {
+    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let mut state = GatewayState::open(home).unwrap();
+    state.spawner = spawner;
+    state.set_continuation_dispatch_delay(continuation_delay);
+    Server::bind(dir, state).await
+}
+
+fn enable_codex_on_disk(dir: &Path) -> NodeId {
+    let home = hitchd_acp::config::HitchHomePaths::new(dir);
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.save_atomic(&home).unwrap();
+    NodeId(config.node_id)
+}
+
+fn seed_interrupted_thread(
+    dir: &Path,
+    node_id: &NodeId,
+    thread_id: &str,
+    turn_id: &str,
+    text: &str,
+    ts_ms: i64,
+) {
+    let home = hitchd_acp::config::HitchHomePaths::new(dir);
+    let storage = hitchd_storage::Storage::open(
+        home.state_sqlite().parent().unwrap(),
+        hitchd_storage::SecretRedactor::default(),
+    )
+    .unwrap();
+    let workspace = dir.join("workspaces").join(thread_id);
+    std::fs::create_dir_all(&workspace).unwrap();
+    let tid = ThreadId(thread_id.to_owned());
+    let thread = ThreadSummary {
+        thread_id: tid.clone(),
+        origin_node_id: node_id.clone(),
+        trace_id: TraceId(format!("trace-{thread_id}")),
+        thread_kind: ThreadKind::Direct,
+        project_id: Some(ProjectId("proj-lody".to_owned())),
+        issue_id: None,
+        bot_id: None,
+        adapter: AdapterKind::Codex,
+        workspace_path: Some(workspace.to_string_lossy().into_owned()),
+        last_seq: 0,
+        status: ThreadStatus::Idle,
+        created_at_ms: ts_ms,
+        updated_at_ms: ts_ms,
+    };
+    storage.create_thread(&thread).unwrap();
+    let turn = TurnId(turn_id.to_owned());
+    storage
+        .append_thread_event(&tid, &turn, None, ThreadEventKind::TurnStarted, &json!({}), ts_ms)
+        .unwrap();
+    storage
+        .append_thread_event(
+            &tid,
+            &turn,
+            None,
+            ThreadEventKind::UserMessage,
+            &json!({"text": text}),
+            ts_ms,
+        )
+        .unwrap();
+    storage
+        .update_thread_status(&tid, ThreadStatus::Running, ts_ms)
+        .unwrap();
+}
+
+// ============================================================================
+// 1. Thread Queue CRUD + In-Place Edit + No-Op Save + Unambiguous Broadcasts
+// ============================================================================
+
+#[tokio::test]
+async fn lody_queue_crud_in_place_edit_noop_and_events() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let spawner = Arc::new(ScriptedSpawner::default());
+    let server = start_scripted(dir, spawner.clone()).await;
+    let mut ws = server.connect().await;
+    let mut observer = server.connect().await;
+    enable_slots(&server, &mut ws, &[AdapterKind::Codex]).await;
+
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let thread_id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+
+    // Validation: blank text rejected; unknown thread returns 404.
+    let blank = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({ "thread_id": thread_id, "text": "   " }),
+    )
+    .await;
+    assert_eq!(blank["error"]["code"], -32602);
+
+    let missing = call(
+        &mut ws,
+        "thread.queue_list",
+        json!({ "thread_id": "nonexistent-thread" }),
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], 404);
+
+    // Enqueue q1 and q2.
+    let q1_resp = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({
+            "thread_id": thread_id,
+            "text": "first queued prompt",
+            "frozen_config": {
+                "model": "o3-mini",
+                "effort": "medium",
+                "permission_mode": "ask"
+            },
+            "attachments": ["a.txt"]
+        }),
+    )
+    .await;
+    let q1: QueuedMessage = serde_json::from_value(q1_resp["result"]["item"].clone()).unwrap();
+    assert_eq!(q1.position, 0);
+    assert_eq!(q1.status, QueuedMessageStatus::Queued);
+    assert_eq!(q1.frozen_config.model.as_deref(), Some("o3-mini"));
+
+    let ev1 = next_notification(&mut observer, "event.queue_updated").await;
+    assert_eq!(ev1["params"]["reason"], "enqueued");
+    assert_eq!(ev1["params"]["items"].as_array().unwrap().len(), 1);
+
+    let q2_resp = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({
+            "thread_id": thread_id,
+            "text": "second queued prompt"
+        }),
+    )
+    .await;
+    let q2: QueuedMessage = serde_json::from_value(q2_resp["result"]["item"].clone()).unwrap();
+    assert_eq!(q2.position, 1);
+
+    let ev2 = next_notification(&mut observer, "event.queue_updated").await;
+    assert_eq!(ev2["params"]["reason"], "enqueued");
+    assert_eq!(ev2["params"]["items"].as_array().unwrap().len(), 2);
+
+    // List preserves position order.
+    let listed = call(&mut ws, "thread.queue_list", json!({ "thread_id": thread_id })).await;
+    let items: Vec<QueuedMessage> =
+        serde_json::from_value(listed["result"]["items"].clone()).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].queue_id, q1.queue_id);
+    assert_eq!(items[1].queue_id, q2.queue_id);
+
+    // In-place edit keeps queue_id and position=0 without sending/interrupting.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let edited_resp = call(
+        &mut ws,
+        "thread.queue_edit",
+        json!({
+            "thread_id": thread_id,
+            "queue_id": q1.queue_id,
+            "text": "first queued prompt (edited)",
+            "frozen_config": {
+                "model": "o3-pro",
+                "effort": "high",
+                "permission_mode": "auto"
+            },
+            "attachments": ["a.txt", "b.txt"]
+        }),
+    )
+    .await;
+    let edited: ThreadQueueEditResult =
+        serde_json::from_value(edited_resp["result"].clone()).unwrap();
+    assert!(edited.changed);
+    assert_eq!(edited.item.queue_id, q1.queue_id);
+    assert_eq!(edited.item.position, 0);
+    assert_eq!(edited.item.text, "first queued prompt (edited)");
+    assert_eq!(edited.item.frozen_config.model.as_deref(), Some("o3-pro"));
+    assert!(edited.item.updated_at_ms >= q1.updated_at_ms);
+
+    let ev_edit = next_notification(&mut observer, "event.queue_updated").await;
+    assert_eq!(ev_edit["params"]["reason"], "edited");
+    assert_eq!(ev_edit["params"]["items"][0]["queue_id"], q1.queue_id.0);
+    assert_eq!(ev_edit["params"]["items"][0]["position"], 0);
+    assert_eq!(ev_edit["params"]["items"][1]["queue_id"], q2.queue_id.0);
+
+    // No-op edit returns changed=false, preserves updated_at_ms, and emits no broadcast.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let noop_resp = call(
+        &mut ws,
+        "thread.queue_edit",
+        json!({
+            "thread_id": thread_id,
+            "queue_id": q1.queue_id,
+            "text": "first queued prompt (edited)",
+            "frozen_config": {
+                "model": "o3-pro",
+                "effort": "high",
+                "permission_mode": "auto"
+            },
+            "attachments": ["a.txt", "b.txt"]
+        }),
+    )
+    .await;
+    let noop: ThreadQueueEditResult = serde_json::from_value(noop_resp["result"].clone()).unwrap();
+    assert!(!noop.changed);
+    assert_eq!(noop.item.updated_at_ms, edited.item.updated_at_ms);
+
+    // Ensure no prompt was triggered by enqueue or in-place edit.
+    assert!(spawner.prompts.lock().unwrap().is_empty());
+    assert!(
+        server
+            .hub
+            .storage
+            .query_events_after(&thread_id, 0, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Remove q1: the very next event on observer must be "removed" (proving no-op sent nothing).
+    let rem_resp = call(
+        &mut ws,
+        "thread.queue_remove",
+        json!({
+            "thread_id": thread_id,
+            "queue_id": q1.queue_id
+        }),
+    )
+    .await;
+    assert_eq!(rem_resp["result"]["removed"], true);
+    let ev_rem = next_notification(&mut observer, "event.queue_updated").await;
+    assert_eq!(ev_rem["params"]["reason"], "removed");
+    assert_eq!(ev_rem["params"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(ev_rem["params"]["items"][0]["queue_id"], q2.queue_id.0);
+
+    // Removing again returns removed=false.
+    let rem_again = call(
+        &mut ws,
+        "thread.queue_remove",
+        json!({
+            "thread_id": thread_id,
+            "queue_id": q1.queue_id
+        }),
+    )
+    .await;
+    assert_eq!(rem_again["result"]["removed"], false);
+}
+
+// ============================================================================
+// 2. Auto-Dispatch With Frozen Config on Turn Completion & Preserve on Cancel
+// ============================================================================
+
+#[tokio::test]
+async fn lody_auto_dispatch_uses_frozen_config_and_cancel_preserves_queue() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let spawner = Arc::new(ScriptedSpawner::default());
+    let gate_turn1 = Arc::new(Notify::new());
+    spawner.push_action(PromptAction::WaitThenOk(
+        gate_turn1.clone(),
+        "turn 1 finished".into(),
+    ));
+    spawner.push_action(PromptAction::HangUntilCancel);
+
+    let server = start_scripted(dir, spawner.clone()).await;
+    let mut ws = server.connect().await;
+    let mut observer = server.connect().await;
+    enable_slots(&server, &mut ws, &[AdapterKind::Codex, AdapterKind::Claude]).await;
+
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let thread_id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+
+    // Start active turn 1 (blocked on gate_turn1).
+    let entered = spawner.prompt_entered.notified();
+    let t1_resp = call(
+        &mut ws,
+        "thread.prompt",
+        json!({ "thread_id": thread_id, "text": "active turn 1" }),
+    )
+    .await;
+    assert!(t1_resp.get("result").is_some(), "{t1_resp}");
+    timeout(Duration::from_secs(3), entered).await.unwrap();
+
+    // Queue q1 with frozen overrides (adapter=claude, model, effort, permission_mode=auto) and q2.
+    let q1_resp = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({
+            "thread_id": thread_id,
+            "text": "queued with frozen config",
+            "frozen_config": {
+                "agent_slot": "claude",
+                "model": "claude-sonnet-4",
+                "effort": "high",
+                "permission_mode": "auto"
+            },
+            "attachments": ["design.md"]
+        }),
+    )
+    .await;
+    let q1: QueuedMessage = serde_json::from_value(q1_resp["result"]["item"].clone()).unwrap();
+    let _ = next_notification(&mut observer, "event.queue_updated").await;
+
+    let q2_resp = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({
+            "thread_id": thread_id,
+            "text": "queued second stays on cancel"
+        }),
+    )
+    .await;
+    let q2: QueuedMessage = serde_json::from_value(q2_resp["result"]["item"].clone()).unwrap();
+    let _ = next_notification(&mut observer, "event.queue_updated").await;
+
+    // Release turn 1 -> q1 must auto-dispatch with its frozen config.
+    let q1_entered = spawner.prompt_entered.notified();
+    gate_turn1.notify_waiters();
+
+    let dispatched_ev = next_notification(&mut observer, "event.queue_updated").await;
+    assert_eq!(dispatched_ev["params"]["reason"], "dispatched");
+    assert_eq!(
+        dispatched_ev["params"]["items"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        dispatched_ev["params"]["items"][0]["queue_id"],
+        q2.queue_id.0
+    );
+
+    timeout(Duration::from_secs(3), q1_entered).await.unwrap();
+
+    // Verify the second spawn applied the frozen config overrides.
+    let spawns = spawner.spawns.lock().unwrap().clone();
+    assert_eq!(spawns.len(), 2, "expected respawn for claude + auto override");
+    assert_eq!(spawns[0].adapter, AdapterKind::Codex);
+    assert_eq!(spawns[0].permission_mode, PermissionMode::Ask);
+    assert_eq!(spawns[1].adapter, AdapterKind::Claude);
+    assert_eq!(spawns[1].permission_mode, PermissionMode::Auto);
+    assert_eq!(spawns[1].model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(spawns[1].effort.as_deref(), Some("high"));
+
+    let prompts = spawner.prompts.lock().unwrap().clone();
+    assert_eq!(prompts, vec!["active turn 1", "queued with frozen config"]);
+
+    // Find the dispatched turn_id from stored events and verify frozen metadata persisted.
+    let events = server
+        .hub
+        .storage
+        .query_events_after(&thread_id, 0, None)
+        .unwrap();
+    let q1_started = events
+        .iter()
+        .find(|ev| {
+            ev.event_kind == ThreadEventKind::TurnStarted
+                && ev.payload["queue_id"] == q1.queue_id.0
+        })
+        .expect("TurnStarted should record queue_id");
+    assert_eq!(
+        q1_started.payload["frozen_config"]["model"],
+        "claude-sonnet-4"
+    );
+    let dispatched_turn_id = q1_started.turn_id.clone();
+
+    // User cancels the dispatched turn -> q2 MUST remain queued and NOT auto-dispatch.
+    let cancel_resp = call(
+        &mut ws,
+        "thread.cancel",
+        json!({
+            "thread_id": thread_id,
+            "turn_id": dispatched_turn_id
+        }),
+    )
+    .await;
+    assert_eq!(cancel_resp.get("result"), Some(&Value::Null));
+
+    // Wait for cancelled status to settle, then confirm q2 is still queued.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let thread = server.hub.storage.get_thread(&thread_id).unwrap().unwrap();
+            if thread.status == ThreadStatus::Cancelled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let remaining = call(&mut ws, "thread.queue_list", json!({ "thread_id": thread_id })).await;
+    let remaining_items: Vec<QueuedMessage> =
+        serde_json::from_value(remaining["result"]["items"].clone()).unwrap();
+    assert_eq!(remaining_items.len(), 1);
+    assert_eq!(remaining_items[0].queue_id, q2.queue_id);
+    assert_eq!(
+        spawner.prompts.lock().unwrap().len(),
+        2,
+        "cancelled turn must not consume q2"
+    );
+}
+
+// ============================================================================
+// 3. Interrupted Turn Recovery: Never Replay, Once-Only, Exhausted, Human Wins
+// ============================================================================
+
+#[tokio::test]
+async fn lody_interrupted_turn_recovery_once_exhausted_and_window() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let node_id = enable_codex_on_disk(dir.path());
+    let now = now_ms();
+
+    // Seed one recent interrupted turn and one stale (>30min) interrupted turn.
+    seed_interrupted_thread(
+        dir.path(),
+        &node_id,
+        "thread-recent",
+        "turn-old-1",
+        "do not replay me",
+        now - 60_000,
+    );
+    seed_interrupted_thread(
+        dir.path(),
+        &node_id,
+        "thread-stale",
+        "turn-stale-1",
+        "stale historical turn",
+        now - CONTINUATION_RECOVERY_WINDOW_MS - 60_000,
+    );
+
+    // First restart: continuation runs and simulates a second crash mid-turn.
+    let spawner1 = Arc::new(ScriptedSpawner::default());
+    spawner1.push_action(PromptAction::SimulateCrash);
+    let entered = spawner1.prompt_entered.notified();
+    let server1 =
+        start_scripted_with_delay(dir.clone(), spawner1.clone(), Duration::from_millis(120)).await;
+    let mut ws1 = server1.connect().await;
+
+    // Wait for the visible "continue" turn to dispatch and observe notification.
+    let ev = next_notification(&mut ws1, "event.turn_continuation_updated").await;
+    assert_eq!(ev["params"]["reason"], "dispatched");
+    assert_eq!(ev["params"]["record"]["thread_id"], "thread-recent");
+    assert_eq!(ev["params"]["record"]["interrupted_turn_id"], "turn-old-1");
+    assert_eq!(ev["params"]["record"]["status"], "dispatched");
+    assert_eq!(ev["params"]["record"]["attempt_count"], 1);
+    let cont_turn_id = ev["params"]["record"]["continuation_turn_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(cont_turn_id, "turn-old-1");
+
+    timeout(Duration::from_secs(3), entered).await.unwrap();
+    // Wait briefly so the simulated crash finishes unwinding the spawned turn task.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Old turn was retired as interrupted and NEVER replayed; only "continue" was sent.
+    assert_eq!(spawner1.prompts.lock().unwrap().as_slice(), &["continue"]);
+    let events = server1
+        .hub
+        .storage
+        .query_events_after(&ThreadId("thread-recent".into()), 0, None)
+        .unwrap();
+    assert!(events.iter().any(|ev| {
+        ev.turn_id.0 == "turn-old-1"
+            && ev.event_kind == ThreadEventKind::TurnFailed
+            && ev.payload["interrupted"] == true
+    }));
+
+    // Stale thread outside 30-minute window was NOT scheduled.
+    let stale_list = call(
+        &mut ws1,
+        "turn.continuation_list",
+        json!({ "thread_id": "thread-stale" }),
+    )
+    .await;
+    assert!(stale_list["result"]["continuations"].as_array().unwrap().is_empty());
+
+    // Drop server1 so state.sqlite.lock is released before restarting server2.
+    let weak_state = Arc::downgrade(&server1.state);
+    drop(ws1);
+    drop(server1);
+    timeout(Duration::from_secs(3), async {
+        while weak_state.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("previous GatewayState should drop and release state.sqlite.lock");
+
+    // Second restart: interrupted continuation turn MUST be marked Exhausted and never loop.
+    let spawner2 = Arc::new(ScriptedSpawner::default());
+    let server2 =
+        start_scripted_with_delay(dir.clone(), spawner2.clone(), Duration::from_millis(50)).await;
+    let mut ws2 = server2.connect().await;
+
+    let listed = call(
+        &mut ws2,
+        "turn.continuation_list",
+        json!({ "thread_id": "thread-recent" }),
+    )
+    .await;
+    let records: Vec<TurnContinuationRecord> =
+        serde_json::from_value(listed["result"]["continuations"].clone()).unwrap();
+    let exhausted = records
+        .iter()
+        .find(|r| r.interrupted_turn_id.0 == cont_turn_id)
+        .expect("interrupted continuation turn must have an exhausted record");
+    assert_eq!(exhausted.status, TurnContinuationStatus::Exhausted);
+    assert_eq!(exhausted.attempt_count, 1);
+
+    // Wait well past continuation_delay and assert zero crash-loop dispatches.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        spawner2.prompts.lock().unwrap().is_empty(),
+        "exhausted continuation must never auto-dispatch again"
+    );
+}
+
+#[tokio::test]
+async fn lody_human_wins_cancels_pending_continuation_on_prompt_and_cancel_rpc() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let node_id = enable_codex_on_disk(dir.path());
+    let now = now_ms();
+
+    seed_interrupted_thread(
+        dir.path(),
+        &node_id,
+        "thread-human-msg",
+        "turn-int-a",
+        "old a",
+        now - 30_000,
+    );
+    seed_interrupted_thread(
+        dir.path(),
+        &node_id,
+        "thread-human-cancel",
+        "turn-int-b",
+        "old b",
+        now - 30_000,
+    );
+
+    let spawner = Arc::new(ScriptedSpawner::default());
+    let server =
+        start_scripted_with_delay(dir, spawner.clone(), Duration::from_millis(450)).await;
+    let mut ws = server.connect().await;
+    let mut observer = server.connect().await;
+
+    // Both threads should currently have Pending continuations.
+    let pending = call(&mut ws, "turn.continuation_list", json!({})).await;
+    let records: Vec<TurnContinuationRecord> =
+        serde_json::from_value(pending["result"]["continuations"].clone()).unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.status == TurnContinuationStatus::Pending)
+    );
+
+    // 1) Human sends a new prompt on thread-human-msg -> cancels pending continuation immediately.
+    let entered = spawner.prompt_entered.notified();
+    let prompt_resp = call(
+        &mut ws,
+        "thread.prompt",
+        json!({ "thread_id": "thread-human-msg", "text": "human takes over" }),
+    )
+    .await;
+    assert!(prompt_resp.get("result").is_some(), "{prompt_resp}");
+    let ev_a = next_notification(&mut observer, "event.turn_continuation_updated").await;
+    assert_eq!(ev_a["params"]["reason"], "cancelled");
+    assert_eq!(ev_a["params"]["record"]["thread_id"], "thread-human-msg");
+    assert_eq!(ev_a["params"]["record"]["status"], "cancelled");
+    assert_eq!(ev_a["params"]["record"]["cancel_reason"], "user_message");
+    timeout(Duration::from_secs(3), entered).await.unwrap();
+
+    // 2) Human explicitly cancels pending continuation on thread-human-cancel via RPC.
+    let cancel_resp = call(
+        &mut ws,
+        "turn.continuation_cancel",
+        json!({ "thread_id": "thread-human-cancel", "reason": "manual_stop" }),
+    )
+    .await;
+    assert_eq!(cancel_resp["result"]["cancelled"], true);
+    let ev_b = next_notification(&mut observer, "event.turn_continuation_updated").await;
+    assert_eq!(ev_b["params"]["reason"], "cancelled");
+    assert_eq!(
+        ev_b["params"]["record"]["thread_id"],
+        "thread-human-cancel"
+    );
+    assert_eq!(ev_b["params"]["record"]["cancel_reason"], "manual_stop");
+
+    // Second cancel is idempotent and returns cancelled=false.
+    let cancel_again = call(
+        &mut ws,
+        "turn.continuation_cancel",
+        json!({ "thread_id": "thread-human-cancel" }),
+    )
+    .await;
+    assert_eq!(cancel_again["result"]["cancelled"], false);
+
+    // Wait beyond the continuation dispatch delay: NO "continue" turn may ever fire.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        spawner.prompts.lock().unwrap().as_slice(),
+        &["human takes over"]
+    );
+}
+
+// ============================================================================
+// 4. Capabilities Refresh: Anti-Degradation & Forced First-Probe After Restart
+// ============================================================================
+
+struct MockCapabilityProbe {
+    calls: AtomicUsize,
+    next: Mutex<CachedAgentCapability>,
+}
+
+impl MockCapabilityProbe {
+    fn new(initial: CachedAgentCapability) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            next: Mutex::new(initial),
+        }
+    }
+
+    fn set_next(&self, next: CachedAgentCapability) {
+        *self.next.lock().unwrap() = next;
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CapabilityProbeProvider for MockCapabilityProbe {
+    async fn probe_slot(
+        &self,
+        _registry: &NodeAgentRegistry,
+        slot: &NodeAgentSlotConfig,
+        _existing_cache: Option<&CachedAgentCapability>,
+    ) -> CachedAgentCapability {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut entry = self.next.lock().unwrap().clone();
+        entry.probed_at_ms = now_ms();
+        if entry.adapter_slot.is_empty() {
+            entry.adapter_slot = format!("{:?}", slot.adapter).to_ascii_lowercase();
+        }
+        entry
+    }
+}
+
+#[tokio::test]
+async fn lody_capabilities_refresh_anti_degradation_and_restart_first_probe() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let probe1 = Arc::new(MockCapabilityProbe::new(CachedAgentCapability {
+        adapter_slot: "codex".into(),
+        capability_source_version: "1.0.0".into(),
+        models: vec!["gpt-5.2".into(), "o3".into()],
+        modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+        has_model_select: true,
+        authority: CapabilityAuthority::Authoritative,
+        stale_reason: None,
+        probed_at_ms: now_ms(),
+    }));
+
+    let home1 = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let state1 = GatewayState::open(home1).unwrap();
+    state1.set_capability_probe_provider(probe1.clone());
+    let server1 = Server::bind(dir.clone(), state1).await;
+    let mut ws1 = server1.connect().await;
+
+    // First refresh in process forces initial probe even with force=false.
+    let r1 = call(
+        &mut ws1,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "codex", "force": false }),
+    )
+    .await;
+    let res1: AgentCapabilitiesRefreshResult = serde_json::from_value(r1["result"].clone()).unwrap();
+    assert_eq!(probe1.call_count(), 1);
+    assert!(res1.degraded_slots.is_empty());
+    assert_eq!(res1.entries.len(), 1);
+    assert_eq!(res1.entries[0].authority, CapabilityAuthority::Authoritative);
+    assert_eq!(res1.entries[0].models, vec!["gpt-5.2", "o3"]);
+
+    // Second refresh with force=false & unchanged env_fingerprint serves authoritative cache.
+    let r2 = call(
+        &mut ws1,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "codex", "force": false }),
+    )
+    .await;
+    let res2: AgentCapabilitiesRefreshResult = serde_json::from_value(r2["result"].clone()).unwrap();
+    assert_eq!(probe1.call_count(), 1, "unchanged env should hit cache");
+    assert_eq!(res2.entries[0].models, vec!["gpt-5.2", "o3"]);
+
+    // Degraded probe for the SAME capability_source_version must NOT overwrite authoritative cache.
+    probe1.set_next(CachedAgentCapability {
+        adapter_slot: "codex".into(),
+        capability_source_version: "1.0.0".into(),
+        models: vec![],
+        modes: vec![],
+        has_model_select: false,
+        authority: CapabilityAuthority::Degraded,
+        stale_reason: Some("cli_timeout".into()),
+        probed_at_ms: now_ms(),
+    });
+    let r3 = call(
+        &mut ws1,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "codex", "force": true }),
+    )
+    .await;
+    let res3: AgentCapabilitiesRefreshResult = serde_json::from_value(r3["result"].clone()).unwrap();
+    assert_eq!(probe1.call_count(), 2);
+    assert_eq!(res3.degraded_slots, vec!["codex"]);
+    assert_eq!(res3.entries[0].authority, CapabilityAuthority::Authoritative);
+    assert_eq!(res3.entries[0].models, vec!["gpt-5.2", "o3"]);
+
+    // Unknown adapter_slot returns 404.
+    let bad = call(
+        &mut ws1,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "nonexistent_slot" }),
+    )
+    .await;
+    assert_eq!(bad["error"]["code"], 404);
+
+    // Simulate daemon restart: pure in-memory env_fingerprint map resets -> forces first probe!
+    let weak_state1 = Arc::downgrade(&server1.state);
+    drop(ws1);
+    drop(server1);
+    timeout(Duration::from_secs(3), async {
+        while weak_state1.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("previous GatewayState should drop and release state.sqlite.lock");
+
+    let probe2 = Arc::new(MockCapabilityProbe::new(CachedAgentCapability {
+        adapter_slot: "codex".into(),
+        capability_source_version: "1.1.0".into(),
+        models: vec!["gpt-5.3".into()],
+        modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+        has_model_select: true,
+        authority: CapabilityAuthority::Authoritative,
+        stale_reason: None,
+        probed_at_ms: now_ms(),
+    }));
+    let home2 = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let state2 = GatewayState::open(home2).unwrap();
+    state2.set_capability_probe_provider(probe2.clone());
+    let server2 = Server::bind(dir, state2).await;
+    let mut ws2 = server2.connect().await;
+
+    let r4 = call(
+        &mut ws2,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "codex", "force": false }),
+    )
+    .await;
+    let res4: AgentCapabilitiesRefreshResult = serde_json::from_value(r4["result"].clone()).unwrap();
+    assert_eq!(
+        probe2.call_count(),
+        1,
+        "restart must force first probe even when force=false"
+    );
+    assert!(res4.degraded_slots.is_empty());
+    assert_eq!(res4.entries[0].capability_source_version, "1.1.0");
+    assert_eq!(res4.entries[0].models, vec!["gpt-5.3"]);
+}
+
+// ============================================================================
+// 5. Bot Mind History & Rollback RPC Auth & Contract
+// ============================================================================
+
+fn git_commit_file(repo: &git2::Repository, rel_path: &str, content: &str, message: &str) -> String {
+    let full = repo.workdir().unwrap().join(rel_path);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&full, content).unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new(rel_path)).unwrap();
+    index.write().unwrap();
+    let tree_id = index.write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
+    let parents: Vec<git2::Commit<'_>> = repo
+        .head()
+        .ok()
+        .and_then(|h| h.peel_to_commit().ok())
+        .into_iter()
+        .collect();
+    let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+    repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn lody_bot_mind_history_and_rollback_auth_and_contract() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let spawner = Arc::new(ScriptedSpawner::default());
+    spawner.push_action(PromptAction::HangUntilCancel);
+    let server = start_scripted(dir.clone(), spawner.clone()).await;
+    let mut ws = server.connect().await;
+    enable_slots(&server, &mut ws, &[AdapterKind::Codex]).await;
+
+    // 1) Auth / validation errors: unknown bot -> 404; traversal bot_id / bad commit_oid -> -32602.
+    let unknown_hist = call(
+        &mut ws,
+        "bot.mind_history",
+        json!({ "bot_id": "missing-bot" }),
+    )
+    .await;
+    assert_eq!(unknown_hist["error"]["code"], 404);
+
+    let traversal = call(
+        &mut ws,
+        "bot.mind_history",
+        json!({ "bot_id": "../escape" }),
+    )
+    .await;
+    assert_eq!(traversal["error"]["code"], -32602);
+
+    let bad_oid = call(
+        &mut ws,
+        "bot.mind_rollback",
+        json!({ "bot_id": "bot-alpha", "commit_oid": "--exec=bad" }),
+    )
+    .await;
+    assert_eq!(bad_oid["error"]["code"], -32602);
+
+    // 2) Register a real bot and its home thread.
+    let thread_resp = call(
+        &mut ws,
+        "thread.create",
+        json!({
+            "target_node_id": server.node,
+            "adapter": {"slot": "codex"},
+            "thread_kind": "bot_home",
+            "permission_mode": "ask",
+            "bot_id": "bot-alpha"
+        }),
+    )
+    .await;
+    let home_thread_id: ThreadId =
+        serde_json::from_value(thread_resp["result"]["thread_id"].clone()).unwrap();
+
+    let bot_resp = call(
+        &mut ws,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-alpha",
+            "name": "Alpha",
+            "host_node_id": server.node,
+            "visible_nodes": [server.node],
+            "default_profile": "default",
+            "home_thread_id": home_thread_id
+        }),
+    )
+    .await;
+    assert!(bot_resp.get("result").is_some(), "{bot_resp}");
+
+    // Before mind git repo exists, history returns empty list cleanly.
+    let empty_hist = call(
+        &mut ws,
+        "bot.mind_history",
+        json!({ "bot_id": "bot-alpha", "limit": 10 }),
+    )
+    .await;
+    let empty_res: BotMindHistoryResult =
+        serde_json::from_value(empty_hist["result"].clone()).unwrap();
+    assert_eq!(empty_res.bot_id.0, "bot-alpha");
+    assert!(!empty_res.session_frozen);
+    assert!(empty_res.commits.is_empty());
+
+    // 3) Create Git history under <HITCH_HOME>/mind/bots/bot-alpha/.
+    let bot_dir = dir.path().join("mind").join("bots").join("bot-alpha");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    let repo = git2::Repository::init(&bot_dir).unwrap();
+    let c1 = git_commit_file(&repo, "SOUL.md", "# Soul v1\n", "mind: soul v1");
+    let c2 = git_commit_file(&repo, "SOUL.md", "# Soul v2\n", "mind: soul v2");
+
+    let hist_resp = call(
+        &mut ws,
+        "bot.mind_history",
+        json!({ "bot_id": "bot-alpha", "limit": 10 }),
+    )
+    .await;
+    let hist: BotMindHistoryResult = serde_json::from_value(hist_resp["result"].clone()).unwrap();
+    assert_eq!(hist.commits.len(), 2);
+    assert_eq!(hist.commits[0].commit_oid, c2);
+    assert_eq!(hist.commits[0].message, "mind: soul v2");
+    assert_eq!(hist.commits[0].changed_paths, vec!["SOUL.md"]);
+    assert_eq!(hist.commits[1].commit_oid, c1);
+    assert!(!hist.session_frozen);
+
+    // 4) Rollback to c1 creates a new non-destructive commit restoring SOUL.md to v1.
+    let rb_resp = call(
+        &mut ws,
+        "bot.mind_rollback",
+        json!({ "bot_id": "bot-alpha", "commit_oid": c1 }),
+    )
+    .await;
+    let rb: BotMindRollbackResult = serde_json::from_value(rb_resp["result"].clone()).unwrap();
+    assert_eq!(rb.bot_id.0, "bot-alpha");
+    assert_eq!(rb.rolled_back_to, c1);
+    assert_ne!(rb.new_commit_oid, c1);
+    assert_ne!(rb.new_commit_oid, c2);
+    assert!(!rb.session_frozen);
+    assert_eq!(
+        std::fs::read_to_string(bot_dir.join("SOUL.md")).unwrap(),
+        "# Soul v1\n"
+    );
+
+    let after_hist_resp = call(
+        &mut ws,
+        "bot.mind_history",
+        json!({ "bot_id": "bot-alpha", "limit": 10 }),
+    )
+    .await;
+    let after_hist: BotMindHistoryResult =
+        serde_json::from_value(after_hist_resp["result"].clone()).unwrap();
+    assert_eq!(after_hist.commits.len(), 3);
+    assert_eq!(after_hist.commits[0].commit_oid, rb.new_commit_oid);
+
+    // 5) Active turn on bot's home thread reports session_frozen=true.
+    let entered = spawner.prompt_entered.notified();
+    let prompt_resp = call(
+        &mut ws,
+        "thread.prompt",
+        json!({ "thread_id": home_thread_id, "text": "hold session" }),
+    )
+    .await;
+    let turn_id: TurnId = serde_json::from_value(prompt_resp["result"].clone()).unwrap();
+    timeout(Duration::from_secs(3), entered).await.unwrap();
+
+    let frozen_hist_resp = call(
+        &mut ws,
+        "bot.mind_history",
+        json!({ "bot_id": "bot-alpha", "limit": 5 }),
+    )
+    .await;
+    let frozen_hist: BotMindHistoryResult =
+        serde_json::from_value(frozen_hist_resp["result"].clone()).unwrap();
+    assert!(frozen_hist.session_frozen);
+
+    let _ = call(
+        &mut ws,
+        "thread.cancel",
+        json!({ "thread_id": home_thread_id, "turn_id": turn_id }),
+    )
+    .await;
+}
