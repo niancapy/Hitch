@@ -2026,3 +2026,54 @@ it("supports Ctrl+K CommandPalette, Ctrl+B sidebar collapse, Ctrl+, settings and
   await click("src/index.ts");
   expect(screen.getByLabelText("工作区变更")).toBeTruthy();
 });
+
+it("P1-6: lets Ctrl+B, Ctrl+K and Ctrl+, pass through to @xterm/xterm while keeping Ctrl+` and Meta shortcuts", async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const [{ replies }] = await Promise.all([mount(), import("../src/TerminalSession")]);
+  const shellPty = {
+    ...tui, pty_id: "s-keys", title: "bash",
+    session_kind: { kind: "plain_shell", shell_override: null },
+  };
+  replies["pty.spawn"] = shellPty;
+  replies["pty.attach"] = { ...shellPty, snapshot_base64: "" };
+
+  // Open terminal drawer with Ctrl+`
+  await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, code: "Backquote" }); });
+  const drawer = screen.getByLabelText("终端抽屉");
+  const xtermRoot = drawer.querySelector(".xterm") as HTMLElement;
+  expect(xtermRoot).toBeTruthy();
+  const xtermInput = (xtermRoot.querySelector("textarea") ?? xtermRoot) as HTMLElement;
+
+  // Ctrl+B inside .xterm must NOT collapse sidebar and must NOT be prevented
+  const ctrlB = new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true, cancelable: true });
+  await act(async () => { xtermInput.dispatchEvent(ctrlB); });
+  expect(ctrlB.defaultPrevented).toBe(false);
+  expect(screen.getByLabelText("筛选对话")).toBeTruthy();
+
+  // Ctrl+K inside .xterm must NOT open CommandPalette and must NOT be prevented
+  const ctrlK = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true });
+  await act(async () => { xtermInput.dispatchEvent(ctrlK); });
+  expect(ctrlK.defaultPrevented).toBe(false);
+  expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+
+  // Ctrl+, inside .xterm must NOT jump to Settings and must NOT be prevented
+  const ctrlComma = new KeyboardEvent("keydown", { key: ",", ctrlKey: true, bubbles: true, cancelable: true });
+  await act(async () => { xtermInput.dispatchEvent(ctrlComma); });
+  expect(ctrlComma.defaultPrevented).toBe(false);
+  expect(screen.queryByRole("heading", { name: "设备设置" })).toBeNull();
+
+  // Meta+K (macOS Cmd+K) inside .xterm still toggles CommandPalette
+  const metaK = new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true });
+  await act(async () => { xtermInput.dispatchEvent(metaK); });
+  expect(metaK.defaultPrevented).toBe(true);
+  expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
+  await act(async () => { fireEvent.keyDown(window, { key: "Escape" }); });
+
+  // Ctrl+` inside .xterm still toggles the terminal drawer
+  const ctrlBackquote = new KeyboardEvent("keydown", {
+    key: "`", code: "Backquote", ctrlKey: true, bubbles: true, cancelable: true,
+  });
+  await act(async () => { xtermInput.dispatchEvent(ctrlBackquote); });
+  expect(ctrlBackquote.defaultPrevented).toBe(true);
+  expect(within(drawer).getByRole("button", { name: "bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
+});

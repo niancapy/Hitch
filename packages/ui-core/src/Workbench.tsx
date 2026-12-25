@@ -82,6 +82,7 @@ export function SidebarThreadList({
   nowMs?: number;
 }) {
   const [filter, setFilter] = useState("");
+  const filterInputRef = useRef<HTMLInputElement>(null);
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return items;
@@ -109,6 +110,7 @@ export function SidebarThreadList({
       <div className="sidebar-filter">
         <IconSearch className="sidebar-filter-icon" size={14} />
         <input
+          ref={filterInputRef}
           type="text"
           aria-label="筛选对话"
           placeholder="筛选对话…"
@@ -119,7 +121,11 @@ export function SidebarThreadList({
           <Button
             className="sidebar-filter-clear"
             aria-label="清空筛选"
-            onClick={() => setFilter("")}
+            onClick={event => {
+              event.stopPropagation();
+              setFilter("");
+              filterInputRef.current?.focus();
+            }}
           >
             <IconClose size={12} />
           </Button>
@@ -269,6 +275,7 @@ export function Workbench(props: WorkbenchProps) {
   const [sidebarWidth, setSidebarWidth] = useState(readStoredSidebarWidth);
   const [resizing, setResizing] = useState(false);
   const [autoScrolled, setAutoScrolled] = useState(false);
+  const cleanupResizeRef = useRef<(() => void) | null>(null);
 
   const collapsed = props.sidebarCollapsed ?? internalCollapsed;
   function setCollapsed(next: boolean) {
@@ -287,8 +294,21 @@ export function Workbench(props: WorkbenchProps) {
     return () => media.removeEventListener("change", resize);
   }, [props.onInspectorChange]);
 
+  useEffect(() => {
+    if (compact || collapsed) {
+      cleanupResizeRef.current?.();
+    }
+  }, [compact, collapsed]);
+
+  useEffect(() => {
+    return () => {
+      cleanupResizeRef.current?.();
+    };
+  }, []);
+
   function startResize(e: React.PointerEvent<HTMLDivElement>) {
     e.preventDefault();
+    cleanupResizeRef.current?.();
     const startX = e.clientX;
     const startWidth = sidebarWidth;
     setResizing(true);
@@ -300,19 +320,39 @@ export function Workbench(props: WorkbenchProps) {
       setSidebarWidth(next);
     }
 
-    function onUp() {
+    function teardown(persist: boolean) {
       setResizing(false);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      try {
-        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(latest));
-      } catch {
-        // Ignore storage errors.
+      window.removeEventListener("pointercancel", onCancel);
+      if (cleanupResizeRef.current === cancelCleanup) {
+        cleanupResizeRef.current = null;
+      }
+      if (persist) {
+        try {
+          localStorage.setItem(SIDEBAR_WIDTH_KEY, String(latest));
+        } catch {
+          // Ignore storage errors.
+        }
       }
     }
 
+    function onUp() {
+      teardown(true);
+    }
+
+    function onCancel() {
+      teardown(false);
+    }
+
+    function cancelCleanup() {
+      teardown(false);
+    }
+
+    cleanupResizeRef.current = cancelCleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
   }
 
   const isScrolled = props.scrolled ?? autoScrolled;
@@ -326,7 +366,9 @@ export function Workbench(props: WorkbenchProps) {
         <Sheet side="left" title="对话列表" open={drawer} onOpenChange={setDrawer}>
           <nav
             onClick={event => {
-              if ((event.target as Element).closest("button")) setDrawer(false);
+              const target = event.target as Element;
+              if (target.closest(".sidebar-filter-clear")) return;
+              if (target.closest("button")) setDrawer(false);
             }}
           >
             {props.sidebar}

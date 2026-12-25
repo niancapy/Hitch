@@ -278,6 +278,9 @@ button, summary, select {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   flex-shrink: 0;
   background: var(--bg-hover);
@@ -625,7 +628,7 @@ main, .studio {
   border-color: var(--border-subtle);
 }
 
-.sidebar-filter-clear {
+.btn.sidebar-filter-clear {
   position: absolute;
   right: 3px;
   min-height: 22px;

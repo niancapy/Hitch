@@ -42,14 +42,35 @@ export function CommandPalette({
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const previousActiveElementRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (open) {
-      setQuery("");
-      setActiveIndex(0);
-      queueMicrotask(() => inputRef.current?.focus());
-    }
+    if (!open) return;
+    previousActiveElementRef.current = document.activeElement as HTMLElement | null;
+    setQuery("");
+    setActiveIndex(0);
+    queueMicrotask(() => inputRef.current?.focus());
+    return () => {
+      const previous = previousActiveElementRef.current;
+      previousActiveElementRef.current = null;
+      if (previous?.isConnected) {
+        previous.focus();
+      }
+    };
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onWindowKeyDown(e: globalThis.KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenChange(false);
+      }
+    }
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [open, onOpenChange]);
 
   const filtered = useMemo(() => {
     const q = query.trim();
@@ -86,11 +107,7 @@ export function CommandPalette({
   }
 
   function onKeyDown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onOpenChange(false);
-      return;
-    }
+    if (e.key === "Escape") return;
     if (!filtered.length) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();

@@ -224,7 +224,7 @@
 @container (max-width: 590px) {
   .arena .compare-tabs { display: flex; }
   .compare-controls[data-pair-only="true"] { display: none; }
-  .compare-tabs .btn { min-width: 0; }
+  .arena .compare-tabs .btn { min-width: 0; }
   .comparison { grid-template-columns: minmax(0, 1fr); }
   .comparison section[data-active="false"] { display: none; }
 }

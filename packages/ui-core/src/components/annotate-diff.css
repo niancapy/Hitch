@@ -42,9 +42,9 @@
   padding-left: 16px;
 }
 
-.diff-files .btn[aria-pressed], .diff-preview > .grow {
+.diff-files .btn[aria-pressed], .diff-preview > .btn.grow {
   width: 100%;
-  justify-content: start;
+  justify-content: flex-start;
   text-align: left;
   white-space: normal;
 }
@@ -221,10 +221,10 @@
   background: var(--surface);
 }
 
-.diff-preview > .grow {
+.diff-preview > .btn.grow {
   min-width: 0;
   flex-direction: column;
-  align-items: start;
+  align-items: flex-start;
   gap: 2px;
   padding: 2px 4px;
 }

@@ -308,14 +308,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
+      const inTerminal = Boolean((e.target as Element | null)?.closest?.(".xterm"));
+      const key = e.key.toLowerCase();
+      if (inTerminal && e.ctrlKey && !e.metaKey && (key === "b" || key === "k" || e.key === ",")) {
+        return;
+      }
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && !e.altKey && e.key.toLowerCase() === "k") {
+      if (mod && !e.altKey && key === "k") {
         e.preventDefault();
         e.stopPropagation();
         setCmdkOpen(open => !open);
         return;
       }
-      if (mod && !e.altKey && e.key.toLowerCase() === "b") {
+      if (mod && !e.altKey && key === "b") {
         e.preventDefault();
         e.stopPropagation();
         setSidebarCollapsed(value => !value);

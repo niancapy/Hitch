@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ThreadEvent, ThreadSummary } from "@hitch/protocol";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -271,4 +271,148 @@ it("restores persisted Workbench sidebar width and supports collapse + WelcomeEm
   // WelcomeEmptyState action fires callback
   fireEvent.click(screen.getByRole("button", { name: /发起编码对话/ }));
   expect(onAction).toHaveBeenCalledTimes(1);
+});
+
+it("P1-3: cleans up sidebar resize listeners and resets data-resizing on pointercancel and unmount", () => {
+  const storage = new Map<string, string>([[SIDEBAR_WIDTH_KEY, "260"]]);
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => storage.set(k, v),
+  });
+  vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), { matches: false }));
+
+  const addSpy = vi.spyOn(window, "addEventListener");
+  const removeSpy = vi.spyOn(window, "removeEventListener");
+
+  const { unmount } = render(
+    <Workbench
+      rail={<div>rail</div>}
+      sidebar={<div>sidebar-body</div>}
+      topbar={<div>topbar</div>}
+      inspector={<div>inspector</div>}
+      inspectorOpen={false}
+      onInspectorChange={vi.fn()}
+    >
+      <div>body</div>
+    </Workbench>,
+  );
+
+  const separator = screen.getByRole("separator", { name: "调整侧栏宽度" });
+  const shell = separator.parentElement!;
+  expect(shell.getAttribute("data-resizing")).toBe("false");
+
+  // Start dragging, move slightly, then fire pointercancel
+  fireEvent.pointerDown(separator, { clientX: 260 });
+  expect(shell.getAttribute("data-resizing")).toBe("true");
+  fireEvent.pointerMove(window, { clientX: 290 });
+  expect(separator.getAttribute("aria-valuenow")).toBe("290");
+
+  fireEvent.pointerCancel(window);
+  expect(shell.getAttribute("data-resizing")).toBe("false");
+
+  // Subsequent pointermove MUST NOT mutate width after pointercancel
+  fireEvent.pointerMove(window, { clientX: 340 });
+  expect(separator.getAttribute("aria-valuenow")).toBe("290");
+
+  // Start dragging again and unmount before pointerup/pointercancel
+  const moveAddsBefore = addSpy.mock.calls.filter(([type]) => type === "pointermove").length;
+  const moveRemovesBefore = removeSpy.mock.calls.filter(([type]) => type === "pointermove").length;
+  fireEvent.pointerDown(separator, { clientX: 290 });
+  expect(addSpy.mock.calls.filter(([type]) => type === "pointermove").length).toBe(moveAddsBefore + 1);
+  expect(shell.getAttribute("data-resizing")).toBe("true");
+
+  unmount();
+  expect(removeSpy.mock.calls.filter(([type]) => type === "pointermove").length).toBe(moveRemovesBefore + 1);
+  expect(removeSpy.mock.calls.some(([type]) => type === "pointercancel")).toBe(true);
+});
+
+it("P1-4: keeps mobile sidebar drawer open and refocuses filter input when clicking clear filter", () => {
+  vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), { matches: true }));
+
+  const now = new Date(2026, 11, 25, 15, 0, 0).getTime();
+  const thread = makeThread("t-mobile", now);
+  const onSelect = vi.fn();
+
+  render(
+    <Workbench
+      rail={<div>rail</div>}
+      sidebar={
+        <SidebarThreadList
+          nowMs={now}
+          selectedId=""
+          busy={false}
+          onSelect={onSelect}
+          items={[{ thread, title: "Mobile Thread", status: "idle" }]}
+        />
+      }
+      topbar={<div>topbar</div>}
+      inspector={<div>inspector</div>}
+      inspectorOpen={false}
+      onInspectorChange={vi.fn()}
+    >
+      <div>body</div>
+    </Workbench>,
+  );
+
+  // Open mobile sidebar drawer
+  fireEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
+  const drawer = screen.getByRole("dialog", { name: "对话列表" });
+  const filterInput = within(drawer).getByLabelText("筛选对话");
+
+  // Type a query and click clear button
+  fireEvent.change(filterInput, { target: { value: "Mobile" } });
+  const clearBtn = within(drawer).getByRole("button", { name: "清空筛选" });
+  fireEvent.click(clearBtn);
+
+  // Drawer MUST remain open, filter MUST be cleared, and input MUST regain focus
+  expect(screen.getByRole("dialog", { name: "对话列表" })).toBeTruthy();
+  expect((filterInput as HTMLInputElement).value).toBe("");
+  expect(document.activeElement).toBe(filterInput);
+
+  // Selecting an actual thread button still closes the mobile drawer
+  fireEvent.click(within(drawer).getByRole("button", { name: "Mobile Thread" }));
+  expect(onSelect).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("dialog", { name: "对话列表" })).toBeNull();
+});
+
+it("P1-5: closes CommandPalette on window Escape even after input blur and restores previous focus", async () => {
+  const onOpenChange = vi.fn();
+
+  function Harness({ open }: { open: boolean }) {
+    return (
+      <div>
+        <button type="button">触发按钮</button>
+        <button type="button">外部元素</button>
+        <CommandPalette
+          open={open}
+          onOpenChange={onOpenChange}
+          items={[{ id: "one", label: "命令一", group: "工作台", onSelect: vi.fn() }]}
+        />
+      </div>
+    );
+  }
+
+  const { rerender } = render(<Harness open={false} />);
+  const trigger = screen.getByRole("button", { name: "触发按钮" });
+  const external = screen.getByRole("button", { name: "外部元素" });
+  trigger.focus();
+  expect(document.activeElement).toBe(trigger);
+
+  // Open palette (focus moves to search input)
+  rerender(<Harness open />);
+  await act(async () => { await Promise.resolve(); });
+  const input = screen.getByLabelText("搜索命令");
+  expect(document.activeElement).toBe(input);
+
+  // Blur input by moving focus outside the palette dialog
+  external.focus();
+  expect(document.activeElement).toBe(external);
+
+  // Pressing Escape on window must still close the palette
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(onOpenChange).toHaveBeenCalledWith(false);
+
+  // Closing the palette must restore focus to the originally focused trigger button
+  rerender(<Harness open={false} />);
+  expect(document.activeElement).toBe(trigger);
 });

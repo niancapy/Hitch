@@ -631,3 +631,40 @@ it("ArenaPanel, ComparisonDiff, AnnotateDiffView, TraceWaterfallPanel, Settings,
   fireEvent.keyDown(modal, { key: "Escape" });
   expect(onOpenChange).toHaveBeenCalledWith(false);
 });
+
+async function readUiCoreCss(relPath: string): Promise<string> {
+  const fsMod = "node:fs";
+  const pathMod = "node:path";
+  const { readFileSync } = await import(/* @vite-ignore */ fsMod) as {
+    readFileSync: (path: string, encoding: "utf8") => string;
+  };
+  const { resolve } = await import(/* @vite-ignore */ pathMod) as {
+    resolve: (...segments: string[]) => string;
+  };
+  const baseDir = (import.meta as unknown as { dirname?: string }).dirname ?? ".";
+  return readFileSync(resolve(baseDir, relPath), "utf8");
+}
+
+it("P1-1 & P1-2: protects imported component button specificity against .btn cascade and clips long Kanban badges", async () => {
+  const [stylesCss, workbenchesCss, observabilityCss] = await Promise.all([
+    readUiCoreCss("../src/styles.css"),
+    readUiCoreCss("../src/components/workbenches.css"),
+    readUiCoreCss("../src/components/observability.css"),
+  ]);
+
+  // P1-1: imported component button classes must use .btn.<class> to outrank styles.css .btn
+  expect(workbenchesCss).toMatch(/\.btn\.bot-item\s*\{/);
+  expect(workbenchesCss).toMatch(/\.btn\.bot-item\[aria-pressed="true"\]\s*\{/);
+  expect(workbenchesCss).toMatch(/\.btn\.kanban-col-add\s*\{/);
+  expect(workbenchesCss).toMatch(/\.btn\.wb-subtab\s*\{/);
+  expect(workbenchesCss).toMatch(/\.btn\.wb-subtab\[aria-pressed="true"\]\s*\{/);
+  expect(workbenchesCss).toMatch(/\.bot-item\s+\.meta[\s\S]*?text-overflow:\s*ellipsis/);
+
+  expect(observabilityCss).toMatch(/\.btn\.trace-node-pill\s*\{[\s\S]*?border-radius:\s*999px/);
+  expect(observabilityCss).toMatch(/\.btn\.trace-node-pill\[aria-pressed="true"\]\s*\{/);
+  expect(observabilityCss).toMatch(/\.btn\.trace-toggle\s*\{[\s\S]*?justify-content:\s*flex-start[\s\S]*?text-align:\s*left/);
+
+  // P1-2: kanban-card and badge overflow clipping rules
+  expect(workbenchesCss).toMatch(/\.kanban-card\s*\{[\s\S]*?min-width:\s*0[\s\S]*?overflow:\s*hidden/);
+  expect(stylesCss).toMatch(/\.badge\s*\{[\s\S]*?max-width:\s*100%[\s\S]*?overflow:\s*hidden[\s\S]*?text-overflow:\s*ellipsis/);
+});
