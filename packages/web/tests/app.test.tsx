@@ -2222,3 +2222,144 @@ it("wires Lody message queue events/RPCs, turn continuation lifecycle, and Bot m
   expect((screen.getByLabelText("SOUL.md") as HTMLTextAreaElement).value).toBe("# Soul v1");
   expect(screen.getByText("ffeeddc")).toBeTruthy();
 });
+
+it("P0 & P1-1: keeps unsent draft intact when switching threads mid-queue-edit, skips no-op queue_edit RPC, and preserves attachments", async () => {
+  const q1 = {
+    queue_id: "q-1", thread_id: "t1", position: 1, text: "Queued with files",
+    frozen_config: { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
+    attachments: ["src/a.ts", "README.md"], status: "queued", created_at_ms: 100, updated_at_ms: 100,
+  };
+
+  const { calls, replies } = await mount(false, undefined, ["t1", "t2"], {
+    "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({
+      thread_id,
+      items: thread_id === "t1" ? [q1] : [],
+    }),
+    "thread.subscribe": ({ thread_id }: { thread_id: string }) =>
+      thread_id === "t1"
+        ? [{
+            thread_id: "t1", turn_id: "turn-1", item_id: null, seq: 1,
+            event_kind: "assistant_delta", payload: { text: "Running t1" }, created_at_ms: 50,
+          }]
+        : [],
+  });
+
+  await click("codex · t1");
+  typeIn("消息", "Unsent draft for t1");
+
+  // Enter queue edit mode and type a temporary edit, then switch to t2 and back to t1
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  typeIn("消息", "Half-edited queued text");
+  await click("codex · t2");
+  await click("codex · t1");
+
+  // P0: Original unsent draft MUST still be intact!
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Unsent draft for t1");
+
+  // P1-1a: No-op save MUST NOT trigger thread.queue_edit RPC
+  const editCallsBefore = calls.filter(c => c.method === "thread.queue_edit").length;
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  await click("保存修改");
+  expect(calls.filter(c => c.method === "thread.queue_edit")).toHaveLength(editCallsBefore);
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Unsent draft for t1");
+
+  // P1-1b: Real edit MUST preserve existing attachments instead of sending []
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  typeIn("消息", "Updated queued with files");
+  replies["thread.queue_edit"] = {
+    item: { ...q1, text: "Updated queued with files" },
+    changed: true,
+  };
+  await click("保存修改");
+  expect(calls.filter(c => c.method === "thread.queue_edit")).toHaveLength(editCallsBefore + 1);
+  expect(calls.findLast(c => c.method === "thread.queue_edit")).toEqual({
+    method: "thread.queue_edit",
+    params: {
+      thread_id: "t1",
+      queue_id: "q-1",
+      text: "Updated queued with files",
+      frozen_config: { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
+      attachments: ["src/a.ts", "README.md"],
+    },
+  });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Unsent draft for t1");
+});
+
+it("P1-2: refreshes active thread queue via thread.queue_list on WS reconnect and ignores stale fetch after newer event.queue_updated", async () => {
+  const q1 = {
+    queue_id: "q-1", thread_id: "t", position: 1, text: "Initial queued",
+    frozen_config: { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
+    attachments: [], status: "queued", created_at_ms: 100, updated_at_ms: 100,
+  };
+  const q2 = { ...q1, queue_id: "q-2", position: 2, text: "Synced on reconnect", created_at_ms: 200, updated_at_ms: 200 };
+  const q3 = { ...q1, queue_id: "q-3", position: 3, text: "Newer live push", created_at_ms: 300, updated_at_ms: 300 };
+
+  const { calls, replies, push, socket } = await mount(false, undefined, ["t"], {
+    "thread.queue_list": { thread_id: "t", items: [q1] },
+    "thread.subscribe": [{
+      thread_id: "t", turn_id: "turn-live", item_id: null, seq: 1,
+      event_kind: "assistant_delta", payload: { text: "Streaming" }, created_at_ms: 50,
+    }],
+  });
+
+  await click("codex · t");
+  expect(screen.getByText("Initial queued")).toBeTruthy();
+  const listCountBefore = calls.filter(c => c.method === "thread.queue_list").length;
+
+  // 1. Reconnect -> must re-fetch thread.queue_list for active thread "t"
+  replies["thread.queue_list"] = { thread_id: "t", items: [q1, q2] };
+  vi.useFakeTimers();
+  try {
+    act(() => socket.onclose!());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  } finally { vi.useRealTimers(); }
+
+  expect(calls.filter(c => c.method === "thread.queue_list").length).toBeGreaterThan(listCountBefore);
+  expect(screen.getByText("Synced on reconnect")).toBeTruthy();
+
+  // 2. Reconnect with slow stale thread.queue_list -> newer event.queue_updated arrives first -> stale fetch MUST NOT overwrite
+  let resolveStaleQueue!: (value: unknown) => void;
+  replies["thread.queue_list"] = () => new Promise(resolve => { resolveStaleQueue = resolve; });
+  vi.useFakeTimers();
+  try {
+    act(() => socket.onclose!());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  } finally { vi.useRealTimers(); }
+
+  push("event.queue_updated", { thread_id: "t", reason: "enqueued", items: [q1, q3] });
+  expect(screen.getByText("Newer live push")).toBeTruthy();
+
+  await act(async () => {
+    resolveStaleQueue({ thread_id: "t", items: [q1] });
+  });
+  expect(screen.getByText("Newer live push")).toBeTruthy();
+});
+
+it("P1-4: cancelTurnContinuation does not pollute updated_at_ms with client Date.now() so subsequent server broadcasts are accepted", async () => {
+  const pendingContinuation = {
+    thread_id: "t", interrupted_turn_id: "turn-old", continuation_turn_id: null,
+    attempt_count: 0, status: "pending", cancel_reason: null, created_at_ms: 100, updated_at_ms: 100,
+  };
+
+  const { replies, push } = await mount(false, undefined, ["t"], {
+    "turn.continuation_list": { continuations: [pendingContinuation] },
+    "thread.subscribe": [{
+      thread_id: "t", turn_id: "turn-old", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Done" }, created_at_ms: 90,
+    }],
+  });
+
+  await click("codex · t");
+  expect(screen.getByText("检测到上次重启中断，将自动续推一次（continue）")).toBeTruthy();
+
+  replies["turn.continuation_cancel"] = { cancelled: true };
+  await click("取消续推");
+  expect(screen.queryByText("检测到上次重启中断，将自动续推一次（continue）")).toBeNull();
+
+  // Authoritative server event with server timestamp (105 > 100, far behind browser Date.now()) MUST NOT be rejected
+  push("event.turn_continuation_updated", {
+    record: { ...pendingContinuation, status: "exhausted", attempt_count: 1, updated_at_ms: 105 },
+    reason: "exhausted",
+  });
+  expect(screen.getByText("自动续推再次中断，已停止自动重试，请手动确认后继续")).toBeTruthy();
+});

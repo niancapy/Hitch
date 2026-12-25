@@ -101,6 +101,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
   const [queueByThread, setQueueByThread] = useState<Record<string, QueuedMessage[]>>({});
   const queueVersion = useRef(new Map<string, number>());
+  const loadedQueueThreads = useRef(new Set<string>());
+  const activeQueueThread = useRef("");
+  const [reconnectEpoch, setReconnectEpoch] = useState(0);
   const [continuationsByThread, setContinuationsByThread] = useState<Record<string, TurnContinuationRecord>>({});
   const [requests, setRequests] = useState<PermissionRequest[]>([]);
   const [snapshot, setSnapshot] = useState<NodeSettingsSnapshot>();
@@ -251,6 +254,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   function applyQueueUpdate(notification: QueueUpdatedNotification) {
     const id = notification.thread_id;
+    loadedQueueThreads.current.add(id);
     queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
     setQueueByThread(current => ({ ...current, [id]: normalizeQueueItems(notification.items) }));
   }
@@ -664,16 +668,23 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return result;
   }
 
-  async function loadThreadQueue(thread_id: string) {
+  function setActiveQueueThread(thread_id: string) {
+    activeQueueThread.current = thread_id;
+  }
+
+  async function loadThreadQueue(thread_id: string, signal?: AbortSignal) {
     if (client.state !== "connected") return;
-    const version = queueVersion.current.get(thread_id) ?? 0;
+    loadedQueueThreads.current.add(thread_id);
+    const version = (queueVersion.current.get(thread_id) ?? 0) + 1;
+    queueVersion.current.set(thread_id, version);
     try {
       const result = await client.threadQueueList({ thread_id });
-      if ((queueVersion.current.get(thread_id) ?? 0) === version) {
+      if (signal?.aborted) return;
+      if (queueVersion.current.get(thread_id) === version) {
         setQueueByThread(current => ({ ...current, [thread_id]: normalizeQueueItems(result.items) }));
       }
     } catch (err) {
-      report(err as Error);
+      if (!signal?.aborted) report(err as Error);
     }
   }
 
@@ -681,6 +692,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.threadQueueEnqueue(params);
       const id = params.thread_id;
+      loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
       setQueueByThread(current => {
         const next = [...(current[id] ?? []).filter(i => i.queue_id !== result.item.queue_id), result.item];
@@ -693,6 +705,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.threadQueueEdit(params);
       const id = params.thread_id;
+      loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
       setQueueByThread(current => {
         const rows = current[id] ?? [];
@@ -710,6 +723,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const result = await client.threadQueueRemove(params);
       if (!result.removed) return;
       const id = params.thread_id;
+      loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
       setQueueByThread(current => ({
         ...current,
@@ -729,7 +743,6 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
             ...prev,
             status: "cancelled",
             cancel_reason: reason ?? prev.cancel_reason ?? "user_cancelled",
-            updated_at_ms: Math.max(prev.updated_at_ms + 1, Date.now()),
           };
           inFlightContinuationOverlay.current?.set(thread_id, updated);
           return { ...current, [thread_id]: updated };
@@ -858,7 +871,10 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   useEffect(() => {
     if (state !== "connected") return;
+    setReconnectEpoch(epoch => epoch + 1);
     const controller = new AbortController();
+    const queueThreadIds = new Set(loadedQueueThreads.current);
+    if (activeQueueThread.current) queueThreadIds.add(activeQueueThread.current);
     // Rebuild lists on reconnect without ever overwriting the live chat thread event ledger.
     const beforeArenas = new Set(arenas);
     const issueOverlay = new Map<string, IssueOverlay>();
@@ -912,6 +928,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           client.threadList().then(setThreads),
           client.prefsUiSurfaceGet().then(setPrefs),
           refreshInbox(),
+          ...Array.from(queueThreadIds, tid => loadThreadQueue(tid, controller.signal)),
           client.turnContinuationList().then(({ continuations }) => {
             if (controller.signal.aborted) return;
             const map = new Map<string, TurnContinuationRecord>();
@@ -1053,7 +1070,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
     bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
     getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
-    threads, setThreads, events, queueByThread, loadThreadQueue,
+    threads, setThreads, events, queueByThread, loadThreadQueue, setActiveQueueThread, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox,

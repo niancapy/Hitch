@@ -84,19 +84,16 @@ export function WelcomeEmptyState({
   );
 }
 
-type ComposerDraftStash = {
-  text: string;
-  agentSlot?: string;
-  model: string;
-  effort: string;
-  permissionMode: PermissionMode;
-};
-
 type EditingQueueState = {
   queueId: string;
   fallbackPosition: number;
   originalItem: QueuedMessage;
-  stash: ComposerDraftStash;
+  draftText: string;
+  draftSlot?: string;
+  draftModel: string;
+  draftEffort: string;
+  draftPermissionMode: PermissionMode;
+  draftAttachments: string[];
 };
 
 const PERMISSION_MODES: { value: PermissionMode; label: string }[] = [
@@ -108,6 +105,44 @@ const PERMISSION_MODES: { value: PermissionMode; label: string }[] = [
 function toPermissionMode(value?: string | null): PermissionMode {
   if (value === "read_only" || value === "auto" || value === "ask") return value;
   return "ask";
+}
+
+function normOpt(value?: string | null): string {
+  return (value ?? "").trim();
+}
+
+function buildEditFrozenConfig(edit: EditingQueueState): QueuedMessageConfig {
+  const trimmedModel = edit.draftModel.trim();
+  const trimmedEffort = edit.draftEffort.trim();
+  const slotVal = edit.draftSlot?.trim();
+  const profileId = edit.originalItem.frozen_config.profile_id;
+  return {
+    ...(slotVal ? { agent_slot: slotVal } : {}),
+    ...(profileId ? { profile_id: profileId } : {}),
+    ...(trimmedModel ? { model: trimmedModel } : {}),
+    ...(trimmedEffort ? { effort: trimmedEffort } : {}),
+    permission_mode: edit.draftPermissionMode,
+  };
+}
+
+function isQueueEditUnchanged(
+  edit: EditingQueueState,
+  trimmedText: string,
+  nextConfig: QueuedMessageConfig,
+): boolean {
+  const orig = edit.originalItem;
+  if (trimmedText !== orig.text.trim()) return false;
+  if (normOpt(nextConfig.agent_slot) !== normOpt(orig.frozen_config.agent_slot)) return false;
+  if (normOpt(nextConfig.profile_id) !== normOpt(orig.frozen_config.profile_id)) return false;
+  if (normOpt(nextConfig.model) !== normOpt(orig.frozen_config.model)) return false;
+  if (normOpt(nextConfig.effort) !== normOpt(orig.frozen_config.effort)) return false;
+  if (toPermissionMode(nextConfig.permission_mode) !== toPermissionMode(orig.frozen_config.permission_mode)) {
+    return false;
+  }
+  const origAttachments = orig.attachments ?? [];
+  const nextAttachments = edit.draftAttachments;
+  if (origAttachments.length !== nextAttachments.length) return false;
+  return origAttachments.every((att, idx) => att === nextAttachments[idx]);
 }
 
 type ComposerProps = {
@@ -128,7 +163,12 @@ type ComposerProps = {
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   queueItems?: QueuedMessage[];
   onEnqueue?: (text: string, frozenConfig: QueuedMessageConfig) => Promise<boolean>;
-  onSaveQueueEdit?: (queueId: string, text: string, frozenConfig: QueuedMessageConfig) => Promise<boolean>;
+  onSaveQueueEdit?: (
+    queueId: string,
+    text: string,
+    frozenConfig: QueuedMessageConfig,
+    attachments: string[],
+  ) => Promise<boolean>;
   onRemoveQueueItem?: (queueId: string) => Promise<boolean> | void;
 };
 
@@ -169,8 +209,14 @@ export function Composer({
     setModelRequired(false);
   }
 
+  const activeSlotKey = editingQueue ? (editingQueue.draftSlot ?? key) : key;
+  const activeSlot = enabled.find(s => adapterKey(s.adapter) === activeSlotKey) ?? slot;
+  const hasUnlistedEditSlot = Boolean(
+    editingQueue?.draftSlot && !enabled.some(s => adapterKey(s.adapter) === editingQueue.draftSlot),
+  );
+
   const models =
-    slot?.adapter.slot === "builtin_pi"
+    activeSlot?.adapter.slot === "builtin_pi"
       ? snapshot.builtin_pi_providers.flatMap(p => p.models.map(model => p.name + "/" + model))
       : [];
   const payload = adapter && adapterKey(adapter) === key && modelEvent?.payload;
@@ -184,7 +230,7 @@ export function Composer({
   const [effortValue, setEffortValue] = useState(initialEffort);
   const [permMode, setPermMode] = useState<PermissionMode>(initialPermissionMode);
 
-  if (!editingQueue && syncedSource !== sourceKey) {
+  if (syncedSource !== sourceKey) {
     setSyncedSource(sourceKey);
     setModelValue(initialModel);
     setEffortValue(initialEffort);
@@ -203,74 +249,33 @@ export function Composer({
   const isRunning = hasRunningProp ? Boolean(threadRunning) : Boolean(onCancel || (busy && onEnqueue));
   const inputDisabled = Boolean(disabled || submittingQueue || (hasRunningProp ? busy : busy && !onEnqueue));
 
-  function sourceKeyFor(slotKey?: string) {
-    const targetSlot = enabled.find(s => adapterKey(s.adapter) === slotKey) ?? enabled[0];
-    const k = targetSlot ? adapterKey(targetSlot.adapter) : "";
-    const p = adapter && adapterKey(adapter) === k && modelEvent?.payload;
-    const sel = p && typeof p === "object" && !Array.isArray(p) ? p : undefined;
-    const m = typeof sel?.model === "string" ? sel.model : targetSlot?.default_model ?? "";
-    const ef = sel ? String(sel.effort ?? "") : targetSlot?.default_effort ?? "";
-    return [k, m, ef].join("\0");
-  }
-
-  function restoreStash(stash: ComposerDraftStash) {
-    onTextChange(stash.text);
-    const restoredSlot =
-      stash.agentSlot && enabled.some(s => adapterKey(s.adapter) === stash.agentSlot)
-        ? stash.agentSlot
-        : key;
-    if (restoredSlot) {
-      setChoice(restoredSlot);
-    }
-    setSyncedSource(sourceKeyFor(restoredSlot));
-    setModelValue(stash.model);
-    setEffortValue(stash.effort);
-    setPermMode(stash.permissionMode);
-    setModelRequired(false);
-  }
-
   function cancelQueueEdit() {
     if (!editingQueue) return;
-    const { stash } = editingQueue;
     setEditingQueue(null);
-    restoreStash(stash);
   }
 
-  // If the edited queued item disappears (dispatched/removed externally), restore stashed draft safely.
+  // If the edited queued item disappears (dispatched/removed externally), exit edit mode safely.
+  // Parent unsent draft and normal composer config were never overwritten.
   useEffect(() => {
     if (!editingQueue) return;
     if (!queuedItems.some(item => item.queue_id === editingQueue.queueId)) {
-      const { stash } = editingQueue;
       setEditingQueue(null);
-      restoreStash(stash);
     }
   }, [queuedItems, editingQueue]);
 
   function startEditQueueItem(item: QueuedMessage, index: number) {
     if (inputDisabled) return;
-    const stash: ComposerDraftStash = editingQueue
-      ? editingQueue.stash
-      : {
-          text,
-          agentSlot: key,
-          model: modelValue,
-          effort: effortValue,
-          permissionMode: permMode,
-        };
     setEditingQueue({
       queueId: item.queue_id,
       fallbackPosition: index + 1,
       originalItem: item,
-      stash,
+      draftText: item.text,
+      draftSlot: item.frozen_config.agent_slot,
+      draftModel: item.frozen_config.model ?? "",
+      draftEffort: item.frozen_config.effort ?? "",
+      draftPermissionMode: toPermissionMode(item.frozen_config.permission_mode),
+      draftAttachments: [...(item.attachments ?? [])],
     });
-    onTextChange(item.text);
-    if (item.frozen_config.agent_slot && enabled.some(s => adapterKey(s.adapter) === item.frozen_config.agent_slot)) {
-      setChoice(item.frozen_config.agent_slot);
-    }
-    setModelValue(item.frozen_config.model ?? "");
-    setEffortValue(item.frozen_config.effort ?? "");
-    setPermMode(toPermissionMode(item.frozen_config.permission_mode));
-    setModelRequired(false);
     resolvedTextareaRef.current?.focus();
   }
 
@@ -286,14 +291,11 @@ export function Composer({
     };
   }
 
-  const trayCurrentConfig: QueuedMessageConfig = editingQueue
-    ? {
-        ...(editingQueue.stash.agentSlot ? { agent_slot: editingQueue.stash.agentSlot } : {}),
-        ...(editingQueue.stash.model.trim() ? { model: editingQueue.stash.model.trim() } : {}),
-        ...(editingQueue.stash.effort.trim() ? { effort: editingQueue.stash.effort.trim() } : {}),
-        permission_mode: editingQueue.stash.permissionMode,
-      }
-    : buildFrozenConfig();
+  const trayCurrentConfig: QueuedMessageConfig = buildFrozenConfig();
+  const activeText = editingQueue ? editingQueue.draftText : text;
+  const activeModel = editingQueue ? editingQueue.draftModel : modelValue;
+  const activeEffort = editingQueue ? editingQueue.draftEffort : effortValue;
+  const activePermMode = editingQueue ? editingQueue.draftPermissionMode : permMode;
 
   const editingPosition = editingQueue
     ? Math.max(
@@ -332,19 +334,22 @@ export function Composer({
         }}
         onSubmit={async e => {
           e.preventDefault();
-          const trimmed = text.trim();
+          const trimmed = activeText.trim();
           if (inputDisabled || !trimmed) return;
 
           if (editingQueue) {
+            const frozenConfig = buildEditFrozenConfig(editingQueue);
+            if (isQueueEditUnchanged(editingQueue, trimmed, frozenConfig)) {
+              setEditingQueue(null);
+              return;
+            }
             if (!onSaveQueueEdit) return;
-            const frozenConfig = buildFrozenConfig(editingQueue.originalItem.frozen_config.profile_id);
+            const attachments = [...editingQueue.draftAttachments];
             setSubmittingQueue(true);
             try {
-              const saved = await onSaveQueueEdit(editingQueue.queueId, trimmed, frozenConfig);
+              const saved = await onSaveQueueEdit(editingQueue.queueId, trimmed, frozenConfig, attachments);
               if (saved) {
-                const { stash } = editingQueue;
                 setEditingQueue(null);
-                restoreStash(stash);
               }
             } finally {
               setSubmittingQueue(false);
@@ -383,10 +388,39 @@ export function Composer({
       >
         {editingQueue && (
           <div className="composer-edit-banner" role="status" aria-live="polite">
-            <IconPencil size={13.5} />
-            <span className="composer-edit-banner-text tabular">
-              {`正在编辑第 ${editingPosition} 条排队消息 · 原位保存，不改变发送顺序`}
-            </span>
+            <div className="composer-edit-banner-head">
+              <IconPencil size={13.5} />
+              <span className="composer-edit-banner-text tabular">
+                {`正在编辑第 ${editingPosition} 条排队消息 · 原位保存，不改变发送顺序`}
+              </span>
+            </div>
+            {editingQueue.draftAttachments.length > 0 && (
+              <div className="composer-edit-attachments" aria-label="排队消息附件">
+                {editingQueue.draftAttachments.map((att, idx) => (
+                  <span key={`${att}-${idx}`} className="composer-attachment-chip" title={att}>
+                    <span className="composer-attachment-name">{att}</span>
+                    <Button
+                      className="composer-attachment-remove"
+                      disabled={inputDisabled}
+                      aria-label={`移除附件 ${att}`}
+                      title={`移除附件 ${att}`}
+                      onClick={() =>
+                        setEditingQueue(current =>
+                          current
+                            ? {
+                                ...current,
+                                draftAttachments: current.draftAttachments.filter((_, i) => i !== idx),
+                              }
+                            : current,
+                        )
+                      }
+                    >
+                      <IconClose size={11.5} />
+                    </Button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -394,9 +428,16 @@ export function Composer({
           ref={resolvedTextareaRef}
           rows={3}
           aria-label="消息"
-          value={text}
+          value={activeText}
           disabled={inputDisabled}
-          onChange={e => onTextChange(e.target.value)}
+          onChange={e => {
+            const nextVal = e.target.value;
+            if (editingQueue) {
+              setEditingQueue(current => (current ? { ...current, draftText: nextVal } : current));
+            } else {
+              onTextChange(nextVal);
+            }
+          }}
           placeholder={
             editingQueue
               ? "编辑排队消息内容…（Enter 保存修改，Escape 取消）"
@@ -434,28 +475,43 @@ export function Composer({
             </select>
             <select
               aria-label="引擎"
-              value={key ?? ""}
-              disabled={!slot || controlsDisabled}
+              value={activeSlotKey ?? ""}
+              disabled={(!activeSlot && !hasUnlistedEditSlot) || controlsDisabled}
               onChange={e => {
-                setChoice(e.target.value);
-                setModelRequired(false);
+                const nextSlot = e.target.value;
+                if (editingQueue) {
+                  setEditingQueue(current => (current ? { ...current, draftSlot: nextSlot || undefined } : current));
+                } else {
+                  setChoice(nextSlot);
+                  setModelRequired(false);
+                }
               }}
             >
+              {hasUnlistedEditSlot && editingQueue?.draftSlot && (
+                <option value={editingQueue.draftSlot}>{editingQueue.draftSlot}</option>
+              )}
               {enabled.map(s => (
                 <option key={adapterKey(s.adapter)} value={adapterKey(s.adapter)}>
                   {s.label}
                 </option>
               ))}
             </select>
-            {slot && (
+            {(activeSlot || editingQueue) && (
               <div className="row flex-wrap">
                 <Input
                   aria-label="模型"
                   name="model"
                   list="models"
                   required={!editingQueue && !isRunning && modelRequired}
-                  value={modelValue}
-                  onChange={e => setModelValue(e.target.value)}
+                  value={activeModel}
+                  onChange={e => {
+                    const nextModel = e.target.value;
+                    if (editingQueue) {
+                      setEditingQueue(current => (current ? { ...current, draftModel: nextModel } : current));
+                    } else {
+                      setModelValue(nextModel);
+                    }
+                  }}
                   placeholder={modelRequired ? "请指定模型" : "默认模型"}
                 />
                 <datalist id="models">
@@ -467,13 +523,17 @@ export function Composer({
                   aria-label="推理档位"
                   name="effort"
                   list="efforts"
-                  value={effortValue}
+                  value={activeEffort}
                   placeholder="推理档位"
                   onChange={e => {
                     const next = e.target.value;
-                    setEffortValue(next);
-                    if (!editingQueue && !isRunning) {
-                      setModelRequired(next.trim() !== initialEffort);
+                    if (editingQueue) {
+                      setEditingQueue(current => (current ? { ...current, draftEffort: next } : current));
+                    } else {
+                      setEffortValue(next);
+                      if (!isRunning) {
+                        setModelRequired(next.trim() !== initialEffort);
+                      }
                     }
                   }}
                 />
@@ -484,8 +544,15 @@ export function Composer({
                 </datalist>
                 <select
                   aria-label="权限模式"
-                  value={permMode}
-                  onChange={e => setPermMode(toPermissionMode(e.target.value))}
+                  value={activePermMode}
+                  onChange={e => {
+                    const nextMode = toPermissionMode(e.target.value);
+                    if (editingQueue) {
+                      setEditingQueue(current => (current ? { ...current, draftPermissionMode: nextMode } : current));
+                    } else {
+                      setPermMode(nextMode);
+                    }
+                  }}
                 >
                   {PERMISSION_MODES.map(mode => (
                     <option key={mode.value} value={mode.value}>
@@ -528,7 +595,7 @@ export function Composer({
                   aria-label="保存修改"
                   title="原位保存排队消息 (Enter)"
                   className="primary composer-save-edit"
-                  disabled={inputDisabled || !text.trim()}
+                  disabled={inputDisabled || !activeText.trim()}
                 >
                   <IconCheck size={14} />
                   <span>保存修改</span>
