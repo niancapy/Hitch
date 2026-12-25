@@ -6,11 +6,15 @@
 //! if both resolve to the same entry. An alias without that deletion conflicts.
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
+use hitchd_protocol::{MountId, NodeId, RunId, WorkspaceStrategyKind};
+use hitchd_storage::{Storage, StorageError};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,6 +31,25 @@ const PROTECTED: &[&str] = &[
     "__pycache__",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FencingRejectReason {
+    MissingLease,
+    StaleEpoch,
+    ExpiredLease,
+    HolderMismatch,
+}
+
+impl fmt::Display for FencingRejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingLease => f.write_str("no active mount lease"),
+            Self::StaleEpoch => f.write_str("stale or mismatched lease epoch"),
+            Self::ExpiredLease => f.write_str("mount lease expired"),
+            Self::HolderMismatch => f.write_str("lease holder mismatch"),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
     #[error(transparent)]
@@ -39,8 +62,162 @@ pub enum SyncError {
     InvalidPayload,
     #[error("workspace paths collide on the target volume")]
     CaseConflict,
+    #[error("mount {mount_id:?} is read-only and rejects remote sync writes")]
+    ReadOnlyMount { mount_id: MountId },
+    #[error(
+        "fencing epoch rejected for mount {mount_id:?}: expected active epoch {expected_epoch}, actual {actual_epoch:?} ({reason})"
+    )]
+    FencingRejected {
+        mount_id: MountId,
+        expected_epoch: u64,
+        actual_epoch: Option<u64>,
+        reason: FencingRejectReason,
+    },
+    #[error("storage error during fencing validation: {0}")]
+    Storage(#[from] StorageError),
 }
 type Result<T> = std::result::Result<T, SyncError>;
+
+/// Fencing claim carried by a remote workspace sync request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FencingCheck {
+    pub mount_id: MountId,
+    pub expected_epoch: u64,
+    /// Optional expected lease holder node for authenticated peer binding.
+    pub holder_node_id: Option<NodeId>,
+    /// Optional expected lease holder run for per-run isolation.
+    pub holder_run_id: Option<RunId>,
+    /// Wall-clock milliseconds for expiry verification (`None` uses system time).
+    pub now_ms: Option<i64>,
+    /// Enforce exclusive lease validation even on non-`InPlaceExclusive` mounts.
+    pub require_lease: bool,
+}
+
+impl FencingCheck {
+    pub fn new(mount_id: MountId, expected_epoch: u64) -> Self {
+        Self {
+            mount_id,
+            expected_epoch,
+            holder_node_id: None,
+            holder_run_id: None,
+            now_ms: None,
+            require_lease: false,
+        }
+    }
+
+    pub fn with_holder_node(mut self, node_id: NodeId) -> Self {
+        self.holder_node_id = Some(node_id);
+        self
+    }
+
+    pub fn with_holder_run(mut self, run_id: RunId) -> Self {
+        self.holder_run_id = Some(run_id);
+        self
+    }
+
+    pub fn with_now_ms(mut self, now_ms: i64) -> Self {
+        self.now_ms = Some(now_ms);
+        self
+    }
+
+    pub fn require_lease(mut self, required: bool) -> Self {
+        self.require_lease = required;
+        self
+    }
+}
+
+/// Validates fencing lease epochs before remote sync mutations touch disk.
+pub trait FencingEpochValidator {
+    fn validate_fencing(&self, check: &FencingCheck) -> Result<()>;
+}
+
+/// `Storage`-backed fencing validator querying `project_mounts` and `mount_exclusive_leases`.
+pub struct StorageFencingValidator<'a> {
+    storage: &'a Storage,
+}
+
+impl<'a> StorageFencingValidator<'a> {
+    pub fn new(storage: &'a Storage) -> Self {
+        Self { storage }
+    }
+}
+
+impl FencingEpochValidator for StorageFencingValidator<'_> {
+    fn validate_fencing(&self, check: &FencingCheck) -> Result<()> {
+        let enforce_lease = match self.storage.get_mount(&check.mount_id)? {
+            Some(mount) => match mount.strategy_kind {
+                WorkspaceStrategyKind::ReadOnly => {
+                    return Err(SyncError::ReadOnlyMount {
+                        mount_id: check.mount_id.clone(),
+                    });
+                }
+                WorkspaceStrategyKind::InPlaceExclusive => true,
+                WorkspaceStrategyKind::GitWorktree => check.require_lease,
+            },
+            // Fail closed when no active project_mounts row exists.
+            None => true,
+        };
+        if !enforce_lease {
+            return Ok(());
+        }
+
+        let Some(lease) = self.storage.get_mount_lease(&check.mount_id)? else {
+            return Err(SyncError::FencingRejected {
+                mount_id: check.mount_id.clone(),
+                expected_epoch: check.expected_epoch,
+                actual_epoch: None,
+                reason: FencingRejectReason::MissingLease,
+            });
+        };
+
+        if check.expected_epoch == 0 || lease.lease_epoch != check.expected_epoch {
+            return Err(SyncError::FencingRejected {
+                mount_id: check.mount_id.clone(),
+                expected_epoch: check.expected_epoch,
+                actual_epoch: Some(lease.lease_epoch),
+                reason: FencingRejectReason::StaleEpoch,
+            });
+        }
+
+        let now_ms = match check.now_ms {
+            Some(ts) => ts,
+            None => i64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+            )
+            .unwrap_or(i64::MAX),
+        };
+        if lease.expires_at_ms <= now_ms {
+            return Err(SyncError::FencingRejected {
+                mount_id: check.mount_id.clone(),
+                expected_epoch: check.expected_epoch,
+                actual_epoch: Some(lease.lease_epoch),
+                reason: FencingRejectReason::ExpiredLease,
+            });
+        }
+
+        if check
+            .holder_node_id
+            .as_ref()
+            .is_some_and(|expected| expected != &lease.holder_node_id)
+            || check
+                .holder_run_id
+                .as_ref()
+                .is_some_and(|expected| expected != &lease.holder_run_id)
+        {
+            return Err(SyncError::FencingRejected {
+                mount_id: check.mount_id.clone(),
+                expected_epoch: check.expected_epoch,
+                actual_epoch: Some(lease.lease_epoch),
+                reason: FencingRejectReason::HolderMismatch,
+            });
+        }
+
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 pub struct SyncOptions {
@@ -471,6 +648,24 @@ pub fn apply_sync_patch(
     payload_blobs: &BTreeMap<String, Vec<u8>>,
     options: &SyncOptions,
 ) -> Result<SyncApplyReport> {
+    apply_workspace_sync(target_root, plan, payload_blobs, options, None)
+}
+
+/// Apply a remote workspace sync patch with optional fencing epoch protection.
+///
+/// When `fencing` is provided, the validator is checked both before any patch
+/// inspection (fail-fast) and immediately before the first filesystem mutation
+/// so stale or expired epochs never alter target bytes.
+pub fn apply_workspace_sync(
+    target_root: &Path,
+    plan: &SyncPlan,
+    payload_blobs: &BTreeMap<String, Vec<u8>>,
+    options: &SyncOptions,
+    fencing: Option<(&dyn FencingEpochValidator, &FencingCheck)>,
+) -> Result<SyncApplyReport> {
+    if let Some((validator, check)) = fencing {
+        validator.validate_fencing(check)?;
+    }
     let root = checked_root(target_root)?;
     let insensitive = case_insensitive(&root)?;
     let mut filters = Filters::new(options, insensitive)?;
@@ -581,6 +776,9 @@ pub fn apply_sync_patch(
         writes.push((name, bytes));
     }
     directories.retain(|new, old| old.file_name() != new.file_name());
+    if let Some((validator, check)) = fencing {
+        validator.validate_fencing(check)?;
+    }
     for peer in empty_peers {
         fs::remove_dir(peer)?;
     }
