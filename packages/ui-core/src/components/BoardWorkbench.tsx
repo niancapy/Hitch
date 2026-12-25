@@ -1,5 +1,5 @@
 import {
-  AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, FolderGit2, GitBranch,
+  Activity, AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, FolderGit2, GitBranch,
   Layers, MessageSquarePlus, Play, Plus, Rocket, RotateCcw, Send, ShieldAlert, Trash2, X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -37,6 +37,7 @@ export type BoardWorkbenchProps = {
   onCommentAdd: (params: BoardCommentAddParams) => Promise<boolean>;
   onVerifyRun: (issueId: string) => Promise<VerifyGateReceipt | undefined>;
   onLoadArtifacts?: (issueId: string) => Promise<void>;
+  onInspectTrace?: (issueId: string) => void;
   getArtifactUrl?: (artifact: RunArtifact) => string | undefined;
   authorId?: string;
 };
@@ -367,7 +368,7 @@ export function BoardWorkbench({
   selectedProjectId, selectedIssueId, onSelectProject, onSelectIssue, busy,
   onProjectUpsert, onProjectDelete, onMountUpsert, onMountDelete,
   onIssueCreate, onIssueUpdate, onIssueMove, onIssueDelete,
-  onLoadComments, onCommentAdd, onVerifyRun, onLoadArtifacts, getArtifactUrl, authorId = "human",
+  onLoadComments, onCommentAdd, onVerifyRun, onLoadArtifacts, onInspectTrace, getArtifactUrl, authorId = "human",
 }: BoardWorkbenchProps) {
   const [projectForm, setProjectForm] = useState<"new" | "edit" | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState(false);
@@ -666,6 +667,10 @@ export function BoardWorkbench({
               {" · "}返工计数：{selectedIssue.auto_retry_count}
             </p>
           </div>
+          {onInspectTrace && <Button className="primary" disabled={busy}
+            onClick={() => onInspectTrace(selectedIssue.issue_id)}>
+            <Activity />展开执行追踪瀑布流（Trace）
+          </Button>}
           <Button disabled={busy} onClick={() => setIssueForm(selectedIssue)}>编辑卡片</Button>
           {confirmDeleteIssue ? <>
             <Button disabled={busy} onClick={() => setConfirmDeleteIssue(false)}>取消</Button>

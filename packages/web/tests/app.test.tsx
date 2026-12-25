@@ -1438,3 +1438,221 @@ it("handles project/mount CRUD and live bot/takeover/permission inbox_item pushe
   expect(screen.getAllByText("Live-Bot").length).toBeGreaterThanOrEqual(2);
   expect(screen.getByText("autonomous")).toBeTruthy();
 });
+
+it("opens cross-node Trace Waterfall from Board issue detail, queries by trace_id and renders Mesh Resource Dashboard", async () => {
+  const proj = {
+    project_id: "p-m6", name: "Hitch Mesh", conventions_path: "AGENTS.md",
+    max_auto_cycles: 3, verify_commands: ["pnpm verify"], mount_count: 0, active_issue_count: 1, last_hlc_key: "1",
+  };
+  const issue = {
+    issue_id: "iss-m6-1", project_id: "p-m6", parent_issue_id: null, title: "Trace Linux+Win Pipeline",
+    description_md: "End-to-end distributed trace", column_state: "in_review", target_mount_id: null,
+    blocked_by: [], assigned_profile: null, auto_retry_count: 0, verify_receipt: null, last_hlc_key: "1", deleted: false,
+  };
+  const waterfall = {
+    trace_id: "tr-m6-001",
+    issue_id: "iss-m6-1",
+    started_at_ms: 1000,
+    ended_at_ms: 3000,
+    total_duration_ms: 2000,
+    nodes_involved: ["local", "win-box"],
+    spans: [
+      {
+        span_id: "sp-1", parent_span_id: null, node_id: "local", kind: "worker_run",
+        label: "Linux Codex Run", adapter: { slot: "codex" }, status: "completed",
+        started_at_ms: 1000, ended_at_ms: 2200, duration_ms: 1200, detail: "linux build ok",
+      },
+      {
+        span_id: "sp-2", parent_span_id: "sp-1", node_id: "win-box", kind: "verify_gate",
+        label: "Windows ConPTY Gate", adapter: null, status: "ok",
+        started_at_ms: 2200, ended_at_ms: 3000, duration_ms: 800, detail: "windows tests passed",
+      },
+    ],
+  };
+  const dashboard = {
+    utc_date: "2026-12-25",
+    total_spent_usd: 12.5,
+    total_spent_micros: 12_500_000,
+    online_nodes: 2,
+    total_nodes: 2,
+    alert_slots: [
+      {
+        node_id: "local", node_name: "Local", adapter: { slot: "claude" },
+        kind: "cooldown", reason: "429 rate limit", remaining_cooldown_ms: 45_000,
+        spent_usd: 2.5, cap_usd: 10,
+      },
+      {
+        node_id: "win-box", node_name: "Win-Box", adapter: { slot: "codex" },
+        kind: "daily_budget_reached", reason: "daily cap hit", remaining_cooldown_ms: null,
+        spent_usd: 10, cap_usd: 10,
+      },
+    ],
+    nodes: [
+      {
+        node_id: "local", display_name: "Local", online: true, utc_date: "2026-12-25",
+        daily_cap_usd: 10, today_spent_usd: 2.5, spent_micros: 2_500_000, cap_micros: 10_000_000,
+        budget_reached: false,
+        cost_entries: [{ adapter_slot: "codex", provider_name: "openai", input_tokens: 1000, output_tokens: 500, est_cost_usd: 2.5 }],
+        cooldowns: [],
+        workload: { active_threads: 2, running_workers: 1, open_issues: 3 },
+      },
+      {
+        node_id: "win-box", display_name: "Win-Box", online: true, utc_date: "2026-12-25",
+        daily_cap_usd: 10, today_spent_usd: 10, spent_micros: 10_000_000, cap_micros: 10_000_000,
+        budget_reached: true,
+        cost_entries: [{ adapter_slot: "codex", provider_name: "openai", input_tokens: 5000, output_tokens: 1500, est_cost_usd: 10 }],
+        cooldowns: [],
+        workload: { active_threads: 1, running_workers: 0, open_issues: 1 },
+      },
+    ],
+  };
+
+  const { calls, replies } = await mount(false, undefined, ["t"], {
+    "hosts.list": {
+      local_node_id: "local", local_display_name: "Local",
+      servers: [{ node_id: "win-box", alias: "Win-Box", endpoint_url: "ws://win:9400", online: true,
+        latency_ms: 8, daemon_version: "0.5.0", enabled_agents: [{ slot: "codex" }], reconnect_on_launch: true }],
+      ssh_targets: [],
+    },
+    "project.list": [proj],
+    "board.issue_list": [issue],
+    "observability.trace_waterfall": waterfall,
+    "observability.mesh_dashboard": dashboard,
+    "quota.cooldown_clear": quota("local", 2.5),
+    "thread.subscribe": [{ thread_id: "t", turn_id: "turn1", seq: 1, item_id: null,
+      event_kind: "assistant_delta", payload: { text: "Chat kept during M6" }, created_at_ms: 1 }],
+  });
+
+  // Subscribe chat first to verify no overwrite
+  await click("codex · t");
+  expect(screen.getByText("Chat kept during M6")).toBeTruthy();
+
+  // Board -> select issue -> click "展开执行追踪瀑布流（Trace）"
+  await click("看板");
+  await click("Trace Linux+Win Pipeline");
+  await click("展开执行追踪瀑布流（Trace）");
+
+  expect(calls).toContainEqual({
+    method: "observability.trace_waterfall",
+    params: { issue_id: "iss-m6-1", include_remote_nodes: true },
+  });
+  expect(screen.getByText("tr-m6-001")).toBeTruthy();
+  expect(screen.getByText("Linux Codex Run")).toBeTruthy();
+  expect(screen.getByText("Windows ConPTY Gate")).toBeTruthy();
+
+  // Direct trace_id query
+  replies["observability.trace_waterfall"] = { ...waterfall, trace_id: "tr-direct-9" };
+  typeIn("Trace ID", "tr-direct-9");
+  await click("查询 Trace");
+  expect(calls.at(-1)).toEqual({
+    method: "observability.trace_waterfall",
+    params: { trace_id: "tr-direct-9", include_remote_nodes: true },
+  });
+  expect(screen.getByText("tr-direct-9")).toBeTruthy();
+
+  // Switch to Resource Dashboard tab -> loads observability.mesh_dashboard({})
+  await act(async () => {
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "资源/配额仪表盘" }), { button: 0 });
+  });
+  expect(calls).toContainEqual({ method: "observability.mesh_dashboard", params: {} });
+  expect(screen.getByText("$12.50")).toBeTruthy();
+  expect(screen.getByText("2 / 2")).toBeTruthy();
+  expect(screen.getByText(/剩余冷却 45s/)).toBeTruthy();
+  expect(screen.getByText(/预算超限 · Daily Budget Reached/)).toBeTruthy();
+
+  // Clear cooldown triggers quota.cooldown_clear and refreshes dashboard
+  await click("解除冷却");
+  expect(calls).toContainEqual({
+    method: "quota.cooldown_clear",
+    params: { target_node_id: "local", adapter: { slot: "claude" } },
+  });
+
+  // Custom UTC date query
+  fireEvent.change(screen.getByLabelText("UTC 日期"), { target: { value: "2026-12-20" } });
+  await click("查询日期");
+  expect(calls.at(-1)).toEqual({
+    method: "observability.mesh_dashboard",
+    params: { utc_date: "2026-12-20" },
+  });
+
+  // Active chat history preserved
+  await click("对话");
+  expect(screen.getByText("Chat kept during M6")).toBeTruthy();
+});
+
+it("triggers remote Daemon self-upgrade in Settings and surfaces promoted, rolled_back and RPC errors without swallowing", async () => {
+  const remoteSettings: NodeSettingsSnapshot = {
+    ...settings,
+    node_id: "remote-linux",
+    display_name: "Remote-Linux",
+    os_arch: "linux-x86_64",
+    daemon_version: "0.5.0",
+  };
+  let remoteVersion = "0.5.0";
+  const { calls, replies } = await mount(false, undefined, [], {
+    "hosts.list": {
+      local_node_id: "local", local_display_name: "Local",
+      servers: [{ node_id: "remote-linux", alias: "Remote-Linux", endpoint_url: "ws://linux:9400", online: true,
+        latency_ms: 12, daemon_version: "0.5.0", enabled_agents: [{ slot: "codex" }], reconnect_on_launch: true }],
+      ssh_targets: [],
+    },
+    "node.settings_get": ({ target_node_id }: { target_node_id: string }) =>
+      target_node_id === "remote-linux" ? { ...remoteSettings, daemon_version: remoteVersion } : settings,
+    "node.builtin_pi_providers_get": ({ target_node_id }: { target_node_id: string }) =>
+      ({ node_id: target_node_id, config_revision: 1, providers: [] }),
+  });
+
+  await click("设备设置");
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole("navigation", { name: "设置设备" })).getByRole("button", { name: /Remote-Linux/ }));
+  });
+  expect(screen.getByRole("heading", { name: "一键热升级远端 Daemon" })).toBeTruthy();
+
+  // 1) Watchdog RolledBack outcome
+  typeIn("升级源", "https://releases.hitch.dev/hitchd-0.6.0-bad.tar.gz");
+  typeIn("期望版本", "0.6.0");
+  replies["node.self_upgrade"] = {
+    node_id: "remote-linux",
+    outcome: "rolled_back",
+    previous_version: "0.5.0",
+    active_version: "0.5.0",
+    observed_ms: 15_000,
+    rollback_reason: "watchdog health check failed after 15s",
+  };
+  await click("一键热升级远端 Daemon");
+  expect(calls.at(-1)).toEqual({
+    method: "node.self_upgrade",
+    params: {
+      target_node_id: "remote-linux",
+      source: "https://releases.hitch.dev/hitchd-0.6.0-bad.tar.gz",
+      expected_version: "0.6.0",
+    },
+  });
+  const rollbackAlert = screen.getByRole("alert", { name: "Daemon 热升级结果" });
+  expect(rollbackAlert.textContent).toContain("RolledBack");
+  expect(rollbackAlert.textContent).toContain("0.5.0 -> 0.5.0");
+  expect(rollbackAlert.textContent).toContain("watchdog health check failed after 15s");
+
+  // 2) Promoted outcome refreshes target node settings
+  typeIn("升级源", "https://releases.hitch.dev/hitchd-0.6.0.tar.gz");
+  remoteVersion = "0.6.0";
+  replies["node.self_upgrade"] = {
+    node_id: "remote-linux",
+    outcome: "promoted",
+    previous_version: "0.5.0",
+    active_version: "0.6.0",
+    observed_ms: 30_000,
+    rollback_reason: null,
+  };
+  await click("一键热升级远端 Daemon");
+  const promotedStatus = screen.getByRole("status", { name: "Daemon 热升级结果" });
+  expect(promotedStatus.textContent).toContain("Promoted");
+  expect(promotedStatus.textContent).toContain("0.5.0 -> 0.6.0");
+  expect(promotedStatus.textContent).toContain("30000 ms");
+  await waitFor(() => expect(screen.getByText(/hitchd 0\.6\.0 · 修订 7/)).toBeTruthy());
+
+  // 3) RPC error is never swallowed
+  replies["node.self_upgrade"] = new Error("checksum verification failed on peer");
+  await click("一键热升级远端 Daemon");
+  expect(screen.getByRole("alert", { name: "热升级错误" }).textContent).toContain("checksum verification failed on peer");
+});

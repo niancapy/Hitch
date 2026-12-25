@@ -1,6 +1,7 @@
 @import "./components/annotate-diff.css";
 @import "./components/operate.css";
 @import "./components/workbenches.css";
+@import "./components/observability.css";
 
 :root {
   color-scheme: light;

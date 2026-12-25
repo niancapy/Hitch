@@ -11,6 +11,8 @@ import {
   type ProjectUpsertParams, type MountUpsertParams, type BoardIssueCreateParams, type BoardIssueUpdateParams,
   type BoardIssueMoveParams, type BoardIssueMoveResult, type BoardCommentAddParams, type VerifyGateReceipt,
   type BotUpsertParams, type BotMindDocuments, type BotMindUpdateParams, type TakeoverBindParams,
+  type NodeSelfUpgradeParams, type NodeSelfUpgradeResult, type TraceWaterfall, type TraceWaterfallParams,
+  type MeshResourceDashboard,
 } from "@hitch/protocol";
 
 function socketUrl() {
@@ -62,6 +64,17 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [bots, setBots] = useState<BotRecord[]>([]);
   const [takeovers, setTakeovers] = useState<ProjectTakeover[]>([]);
   const [inboxAlerts, setInboxAlerts] = useState<InboxAlertItem[]>([]);
+  const [upgradeResults, setUpgradeResults] = useState<Record<string, NodeSelfUpgradeResult>>({});
+  const [upgradeErrors, setUpgradeErrors] = useState<Record<string, string>>({});
+  const [upgradingNodeId, setUpgradingNodeId] = useState("");
+  const [meshDashboard, setMeshDashboard] = useState<MeshResourceDashboard>();
+  const [meshDashboardError, setMeshDashboardError] = useState("");
+  const [meshDashboardLoading, setMeshDashboardLoading] = useState(false);
+  const dashboardVersion = useRef(0);
+  const [traceWaterfall, setTraceWaterfall] = useState<TraceWaterfall>();
+  const [traceWaterfallError, setTraceWaterfallError] = useState("");
+  const [traceWaterfallLoading, setTraceWaterfallLoading] = useState(false);
+  const traceVersion = useRef(0);
   const [prefs, setPrefs] = useState<UiSurfacePreferences>();
   const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
@@ -232,6 +245,71 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     ]);
     if (settings.node_id !== id || config.node_id !== id) throw new Error("设备快照与请求目标不匹配");
     return { node: { ...settings, builtin_pi_providers: config.providers }, config };
+  }
+
+  async function selfUpgrade(params: NodeSelfUpgradeParams) {
+    const nodeKey = params.target_node_id ?? local?.node_id ?? settingsId;
+    setError("");
+    setUpgradingNodeId(nodeKey);
+    setUpgradeErrors(current => {
+      const next = { ...current };
+      delete next[nodeKey];
+      return next;
+    });
+    setBusy(true);
+    try {
+      const result = await client.nodeSelfUpgrade(params);
+      const resultNode = result.node_id || nodeKey;
+      setUpgradeResults(current => ({ ...current, [nodeKey]: result, [resultNode]: result }));
+      if (result.outcome === "promoted") {
+        void readNode(resultNode).then(({ node, config }) => {
+          if (settingsId === resultNode) updateSettings(node, config);
+          else setMetadata(current => new Map(current).set(node.node_id, { os: node.os_arch, version: node.daemon_version }));
+        }, err => report(err as Error));
+        void refreshHosts().catch(report);
+      }
+      return result;
+    } catch (err) {
+      const message = (err as Error).message || "热升级调用失败";
+      setUpgradeErrors(current => ({ ...current, [nodeKey]: message }));
+      report(err as Error);
+      return undefined;
+    } finally {
+      setUpgradingNodeId("");
+      setBusy(false);
+    }
+  }
+
+  async function loadMeshDashboard(utcDate?: string) {
+    const version = ++dashboardVersion.current;
+    setMeshDashboardError("");
+    setMeshDashboardLoading(true);
+    try {
+      const result = await client.observabilityMeshDashboard(utcDate ? { utc_date: utcDate } : {});
+      if (version === dashboardVersion.current) setMeshDashboard(result);
+    } catch (err) {
+      if (version === dashboardVersion.current) {
+        setMeshDashboardError((err as Error).message || "全网资源仪表盘读取失败");
+      }
+    } finally {
+      if (version === dashboardVersion.current) setMeshDashboardLoading(false);
+    }
+  }
+
+  async function loadTraceWaterfall(params: TraceWaterfallParams) {
+    const version = ++traceVersion.current;
+    setTraceWaterfallError("");
+    setTraceWaterfallLoading(true);
+    try {
+      const result = await client.observabilityTraceWaterfall(params);
+      if (version === traceVersion.current) setTraceWaterfall(result);
+    } catch (err) {
+      if (version === traceVersion.current) {
+        setTraceWaterfallError((err as Error).message || "Trace 瀑布流查询失败");
+      }
+    } finally {
+      if (version === traceVersion.current) setTraceWaterfallLoading(false);
+    }
   }
 
   async function readQuota(id: string, clear?: AdapterKind) {
@@ -692,5 +770,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     snapshot, loadNode, nodes, online, local, hosts, refreshHosts,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, selectSettings, updateSettings,
+    selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
+    meshDashboard, meshDashboardError, meshDashboardLoading, loadMeshDashboard,
+    traceWaterfall, traceWaterfallError, traceWaterfallLoading, loadTraceWaterfall,
   };
 }
