@@ -6,14 +6,17 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  buildTauriConfigOverlay,
   checkVersions,
   collectDesktopBundles,
   formatArtifactName,
+  main,
   normalizeArch,
   normalizePlatform,
   packageHitchd,
   parseArtifactName,
   sha256File,
+  toWindowsWixVersion,
   validateArtifactName,
   verifyChecksums,
   writeChecksums,
@@ -366,6 +369,203 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
           }),
         /Ambiguous desktop installers/
       );
+    });
+  });
+
+  it("ignores nested AppImage helper tools under bundle/appimage/tools/ (P0-3)", () => {
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      const linuxBundle = path.join(root, "linux-bundle");
+      const linuxOut = path.join(root, "linux-out");
+      fs.mkdirSync(path.join(linuxBundle, "appimage", "tools"), { recursive: true });
+      fs.mkdirSync(path.join(linuxBundle, "appimage", "Hitch.AppDir"), { recursive: true });
+      fs.mkdirSync(path.join(linuxBundle, "deb"), { recursive: true });
+
+      fs.writeFileSync(
+        path.join(linuxBundle, "appimage", "Hitch_2.0.0-alpha.1_amd64.AppImage"),
+        "real-appimage-bytes",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(linuxBundle, "appimage", "tools", "linuxdeploy-07333c6-x86_64.AppImage"),
+        "helper-linuxdeploy",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(linuxBundle, "appimage", "tools", "linuxdeploy-plugin-appimage.AppImage"),
+        "helper-plugin",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(linuxBundle, "appimage", "Hitch.AppDir", "nested.AppImage"),
+        "nested-appdir-file",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(linuxBundle, "deb", "Hitch_2.0.0-alpha.1_amd64.deb"),
+        "real-deb-bytes",
+        "utf8"
+      );
+
+      const collected = collectDesktopBundles({
+        rootDir: root,
+        bundleDir: linuxBundle,
+        platform: "linux",
+        arch: "x64",
+        outDir: linuxOut,
+        expectedBundles: "appimage,deb",
+      });
+      assert.deepEqual(
+        collected.artifacts.map((a) => a.fileName),
+        [
+          "hitch-2.0.0-alpha.1-linux-x64.AppImage",
+          "hitch-2.0.0-alpha.1-linux-x64.deb",
+        ]
+      );
+      assert.equal(
+        fs.readFileSync(path.join(linuxOut, "hitch-2.0.0-alpha.1-linux-x64.AppImage"), "utf8"),
+        "real-appimage-bytes"
+      );
+    });
+  });
+
+  it("enforces --expected-bundles completeness and rejects missing or mismatched formats (P1-1)", () => {
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      const winBundle = path.join(root, "win-bundle");
+      const winOut = path.join(root, "win-out");
+      fs.mkdirSync(path.join(winBundle, "nsis"), { recursive: true });
+      fs.writeFileSync(
+        path.join(winBundle, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe"),
+        "nsis-only",
+        "utf8"
+      );
+
+      assert.throws(
+        () =>
+          collectDesktopBundles({
+            rootDir: root,
+            bundleDir: winBundle,
+            platform: "windows",
+            arch: "x64",
+            outDir: winOut,
+            expectedBundles: "nsis,msi",
+          }),
+        /Missing expected desktop bundle/
+      );
+
+      assert.throws(
+        () =>
+          collectDesktopBundles({
+            rootDir: root,
+            bundleDir: winBundle,
+            platform: "windows",
+            arch: "x64",
+            outDir: winOut,
+            expectedBundles: "dmg",
+          }),
+        /Unsupported expected bundle/
+      );
+
+      // Once the missing .msi is present, nsis,msi succeeds.
+      fs.mkdirSync(path.join(winBundle, "msi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(winBundle, "msi", "Hitch_2.0.0-alpha.1_x64_en-US.msi"),
+        "msi-bytes",
+        "utf8"
+      );
+      const ok = collectDesktopBundles({
+        rootDir: root,
+        bundleDir: winBundle,
+        platform: "windows",
+        arch: "x64",
+        outDir: winOut,
+        expectedBundles: "nsis,msi",
+      });
+      assert.deepEqual(
+        ok.artifacts.map((a) => a.fileName),
+        [
+          "hitch-2.0.0-alpha.1-windows-x64.exe",
+          "hitch-2.0.0-alpha.1-windows-x64.msi",
+        ]
+      );
+    });
+  });
+});
+
+describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2)", () => {
+  it("maps stable and prerelease SemVer strings to valid numeric WiX versions", () => {
+    assert.equal(toWindowsWixVersion("2.0.0"), "2.0.0");
+    assert.equal(toWindowsWixVersion("1.2.3"), "1.2.3");
+    assert.equal(toWindowsWixVersion("255.255.65535"), "255.255.65535");
+    assert.equal(toWindowsWixVersion("2.0.0-alpha.1"), "2.0.0.1");
+    assert.equal(toWindowsWixVersion("2.0.0-rc.2"), "2.0.0.2");
+    assert.equal(toWindowsWixVersion("2.0.0-beta.0"), "2.0.0.0");
+    assert.equal(toWindowsWixVersion("2.0.0-alpha.65535"), "2.0.0.65535");
+    assert.equal(toWindowsWixVersion("2.0.0-nightly"), "2.0.0.0");
+    assert.equal(toWindowsWixVersion("2.0.0-alpha.beta"), "2.0.0.0");
+  });
+
+  it("rejects invalid SemVer strings or out-of-range WiX version components", () => {
+    for (const bad of [
+      "",
+      "v2.0.0",
+      "2.0",
+      "not-a-version",
+      "256.0.0",
+      "2.256.0",
+      "2.0.65536",
+      "2.0.0-alpha.65536",
+      "2.0.0-rc.99999",
+    ]) {
+      assert.throws(() => toWindowsWixVersion(bad), Error, `expected rejection for: ${bad}`);
+    }
+  });
+
+  it("generates dynamic Tauri config overlay JSON with sidecar and Windows WiX version", () => {
+    const winOverlay = buildTauriConfigOverlay({
+      platform: "windows",
+      version: "2.0.0-alpha.1",
+      sidecar: true,
+    });
+    assert.deepEqual(winOverlay, {
+      bundle: {
+        externalBin: ["binaries/hitchd"],
+        windows: {
+          wix: {
+            version: "2.0.0.1",
+          },
+        },
+      },
+    });
+
+    const linuxOverlay = buildTauriConfigOverlay({
+      platform: "linux",
+      version: "2.0.0-alpha.1",
+      sidecar: true,
+    });
+    assert.deepEqual(linuxOverlay, {
+      bundle: {
+        externalBin: ["binaries/hitchd"],
+      },
+    });
+
+    withTempDir((dir) => {
+      const outPath = path.join(dir, "tauri-overlay.json");
+      const code = main([
+        "--kind",
+        "tauri-config",
+        "--platform",
+        "windows",
+        "--version",
+        "2.0.0-alpha.1",
+        "--sidecar",
+        "--output",
+        outPath,
+      ]);
+      assert.equal(code, 0);
+      const parsed = JSON.parse(fs.readFileSync(outPath, "utf8"));
+      assert.deepEqual(parsed, winOverlay);
     });
   });
 });

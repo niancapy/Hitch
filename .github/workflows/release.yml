@@ -27,10 +27,10 @@ jobs:
       dry_run: ${{ steps.meta.outputs.dry_run }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "26"
 
@@ -65,25 +65,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Pin all Linux builds (x64 and arm64 cross) to ubuntu-22.04 so hitchd
+          # and the Linux desktop bundle share the exact same glibc 2.35 baseline.
+          - os: ubuntu-22.04
             platform: linux
             arch: x64
             target: x86_64-unknown-linux-gnu
             bin_ext: ""
             cross: false
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             platform: linux
             arch: arm64
             target: aarch64-unknown-linux-gnu
             bin_ext: ""
             cross: true
-          - os: macos-14
+          - os: macos-15
             platform: macos
             arch: arm64
             target: aarch64-apple-darwin
             bin_ext: ""
             cross: false
-          - os: macos-14
+          - os: macos-15
             platform: macos
             arch: x64
             target: x86_64-apple-darwin
@@ -98,7 +100,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux ARM64 cross-compilation toolchain
         if: matrix.cross
@@ -107,10 +109,10 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "26"
           cache: pnpm
@@ -149,7 +151,7 @@ jobs:
           --out-dir dist-hitchd
 
       - name: Upload hitchd artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hitchd-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
@@ -159,7 +161,9 @@ jobs:
 
   build-desktop:
     name: Build Desktop (${{ matrix.platform }}-${{ matrix.arch }})
-    needs: preflight
+    needs:
+      - preflight
+      - build-hitchd
     strategy:
       fail-fast: false
       matrix:
@@ -169,16 +173,18 @@ jobs:
             arch: x64
             target: x86_64-pc-windows-msvc
             bundles: nsis,msi
-          - os: macos-14
+          - os: macos-15
             platform: macos
             arch: arm64
             target: aarch64-apple-darwin
             bundles: dmg
-          - os: macos-14
+          - os: macos-15
             platform: macos
             arch: x64
             target: x86_64-apple-darwin
             bundles: dmg
+          # Matches build-hitchd's ubuntu-22.04 runner so the embedded hitchd sidecar
+          # shares the exact same glibc 2.35 baseline.
           - os: ubuntu-22.04
             platform: linux
             arch: x64
@@ -187,7 +193,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux Tauri v2 dependencies
         if: matrix.platform == 'linux'
@@ -202,10 +208,10 @@ jobs:
             libssl-dev
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "26"
           cache: pnpm
@@ -224,9 +230,64 @@ jobs:
       - name: Install JavaScript dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Download matching hitchd sidecar artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: hitchd-${{ matrix.platform }}-${{ matrix.arch }}
+          path: hitchd-sidecar-archive
+
+      - name: Stage hitchd sidecar binary (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "hitchd-sidecar-archive/hitchd-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.zip"
+          if (-not (Test-Path $archive)) { throw "Missing hitchd archive: $archive" }
+          $extractDir = Join-Path $env:RUNNER_TEMP 'hitchd-sidecar-extracted'
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $archive -DestinationPath $extractDir -Force
+          $src = Join-Path $extractDir 'hitchd.exe'
+          if (-not (Test-Path $src)) { throw "Missing hitchd.exe inside $archive" }
+          $destDir = 'packages/desktop/src-tauri/binaries'
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          $dest = Join-Path $destDir "hitchd-${{ matrix.target }}.exe"
+          Copy-Item -Path $src -Destination $dest -Force
+          if (-not (Test-Path $dest)) { throw "Failed to stage sidecar at $dest" }
+
+      - name: Stage hitchd sidecar binary (Unix)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="hitchd-sidecar-archive/hitchd-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz"
+          test -f "$archive"
+          extract_dir="${{ runner.temp }}/hitchd-sidecar-extracted"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir" packages/desktop/src-tauri/binaries
+          tar -xzf "$archive" -C "$extract_dir"
+          test -f "$extract_dir/hitchd"
+          dest="packages/desktop/src-tauri/binaries/hitchd-${{ matrix.target }}"
+          cp "$extract_dir/hitchd" "$dest"
+          chmod +x "$dest"
+          test -x "$dest"
+
+      - name: Generate Tauri release config overlay
+        run: >-
+          node scripts/package-release.mjs
+          --kind tauri-config
+          --platform "${{ matrix.platform }}"
+          --version "${{ needs.preflight.outputs.version }}"
+          --sidecar
+          --output "${{ runner.temp }}/tauri-release-overlay.json"
+
       - name: Build Tauri v2 desktop installers
         working-directory: packages/desktop
-        run: pnpm dlx @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
+        run: >-
+          pnpm dlx @tauri-apps/cli@2 build
+          --target ${{ matrix.target }}
+          --bundles ${{ matrix.bundles }}
+          --config "${{ runner.temp }}/tauri-release-overlay.json"
+          -- --locked
 
       - name: Collect and canonically rename desktop installers
         run: >-
@@ -236,10 +297,11 @@ jobs:
           --platform "${{ matrix.platform }}"
           --arch "${{ matrix.arch }}"
           --version "${{ needs.preflight.outputs.version }}"
+          --expected-bundles "${{ matrix.bundles }}"
           --out-dir dist-desktop
 
       - name: Upload desktop installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
@@ -258,15 +320,15 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "26"
 
       - name: Download all built release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist-release
           merge-multiple: true
@@ -290,7 +352,7 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unified release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-bundle-${{ needs.preflight.outputs.version }}
           path: dist-release/*

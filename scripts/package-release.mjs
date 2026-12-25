@@ -29,6 +29,18 @@ const ALLOWED_EXTENSIONS = {
   },
 };
 
+const DESKTOP_BUNDLE_SUBDIRS = {
+  windows: [
+    { bundle: "nsis", subdir: "nsis", ext: "exe" },
+    { bundle: "msi", subdir: "msi", ext: "msi" },
+  ],
+  macos: [{ bundle: "dmg", subdir: "dmg", ext: "dmg" }],
+  linux: [
+    { bundle: "appimage", subdir: "appimage", ext: "AppImage" },
+    { bundle: "deb", subdir: "deb", ext: "deb" },
+  ],
+};
+
 const EXT_CANONICAL = new Map([
   ["exe", "exe"],
   ["msi", "msi"],
@@ -516,18 +528,112 @@ export function packageHitchd({
   return { archivePath, fileName, sha256, manifestPath };
 }
 
-function walkBundleFiles(dir, out = []) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      // Skip macOS .app bundles so we never inspect binaries inside an app bundle.
-      if (entry.name.endsWith(".app")) continue;
-      walkBundleFiles(fullPath, out);
-    } else if (entry.isFile()) {
-      out.push(fullPath);
+export function toWindowsWixVersion(semverVersion) {
+  if (typeof semverVersion !== "string" || !SEMVER_RE.test(semverVersion)) {
+    throw new Error(`Invalid semantic version for WiX: ${String(semverVersion)}`);
+  }
+  const match = semverVersion.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  if (!match) {
+    throw new Error(`Invalid semantic version for WiX: ${semverVersion}`);
+  }
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  const prerelease = match[4] ?? null;
+
+  if (!Number.isSafeInteger(major) || major < 0 || major > 255) {
+    throw new Error(`WiX major version out of range (0..255): ${semverVersion}`);
+  }
+  if (!Number.isSafeInteger(minor) || minor < 0 || minor > 255) {
+    throw new Error(`WiX minor version out of range (0..255): ${semverVersion}`);
+  }
+  if (!Number.isSafeInteger(patch) || patch < 0 || patch > 65535) {
+    throw new Error(`WiX patch version out of range (0..65535): ${semverVersion}`);
+  }
+
+  if (!prerelease) {
+    return `${major}.${minor}.${patch}`;
+  }
+
+  const numericSegment = prerelease.split(".").find((part) => /^\d+$/.test(part));
+  let build = 0;
+  if (numericSegment !== undefined) {
+    build = Number(numericSegment);
+    if (!Number.isSafeInteger(build) || build < 0 || build > 65535) {
+      throw new Error(`WiX prerelease numeric segment out of range (0..65535): ${semverVersion}`);
     }
   }
-  return out;
+  return `${major}.${minor}.${patch}.${build}`;
+}
+
+export function buildTauriConfigOverlay({
+  rootDir = DEFAULT_ROOT,
+  platform = process.platform,
+  version = null,
+  sidecar = false,
+  sidecarPath = "binaries/hitchd",
+} = {}) {
+  const resolvedRoot = path.resolve(rootDir);
+  const normPlatform = normalizePlatform(platform);
+  const resolvedVersion = version ?? checkVersions({ rootDir: resolvedRoot }).version;
+  if (typeof resolvedVersion !== "string" || !SEMVER_RE.test(resolvedVersion)) {
+    throw new Error(`Invalid semantic version: ${String(resolvedVersion)}`);
+  }
+
+  const bundle = {};
+  if (sidecar) {
+    if (typeof sidecarPath !== "string" || !sidecarPath.trim()) {
+      throw new Error(`Invalid sidecar path: ${String(sidecarPath)}`);
+    }
+    bundle.externalBin = [sidecarPath.trim()];
+  }
+  if (normPlatform === "windows") {
+    bundle.windows = {
+      wix: {
+        version: toWindowsWixVersion(resolvedVersion),
+      },
+    };
+  }
+  return { bundle };
+}
+
+function parseExpectedBundles(expectedBundles, normPlatform) {
+  if (expectedBundles === null || expectedBundles === undefined) {
+    return null;
+  }
+  const rawItems = Array.isArray(expectedBundles)
+    ? expectedBundles
+    : typeof expectedBundles === "string"
+      ? expectedBundles.split(",")
+      : null;
+  if (!rawItems || rawItems.length === 0) {
+    throw new Error(`--expected-bundles must be a non-empty comma-separated list`);
+  }
+
+  const platformSpecs = DESKTOP_BUNDLE_SUBDIRS[normPlatform];
+  const byBundle = new Map(platformSpecs.map((spec) => [spec.bundle, spec]));
+  const selected = [];
+  const seen = new Set();
+
+  for (const raw of rawItems) {
+    const key = String(raw).trim().toLowerCase();
+    if (!key) {
+      throw new Error(`Empty entry in --expected-bundles: ${String(expectedBundles)}`);
+    }
+    const spec = byBundle.get(key);
+    if (!spec) {
+      throw new Error(
+        `Unsupported expected bundle "${key}" for platform "${normPlatform}" (allowed: ${platformSpecs
+          .map((s) => s.bundle)
+          .join(", ")})`
+      );
+    }
+    if (!seen.has(spec.bundle)) {
+      seen.add(spec.bundle);
+      selected.push(spec);
+    }
+  }
+  return selected;
 }
 
 function matchDesktopInstallerExt(filePath, normPlatform) {
@@ -553,6 +659,7 @@ export function collectDesktopBundles({
   arch = process.arch,
   outDir,
   version = null,
+  expectedBundles = null,
 }) {
   if (!bundleDir) throw new Error("--bundle-dir is required for --kind desktop");
   if (!outDir) throw new Error("--out-dir is required for --kind desktop");
@@ -568,20 +675,27 @@ export function collectDesktopBundles({
   const resolvedVersion = version ?? checkVersions({ rootDir: resolvedRoot }).version;
   const normPlatform = normalizePlatform(platform);
   const normArch = normalizeArch(arch);
+  const expectedSpecs = parseExpectedBundles(expectedBundles, normPlatform);
+  const targetSpecs = expectedSpecs ?? DESKTOP_BUNDLE_SUBDIRS[normPlatform];
 
+  // Scan ONLY direct child files of standard Tauri bundle subdirectories
+  // (e.g. nsis/, msi/, dmg/, appimage/, deb/) so helper directories like
+  // bundle/appimage/tools/ or *.AppDir/ or *.app/ are never descended into.
   const candidates = new Map();
-  for (const filePath of walkBundleFiles(resolvedBundleDir)) {
-    const ext = matchDesktopInstallerExt(filePath, normPlatform);
-    if (!ext) continue;
-    const list = candidates.get(ext) ?? [];
-    list.push(filePath);
-    candidates.set(ext, list);
-  }
-
-  if (candidates.size === 0) {
-    throw new Error(
-      `No desktop installers found for ${normPlatform} in ${resolvedBundleDir} (expected: ${ALLOWED_EXTENSIONS.hitch[normPlatform].join(", ")})`
-    );
+  for (const spec of targetSpecs) {
+    const subDirPath = path.join(resolvedBundleDir, spec.subdir);
+    if (!fs.existsSync(subDirPath) || !fs.statSync(subDirPath).isDirectory()) {
+      continue;
+    }
+    for (const entry of fs.readdirSync(subDirPath, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const filePath = path.join(subDirPath, entry.name);
+      const ext = matchDesktopInstallerExt(filePath, normPlatform);
+      if (ext !== spec.ext) continue;
+      const list = candidates.get(ext) ?? [];
+      list.push(filePath);
+      candidates.set(ext, list);
+    }
   }
 
   for (const [ext, files] of candidates.entries()) {
@@ -592,6 +706,21 @@ export function collectDesktopBundles({
           .join("\n")}`
       );
     }
+  }
+
+  if (expectedSpecs) {
+    const missing = expectedSpecs
+      .filter((spec) => (candidates.get(spec.ext)?.length ?? 0) === 0)
+      .map((spec) => `${spec.bundle} (.${spec.ext} in ${spec.subdir}/)`);
+    if (missing.length > 0) {
+      throw new Error(
+        `Missing expected desktop bundle(s) for ${normPlatform} in ${resolvedBundleDir}: ${missing.join(", ")}`
+      );
+    }
+  } else if (candidates.size === 0) {
+    throw new Error(
+      `No desktop installers found for ${normPlatform} in ${resolvedBundleDir} (expected: ${ALLOWED_EXTENSIONS.hitch[normPlatform].join(", ")})`
+    );
   }
 
   fs.mkdirSync(resolvedOutDir, { recursive: true });
@@ -628,6 +757,7 @@ function parseArgs(argv) {
     root: DEFAULT_ROOT,
     binary: null,
     bundleDir: null,
+    expectedBundles: null,
     platform: process.platform,
     arch: process.arch,
     outDir: null,
@@ -636,6 +766,7 @@ function parseArgs(argv) {
     version: null,
     license: null,
     guard: null,
+    sidecar: false,
     help: false,
   };
 
@@ -668,6 +799,9 @@ function parseArgs(argv) {
       case "--bundle-dir":
         opts.bundleDir = next();
         break;
+      case "--expected-bundles":
+        opts.expectedBundles = next();
+        break;
       case "--platform":
         opts.platform = next();
         break;
@@ -692,6 +826,9 @@ function parseArgs(argv) {
       case "--guard":
         opts.guard = next();
         break;
+      case "--sidecar":
+        opts.sidecar = true;
+        break;
       default:
         throw new Error(`Unknown argument: ${arg}`);
     }
@@ -702,7 +839,8 @@ function parseArgs(argv) {
 const USAGE = `Usage:
   node scripts/package-release.mjs --check-version [--tag v<ver>] [--root <dir>]
   node scripts/package-release.mjs --kind hitchd --binary <path> --out-dir <dir> [--platform <os>] [--arch <arch>] [--version <ver>]
-  node scripts/package-release.mjs --kind desktop --bundle-dir <dir> --out-dir <dir> [--platform <os>] [--arch <arch>] [--version <ver>]
+  node scripts/package-release.mjs --kind desktop --bundle-dir <dir> --out-dir <dir> [--platform <os>] [--arch <arch>] [--version <ver>] [--expected-bundles <csv>]
+  node scripts/package-release.mjs --kind tauri-config [--platform <os>] [--version <ver>] [--sidecar] [--output <file>]
   node scripts/package-release.mjs --kind checksums --dir <dir> [--output <file>] [--version <ver>]`;
 
 export function main(argv = process.argv.slice(2)) {
@@ -744,9 +882,29 @@ export function main(argv = process.argv.slice(2)) {
       arch: opts.arch,
       outDir: opts.outDir,
       version: opts.version,
+      expectedBundles: opts.expectedBundles,
     });
     for (const art of res.artifacts) {
       console.log(`Collected ${art.fileName} (${art.sha256})`);
+    }
+    return 0;
+  }
+
+  if (opts.kind === "tauri-config") {
+    const overlay = buildTauriConfigOverlay({
+      rootDir: opts.root,
+      platform: opts.platform,
+      version: opts.version,
+      sidecar: opts.sidecar,
+    });
+    const json = `${JSON.stringify(overlay, null, 2)}\n`;
+    if (opts.output) {
+      const outPath = path.resolve(opts.output);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, json, "utf8");
+      console.log(`Wrote ${outPath}`);
+    } else {
+      process.stdout.write(json);
     }
     return 0;
   }
@@ -764,7 +922,9 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   if (opts.kind) {
-    throw new Error(`Unsupported --kind: ${opts.kind} (expected hitchd, desktop, or checksums)`);
+    throw new Error(
+      `Unsupported --kind: ${opts.kind} (expected hitchd, desktop, tauri-config, or checksums)`
+    );
   }
 
   return 0;

@@ -5,6 +5,7 @@ dist/
 *.tsbuildinfo
 /packages/desktop/src-tauri/target/
 /packages/desktop/src-tauri/gen/
+/packages/desktop/src-tauri/binaries/
 .worktrees/
 .hitch/
 .env
