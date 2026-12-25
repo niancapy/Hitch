@@ -1,5 +1,7 @@
 @import "./components/annotate-diff.css";
 @import "./components/operate.css";
+@import "./components/workbenches.css";
+@import "./components/observability.css";
 
 :root {
   color-scheme: light;
@@ -228,12 +230,15 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono)
   .rail {
     flex-direction: row;
     width: 100%;
-    padding: 5px 10px calc(5px + env(safe-area-inset-bottom));
-    justify-content: space-around;
+    padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
+    gap: 2px;
+    justify-content: space-between;
     border-top: 1px solid var(--line);
+    border-right: 0;
   }
   .rail > img { display: none; }
-  .rail .btn, .btn { min-height: 38px; }
+  .rail .btn, .btn { min-height: 36px; }
+  .rail .btn { flex: 1 1 0; min-width: 0; width: auto; max-width: 42px; padding: 4px 2px; }
   .rail .btn:last-child { margin: 0; }
   .composer { width: calc(100% - 16px); margin: 6px auto; }
   .composer > .row { flex-wrap: nowrap; align-items: end; }

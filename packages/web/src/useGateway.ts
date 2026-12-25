@@ -1,11 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
-import { isRollback, projectVisibleEvents, type Device, type SshBootstrapByTarget } from "@hitch/ui-core";
+import { isRollback, projectVisibleEvents, type Device, type InboxAlertItem, type SshBootstrapByTarget } from "@hitch/ui-core";
 import {
   HitchRpcClient, type BuiltinPiProvidersSnapshot, type HostsListResult, type ClientOptions, type ConnectionState,
   type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ArenaSession, type ArenaAdoptResult, type ArenaDiscardResult, type ArenaCreateParams, type ArenaAdoptParams,
+  type ProjectSummary, type ProjectMount, type BoardIssue, type BoardComment, type RunArtifact,
+  type BotRecord, type ProjectTakeover, type InboxItem, type BoardUpdateEvent,
+  type ProjectUpsertParams, type MountUpsertParams, type BoardIssueCreateParams, type BoardIssueUpdateParams,
+  type BoardIssueMoveParams, type BoardIssueMoveResult, type BoardCommentAddParams, type VerifyGateReceipt,
+  type BotUpsertParams, type BotMindDocuments, type BotMindUpdateParams, type TakeoverBindParams,
+  type NodeSelfUpgradeParams, type NodeSelfUpgradeResult, type TraceWaterfall, type TraceWaterfallParams,
+  type MeshResourceDashboard,
 } from "@hitch/protocol";
 
 function socketUrl() {
@@ -29,6 +36,16 @@ function notifyDesktop({ request_id, thread_id, tool_name }: PermissionRequest) 
   }
 }
 
+function alertKey(item: InboxAlertItem) {
+  return `${item.kind}:${item.issue_id}`;
+}
+
+function mergeComments(existing: BoardComment[], incoming: BoardComment[]) {
+  const byId = new Map(existing.map(c => [c.comment_id, c]));
+  for (const comment of incoming) byId.set(comment.comment_id, comment);
+  return Array.from(byId.values()).sort((a, b) => a.created_at_ms - b.created_at_ms);
+}
+
 export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBackgroundPermission = notifyDesktop) {
   const [state, setState] = useState<ConnectionState>("disconnected");
   const [error, setError] = useState("");
@@ -39,6 +56,25 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const quotaVersion = useRef(new Map<string, number>());
   const [arenas, setArenas] = useState<ArenaSession[]>([]);
   const [arenaResults, setArenaResults] = useState<Record<string, ArenaAdoptResult | ArenaDiscardResult>>({});
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [mounts, setMounts] = useState<ProjectMount[]>([]);
+  const [issues, setIssues] = useState<BoardIssue[]>([]);
+  const [commentsByIssue, setCommentsByIssue] = useState<Record<string, BoardComment[]>>({});
+  const [artifactsByIssue, setArtifactsByIssue] = useState<Record<string, RunArtifact[]>>({});
+  const [bots, setBots] = useState<BotRecord[]>([]);
+  const [takeovers, setTakeovers] = useState<ProjectTakeover[]>([]);
+  const [inboxAlerts, setInboxAlerts] = useState<InboxAlertItem[]>([]);
+  const [upgradeResults, setUpgradeResults] = useState<Record<string, NodeSelfUpgradeResult>>({});
+  const [upgradeErrors, setUpgradeErrors] = useState<Record<string, string>>({});
+  const [upgradingNodeId, setUpgradingNodeId] = useState("");
+  const [meshDashboard, setMeshDashboard] = useState<MeshResourceDashboard>();
+  const [meshDashboardError, setMeshDashboardError] = useState("");
+  const [meshDashboardLoading, setMeshDashboardLoading] = useState(false);
+  const dashboardVersion = useRef(0);
+  const [traceWaterfall, setTraceWaterfall] = useState<TraceWaterfall>();
+  const [traceWaterfallError, setTraceWaterfallError] = useState("");
+  const [traceWaterfallLoading, setTraceWaterfallLoading] = useState(false);
+  const traceVersion = useRef(0);
   const [prefs, setPrefs] = useState<UiSurfacePreferences>();
   const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
@@ -58,6 +94,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   useEffect(() => { notify.current = onBackgroundPermission; }, [onBackgroundPermission]);
   const target = useRef("");
   const hostVersion = useRef(0);
+  const boardVersion = useRef(0);
+  const botVersion = useRef(0);
+  const takeoverVersion = useRef(0);
 
   function notifyNew(request: PermissionRequest) {
     if (pendingIds.current.has(request.request_id)) return;
@@ -87,6 +126,66 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     });
   }
 
+  function reconcileIssueAlerts(issue: BoardIssue) {
+    setInboxAlerts(current => current.filter(item => {
+      if (item.issue_id !== issue.issue_id) return true;
+      if (issue.deleted) return false;
+      if (item.kind === "loop_halted" && issue.column_state !== "blocked") return false;
+      if (item.kind === "review_ready" && issue.column_state !== "in_review") return false;
+      return true;
+    }));
+  }
+
+  function upsertIssueState(issue: BoardIssue) {
+    boardVersion.current++;
+    setIssues(rows => {
+      if (issue.deleted) return rows.filter(i => i.issue_id !== issue.issue_id);
+      const exists = rows.some(i => i.issue_id === issue.issue_id);
+      return exists ? rows.map(i => i.issue_id === issue.issue_id ? issue : i) : [...rows, issue];
+    });
+    reconcileIssueAlerts(issue);
+  }
+
+  function applyBoardUpdate(event: BoardUpdateEvent) {
+    upsertIssueState(event.issue);
+    if (event.latest_comment) {
+      const comment = event.latest_comment;
+      setCommentsByIssue(current => ({
+        ...current,
+        [comment.issue_id]: mergeComments(current[comment.issue_id] ?? [], [comment]),
+      }));
+    }
+  }
+
+  function upsertBotState(bot: BotRecord) {
+    botVersion.current++;
+    setBots(rows => {
+      if (bot.deleted) return rows.filter(b => b.bot_id !== bot.bot_id);
+      const exists = rows.some(b => b.bot_id === bot.bot_id);
+      return exists ? rows.map(b => b.bot_id === bot.bot_id ? bot : b) : [...rows, bot];
+    });
+  }
+
+  function upsertTakeoverState(takeover: ProjectTakeover) {
+    takeoverVersion.current++;
+    setTakeovers(rows => {
+      const exists = rows.some(t => t.takeover_id === takeover.takeover_id);
+      return exists ? rows.map(t => t.takeover_id === takeover.takeover_id ? takeover : t) : [...rows, takeover];
+    });
+  }
+
+  function applyInboxItem(item: InboxItem) {
+    if (item.kind === "permission") {
+      const { kind: _kind, ...request } = item;
+      inboxVersion.current++;
+      setRequests(rows => [...rows.filter(r => r.request_id !== request.request_id), request]);
+      notifyNew(request);
+      return;
+    }
+    const key = alertKey(item);
+    setInboxAlerts(rows => [item, ...rows.filter(existing => alertKey(existing) !== key)]);
+  }
+
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
     socketFactory,
     onStateChange: setState,
@@ -95,6 +194,10 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       try { updateQuota(quota); } catch (error) { report(error as Error); }
     },
     onArenaUpdated: updateArena,
+    onBoardUpdated: applyBoardUpdate,
+    onBotUpdated: upsertBotState,
+    onTakeoverUpdated: upsertTakeoverState,
+    onInboxItem: applyInboxItem,
     onSshBootstrapProgress({ target_id, stage, detail }) {
       setBootstrap(current => current[target_id]?.inFlight
         ? { ...current, [target_id]: { inFlight: true, stage, detail } } : current);
@@ -144,6 +247,71 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return { node: { ...settings, builtin_pi_providers: config.providers }, config };
   }
 
+  async function selfUpgrade(params: NodeSelfUpgradeParams) {
+    const nodeKey = params.target_node_id ?? local?.node_id ?? settingsId;
+    setError("");
+    setUpgradingNodeId(nodeKey);
+    setUpgradeErrors(current => {
+      const next = { ...current };
+      delete next[nodeKey];
+      return next;
+    });
+    setBusy(true);
+    try {
+      const result = await client.nodeSelfUpgrade(params);
+      const resultNode = result.node_id || nodeKey;
+      setUpgradeResults(current => ({ ...current, [nodeKey]: result, [resultNode]: result }));
+      if (result.outcome === "promoted") {
+        void readNode(resultNode).then(({ node, config }) => {
+          if (settingsId === resultNode) updateSettings(node, config);
+          else setMetadata(current => new Map(current).set(node.node_id, { os: node.os_arch, version: node.daemon_version }));
+        }, err => report(err as Error));
+        void refreshHosts().catch(report);
+      }
+      return result;
+    } catch (err) {
+      const message = (err as Error).message || "热升级调用失败";
+      setUpgradeErrors(current => ({ ...current, [nodeKey]: message }));
+      report(err as Error);
+      return undefined;
+    } finally {
+      setUpgradingNodeId("");
+      setBusy(false);
+    }
+  }
+
+  async function loadMeshDashboard(utcDate?: string) {
+    const version = ++dashboardVersion.current;
+    setMeshDashboardError("");
+    setMeshDashboardLoading(true);
+    try {
+      const result = await client.observabilityMeshDashboard(utcDate ? { utc_date: utcDate } : {});
+      if (version === dashboardVersion.current) setMeshDashboard(result);
+    } catch (err) {
+      if (version === dashboardVersion.current) {
+        setMeshDashboardError((err as Error).message || "全网资源仪表盘读取失败");
+      }
+    } finally {
+      if (version === dashboardVersion.current) setMeshDashboardLoading(false);
+    }
+  }
+
+  async function loadTraceWaterfall(params: TraceWaterfallParams) {
+    const version = ++traceVersion.current;
+    setTraceWaterfallError("");
+    setTraceWaterfallLoading(true);
+    try {
+      const result = await client.observabilityTraceWaterfall(params);
+      if (version === traceVersion.current) setTraceWaterfall(result);
+    } catch (err) {
+      if (version === traceVersion.current) {
+        setTraceWaterfallError((err as Error).message || "Trace 瀑布流查询失败");
+      }
+    } finally {
+      if (version === traceVersion.current) setTraceWaterfallLoading(false);
+    }
+  }
+
   async function readQuota(id: string, clear?: AdapterKind) {
     const version = (quotaVersion.current.get(id) ?? 0) + 1;
     quotaVersion.current.set(id, version);
@@ -191,6 +359,210 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const result = await client.arenaDiscard({ arena_id });
       if (!result.discarded) throw new Error("竞技场未能放弃，请检查清理状态");
       setArenaResults(current => ({ ...current, [arena_id]: result }));
+    });
+  }
+
+  function upsertProject(params: ProjectUpsertParams) {
+    return run(async () => {
+      const saved = await client.projectUpsert(params);
+      setProjects(rows => {
+        const previous = rows.find(p => p.project_id === saved.project_id);
+        const summary: ProjectSummary = {
+          project_id: saved.project_id,
+          name: saved.name,
+          conventions_path: saved.conventions_path,
+          max_auto_cycles: saved.max_auto_cycles,
+          verify_commands: saved.verify_commands,
+          mount_count: previous?.mount_count ?? 0,
+          active_issue_count: previous?.active_issue_count ?? 0,
+          last_hlc_key: saved.last_hlc_key,
+        };
+        return previous ? rows.map(p => p.project_id === saved.project_id ? summary : p) : [...rows, summary];
+      });
+    });
+  }
+
+  function deleteProject(project_id: string) {
+    return run(async () => {
+      const result = await client.projectDelete({ project_id });
+      if (!result.deleted) throw new Error("工程删除失败，请刷新后重试");
+      setProjects(rows => rows.filter(p => p.project_id !== project_id));
+      setMounts(rows => rows.filter(m => m.project_id !== project_id));
+      setIssues(rows => rows.filter(i => i.project_id !== project_id));
+      setTakeovers(rows => rows.filter(t => t.project_id !== project_id));
+      setInboxAlerts(rows => rows.filter(a => a.project_id !== project_id));
+    });
+  }
+
+  function upsertMount(params: MountUpsertParams) {
+    return run(async () => {
+      const saved = await client.mountUpsert(params);
+      setMounts(rows => {
+        const exists = rows.some(m => m.mount_id === saved.mount_id);
+        const next = exists ? rows.map(m => m.mount_id === saved.mount_id ? saved : m) : [...rows, saved];
+        const count = next.filter(m => !m.deleted && m.project_id === saved.project_id).length;
+        setProjects(ps => ps.map(p => p.project_id === saved.project_id ? { ...p, mount_count: count } : p));
+        return next;
+      });
+    });
+  }
+
+  function deleteMount(mount_id: string) {
+    return run(async () => {
+      const result = await client.mountDelete({ mount_id });
+      if (!result.deleted) throw new Error("挂载点删除失败，请刷新后重试");
+      setMounts(rows => {
+        const targetMount = rows.find(m => m.mount_id === mount_id);
+        const next = rows.filter(m => m.mount_id !== mount_id);
+        if (targetMount) {
+          const count = next.filter(m => !m.deleted && m.project_id === targetMount.project_id).length;
+          setProjects(ps => ps.map(p => p.project_id === targetMount.project_id ? { ...p, mount_count: count } : p));
+        }
+        return next;
+      });
+    });
+  }
+
+  async function createIssue(params: BoardIssueCreateParams) {
+    let created: BoardIssue | undefined;
+    await run(async () => {
+      created = await client.boardIssueCreate(params);
+      upsertIssueState(created);
+    });
+    return created;
+  }
+
+  async function updateIssue(params: BoardIssueUpdateParams) {
+    let updated: BoardIssue | undefined;
+    await run(async () => {
+      updated = await client.boardIssueUpdate(params);
+      upsertIssueState(updated);
+    });
+    return updated;
+  }
+
+  async function moveIssue(params: BoardIssueMoveParams) {
+    let moved: BoardIssueMoveResult | undefined;
+    await run(async () => {
+      moved = await client.boardIssueMove(params);
+      upsertIssueState(moved.issue);
+    });
+    return moved;
+  }
+
+  function deleteIssue(issue_id: string) {
+    return run(async () => {
+      const result = await client.boardIssueDelete({ issue_id });
+      if (!result.deleted) throw new Error("卡片删除失败，请刷新后重试");
+      boardVersion.current++;
+      setIssues(rows => rows.filter(i => i.issue_id !== issue_id));
+      setInboxAlerts(rows => rows.filter(a => a.issue_id !== issue_id));
+    });
+  }
+
+  async function loadIssueComments(issue_id: string) {
+    if (client.state !== "connected") return;
+    try {
+      const list = await client.boardCommentList({ issue_id });
+      setCommentsByIssue(current => ({
+        ...current,
+        [issue_id]: mergeComments(current[issue_id] ?? [], list),
+      }));
+    } catch (err) {
+      report(err as Error);
+    }
+  }
+
+  function addIssueComment(params: BoardCommentAddParams) {
+    return run(async () => {
+      const created = await client.boardCommentAdd(params);
+      setCommentsByIssue(current => ({
+        ...current,
+        [params.issue_id]: mergeComments(current[params.issue_id] ?? [], [created]),
+      }));
+    });
+  }
+
+  async function runIssueVerify(issue_id: string) {
+    let receipt: VerifyGateReceipt | undefined;
+    await run(async () => {
+      receipt = await client.boardVerifyRun({ issue_id });
+      setIssues(rows => rows.map(i => i.issue_id === issue_id ? { ...i, verify_receipt: receipt! } : i));
+    });
+    return receipt;
+  }
+
+  async function loadIssueArtifacts(issue_id: string) {
+    if (client.state !== "connected") return;
+    try {
+      const list = await client.meshListArtifacts({ issue_id });
+      setArtifactsByIssue(current => ({ ...current, [issue_id]: list }));
+    } catch (err) {
+      report(err as Error);
+    }
+  }
+
+  async function upsertBot(params: BotUpsertParams) {
+    let saved: BotRecord | undefined;
+    await run(async () => {
+      saved = await client.botUpsert(params);
+      upsertBotState(saved);
+    });
+    return saved;
+  }
+
+  function deleteBot(bot_id: string) {
+    return run(async () => {
+      const result = await client.botDelete({ bot_id });
+      if (!result.deleted) throw new Error("Bot 删除失败，请刷新后重试");
+      botVersion.current++;
+      setBots(rows => rows.filter(b => b.bot_id !== bot_id));
+      setTakeovers(rows => rows.filter(t => t.bot_id !== bot_id));
+    });
+  }
+
+  function wakeBot(bot_id: string) {
+    return run(async () => {
+      const updated = await client.botWake({ bot_id });
+      upsertBotState(updated);
+    });
+  }
+
+  function sleepBot(bot_id: string) {
+    return run(async () => {
+      const updated = await client.botSleep({ bot_id });
+      upsertBotState(updated);
+    });
+  }
+
+  async function getBotMind(bot_id: string): Promise<BotMindDocuments | undefined> {
+    if (client.state !== "connected") return undefined;
+    return client.botMindGet({ bot_id });
+  }
+
+  async function putBotMind(params: BotMindUpdateParams) {
+    let updated: BotMindDocuments | undefined;
+    await run(async () => {
+      updated = await client.botMindPut(params);
+      setBots(rows => rows.map(b => b.bot_id === params.bot_id
+        ? { ...b, soul_sha256: updated!.soul_sha256, memory_sha256: updated!.memory_sha256 } : b));
+    });
+    return updated;
+  }
+
+  function bindTakeover(params: TakeoverBindParams) {
+    return run(async () => {
+      const saved = await client.takeoverBind(params);
+      upsertTakeoverState(saved);
+    });
+  }
+
+  function unbindTakeover(takeover_id: string) {
+    return run(async () => {
+      const result = await client.takeoverUnbind({ takeover_id });
+      if (!result.unbound) throw new Error("解除工程接管失败，请刷新后重试");
+      takeoverVersion.current++;
+      setTakeovers(rows => rows.map(t => t.takeover_id === takeover_id ? { ...t, active: false } : t));
     });
   }
 
@@ -273,12 +645,15 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   useEffect(() => {
     if (state !== "connected") return;
     const controller = new AbortController();
-    // Rebuild the list on reconnect, preserving any pushes that race the snapshot.
-    const before = new Set(arenas);
+    // Rebuild lists on reconnect without ever overwriting the live chat thread event ledger.
+    const beforeArenas = new Set(arenas);
+    const boardSnapVersion = boardVersion.current;
+    const botSnapVersion = botVersion.current;
+    const takeoverSnapVersion = takeoverVersion.current;
     void client.arenaList().then(list => {
       if (controller.signal.aborted) return;
       setArenas(current => {
-        const newer = current.filter(a => !before.has(a) &&
+        const newer = current.filter(a => !beforeArenas.has(a) &&
           !list.some(b => a.arena_id === b.arena_id && b.updated_at_ms > a.updated_at_ms));
         return [...newer, ...list.filter(a => !newer.some(b => a.arena_id === b.arena_id))];
       });
@@ -297,6 +672,55 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         client.threadList().then(setThreads),
         client.prefsUiSurfaceGet().then(setPrefs),
         refreshInbox(),
+        client.projectList().then(setProjects),
+        client.mountList().then(list => setMounts(list.filter(m => !m.deleted))),
+        client.boardIssueList().then(list => {
+          if (controller.signal.aborted) return;
+          const active = list.filter(i => !i.deleted);
+          if (boardVersion.current === boardSnapVersion) {
+            setIssues(active);
+          } else {
+            setIssues(current => {
+              const map = new Map(active.map(i => [i.issue_id, i]));
+              for (const live of current) {
+                const snap = map.get(live.issue_id);
+                if (!snap || live.last_hlc_key >= snap.last_hlc_key) map.set(live.issue_id, live);
+              }
+              return Array.from(map.values());
+            });
+          }
+        }),
+        client.botList().then(list => {
+          if (controller.signal.aborted) return;
+          const active = list.filter(b => !b.deleted);
+          if (botVersion.current === botSnapVersion) {
+            setBots(active);
+          } else {
+            setBots(current => {
+              const map = new Map(active.map(b => [b.bot_id, b]));
+              for (const live of current) {
+                const snap = map.get(live.bot_id);
+                if (!snap || live.last_hlc_key >= snap.last_hlc_key) map.set(live.bot_id, live);
+              }
+              return Array.from(map.values());
+            });
+          }
+        }),
+        client.takeoverList().then(list => {
+          if (controller.signal.aborted) return;
+          if (takeoverVersion.current === takeoverSnapVersion) {
+            setTakeovers(list);
+          } else {
+            setTakeovers(current => {
+              const map = new Map(list.map(t => [t.takeover_id, t]));
+              for (const live of current) {
+                const snap = map.get(live.takeover_id);
+                if (!snap || live.last_hlc_key >= snap.last_hlc_key) map.set(live.takeover_id, live);
+              }
+              return Array.from(map.values());
+            });
+          }
+        }),
       ]);
     });
     return () => controller.abort();
@@ -336,10 +760,18 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     client, state, error, setError, busy: busy || state !== "connected", run,
     profiles, saveProfile, deleteProfile, quotaByNode, readQuota,
     arenas, arenaResults, createArena, adopt, discard,
-    threads, setThreads, events, requests, refreshInbox,
+    projects, mounts, issues, commentsByIssue, artifactsByIssue,
+    upsertProject, deleteProject, upsertMount, deleteMount,
+    createIssue, updateIssue, moveIssue, deleteIssue,
+    loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
+    bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind, bindTakeover, unbindTakeover,
+    threads, setThreads, events, requests, inboxAlerts, refreshInbox,
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, nodes, online, local, hosts, refreshHosts,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, selectSettings, updateSettings,
+    selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
+    meshDashboard, meshDashboardError, meshDashboardLoading, loadMeshDashboard,
+    traceWaterfall, traceWaterfallError, traceWaterfallLoading, loadTraceWaterfall,
   };
 }

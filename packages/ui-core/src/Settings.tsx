@@ -1,8 +1,9 @@
-import { Plus, RefreshCw, ScanSearch } from "lucide-react";
+import { ArrowUpCircle, Plus, RefreshCw, ScanSearch } from "lucide-react";
 import { useState } from "react";
 import type {
   BuiltinPiProviderConfig, BuiltinPiProvidersPutParams, BuiltinPiProvidersSnapshot,
-  NodeAgentProbeStatus, NodeAgentSlotPatch, NodeSettingsPatchParams, NodeSettingsSnapshot, UiSurfacePreferences,
+  NodeAgentProbeStatus, NodeAgentSlotPatch, NodeSelfUpgradeParams, NodeSelfUpgradeResult,
+  NodeSettingsPatchParams, NodeSettingsSnapshot, UiSurfacePreferences,
 } from "@hitch/protocol";
 import { adapterKey } from "./Composer";
 import { Badge, Button, Card, Input, Switch, Textarea } from "./primitives";
@@ -156,6 +157,7 @@ export function NodeSwitcherBar({ nodes, local, selected, onChange, busy }: {
 
 type SettingsProps = {
   snapshot: NodeSettingsSnapshot;
+  localNodeId?: string;
   prefs: UiSurfacePreferences;
   onSavePrefs: (prefs: UiSurfacePreferences) => void;
   onClone?: ProviderProps["onClone"];
@@ -164,8 +166,123 @@ type SettingsProps = {
   onSave: ProviderProps["onSave"];
   onProbe: () => void;
   onRefresh: () => void;
+  onSelfUpgrade?: (params: NodeSelfUpgradeParams) => Promise<NodeSelfUpgradeResult | undefined> | void;
+  upgradeResult?: NodeSelfUpgradeResult;
+  upgradeError?: string;
+  upgrading?: boolean;
   busy: boolean;
 };
+
+const UPGRADE_OUTCOME_META = {
+  promoted: { label: "Promoted · 热升级已生效", badge: "badge-success", isAlert: false },
+  rolled_back: { label: "RolledBack · 看门狗已自动回滚", badge: "badge-danger", isAlert: true },
+  rejected: { label: "Rejected · 升级已拒绝", badge: "badge-danger", isAlert: true },
+} as const;
+
+function SelfUpgradeSection({
+  snapshot, isRemote, busy, upgrading = false, upgradeResult, upgradeError, onSelfUpgrade,
+}: {
+  snapshot: NodeSettingsSnapshot;
+  isRemote: boolean;
+  busy: boolean;
+  upgrading?: boolean;
+  upgradeResult?: NodeSelfUpgradeResult;
+  upgradeError?: string;
+  onSelfUpgrade: (params: NodeSelfUpgradeParams) => Promise<NodeSelfUpgradeResult | undefined> | void;
+}) {
+  const [source, setSource] = useState("");
+  const [sha256, setSha256] = useState("");
+  const [expectedVersion, setExpectedVersion] = useState("");
+  const [observationWindowMs, setObservationWindowMs] = useState("");
+  const [validationError, setValidationError] = useState("");
+  const disabled = busy || upgrading;
+  const outcomeMeta = upgradeResult ? UPGRADE_OUTCOME_META[upgradeResult.outcome] : undefined;
+
+  return <Card>
+    <div className="row flex-wrap">
+      <ArrowUpCircle />
+      <h2 className="grow">{isRemote ? "一键热升级远端 Daemon" : "一键热升级 Daemon"}</h2>
+      <Badge>{snapshot.display_name}</Badge>
+      <Badge>当前 hitchd {snapshot.daemon_version}</Badge>
+    </div>
+    <p className="meta">
+      支持本地文件路径、缓存标识或 HTTPS Release URL；切槽后看门狗自动观察新进程健康度，异常时自动回滚至上一版本。
+    </p>
+    <form className="stack" onSubmit={event => {
+      event.preventDefault();
+      setValidationError("");
+      const trimmedSource = source.trim();
+      if (!trimmedSource || disabled) return;
+      const trimmedSha = sha256.trim();
+      const trimmedVersion = expectedVersion.trim();
+      const trimmedWindow = observationWindowMs.trim();
+      let parsedWindow: number | undefined;
+      if (trimmedWindow) {
+        const value = Number(trimmedWindow);
+        if (!Number.isSafeInteger(value) || value <= 0) {
+          setValidationError("观察窗口必须为大于 0 的整数（毫秒）");
+          return;
+        }
+        parsedWindow = value;
+      }
+      const params: NodeSelfUpgradeParams = {
+        target_node_id: snapshot.node_id,
+        source: trimmedSource,
+        ...(trimmedSha ? { expected_sha256: trimmedSha } : {}),
+        ...(trimmedVersion ? { expected_version: trimmedVersion } : {}),
+        ...(parsedWindow !== undefined ? { observation_window_ms: parsedWindow } : {}),
+      };
+      void onSelfUpgrade(params);
+    }}>
+      <fieldset className="fields" disabled={disabled}>
+        <label className="col-span-full">升级源（本地路径 / 缓存标识 / HTTPS Release URL）
+          <Input required pattern=".*\S.*" aria-label="升级源" value={source}
+            onChange={e => setSource(e.target.value)}
+            placeholder="例如 https://releases.example.com/hitchd-0.6.0 或 /tmp/hitchd-next 或 cache:hitchd-0.6.0" />
+        </label>
+        <label>校验 SHA-256（可选）
+          <Input aria-label="校验 SHA-256" value={sha256}
+            onChange={e => setSha256(e.target.value)} placeholder="64 位十六进制 SHA-256" />
+        </label>
+        <label>期望版本（可选）
+          <Input aria-label="期望版本" value={expectedVersion}
+            onChange={e => setExpectedVersion(e.target.value)} placeholder="例如 0.6.0" />
+        </label>
+        <label>看门狗观察窗口 ms（可选）
+          <Input aria-label="观察窗口 ms" type="number" min="1" step="1" value={observationWindowMs}
+            onChange={e => setObservationWindowMs(e.target.value)} placeholder="默认 30000" />
+        </label>
+      </fieldset>
+      {validationError && <div role="alert">{validationError}</div>}
+      <div className="row justify-end">
+        <Button type="submit" className="primary" disabled={disabled || !source.trim()}>
+          <ArrowUpCircle />{upgrading ? "正在热升级并观察看门狗…" : (isRemote ? "一键热升级远端 Daemon" : "一键热升级 Daemon")}
+        </Button>
+      </div>
+    </form>
+
+    {upgradeError && <div role="alert" aria-label="热升级错误">热升级失败：{upgradeError}</div>}
+
+    {upgradeResult && outcomeMeta && (
+      <div
+        className="self-upgrade-receipt"
+        data-outcome={upgradeResult.outcome}
+        role={outcomeMeta.isAlert ? "alert" : "status"}
+        aria-label="Daemon 热升级结果"
+      >
+        <div className="row flex-wrap">
+          <span className={"badge " + outcomeMeta.badge}>{outcomeMeta.label}</span>
+          <Badge>{upgradeResult.previous_version} -&gt; {upgradeResult.active_version}</Badge>
+          <Badge>看门狗观察 {upgradeResult.observed_ms} ms</Badge>
+          <Badge>{upgradeResult.node_id}</Badge>
+        </div>
+        {upgradeResult.rollback_reason && (
+          <p className="meta">回滚 / 拒绝原因：{upgradeResult.rollback_reason}</p>
+        )}
+      </div>
+    )}
+  </Card>;
+}
 
 function WorkbenchSettings({ prefs, onSavePrefs, busy }: Pick<SettingsProps, "prefs" | "onSavePrefs" | "busy">) {
   const [draft, setDraft] = useState(prefs);
@@ -198,14 +315,15 @@ function WorkbenchSettings({ prefs, onSavePrefs, busy }: Pick<SettingsProps, "pr
   </Card>;
 }
 
-export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefresh, busy,
-  prefs, onSavePrefs, onClone }: SettingsProps) {
+export function Settings({ snapshot, localNodeId, providers, onPatch, onSave, onProbe, onRefresh, busy,
+  prefs, onSavePrefs, onClone, onSelfUpgrade, upgradeResult, upgradeError, upgrading }: SettingsProps) {
   function patch(slot: NodeAgentSlotPatch) {
     onPatch({
       target_node_id: snapshot.node_id, expected_revision: snapshot.config_revision,
       patch: { agent_configs: [slot] },
     });
   }
+  const isRemote = !!localNodeId && snapshot.node_id !== localNodeId;
   return <>
     <div className="row flex-wrap">
       <div className="grow"><h1>{snapshot.display_name}</h1>
@@ -214,6 +332,15 @@ export function Settings({ snapshot, providers, onPatch, onSave, onProbe, onRefr
       <Button disabled={busy} onClick={onRefresh}><RefreshCw /> 刷新</Button>
       <Button disabled={busy} onClick={onProbe}><ScanSearch /> 重新探测</Button>
     </div>
+    {onSelfUpgrade && <SelfUpgradeSection
+      snapshot={snapshot}
+      isRemote={isRemote}
+      busy={busy}
+      upgrading={upgrading}
+      upgradeResult={upgradeResult}
+      upgradeError={upgradeError}
+      onSelfUpgrade={onSelfUpgrade}
+    />}
     <form className="fields" key={JSON.stringify([snapshot.worktree_root, snapshot.daily_api_cap_usd])}
       onSubmit={event => {
         event.preventDefault();

@@ -1,0 +1,458 @@
+/* M6 Observability: Mesh Resource Dashboard, Distributed Trace Waterfall & Daemon Self-Upgrade */
+
+.page.observability {
+  padding: 16px;
+  gap: 12px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.observability-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.observability-tabs > [role="tablist"] {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  height: auto;
+  min-height: 42px;
+  padding: 0 12px;
+  flex-wrap: wrap;
+}
+
+.observability-tabs > [role="tabpanel"] {
+  padding: 0;
+  min-width: 0;
+}
+
+.obs-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 10px;
+}
+
+.obs-date-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.obs-date-label input {
+  width: auto;
+  margin-top: 0;
+}
+
+.obs-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-kpi-value {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.obs-kpi-value.accent { color: var(--accent); }
+.obs-kpi-value.danger { color: var(--danger); }
+.obs-kpi-value.success { color: var(--success); }
+
+.obs-alert-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.obs-alert-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 5%, var(--sidebar));
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-alert-item[data-kind="cooldown"] {
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--sidebar));
+}
+
+.obs-node-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.obs-node-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-node-card[data-budget-reached="true"] {
+  border-color: var(--danger);
+}
+
+.obs-progress {
+  width: 100%;
+  height: 8px;
+  appearance: none;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--line);
+}
+.obs-progress::-webkit-progress-bar { background: var(--line); }
+.obs-progress::-webkit-progress-value { background: var(--accent); }
+.obs-progress::-moz-progress-bar { background: var(--accent); }
+.obs-progress.over-budget::-webkit-progress-value { background: var(--danger); }
+.obs-progress.over-budget::-moz-progress-bar { background: var(--danger); }
+
+.obs-workload-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.obs-workload-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--sidebar);
+  min-width: 0;
+}
+
+.obs-workload-cell strong {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-cost-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.obs-cost-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--sidebar);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Distributed Trace Waterfall */
+
+.trace-query-card {
+  gap: 10px;
+}
+
+.trace-query-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.trace-query-form {
+  display: flex;
+  gap: 8px;
+  align-items: end;
+  min-width: 0;
+}
+
+.trace-query-form label {
+  flex: 1;
+  min-width: 0;
+}
+
+.trace-summary {
+  gap: 10px;
+}
+
+.trace-nodes-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.trace-nodes-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.trace-node-pill {
+  border: 1px solid var(--line);
+  background: var(--sidebar);
+  padding: 3px 9px;
+  min-height: 26px;
+  font-size: 12px;
+  font-family: var(--mono);
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.trace-node-pill[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--selected);
+  color: var(--accent);
+}
+
+.trace-waterfall {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.trace-ruler {
+  display: grid;
+  grid-template-columns: minmax(260px, 40%) minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 8px 12px;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+  font: 11px/1.4 var(--mono);
+  color: var(--muted);
+}
+
+.trace-ruler-ticks {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+
+.trace-row-group {
+  border-bottom: 1px solid var(--line);
+}
+.trace-row-group:last-child {
+  border-bottom: 0;
+}
+
+.trace-row {
+  display: grid;
+  grid-template-columns: minmax(260px, 40%) minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 7px 12px;
+  min-width: 0;
+  transition: background 120ms ease;
+}
+
+.trace-row:hover {
+  background: var(--hover);
+}
+
+.trace-row[data-expanded="true"] {
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+}
+
+.trace-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.trace-meta-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.trace-toggle {
+  justify-content: start;
+  min-height: 24px;
+  padding: 2px 5px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  flex: 1;
+}
+
+.trace-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.trace-track {
+  position: relative;
+  height: 26px;
+  border-radius: 6px;
+  background:
+    repeating-linear-gradient(
+      to right,
+      transparent 0,
+      transparent calc(25% - 1px),
+      var(--line) calc(25% - 1px),
+      var(--line) 25%
+    ),
+    var(--sidebar);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.trace-bar {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  min-width: 4px;
+  border-radius: 4px;
+  background: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 14%, transparent);
+}
+
+.trace-bar[data-kind="thread"] {
+  background: color-mix(in srgb, var(--accent) 72%, var(--sidebar));
+}
+.trace-bar[data-kind="turn"] {
+  background: color-mix(in srgb, var(--accent) 86%, var(--surface));
+}
+.trace-bar[data-kind="worker_run"] {
+  background: var(--accent);
+}
+.trace-bar[data-kind="verify_gate"] {
+  background: var(--success);
+}
+.trace-bar[data-kind="artifact"] {
+  background: color-mix(in srgb, var(--text) 48%, var(--accent));
+}
+.trace-bar[data-kind="handoff"] {
+  background: color-mix(in srgb, var(--accent) 60%, var(--text));
+}
+.trace-bar[data-failed="true"] {
+  background: var(--danger);
+}
+
+.trace-bar-label {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  font: 11px/1 var(--mono);
+  color: var(--muted);
+  background: color-mix(in srgb, var(--surface) 85%, transparent);
+  padding: 1px 4px;
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+.trace-detail {
+  padding: 10px 14px 12px;
+  background: var(--sidebar);
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trace-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  gap: 8px;
+  font: 12px/1.5 var(--mono);
+}
+
+.trace-detail-grid div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Daemon Self-Upgrade Card in Settings */
+
+.self-upgrade-receipt {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--sidebar);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.self-upgrade-receipt[data-outcome="promoted"] {
+  border-left: 3px solid var(--success);
+  background: color-mix(in srgb, var(--success) 7%, var(--sidebar));
+}
+
+.self-upgrade-receipt[data-outcome="rolled_back"],
+.self-upgrade-receipt[data-outcome="rejected"] {
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 7%, var(--sidebar));
+}
+
+@media (max-width: 720px) {
+  .trace-ruler {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .trace-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .obs-workload-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 650px) {
+  .page.observability {
+    padding: 10px;
+  }
+  .obs-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .trace-query-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
