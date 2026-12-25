@@ -648,3 +648,23 @@ it("correlates out-of-order replies, rejects mixed envelopes, timeouts and inter
   await expect(write).rejects.toThrow(/disconnect/);
   client.disconnect();
 });
+
+it("grants long default timeouts to board verify gate calls matching the Rust runner budget", async () => {
+  vi.useFakeTimers();
+  const socket = new Socket();
+  const client = new HitchRpcClient("ws://test/ws", { socketFactory: () => socket });
+  client.connect();
+  socket.onopen!();
+  const verify = client.boardVerifyRun({ issue_id: "iss-1" });
+  const move = client.boardIssueMove({ issue_id: "iss-1", target_column: "in_review" });
+  await vi.advanceTimersByTimeAsync(60_000);
+  const receipt = {
+    mount_id: "m", executed_on_node: "n", git_tree_oid: "a".repeat(40),
+    commands_run: ["cargo test"], exit_code: 0, duration_ms: 60_000, stderr_tail: null,
+  };
+  socket.receive({ id: 1, result: receipt });
+  socket.receive({ id: 2, result: { issue: { issue_id: "iss-1" }, gate_passed: true, receipt, loop_halted: false, unlocked_issue_ids: [] } });
+  await expect(verify).resolves.toEqual(receipt);
+  await expect(move).resolves.toMatchObject({ gate_passed: true });
+  client.disconnect();
+});

@@ -411,7 +411,9 @@ export function BotStudioPanel({
                       <select aria-label="目标工程" value={effectiveBindProjectId}
                         onChange={e => setBindProjectId(e.target.value)}>
                         {projects.map(p => {
-                          const existing = takeovers.find(t => t.active && t.project_id === p.project_id);
+                          const existing = takeovers.find(t =>
+                            t.active && t.project_id === p.project_id && t.role === bindRole.trim(),
+                          );
                           const suffix = existing && existing.bot_id !== selectedBot.bot_id
                             ? `（当前由 ${botName(existing.bot_id)} 接管 · 绑定将换帅）`
                             : existing ? "（当前已由本 Bot 接管）" : "";

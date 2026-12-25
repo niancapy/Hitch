@@ -77,8 +77,9 @@ function formatBytes(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function isLoopHalted(issue: BoardIssue) {
-  return issue.column_state === "blocked" && issue.auto_retry_count >= 3;
+function isLoopHalted(issue: BoardIssue, maxAutoCycles = 3) {
+  const limit = maxAutoCycles > 0 ? maxAutoCycles : 3;
+  return issue.column_state === "blocked" && issue.auto_retry_count >= limit;
 }
 
 type CommentDraft = { body: string; isSteer: boolean; artifactIds: string[] };
@@ -605,7 +606,7 @@ export function BoardWorkbench({
             <div className="kanban-col-body stack">
               {!colIssues.length && <p className="meta kanban-empty">空</p>}
               {colIssues.map(issue => {
-                const halted = isLoopHalted(issue);
+                const halted = isLoopHalted(issue, selectedProject.max_auto_cycles);
                 const parent = issue.parent_issue_id ? issueById.get(issue.parent_issue_id) : undefined;
                 const childCount = childrenCountByParent.get(issue.issue_id) ?? 0;
                 return <article key={issue.issue_id}
@@ -655,7 +656,7 @@ export function BoardWorkbench({
               <h2>{selectedIssue.title}</h2>
               <Badge>{selectedIssue.column_state}</Badge>
               <Badge>{selectedIssue.issue_id}</Badge>
-              {isLoopHalted(selectedIssue) && <span className="badge badge-danger">
+              {isLoopHalted(selectedIssue, selectedProject.max_auto_cycles) && <span className="badge badge-danger">
                 <AlertTriangle /> Loop Halted（已熔断 · 返工 {selectedIssue.auto_retry_count} 次）
               </span>}
             </div>
@@ -741,7 +742,7 @@ export function BoardWorkbench({
                 退回 Todo
               </Button>
             </>}
-            {selectedIssue.column_state === "blocked" && (isLoopHalted(selectedIssue) ? <>
+            {selectedIssue.column_state === "blocked" && (isLoopHalted(selectedIssue, selectedProject.max_auto_cycles) ? <>
               <Button className="primary" disabled={busy}
                 onClick={() => handleMove({
                   issue_id: selectedIssue.issue_id,
@@ -793,7 +794,7 @@ export function BoardWorkbench({
 
           {selectedMoveFeedback?.gate_passed === false && <div role="alert" className="stack">
             <strong>
-              确定性门禁未通过{selectedMoveFeedback.loop_halted ? " · 已触发 3 次返工熔断（Loop Halted）" : ""}
+              确定性门禁未通过{selectedMoveFeedback.loop_halted ? ` · 已触发 ${selectedProject.max_auto_cycles || 3} 次返工熔断（Loop Halted）` : ""}
             </strong>
             {selectedMoveFeedback.receipt?.stderr_tail && <pre>{selectedMoveFeedback.receipt.stderr_tail}</pre>}
           </div>}

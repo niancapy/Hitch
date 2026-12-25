@@ -1090,30 +1090,7 @@ impl GatewayState {
                 encode(bot)
             }
             RpcCall::TakeoverList(p) => encode(self.takeovers.list(p).map_err(board_error)?),
-            RpcCall::TakeoverBind(p) => {
-                let prev_active: Vec<TakeoverId> = self
-                    .hub
-                    .storage
-                    .list_project_takeovers(Some(&p.project_id), None)
-                    .map_err(internal)?
-                    .into_iter()
-                    .filter(|t| t.active && t.role == p.role.trim())
-                    .map(|t| t.takeover_id)
-                    .collect();
-                let takeover = self.takeovers.bind(p, now_ms()).map_err(board_error)?;
-                for old_id in prev_active {
-                    if old_id != takeover.takeover_id {
-                        let _ = self.record_and_broadcast_op("takeover", &old_id.0, "delete", json!({}));
-                    }
-                }
-                self.record_and_broadcast_op(
-                    "takeover",
-                    &takeover.takeover_id.0,
-                    "upsert",
-                    json!(takeover),
-                )?;
-                encode(takeover)
-            }
+            RpcCall::TakeoverBind(p) => encode(self.bind_takeover_and_replicate(p)?),
             RpcCall::TakeoverUnbind(p) => {
                 let tid = p.takeover_id.clone();
                 let unbound = self.takeovers.unbind(p, now_ms()).map_err(board_error)?;
@@ -1131,14 +1108,7 @@ impl GatewayState {
                     autonomy_mode: p.autonomy_mode,
                     allowed_profiles: p.allowed_profiles,
                 };
-                let takeover = self.takeovers.bind(bind, now_ms()).map_err(board_error)?;
-                self.record_and_broadcast_op(
-                    "takeover",
-                    &takeover.takeover_id.0,
-                    "upsert",
-                    json!(takeover),
-                )?;
-                encode(takeover)
+                encode(self.bind_takeover_and_replicate(bind)?)
             }
             RpcCall::BotRelease(p) => {
                 let tid = p.takeover_id.clone();
@@ -1153,6 +1123,31 @@ impl GatewayState {
             }
             _ => Err(error(-32601, "Method not found")),
         }
+    }
+
+    fn bind_takeover_and_replicate(&self, p: TakeoverBindParams) -> RpcResult<ProjectTakeover> {
+        let prev_active: Vec<TakeoverId> = self
+            .hub
+            .storage
+            .list_project_takeovers(Some(&p.project_id), None)
+            .map_err(internal)?
+            .into_iter()
+            .filter(|t| t.active && t.role == p.role.trim())
+            .map(|t| t.takeover_id)
+            .collect();
+        let takeover = self.takeovers.bind(p, now_ms()).map_err(board_error)?;
+        for old_id in prev_active {
+            if old_id != takeover.takeover_id {
+                let _ = self.record_and_broadcast_op("takeover", &old_id.0, "delete", json!({}));
+            }
+        }
+        self.record_and_broadcast_op(
+            "takeover",
+            &takeover.takeover_id.0,
+            "upsert",
+            json!(takeover),
+        )?;
+        Ok(takeover)
     }
 
     fn resolve_remote_mount_owner(

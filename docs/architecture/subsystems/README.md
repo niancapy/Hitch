@@ -13,6 +13,8 @@
 
 [M4 Worker 编排、配额、Arena 与交接](m4-orchestrator-arena.md) 记录设备目录、用量结算、候选工作树、跨节点执行与续推。
 
+[M5 跨机多挂载点、看板门禁、常驻 Bot 与接管工作台](m5-board-bots-takeover.md) 记录 Fencing 锁、Board DAG 门禁与熔断、常驻 Bot L0/L1/L2、能力令牌双重围栏、换帅、`board-mcp` 与四大薄工作台。
+
 | 子系统与入口 | 职责 | 约束 |
 | --- | --- | --- |
 | [hitchd-protocol](../../../crates/hitchd-protocol/src/lib.rs) | 领域模型、JSON-RPC 方法、TS 导出 | [导出验证](../../rules/test-standards.md) |

@@ -251,7 +251,14 @@ impl BoardEngine {
 
     pub async fn delete_issue(&self, issue_id: &IssueId) -> Result<BoardIssueDeleteResult> {
         let _guard = self.op_lock.lock().await;
+        let existing = self.storage.get_board_issue(issue_id)?;
         let deleted = self.storage.delete_board_issue(issue_id)?;
+        if deleted
+            && let Some(mut issue) = existing
+        {
+            issue.deleted = true;
+            self.emit_board_update(&issue, None);
+        }
         Ok(BoardIssueDeleteResult { deleted })
     }
 

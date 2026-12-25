@@ -233,10 +233,15 @@ export class HitchRpcClient implements RpcClient {
     const id = this.nextId++;
     const data = JSON.stringify({ jsonrpc: "2.0", id, method, params });
     return new Promise((resolve, reject) => {
+      const defaultTimeoutMs = method === "hosts.ssh_connect_bootstrap"
+        ? 300_000
+        : method === "board.verify_run" || method === "board.issue_move"
+          ? 330_000
+          : 30_000;
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(method + " timeout"));
-      }, this.options.timeoutMs ?? (method === "hosts.ssh_connect_bootstrap" ? 300_000 : 30_000));
+      }, this.options.timeoutMs ?? defaultTimeoutMs);
       this.pending.set(id, {
         timer, reject,
         resolve(value) {

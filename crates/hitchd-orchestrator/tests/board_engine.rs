@@ -1285,6 +1285,33 @@ async fn dag_auto_unlock_waits_for_all_blockers_and_skips_loop_halted_cards() {
     );
 }
 
+#[tokio::test]
+async fn delete_issue_broadcasts_deleted_board_update() {
+    let fx = setup_fixture(vec![], vec![], 3, []);
+    let mut board_rx = fx.engine.subscribe_board();
+    let issue = fx
+        .engine
+        .create_issue(issue_create(
+            &fx.project_id,
+            "iss-del",
+            "Disposable card",
+            None,
+            vec![],
+            Some(BoardColumnState::Todo),
+        ))
+        .await
+        .unwrap();
+    let _ = board_rx.recv().await.unwrap();
+
+    let res = fx.engine.delete_issue(&issue.issue_id).await.unwrap();
+    assert!(res.deleted);
+    let ev = board_rx.recv().await.unwrap();
+    assert_eq!(ev.project_id, fx.project_id);
+    assert_eq!(ev.issue.issue_id, issue.issue_id);
+    assert!(ev.issue.deleted);
+    assert!(ev.latest_comment.is_none());
+}
+
 #[test]
 fn orchestrator_cargo_toml_has_zero_hitchd_pty_dependency() {
     let manifest = include_str!("../Cargo.toml");

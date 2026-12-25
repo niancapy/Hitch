@@ -334,3 +334,30 @@ it("renders unified Global Inbox with Permission, LoopHalted and ReviewReady ite
   fireEvent.click(screen.getByRole("button", { name: "允许本次" }));
   expect(onResolve).toHaveBeenCalledWith({ target_node_id: "linux-dev", request_id: "req-1", decision: "allow_once" });
 });
+
+it("respects custom project max_auto_cycles threshold for Loop Halted state and human bypass", async () => {
+  const customProject: ProjectSummary = { ...project, max_auto_cycles: 2 };
+  const customHalted: BoardIssue = {
+    ...issues[2]!, issue_id: "iss-2x", auto_retry_count: 2, column_state: "blocked",
+  };
+  const onIssueMove = vi.fn().mockResolvedValue({
+    issue: { ...customHalted, column_state: "todo", auto_retry_count: 0 },
+    gate_passed: null, receipt: null, loop_halted: false, unlocked_issue_ids: [],
+  });
+  render(<BoardWorkbench
+    projects={[customProject]} mounts={mounts} issues={[customHalted]} nodes={nodes} profiles={profiles}
+    commentsByIssue={{}} artifactsByIssue={{}} selectedProjectId="proj-1" selectedIssueId="iss-2x"
+    onSelectProject={vi.fn()} onSelectIssue={vi.fn()} busy={false}
+    onProjectUpsert={vi.fn().mockResolvedValue(true)} onProjectDelete={vi.fn().mockResolvedValue(true)}
+    onMountUpsert={vi.fn().mockResolvedValue(true)} onMountDelete={vi.fn().mockResolvedValue(true)}
+    onIssueCreate={vi.fn().mockResolvedValue(undefined)} onIssueUpdate={vi.fn().mockResolvedValue(undefined)}
+    onIssueMove={onIssueMove} onIssueDelete={vi.fn().mockResolvedValue(true)}
+    onLoadComments={vi.fn().mockResolvedValue(undefined)} onCommentAdd={vi.fn().mockResolvedValue(true)}
+    onVerifyRun={vi.fn().mockResolvedValue(undefined)}
+  />);
+  expect(screen.getByText(/Loop Halted（已熔断 · 返工 2 次）/)).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /人工介入重置/ })); });
+  expect(onIssueMove).toHaveBeenCalledWith(expect.objectContaining({
+    issue_id: "iss-2x", target_column: "todo", bypass_gate_by_human: true,
+  }));
+});
