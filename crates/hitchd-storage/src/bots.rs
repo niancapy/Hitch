@@ -180,8 +180,7 @@ impl Storage {
         let deactivated = {
             let mut stmt = tx.prepare(
                 "UPDATE project_takeovers
-                 SET active = 0,
-                     last_hlc_key = CASE WHEN ?4 != '' THEN ?4 ELSE last_hlc_key END
+                 SET active = 0
                  WHERE project_id = ?1 AND role = ?2 AND active = 1 AND takeover_id != ?3
                  RETURNING takeover_id, project_id, bot_id, role, autonomy_mode,
                            allowed_profiles, active, last_hlc_key",
@@ -192,7 +191,6 @@ impl Storage {
                         takeover.project_id.0,
                         redacted_role,
                         takeover.takeover_id.0,
-                        takeover.last_hlc_key,
                     ],
                     takeover_row,
                 )?

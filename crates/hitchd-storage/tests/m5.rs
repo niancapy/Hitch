@@ -405,3 +405,90 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
         "Restored"
     );
 }
+
+#[test]
+fn bind_takeover_atomic_deactivating_competitor_preserves_competitor_hlc_key() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+
+    let project_id = ProjectId("proj-hlc".into());
+    storage
+        .upsert_project(&Project {
+            project_id: project_id.clone(),
+            name: "HLC Project".into(),
+            conventions_path: None,
+            max_auto_cycles: 3,
+            verify_commands: vec![],
+            last_hlc_key: "hlc-proj".into(),
+            deleted: false,
+        })
+        .unwrap();
+
+    for bot_id in ["bot-1", "bot-2"] {
+        storage
+            .upsert_bot(&BotRecord {
+                bot_id: BotId(bot_id.into()),
+                name: bot_id.into(),
+                host_node_id: NodeId("node-a".into()),
+                visible_nodes: vec![NodeId("node-a".into())],
+                default_profile: ProfileId("prof-1".into()),
+                soul_sha256: None,
+                memory_sha256: None,
+                home_thread_id: None,
+                sleep_status: BotSleepStatus::Awake,
+                last_active_at_ms: 1_000,
+                last_hlc_key: format!("hlc-{bot_id}"),
+                deleted: false,
+            })
+            .unwrap();
+    }
+
+    let t1_inactive = ProjectTakeover {
+        takeover_id: TakeoverId("tk-1".into()),
+        project_id: project_id.clone(),
+        bot_id: BotId("bot-1".into()),
+        role: "lead".into(),
+        autonomy_mode: AutonomyMode::Supervised,
+        allowed_profiles: vec![],
+        active: false,
+        last_hlc_key: "hlc_1".into(),
+    };
+    let t2_active = ProjectTakeover {
+        takeover_id: TakeoverId("tk-2".into()),
+        project_id: project_id.clone(),
+        bot_id: BotId("bot-2".into()),
+        role: "lead".into(),
+        autonomy_mode: AutonomyMode::Autonomous,
+        allowed_profiles: vec![],
+        active: true,
+        last_hlc_key: "hlc_2".into(),
+    };
+    storage.upsert_project_takeover(&t1_inactive).unwrap();
+    storage.upsert_project_takeover(&t2_active).unwrap();
+
+    let mut t1_rebind = t1_inactive.clone();
+    t1_rebind.active = true;
+    let deactivated = storage.bind_takeover_atomic(&t1_rebind).unwrap();
+
+    assert_eq!(deactivated.len(), 1);
+    assert_eq!(deactivated[0].takeover_id, TakeoverId("tk-2".into()));
+    assert!(!deactivated[0].active);
+    assert_eq!(deactivated[0].last_hlc_key, "hlc_2");
+
+    let stored_t2 = storage
+        .get_project_takeover(&TakeoverId("tk-2".into()))
+        .unwrap()
+        .unwrap();
+    assert!(!stored_t2.active);
+    assert_eq!(stored_t2.last_hlc_key, "hlc_2");
+
+    let active_leads: Vec<_> = storage
+        .list_project_takeovers(Some(&project_id), None)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.active && t.role == "lead")
+        .collect();
+    assert_eq!(active_leads.len(), 1);
+    assert_eq!(active_leads[0].takeover_id, TakeoverId("tk-1".into()));
+    assert_eq!(active_leads[0].last_hlc_key, "hlc_1");
+}

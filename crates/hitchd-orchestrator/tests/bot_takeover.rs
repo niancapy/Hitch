@@ -882,3 +882,98 @@ fn p1_6_concurrent_bot_delete_and_takeover_bind_maintain_invariants() {
         );
     }
 }
+
+#[test]
+fn rebind_existing_takeover_preserves_deactivated_competitor_hlc_key() {
+    let (_dir, storage) = open_storage();
+    seed_project(&storage, "proj-rebind-hlc", "Rebind HLC");
+
+    let bots = BotHostManager::with_defaults(storage.clone());
+    let takeovers = ProjectTakeoverManager::new(storage.clone());
+    let mut rx = takeovers.subscribe();
+
+    bots.upsert_bot(bot_params("bot-1", "Bot 1", &["node-mac"]), 1_000)
+        .unwrap();
+    bots.upsert_bot(bot_params("bot-2", "Bot 2", &["node-mac"]), 1_000)
+        .unwrap();
+
+    // Seed existing inactive takeover T1 with hlc_1 and active competing takeover T2 with hlc_2
+    // on the same (project_id, role).
+    storage
+        .upsert_project_takeover(&hitchd_protocol::ProjectTakeover {
+            takeover_id: TakeoverId("tk-1".into()),
+            project_id: ProjectId("proj-rebind-hlc".into()),
+            bot_id: BotId("bot-1".into()),
+            role: "lead".into(),
+            autonomy_mode: AutonomyMode::Supervised,
+            allowed_profiles: vec![],
+            active: false,
+            last_hlc_key: "hlc_1".into(),
+        })
+        .unwrap();
+    storage
+        .upsert_project_takeover(&hitchd_protocol::ProjectTakeover {
+            takeover_id: TakeoverId("tk-2".into()),
+            project_id: ProjectId("proj-rebind-hlc".into()),
+            bot_id: BotId("bot-2".into()),
+            role: "lead".into(),
+            autonomy_mode: AutonomyMode::Autonomous,
+            allowed_profiles: vec![],
+            active: true,
+            last_hlc_key: "hlc_2".into(),
+        })
+        .unwrap();
+
+    // Rebinding T1 (which carries existing_hlc = hlc_1) overrides T2 without overwriting T2's hlc_2.
+    let (saved, deactivated) = takeovers
+        .bind_with_deactivated(
+            TakeoverBindParams {
+                takeover_id: Some(TakeoverId("tk-1".into())),
+                project_id: ProjectId("proj-rebind-hlc".into()),
+                bot_id: BotId("bot-1".into()),
+                role: "lead".into(),
+                autonomy_mode: AutonomyMode::Autonomous,
+                allowed_profiles: vec![ProfileId("architect".into())],
+            },
+            2_000,
+        )
+        .unwrap();
+
+    assert_eq!(saved.takeover_id, TakeoverId("tk-1".into()));
+    assert!(saved.active);
+    assert_eq!(saved.last_hlc_key, "hlc_1");
+
+    assert_eq!(deactivated.len(), 1);
+    assert_eq!(deactivated[0].takeover_id, TakeoverId("tk-2".into()));
+    assert!(!deactivated[0].active);
+    assert_eq!(
+        deactivated[0].last_hlc_key, "hlc_2",
+        "deactivated competing takeover must preserve its own last_hlc_key"
+    );
+
+    let stored_t2 = storage
+        .get_project_takeover(&TakeoverId("tk-2".into()))
+        .unwrap()
+        .unwrap();
+    assert!(!stored_t2.active);
+    assert_eq!(stored_t2.last_hlc_key, "hlc_2");
+
+    let active_leads: Vec<_> = takeovers
+        .list(TakeoverListParams {
+            project_id: Some(ProjectId("proj-rebind-hlc".into())),
+            bot_id: None,
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.active && t.role == "lead")
+        .collect();
+    assert_eq!(active_leads.len(), 1);
+    assert_eq!(active_leads[0].takeover_id, TakeoverId("tk-1".into()));
+
+    let ev_deactivated = rx.try_recv().unwrap();
+    assert_eq!(ev_deactivated.takeover_id, TakeoverId("tk-2".into()));
+    assert!(!ev_deactivated.active);
+    assert_eq!(ev_deactivated.last_hlc_key, "hlc_2");
+    let ev_saved = rx.try_recv().unwrap();
+    assert_eq!(ev_saved, saved);
+}
