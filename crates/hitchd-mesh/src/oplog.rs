@@ -9,11 +9,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use hitchd_protocol::NodeId;
+use hitchd_protocol::{
+    AdapterKind, AutonomyMode, BoardColumnState, BoardCommentAuthorKind, BotSleepStatus, MountRole,
+    NodeId, ProfileFallbackStep, VerifyGateReceipt, WorkspaceStrategyKind,
+};
 use hitchd_storage::{SecretRedactor, Storage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::hlc::{ClockError, HlcClock, HlcTimestamp};
@@ -317,81 +320,509 @@ fn append(
     )?.exists(params![op.hlc.physical_ms, op.hlc.logical, actor, op.entity_kind, op.entity_id])? {
         return Ok(false);
     }
-    project(db, op, &payload)
+    project(db, op)
 }
 
 // SQL identifiers and JSON mappings are fixed here. Peer values are bound parameters.
-// Comments have no HLC column and profiles have no table in schema v2.
-fn project(db: &Connection, op: &MeshOpRecord, payload: &str) -> Result<bool> {
-    let (table, id, columns, values) = match op.entity_kind.as_str() {
-        "project" => ("projects", "project_id", "name,conventions_path,board_cfg_json",
-            "?2 ->> 'name', ?2 ->> 'conventions_path', coalesce(?2 ->> 'board_cfg_json', ?2)"),
-        "mount" => ("project_mounts", "mount_id", "project_id,node_id,role,local_path,strategy_kind,strategy_json",
-            "?2 ->> 'project_id', ?2 ->> 'node_id', ?2 ->> 'role', ?2 ->> 'local_path', ?2 ->> 'strategy_kind', coalesce(?2 ->> 'strategy_json', ?2)"),
-        "issue" => ("board_issues", "issue_id", "project_id,parent_issue_id,title,description_md,column_state,target_mount_id,blocked_by_json,assigned_profile,auto_retry_count,verify_receipt",
-            "?2 ->> 'project_id', ?2 ->> 'parent_issue_id', ?2 ->> 'title', ?2 ->> 'description_md', ?2 ->> 'column_state',
-             ?2 ->> 'target_mount_id', coalesce(?2 ->> 'blocked_by','[]'), ?2 ->> 'assigned_profile', coalesce(?2 ->> 'auto_retry_count',0), ?2 ->> 'verify_receipt'"),
-        "comment" => ("board_comments", "comment_id", "issue_id,author_kind,author_id,is_steer,body_md,artifacts_json,created_at_ms",
-            "?2 ->> 'issue_id', ?2 ->> 'author_kind', ?2 ->> 'author_id', coalesce(?2 ->> 'is_steer',0), ?2 ->> 'body_md',
-             coalesce(?2 ->> 'artifacts','[]'), ?2 ->> 'created_at_ms'"),
-        "bot" => ("bots", "bot_id", "name,host_node_id,visible_nodes,default_profile,soul_sha256,memory_sha256,home_thread_id",
-            "?2 ->> 'name', ?2 ->> 'host_node_id', ?2 ->> 'visible_nodes', ?2 ->> 'default_profile', ?2 ->> 'soul_sha256', ?2 ->> 'memory_sha256', ?2 ->> 'home_thread_id'"),
-        "takeover" => ("project_takeovers", "takeover_id", "project_id,bot_id,role,autonomy_mode,allowed_profiles,active",
-            "?2 ->> 'project_id', ?2 ->> 'bot_id', ?2 ->> 'role', ?2 ->> 'autonomy_mode', ?2 ->> 'allowed_profiles', ?2 ->> 'active'"),
-        "profile" => return Ok(true),
-        _ => return Err(OplogError::InvalidOp),
-    };
+// Comments and worker profiles carry no `last_hlc_key` column; LWW ordering for them is
+// enforced by the `mesh_oplog` HLC check in `append()` before `project()` runs.
+fn project(db: &Connection, op: &MeshOpRecord) -> Result<bool> {
     let key = op.hlc.canonical_key();
-    let comment = op.entity_kind == "comment";
     if op.op_action == "delete" {
-        if comment {
+        return project_delete(db, op, &key);
+    }
+    let obj = op.payload_json.as_object().ok_or(OplogError::InvalidOp)?;
+    match op.entity_kind.as_str() {
+        "project" => {
+            let name = req_str(obj, "name")?;
+            let conventions_path = opt_str(obj, "conventions_path")?;
+            let board_cfg_json = project_board_cfg_json(obj)?;
+            let count = db.execute(
+                "INSERT INTO projects(project_id,name,conventions_path,board_cfg_json,last_hlc_key,deleted)
+                 VALUES(?1,?2,?3,?4,?5,0)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                    name=excluded.name,
+                    conventions_path=excluded.conventions_path,
+                    board_cfg_json=excluded.board_cfg_json,
+                    last_hlc_key=excluded.last_hlc_key,
+                    deleted=0
+                 WHERE last_hlc_key < ?5",
+                params![op.entity_id, name, conventions_path, board_cfg_json, key],
+            )?;
+            Ok(count == 1)
+        }
+        "mount" => {
+            let project_id = req_str(obj, "project_id")?;
+            let node_id = req_str(obj, "node_id")?;
+            let role = req_enum_str::<MountRole>(obj, "role")?;
+            let local_path = req_str(obj, "local_path")?;
+            let strategy_kind = req_enum_str::<WorkspaceStrategyKind>(obj, "strategy_kind")?;
+            let strategy_json = mount_strategy_json(obj)?;
+            let count = db.execute(
+                "INSERT INTO project_mounts(mount_id,project_id,node_id,role,local_path,strategy_kind,strategy_json,last_hlc_key,deleted)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)
+                 ON CONFLICT(mount_id) DO UPDATE SET
+                    project_id=excluded.project_id,
+                    node_id=excluded.node_id,
+                    role=excluded.role,
+                    local_path=excluded.local_path,
+                    strategy_kind=excluded.strategy_kind,
+                    strategy_json=excluded.strategy_json,
+                    last_hlc_key=excluded.last_hlc_key,
+                    deleted=0
+                 WHERE last_hlc_key < ?8",
+                params![
+                    op.entity_id,
+                    project_id,
+                    node_id,
+                    role,
+                    local_path,
+                    strategy_kind,
+                    strategy_json,
+                    key
+                ],
+            )?;
+            Ok(count == 1)
+        }
+        "issue" => {
+            let project_id = req_str(obj, "project_id")?;
+            let parent_issue_id = opt_str(obj, "parent_issue_id")?;
+            let title = req_str(obj, "title")?;
+            let description_md = opt_str(obj, "description_md")?.unwrap_or("");
+            let column_state = req_enum_str::<BoardColumnState>(obj, "column_state")?;
+            let target_mount_id = opt_str(obj, "target_mount_id")?;
+            let blocked_by_json = json_array_text(obj, &["blocked_by", "blocked_by_json"])?;
+            let assigned_profile = opt_str(obj, "assigned_profile")?;
+            let auto_retry_count = opt_u32(obj, "auto_retry_count", 0)? as i64;
+            let verify_receipt = opt_typed_json_object::<VerifyGateReceipt>(obj, "verify_receipt")?;
+            let count = db.execute(
+                "INSERT INTO board_issues(issue_id,project_id,parent_issue_id,title,description_md,column_state,target_mount_id,blocked_by_json,assigned_profile,auto_retry_count,verify_receipt,last_hlc_key,deleted)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0)
+                 ON CONFLICT(issue_id) DO UPDATE SET
+                    project_id=excluded.project_id,
+                    parent_issue_id=excluded.parent_issue_id,
+                    title=excluded.title,
+                    description_md=excluded.description_md,
+                    column_state=excluded.column_state,
+                    target_mount_id=excluded.target_mount_id,
+                    blocked_by_json=excluded.blocked_by_json,
+                    assigned_profile=excluded.assigned_profile,
+                    auto_retry_count=excluded.auto_retry_count,
+                    verify_receipt=excluded.verify_receipt,
+                    last_hlc_key=excluded.last_hlc_key,
+                    deleted=0
+                 WHERE last_hlc_key < ?12",
+                params![
+                    op.entity_id,
+                    project_id,
+                    parent_issue_id,
+                    title,
+                    description_md,
+                    column_state,
+                    target_mount_id,
+                    blocked_by_json,
+                    assigned_profile,
+                    auto_retry_count,
+                    verify_receipt,
+                    key
+                ],
+            )?;
+            Ok(count == 1)
+        }
+        "comment" => {
+            let issue_id = req_str(obj, "issue_id")?;
+            let author_kind = req_enum_str::<BoardCommentAuthorKind>(obj, "author_kind")?;
+            let author_id = opt_str(obj, "author_id")?.unwrap_or("");
+            let is_steer = opt_bool_int(obj, "is_steer", 0)?;
+            let body_md = req_str(obj, "body_md")?;
+            let artifacts_json =
+                json_array_text(obj, &["artifact_ids", "artifacts", "artifacts_json"])?;
+            let created_at_ms = opt_i64(obj, "created_at_ms", op.created_at_ms as i64)?;
+            let count = db.execute(
+                "INSERT INTO board_comments(comment_id,issue_id,author_kind,author_id,is_steer,body_md,artifacts_json,created_at_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(comment_id) DO UPDATE SET
+                    issue_id=excluded.issue_id,
+                    author_kind=excluded.author_kind,
+                    author_id=excluded.author_id,
+                    is_steer=excluded.is_steer,
+                    body_md=excluded.body_md,
+                    artifacts_json=excluded.artifacts_json,
+                    created_at_ms=excluded.created_at_ms",
+                params![
+                    op.entity_id,
+                    issue_id,
+                    author_kind,
+                    author_id,
+                    is_steer,
+                    body_md,
+                    artifacts_json,
+                    created_at_ms
+                ],
+            )?;
+            Ok(count == 1)
+        }
+        "bot" => {
+            let name = req_str(obj, "name")?;
+            let host_node_id = req_str(obj, "host_node_id")?;
+            let visible_nodes = json_array_text(obj, &["visible_nodes"])?;
+            let default_profile = req_str(obj, "default_profile")?;
+            let soul_sha256 = opt_str(obj, "soul_sha256")?;
+            let memory_sha256 = opt_str(obj, "memory_sha256")?;
+            let home_thread_id = opt_str(obj, "home_thread_id")?;
+            let sleep_status = opt_enum_str::<BotSleepStatus>(obj, "sleep_status", "awake")?;
+            let last_active_at_ms = opt_i64(obj, "last_active_at_ms", 0)?;
+            let count = db.execute(
+                "INSERT INTO bots(bot_id,name,host_node_id,visible_nodes,default_profile,soul_sha256,memory_sha256,home_thread_id,sleep_status,last_active_at_ms,last_hlc_key,deleted)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0)
+                 ON CONFLICT(bot_id) DO UPDATE SET
+                    name=excluded.name,
+                    host_node_id=excluded.host_node_id,
+                    visible_nodes=excluded.visible_nodes,
+                    default_profile=excluded.default_profile,
+                    soul_sha256=excluded.soul_sha256,
+                    memory_sha256=excluded.memory_sha256,
+                    home_thread_id=excluded.home_thread_id,
+                    sleep_status=excluded.sleep_status,
+                    last_active_at_ms=excluded.last_active_at_ms,
+                    last_hlc_key=excluded.last_hlc_key,
+                    deleted=0
+                 WHERE last_hlc_key < ?11",
+                params![
+                    op.entity_id,
+                    name,
+                    host_node_id,
+                    visible_nodes,
+                    default_profile,
+                    soul_sha256,
+                    memory_sha256,
+                    home_thread_id,
+                    sleep_status,
+                    last_active_at_ms,
+                    key
+                ],
+            )?;
+            Ok(count == 1)
+        }
+        "takeover" => {
+            let project_id = req_str(obj, "project_id")?;
+            let bot_id = req_str(obj, "bot_id")?;
+            let role = req_str(obj, "role")?;
+            let autonomy_mode = req_enum_str::<AutonomyMode>(obj, "autonomy_mode")?;
+            let allowed_profiles = json_array_text(obj, &["allowed_profiles"])?;
+            let active = opt_bool_int(obj, "active", 1)?;
+            let count = db.execute(
+                "INSERT INTO project_takeovers(takeover_id,project_id,bot_id,role,autonomy_mode,allowed_profiles,active,last_hlc_key)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(takeover_id) DO UPDATE SET
+                    project_id=excluded.project_id,
+                    bot_id=excluded.bot_id,
+                    role=excluded.role,
+                    autonomy_mode=excluded.autonomy_mode,
+                    allowed_profiles=excluded.allowed_profiles,
+                    active=excluded.active,
+                    last_hlc_key=excluded.last_hlc_key
+                 WHERE last_hlc_key < ?8",
+                params![
+                    op.entity_id,
+                    project_id,
+                    bot_id,
+                    role,
+                    autonomy_mode,
+                    allowed_profiles,
+                    active,
+                    key
+                ],
+            )?;
+            Ok(count == 1)
+        }
+        "profile" => {
+            let name = req_str(obj, "name")?;
+            let description = opt_str(obj, "description")?.unwrap_or("");
+            let primary_adapter_json = req_typed_json_object::<AdapterKind>(
+                obj,
+                &["primary_adapter", "primary_adapter_json"],
+            )?;
+            let default_node_id = opt_str(obj, "default_node_id")?;
+            let default_model = opt_str(obj, "default_model")?;
+            let default_effort = opt_str(obj, "default_effort")?;
+            let system_prompt_prefix = opt_str(obj, "system_prompt_prefix")?;
+            let fallback_chain_json =
+                json_array_text(obj, &["fallback_chain", "fallback_chain_json"])?;
+            serde_json::from_str::<Vec<ProfileFallbackStep>>(&fallback_chain_json)
+                .map_err(|_| OplogError::InvalidOp)?;
+            let max_turn_budget_usd = match obj.get("max_turn_budget_usd") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let v = n.as_f64().ok_or(OplogError::InvalidOp)?;
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(OplogError::InvalidOp);
+                    }
+                    Some(v)
+                }
+                Some(_) => return Err(OplogError::InvalidOp),
+            };
+            let updated_at_ms = opt_i64(obj, "updated_at_ms", op.created_at_ms as i64)?;
+            let count = db.execute(
+                "INSERT INTO worker_profiles(profile_id,name,description,primary_adapter_json,default_node_id,default_model,default_effort,system_prompt_prefix,fallback_chain_json,max_turn_budget_usd,updated_at_ms,deleted)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0)
+                 ON CONFLICT(profile_id) DO UPDATE SET
+                    name=excluded.name,
+                    description=excluded.description,
+                    primary_adapter_json=excluded.primary_adapter_json,
+                    default_node_id=excluded.default_node_id,
+                    default_model=excluded.default_model,
+                    default_effort=excluded.default_effort,
+                    system_prompt_prefix=excluded.system_prompt_prefix,
+                    fallback_chain_json=excluded.fallback_chain_json,
+                    max_turn_budget_usd=excluded.max_turn_budget_usd,
+                    updated_at_ms=excluded.updated_at_ms,
+                    deleted=0",
+                params![
+                    op.entity_id,
+                    name,
+                    description,
+                    primary_adapter_json,
+                    default_node_id,
+                    default_model,
+                    default_effort,
+                    system_prompt_prefix,
+                    fallback_chain_json,
+                    max_turn_budget_usd,
+                    updated_at_ms
+                ],
+            )?;
+            Ok(count == 1)
+        }
+        _ => Err(OplogError::InvalidOp),
+    }
+}
+
+fn project_delete(db: &Connection, op: &MeshOpRecord, key: &str) -> Result<bool> {
+    match op.entity_kind.as_str() {
+        "comment" => {
             db.execute(
                 "DELETE FROM board_comments WHERE comment_id=?1",
                 [&op.entity_id],
             )?;
-        } else {
-            let flag = if op.entity_kind == "takeover" {
-                "active=0"
-            } else {
-                "deleted=1"
-            };
+            Ok(true)
+        }
+        "profile" => {
             db.execute(
+                "UPDATE worker_profiles SET deleted=1 WHERE profile_id=?1",
+                [&op.entity_id],
+            )?;
+            Ok(true)
+        }
+        kind => {
+            let (table, id, flag) = match kind {
+                "project" => ("projects", "project_id", "deleted=1"),
+                "mount" => ("project_mounts", "mount_id", "deleted=1"),
+                "issue" => ("board_issues", "issue_id", "deleted=1"),
+                "bot" => ("bots", "bot_id", "deleted=1"),
+                "takeover" => ("project_takeovers", "takeover_id", "active=0"),
+                _ => return Err(OplogError::InvalidOp),
+            };
+            let changed = db.execute(
                 &format!(
                     "UPDATE {table} SET {flag},last_hlc_key=?2 WHERE {id}=?1 AND last_hlc_key < ?2"
                 ),
                 params![op.entity_id, key],
             )?;
+            if changed == 1 {
+                return Ok(true);
+            }
+            let exists = db
+                .prepare_cached(&format!("SELECT 1 FROM {table} WHERE {id}=?1"))?
+                .exists([&op.entity_id])?;
+            Ok(!exists)
         }
-        return Ok(true);
     }
-    let assignments = columns
-        .split(',')
-        .map(|name| format!("{name}=excluded.{name}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let (extra, stamp, update) = match op.entity_kind.as_str() {
-        "comment" => ("", "", ""),
-        "takeover" => (
-            ",last_hlc_key",
-            ",?3",
-            ",last_hlc_key=?3 WHERE last_hlc_key < ?3",
-        ),
-        _ => (
-            ",last_hlc_key",
-            ",?3",
-            ",last_hlc_key=?3,deleted=0 WHERE last_hlc_key < ?3",
-        ),
-    };
-    let sql = format!(
-        "INSERT INTO {table}({id},{columns}{extra}) VALUES(?1,{values}{stamp})
-                       ON CONFLICT({id}) DO UPDATE SET {assignments}{update}"
-    );
-    let count = if comment {
-        db.execute(&sql, params![op.entity_id, payload])?
-    } else {
-        db.execute(&sql, params![op.entity_id, payload, key])?
-    };
-    Ok(count == 1)
+}
+
+fn req_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .ok_or(OplogError::InvalidOp)
+}
+
+fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(OplogError::InvalidOp),
+    }
+}
+
+fn req_enum_str<'a, T: DeserializeOwned>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str> {
+    let raw = req_str(obj, key)?;
+    serde_json::from_value::<T>(Value::String(raw.to_owned()))
+        .map_err(|_| OplogError::InvalidOp)?;
+    Ok(raw)
+}
+
+fn opt_enum_str<'a, T: DeserializeOwned>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    default: &'a str,
+) -> Result<&'a str> {
+    let raw = opt_str(obj, key)?.unwrap_or(default);
+    serde_json::from_value::<T>(Value::String(raw.to_owned()))
+        .map_err(|_| OplogError::InvalidOp)?;
+    Ok(raw)
+}
+
+fn opt_bool_int(obj: &Map<String, Value>, key: &str, default: i64) -> Result<i64> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(i64::from(*b)),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(0) => Ok(0),
+            Some(1) => Ok(1),
+            _ => Err(OplogError::InvalidOp),
+        },
+        Some(_) => Err(OplogError::InvalidOp),
+    }
+}
+
+fn opt_i64(obj: &Map<String, Value>, key: &str, default: i64) -> Result<i64> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => n.as_i64().ok_or(OplogError::InvalidOp),
+        Some(_) => Err(OplogError::InvalidOp),
+    }
+}
+
+fn opt_u32(obj: &Map<String, Value>, key: &str, default: u32) -> Result<u32> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(OplogError::InvalidOp),
+        Some(_) => Err(OplogError::InvalidOp),
+    }
+}
+
+fn opt_string_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or(OplogError::InvalidOp)
+            })
+            .collect(),
+        Some(_) => Err(OplogError::InvalidOp),
+    }
+}
+
+fn json_array_text(obj: &Map<String, Value>, keys: &[&str]) -> Result<String> {
+    for key in keys {
+        let Some(val) = obj.get(*key) else {
+            continue;
+        };
+        return match val {
+            Value::Null => continue,
+            Value::Array(_) => Ok(serde_json::to_string(val)?),
+            Value::String(s) => {
+                let parsed: Value = serde_json::from_str(s).map_err(|_| OplogError::InvalidOp)?;
+                if !parsed.is_array() {
+                    return Err(OplogError::InvalidOp);
+                }
+                Ok(s.clone())
+            }
+            _ => Err(OplogError::InvalidOp),
+        };
+    }
+    Ok("[]".into())
+}
+
+fn opt_typed_json_object<T: DeserializeOwned>(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            serde_json::from_str::<T>(s).map_err(|_| OplogError::InvalidOp)?;
+            Ok(Some(s.clone()))
+        }
+        Some(val @ Value::Object(_)) => {
+            serde_json::from_value::<T>(val.clone()).map_err(|_| OplogError::InvalidOp)?;
+            Ok(Some(serde_json::to_string(val)?))
+        }
+        Some(_) => Err(OplogError::InvalidOp),
+    }
+}
+
+fn req_typed_json_object<T: DeserializeOwned>(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+) -> Result<String> {
+    for key in keys {
+        if let Some(encoded) = opt_typed_json_object::<T>(obj, key)? {
+            return Ok(encoded);
+        }
+    }
+    Err(OplogError::InvalidOp)
+}
+
+fn project_board_cfg_json(obj: &Map<String, Value>) -> Result<String> {
+    if let Some(val) = obj.get("board_cfg_json") {
+        if !val.is_null() {
+            return match val {
+                Value::String(s) => {
+                    let parsed: Value =
+                        serde_json::from_str(s).map_err(|_| OplogError::InvalidOp)?;
+                    if !parsed.is_object() {
+                        return Err(OplogError::InvalidOp);
+                    }
+                    Ok(s.clone())
+                }
+                Value::Object(_) => Ok(serde_json::to_string(val)?),
+                _ => Err(OplogError::InvalidOp),
+            };
+        }
+    }
+    let max_auto_cycles = opt_u32(obj, "max_auto_cycles", 3)?;
+    let verify_commands = opt_string_vec(obj, "verify_commands")?;
+    Ok(serde_json::to_string(&json!({
+        "max_auto_cycles": max_auto_cycles,
+        "verify_commands": verify_commands,
+    }))?)
+}
+
+fn mount_strategy_json(obj: &Map<String, Value>) -> Result<String> {
+    if let Some(val) = obj.get("strategy_json") {
+        if !val.is_null() {
+            return match val {
+                Value::String(s) => {
+                    let parsed: Value =
+                        serde_json::from_str(s).map_err(|_| OplogError::InvalidOp)?;
+                    if !parsed.is_object() {
+                        return Err(OplogError::InvalidOp);
+                    }
+                    Ok(s.clone())
+                }
+                Value::Object(_) => Ok(serde_json::to_string(val)?),
+                _ => Err(OplogError::InvalidOp),
+            };
+        }
+    }
+    let worktree_include = opt_string_vec(obj, "worktree_include")?;
+    let setup_commands = opt_string_vec(obj, "setup_commands")?;
+    let verify_commands = opt_string_vec(obj, "verify_commands")?;
+    Ok(serde_json::to_string(&json!({
+        "worktree_include": worktree_include,
+        "setup_commands": setup_commands,
+        "verify_commands": verify_commands,
+    }))?)
 }
 
 #[cfg(test)]
@@ -403,6 +834,22 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!(
             "../../hitchd-storage/migrations/0001_initial.sql"
+        ))
+        .unwrap();
+        db.execute_batch(include_str!(
+            "../../hitchd-storage/migrations/0002_ext_pty_and_surface_mode.sql"
+        ))
+        .unwrap();
+        db.execute_batch(include_str!(
+            "../../hitchd-storage/migrations/0003_m4_orchestrator_arena.sql"
+        ))
+        .unwrap();
+        db.execute_batch(include_str!(
+            "../../hitchd-storage/migrations/0004_api_cost_micros.sql"
+        ))
+        .unwrap();
+        db.execute_batch(include_str!(
+            "../../hitchd-storage/migrations/0005_m5_board_bots_takeovers.sql"
         ))
         .unwrap();
         MeshOplogStore {

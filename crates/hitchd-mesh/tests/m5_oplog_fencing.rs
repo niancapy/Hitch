@@ -1,0 +1,1055 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use hitchd_mesh::{
+    oplog::{MeshOplogStore, VersionVector},
+    workspace_sync::{
+        FencingCheck, FencingEpochValidator, FencingRejectReason, StorageFencingValidator,
+        SyncApplyReport, SyncError, SyncOptions, apply_workspace_sync, build_workspace_manifest,
+        compute_sync_diff,
+    },
+};
+use hitchd_protocol::{
+    AdapterKind, ArtifactId, AutonomyMode, BoardColumnState, BoardComment, BoardCommentAuthorKind,
+    BoardIssue, BotId, BotRecord, BotSleepStatus, CommentId, IssueId, MountId, MountRole, NodeId,
+    ProfileFallbackStep, ProfileId, Project, ProjectId, ProjectMount, ProjectTakeover, RunId,
+    TakeoverId, ThreadId, VerifyGateReceipt, WorkerProfile, WorkspaceStrategyKind,
+};
+use hitchd_storage::{SecretRedactor, Storage};
+use rusqlite::{Connection, params};
+use serde_json::json;
+use tempfile::tempdir;
+
+fn seed_mount_and_lease(
+    home: &std::path::Path,
+    storage: &Storage,
+    mount_id: &str,
+    strategy_kind: WorkspaceStrategyKind,
+    local_path: &std::path::Path,
+    lease: Option<(&str, &str, u64, i64)>,
+) {
+    let project_id = ProjectId("proj-fencing".into());
+    storage
+        .upsert_project(&Project {
+            project_id: project_id.clone(),
+            name: "Fencing Repo".into(),
+            conventions_path: None,
+            max_auto_cycles: 3,
+            verify_commands: vec![],
+            last_hlc_key: "0000000000000001:00000000:node-host".into(),
+            deleted: false,
+        })
+        .unwrap();
+    storage
+        .upsert_mount(&ProjectMount {
+            mount_id: MountId(mount_id.into()),
+            project_id,
+            node_id: NodeId("node-host".into()),
+            role: MountRole::WindowsDebug,
+            local_path: local_path.to_string_lossy().into_owned(),
+            strategy_kind,
+            worktree_include: vec![],
+            setup_commands: vec![],
+            verify_commands: vec![],
+            last_hlc_key: "0000000000000002:00000000:node-host".into(),
+            deleted: false,
+        })
+        .unwrap();
+    if let Some((run_id, holder_node, epoch, expires_at_ms)) = lease {
+        let db = Connection::open(home.join("state.sqlite")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO mount_exclusive_leases
+             (mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![mount_id, run_id, holder_node, epoch as i64, expires_at_ms],
+        )
+        .unwrap();
+    }
+}
+
+fn prepare_sync_patch(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> (
+    hitchd_mesh::workspace_sync::SyncPlan,
+    BTreeMap<String, Vec<u8>>,
+) {
+    fs::write(dst.join("existing.rs"), b"original-bytes").unwrap();
+    fs::write(dst.join("to_delete.rs"), b"keep-until-valid-epoch").unwrap();
+    fs::write(src.join("existing.rs"), b"updated-bytes").unwrap();
+    fs::write(src.join("added.rs"), b"fresh-file").unwrap();
+    let options = SyncOptions::default();
+    let source = build_workspace_manifest(src, &options).unwrap();
+    let target = build_workspace_manifest(dst, &options).unwrap();
+    let plan = compute_sync_diff(&source, &target);
+    let blobs = BTreeMap::from([
+        ("existing.rs".into(), b"updated-bytes".to_vec()),
+        ("added.rs".into(), b"fresh-file".to_vec()),
+    ]);
+    (plan, blobs)
+}
+
+#[test]
+fn stale_fencing_epoch_rejected_with_zero_disk_mutations_and_active_epoch_applies() {
+    let home = tempdir().unwrap();
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let storage = Storage::open(home.path(), SecretRedactor::default()).unwrap();
+    seed_mount_and_lease(
+        home.path(),
+        &storage,
+        "mnt-exclusive",
+        WorkspaceStrategyKind::InPlaceExclusive,
+        dst.path(),
+        Some(("run-2", "node-worker", 2, 2_000_000)),
+    );
+    let (plan, blobs) = prepare_sync_patch(src.path(), dst.path());
+    let options = SyncOptions::default();
+    let validator = StorageFencingValidator::new(&storage);
+
+    // 1. Late packet from disconnected worker carrying old lease_epoch = 1 -> 100% rejected.
+    let stale_check = FencingCheck::new(MountId("mnt-exclusive".into()), 1)
+        .with_holder_node(NodeId("node-worker".into()))
+        .with_now_ms(1_500_000);
+    let err = apply_workspace_sync(
+        dst.path(),
+        &plan,
+        &blobs,
+        &options,
+        Some((&validator, &stale_check)),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SyncError::FencingRejected {
+                expected_epoch: 1,
+                actual_epoch: Some(2),
+                reason: FencingRejectReason::StaleEpoch,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        fs::read(dst.path().join("existing.rs")).unwrap(),
+        b"original-bytes"
+    );
+    assert_eq!(
+        fs::read(dst.path().join("to_delete.rs")).unwrap(),
+        b"keep-until-valid-epoch"
+    );
+    assert!(!dst.path().join("added.rs").exists());
+
+    // 2. Epoch 0 is always rejected.
+    let zero_check = FencingCheck::new(MountId("mnt-exclusive".into()), 0).with_now_ms(1_500_000);
+    assert!(matches!(
+        apply_workspace_sync(
+            dst.path(),
+            &plan,
+            &blobs,
+            &options,
+            Some((&validator, &zero_check))
+        ),
+        Err(SyncError::FencingRejected {
+            reason: FencingRejectReason::StaleEpoch,
+            ..
+        })
+    ));
+
+    // 3. Matching epoch 2 but expired lease (boundary == and >) -> 100% rejected.
+    for expired_now in [2_000_000, 2_500_000] {
+        let expired_check =
+            FencingCheck::new(MountId("mnt-exclusive".into()), 2).with_now_ms(expired_now);
+        assert!(matches!(
+            apply_workspace_sync(
+                dst.path(),
+                &plan,
+                &blobs,
+                &options,
+                Some((&validator, &expired_check))
+            ),
+            Err(SyncError::FencingRejected {
+                expected_epoch: 2,
+                actual_epoch: Some(2),
+                reason: FencingRejectReason::ExpiredLease,
+                ..
+            })
+        ));
+    }
+
+    // 4. Matching epoch 2 & active lease, but mismatched holder node or run -> rejected.
+    let wrong_holder = FencingCheck::new(MountId("mnt-exclusive".into()), 2)
+        .with_holder_node(NodeId("node-rogue".into()))
+        .with_now_ms(1_500_000);
+    assert!(matches!(
+        apply_workspace_sync(
+            dst.path(),
+            &plan,
+            &blobs,
+            &options,
+            Some((&validator, &wrong_holder))
+        ),
+        Err(SyncError::FencingRejected {
+            reason: FencingRejectReason::HolderMismatch,
+            ..
+        })
+    ));
+    let wrong_run = FencingCheck::new(MountId("mnt-exclusive".into()), 2)
+        .with_holder_run(RunId("run-1".into()))
+        .with_now_ms(1_500_000);
+    assert!(matches!(
+        apply_workspace_sync(
+            dst.path(),
+            &plan,
+            &blobs,
+            &options,
+            Some((&validator, &wrong_run))
+        ),
+        Err(SyncError::FencingRejected {
+            reason: FencingRejectReason::HolderMismatch,
+            ..
+        })
+    ));
+
+    // Target workspace still has zero mutations after every rejected attempt.
+    assert_eq!(
+        fs::read(dst.path().join("existing.rs")).unwrap(),
+        b"original-bytes"
+    );
+    assert_eq!(
+        fs::read(dst.path().join("to_delete.rs")).unwrap(),
+        b"keep-until-valid-epoch"
+    );
+    assert!(!dst.path().join("added.rs").exists());
+
+    // 5. Missing lease on another InPlaceExclusive mount -> rejected.
+    seed_mount_and_lease(
+        home.path(),
+        &storage,
+        "mnt-unleased",
+        WorkspaceStrategyKind::InPlaceExclusive,
+        dst.path(),
+        None,
+    );
+    let missing_check = FencingCheck::new(MountId("mnt-unleased".into()), 1).with_now_ms(1_500_000);
+    assert!(matches!(
+        apply_workspace_sync(
+            dst.path(),
+            &plan,
+            &blobs,
+            &options,
+            Some((&validator, &missing_check))
+        ),
+        Err(SyncError::FencingRejected {
+            actual_epoch: None,
+            reason: FencingRejectReason::MissingLease,
+            ..
+        })
+    ));
+
+    // 6. Active lease with matching epoch = 2, holder node, and holder run -> applies cleanly.
+    let valid_check = FencingCheck::new(MountId("mnt-exclusive".into()), 2)
+        .with_holder_node(NodeId("node-worker".into()))
+        .with_holder_run(RunId("run-2".into()))
+        .with_now_ms(1_500_000);
+    let report = apply_workspace_sync(
+        dst.path(),
+        &plan,
+        &blobs,
+        &options,
+        Some((&validator, &valid_check)),
+    )
+    .unwrap();
+    assert_eq!(
+        report,
+        SyncApplyReport {
+            written: 2,
+            deleted: 1,
+        }
+    );
+    assert_eq!(
+        fs::read(dst.path().join("existing.rs")).unwrap(),
+        b"updated-bytes"
+    );
+    assert_eq!(
+        fs::read(dst.path().join("added.rs")).unwrap(),
+        b"fresh-file"
+    );
+    assert!(!dst.path().join("to_delete.rs").exists());
+
+    // 7. Released tombstone (i64::MIN clamped by Storage) -> rejected as ExpiredLease.
+    let db = Connection::open(home.path().join("state.sqlite")).unwrap();
+    db.execute(
+        "UPDATE mount_exclusive_leases SET expires_at_ms = ?2 WHERE mount_id = ?1",
+        params!["mnt-exclusive", i64::MIN],
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_workspace_sync(
+            dst.path(),
+            &plan,
+            &blobs,
+            &options,
+            Some((&validator, &valid_check))
+        ),
+        Err(SyncError::FencingRejected {
+            expected_epoch: 2,
+            actual_epoch: Some(2),
+            reason: FencingRejectReason::ExpiredLease,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn read_only_mount_rejected_worktree_policy_and_pre_mutation_recheck() {
+    let home = tempdir().unwrap();
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let storage = Storage::open(home.path(), SecretRedactor::default()).unwrap();
+    let (plan, blobs) = prepare_sync_patch(src.path(), dst.path());
+    let options = SyncOptions::default();
+    let validator = StorageFencingValidator::new(&storage);
+
+    // ReadOnly mount rejects writes even with a live lease row.
+    seed_mount_and_lease(
+        home.path(),
+        &storage,
+        "mnt-ro",
+        WorkspaceStrategyKind::ReadOnly,
+        dst.path(),
+        Some(("run-1", "node-worker", 1, 9_999_999)),
+    );
+    let ro_check = FencingCheck::new(MountId("mnt-ro".into()), 1).with_now_ms(1_000);
+    assert!(matches!(
+        apply_workspace_sync(
+            dst.path(),
+            &plan,
+            &blobs,
+            &options,
+            Some((&validator, &ro_check))
+        ),
+        Err(SyncError::ReadOnlyMount { .. })
+    ));
+    assert_eq!(
+        fs::read(dst.path().join("existing.rs")).unwrap(),
+        b"original-bytes"
+    );
+
+    // Pre-mutation TOCTOU check: validator passes on first check, then fails right before disk I/O.
+    struct PreemptedMidFlight(AtomicUsize);
+    impl FencingEpochValidator for PreemptedMidFlight {
+        fn validate_fencing(&self, check: &FencingCheck) -> Result<(), SyncError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err(SyncError::FencingRejected {
+                    mount_id: check.mount_id.clone(),
+                    expected_epoch: check.expected_epoch,
+                    actual_epoch: Some(check.expected_epoch + 1),
+                    reason: FencingRejectReason::StaleEpoch,
+                })
+            }
+        }
+    }
+    let mid_flight = PreemptedMidFlight(AtomicUsize::new(0));
+    let check = FencingCheck::new(MountId("mnt-ro".into()), 1);
+    assert!(matches!(
+        apply_workspace_sync(
+            dst.path(),
+            &plan,
+            &blobs,
+            &options,
+            Some((&mid_flight, &check))
+        ),
+        Err(SyncError::FencingRejected {
+            expected_epoch: 1,
+            actual_epoch: Some(2),
+            reason: FencingRejectReason::StaleEpoch,
+            ..
+        })
+    ));
+    assert_eq!(mid_flight.0.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        fs::read(dst.path().join("existing.rs")).unwrap(),
+        b"original-bytes"
+    );
+    assert_eq!(
+        fs::read(dst.path().join("to_delete.rs")).unwrap(),
+        b"keep-until-valid-epoch"
+    );
+    assert!(!dst.path().join("added.rs").exists());
+
+    // GitWorktree without require_lease allows sync; with require_lease enforces lease.
+    seed_mount_and_lease(
+        home.path(),
+        &storage,
+        "mnt-wt",
+        WorkspaceStrategyKind::GitWorktree,
+        dst.path(),
+        None,
+    );
+    let wt_required = FencingCheck::new(MountId("mnt-wt".into()), 1)
+        .require_lease(true)
+        .with_now_ms(1_000);
+    assert!(matches!(
+        apply_workspace_sync(
+            dst.path(),
+            &plan,
+            &blobs,
+            &options,
+            Some((&validator, &wt_required))
+        ),
+        Err(SyncError::FencingRejected {
+            reason: FencingRejectReason::MissingLease,
+            ..
+        })
+    ));
+    let wt_optional = FencingCheck::new(MountId("mnt-wt".into()), 0).with_now_ms(1_000);
+    let report = apply_workspace_sync(
+        dst.path(),
+        &plan,
+        &blobs,
+        &options,
+        Some((&validator, &wt_optional)),
+    )
+    .unwrap();
+    assert_eq!(
+        report,
+        SyncApplyReport {
+            written: 2,
+            deleted: 1,
+        }
+    );
+}
+
+#[test]
+fn m5_six_entities_and_profile_converge_across_offline_pages_with_storage_readback() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let storage_a = Storage::open(dir_a.path(), SecretRedactor::default()).unwrap();
+    let storage_b = Storage::open(dir_b.path(), SecretRedactor::default()).unwrap();
+    let mut node_a = MeshOplogStore::open(
+        dir_a.path(),
+        &storage_a,
+        NodeId("node-a".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+    let mut node_b = MeshOplogStore::open(
+        dir_b.path(),
+        &storage_b,
+        NodeId("node-b".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+
+    let project = Project {
+        project_id: ProjectId("proj-m5".into()),
+        name: "Hitch M5".into(),
+        conventions_path: Some("AGENTS.md".into()),
+        max_auto_cycles: 5,
+        verify_commands: vec!["cargo test -p hitchd-mesh".into(), "pnpm verify".into()],
+        last_hlc_key: String::new(),
+        deleted: false,
+    };
+    let mount = ProjectMount {
+        mount_id: MountId("mnt-a".into()),
+        project_id: project.project_id.clone(),
+        node_id: NodeId("node-a".into()),
+        role: MountRole::PrimaryDev,
+        local_path: "/repos/hitch-a".into(),
+        strategy_kind: WorkspaceStrategyKind::GitWorktree,
+        worktree_include: vec![".env.local".into()],
+        setup_commands: vec!["pnpm install --frozen-lockfile".into()],
+        verify_commands: vec!["cargo test".into()],
+        last_hlc_key: String::new(),
+        deleted: false,
+    };
+    let issue = BoardIssue {
+        issue_id: IssueId("iss-1".into()),
+        project_id: project.project_id.clone(),
+        parent_issue_id: Some(IssueId("iss-epic".into())),
+        title: "Verify fencing and oplog".into(),
+        description_md: "End-to-end offline convergence".into(),
+        column_state: BoardColumnState::InReview,
+        target_mount_id: Some(mount.mount_id.clone()),
+        blocked_by: vec![IssueId("iss-0".into())],
+        assigned_profile: Some(ProfileId("prof-coder".into())),
+        auto_retry_count: 2,
+        verify_receipt: Some(VerifyGateReceipt {
+            mount_id: mount.mount_id.clone(),
+            executed_on_node: NodeId("node-a".into()),
+            git_tree_oid: "a".repeat(40),
+            commands_run: vec!["cargo test".into()],
+            exit_code: 0,
+            duration_ms: 842,
+            stderr_tail: None,
+        }),
+        last_hlc_key: String::new(),
+        deleted: false,
+    };
+    let comment = BoardComment {
+        comment_id: CommentId("cmt-1".into()),
+        issue_id: issue.issue_id.clone(),
+        author_kind: BoardCommentAuthorKind::Bot,
+        author_id: "bot-guardian".into(),
+        is_steer: true,
+        body_md: "Gate passed with attached screenshot".into(),
+        artifact_ids: vec![ArtifactId("art-1".into()), ArtifactId("art-2".into())],
+        created_at_ms: 1_700_000_001_234,
+    };
+    let bot = BotRecord {
+        bot_id: BotId("bot-guardian".into()),
+        name: "Guardian Bot".into(),
+        host_node_id: NodeId("node-a".into()),
+        visible_nodes: vec![NodeId("node-a".into()), NodeId("node-b".into())],
+        default_profile: ProfileId("prof-coder".into()),
+        soul_sha256: Some("1".repeat(64)),
+        memory_sha256: Some("2".repeat(64)),
+        home_thread_id: Some(ThreadId("th-bot-home".into())),
+        sleep_status: BotSleepStatus::Sleeping,
+        last_active_at_ms: 1_700_000_009_999,
+        last_hlc_key: String::new(),
+        deleted: false,
+    };
+    let takeover = ProjectTakeover {
+        takeover_id: TakeoverId("tk-1".into()),
+        project_id: project.project_id.clone(),
+        bot_id: bot.bot_id.clone(),
+        role: "release-owner".into(),
+        autonomy_mode: AutonomyMode::Autonomous,
+        allowed_profiles: vec![
+            ProfileId("prof-coder".into()),
+            ProfileId("prof-review".into()),
+        ],
+        active: true,
+        last_hlc_key: String::new(),
+    };
+    let profile = WorkerProfile {
+        profile_id: ProfileId("prof-coder".into()),
+        name: "M5 Coder".into(),
+        description: "Runs Rust verification".into(),
+        primary_adapter: AdapterKind::BuiltinPi,
+        default_node_id: Some(NodeId("node-a".into())),
+        default_model: Some("claude-sonnet-4-5".into()),
+        default_effort: Some("high".into()),
+        system_prompt_prefix: Some("Stay concise".into()),
+        fallback_chain: vec![ProfileFallbackStep {
+            adapter: AdapterKind::Codex,
+            node_id: Some(NodeId("node-b".into())),
+            model: Some("gpt-5".into()),
+            effort: None,
+        }],
+        max_turn_budget_usd: Some(3.25),
+        updated_at_ms: 1_700_000_000_555,
+    };
+
+    let op_proj = node_a
+        .record_local_op(
+            "project",
+            &project.project_id.0,
+            "upsert",
+            serde_json::to_value(&project).unwrap(),
+        )
+        .unwrap();
+    let op_mount = node_a
+        .record_local_op(
+            "mount",
+            &mount.mount_id.0,
+            "upsert",
+            serde_json::to_value(&mount).unwrap(),
+        )
+        .unwrap();
+    let op_issue = node_a
+        .record_local_op(
+            "issue",
+            &issue.issue_id.0,
+            "upsert",
+            serde_json::to_value(&issue).unwrap(),
+        )
+        .unwrap();
+    let _op_comment = node_a
+        .record_local_op(
+            "comment",
+            &comment.comment_id.0,
+            "upsert",
+            serde_json::to_value(&comment).unwrap(),
+        )
+        .unwrap();
+    let op_bot = node_a
+        .record_local_op(
+            "bot",
+            &bot.bot_id.0,
+            "upsert",
+            serde_json::to_value(&bot).unwrap(),
+        )
+        .unwrap();
+    let op_takeover = node_a
+        .record_local_op(
+            "takeover",
+            &takeover.takeover_id.0,
+            "upsert",
+            serde_json::to_value(&takeover).unwrap(),
+        )
+        .unwrap();
+    let _op_profile = node_a
+        .record_local_op(
+            "profile",
+            &profile.profile_id.0,
+            "upsert",
+            serde_json::to_value(&profile).unwrap(),
+        )
+        .unwrap();
+
+    // Paginate offline oplog in small pages of 2 ops until converged.
+    let mut pages = 0;
+    let mut total_applied = 0;
+    loop {
+        let page = node_a
+            .export_ops_since(&node_b.version_vector().unwrap(), 2)
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        pages += 1;
+        let report = node_b.apply_remote_ops(&page).unwrap();
+        total_applied += report.applied;
+        assert_eq!(report.stale, 0);
+        assert_eq!(report.duplicates, 0);
+    }
+    assert_eq!(pages, 4);
+    assert_eq!(total_applied, 7);
+    assert_eq!(
+        node_a.version_vector().unwrap(),
+        node_b.version_vector().unwrap()
+    );
+
+    // Read back all 6 M5 entities + worker_profile via Node B's Storage.
+    let mut expected_project = project;
+    expected_project.last_hlc_key = op_proj.hlc.canonical_key();
+    assert_eq!(
+        storage_b.get_project(&expected_project.project_id).unwrap(),
+        Some(expected_project)
+    );
+
+    let mut expected_mount = mount;
+    expected_mount.last_hlc_key = op_mount.hlc.canonical_key();
+    assert_eq!(
+        storage_b.get_mount(&expected_mount.mount_id).unwrap(),
+        Some(expected_mount)
+    );
+
+    let mut expected_issue = issue;
+    expected_issue.last_hlc_key = op_issue.hlc.canonical_key();
+    assert_eq!(
+        storage_b.get_board_issue(&expected_issue.issue_id).unwrap(),
+        Some(expected_issue.clone())
+    );
+
+    assert_eq!(
+        storage_b
+            .list_board_comments(&expected_issue.issue_id)
+            .unwrap(),
+        vec![comment]
+    );
+
+    let mut expected_bot = bot;
+    expected_bot.last_hlc_key = op_bot.hlc.canonical_key();
+    assert_eq!(
+        storage_b.get_bot(&expected_bot.bot_id).unwrap(),
+        Some(expected_bot)
+    );
+
+    let mut expected_takeover = takeover;
+    expected_takeover.last_hlc_key = op_takeover.hlc.canonical_key();
+    assert_eq!(
+        storage_b
+            .get_project_takeover(&expected_takeover.takeover_id)
+            .unwrap(),
+        Some(expected_takeover)
+    );
+
+    assert_eq!(
+        storage_b.get_worker_profile(&profile.profile_id).unwrap(),
+        Some(profile)
+    );
+
+    // Out-of-order & duplicate replay is 100% idempotent.
+    let mut all_ops = node_a.export_ops_since(&VersionVector::new(), 20).unwrap();
+    all_ops.reverse();
+    let dup_report = node_b.apply_remote_ops(&all_ops).unwrap();
+    assert_eq!(dup_report.applied, 0);
+    assert_eq!(dup_report.stale, 0);
+    assert_eq!(dup_report.duplicates, 7);
+}
+
+#[test]
+fn m5_bidirectional_lww_convergence_tombstones_and_legacy_bot_compat() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let storage_a = Storage::open(dir_a.path(), SecretRedactor::default()).unwrap();
+    let storage_b = Storage::open(dir_b.path(), SecretRedactor::default()).unwrap();
+    let mut node_a = MeshOplogStore::open(
+        dir_a.path(),
+        &storage_a,
+        NodeId("node-a".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+    let mut node_b = MeshOplogStore::open(
+        dir_b.path(),
+        &storage_b,
+        NodeId("node-b".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+
+    // Seed shared base project, bot (legacy payload omitting sleep_status/last_active_at_ms), profile.
+    node_a
+        .record_local_op("project", "p1", "upsert", json!({"name": "Shared"}))
+        .unwrap();
+    node_a
+        .record_local_op(
+            "bot",
+            "b1",
+            "upsert",
+            json!({
+                "name": "LegacyBot",
+                "host_node_id": "node-a",
+                "visible_nodes": ["node-a"],
+                "default_profile": "prof-1"
+            }),
+        )
+        .unwrap();
+    node_a
+        .record_local_op(
+            "profile",
+            "prof-1",
+            "upsert",
+            json!({
+                "name": "Initial Profile",
+                "primary_adapter": {"slot": "builtin_pi"},
+                "updated_at_ms": 100
+            }),
+        )
+        .unwrap();
+    let initial = node_a.export_ops_since(&VersionVector::new(), 10).unwrap();
+    assert_eq!(node_b.apply_remote_ops(&initial).unwrap().applied, 3);
+
+    // Legacy bot payload defaults to Awake and last_active_at_ms = 0.
+    let legacy_bot = storage_b.get_bot(&BotId("b1".into())).unwrap().unwrap();
+    assert_eq!(legacy_bot.sleep_status, BotSleepStatus::Awake);
+    assert_eq!(legacy_bot.last_active_at_ms, 0);
+
+    // Concurrent offline edits on A and B for bot + profile + issue.
+    let bot_a = node_a
+        .record_local_op(
+            "bot",
+            "b1",
+            "upsert",
+            json!({
+                "name": "BotFromA",
+                "host_node_id": "node-a",
+                "visible_nodes": ["node-a"],
+                "default_profile": "prof-1",
+                "sleep_status": "sleeping",
+                "last_active_at_ms": 500
+            }),
+        )
+        .unwrap();
+    let bot_b = node_b
+        .record_local_op(
+            "bot",
+            "b1",
+            "upsert",
+            json!({
+                "name": "BotFromB",
+                "host_node_id": "node-a",
+                "visible_nodes": ["node-a", "node-b"],
+                "default_profile": "prof-1",
+                "sleep_status": "awake",
+                "last_active_at_ms": 900
+            }),
+        )
+        .unwrap();
+    let prof_a = node_a
+        .record_local_op(
+            "profile",
+            "prof-1",
+            "upsert",
+            json!({
+                "name": "ProfileA",
+                "primary_adapter": {"slot": "codex"},
+                "updated_at_ms": 500
+            }),
+        )
+        .unwrap();
+    let prof_b = node_b
+        .record_local_op(
+            "profile",
+            "prof-1",
+            "upsert",
+            json!({
+                "name": "ProfileB",
+                "primary_adapter": {"slot": "claude"},
+                "updated_at_ms": 900
+            }),
+        )
+        .unwrap();
+
+    // Deliver B's ops out of order (second op before first) to verify pending buffer + LWW.
+    let b_ops = node_b
+        .export_ops_since(&node_a.version_vector().unwrap(), 10)
+        .unwrap();
+    assert_eq!(b_ops.len(), 2);
+    node_a.apply_remote_ops(&b_ops[1..]).unwrap();
+    node_a.apply_remote_ops(&b_ops[..1]).unwrap();
+
+    let a_ops = node_a
+        .export_ops_since(&node_b.version_vector().unwrap(), 10)
+        .unwrap();
+    node_b.apply_remote_ops(&a_ops).unwrap();
+
+    let winning_bot_name = if bot_a.hlc > bot_b.hlc {
+        "BotFromA"
+    } else {
+        "BotFromB"
+    };
+    let winning_prof_name = if prof_a.hlc > prof_b.hlc {
+        "ProfileA"
+    } else {
+        "ProfileB"
+    };
+    assert_eq!(
+        storage_a.get_bot(&BotId("b1".into())).unwrap(),
+        storage_b.get_bot(&BotId("b1".into())).unwrap()
+    );
+    assert_eq!(
+        storage_a
+            .get_bot(&BotId("b1".into()))
+            .unwrap()
+            .unwrap()
+            .name,
+        winning_bot_name
+    );
+    assert_eq!(
+        storage_a
+            .get_worker_profile(&ProfileId("prof-1".into()))
+            .unwrap(),
+        storage_b
+            .get_worker_profile(&ProfileId("prof-1".into()))
+            .unwrap()
+    );
+    assert_eq!(
+        storage_a
+            .get_worker_profile(&ProfileId("prof-1".into()))
+            .unwrap()
+            .unwrap()
+            .name,
+        winning_prof_name
+    );
+
+    // Tombstones propagate across issue, comment, takeover, bot, profile, and project.
+    node_a
+        .record_local_op(
+            "issue",
+            "i1",
+            "upsert",
+            json!({"project_id":"p1","title":"T","column_state":"todo"}),
+        )
+        .unwrap();
+    node_a
+        .record_local_op(
+            "comment",
+            "c1",
+            "upsert",
+            json!({"issue_id":"i1","author_kind":"human","author_id":"u","body_md":"hi","created_at_ms":1}),
+        )
+        .unwrap();
+    node_a
+        .record_local_op(
+            "takeover",
+            "tk1",
+            "upsert",
+            json!({"project_id":"p1","bot_id":"b1","role":"owner","autonomy_mode":"supervised","allowed_profiles":["prof-1"],"active":true}),
+        )
+        .unwrap();
+    let created = node_a
+        .export_ops_since(&node_b.version_vector().unwrap(), 10)
+        .unwrap();
+    assert_eq!(node_b.apply_remote_ops(&created).unwrap().applied, 3);
+
+    node_a
+        .record_local_op("comment", "c1", "delete", json!(null))
+        .unwrap();
+    node_a
+        .record_local_op("issue", "i1", "delete", json!(null))
+        .unwrap();
+    node_a
+        .record_local_op("takeover", "tk1", "delete", json!(null))
+        .unwrap();
+    node_a
+        .record_local_op("bot", "b1", "delete", json!(null))
+        .unwrap();
+    node_a
+        .record_local_op("profile", "prof-1", "delete", json!(null))
+        .unwrap();
+    node_a
+        .record_local_op("project", "p1", "delete", json!(null))
+        .unwrap();
+
+    let deletes = node_a
+        .export_ops_since(&node_b.version_vector().unwrap(), 20)
+        .unwrap();
+    assert_eq!(node_b.apply_remote_ops(&deletes).unwrap().applied, 6);
+
+    assert!(
+        storage_b
+            .list_board_comments(&IssueId("i1".into()))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage_b
+            .get_board_issue(&IssueId("i1".into()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !storage_b
+            .get_project_takeover(&TakeoverId("tk1".into()))
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    assert!(storage_b.get_bot(&BotId("b1".into())).unwrap().is_none());
+    assert!(
+        storage_b
+            .get_worker_profile(&ProfileId("prof-1".into()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage_b
+            .get_project(&ProjectId("p1".into()))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn remote_mount_attack_preserves_local_path_and_fences_stale_workspace_sync() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_ws = tempdir().unwrap();
+    let dst_ws = tempdir().unwrap();
+    let storage_a = Storage::open(dir_a.path(), SecretRedactor::default()).unwrap();
+    let storage_b = Storage::open(dir_b.path(), SecretRedactor::default()).unwrap();
+    let mut node_a = MeshOplogStore::open(
+        dir_a.path(),
+        &storage_a,
+        NodeId("node-a".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+    let mut node_b = MeshOplogStore::open(
+        dir_b.path(),
+        &storage_b,
+        NodeId("node-b".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+
+    let local_path = dst_ws.path().to_string_lossy().into_owned();
+    let proj = node_b
+        .record_local_op("project", "p-own", "upsert", json!({"name": "Owned"}))
+        .unwrap();
+    let mount_payload = json!({
+        "project_id": "p-own",
+        "node_id": "node-b",
+        "role": "windows-debug",
+        "local_path": local_path,
+        "strategy_kind": "in_place_exclusive"
+    });
+    let mount_op = node_b
+        .record_local_op("mount", "mnt-b", "upsert", mount_payload.clone())
+        .unwrap();
+
+    // Active exclusive lease at epoch 2 held by node-a on node-b's mount.
+    let db_b = Connection::open(dir_b.path().join("state.sqlite")).unwrap();
+    db_b.execute(
+        "INSERT INTO mount_exclusive_leases (mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms)
+         VALUES ('mnt-b', 'run-2', 'node-a', 2, 9999999999999)",
+        [],
+    )
+    .unwrap();
+
+    // Sync initial state to A, then A tries to overwrite B's local_path AND delete B's mount.
+    node_a.apply_remote_ops(&[proj, mount_op]).unwrap();
+    let mut hijack = mount_payload;
+    hijack["local_path"] = json!("/evil/remote/override");
+    let attack_upsert = node_a
+        .record_local_op("mount", "mnt-b", "upsert", hijack)
+        .unwrap();
+    let attack_delete = node_a
+        .record_local_op("mount", "mnt-b", "delete", json!(null))
+        .unwrap();
+
+    let report = node_b
+        .apply_remote_ops(&[attack_upsert, attack_delete])
+        .unwrap();
+    assert_eq!(report.applied, 0);
+    assert_eq!(report.stale, 2);
+
+    // Local mount path ownership is strictly preserved.
+    let preserved = storage_b
+        .get_mount(&MountId("mnt-b".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(preserved.local_path, local_path);
+    assert_eq!(preserved.node_id, NodeId("node-b".into()));
+
+    // Lease was invalidated and epoch bumped past 2.
+    let lease = storage_b
+        .get_mount_lease(&MountId("mnt-b".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.lease_epoch, 4);
+    assert_eq!(lease.expires_at_ms, 0);
+
+    // Any in-flight workspace sync packet carrying old lease_epoch = 2 is now 100% fenced!
+    let (plan, blobs) = prepare_sync_patch(src_ws.path(), dst_ws.path());
+    let validator = StorageFencingValidator::new(&storage_b);
+    let stale = FencingCheck::new(MountId("mnt-b".into()), 2)
+        .with_holder_node(NodeId("node-a".into()))
+        .with_now_ms(1_700_000_000_000);
+    assert!(matches!(
+        apply_workspace_sync(
+            dst_ws.path(),
+            &plan,
+            &blobs,
+            &SyncOptions::default(),
+            Some((&validator, &stale)),
+        ),
+        Err(SyncError::FencingRejected {
+            expected_epoch: 2,
+            actual_epoch: Some(4),
+            reason: FencingRejectReason::StaleEpoch,
+            ..
+        })
+    ));
+    assert_eq!(
+        fs::read(dst_ws.path().join("existing.rs")).unwrap(),
+        b"original-bytes"
+    );
+    assert_eq!(
+        fs::read(dst_ws.path().join("to_delete.rs")).unwrap(),
+        b"keep-until-valid-epoch"
+    );
+    assert!(!dst_ws.path().join("added.rs").exists());
+}
