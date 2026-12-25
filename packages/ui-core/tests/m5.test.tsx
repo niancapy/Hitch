@@ -361,3 +361,56 @@ it("respects custom project max_auto_cycles threshold for Loop Halted state and 
     issue_id: "iss-2x", target_column: "todo", bypass_gate_by_human: true,
   }));
 });
+
+it("invalidates local verify receipt and move failure alerts when prop updates arrive from board_updated", async () => {
+  const targetIssue: BoardIssue = {
+    ...issues[1]!,
+    column_state: "in_progress",
+    auto_retry_count: 2,
+    verify_receipt: null,
+    last_hlc_key: "2",
+  };
+  const onIssueMove = vi.fn().mockResolvedValue({
+    issue: { ...targetIssue, column_state: "blocked", auto_retry_count: 3, verify_receipt: receiptFail, last_hlc_key: "3" },
+    gate_passed: false, receipt: receiptFail, loop_halted: true, unlocked_issue_ids: [],
+  } satisfies BoardIssueMoveResult);
+  const onVerifyRun = vi.fn().mockResolvedValue(receiptFail);
+
+  const baseProps = {
+    projects: [project], mounts, issues: [targetIssue], nodes, profiles,
+    commentsByIssue: {}, artifactsByIssue: {},
+    selectedProjectId: "proj-1", selectedIssueId: targetIssue.issue_id,
+    onSelectProject: vi.fn(), onSelectIssue: vi.fn(), busy: false,
+    onProjectUpsert: vi.fn().mockResolvedValue(true), onProjectDelete: vi.fn().mockResolvedValue(true),
+    onMountUpsert: vi.fn().mockResolvedValue(true), onMountDelete: vi.fn().mockResolvedValue(true),
+    onIssueCreate: vi.fn().mockResolvedValue(undefined), onIssueUpdate: vi.fn().mockResolvedValue(undefined),
+    onIssueMove, onIssueDelete: vi.fn().mockResolvedValue(true),
+    onLoadComments: vi.fn().mockResolvedValue(undefined), onCommentAdd: vi.fn().mockResolvedValue(true),
+    onVerifyRun,
+  };
+
+  const { rerender } = render(<BoardWorkbench {...baseProps} />);
+
+  // Trigger gate-failed move + local manual verify failure (exit 101)
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "提交审阅 (InReview)" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /手动运行验证/ })); });
+  expect(screen.getByRole("alert").textContent).toContain("确定性门禁未通过");
+  expect(screen.getByText(/失败 · exit 101/)).toBeTruthy();
+  expect(screen.getByText(/tree: deadbeef99/)).toBeTruthy();
+
+  // Authoritative update arrives via props (exit 0 + column_state: 'in_review')
+  const updatedIssue: BoardIssue = {
+    ...targetIssue,
+    column_state: "in_review",
+    auto_retry_count: 0,
+    verify_receipt: receiptOk,
+    last_hlc_key: "4",
+  };
+  rerender(<BoardWorkbench {...baseProps} issues={[updatedIssue]} />);
+
+  expect(screen.getByText(/通过 · exit 0/)).toBeTruthy();
+  expect(screen.getByText(/tree: abcdef1234/)).toBeTruthy();
+  expect(screen.queryByText(/失败 · exit 101/)).toBeNull();
+  expect(screen.queryByText(/tree: deadbeef99/)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
