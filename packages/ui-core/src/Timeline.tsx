@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { JsonValue, ThreadEvent } from "@hitch/protocol";
+import type { JsonValue, ThreadEvent, TurnContinuationRecord } from "@hitch/protocol";
 import {
+  IconAlertTriangle,
   IconCheck,
+  IconCheckCircle,
   IconChevronRight,
+  IconClose,
   IconCopy,
   IconFileCode,
   IconHandoff,
+  IconRefresh,
   IconRollback,
   IconTrace,
 } from "./icons";
@@ -217,6 +221,51 @@ function isTurnLive(events: readonly ThreadEvent[]): boolean {
   return !["turn_completed", "turn_failed", "turn_cancelled", "rolled_back"].includes(last.event_kind);
 }
 
+export type TurnContinuationBannerProps = {
+  record?: TurnContinuationRecord;
+  busy?: boolean;
+  onCancel?: () => void;
+};
+
+export function TurnContinuationBanner({ record, busy = false, onCancel }: TurnContinuationBannerProps) {
+  if (!record || record.status === "cancelled") return null;
+
+  if (record.status === "pending") {
+    return (
+      <div className="continuation-banner is-pending" role="status" aria-live="polite">
+        <IconRefresh size={14} />
+        <span className="continuation-banner-text">检测到上次重启中断，将自动续推一次（continue）</span>
+        {onCancel && (
+          <Button
+            className="subtle-outline continuation-cancel-btn"
+            disabled={busy}
+            onClick={onCancel}
+          >
+            <IconClose size={13} />
+            <span>取消续推</span>
+          </Button>
+        )}
+      </div>
+    );
+  }
+
+  if (record.status === "dispatched") {
+    return (
+      <div className="continuation-banner is-dispatched" role="status" aria-live="polite">
+        <IconCheckCircle size={14} />
+        <span className="continuation-banner-text">已自动续推中断轮次（最多 1 次）</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="continuation-banner is-exhausted" role="status" aria-live="polite">
+      <IconAlertTriangle size={14} />
+      <span className="continuation-banner-text">自动续推再次中断，已停止自动重试，请手动确认后继续</span>
+    </div>
+  );
+}
+
 export type TimelineProps = {
   events: ThreadEvent[];
   onRollback: (turnId: string) => void;
@@ -224,9 +273,22 @@ export type TimelineProps = {
   onOpenDiff?: (path?: string) => void;
   onHandoff?: () => void;
   onInspectTrace?: (turnId: string) => void;
+  continuation?: TurnContinuationRecord;
+  onCancelContinuation?: () => void;
+  continuationBusy?: boolean;
 };
 
-export function Timeline({ events, onRollback, busy, onOpenDiff, onHandoff, onInspectTrace }: TimelineProps) {
+export function Timeline({
+  events,
+  onRollback,
+  busy,
+  onOpenDiff,
+  onHandoff,
+  onInspectTrace,
+  continuation,
+  onCancelContinuation,
+  continuationBusy = false,
+}: TimelineProps) {
   const [selected, setSelected] = useState<string>();
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [copiedTurnId, setCopiedTurnId] = useState<string>("");
@@ -445,6 +507,11 @@ export function Timeline({ events, onRollback, busy, onOpenDiff, onHandoff, onIn
             </article>
           );
         })}
+        <TurnContinuationBanner
+          record={continuation}
+          busy={continuationBusy}
+          onCancel={onCancelContinuation}
+        />
       </div>
 
       {turns.length >= 2 && (

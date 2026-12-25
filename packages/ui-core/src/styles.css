@@ -1577,8 +1577,17 @@ pre {
   line-height: 1.4;
 }
 
-.welcome + .composer {
+.welcome + .composer,
+.welcome + .composer-dock {
   margin-bottom: auto;
+}
+
+.composer-dock {
+  width: min(74ch, 100% - 32px);
+  margin: 10px auto 18px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .composer {
@@ -1592,6 +1601,247 @@ pre {
   transition:
     border-color var(--duration-fast) var(--ease-out-expo),
     box-shadow var(--duration-fast) var(--ease-out-expo);
+}
+
+.composer-dock > .composer {
+  width: 100%;
+  margin: 0;
+}
+
+.composer.is-editing-queue {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-subtle));
+  box-shadow: var(--shadow-md), 0 0 0 2px var(--accent-soft);
+}
+
+.composer-edit-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border-subtle));
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  min-width: 0;
+}
+
+.composer-edit-banner-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Lody Collapsible Message Queue Tray */
+.queue-tray {
+  container-type: inline-size;
+  border: 1px solid var(--border-subtle);
+  border-bottom: 0;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  background: var(--bg-elevated);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.queue-tray + .composer {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.btn.queue-tray-toggle {
+  width: 100%;
+  justify-content: flex-start;
+  min-height: 32px;
+  padding: 5px 11px;
+  border-radius: 0;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: transparent;
+  gap: 6px;
+}
+
+.btn.queue-tray-toggle:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.queue-tray-title {
+  font-weight: 600;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.queue-tray-count {
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.queue-tray-hint {
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-tray-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 8px 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 184px;
+  overflow-y: auto;
+}
+
+.queue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  min-width: 0;
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+.queue-row[data-editing="true"] {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-subtle));
+  background: var(--accent-soft);
+}
+
+.queue-row-index {
+  font: 11px/1.4 var(--mono);
+  color: var(--text-muted);
+  flex-shrink: 0;
+  min-width: 22px;
+}
+
+.queue-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.queue-row-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-diff-tags {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.queue-diff-tag {
+  font-size: 10.5px;
+  padding: 0 5px;
+}
+
+.queue-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.btn.queue-row-btn {
+  min-height: 24px;
+  width: 24px;
+  padding: 0;
+  color: var(--text-secondary);
+}
+
+.btn.queue-row-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.btn.queue-row-btn.danger:hover:not(:disabled) {
+  color: var(--status-danger);
+  background: var(--status-danger-soft);
+}
+
+@container (max-width: 520px) {
+  .queue-diff-tags,
+  .queue-tray-hint {
+    display: none;
+  }
+}
+
+/* Turn Continuation Status Banner */
+.continuation-banner {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.continuation-banner.is-pending {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border-subtle));
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.continuation-banner.is-pending > svg {
+  color: var(--accent);
+}
+
+.continuation-banner.is-dispatched {
+  border-color: var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.continuation-banner.is-dispatched > svg {
+  color: var(--status-success);
+}
+
+.continuation-banner.is-exhausted {
+  border-color: color-mix(in srgb, var(--status-warn) 36%, var(--border-subtle));
+  background: var(--status-warn-soft);
+  color: var(--text-primary);
+}
+
+.continuation-banner.is-exhausted > svg {
+  color: var(--status-warn);
+}
+
+.continuation-banner-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.btn.continuation-cancel-btn {
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: 12px;
+  margin-left: auto;
 }
 
 .composer:focus-within {
@@ -1670,6 +1920,25 @@ pre {
   width: 32px;
   height: 32px;
   padding: 0;
+}
+
+.composer .btn.composer-enqueue-btn,
+.composer .btn.composer-save-edit {
+  width: auto;
+  height: auto;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  gap: 5px;
+}
+
+.composer .btn.composer-cancel-edit {
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  gap: 4px;
 }
 
 .composer-stop {
@@ -2180,10 +2449,18 @@ pre {
   .welcome-action {
     padding: 8px 11px;
   }
+  .composer-dock {
+    width: calc(100% - 16px);
+    margin: 6px auto 10px;
+  }
   .composer {
     width: calc(100% - 16px);
     margin: 6px auto 10px;
     padding: 8px 10px;
+  }
+  .composer-dock > .composer {
+    width: 100%;
+    margin: 0;
   }
   .composer textarea {
     min-height: 44px;
@@ -2205,5 +2482,12 @@ pre {
   }
   input, textarea {
     font-size: 16px;
+  }
+}
+
+@media (max-width: 520px) {
+  .queue-diff-tags,
+  .queue-tray-hint {
+    display: none;
   }
 }

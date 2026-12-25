@@ -683,3 +683,25 @@ export function IconKeyboard(props: IconProps) {
     </svg>
   );
 }
+
+export function IconListQueue(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M4 6.5h12" />
+      <path d="M4 12h10" />
+      <path d="M4 17.5h8" />
+      <path d="M17.5 14v6" />
+      <path d="M14.5 17h6" />
+    </svg>
+  );
+}
+
+export function IconLock(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <rect x="5" y="11" width="14" height="9.5" rx="2" />
+      <path d="M8.5 11V8a3.5 3.5 0 0 1 7 0v3" />
+      <path d="M12 15v2" />
+    </svg>
+  );
+}

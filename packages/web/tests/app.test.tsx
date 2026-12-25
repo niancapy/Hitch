@@ -59,7 +59,10 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     "board.comment_list": [],
     "mesh.list_artifacts": [],
     "bot.list": [],
+    "bot.mind_history": ({ bot_id }: { bot_id: string }) => ({ bot_id, session_frozen: false, commits: [] }),
     "takeover.list": [],
+    "turn.continuation_list": { continuations: [] },
+    "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({ thread_id, items: [] }),
     "quota.status_get": ({ target_node_id }: { target_node_id: string }) => quota(target_node_id),
     "hosts.list": { local_node_id: "local", local_display_name: "Local", servers: [], ssh_targets: [] },
     "pty.detach": null,
@@ -2076,4 +2079,146 @@ it("P1-6: lets Ctrl+B, Ctrl+K and Ctrl+, pass through to @xterm/xterm while keep
   await act(async () => { xtermInput.dispatchEvent(ctrlBackquote); });
   expect(ctrlBackquote.defaultPrevented).toBe(true);
   expect(within(drawer).getByRole("button", { name: "bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
+});
+
+it("wires Lody message queue events/RPCs, turn continuation lifecycle, and Bot mind Git history/rollback end-to-end", async () => {
+  const bot = {
+    bot_id: "b-mind", name: "Mind-Lead", host_node_id: "local", visible_nodes: ["local"],
+    default_profile: "default", soul_sha256: "aaaa1111bbbb", memory_sha256: "cccc2222dddd",
+    home_thread_id: null, sleep_status: "awake", last_active_at_ms: 100, last_hlc_key: "1", deleted: false,
+  };
+  const pendingContinuation = {
+    thread_id: "t", interrupted_turn_id: "turn-old", continuation_turn_id: null,
+    attempt_count: 0, status: "pending", cancel_reason: null, created_at_ms: 10, updated_at_ms: 10,
+  };
+  const q1 = {
+    queue_id: "q-1", thread_id: "t", position: 1, text: "Queued follow-up",
+    frozen_config: { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
+    attachments: [], status: "queued", created_at_ms: 100, updated_at_ms: 100,
+  };
+  const q2 = {
+    queue_id: "q-2", thread_id: "t", position: 2, text: "Second queued step",
+    frozen_config: { agent_slot: "system_pi", model: "claude-sonnet-4", effort: "low", permission_mode: "auto" },
+    attachments: [], status: "queued", created_at_ms: 200, updated_at_ms: 200,
+  };
+
+  const { calls, replies, push } = await mount(false, undefined, ["t"], {
+    "turn.continuation_list": { continuations: [pendingContinuation] },
+    "thread.queue_list": { thread_id: "t", items: [q1] },
+    "thread.subscribe": [{
+      thread_id: "t", turn_id: "turn-live", item_id: null, seq: 1,
+      event_kind: "assistant_delta", payload: { text: "Streaming reply" }, created_at_ms: 50,
+    }],
+    "bot.list": [bot],
+    "bot.mind_get": {
+      bot_id: "b-mind", soul_md: "# Soul v2", memory_md: "# Mem v2",
+      soul_sha256: "aaaa1111bbbb", memory_sha256: "cccc2222dddd",
+    },
+    "bot.mind_history": {
+      bot_id: "b-mind", session_frozen: true,
+      commits: [{
+        commit_oid: "1122334455667788", message: "Update persona rules",
+        timestamp_ms: Date.now() - 120_000, changed_paths: ["SOUL.md"],
+      }],
+    },
+  });
+
+  // 1. Select active thread -> shows pending continuation banner + queued message tray loaded via thread.queue_list
+  await click("codex · t");
+  expect(calls).toContainEqual({ method: "turn.continuation_list", params: {} });
+  expect(calls).toContainEqual({ method: "thread.queue_list", params: { thread_id: "t" } });
+  expect(screen.getByText("检测到上次重启中断，将自动续推一次（continue）")).toBeTruthy();
+  expect(screen.getByText("Queued follow-up")).toBeTruthy();
+
+  // Cancel continuation via turn.continuation_cancel
+  replies["turn.continuation_cancel"] = { cancelled: true };
+  await click("取消续推");
+  expect(calls).toContainEqual({ method: "turn.continuation_cancel", params: { thread_id: "t" } });
+  expect(screen.queryByText("检测到上次重启中断，将自动续推一次（continue）")).toBeNull();
+
+  // Live event.turn_continuation_updated transitions to exhausted (and ignores stale older timestamp)
+  push("event.turn_continuation_updated", {
+    record: { ...pendingContinuation, status: "exhausted", attempt_count: 1, updated_at_ms: Date.now() + 5_000 },
+    reason: "exhausted",
+  });
+  expect(screen.getByText("自动续推再次中断，已停止自动重试，请手动确认后继续")).toBeTruthy();
+  push("event.turn_continuation_updated", {
+    record: { ...pendingContinuation, status: "pending", updated_at_ms: 1 },
+    reason: "stale",
+  });
+  expect(screen.getByText("自动续推再次中断，已停止自动重试，请手动确认后继续")).toBeTruthy();
+
+  // 2. Collapse queue tray, receive event.queue_updated -> count updates to 2 without expanding
+  const trayToggle = screen.getByRole("button", { name: /待发送队列/ });
+  fireEvent.click(trayToggle);
+  expect(trayToggle.getAttribute("aria-expanded")).toBe("false");
+  push("event.queue_updated", { thread_id: "t", reason: "enqueued", items: [q1, q2] });
+  expect(trayToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(within(trayToggle).getByText("2")).toBeTruthy();
+
+  // Expand tray, type draft, edit q-1 in-place -> calls thread.queue_edit & restores draft
+  fireEvent.click(trayToggle);
+  typeIn("消息", "Keep this draft");
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  expect(screen.getByText(/正在编辑第.*1.*条排队消息/)).toBeTruthy();
+  typeIn("消息", "Edited follow-up");
+  replies["thread.queue_edit"] = { item: { ...q1, text: "Edited follow-up" }, changed: true };
+  await click("保存修改");
+  expect(calls).toContainEqual({
+    method: "thread.queue_edit",
+    params: {
+      thread_id: "t", queue_id: "q-1", text: "Edited follow-up",
+      frozen_config: { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
+      attachments: [],
+    },
+  });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Keep this draft");
+
+  // Enqueue draft while turn is active -> calls thread.queue_enqueue
+  replies["thread.queue_enqueue"] = {
+    item: { ...q2, queue_id: "q-3", position: 3, text: "Keep this draft" },
+  };
+  await click("加入队列");
+  expect(calls).toContainEqual({
+    method: "thread.queue_enqueue",
+    params: expect.objectContaining({ thread_id: "t", text: "Keep this draft", attachments: [] }),
+  });
+
+  // Remove queued item -> calls thread.queue_remove
+  replies["thread.queue_remove"] = { removed: true };
+  await click("移除第 1 条排队消息");
+  expect(calls).toContainEqual({
+    method: "thread.queue_remove",
+    params: { thread_id: "t", queue_id: "q-1" },
+  });
+
+  // 3. Open Bots -> shows session_frozen badge & Git history -> confirm rollback calls bot.mind_rollback and refreshes
+  await click("Bots");
+  expect(calls).toContainEqual({ method: "bot.mind_history", params: { bot_id: "b-mind", limit: 20 } });
+  expect(screen.getByText("当前常驻会话已冻结记忆快照（保护 Prompt 缓存，新会话或重连生效）")).toBeTruthy();
+  expect(screen.getByText("1122334")).toBeTruthy();
+
+  replies["bot.mind_rollback"] = {
+    bot_id: "b-mind", rolled_back_to: "1122334455667788",
+    new_commit_oid: "ffeeddccbbaa9988", session_frozen: true,
+  };
+  replies["bot.mind_get"] = {
+    bot_id: "b-mind", soul_md: "# Soul v1", memory_md: "# Mem v1",
+    soul_sha256: "000011112222", memory_sha256: "999988887777",
+  };
+  replies["bot.mind_history"] = {
+    bot_id: "b-mind", session_frozen: true,
+    commits: [
+      { commit_oid: "ffeeddccbbaa9988", message: "Rollback to 1122334", timestamp_ms: Date.now(), changed_paths: ["SOUL.md"] },
+      { commit_oid: "1122334455667788", message: "Update persona rules", timestamp_ms: Date.now() - 120_000, changed_paths: ["SOUL.md"] },
+    ],
+  };
+  await click("回滚至 1122334");
+  await click("确认回滚至 1122334");
+  expect(calls).toContainEqual({
+    method: "bot.mind_rollback",
+    params: { bot_id: "b-mind", commit_oid: "1122334455667788" },
+  });
+  expect((screen.getByLabelText("SOUL.md") as HTMLTextAreaElement).value).toBe("# Soul v1");
+  expect(screen.getByText("ffeeddc")).toBeTruthy();
 });

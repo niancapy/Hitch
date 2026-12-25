@@ -10,9 +10,12 @@ import {
   type BotRecord, type ProjectTakeover, type InboxItem, type BoardUpdateEvent,
   type ProjectUpsertParams, type MountUpsertParams, type BoardIssueCreateParams, type BoardIssueUpdateParams,
   type BoardIssueMoveParams, type BoardIssueMoveResult, type BoardCommentAddParams, type VerifyGateReceipt,
-  type BotUpsertParams, type BotMindDocuments, type BotMindUpdateParams, type TakeoverBindParams,
+  type BotUpsertParams, type BotMindDocuments, type BotMindUpdateParams, type BotMindHistoryResult,
+  type BotMindRollbackParams, type BotMindRollbackResult, type TakeoverBindParams,
   type NodeSelfUpgradeParams, type NodeSelfUpgradeResult, type TraceWaterfall, type TraceWaterfallParams,
-  type MeshResourceDashboard,
+  type MeshResourceDashboard, type QueuedMessage, type QueueUpdatedNotification,
+  type ThreadQueueEnqueueParams, type ThreadQueueEditParams, type ThreadQueueRemoveParams,
+  type TurnContinuationRecord, type TurnContinuationUpdatedNotification,
 } from "@hitch/protocol";
 
 function socketUrl() {
@@ -44,6 +47,12 @@ function mergeComments(existing: BoardComment[], incoming: BoardComment[]) {
   const byId = new Map(existing.map(c => [c.comment_id, c]));
   for (const comment of incoming) byId.set(comment.comment_id, comment);
   return Array.from(byId.values()).sort((a, b) => a.created_at_ms - b.created_at_ms);
+}
+
+function normalizeQueueItems(items: QueuedMessage[]) {
+  return items
+    .filter(item => item.status === "queued")
+    .toSorted((a, b) => a.position - b.position || a.created_at_ms - b.created_at_ms);
 }
 
 type IssueOverlay =
@@ -90,6 +99,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [prefs, setPrefs] = useState<UiSurfacePreferences>();
   const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
+  const [queueByThread, setQueueByThread] = useState<Record<string, QueuedMessage[]>>({});
+  const queueVersion = useRef(new Map<string, number>());
+  const [continuationsByThread, setContinuationsByThread] = useState<Record<string, TurnContinuationRecord>>({});
   const [requests, setRequests] = useState<PermissionRequest[]>([]);
   const [snapshot, setSnapshot] = useState<NodeSettingsSnapshot>();
   const [settings, setSettings] = useState<NodeSettingsSnapshot>();
@@ -113,6 +125,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const inFlightTakeoverOverlay = useRef<Map<string, TakeoverOverlay> | null>(null);
   const inFlightDeletedProjects = useRef<Set<string> | null>(null);
   const inFlightDeletedBots = useRef<Set<string> | null>(null);
+  const inFlightContinuationOverlay = useRef<Map<string, TurnContinuationRecord> | null>(null);
 
   function notifyNew(request: PermissionRequest) {
     if (pendingIds.current.has(request.request_id)) return;
@@ -236,6 +249,31 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     });
   }
 
+  function applyQueueUpdate(notification: QueueUpdatedNotification) {
+    const id = notification.thread_id;
+    queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+    setQueueByThread(current => ({ ...current, [id]: normalizeQueueItems(notification.items) }));
+  }
+
+  function upsertContinuationState(record: TurnContinuationRecord) {
+    const overlay = inFlightContinuationOverlay.current;
+    if (overlay) {
+      const prev = overlay.get(record.thread_id);
+      if (!prev || record.updated_at_ms >= prev.updated_at_ms) {
+        overlay.set(record.thread_id, record);
+      }
+    }
+    setContinuationsByThread(current => {
+      const prev = current[record.thread_id];
+      if (prev && record.updated_at_ms < prev.updated_at_ms) return current;
+      return { ...current, [record.thread_id]: record };
+    });
+  }
+
+  function applyTurnContinuationUpdate(notification: TurnContinuationUpdatedNotification) {
+    upsertContinuationState(notification.record);
+  }
+
   function applyInboxItem(item: InboxItem) {
     if (item.kind === "permission") {
       const { kind: _kind, ...request } = item;
@@ -259,6 +297,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     onBoardUpdated: applyBoardUpdate,
     onBotUpdated: upsertBotState,
     onTakeoverUpdated: upsertTakeoverState,
+    onQueueUpdated: applyQueueUpdate,
+    onTurnContinuationUpdated: applyTurnContinuationUpdate,
     onInboxItem: applyInboxItem,
     onSshBootstrapProgress({ target_id, stage, detail }) {
       setBootstrap(current => current[target_id]?.inFlight
@@ -613,6 +653,91 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return client.botMindGet({ bot_id });
   }
 
+  async function getBotMindHistory(bot_id: string, limit = 20): Promise<BotMindHistoryResult | undefined> {
+    if (client.state !== "connected") return undefined;
+    return client.botMindHistory({ bot_id, limit });
+  }
+
+  async function rollbackBotMind(params: BotMindRollbackParams): Promise<BotMindRollbackResult> {
+    if (client.state !== "connected") throw new Error("WebSocket disconnected");
+    const result = await client.botMindRollback(params);
+    return result;
+  }
+
+  async function loadThreadQueue(thread_id: string) {
+    if (client.state !== "connected") return;
+    const version = queueVersion.current.get(thread_id) ?? 0;
+    try {
+      const result = await client.threadQueueList({ thread_id });
+      if ((queueVersion.current.get(thread_id) ?? 0) === version) {
+        setQueueByThread(current => ({ ...current, [thread_id]: normalizeQueueItems(result.items) }));
+      }
+    } catch (err) {
+      report(err as Error);
+    }
+  }
+
+  function enqueueThreadMessage(params: ThreadQueueEnqueueParams) {
+    return run(async () => {
+      const result = await client.threadQueueEnqueue(params);
+      const id = params.thread_id;
+      queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+      setQueueByThread(current => {
+        const next = [...(current[id] ?? []).filter(i => i.queue_id !== result.item.queue_id), result.item];
+        return { ...current, [id]: normalizeQueueItems(next) };
+      });
+    });
+  }
+
+  function editThreadQueueItem(params: ThreadQueueEditParams) {
+    return run(async () => {
+      const result = await client.threadQueueEdit(params);
+      const id = params.thread_id;
+      queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+      setQueueByThread(current => {
+        const rows = current[id] ?? [];
+        const exists = rows.some(i => i.queue_id === result.item.queue_id);
+        const next = exists
+          ? rows.map(i => (i.queue_id === result.item.queue_id ? result.item : i))
+          : [...rows, result.item];
+        return { ...current, [id]: normalizeQueueItems(next) };
+      });
+    });
+  }
+
+  function removeThreadQueueItem(params: ThreadQueueRemoveParams) {
+    return run(async () => {
+      const result = await client.threadQueueRemove(params);
+      if (!result.removed) return;
+      const id = params.thread_id;
+      queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+      setQueueByThread(current => ({
+        ...current,
+        [id]: (current[id] ?? []).filter(i => i.queue_id !== params.queue_id),
+      }));
+    });
+  }
+
+  function cancelTurnContinuation(thread_id: string, reason?: string) {
+    return run(async () => {
+      const result = await client.turnContinuationCancel({ thread_id, reason });
+      if (result.cancelled) {
+        setContinuationsByThread(current => {
+          const prev = current[thread_id];
+          if (!prev) return current;
+          const updated: TurnContinuationRecord = {
+            ...prev,
+            status: "cancelled",
+            cancel_reason: reason ?? prev.cancel_reason ?? "user_cancelled",
+            updated_at_ms: Math.max(prev.updated_at_ms + 1, Date.now()),
+          };
+          inFlightContinuationOverlay.current?.set(thread_id, updated);
+          return { ...current, [thread_id]: updated };
+        });
+      }
+    });
+  }
+
   async function putBotMind(params: BotMindUpdateParams) {
     let updated: BotMindDocuments | undefined;
     await run(async () => {
@@ -743,6 +868,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     const takeoverOverlay = new Map<string, TakeoverOverlay>();
     const deletedProjects = new Set<string>();
     const deletedBots = new Set<string>();
+    const continuationOverlay = new Map<string, TurnContinuationRecord>();
     inFlightIssueOverlay.current = issueOverlay;
     inFlightIssueReceipts.current = issueReceipts;
     inFlightBotOverlay.current = botOverlay;
@@ -750,6 +876,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     inFlightTakeoverOverlay.current = takeoverOverlay;
     inFlightDeletedProjects.current = deletedProjects;
     inFlightDeletedBots.current = deletedBots;
+    inFlightContinuationOverlay.current = continuationOverlay;
 
     function releaseOverlays() {
       if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
@@ -759,6 +886,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
       if (inFlightDeletedProjects.current === deletedProjects) inFlightDeletedProjects.current = null;
       if (inFlightDeletedBots.current === deletedBots) inFlightDeletedBots.current = null;
+      if (inFlightContinuationOverlay.current === continuationOverlay) inFlightContinuationOverlay.current = null;
     }
 
     void client.arenaList().then(list => {
@@ -784,6 +912,26 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           client.threadList().then(setThreads),
           client.prefsUiSurfaceGet().then(setPrefs),
           refreshInbox(),
+          client.turnContinuationList().then(({ continuations }) => {
+            if (controller.signal.aborted) return;
+            const map = new Map<string, TurnContinuationRecord>();
+            for (const record of continuations) {
+              const prev = map.get(record.thread_id);
+              if (!prev || record.updated_at_ms >= prev.updated_at_ms) {
+                map.set(record.thread_id, record);
+              }
+            }
+            for (const [threadId, record] of continuationOverlay) {
+              const prev = map.get(threadId);
+              if (!prev || record.updated_at_ms >= prev.updated_at_ms) {
+                map.set(threadId, record);
+              }
+            }
+            if (inFlightContinuationOverlay.current === continuationOverlay) {
+              inFlightContinuationOverlay.current = null;
+            }
+            setContinuationsByThread(Object.fromEntries(map.entries()));
+          }),
           client.projectList().then(setProjects),
           client.mountList().then(list => setMounts(list.filter(m => !m.deleted))),
           client.boardIssueList().then(list => {
@@ -903,8 +1051,12 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     upsertProject, deleteProject, upsertMount, deleteMount,
     createIssue, updateIssue, moveIssue, deleteIssue,
     loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
-    bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind, bindTakeover, unbindTakeover,
-    threads, setThreads, events, requests, inboxAlerts, refreshInbox,
+    bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
+    getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
+    threads, setThreads, events, queueByThread, loadThreadQueue,
+    enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
+    continuationsByThread, cancelTurnContinuation,
+    requests, inboxAlerts, refreshInbox,
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, nodes, online, local, hosts, refreshHosts,
     bootstrap, connect,

@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import type {
-  AutonomyMode, BotMindDocuments, BotMindUpdateParams, BotRecord, BotUpsertParams,
-  ProjectSummary, ProjectTakeover, TakeoverBindParams, WorkerProfile,
+  AutonomyMode, BotMindDocuments, BotMindHistoryResult, BotMindRollbackParams, BotMindRollbackResult,
+  BotMindUpdateParams, BotRecord, BotUpsertParams, ProjectSummary, ProjectTakeover, TakeoverBindParams,
+  WorkerProfile,
 } from "@hitch/protocol";
 import {
-  IconBots, IconClose, IconMoon, IconPlus, IconSave, IconShieldCheck, IconSun, IconTrash,
-  IconUnlink, IconUserCheck,
+  IconBots, IconClock, IconClose, IconGitBranch, IconLock, IconMoon, IconPlus, IconRefresh,
+  IconRollback, IconSave, IconShieldCheck, IconSun, IconTrash, IconUnlink, IconUserCheck,
 } from "../icons";
 import type { Device } from "../Settings";
 import { Badge, Button, Card, Input, Textarea } from "../primitives";
@@ -23,9 +24,25 @@ export type BotStudioPanelProps = {
   onBotSleep: (botId: string) => Promise<boolean>;
   onMindGet: (botId: string) => Promise<BotMindDocuments | undefined>;
   onMindPut: (params: BotMindUpdateParams) => Promise<BotMindDocuments | undefined>;
+  onMindHistory?: (botId: string, limit?: number) => Promise<BotMindHistoryResult | undefined>;
+  onMindRollback?: (params: BotMindRollbackParams) => Promise<BotMindRollbackResult | undefined>;
   onTakeoverBind: (params: TakeoverBindParams) => Promise<boolean>;
   onTakeoverUnbind: (takeoverId: string) => Promise<boolean>;
 };
+
+export function formatRelativeTime(timestampMs: number, nowMs: number = Date.now()): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "未知时间";
+  const diff = Math.max(0, nowMs - timestampMs);
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff < 30 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
+  const d = new Date(timestampMs);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
 
 type BotDetailTab = "all" | "overview" | "mind" | "permissions";
 
@@ -156,7 +173,8 @@ type MindDraft = { soul_md: string; memory_md: string; dirty: boolean };
 
 export function BotStudioPanel({
   bots, nodes, profiles, projects, takeovers, busy,
-  onBotUpsert, onBotDelete, onBotWake, onBotSleep, onMindGet, onMindPut, onTakeoverBind, onTakeoverUnbind,
+  onBotUpsert, onBotDelete, onBotWake, onBotSleep, onMindGet, onMindPut,
+  onMindHistory, onMindRollback, onTakeoverBind, onTakeoverUnbind,
 }: BotStudioPanelProps) {
   const activeBots = useMemo(() => bots.filter(b => !b.deleted), [bots]);
   const [selectedBotId, setSelectedBotId] = useState("");
@@ -169,6 +187,12 @@ export function BotStudioPanel({
   const [mindStatus, setMindStatus] = useState("");
   const [mindError, setMindError] = useState("");
   const [mindLoading, setMindLoading] = useState(false);
+
+  const [historyByBot, setHistoryByBot] = useState<Record<string, BotMindHistoryResult>>({});
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [confirmRollbackOid, setConfirmRollbackOid] = useState("");
+  const [rollingBackOid, setRollingBackOid] = useState("");
 
   const [bindProjectId, setBindProjectId] = useState("");
   const [bindRole, setBindRole] = useState("lead");
@@ -193,6 +217,8 @@ export function BotStudioPanel({
     let current = true;
     setMindStatus("");
     setMindError("");
+    setHistoryError("");
+    setConfirmRollbackOid("");
     setMindLoading(true);
     void onMindGet(activeBotId).then(docs => {
       if (!current || !docs) return;
@@ -206,6 +232,19 @@ export function BotStudioPanel({
     }).finally(() => {
       if (current) setMindLoading(false);
     });
+
+    if (onMindHistory) {
+      setHistoryLoading(true);
+      void onMindHistory(activeBotId).then(history => {
+        if (!current || !history) return;
+        setHistoryByBot(prev => ({ ...prev, [activeBotId]: history }));
+      }).catch(error => {
+        if (current) setHistoryError("版本历史读取失败 · " + (error as Error).message);
+      }).finally(() => {
+        if (current) setHistoryLoading(false);
+      });
+    }
+
     return () => { current = false; };
   }, [activeBotId]);
 
@@ -219,12 +258,29 @@ export function BotStudioPanel({
     [takeovers, activeBotId],
   );
   const currentMind = activeBotId ? mindByBot[activeBotId] : undefined;
+  const currentHistory = activeBotId ? historyByBot[activeBotId] : undefined;
   const currentDraft = activeBotId
     ? (mindDrafts[activeBotId] ?? { soul_md: currentMind?.soul_md ?? "", memory_md: currentMind?.memory_md ?? "", dirty: false })
     : { soul_md: "", memory_md: "", dirty: false };
 
   const soulHash = currentMind?.soul_sha256 || selectedBot?.soul_sha256 || "";
   const memoryHash = currentMind?.memory_sha256 || selectedBot?.memory_sha256 || "";
+
+  async function refreshMindHistory(botId: string) {
+    if (!onMindHistory) return;
+    setHistoryError("");
+    setHistoryLoading(true);
+    try {
+      const history = await onMindHistory(botId);
+      if (history) {
+        setHistoryByBot(prev => ({ ...prev, [botId]: history }));
+      }
+    } catch (error) {
+      setHistoryError("版本历史读取失败 · " + (error as Error).message);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
 
   async function saveMind() {
     if (!selectedBot || busy) return;
@@ -246,8 +302,50 @@ export function BotStudioPanel({
         [selectedBot.bot_id]: { soul_md: updated.soul_md, memory_md: updated.memory_md, dirty: false },
       }));
       setMindStatus("已保存 SOUL.md 与 MEMORY.md");
+      if (onMindHistory) void refreshMindHistory(selectedBot.bot_id);
     } catch (error) {
       setMindError("保存失败，编辑内容已保留 · " + (error as Error).message);
+    }
+  }
+
+  async function handleMindRollback(commitOid: string) {
+    if (!selectedBot || !onMindRollback || busy || rollingBackOid) return;
+    setHistoryError("");
+    setMindStatus("");
+    setRollingBackOid(commitOid);
+    try {
+      const result = await onMindRollback({ bot_id: selectedBot.bot_id, commit_oid: commitOid });
+      if (!result) {
+        setHistoryError("回滚失败，未收到服务端确认。");
+        return;
+      }
+      setConfirmRollbackOid("");
+      const [docs, history] = await Promise.all([
+        onMindGet(selectedBot.bot_id),
+        onMindHistory ? onMindHistory(selectedBot.bot_id) : Promise.resolve(undefined),
+      ]);
+      if (docs) {
+        setMindByBot(prev => ({ ...prev, [selectedBot.bot_id]: docs }));
+        setMindDrafts(prev => ({
+          ...prev,
+          [selectedBot.bot_id]: { soul_md: docs.soul_md, memory_md: docs.memory_md, dirty: false },
+        }));
+      }
+      if (history) {
+        setHistoryByBot(prev => ({ ...prev, [selectedBot.bot_id]: history }));
+      } else {
+        setHistoryByBot(prev => {
+          const existing = prev[selectedBot.bot_id];
+          return existing
+            ? { ...prev, [selectedBot.bot_id]: { ...existing, session_frozen: result.session_frozen } }
+            : prev;
+        });
+      }
+      setMindStatus(`已回滚至 ${result.rolled_back_to.slice(0, 7)}（新提交 ${result.new_commit_oid.slice(0, 7)}）`);
+    } catch (error) {
+      setHistoryError("回滚失败 · " + (error as Error).message);
+    } finally {
+      setRollingBackOid("");
     }
   }
 
@@ -396,6 +494,12 @@ export function BotStudioPanel({
                     <IconSave size={14} />保存 SOUL &amp; MEMORY
                   </Button>
                 </div>
+                {currentHistory?.session_frozen && (
+                  <div className="mind-frozen-badge" role="status">
+                    <IconLock size={13.5} />
+                    <span>当前常驻会话已冻结记忆快照（保护 Prompt 缓存，新会话或重连生效）</span>
+                  </div>
+                )}
                 <div className="row flex-wrap">
                   <span className="badge" title={soulHash || "未写入"}>
                     SOUL SHA-256: {soulHash ? soulHash.slice(0, 12) : "未写入"}
@@ -426,6 +530,102 @@ export function BotStudioPanel({
                       placeholder="# MEMORY\n记录跨会话长期记忆、工程偏好与避坑摘要…" />
                   </label>
                 </div>
+
+                {(onMindHistory || onMindRollback) && (
+                  <div className="mind-history-panel stack" aria-label="记忆版本历史">
+                    <div className="row flex-wrap">
+                      <IconGitBranch size={14} />
+                      <h3 className="grow">版本历史（Git）</h3>
+                      <span className="badge tabular">{currentHistory?.commits.length ?? 0} 条提交</span>
+                      {onMindHistory && (
+                        <Button
+                          className="subtle-outline mind-history-refresh"
+                          disabled={busy || historyLoading}
+                          onClick={() => void refreshMindHistory(selectedBot.bot_id)}
+                        >
+                          <IconRefresh size={13} />
+                          <span>刷新历史</span>
+                        </Button>
+                      )}
+                    </div>
+                    {historyError && <div role="alert">{historyError}</div>}
+                    {historyLoading && !(currentHistory?.commits.length) ? (
+                      <p className="meta">正在读取版本历史…</p>
+                    ) : !(currentHistory?.commits.length) ? (
+                      <p className="meta">暂无提交历史，保存 SOUL.md 或 MEMORY.md 后将自动记录 Git 版本。</p>
+                    ) : (
+                      <ol className="mind-history-list">
+                        {currentHistory.commits.map(commit => {
+                          const shortSha = commit.commit_oid.slice(0, 7);
+                          const confirming = confirmRollbackOid === commit.commit_oid;
+                          const rolling = rollingBackOid === commit.commit_oid;
+                          return (
+                            <li key={commit.commit_oid} className="mind-commit-row">
+                              <div className="mind-commit-main">
+                                <div className="row flex-wrap mind-commit-head">
+                                  <code className="mind-commit-sha tabular" title={commit.commit_oid}>
+                                    {shortSha}
+                                  </code>
+                                  <span className="mind-commit-msg">{commit.message}</span>
+                                  <span className="meta mind-commit-time tabular" title={new Date(commit.timestamp_ms).toLocaleString()}>
+                                    <IconClock size={12} />
+                                    <time dateTime={new Date(commit.timestamp_ms).toISOString()}>
+                                      {formatRelativeTime(commit.timestamp_ms)}
+                                    </time>
+                                  </span>
+                                </div>
+                                {commit.changed_paths.length > 0 && (
+                                  <div className="row flex-wrap mind-commit-paths">
+                                    {commit.changed_paths.map(path => (
+                                      <span key={path} className="badge mind-commit-path">{path}</span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                              {onMindRollback && (
+                                <div className="row mind-commit-actions">
+                                  {confirming ? (
+                                    <>
+                                      <Button
+                                        className="subtle-outline mind-rollback-cancel"
+                                        disabled={rolling}
+                                        onClick={() => setConfirmRollbackOid("")}
+                                      >
+                                        取消
+                                      </Button>
+                                      <Button
+                                        className="danger danger-outline mind-rollback-confirm"
+                                        disabled={busy || Boolean(rollingBackOid)}
+                                        aria-label={`确认回滚至 ${shortSha}`}
+                                        onClick={() => void handleMindRollback(commit.commit_oid)}
+                                      >
+                                        <IconRollback size={13} />
+                                        <span>{rolling ? "回滚中…" : "确认回滚"}</span>
+                                      </Button>
+                                    </>
+                                  ) : (
+                                    <Button
+                                      className="subtle-outline mind-rollback-btn"
+                                      disabled={busy || Boolean(rollingBackOid)}
+                                      aria-label={`回滚至 ${shortSha}`}
+                                      onClick={() => {
+                                        setHistoryError("");
+                                        setConfirmRollbackOid(commit.commit_oid);
+                                      }}
+                                    >
+                                      <IconRollback size={13} />
+                                      <span>回滚至此版本</span>
+                                    </Button>
+                                  )}
+                                </div>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    )}
+                  </div>
+                )}
               </section>
             )}
 

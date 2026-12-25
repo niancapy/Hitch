@@ -225,6 +225,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }, [id, terminal, terminals, local, remoteId]);
 
   async function selectThread(next: ThreadSummary, keepMessage = false) {
+    if (!keepMessage) void gateway.loadThreadQueue(next.thread_id);
     const subscription = client.threadSubscribe({ thread_id: next.thread_id, after_seq: 0 });
     try {
       await subscription;
@@ -379,7 +380,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
-  function send({ adapter, text, model, effort }: Message) {
+  function send({ adapter, text, model, effort, permission_mode }: Message) {
     return run(async () => {
       pinned.current = true;
       if (active) {
@@ -389,7 +390,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       let current = thread;
       if (!current || adapterKey(current.adapter) !== adapterKey(adapter)) {
         current = await client.threadCreate({
-          target_node_id: snapshot!.node_id, adapter, thread_kind: "direct", permission_mode: "ask",
+          target_node_id: snapshot!.node_id, adapter, thread_kind: "direct",
+          permission_mode: permission_mode ?? "ask",
           mount_id: null, project_id: null, issue_id: null, bot_id: null,
         });
         const created = current;
@@ -754,6 +756,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
             events={events}
             onRollback={rollback}
             busy={busy || !!active}
+            continuation={gateway.continuationsByThread[thread.thread_id]}
+            continuationBusy={busy}
+            onCancelContinuation={() => { void gateway.cancelTurnContinuation(thread.thread_id); }}
             onOpenDiff={filePath => {
               if (filePath) setFile(previous => ({ path: filePath, request: (previous?.request ?? 0) + 1 }));
               showDiff();
@@ -812,7 +817,28 @@ export function App({ socketFactory, onBackgroundPermission }: {
         snapshot={snapshot} nodes={online}
         textareaRef={composerRef}
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
-        adapter={thread?.adapter} text={message} onTextChange={setMessage} busy={busy}
+        adapter={thread?.adapter} text={message} onTextChange={setMessage}
+        busy={busy}
+        threadRunning={Boolean(active)}
+        disabled={busy}
+        queueItems={thread ? (gateway.queueByThread[thread.thread_id] ?? []) : undefined}
+        onEnqueue={thread ? (queuedText, frozen_config) =>
+          gateway.enqueueThreadMessage({
+            thread_id: thread.thread_id,
+            text: queuedText,
+            frozen_config,
+            attachments: [],
+          }) : undefined}
+        onSaveQueueEdit={thread ? (queue_id, editedText, frozen_config) =>
+          gateway.editThreadQueueItem({
+            thread_id: thread.thread_id,
+            queue_id,
+            text: editedText,
+            frozen_config,
+            attachments: [],
+          }) : undefined}
+        onRemoveQueueItem={thread ? queue_id =>
+          gateway.removeThreadQueueItem({ thread_id: thread.thread_id, queue_id }) : undefined}
         onOpenTerminal={nodeId && prefs ? () => (online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()) : undefined}
         onNodeChange={node => run(async () => {
           await gateway.loadNode(node);
@@ -942,6 +968,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onBotUpsert={gateway.upsertBot} onBotDelete={gateway.deleteBot}
       onBotWake={gateway.wakeBot} onBotSleep={gateway.sleepBot}
       onMindGet={gateway.getBotMind} onMindPut={gateway.putBotMind}
+      onMindHistory={gateway.getBotMindHistory} onMindRollback={gateway.rollbackBotMind}
       onTakeoverBind={gateway.bindTakeover} onTakeoverUnbind={gateway.unbindTakeover}
     />}
     {page === "arena" && <ArenaPanel nodes={online} profiles={gateway.profiles} arenas={gateway.arenas} busy={busy}
