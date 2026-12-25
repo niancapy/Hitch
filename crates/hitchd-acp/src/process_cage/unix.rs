@@ -1,6 +1,6 @@
 use nix::sys::signal::{Signal, killpg};
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{ForkResult, Pid, fork, read, write};
+use nix::unistd::{ForkResult, Pid, fork};
 use nix::{errno::Errno, libc};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
@@ -122,15 +122,37 @@ mod pipes {
 impl ParentWatch {
     fn start(command: &mut Command, grace: Duration) -> io::Result<Self> {
         let (reader, writer) = pipes::control_pipe()?;
+        let (ready_read, ready_write) = pipes::control_pipe()?;
         let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
         if max_fd < 0 {
             return Err(io::Error::last_os_error());
         }
         // The fork child uses only async-signal-safe operations and never unwinds.
         let pid = match unsafe { fork() }? {
-            ForkResult::Child => watch_parent(reader.as_raw_fd(), max_fd, grace),
+            ForkResult::Child => {
+                watch_parent(reader.as_raw_fd(), ready_write.as_raw_fd(), max_fd, grace)
+            }
             ForkResult::Parent { child } => child,
         };
+        drop(reader);
+        drop(ready_write);
+
+        // Wait until the watcher has detached into its own session (`setsid`)
+        // and closed all inherited file descriptors (including our `writer`).
+        // Without this barrier, killing the owner's process group immediately
+        // after spawn (e.g. a nested ManagedChild) can kill the watcher before
+        // `setsid()`, stranding the child's process group.
+        let mut ack = [0u8; 1];
+        let ready = read_exact_raw(ready_read.as_raw_fd(), &mut ack);
+        drop(ready_read);
+        if ready != Ok(1) || ack[0] != 1 {
+            drop(writer);
+            reap_child(pid);
+            return Err(io::Error::other(
+                "process group watch failed to detach and initialize",
+            ));
+        }
+
         let control = Arc::new(writer);
         let registration = control.clone();
         // Publish the group before exec, even if hitchd dies during spawn. The
@@ -138,7 +160,7 @@ impl ParentWatch {
         unsafe {
             command.pre_exec(move || {
                 let pid = libc::getpid().to_ne_bytes();
-                write(&registration, &pid)?;
+                write_all_raw(registration.as_raw_fd(), &pid).map_err(io::Error::from)?;
                 Ok(())
             });
         }
@@ -146,12 +168,12 @@ impl ParentWatch {
     }
 
     fn stop(self) -> io::Result<()> {
-        let sent = write(&self.control, &[1]);
+        let sent = write_all_raw(self.control.as_raw_fd(), &[1]);
         drop(self.control);
         loop {
             match waitpid(self.pid, None) {
                 Err(Errno::EINTR) => continue,
-                Ok(WaitStatus::Exited(_, 0)) => return sent.map(|_| ()).map_err(Into::into),
+                Ok(WaitStatus::Exited(_, 0)) => return sent.map_err(Into::into),
                 Ok(_) => return Err(io::Error::other("process group watch failed")),
                 Err(error) => return Err(error.into()),
             }
@@ -159,52 +181,142 @@ impl ParentWatch {
     }
 }
 
-fn watch_parent(reader: i32, max_fd: libc::c_long, grace: Duration) -> ! {
-    // Do not pin other groups' control pipes, child stdio, or daemon locks.
+fn read_exact_raw(fd: i32, buf: &mut [u8]) -> Result<usize, Errno> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        let n = unsafe { libc::read(fd, buf[offset..].as_mut_ptr().cast(), buf.len() - offset) };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let err = Errno::last();
+            if err == Errno::EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+        offset += n as usize;
+    }
+    Ok(offset)
+}
+
+fn write_all_raw(fd: i32, buf: &[u8]) -> Result<(), Errno> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        let n = unsafe { libc::write(fd, buf[offset..].as_ptr().cast(), buf.len() - offset) };
+        if n < 0 {
+            let err = Errno::last();
+            if err == Errno::EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(Errno::EPIPE);
+        }
+        offset += n as usize;
+    }
+    Ok(())
+}
+
+fn reap_child(pid: Pid) {
+    loop {
+        match waitpid(pid, None) {
+            Err(Errno::EINTR) => continue,
+            _ => break,
+        }
+    }
+}
+
+fn watch_parent(reader: i32, ready_write: i32, max_fd: libc::c_long, grace: Duration) -> ! {
+    // Detach from the owner's process group/session and close every inherited
+    // descriptor (other control pipes, child stdio, daemon locks) before
+    // acknowledging readiness to the parent.
     unsafe {
-        if libc::setsid() < 0 || libc::dup2(reader, 0) < 0 {
+        if libc::setsid() < 0 {
+            libc::_exit(1);
+        }
+        let mut ready = ready_write;
+        if ready == 0 {
+            ready = libc::dup(ready);
+            if ready < 0 {
+                libc::_exit(1);
+            }
+        }
+        if reader != 0 && libc::dup2(reader, 0) < 0 {
+            libc::_exit(1);
+        }
+        if ready != 1 && libc::dup2(ready, 1) < 0 {
             libc::_exit(1);
         }
         #[cfg(target_os = "linux")]
-        let closed = libc::syscall(libc::SYS_close_range, 1u32, u32::MAX, 0u32) == 0;
+        let closed = libc::syscall(
+            libc::SYS_close_range,
+            2usize,
+            u32::MAX as usize,
+            0usize,
+        ) == 0;
         #[cfg(not(target_os = "linux"))]
         let closed = false;
         if !closed {
-            for fd in 1..max_fd {
+            for fd in 2..max_fd {
                 libc::close(fd as i32);
             }
         }
+        if write_all_raw(1, &[1]).is_err() {
+            libc::_exit(1);
+        }
+        libc::close(1);
     }
-    let receive = |bytes: &mut [u8]| loop {
-        match read(0, bytes) {
-            Err(Errno::EINTR) => continue,
-            result => break result,
-        }
-    };
-    let mut pid = [0; size_of::<libc::pid_t>()];
+
+    let mut pid = [0u8; size_of::<libc::pid_t>()];
     // A failed spawn may send only the disarm byte, with no group registration.
-    if receive(&mut pid) == Ok(pid.len()) && receive(&mut [0]) != Ok(1) {
-        let group = Pid::from_raw(libc::pid_t::from_ne_bytes(pid));
-        match killpg(group, Signal::SIGTERM) {
-            Err(Errno::ESRCH) => unsafe { libc::_exit(0) },
-            Err(_) => unsafe { libc::_exit(1) },
-            Ok(()) => {}
-        }
-        let mut delay = libc::timespec {
-            tv_sec: grace.as_secs() as _,
-            tv_nsec: grace.subsec_nanos().into(),
-        };
-        unsafe {
-            while libc::nanosleep(&raw const delay, &raw mut delay) < 0
-                && Errno::last() == Errno::EINTR
-            {}
-        }
-        match killpg(group, Signal::SIGKILL) {
-            Ok(()) | Err(Errno::ESRCH) => {}
-            Err(_) => unsafe { libc::_exit(1) },
+    if read_exact_raw(0, &mut pid) == Ok(pid.len()) {
+        let mut disarm = [0u8; 1];
+        let disarmed = read_exact_raw(0, &mut disarm) == Ok(1) && disarm[0] == 1;
+        if !disarmed {
+            let raw_group = libc::pid_t::from_ne_bytes(pid);
+            if raw_group <= 0 {
+                unsafe { libc::_exit(1) };
+            }
+            let group = Pid::from_raw(raw_group);
+            match killpg(group, Signal::SIGTERM) {
+                Err(Errno::ESRCH) => unsafe { libc::_exit(0) },
+                Err(_) => unsafe { libc::_exit(1) },
+                Ok(()) => {}
+            }
+            let mut delay = libc::timespec {
+                tv_sec: grace.as_secs() as _,
+                tv_nsec: grace.subsec_nanos().into(),
+            };
+            unsafe {
+                while libc::nanosleep(&raw const delay, &raw mut delay) < 0
+                    && Errno::last() == Errno::EINTR
+                {}
+            }
+            match killpg(group, Signal::SIGKILL) {
+                Ok(()) | Err(Errno::ESRCH) => {}
+                Err(_) => unsafe { libc::_exit(1) },
+            }
         }
     }
     unsafe { libc::_exit(0) }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn watcher_is_already_detached_in_own_session_when_start_returns() {
+    let mut cmd = Command::new("true");
+    let watch = ParentWatch::start(&mut cmd, Duration::from_millis(50)).unwrap();
+    let owner_pgid = unsafe { libc::getpgrp() };
+    let watch_pid = watch.pid.as_raw();
+    let watch_pgid = unsafe { libc::getpgid(watch_pid) };
+    let watch_sid = unsafe { libc::getsid(watch_pid) };
+    assert_eq!(watch_pgid, watch_pid);
+    assert_eq!(watch_sid, watch_pid);
+    assert_ne!(watch_pgid, owner_pgid);
+    drop(cmd);
+    watch.stop().unwrap();
 }
 
 impl ManagedChild {

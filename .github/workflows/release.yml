@@ -59,7 +59,7 @@ jobs:
         run: node scripts/rule-index.mjs check
 
   build-hitchd:
-    name: Build hitchd (${{ matrix.platform }}-${{ matrix.arch }})
+    name: Build hitchd (${{ matrix.label }})
     needs: preflight
     strategy:
       fail-fast: false
@@ -68,33 +68,38 @@ jobs:
           # Pin all Linux builds (x64 and arm64 cross) to ubuntu-22.04 so hitchd
           # and the Linux desktop bundle share the exact same glibc 2.35 baseline.
           - os: ubuntu-22.04
+            label: linux-x64
             platform: linux
             arch: x64
             target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
             bin_ext: ""
             cross: false
           - os: ubuntu-22.04
+            label: linux-arm64
             platform: linux
             arch: arm64
             target: aarch64-unknown-linux-gnu
+            rust_targets: aarch64-unknown-linux-gnu
             bin_ext: ""
             cross: true
+          # Consolidate macOS arm64 + x64 onto a single macos-15 runner so
+          # build-hitchd requests only 1 hosted macOS runner instead of 2,
+          # while uploading the exact same hitchd-macos-{arm64,x64} artifacts.
           - os: macos-15
+            label: macos-arm64+x64
             platform: macos
-            arch: arm64
+            arch: arm64,x64
             target: aarch64-apple-darwin
-            bin_ext: ""
-            cross: false
-          - os: macos-15
-            platform: macos
-            arch: x64
-            target: x86_64-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             bin_ext: ""
             cross: false
           - os: windows-latest
+            label: windows-x64
             platform: windows
             arch: x64
             target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
             bin_ext: ".exe"
             cross: false
     runs-on: ${{ matrix.os }}
@@ -120,12 +125,12 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          key: hitchd-${{ matrix.platform }}-${{ matrix.arch }}
+          key: hitchd-${{ matrix.label }}
 
       - name: Install JavaScript dependencies
         run: pnpm install --frozen-lockfile
@@ -134,6 +139,7 @@ jobs:
         run: pnpm --filter @hitch/web build
 
       - name: Build hitchd release binary
+        if: matrix.platform != 'macos'
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
@@ -141,6 +147,7 @@ jobs:
         run: cargo build -p hitchd-bin --release --locked --target "${{ matrix.target }}"
 
       - name: Package hitchd archive
+        if: matrix.platform != 'macos'
         run: >-
           node scripts/package-release.mjs
           --kind hitchd
@@ -151,12 +158,51 @@ jobs:
           --out-dir dist-hitchd
 
       - name: Upload hitchd artifact
+        if: matrix.platform != 'macos'
         uses: actions/upload-artifact@v7
         with:
           name: hitchd-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             dist-hitchd/*
             !dist-hitchd/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Build and package hitchd release binaries (macOS arm64 + x64)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for entry in "arm64:aarch64-apple-darwin" "x64:x86_64-apple-darwin"; do
+            arch="${entry%%:*}"
+            target="${entry#*:}"
+            cargo build -p hitchd-bin --release --locked --target "$target"
+            node scripts/package-release.mjs \
+              --kind hitchd \
+              --binary "target/${target}/release/hitchd" \
+              --platform macos \
+              --arch "$arch" \
+              --version "${{ needs.preflight.outputs.version }}" \
+              --out-dir "dist-hitchd-${arch}"
+          done
+
+      - name: Upload hitchd artifact (macOS arm64)
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v7
+        with:
+          name: hitchd-macos-arm64
+          path: |
+            dist-hitchd-arm64/*
+            !dist-hitchd-arm64/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload hitchd artifact (macOS x64)
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v7
+        with:
+          name: hitchd-macos-x64
+          path: |
+            dist-hitchd-x64/*
+            !dist-hitchd-x64/SHA256SUMS.txt
           if-no-files-found: error
 
   build-desktop:

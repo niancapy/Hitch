@@ -716,4 +716,48 @@ describe("GitHub Actions workflow quoting and shell regression guards (P1-2)", (
     assert.ok(step, "expected Cargo clippy desktop Tauri host step in ci.yml");
     assert.match(step, /^\s+shell:\s*bash\s*$/m, "clippy step with -- must declare shell: bash");
   });
+
+  it("consolidates macOS hitchd targets onto a single macos-15 runner and keeps fail-fast: false on both matrices", () => {
+    const releaseYaml = fs.readFileSync(
+      path.join(DEFAULT_ROOT, ".github/workflows/release.yml"),
+      "utf8"
+    );
+    const buildHitchdBlock = releaseYaml.match(
+      /^  build-hitchd:\r?\n([\s\S]*?)(?=^  build-desktop:)/m
+    )?.[0];
+    const buildDesktopBlock = releaseYaml.match(
+      /^  build-desktop:\r?\n([\s\S]*?)(?=^  publish:)/m
+    )?.[0];
+
+    assert.ok(buildHitchdBlock, "expected build-hitchd job in release.yml");
+    assert.ok(buildDesktopBlock, "expected build-desktop job in release.yml");
+
+    // Both matrices must disable fail-fast so one platform queue/failure does not cancel others.
+    assert.match(buildHitchdBlock, /^\s+fail-fast:\s*false\s*$/m);
+    assert.match(buildDesktopBlock, /^\s+fail-fast:\s*false\s*$/m);
+
+    // build-hitchd should only request a single macos-15 runner while installing & uploading both macOS arches.
+    const macosRunnerMatches = buildHitchdBlock.match(/^\s+-\s+os:\s*macos-15\s*$/gm) ?? [];
+    assert.equal(
+      macosRunnerMatches.length,
+      1,
+      `expected 1 macos-15 matrix entry in build-hitchd, got ${macosRunnerMatches.length}`
+    );
+    assert.ok(
+      buildHitchdBlock.includes("rust_targets: aarch64-apple-darwin,x86_64-apple-darwin"),
+      "consolidated macOS job must install both aarch64-apple-darwin and x86_64-apple-darwin targets"
+    );
+    assert.ok(
+      buildHitchdBlock.includes("name: hitchd-macos-arm64"),
+      "consolidated macOS job must upload hitchd-macos-arm64 artifact"
+    );
+    assert.ok(
+      buildHitchdBlock.includes("name: hitchd-macos-x64"),
+      "consolidated macOS job must upload hitchd-macos-x64 artifact"
+    );
+    assert.ok(
+      buildDesktopBlock.includes("name: hitchd-${{ matrix.platform }}-${{ matrix.arch }}"),
+      "build-desktop must remain 100% compatible with hitchd-{platform}-{arch} artifact downloads"
+    );
+  });
 });
