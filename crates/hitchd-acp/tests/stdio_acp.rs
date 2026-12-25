@@ -42,7 +42,30 @@ const chunk = text => update({sessionUpdate:'agent_message_chunk', content:{type
 const write = {toolCallId:'edit-1', title:'Write', kind:'edit', rawInput:{path:'local.txt'}};
 const options = ['allow_always','reject_always','allow_once','reject_once'].map(kind =>
     ({kind, optionId:kind.replace('_','-'), name:kind}));
-let promptId, permissionId, scenario, model, initialized, created, steered, cancelled;
+let promptId, permissionId, scenario, model, initialized, created, steered, cancelled, floodTimer;
+function startStderrFlood(mode) {
+    stopStderrFlood();
+    if (mode === 'burst') {
+        const chunk = 'F'.repeat(4096) + '\n';
+        const pump = () => {
+            if (!floodTimer) return;
+            try { writeAllSync(2, chunk); } catch (_) { return; }
+            floodTimer = setImmediate(pump);
+        };
+        floodTimer = setImmediate(pump);
+    } else {
+        floodTimer = setInterval(() => {
+            try { writeAllSync(2, 'trickle-stderr-line\n'); } catch (_) {}
+        }, 2);
+    }
+}
+function stopStderrFlood() {
+    if (floodTimer) {
+        clearImmediate(floodTimer);
+        clearInterval(floodTimer);
+        floodTimer = undefined;
+    }
+}
 function finish(stopReason = 'end_turn') {
     send({id:promptId, result:{stopReason}});
     promptId = undefined;
@@ -57,7 +80,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     assert.equal(msg.jsonrpc, '2.0');
     if (!method) {
         assert.equal(id, permissionId);
-        if (scenario === 'wait') {
+        if (scenario === 'wait' || scenario === 'stderr-flood-wait') {
             assert.equal(cancelled, true);
             assert.deepEqual(msg.result, {outcome:{outcome:'cancelled'}});
             chunk('late update');
@@ -173,6 +196,27 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         case 'stderr-fast':
             writeAllSync(2, 'fast-line-1\nfast-line-2\n');
             chunk('fast-done');
+            return finish();
+        case 'stderr-flood-burst':
+            startStderrFlood('burst');
+            setTimeout(() => {
+                chunk('burst-done');
+                finish();
+            }, 40);
+            return;
+        case 'stderr-flood-trickle':
+            startStderrFlood('trickle');
+            setTimeout(() => {
+                chunk('trickle-done');
+                finish();
+            }, 40);
+            return;
+        case 'stderr-flood-wait':
+            startStderrFlood('burst');
+            return ask(write);
+        case 'stderr-flood-stop':
+            stopStderrFlood();
+            chunk('stopped');
             return finish();
         default:
             assert.fail(scenario);
@@ -666,4 +710,57 @@ async fn shutdown_and_drop_release_the_tree_and_lease() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn continuous_stderr_flood_never_starves_prompt_or_cancel() {
+    const FAST_LIMIT: Duration = Duration::from_secs(5);
+    let root = tempdir().unwrap();
+    let (registry, config) = fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, true);
+    let mut endpoint = start(&registry, config, Arc::new(Pending)).await;
+
+    // 1) Continuous high-frequency stderr burst during turn end (FlushAndDetach)
+    //    and next turn start (Attach) must complete well within 5 seconds.
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let burst = timeout(FAST_LIMIT, endpoint.prompt("stderr-flood-burst", Some(tx)))
+        .await
+        .expect("prompt under continuous stderr burst timed out (control channel starved)")
+        .unwrap();
+    assert_eq!(burst.final_text, "burst-done");
+
+    // 2) Continuous stderr trickle (2ms interval < WINDOWS_IN_FLIGHT_SETTLE) must also
+    //    finish FlushAndDetach promptly instead of looping until 4 MiB.
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let trickle = timeout(
+        FAST_LIMIT,
+        endpoint.prompt("stderr-flood-trickle", Some(tx2)),
+    )
+    .await
+    .expect("prompt under continuous stderr trickle timed out")
+    .unwrap();
+    assert_eq!(trickle.final_text, "trickle-done");
+
+    // 3) Cancel while stderr is actively flooding must not deadlock in flush_and_detach_stderr.
+    let (tx3, mut rx3) = mpsc::unbounded_channel();
+    timeout(FAST_LIMIT, async {
+        tokio::select! {
+            result = endpoint.prompt("stderr-flood-wait", Some(tx3)) => panic!("unexpected prompt finish: {result:?}"),
+            _event = async {
+                loop {
+                    match rx3.recv().await {
+                        Some(AcpTurnEvent::PermissionRequested { .. }) => break,
+                        Some(_) => continue,
+                        None => panic!("event channel closed before permission request"),
+                    }
+                }
+            } => {}
+        }
+        endpoint.cancel().await.unwrap();
+    })
+    .await
+    .expect("cancel under continuous stderr flood timed out");
+
+    let (stopped, _) = prompt(&mut *endpoint, "stderr-flood-stop").await;
+    assert_eq!(stopped.final_text, "stopped");
+    endpoint.shutdown().await.unwrap();
 }

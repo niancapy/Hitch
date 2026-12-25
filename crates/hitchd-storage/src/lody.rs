@@ -274,6 +274,24 @@ impl Storage {
         Ok(count > 0)
     }
 
+    /// Return the head queued message without modifying its status.
+    pub fn peek_next_queued_message(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<QueuedMessage>> {
+        self.db()?
+            .query_row(
+                &format!(
+                    "{QUEUE_SELECT} WHERE thread_id = ?1 AND status = ?2
+                     ORDER BY position ASC, queue_id ASC LIMIT 1"
+                ),
+                params![thread_id.0, label(QueuedMessageStatus::Queued)?],
+                |row| Ok(queue_row(row)),
+            )
+            .optional()?
+            .transpose()
+    }
+
     /// Atomically pop the head queued message and mark it `Dispatched`.
     pub fn pop_next_queued_message(
         &self,

@@ -40,6 +40,10 @@ fn endpoint(url: &str) -> &str {
 }
 
 impl GatewayState {
+    pub(super) fn builtin_pi_models_revision(&self) -> Option<u64> {
+        self.models().ok().and_then(|file| file.config_revision)
+    }
+
     fn models(&self) -> io::Result<Models> {
         let path = self.home.builtin_pi_agent_dir().join("models.json");
         let models: Models = match fs::File::open(path) {
@@ -225,6 +229,7 @@ impl GatewayState {
             tmp.persist(dir.join("models.json")).map_err(internal)?;
             self.register_provider_keys(&file);
             probes.retain(|probe| probe.adapter != AdapterKind::BuiltinPi);
+            self.lody.invalidate_capability_slot("builtin_pi");
         } else {
             self.register_provider_keys(&file);
         }

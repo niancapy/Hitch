@@ -16,7 +16,8 @@ use async_trait::async_trait;
 use hitchd_acp::{
     CapabilityCacheGuard, DEFAULT_CAPABILITY_TTL_MS, LaunchProbeInput, build_cached_capability,
     compute_env_fingerprint as acp_compute_env_fingerprint, degraded_catalog_reason,
-    probe::DefaultProbeRunner, registry::NodeAgentRegistry,
+    probe::{DefaultProbeRunner, ProbeCommandRunner},
+    registry::NodeAgentRegistry,
 };
 use hitchd_orchestrator::{
     OrchestratorError,
@@ -27,7 +28,10 @@ use hitchd_storage::StorageError;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::broadcast;
@@ -54,11 +58,155 @@ pub trait CapabilityProbeProvider: Send + Sync {
         slot: &NodeAgentSlotConfig,
         existing_cache: Option<&CachedAgentCapability>,
     ) -> CachedAgentCapability;
+
+    /// Batch-probes all stale slots in a single pass.
+    /// Default delegates per-slot to [`Self::probe_slot`]; [`DefaultCapabilityProbeProvider`]
+    /// overrides this to execute `probe_all_agents` once ($O(N)$ instead of $O(N^2)$).
+    async fn probe_slots(
+        &self,
+        registry: &NodeAgentRegistry,
+        slots: &[(NodeAgentSlotConfig, Option<CachedAgentCapability>)],
+    ) -> HashMap<String, CachedAgentCapability> {
+        let mut results = HashMap::with_capacity(slots.len());
+        for (slot, existing) in slots {
+            let slot_key = canonical_adapter_slot(&slot.adapter);
+            let candidate = self.probe_slot(registry, slot, existing.as_ref()).await;
+            results.insert(slot_key, candidate);
+        }
+        results
+    }
+}
+
+fn build_capability_from_probe(
+    slot: &NodeAgentSlotConfig,
+    probe: Option<&NodeAgentProbeStatus>,
+    existing_cache: Option<&CachedAgentCapability>,
+    builtin_pi_providers: Option<&[BuiltinPiProviderConfig]>,
+    probed_at_ms: i64,
+) -> CachedAgentCapability {
+    let slot_key = canonical_adapter_slot(&slot.adapter);
+    let Some(probe) = probe else {
+        let mut entry = build_cached_capability(
+            slot_key,
+            existing_cache
+                .map(|c| c.capability_source_version.clone())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            Vec::new(),
+            Vec::new(),
+            false,
+            probed_at_ms,
+        );
+        entry.stale_reason = Some("probe_missing".to_owned());
+        return entry;
+    };
+
+    let healthy = probe.enabled
+        && probe.binary_found
+        && probe.auth_state == AgentAuthState::Ready;
+    let version = probe
+        .version
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| existing_cache.map(|c| c.capability_source_version.clone()))
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    if !healthy {
+        let reason = probe.detail_note.clone().unwrap_or_else(|| {
+            if !probe.enabled {
+                "slot_disabled".to_owned()
+            } else if !probe.binary_found {
+                "binary_not_found".to_owned()
+            } else {
+                "auth_not_ready".to_owned()
+            }
+        });
+        let mut entry = build_cached_capability(
+            slot_key,
+            version,
+            Vec::new(),
+            Vec::new(),
+            false,
+            probed_at_ms,
+        );
+        entry.stale_reason = Some(reason);
+        return entry;
+    }
+
+    let mut models = Vec::new();
+    if let Some(default_model) = slot.default_model.as_deref().map(str::trim)
+        && !default_model.is_empty()
+    {
+        models.push(default_model.to_owned());
+    }
+    if slot.adapter == AdapterKind::BuiltinPi
+        && let Some(providers) = builtin_pi_providers
+    {
+        for provider in providers {
+            for model_id in &provider.models {
+                let fq = if model_id.contains('/') {
+                    model_id.clone()
+                } else {
+                    format!("{}/{model_id}", provider.name)
+                };
+                if !models.contains(&fq) {
+                    models.push(fq);
+                }
+            }
+        }
+    }
+
+    let has_model_select = !models.is_empty()
+        || matches!(
+            slot.adapter,
+            AdapterKind::Codex
+                | AdapterKind::Claude
+                | AdapterKind::BuiltinPi
+                | AdapterKind::SystemPi
+        );
+
+    build_cached_capability(
+        slot_key,
+        version,
+        models,
+        vec![
+            "read_only".to_owned(),
+            "ask".to_owned(),
+            "auto".to_owned(),
+        ],
+        has_model_select,
+        probed_at_ms,
+    )
 }
 
 /// Default capability probe provider backed by `NodeAgentRegistry::probe_all_agents`
 /// and `hitchd_acp::build_cached_capability`.
-pub struct DefaultCapabilityProbeProvider;
+pub struct DefaultCapabilityProbeProvider {
+    runner: Arc<dyn ProbeCommandRunner>,
+    probe_all_calls: AtomicUsize,
+}
+
+impl Default for DefaultCapabilityProbeProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DefaultCapabilityProbeProvider {
+    pub fn new() -> Self {
+        Self::with_runner(Arc::new(DefaultProbeRunner))
+    }
+
+    pub fn with_runner(runner: Arc<dyn ProbeCommandRunner>) -> Self {
+        Self {
+            runner,
+            probe_all_calls: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn probe_all_call_count(&self) -> usize {
+        self.probe_all_calls.load(Ordering::SeqCst)
+    }
+}
 
 #[async_trait]
 impl CapabilityProbeProvider for DefaultCapabilityProbeProvider {
@@ -68,101 +216,52 @@ impl CapabilityProbeProvider for DefaultCapabilityProbeProvider {
         slot: &NodeAgentSlotConfig,
         existing_cache: Option<&CachedAgentCapability>,
     ) -> CachedAgentCapability {
+        let mut results = self
+            .probe_slots(registry, &[(slot.clone(), existing_cache.cloned())])
+            .await;
         let slot_key = canonical_adapter_slot(&slot.adapter);
-        let probes = registry.probe_all_agents(&DefaultProbeRunner, None).await;
-        let probe = probes.into_iter().find(|p| p.adapter == slot.adapter);
+        results.remove(&slot_key).unwrap_or_else(|| {
+            build_capability_from_probe(slot, None, existing_cache, None, now_ms())
+        })
+    }
+
+    async fn probe_slots(
+        &self,
+        registry: &NodeAgentRegistry,
+        slots: &[(NodeAgentSlotConfig, Option<CachedAgentCapability>)],
+    ) -> HashMap<String, CachedAgentCapability> {
+        if slots.is_empty() {
+            return HashMap::new();
+        }
+        self.probe_all_calls.fetch_add(1, Ordering::SeqCst);
+        let probes: HashMap<String, NodeAgentProbeStatus> = registry
+            .probe_all_agents(self.runner.as_ref(), None)
+            .await
+            .into_iter()
+            .map(|p| (canonical_adapter_slot(&p.adapter), p))
+            .collect();
         let probed_at_ms = now_ms();
-
-        let Some(probe) = probe else {
-            let mut entry = build_cached_capability(
-                slot_key,
-                existing_cache
-                    .map(|c| c.capability_source_version.clone())
-                    .unwrap_or_else(|| "unknown".to_owned()),
-                Vec::new(),
-                Vec::new(),
-                false,
-                probed_at_ms,
-            );
-            entry.stale_reason = Some("probe_missing".to_owned());
-            return entry;
-        };
-
-        let healthy = probe.enabled
-            && probe.binary_found
-            && probe.auth_state == AgentAuthState::Ready;
-        let version = probe
-            .version
-            .clone()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| existing_cache.map(|c| c.capability_source_version.clone()))
-            .unwrap_or_else(|| "unknown".to_owned());
-
-        if !healthy {
-            let reason = probe.detail_note.clone().unwrap_or_else(|| {
-                if !probe.enabled {
-                    "slot_disabled".to_owned()
-                } else if !probe.binary_found {
-                    "binary_not_found".to_owned()
-                } else {
-                    "auth_not_ready".to_owned()
-                }
+        let builtin_pi_providers = slots
+            .iter()
+            .any(|(slot, _)| slot.adapter == AdapterKind::BuiltinPi)
+            .then(|| {
+                registry
+                    .build_settings_snapshot("local", "0.0.0", 0.0, Vec::new())
+                    .builtin_pi_providers
             });
-            let mut entry = build_cached_capability(
-                slot_key,
-                version,
-                Vec::new(),
-                Vec::new(),
-                false,
+        let mut results = HashMap::with_capacity(slots.len());
+        for (slot, existing) in slots {
+            let slot_key = canonical_adapter_slot(&slot.adapter);
+            let entry = build_capability_from_probe(
+                slot,
+                probes.get(&slot_key),
+                existing.as_ref(),
+                builtin_pi_providers.as_deref(),
                 probed_at_ms,
             );
-            entry.stale_reason = Some(reason);
-            return entry;
+            results.insert(slot_key, entry);
         }
-
-        let mut models = Vec::new();
-        if let Some(default_model) = slot.default_model.as_deref().map(str::trim)
-            && !default_model.is_empty()
-        {
-            models.push(default_model.to_owned());
-        }
-        if slot.adapter == AdapterKind::BuiltinPi {
-            let snapshot = registry.build_settings_snapshot("local", "0.0.0", 0.0, Vec::new());
-            for provider in snapshot.builtin_pi_providers {
-                for model_id in provider.models {
-                    let fq = if model_id.contains('/') {
-                        model_id
-                    } else {
-                        format!("{}/{model_id}", provider.name)
-                    };
-                    if !models.contains(&fq) {
-                        models.push(fq);
-                    }
-                }
-            }
-        }
-
-        let has_model_select = !models.is_empty()
-            || matches!(
-                slot.adapter,
-                AdapterKind::Codex
-                    | AdapterKind::Claude
-                    | AdapterKind::BuiltinPi
-                    | AdapterKind::SystemPi
-            );
-
-        build_cached_capability(
-            slot_key,
-            version,
-            models,
-            vec![
-                "read_only".to_owned(),
-                "ask".to_owned(),
-                "auto".to_owned(),
-            ],
-            has_model_select,
-            probed_at_ms,
-        )
+        results
     }
 }
 
@@ -191,8 +290,12 @@ impl LodyRuntime {
             capability_cache_guard: CapabilityCacheGuard::new(),
             scheduled_continuations: Mutex::default(),
             continuation_dispatch_delay: Mutex::new(DEFAULT_CONTINUATION_DISPATCH_DELAY),
-            capability_probe: Mutex::new(Arc::new(DefaultCapabilityProbeProvider)),
+            capability_probe: Mutex::new(Arc::new(DefaultCapabilityProbeProvider::new())),
         }
+    }
+
+    pub(super) fn invalidate_capability_slot(&self, adapter_slot: &str) {
+        self.capability_cache_guard.clear_slot(adapter_slot);
     }
 
     pub(super) fn subscribe_queue_updates(&self) -> broadcast::Receiver<QueueUpdatedNotification> {
@@ -270,6 +373,14 @@ pub(super) fn parse_adapter_slot_str(raw: &str) -> RpcResult<AdapterKind> {
     }
 }
 
+pub(super) fn canonical_permission_mode(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::ReadOnly => "read_only",
+        PermissionMode::Ask => "ask",
+        PermissionMode::Auto => "auto",
+    }
+}
+
 pub(super) fn parse_permission_mode_str(raw: &str) -> RpcResult<PermissionMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "read_only" => Ok(PermissionMode::ReadOnly),
@@ -325,12 +436,19 @@ fn compute_slot_env_fingerprint(
     config_revision: u64,
     slot: &NodeAgentSlotConfig,
     extra_env: Option<&BTreeMap<String, String>>,
+    builtin_pi_models_revision: Option<u64>,
 ) -> [u8; 32] {
     let mut pairs = Vec::new();
     pairs.push((
         "__hitch_config_revision".to_owned(),
         config_revision.to_string(),
     ));
+    if let Some(models_revision) = builtin_pi_models_revision {
+        pairs.push((
+            "__hitch_builtin_pi_models_revision".to_owned(),
+            models_revision.to_string(),
+        ));
+    }
     pairs.push((
         "__hitch_adapter_slot".to_owned(),
         canonical_adapter_slot(&slot.adapter),
@@ -535,8 +653,11 @@ impl GatewayState {
         Ok(ThreadQueueRemoveResult { removed })
     }
 
-    /// Atomically pops the next queued message for `thread_id`, broadcasts `Dispatched`
-    /// with the remaining queue snapshot, and starts the next turn using its `frozen_config`.
+    /// Atomically claims the idle session & workspace, pops the next queued message for
+    /// `thread_id`, broadcasts `Dispatched` with the remaining queue snapshot, and starts the
+    /// next turn using its `frozen_config`.
+    /// If the thread or workspace is busy (409), returns `Ok(None)` quietly without popping the
+    /// head item, emitting `TurnFailed`, or modifying `threads.status`.
     pub fn dispatch_next_queued_message<'a>(
         self: &'a Arc<Self>,
         thread_id: &'a ThreadId,
@@ -547,6 +668,20 @@ impl GatewayState {
             if self.active_turn(&thread).is_some() {
                 return Ok(None);
             }
+            if self
+                .hub
+                .storage
+                .peek_next_queued_message(thread_id)
+                .map_err(lody_storage_error)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let prelocked = match self.try_lock_session_and_workspace(&thread) {
+                Ok(guards) => guards,
+                Err(err) if err.code == 409 => return Ok(None),
+                Err(err) => return Err(err),
+            };
             let Some(item) = self
                 .hub
                 .storage
@@ -574,10 +709,16 @@ impl GatewayState {
                 is_continuation: false,
             };
             match self
-                .prompt_with_overrides(thread_id.clone(), Prompt::Text(item.text), overrides)
+                .prompt_with_locked_overrides(
+                    thread_id.clone(),
+                    Prompt::Text(item.text),
+                    overrides,
+                    Some(prelocked),
+                )
                 .await
             {
                 Ok(turn_id) => Ok(Some(turn_id)),
+                Err(err) if err.code == 409 => Ok(None),
                 Err(err) => {
                     // Record failure cleanly instead of silently dropping the dispatched message.
                     let failed_turn = TurnId(Uuid::new_v4().to_string());
@@ -673,7 +814,7 @@ impl GatewayState {
                 continue;
             }
             // Active in-memory session cannot be an interrupted leftover from a prior process.
-            if self.active_turn(&thread).is_some() {
+            if self.is_session_busy(&thread) {
                 continue;
             }
             if thread.updated_at_ms < cutoff_ms {
@@ -797,7 +938,7 @@ impl GatewayState {
         });
     }
 
-    async fn execute_pending_continuation(
+    pub async fn execute_pending_continuation(
         self: &Arc<Self>,
         thread_id: &ThreadId,
         interrupted_turn_id: &TurnId,
@@ -807,8 +948,21 @@ impl GatewayState {
             return Ok(None);
         };
         if self.active_turn(&thread).is_some() {
+            let _ = self.cancel_pending_continuations(thread_id, "thread_busy");
             return Ok(None);
         }
+
+        // Acquire exclusive session + workspace ownership BEFORE marking dispatched.
+        // If a concurrent human prompt or another turn owns the session/workspace (409),
+        // cancel/skip cleanly (human wins) without emitting TurnFailed or touching thread status.
+        let prelocked = match self.try_lock_session_and_workspace(&thread) {
+            Ok(guards) => guards,
+            Err(err) if err.code == 409 => {
+                let _ = self.cancel_pending_continuations(thread_id, "thread_busy");
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
 
         // Pre-allocate continuation_turn_id and atomically transition Pending -> Dispatched.
         // If human already cancelled or sent a message, storage returns Ok(None) and we abort.
@@ -838,14 +992,16 @@ impl GatewayState {
             is_continuation: true,
         };
         match self
-            .prompt_with_overrides(
+            .prompt_with_locked_overrides(
                 thread_id.clone(),
                 Prompt::Text("continue".to_owned()),
                 overrides,
+                Some(prelocked),
             )
             .await
         {
             Ok(turn_id) => Ok(Some(turn_id)),
+            Err(err) if err.code == 409 => Ok(None),
             Err(err) => {
                 let _ = self.hub.append(
                     thread_id,
@@ -907,16 +1063,32 @@ impl GatewayState {
             .map(|entry| (entry.adapter_slot.clone(), entry))
             .collect();
 
+        struct PendingSlotProbe {
+            slot: NodeAgentSlotConfig,
+            slot_key: String,
+            env_fingerprint: [u8; 32],
+            existing: Option<CachedAgentCapability>,
+        }
+
         let probe_provider = self.lody.capability_probe.lock().unwrap().clone();
+        let builtin_pi_models_revision = self.builtin_pi_models_revision();
         let mut entries = Vec::with_capacity(target_slots.len());
         let mut degraded_slots = Vec::new();
+        let mut pending_probes = Vec::new();
         let now = now_ms();
 
         for slot in target_slots {
             let slot_key = canonical_adapter_slot(&slot.adapter);
             let raw_env = slot_raw_extra_env(&config, &slot.adapter);
-            let env_fingerprint =
-                compute_slot_env_fingerprint(config.config_revision, &slot, raw_env);
+            let models_rev = (slot.adapter == AdapterKind::BuiltinPi)
+                .then_some(builtin_pi_models_revision)
+                .flatten();
+            let env_fingerprint = compute_slot_env_fingerprint(
+                config.config_revision,
+                &slot,
+                raw_env,
+                models_rev,
+            );
             let existing = existing_map.get(&slot_key);
             let lookup_input = LaunchProbeInput {
                 adapter_slot: slot_key.clone(),
@@ -941,42 +1113,75 @@ impl GatewayState {
                 continue;
             }
 
-            let candidate = probe_provider
-                .probe_slot(&self.registry, &slot, existing)
-                .await;
-            let probe_input = LaunchProbeInput {
-                adapter_slot: slot_key.clone(),
-                capability_source_version: candidate.capability_source_version.clone(),
+            pending_probes.push(PendingSlotProbe {
+                slot,
+                slot_key,
                 env_fingerprint,
-            };
-            let merge = self.lody.capability_cache_guard.record_probe_result(
-                &probe_input,
-                candidate,
-                existing,
-            );
+                existing: existing.cloned(),
+            });
+        }
 
-            let final_entry = if merge.should_persist {
-                self.hub
-                    .storage
-                    .upsert_acp_capability_cache(&merge.entry)
-                    .map_err(internal)?
-                    .entry
-            } else {
-                merge.entry
-            };
+        if !pending_probes.is_empty() {
+            let batch_inputs: Vec<(NodeAgentSlotConfig, Option<CachedAgentCapability>)> =
+                pending_probes
+                    .iter()
+                    .map(|p| (p.slot.clone(), p.existing.clone()))
+                    .collect();
+            let mut probed_map = probe_provider
+                .probe_slots(&self.registry, &batch_inputs)
+                .await;
 
-            let is_degraded = merge.probe_failed
-                || final_entry.authority == CapabilityAuthority::Degraded
-                || degraded_catalog_reason(
-                    &final_entry.models,
-                    &final_entry.modes,
-                    final_entry.has_model_select,
-                )
-                .is_some();
-            if is_degraded {
-                degraded_slots.push(slot_key);
+            for pending in pending_probes {
+                let candidate = probed_map.remove(&pending.slot_key).unwrap_or_else(|| {
+                    let mut entry = build_cached_capability(
+                        pending.slot_key.clone(),
+                        pending
+                            .existing
+                            .as_ref()
+                            .map(|c| c.capability_source_version.clone())
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                        now_ms(),
+                    );
+                    entry.stale_reason = Some("probe_missing".to_owned());
+                    entry
+                });
+                let probe_input = LaunchProbeInput {
+                    adapter_slot: pending.slot_key.clone(),
+                    capability_source_version: candidate.capability_source_version.clone(),
+                    env_fingerprint: pending.env_fingerprint,
+                };
+                let merge = self.lody.capability_cache_guard.record_probe_result(
+                    &probe_input,
+                    candidate,
+                    pending.existing.as_ref(),
+                );
+
+                let final_entry = if merge.should_persist {
+                    self.hub
+                        .storage
+                        .upsert_acp_capability_cache(&merge.entry)
+                        .map_err(internal)?
+                        .entry
+                } else {
+                    merge.entry
+                };
+
+                let is_degraded = merge.probe_failed
+                    || final_entry.authority == CapabilityAuthority::Degraded
+                    || degraded_catalog_reason(
+                        &final_entry.models,
+                        &final_entry.modes,
+                        final_entry.has_model_select,
+                    )
+                    .is_some();
+                if is_degraded {
+                    degraded_slots.push(pending.slot_key);
+                }
+                entries.push(final_entry);
             }
-            entries.push(final_entry);
         }
 
         entries.sort_by(|a, b| a.adapter_slot.cmp(&b.adapter_slot));
@@ -996,6 +1201,7 @@ impl GatewayState {
         &self,
         thread: &ThreadSummary,
         adapter: &AdapterKind,
+        permission_mode: PermissionMode,
         model: Option<&str>,
         effort: Option<&str>,
     ) {
@@ -1006,10 +1212,11 @@ impl GatewayState {
             return;
         };
         let binding_key = format!(
-            "profile={}|host={}|adapter={}|model={}|effort={}",
+            "profile={}|host={}|adapter={}|mode={}|model={}|effort={}",
             bot.default_profile.0,
             bot.host_node_id.0,
             canonical_adapter_slot(adapter),
+            canonical_permission_mode(permission_mode),
             model.unwrap_or(""),
             effort.unwrap_or(""),
         );

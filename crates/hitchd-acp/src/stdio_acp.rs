@@ -91,6 +91,7 @@ async fn drain_available_stderr(
     let fd = stderr.as_raw_fd();
     let mut chunk = [0u8; 8192];
     let mut drained = 0usize;
+    let mut waited_in_flight = false;
     while drained < MAX_SYNC_STDERR_DRAIN_BYTES {
         let immediate = tokio::select! {
             biased;
@@ -176,6 +177,7 @@ async fn drain_available_stderr(
 
     let mut chunk = [0u8; 8192];
     let mut drained = 0usize;
+    let mut waited_in_flight = false;
     while drained < MAX_SYNC_STDERR_DRAIN_BYTES {
         let immediate = tokio::select! {
             biased;
@@ -223,7 +225,8 @@ async fn drain_available_stderr(
             }
             continue;
         }
-        if observer.is_some() {
+        if observer.is_some() && !waited_in_flight {
+            waited_in_flight = true;
             let landed = tokio::select! {
                 biased;
                 read = stderr.read(&mut chunk) => Some(read?),
@@ -256,15 +259,6 @@ async fn run_stderr_task(
     loop {
         tokio::select! {
             biased;
-            read = stderr.read(&mut buf) => {
-                match read? {
-                    0 => {
-                        lines.finish_eof(&observer);
-                        return Ok(());
-                    }
-                    n => lines.push_bytes(&buf[..n], &observer),
-                }
-            }
             cmd = commands.recv(), if !control_closed => {
                 match cmd {
                     Some(StderrCommand::Attach { events, ack }) => {
@@ -287,6 +281,15 @@ async fn run_stderr_task(
                         observer = None;
                         control_closed = true;
                     }
+                }
+            }
+            read = stderr.read(&mut buf) => {
+                match read? {
+                    0 => {
+                        lines.finish_eof(&observer);
+                        return Ok(());
+                    }
+                    n => lines.push_bytes(&buf[..n], &observer),
                 }
             }
         }

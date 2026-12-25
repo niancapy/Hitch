@@ -114,6 +114,8 @@ fn nonblank(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+pub(super) type LockedSession = (Arc<Session>, OwnedMutexGuard<Endpoint>, WorkspaceGuard);
+
 impl GatewayState {
     pub(super) fn create(
         &self,
@@ -231,10 +233,26 @@ impl GatewayState {
         model: Option<String>,
         effort: Option<String>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
-        self.endpoint_with_config(session, thread, None, None, model, effort)
+        self.endpoint_with_config(session, thread, None, None, model, effort, None)
             .await
     }
 
+    pub(super) fn try_lock_session_and_workspace(
+        &self,
+        thread: &ThreadSummary,
+    ) -> RpcResult<LockedSession> {
+        let session = self.session(thread, PermissionMode::ReadOnly);
+        if session.active.lock().unwrap().is_some() {
+            return Err(error(409, "Thread busy"));
+        }
+        let endpoint = session.try_lock()?;
+        let root = workspace::root(thread)?;
+        std::fs::create_dir_all(root).map_err(internal)?;
+        let workspace = self.claim_workspace(thread)?;
+        Ok((session, endpoint, workspace))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn endpoint_with_config(
         &self,
         session: &Session,
@@ -243,8 +261,12 @@ impl GatewayState {
         mode_override: Option<PermissionMode>,
         model: Option<String>,
         effort: Option<String>,
+        prelocked: Option<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
-        let mut endpoint = session.try_lock()?;
+        let (mut endpoint, mut prelocked_workspace) = match prelocked {
+            Some((endpoint, workspace)) => (endpoint, Some(workspace)),
+            None => (session.try_lock()?, None),
+        };
         if self.remote(&thread.origin_node_id) {
             return Err(error(409, "Remote command unavailable"));
         }
@@ -261,8 +283,6 @@ impl GatewayState {
                 .is_some_and(|prev| prev.adapter != adapter || prev.mode != mode);
 
         let workspace = if needs_respawn {
-            *endpoint = None;
-            *session.spawned.lock().unwrap() = None;
             let slot = self
                 .registry
                 .ensure_enabled(&adapter)
@@ -270,7 +290,13 @@ impl GatewayState {
                 .config;
             let root = workspace::root(thread)?.to_owned();
             std::fs::create_dir_all(&root).map_err(internal)?;
-            let workspace = self.claim_workspace(thread)?;
+            let workspace = match prelocked_workspace.take() {
+                Some(ws) => ws,
+                None => self.claim_workspace(thread)?,
+            };
+            *endpoint = None;
+            *session.spawned.lock().unwrap() = None;
+            self.release_bot_mind_for_thread(&thread.thread_id);
             let config = self.session_config(slot, root, mode, model.clone(), effort.clone());
             let effective_model = config.model.clone();
             let effective_effort = config.effort.clone();
@@ -288,7 +314,10 @@ impl GatewayState {
             });
             workspace
         } else {
-            let workspace = self.claim_workspace(thread)?;
+            let workspace = match prelocked_workspace.take() {
+                Some(ws) => ws,
+                None => self.claim_workspace(thread)?,
+            };
             let model_or_effort_changed = existing.as_ref().is_some_and(|prev| {
                 (model.is_some() && prev.model != model)
                     || (effort.is_some() && prev.effort != effort)
@@ -317,6 +346,7 @@ impl GatewayState {
                 } else {
                     *endpoint = None;
                     *session.spawned.lock().unwrap() = None;
+                    self.release_bot_mind_for_thread(&thread.thread_id);
                     let slot = self
                         .registry
                         .ensure_enabled(&adapter)
@@ -410,12 +440,26 @@ impl GatewayState {
     pub(super) async fn prompt_with_overrides(
         self: &Arc<Self>,
         thread_id: ThreadId,
+        prompt: Prompt,
+        overrides: PromptOverrides,
+    ) -> RpcResult<TurnId> {
+        self.prompt_with_locked_overrides(thread_id, prompt, overrides, None)
+            .await
+    }
+
+    pub(super) async fn prompt_with_locked_overrides(
+        self: &Arc<Self>,
+        thread_id: ThreadId,
         mut prompt: Prompt,
         overrides: PromptOverrides,
+        prelocked: Option<LockedSession>,
     ) -> RpcResult<TurnId> {
         let thread = self.thread(&thread_id)?;
         // M1 ThreadSummary does not persist permission_mode. Reopened sessions start read-only.
-        let session = self.session(&thread, PermissionMode::ReadOnly);
+        let (session, prelocked_guards) = match prelocked {
+            Some((session, endpoint, workspace)) => (session, Some((endpoint, workspace))),
+            None => (self.session(&thread, PermissionMode::ReadOnly), None),
+        };
         let (mut id, mut model, mut effort, mut max_turn_budget_usd, fallbacks) = match &mut prompt
         {
             Prompt::Handoff(event, fallbacks) => (
@@ -468,8 +512,13 @@ impl GatewayState {
         let handoff = matches!(prompt, Prompt::Handoff(..));
         let remote = self.remote(&target);
         let (endpoint, workspace) = if remote {
-            std::fs::create_dir_all(workspace::root(&thread)?).map_err(internal)?;
-            (session.try_lock()?, self.claim_workspace(&thread)?)
+            match prelocked_guards {
+                Some((endpoint, workspace)) => (endpoint, workspace),
+                None => {
+                    std::fs::create_dir_all(workspace::root(&thread)?).map_err(internal)?;
+                    (session.try_lock()?, self.claim_workspace(&thread)?)
+                }
+            }
         } else {
             self.endpoint_with_config(
                 &session,
@@ -478,10 +527,18 @@ impl GatewayState {
                 mode_override,
                 model.clone(),
                 effort.clone(),
+                prelocked_guards,
             )
             .await?
         };
-        self.freeze_bot_mind_for_thread(&thread, &adapter, model.as_deref(), effort.as_deref());
+        let effective_mode = mode_override.unwrap_or(session.mode);
+        self.freeze_bot_mind_for_thread(
+            &thread,
+            &adapter,
+            effective_mode,
+            model.as_deref(),
+            effort.as_deref(),
+        );
         let hub = self.hub.clone();
         let (mut endpoint, workspace, id, text) = tokio::task::spawn_blocking(move || {
             let text = prompt.prepare(&hub.storage, &thread, &id)?;
@@ -606,6 +663,7 @@ impl GatewayState {
                 }
             }
             if result.is_err()
+                || endpoint.is_none()
                 || matches!(&result,Ok(r) if matches!(r.stop_reason,AcpStopReason::QuotaExhausted{..}))
             {
                 *endpoint = None;
@@ -705,6 +763,11 @@ impl GatewayState {
             .take_if(|t| t.id == params.turn_id)
             .ok_or_else(invalid)?;
         turn.cancel.send(()).map_err(|_| invalid())
+    }
+
+    pub(super) fn is_session_busy(&self, source: &ThreadSummary) -> bool {
+        let session = self.session(source, PermissionMode::ReadOnly);
+        session.active.lock().unwrap().is_some() || session.endpoint.try_lock().is_err()
     }
 
     pub(super) fn active_turn(&self, source: &ThreadSummary) -> Option<TurnId> {

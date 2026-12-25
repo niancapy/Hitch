@@ -3,10 +3,12 @@ use async_trait::async_trait;
 use hitchd_acp::{
     AcpEndpoint, AcpError, AcpPermissionHandler, AcpSessionConfig,
     endpoint::{AcpStopReason, AcpTurnEvent, AcpTurnResult},
+    probe::{ProbeCommandOutput, ProbeCommandRunner, ProbeProgram},
     registry::NodeAgentRegistry,
 };
 use hitchd_bin::gateway::{
-    CONTINUATION_RECOVERY_WINDOW_MS, CapabilityProbeProvider, EndpointSpawner, GatewayState,
+    CONTINUATION_RECOVERY_WINDOW_MS, CapabilityProbeProvider, DefaultCapabilityProbeProvider,
+    EndpointSpawner, GatewayState,
 };
 use hitchd_protocol::*;
 use serde_json::{Value, json};
@@ -15,7 +17,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -98,11 +100,28 @@ struct ScriptedSpawner {
     set_models: Arc<Mutex<Vec<(String, Option<String>)>>>,
     actions: Arc<Mutex<VecDeque<PromptAction>>>,
     prompt_entered: Arc<Notify>,
+    spawn_entered: Arc<Notify>,
+    spawn_gate: Arc<Mutex<Option<Arc<Notify>>>>,
+    steer_entered: Arc<Notify>,
+    steer_gate: Arc<Mutex<Option<Arc<Notify>>>>,
+    cancel_hangs: Arc<AtomicBool>,
 }
 
 impl ScriptedSpawner {
     fn push_action(&self, action: PromptAction) {
         self.actions.lock().unwrap().push_back(action);
+    }
+
+    fn set_spawn_gate(&self, gate: Option<Arc<Notify>>) {
+        *self.spawn_gate.lock().unwrap() = gate;
+    }
+
+    fn set_steer_gate(&self, gate: Option<Arc<Notify>>) {
+        *self.steer_gate.lock().unwrap() = gate;
+    }
+
+    fn set_cancel_hangs(&self, hangs: bool) {
+        self.cancel_hangs.store(hangs, Ordering::SeqCst);
     }
 }
 
@@ -112,6 +131,9 @@ struct ScriptedEndpoint {
     set_models: Arc<Mutex<Vec<(String, Option<String>)>>>,
     actions: Arc<Mutex<VecDeque<PromptAction>>>,
     prompt_entered: Arc<Notify>,
+    steer_entered: Arc<Notify>,
+    steer_gate: Arc<Mutex<Option<Arc<Notify>>>>,
+    cancel_hangs: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -122,6 +144,11 @@ impl EndpointSpawner for ScriptedSpawner {
         config: AcpSessionConfig,
         _handler: Arc<dyn AcpPermissionHandler>,
     ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        let gate = self.spawn_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.spawn_entered.notify_waiters();
+            gate.notified().await;
+        }
         self.spawns.lock().unwrap().push(SpawnRecord {
             adapter: config.adapter.clone(),
             permission_mode: config.permission_mode,
@@ -134,6 +161,9 @@ impl EndpointSpawner for ScriptedSpawner {
             set_models: self.set_models.clone(),
             actions: self.actions.clone(),
             prompt_entered: self.prompt_entered.clone(),
+            steer_entered: self.steer_entered.clone(),
+            steer_gate: self.steer_gate.clone(),
+            cancel_hangs: self.cancel_hangs.clone(),
         }))
     }
 }
@@ -195,6 +225,11 @@ impl AcpEndpoint for ScriptedEndpoint {
     }
 
     async fn steer(&mut self, _text: &str) -> Result<(), AcpError> {
+        let gate = self.steer_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.steer_entered.notify_waiters();
+            gate.notified().await;
+        }
         Ok(())
     }
 
@@ -207,6 +242,9 @@ impl AcpEndpoint for ScriptedEndpoint {
     }
 
     async fn cancel(&mut self) -> Result<(), AcpError> {
+        if self.cancel_hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 
@@ -1431,7 +1469,7 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
 
     let bot_id = BotId("bot-real-mind".into());
     let expected_binding_key = format!(
-        "profile=prof-v1|host={}|adapter=codex|model=|effort=",
+        "profile=prof-v1|host={}|adapter=codex|mode=ask|model=|effort=",
         server_a.node
     );
     assert!(server_a.state.bots().has_frozen_session(&bot_id));
@@ -1662,5 +1700,746 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
     assert!(
         !server_a.state.bots().has_frozen_session(&bot_id),
         "rebinding bot profile must invalidate frozen mind sessions"
+    );
+}
+
+// ============================================================================
+// 7. P1 Kernel Blind-Review Regressions (P1-1, P1-3, P1-4)
+// ============================================================================
+
+#[tokio::test]
+async fn lody_p1_1_concurrent_prompt_preserves_queue_and_running_status() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let spawner = Arc::new(ScriptedSpawner::default());
+    let spawn_gate = Arc::new(Notify::new());
+    let turn1_gate = Arc::new(Notify::new());
+    let steer_gate = Arc::new(Notify::new());
+
+    spawner.set_spawn_gate(Some(spawn_gate.clone()));
+    spawner.push_action(PromptAction::WaitThenOk(
+        turn1_gate.clone(),
+        "human turn finished".into(),
+    ));
+    spawner.push_action(PromptAction::ImmediateOk("queued turn finished".into()));
+
+    let server = start_scripted_with_delay(dir, spawner.clone(), Duration::from_millis(20)).await;
+    let mut ws = server.connect().await;
+    enable_slots(&server, &mut ws, &[AdapterKind::Codex]).await;
+
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let thread_id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+
+    // Enqueue a message before human prompt takes the session endpoint lock.
+    let q1_resp = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({
+            "thread_id": thread_id,
+            "text": "queued-must-survive-concurrent-human-prompt"
+        }),
+    )
+    .await;
+    let q1: QueuedMessage = serde_json::from_value(q1_resp["result"]["item"].clone()).unwrap();
+
+    // Window A: Human starts thread.prompt -> holds session.endpoint lock while spawning,
+    // before session.active is populated.
+    let spawn_entered = spawner.spawn_entered.notified();
+    let mut ws_human = server.connect().await;
+    let tid_clone = thread_id.clone();
+    let human_prompt_task = tokio::spawn(async move {
+        call(
+            &mut ws_human,
+            "thread.prompt",
+            json!({ "thread_id": tid_clone, "text": "human takes session" }),
+        )
+        .await
+    });
+    timeout(Duration::from_secs(3), spawn_entered)
+        .await
+        .expect("human prompt should enter spawner while holding session.endpoint");
+
+    // Trigger queue auto-dispatch while session.endpoint is locked and session.active is None.
+    let dispatch_while_spawning = server
+        .state
+        .dispatch_next_queued_message(&thread_id)
+        .await
+        .expect("busy thread must quietly skip queue dispatch instead of erroring");
+    assert_eq!(dispatch_while_spawning, None);
+
+    // Queue head MUST remain Queued and NO TurnFailed event may be written.
+    let queued_after_a = server.hub.storage.list_thread_queue(&thread_id).unwrap();
+    assert_eq!(queued_after_a.len(), 1, "queued head must not be lost");
+    assert_eq!(queued_after_a[0].queue_id, q1.queue_id);
+    assert_eq!(queued_after_a[0].status, QueuedMessageStatus::Queued);
+    let events_after_a = server
+        .hub
+        .storage
+        .query_events_after(&thread_id, 0, None)
+        .unwrap();
+    assert!(
+        !events_after_a
+            .iter()
+            .any(|ev| ev.event_kind == ThreadEventKind::TurnFailed),
+        "busy queue dispatch must never emit TurnFailed"
+    );
+    assert_ne!(
+        server
+            .hub
+            .storage
+            .get_thread(&thread_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ThreadStatus::Failed,
+        "busy queue dispatch must never stomp thread status to Failed"
+    );
+
+    // Release spawn_gate -> human prompt enters prompt() and sets threads.status = Running.
+    spawner.set_spawn_gate(None);
+    let prompt_entered = spawner.prompt_entered.notified();
+    spawn_gate.notify_waiters();
+    let human_resp = timeout(Duration::from_secs(3), human_prompt_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(human_resp.get("result").is_some(), "{human_resp}");
+    timeout(Duration::from_secs(3), prompt_entered)
+        .await
+        .unwrap();
+
+    // Window B: Queue a steer on the active turn and pause inside steer(), where
+    // session.active has been taken (None), session.endpoint is STILL locked,
+    // and threads.status is STILL Running!
+    spawner.set_steer_gate(Some(steer_gate.clone()));
+    let steer_resp = call(
+        &mut ws,
+        "thread.steer",
+        json!({ "thread_id": thread_id, "text": "hold endpoint during teardown" }),
+    )
+    .await;
+    assert_eq!(steer_resp.get("result"), Some(&Value::Null));
+
+    let steer_entered = spawner.steer_entered.notified();
+    turn1_gate.notify_waiters();
+    timeout(Duration::from_secs(3), steer_entered)
+        .await
+        .expect("turn teardown should enter steer() with endpoint locked and active=None");
+    assert_eq!(
+        server
+            .hub
+            .storage
+            .get_thread(&thread_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ThreadStatus::Running
+    );
+
+    // 1) dispatch_next_queued_message while Running + endpoint locked + active=None
+    let dispatch_while_running = server
+        .state
+        .dispatch_next_queued_message(&thread_id)
+        .await
+        .expect("busy running thread must quietly skip queue dispatch");
+    assert_eq!(dispatch_while_running, None);
+    let queued_after_b = server.hub.storage.list_thread_queue(&thread_id).unwrap();
+    assert_eq!(queued_after_b.len(), 1);
+    assert_eq!(queued_after_b[0].queue_id, q1.queue_id);
+    assert_eq!(queued_after_b[0].status, QueuedMessageStatus::Queued);
+    assert_eq!(
+        server
+            .hub
+            .storage
+            .get_thread(&thread_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ThreadStatus::Running,
+        "running human thread status must stay Running after busy queue dispatch"
+    );
+
+    // 2) execute_pending_continuation while Running + endpoint locked + active=None
+    let interrupted_turn = TurnId("turn-prior-race".into());
+    server
+        .hub
+        .storage
+        .schedule_turn_continuation(&thread_id, &interrupted_turn, now_ms())
+        .unwrap();
+    let cont_res = server
+        .state
+        .execute_pending_continuation(&thread_id, &interrupted_turn)
+        .await
+        .expect("busy continuation must skip/cancel quietly instead of erroring");
+    assert_eq!(cont_res, None);
+
+    let cont_records = server
+        .hub
+        .storage
+        .list_turn_continuations(Some(&thread_id))
+        .unwrap();
+    let cont_rec = cont_records
+        .iter()
+        .find(|r| r.interrupted_turn_id == interrupted_turn)
+        .expect("continuation record must exist");
+    assert_eq!(
+        cont_rec.status,
+        TurnContinuationStatus::Cancelled,
+        "busy continuation must cancel cleanly (human wins)"
+    );
+    assert_eq!(cont_rec.cancel_reason.as_deref(), Some("thread_busy"));
+
+    let events_after_cont = server
+        .hub
+        .storage
+        .query_events_after(&thread_id, 0, None)
+        .unwrap();
+    assert!(
+        !events_after_cont
+            .iter()
+            .any(|ev| ev.event_kind == ThreadEventKind::TurnFailed),
+        "busy continuation must never write TurnFailed"
+    );
+    assert_eq!(
+        server
+            .hub
+            .storage
+            .get_thread(&thread_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ThreadStatus::Running,
+        "busy continuation must never stomp Running thread to Failed"
+    );
+
+    // Release steer_gate -> human turn completes cleanly and auto-dispatches preserved q1!
+    spawner.set_steer_gate(None);
+    let q1_entered = spawner.prompt_entered.notified();
+    steer_gate.notify_waiters();
+    timeout(Duration::from_secs(3), q1_entered)
+        .await
+        .expect("preserved q1 should auto-dispatch after human turn completes");
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let t = server.hub.storage.get_thread(&thread_id).unwrap().unwrap();
+            let q = server.hub.storage.list_thread_queue(&thread_id).unwrap();
+            if t.status == ThreadStatus::Completed && q.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        spawner.prompts.lock().unwrap().as_slice(),
+        &[
+            "human takes session",
+            "queued-must-survive-concurrent-human-prompt"
+        ]
+    );
+}
+
+struct BuiltinPiSnapshotProbe {
+    calls: AtomicUsize,
+}
+
+impl BuiltinPiSnapshotProbe {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CapabilityProbeProvider for BuiltinPiSnapshotProbe {
+    async fn probe_slot(
+        &self,
+        registry: &NodeAgentRegistry,
+        slot: &NodeAgentSlotConfig,
+        _existing_cache: Option<&CachedAgentCapability>,
+    ) -> CachedAgentCapability {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut models = Vec::new();
+        if slot.adapter == AdapterKind::BuiltinPi {
+            let snapshot = registry.build_settings_snapshot("local", "0.0.0", 0.0, Vec::new());
+            for provider in snapshot.builtin_pi_providers {
+                for model_id in provider.models {
+                    models.push(format!("{}/{model_id}", provider.name));
+                }
+            }
+        }
+        CachedAgentCapability {
+            adapter_slot: "builtin_pi".into(),
+            capability_source_version: "1.0.0".into(),
+            models,
+            modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+            has_model_select: true,
+            authority: CapabilityAuthority::Authoritative,
+            stale_reason: None,
+            probed_at_ms: now_ms(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn lody_p1_3_builtin_pi_providers_put_invalidates_capability_cache() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let probe = Arc::new(BuiltinPiSnapshotProbe::new());
+    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let state = GatewayState::open(home).unwrap();
+    state.set_capability_probe_provider(probe.clone());
+    let server = Server::bind(dir, state).await;
+    let mut ws = server.connect().await;
+
+    // 1) Put initial BuiltinPi provider with model-v1.
+    let get0 = call(
+        &mut ws,
+        "node.builtin_pi_providers_get",
+        json!({ "target_node_id": server.node }),
+    )
+    .await;
+    let rev0 = get0["result"]["config_revision"].as_u64().unwrap();
+    let put1 = call(
+        &mut ws,
+        "node.builtin_pi_providers_put",
+        json!({
+            "target_node_id": server.node,
+            "expected_revision": rev0,
+            "providers": [{
+                "name": "acme",
+                "base_url": "https://api.acme.invalid/v1",
+                "api": "openai-completions",
+                "has_api_key": false,
+                "models": ["model-v1"]
+            }],
+            "api_keys": { "acme": "sk-test-key-123456" }
+        }),
+    )
+    .await;
+    assert!(put1.get("result").is_some(), "{put1}");
+    let rev1 = put1["result"]["config_revision"].as_u64().unwrap();
+
+    // 2) First refresh caches ["acme/model-v1"].
+    let r1 = call(
+        &mut ws,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "builtin_pi", "force": false }),
+    )
+    .await;
+    let res1: AgentCapabilitiesRefreshResult = serde_json::from_value(r1["result"].clone()).unwrap();
+    assert_eq!(probe.call_count(), 1);
+    assert_eq!(res1.entries[0].models, vec!["acme/model-v1"]);
+
+    // 3) Update BuiltinPi provider models via node.builtin_pi_providers_put -> must immediately
+    //    invalidate CapabilityCacheGuard for builtin_pi.
+    let put2 = call(
+        &mut ws,
+        "node.builtin_pi_providers_put",
+        json!({
+            "target_node_id": server.node,
+            "expected_revision": rev1,
+            "providers": [{
+                "name": "acme",
+                "base_url": "https://api.acme.invalid/v1",
+                "api": "openai-completions",
+                "has_api_key": true,
+                "models": ["model-v1", "model-v2"]
+            }],
+            "api_keys": {}
+        }),
+    )
+    .await;
+    assert!(put2.get("result").is_some(), "{put2}");
+
+    // 4) Next refresh with force=false MUST re-probe immediately and return model-v2!
+    let r2 = call(
+        &mut ws,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "builtin_pi", "force": false }),
+    )
+    .await;
+    let res2: AgentCapabilitiesRefreshResult = serde_json::from_value(r2["result"].clone()).unwrap();
+    assert_eq!(
+        probe.call_count(),
+        2,
+        "builtin_pi_providers_put must invalidate CapabilityCacheGuard immediately"
+    );
+    assert_eq!(
+        res2.entries[0].models,
+        vec!["acme/model-v1", "acme/model-v2"]
+    );
+}
+
+struct FakeProbeRunner {
+    runs: AtomicUsize,
+}
+
+impl FakeProbeRunner {
+    fn new() -> Self {
+        Self {
+            runs: AtomicUsize::new(0),
+        }
+    }
+
+    fn run_count(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ProbeCommandRunner for FakeProbeRunner {
+    async fn run(
+        &self,
+        _program: ProbeProgram<'_>,
+        args: &[&str],
+        _timeout: Duration,
+    ) -> std::io::Result<ProbeCommandOutput> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let stdout = if args == ["--version"] {
+            "tool 1.2.3\n".to_owned()
+        } else {
+            "logged in\n".to_owned()
+        };
+        Ok(ProbeCommandOutput {
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn lody_p1_3_full_refresh_executes_single_batch_probe() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let runner = Arc::new(FakeProbeRunner::new());
+    let provider = Arc::new(DefaultCapabilityProbeProvider::with_runner(runner.clone()));
+    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let state = GatewayState::open(home).unwrap();
+    state.set_capability_probe_provider(provider.clone());
+    let server = Server::bind(dir, state).await;
+    let mut ws = server.connect().await;
+
+    // Point BuiltinPi and Codex at an existing executable (current test binary) and enable them
+    // so real probe_all_agents invokes FakeProbeRunner for enabled slots.
+    let exe = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let settings = call(&mut ws, "node.settings_get", json!({"target_node_id": null})).await;
+    let rev = settings["result"]["config_revision"].as_u64().unwrap();
+    let patch = call(
+        &mut ws,
+        "node.settings_patch",
+        json!({
+            "target_node_id": server.node,
+            "expected_revision": rev,
+            "patch": {
+                "agent_configs": [
+                    { "adapter": { "slot": "builtin_pi" }, "enabled": true, "binary_path": exe },
+                    { "adapter": { "slot": "codex" }, "enabled": true, "binary_path": exe }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert!(patch.get("result").is_some(), "{patch}");
+
+    // Configure a BuiltinPi provider so BuiltinPi resolves to Authoritative with models.
+    let prov_get = call(
+        &mut ws,
+        "node.builtin_pi_providers_get",
+        json!({ "target_node_id": server.node }),
+    )
+    .await;
+    let prov_rev = prov_get["result"]["config_revision"].as_u64().unwrap();
+    let prov_put = call(
+        &mut ws,
+        "node.builtin_pi_providers_put",
+        json!({
+            "target_node_id": server.node,
+            "expected_revision": prov_rev,
+            "providers": [{
+                "name": "acme",
+                "base_url": "https://api.acme.invalid/v1",
+                "api": "openai-completions",
+                "has_api_key": false,
+                "models": ["pi-alpha"]
+            }],
+            "api_keys": { "acme": "sk-test-key-654321" }
+        }),
+    )
+    .await;
+    assert!(prov_put.get("result").is_some(), "{prov_put}");
+
+    // Full-slot refresh (adapter_slot: None) across all 5 default slots MUST execute
+    // probe_all_agents exactly ONCE (O(N)), never O(N^2).
+    let resp = call(
+        &mut ws,
+        "agent.capabilities_refresh",
+        json!({ "force": false }),
+    )
+    .await;
+    let res: AgentCapabilitiesRefreshResult = serde_json::from_value(resp["result"].clone()).unwrap();
+    assert!(
+        res.entries.len() >= 5,
+        "expected all default slots in full refresh"
+    );
+    assert_eq!(
+        provider.probe_all_call_count(),
+        1,
+        "full refresh (adapter_slot=None) must execute exactly 1 batch probe_all_agents call"
+    );
+    // BuiltinPi ran --version (1) + Codex ran --version & login status (2) = 3 total runner calls.
+    // Under O(N^2), 5 slots * 3 = 15 runner calls would have happened.
+    assert_eq!(
+        runner.run_count(),
+        3,
+        "expected O(N) CLI probe calls across enabled slots"
+    );
+    let builtin_pi = res
+        .entries
+        .iter()
+        .find(|e| e.adapter_slot == "builtin_pi")
+        .expect("builtin_pi entry missing");
+    assert_eq!(builtin_pi.authority, CapabilityAuthority::Authoritative);
+    assert_eq!(builtin_pi.models, vec!["acme/pi-alpha"]);
+}
+
+#[tokio::test]
+async fn lody_p1_4_cancel_timeout_and_permission_mode_respawn_release_frozen_bot_mind() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let spawner = Arc::new(ScriptedSpawner::default());
+    spawner.set_cancel_hangs(true);
+    spawner.push_action(PromptAction::HangUntilCancel);
+    spawner.push_action(PromptAction::ImmediateOk("ask turn ok".into()));
+    spawner.push_action(PromptAction::ImmediateOk("auto turn ok".into()));
+
+    let server = start_scripted(dir, spawner.clone()).await;
+    let mut ws = server.connect().await;
+    enable_slots(&server, &mut ws, &[AdapterKind::Codex]).await;
+
+    // Create bot home thread (default permission_mode = ask) and bot record.
+    let thread_resp = call(
+        &mut ws,
+        "thread.create",
+        json!({
+            "target_node_id": server.node,
+            "adapter": { "slot": "codex" },
+            "thread_kind": "bot_home",
+            "permission_mode": "ask",
+            "bot_id": "bot-p1-4"
+        }),
+    )
+    .await;
+    let home_thread_id: ThreadId =
+        serde_json::from_value(thread_resp["result"]["thread_id"].clone()).unwrap();
+
+    let bot_resp = call(
+        &mut ws,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-p1-4",
+            "name": "P1-4 Bot",
+            "host_node_id": server.node,
+            "visible_nodes": [server.node],
+            "default_profile": "prof-v1",
+            "home_thread_id": home_thread_id
+        }),
+    )
+    .await;
+    assert!(bot_resp.get("result").is_some(), "{bot_resp}");
+
+    let put1 = call(
+        &mut ws,
+        "bot.mind_put",
+        json!({ "bot_id": "bot-p1-4", "soul_md": "# Soul v1\n" }),
+    )
+    .await;
+    assert!(put1.get("result").is_some(), "{put1}");
+
+    // Part 1: Cancel timeout (3s) destroys unresponsive ACP engine -> MUST release FrozenMindSessionCache!
+    let entered1 = spawner.prompt_entered.notified();
+    let p1 = call(
+        &mut ws,
+        "thread.prompt",
+        json!({ "thread_id": home_thread_id, "text": "hang forever" }),
+    )
+    .await;
+    let turn1: TurnId = serde_json::from_value(p1["result"].clone()).unwrap();
+    timeout(Duration::from_secs(3), entered1).await.unwrap();
+
+    let bot_id = BotId("bot-p1-4".into());
+    assert!(server.state.bots().has_frozen_session(&bot_id));
+
+    let cancel_resp = call(
+        &mut ws,
+        "thread.cancel",
+        json!({ "thread_id": home_thread_id, "turn_id": turn1 }),
+    )
+    .await;
+    assert_eq!(cancel_resp.get("result"), Some(&Value::Null));
+
+    // Wait for 3s cancel timeout to destroy endpoint and settle thread status to Cancelled.
+    timeout(Duration::from_secs(6), async {
+        loop {
+            let t = server
+                .hub
+                .storage
+                .get_thread(&home_thread_id)
+                .unwrap()
+                .unwrap();
+            if t.status == ThreadStatus::Cancelled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("cancel timeout should settle thread to Cancelled");
+
+    let hist_after_cancel_timeout: BotMindHistoryResult = serde_json::from_value(
+        call(
+            &mut ws,
+            "bot.mind_history",
+            json!({ "bot_id": "bot-p1-4", "limit": 5 }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        !hist_after_cancel_timeout.session_frozen,
+        "cancel timeout destroying ACP endpoint must reset session_frozen to false"
+    );
+    assert!(!server.state.bots().has_frozen_session(&bot_id));
+
+    // Part 2: permission_mode change triggers respawn -> releases old frozen snapshot and loads latest mind!
+    spawner.set_cancel_hangs(false);
+    let put2 = call(
+        &mut ws,
+        "bot.mind_put",
+        json!({ "bot_id": "bot-p1-4", "soul_md": "# Soul v2\n" }),
+    )
+    .await;
+    assert!(put2.get("result").is_some(), "{put2}");
+
+    // Start a fresh session with permission_mode=ask -> freezes v2.
+    let entered2 = spawner.prompt_entered.notified();
+    let p2 = call(
+        &mut ws,
+        "thread.prompt",
+        json!({ "thread_id": home_thread_id, "text": "ask turn" }),
+    )
+    .await;
+    assert!(p2.get("result").is_some(), "{p2}");
+    timeout(Duration::from_secs(3), entered2).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let t = server
+                .hub
+                .storage
+                .get_thread(&home_thread_id)
+                .unwrap()
+                .unwrap();
+            if t.status == ThreadStatus::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(server.state.bots().has_frozen_session(&bot_id));
+
+    // Edit SOUL.md to v3 while session is frozen at v2.
+    let put3 = call(
+        &mut ws,
+        "bot.mind_put",
+        json!({ "bot_id": "bot-p1-4", "soul_md": "# Soul v3\n" }),
+    )
+    .await;
+    assert!(put3.get("result").is_some(), "{put3}");
+
+    // Enqueue and dispatch a message with permission_mode=auto -> triggers respawn!
+    let enq = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({
+            "thread_id": home_thread_id,
+            "text": "auto respawn turn",
+            "frozen_config": { "permission_mode": "auto" }
+        }),
+    )
+    .await;
+    assert!(enq.get("result").is_some(), "{enq}");
+
+    let entered3 = spawner.prompt_entered.notified();
+    let dispatched_turn = server
+        .state
+        .dispatch_next_queued_message(&home_thread_id)
+        .await
+        .unwrap();
+    assert!(dispatched_turn.is_some());
+    timeout(Duration::from_secs(3), entered3).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let t = server
+                .hub
+                .storage
+                .get_thread(&home_thread_id)
+                .unwrap()
+                .unwrap();
+            let q = server
+                .hub
+                .storage
+                .list_thread_queue(&home_thread_id)
+                .unwrap();
+            if t.status == ThreadStatus::Completed && q.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Update SOUL.md on disk to v4 so only the frozen snapshot from the auto respawn contains v3.
+    let put4 = call(
+        &mut ws,
+        "bot.mind_put",
+        json!({ "bot_id": "bot-p1-4", "soul_md": "# Soul v4\n" }),
+    )
+    .await;
+    assert!(put4.get("result").is_some(), "{put4}");
+
+    // Verify the auto respawn actually spawned a new ACP endpoint with Auto mode,
+    // and froze v3 under a binding_key that includes permission_mode=auto.
+    let spawns = spawner.spawns.lock().unwrap().clone();
+    assert_eq!(spawns.len(), 3);
+    assert_eq!(spawns[1].permission_mode, PermissionMode::Ask);
+    assert_eq!(spawns[2].permission_mode, PermissionMode::Auto);
+
+    let auto_binding_key = format!(
+        "profile=prof-v1|host={}|adapter=codex|mode=auto|model=|effort=",
+        server.node
+    );
+    let frozen_auto = server
+        .state
+        .bots()
+        .session_cache()
+        .get_or_freeze_session(&bot_id, &home_thread_id.0, &auto_binding_key, || {
+            Err(hitchd_orchestrator::bot_mind::BotMindError::Invalid(
+                "permission_mode respawn did not freeze under mode=auto binding key",
+            ))
+        })
+        .expect("frozen session should exist under mode=auto binding key");
+    assert_eq!(
+        frozen_auto.soul_md, "# Soul v3\n",
+        "permission_mode respawn must release old v2 frozen mind and load latest v3"
     );
 }
