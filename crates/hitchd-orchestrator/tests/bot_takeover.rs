@@ -6,12 +6,13 @@ use hitchd_orchestrator::{
         FsBotMindProvider, InMemoryBotMindProvider, assert_node_visible, build_caller_scope,
         filter_catalog_for_bot, sha256_hex,
     },
+    bot_mind::{BotMindError, BotMindStore},
     takeover::ProjectTakeoverManager,
 };
 use hitchd_protocol::{
-    AdapterKind, AutonomyMode, BotId, BotMindUpdateParams, BotSleepStatus, BotUpsertParams, NodeId,
-    ProfileId, Project, ProjectId, QuotaHealthState, TakeoverBindParams, TakeoverId,
-    TakeoverListParams, TakeoverUnbindParams, ThreadId, WorkerCatalogEntry,
+    AdapterKind, AutonomyMode, BotId, BotMindAccessMode, BotMindUpdateParams, BotSleepStatus,
+    BotUpsertParams, NodeId, ProfileId, Project, ProjectId, QuotaHealthState, TakeoverBindParams,
+    TakeoverId, TakeoverListParams, TakeoverUnbindParams, ThreadId, WorkerCatalogEntry,
 };
 use hitchd_storage::{SecretRedactor, Storage};
 use std::sync::{Arc, Mutex};
@@ -976,4 +977,157 @@ fn rebind_existing_takeover_preserves_deactivated_competitor_hlc_key() {
     assert_eq!(ev_deactivated.last_hlc_key, "hlc_2");
     let ev_saved = rx.try_recv().unwrap();
     assert_eq!(ev_saved, saved);
+}
+
+#[test]
+fn bot_host_mind_history_rollback_session_freeze_and_read_only_isolation() {
+    let (dir, storage) = open_storage();
+    let mind_store = Arc::new(BotMindStore::new(
+        dir.path().join("mind"),
+        SecretRedactor::default(),
+    ));
+    let lifecycle = Arc::new(RecordingLifecycle::default());
+    let bots = BotHostManager::new(storage.clone(), mind_store.clone(), lifecycle);
+
+    let bot_id = BotId("bot-lody-mind".into());
+    bots.upsert_bot(
+        bot_params("bot-lody-mind", "Lody Mind Bot", &["node-mac"]),
+        1_000,
+    )
+    .unwrap();
+
+    // Write v1 and v2 via put_mind_checked (ReadWrite).
+    let v1 = bots
+        .put_mind_checked(
+            BotMindUpdateParams {
+                bot_id: bot_id.clone(),
+                soul_md: Some("# Soul v1".into()),
+                memory_md: Some("# Memory v1".into()),
+            },
+            BotMindAccessMode::ReadWrite,
+            2_000,
+        )
+        .unwrap();
+    let v2 = bots
+        .put_mind_checked(
+            BotMindUpdateParams {
+                bot_id: bot_id.clone(),
+                soul_md: Some("# Soul v2".into()),
+                memory_md: Some("# Memory v2".into()),
+            },
+            BotMindAccessMode::ReadWrite,
+            3_000,
+        )
+        .unwrap();
+
+    // History initially reports session_frozen == false and 2 commits newest-first.
+    let hist = bots.mind_history(&bot_id, Some(20)).unwrap();
+    assert_eq!(hist.bot_id, bot_id);
+    assert!(!hist.session_frozen);
+    assert_eq!(hist.commits.len(), 2);
+    let c1_oid = hist.commits[1].commit_oid.clone();
+
+    // ReadOnly isolation blocks both put_mind_checked and rollback_mind without mutating state.
+    assert!(matches!(
+        bots.put_mind_checked(
+            BotMindUpdateParams {
+                bot_id: bot_id.clone(),
+                soul_md: Some("# Blocked".into()),
+                memory_md: None,
+            },
+            BotMindAccessMode::ReadOnly,
+            3_500,
+        ),
+        Err(OrchestratorError::BotMind(
+            BotMindError::ReadOnlyAccessDenied
+        ))
+    ));
+    assert!(matches!(
+        bots.rollback_mind(&bot_id, &c1_oid, BotMindAccessMode::ReadOnly, 3_600),
+        Err(OrchestratorError::BotMind(
+            BotMindError::ReadOnlyAccessDenied
+        ))
+    ));
+    assert_eq!(bots.get_mind(&bot_id).unwrap(), v2);
+    assert_eq!(bots.mind_history(&bot_id, None).unwrap().commits.len(), 2);
+
+    // Freeze session s1 on binding b1 -> captures v2 and flips session_frozen to true.
+    let frozen_s1 = bots
+        .get_or_freeze_mind_session(&bot_id, "s1", "b1")
+        .unwrap();
+    assert_eq!(frozen_s1.soul_md, "# Soul v2");
+    assert!(bots.has_frozen_session(&bot_id));
+    assert!(bots.mind_history(&bot_id, None).unwrap().session_frozen);
+
+    // Rollback to v1 while s1 is active: disk and DB update to v1, history appends commit #3,
+    // and session_frozen remains true so s1 keeps its frozen v2 prompt cache.
+    let rb = bots
+        .rollback_mind(&bot_id, &c1_oid[..7], BotMindAccessMode::ReadWrite, 4_000)
+        .unwrap();
+    assert_eq!(rb.bot_id, bot_id);
+    assert_eq!(rb.rolled_back_to, c1_oid);
+    assert_ne!(rb.new_commit_oid, c1_oid);
+    assert!(rb.session_frozen);
+
+    let after_rb = bots.get_mind(&bot_id).unwrap();
+    assert_eq!(after_rb, v1);
+    let bot_record = bots.get_bot(&bot_id).unwrap().unwrap();
+    assert_eq!(
+        bot_record.soul_sha256.as_deref(),
+        Some(v1.soul_sha256.as_str())
+    );
+    assert_eq!(
+        bot_record.memory_sha256.as_deref(),
+        Some(v1.memory_sha256.as_str())
+    );
+    assert_eq!(bots.mind_history(&bot_id, None).unwrap().commits.len(), 3);
+
+    // Active session (s1, b1) still sees frozen v2; new session s2 or changed binding b2 sees v1.
+    assert_eq!(
+        bots.get_or_freeze_mind_session(&bot_id, "s1", "b1")
+            .unwrap()
+            .soul_md,
+        "# Soul v2"
+    );
+    assert_eq!(
+        bots.get_or_freeze_mind_session(&bot_id, "s2", "b1")
+            .unwrap()
+            .soul_md,
+        "# Soul v1"
+    );
+    assert_eq!(
+        bots.get_or_freeze_mind_session(&bot_id, "s1", "b2")
+            .unwrap()
+            .soul_md,
+        "# Soul v1"
+    );
+
+    // Releasing sessions clears session_frozen.
+    bots.release_mind_session(&bot_id, "s1");
+    assert!(bots.has_frozen_session(&bot_id));
+    bots.release_mind_session(&bot_id, "s2");
+    assert!(!bots.has_frozen_session(&bot_id));
+    assert!(!bots.mind_history(&bot_id, None).unwrap().session_frozen);
+
+    // Sleeping rollback preserves DB baseline so subsequent wake_bot triggers re-injection.
+    bots.sleep_bot(&bot_id, 5_000).unwrap();
+    let c2_oid = bots.mind_history(&bot_id, None).unwrap().commits[1]
+        .commit_oid
+        .clone();
+    bots.rollback_mind(&bot_id, &c2_oid, BotMindAccessMode::ReadWrite, 5_500)
+        .unwrap();
+    let wake = bots.wake_bot(&bot_id, 6_000).unwrap();
+    assert!(wake.inject_soul);
+    assert!(wake.inject_memory);
+    assert_eq!(
+        wake.bot.soul_sha256.as_deref(),
+        Some(v2.soul_sha256.as_str())
+    );
+
+    // Deleting the bot invalidates any frozen sessions.
+    bots.get_or_freeze_mind_session(&bot_id, "s3", "b3")
+        .unwrap();
+    assert!(bots.has_frozen_session(&bot_id));
+    assert!(bots.delete_bot(&bot_id).unwrap());
+    assert!(!bots.has_frozen_session(&bot_id));
 }

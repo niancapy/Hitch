@@ -47,6 +47,8 @@ pub enum OrchestratorError {
     #[error(transparent)]
     Git(#[from] git2::Error),
     #[error(transparent)]
+    BotMind(#[from] crate::bot_mind::BotMindError),
+    #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),

@@ -1,8 +1,13 @@
 //! Resident Bot lifecycle management, sleep/wake fingerprinting, and visibility fencing.
 
+use crate::bot_mind::{
+    BotMindError, BotMindSnapshot, BotMindStore, DEFAULT_MIND_HISTORY_LIMIT,
+    FrozenMindSessionCache, mind_err_to_orchestrator, orchestrator_err_to_mind,
+};
 use crate::{CallerScope, OrchestratorError, Result};
 use hitchd_protocol::{
-    BotId, BotMindDocuments, BotMindUpdateParams, BotRecord, BotSleepStatus, BotUpsertParams,
+    BotId, BotMindAccessMode, BotMindCommitSummary, BotMindDocuments, BotMindHistoryResult,
+    BotMindRollbackResult, BotMindUpdateParams, BotRecord, BotSleepStatus, BotUpsertParams,
     MAX_SAFE_INTEGER, NodeId, ProjectTakeover, ThreadId, WorkerCatalogEntry,
 };
 use hitchd_storage::Storage;
@@ -26,6 +31,128 @@ pub trait BotMindProvider: Send + Sync {
         soul_md: Option<&str>,
         memory_md: Option<&str>,
     ) -> Result<BotMindDocuments>;
+
+    /// Reads a full [`BotMindSnapshot`] (including topic file names when supported).
+    fn read_snapshot(&self, bot_id: &BotId) -> Result<BotMindSnapshot> {
+        let docs = self.read_mind(bot_id)?;
+        Ok(BotMindSnapshot {
+            bot_id: docs.bot_id,
+            soul_md: docs.soul_md,
+            memory_md: docs.memory_md,
+            soul_sha256: docs.soul_sha256,
+            memory_sha256: docs.memory_sha256,
+            topic_files: Vec::new(),
+        })
+    }
+
+    /// Access-controlled write enforcing [`BotMindAccessMode::ReadOnly`] rejection.
+    fn write_mind_with_access(
+        &self,
+        bot_id: &BotId,
+        soul_md: Option<&str>,
+        memory_md: Option<&str>,
+        access_mode: BotMindAccessMode,
+    ) -> Result<BotMindDocuments> {
+        if access_mode == BotMindAccessMode::ReadOnly {
+            return Err(OrchestratorError::BotMind(
+                BotMindError::ReadOnlyAccessDenied,
+            ));
+        }
+        self.write_mind(bot_id, soul_md, memory_md)
+    }
+
+    /// Lists Git commit summaries for `bot_id` (empty when the provider has no Git history).
+    fn mind_history(&self, _bot_id: &BotId, _limit: u32) -> Result<Vec<BotMindCommitSummary>> {
+        Ok(Vec::new())
+    }
+
+    /// Rolls back mind files to `commit_oid` under `access_mode`, returning
+    /// `(resolved_target_oid, new_commit_oid, updated_documents)`.
+    fn rollback_mind(
+        &self,
+        _bot_id: &BotId,
+        _commit_oid: &str,
+        access_mode: BotMindAccessMode,
+    ) -> Result<(String, String, BotMindDocuments)> {
+        if access_mode == BotMindAccessMode::ReadOnly {
+            return Err(OrchestratorError::BotMind(
+                BotMindError::ReadOnlyAccessDenied,
+            ));
+        }
+        Err(OrchestratorError::Invalid(
+            "bot mind provider does not support git rollback",
+        ))
+    }
+
+    /// Optional shared [`FrozenMindSessionCache`] owned by the underlying store.
+    fn shared_session_cache(&self) -> Option<FrozenMindSessionCache> {
+        None
+    }
+}
+
+impl BotMindProvider for BotMindStore {
+    fn read_mind(&self, bot_id: &BotId) -> Result<BotMindDocuments> {
+        let snap = BotMindStore::read_mind(self, bot_id)?;
+        Ok(snapshot_to_documents(snap))
+    }
+
+    fn write_mind(
+        &self,
+        bot_id: &BotId,
+        soul_md: Option<&str>,
+        memory_md: Option<&str>,
+    ) -> Result<BotMindDocuments> {
+        let snap = BotMindStore::write_mind(self, bot_id, soul_md, memory_md)?;
+        Ok(snapshot_to_documents(snap))
+    }
+
+    fn read_snapshot(&self, bot_id: &BotId) -> Result<BotMindSnapshot> {
+        BotMindStore::read_mind(self, bot_id)
+    }
+
+    fn write_mind_with_access(
+        &self,
+        bot_id: &BotId,
+        soul_md: Option<&str>,
+        memory_md: Option<&str>,
+        access_mode: BotMindAccessMode,
+    ) -> Result<BotMindDocuments> {
+        let snap = self
+            .put_mind_with_access(bot_id, soul_md, memory_md, access_mode)
+            .map_err(mind_err_to_orchestrator)?;
+        Ok(snapshot_to_documents(snap))
+    }
+
+    fn mind_history(&self, bot_id: &BotId, limit: u32) -> Result<Vec<BotMindCommitSummary>> {
+        self.history(bot_id, limit).map_err(mind_err_to_orchestrator)
+    }
+
+    fn rollback_mind(
+        &self,
+        bot_id: &BotId,
+        commit_oid: &str,
+        access_mode: BotMindAccessMode,
+    ) -> Result<(String, String, BotMindDocuments)> {
+        let (resolved_target_oid, new_commit_oid) = self
+            .rollback(bot_id, commit_oid, access_mode)
+            .map_err(mind_err_to_orchestrator)?;
+        let docs = BotMindProvider::read_mind(self, bot_id)?;
+        Ok((resolved_target_oid, new_commit_oid, docs))
+    }
+
+    fn shared_session_cache(&self) -> Option<FrozenMindSessionCache> {
+        Some(self.session_cache().clone())
+    }
+}
+
+fn snapshot_to_documents(snap: BotMindSnapshot) -> BotMindDocuments {
+    BotMindDocuments {
+        bot_id: snap.bot_id,
+        soul_md: snap.soul_md,
+        memory_md: snap.memory_md,
+        soul_sha256: snap.soul_sha256,
+        memory_sha256: snap.memory_sha256,
+    }
 }
 
 /// Pluggable runtime hooks invoked when a resident bot sleeps or wakes.
@@ -175,6 +302,7 @@ pub struct BotHostManager {
     storage: Arc<Storage>,
     mind: Arc<dyn BotMindProvider>,
     lifecycle: Arc<dyn BotRuntimeLifecycle>,
+    session_cache: FrozenMindSessionCache,
     updates: broadcast::Sender<BotRecord>,
     takeover_updates: Option<broadcast::Sender<ProjectTakeover>>,
     auto_broadcast: bool,
@@ -187,10 +315,12 @@ impl BotHostManager {
         mind: Arc<dyn BotMindProvider>,
         lifecycle: Arc<dyn BotRuntimeLifecycle>,
     ) -> Self {
+        let session_cache = mind.shared_session_cache().unwrap_or_default();
         Self {
             storage,
             mind,
             lifecycle,
+            session_cache,
             updates: broadcast::channel(64).0,
             takeover_updates: None,
             auto_broadcast: true,
@@ -204,6 +334,52 @@ impl BotHostManager {
             Arc::new(InMemoryBotMindProvider::new()),
             Arc::new(NoopBotRuntimeLifecycle),
         )
+    }
+
+    /// Replaces the session cache used to freeze per-session mind snapshots.
+    pub fn with_session_cache(mut self, session_cache: FrozenMindSessionCache) -> Self {
+        self.session_cache = session_cache;
+        self
+    }
+
+    pub fn session_cache(&self) -> &FrozenMindSessionCache {
+        &self.session_cache
+    }
+
+    /// Returns whether `bot_id` currently has an active frozen session snapshot.
+    pub fn has_frozen_session(&self, bot_id: &BotId) -> bool {
+        self.session_cache.has_frozen_session(bot_id)
+    }
+
+    /// Returns the frozen mind snapshot for `(bot_id, session_key)` while `binding_key` is
+    /// unchanged, loading the latest disk snapshot on new sessions or `binding_key` changes.
+    pub fn get_or_freeze_mind_session(
+        &self,
+        bot_id: &BotId,
+        session_key: &str,
+        binding_key: &str,
+    ) -> Result<BotMindSnapshot> {
+        validate_bot_id(bot_id)?;
+        self.storage
+            .get_bot(bot_id)?
+            .ok_or(OrchestratorError::Invalid("unknown bot"))?;
+        self.session_cache
+            .get_or_freeze_session(bot_id, session_key, binding_key, || {
+                self.mind
+                    .read_snapshot(bot_id)
+                    .map_err(orchestrator_err_to_mind)
+            })
+            .map_err(mind_err_to_orchestrator)
+    }
+
+    /// Releases a frozen mind session when the session ends.
+    pub fn release_mind_session(&self, bot_id: &BotId, session_key: &str) {
+        self.session_cache.release_session(bot_id, session_key);
+    }
+
+    /// Retires all frozen mind sessions for `bot_id` (e.g., on binding change).
+    pub fn invalidate_mind_sessions(&self, bot_id: &BotId) {
+        self.session_cache.invalidate_bot(bot_id);
     }
 
     /// Attach a shared takeover broadcast channel so `delete_bot` emits deactivated takeovers.
@@ -321,6 +497,9 @@ impl BotHostManager {
         let (deleted, deactivated) = self
             .storage
             .delete_bot_and_deactivate_takeovers(bot_id, "")?;
+        if deleted {
+            self.session_cache.invalidate_bot(bot_id);
+        }
         if deleted && self.auto_broadcast {
             if let Some(sender) = &self.takeover_updates {
                 for takeover in &deactivated {
@@ -344,6 +523,23 @@ impl BotHostManager {
     }
 
     pub fn put_mind(&self, params: BotMindUpdateParams, now_ms: i64) -> Result<BotMindDocuments> {
+        self.put_mind_checked(params, BotMindAccessMode::ReadWrite, now_ms)
+    }
+
+    /// Access-controlled update of a bot's `SOUL.md` and/or `MEMORY.md` documents.
+    ///
+    /// Rejects [`BotMindAccessMode::ReadOnly`] before touching disk or storage.
+    pub fn put_mind_checked(
+        &self,
+        params: BotMindUpdateParams,
+        access_mode: BotMindAccessMode,
+        now_ms: i64,
+    ) -> Result<BotMindDocuments> {
+        if access_mode == BotMindAccessMode::ReadOnly {
+            return Err(OrchestratorError::BotMind(
+                BotMindError::ReadOnlyAccessDenied,
+            ));
+        }
         validate_bot_id(&params.bot_id)?;
         validate_timestamp(now_ms)?;
         let _guard = self.lock_writes()?;
@@ -351,10 +547,11 @@ impl BotHostManager {
             .storage
             .get_bot(&params.bot_id)?
             .ok_or(OrchestratorError::Invalid("unknown bot"))?;
-        let docs = self.mind.write_mind(
+        let docs = self.mind.write_mind_with_access(
             &params.bot_id,
             params.soul_md.as_deref(),
             params.memory_md.as_deref(),
+            access_mode,
         )?;
         // While sleeping, persist the updated mind documents on disk but keep the last-injected
         // SHA-256 baseline in SQLite until wake_bot actually compares and re-injects them.
@@ -372,6 +569,72 @@ impl BotHostManager {
             }
         }
         Ok(docs)
+    }
+
+    /// Returns commit history for a bot's mind repository alongside its `session_frozen` status.
+    pub fn mind_history(
+        &self,
+        bot_id: &BotId,
+        limit: Option<u32>,
+    ) -> Result<BotMindHistoryResult> {
+        validate_bot_id(bot_id)?;
+        self.storage
+            .get_bot(bot_id)?
+            .ok_or(OrchestratorError::Invalid("unknown bot"))?;
+        let commits = self
+            .mind
+            .mind_history(bot_id, limit.unwrap_or(DEFAULT_MIND_HISTORY_LIMIT))?;
+        Ok(BotMindHistoryResult {
+            bot_id: bot_id.clone(),
+            session_frozen: self.has_frozen_session(bot_id),
+            commits,
+        })
+    }
+
+    /// Safely rolls back a bot's mind repository to `commit_oid` via a new forward commit.
+    ///
+    /// Rejects [`BotMindAccessMode::ReadOnly`]. Active frozen sessions keep their cached snapshots
+    /// until a new session starts or `binding_key` changes (`session_frozen` reflects this).
+    pub fn rollback_mind(
+        &self,
+        bot_id: &BotId,
+        commit_oid: &str,
+        access_mode: BotMindAccessMode,
+        now_ms: i64,
+    ) -> Result<BotMindRollbackResult> {
+        if access_mode == BotMindAccessMode::ReadOnly {
+            return Err(OrchestratorError::BotMind(
+                BotMindError::ReadOnlyAccessDenied,
+            ));
+        }
+        validate_bot_id(bot_id)?;
+        validate_timestamp(now_ms)?;
+        let _guard = self.lock_writes()?;
+        let mut bot = self
+            .storage
+            .get_bot(bot_id)?
+            .ok_or(OrchestratorError::Invalid("unknown bot"))?;
+        let (rolled_back_to, new_commit_oid, docs) =
+            self.mind.rollback_mind(bot_id, commit_oid, access_mode)?;
+        if bot.sleep_status == BotSleepStatus::Awake {
+            bot.soul_sha256 = Some(docs.soul_sha256);
+            bot.memory_sha256 = Some(docs.memory_sha256);
+            bot.last_active_at_ms = now_ms;
+            self.storage.upsert_bot(&bot)?;
+            let saved = self
+                .storage
+                .get_bot(bot_id)?
+                .ok_or(OrchestratorError::Invalid("failed to load rolled-back bot"))?;
+            if self.auto_broadcast {
+                let _ = self.updates.send(saved);
+            }
+        }
+        Ok(BotMindRollbackResult {
+            bot_id: bot_id.clone(),
+            rolled_back_to,
+            new_commit_oid,
+            session_frozen: self.has_frozen_session(bot_id),
+        })
     }
 
     pub fn wake_bot(&self, bot_id: &BotId, now_ms: i64) -> Result<BotWakeOutcome> {
