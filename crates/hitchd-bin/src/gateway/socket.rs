@@ -128,6 +128,8 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     let mut inbox_items = state.board().subscribe_inbox();
     let mut bot_updates = state.bots.subscribe();
     let mut takeover_updates = state.takeovers.subscribe();
+    let mut queue_updates = state.lody.subscribe_queue_updates();
+    let mut continuation_updates = state.lody.subscribe_continuation_updates();
     let mut jobs = JoinSet::new();
     let mut client = pty::Client::new();
     let (pty_tx, pty_rx) = mpsc::channel(32);
@@ -232,6 +234,28 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     match event {
                         Ok(takeover) => {
                             let message = notification(RpcEvent::TakeoverUpdated(takeover))?;
+                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Err(()),
+                    }
+                    continue;
+                }
+                event = queue_updates.recv() => {
+                    match event {
+                        Ok(ev) => {
+                            let message = notification(RpcEvent::QueueUpdated(ev))?;
+                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Err(()),
+                    }
+                    continue;
+                }
+                event = continuation_updates.recv() => {
+                    match event {
+                        Ok(ev) => {
+                            let message = notification(RpcEvent::TurnContinuationUpdated(ev))?;
                             out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {}

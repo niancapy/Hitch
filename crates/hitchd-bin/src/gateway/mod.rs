@@ -34,6 +34,7 @@
 //! Standalone terminal diffs require a live session or an exit within the configured retention.
 mod events;
 mod inbox;
+mod lody;
 mod m5;
 mod m6;
 mod mesh;
@@ -46,6 +47,10 @@ mod socket;
 mod workspace;
 
 pub use events::ThreadEventHub;
+pub use lody::{
+    BotMindHistoryAdapter, CONTINUATION_RECOVERY_WINDOW_MS, CapabilityProbeProvider,
+    DefaultCapabilityProbeProvider, LocalGitBotMindHistoryAdapter,
+};
 pub use pty::{PtyAttachSession, PtyGatewayService};
 pub use rpc::RpcResult;
 pub use runtime::EndpointSpawner;
@@ -109,6 +114,7 @@ pub struct GatewayState {
     quota_updates: tokio::sync::broadcast::Sender<hitchd_protocol::NodeQuotaSummary>,
     active_version: Mutex<String>,
     upgrade: Arc<tokio::sync::Mutex<m6::UpgradeController>>,
+    lody: lody::LodyRuntime,
 }
 
 impl GatewayState {
@@ -133,6 +139,7 @@ impl GatewayState {
         let (bots, takeovers, bot_lifecycle) =
             Self::build_bots_and_takeovers(&home, hub.storage.clone(), redactor.clone());
         let upgrade = Arc::new(tokio::sync::Mutex::new(m6::UpgradeController::new(&home)));
+        let lody = lody::LodyRuntime::new(&home, redactor.clone());
         let state = Self {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
@@ -144,6 +151,7 @@ impl GatewayState {
             quota_updates: tokio::sync::broadcast::channel(64).0,
             active_version: Mutex::new(VERSION.to_owned()),
             upgrade,
+            lody,
             registry,
             hub,
             spawner: Arc::new(runtime::DefaultSpawner),
@@ -202,6 +210,7 @@ impl GatewayServer {
         if let Some(workspace) = &state.workspace {
             workspace.bind(Arc::downgrade(&state))?;
         }
+        let _ = state.recover_interrupted_turns_on_startup();
         let peers = Router::new()
             .route("/mesh", get(mesh::upgrade))
             .with_state(state.clone());

@@ -1,6 +1,7 @@
 use super::{
     GatewayState, ThreadEventHub,
     inbox::GatewayPermissionHandler,
+    lody::{parse_adapter_slot_str, parse_permission_mode_str},
     now_ms,
     rpc::{RpcResult, error, internal, invalid},
     workspace::{self, Prompt},
@@ -12,6 +13,7 @@ use hitchd_acp::{
     process_cage::OsSandboxPolicy,
     registry::NodeAgentRegistry,
 };
+use hitchd_orchestrator::WorkerProfileRegistry;
 use hitchd_protocol::{ThreadEventKind as Kind, *};
 use hitchd_storage::{SecretRedactor, StreamingRedactor};
 use serde_json::{Value, json};
@@ -69,10 +71,28 @@ impl Drop for WorkspaceGuard {
     }
 }
 
+#[derive(Default)]
+pub(super) struct PromptOverrides {
+    pub turn_id: Option<TurnId>,
+    pub frozen_config: Option<QueuedMessageConfig>,
+    pub queue_id: Option<QueuedMessageId>,
+    pub attachments: Vec<String>,
+    pub is_continuation: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SpawnedConfig {
+    adapter: AdapterKind,
+    mode: PermissionMode,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
 pub(super) struct Session {
     mode: PermissionMode,
     handler: Arc<GatewayPermissionHandler>,
     endpoint: Arc<AsyncMutex<Endpoint>>,
+    spawned: Mutex<Option<SpawnedConfig>>,
     active: Mutex<Option<Active>>,
 }
 
@@ -82,6 +102,10 @@ impl Session {
             .clone()
             .try_lock_owned()
             .map_err(|_| error(409, "Thread busy"))
+    }
+
+    pub(super) fn has_active_turn(&self) -> bool {
+        self.active.lock().unwrap().is_some()
     }
 }
 
@@ -165,6 +189,7 @@ impl GatewayState {
                         redactor: self.redactor.clone(),
                     }),
                     endpoint: Arc::default(),
+                    spawned: Mutex::default(),
                     active: Mutex::default(),
                 })
             })
@@ -210,30 +235,122 @@ impl GatewayState {
         model: Option<String>,
         effort: Option<String>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
+        self.endpoint_with_config(session, thread, None, None, model, effort)
+            .await
+    }
+
+    async fn endpoint_with_config(
+        &self,
+        session: &Session,
+        thread: &ThreadSummary,
+        adapter_override: Option<AdapterKind>,
+        mode_override: Option<PermissionMode>,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
         let mut endpoint = session.try_lock()?;
         if self.remote(&thread.origin_node_id) {
             return Err(error(409, "Remote command unavailable"));
         }
-        self.check_quota(&thread.adapter)?;
-        let workspace = if endpoint.is_none() {
+        let adapter = adapter_override.unwrap_or_else(|| thread.adapter.clone());
+        let mode = mode_override.unwrap_or(session.mode);
+        let model = model.as_deref().and_then(nonblank);
+        let effort = effort.as_deref().and_then(nonblank);
+        self.check_quota(&adapter)?;
+
+        let existing = session.spawned.lock().unwrap().clone();
+        let needs_respawn = endpoint.is_none()
+            || existing
+                .as_ref()
+                .is_some_and(|prev| prev.adapter != adapter || prev.mode != mode);
+
+        let workspace = if needs_respawn {
+            *endpoint = None;
+            *session.spawned.lock().unwrap() = None;
             let slot = self
                 .registry
-                .ensure_enabled(&thread.adapter)
+                .ensure_enabled(&adapter)
                 .map_err(disabled)?
                 .config;
             let root = workspace::root(thread)?.to_owned();
             std::fs::create_dir_all(&root).map_err(internal)?;
             let workspace = self.claim_workspace(thread)?;
-            let config = self.session_config(slot, root, session.mode, model, effort);
+            let config = self.session_config(slot, root, mode, model.clone(), effort.clone());
+            let effective_model = config.model.clone();
+            let effective_effort = config.effort.clone();
             *endpoint = Some(
                 self.spawner
                     .spawn(&self.registry, config, session.handler.clone())
                     .await
                     .map_err(internal)?,
             );
+            *session.spawned.lock().unwrap() = Some(SpawnedConfig {
+                adapter,
+                mode,
+                model: effective_model,
+                effort: effective_effort,
+            });
             workspace
         } else {
-            self.claim_workspace(thread)?
+            let workspace = self.claim_workspace(thread)?;
+            let model_or_effort_changed = existing.as_ref().is_some_and(|prev| {
+                (model.is_some() && prev.model != model)
+                    || (effort.is_some() && prev.effort != effort)
+            });
+            if model_or_effort_changed {
+                let target_model = model
+                    .clone()
+                    .or_else(|| existing.as_ref().and_then(|p| p.model.clone()));
+                let target_effort = effort
+                    .clone()
+                    .or_else(|| existing.as_ref().and_then(|p| p.effort.clone()));
+                let switched_inline = if let (Some(engine), Some(m)) =
+                    (endpoint.as_mut(), target_model.as_deref())
+                {
+                    engine.set_model(m, target_effort.as_deref()).await.is_ok()
+                } else {
+                    false
+                };
+                if switched_inline {
+                    *session.spawned.lock().unwrap() = Some(SpawnedConfig {
+                        adapter,
+                        mode,
+                        model: target_model,
+                        effort: target_effort,
+                    });
+                } else {
+                    *endpoint = None;
+                    *session.spawned.lock().unwrap() = None;
+                    let slot = self
+                        .registry
+                        .ensure_enabled(&adapter)
+                        .map_err(disabled)?
+                        .config;
+                    let root = workspace::root(thread)?.to_owned();
+                    let config = self.session_config(
+                        slot,
+                        root,
+                        mode,
+                        target_model.clone(),
+                        target_effort.clone(),
+                    );
+                    let effective_model = config.model.clone();
+                    let effective_effort = config.effort.clone();
+                    *endpoint = Some(
+                        self.spawner
+                            .spawn(&self.registry, config, session.handler.clone())
+                            .await
+                            .map_err(internal)?,
+                    );
+                    *session.spawned.lock().unwrap() = Some(SpawnedConfig {
+                        adapter,
+                        mode,
+                        model: effective_model,
+                        effort: effective_effort,
+                    });
+                }
+            }
+            workspace
         };
         Ok((endpoint, workspace))
     }
@@ -288,12 +405,23 @@ impl GatewayState {
     pub(super) async fn prompt(
         self: &Arc<Self>,
         thread_id: ThreadId,
+        prompt: Prompt,
+    ) -> RpcResult<TurnId> {
+        self.prompt_with_overrides(thread_id, prompt, PromptOverrides::default())
+            .await
+    }
+
+    pub(super) async fn prompt_with_overrides(
+        self: &Arc<Self>,
+        thread_id: ThreadId,
         mut prompt: Prompt,
+        overrides: PromptOverrides,
     ) -> RpcResult<TurnId> {
         let thread = self.thread(&thread_id)?;
         // M1 ThreadSummary does not persist permission_mode. Reopened sessions start read-only.
         let session = self.session(&thread, PermissionMode::ReadOnly);
-        let (id, mut model, mut effort, max_turn_budget_usd, fallbacks) = match &mut prompt {
+        let (mut id, mut model, mut effort, mut max_turn_budget_usd, fallbacks) = match &mut prompt
+        {
             Prompt::Handoff(event, fallbacks) => (
                 event.turn_id.clone(),
                 event.payload["model"].as_str().map(str::to_owned),
@@ -303,18 +431,59 @@ impl GatewayState {
             ),
             _ => (TurnId(Uuid::new_v4().to_string()), None, None, None, vec![]),
         };
+        if let Some(explicit_turn_id) = overrides.turn_id {
+            id = explicit_turn_id;
+        }
+        let mut target = thread.origin_node_id.clone();
+        let mut adapter = thread.adapter.clone();
+        let mut mode_override = None;
+        if let Some(ref frozen) = overrides.frozen_config {
+            if let Some(ref profile_id) = frozen.profile_id
+                && let Some(profile) = WorkerProfileRegistry::new(self.hub.storage.clone())
+                    .get(profile_id)
+                    .map_err(super::orchestration::orchestration_error)?
+            {
+                adapter = profile.primary_adapter;
+                if model.is_none() {
+                    model = profile.default_model;
+                }
+                if effort.is_none() {
+                    effort = profile.default_effort;
+                }
+                if max_turn_budget_usd.is_none() {
+                    max_turn_budget_usd = profile.max_turn_budget_usd;
+                }
+            }
+            if let Some(slot_str) = frozen.agent_slot.as_deref().and_then(nonblank) {
+                adapter = parse_adapter_slot_str(&slot_str)?;
+            }
+            if let Some(m) = frozen.model.as_deref().and_then(nonblank) {
+                model = Some(m);
+            }
+            if let Some(e) = frozen.effort.as_deref().and_then(nonblank) {
+                effort = Some(e);
+            }
+            if let Some(pm) = frozen.permission_mode.as_deref().and_then(nonblank) {
+                mode_override = Some(parse_permission_mode_str(&pm)?);
+            }
+        }
         let mut budget = hitchd_orchestrator::TurnBudget::new(max_turn_budget_usd)
             .map_err(super::orchestration::orchestration_error)?;
         let handoff = matches!(prompt, Prompt::Handoff(..));
-        let mut target = thread.origin_node_id.clone();
-        let mut adapter = thread.adapter.clone();
         let remote = self.remote(&target);
         let (endpoint, workspace) = if remote {
             std::fs::create_dir_all(workspace::root(&thread)?).map_err(internal)?;
             (session.try_lock()?, self.claim_workspace(&thread)?)
         } else {
-            self.endpoint(&session, &thread, model.clone(), effort.clone())
-                .await?
+            self.endpoint_with_config(
+                &session,
+                &thread,
+                Some(adapter.clone()),
+                mode_override,
+                model.clone(),
+                effort.clone(),
+            )
+            .await?
         };
         let hub = self.hub.clone();
         let (mut endpoint, workspace, id, text) = tokio::task::spawn_blocking(move || {
@@ -324,10 +493,30 @@ impl GatewayState {
         .await
         .map_err(internal)??;
         let hub = self.hub.clone();
-        hub.append(&thread_id, &id, Kind::TurnStarted, &json!({}))
+        let mut turn_started_payload = json!({});
+        if let Some(ref queue_id) = overrides.queue_id {
+            turn_started_payload["queue_id"] = json!(queue_id);
+        }
+        if let Some(ref frozen) = overrides.frozen_config {
+            turn_started_payload["frozen_config"] = json!(frozen);
+        }
+        if overrides.is_continuation {
+            turn_started_payload["continuation"] = json!(true);
+        }
+        hub.append(&thread_id, &id, Kind::TurnStarted, &turn_started_payload)
             .map_err(internal)?;
         if !handoff {
-            hub.append(&thread_id, &id, Kind::UserMessage, &json!({"text":text}))
+            let mut user_payload = json!({"text": text});
+            if !overrides.attachments.is_empty() {
+                user_payload["attachments"] = json!(overrides.attachments);
+            }
+            if let Some(ref queue_id) = overrides.queue_id {
+                user_payload["queue_id"] = json!(queue_id);
+            }
+            if overrides.is_continuation {
+                user_payload["continuation"] = json!(true);
+            }
+            hub.append(&thread_id, &id, Kind::UserMessage, &user_payload)
                 .map_err(internal)?;
         }
         hub.storage
@@ -423,6 +612,7 @@ impl GatewayState {
                 || matches!(&result,Ok(r) if matches!(r.stop_reason,AcpStopReason::QuotaExhausted{..}))
             {
                 *endpoint = None;
+                *session.spawned.lock().unwrap() = None;
             }
             let (kind, status, payload) = terminal(result);
             if hub.append(&thread_id, &turn, kind, &payload).is_err() {
@@ -434,6 +624,19 @@ impl GatewayState {
                 .is_err()
             {
                 eprintln!("hitchd: failed to persist thread status");
+            }
+            // Release endpoint and workspace guards before auto-dispatching the next queued message.
+            drop(endpoint);
+            drop(workspace);
+            if status == ThreadStatus::Completed {
+                tokio::spawn(async move {
+                    if let Err(err) = state.dispatch_next_queued_message(&thread_id).await {
+                        eprintln!(
+                            "hitchd: failed to auto-dispatch next queued message for {}: {}",
+                            thread_id.0, err.message
+                        );
+                    }
+                });
             }
         });
         Ok(id)
@@ -480,6 +683,10 @@ impl GatewayState {
             .set_model(&params.model, params.effort.as_deref())
             .await
             .map_err(internal)?;
+        if let Some(spawned) = session.spawned.lock().unwrap().as_mut() {
+            spawned.model = Some(params.model.clone());
+            spawned.effort = params.effort.clone();
+        }
         self.hub
             .append(
                 &thread.thread_id,
@@ -533,7 +740,11 @@ impl GatewayState {
         let Ok(mut guard) = session.endpoint.try_lock() else {
             return false;
         };
-        guard.take().is_some()
+        let released = guard.take().is_some();
+        if released {
+            *session.spawned.lock().unwrap() = None;
+        }
+        released
     }
 
     pub(super) async fn release_for_handoff(
