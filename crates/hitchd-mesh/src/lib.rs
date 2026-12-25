@@ -2,6 +2,7 @@
 
 pub mod access_link;
 pub mod artifacts;
+pub mod bot_token;
 pub mod hlc;
 pub mod identity;
 pub mod oplog;
