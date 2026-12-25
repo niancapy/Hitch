@@ -9,6 +9,7 @@ export * from "./RemoteHosts";
 export * from "./Inbox";
 export * from "./Timeline";
 export * from "./components/CommandPalette";
+export * from "./components/MessageQueueTray";
 export * from "./components/annotate-diff";
 export * from "./components/WorkerProfilesPanel";
 export * from "./components/QuotaPanel";
