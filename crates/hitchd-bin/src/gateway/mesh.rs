@@ -207,9 +207,10 @@ impl GatewayState {
             RpcCall::NodeSelfUpgrade(ref p) => {
                 let window_ms = p
                     .observation_window_ms
-                    .unwrap_or(DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS)
-                    .min(MAX_SAFE_INTEGER);
-                let limit = Duration::from_millis(window_ms).saturating_add(Duration::from_secs(45));
+                    .unwrap_or(DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS);
+                let window = crate::watchdog::validate_observation_window_ms(window_ms)
+                    .map_err(|err| error(-32602, &err.to_string()))?;
+                let limit = window.saturating_add(Duration::from_secs(45));
                 self.mesh.request_with_timeout(target, id, call, limit).await
             }
             _ => self.mesh.request(target, id, call).await,

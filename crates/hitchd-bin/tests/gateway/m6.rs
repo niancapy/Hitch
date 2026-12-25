@@ -163,13 +163,24 @@ async fn cross_node_remote_self_upgrade_rolls_back_crash_and_promotes_healthy_bi
     let stable_v1_bytes = fs::read(&fixtures.stable_v1).unwrap();
     let healthy_v2_bytes = fs::read(&fixtures.healthy_v2).unwrap();
 
+    // Seed Node B's controlled cache/bins directory with candidate binaries.
+    let b_cache_bins = b.dir.path().join("cache").join("bins");
+    fs::create_dir_all(&b_cache_bins).unwrap();
+    let crash_name = format!("hitchd-crash-v2{}", std::env::consts::EXE_SUFFIX);
+    let healthy_name = format!("hitchd-healthy-v2{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(&fixtures.crash_v2, b_cache_bins.join(&crash_name)).unwrap();
+    fs::copy(&fixtures.healthy_v2, b_cache_bins.join(&healthy_name)).unwrap();
+    let crash_source = format!("cache://{crash_name}");
+    let healthy_source = format!("cache://{healthy_name}");
+
     // 1. Disallowed protocol and path traversal must be rejected before touching slots.
     let bad_scheme = call(
         &mut ws_a,
         "node.self_upgrade",
         json!({
             "target_node_id": b.node,
-            "source": "http://insecure.invalid/hitchd"
+            "source": "http://insecure.invalid/hitchd",
+            "expected_sha256": "a".repeat(64)
         }),
     )
     .await;
@@ -184,7 +195,8 @@ async fn cross_node_remote_self_upgrade_rolls_back_crash_and_promotes_healthy_bi
         "node.self_upgrade",
         json!({
             "target_node_id": b.node,
-            "source": "../../../etc/passwd"
+            "source": "../../../etc/passwd",
+            "expected_sha256": "a".repeat(64)
         }),
     )
     .await;
@@ -199,7 +211,7 @@ async fn cross_node_remote_self_upgrade_rolls_back_crash_and_promotes_healthy_bi
         "node.self_upgrade",
         json!({
             "target_node_id": b.node,
-            "source": fixtures.healthy_v2.to_string_lossy(),
+            "source": healthy_source,
             "expected_sha256": "0".repeat(64),
             "expected_version": "2.0.0",
             "observation_window_ms": 600
@@ -218,7 +230,7 @@ async fn cross_node_remote_self_upgrade_rolls_back_crash_and_promotes_healthy_bi
         "node.self_upgrade",
         json!({
             "target_node_id": b.node,
-            "source": fixtures.crash_v2.to_string_lossy(),
+            "source": crash_source,
             "expected_sha256": crash_sha,
             "expected_version": "2.0.0",
             "observation_window_ms": 1500
@@ -252,7 +264,7 @@ async fn cross_node_remote_self_upgrade_rolls_back_crash_and_promotes_healthy_bi
         "node.self_upgrade",
         json!({
             "target_node_id": b.node,
-            "source": fixtures.healthy_v2.to_string_lossy(),
+            "source": healthy_source,
             "expected_sha256": healthy_sha,
             "expected_version": "2.0.0",
             "observation_window_ms": 600
@@ -802,4 +814,334 @@ async fn cross_node_mesh_dashboard_sums_microdollars_alerts_workload_and_handles
             && slot.spent_usd == Some(0.70)
             && slot.cap_usd == Some(0.50)
     }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_upgrade_rejects_arbitrary_paths_and_missing_sha256_without_executing() {
+    let fixtures = upgrade_fixtures();
+    let (a, b) = (node().await, node().await);
+    let mut ws_a = a.connect().await;
+    pair(&mut ws_a, &b).await;
+
+    let b_slots = DualSlotPaths::from_home(&HitchHomePaths::new(b.dir.path()));
+    fs::create_dir_all(b_slots.bin_dir()).unwrap();
+    fs::copy(&fixtures.stable_v1, b_slots.stable_path()).unwrap();
+    let stable_v1_bytes = fs::read(&fixtures.stable_v1).unwrap();
+    let healthy_sha = file_sha256(&fixtures.healthy_v2);
+
+    // Place a valid binary inside HITCH_HOME/cache/bins/ for cache:// tests.
+    let b_cache_bins = b.dir.path().join("cache").join("bins");
+    fs::create_dir_all(&b_cache_bins).unwrap();
+    let cached_name = format!("hitchd-v2{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(&fixtures.healthy_v2, b_cache_bins.join(&cached_name)).unwrap();
+
+    // 1. Bare absolute path must be 100% rejected even with a valid SHA-256, and never executed.
+    let abs_reply = call(
+        &mut ws_a,
+        "node.self_upgrade",
+        json!({
+            "target_node_id": b.node,
+            "source": fixtures.healthy_v2.to_string_lossy(),
+            "expected_sha256": healthy_sha,
+            "expected_version": "2.0.0",
+            "observation_window_ms": 600
+        }),
+    )
+    .await;
+    let abs_res: NodeSelfUpgradeResult =
+        serde_json::from_value(abs_reply["result"].clone()).expect("decode rejected result");
+    assert_eq!(abs_res.outcome, SelfUpgradeOutcomeKind::Rejected);
+    assert_eq!(fs::read(b_slots.stable_path()).unwrap(), stable_v1_bytes);
+    assert!(!b_slots.next_path().exists());
+
+    // 2. file:// URL must be rejected.
+    let file_reply = call(
+        &mut ws_a,
+        "node.self_upgrade",
+        json!({
+            "target_node_id": b.node,
+            "source": format!("file://{}", fixtures.healthy_v2.display()),
+            "expected_sha256": healthy_sha,
+            "observation_window_ms": 600
+        }),
+    )
+    .await;
+    let file_res: NodeSelfUpgradeResult =
+        serde_json::from_value(file_reply["result"].clone()).expect("decode file:// rejection");
+    assert_eq!(file_res.outcome, SelfUpgradeOutcomeKind::Rejected);
+
+    // 3. https:// source without expected_sha256 must be rejected BEFORE any download or execution.
+    let https_no_sha = call(
+        &mut ws_a,
+        "node.self_upgrade",
+        json!({
+            "target_node_id": b.node,
+            "source": "https://releases.invalid/hitchd-2.0.0",
+            "observation_window_ms": 600
+        }),
+    )
+    .await;
+    let https_res: NodeSelfUpgradeResult =
+        serde_json::from_value(https_no_sha["result"].clone()).expect("decode https rejection");
+    assert_eq!(https_res.outcome, SelfUpgradeOutcomeKind::Rejected);
+    assert!(
+        https_res
+            .rollback_reason
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("sha256"),
+        "expected sha256 rejection reason, got {:?}",
+        https_res.rollback_reason
+    );
+
+    // 4. Cross-node cache:// source without expected_sha256 must be rejected before staging/self-test.
+    let cache_no_sha = call(
+        &mut ws_a,
+        "node.self_upgrade",
+        json!({
+            "target_node_id": b.node,
+            "source": format!("cache://{cached_name}"),
+            "observation_window_ms": 600
+        }),
+    )
+    .await;
+    let cache_res: NodeSelfUpgradeResult =
+        serde_json::from_value(cache_no_sha["result"].clone()).expect("decode cache rejection");
+    assert_eq!(cache_res.outcome, SelfUpgradeOutcomeKind::Rejected);
+    assert!(
+        cache_res
+            .rollback_reason
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("sha256"),
+        "expected sha256 rejection reason, got {:?}",
+        cache_res.rollback_reason
+    );
+    assert_eq!(fs::read(b_slots.stable_path()).unwrap(), stable_v1_bytes);
+    assert!(!b_slots.next_path().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_upgrade_rejects_out_of_bounds_observation_window_before_locking() {
+    let (a, b) = (node().await, node().await);
+    let mut ws_a = a.connect().await;
+    pair(&mut ws_a, &b).await;
+
+    // Hold deploy locks on both nodes to prove out-of-range observation_window_ms fails with
+    // parameter error BEFORE touching any lock or crossing the mesh.
+    let a_slots = DualSlotPaths::from_home(&HitchHomePaths::new(a.dir.path()));
+    let b_slots = DualSlotPaths::from_home(&HitchHomePaths::new(b.dir.path()));
+    let _lock_a = a_slots.acquire_deploy_lock().unwrap();
+    let _lock_b = b_slots.acquire_deploy_lock().unwrap();
+
+    for (target, label) in [(a.node.as_str(), "local"), (b.node.as_str(), "remote")] {
+        for bad_window in [0u64, 1u64, 499u64, 300_001u64, MAX_SAFE_INTEGER] {
+            let reply = call(
+                &mut ws_a,
+                "node.self_upgrade",
+                json!({
+                    "target_node_id": target,
+                    "source": "cache://hitchd-v2",
+                    "expected_sha256": "a".repeat(64),
+                    "observation_window_ms": bad_window
+                }),
+            )
+            .await;
+            assert!(
+                reply.get("error").is_some(),
+                "{label} observation_window_ms={bad_window} must return JSON-RPC invalid params error, got: {reply}"
+            );
+            assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_upgrade_deploy_lock_protects_existing_next_binary_from_overwrite() {
+    let fixtures = upgrade_fixtures();
+    let (a, b) = (node().await, node().await);
+    let mut ws_a = a.connect().await;
+    pair(&mut ws_a, &b).await;
+
+    let b_slots = DualSlotPaths::from_home(&HitchHomePaths::new(b.dir.path()));
+    fs::create_dir_all(b_slots.bin_dir()).unwrap();
+    let sentinel = b"existing-hitchd-next-sentinel-bytes";
+    fs::write(b_slots.next_path(), sentinel).unwrap();
+
+    let b_cache_bins = b.dir.path().join("cache").join("bins");
+    fs::create_dir_all(&b_cache_bins).unwrap();
+    let healthy_name = format!("hitchd-lock-test{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(&fixtures.healthy_v2, b_cache_bins.join(&healthy_name)).unwrap();
+    let healthy_sha = file_sha256(&fixtures.healthy_v2);
+
+    // Hold .hitchd-deploy-lock externally.
+    let _lock = b_slots.acquire_deploy_lock().unwrap();
+
+    let reply = call(
+        &mut ws_a,
+        "node.self_upgrade",
+        json!({
+            "target_node_id": b.node,
+            "source": format!("cache://{healthy_name}"),
+            "expected_sha256": healthy_sha,
+            "observation_window_ms": 600
+        }),
+    )
+    .await;
+    let res: NodeSelfUpgradeResult =
+        serde_json::from_value(reply["result"].clone()).expect("decode lock rejection");
+    assert_eq!(res.outcome, SelfUpgradeOutcomeKind::Rejected);
+    assert!(
+        res.rollback_reason
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("deploy lock"),
+        "expected deploy lock error, got {:?}",
+        res.rollback_reason
+    );
+    assert_eq!(
+        fs::read(b_slots.next_path()).unwrap(),
+        sentinel,
+        "hitchd-next must remain byte-for-byte untouched while deploy lock is held"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_node_issue_waterfall_normalizes_synthetic_local_trace_id_without_dropping_remote_spans() {
+    let (a, b) = (node().await, node().await);
+    let mut ws_a = a.connect().await;
+    pair(&mut ws_a, &b).await;
+
+    let project_id = ProjectId("proj-m6-p1-2".into());
+    let real_trace_id = TraceId("tr-real-1".into());
+    let node_a_id = NodeId(a.node.clone());
+    let node_b_id = NodeId(b.node.clone());
+
+    call(
+        &mut ws_a,
+        "project.upsert",
+        json!({
+            "project_id": project_id.0,
+            "name": "P1-2 Trace Norm Project",
+            "max_auto_cycles": 3,
+            "verify_commands": ["cargo test"]
+        }),
+    )
+    .await;
+
+    let issue_reply = call(
+        &mut ws_a,
+        "board.issue_create",
+        json!({
+            "project_id": project_id.0,
+            "title": "Remote-only thread issue",
+            "description_md": "Node A only has verify_receipt; Node B owns the thread"
+        }),
+    )
+    .await;
+    let issue: BoardIssue = serde_json::from_value(issue_reply["result"].clone()).unwrap();
+    let issue_id = issue.issue_id.clone();
+
+    // Wait for issue replication to Node B.
+    timeout(Duration::from_secs(6), async {
+        loop {
+            if b.hub.storage.get_board_issue(&issue_id).unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("issue replicated to node B");
+
+    // Node A has NO local thread for issue_id, ONLY a board_issue with verify_receipt!
+    let mut a_issue = a.hub.storage.get_board_issue(&issue_id).unwrap().unwrap();
+    a_issue.verify_receipt = Some(VerifyGateReceipt {
+        mount_id: MountId("mnt-a".into()),
+        executed_on_node: node_a_id.clone(),
+        git_tree_oid: "2222222222222222222222222222222222222222".into(),
+        commands_run: vec!["cargo test".into()],
+        exit_code: 0,
+        duration_ms: 250,
+        stderr_tail: None,
+    });
+    a_issue.last_hlc_key = format!("0000000000004000:00000001:{}", a.node);
+    a.hub.storage.upsert_board_issue(&a_issue).unwrap();
+
+    // Node B holds the real execution thread (trace_id = "tr-real-1") and its turn events.
+    let remote_thread = ThreadId("th-m6-p1-2-b".into());
+    b.hub
+        .storage
+        .create_thread(&ThreadSummary {
+            thread_id: remote_thread.clone(),
+            origin_node_id: node_b_id.clone(),
+            trace_id: real_trace_id.clone(),
+            thread_kind: ThreadKind::WorkerRun,
+            project_id: Some(project_id.clone()),
+            issue_id: Some(issue_id.clone()),
+            bot_id: None,
+            adapter: AdapterKind::Codex,
+            workspace_path: None,
+            last_seq: 0,
+            status: ThreadStatus::Completed,
+            created_at_ms: 14_000,
+            updated_at_ms: 15_500,
+        })
+        .unwrap();
+    b.hub
+        .storage
+        .append_thread_event(
+            &remote_thread,
+            &TurnId("turn-b-real-1".into()),
+            None,
+            ThreadEventKind::TurnCompleted,
+            &json!({"summary": "Remote worker finished"}),
+            15_500,
+        )
+        .unwrap();
+
+    // Query from Node A by issue_id with include_remote_nodes: true.
+    let response = call(
+        &mut ws_a,
+        "observability.trace_waterfall",
+        json!({
+            "issue_id": issue_id.0,
+            "include_remote_nodes": true
+        }),
+    )
+    .await;
+    let waterfall: TraceWaterfall =
+        serde_json::from_value(response["result"].clone()).expect("decode TraceWaterfall");
+
+    assert_eq!(waterfall.trace_id, real_trace_id);
+    assert_eq!(waterfall.issue_id, Some(issue_id));
+    assert!(
+        waterfall
+            .spans
+            .iter()
+            .any(|s| s.node_id == node_a_id && s.kind == TraceSpanKind::VerifyGate),
+        "must preserve Node A verify_gate span, got {:?}",
+        waterfall.spans
+    );
+    assert!(
+        waterfall
+            .spans
+            .iter()
+            .any(|s| s.node_id == node_b_id && s.kind == TraceSpanKind::Thread),
+        "must include Node B thread span, got {:?}",
+        waterfall.spans
+    );
+    assert!(
+        waterfall
+            .spans
+            .iter()
+            .any(|s| s.node_id == node_b_id && s.kind == TraceSpanKind::Turn),
+        "must include Node B turn span, got {:?}",
+        waterfall.spans
+    );
+    assert!(waterfall.nodes_involved.contains(&node_a_id));
+    assert!(waterfall.nodes_involved.contains(&node_b_id));
 }

@@ -34,6 +34,23 @@ use tokio::{
 
 /// Shared deployment lock directory name under `HITCH_HOME/bin`.
 pub const DEPLOY_LOCK_DIR: &str = ".hitchd-deploy-lock";
+/// Minimum permitted watchdog observation window in milliseconds.
+pub const MIN_SELF_UPGRADE_OBSERVATION_WINDOW_MS: u64 = 500;
+/// Maximum permitted watchdog observation window in milliseconds.
+pub const MAX_SELF_UPGRADE_OBSERVATION_WINDOW_MS: u64 = 300_000;
+
+/// Validate an observation window in milliseconds against the unified safe bounds
+/// (`[MIN_SELF_UPGRADE_OBSERVATION_WINDOW_MS, MAX_SELF_UPGRADE_OBSERVATION_WINDOW_MS]`).
+pub fn validate_observation_window_ms(window_ms: u64) -> Result<Duration, WatchdogError> {
+    if !(MIN_SELF_UPGRADE_OBSERVATION_WINDOW_MS..=MAX_SELF_UPGRADE_OBSERVATION_WINDOW_MS)
+        .contains(&window_ms)
+    {
+        return Err(WatchdogError::InvalidConfig(
+            "observation_window must be between 500ms and 300000ms",
+        ));
+    }
+    Ok(Duration::from_millis(window_ms))
+}
 
 const STABLE_STEM: &str = "hitchd-stable";
 const NEXT_STEM: &str = "hitchd-next";
@@ -594,9 +611,11 @@ impl WatchdogConfig {
                 "self_test_timeout must be non-zero",
             ));
         }
-        if self.observation_window.is_zero() {
+        let min_window = Duration::from_millis(MIN_SELF_UPGRADE_OBSERVATION_WINDOW_MS);
+        let max_window = Duration::from_millis(MAX_SELF_UPGRADE_OBSERVATION_WINDOW_MS);
+        if self.observation_window < min_window || self.observation_window > max_window {
             return Err(WatchdogError::InvalidConfig(
-                "observation_window must be non-zero",
+                "observation_window must be between 500ms and 300000ms",
             ));
         }
         if self.probe_interval.is_zero() {
@@ -759,6 +778,27 @@ impl PromoteWatchdog {
         Ok(())
     }
 
+    /// Acquire `.hitchd-deploy-lock`, stage `source` into `hitchd-next` with
+    /// mandatory SHA-256 verification, run preflight, atomically swap slots, and
+    /// supervise observation/rollback — holding the deploy lock across the entire flow.
+    pub async fn stage_and_promote_and_watch<'a, P: HealthProbe>(
+        &mut self,
+        source: impl Into<BinarySource<'a>>,
+        expected_sha256: &str,
+        spawn_args: &[OsString],
+        probe: &P,
+    ) -> Result<PromoteOutcome, WatchdogError> {
+        self.config.validate()?;
+
+        // 1. Acquire exclusive deploy lock BEFORE staging hitchd-next.
+        let _lock = self.paths.acquire_deploy_lock()?;
+
+        // 2. Stage candidate binary under the deploy lock.
+        self.paths.stage_next_binary(source, expected_sha256)?;
+
+        self.promote_and_watch_locked(spawn_args, probe).await
+    }
+
     /// Run candidate preflight, atomically swap `next` into `stable`, launch the
     /// new daemon, and supervise it across `observation_window` with automatic
     /// rollback to `prev` on crash or probe timeout.
@@ -772,6 +812,14 @@ impl PromoteWatchdog {
         // 1. Acquire exclusive deploy lock.
         let _lock = self.paths.acquire_deploy_lock()?;
 
+        self.promote_and_watch_locked(spawn_args, probe).await
+    }
+
+    async fn promote_and_watch_locked<P: HealthProbe>(
+        &mut self,
+        spawn_args: &[OsString],
+        probe: &P,
+    ) -> Result<PromoteOutcome, WatchdogError> {
         // 2. Verify candidate exists and passes --self-test (and optional --version).
         let next_path = self.paths.next_path();
         if !next_path.is_file() {
@@ -915,6 +963,32 @@ pub async fn promote_and_watch<P: HealthProbe>(
 ) -> Result<WatchedPromotion, WatchdogError> {
     let mut watchdog = PromoteWatchdog::new(paths.clone(), config.clone());
     let outcome = watchdog.promote_and_watch(spawn_args, probe).await?;
+    let active_child = watchdog
+        .take_active_child()
+        .ok_or_else(|| WatchdogError::SlotSwapFailed {
+            detail: "watchdog completed without an active daemon child".to_owned(),
+        })?;
+    Ok(WatchedPromotion {
+        outcome,
+        active_child,
+    })
+}
+
+/// Functional entry point that acquires `.hitchd-deploy-lock`, stages `source`
+/// into `hitchd-next`, and runs preflight + swap + observation/rollback under
+/// the same exclusive lock.
+pub async fn stage_and_promote_and_watch<'a, P: HealthProbe>(
+    paths: &DualSlotPaths,
+    source: impl Into<BinarySource<'a>>,
+    expected_sha256: &str,
+    config: &WatchdogConfig,
+    spawn_args: &[OsString],
+    probe: &P,
+) -> Result<WatchedPromotion, WatchdogError> {
+    let mut watchdog = PromoteWatchdog::new(paths.clone(), config.clone());
+    let outcome = watchdog
+        .stage_and_promote_and_watch(source, expected_sha256, spawn_args, probe)
+        .await?;
     let active_child = watchdog
         .take_active_child()
         .ok_or_else(|| WatchdogError::SlotSwapFailed {

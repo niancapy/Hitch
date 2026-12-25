@@ -13,7 +13,7 @@ use crate::{
     },
     watchdog::{
         DualSlotPaths, HttpHealthProbe, PromoteOutcome, PromoteWatchdog, WatchdogConfig,
-        WatchdogError,
+        WatchdogError, validate_observation_window_ms,
     },
 };
 use hitchd_acp::{
@@ -21,11 +21,9 @@ use hitchd_acp::{
     process_cage::{ManagedCommandSpec, spawn_and_capture},
 };
 use hitchd_protocol::*;
-use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs,
-    io::Read,
     net::{SocketAddr, TcpListener},
     path::{Component, Path, PathBuf},
     time::{Duration, Instant, SystemTime},
@@ -110,21 +108,69 @@ fn validate_utc_date(date: &str) -> bool {
     (1970..=9999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file =
-        fs::File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+enum ParsedUpgradeSource<'a> {
+    Https(&'a str),
+    CacheBin(&'a str),
+}
+
+fn parse_upgrade_source(source: &str) -> Result<ParsedUpgradeSource<'_>, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("upgrade source must not be empty".to_owned());
     }
-    Ok(hex::encode(hasher.finalize()))
+    if trimmed.chars().any(char::is_control) {
+        return Err("upgrade source contains control characters".to_owned());
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        if rest.is_empty()
+            || rest.starts_with('/')
+            || rest.chars().any(char::is_whitespace)
+            || rest.contains("..")
+        {
+            return Err("invalid https:// upgrade source URL".to_owned());
+        }
+        return Ok(ParsedUpgradeSource::Https(trimmed));
+    }
+
+    if let Some(cache_name) = trimmed.strip_prefix("cache://") {
+        if cache_name.is_empty()
+            || cache_name.contains('/')
+            || cache_name.contains('\\')
+            || cache_name.contains("..")
+            || cache_name.contains(':')
+        {
+            return Err("cache:// source must be a single safe filename".to_owned());
+        }
+        let rel = Path::new(cache_name);
+        let mut components = rel.components();
+        let single_normal = matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        );
+        if !single_normal {
+            return Err("cache:// source must be a single safe filename".to_owned());
+        }
+        return Ok(ParsedUpgradeSource::CacheBin(cache_name));
+    }
+
+    Err(
+        "disallowed upgrade source (only cache://<name> under HITCH_HOME/cache/bins and https:// URLs are allowed)"
+            .to_owned(),
+    )
+}
+
+fn validate_expected_sha256(expected: Option<&str>) -> Result<String, String> {
+    let raw = expected
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "expected_sha256 is required and must be a 64-character hex SHA-256 digest".to_owned()
+        })?;
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected_sha256 must be a valid 64-character hex SHA-256 digest".to_owned());
+    }
+    Ok(raw.to_ascii_lowercase())
 }
 
 enum ResolvedSource {
@@ -142,109 +188,60 @@ impl ResolvedSource {
 }
 
 async fn resolve_upgrade_source(
-    source: &str,
+    parsed: ParsedUpgradeSource<'_>,
     home_dir: &Path,
     bin_dir: &Path,
 ) -> Result<ResolvedSource, String> {
-    let trimmed = source.trim();
-    if trimmed.is_empty() {
-        return Err("upgrade source must not be empty".to_owned());
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err("upgrade source contains control characters".to_owned());
-    }
-
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        if rest.is_empty()
-            || rest.starts_with('/')
-            || rest.chars().any(char::is_whitespace)
-            || rest.contains("..")
-        {
-            return Err("invalid https:// upgrade source URL".to_owned());
+    match parsed {
+        ParsedUpgradeSource::Https(url) => {
+            fs::create_dir_all(bin_dir)
+                .map_err(|err| format!("failed to create bin directory: {err}"))?;
+            let tmp = tempfile::Builder::new()
+                .prefix(".hitchd-https-download-")
+                .tempfile_in(bin_dir)
+                .map_err(|err| format!("failed to allocate download temp file: {err}"))?;
+            let spec = ManagedCommandSpec::new("curl")
+                .args([
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--tlsv1.2",
+                    "--max-redirs",
+                    "5",
+                    "-o",
+                ])
+                .arg(tmp.path())
+                .arg("--")
+                .arg(url);
+            let output = spawn_and_capture(spec, HTTPS_DOWNLOAD_TIMEOUT)
+                .await
+                .map_err(|err| format!("failed to download https:// upgrade source: {err}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(format!(
+                    "https:// upgrade download failed (exit={:?}): {stderr}",
+                    output.status.code()
+                ));
+            }
+            Ok(ResolvedSource::DownloadedTemp(tmp))
         }
-        fs::create_dir_all(bin_dir)
-            .map_err(|err| format!("failed to create bin directory: {err}"))?;
-        let tmp = tempfile::Builder::new()
-            .prefix(".hitchd-https-download-")
-            .tempfile_in(bin_dir)
-            .map_err(|err| format!("failed to allocate download temp file: {err}"))?;
-        let spec = ManagedCommandSpec::new("curl")
-            .args([
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--tlsv1.2",
-                "--max-redirs",
-                "5",
-                "-o",
-            ])
-            .arg(tmp.path())
-            .arg(trimmed);
-        let output = spawn_and_capture(spec, HTTPS_DOWNLOAD_TIMEOUT)
-            .await
-            .map_err(|err| format!("failed to download https:// upgrade source: {err}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(format!(
-                "https:// upgrade download failed (exit={:?}): {stderr}",
-                output.status.code()
-            ));
+        ParsedUpgradeSource::CacheBin(cache_name) => {
+            let cache_root = home_dir.join("cache").join("bins");
+            let candidate = cache_root.join(cache_name);
+            let canonical_root = fs::canonicalize(&cache_root)
+                .map_err(|_| "upgrade cache/bins directory does not exist".to_owned())?;
+            let canonical_file = fs::canonicalize(&candidate)
+                .map_err(|_| format!("cached upgrade binary not found: {cache_name}"))?;
+            if !canonical_file.starts_with(&canonical_root) || !canonical_file.is_file() {
+                return Err(
+                    "cached upgrade binary escapes controlled cache/bins directory".to_owned(),
+                );
+            }
+            Ok(ResolvedSource::LocalFile(canonical_file))
         }
-        return Ok(ResolvedSource::DownloadedTemp(tmp));
     }
-
-    if let Some(cache_name) = trimmed.strip_prefix("cache://") {
-        let rel = Path::new(cache_name);
-        let mut components = rel.components();
-        let single_normal = matches!(
-            (components.next(), components.next()),
-            (Some(Component::Normal(_)), None)
-        );
-        if !single_normal {
-            return Err("cache:// source must be a single safe filename".to_owned());
-        }
-        let cache_root = home_dir.join("cache");
-        let candidate = cache_root.join(cache_name);
-        let canonical_root = fs::canonicalize(&cache_root)
-            .map_err(|_| "upgrade cache directory does not exist".to_owned())?;
-        let canonical_file = fs::canonicalize(&candidate)
-            .map_err(|_| format!("cached upgrade binary not found: {cache_name}"))?;
-        if !canonical_file.starts_with(&canonical_root) || !canonical_file.is_file() {
-            return Err("cached upgrade binary escapes controlled cache directory".to_owned());
-        }
-        return Ok(ResolvedSource::LocalFile(canonical_file));
-    }
-
-    if trimmed.contains("://")
-        || trimmed.starts_with("file:")
-        || trimmed.starts_with("javascript:")
-        || trimmed.starts_with("data:")
-    {
-        return Err(
-            "disallowed upgrade source scheme (only https://, cache://, or verified local file paths are allowed)"
-                .to_owned(),
-        );
-    }
-
-    let path = Path::new(trimmed);
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err("path traversal ('..') is not allowed in upgrade source".to_owned());
-    }
-    if !path.is_absolute() {
-        return Err(
-            "relative local upgrade paths are rejected; use cache://<name>, https://, or an absolute verified file path"
-                .to_owned(),
-        );
-    }
-    let canonical = fs::canonicalize(path)
-        .map_err(|err| format!("upgrade source file is not accessible: {err}"))?;
-    if !canonical.is_file() {
-        return Err("upgrade source path must reference a regular file".to_owned());
-    }
-    Ok(ResolvedSource::LocalFile(canonical))
 }
 
 async fn probe_binary_version(binary: &Path) -> Option<String> {
@@ -272,6 +269,13 @@ impl GatewayState {
             self.local(target)?;
         }
 
+        // Validate observation_window_ms BEFORE acquiring any upgrade or deploy lock.
+        let observation_window_ms = params
+            .observation_window_ms
+            .unwrap_or(DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS);
+        let observation_window = validate_observation_window_ms(observation_window_ms)
+            .map_err(|err| error(-32602, &err.to_string()))?;
+
         let node_id = self.mesh.identity.node_id().clone();
         let display_name = self.registry.config().display_name.clone();
         let mut controller = self.upgrade.lock().await;
@@ -292,19 +296,18 @@ impl GatewayState {
             rollback_reason: Some(self.redactor.redact_str(&reason)),
         };
 
-        let observation_window_ms = params
-            .observation_window_ms
-            .unwrap_or(DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS);
-        if observation_window_ms == 0 || observation_window_ms > MAX_SAFE_INTEGER {
-            return Ok(rejected(
-                "observation_window_ms must be between 1 and MAX_SAFE_INTEGER".to_owned(),
-                0,
-            ));
-        }
-
         let started = Instant::now();
+        let parsed_source = match parse_upgrade_source(&params.source) {
+            Ok(parsed) => parsed,
+            Err(reason) => return Ok(rejected(reason, 0)),
+        };
+        let expected_sha256 = match validate_expected_sha256(params.expected_sha256.as_deref()) {
+            Ok(sha) => sha,
+            Err(reason) => return Ok(rejected(reason, 0)),
+        };
+
         let resolved = match resolve_upgrade_source(
-            &params.source,
+            parsed_source,
             &self.data_dir(),
             controller.watchdog.paths().bin_dir(),
         )
@@ -313,25 +316,6 @@ impl GatewayState {
             Ok(source) => source,
             Err(reason) => return Ok(rejected(reason, started.elapsed().as_millis() as u64)),
         };
-
-        let expected_sha256 = match params.expected_sha256.as_deref() {
-            Some(sha) => sha.trim().to_owned(),
-            None => match sha256_file(resolved.path()) {
-                Ok(sha) => sha,
-                Err(reason) => return Ok(rejected(reason, started.elapsed().as_millis() as u64)),
-            },
-        };
-
-        if let Err(err) = controller
-            .watchdog
-            .paths()
-            .stage_next_binary(resolved.path(), &expected_sha256)
-        {
-            return Ok(rejected(
-                err.to_string(),
-                started.elapsed().as_millis() as u64,
-            ));
-        }
 
         let probe_addr = match controller.ensure_probe_addr() {
             Ok(addr) => addr,
@@ -348,7 +332,6 @@ impl GatewayState {
             Err(reason) => return Ok(rejected(reason, started.elapsed().as_millis() as u64)),
         };
 
-        let observation_window = Duration::from_millis(observation_window_ms);
         let probe_interval = (observation_window / 4)
             .clamp(Duration::from_millis(50), Duration::from_secs(1));
 
@@ -380,7 +363,7 @@ impl GatewayState {
 
         match controller
             .watchdog
-            .promote_and_watch(&spawn_args, &probe)
+            .stage_and_promote_and_watch(resolved.path(), &expected_sha256, &spawn_args, &probe)
             .await
         {
             Ok(PromoteOutcome::Promoted {
@@ -530,21 +513,42 @@ impl GatewayState {
             })
         });
 
-        let remotes: Vec<TraceWaterfall> = futures::future::join_all(queries)
+        let mut remotes: Vec<TraceWaterfall> = futures::future::join_all(queries)
             .await
             .into_iter()
             .flatten()
             .collect();
 
-        // If local node had no thread for issue_id and synthesized a placeholder trace_id,
-        // adopt the real trace_id discovered on a remote peer before merging.
+        // If local node had no local thread for issue_id and synthesized a placeholder trace_id
+        // ("issue:<id>"), normalize local (even when local.spans is non-empty, e.g. verify_gate
+        // or artifact spans) and any synthetic peer waterfalls to the real trace_id discovered
+        // on a remote peer before merging.
         if resolved_trace_id.is_none()
-            && local.spans.is_empty()
-            && let Some(real_remote) = remotes
-                .iter()
-                .find(|wf| !wf.spans.is_empty() && !wf.trace_id.0.starts_with("issue:"))
+            && let Some(ref iid) = issue_id
         {
-            local.trace_id = real_remote.trace_id.clone();
+            let synthetic = format!("issue:{}", iid.0);
+            let real_trace_id = remotes
+                .iter()
+                .filter(|wf| wf.trace_id.0 != synthetic && !wf.trace_id.0.starts_with("issue:"))
+                .min_by(|a, b| {
+                    a.spans
+                        .is_empty()
+                        .cmp(&b.spans.is_empty())
+                        .then_with(|| a.started_at_ms.cmp(&b.started_at_ms))
+                        .then_with(|| a.trace_id.cmp(&b.trace_id))
+                })
+                .map(|wf| wf.trace_id.clone());
+
+            if let Some(real_tid) = real_trace_id {
+                if local.trace_id.0 == synthetic {
+                    local.trace_id = real_tid.clone();
+                }
+                for remote in &mut remotes {
+                    if remote.trace_id.0 == synthetic {
+                        remote.trace_id = real_tid.clone();
+                    }
+                }
+            }
         }
 
         Ok(merge_remote_waterfalls(local, remotes))

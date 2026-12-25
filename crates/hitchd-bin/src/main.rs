@@ -155,15 +155,18 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
                     _ => return Ok(usage()),
                 }
             }
-            let state = GatewayState::open(match home {
+            let home = match home {
                 Some(home) => home,
                 None => HitchHomePaths::from_env()?,
-            })?;
+            };
+            let state = GatewayState::open(home.clone())?;
             let addr = match listen {
                 Some(addr) => addr,
                 None => state.registry.config().listen_addr.parse()?,
             };
             let server = GatewayServer::bind_with_mesh(addr, mesh_listen, state).await?;
+            let pid_path = home.state_sqlite().with_file_name("daemon.pid");
+            let _ = std::fs::write(pid_path, format!("{}\n", std::process::id()));
             println!("hitchd listening on {}", server.local_addr()?);
             server.serve().await?;
         }

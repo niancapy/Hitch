@@ -379,6 +379,26 @@ async fn promote_and_ssh_trust_bridge_round_trip() {
 #[tokio::test]
 async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
     use hitchd_acp::config::{HitchHomePaths, NodeLocalConfig};
+    use hitchd_bin::watchdog::{HealthProbe, HttpHealthProbe};
+
+    struct PidGuard(Option<u32>);
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take()
+                && pid > 0
+            {
+                #[cfg(windows)]
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .output();
+                #[cfg(unix)]
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .output();
+            }
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let home_dir = dir.path().join("node");
     let home = HitchHomePaths::new(&home_dir);
@@ -393,7 +413,7 @@ async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
     let bad = spawn_and_capture(
         ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
             .cwd(dir.path())
-            .args(["promote", "--self-test", "--observation-ms", "400", "--home"])
+            .args(["promote", "--self-test", "--observation-ms", "600", "--home"])
             .arg(&home_dir),
         Duration::from_secs(10),
     )
@@ -401,7 +421,33 @@ async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
     .unwrap();
     assert!(!bad.status.success());
 
-    // Valid --watch invocation stages hitchd-next, promotes to hitchd-stable, and verifies /health.
+    // Out-of-bounds --observation-ms (1 and MAX_SAFE_INTEGER) must fail with parameter error
+    // immediately before acquiring deploy lock or spawning.
+    for bad_ms in ["0", "1", "499", "300001", "9007199254740991"] {
+        let out = spawn_and_capture(
+            ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+                .cwd(dir.path())
+                .args([
+                    "promote",
+                    "--self-test",
+                    "--watch",
+                    "--observation-ms",
+                    bad_ms,
+                    "--home",
+                ])
+                .arg(&home_dir),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !out.status.success(),
+            "--observation-ms {bad_ms} must be rejected"
+        );
+    }
+
+    // Valid --watch invocation stages hitchd-next, promotes to hitchd-stable, verifies /health,
+    // and leaves the promoted daemon genuinely alive after the CLI exits.
     let health_url = format!("http://{addr}/health");
     let out = spawn_and_capture(
         ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
@@ -411,7 +457,7 @@ async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
                 "--self-test",
                 "--watch",
                 "--observation-ms",
-                "400",
+                "600",
                 "--health-url",
                 &health_url,
                 "--expected-version",
@@ -419,7 +465,7 @@ async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
                 "--home",
             ])
             .arg(&home_dir),
-        Duration::from_secs(20),
+        Duration::from_secs(30),
     )
     .await
     .unwrap();
@@ -432,10 +478,31 @@ async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
     let receipt: Value = serde_json::from_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
     assert_eq!(receipt["outcome"], "promoted");
     assert_eq!(receipt["version"], env!("CARGO_PKG_VERSION"));
+    let live_pid = receipt["pid"].as_u64().expect("live pid in receipt") as u32;
+    assert!(live_pid > 0, "expected positive live daemon PID: {receipt}");
+    let _cleanup = PidGuard(Some(live_pid));
     assert!(
         home_dir
             .join("bin")
             .join(format!("hitchd-stable{}", std::env::consts::EXE_SUFFIX))
             .is_file()
     );
+
+    // After CLI exits with code 0, the promoted daemon must still be alive and healthy.
+    let probe = HttpHealthProbe::new(addr).with_expected_node_id(&config.node_id);
+    let health = probe
+        .check()
+        .await
+        .expect("promoted daemon must remain alive and healthy after CLI exits");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.daemon_version, env!("CARGO_PKG_VERSION"));
+
+    // Clean up detached daemon before TempDir drops.
+    drop(_cleanup);
+    for _ in 0..40 {
+        if probe.check().await.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

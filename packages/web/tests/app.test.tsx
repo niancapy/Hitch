@@ -1609,7 +1609,9 @@ it("triggers remote Daemon self-upgrade in Settings and surfaces promoted, rolle
   expect(screen.getByRole("heading", { name: "一键热升级远端 Daemon" })).toBeTruthy();
 
   // 1) Watchdog RolledBack outcome
+  const sampleSha = "a".repeat(64);
   typeIn("升级源", "https://releases.hitch.dev/hitchd-0.6.0-bad.tar.gz");
+  typeIn("校验 SHA-256", sampleSha);
   typeIn("期望版本", "0.6.0");
   replies["node.self_upgrade"] = {
     node_id: "remote-linux",
@@ -1625,6 +1627,7 @@ it("triggers remote Daemon self-upgrade in Settings and surfaces promoted, rolle
     params: {
       target_node_id: "remote-linux",
       source: "https://releases.hitch.dev/hitchd-0.6.0-bad.tar.gz",
+      expected_sha256: sampleSha,
       expected_version: "0.6.0",
     },
   });

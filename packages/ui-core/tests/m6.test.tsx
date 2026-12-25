@@ -355,8 +355,20 @@ it("handles Settings remote Daemon one-click self-upgrade with promoted, rolled_
   const { rerender } = render(<Settings {...baseProps} />);
   expect(screen.getByRole("heading", { name: "一键热升级远端 Daemon" })).toBeTruthy();
 
-  // Submit source + optional sha256 + expected_version + observation_window_ms
-  fireEvent.change(screen.getByLabelText("升级源"), { target: { value: "https://releases.hitch.dev/hitchd-0.6.0.tar.gz" } });
+  // Source placeholder uses cache://hitchd-0.6.0 (not cache:hitchd-0.6.0) and empty SHA-256 is rejected client-side.
+  const sourceInput = screen.getByLabelText("升级源") as HTMLInputElement;
+  expect(sourceInput.placeholder).toContain("cache://hitchd-0.6.0");
+  expect(sourceInput.placeholder).not.toContain("cache:hitchd-0.6.0");
+
+  fireEvent.change(sourceInput, { target: { value: "cache://hitchd-0.6.0" } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "一键热升级远端 Daemon" }));
+  });
+  expect(onSelfUpgrade).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert").textContent).toContain("SHA-256");
+
+  // Submit source + mandatory sha256 + expected_version + observation_window_ms
+  fireEvent.change(sourceInput, { target: { value: "https://releases.hitch.dev/hitchd-0.6.0.tar.gz" } });
   fireEvent.change(screen.getByLabelText("校验 SHA-256"), { target: { value: "a".repeat(64) } });
   fireEvent.change(screen.getByLabelText("期望版本"), { target: { value: "0.6.0" } });
   fireEvent.change(screen.getByLabelText("观察窗口 ms"), { target: { value: "25000" } });

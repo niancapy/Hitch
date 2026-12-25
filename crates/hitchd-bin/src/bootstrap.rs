@@ -9,9 +9,10 @@ use hitchd_mesh::{
     ssh_bootstrap::{RemotePeer, SshTrustOperation},
 };
 use hitchd_bin::watchdog::{
-    DualSlotPaths, HttpHealthProbe, PromoteOutcome, WatchdogConfig, promote_and_watch,
+    DualSlotPaths, HealthProbe, HealthStatus, HttpHealthProbe, PromoteOutcome, WatchdogConfig,
+    promote_and_watch, stage_and_promote_and_watch, validate_observation_window_ms,
 };
-use hitchd_protocol::{DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS, MAX_SAFE_INTEGER, NodeId};
+use hitchd_protocol::{DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS, NodeId};
 use hitchd_storage::{SecretRedactor, Storage, StorageError};
 use sha2::{Digest, Sha256};
 use std::{
@@ -106,9 +107,8 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
             ("promote", Some("--observation-ms")) if observation_ms.is_none() => {
                 let raw = value()?.into_string().map_err(|_| "invalid observation-ms")?;
                 let parsed: u64 = raw.parse().map_err(|_| "invalid observation-ms")?;
-                if parsed == 0 || parsed > MAX_SAFE_INTEGER {
-                    return Err("observation-ms out of range".into());
-                }
+                validate_observation_window_ms(parsed)
+                    .map_err(|err| format!("invalid --observation-ms: {err}"))?;
                 observation_ms = Some(parsed);
             }
             ("promote", Some("--health-url")) if health_url.is_none() => {
@@ -138,17 +138,13 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
             let paths = DualSlotPaths::from_home(&home);
             let current_exe = env::current_exe()?;
             let next_path = paths.next_path();
-            if current_exe != next_path {
-                let sha = sha256_file(&current_exe)?;
-                paths.stage_next_binary(&current_exe, &sha)?;
-            }
             let (default_addr, node_id) = endpoint(&home)?;
             let addr = match health_url.as_deref() {
                 Some(url) => parse_loopback_health_url(url)?,
                 None => default_addr,
             };
             let window_ms = observation_ms.unwrap_or(DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS);
-            let observation_window = Duration::from_millis(window_ms);
+            let observation_window = validate_observation_window_ms(window_ms)?;
             let probe_interval = (observation_window / 4)
                 .clamp(Duration::from_millis(50), Duration::from_secs(1));
             let config = WatchdogConfig {
@@ -171,34 +167,70 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
                 home_dir.into_os_string(),
             ];
             let probe = HttpHealthProbe::new(addr).with_expected_node_id(&node_id);
-            let watched = promote_and_watch(&paths, &config, &spawn_args, &probe).await?;
+            let mut watched = if current_exe != next_path {
+                let sha = sha256_file(&current_exe)?;
+                stage_and_promote_and_watch(
+                    &paths,
+                    current_exe.as_path(),
+                    &sha,
+                    &config,
+                    &spawn_args,
+                    &probe,
+                )
+                .await?
+            } else {
+                promote_and_watch(&paths, &config, &spawn_args, &probe).await?
+            };
+
+            // Gracefully stop the temporary watchdog-observed child before handing off
+            // to a detached OS-managed daemon so CLI exit does not kill the live service.
+            let observed_pid = watched.active_child.pid().unwrap_or(0);
+            watched.active_child.terminate().await?;
+            drop(watched.active_child);
+
+            let pid_file = home.state_sqlite().with_file_name("daemon.pid");
+            let _ = fs::remove_file(&pid_file);
+
+            let expected_live_version = match &watched.outcome {
+                PromoteOutcome::Promoted { version, .. } => {
+                    version.as_deref().or(config.expected_version.as_deref())
+                }
+                PromoteOutcome::RolledBack { .. } => None,
+            };
+            start_service_with(&paths.stable_path(), &home, Some(addr)).await?;
+            let live_status =
+                wait_detached_healthy(&probe, expected_live_version, Duration::from_secs(20))
+                    .await?;
+            let live_pid = read_live_daemon_pid(&pid_file, observed_pid, Duration::from_secs(2))
+                .await;
+
             match watched.outcome {
                 PromoteOutcome::Promoted {
                     version,
-                    pid,
                     observed_ms,
+                    ..
                 } => {
                     println!(
                         "{}",
                         serde_json::json!({
                             "outcome": "promoted",
-                            "version": version,
-                            "pid": pid,
+                            "version": version.unwrap_or(live_status.daemon_version),
+                            "pid": live_pid,
                             "observed_ms": observed_ms,
                         })
                     );
                 }
                 PromoteOutcome::RolledBack {
                     reason,
-                    restored_pid,
                     rollback_ms,
+                    ..
                 } => {
                     println!(
                         "{}",
                         serde_json::json!({
                             "outcome": "rolled_back",
                             "reason": reason.to_string(),
-                            "restored_pid": restored_pid,
+                            "restored_pid": live_pid,
                             "rollback_ms": rollback_ms,
                         })
                     );
@@ -407,31 +439,104 @@ async fn healthy(addr: SocketAddr, node: &str) -> Result<bool> {
     Ok(true)
 }
 
+async fn wait_detached_healthy(
+    probe: &HttpHealthProbe,
+    expected_version: Option<&str>,
+    limit: Duration,
+) -> Result<HealthStatus> {
+    let mut last_error = String::from("detached daemon did not respond");
+    timeout(limit, async {
+        loop {
+            match probe.check().await {
+                Ok(status) => {
+                    if let Some(expected) = expected_version
+                        && status.daemon_version != expected
+                    {
+                        last_error = format!(
+                            "detached daemon version mismatch: expected {expected}, got {}",
+                            status.daemon_version
+                        );
+                    } else {
+                        return Ok::<HealthStatus, Box<dyn std::error::Error>>(status);
+                    }
+                }
+                Err(err) => last_error = err,
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("detached daemon failed health check within {limit:?}: {last_error}"))?
+}
+
+async fn read_live_daemon_pid(pid_file: &Path, previous_pid: u32, limit: Duration) -> u32 {
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(raw) = fs::read_to_string(pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+            && pid > 0
+            && pid != previous_pid
+        {
+            return pid;
+        }
+        if started.elapsed() >= limit {
+            return 0;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 // ManagedChild reaps its whole process group on exit. The OS service manager
-// must own the long-lived daemon after the SSH bootstrap command returns.
+// must own the long-lived daemon after the SSH bootstrap or promote --watch command returns.
 async fn start_service(home: &HitchHomePaths) -> Result<()> {
-    let exe = env::current_exe()?;
+    start_service_with(&env::current_exe()?, home, None).await
+}
+
+async fn start_service_with(
+    exe: &Path,
+    home: &HitchHomePaths,
+    listen: Option<SocketAddr>,
+) -> Result<()> {
     let dir = std::path::absolute(home.state_sqlite().parent().unwrap())?;
     #[cfg(target_os = "macos")]
-    let spec = ManagedCommandSpec::new("launchctl")
-        .args(["submit", "-l", "org.hitch.hitchd", "--"])
-        .arg(exe)
-        .args(["daemon", "--home"])
-        .arg(dir);
+    let spec = {
+        let mut s = ManagedCommandSpec::new("launchctl")
+            .args(["submit", "-l", "org.hitch.hitchd", "--"])
+            .arg(exe)
+            .arg("daemon");
+        if let Some(addr) = listen {
+            s = s.args(["--listen", &addr.to_string()]);
+        }
+        s.args(["--home"]).arg(dir)
+    };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let spec = ManagedCommandSpec::new("systemd-run")
-        .args(["--user", "--collect", "--quiet", "--"])
-        .arg(exe)
-        .args(["daemon", "--home"])
-        .arg(dir);
+    let spec = {
+        let mut s = ManagedCommandSpec::new("systemd-run")
+            .args(["--user", "--collect", "--quiet", "--"])
+            .arg(exe)
+            .arg("daemon");
+        if let Some(addr) = listen {
+            s = s.args(["--listen", &addr.to_string()]);
+        }
+        s.args(["--home"]).arg(dir)
+    };
     #[cfg(windows)]
-    let spec = ManagedCommandSpec::new("powershell.exe")
-        .env("HITCH_DAEMON_BIN", exe)
-        .env("HITCH_DAEMON_HOME", dir)
-        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+    let spec = {
+        let mut s = ManagedCommandSpec::new("powershell.exe")
+            .env("HITCH_DAEMON_BIN", exe)
+            .env("HITCH_DAEMON_HOME", dir);
+        if let Some(addr) = listen {
+            s = s.env("HITCH_DAEMON_LISTEN", addr.to_string());
+        }
+        s.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
 $ErrorActionPreference='Stop'
 $name='Hitchd-'+[guid]::NewGuid()
-$action=New-ScheduledTaskAction -Execute $env:HITCH_DAEMON_BIN -Argument ('daemon --home "'+$env:HITCH_DAEMON_HOME+'"')
+$daemonArgs = if ($env:HITCH_DAEMON_LISTEN) { 'daemon --listen '+$env:HITCH_DAEMON_LISTEN+' --home "'+$env:HITCH_DAEMON_HOME+'"' } else { 'daemon --home "'+$env:HITCH_DAEMON_HOME+'"' }
+$action=New-ScheduledTaskAction -Execute $env:HITCH_DAEMON_BIN -Argument $daemonArgs
 $settings=New-ScheduledTaskSettingsSet -Hidden -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $name -Action $action -Settings $settings | Out-Null
 try {
@@ -441,7 +546,9 @@ try {
         Start-Sleep -Milliseconds 100
     }
 } finally { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
-"#]);
+"#,
+        ])
+    };
     let output = spawn_and_capture(spec, Duration::from_secs(15)).await?;
     if !output.status.success() {
         return Err("service manager failed to start hitchd".into());

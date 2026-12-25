@@ -6,8 +6,10 @@
 
 use async_trait::async_trait;
 use hitchd_bin::watchdog::{
-    DualSlotPaths, HealthProbe, HealthStatus, HttpHealthProbe, PromoteOutcome, PromoteWatchdog,
-    RollbackReason, WatchdogConfig, WatchdogError, promote_and_watch,
+    DualSlotPaths, HealthProbe, HealthStatus, HttpHealthProbe,
+    MAX_SELF_UPGRADE_OBSERVATION_WINDOW_MS, MIN_SELF_UPGRADE_OBSERVATION_WINDOW_MS,
+    PromoteOutcome, PromoteWatchdog, RollbackReason, WatchdogConfig, WatchdogError,
+    promote_and_watch, stage_and_promote_and_watch, validate_observation_window_ms,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use sha2::{Digest, Sha256};
@@ -554,7 +556,7 @@ async fn standalone_promote_and_watch_supports_injected_health_probe() {
         calls: AtomicUsize::new(0),
     };
     let mut config = fast_config(Some("2.0.0"));
-    config.observation_window = Duration::from_millis(350);
+    config.observation_window = Duration::from_millis(500);
     config.probe_interval = Duration::from_millis(80);
     config.clean_prev_on_promote = true;
 
@@ -574,4 +576,87 @@ async fn standalone_promote_and_watch_supports_injected_health_probe() {
     assert!(!paths.prev_path().exists());
 
     watched.active_child.terminate().await.unwrap();
+}
+
+#[tokio::test]
+async fn stage_and_promote_and_watch_rejects_under_held_deploy_lock_without_overwriting_next() {
+    let fx = fixtures();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = DualSlotPaths::from_bin_dir(dir.path().join("bin"));
+    let original_stable = install_initial_stable(&paths, &fx.stable_v1);
+    let sentinel = b"untouched-next-slot-sentinel";
+    fs::write(paths.next_path(), sentinel).unwrap();
+
+    let (_, v2_sha) = sha256_of_file(&fx.healthy_v2);
+    let _external_lock = paths.acquire_deploy_lock().unwrap();
+
+    let addr = reserve_loopback_addr();
+    let args = daemon_args(addr, "node-stage-lock");
+    let probe = HttpHealthProbe::new(addr);
+    let config = fast_config(Some("2.0.0"));
+
+    let err = match stage_and_promote_and_watch(
+        &paths,
+        fx.healthy_v2.as_path(),
+        &v2_sha,
+        &config,
+        &args,
+        &probe,
+    )
+    .await
+    {
+        Ok(_) => panic!("held deploy lock must block stage_and_promote_and_watch"),
+        Err(err) => err,
+    };
+
+    assert!(matches!(err, WatchdogError::DeployLockBusy(_)), "got {err:?}");
+    assert_eq!(fs::read(paths.next_path()).unwrap(), sentinel);
+    assert_eq!(fs::read(paths.stable_path()).unwrap(), original_stable);
+}
+
+#[tokio::test]
+async fn observation_window_bounds_reject_underflow_and_overflow_in_watchdog_config() {
+    assert_eq!(
+        validate_observation_window_ms(MIN_SELF_UPGRADE_OBSERVATION_WINDOW_MS).unwrap(),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        validate_observation_window_ms(MAX_SELF_UPGRADE_OBSERVATION_WINDOW_MS).unwrap(),
+        Duration::from_millis(300_000)
+    );
+    for bad in [
+        0,
+        1,
+        MIN_SELF_UPGRADE_OBSERVATION_WINDOW_MS - 1,
+        MAX_SELF_UPGRADE_OBSERVATION_WINDOW_MS + 1,
+        hitchd_protocol::MAX_SAFE_INTEGER,
+    ] {
+        assert!(
+            matches!(
+                validate_observation_window_ms(bad),
+                Err(WatchdogError::InvalidConfig(_))
+            ),
+            "expected InvalidConfig for {bad}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = DualSlotPaths::from_bin_dir(dir.path().join("bin"));
+    let addr = reserve_loopback_addr();
+    let probe = HttpHealthProbe::new(addr);
+
+    for bad_window in [
+        Duration::from_millis(1),
+        Duration::from_millis(hitchd_protocol::MAX_SAFE_INTEGER),
+    ] {
+        let mut config = fast_config(None);
+        config.observation_window = bad_window;
+        let mut watchdog = PromoteWatchdog::new(paths.clone(), config);
+        let err = watchdog
+            .promote_and_watch(&[], &probe)
+            .await
+            .expect_err("out-of-bounds observation_window must fail validation");
+        assert!(matches!(err, WatchdogError::InvalidConfig(_)), "got {err:?}");
+        assert!(!paths.deploy_lock_path().exists());
+    }
 }

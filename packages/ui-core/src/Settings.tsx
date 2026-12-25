@@ -206,21 +206,25 @@ function SelfUpgradeSection({
       <Badge>当前 hitchd {snapshot.daemon_version}</Badge>
     </div>
     <p className="meta">
-      支持本地文件路径、缓存标识或 HTTPS Release URL；切槽后看门狗自动观察新进程健康度，异常时自动回滚至上一版本。
+      仅支持受控缓存标识（cache://&lt;name&gt;）或 HTTPS Release URL，且必须提供 64 位 SHA-256 摘要；切槽后看门狗自动观察新进程健康度，异常时自动回滚至上一版本。
     </p>
-    <form className="stack" onSubmit={event => {
+    <form className="stack" noValidate onSubmit={event => {
       event.preventDefault();
       setValidationError("");
       const trimmedSource = source.trim();
       if (!trimmedSource || disabled) return;
       const trimmedSha = sha256.trim();
+      if (!/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
+        setValidationError("请填写合法的 64 位十六进制 SHA-256 摘要");
+        return;
+      }
       const trimmedVersion = expectedVersion.trim();
       const trimmedWindow = observationWindowMs.trim();
       let parsedWindow: number | undefined;
       if (trimmedWindow) {
         const value = Number(trimmedWindow);
-        if (!Number.isSafeInteger(value) || value <= 0) {
-          setValidationError("观察窗口必须为大于 0 的整数（毫秒）");
+        if (!Number.isSafeInteger(value) || value < 500 || value > 300_000) {
+          setValidationError("观察窗口必须为 500 至 300000 毫秒的整数");
           return;
         }
         parsedWindow = value;
@@ -228,29 +232,29 @@ function SelfUpgradeSection({
       const params: NodeSelfUpgradeParams = {
         target_node_id: snapshot.node_id,
         source: trimmedSource,
-        ...(trimmedSha ? { expected_sha256: trimmedSha } : {}),
+        expected_sha256: trimmedSha,
         ...(trimmedVersion ? { expected_version: trimmedVersion } : {}),
         ...(parsedWindow !== undefined ? { observation_window_ms: parsedWindow } : {}),
       };
       void onSelfUpgrade(params);
     }}>
       <fieldset className="fields" disabled={disabled}>
-        <label className="col-span-full">升级源（本地路径 / 缓存标识 / HTTPS Release URL）
+        <label className="col-span-full">升级源（缓存标识 cache:// 或 HTTPS Release URL）
           <Input required pattern=".*\S.*" aria-label="升级源" value={source}
             onChange={e => setSource(e.target.value)}
-            placeholder="例如 https://releases.example.com/hitchd-0.6.0 或 /tmp/hitchd-next 或 cache:hitchd-0.6.0" />
+            placeholder="例如 https://releases.example.com/hitchd-0.6.0 或 cache://hitchd-0.6.0" />
         </label>
-        <label>校验 SHA-256（可选）
+        <label>校验 SHA-256（必填）
           <Input aria-label="校验 SHA-256" value={sha256}
-            onChange={e => setSha256(e.target.value)} placeholder="64 位十六进制 SHA-256" />
+            onChange={e => setSha256(e.target.value)} placeholder="必填：64 位十六进制 SHA-256" />
         </label>
         <label>期望版本（可选）
           <Input aria-label="期望版本" value={expectedVersion}
             onChange={e => setExpectedVersion(e.target.value)} placeholder="例如 0.6.0" />
         </label>
         <label>看门狗观察窗口 ms（可选）
-          <Input aria-label="观察窗口 ms" type="number" min="1" step="1" value={observationWindowMs}
-            onChange={e => setObservationWindowMs(e.target.value)} placeholder="默认 30000" />
+          <Input aria-label="观察窗口 ms" type="number" min="500" max="300000" step="1" value={observationWindowMs}
+            onChange={e => setObservationWindowMs(e.target.value)} placeholder="默认 30000（500 - 300000）" />
         </label>
       </fieldset>
       {validationError && <div role="alert">{validationError}</div>}
