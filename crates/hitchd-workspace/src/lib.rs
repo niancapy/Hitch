@@ -11,6 +11,7 @@
 pub mod checkpoint;
 pub mod diff;
 pub mod lease;
+pub mod verify;
 pub mod worktree;
 
 pub use checkpoint::{RollbackReport, ShadowCheckpointManager};
@@ -18,6 +19,10 @@ pub use diff::{format_review_batch_prompt, workspace_diff};
 pub use hitchd_protocol::WorkspaceStrategyKind;
 use hitchd_protocol::{NodeId, RunId};
 pub use lease::{LeaseStore, MountLease};
+pub use verify::{
+    DEFAULT_MAX_STDERR_BYTES, DEFAULT_VERIFY_TIMEOUT, VERIFY_TIMEOUT_EXIT_CODE, VerifyCommandSpec,
+    VerifyRunOutcome, VerifyRunner, run_verify_commands,
+};
 pub use worktree::{WorktreeManager, WorktreeState};
 
 type Result<T> = std::result::Result<T, WorkspaceError>;
@@ -103,6 +108,14 @@ pub enum WorkspaceError {
     },
     #[error("checkpoint does not match its pinned tree")]
     InvalidCheckpoint,
+    #[error("invalid verify command spec: {0}")]
+    InvalidVerifySpec(String),
+    #[error("workdir is not a valid git repository ({path}): {source}")]
+    NotAGitRepository {
+        path: std::path::PathBuf,
+        #[source]
+        source: git2::Error,
+    },
 }
 
 #[cfg(test)]

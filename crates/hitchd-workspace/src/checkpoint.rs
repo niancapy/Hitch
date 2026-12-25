@@ -110,11 +110,29 @@ fn snapshot(repo: &Repository) -> Result<Oid> {
     Ok(shadow.write_tree_to(repo)?)
 }
 
+pub(crate) fn snapshot_workdir_tree_oid(root: &Path) -> Result<String> {
+    let repo = Repository::open(root).map_err(|source| WorkspaceError::NotAGitRepository {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    if repo.is_bare() || repo.workdir().is_none() {
+        return Err(WorkspaceError::InvalidVerifySpec(format!(
+            "workdir is a bare git repository: {}",
+            root.display()
+        )));
+    }
+    Ok(snapshot(&repo)?.to_string())
+}
+
 pub struct WorktreeSnapshot(Oid);
 
 impl WorktreeSnapshot {
     pub fn capture(root: &Path) -> Result<Self> {
         Ok(Self(snapshot(&Repository::open(root)?)?))
+    }
+
+    pub fn tree_oid(&self) -> String {
+        self.0.to_string()
     }
 
     pub fn changes(&self, root: &Path) -> Result<(Vec<String>, String)> {
