@@ -84,15 +84,14 @@
   gap: 10px;
   padding: 10px 12px;
   border-radius: 8px;
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--danger);
-  background: color-mix(in srgb, var(--danger) 5%, var(--sidebar));
+  border: 1px solid color-mix(in srgb, var(--danger) 36%, var(--line));
+  background: color-mix(in srgb, var(--danger) 6%, var(--sidebar));
   min-width: 0;
   font-variant-numeric: tabular-nums;
 }
 
 .obs-alert-item[data-kind="cooldown"] {
-  border-left-color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
   background: color-mix(in srgb, var(--accent) 6%, var(--sidebar));
 }
 
@@ -420,13 +419,13 @@
 }
 
 .self-upgrade-receipt[data-outcome="promoted"] {
-  border-left: 3px solid var(--success);
+  border-color: color-mix(in srgb, var(--success) 42%, var(--line));
   background: color-mix(in srgb, var(--success) 7%, var(--sidebar));
 }
 
 .self-upgrade-receipt[data-outcome="rolled_back"],
 .self-upgrade-receipt[data-outcome="rejected"] {
-  border-left: 3px solid var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
   background: color-mix(in srgb, var(--danger) 7%, var(--sidebar));
 }
 

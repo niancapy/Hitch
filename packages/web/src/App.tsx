@@ -1,14 +1,15 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import {
-  Activity, ArrowRightLeft, Bot, Columns2, FileDiff, Inbox as InboxIcon, KanbanSquare, MessageSquare, MessagesSquare, Moon, Plus, Server, Settings2, Sun, X,
-} from "lucide-react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ClientOptions, DiffFile, HitchRpcClient, PermissionRequest, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
-  adapterKey, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, Composer, eventText, Inbox, type Message, type ReviewDraft,
-  ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, TraceWaterfallPanel, WorkerProfilesPanel,
+  adapterKey, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
+  Composer, eventText, HitchLogo, IconArena, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
+  IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
+  IconSidebarToggle, IconSun, IconTerminal, Inbox, type Message, type ReviewDraft,
+  ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
+  type SidebarThreadItem, TraceWaterfallPanel, WelcomeEmptyState, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
@@ -44,10 +45,10 @@ function BackgroundChat({ client, id, events, onError, onSelect }: {
 }
 
 const navigation = [
-  ["studio", "对话", MessagesSquare], ["board", "看板", KanbanSquare], ["bots", "Bots", Bot],
-  ["observability", "资源与追踪", Activity],
-  ["inbox", "审批", InboxIcon], ["diff", "变更", FileDiff], ["arena", "竞技场", Columns2],
-  ["hosts", "网格主机", Server], ["settings", "设备设置", Settings2],
+  ["studio", "对话", IconMessages], ["board", "看板", IconBoard], ["bots", "Bots", IconBots],
+  ["observability", "资源与追踪", IconObservability],
+  ["inbox", "审批", IconInbox], ["diff", "变更", IconDiff], ["arena", "竞技场", IconArena],
+  ["hosts", "网格主机", IconServer], ["settings", "设备设置", IconSettings],
 ] as const;
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
 
@@ -120,6 +121,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [savedProvider, setSavedProvider] = useState("");
   const [drawer, setDrawer] = useState("");
   const [collapsed, setCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   const [file, setFile] = useState<{ path: string; request: number }>();
   const unsubscribe = useRef<() => Promise<void>>(undefined);
   const [messages, setMessages] = useState<Record<string, string>>({});
@@ -164,8 +169,21 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const scroll = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   useEffect(() => {
-    if (pinned.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    if (pinned.current && scroll.current) {
+      scroll.current.scrollTop = scroll.current.scrollHeight;
+      setAtBottom(true);
+    }
   }, [last, page]);
+
+  function scrollToBottom() {
+    pinned.current = true;
+    setAtBottom(true);
+    const view = scroll.current;
+    if (view) {
+      if (typeof view.scrollTo === "function") view.scrollTo({ top: view.scrollHeight, behavior: "smooth" });
+      else view.scrollTop = view.scrollHeight;
+    }
+  }
 
   function title(t: ThreadSummary) {
     const prompt = gateway.events[t.thread_id]?.find(event => event.event_kind === "user_message");
@@ -176,6 +194,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     unsubscribe.current?.().catch(error => gateway.setError(error.message));
     unsubscribe.current = release;
     pinned.current = true;
+    setAtBottom(true);
     if (key) setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
     if (drawer === key) setDrawer("");
     setFile(undefined);
@@ -288,6 +307,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCmdkOpen(open => !open);
+        return;
+      }
+      if (mod && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSidebarCollapsed(value => !value);
+        return;
+      }
+      if (mod && !e.altKey && e.key === ",") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPage("settings");
+        setTab("thread");
+        return;
+      }
       if (e.ctrlKey && (e.code === "Backquote" || e.key === "`")) {
         e.preventDefault();
         e.stopPropagation();
@@ -448,7 +487,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   const error = gateway.error && <div role="alert" className="row">
     <span className="grow">{gateway.error}</span>
-    <Button aria-label="关闭错误" onClick={() => gateway.setError("")}><X /></Button>
+    <Button aria-label="关闭错误" onClick={() => gateway.setError("")}><IconClose size={14} /></Button>
   </div>;
   const reviewingInInspector = inspector && tab === "diff" && page === "studio";
 
@@ -483,7 +522,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }, [page, obsTab, state]);
 
   const rail = <>
-    <img src={"/icons/icon-" + (dark ? "dark" : "light") + "-64x64.png"} width="30" height="30" alt="Hitch" />
+    <div className="rail-brand" title="Hitch">
+      <HitchLogo size={22} />
+    </div>
     {navigation.map(([key, label, Icon]) => <Button key={key} aria-label={label} title={label}
       aria-pressed={page === key || (key === "diff" && inspector && tab === "diff")}
       onClick={() => {
@@ -497,30 +538,143 @@ export function App({ socketFactory, onBackgroundPermission }: {
           setTab("thread");
         }
       }}>
-      <Icon />
+      <Icon size={18} />
       {key === "inbox" && inboxUnreadCount > 0 && <span className="count">{inboxUnreadCount}</span>}
     </Button>)}
-    <Button aria-label={dark ? "切换浅色" : "切换深色"} onClick={toggleTheme}>{dark ? <Sun /> : <Moon />}</Button>
+    <Button aria-label={dark ? "切换浅色" : "切换深色"} title={dark ? "切换浅色主题" : "切换深色主题"} onClick={toggleTheme}>
+      {dark ? <IconSun size={18} /> : <IconMoon size={18} />}
+    </Button>
   </>;
 
+  const pendingThreadIds = useMemo(() => new Set(requests.map(r => r.thread_id)), [requests]);
+
+  const sidebarThreadItems: SidebarThreadItem[] = threads.map(t => {
+    const lastEvent = gateway.events[t.thread_id]?.at(-1);
+    const threadStatus: SidebarThreadItem["status"] = pendingThreadIds.has(t.thread_id)
+      ? "awaiting_permission"
+      : (turnActive(lastEvent) ?? t.status === "running")
+        ? "running"
+        : (lastEvent ? lastEvent.event_kind === "turn_failed" : t.status === "failed")
+          ? "failed"
+          : "idle";
+    return { thread: t, title: title(t), status: threadStatus };
+  });
+
+  const commandItems: CommandItem[] = [
+    ...navigation.map(([key, label, Icon]) => ({
+      id: "nav:" + key,
+      label: `切换到 ${label}`,
+      group: "工作台",
+      keywords: [key, label],
+      shortcut: key === "settings" ? "Ctrl ," : undefined,
+      icon: <Icon size={15} />,
+      onSelect: () => {
+        if (key === "diff" && (thread || terminal)) showDiff();
+        else if (key === "diff") { setInspector(true); setTab("diff"); }
+        else { setPage(key); setTab("thread"); }
+      },
+    })),
+    {
+      id: "action:new-chat",
+      label: "新建对话",
+      group: "快捷操作",
+      keywords: ["chat", "new", "对话"],
+      icon: <IconPlus size={15} />,
+      onSelect: () => activate(""),
+    },
+    {
+      id: "action:open-terminal",
+      label: "打开终端",
+      group: "快捷操作",
+      keywords: ["shell", "pty", "terminal", "终端"],
+      shortcut: "Ctrl `",
+      icon: <IconTerminal size={15} />,
+      onSelect: () => {
+        if (!nodeId || !prefs) return;
+        if (online.length > 1 || !activeDevice?.online) setShellMenu(true);
+        else openShell();
+      },
+    },
+    ...(snapshot && prefs ? [{
+      id: "action:new-worker",
+      label: "新建 Worker",
+      group: "快捷操作",
+      keywords: ["worker", "launch", "tui"],
+      icon: <IconPlus size={15} />,
+      onSelect: () => setLauncher(snapshot),
+    }] : []),
+    {
+      id: "action:toggle-sidebar",
+      label: sidebarCollapsed ? "展开侧栏" : "折叠侧栏",
+      group: "快捷操作",
+      keywords: ["sidebar", "collapse", "侧栏"],
+      shortcut: "Ctrl B",
+      icon: <IconSidebarToggle size={15} />,
+      onSelect: () => setSidebarCollapsed(value => !value),
+    },
+    {
+      id: "action:toggle-theme",
+      label: dark ? "切换到浅色主题" : "切换到深色主题",
+      group: "快捷操作",
+      keywords: ["theme", "dark", "light", "主题", "浅色", "深色"],
+      icon: dark ? <IconSun size={15} /> : <IconMoon size={15} />,
+      onSelect: toggleTheme,
+    },
+    ...threads.map(t => ({
+      id: "thread:" + t.thread_id,
+      label: title(t),
+      group: "最近对话",
+      description: adapterKey(t.adapter),
+      keywords: [t.thread_id, t.workspace_path ?? "", adapterKey(t.adapter)],
+      icon: <IconChat size={15} />,
+      onSelect: () => { void run(() => selectThread(t)); },
+    })),
+    ...terminals.map(t => ({
+      id: "terminal:" + t.pty_id,
+      label: t.title,
+      group: "终端会话",
+      description: t.cwd,
+      keywords: [t.pty_id, t.cwd, deviceName(t.origin_node_id)],
+      icon: <IconTerminal size={15} />,
+      onSelect: () => select(terminalKey(t)),
+    })),
+  ];
+
   const sidebar = <>
-    <div className="row brand">Hitch</div>
-    <Button className="new" onClick={() => activate("")} disabled={busy}><Plus /> 新建对话</Button>
-    <h2 className="meta">最近对话</h2>
-    {threads.map(t => <Button key={t.thread_id} className="thread" aria-pressed={t.thread_id === id}
-      disabled={busy} onClick={() => run(() => selectThread(t))}>
-      <MessageSquare /><span className="truncate">{title(t)}</span>
-    </Button>)}
-    {!threads.length && <p className="meta">暂无对话</p>}
+    <div className="row brand">
+      <span className="row"><HitchLogo size={18} /><span>Hitch</span></span>
+    </div>
+    <div className="sidebar-actions">
+      <Button className="new" onClick={() => activate("")} disabled={busy}><IconPlus size={15} /> 新建对话</Button>
+      <Button className="command-trigger" aria-label="打开命令面板" onClick={() => setCmdkOpen(true)}>
+        <span className="command-trigger-label"><IconSearch size={13.5} />搜索或命令</span>
+        <kbd>Ctrl K</kbd>
+      </Button>
+    </div>
+    <SidebarThreadList
+      items={sidebarThreadItems}
+      selectedId={id}
+      busy={busy}
+      onSelect={t => { void run(() => selectThread(t)); }}
+      onInspectDiff={t => {
+        void run(async () => {
+          if (t.thread_id !== id) await selectThread(t);
+          showDiff();
+        });
+      }}
+    />
     {!!terminals.length && <h2 className="meta">终端会话</h2>}
     {terminals.map(t => <Button key={t.pty_id} className="thread" aria-pressed={terminalKey(t) === id}
       title={t.cwd} disabled={busy} onClick={() => select(terminalKey(t))}>
-      &gt;_ <span className="truncate">{t.origin_node_id !== local?.node_id && deviceName(t.origin_node_id) + " · "}{t.title}</span><Badge>{t.running ? "运行中" : "已退出"}</Badge>
+      <IconTerminal size={14} />
+      <span className="truncate">{t.origin_node_id !== local?.node_id && deviceName(t.origin_node_id) + " · "}{t.title}</span>
+      <Badge>{t.running ? "运行中" : "已退出"}</Badge>
     </Button>)}
     <h2 className="meta">设备</h2>
     {online.map(node => <Button key={node.id} className="thread" disabled={busy}
       onClick={() => run(() => spawn(node.id, shell, { cwd: "", project_id: null, mount_id: null }, false, true))}>
-      <span className="truncate">&gt;_ {node.name} 主机终端</span>
+      <IconTerminal size={14} />
+      <span className="truncate">{node.name} 主机终端</span>
     </Button>)}
   </>;
 
@@ -539,7 +693,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </>}
     </Tabs.Content>
     <Tabs.Content value="diff" className="review-inspector">
-      {(thread || terminal) && <Button onClick={showDiff}><FileDiff />展开审阅</Button>}
+      {(thread || terminal) && <Button onClick={showDiff}><IconDiff size={14} />展开审阅</Button>}
       {reviewingInInspector && <>{diff}{error}{feedback}</>}
     </Tabs.Content>
   </Tabs.Root>;
@@ -548,16 +702,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const chat = threads.find(t => t.thread_id === key);
     const pty = terminals.find(t => terminalKey(t) === key);
     if (pty) {
-      const kind = pty.session_kind.kind === "plain_shell" ? "Shell" : "Terminal Worker";
-      const label = pty.origin_node_id === local?.node_id ? ">_ " + kind + " · " + pty.title
-        : deviceName(pty.origin_node_id) + " · >_ " + pty.title;
-      return { id: key, label, status: pty.running ? "运行中" : "已退出", pty };
+      const kindLabel = pty.session_kind.kind === "plain_shell" ? "Shell" : "Terminal Worker";
+      const label = pty.origin_node_id === local?.node_id ? kindLabel + " · " + pty.title
+        : deviceName(pty.origin_node_id) + " · " + pty.title;
+      return { id: key, label, status: pty.running ? "运行中" : "已退出", kind: "terminal" as const, pty };
     }
     const lastEvent = gateway.events[key]?.at(-1);
     const running = turnActive(lastEvent) ?? chat?.status === "running";
     const failed = lastEvent ? lastEvent.event_kind === "turn_failed" : chat?.status === "failed";
-    return { id: key, label: "💬 Chat Worker · " + (chat ? title(chat) : key),
-      status: running ? "运行中" : failed ? "失败" : "空闲", chat };
+    return { id: key, label: "Chat Worker · " + (chat ? title(chat) : key),
+      status: running ? "运行中" : failed ? "失败" : "空闲", kind: "chat" as const, chat };
   }).filter(item => item.chat || item.pty);
   const bottom = sessions.find(s => s.id === drawer)?.pty;
 
@@ -582,20 +736,79 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const chatPane = <>
       {handoff && thread && <HandoffSummary result={{ ...handoff, to_node_id: thread.origin_node_id,
         to_adapter: thread.adapter }} deviceName={deviceName} />}
-      {thread ? <div className="history" ref={scroll} onScroll={e => {
-        const view = e.currentTarget;
-        pinned.current = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
-      }}>
-        <Timeline key={id} events={events} onRollback={rollback} busy={busy || !!active} />
-      </div> : <div className="welcome">
-        <img src="/icon.svg" width="44" height="44" alt="" />
-        <h1>新建对话</h1>
-        {snapshot && <Badge>{snapshot.display_name}</Badge>}
-      </div>}
+      {thread ? <div className="chat-viewport">
+        <div className="history" ref={scroll} onScroll={e => {
+          const view = e.currentTarget;
+          const nearBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 56;
+          pinned.current = nearBottom;
+          setAtBottom(nearBottom);
+        }}>
+          <Timeline
+            key={id}
+            events={events}
+            onRollback={rollback}
+            busy={busy || !!active}
+            onOpenDiff={filePath => {
+              if (filePath) setFile(previous => ({ path: filePath, request: (previous?.request ?? 0) + 1 }));
+              showDiff();
+            }}
+            onHandoff={() => { setError(""); setHandoffOpen(true); }}
+            onInspectTrace={thread.trace_id ? () => {
+              setTraceSeed({ trace_id: thread.trace_id });
+              setObsTab("trace");
+              setPage("observability");
+              setTab("thread");
+              void gateway.loadTraceWaterfall({ trace_id: thread.trace_id, include_remote_nodes: true });
+            } : undefined}
+          />
+        </div>
+        {!atBottom && <Button className="scroll-bottom-btn" onClick={scrollToBottom}>
+          <IconArrowDown size={13.5} /> 回到底部
+        </Button>}
+      </div> : <WelcomeEmptyState
+        deviceName={snapshot?.display_name}
+        actions={[
+          {
+            id: "coding-chat",
+            title: "发起编码对话",
+            description: "直接向当前设备引擎下达代码分析或修改任务",
+            icon: "chat",
+            onClick: () => composerRef.current?.focus(),
+          },
+          {
+            id: "open-terminal",
+            title: "打开工程终端",
+            description: "启动本机或远端交互式 Shell 终端抽屉",
+            icon: "terminal",
+            onClick: () => {
+              if (!nodeId || !prefs) return;
+              if (online.length > 1 || !activeDevice?.online) setShellMenu(true);
+              else openShell();
+            },
+          },
+          {
+            id: "start-arena",
+            title: "发起多引擎 Arena",
+            description: "并行运行多个模型方案并排 Diff 比选采纳",
+            icon: "arena",
+            onClick: () => { setPage("arena"); setTab("thread"); },
+          },
+          {
+            id: "open-board",
+            title: "打开项目看板",
+            description: "管理多节点挂载工程、卡片流转与验证门禁",
+            icon: "board",
+            onClick: () => { setPage("board"); setTab("thread"); },
+          },
+        ]}
+      />}
       {snapshot && <Composer key={[snapshot.node_id, id, thread && adapterKey(thread.adapter)].join("/")}
         snapshot={snapshot} nodes={online}
+        textareaRef={composerRef}
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
-        adapter={thread?.adapter} text={message} onTextChange={setMessage} busy={busy} onNodeChange={node => run(async () => {
+        adapter={thread?.adapter} text={message} onTextChange={setMessage} busy={busy}
+        onOpenTerminal={nodeId && prefs ? () => (online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()) : undefined}
+        onNodeChange={node => run(async () => {
           await gateway.loadNode(node);
           activate("");
           setMessages(current => ({ ...current, "": message }));
@@ -604,17 +817,24 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   return <Workbench rail={rail} sidebar={sidebar} inspector={details} inspectorOpen={inspector}
     onInspectorChange={setInspector}
+    sidebarCollapsed={sidebarCollapsed}
+    onSidebarCollapsedChange={setSidebarCollapsed}
     topbar={<>
       <h2 className="grow truncate">{page === "studio" && terminal ? terminal.title
         : page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1]}</h2>
+      {sidebarCollapsed && <Button className="topbar-command-pill" aria-label="搜索或命令" title="打开命令面板 (Ctrl+K)"
+        onClick={() => setCmdkOpen(true)}>
+        <IconSearch size={13.5} /><span>搜索或命令</span><kbd>Ctrl K</kbd>
+      </Button>}
       {page === "studio" && thread && <Button aria-label="换引擎接力" title="换引擎接力" disabled={busy || !snapshot}
-        onClick={() => { setError(""); setHandoffOpen(true); }}><ArrowRightLeft /><span>接力</span></Button>}
+        onClick={() => { setError(""); setHandoffOpen(true); }}><IconHandoff size={15} /><span>接力</span></Button>}
       <Button aria-label="新建 Worker" title="新建 Worker" disabled={busy || !prefs || !snapshot}
-        onClick={() => setLauncher(snapshot)}><Plus /><span>新建 Worker</span></Button>
-      <Button aria-label=">_ 打开终端" disabled={busy || !nodeId || !prefs}
-        onClick={() => online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()} title="Ctrl + `">&gt;_<span>打开终端</span></Button>
+        onClick={() => setLauncher(snapshot)}><IconPlus size={15} /><span>新建 Worker</span></Button>
+      <Button aria-label="打开终端" disabled={busy || !nodeId || !prefs}
+        onClick={() => online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()} title="Ctrl + `"><IconTerminal size={15} /><span>打开终端</span></Button>
       <span className={"connection " + state}>{status[state]}</span>
     </>}>
+    <CommandPalette open={cmdkOpen} onOpenChange={setCmdkOpen} items={commandItems} />
     {handoffOpen && snapshot && thread && <HandoffDialog nodes={online} current={snapshot} profiles={gateway.profiles}
       busy={busy} error={gateway.error}
       onClose={() => { setHandoffOpen(false); setPendingHandoff(undefined); setError(""); }}
@@ -636,7 +856,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       })} />}
     <Dialog title="打开终端" open={shellMenu} onOpenChange={setShellMenu}>
       {online.map(node => <Button key={node.id} disabled={busy} onClick={() => openShell(node.id)}>
-        &gt;_ <span className="truncate">{node.name}</span>
+        <IconTerminal size={14} /> <span className="truncate">{node.name}</span>
       </Button>)}
       {shellMenu && error}
     </Dialog>
@@ -803,7 +1023,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </div>
       {bottom && <section className="terminal-drawer" aria-label="终端抽屉" data-collapsed={collapsed}>
         <Button aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
-          &gt;_ {bottom.title} · {collapsed ? "展开终端" : "收起终端"}
+          <IconTerminal size={14} /> {bottom.title} · {collapsed ? "展开终端" : "收起终端"}
         </Button>
         <div hidden={collapsed}>{terminalPane(bottom)}</div>
       </section>}

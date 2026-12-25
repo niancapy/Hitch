@@ -106,13 +106,13 @@ it("filters disabled agents and recalls only successful manual choices in the se
   const choose = (value: string) => fireEvent.change(screen.getByLabelText("Agent"), { target: { value } });
   const first = open("one");
   expect(screen.queryByText("Claude")).toBeNull();
-  expect(pressed("💬 聊天")).toBe("true");
+  expect(pressed("聊天")).toBe("true");
   choose("system_pi");
-  expect(pressed(">_ 终端")).toBe("true");
+  expect(pressed("终端")).toBe("true");
   choose("builtin_pi");
-  expect(pressed(">_ 终端")).toBe("true");
+  expect(pressed("终端")).toBe("true");
   choose("codex");
-  fireEvent.click(screen.getByText(">_ 终端"));
+  fireEvent.click(screen.getByText("终端"));
   fireEvent.click(screen.getByText("启动 Worker"));
   await waitFor(() => expect(onLaunch).toHaveBeenCalledWith(expect.objectContaining({ mode: "terminal", slot: agent })));
   expect(storage.size).toBe(0);
@@ -120,8 +120,8 @@ it("filters disabled agents and recalls only successful manual choices in the se
   await waitFor(() => expect(storage.size).toBe(1));
   first.unmount();
   const second = open("one");
-  expect(pressed(">_ 终端")).toBe("true");
+  expect(pressed("终端")).toBe("true");
   second.unmount();
   open("two");
-  expect(pressed("💬 聊天")).toBe("true");
+  expect(pressed("聊天")).toBe("true");
 });

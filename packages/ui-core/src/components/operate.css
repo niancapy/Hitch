@@ -47,7 +47,7 @@
 .comparison .row, .comparison summary, .comparison section > .meta { padding: 4px 10px; }
 .comparison summary { font-family: var(--mono); color: var(--text); background: var(--sidebar); }
 .comparison .diff-line { user-select: text; grid-template-columns: 4ch 4ch 2ch minmax(0, 1fr); }
-.cleanup { padding: 10px 12px; background: var(--selected); border-left: 3px solid var(--accent); }
+.cleanup { padding: 10px 12px; background: var(--selected); border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent); border-radius: var(--radius-sm); }
 @container (max-width: 590px) {
   .arena .compare-tabs { display: flex; }
   .compare-controls[data-pair-only="true"] { display: none; }

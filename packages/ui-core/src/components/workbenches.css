@@ -119,8 +119,8 @@
   background: var(--sidebar);
 }
 .comment-item.steer {
-  border-left: 3px solid var(--accent);
-  background: color-mix(in srgb, var(--accent) 5%, var(--sidebar));
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: color-mix(in srgb, var(--accent) 6%, var(--sidebar));
 }
 .comment-body { white-space: pre-wrap; overflow-wrap: anywhere; }
 

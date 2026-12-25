@@ -2,6 +2,7 @@ import { useState } from "react";
 import { resolveWorkerSurfaceMode, type NodeAgentSlotConfig, type NodeSettingsSnapshot,
   type UiSurfacePreferences, type WorkerSurfaceMode } from "@hitch/protocol";
 import { adapterKey } from "./Composer";
+import { IconChat, IconTerminal } from "./icons";
 import { Button, Input } from "./primitives";
 
 export type WorkerDirectory = { cwd: string; project_id: string | null; mount_id: string | null };
@@ -54,8 +55,8 @@ export function WorkerLauncher({ snapshot, nodes, directories, initialCwd, prefs
     </select></label>
     {!slot && <span role="status">请在设备设置启用引擎</span>}
     <div className="surface-choice" role="group" aria-label="打开方式">
-      <Button aria-pressed={mode === "chat"} onClick={() => setChoice("chat")}>💬 聊天</Button>
-      <Button aria-pressed={mode === "terminal"} onClick={() => setChoice("terminal")}>&gt;_ 终端</Button>
+      <Button aria-pressed={mode === "chat"} onClick={() => setChoice("chat")}><IconChat size={14} />聊天</Button>
+      <Button aria-pressed={mode === "terminal"} onClick={() => setChoice("terminal")}><IconTerminal size={14} />终端</Button>
     </div>
     {mode === "terminal" && <label>目录策略<select value={isolated ? "new" : "current"}
       onChange={e => setIsolated(e.target.value === "new")}>

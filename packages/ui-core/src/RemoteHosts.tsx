@@ -4,6 +4,7 @@ import type {
   AccessLinkResult, HitchRpcClient, HostsListResult, SshBootstrapStage, SshHostTarget,
 } from "@hitch/protocol";
 import { adapterKey } from "./Composer";
+import { IconTerminal } from "./icons";
 import { Badge, Button, Card, Dialog, Input, Switch } from "./primitives";
 
 const stages = [
@@ -107,7 +108,7 @@ export function RemoteHosts({ hosts, client, busy, run, refresh, bootstrap, conn
   function actions(id: string, online: boolean) {
     return <div className="row flex-wrap">
       <Button disabled={busy} onClick={() => onManage(id)}><Settings2 />管理设置</Button>
-      <Button disabled={busy || !online} onClick={() => onTerminal(id)}>&gt;_ 远程终端</Button>
+      <Button disabled={busy || !online} onClick={() => onTerminal(id)}><IconTerminal size={14} />远程终端</Button>
     </div>;
   }
 
