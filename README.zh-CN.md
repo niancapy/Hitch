@@ -20,4 +20,8 @@ pnpm verify
 cargo run -p hitchd-bin -- --version
 ```
 
-[架构概览](ARCHITECTURE.md) · [工程入口](AGENTS.md) · [路线图](ROADMAP.md)
+## 许可协议
+
+本项目采用 [MIT + No Capture License (MITNC-1.1)](./LICENSE)（`LicenseRef-MITNC-1.1`）。
+
+[架构概览](ARCHITECTURE.md) · [工程入口](AGENTS.md) · [路线图](ROADMAP.md) · [许可协议](LICENSE)

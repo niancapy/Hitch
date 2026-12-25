@@ -20,4 +20,8 @@ pnpm verify
 cargo run -p hitchd-bin -- --version
 ```
 
-[Architecture](ARCHITECTURE.md) · [Development](AGENTS.md) · [Roadmap](ROADMAP.md)
+## License
+
+Licensed under the [MIT + No Capture License (MITNC-1.1)](./LICENSE) (`LicenseRef-MITNC-1.1`).
+
+[Architecture](ARCHITECTURE.md) · [Development](AGENTS.md) · [Roadmap](ROADMAP.md) · [License](LICENSE)
