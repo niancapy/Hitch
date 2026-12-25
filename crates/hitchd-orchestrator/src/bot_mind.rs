@@ -1,20 +1,28 @@
-//! Persistent Bot mind storage, SHA-256 wake deduplication, L0/L1/L2 progressive
-//! context loading, and idle auto-sleep tracking.
+//! Persistent Bot mind storage, automatic per-bot Git history & safe rollback,
+//! session-scoped prompt cache freezing, read-only isolation, SHA-256 wake
+//! deduplication, L0/L1/L2 progressive context loading, and idle auto-sleep tracking.
 //!
 //! Layout under `mind_root` (typically `~/.hitch/mind`):
+//! - `bots/<bot_id>/.git/` (auto-initialized repo with local-only bot identity)
 //! - `bots/<bot_id>/SOUL.md`
 //! - `bots/<bot_id>/MEMORY.md`
 //! - `bots/<bot_id>/memory/<topic>.md`
 
 use crate::context_firewall::bounded;
 use crate::{OrchestratorError, Result};
-use hitchd_protocol::{BotId, MountId, MountRole, NodeId, ProjectId, ProjectMount, WorkspaceStrategyKind};
+use git2::{ConfigLevel, Index, IndexEntry, IndexTime, Oid, Repository, Signature, Sort};
+use hitchd_protocol::{
+    BotId, BotMindAccessMode, BotMindCommitSummary, MountId, MountRole, NodeId, ProjectId,
+    ProjectMount, WorkspaceStrategyKind,
+};
 use hitchd_storage::SecretRedactor;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
 
 /// Default idle threshold before an awake Bot automatically transitions to sleep (30 minutes).
 pub const DEFAULT_IDLE_SLEEP_MS: i64 = 30 * 60 * 1000;
@@ -22,12 +30,53 @@ pub const DEFAULT_IDLE_SLEEP_MS: i64 = 30 * 60 * 1000;
 pub const DEFAULT_L0_MAX_BYTES: usize = 16 * 1024;
 /// Default maximum UTF-8 byte budget for L1 context (active mount matrix summary).
 pub const DEFAULT_L1_MAX_BYTES: usize = 8 * 1024;
+/// Default commit count returned by [`BotMindStore::history`].
+pub const DEFAULT_MIND_HISTORY_LIMIT: u32 = 20;
+/// Maximum commit count returned by [`BotMindStore::history`].
+pub const MAX_MIND_HISTORY_LIMIT: u32 = 100;
 
 const MAX_SEGMENT_LEN: usize = 128;
 const BOTS_DIR: &str = "bots";
 const SOUL_FILE: &str = "SOUL.md";
 const MEMORY_FILE: &str = "MEMORY.md";
 const TOPICS_DIR: &str = "memory";
+const GIT_DIR_NAME: &str = ".git";
+const GIT_BOT_USER_NAME: &str = "Hitch Bot";
+const GIT_BOT_USER_EMAIL: &str = "bot@hitch.local";
+
+/// Errors produced by [`BotMindStore`] Git history, rollback, access control, and session cache APIs.
+#[derive(Debug, Error)]
+pub enum BotMindError {
+    #[error("read-only access denied for bot mind mutation")]
+    ReadOnlyAccessDenied,
+    #[error("invalid bot mind request: {0}")]
+    Invalid(&'static str),
+    #[error("bot mind commit not found: {0}")]
+    CommitNotFound(String),
+    #[error("bot mind operation failed: {0}")]
+    Backend(String),
+    #[error(transparent)]
+    Git(#[from] git2::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+pub(crate) fn mind_err_to_orchestrator(err: BotMindError) -> OrchestratorError {
+    match err {
+        BotMindError::Invalid(msg) => OrchestratorError::Invalid(msg),
+        other => OrchestratorError::BotMind(other),
+    }
+}
+
+pub(crate) fn orchestrator_err_to_mind(err: OrchestratorError) -> BotMindError {
+    match err {
+        OrchestratorError::Invalid(msg) => BotMindError::Invalid(msg),
+        OrchestratorError::BotMind(inner) => inner,
+        OrchestratorError::Git(inner) => BotMindError::Git(inner),
+        OrchestratorError::Io(inner) => BotMindError::Io(inner),
+        other => BotMindError::Backend(other.to_string()),
+    }
+}
 
 /// Point-in-time snapshot of a Bot's file-backed mind repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,11 +140,122 @@ impl From<&ProjectMount> for BotMountSummary {
     }
 }
 
-/// File-backed store for Bot mind documents (`SOUL.md`, `MEMORY.md`, `memory/<topic>.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FrozenSessionKey {
+    bot_id: BotId,
+    session_key: String,
+}
+
+#[derive(Debug, Clone)]
+struct FrozenSessionEntry {
+    binding_key: String,
+    snapshot: BotMindSnapshot,
+}
+
+/// Thread-safe session-scoped Bot mind cache that freezes the snapshot loaded at session start
+/// so mid-session disk edits or rollbacks do not invalidate LLM prompt caches.
+#[derive(Debug, Clone, Default)]
+pub struct FrozenMindSessionCache {
+    entries: Arc<Mutex<HashMap<FrozenSessionKey, FrozenSessionEntry>>>,
+}
+
+impl FrozenMindSessionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the frozen [`BotMindSnapshot`] for `(bot_id, session_key)` while `binding_key`
+    /// remains unchanged; loads and freezes a fresh snapshot on new sessions or `binding_key` changes.
+    pub fn get_or_freeze_session(
+        &self,
+        bot_id: &BotId,
+        session_key: &str,
+        binding_key: &str,
+        loader: impl FnOnce() -> std::result::Result<BotMindSnapshot, BotMindError>,
+    ) -> std::result::Result<BotMindSnapshot, BotMindError> {
+        if bot_id.0.trim().is_empty() {
+            return Err(BotMindError::Invalid("bot_id must not be empty"));
+        }
+        if session_key.trim().is_empty() {
+            return Err(BotMindError::Invalid("session_key must not be empty"));
+        }
+        if binding_key.trim().is_empty() {
+            return Err(BotMindError::Invalid("binding_key must not be empty"));
+        }
+
+        let key = FrozenSessionKey {
+            bot_id: bot_id.clone(),
+            session_key: session_key.to_owned(),
+        };
+
+        {
+            let guard = self
+                .entries
+                .lock()
+                .map_err(|_| BotMindError::Backend("frozen session cache lock poisoned".into()))?;
+            if let Some(entry) = guard.get(&key)
+                && entry.binding_key == binding_key
+            {
+                return Ok(entry.snapshot.clone());
+            }
+        }
+
+        let loaded = loader()?;
+
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| BotMindError::Backend("frozen session cache lock poisoned".into()))?;
+        if let Some(existing) = guard.get(&key)
+            && existing.binding_key == binding_key
+        {
+            return Ok(existing.snapshot.clone());
+        }
+        guard.insert(
+            key,
+            FrozenSessionEntry {
+                binding_key: binding_key.to_owned(),
+                snapshot: loaded.clone(),
+            },
+        );
+        Ok(loaded)
+    }
+
+    /// Releases a frozen session snapshot when the session ends.
+    pub fn release_session(&self, bot_id: &BotId, session_key: &str) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(&FrozenSessionKey {
+                bot_id: bot_id.clone(),
+                session_key: session_key.to_owned(),
+            });
+        }
+    }
+
+    /// Retires all frozen session snapshots belonging to `bot_id` (e.g. on binding change or delete).
+    pub fn invalidate_bot(&self, bot_id: &BotId) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|k, _| &k.bot_id != bot_id);
+        }
+    }
+
+    /// Returns `true` when at least one active frozen session exists for `bot_id`.
+    pub fn has_frozen_session(&self, bot_id: &BotId) -> bool {
+        self.entries
+            .lock()
+            .map(|guard| guard.keys().any(|k| &k.bot_id == bot_id))
+            .unwrap_or(false)
+    }
+}
+
+/// File-backed store for Bot mind documents (`SOUL.md`, `MEMORY.md`, `memory/<topic>.md`)
+/// with per-bot write serialization, automatic Git history, safe rollback, read-only isolation,
+/// and session-scoped prompt cache freezing.
 #[derive(Clone)]
 pub struct BotMindStore {
     mind_root: PathBuf,
     redactor: SecretRedactor,
+    bot_locks: Arc<Mutex<HashMap<BotId, Arc<Mutex<()>>>>>,
+    session_cache: FrozenMindSessionCache,
 }
 
 impl BotMindStore {
@@ -103,6 +263,8 @@ impl BotMindStore {
         Self {
             mind_root,
             redactor,
+            bot_locks: Arc::new(Mutex::new(HashMap::new())),
+            session_cache: FrozenMindSessionCache::new(),
         }
     }
 
@@ -114,26 +276,408 @@ impl BotMindStore {
         &self.redactor
     }
 
-    /// Validates `bot_id` and creates `<mind_root>/bots/<bot_id>/memory` safely.
+    pub fn session_cache(&self) -> &FrozenMindSessionCache {
+        &self.session_cache
+    }
+
+    /// Returns the frozen snapshot for `(bot_id, session_key)` while `binding_key` is unchanged,
+    /// loading from disk on first access or after `binding_key` changes.
+    pub fn get_or_freeze_session(
+        &self,
+        bot_id: &BotId,
+        session_key: &str,
+        binding_key: &str,
+    ) -> std::result::Result<BotMindSnapshot, BotMindError> {
+        self.session_cache
+            .get_or_freeze_session(bot_id, session_key, binding_key, || {
+                self.read_mind(bot_id).map_err(orchestrator_err_to_mind)
+            })
+    }
+
+    /// Releases a single frozen session snapshot for `(bot_id, session_key)`.
+    pub fn release_session(&self, bot_id: &BotId, session_key: &str) {
+        self.session_cache.release_session(bot_id, session_key);
+    }
+
+    /// Retires all frozen session snapshots for `bot_id`.
+    pub fn invalidate_bot(&self, bot_id: &BotId) {
+        self.session_cache.invalidate_bot(bot_id);
+    }
+
+    /// Returns `true` when `bot_id` currently has at least one active frozen session snapshot.
+    pub fn has_frozen_session(&self, bot_id: &BotId) -> bool {
+        self.session_cache.has_frozen_session(bot_id)
+    }
+
+    /// Validates `bot_id`, creates `<mind_root>/bots/<bot_id>/memory`, and ensures a local Git
+    /// repository with bot-scoped identity is initialized inside the bot directory.
     pub fn ensure_bot_dir(&self, bot_id: &BotId) -> Result<PathBuf> {
         validate_safe_segment(&bot_id.0, "invalid bot_id")?;
-        let bots_dir = self.checked_path(&[BOTS_DIR])?;
-        fs::create_dir_all(&bots_dir)?;
-        ensure_no_symlink_or_reparse(&bots_dir)?;
-
-        let bot_dir = self.checked_path(&[BOTS_DIR, &bot_id.0])?;
-        fs::create_dir_all(&bot_dir)?;
-        ensure_no_symlink_or_reparse(&bot_dir)?;
-
-        let topics_dir = self.checked_path(&[BOTS_DIR, &bot_id.0, TOPICS_DIR])?;
-        fs::create_dir_all(&topics_dir)?;
-        ensure_no_symlink_or_reparse(&topics_dir)?;
-
-        Ok(bot_dir)
+        let bot_lock = self.lock_for_bot(bot_id).map_err(mind_err_to_orchestrator)?;
+        let _guard = bot_lock
+            .lock()
+            .map_err(|_| OrchestratorError::Backend("bot mind lock poisoned".into()))?;
+        self.ensure_bot_dir_and_repo_unlocked(bot_id)
+            .map(|(dir, _repo)| dir)
+            .map_err(mind_err_to_orchestrator)
     }
 
     /// Reads `SOUL.md`, `MEMORY.md`, their SHA-256 fingerprints, and sorted topic names.
     pub fn read_mind(&self, bot_id: &BotId) -> Result<BotMindSnapshot> {
+        self.read_mind_unlocked(bot_id)
+    }
+
+    /// Redacts, atomically persists, and commits `SOUL.md` and/or `MEMORY.md` under `ReadWrite`
+    /// access, returning the updated snapshot.
+    pub fn write_mind(
+        &self,
+        bot_id: &BotId,
+        soul_md: Option<&str>,
+        memory_md: Option<&str>,
+    ) -> Result<BotMindSnapshot> {
+        self.put_mind_with_access(bot_id, soul_md, memory_md, BotMindAccessMode::ReadWrite)
+            .map_err(mind_err_to_orchestrator)
+    }
+
+    /// Access-controlled write of `SOUL.md` and/or `MEMORY.md` with per-bot serialization,
+    /// redaction, atomic persistence, and path-scoped Git commit.
+    pub fn put_mind_with_access(
+        &self,
+        bot_id: &BotId,
+        soul_md: Option<&str>,
+        memory_md: Option<&str>,
+        access_mode: BotMindAccessMode,
+    ) -> std::result::Result<BotMindSnapshot, BotMindError> {
+        if access_mode == BotMindAccessMode::ReadOnly {
+            return Err(BotMindError::ReadOnlyAccessDenied);
+        }
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+
+        let bot_lock = self.lock_for_bot(bot_id)?;
+        let _guard = bot_lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+
+        let (bot_dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
+        let mut modified_paths = Vec::new();
+
+        if let Some(soul) = soul_md {
+            let clean = self.redactor.redact_str(soul);
+            let soul_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, SOUL_FILE])?;
+            atomic_write_file_mind(&soul_path, clean.as_bytes())?;
+            modified_paths.push(SOUL_FILE.to_owned());
+        }
+        if let Some(memory) = memory_md {
+            let clean = self.redactor.redact_str(memory);
+            let memory_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, MEMORY_FILE])?;
+            atomic_write_file_mind(&memory_path, clean.as_bytes())?;
+            modified_paths.push(MEMORY_FILE.to_owned());
+        }
+
+        if !modified_paths.is_empty() {
+            let message = format!("mind: update {}", modified_paths.join(", "));
+            stage_and_commit_paths_unlocked(&repo, &bot_dir, &modified_paths, &message, false)?;
+        }
+
+        self.read_mind_unlocked(bot_id)
+            .map_err(orchestrator_err_to_mind)
+    }
+
+    /// Reads a topic note at `<mind_root>/bots/<bot_id>/memory/<topic>.md`.
+    pub fn read_topic(&self, bot_id: &BotId, topic: &str) -> Result<Option<String>> {
+        validate_safe_segment(&bot_id.0, "invalid bot_id")?;
+        validate_safe_segment(topic, "invalid topic name")?;
+        let file_name = format!("{topic}.md");
+        let topic_path = self.checked_path(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, &file_name])?;
+        read_optional_file(&topic_path)
+    }
+
+    /// Redacts, atomically writes, and commits `<mind_root>/bots/<bot_id>/memory/<topic>.md`
+    /// under `ReadWrite` access.
+    pub fn write_topic(
+        &self,
+        bot_id: &BotId,
+        topic: &str,
+        content: &str,
+    ) -> Result<BotTopicSnapshot> {
+        self.write_topic_with_access(bot_id, topic, content, BotMindAccessMode::ReadWrite)
+            .map_err(mind_err_to_orchestrator)
+    }
+
+    /// Access-controlled write of `<mind_root>/bots/<bot_id>/memory/<topic>.md` with per-bot
+    /// serialization, redaction, atomic persistence, and path-scoped Git commit.
+    pub fn write_topic_with_access(
+        &self,
+        bot_id: &BotId,
+        topic: &str,
+        content: &str,
+        access_mode: BotMindAccessMode,
+    ) -> std::result::Result<BotTopicSnapshot, BotMindError> {
+        if access_mode == BotMindAccessMode::ReadOnly {
+            return Err(BotMindError::ReadOnlyAccessDenied);
+        }
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        validate_safe_segment_mind(topic, "invalid topic name")?;
+
+        let bot_lock = self.lock_for_bot(bot_id)?;
+        let _guard = bot_lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+
+        let (bot_dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
+        let file_name = format!("{topic}.md");
+        let topic_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, &file_name])?;
+        let clean = self.redactor.redact_str(content);
+        atomic_write_file_mind(&topic_path, clean.as_bytes())?;
+
+        let rel_path = format!("{TOPICS_DIR}/{file_name}");
+        let message = format!("mind: update {rel_path}");
+        stage_and_commit_paths_unlocked(&repo, &bot_dir, &[rel_path], &message, false)?;
+
+        let sha256 = sha256_hex(clean.as_bytes());
+        Ok(BotTopicSnapshot {
+            bot_id: bot_id.clone(),
+            topic: topic.to_owned(),
+            content_md: clean,
+            sha256,
+        })
+    }
+
+    /// Returns commit summaries in reverse chronological/topological order (newest first).
+    ///
+    /// `limit` is clamped to `1..=100` (with `0` treated as the default `20`).
+    /// Returns an empty list if the bot mind directory or Git history has not been initialized yet.
+    pub fn history(
+        &self,
+        bot_id: &BotId,
+        limit: u32,
+    ) -> std::result::Result<Vec<BotMindCommitSummary>, BotMindError> {
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        let effective_limit = normalize_history_limit(limit);
+
+        let bot_lock = self.lock_for_bot(bot_id)?;
+        let _guard = bot_lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+
+        let bot_dir = self.checked_path_mind(&[BOTS_DIR, &bot_id.0])?;
+        let git_dir = bot_dir.join(GIT_DIR_NAME);
+        ensure_no_symlink_or_reparse_mind(&git_dir)?;
+        if !bot_dir.exists() || !git_dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let repo = Repository::open(&bot_dir)?;
+        if repo.is_bare() {
+            return Err(BotMindError::Invalid("bot mind git repository must not be bare"));
+        }
+        let head = match repo.head() {
+            Ok(head) => head,
+            Err(err)
+                if matches!(
+                    err.code(),
+                    git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+                ) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let Some(head_oid) = head.target() else {
+            return Ok(Vec::new());
+        };
+
+        let mut revwalk = repo.revwalk()?;
+        revwalk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
+        revwalk.push(head_oid)?;
+
+        let mut commits = Vec::new();
+        for oid_res in revwalk.take(effective_limit) {
+            let oid = oid_res?;
+            let commit = repo.find_commit(oid)?;
+            let tree = commit.tree()?;
+            let parent_tree = if commit.parent_count() > 0 {
+                Some(commit.parent(0)?.tree()?)
+            } else {
+                None
+            };
+            let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+            let mut changed_set = BTreeSet::new();
+            for delta in diff.deltas() {
+                if let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) {
+                    changed_set.insert(path_to_posix(path));
+                }
+            }
+            let message = commit
+                .summary()
+                .ok()
+                .flatten()
+                .or_else(|| commit.message().ok())
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let timestamp_ms = commit.time().seconds().saturating_mul(1000);
+            commits.push(BotMindCommitSummary {
+                commit_oid: oid.to_string(),
+                message,
+                timestamp_ms,
+                changed_paths: changed_set.into_iter().collect(),
+            });
+        }
+
+        Ok(commits)
+    }
+
+    /// Safely restores `SOUL.md`, `MEMORY.md`, and `memory/*.md` from `commit_oid` and records
+    /// a new forward rollback commit (`mind: rollback to <short_oid>`), preserving append-only
+    /// Git history and leaving `.git` and any unrelated external files untouched.
+    ///
+    /// Returns `(resolved_target_oid, new_commit_oid)`.
+    pub fn rollback(
+        &self,
+        bot_id: &BotId,
+        commit_oid: &str,
+        access_mode: BotMindAccessMode,
+    ) -> std::result::Result<(String, String), BotMindError> {
+        if access_mode == BotMindAccessMode::ReadOnly {
+            return Err(BotMindError::ReadOnlyAccessDenied);
+        }
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        validate_commit_oid(commit_oid)?;
+
+        let bot_lock = self.lock_for_bot(bot_id)?;
+        let _guard = bot_lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+
+        let bot_dir = self.checked_path_mind(&[BOTS_DIR, &bot_id.0])?;
+        let git_dir = bot_dir.join(GIT_DIR_NAME);
+        ensure_no_symlink_or_reparse_mind(&git_dir)?;
+        if !bot_dir.exists() || !git_dir.exists() {
+            return Err(BotMindError::CommitNotFound(commit_oid.to_owned()));
+        }
+
+        let repo = Repository::open(&bot_dir)?;
+        if repo.is_bare() {
+            return Err(BotMindError::Invalid("bot mind git repository must not be bare"));
+        }
+        ensure_local_git_identity(&repo)?;
+
+        let target_commit = resolve_commit_by_hex(&repo, commit_oid)?;
+        let resolved_target_oid = target_commit.id().to_string();
+        let short_oid = &resolved_target_oid[..7];
+        let target_tree = target_commit.tree()?;
+
+        // Extract only controlled mind documents from the target snapshot.
+        let target_soul = read_blob_from_tree(&repo, &target_tree, SOUL_FILE)?;
+        let target_memory = read_blob_from_tree(&repo, &target_tree, MEMORY_FILE)?;
+        let target_topics = read_topics_from_tree(&repo, &target_tree)?;
+
+        let topics_dir = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR])?;
+        fs::create_dir_all(&topics_dir)?;
+        ensure_no_symlink_or_reparse_mind(&topics_dir)?;
+
+        let mut sync_paths = BTreeSet::new();
+
+        // Include any controlled paths present in current HEAD so removals are synced cleanly.
+        if let Some(head_commit) = read_head_commit(&repo)? {
+            let head_tree = head_commit.tree()?;
+            if head_tree.get_name(SOUL_FILE).is_some() {
+                sync_paths.insert(SOUL_FILE.to_owned());
+            }
+            if head_tree.get_name(MEMORY_FILE).is_some() {
+                sync_paths.insert(MEMORY_FILE.to_owned());
+            }
+            for topic in list_topics_in_tree(&repo, &head_tree)? {
+                sync_paths.insert(format!("{TOPICS_DIR}/{topic}.md"));
+            }
+        }
+
+        // Restore or remove SOUL.md.
+        let soul_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, SOUL_FILE])?;
+        if let Some(bytes) = target_soul {
+            atomic_write_file_mind(&soul_path, &bytes)?;
+            sync_paths.insert(SOUL_FILE.to_owned());
+        } else if remove_regular_file_if_exists(&soul_path)? {
+            sync_paths.insert(SOUL_FILE.to_owned());
+        }
+
+        // Restore or remove MEMORY.md.
+        let memory_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, MEMORY_FILE])?;
+        if let Some(bytes) = target_memory {
+            atomic_write_file_mind(&memory_path, &bytes)?;
+            sync_paths.insert(MEMORY_FILE.to_owned());
+        } else if remove_regular_file_if_exists(&memory_path)? {
+            sync_paths.insert(MEMORY_FILE.to_owned());
+        }
+
+        // Remove stale controlled memory/<topic>.md files absent from the target snapshot,
+        // without touching non-topic or external files.
+        let existing_topics = list_topic_files(&topics_dir).map_err(orchestrator_err_to_mind)?;
+        for existing in existing_topics {
+            if !target_topics.contains_key(&existing) {
+                let file_name = format!("{existing}.md");
+                let stale_path =
+                    self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, &file_name])?;
+                if remove_regular_file_if_exists(&stale_path)? {
+                    sync_paths.insert(format!("{TOPICS_DIR}/{file_name}"));
+                }
+            }
+        }
+
+        // Restore target memory/<topic>.md files.
+        for (topic, bytes) in &target_topics {
+            let file_name = format!("{topic}.md");
+            let topic_path =
+                self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, &file_name])?;
+            atomic_write_file_mind(&topic_path, bytes)?;
+            sync_paths.insert(format!("{TOPICS_DIR}/{file_name}"));
+        }
+
+        let rel_paths: Vec<String> = sync_paths.into_iter().collect();
+        let message = format!("mind: rollback to {short_oid}");
+        let new_commit_oid =
+            stage_and_commit_paths_unlocked(&repo, &bot_dir, &rel_paths, &message, true)?
+                .ok_or_else(|| {
+                    BotMindError::Backend("rollback failed to create commit".into())
+                })?;
+
+        Ok((resolved_target_oid, new_commit_oid))
+    }
+
+    fn lock_for_bot(&self, bot_id: &BotId) -> std::result::Result<Arc<Mutex<()>>, BotMindError> {
+        let mut table = self
+            .bot_locks
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock table poisoned".into()))?;
+        Ok(table
+            .entry(bot_id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
+    fn ensure_bot_dir_and_repo_unlocked(
+        &self,
+        bot_id: &BotId,
+    ) -> std::result::Result<(PathBuf, Repository), BotMindError> {
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        let bots_dir = self.checked_path_mind(&[BOTS_DIR])?;
+        fs::create_dir_all(&bots_dir)?;
+        ensure_no_symlink_or_reparse_mind(&bots_dir)?;
+
+        let bot_dir = self.checked_path_mind(&[BOTS_DIR, &bot_id.0])?;
+        fs::create_dir_all(&bot_dir)?;
+        ensure_no_symlink_or_reparse_mind(&bot_dir)?;
+
+        let topics_dir = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR])?;
+        fs::create_dir_all(&topics_dir)?;
+        ensure_no_symlink_or_reparse_mind(&topics_dir)?;
+
+        let repo = ensure_git_repo_unlocked(&bot_dir)?;
+        Ok((bot_dir, repo))
+    }
+
+    fn read_mind_unlocked(&self, bot_id: &BotId) -> Result<BotMindSnapshot> {
         validate_safe_segment(&bot_id.0, "invalid bot_id")?;
         let soul_path = self.checked_path(&[BOTS_DIR, &bot_id.0, SOUL_FILE])?;
         let memory_path = self.checked_path(&[BOTS_DIR, &bot_id.0, MEMORY_FILE])?;
@@ -155,59 +699,6 @@ impl BotMindStore {
         })
     }
 
-    /// Redacts and atomically persists `SOUL.md` and/or `MEMORY.md`, returning the updated snapshot.
-    pub fn write_mind(
-        &self,
-        bot_id: &BotId,
-        soul_md: Option<&str>,
-        memory_md: Option<&str>,
-    ) -> Result<BotMindSnapshot> {
-        self.ensure_bot_dir(bot_id)?;
-        if let Some(soul) = soul_md {
-            let clean = self.redactor.redact_str(soul);
-            let soul_path = self.checked_path(&[BOTS_DIR, &bot_id.0, SOUL_FILE])?;
-            atomic_write_file(&soul_path, clean.as_bytes())?;
-        }
-        if let Some(memory) = memory_md {
-            let clean = self.redactor.redact_str(memory);
-            let memory_path = self.checked_path(&[BOTS_DIR, &bot_id.0, MEMORY_FILE])?;
-            atomic_write_file(&memory_path, clean.as_bytes())?;
-        }
-        self.read_mind(bot_id)
-    }
-
-    /// Reads a topic note at `<mind_root>/bots/<bot_id>/memory/<topic>.md`.
-    pub fn read_topic(&self, bot_id: &BotId, topic: &str) -> Result<Option<String>> {
-        validate_safe_segment(&bot_id.0, "invalid bot_id")?;
-        validate_safe_segment(topic, "invalid topic name")?;
-        let file_name = format!("{topic}.md");
-        let topic_path = self.checked_path(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, &file_name])?;
-        read_optional_file(&topic_path)
-    }
-
-    /// Redacts and atomically writes `<mind_root>/bots/<bot_id>/memory/<topic>.md`.
-    pub fn write_topic(
-        &self,
-        bot_id: &BotId,
-        topic: &str,
-        content: &str,
-    ) -> Result<BotTopicSnapshot> {
-        validate_safe_segment(&bot_id.0, "invalid bot_id")?;
-        validate_safe_segment(topic, "invalid topic name")?;
-        self.ensure_bot_dir(bot_id)?;
-        let file_name = format!("{topic}.md");
-        let topic_path = self.checked_path(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, &file_name])?;
-        let clean = self.redactor.redact_str(content);
-        atomic_write_file(&topic_path, clean.as_bytes())?;
-        let sha256 = sha256_hex(clean.as_bytes());
-        Ok(BotTopicSnapshot {
-            bot_id: bot_id.clone(),
-            topic: topic.to_owned(),
-            content_md: clean,
-            sha256,
-        })
-    }
-
     fn checked_path(&self, segments: &[&str]) -> Result<PathBuf> {
         let mut current = self.mind_root.clone();
         for segment in segments {
@@ -216,6 +707,295 @@ impl BotMindStore {
         }
         Ok(current)
     }
+
+    fn checked_path_mind(&self, segments: &[&str]) -> std::result::Result<PathBuf, BotMindError> {
+        self.checked_path(segments).map_err(orchestrator_err_to_mind)
+    }
+}
+
+/// Validates that `commit_oid` is a 7-40 character ASCII hexadecimal string (rejecting flags such
+/// as `--all`, non-hex characters, and ref expressions).
+pub fn validate_commit_oid(commit_oid: &str) -> std::result::Result<(), BotMindError> {
+    if commit_oid.len() < 7
+        || commit_oid.len() > 40
+        || commit_oid.starts_with('-')
+        || !commit_oid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(BotMindError::Invalid(
+            "invalid commit_oid: must be 7-40 hexadecimal characters",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_history_limit(limit: u32) -> usize {
+    if limit == 0 {
+        DEFAULT_MIND_HISTORY_LIMIT as usize
+    } else {
+        limit.clamp(1, MAX_MIND_HISTORY_LIMIT) as usize
+    }
+}
+
+fn validate_safe_segment_mind(
+    segment: &str,
+    message: &'static str,
+) -> std::result::Result<(), BotMindError> {
+    validate_safe_segment(segment, message).map_err(orchestrator_err_to_mind)
+}
+
+fn ensure_no_symlink_or_reparse_mind(path: &Path) -> std::result::Result<(), BotMindError> {
+    ensure_no_symlink_or_reparse(path).map_err(orchestrator_err_to_mind)
+}
+
+fn atomic_write_file_mind(target: &Path, bytes: &[u8]) -> std::result::Result<(), BotMindError> {
+    atomic_write_file(target, bytes).map_err(orchestrator_err_to_mind)
+}
+
+fn ensure_git_repo_unlocked(bot_dir: &Path) -> std::result::Result<Repository, BotMindError> {
+    let git_dir = bot_dir.join(GIT_DIR_NAME);
+    ensure_no_symlink_or_reparse_mind(&git_dir)?;
+    let repo = if git_dir.exists() {
+        Repository::open(bot_dir)?
+    } else {
+        Repository::init(bot_dir)?
+    };
+    if repo.is_bare() {
+        return Err(BotMindError::Invalid("bot mind git repository must not be bare"));
+    }
+    ensure_local_git_identity(&repo)?;
+    Ok(repo)
+}
+
+fn ensure_local_git_identity(repo: &Repository) -> std::result::Result<(), BotMindError> {
+    let mut local_cfg = repo.config()?.open_level(ConfigLevel::Local)?;
+    if local_cfg.get_string("user.name").is_err() {
+        local_cfg.set_str("user.name", GIT_BOT_USER_NAME)?;
+    }
+    if local_cfg.get_string("user.email").is_err() {
+        local_cfg.set_str("user.email", GIT_BOT_USER_EMAIL)?;
+    }
+    Ok(())
+}
+
+fn bot_git_signature(repo: &Repository) -> std::result::Result<Signature<'static>, BotMindError> {
+    let (name, email) = repo
+        .config()
+        .and_then(|cfg| cfg.open_level(ConfigLevel::Local))
+        .map(|local| {
+            let name = local
+                .get_string("user.name")
+                .unwrap_or_else(|_| GIT_BOT_USER_NAME.to_owned());
+            let email = local
+                .get_string("user.email")
+                .unwrap_or_else(|_| GIT_BOT_USER_EMAIL.to_owned());
+            (name, email)
+        })
+        .unwrap_or_else(|_| (GIT_BOT_USER_NAME.to_owned(), GIT_BOT_USER_EMAIL.to_owned()));
+    Ok(Signature::now(&name, &email)?)
+}
+
+fn read_head_commit<'repo>(
+    repo: &'repo Repository,
+) -> std::result::Result<Option<git2::Commit<'repo>>, BotMindError> {
+    match repo.head() {
+        Ok(head) => Ok(Some(head.peel_to_commit()?)),
+        Err(err)
+            if matches!(
+                err.code(),
+                git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn resolve_commit_by_hex<'repo>(
+    repo: &'repo Repository,
+    commit_oid: &str,
+) -> std::result::Result<git2::Commit<'repo>, BotMindError> {
+    let lower = commit_oid.to_ascii_lowercase();
+    let full_oid = if lower.len() == 40 {
+        Oid::from_str(&lower)
+            .map_err(|_| BotMindError::Invalid("invalid commit_oid: malformed hex"))?
+    } else {
+        let padded = format!("{lower:0<40}");
+        let prefix = Oid::from_str(&padded)
+            .map_err(|_| BotMindError::Invalid("invalid commit_oid: malformed hex prefix"))?;
+        repo.odb()?.exists_prefix(prefix, lower.len()).map_err(|err| {
+            if matches!(
+                err.code(),
+                git2::ErrorCode::NotFound | git2::ErrorCode::Ambiguous
+            ) {
+                BotMindError::CommitNotFound(commit_oid.to_owned())
+            } else {
+                BotMindError::Git(err)
+            }
+        })?
+    };
+
+    repo.find_commit(full_oid).map_err(|err| {
+        if err.code() == git2::ErrorCode::NotFound {
+            BotMindError::CommitNotFound(commit_oid.to_owned())
+        } else {
+            BotMindError::Git(err)
+        }
+    })
+}
+
+fn stage_and_commit_paths_unlocked(
+    repo: &Repository,
+    bot_dir: &Path,
+    rel_paths: &[String],
+    message: &str,
+    allow_empty: bool,
+) -> std::result::Result<Option<String>, BotMindError> {
+    if rel_paths.is_empty() && !allow_empty {
+        return Ok(None);
+    }
+
+    let head_commit = read_head_commit(repo)?;
+    let head_tree = match &head_commit {
+        Some(commit) => Some(commit.tree()?),
+        None => None,
+    };
+
+    // Build the commit tree from HEAD + only `rel_paths` in an isolated in-memory index so
+    // untracked or externally staged unrelated files are never swept into mind commits.
+    let mut mem_index = Index::new()?;
+    if let Some(tree) = &head_tree {
+        mem_index.read_tree(tree)?;
+    }
+
+    let mut real_index = repo.index()?;
+    let unique_paths: BTreeSet<&str> = rel_paths.iter().map(String::as_str).collect();
+    for rel_path in unique_paths {
+        let disk_path = bot_dir.join(rel_path);
+        ensure_no_symlink_or_reparse_mind(&disk_path)?;
+        if disk_path.exists() {
+            let bytes = fs::read(&disk_path)?;
+            let blob_oid = repo.blob(&bytes)?;
+            let entry = IndexEntry {
+                ctime: IndexTime::new(0, 0),
+                mtime: IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                file_size: bytes.len().min(u32::MAX as usize) as u32,
+                id: blob_oid,
+                flags: 0,
+                flags_extended: 0,
+                path: rel_path.as_bytes().to_vec(),
+            };
+            mem_index.add(&entry)?;
+            real_index.add_path(Path::new(rel_path))?;
+        } else {
+            remove_index_path_if_present(&mut mem_index, Path::new(rel_path))?;
+            remove_index_path_if_present(&mut real_index, Path::new(rel_path))?;
+        }
+    }
+    real_index.write()?;
+
+    let new_tree_oid = mem_index.write_tree_to(repo)?;
+    if !allow_empty {
+        if let Some(tree) = &head_tree {
+            if tree.id() == new_tree_oid {
+                return Ok(None);
+            }
+        } else if mem_index.is_empty() {
+            return Ok(None);
+        }
+    }
+
+    let new_tree = repo.find_tree(new_tree_oid)?;
+    let sig = bot_git_signature(repo)?;
+    let parents: Vec<&git2::Commit<'_>> = head_commit.iter().collect();
+    let commit_oid = repo.commit(Some("HEAD"), &sig, &sig, message, &new_tree, &parents)?;
+    Ok(Some(commit_oid.to_string()))
+}
+
+fn remove_index_path_if_present(
+    index: &mut Index,
+    rel_path: &Path,
+) -> std::result::Result<(), BotMindError> {
+    if index.get_path(rel_path, 0).is_some() {
+        index.remove_path(rel_path)?;
+    }
+    Ok(())
+}
+
+fn read_blob_from_tree(
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+    name: &str,
+) -> std::result::Result<Option<Vec<u8>>, BotMindError> {
+    let Some(entry) = tree.get_name(name) else {
+        return Ok(None);
+    };
+    let object = entry.to_object(repo)?;
+    let Some(blob) = object.as_blob() else {
+        return Ok(None);
+    };
+    Ok(Some(blob.content().to_vec()))
+}
+
+fn read_topics_from_tree(
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+) -> std::result::Result<BTreeMap<String, Vec<u8>>, BotMindError> {
+    let mut out = BTreeMap::new();
+    let Some(entry) = tree.get_name(TOPICS_DIR) else {
+        return Ok(out);
+    };
+    let object = entry.to_object(repo)?;
+    let Some(subtree) = object.as_tree() else {
+        return Ok(out);
+    };
+    for child in subtree.iter() {
+        let Ok(name) = child.name() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".md") else {
+            continue;
+        };
+        if validate_safe_segment(stem, "invalid topic name").is_err() {
+            continue;
+        }
+        let child_obj = child.to_object(repo)?;
+        if let Some(blob) = child_obj.as_blob() {
+            out.insert(stem.to_owned(), blob.content().to_vec());
+        }
+    }
+    Ok(out)
+}
+
+fn list_topics_in_tree(
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+) -> std::result::Result<Vec<String>, BotMindError> {
+    Ok(read_topics_from_tree(repo, tree)?.into_keys().collect())
+}
+
+fn remove_regular_file_if_exists(path: &Path) -> std::result::Result<bool, BotMindError> {
+    ensure_no_symlink_or_reparse_mind(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(BotMindError::Invalid("mind path must refer to a regular file"));
+            }
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn path_to_posix(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// Evaluates whether `SOUL.md` and/or `MEMORY.md` must be injected on Bot wake.
