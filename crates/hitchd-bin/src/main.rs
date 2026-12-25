@@ -5,8 +5,9 @@ use hitchd_acp::{config::HitchHomePaths, probe::DefaultProbeRunner, registry::No
 use hitchd_bin::gateway::{GatewayServer, GatewayState};
 use std::{env, error::Error, process::ExitCode};
 
-const USAGE: &str = "Usage: hitchd <daemon|worker-mcp|stdio-bridge|promote|self-test|peer|service> | --version
+const USAGE: &str = "Usage: hitchd <daemon|worker-mcp|board-mcp|stdio-bridge|promote|self-test|peer|service> | --version
        hitchd worker-mcp [--depth <u8>] [--parent-thread <id>] [--visible-nodes <id1,id2>]
+       hitchd board-mcp [--depth <u8>] [--bot-id <id>] [--visible-nodes <id1,id2>] [--home <dir>]
        hitchd daemon [--listen <addr>] [--mesh-listen <addr>] [--home <dir>]
        hitchd peer identity [--home <dir>]
        hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback|--confirm]] [--expected-key <hex>] [--home <dir>]
@@ -70,6 +71,64 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
                 tokio::io::stdin(),
                 tokio::io::stdout(),
                 state.orchestrator(),
+                scope,
+            )
+            .await?;
+        }
+        Some("board-mcp") => {
+            use hitchd_orchestrator::{CallerScope, board_mcp::serve_board_mcp_stdio};
+            use hitchd_protocol::{BotId, NodeId};
+            let mut scope = CallerScope::default();
+            let mut depth = None;
+            let mut bot_id: Option<BotId> = None;
+            let mut home: Option<HitchHomePaths> = None;
+            while let Some(arg) = args.next() {
+                let Some(value) = args
+                    .next()
+                    .and_then(|s| s.into_string().ok())
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
+                else {
+                    return Ok(usage());
+                };
+                match arg.to_str() {
+                    Some("--depth") if depth.is_none() => depth = Some(value.parse()?),
+                    Some("--bot-id") if bot_id.is_none() => bot_id = Some(BotId(value)),
+                    Some("--home") if home.is_none() => home = Some(HitchHomePaths::new(value)),
+                    Some("--visible-nodes") if scope.visible_nodes.is_none() => {
+                        if value.split(',').any(|s| s.trim().is_empty()) {
+                            return Ok(usage());
+                        }
+                        scope.visible_nodes =
+                            Some(value.split(',').map(|s| NodeId(s.trim().into())).collect());
+                    }
+                    _ => return Ok(usage()),
+                }
+            }
+            scope.depth = depth.unwrap_or(0);
+            let state = std::sync::Arc::new(GatewayState::open(match home {
+                Some(home) => home,
+                None => HitchHomePaths::from_env()?,
+            })?);
+            if let Some(ref bid) = bot_id {
+                let bot = state
+                    .bots()
+                    .get_bot(bid)?
+                    .ok_or_else(|| format!("unknown bot_id: {}", bid.0))?;
+                scope.parent_thread_id = bot.home_thread_id.clone();
+                scope.visible_nodes = match scope.visible_nodes {
+                    Some(explicit) => Some(
+                        explicit
+                            .into_iter()
+                            .filter(|n| bot.visible_nodes.contains(n))
+                            .collect(),
+                    ),
+                    None => Some(bot.visible_nodes),
+                };
+            }
+            serve_board_mcp_stdio(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                state.board(),
                 scope,
             )
             .await?;

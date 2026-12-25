@@ -48,6 +48,33 @@ enum Sync {
 const PAGE_SIZE: usize = 64;
 
 impl Mesh {
+    pub(in crate::gateway) fn subscribe_shutdown(&self) -> watch::Receiver<()> {
+        self.shutdown.subscribe()
+    }
+
+    pub(in crate::gateway) fn broadcast_oplog_ops(&self, ops: Vec<MeshOpRecord>) {
+        if ops.is_empty() {
+            return;
+        }
+        let Ok(payload) = encode(Sync::Page(ops)) else {
+            return;
+        };
+        let peers: Vec<NodeId> = self
+            .links
+            .lock()
+            .unwrap()
+            .active
+            .iter()
+            .filter(|(_, link)| link.path.via.is_none())
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        for peer in peers {
+            let _ = self
+                .router
+                .route_binary_stream(&peer, MeshFrame::Event(payload.clone()));
+        }
+    }
+
     pub(in crate::gateway) fn link(&self, peer: &NodeId) -> RpcResult<(u64, watch::Receiver<()>)> {
         let mut links = self.links.lock().unwrap();
         let path = self.router.link_epoch(peer).map_err(mesh_error)?;
@@ -120,6 +147,16 @@ impl Mesh {
                         if value.get("worker").is_some() {
                             let Some(state) = owner.upgrade() else { break };
                             state.receive_worker(route, value);
+                            continue;
+                        }
+                        if value.get("board_verify").is_some() {
+                            let Some(state) = owner.upgrade() else { break };
+                            state.receive_board_verify(route, value);
+                            continue;
+                        }
+                        if value.get("bot_dispatch").is_some() {
+                            let Some(state) = owner.upgrade() else { break };
+                            state.receive_bot_dispatch(route, value);
                             continue;
                         }
                         if route.hop_count != 1 || route.via.is_some() { continue; }

@@ -34,6 +34,7 @@
 //! Standalone terminal diffs require a live session or an exit within the configured retention.
 mod events;
 mod inbox;
+mod m5;
 mod mesh;
 mod orchestration;
 mod pty;
@@ -100,6 +101,10 @@ pub struct GatewayState {
     workspaces: runtime::ActiveWorkspaces,
     mesh: mesh::Mesh,
     arenas: std::sync::OnceLock<hitchd_orchestrator::ArenaManager>,
+    board: std::sync::OnceLock<Arc<hitchd_orchestrator::board::BoardEngine>>,
+    bots: hitchd_orchestrator::bot_host::BotHostManager,
+    takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
+    bot_lifecycle: Arc<m5::GatewayBotLifecycle>,
     quota_updates: tokio::sync::broadcast::Sender<hitchd_protocol::NodeQuotaSummary>,
 }
 
@@ -114,10 +119,16 @@ impl GatewayState {
             registry.clone(),
             hub.storage.clone(),
         ));
+        let (bots, takeovers, bot_lifecycle) =
+            Self::build_bots_and_takeovers(&home, hub.storage.clone(), redactor.clone());
         let state = Self {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
             arenas: Default::default(),
+            board: Default::default(),
+            bots,
+            takeovers,
+            bot_lifecycle,
             quota_updates: tokio::sync::broadcast::channel(64).0,
             registry,
             hub,
@@ -140,6 +151,7 @@ pub struct GatewayServer {
     listener: TcpListener,
     router: Router,
     mesh: Option<(TcpListener, Router)>,
+    state: Arc<GatewayState>,
 }
 
 impl GatewayServer {
@@ -170,6 +182,8 @@ impl GatewayServer {
         state.mesh.listen = peer_listener.as_ref().unwrap_or(&listener).local_addr()?;
         let state = Arc::new(state);
         state.mesh.bind(&state)?;
+        let _ = state.board();
+        state.start_bot_idle_sweeper();
         if let Some(workspace) = &state.workspace {
             workspace.bind(Arc::downgrade(&state))?;
         }
@@ -187,13 +201,18 @@ impl GatewayServer {
                 get(upgrade).layer(Extension(listener.local_addr()?.port())),
             )
             .fallback(get(static_file))
-            .with_state(state)
+            .with_state(state.clone())
             .merge(peers.clone());
         Ok(Self {
             listener,
             router,
             mesh: peer_listener.map(|l| (l, peers)),
+            state,
         })
+    }
+
+    pub fn state(&self) -> Arc<GatewayState> {
+        self.state.clone()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

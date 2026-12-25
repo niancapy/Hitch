@@ -100,15 +100,25 @@ impl GatewayState {
         params: ThreadCreateParams,
         path: Option<PathBuf>,
     ) -> RpcResult<ThreadSummary> {
-        // M2 has no local mount registry to resolve an explicit mount.
-        if params.mount_id.is_some() {
-            return Err(error(-32602, "Unknown mount_id"));
-        }
+        let mount_path = if let Some(ref mount_id) = params.mount_id {
+            let mount = self
+                .hub
+                .storage
+                .get_mount(mount_id)
+                .map_err(internal)?
+                .ok_or_else(|| error(-32602, "Unknown mount_id"))?;
+            if mount.node_id != *self.mesh.identity.node_id() {
+                return Err(error(-32602, "Mount does not belong to target node"));
+            }
+            Some(PathBuf::from(mount.local_path))
+        } else {
+            None
+        };
         self.registry
             .ensure_enabled(&params.adapter)
             .map_err(disabled)?;
         let id = Uuid::new_v4().to_string();
-        let root = match path {
+        let root = match path.or(mount_path) {
             Some(path) => {
                 let root = path.canonicalize().map_err(|_| invalid())?;
                 if !root.is_dir() {
@@ -498,6 +508,17 @@ impl GatewayState {
             .unwrap()
             .as_ref()
             .map(|turn| turn.id.clone())
+    }
+
+    /// Enqueues a steer message on an actively running local thread, returning its active turn ID.
+    pub(super) fn enqueue_active_steer(&self, thread_id: &ThreadId, text: &str) -> Option<TurnId> {
+        let session = self.sessions.lock().unwrap().get(thread_id).cloned()?;
+        let mut active = session.active.lock().unwrap();
+        let turn = active.as_mut()?;
+        if turn.steering.len() < 16 {
+            turn.steering.push(text.to_owned());
+        }
+        Some(turn.id.clone())
     }
 
     pub(super) async fn release_for_handoff(

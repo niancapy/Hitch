@@ -197,7 +197,7 @@ impl GatewayState {
         }
     }
 
-    async fn incoming(
+    pub(super) async fn incoming(
         self: &Arc<Self>,
         route: Route,
         id: &JsonRpcId,
@@ -251,7 +251,7 @@ impl GatewayState {
         Ok(())
     }
 
-    fn data_dir(&self) -> PathBuf {
+    pub(super) fn data_dir(&self) -> PathBuf {
         self.home.state_sqlite().parent().unwrap().to_owned()
     }
 

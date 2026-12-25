@@ -20,6 +20,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 
 #[path = "gateway/m4.rs"]
 mod m4;
+#[path = "gateway/m5.rs"]
+mod m5;
 #[path = "gateway/mesh.rs"]
 mod mesh;
 #[path = "gateway/pty.rs"]
@@ -33,6 +35,7 @@ struct Server {
     addr: SocketAddr,
     node: String,
     hub: Arc<ThreadEventHub>,
+    state: Arc<GatewayState>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
     dir: Arc<TempDir>,
 }
@@ -72,10 +75,12 @@ impl Server {
         let server = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state)
             .await
             .unwrap();
+        let state = server.state();
         Self {
             addr: server.local_addr().unwrap(),
             node,
             hub,
+            state,
             task: tokio::spawn(server.serve()),
             dir: dir.into(),
         }

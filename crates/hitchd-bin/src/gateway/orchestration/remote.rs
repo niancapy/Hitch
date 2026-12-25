@@ -160,6 +160,25 @@ impl GatewayState {
             return;
         };
         let arena = value["arena"] == true;
+        let bot_token = value.get("bot_token").filter(|v| !v.is_null()).cloned();
+        let has_bot_id = value.get("bot_id").is_some_and(|v| !v.is_null());
+        let requested_profile = value["requested_profile"].as_str().map(str::to_owned);
+        if has_bot_id || bot_token.is_some() {
+            let valid = bot_token
+                .and_then(|v| serde_json::from_value::<BotCapabilityToken>(v).ok())
+                .is_some_and(|tok| {
+                    self.verify_incoming_bot_token(&tok, requested_profile.as_deref())
+                        .is_ok()
+                });
+            if !valid {
+                let failure = MeshFrame::Event(json!({
+                    "transfer": token,
+                    "outcome": {"failed": true, "error_code": 403, "error": "Invalid or unauthorized bot capability token"}
+                }));
+                let _ = self.mesh.router.route_binary_stream(&peer, failure);
+                return;
+            }
+        }
         let Ok((_, mut link)) = self.mesh.link(&peer) else {
             return;
         };

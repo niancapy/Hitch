@@ -499,8 +499,11 @@ fn l0_redacts_secret_crossing_truncation_boundary_and_empty_visible_nodes_hides_
         role: MountRole::PrimaryDev,
         local_path: "/repo/a".into(),
         strategy_kind: WorkspaceStrategyKind::GitWorktree,
+        worktree_include: vec![],
         setup_commands: vec![],
         verify_commands: vec![],
+        last_hlc_key: String::new(),
+        deleted: false,
     };
     let summary = BotMountSummary::from(&mount);
     assert!(summary.active);

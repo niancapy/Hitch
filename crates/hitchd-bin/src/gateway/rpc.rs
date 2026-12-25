@@ -34,6 +34,11 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::MeshSyncWorkspace(p) => p.target_node_id.as_ref(),
         RpcCall::MeshPushArtifact(p) => Some(&p.target_node_id),
         RpcCall::MeshListArtifacts(p) => p.target_node_id.as_ref(),
+        RpcCall::MountLeaseAcquire(p) => p.target_node_id.as_ref(),
+        RpcCall::MountLeaseRenew(p) => p.target_node_id.as_ref(),
+        RpcCall::MountLeaseRelease(p) => p.target_node_id.as_ref(),
+        RpcCall::MountLeaseVerify(p) => p.target_node_id.as_ref(),
+        RpcCall::BoardVerifyRun(_) => None,
         RpcCall::PtySpawn(p) => Some(&p.target_node_id),
         RpcCall::PtyList(p) => Some(&p.target_node_id),
         RpcCall::PtyAttach(p) => Some(&p.target_node_id),
@@ -176,18 +181,22 @@ impl GatewayState {
             RpcCall::ProfileUpsert(p) => {
                 let id = p.profile_id.clone();
                 profiles.upsert(p).map_err(orchestration_error)?;
-                encode(
-                    profiles
-                        .get(&id)
-                        .map_err(orchestration_error)?
-                        .ok_or_else(invalid)?,
-                )
+                let saved = profiles
+                    .get(&id)
+                    .map_err(orchestration_error)?
+                    .ok_or_else(invalid)?;
+                self.record_and_broadcast_op("profile", &saved.profile_id.0, "upsert", json!(saved))?;
+                encode(saved)
             }
-            RpcCall::ProfileDelete(p) => encode(ProfileDeleteResult {
-                deleted: profiles
+            RpcCall::ProfileDelete(p) => {
+                let deleted = profiles
                     .delete(&p.profile_id)
-                    .map_err(orchestration_error)?,
-            }),
+                    .map_err(orchestration_error)?;
+                if deleted {
+                    self.record_and_broadcast_op("profile", &p.profile_id.0, "delete", json!({}))?;
+                }
+                encode(ProfileDeleteResult { deleted })
+            }
             RpcCall::QuotaStatusGet(_) => encode(self.quota_summary()?),
             RpcCall::QuotaCooldownClear(p) => {
                 self.breaker()
@@ -342,6 +351,42 @@ impl GatewayState {
             RpcCall::WorkspaceSubmitReviewBatch(p) => {
                 encode(self.workspace()?.submit_review_batch(p).await?)
             }
+            RpcCall::ProjectList(_)
+            | RpcCall::ProjectGet(_)
+            | RpcCall::ProjectUpsert(_)
+            | RpcCall::ProjectDelete(_)
+            | RpcCall::MountList(_)
+            | RpcCall::MountUpsert(_)
+            | RpcCall::MountDelete(_)
+            | RpcCall::MountLeaseAcquire(_)
+            | RpcCall::MountLeaseRenew(_)
+            | RpcCall::MountLeaseRelease(_)
+            | RpcCall::MountLeaseVerify(_)
+            | RpcCall::BoardList(_)
+            | RpcCall::BoardIssueList(_)
+            | RpcCall::BoardIssueGet(_)
+            | RpcCall::BoardIssueCreate(_)
+            | RpcCall::BoardIssueUpdate(_)
+            | RpcCall::BoardIssueUpsert(_)
+            | RpcCall::BoardIssueMove(_)
+            | RpcCall::BoardIssueDelete(_)
+            | RpcCall::BoardCommentList(_)
+            | RpcCall::BoardCommentsList(_)
+            | RpcCall::BoardCommentAdd(_)
+            | RpcCall::BoardVerifyRun(_)
+            | RpcCall::BotList(_)
+            | RpcCall::BotGet(_)
+            | RpcCall::BotUpsert(_)
+            | RpcCall::BotDelete(_)
+            | RpcCall::BotMindGet(_)
+            | RpcCall::BotMindPut(_)
+            | RpcCall::BotWake(_)
+            | RpcCall::BotSleep(_)
+            | RpcCall::BotTakeover(_)
+            | RpcCall::BotRelease(_)
+            | RpcCall::TakeoverList(_)
+            | RpcCall::TakeoverBind(_)
+            | RpcCall::TakeoverUnbind(_) => self.dispatch_m5(call).await,
             _ => Err(unknown()),
         }
     }

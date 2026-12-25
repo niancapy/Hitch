@@ -189,23 +189,28 @@ fn mount(db: &Connection, id: &MountId, node: &NodeId) -> RpcResult<PathBuf> {
     Ok(path.into())
 }
 
-fn leased_mount(
-    db: &Connection,
-    p: &SyncWorkspaceParams,
+fn sync_fencing_error(err: SyncError) -> JsonRpcError {
+    match err {
+        SyncError::ReadOnlyMount { .. } => error(403, "Read-only mount rejects remote sync writes"),
+        SyncError::FencingRejected { .. } => error(409, "Missing or stale mount lease"),
+        SyncError::Storage(e) => internal(e),
+        _ => invalid(),
+    }
+}
+
+fn local_target_mount(
+    storage: &hitchd_storage::Storage,
+    mount_id: &MountId,
     local: &NodeId,
-    origin: &NodeId,
 ) -> RpcResult<PathBuf> {
-    let path: String = db.query_row(
-        "SELECT m.local_path FROM project_mounts m JOIN mount_exclusive_leases l USING(mount_id)
-         WHERE m.mount_id=?1 AND m.node_id=?2 AND m.deleted=0 AND m.strategy_kind!='read_only'
-         AND l.holder_node_id=?3 AND l.lease_epoch=?4 AND l.expires_at_ms>?5",
-        params![p.target_mount_id.0, local.0, origin.0, p.lease_epoch, now_ms()],
-        |row| row.get(0),
-    ).map_err(|err| match err {
-        rusqlite::Error::QueryReturnedNoRows => error(409,"Missing or stale mount lease"),
-        other => internal(other),
-    })?;
-    Ok(path.into())
+    let mount = storage
+        .get_mount(mount_id)
+        .map_err(internal)?
+        .ok_or_else(|| error(404, "Unknown workspace mount"))?;
+    if mount.node_id != *local {
+        return Err(error(404, "Unknown workspace mount"));
+    }
+    Ok(PathBuf::from(mount.local_path))
 }
 
 impl GatewayState {
@@ -289,23 +294,34 @@ impl GatewayState {
                     )
                 }
                 RpcCall::MeshSyncWorkspace(p) => {
-                    let mut db = Connection::open(self.home.state_sqlite()).map_err(internal)?;
                     let local = self.mesh.identity.node_id();
-                    let path = leased_mount(&db, &p, local, &wire.peer)?;
+                    let validator = StorageFencingValidator::new(&self.hub.storage);
+                    let initial_check = FencingCheck::new(p.target_mount_id.clone(), p.lease_epoch)
+                        .with_holder_node(wire.peer.clone())
+                        .with_now_ms(now_ms());
+                    let path = local_target_mount(&self.hub.storage, &p.target_mount_id, local)?;
+                    validator
+                        .validate_fencing(&initial_check)
+                        .map_err(sync_fencing_error)?;
                     let target = manifest(&path)?;
                     let (plan, blobs) = wire.patch(&target).await?;
-                    let tx = db
-                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                        .map_err(internal)?;
-                    if leased_mount(&tx, &p, local, &wire.peer)? != path {
+                    if local_target_mount(&self.hub.storage, &p.target_mount_id, local)? != path {
                         return Err(error(409, "Workspace mount changed"));
                     }
                     if manifest(&path)?.files != target.files {
                         return Err(error(409, "Target workspace changed"));
                     }
-                    apply_sync_patch(&path, &plan, &blobs, &SyncOptions::default())
-                        .map_err(|_| invalid())?;
-                    tx.commit().map_err(internal)?;
+                    let final_check = FencingCheck::new(p.target_mount_id.clone(), p.lease_epoch)
+                        .with_holder_node(wire.peer.clone())
+                        .with_now_ms(now_ms());
+                    apply_workspace_sync(
+                        &path,
+                        &plan,
+                        &blobs,
+                        &SyncOptions::default(),
+                        Some((&validator, &final_check)),
+                    )
+                    .map_err(sync_fencing_error)?;
                     let mut changed_paths = plan.files_to_delete;
                     changed_paths.extend(plan.files_to_write.into_iter().map(|e| e.rel_path));
                     encode(SyncWorkspaceResult { changed_paths })

@@ -124,6 +124,10 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     let mut progress = state.mesh.progress.subscribe();
     let mut arenas = state.arenas().subscribe();
     let mut quotas = state.quota_updates.subscribe();
+    let mut board_updates = state.board().subscribe_board();
+    let mut inbox_items = state.board().subscribe_inbox();
+    let mut bot_updates = state.bots.subscribe();
+    let mut takeover_updates = state.takeovers.subscribe();
     let mut jobs = JoinSet::new();
     let mut client = pty::Client::new();
     let (pty_tx, pty_rx) = mpsc::channel(32);
@@ -189,6 +193,50 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 event = quotas.recv() => {
                     let message = notification(RpcEvent::QuotaUpdated(event.map_err(|_| ())?))?;
                     out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                    continue;
+                }
+                event = board_updates.recv() => {
+                    match event {
+                        Ok(ev) => {
+                            let message = notification(RpcEvent::BoardUpdated(Box::new(ev)))?;
+                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Err(()),
+                    }
+                    continue;
+                }
+                event = inbox_items.recv() => {
+                    match event {
+                        Ok(item) => {
+                            let message = notification(RpcEvent::InboxItem(item))?;
+                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Err(()),
+                    }
+                    continue;
+                }
+                event = bot_updates.recv() => {
+                    match event {
+                        Ok(bot) => {
+                            let message = notification(RpcEvent::BotUpdated(bot))?;
+                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Err(()),
+                    }
+                    continue;
+                }
+                event = takeover_updates.recv() => {
+                    match event {
+                        Ok(takeover) => {
+                            let message = notification(RpcEvent::TakeoverUpdated(takeover))?;
+                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Err(()),
+                    }
                     continue;
                 }
                 Ok(event) = progress.recv() => {

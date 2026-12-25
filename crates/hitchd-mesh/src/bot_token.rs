@@ -3,7 +3,7 @@ use crate::{
     identity::{MeshError, NodeIdentity},
     peer_store::PeerTrustStore,
 };
-use hitchd_protocol::{BotId, MAX_SAFE_INTEGER, NodeId};
+use hitchd_protocol::{BotCapabilityToken, BotId, MAX_SAFE_INTEGER, NodeId, ProfileId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use thiserror::Error;
@@ -272,4 +272,34 @@ pub fn verify_bot_capability_token(
 pub fn filter_visible_nodes<'a>(nodes: &'a [NodeId], visible_nodes: &[NodeId]) -> Vec<&'a NodeId> {
     let allowed: HashSet<&NodeId> = visible_nodes.iter().collect();
     nodes.iter().filter(|node| allowed.contains(node)).collect()
+}
+
+impl From<SignedBotCapabilityToken> for BotCapabilityToken {
+    fn from(token: SignedBotCapabilityToken) -> Self {
+        Self {
+            token_id: token.token_id,
+            bot_id: token.bot_id,
+            issuer_node_id: token.issuer_node_id,
+            visible_nodes: token.visible_nodes,
+            allowed_profiles: token.allowed_profiles.into_iter().map(ProfileId).collect(),
+            issued_at_ms: token.issued_at_ms,
+            expires_at_ms: token.expires_at_ms,
+            signature_hex: token.signature_hex,
+        }
+    }
+}
+
+impl From<BotCapabilityToken> for SignedBotCapabilityToken {
+    fn from(token: BotCapabilityToken) -> Self {
+        Self {
+            token_id: token.token_id,
+            bot_id: token.bot_id,
+            issuer_node_id: token.issuer_node_id,
+            visible_nodes: token.visible_nodes,
+            allowed_profiles: token.allowed_profiles.into_iter().map(|p| p.0).collect(),
+            issued_at_ms: token.issued_at_ms,
+            expires_at_ms: token.expires_at_ms,
+            signature_hex: token.signature_hex,
+        }
+    }
 }
