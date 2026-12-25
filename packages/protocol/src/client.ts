@@ -1,7 +1,8 @@
 import type {
   ArenaSession, BoardUpdateEvent, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse,
   NodeQuotaSummary, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
-  PtyExitedNotification, PtySessionId, PtyWriteInputResult, SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams,
+  PtyExitedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
+  SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
 } from "./generated";
 import { decodePtyOutputFrame, encodePtyInputFrame } from "./binary";
 import type { RpcClient, RpcMethods } from "./index";
@@ -23,6 +24,8 @@ export interface ClientOptions {
   onBoardUpdated?: (event: BoardUpdateEvent) => void;
   onBotUpdated?: (bot: BotRecord) => void;
   onTakeoverUpdated?: (takeover: ProjectTakeover) => void;
+  onQueueUpdated?: (event: QueueUpdatedNotification) => void;
+  onTurnContinuationUpdated?: (event: TurnContinuationUpdatedNotification) => void;
   onError?: (error: Error) => void;
 }
 
@@ -61,6 +64,8 @@ export class HitchRpcClient implements RpcClient {
   private boardListeners = new Set<(event: BoardUpdateEvent) => void>();
   private botListeners = new Set<(bot: BotRecord) => void>();
   private takeoverListeners = new Set<(takeover: ProjectTakeover) => void>();
+  private queueListeners = new Set<(event: QueueUpdatedNotification) => void>();
+  private turnContinuationListeners = new Set<(event: TurnContinuationUpdatedNotification) => void>();
   private inputErrorListeners = new Set<(ptyId: string, error: Error) => void>();
   private status: ConnectionState = "disconnected";
 
@@ -146,6 +151,8 @@ export class HitchRpcClient implements RpcClient {
     this.boardListeners.clear();
     this.botListeners.clear();
     this.takeoverListeners.clear();
+    this.queueListeners.clear();
+    this.turnContinuationListeners.clear();
     this.inputErrorListeners.clear();
     socket?.close();
     this.setState("disconnected");
@@ -191,6 +198,14 @@ export class HitchRpcClient implements RpcClient {
         case "event.takeover_updated":
           this.options.onTakeoverUpdated?.(frame.params);
           for (const notify of this.takeoverListeners) notify(frame.params);
+          return;
+        case "event.queue_updated":
+          this.options.onQueueUpdated?.(frame.params);
+          for (const notify of this.queueListeners) notify(frame.params);
+          return;
+        case "event.turn_continuation_updated":
+          this.options.onTurnContinuationUpdated?.(frame.params);
+          for (const notify of this.turnContinuationListeners) notify(frame.params);
           return;
       }
       return;
@@ -565,6 +580,16 @@ export class HitchRpcClient implements RpcClient {
     return () => { this.takeoverListeners.delete(listener); };
   }
 
+  onQueueUpdated(listener: (event: QueueUpdatedNotification) => void) {
+    this.queueListeners.add(listener);
+    return () => { this.queueListeners.delete(listener); };
+  }
+
+  onTurnContinuationUpdated(listener: (event: TurnContinuationUpdatedNotification) => void) {
+    this.turnContinuationListeners.add(listener);
+    return () => { this.turnContinuationListeners.delete(listener); };
+  }
+
   projectList(params: Params<"project.list"> = {}) {
     return this.call("project.list", params);
   }
@@ -775,5 +800,41 @@ export class HitchRpcClient implements RpcClient {
 
   workspaceSubmitReviewBatch(params: Params<"workspace.submit_review_batch">) {
     return this.call("workspace.submit_review_batch", params);
+  }
+
+  threadQueueList(params: Params<"thread.queue_list">) {
+    return this.call("thread.queue_list", params);
+  }
+
+  threadQueueEnqueue(params: Params<"thread.queue_enqueue">) {
+    return this.call("thread.queue_enqueue", params);
+  }
+
+  threadQueueEdit(params: Params<"thread.queue_edit">) {
+    return this.call("thread.queue_edit", params);
+  }
+
+  threadQueueRemove(params: Params<"thread.queue_remove">) {
+    return this.call("thread.queue_remove", params);
+  }
+
+  turnContinuationList(params: Params<"turn.continuation_list"> = {}) {
+    return this.call("turn.continuation_list", params);
+  }
+
+  turnContinuationCancel(params: Params<"turn.continuation_cancel">) {
+    return this.call("turn.continuation_cancel", params);
+  }
+
+  agentCapabilitiesRefresh(params: Params<"agent.capabilities_refresh"> = { force: false }) {
+    return this.call("agent.capabilities_refresh", params);
+  }
+
+  botMindHistory(params: Params<"bot.mind_history">) {
+    return this.call("bot.mind_history", params);
+  }
+
+  botMindRollback(params: Params<"bot.mind_rollback">) {
+    return this.call("bot.mind_rollback", params);
   }
 }

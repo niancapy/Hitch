@@ -121,7 +121,7 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
         .unwrap();

@@ -103,6 +103,10 @@ pub enum RpcEvent {
     BotUpdated(BotRecord),
     #[serde(rename = "event.takeover_updated")]
     TakeoverUpdated(ProjectTakeover),
+    #[serde(rename = "event.queue_updated")]
+    QueueUpdated(QueueUpdatedNotification),
+    #[serde(rename = "event.turn_continuation_updated")]
+    TurnContinuationUpdated(TurnContinuationUpdatedNotification),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -226,6 +230,15 @@ methods! {
     MeshListArtifacts: "mesh.list_artifacts" (ListArtifactsParams) -> Vec<RunArtifact>,
     ObservabilityTraceWaterfall: "observability.trace_waterfall" (TraceWaterfallParams) -> TraceWaterfall,
     ObservabilityMeshDashboard: "observability.mesh_dashboard" (MeshDashboardParams) -> MeshResourceDashboard,
+    ThreadQueueList: "thread.queue_list" (ThreadQueueListParams) -> ThreadQueueListResult,
+    ThreadQueueEnqueue: "thread.queue_enqueue" (ThreadQueueEnqueueParams) -> ThreadQueueEnqueueResult,
+    ThreadQueueEdit: "thread.queue_edit" (ThreadQueueEditParams) -> ThreadQueueEditResult,
+    ThreadQueueRemove: "thread.queue_remove" (ThreadQueueRemoveParams) -> ThreadQueueRemoveResult,
+    TurnContinuationList: "turn.continuation_list" (TurnContinuationListParams) -> TurnContinuationListResult,
+    TurnContinuationCancel: "turn.continuation_cancel" (TurnContinuationCancelParams) -> TurnContinuationCancelResult,
+    AgentCapabilitiesRefresh: "agent.capabilities_refresh" (AgentCapabilitiesRefreshParams) -> AgentCapabilitiesRefreshResult,
+    BotMindHistory: "bot.mind_history" (BotMindHistoryParams) -> BotMindHistoryResult,
+    BotMindRollback: "bot.mind_rollback" (BotMindRollbackParams) -> BotMindRollbackResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

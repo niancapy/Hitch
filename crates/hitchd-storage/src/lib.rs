@@ -5,6 +5,7 @@
 mod arena;
 mod board;
 mod bots;
+mod lody;
 mod profiles;
 mod projects;
 mod pty;
@@ -14,6 +15,7 @@ mod threads;
 mod workers;
 
 pub use hitchd_protocol::ThreadId;
+pub use lody::CapabilityCacheUpsertOutcome;
 pub use pty::{PtySessionRecord, PtySessionStatus, PtySessionType};
 pub use quota::{ApiCostSlot, micros_to_usd, usd_to_micros};
 pub use redaction::{SecretRedactor, StreamingRedactor};
@@ -40,6 +42,12 @@ pub enum StorageError {
     WalUnavailable,
     #[error("thread does not exist")]
     ThreadNotFound,
+    #[error("queued message does not exist or is no longer queued")]
+    QueuedMessageNotFound,
+    #[error("invalid queued message identifier")]
+    InvalidQueuedMessageId,
+    #[error("thread queue position exceeded u32 range")]
+    QueuePositionOverflow,
     #[error("project does not exist or was deleted")]
     ProjectNotFound,
     #[error("bot does not exist or was deleted")]
@@ -119,7 +127,7 @@ impl Storage {
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if !(0..=5).contains(&version) {
+        if !(0..=6).contains(&version) {
             return Err(StorageError::UnsupportedVersion(version));
         }
         if version == 0 {
@@ -140,7 +148,12 @@ impl Storage {
             tx.execute_batch(include_str!(
                 "../migrations/0005_m5_board_bots_takeovers.sql"
             ))?;
-            tx.execute_batch("PRAGMA user_version = 5;")?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!(
+                "../migrations/0006_lody_resilience_and_queue.sql"
+            ))?;
+            tx.execute_batch("PRAGMA user_version = 6;")?;
         }
         tx.commit()?;
         Ok(Self {

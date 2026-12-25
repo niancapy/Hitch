@@ -41,7 +41,7 @@ fn migration_0005_upgrades_v4_idempotently_and_preserves_legacy_bots() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     let idx_count: i64 = db
         .query_row(

@@ -785,3 +785,154 @@ it("grants long default timeouts to board verify gate calls matching the Rust ru
   await expect(move).resolves.toMatchObject({ gate_passed: true });
   client.disconnect();
 });
+
+it("sends all Lody queue, continuation, capability cache and bot mind methods with typed results", async () => {
+  const { client, first } = setup();
+  const queuedItem = {
+    queue_id: "q-1",
+    thread_id: "th-1",
+    position: 0,
+    text: "follow up",
+    frozen_config: { agent_slot: "codex", model: "gpt-5", effort: "high" },
+    attachments: ["att-1"],
+    status: "queued",
+    created_at_ms: 1000,
+    updated_at_ms: 1000,
+  } satisfies import("../src").QueuedMessage;
+  const continuation = {
+    thread_id: "th-1",
+    interrupted_turn_id: "turn-1",
+    continuation_turn_id: null,
+    attempt_count: 0,
+    status: "pending",
+    cancel_reason: null,
+    created_at_ms: 1000,
+    updated_at_ms: 1000,
+  } satisfies import("../src").TurnContinuationRecord;
+  const capability = {
+    adapter_slot: "codex",
+    capability_source_version: "1.2.3",
+    models: ["gpt-5"],
+    modes: ["ask", "auto"],
+    has_model_select: true,
+    authority: "authoritative",
+    stale_reason: null,
+    probed_at_ms: 2000,
+  } satisfies import("../src").CachedAgentCapability;
+  const commit = {
+    commit_oid: "a".repeat(40),
+    message: "update soul",
+    timestamp_ms: 3000,
+    changed_paths: ["soul.md"],
+  } satisfies import("../src").BotMindCommitSummary;
+
+  const calls = [
+    client.threadQueueList({ thread_id: "th-1" }),
+    client.threadQueueEnqueue({
+      thread_id: "th-1",
+      text: "follow up",
+      frozen_config: { agent_slot: "codex", model: "gpt-5", effort: "high" },
+      attachments: ["att-1"],
+    }),
+    client.threadQueueEdit({
+      thread_id: "th-1",
+      queue_id: "q-1",
+      text: "follow up edited",
+      frozen_config: {},
+      attachments: [],
+    }),
+    client.threadQueueRemove({ thread_id: "th-1", queue_id: "q-1" }),
+    client.turnContinuationList(),
+    client.turnContinuationList({ thread_id: "th-1" }),
+    client.turnContinuationCancel({ thread_id: "th-1", reason: "human_priority" }),
+    client.agentCapabilitiesRefresh(),
+    client.agentCapabilitiesRefresh({ node_id: "node-1", adapter_slot: "codex", force: true }),
+    client.botMindHistory({ bot_id: "bot-1", limit: 10 }),
+    client.botMindRollback({ bot_id: "bot-1", commit_oid: "a".repeat(40) }),
+  ];
+
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["thread.queue_list", { thread_id: "th-1" }],
+    ["thread.queue_enqueue", { thread_id: "th-1", text: "follow up", frozen_config: { agent_slot: "codex", model: "gpt-5", effort: "high" }, attachments: ["att-1"] }],
+    ["thread.queue_edit", { thread_id: "th-1", queue_id: "q-1", text: "follow up edited", frozen_config: {}, attachments: [] }],
+    ["thread.queue_remove", { thread_id: "th-1", queue_id: "q-1" }],
+    ["turn.continuation_list", {}],
+    ["turn.continuation_list", { thread_id: "th-1" }],
+    ["turn.continuation_cancel", { thread_id: "th-1", reason: "human_priority" }],
+    ["agent.capabilities_refresh", { force: false }],
+    ["agent.capabilities_refresh", { node_id: "node-1", adapter_slot: "codex", force: true }],
+    ["bot.mind_history", { bot_id: "bot-1", limit: 10 }],
+    ["bot.mind_rollback", { bot_id: "bot-1", commit_oid: "a".repeat(40) }],
+  ]);
+
+  const results = [
+    { thread_id: "th-1", items: [queuedItem] },
+    { item: queuedItem },
+    { item: { ...queuedItem, text: "follow up edited", updated_at_ms: 1500 }, changed: true },
+    { removed: true },
+    { continuations: [continuation] },
+    { continuations: [continuation] },
+    { cancelled: true },
+    { entries: [capability], degraded_slots: [] },
+    { entries: [capability], degraded_slots: [] },
+    { bot_id: "bot-1", session_frozen: false, commits: [commit] },
+    { bot_id: "bot-1", rolled_back_to: "a".repeat(40), new_commit_oid: "b".repeat(40), session_frozen: true },
+  ];
+  for (const [i, { id }] of Array.from(first.sent.entries()).reverse()) {
+    first.receive({ id, result: results[i] });
+  }
+  await expect(Promise.all(calls)).resolves.toEqual(results);
+  client.disconnect();
+});
+
+it("routes queue_updated and turn_continuation_updated notifications and releases listeners", () => {
+  const socket = new Socket();
+  const onQueueOpt = vi.fn();
+  const onContOpt = vi.fn();
+  const client = new HitchRpcClient("ws://test/ws", {
+    socketFactory: () => socket,
+    onQueueUpdated: onQueueOpt,
+    onTurnContinuationUpdated: onContOpt,
+  });
+  client.connect();
+  socket.onopen!();
+
+  const onQueueSub = vi.fn();
+  const onContSub = vi.fn();
+  const offQueue = client.onQueueUpdated(onQueueSub);
+  const offCont = client.onTurnContinuationUpdated(onContSub);
+
+  const queueEvent = {
+    thread_id: "th-1",
+    reason: "enqueued",
+    items: [],
+  } satisfies import("../src").QueueUpdatedNotification;
+  const contEvent = {
+    record: {
+      thread_id: "th-1",
+      interrupted_turn_id: "turn-1",
+      continuation_turn_id: null,
+      attempt_count: 0,
+      status: "pending",
+      cancel_reason: null,
+      created_at_ms: 100,
+      updated_at_ms: 100,
+    },
+    reason: "scheduled",
+  } satisfies import("../src").TurnContinuationUpdatedNotification;
+
+  socket.receive({ method: "event.queue_updated", params: queueEvent });
+  socket.receive({ method: "event.turn_continuation_updated", params: contEvent });
+
+  offQueue();
+  offCont();
+
+  socket.receive({ method: "event.queue_updated", params: { ...queueEvent, reason: "removed" } });
+  socket.receive({ method: "event.turn_continuation_updated", params: { ...contEvent, reason: "cancelled" } });
+
+  expect(onQueueSub.mock.calls).toEqual([[queueEvent]]);
+  expect(onContSub.mock.calls).toEqual([[contEvent]]);
+  expect(onQueueOpt).toHaveBeenCalledTimes(2);
+  expect(onContOpt).toHaveBeenCalledTimes(2);
+  client.disconnect();
+});
