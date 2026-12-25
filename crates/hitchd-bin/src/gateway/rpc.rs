@@ -50,6 +50,10 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::PtyKill(p) => Some(&p.target_node_id),
         RpcCall::PtyWriteInput(p) => p.target_node_id.as_ref(),
         RpcCall::AgentCapabilitiesRefresh(p) => p.node_id.as_ref(),
+        RpcCall::BotMindGet(_)
+        | RpcCall::BotMindHistory(_)
+        | RpcCall::BotMindPut(_)
+        | RpcCall::BotMindRollback(_) => None,
         _ => return Err(unknown()),
     })
 }

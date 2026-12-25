@@ -206,7 +206,7 @@ jobs:
           if-no-files-found: error
 
   build-desktop:
-    name: Build Desktop (${{ matrix.platform }}-${{ matrix.arch }})
+    name: Build Desktop (${{ matrix.label }})
     needs:
       - preflight
       - build-hitchd
@@ -215,26 +215,30 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            label: windows-x64
             platform: windows
             arch: x64
             target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
             bundles: nsis,msi
+          # Consolidate macOS arm64 + x64 desktop installers onto a single macos-15 runner
+          # so build-desktop requests only 1 hosted macOS runner instead of 2,
+          # while uploading the exact same desktop-macos-{arm64,x64} artifacts.
           - os: macos-15
+            label: macos-arm64+x64
             platform: macos
-            arch: arm64
+            arch: arm64,x64
             target: aarch64-apple-darwin
-            bundles: dmg
-          - os: macos-15
-            platform: macos
-            arch: x64
-            target: x86_64-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             bundles: dmg
           # Matches build-hitchd's ubuntu-22.04 runner so the embedded hitchd sidecar
           # shares the exact same glibc 2.35 baseline.
           - os: ubuntu-22.04
+            label: linux-x64
             platform: linux
             arch: x64
             target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
             bundles: appimage,deb
     runs-on: ${{ matrix.os }}
     steps:
@@ -265,22 +269,37 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Cache Desktop Rust build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/desktop/src-tauri
-          key: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+          key: desktop-${{ matrix.label }}
 
       - name: Install JavaScript dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Download matching hitchd sidecar artifact
+        if: matrix.platform != 'macos'
         uses: actions/download-artifact@v8
         with:
           name: hitchd-${{ matrix.platform }}-${{ matrix.arch }}
           path: hitchd-sidecar-archive
+
+      - name: Download matching hitchd sidecar artifact (macOS arm64)
+        if: matrix.platform == 'macos'
+        uses: actions/download-artifact@v8
+        with:
+          name: hitchd-macos-arm64
+          path: hitchd-sidecar-archive-arm64
+
+      - name: Download matching hitchd sidecar artifact (macOS x64)
+        if: matrix.platform == 'macos'
+        uses: actions/download-artifact@v8
+        with:
+          name: hitchd-macos-x64
+          path: hitchd-sidecar-archive-x64
 
       - name: Stage hitchd sidecar binary (Windows)
         if: matrix.platform == 'windows'
@@ -300,8 +319,8 @@ jobs:
           Copy-Item -Path $src -Destination $dest -Force
           if (-not (Test-Path $dest)) { throw "Failed to stage sidecar at $dest" }
 
-      - name: Stage hitchd sidecar binary (Unix)
-        if: matrix.platform != 'windows'
+      - name: Stage hitchd sidecar binary (Linux)
+        if: matrix.platform == 'linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -317,6 +336,28 @@ jobs:
           chmod +x "$dest"
           test -x "$dest"
 
+      - name: Stage hitchd sidecar binaries (macOS arm64 + x64)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p packages/desktop/src-tauri/binaries
+          for entry in "arm64:aarch64-apple-darwin" "x64:x86_64-apple-darwin"; do
+            arch="${entry%%:*}"
+            target="${entry#*:}"
+            archive="hitchd-sidecar-archive-${arch}/hitchd-${{ needs.preflight.outputs.version }}-macos-${arch}.tar.gz"
+            test -f "$archive"
+            extract_dir="${{ runner.temp }}/hitchd-sidecar-extracted-${arch}"
+            rm -rf "$extract_dir"
+            mkdir -p "$extract_dir"
+            tar -xzf "$archive" -C "$extract_dir"
+            test -f "$extract_dir/hitchd"
+            dest="packages/desktop/src-tauri/binaries/hitchd-${target}"
+            cp "$extract_dir/hitchd" "$dest"
+            chmod +x "$dest"
+            test -x "$dest"
+          done
+
       - name: Generate Tauri release config overlay
         run: >-
           node scripts/package-release.mjs
@@ -327,6 +368,7 @@ jobs:
           --output "${{ runner.temp }}/tauri-release-overlay.json"
 
       - name: Build Tauri v2 desktop installers
+        if: matrix.platform != 'macos'
         working-directory: packages/desktop
         shell: bash
         run: >-
@@ -337,6 +379,7 @@ jobs:
           -- --locked
 
       - name: Collect and canonically rename desktop installers
+        if: matrix.platform != 'macos'
         run: >-
           node scripts/package-release.mjs
           --kind desktop
@@ -348,12 +391,59 @@ jobs:
           --out-dir dist-desktop
 
       - name: Upload desktop installer artifacts
+        if: matrix.platform != 'macos'
         uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             dist-desktop/*
             !dist-desktop/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Build and collect Tauri v2 desktop installers (macOS arm64 + x64)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for entry in "arm64:aarch64-apple-darwin" "x64:x86_64-apple-darwin"; do
+            arch="${entry%%:*}"
+            target="${entry#*:}"
+            (
+              cd packages/desktop
+              pnpm dlx @tauri-apps/cli@2 build \
+                --target "$target" \
+                --bundles "${{ matrix.bundles }}" \
+                --config "${{ runner.temp }}/tauri-release-overlay.json" \
+                -- --locked
+            )
+            node scripts/package-release.mjs \
+              --kind desktop \
+              --bundle-dir "packages/desktop/src-tauri/target/${target}/release/bundle" \
+              --platform macos \
+              --arch "$arch" \
+              --version "${{ needs.preflight.outputs.version }}" \
+              --expected-bundles "${{ matrix.bundles }}" \
+              --out-dir "dist-desktop-${arch}"
+          done
+
+      - name: Upload desktop installer artifacts (macOS arm64)
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-macos-arm64
+          path: |
+            dist-desktop-arm64/*
+            !dist-desktop-arm64/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload desktop installer artifacts (macOS x64)
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-macos-x64
+          path: |
+            dist-desktop-x64/*
+            !dist-desktop-x64/SHA256SUMS.txt
           if-no-files-found: error
 
   publish:

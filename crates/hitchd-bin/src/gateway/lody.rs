@@ -1,8 +1,10 @@
 //! Hitch v2.2 Lody gateway runtime:
 //! 1. Frozen-config, in-place editable per-thread message queue (4 RPCs + auto-dispatch + broadcast).
 //! 2. Interrupted-turn at-most-once continuation recovery engine (never replay old turn, human wins).
-//! 3. Local ACP capability refresh with anti-degradation & in-memory `env_fingerprint` (Wave 3 W2A seam).
-//! 4. Bot mind Git history & non-destructive rollback adapter (Wave 3 W2B seam).
+//! 3. Local ACP capability refresh backed by `hitchd_acp::CapabilityCacheGuard` (anti-degradation
+//!    + process-local `env_fingerprint` that never persists to SQLite or crosses the mesh).
+//! 4. Bot mind Git history, safe rollback, session-scoped prompt freeze, and read-only isolation
+//!    backed directly by `hitchd_orchestrator::{BotMindStore, BotHostManager}`.
 
 use super::{
     GatewayState, RpcResult, now_ms,
@@ -12,19 +14,19 @@ use super::{
 };
 use async_trait::async_trait;
 use hitchd_acp::{
-    config::HitchHomePaths,
-    probe::DefaultProbeRunner,
-    process_cage::{ManagedCommandSpec, ProcessCageError, StdioMode, spawn_and_capture},
-    registry::NodeAgentRegistry,
+    CapabilityCacheGuard, DEFAULT_CAPABILITY_TTL_MS, LaunchProbeInput, build_cached_capability,
+    compute_env_fingerprint as acp_compute_env_fingerprint, degraded_catalog_reason,
+    probe::DefaultProbeRunner, registry::NodeAgentRegistry,
 };
-use hitchd_orchestrator::OrchestratorError;
+use hitchd_orchestrator::{
+    OrchestratorError,
+    bot_mind::{BotMindError, validate_commit_oid as validate_mind_commit_oid},
+};
 use hitchd_protocol::*;
-use hitchd_storage::{SecretRedactor, StorageError};
+use hitchd_storage::StorageError;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -36,21 +38,14 @@ use uuid::Uuid;
 pub const CONTINUATION_RECOVERY_WINDOW_MS: i64 = 30 * 60 * 1000;
 
 const DEFAULT_CONTINUATION_DISPATCH_DELAY: Duration = Duration::from_millis(250);
-const DEFAULT_MIND_HISTORY_LIMIT: usize = 50;
-const MAX_MIND_HISTORY_LIMIT: usize = 500;
-const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_BOT_ID_LEN: usize = 128;
 
 // ============================================================================
-// Wave 3 Swap Seams (W2A CapabilityCacheGuard & W2B BotMindStore)
+// ACP Capability Probe Provider (paired with hitchd_acp::CapabilityCacheGuard)
 // ============================================================================
 
-/// Probe seam for `agent.capabilities_refresh`.
-///
-/// **Wave 3 W2A Integration Point**:
-/// Replace `DefaultCapabilityProbeProvider` (and the in-memory `env_fingerprint`
-/// bookkeeping in `LodyRuntime`) with `hitchd_acp::CapabilityCacheGuard` once
-/// Wave 2A lands.
+/// Probe seam for `agent.capabilities_refresh`, reconciled by
+/// `hitchd_acp::CapabilityCacheGuard` under anti-degradation and in-memory
+/// launch attribution rules.
 #[async_trait]
 pub trait CapabilityProbeProvider: Send + Sync {
     async fn probe_slot(
@@ -61,7 +56,8 @@ pub trait CapabilityProbeProvider: Send + Sync {
     ) -> CachedAgentCapability;
 }
 
-/// Default Wave 2C capability probe provider backed by `NodeAgentRegistry::probe_all_agents`.
+/// Default capability probe provider backed by `NodeAgentRegistry::probe_all_agents`
+/// and `hitchd_acp::build_cached_capability`.
 pub struct DefaultCapabilityProbeProvider;
 
 #[async_trait]
@@ -78,18 +74,18 @@ impl CapabilityProbeProvider for DefaultCapabilityProbeProvider {
         let probed_at_ms = now_ms();
 
         let Some(probe) = probe else {
-            return CachedAgentCapability {
-                adapter_slot: slot_key,
-                capability_source_version: existing_cache
+            let mut entry = build_cached_capability(
+                slot_key,
+                existing_cache
                     .map(|c| c.capability_source_version.clone())
                     .unwrap_or_else(|| "unknown".to_owned()),
-                models: Vec::new(),
-                modes: Vec::new(),
-                has_model_select: false,
-                authority: CapabilityAuthority::Degraded,
-                stale_reason: Some("probe_missing".to_owned()),
+                Vec::new(),
+                Vec::new(),
+                false,
                 probed_at_ms,
-            };
+            );
+            entry.stale_reason = Some("probe_missing".to_owned());
+            return entry;
         };
 
         let healthy = probe.enabled
@@ -112,16 +108,16 @@ impl CapabilityProbeProvider for DefaultCapabilityProbeProvider {
                     "auth_not_ready".to_owned()
                 }
             });
-            return CachedAgentCapability {
-                adapter_slot: slot_key,
-                capability_source_version: version,
-                models: Vec::new(),
-                modes: Vec::new(),
-                has_model_select: false,
-                authority: CapabilityAuthority::Degraded,
-                stale_reason: Some(reason),
+            let mut entry = build_cached_capability(
+                slot_key,
+                version,
+                Vec::new(),
+                Vec::new(),
+                false,
                 probed_at_ms,
-            };
+            );
+            entry.stale_reason = Some(reason);
+            return entry;
         }
 
         let mut models = Vec::new();
@@ -155,247 +151,18 @@ impl CapabilityProbeProvider for DefaultCapabilityProbeProvider {
                     | AdapterKind::SystemPi
             );
 
-        CachedAgentCapability {
-            adapter_slot: slot_key,
-            capability_source_version: version,
+        build_cached_capability(
+            slot_key,
+            version,
             models,
-            modes: vec![
+            vec![
                 "read_only".to_owned(),
                 "ask".to_owned(),
                 "auto".to_owned(),
             ],
             has_model_select,
-            authority: CapabilityAuthority::Authoritative,
-            stale_reason: None,
             probed_at_ms,
-        }
-    }
-}
-
-/// History & rollback seam for `bot.mind_history` and `bot.mind_rollback`.
-///
-/// **Wave 3 W2B Integration Point**:
-/// Replace `LocalGitBotMindHistoryAdapter` with a thin wrapper forwarding to
-/// `hitchd_orchestrator::bot_mind::BotMindStore::{history, rollback, has_frozen_session}`
-/// once Wave 2B lands.
-#[async_trait]
-pub trait BotMindHistoryAdapter: Send + Sync {
-    async fn history(
-        &self,
-        bot_id: &BotId,
-        limit: usize,
-        session_frozen: bool,
-    ) -> RpcResult<BotMindHistoryResult>;
-
-    async fn rollback(
-        &self,
-        bot_id: &BotId,
-        commit_oid: &str,
-        session_frozen: bool,
-    ) -> RpcResult<BotMindRollbackResult>;
-}
-
-/// Wave 2C local Git-backed fallback implementation for `BotMindHistoryAdapter`.
-/// Uses `ManagedChild` (`spawn_and_capture`) exclusively so Windows spawns zero console windows.
-pub struct LocalGitBotMindHistoryAdapter {
-    mind_root: PathBuf,
-    redactor: SecretRedactor,
-}
-
-impl LocalGitBotMindHistoryAdapter {
-    pub fn new(mind_root: PathBuf, redactor: SecretRedactor) -> Self {
-        Self {
-            mind_root,
-            redactor,
-        }
-    }
-
-    fn bot_dir(&self, bot_id: &BotId) -> RpcResult<PathBuf> {
-        validate_safe_bot_id(&bot_id.0)?;
-        let bots_dir = self.mind_root.join("bots");
-        ensure_not_symlink(&bots_dir)?;
-        let dir = bots_dir.join(&bot_id.0);
-        ensure_not_symlink(&dir)?;
-        Ok(dir)
-    }
-
-    async fn run_git(&self, cwd: &Path, args: &[&str]) -> RpcResult<(i32, String, String)> {
-        let spec = ManagedCommandSpec::new("git")
-            .cwd(cwd)
-            .args(args.iter().copied())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(StdioMode::Null);
-        let output = spawn_and_capture(spec, GIT_CMD_TIMEOUT)
-            .await
-            .map_err(|err| match err {
-                ProcessCageError::Timeout(_) => error(504, "Git operation timed out"),
-                other => internal(other),
-            })?;
-        let code = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        Ok((code, stdout, stderr))
-    }
-}
-
-#[async_trait]
-impl BotMindHistoryAdapter for LocalGitBotMindHistoryAdapter {
-    async fn history(
-        &self,
-        bot_id: &BotId,
-        limit: usize,
-        session_frozen: bool,
-    ) -> RpcResult<BotMindHistoryResult> {
-        let dir = self.bot_dir(bot_id)?;
-        if !dir.join(".git").exists() {
-            return Ok(BotMindHistoryResult {
-                bot_id: bot_id.clone(),
-                session_frozen,
-                commits: Vec::new(),
-            });
-        }
-        let limit_str = limit.to_string();
-        let (code, stdout, stderr) = self
-            .run_git(
-                &dir,
-                &[
-                    "log",
-                    "-n",
-                    &limit_str,
-                    "--format=%x1e%H%x1f%ct%x1f%s",
-                    "--name-only",
-                ],
-            )
-            .await?;
-        if code != 0 {
-            // An initialized repo with zero commits returns exit code 128.
-            if stderr.contains("does not have any commits yet") {
-                return Ok(BotMindHistoryResult {
-                    bot_id: bot_id.clone(),
-                    session_frozen,
-                    commits: Vec::new(),
-                });
-            }
-            return Err(error(500, "Failed to read bot mind git history"));
-        }
-
-        let mut commits = Vec::new();
-        for chunk in stdout.split('\x1e') {
-            let chunk = chunk.trim();
-            if chunk.is_empty() {
-                continue;
-            }
-            let mut lines = chunk.lines();
-            let Some(header) = lines.next() else {
-                continue;
-            };
-            let mut parts = header.splitn(3, '\x1f');
-            let Some(oid) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let ts_secs = parts
-                .next()
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .unwrap_or(0);
-            let message = parts.next().unwrap_or_default().trim();
-            let changed_paths: Vec<String> = lines
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(|path| self.redactor.redact_str(path))
-                .collect();
-            commits.push(BotMindCommitSummary {
-                commit_oid: oid.to_owned(),
-                message: self.redactor.redact_str(message),
-                timestamp_ms: ts_secs.saturating_mul(1000),
-                changed_paths,
-            });
-        }
-
-        Ok(BotMindHistoryResult {
-            bot_id: bot_id.clone(),
-            session_frozen,
-            commits,
-        })
-    }
-
-    async fn rollback(
-        &self,
-        bot_id: &BotId,
-        commit_oid: &str,
-        session_frozen: bool,
-    ) -> RpcResult<BotMindRollbackResult> {
-        validate_commit_oid(commit_oid)?;
-        let dir = self.bot_dir(bot_id)?;
-        if !dir.join(".git").exists() {
-            return Err(error(404, "Bot mind history repository not initialized"));
-        }
-
-        let rev_spec = format!("{commit_oid}^{{commit}}");
-        let (code, resolved_stdout, _) = self
-            .run_git(&dir, &["rev-parse", "--verify", "--quiet", &rev_spec])
-            .await?;
-        if code != 0 {
-            return Err(error(404, "Unknown bot mind commit"));
-        }
-        let resolved_oid = resolved_stdout.trim().to_owned();
-        if resolved_oid.is_empty() {
-            return Err(error(404, "Unknown bot mind commit"));
-        }
-
-        // Remove tracked files before restoring target commit snapshot so files added
-        // after `resolved_oid` do not linger, while preserving non-destructive Git history.
-        let (rm_code, _, _) = self
-            .run_git(&dir, &["rm", "-rf", "--ignore-unmatch", "."])
-            .await?;
-        if rm_code != 0 {
-            return Err(error(500, "Failed to stage mind rollback cleanup"));
-        }
-
-        let (co_code, _, _) = self
-            .run_git(
-                &dir,
-                &["-c", "core.autocrlf=false", "checkout", &resolved_oid, "--", "."],
-            )
-            .await?;
-        if co_code != 0 {
-            // Best-effort restore HEAD working tree on checkout failure.
-            let _ = self.run_git(&dir, &["checkout", "HEAD", "--", "."]).await;
-            return Err(error(500, "Failed to restore mind files from commit"));
-        }
-
-        let short_oid: String = resolved_oid.chars().take(12).collect();
-        let commit_msg = format!("rollback mind to {short_oid}");
-        let (commit_code, _, _) = self
-            .run_git(
-                &dir,
-                &[
-                    "-c",
-                    "user.name=Hitch",
-                    "-c",
-                    "user.email=hitch@local",
-                    "commit",
-                    "--allow-empty",
-                    "-m",
-                    &commit_msg,
-                ],
-            )
-            .await?;
-        if commit_code != 0 {
-            return Err(error(500, "Failed to commit bot mind rollback"));
-        }
-
-        let (head_code, head_stdout, _) = self.run_git(&dir, &["rev-parse", "HEAD"]).await?;
-        if head_code != 0 {
-            return Err(error(500, "Failed to read rollback commit OID"));
-        }
-        let new_commit_oid = head_stdout.trim().to_owned();
-
-        Ok(BotMindRollbackResult {
-            bot_id: bot_id.clone(),
-            rolled_back_to: resolved_oid,
-            new_commit_oid,
-            session_frozen,
-        })
+        )
     }
 }
 
@@ -406,29 +173,25 @@ impl BotMindHistoryAdapter for LocalGitBotMindHistoryAdapter {
 pub(super) struct LodyRuntime {
     queue_updates: broadcast::Sender<QueueUpdatedNotification>,
     continuation_updates: broadcast::Sender<TurnContinuationUpdatedNotification>,
-    /// Pure in-memory process state: `adapter_slot -> env_fingerprint`.
-    /// Intentionally empty on every daemon startup to enforce restart first-probe.
-    probed_env_fingerprints: Mutex<HashMap<String, String>>,
+    /// Process-local anti-degradation capability cache guard.
+    /// Intentionally empty on every daemon startup so restart forces first probe;
+    /// launch environment fingerprints stay strictly in process memory.
+    capability_cache_guard: CapabilityCacheGuard,
     /// Deduplicates in-flight delayed continuation dispatchers in this process.
     scheduled_continuations: Mutex<HashSet<(ThreadId, TurnId)>>,
     continuation_dispatch_delay: Mutex<Duration>,
     capability_probe: Mutex<Arc<dyn CapabilityProbeProvider>>,
-    mind_history: Mutex<Arc<dyn BotMindHistoryAdapter>>,
 }
 
 impl LodyRuntime {
-    pub(super) fn new(home: &HitchHomePaths, redactor: SecretRedactor) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             queue_updates: broadcast::channel(128).0,
             continuation_updates: broadcast::channel(128).0,
-            probed_env_fingerprints: Mutex::default(),
+            capability_cache_guard: CapabilityCacheGuard::new(),
             scheduled_continuations: Mutex::default(),
             continuation_dispatch_delay: Mutex::new(DEFAULT_CONTINUATION_DISPATCH_DELAY),
             capability_probe: Mutex::new(Arc::new(DefaultCapabilityProbeProvider)),
-            mind_history: Mutex::new(Arc::new(LocalGitBotMindHistoryAdapter::new(
-                home.mind_dir(),
-                redactor,
-            ))),
         }
     }
 
@@ -530,40 +293,6 @@ fn validate_frozen_config(config: &QueuedMessageConfig) -> RpcResult<()> {
     Ok(())
 }
 
-fn validate_safe_bot_id(value: &str) -> RpcResult<()> {
-    if value.is_empty()
-        || value.len() > MAX_BOT_ID_LEN
-        || value == "."
-        || value == ".."
-        || value.contains('/')
-        || value.contains('\\')
-        || value.contains("..")
-        || value.chars().any(char::is_control)
-        || !value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-fn validate_commit_oid(oid: &str) -> RpcResult<()> {
-    if !(4..=64).contains(&oid.len()) || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-fn ensure_not_symlink(path: &Path) -> RpcResult<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(error(403, "Symlink path not permitted")),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(internal(err)),
-    }
-}
-
 fn lody_storage_error(err: StorageError) -> JsonRpcError {
     match err {
         StorageError::ThreadNotFound => error(404, "Unknown thread"),
@@ -592,51 +321,45 @@ fn slot_raw_extra_env<'a>(
     }
 }
 
-fn compute_env_fingerprint(
+fn compute_slot_env_fingerprint(
     config_revision: u64,
     slot: &NodeAgentSlotConfig,
     extra_env: Option<&BTreeMap<String, String>>,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"hitch-lody-cap-fp-v1:");
-    hasher.update(config_revision.to_le_bytes());
-    hasher.update(canonical_adapter_slot(&slot.adapter).as_bytes());
-    hasher.update([u8::from(slot.enabled)]);
+) -> [u8; 32] {
+    let mut pairs = Vec::new();
+    pairs.push((
+        "__hitch_config_revision".to_owned(),
+        config_revision.to_string(),
+    ));
+    pairs.push((
+        "__hitch_adapter_slot".to_owned(),
+        canonical_adapter_slot(&slot.adapter),
+    ));
+    pairs.push(("__hitch_enabled".to_owned(), slot.enabled.to_string()));
     if let Some(ref bin) = slot.binary_path {
-        hasher.update(b"bin:");
-        hasher.update(bin.as_bytes());
+        pairs.push(("__hitch_binary_path".to_owned(), bin.clone()));
     }
     if let Some(ref provider) = slot.default_provider {
-        hasher.update(b"prov:");
-        hasher.update(provider.as_bytes());
+        pairs.push(("__hitch_default_provider".to_owned(), provider.clone()));
     }
     if let Some(ref model) = slot.default_model {
-        hasher.update(b"model:");
-        hasher.update(model.as_bytes());
+        pairs.push(("__hitch_default_model".to_owned(), model.clone()));
     }
     if let Some(ref effort) = slot.default_effort {
-        hasher.update(b"effort:");
-        hasher.update(effort.as_bytes());
+        pairs.push(("__hitch_default_effort".to_owned(), effort.clone()));
     }
-    for arg in &slot.args {
-        hasher.update(b"arg:");
-        hasher.update(arg.as_bytes());
+    for (idx, arg) in slot.args.iter().enumerate() {
+        pairs.push((format!("__hitch_arg_{idx}"), arg.clone()));
     }
     if let Some(extra_env) = extra_env {
         for (k, v) in extra_env {
-            hasher.update(b"env:");
-            hasher.update(k.as_bytes());
-            hasher.update(b"=");
-            // Hash secret values into the in-memory digest without persisting plaintext.
-            let val_digest = Sha256::digest(v.as_bytes());
-            hasher.update(val_digest);
+            pairs.push((format!("env:{k}"), v.clone()));
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
-        hasher.update(b"PATH:");
-        hasher.update(path_var.to_string_lossy().as_bytes());
+        pairs.push(("PATH".to_owned(), path_var.to_string_lossy().into_owned()));
     }
-    hex::encode(hasher.finalize())
+    acp_compute_env_fingerprint(&pairs)
 }
 
 fn is_terminal_turn_event(kind: ThreadEventKind) -> bool {
@@ -681,14 +404,14 @@ impl GatewayState {
         *self.lody.continuation_dispatch_delay.lock().unwrap() = delay;
     }
 
-    /// Replaces the capability probe provider (Wave 3 W2A seam & deterministic tests).
+    /// Replaces the capability probe provider (deterministic tests and custom probes).
     pub fn set_capability_probe_provider(&self, provider: Arc<dyn CapabilityProbeProvider>) {
         *self.lody.capability_probe.lock().unwrap() = provider;
     }
 
-    /// Replaces the Bot mind Git history adapter (Wave 3 W2B seam & deterministic tests).
-    pub fn set_bot_mind_history_adapter(&self, adapter: Arc<dyn BotMindHistoryAdapter>) {
-        *self.lody.mind_history.lock().unwrap() = adapter;
+    /// Returns the process-local [`CapabilityCacheGuard`] backing `agent.capabilities_refresh`.
+    pub fn capability_cache_guard(&self) -> &CapabilityCacheGuard {
+        &self.lody.capability_cache_guard
     }
 
     /// Dispatches all 9 Lody Wave 2C RPC methods.
@@ -1187,23 +910,31 @@ impl GatewayState {
         let probe_provider = self.lody.capability_probe.lock().unwrap().clone();
         let mut entries = Vec::with_capacity(target_slots.len());
         let mut degraded_slots = Vec::new();
+        let now = now_ms();
 
         for slot in target_slots {
             let slot_key = canonical_adapter_slot(&slot.adapter);
             let raw_env = slot_raw_extra_env(&config, &slot.adapter);
-            let fingerprint = compute_env_fingerprint(config.config_revision, &slot, raw_env);
+            let env_fingerprint =
+                compute_slot_env_fingerprint(config.config_revision, &slot, raw_env);
             let existing = existing_map.get(&slot_key);
-
-            let needs_probe = {
-                let probed = self.lody.probed_env_fingerprints.lock().unwrap();
-                let first_probe_after_restart = !probed.contains_key(&slot_key);
-                let env_changed = probed.get(&slot_key).is_some_and(|fp| fp != &fingerprint);
-                let cache_not_authoritative = existing
-                    .is_none_or(|c| c.authority != CapabilityAuthority::Authoritative);
-                params.force || first_probe_after_restart || env_changed || cache_not_authoritative
+            let lookup_input = LaunchProbeInput {
+                adapter_slot: slot_key.clone(),
+                capability_source_version: existing
+                    .map(|c| c.capability_source_version.clone())
+                    .unwrap_or_default(),
+                env_fingerprint,
             };
 
-            if !needs_probe
+            let stale_reason = self.lody.capability_cache_guard.cache_stale_reason(
+                existing,
+                &lookup_input,
+                now,
+                DEFAULT_CAPABILITY_TTL_MS,
+            );
+
+            if !params.force
+                && stale_reason.is_none()
                 && let Some(cached) = existing
             {
                 entries.push(cached.clone());
@@ -1213,22 +944,39 @@ impl GatewayState {
             let candidate = probe_provider
                 .probe_slot(&self.registry, &slot, existing)
                 .await;
-            let probe_degraded = candidate.authority == CapabilityAuthority::Degraded;
-            let outcome = self
-                .hub
-                .storage
-                .upsert_acp_capability_cache(&candidate)
-                .map_err(internal)?;
+            let probe_input = LaunchProbeInput {
+                adapter_slot: slot_key.clone(),
+                capability_source_version: candidate.capability_source_version.clone(),
+                env_fingerprint,
+            };
+            let merge = self.lody.capability_cache_guard.record_probe_result(
+                &probe_input,
+                candidate,
+                existing,
+            );
 
-            {
-                let mut probed = self.lody.probed_env_fingerprints.lock().unwrap();
-                probed.insert(slot_key.clone(), fingerprint);
-            }
+            let final_entry = if merge.should_persist {
+                self.hub
+                    .storage
+                    .upsert_acp_capability_cache(&merge.entry)
+                    .map_err(internal)?
+                    .entry
+            } else {
+                merge.entry
+            };
 
-            if probe_degraded || outcome.entry.authority == CapabilityAuthority::Degraded {
+            let is_degraded = merge.probe_failed
+                || final_entry.authority == CapabilityAuthority::Degraded
+                || degraded_catalog_reason(
+                    &final_entry.models,
+                    &final_entry.modes,
+                    final_entry.has_model_select,
+                )
+                .is_some();
+            if is_degraded {
                 degraded_slots.push(slot_key);
             }
-            entries.push(outcome.entry);
+            entries.push(final_entry);
         }
 
         entries.sort_by(|a, b| a.adapter_slot.cmp(&b.adapter_slot));
@@ -1241,69 +989,142 @@ impl GatewayState {
     }
 
     // ------------------------------------------------------------------------
-    // 4. Bot Mind Git History & Rollback (2 RPCs)
+    // 4. Bot Mind Git History, Safe Rollback & Frozen Session Lifecycle
     // ------------------------------------------------------------------------
 
-    fn bot_has_frozen_session(&self, bot: &BotRecord) -> bool {
-        if let Some(ref home_thread_id) = bot.home_thread_id
-            && let Ok(Some(thread)) = self.hub.storage.get_thread(home_thread_id)
-            && self.active_turn(&thread).is_some()
-        {
-            return true;
-        }
-        let sessions = self.sessions.lock().unwrap();
-        for (thread_id, session) in sessions.iter() {
-            if session.has_active_turn()
-                && let Ok(Some(thread)) = self.hub.storage.get_thread(thread_id)
-                && thread.bot_id.as_ref() == Some(&bot.bot_id)
-            {
-                return true;
-            }
-        }
-        false
+    pub(super) fn freeze_bot_mind_for_thread(
+        &self,
+        thread: &ThreadSummary,
+        adapter: &AdapterKind,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        let Some(ref bot_id) = thread.bot_id else {
+            return;
+        };
+        let Ok(Some(bot)) = self.hub.storage.get_bot(bot_id) else {
+            return;
+        };
+        let binding_key = format!(
+            "profile={}|host={}|adapter={}|model={}|effort={}",
+            bot.default_profile.0,
+            bot.host_node_id.0,
+            canonical_adapter_slot(adapter),
+            model.unwrap_or(""),
+            effort.unwrap_or(""),
+        );
+        let _ = self.bots.get_or_freeze_mind_session(
+            bot_id,
+            &thread.thread_id.0,
+            &binding_key,
+        );
     }
 
-    async fn lody_bot_mind_history(
+    pub(super) fn release_bot_mind_for_thread(&self, thread_id: &ThreadId) {
+        if let Ok(Some(thread)) = self.hub.storage.get_thread(thread_id)
+            && let Some(ref bot_id) = thread.bot_id
+        {
+            self.bots.release_mind_session(bot_id, &thread_id.0);
+        }
+    }
+
+    pub(super) fn bot_mind_access_mode_for_local(
+        &self,
+        bot_id: &BotId,
+    ) -> RpcResult<BotMindAccessMode> {
+        let bot = self
+            .bots
+            .get_bot(bot_id)
+            .map_err(lody_bot_error)?
+            .ok_or_else(|| error(404, "Unknown bot"))?;
+        if bot.host_node_id == *self.mesh.identity.node_id() {
+            Ok(BotMindAccessMode::ReadWrite)
+        } else {
+            Ok(BotMindAccessMode::ReadOnly)
+        }
+    }
+
+    pub(super) async fn lody_bot_mind_put_with_access(
+        &self,
+        params: BotMindUpdateParams,
+        access_mode: BotMindAccessMode,
+    ) -> RpcResult<BotMindDocuments> {
+        let bot_id = params.bot_id.clone();
+        let bots = self.bots.clone();
+        let docs = tokio::task::spawn_blocking(move || {
+            bots.put_mind_checked(params, access_mode, now_ms())
+        })
+        .await
+        .map_err(internal)?
+        .map_err(lody_bot_error)?;
+        if let Some(bot) = self.hub.storage.get_bot(&bot_id).map_err(internal)?
+            && bot.sleep_status == BotSleepStatus::Awake
+        {
+            self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
+            if let Some(saved) = self.hub.storage.get_bot(&bot_id).map_err(internal)? {
+                self.bots.publish_update(saved);
+            }
+        }
+        Ok(docs)
+    }
+
+    pub(super) async fn lody_bot_mind_history(
         &self,
         params: BotMindHistoryParams,
     ) -> RpcResult<BotMindHistoryResult> {
-        validate_safe_bot_id(&params.bot_id.0)?;
-        let bot = self
-            .bots
-            .get_bot(&params.bot_id)
-            .map_err(lody_bot_error)?
-            .ok_or_else(|| error(404, "Unknown bot"))?;
-        let limit = params
-            .limit
-            .map(|n| n as usize)
-            .unwrap_or(DEFAULT_MIND_HISTORY_LIMIT)
-            .clamp(1, MAX_MIND_HISTORY_LIMIT);
-        let session_frozen = self.bot_has_frozen_session(&bot);
-        let adapter = self.lody.mind_history.lock().unwrap().clone();
-        adapter.history(&bot.bot_id, limit, session_frozen).await
+        let bots = self.bots.clone();
+        tokio::task::spawn_blocking(move || bots.mind_history(&params.bot_id, params.limit))
+            .await
+            .map_err(internal)?
+            .map_err(lody_bot_error)
     }
 
     async fn lody_bot_mind_rollback(
         &self,
         params: BotMindRollbackParams,
     ) -> RpcResult<BotMindRollbackResult> {
-        validate_safe_bot_id(&params.bot_id.0)?;
-        validate_commit_oid(&params.commit_oid)?;
-        let bot = self
-            .bots
-            .get_bot(&params.bot_id)
-            .map_err(lody_bot_error)?
-            .ok_or_else(|| error(404, "Unknown bot"))?;
-        let session_frozen = self.bot_has_frozen_session(&bot);
-        let adapter = self.lody.mind_history.lock().unwrap().clone();
-        adapter
-            .rollback(&bot.bot_id, &params.commit_oid, session_frozen)
+        validate_mind_commit_oid(&params.commit_oid)
+            .map_err(|err| lody_bot_error(OrchestratorError::BotMind(err)))?;
+        let access_mode = self.bot_mind_access_mode_for_local(&params.bot_id)?;
+        self.lody_bot_mind_rollback_with_access(params, access_mode)
             .await
+    }
+
+    pub(super) async fn lody_bot_mind_rollback_with_access(
+        &self,
+        params: BotMindRollbackParams,
+        access_mode: BotMindAccessMode,
+    ) -> RpcResult<BotMindRollbackResult> {
+        let bot_id = params.bot_id.clone();
+        let commit_oid = params.commit_oid.clone();
+        let bots = self.bots.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            bots.rollback_mind(&bot_id, &commit_oid, access_mode, now_ms())
+        })
+        .await
+        .map_err(internal)?
+        .map_err(lody_bot_error)?;
+        if let Some(bot) = self.hub.storage.get_bot(&params.bot_id).map_err(internal)?
+            && bot.sleep_status == BotSleepStatus::Awake
+        {
+            self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
+            if let Some(saved) = self.hub.storage.get_bot(&params.bot_id).map_err(internal)? {
+                self.bots.publish_update(saved);
+            }
+        }
+        Ok(result)
     }
 }
 
-fn lody_bot_error(err: OrchestratorError) -> JsonRpcError {
+pub(super) fn lody_bot_error(err: OrchestratorError) -> JsonRpcError {
     match err {
+        OrchestratorError::BotMind(BotMindError::ReadOnlyAccessDenied) => {
+            error(403, "Read-only access denied for bot mind mutation")
+        }
+        OrchestratorError::BotMind(BotMindError::CommitNotFound(oid)) => {
+            error(404, &format!("Unknown bot mind commit: {oid}"))
+        }
+        OrchestratorError::BotMind(BotMindError::Invalid(msg)) => error(-32602, msg),
         OrchestratorError::Invalid(msg) if msg.contains("not found") || msg.contains("unknown") => {
             error(404, msg)
         }

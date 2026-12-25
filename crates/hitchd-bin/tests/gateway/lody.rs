@@ -1176,3 +1176,491 @@ async fn lody_bot_mind_history_and_rollback_auth_and_contract() {
     )
     .await;
 }
+
+// ============================================================================
+// 6. Wave 3 Real Wiring: CapabilityCacheGuard & BotMindStore/BotHostManager
+// ============================================================================
+
+#[tokio::test]
+async fn lody_capability_cache_guard_real_wiring_env_change_and_zero_leak() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let probe = Arc::new(MockCapabilityProbe::new(CachedAgentCapability {
+        adapter_slot: "codex".into(),
+        capability_source_version: "2.1.0".into(),
+        models: vec!["gpt-5.4".into(), "o4-mini".into()],
+        modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+        has_model_select: true,
+        authority: CapabilityAuthority::Authoritative,
+        stale_reason: None,
+        probed_at_ms: now_ms(),
+    }));
+
+    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let state = GatewayState::open(home).unwrap();
+    state.set_capability_probe_provider(probe.clone());
+    let server = Server::bind(dir.clone(), state).await;
+    let mut ws = server.connect().await;
+
+    // Before first probe, process-local CapabilityCacheGuard has no attribution.
+    assert!(
+        !server
+            .state
+            .capability_cache_guard()
+            .has_in_memory_attribution("codex")
+    );
+
+    // First refresh populates authoritative cache & in-memory attribution.
+    let r1 = call(
+        &mut ws,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "codex", "force": false }),
+    )
+    .await;
+    let res1: AgentCapabilitiesRefreshResult = serde_json::from_value(r1["result"].clone()).unwrap();
+    assert_eq!(probe.call_count(), 1);
+    assert!(res1.degraded_slots.is_empty());
+    assert_eq!(res1.entries[0].authority, CapabilityAuthority::Authoritative);
+    assert!(
+        server
+            .state
+            .capability_cache_guard()
+            .has_in_memory_attribution("codex")
+    );
+
+    // A deceptive probe claiming Authoritative with has_model_select=true + empty models
+    // must be downgraded by real `degraded_catalog_reason` and MUST NOT overwrite the
+    // authoritative row for the same capability_source_version.
+    probe.set_next(CachedAgentCapability {
+        adapter_slot: "codex".into(),
+        capability_source_version: "2.1.0".into(),
+        models: vec![],
+        modes: vec!["ask".into()],
+        has_model_select: true,
+        authority: CapabilityAuthority::Authoritative,
+        stale_reason: None,
+        probed_at_ms: now_ms(),
+    });
+    let r2 = call(
+        &mut ws,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "codex", "force": true }),
+    )
+    .await;
+    let res2: AgentCapabilitiesRefreshResult = serde_json::from_value(r2["result"].clone()).unwrap();
+    assert_eq!(probe.call_count(), 2);
+    assert_eq!(res2.degraded_slots, vec!["codex"]);
+    assert_eq!(res2.entries[0].authority, CapabilityAuthority::Authoritative);
+    assert_eq!(res2.entries[0].models, vec!["gpt-5.4", "o4-mini"]);
+
+    // Subsequent force=false refresh still reuses the preserved authoritative cache.
+    let r3 = call(
+        &mut ws,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "codex", "force": false }),
+    )
+    .await;
+    let res3: AgentCapabilitiesRefreshResult = serde_json::from_value(r3["result"].clone()).unwrap();
+    assert_eq!(probe.call_count(), 2, "preserved authoritative cache must be reused");
+    assert!(res3.degraded_slots.is_empty());
+    assert_eq!(res3.entries[0].models, vec!["gpt-5.4", "o4-mini"]);
+
+    // Patching slot extra_env changes the process-local env_fingerprint -> force=false must re-probe!
+    let secret_env_val = "sk-live-secret-env-never-persist-999999";
+    let settings = call(&mut ws, "node.settings_get", json!({"target_node_id": null})).await;
+    let rev = settings["result"]["config_revision"].as_u64().unwrap();
+    let patch_resp = call(
+        &mut ws,
+        "node.settings_patch",
+        json!({
+            "target_node_id": server.node,
+            "expected_revision": rev,
+            "patch": {
+                "agent_configs": [{
+                    "adapter": { "slot": "codex" },
+                    "extra_env": { "CODEX_SECRET_TOKEN": secret_env_val }
+                }]
+            }
+        }),
+    )
+    .await;
+    assert!(patch_resp.get("result").is_some(), "{patch_resp}");
+
+    probe.set_next(CachedAgentCapability {
+        adapter_slot: "codex".into(),
+        capability_source_version: "2.2.0".into(),
+        models: vec!["gpt-5.5".into()],
+        modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+        has_model_select: true,
+        authority: CapabilityAuthority::Authoritative,
+        stale_reason: None,
+        probed_at_ms: now_ms(),
+    });
+    let r4 = call(
+        &mut ws,
+        "agent.capabilities_refresh",
+        json!({ "adapter_slot": "codex", "force": false }),
+    )
+    .await;
+    let res4: AgentCapabilitiesRefreshResult = serde_json::from_value(r4["result"].clone()).unwrap();
+    assert_eq!(
+        probe.call_count(),
+        3,
+        "launch env change must invalidate in-memory CapabilityCacheGuard even when force=false"
+    );
+    assert_eq!(res4.entries[0].capability_source_version, "2.2.0");
+    assert_eq!(res4.entries[0].models, vec!["gpt-5.5"]);
+
+    // Verify neither RPC response nor SQLite persisted row ever leaks env_fingerprint or secret values.
+    let rpc_json = serde_json::to_string(&r4).unwrap();
+    assert!(!rpc_json.contains("env_fingerprint"));
+    assert!(!rpc_json.contains(secret_env_val));
+
+    let stored_rows = server.hub.storage.list_acp_capability_cache().unwrap();
+    let stored_json = serde_json::to_string(&stored_rows).unwrap();
+    assert!(!stored_json.contains("env_fingerprint"));
+    assert!(!stored_json.contains(secret_env_val));
+}
+
+#[tokio::test]
+async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
+    let dir_a = Arc::new(tempfile::tempdir().unwrap());
+    let spawner_a = Arc::new(ScriptedSpawner::default());
+    spawner_a.push_action(PromptAction::ImmediateOk("turn1 ok".into()));
+    spawner_a.push_action(PromptAction::ImmediateOk("turn2 ok".into()));
+    let server_a = start_scripted(dir_a.clone(), spawner_a.clone()).await;
+    let mut ws_a = server_a.connect().await;
+    enable_slots(&server_a, &mut ws_a, &[AdapterKind::Codex]).await;
+
+    // 1) Create bot home thread & bot record on host A.
+    let thread_resp = call(
+        &mut ws_a,
+        "thread.create",
+        json!({
+            "target_node_id": server_a.node,
+            "adapter": { "slot": "codex" },
+            "thread_kind": "bot_home",
+            "permission_mode": "ask",
+            "bot_id": "bot-real-mind"
+        }),
+    )
+    .await;
+    let home_thread_id: ThreadId =
+        serde_json::from_value(thread_resp["result"]["thread_id"].clone()).unwrap();
+
+    let bot_resp = call(
+        &mut ws_a,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-real-mind",
+            "name": "Real Mind Bot",
+            "host_node_id": server_a.node,
+            "visible_nodes": [server_a.node],
+            "default_profile": "prof-v1",
+            "home_thread_id": home_thread_id
+        }),
+    )
+    .await;
+    assert!(bot_resp.get("result").is_some(), "{bot_resp}");
+
+    // 2) Write mind v1 and v2 purely via `bot.mind_put` -> BotMindStore auto-inits Git & commits.
+    let put1 = call(
+        &mut ws_a,
+        "bot.mind_put",
+        json!({
+            "bot_id": "bot-real-mind",
+            "soul_md": "# Soul v1\nSteady.",
+            "memory_md": "# Memory v1\nInitial."
+        }),
+    )
+    .await;
+    assert!(put1.get("result").is_some(), "{put1}");
+
+    let put2 = call(
+        &mut ws_a,
+        "bot.mind_put",
+        json!({
+            "bot_id": "bot-real-mind",
+            "soul_md": "# Soul v2\nEvolved."
+        }),
+    )
+    .await;
+    assert!(put2.get("result").is_some(), "{put2}");
+
+    let hist_before: BotMindHistoryResult = serde_json::from_value(
+        call(
+            &mut ws_a,
+            "bot.mind_history",
+            json!({ "bot_id": "bot-real-mind", "limit": 10 }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert!(!hist_before.session_frozen);
+    assert_eq!(hist_before.commits.len(), 2);
+    let c2_oid = hist_before.commits[0].commit_oid.clone();
+    let c1_oid = hist_before.commits[1].commit_oid.clone();
+    assert_ne!(c1_oid, c2_oid);
+
+    // 3) Start resident Bot session via thread.prompt -> freezes mind snapshot at v2.
+    let entered1 = spawner_a.prompt_entered.notified();
+    let p1 = call(
+        &mut ws_a,
+        "thread.prompt",
+        json!({ "thread_id": home_thread_id, "text": "hello bot" }),
+    )
+    .await;
+    assert!(p1.get("result").is_some(), "{p1}");
+    timeout(Duration::from_secs(3), entered1).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let t = server_a
+                .hub
+                .storage
+                .get_thread(&home_thread_id)
+                .unwrap()
+                .unwrap();
+            if t.status == ThreadStatus::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let bot_id = BotId("bot-real-mind".into());
+    let expected_binding_key = format!(
+        "profile=prof-v1|host={}|adapter=codex|model=|effort=",
+        server_a.node
+    );
+    assert!(server_a.state.bots().has_frozen_session(&bot_id));
+    let frozen_before_rb = server_a
+        .state
+        .bots()
+        .get_or_freeze_mind_session(&bot_id, &home_thread_id.0, &expected_binding_key)
+        .unwrap();
+    assert_eq!(frozen_before_rb.soul_md, "# Soul v2\nEvolved.");
+
+    // 4) Roll back to v1 while the resident session is frozen -> new forward commit,
+    //    session_frozen=true, disk restored to v1, frozen session snapshot STILL v2!
+    let rb_resp = call(
+        &mut ws_a,
+        "bot.mind_rollback",
+        json!({ "bot_id": "bot-real-mind", "commit_oid": c1_oid }),
+    )
+    .await;
+    let rb: BotMindRollbackResult = serde_json::from_value(rb_resp["result"].clone()).unwrap();
+    assert_eq!(rb.rolled_back_to, c1_oid);
+    assert_ne!(rb.new_commit_oid, c1_oid);
+    assert_ne!(rb.new_commit_oid, c2_oid);
+    assert!(rb.session_frozen);
+
+    let disk_after_rb: BotMindDocuments = serde_json::from_value(
+        call(&mut ws_a, "bot.mind_get", json!({ "bot_id": "bot-real-mind" })).await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(disk_after_rb.soul_md, "# Soul v1\nSteady.");
+
+    // Active frozen session snapshot must NOT be invalidated by mid-session rollback.
+    let frozen_during_rb = server_a
+        .state
+        .bots()
+        .get_or_freeze_mind_session(&bot_id, &home_thread_id.0, &expected_binding_key)
+        .unwrap();
+    assert_eq!(frozen_during_rb.soul_md, "# Soul v2\nEvolved.");
+
+    // 5) Pair a second node B and verify external/cross-subject mesh requests are physically
+    //    restricted to BotMindAccessMode::ReadOnly (403 on put/rollback, OK on history/get).
+    let dir_b = Arc::new(tempfile::tempdir().unwrap());
+    let server_b = start_scripted(dir_b, Arc::new(ScriptedSpawner::default())).await;
+    let mut ws_b = server_b.connect().await;
+
+    let link = call(
+        &mut ws_a,
+        "hosts.advertise_link_create",
+        json!({ "bind_addr": server_a.addr.to_string() }),
+    )
+    .await;
+    let access_link = link["result"]["access_link"].as_str().unwrap().to_owned();
+    let paired = call(
+        &mut ws_b,
+        "hosts.server_pair_add",
+        json!({ "alias": "host-a", "access_link": access_link }),
+    )
+    .await;
+    assert_eq!(paired["result"]["online"], true, "{paired}");
+
+    // Register a bot on B that has visibility to A so B can issue a valid signed BotCapabilityToken.
+    let bot_b_resp = call(
+        &mut ws_b,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-external-caller",
+            "name": "External Caller",
+            "host_node_id": server_b.node,
+            "visible_nodes": [server_b.node, server_a.node],
+            "default_profile": "prof-v1"
+        }),
+    )
+    .await;
+    assert!(bot_b_resp.get("result").is_some(), "{bot_b_resp}");
+
+    let node_a_id = NodeId(server_a.node.clone());
+    let caller_bot_id = BotId("bot-external-caller".into());
+
+    // Cross-subject read (bot.mind_history) succeeds over mesh.
+    let remote_hist_val = server_b
+        .state
+        .dispatch_bot_remote_request(
+            &node_a_id,
+            &caller_bot_id,
+            None,
+            None,
+            RpcCall::BotMindHistory(BotMindHistoryParams {
+                bot_id: bot_id.clone(),
+                limit: Some(10),
+            }),
+        )
+        .await
+        .expect("cross-subject read-only bot.mind_history should succeed");
+    let remote_hist: BotMindHistoryResult = serde_json::from_value(remote_hist_val).unwrap();
+    assert_eq!(remote_hist.commits.len(), 3);
+    assert!(remote_hist.session_frozen);
+
+    // Cross-subject write (`bot.mind_put`) is physically rejected with 403 ReadOnlyAccessDenied.
+    let remote_put_err = server_b
+        .state
+        .dispatch_bot_remote_request(
+            &node_a_id,
+            &caller_bot_id,
+            None,
+            None,
+            RpcCall::BotMindPut(BotMindUpdateParams {
+                bot_id: bot_id.clone(),
+                soul_md: Some("# Tampered by external caller".into()),
+                memory_md: None,
+            }),
+        )
+        .await
+        .expect_err("cross-subject bot.mind_put must be physically rejected");
+    assert_eq!(remote_put_err.code, 403, "{remote_put_err:?}");
+
+    // Cross-subject rollback (`bot.mind_rollback`) is physically rejected with 403 ReadOnlyAccessDenied.
+    let remote_rb_err = server_b
+        .state
+        .dispatch_bot_remote_request(
+            &node_a_id,
+            &caller_bot_id,
+            None,
+            None,
+            RpcCall::BotMindRollback(BotMindRollbackParams {
+                bot_id: bot_id.clone(),
+                commit_oid: c2_oid.clone(),
+            }),
+        )
+        .await
+        .expect_err("cross-subject bot.mind_rollback must be physically rejected");
+    assert_eq!(remote_rb_err.code, 403, "{remote_rb_err:?}");
+
+    // Non-owner local control plane attempting to mutate a remote-hosted bot also gets 403.
+    let replicated_bot_on_b = call(
+        &mut ws_b,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-hosted-on-a",
+            "name": "Hosted on A",
+            "host_node_id": server_a.node,
+            "visible_nodes": [server_a.node],
+            "default_profile": "prof-v1"
+        }),
+    )
+    .await;
+    assert!(replicated_bot_on_b.get("result").is_some());
+    let non_owner_put = call(
+        &mut ws_b,
+        "bot.mind_put",
+        json!({ "bot_id": "bot-hosted-on-a", "soul_md": "# illegal" }),
+    )
+    .await;
+    assert_eq!(non_owner_put["error"]["code"], 403, "{non_owner_put}");
+    let non_owner_rb = call(
+        &mut ws_b,
+        "bot.mind_rollback",
+        json!({ "bot_id": "bot-hosted-on-a", "commit_oid": c1_oid }),
+    )
+    .await;
+    assert_eq!(non_owner_rb["error"]["code"], 403, "{non_owner_rb}");
+
+    // Confirm host A disk & history were untouched by rejected cross-subject attempts.
+    let hist_untouched: BotMindHistoryResult = serde_json::from_value(
+        call(
+            &mut ws_a,
+            "bot.mind_history",
+            json!({ "bot_id": "bot-real-mind", "limit": 10 }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(hist_untouched.commits.len(), 3);
+    assert_eq!(
+        call(&mut ws_a, "bot.mind_get", json!({ "bot_id": "bot-real-mind" })).await["result"]
+            ["soul_md"],
+        "# Soul v1\nSteady."
+    );
+
+    // 6) Session close via `bot.sleep` releases frozen snapshot -> session_frozen becomes false.
+    let slept = call(&mut ws_a, "bot.sleep", json!({ "bot_id": "bot-real-mind" })).await;
+    assert_eq!(slept["result"]["sleep_status"], "sleeping");
+    let hist_after_sleep: BotMindHistoryResult = serde_json::from_value(
+        call(
+            &mut ws_a,
+            "bot.mind_history",
+            json!({ "bot_id": "bot-real-mind", "limit": 10 }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert!(!hist_after_sleep.session_frozen);
+
+    // New session after sleep loads the rolled-back v1 snapshot and freezes it.
+    let entered2 = spawner_a.prompt_entered.notified();
+    let p2 = call(
+        &mut ws_a,
+        "thread.prompt",
+        json!({ "thread_id": home_thread_id, "text": "hello again" }),
+    )
+    .await;
+    assert!(p2.get("result").is_some(), "{p2}");
+    timeout(Duration::from_secs(3), entered2).await.unwrap();
+    let frozen_after_reopen = server_a
+        .state
+        .bots()
+        .get_or_freeze_mind_session(&bot_id, &home_thread_id.0, &expected_binding_key)
+        .unwrap();
+    assert_eq!(frozen_after_reopen.soul_md, "# Soul v1\nSteady.");
+    assert!(server_a.state.bots().has_frozen_session(&bot_id));
+
+    // 7) Rebinding bot profile via `bot.upsert` invalidates frozen mind sessions.
+    let rebound = call(
+        &mut ws_a,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-real-mind",
+            "name": "Real Mind Bot",
+            "host_node_id": server_a.node,
+            "visible_nodes": [server_a.node],
+            "default_profile": "prof-v2",
+            "home_thread_id": home_thread_id
+        }),
+    )
+    .await;
+    assert!(rebound.get("result").is_some(), "{rebound}");
+    assert!(
+        !server_a.state.bots().has_frozen_session(&bot_id),
+        "rebinding bot profile must invalidate frozen mind sessions"
+    );
+}

@@ -261,6 +261,24 @@ impl GatewayState {
             | RpcCall::MountLeaseRelease(_) => {
                 self.dispatch_mount_lease(call, Some(&route)).await
             }
+            // External / cross-subject requests may inspect mind documents & Git history,
+            // but are physically restricted to `BotMindAccessMode::ReadOnly` for any mutation.
+            RpcCall::BotMindGet(p) => {
+                encode(self.bots.get_mind(&p.bot_id).map_err(super::lody::lody_bot_error)?)
+            }
+            RpcCall::BotMindHistory(p) => encode(self.lody_bot_mind_history(p).await?),
+            RpcCall::BotMindPut(p) => {
+                encode(
+                    self.lody_bot_mind_put_with_access(p, BotMindAccessMode::ReadOnly)
+                        .await?,
+                )
+            }
+            RpcCall::BotMindRollback(p) => {
+                encode(
+                    self.lody_bot_mind_rollback_with_access(p, BotMindAccessMode::ReadOnly)
+                        .await?,
+                )
+            }
             _ => self.dispatch(call).await,
         }
     }

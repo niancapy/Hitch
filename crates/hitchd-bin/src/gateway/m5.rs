@@ -21,8 +21,8 @@ use hitchd_mesh::{
 use hitchd_orchestrator::{
     OrchestratorError,
     board::{BoardEngine, BoardSteerSink, BoardVerifyExecutor},
-    bot_host::{BotHostManager, BotMindProvider, BotRuntimeLifecycle, assert_node_visible},
-    bot_mind::BotMindStore,
+    bot_host::{BotHostManager, BotRuntimeLifecycle, assert_node_visible},
+    bot_mind::{BotMindError, BotMindStore},
     takeover::ProjectTakeoverManager,
 };
 use hitchd_protocol::*;
@@ -43,48 +43,8 @@ pub const DEFAULT_BOT_TOKEN_TTL_MS: i64 = 5 * 60 * 1000;
 const REMOTE_VERIFY_TIMEOUT: Duration = Duration::from_secs(330);
 const REMOTE_BOT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Adapts the hardened `BotMindStore` (`~/.hitch/mind/bots/<id>/`) to `BotHostManager`.
-pub struct StoreBotMindProvider {
-    store: BotMindStore,
-}
-
-impl StoreBotMindProvider {
-    pub fn new(store: BotMindStore) -> Self {
-        Self { store }
-    }
-}
-
-impl BotMindProvider for StoreBotMindProvider {
-    fn read_mind(&self, bot_id: &BotId) -> hitchd_orchestrator::Result<BotMindDocuments> {
-        let snap = self.store.read_mind(bot_id)?;
-        Ok(BotMindDocuments {
-            bot_id: snap.bot_id,
-            soul_md: snap.soul_md,
-            memory_md: snap.memory_md,
-            soul_sha256: snap.soul_sha256,
-            memory_sha256: snap.memory_sha256,
-        })
-    }
-
-    fn write_mind(
-        &self,
-        bot_id: &BotId,
-        soul_md: Option<&str>,
-        memory_md: Option<&str>,
-    ) -> hitchd_orchestrator::Result<BotMindDocuments> {
-        let snap = self.store.write_mind(bot_id, soul_md, memory_md)?;
-        Ok(BotMindDocuments {
-            bot_id: snap.bot_id,
-            soul_md: snap.soul_md,
-            memory_md: snap.memory_md,
-            soul_sha256: snap.soul_sha256,
-            memory_sha256: snap.memory_sha256,
-        })
-    }
-}
-
 /// Tracks resident bot wake injection decisions and sleep transitions in the gateway,
-/// releasing idle ACP endpoints for sleeping bots' `home_thread_id`.
+/// releasing idle ACP endpoints and frozen mind snapshots for sleeping bots.
 #[derive(Default)]
 pub struct GatewayBotLifecycle {
     state: OnceLock<Weak<GatewayState>>,
@@ -117,11 +77,13 @@ impl BotRuntimeLifecycle for GatewayBotLifecycle {
             let mut counts = self.sleep_counts.lock().unwrap();
             *counts.entry(bot_id.clone()).or_insert(0) += 1;
         }
-        if let Some(state) = self.state.get().and_then(Weak::upgrade)
-            && let Ok(Some(bot)) = state.hub.storage.get_bot(bot_id)
-            && let Some(home_thread_id) = bot.home_thread_id
-        {
-            let _ = state.release_idle_endpoint(&home_thread_id);
+        if let Some(state) = self.state.get().and_then(Weak::upgrade) {
+            state.bots.invalidate_mind_sessions(bot_id);
+            if let Ok(Some(bot)) = state.hub.storage.get_bot(bot_id)
+                && let Some(home_thread_id) = bot.home_thread_id
+            {
+                let _ = state.release_idle_endpoint(&home_thread_id);
+            }
         }
     }
 
@@ -246,6 +208,13 @@ fn workspace_lease_error(err: WorkspaceError) -> JsonRpcError {
 
 fn board_error(err: OrchestratorError) -> JsonRpcError {
     match err {
+        OrchestratorError::BotMind(BotMindError::ReadOnlyAccessDenied) => {
+            error(403, "Read-only access denied for bot mind mutation")
+        }
+        OrchestratorError::BotMind(BotMindError::CommitNotFound(oid)) => {
+            error(404, &format!("Unknown bot mind commit: {oid}"))
+        }
+        OrchestratorError::BotMind(BotMindError::Invalid(msg)) => error(-32602, msg),
         OrchestratorError::Invalid(msg) if msg.contains("not found") || msg.contains("unknown") => {
             error(404, msg)
         }
@@ -266,13 +235,9 @@ impl GatewayState {
         let takeovers = ProjectTakeoverManager::new(storage.clone()).with_deferred_broadcast();
         let lifecycle = Arc::new(GatewayBotLifecycle::default());
         let mind_store = BotMindStore::new(home.mind_dir(), redactor);
-        let bots = BotHostManager::new(
-            storage,
-            Arc::new(StoreBotMindProvider::new(mind_store)),
-            lifecycle.clone(),
-        )
-        .with_takeover_updates(takeovers.update_sender())
-        .with_deferred_broadcast();
+        let bots = BotHostManager::new(storage, Arc::new(mind_store), lifecycle.clone())
+            .with_takeover_updates(takeovers.update_sender())
+            .with_deferred_broadcast();
         (bots, takeovers, lifecycle)
     }
 
@@ -1096,7 +1061,16 @@ impl GatewayState {
                     .ok_or_else(|| error(404, "Unknown bot"))?,
             ),
             RpcCall::BotUpsert(p) => {
+                let prev = self.hub.storage.get_bot(&p.bot_id).map_err(internal)?;
                 let bot = self.bots.upsert_bot(p, now_ms()).map_err(board_error)?;
+                if let Some(prev) = prev
+                    && (prev.default_profile != bot.default_profile
+                        || prev.host_node_id != bot.host_node_id
+                        || prev.home_thread_id != bot.home_thread_id
+                        || prev.visible_nodes != bot.visible_nodes)
+                {
+                    self.bots.invalidate_mind_sessions(&bot.bot_id);
+                }
                 self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
                 let saved = self
                     .hub
@@ -1147,17 +1121,8 @@ impl GatewayState {
             }
             RpcCall::BotMindGet(p) => encode(self.bots.get_mind(&p.bot_id).map_err(board_error)?),
             RpcCall::BotMindPut(p) => {
-                let bot_id = p.bot_id.clone();
-                let docs = self.bots.put_mind(p, now_ms()).map_err(board_error)?;
-                if let Some(bot) = self.hub.storage.get_bot(&bot_id).map_err(internal)?
-                    && bot.sleep_status == BotSleepStatus::Awake
-                {
-                    self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
-                    if let Some(saved) = self.hub.storage.get_bot(&bot_id).map_err(internal)? {
-                        self.bots.publish_update(saved);
-                    }
-                }
-                encode(docs)
+                let access_mode = self.bot_mind_access_mode_for_local(&p.bot_id)?;
+                encode(self.lody_bot_mind_put_with_access(p, access_mode).await?)
             }
             RpcCall::BotWake(p) => {
                 let outcome = self.bots.wake_bot(&p.bot_id, now_ms()).map_err(board_error)?;
@@ -1201,6 +1166,7 @@ impl GatewayState {
                         .get_project_takeover(&tid)
                         .map_err(internal)?
                     {
+                        self.bots.invalidate_mind_sessions(&updated.bot_id);
                         self.takeovers.publish_update(updated);
                     }
                 }
@@ -1231,6 +1197,7 @@ impl GatewayState {
                         .get_project_takeover(&tid)
                         .map_err(internal)?
                     {
+                        self.bots.invalidate_mind_sessions(&updated.bot_id);
                         self.takeovers.publish_update(updated);
                     }
                 }
@@ -1246,6 +1213,7 @@ impl GatewayState {
             .bind_with_deactivated(p, now_ms())
             .map_err(board_error)?;
         for old in deactivated {
+            self.bots.invalidate_mind_sessions(&old.bot_id);
             self.record_and_broadcast_op("takeover", &old.takeover_id.0, "delete", json!({}))?;
             if let Some(updated) = self
                 .hub
@@ -1256,6 +1224,7 @@ impl GatewayState {
                 self.takeovers.publish_update(updated);
             }
         }
+        self.bots.invalidate_mind_sessions(&takeover.bot_id);
         self.record_and_broadcast_op(
             "takeover",
             &takeover.takeover_id.0,

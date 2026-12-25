@@ -48,8 +48,7 @@ mod workspace;
 
 pub use events::ThreadEventHub;
 pub use lody::{
-    BotMindHistoryAdapter, CONTINUATION_RECOVERY_WINDOW_MS, CapabilityProbeProvider,
-    DefaultCapabilityProbeProvider, LocalGitBotMindHistoryAdapter,
+    CONTINUATION_RECOVERY_WINDOW_MS, CapabilityProbeProvider, DefaultCapabilityProbeProvider,
 };
 pub use pty::{PtyAttachSession, PtyGatewayService};
 pub use rpc::RpcResult;
@@ -139,7 +138,7 @@ impl GatewayState {
         let (bots, takeovers, bot_lifecycle) =
             Self::build_bots_and_takeovers(&home, hub.storage.clone(), redactor.clone());
         let upgrade = Arc::new(tokio::sync::Mutex::new(m6::UpgradeController::new(&home)));
-        let lody = lody::LodyRuntime::new(&home, redactor.clone());
+        let lody = lody::LodyRuntime::new();
         let state = Self {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,

@@ -103,10 +103,6 @@ impl Session {
             .try_lock_owned()
             .map_err(|_| error(409, "Thread busy"))
     }
-
-    pub(super) fn has_active_turn(&self) -> bool {
-        self.active.lock().unwrap().is_some()
-    }
 }
 
 pub(super) fn disabled(_: impl std::fmt::Debug) -> JsonRpcError {
@@ -485,6 +481,7 @@ impl GatewayState {
             )
             .await?
         };
+        self.freeze_bot_mind_for_thread(&thread, &adapter, model.as_deref(), effort.as_deref());
         let hub = self.hub.clone();
         let (mut endpoint, workspace, id, text) = tokio::task::spawn_blocking(move || {
             let text = prompt.prepare(&hub.storage, &thread, &id)?;
@@ -613,6 +610,7 @@ impl GatewayState {
             {
                 *endpoint = None;
                 *session.spawned.lock().unwrap() = None;
+                state.release_bot_mind_for_thread(&thread_id);
             }
             let (kind, status, payload) = terminal(result);
             if hub.append(&thread_id, &turn, kind, &payload).is_err() {
@@ -687,6 +685,7 @@ impl GatewayState {
             spawned.model = Some(params.model.clone());
             spawned.effort = params.effort.clone();
         }
+        self.release_bot_mind_for_thread(&thread.thread_id);
         self.hub
             .append(
                 &thread.thread_id,
@@ -732,6 +731,7 @@ impl GatewayState {
     pub(super) fn release_idle_endpoint(&self, thread_id: &ThreadId) -> bool {
         let session = self.sessions.lock().unwrap().get(thread_id).cloned();
         let Some(session) = session else {
+            self.release_bot_mind_for_thread(thread_id);
             return false;
         };
         if session.active.lock().unwrap().is_some() {
@@ -744,6 +744,7 @@ impl GatewayState {
         if released {
             *session.spawned.lock().unwrap() = None;
         }
+        self.release_bot_mind_for_thread(thread_id);
         released
     }
 
@@ -769,6 +770,7 @@ impl GatewayState {
         let _endpoint = tokio::time::timeout(Duration::from_secs(5), session.endpoint.lock())
             .await
             .map_err(|_| error(409, "Source thread busy"))?;
+        self.release_bot_mind_for_thread(&source.thread_id);
         Ok(())
     }
 }

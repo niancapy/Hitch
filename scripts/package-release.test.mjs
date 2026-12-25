@@ -717,7 +717,7 @@ describe("GitHub Actions workflow quoting and shell regression guards (P1-2)", (
     assert.match(step, /^\s+shell:\s*bash\s*$/m, "clippy step with -- must declare shell: bash");
   });
 
-  it("consolidates macOS hitchd targets onto a single macos-15 runner and keeps fail-fast: false on both matrices", () => {
+  it("consolidates macOS hitchd and desktop targets onto single macos-15 runners and keeps fail-fast: false on both matrices", () => {
     const releaseYaml = fs.readFileSync(
       path.join(DEFAULT_ROOT, ".github/workflows/release.yml"),
       "utf8"
@@ -737,27 +737,67 @@ describe("GitHub Actions workflow quoting and shell regression guards (P1-2)", (
     assert.match(buildDesktopBlock, /^\s+fail-fast:\s*false\s*$/m);
 
     // build-hitchd should only request a single macos-15 runner while installing & uploading both macOS arches.
-    const macosRunnerMatches = buildHitchdBlock.match(/^\s+-\s+os:\s*macos-15\s*$/gm) ?? [];
+    const hitchdMacosRunners = buildHitchdBlock.match(/^\s+-\s+os:\s*macos-15\s*$/gm) ?? [];
     assert.equal(
-      macosRunnerMatches.length,
+      hitchdMacosRunners.length,
       1,
-      `expected 1 macos-15 matrix entry in build-hitchd, got ${macosRunnerMatches.length}`
+      `expected 1 macos-15 matrix entry in build-hitchd, got ${hitchdMacosRunners.length}`
     );
     assert.ok(
       buildHitchdBlock.includes("rust_targets: aarch64-apple-darwin,x86_64-apple-darwin"),
-      "consolidated macOS job must install both aarch64-apple-darwin and x86_64-apple-darwin targets"
+      "consolidated macOS hitchd job must install both aarch64-apple-darwin and x86_64-apple-darwin targets"
     );
     assert.ok(
       buildHitchdBlock.includes("name: hitchd-macos-arm64"),
-      "consolidated macOS job must upload hitchd-macos-arm64 artifact"
+      "consolidated macOS hitchd job must upload hitchd-macos-arm64 artifact"
     );
     assert.ok(
       buildHitchdBlock.includes("name: hitchd-macos-x64"),
-      "consolidated macOS job must upload hitchd-macos-x64 artifact"
+      "consolidated macOS hitchd job must upload hitchd-macos-x64 artifact"
+    );
+
+    // build-desktop must also request only 1 macos-15 runner while sequentially packaging & uploading both macOS arches.
+    const desktopMacosRunners = buildDesktopBlock.match(/^\s+-\s+os:\s*macos-15\s*$/gm) ?? [];
+    assert.equal(
+      desktopMacosRunners.length,
+      1,
+      `expected 1 macos-15 matrix entry in build-desktop, got ${desktopMacosRunners.length}`
+    );
+    assert.ok(
+      buildDesktopBlock.includes("rust_targets: aarch64-apple-darwin,x86_64-apple-darwin"),
+      "consolidated macOS desktop job must install both aarch64-apple-darwin and x86_64-apple-darwin targets"
     );
     assert.ok(
       buildDesktopBlock.includes("name: hitchd-${{ matrix.platform }}-${{ matrix.arch }}"),
-      "build-desktop must remain 100% compatible with hitchd-{platform}-{arch} artifact downloads"
+      "build-desktop must remain compatible with hitchd-{platform}-{arch} artifact downloads for non-macOS"
+    );
+    assert.ok(
+      buildDesktopBlock.includes("name: hitchd-macos-arm64") &&
+        buildDesktopBlock.includes("name: hitchd-macos-x64"),
+      "consolidated macOS desktop job must download both hitchd-macos-arm64 and hitchd-macos-x64 sidecars"
+    );
+    assert.ok(
+      buildDesktopBlock.includes("name: desktop-macos-arm64") &&
+        buildDesktopBlock.includes("name: desktop-macos-x64"),
+      "consolidated macOS desktop job must upload both desktop-macos-arm64 and desktop-macos-x64 artifacts"
+    );
+    const macDesktopStep = extractWorkflowStep(
+      buildDesktopBlock,
+      "Build and collect Tauri v2 desktop installers (macOS arm64 + x64)"
+    );
+    assert.ok(macDesktopStep, "expected consolidated macOS desktop build step in release.yml");
+    assert.match(macDesktopStep, /^\s+shell:\s*bash\s*$/m, "macOS desktop step must declare shell: bash");
+    assert.ok(
+      macDesktopStep.includes('--target "$target"'),
+      'macOS desktop step must quote "$target"'
+    );
+    assert.ok(
+      macDesktopStep.includes('--bundles "${{ matrix.bundles }}"'),
+      'macOS desktop step must quote "${{ matrix.bundles }}"'
+    );
+    assert.ok(
+      macDesktopStep.includes('--config "${{ runner.temp }}/tauri-release-overlay.json"'),
+      'macOS desktop step must quote "${{ runner.temp }}/tauri-release-overlay.json"'
     );
   });
 });
