@@ -1438,3 +1438,187 @@ it("handles project/mount CRUD and live bot/takeover/permission inbox_item pushe
   expect(screen.getAllByText("Live-Bot").length).toBeGreaterThanOrEqual(2);
   expect(screen.getByText("autonomous")).toBeTruthy();
 });
+
+it("preserves in-flight delete tombstones when stale reconnect snapshots resolve later", async () => {
+  const proj = {
+    project_id: "p1", name: "Hitch v2", conventions_path: null,
+    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 2, last_hlc_key: "1",
+  };
+  const issueA = {
+    issue_id: "i-a", project_id: "p1", parent_issue_id: null, title: "Issue A",
+    description_md: "", column_state: "todo", target_mount_id: null,
+    blocked_by: [], assigned_profile: null, auto_retry_count: 0, verify_receipt: null, last_hlc_key: "1", deleted: false,
+  };
+  const issueB = { ...issueA, issue_id: "i-b", title: "Issue B" };
+  const botA = {
+    bot_id: "b-a", name: "Bot A", host_node_id: "local", visible_nodes: ["local"],
+    default_profile: "review", soul_sha256: null, memory_sha256: null,
+    home_thread_id: null, sleep_status: "sleeping", last_active_at_ms: 1, last_hlc_key: "1", deleted: false,
+  };
+  const botB = { ...botA, bot_id: "b-b", name: "Bot B" };
+
+  const { replies, push, socket } = await mount(false, undefined, [], {
+    "project.list": [proj],
+    "board.issue_list": [issueA, issueB],
+    "bot.list": [botA, botB],
+    "bot.mind_get": { bot_id: "b-b", soul_md: "", memory_md: "", soul_sha256: "", memory_sha256: "" },
+  });
+
+  let resolveIssues!: (value: unknown) => void;
+  let resolveBots!: (value: unknown) => void;
+  replies["board.issue_list"] = () => new Promise(resolve => { resolveIssues = resolve; });
+  replies["bot.list"] = () => new Promise(resolve => { resolveBots = resolve; });
+
+  vi.useFakeTimers();
+  try {
+    act(() => socket.onclose!());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  } finally { vi.useRealTimers(); }
+
+  // Live delete events arrive while reconnect snapshots are still in flight
+  push("event.board_updated", {
+    project_id: "p1",
+    issue: { ...issueA, deleted: true, last_hlc_key: "2" },
+    latest_comment: null,
+  });
+  push("event.bot_updated", { ...botA, deleted: true, last_hlc_key: "2" });
+
+  // Stale snapshots containing the deleted items resolve afterwards
+  await act(async () => {
+    resolveIssues([issueA, issueB]);
+    resolveBots([botA, botB]);
+  });
+
+  await click("看板");
+  expect(screen.queryByText("Issue A")).toBeNull();
+  expect(screen.getByText("Issue B")).toBeTruthy();
+
+  await click("Bots");
+  expect(screen.queryByText("Bot A")).toBeNull();
+  expect(screen.getAllByText("Bot B").length).toBeGreaterThanOrEqual(1);
+});
+
+it("drops offline-deleted items while keeping unrelated in-flight live updates on reconnect", async () => {
+  const proj = {
+    project_id: "p1", name: "Hitch v2", conventions_path: null,
+    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 2, last_hlc_key: "1",
+  };
+  const issueA = {
+    issue_id: "i-a", project_id: "p1", parent_issue_id: null, title: "Zombie Issue A",
+    description_md: "", column_state: "todo", target_mount_id: null,
+    blocked_by: [], assigned_profile: null, auto_retry_count: 0, verify_receipt: null, last_hlc_key: "1", deleted: false,
+  };
+  const issueB = { ...issueA, issue_id: "i-b", title: "Issue B Old" };
+  const botA = {
+    bot_id: "b-a", name: "Zombie Bot A", host_node_id: "local", visible_nodes: ["local"],
+    default_profile: "review", soul_sha256: null, memory_sha256: null,
+    home_thread_id: null, sleep_status: "sleeping", last_active_at_ms: 1, last_hlc_key: "1", deleted: false,
+  };
+  const botB = { ...botA, bot_id: "b-b", name: "Bot B Old" };
+
+  const { replies, push, socket } = await mount(false, undefined, [], {
+    "project.list": [proj],
+    "board.issue_list": [issueA, issueB],
+    "bot.list": [botA, botB],
+    "bot.mind_get": { bot_id: "b-b", soul_md: "", memory_md: "", soul_sha256: "", memory_sha256: "" },
+  });
+
+  let resolveIssues!: (value: unknown) => void;
+  let resolveBots!: (value: unknown) => void;
+  replies["board.issue_list"] = () => new Promise(resolve => { resolveIssues = resolve; });
+  replies["bot.list"] = () => new Promise(resolve => { resolveBots = resolve; });
+
+  vi.useFakeTimers();
+  try {
+    act(() => socket.onclose!());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  } finally { vi.useRealTimers(); }
+
+  // Unrelated item B receives a live update while snapshot (where A was deleted offline) is in flight
+  push("event.board_updated", {
+    project_id: "p1",
+    issue: { ...issueB, title: "Issue B Live", last_hlc_key: "3" },
+    latest_comment: null,
+  });
+  push("event.bot_updated", { ...botB, name: "Bot B Live", last_hlc_key: "3" });
+
+  // Authoritative snapshot returns without A and with older B
+  await act(async () => {
+    resolveIssues([issueB]);
+    resolveBots([botB]);
+  });
+
+  await click("看板");
+  expect(screen.queryByText("Zombie Issue A")).toBeNull();
+  expect(screen.getByText("Issue B Live")).toBeTruthy();
+  expect(screen.queryByText("Issue B Old")).toBeNull();
+
+  await click("Bots");
+  expect(screen.queryByText("Zombie Bot A")).toBeNull();
+  expect(screen.getAllByText("Bot B Live").length).toBeGreaterThanOrEqual(1);
+  expect(screen.queryByText("Bot B Old")).toBeNull();
+});
+
+it("reconciles stale review_ready and loop_halted inbox alerts against authoritative reconnect issue snapshot", async () => {
+  const proj = {
+    project_id: "p1", name: "Hitch v2", conventions_path: null,
+    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 3, last_hlc_key: "1",
+  };
+  const receipt = {
+    mount_id: "m1", executed_on_node: "local", git_tree_oid: "9988776655443322",
+    commands_run: ["pnpm verify"], exit_code: 0, duration_ms: 100, stderr_tail: null,
+  };
+  const issueDoneOffline = {
+    issue_id: "i-rev", project_id: "p1", parent_issue_id: null, title: "Completed Offline",
+    description_md: "", column_state: "in_review", target_mount_id: null,
+    blocked_by: [], assigned_profile: null, auto_retry_count: 0, verify_receipt: receipt, last_hlc_key: "1", deleted: false,
+  };
+  const issueDeletedOffline = {
+    issue_id: "i-del", project_id: "p1", parent_issue_id: null, title: "Deleted Offline",
+    description_md: "", column_state: "blocked", target_mount_id: null,
+    blocked_by: [], assigned_profile: null, auto_retry_count: 3, verify_receipt: null, last_hlc_key: "1", deleted: false,
+  };
+  const issueStillHalted = {
+    issue_id: "i-keep", project_id: "p1", parent_issue_id: null, title: "Still Halted",
+    description_md: "", column_state: "blocked", target_mount_id: null,
+    blocked_by: [], assigned_profile: null, auto_retry_count: 3, verify_receipt: null, last_hlc_key: "1", deleted: false,
+  };
+
+  const { replies, push, socket } = await mount(false, undefined, [], {
+    "project.list": [proj],
+    "board.issue_list": [issueDoneOffline, issueDeletedOffline, issueStillHalted],
+  });
+
+  push("event.inbox_item", {
+    kind: "review_ready", issue_id: "i-rev", project_id: "p1",
+    title: "Completed Offline", verify_receipt: receipt, created_at_ms: 10,
+  });
+  push("event.inbox_item", {
+    kind: "loop_halted", issue_id: "i-del", project_id: "p1",
+    title: "Deleted Offline", auto_retry_count: 3, reason: "stale halt", created_at_ms: 20,
+  });
+  push("event.inbox_item", {
+    kind: "loop_halted", issue_id: "i-keep", project_id: "p1",
+    title: "Still Halted", auto_retry_count: 3, reason: "still blocked", created_at_ms: 30,
+  });
+  // 1 pending permission + 3 board alerts = 4
+  expect(screen.getByRole("button", { name: "审批" }).textContent).toBe("4");
+
+  // On reconnect: i-rev is done, i-del is deleted, i-keep remains blocked
+  replies["board.issue_list"] = [
+    { ...issueDoneOffline, column_state: "done", last_hlc_key: "2" },
+    issueStillHalted,
+  ];
+  vi.useFakeTimers();
+  try {
+    act(() => socket.onclose!());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  } finally { vi.useRealTimers(); }
+
+  // Only 1 permission + 1 still-blocked alert remain
+  expect(screen.getByRole("button", { name: "审批" }).textContent).toBe("2");
+  await click("审批");
+  expect(screen.queryByText("Completed Offline")).toBeNull();
+  expect(screen.queryByText("Deleted Offline")).toBeNull();
+  expect(screen.getByText("Still Halted")).toBeTruthy();
+});
