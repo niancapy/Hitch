@@ -12,3 +12,5 @@ export * from "./components/WorkerProfilesPanel";
 export * from "./components/QuotaPanel";
 export * from "./components/HandoffDialog";
 export * from "./components/ArenaPanel";
+export * from "./components/BoardWorkbench";
+export * from "./components/BotStudioPanel";
