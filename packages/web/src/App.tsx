@@ -1,13 +1,13 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
-  ArrowRightLeft, Columns2, FileDiff, Inbox as InboxIcon, MessageSquare, MessagesSquare, Moon, Plus, Server, Settings2, Sun, X,
+  ArrowRightLeft, Bot, Columns2, FileDiff, Inbox as InboxIcon, KanbanSquare, MessageSquare, MessagesSquare, Moon, Plus, Server, Settings2, Sun, X,
 } from "lucide-react";
 import type {
   ClientOptions, DiffFile, HitchRpcClient, PermissionRequest, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
-  adapterKey, AnnotateDiffView, Badge, Button, Composer, eventText, Inbox, type Message, type ReviewDraft,
+  adapterKey, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, Composer, eventText, Inbox, type Message, type ReviewDraft,
   ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
@@ -44,8 +44,9 @@ function BackgroundChat({ client, id, events, onError, onSelect }: {
 }
 
 const navigation = [
-  ["studio", "对话", MessagesSquare], ["inbox", "审批", InboxIcon],
-  ["diff", "变更", FileDiff], ["arena", "竞技场", Columns2], ["hosts", "网格主机", Server], ["settings", "设备设置", Settings2],
+  ["studio", "对话", MessagesSquare], ["board", "看板", KanbanSquare], ["bots", "Bots", Bot],
+  ["inbox", "审批", InboxIcon], ["diff", "变更", FileDiff], ["arena", "竞技场", Columns2],
+  ["hosts", "网格主机", Server], ["settings", "设备设置", Settings2],
 ] as const;
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
 
@@ -101,6 +102,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     nodes, online, local, hosts, prefs, terminals, setError } = gateway;
   const { dark, toggleTheme } = useTheme();
   const [page, setPage] = useState("studio");
+  const [boardProjectId, setBoardProjectId] = useState("");
+  const [boardIssueId, setBoardIssueId] = useState("");
   const [inspector, setInspector] = useState(() => !window.matchMedia("(max-width: 1000px)").matches);
   const [tab, setTab] = useState("thread");
   const [id, setId] = useState("");
@@ -453,6 +456,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
     void gateway.selectSettings(id);
   }
 
+  const inboxUnreadCount = requests.length + gateway.inboxAlerts.length;
+
+  function jumpToIssue(projectId: string, issueId: string) {
+    setBoardProjectId(projectId);
+    setBoardIssueId(issueId);
+    setPage("board");
+    setTab("thread");
+  }
+
   const rail = <>
     <img src={"/icons/icon-" + (dark ? "dark" : "light") + "-64x64.png"} width="30" height="30" alt="Hitch" />
     {navigation.map(([key, label, Icon]) => <Button key={key} aria-label={label} title={label}
@@ -469,7 +481,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         }
       }}>
       <Icon />
-      {key === "inbox" && requests.length > 0 && <span className="count">{requests.length}</span>}
+      {key === "inbox" && inboxUnreadCount > 0 && <span className="count">{inboxUnreadCount}</span>}
     </Button>)}
     <Button aria-label={dark ? "切换浅色" : "切换深色"} onClick={toggleTheme}>{dark ? <Sun /> : <Moon />}</Button>
   </>;
@@ -622,6 +634,30 @@ export function App({ socketFactory, onBackgroundPermission }: {
       {launcher && error}
     </Dialog>
     {!launcher && !shellMenu && !handoffOpen && !reviewingInInspector && error}
+    {page === "board" && <BoardWorkbench
+      projects={gateway.projects} mounts={gateway.mounts} issues={gateway.issues}
+      nodes={nodes} profiles={gateway.profiles}
+      commentsByIssue={gateway.commentsByIssue} artifactsByIssue={gateway.artifactsByIssue}
+      selectedProjectId={boardProjectId} selectedIssueId={boardIssueId}
+      onSelectProject={setBoardProjectId} onSelectIssue={setBoardIssueId}
+      busy={busy}
+      onProjectUpsert={gateway.upsertProject} onProjectDelete={gateway.deleteProject}
+      onMountUpsert={gateway.upsertMount} onMountDelete={gateway.deleteMount}
+      onIssueCreate={gateway.createIssue} onIssueUpdate={gateway.updateIssue}
+      onIssueMove={gateway.moveIssue} onIssueDelete={gateway.deleteIssue}
+      onLoadComments={gateway.loadIssueComments} onCommentAdd={gateway.addIssueComment}
+      onVerifyRun={gateway.runIssueVerify} onLoadArtifacts={gateway.loadIssueArtifacts}
+      authorId={local?.display_name ?? "human"}
+    />}
+    {page === "bots" && <BotStudioPanel
+      bots={gateway.bots} nodes={nodes} profiles={gateway.profiles}
+      projects={gateway.projects} takeovers={gateway.takeovers}
+      busy={busy}
+      onBotUpsert={gateway.upsertBot} onBotDelete={gateway.deleteBot}
+      onBotWake={gateway.wakeBot} onBotSleep={gateway.sleepBot}
+      onMindGet={gateway.getBotMind} onMindPut={gateway.putBotMind}
+      onTakeoverBind={gateway.bindTakeover} onTakeoverUnbind={gateway.unbindTakeover}
+    />}
     {page === "arena" && <ArenaPanel nodes={online} profiles={gateway.profiles} arenas={gateway.arenas} busy={busy}
       onCreate={gateway.createArena} onAdopt={gateway.adopt} onDiscard={gateway.discard} results={gateway.arenaResults}
       renderDiff={candidate =>
@@ -630,6 +666,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           target_node_id={candidate.node_id} live={candidate.status === "running"} />} />}
     {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
+      alerts={gateway.inboxAlerts} projects={gateway.projects} nodes={nodes} onJumpToIssue={jumpToIssue}
       drafts={drafts} onDraft={(key, value) => setDrafts({ ...drafts, [key]: value })}
       onCancel={cancel} onResolve={params => run(async () => {
         await client.inboxResolvePermission(params);
