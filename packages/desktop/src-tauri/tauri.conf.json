@@ -1,5 +1,6 @@
 {
   "productName": "Hitch",
+  "version": "2.0.0-alpha.1",
   "identifier": "com.hitch.desktop",
   "app": {
     "withGlobalTauri": true,
@@ -17,6 +18,13 @@
     ]
   },
   "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi", "dmg", "appimage", "deb"],
+    "license": "LicenseRef-MITNC-1.1",
+    "licenseFile": "../../../LICENSE",
+    "copyright": "Copyright (c) 2026 Nian",
+    "category": "DeveloperTool",
+    "shortDescription": "Hitch cross-device Agent workbench",
     "icon": ["../icons/Hitch.ico", "icons/icon.png", "icons/32x32.png"]
   }
 }

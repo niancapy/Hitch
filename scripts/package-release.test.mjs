@@ -1,0 +1,371 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import {
+  checkVersions,
+  collectDesktopBundles,
+  formatArtifactName,
+  normalizeArch,
+  normalizePlatform,
+  packageHitchd,
+  parseArtifactName,
+  sha256File,
+  validateArtifactName,
+  verifyChecksums,
+  writeChecksums,
+} from "./package-release.mjs";
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hitch-pkg-test-"));
+  try {
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function writeFixtureRepo(root, versions = {}) {
+  const v = {
+    cargo: "2.0.0-alpha.1",
+    rootPkg: "2.0.0-alpha.1",
+    desktopPkg: "2.0.0-alpha.1",
+    tauriCargo: "2.0.0-alpha.1",
+    tauriConf: "2.0.0-alpha.1",
+    webPkg: "2.0.0-alpha.1",
+    ...versions,
+  };
+
+  fs.mkdirSync(path.join(root, "packages/desktop/src-tauri"), { recursive: true });
+  fs.mkdirSync(path.join(root, "packages/web"), { recursive: true });
+  fs.mkdirSync(path.join(root, "runtime-assets/pi-extensions"), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(root, "Cargo.toml"),
+    `[workspace]\nmembers = []\n\n[workspace.package]\nversion = "${v.cargo}"\nedition = "2024"\n`,
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, "package.json"),
+    JSON.stringify({ name: "hitch", version: v.rootPkg }, null, 2),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, "packages/desktop/package.json"),
+    JSON.stringify({ name: "@hitch/desktop", version: v.desktopPkg }, null, 2),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, "packages/web/package.json"),
+    JSON.stringify({ name: "@hitch/web", version: v.webPkg }, null, 2),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, "packages/desktop/src-tauri/Cargo.toml"),
+    `[workspace]\n\n[package]\nname = "hitch-desktop"\nversion = "${v.tauriCargo}"\n`,
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, "packages/desktop/src-tauri/tauri.conf.json"),
+    JSON.stringify({ productName: "Hitch", version: v.tauriConf, identifier: "com.hitch.desktop" }, null, 2),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, "LICENSE"),
+    "MIT + No Capture License (MITNC-1.1)\nSPDX-License-Identifier: LicenseRef-MITNC-1.1\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, "runtime-assets/pi-extensions/hitchd-guard.ts"),
+    "export const guard = true;\n",
+    "utf8"
+  );
+}
+
+describe("platform and architecture normalization", () => {
+  it("maps Node and Rust target identifiers to canonical platform and arch names", () => {
+    assert.equal(normalizePlatform("win32"), "windows");
+    assert.equal(normalizePlatform("Windows"), "windows");
+    assert.equal(normalizePlatform("darwin"), "macos");
+    assert.equal(normalizePlatform("macOS"), "macos");
+    assert.equal(normalizePlatform("linux"), "linux");
+
+    assert.equal(normalizeArch("x86_64"), "x64");
+    assert.equal(normalizeArch("amd64"), "x64");
+    assert.equal(normalizeArch("x64"), "x64");
+    assert.equal(normalizeArch("aarch64"), "arm64");
+    assert.equal(normalizeArch("arm64"), "arm64");
+  });
+
+  it("rejects unknown platforms and architectures", () => {
+    assert.throws(() => normalizePlatform("freebsd"), /Unsupported platform/);
+    assert.throws(() => normalizeArch("ia32"), /Unsupported architecture/);
+  });
+});
+
+describe("artifact naming formatter and validator", () => {
+  it("formats all canonical Hitch desktop and hitchd daemon artifact names", () => {
+    assert.equal(
+      formatArtifactName({ name: "hitch", version: "2.0.0-alpha.1", platform: "win32", arch: "x86_64", ext: ".exe" }),
+      "hitch-2.0.0-alpha.1-windows-x64.exe"
+    );
+    assert.equal(
+      formatArtifactName({ name: "hitch", version: "2.0.0", platform: "windows", arch: "aarch64", ext: "msi" }),
+      "hitch-2.0.0-windows-arm64.msi"
+    );
+    assert.equal(
+      formatArtifactName({ name: "hitch", version: "2.0.0", platform: "darwin", arch: "arm64", ext: "dmg" }),
+      "hitch-2.0.0-macos-arm64.dmg"
+    );
+    assert.equal(
+      formatArtifactName({ name: "hitch", version: "2.0.0", platform: "linux", arch: "x64", ext: "appimage" }),
+      "hitch-2.0.0-linux-x64.AppImage"
+    );
+    assert.equal(
+      formatArtifactName({ name: "hitch", version: "2.0.0", platform: "linux", arch: "aarch64", ext: "deb" }),
+      "hitch-2.0.0-linux-arm64.deb"
+    );
+    assert.equal(
+      formatArtifactName({ name: "hitchd", version: "2.0.0-rc.1", platform: "win32", arch: "x64", ext: "zip" }),
+      "hitchd-2.0.0-rc.1-windows-x64.zip"
+    );
+    assert.equal(
+      formatArtifactName({ name: "hitchd", version: "2.0.0", platform: "darwin", arch: "aarch64", ext: "tar.gz" }),
+      "hitchd-2.0.0-macos-arm64.tar.gz"
+    );
+    assert.equal(
+      formatArtifactName({ name: "hitchd", version: "2.0.0", platform: "linux", arch: "x86_64", ext: "tar.gz" }),
+      "hitchd-2.0.0-linux-x64.tar.gz"
+    );
+  });
+
+  it("accepts valid names and rejects wrong order, wrong platform/arch labels, or mismatched extensions", () => {
+    const valid = [
+      "hitch-2.0.0-alpha.1-windows-x64.exe",
+      "hitch-2.0.0-alpha.1-windows-x64.msi",
+      "hitch-2.0.0-windows-arm64.exe",
+      "hitch-2.0.0-macos-arm64.dmg",
+      "hitch-2.0.0-macos-x64.dmg",
+      "hitch-2.0.0-linux-x64.AppImage",
+      "hitch-2.0.0-linux-x64.deb",
+      "hitch-2.0.0-linux-arm64.AppImage",
+      "hitch-2.0.0-linux-arm64.deb",
+      "hitchd-2.0.0-alpha.1-windows-x64.zip",
+      "hitchd-2.0.0-windows-arm64.zip",
+      "hitchd-2.0.0-macos-arm64.tar.gz",
+      "hitchd-2.0.0-macos-x64.tar.gz",
+      "hitchd-2.0.0-linux-x64.tar.gz",
+      "hitchd-2.0.0-linux-arm64.tar.gz",
+    ];
+    for (const name of valid) {
+      assert.equal(validateArtifactName(name), true, `expected valid: ${name}`);
+      assert.ok(parseArtifactName(name), `expected parseable: ${name}`);
+    }
+
+    const invalid = [
+      "Hitch_2.0.0_x64-setup.exe",
+      "hitch-windows-x64-2.0.0.exe",
+      "hitch-2.0.0-win32-x64.exe",
+      "hitch-2.0.0-darwin-arm64.dmg",
+      "hitch-2.0.0-linux-x86_64.AppImage",
+      "hitch-2.0.0-linux-x64.appimage",
+      "hitch-2.0.0-windows-x64.dmg",
+      "hitchd-2.0.0-windows-x64.tar.gz",
+      "hitchd-2.0.0-linux-x64.zip",
+      "hitch-v2.0.0-windows-x64.exe",
+      "other-2.0.0-linux-x64.tar.gz",
+      "sub/hitch-2.0.0-linux-x64.deb",
+    ];
+    for (const name of invalid) {
+      assert.equal(validateArtifactName(name), false, `expected invalid: ${name}`);
+    }
+  });
+});
+
+describe("version consistency check", () => {
+  it("succeeds when all manifests and optional tag match", () => {
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      const res = checkVersions({ rootDir: root, tag: "v2.0.0-alpha.1" });
+      assert.equal(res.version, "2.0.0-alpha.1");
+      assert.equal(res.tag, "v2.0.0-alpha.1");
+      assert.equal(res.files.length, 6);
+    });
+  });
+
+  it("detects version drift in any manifest or tag mismatch", () => {
+    withTempDir((root) => {
+      writeFixtureRepo(root, { tauriConf: "2.0.0-alpha.2" });
+      assert.throws(() => checkVersions({ rootDir: root }), /Version drift detected/);
+    });
+
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      assert.throws(() => checkVersions({ rootDir: root, tag: "v2.0.0" }), /Tag mismatch/);
+      assert.throws(() => checkVersions({ rootDir: root, tag: "2.0.0-alpha.1" }), /Tag mismatch/);
+    });
+  });
+});
+
+describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () => {
+  it("packages hitchd for windows (.zip) and linux (.tar.gz) with exact SHA-256", () => {
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      const binDir = path.join(root, "bin");
+      const outDir = path.join(root, "out");
+      fs.mkdirSync(binDir, { recursive: true });
+      const winBin = path.join(binDir, "hitchd.exe");
+      const linuxBin = path.join(binDir, "hitchd");
+      fs.writeFileSync(winBin, "fake-windows-binary", "utf8");
+      fs.writeFileSync(linuxBin, "fake-linux-binary", "utf8");
+
+      const winPkg = packageHitchd({
+        rootDir: root,
+        binaryPath: winBin,
+        platform: "win32",
+        arch: "x86_64",
+        outDir,
+      });
+      assert.equal(winPkg.fileName, "hitchd-2.0.0-alpha.1-windows-x64.zip");
+      assert.ok(fs.existsSync(winPkg.archivePath));
+
+      const linuxPkg = packageHitchd({
+        rootDir: root,
+        binaryPath: linuxBin,
+        platform: "linux",
+        arch: "aarch64",
+        outDir,
+      });
+      assert.equal(linuxPkg.fileName, "hitchd-2.0.0-alpha.1-linux-arm64.tar.gz");
+      assert.ok(fs.existsSync(linuxPkg.archivePath));
+
+      const expectedWinHash = createHash("sha256").update(fs.readFileSync(winPkg.archivePath)).digest("hex");
+      const expectedLinuxHash = createHash("sha256").update(fs.readFileSync(linuxPkg.archivePath)).digest("hex");
+      assert.equal(winPkg.sha256, expectedWinHash);
+      assert.equal(linuxPkg.sha256, expectedLinuxHash);
+
+      const verified = verifyChecksums(path.join(outDir, "SHA256SUMS.txt"));
+      assert.equal(verified.ok, true);
+      assert.equal(verified.verified.length, 2);
+
+      // Verify archive contents for tar.gz via tar -tzf
+      const tarList = execFileSync("tar", ["-tzf", linuxPkg.archivePath], { encoding: "utf8" })
+        .trim()
+        .split(/\r?\n/)
+        .map((s) => s.replace(/^\.\//, ""))
+        .sort();
+      assert.deepEqual(tarList, ["LICENSE", "hitchd", "hitchd-guard.ts"]);
+    });
+  });
+
+  it("collects and renames Tauri desktop bundles and rejects stray files in checksums mode", () => {
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      const bundleDir = path.join(root, "bundle");
+      const outDir = path.join(root, "release");
+      fs.mkdirSync(path.join(bundleDir, "nsis"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "msi"), { recursive: true });
+
+      fs.writeFileSync(path.join(bundleDir, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe"), "nsis-bytes", "utf8");
+      fs.writeFileSync(path.join(bundleDir, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe.sig"), "ignored-sig", "utf8");
+      fs.writeFileSync(path.join(bundleDir, "msi", "Hitch_2.0.0-alpha.1_x64_en-US.msi"), "msi-bytes", "utf8");
+
+      const collected = collectDesktopBundles({
+        rootDir: root,
+        bundleDir,
+        platform: "windows",
+        arch: "x64",
+        outDir,
+      });
+      assert.deepEqual(
+        collected.artifacts.map((a) => a.fileName),
+        [
+          "hitch-2.0.0-alpha.1-windows-x64.exe",
+          "hitch-2.0.0-alpha.1-windows-x64.msi",
+        ]
+      );
+
+      // Recompute checksums cleanly
+      const agg = writeChecksums({ dir: outDir, expectedVersion: "2.0.0-alpha.1" });
+      assert.equal(agg.entries.length, 2);
+      const manifestText = fs.readFileSync(agg.manifestPath, "utf8");
+      assert.equal(
+        manifestText,
+        `${sha256File(path.join(outDir, "hitch-2.0.0-alpha.1-windows-x64.exe"))}  hitch-2.0.0-alpha.1-windows-x64.exe\n` +
+          `${sha256File(path.join(outDir, "hitch-2.0.0-alpha.1-windows-x64.msi"))}  hitch-2.0.0-alpha.1-windows-x64.msi\n`
+      );
+      assert.equal(verifyChecksums(agg.manifestPath).ok, true);
+
+      // Stray non-compliant file must be rejected by --kind checksums
+      fs.writeFileSync(path.join(outDir, "Hitch_2.0.0-alpha.1_x64-setup.exe"), "stray", "utf8");
+      assert.throws(
+        () => writeChecksums({ dir: outDir, expectedVersion: "2.0.0-alpha.1" }),
+        /Rejected non-compliant release artifact/
+      );
+    });
+  });
+
+  it("collects macOS .dmg (ignoring .app and rw.* temp images) and Linux .AppImage/.deb, rejecting duplicates", () => {
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      const macBundle = path.join(root, "mac-bundle");
+      const macOut = path.join(root, "mac-out");
+      fs.mkdirSync(path.join(macBundle, "dmg"), { recursive: true });
+      fs.mkdirSync(path.join(macBundle, "macos", "Hitch.app", "Contents"), { recursive: true });
+      fs.writeFileSync(path.join(macBundle, "dmg", "Hitch_2.0.0-alpha.1_aarch64.dmg"), "dmg-bytes", "utf8");
+      fs.writeFileSync(path.join(macBundle, "dmg", "rw.1234.Hitch.dmg"), "temp-dmg", "utf8");
+      fs.writeFileSync(path.join(macBundle, "macos", "Hitch.app", "Contents", "fake.dmg"), "nested", "utf8");
+
+      const macCollected = collectDesktopBundles({
+        rootDir: root,
+        bundleDir: macBundle,
+        platform: "darwin",
+        arch: "aarch64",
+        outDir: macOut,
+      });
+      assert.deepEqual(
+        macCollected.artifacts.map((a) => a.fileName),
+        ["hitch-2.0.0-alpha.1-macos-arm64.dmg"]
+      );
+
+      const linuxBundle = path.join(root, "linux-bundle");
+      const linuxOut = path.join(root, "linux-out");
+      fs.mkdirSync(path.join(linuxBundle, "appimage"), { recursive: true });
+      fs.mkdirSync(path.join(linuxBundle, "deb"), { recursive: true });
+      fs.writeFileSync(path.join(linuxBundle, "appimage", "Hitch_2.0.0-alpha.1_amd64.AppImage"), "ai", "utf8");
+      fs.writeFileSync(path.join(linuxBundle, "deb", "Hitch_2.0.0-alpha.1_amd64.deb"), "deb", "utf8");
+
+      const linuxCollected = collectDesktopBundles({
+        rootDir: root,
+        bundleDir: linuxBundle,
+        platform: "linux",
+        arch: "x86_64",
+        outDir: linuxOut,
+      });
+      assert.deepEqual(
+        linuxCollected.artifacts.map((a) => a.fileName),
+        [
+          "hitch-2.0.0-alpha.1-linux-x64.AppImage",
+          "hitch-2.0.0-alpha.1-linux-x64.deb",
+        ]
+      );
+
+      // Duplicate installer of the same extension must fail loudly
+      fs.writeFileSync(path.join(linuxBundle, "deb", "Hitch_old_amd64.deb"), "old-deb", "utf8");
+      assert.throws(
+        () =>
+          collectDesktopBundles({
+            rootDir: root,
+            bundleDir: linuxBundle,
+            platform: "linux",
+            arch: "x64",
+            outDir: linuxOut,
+          }),
+        /Ambiguous desktop installers/
+      );
+    });
+  });
+});

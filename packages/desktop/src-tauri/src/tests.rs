@@ -7,6 +7,12 @@ fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
     let config = context.config();
     assert_eq!(config.identifier, "com.hitch.desktop");
     assert_eq!(config.product_name.as_deref(), Some("Hitch"));
+    assert_eq!(config.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert!(config.bundle.active);
+    assert_eq!(
+        config.bundle.license_file.as_deref(),
+        Some(std::path::Path::new("../../../LICENSE"))
+    );
     assert!(context.default_window_icon().is_some());
     let window = &config.app.windows[0];
     assert_eq!(window.label, "main");

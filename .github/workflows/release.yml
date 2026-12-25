@@ -1,0 +1,315 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, package, and validate checksums without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Preflight & Version Check
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Validate repository versions and release tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            node scripts/package-release.mjs --check-version --tag "${{ github.ref_name }}"
+          else
+            node scripts/package-release.mjs --check-version
+          fi
+          VERSION="$(node -e "import('./scripts/package-release.mjs').then(m => console.log(m.checkVersions().version))")"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "dry_run=${{ inputs.dry_run }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "dry_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run release packaging unit tests
+        run: node --test scripts/package-release.test.mjs
+
+      - name: Check rule index
+        run: node scripts/rule-index.mjs check
+
+  build-hitchd:
+    name: Build hitchd (${{ matrix.platform }}-${{ matrix.arch }})
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+            bin_ext: ""
+            cross: false
+          - os: ubuntu-latest
+            platform: linux
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+            bin_ext: ""
+            cross: true
+          - os: macos-14
+            platform: macos
+            arch: arm64
+            target: aarch64-apple-darwin
+            bin_ext: ""
+            cross: false
+          - os: macos-14
+            platform: macos
+            arch: x64
+            target: x86_64-apple-darwin
+            bin_ext: ""
+            cross: false
+          - os: windows-latest
+            platform: windows
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            bin_ext: ".exe"
+            cross: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux ARM64 cross-compilation toolchain
+        if: matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: hitchd-${{ matrix.platform }}-${{ matrix.arch }}
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @hitch/web for rust-embed
+        run: pnpm --filter @hitch/web build
+
+      - name: Build hitchd release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build -p hitchd-bin --release --locked --target ${{ matrix.target }}
+
+      - name: Package hitchd archive
+        run: >-
+          node scripts/package-release.mjs
+          --kind hitchd
+          --binary "target/${{ matrix.target }}/release/hitchd${{ matrix.bin_ext }}"
+          --platform "${{ matrix.platform }}"
+          --arch "${{ matrix.arch }}"
+          --version "${{ needs.preflight.outputs.version }}"
+          --out-dir dist-hitchd
+
+      - name: Upload hitchd artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hitchd-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            dist-hitchd/*
+            !dist-hitchd/SHA256SUMS.txt
+          if-no-files-found: error
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.platform }}-${{ matrix.arch }})
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - os: macos-14
+            platform: macos
+            arch: arm64
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - os: macos-14
+            platform: macos
+            arch: x64
+            target: x86_64-apple-darwin
+            bundles: dmg
+          - os: ubuntu-22.04
+            platform: linux
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libssl-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Desktop Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/desktop/src-tauri
+          key: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Tauri v2 desktop installers
+        working-directory: packages/desktop
+        run: pnpm dlx @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
+
+      - name: Collect and canonically rename desktop installers
+        run: >-
+          node scripts/package-release.mjs
+          --kind desktop
+          --bundle-dir "packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          --platform "${{ matrix.platform }}"
+          --arch "${{ matrix.arch }}"
+          --version "${{ needs.preflight.outputs.version }}"
+          --out-dir dist-desktop
+
+      - name: Upload desktop installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            dist-desktop/*
+            !dist-desktop/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    name: Aggregate Checksums & Publish Release
+    needs:
+      - preflight
+      - build-hitchd
+      - build-desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Download all built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Validate artifact names and generate unified SHA256SUMS.txt
+        run: >-
+          node scripts/package-release.mjs
+          --kind checksums
+          --dir dist-release
+          --version "${{ needs.preflight.outputs.version }}"
+
+      - name: Verify SHA256SUMS.txt with sha256sum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-release
+          sha256sum -c SHA256SUMS.txt
+          echo "### Hitch v${{ needs.preflight.outputs.version }} Release Checksums" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ needs.preflight.outputs.version }}
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' && needs.preflight.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.preflight.outputs.version }}"
+          EXTRA_FLAGS=()
+          if [[ "$VERSION" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          gh release create "${{ github.ref_name }}" dist-release/* \
+            --verify-tag \
+            --title "Hitch ${{ github.ref_name }}" \
+            --generate-notes \
+            "${EXTRA_FLAGS[@]}"

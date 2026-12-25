@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-kernel-and-web:
+    name: Linux Kernel & Web
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust workspace build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @hitch/web bundle
+        run: pnpm --filter @hitch/web build
+
+      - name: Cargo check workspace tests
+        run: cargo check --workspace --tests --locked
+
+      - name: Cargo test workspace
+        run: cargo test --workspace --locked
+
+      - name: Cargo clippy workspace
+        run: cargo clippy --workspace --locked -- -D warnings
+
+      - name: TypeScript typecheck
+        run: pnpm -r typecheck
+
+      - name: TypeScript tests
+        run: pnpm -r test
+
+      - name: Check rule index
+        run: node scripts/rule-index.mjs check
+
+      - name: Verify cross-manifest version consistency
+        run: node scripts/package-release.mjs --check-version
+
+      - name: Run release packaging unit tests
+        run: node --test scripts/package-release.test.mjs
+
+  windows-desktop-and-packaging:
+    name: Windows Desktop & Packaging
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust workspace and desktop builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            packages/desktop/src-tauri
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @hitch/web bundle
+        run: pnpm --filter @hitch/web build
+
+      - name: Cargo test workspace
+        env:
+          RUST_TEST_THREADS: "2"
+        run: cargo test --workspace --locked
+
+      - name: Cargo check desktop Tauri host
+        run: cargo check --manifest-path packages/desktop/src-tauri/Cargo.toml --tests --locked
+
+      - name: Cargo test desktop Tauri host
+        run: cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml --locked
+
+      - name: Cargo clippy desktop Tauri host
+        run: cargo clippy --manifest-path packages/desktop/src-tauri/Cargo.toml --locked -- -D warnings
+
+      - name: Build hitchd daemon binary
+        run: cargo build -p hitchd-bin --locked
+
+      - name: Smoke test Windows hitchd archive packaging
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'hitch-ci-smoke'
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          node scripts/package-release.mjs --kind hitchd --binary target/debug/hitchd.exe --platform windows --arch x64 --out-dir $smokeDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $zip = Get-ChildItem -Path $smokeDir -Filter 'hitchd-*-windows-x64.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'Expected hitchd-*-windows-x64.zip archive was not produced' }
+
+          $sums = Join-Path $smokeDir 'SHA256SUMS.txt'
+          if (-not (Test-Path $sums)) { throw 'Expected SHA256SUMS.txt was not produced' }
+
+          $actualHash = (Get-FileHash -Algorithm SHA256 -Path $zip.FullName).Hash.ToLowerInvariant()
+          $expectedLine = "$actualHash  $($zip.Name)"
+          $manifestText = (Get-Content -Raw -Path $sums).Trim()
+          if ($manifestText -ne $expectedLine) {
+            throw "SHA256SUMS mismatch: got '$manifestText', expected '$expectedLine'"
+          }
+
+          $extractDir = Join-Path $smokeDir 'extracted'
+          Expand-Archive -Path $zip.FullName -DestinationPath $extractDir -Force
+          foreach ($required in @('hitchd.exe', 'LICENSE', 'hitchd-guard.ts')) {
+            if (-not (Test-Path (Join-Path $extractDir $required))) {
+              throw "Missing required file in hitchd archive: $required"
+            }
+          }
+          & (Join-Path $extractDir 'hitchd.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $extractDir 'hitchd.exe') self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $smokeDir
