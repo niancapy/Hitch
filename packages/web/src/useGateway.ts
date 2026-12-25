@@ -46,6 +46,18 @@ function mergeComments(existing: BoardComment[], incoming: BoardComment[]) {
   return Array.from(byId.values()).sort((a, b) => a.created_at_ms - b.created_at_ms);
 }
 
+type IssueOverlay =
+  | { deleted: true }
+  | { deleted: false; issue: BoardIssue };
+
+type BotOverlay =
+  | { deleted: true }
+  | { deleted: false; bot: BotRecord };
+
+type TakeoverOverlay =
+  | { kind: "upsert"; takeover: ProjectTakeover }
+  | { kind: "unbound" };
+
 export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBackgroundPermission = notifyDesktop) {
   const [state, setState] = useState<ConnectionState>("disconnected");
   const [error, setError] = useState("");
@@ -94,9 +106,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   useEffect(() => { notify.current = onBackgroundPermission; }, [onBackgroundPermission]);
   const target = useRef("");
   const hostVersion = useRef(0);
-  const boardVersion = useRef(0);
-  const botVersion = useRef(0);
-  const takeoverVersion = useRef(0);
+  const inFlightIssueOverlay = useRef<Map<string, IssueOverlay> | null>(null);
+  const inFlightIssueReceipts = useRef<Map<string, VerifyGateReceipt> | null>(null);
+  const inFlightBotOverlay = useRef<Map<string, BotOverlay> | null>(null);
+  const inFlightBotMind = useRef<Map<string, { soul_sha256: string; memory_sha256: string }> | null>(null);
+  const inFlightTakeoverOverlay = useRef<Map<string, TakeoverOverlay> | null>(null);
+  const inFlightDeletedProjects = useRef<Set<string> | null>(null);
+  const inFlightDeletedBots = useRef<Set<string> | null>(null);
 
   function notifyNew(request: PermissionRequest) {
     if (pendingIds.current.has(request.request_id)) return;
@@ -136,8 +152,30 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     }));
   }
 
+  function reconcileAlertsWithIssues(activeIssues: BoardIssue[]) {
+    const byId = new Map(activeIssues.map(i => [i.issue_id, i]));
+    setInboxAlerts(current => current.filter(item => {
+      const issue = byId.get(item.issue_id);
+      if (!issue || issue.deleted) return false;
+      if (item.kind === "loop_halted" && issue.column_state !== "blocked") return false;
+      if (item.kind === "review_ready" && issue.column_state !== "in_review") return false;
+      return true;
+    }));
+  }
+
   function upsertIssueState(issue: BoardIssue) {
-    boardVersion.current++;
+    const overlay = inFlightIssueOverlay.current;
+    if (overlay) {
+      if (issue.deleted) {
+        overlay.set(issue.issue_id, { deleted: true });
+        inFlightIssueReceipts.current?.delete(issue.issue_id);
+      } else {
+        const prev = overlay.get(issue.issue_id);
+        if (!prev || (!prev.deleted && issue.last_hlc_key >= prev.issue.last_hlc_key)) {
+          overlay.set(issue.issue_id, { deleted: false, issue });
+        }
+      }
+    }
     setIssues(rows => {
       if (issue.deleted) return rows.filter(i => i.issue_id !== issue.issue_id);
       const exists = rows.some(i => i.issue_id === issue.issue_id);
@@ -158,7 +196,18 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }
 
   function upsertBotState(bot: BotRecord) {
-    botVersion.current++;
+    const overlay = inFlightBotOverlay.current;
+    if (overlay) {
+      if (bot.deleted) {
+        overlay.set(bot.bot_id, { deleted: true });
+        inFlightBotMind.current?.delete(bot.bot_id);
+      } else {
+        const prev = overlay.get(bot.bot_id);
+        if (!prev || (!prev.deleted && bot.last_hlc_key >= prev.bot.last_hlc_key)) {
+          overlay.set(bot.bot_id, { deleted: false, bot });
+        }
+      }
+    }
     setBots(rows => {
       if (bot.deleted) return rows.filter(b => b.bot_id !== bot.bot_id);
       const exists = rows.some(b => b.bot_id === bot.bot_id);
@@ -167,7 +216,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }
 
   function upsertTakeoverState(takeover: ProjectTakeover) {
-    takeoverVersion.current++;
+    const overlay = inFlightTakeoverOverlay.current;
+    if (overlay) {
+      const prev = overlay.get(takeover.takeover_id);
+      if (!prev || (prev.kind === "upsert" && takeover.last_hlc_key >= prev.takeover.last_hlc_key)) {
+        overlay.set(takeover.takeover_id, { kind: "upsert", takeover });
+      }
+    }
     setTakeovers(rows => {
       const exists = rows.some(t => t.takeover_id === takeover.takeover_id);
       return exists ? rows.map(t => t.takeover_id === takeover.takeover_id ? takeover : t) : [...rows, takeover];
@@ -386,6 +441,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.projectDelete({ project_id });
       if (!result.deleted) throw new Error("工程删除失败，请刷新后重试");
+      inFlightDeletedProjects.current?.add(project_id);
       setProjects(rows => rows.filter(p => p.project_id !== project_id));
       setMounts(rows => rows.filter(m => m.project_id !== project_id));
       setIssues(rows => rows.filter(i => i.project_id !== project_id));
@@ -454,7 +510,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.boardIssueDelete({ issue_id });
       if (!result.deleted) throw new Error("卡片删除失败，请刷新后重试");
-      boardVersion.current++;
+      inFlightIssueOverlay.current?.set(issue_id, { deleted: true });
+      inFlightIssueReceipts.current?.delete(issue_id);
       setIssues(rows => rows.filter(i => i.issue_id !== issue_id));
       setInboxAlerts(rows => rows.filter(a => a.issue_id !== issue_id));
     });
@@ -487,6 +544,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     let receipt: VerifyGateReceipt | undefined;
     await run(async () => {
       receipt = await client.boardVerifyRun({ issue_id });
+      const overlay = inFlightIssueOverlay.current;
+      const existing = overlay?.get(issue_id);
+      if (existing && !existing.deleted) {
+        overlay!.set(issue_id, { deleted: false, issue: { ...existing.issue, verify_receipt: receipt! } });
+      } else {
+        inFlightIssueReceipts.current?.set(issue_id, receipt!);
+      }
       setIssues(rows => rows.map(i => i.issue_id === issue_id ? { ...i, verify_receipt: receipt! } : i));
     });
     return receipt;
@@ -515,7 +579,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.botDelete({ bot_id });
       if (!result.deleted) throw new Error("Bot 删除失败，请刷新后重试");
-      botVersion.current++;
+      inFlightBotOverlay.current?.set(bot_id, { deleted: true });
+      inFlightBotMind.current?.delete(bot_id);
+      inFlightDeletedBots.current?.add(bot_id);
       setBots(rows => rows.filter(b => b.bot_id !== bot_id));
       setTakeovers(rows => rows.filter(t => t.bot_id !== bot_id));
     });
@@ -544,8 +610,16 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     let updated: BotMindDocuments | undefined;
     await run(async () => {
       updated = await client.botMindPut(params);
+      const hashes = { soul_sha256: updated!.soul_sha256, memory_sha256: updated!.memory_sha256 };
+      const overlay = inFlightBotOverlay.current;
+      const existing = overlay?.get(params.bot_id);
+      if (existing && !existing.deleted) {
+        overlay!.set(params.bot_id, { deleted: false, bot: { ...existing.bot, ...hashes } });
+      } else {
+        inFlightBotMind.current?.set(params.bot_id, hashes);
+      }
       setBots(rows => rows.map(b => b.bot_id === params.bot_id
-        ? { ...b, soul_sha256: updated!.soul_sha256, memory_sha256: updated!.memory_sha256 } : b));
+        ? { ...b, ...hashes } : b));
     });
     return updated;
   }
@@ -561,7 +635,15 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.takeoverUnbind({ takeover_id });
       if (!result.unbound) throw new Error("解除工程接管失败，请刷新后重试");
-      takeoverVersion.current++;
+      const overlay = inFlightTakeoverOverlay.current;
+      if (overlay) {
+        const prev = overlay.get(takeover_id);
+        if (prev?.kind === "upsert") {
+          overlay.set(takeover_id, { kind: "upsert", takeover: { ...prev.takeover, active: false } });
+        } else {
+          overlay.set(takeover_id, { kind: "unbound" });
+        }
+      }
       setTakeovers(rows => rows.map(t => t.takeover_id === takeover_id ? { ...t, active: false } : t));
     });
   }
@@ -647,9 +729,31 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     const controller = new AbortController();
     // Rebuild lists on reconnect without ever overwriting the live chat thread event ledger.
     const beforeArenas = new Set(arenas);
-    const boardSnapVersion = boardVersion.current;
-    const botSnapVersion = botVersion.current;
-    const takeoverSnapVersion = takeoverVersion.current;
+    const issueOverlay = new Map<string, IssueOverlay>();
+    const issueReceipts = new Map<string, VerifyGateReceipt>();
+    const botOverlay = new Map<string, BotOverlay>();
+    const botMind = new Map<string, { soul_sha256: string; memory_sha256: string }>();
+    const takeoverOverlay = new Map<string, TakeoverOverlay>();
+    const deletedProjects = new Set<string>();
+    const deletedBots = new Set<string>();
+    inFlightIssueOverlay.current = issueOverlay;
+    inFlightIssueReceipts.current = issueReceipts;
+    inFlightBotOverlay.current = botOverlay;
+    inFlightBotMind.current = botMind;
+    inFlightTakeoverOverlay.current = takeoverOverlay;
+    inFlightDeletedProjects.current = deletedProjects;
+    inFlightDeletedBots.current = deletedBots;
+
+    function releaseOverlays() {
+      if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
+      if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
+      if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
+      if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
+      if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
+      if (inFlightDeletedProjects.current === deletedProjects) inFlightDeletedProjects.current = null;
+      if (inFlightDeletedBots.current === deletedBots) inFlightDeletedBots.current = null;
+    }
+
     void client.arenaList().then(list => {
       if (controller.signal.aborted) return;
       setArenas(current => {
@@ -659,71 +763,97 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       });
     }, report);
     void run(async () => {
-      const response = await fetch("/health", { signal: controller.signal });
-      if (!response.ok) throw new Error("设备信息读取失败 · " + response.status);
-      const health = await response.json();
-      if (!health.node_id) throw new Error("设备缺少 node_id");
-      setLocal(health);
-      await Promise.all([
-        loadNode(target.current || health.node_id),
-        settingsId && settingsId !== target.current && selectSettings(settingsId),
-        refreshHosts(),
-        client.profileList().then(setProfiles),
-        client.threadList().then(setThreads),
-        client.prefsUiSurfaceGet().then(setPrefs),
-        refreshInbox(),
-        client.projectList().then(setProjects),
-        client.mountList().then(list => setMounts(list.filter(m => !m.deleted))),
-        client.boardIssueList().then(list => {
-          if (controller.signal.aborted) return;
-          const active = list.filter(i => !i.deleted);
-          if (boardVersion.current === boardSnapVersion) {
-            setIssues(active);
-          } else {
-            setIssues(current => {
-              const map = new Map(active.map(i => [i.issue_id, i]));
-              for (const live of current) {
-                const snap = map.get(live.issue_id);
-                if (!snap || live.last_hlc_key >= snap.last_hlc_key) map.set(live.issue_id, live);
+      try {
+        const response = await fetch("/health", { signal: controller.signal });
+        if (!response.ok) throw new Error("设备信息读取失败 · " + response.status);
+        const health = await response.json();
+        if (!health.node_id) throw new Error("设备缺少 node_id");
+        setLocal(health);
+        await Promise.all([
+          loadNode(target.current || health.node_id),
+          settingsId && settingsId !== target.current && selectSettings(settingsId),
+          refreshHosts(),
+          client.profileList().then(setProfiles),
+          client.threadList().then(setThreads),
+          client.prefsUiSurfaceGet().then(setPrefs),
+          refreshInbox(),
+          client.projectList().then(setProjects),
+          client.mountList().then(list => setMounts(list.filter(m => !m.deleted))),
+          client.boardIssueList().then(list => {
+            if (controller.signal.aborted) return;
+            const map = new Map(
+              list.filter(i => !i.deleted && !deletedProjects.has(i.project_id)).map(i => [i.issue_id, i]),
+            );
+            for (const [id, entry] of issueOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else if (!deletedProjects.has(entry.issue.project_id)) {
+                const snap = map.get(id);
+                if (!snap || entry.issue.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(id, entry.issue);
+                }
               }
-              return Array.from(map.values());
-            });
-          }
-        }),
-        client.botList().then(list => {
-          if (controller.signal.aborted) return;
-          const active = list.filter(b => !b.deleted);
-          if (botVersion.current === botSnapVersion) {
-            setBots(active);
-          } else {
-            setBots(current => {
-              const map = new Map(active.map(b => [b.bot_id, b]));
-              for (const live of current) {
-                const snap = map.get(live.bot_id);
-                if (!snap || live.last_hlc_key >= snap.last_hlc_key) map.set(live.bot_id, live);
+            }
+            for (const [id, receipt] of issueReceipts) {
+              const existing = map.get(id);
+              if (existing) map.set(id, { ...existing, verify_receipt: receipt });
+            }
+            if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
+            if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
+            const merged = Array.from(map.values());
+            setIssues(merged);
+            reconcileAlertsWithIssues(merged);
+          }),
+          client.botList().then(list => {
+            if (controller.signal.aborted) return;
+            const map = new Map(list.filter(b => !b.deleted).map(b => [b.bot_id, b]));
+            for (const [id, entry] of botOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else {
+                const snap = map.get(id);
+                if (!snap || entry.bot.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(id, entry.bot);
+                }
               }
-              return Array.from(map.values());
-            });
-          }
-        }),
-        client.takeoverList().then(list => {
-          if (controller.signal.aborted) return;
-          if (takeoverVersion.current === takeoverSnapVersion) {
-            setTakeovers(list);
-          } else {
-            setTakeovers(current => {
-              const map = new Map(list.map(t => [t.takeover_id, t]));
-              for (const live of current) {
-                const snap = map.get(live.takeover_id);
-                if (!snap || live.last_hlc_key >= snap.last_hlc_key) map.set(live.takeover_id, live);
+            }
+            for (const [id, hashes] of botMind) {
+              const existing = map.get(id);
+              if (existing) map.set(id, { ...existing, ...hashes });
+            }
+            if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
+            if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
+            setBots(Array.from(map.values()));
+          }),
+          client.takeoverList().then(list => {
+            if (controller.signal.aborted) return;
+            const map = new Map(
+              list.filter(t => !deletedProjects.has(t.project_id) && !deletedBots.has(t.bot_id))
+                .map(t => [t.takeover_id, t]),
+            );
+            for (const [id, entry] of takeoverOverlay) {
+              if (entry.kind === "unbound") {
+                const snap = map.get(id);
+                if (snap) map.set(id, { ...snap, active: false });
+              } else if (!deletedProjects.has(entry.takeover.project_id) && !deletedBots.has(entry.takeover.bot_id)) {
+                const snap = map.get(id);
+                if (!snap || entry.takeover.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(id, entry.takeover);
+                }
               }
-              return Array.from(map.values());
-            });
-          }
-        }),
-      ]);
+            }
+            if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
+            setTakeovers(Array.from(map.values()));
+          }),
+        ]);
+      } finally {
+        releaseOverlays();
+      }
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      releaseOverlays();
+    };
   }, [state, client]);
 
   const devices = useMemo(() => {

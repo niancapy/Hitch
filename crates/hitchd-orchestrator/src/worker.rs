@@ -14,6 +14,9 @@ pub struct CallerScope {
     pub depth: u8,
     pub parent_thread_id: Option<ThreadId>,
     pub visible_nodes: Option<Vec<NodeId>>,
+    pub bot_id: Option<BotId>,
+    pub project_id: Option<ProjectId>,
+    pub bot_capability_token: Option<BotCapabilityToken>,
 }
 
 impl CallerScope {
@@ -41,6 +44,10 @@ pub struct WorkerLaunchRequest {
     pub run_id: WorkerRunId,
     pub thread_id: ThreadId,
     pub parent_thread_id: Option<ThreadId>,
+    pub profile_id: Option<ProfileId>,
+    pub bot_id: Option<BotId>,
+    pub project_id: Option<ProjectId>,
+    pub bot_capability_token: Option<BotCapabilityToken>,
     pub node_id: NodeId,
     pub adapter: AdapterKind,
     pub model: Option<String>,
@@ -421,6 +428,10 @@ impl WorkerOrchestrator {
                 run_id: run.run_id.clone(),
                 thread_id: run.thread_id.clone(),
                 parent_thread_id: run.parent_thread_id.clone(),
+                profile_id: run.profile_id.clone(),
+                bot_id: scope.bot_id.clone(),
+                project_id: scope.project_id.clone(),
+                bot_capability_token: scope.bot_capability_token.clone(),
                 node_id: target.node_id,
                 adapter: target.adapter,
                 model: target.model,

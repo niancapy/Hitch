@@ -256,6 +256,11 @@ impl GatewayState {
                 // Single-hop anti-recursion guard: return only this node's local resource snapshot.
                 encode(self.mesh_dashboard(p, false).await?)
             }
+            RpcCall::MountLeaseAcquire(_)
+            | RpcCall::MountLeaseRenew(_)
+            | RpcCall::MountLeaseRelease(_) => {
+                self.dispatch_mount_lease(call, Some(&route)).await
+            }
             _ => self.dispatch(call).await,
         }
     }

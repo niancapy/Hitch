@@ -1,8 +1,8 @@
-use crate::{Result, Storage, threads::label};
+use crate::{Result, Storage, StorageError, threads::label};
 use hitchd_protocol::{
     BotId, BotRecord, NodeId, ProfileId, ProjectId, ProjectTakeover, TakeoverId, ThreadId,
 };
-use rusqlite::{Row, params};
+use rusqlite::{Row, TransactionBehavior, params};
 use serde_json::Value;
 
 const BOTS: &str = "SELECT bot_id, name, host_node_id, visible_nodes, default_profile,
@@ -100,6 +100,114 @@ impl Storage {
             "UPDATE bots SET deleted = 1 WHERE bot_id = ?1 AND deleted = 0",
             [&id.0],
         )? != 0)
+    }
+
+    /// Atomically soft-deletes `id` and deactivates all active project takeovers owned by that bot
+    /// inside a single `TransactionBehavior::Immediate` SQLite transaction.
+    pub fn delete_bot_and_deactivate_takeovers(
+        &self,
+        id: &BotId,
+        last_hlc_key: &str,
+    ) -> Result<(bool, Vec<ProjectTakeover>)> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "UPDATE bots SET deleted = 1, last_hlc_key = ?2 WHERE bot_id = ?1 AND deleted = 0",
+            params![id.0, last_hlc_key],
+        )? != 0;
+        let deactivated = if deleted {
+            let mut stmt = tx.prepare(
+                "UPDATE project_takeovers
+                 SET active = 0, last_hlc_key = ?2
+                 WHERE bot_id = ?1 AND active = 1
+                 RETURNING takeover_id, project_id, bot_id, role, autonomy_mode,
+                           allowed_profiles, active, last_hlc_key",
+            )?;
+            let rows: Result<Vec<ProjectTakeover>> = stmt
+                .query_and_then(params![id.0, last_hlc_key], takeover_row)?
+                .collect();
+            rows?
+        } else {
+            Vec::new()
+        };
+        tx.commit()?;
+        Ok((deleted, deactivated))
+    }
+
+    /// Atomically verifies both project and bot are active, deactivates any competing active
+    /// takeovers for the same `(project_id, role)`, and upserts `takeover` inside a single
+    /// `TransactionBehavior::Immediate` SQLite transaction.
+    pub fn bind_takeover_atomic(
+        &self,
+        takeover: &ProjectTakeover,
+    ) -> Result<Vec<ProjectTakeover>> {
+        let redacted_role = self.redactor.redact_str(&takeover.role);
+        let autonomy_label = label(takeover.autonomy_mode)?;
+        let allowed_profiles_json = serde_json::to_string(&takeover.allowed_profiles)?;
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let project_exists: bool = tx
+            .prepare_cached("SELECT 1 FROM projects WHERE project_id = ?1 AND deleted = 0")?
+            .exists([&takeover.project_id.0])?;
+        if !project_exists {
+            return Err(StorageError::ProjectNotFound);
+        }
+        let bot_exists: bool = tx
+            .prepare_cached("SELECT 1 FROM bots WHERE bot_id = ?1 AND deleted = 0")?
+            .exists([&takeover.bot_id.0])?;
+        if !bot_exists {
+            return Err(StorageError::BotNotFound);
+        }
+
+        let deactivated = {
+            let mut stmt = tx.prepare(
+                "UPDATE project_takeovers
+                 SET active = 0, last_hlc_key = ?4
+                 WHERE project_id = ?1 AND role = ?2 AND active = 1 AND takeover_id != ?3
+                 RETURNING takeover_id, project_id, bot_id, role, autonomy_mode,
+                           allowed_profiles, active, last_hlc_key",
+            )?;
+            let rows: Result<Vec<ProjectTakeover>> = stmt
+                .query_and_then(
+                    params![
+                        takeover.project_id.0,
+                        redacted_role,
+                        takeover.takeover_id.0,
+                        takeover.last_hlc_key,
+                    ],
+                    takeover_row,
+                )?
+                .collect();
+            rows?
+        };
+
+        tx.execute(
+            "INSERT INTO project_takeovers
+             (takeover_id, project_id, bot_id, role, autonomy_mode, allowed_profiles,
+              active, last_hlc_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (takeover_id) DO UPDATE SET
+                project_id = excluded.project_id,
+                bot_id = excluded.bot_id,
+                role = excluded.role,
+                autonomy_mode = excluded.autonomy_mode,
+                allowed_profiles = excluded.allowed_profiles,
+                active = excluded.active,
+                last_hlc_key = excluded.last_hlc_key",
+            params![
+                takeover.takeover_id.0,
+                takeover.project_id.0,
+                takeover.bot_id.0,
+                redacted_role,
+                autonomy_label,
+                allowed_profiles_json,
+                i64::from(takeover.active),
+                takeover.last_hlc_key,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(deactivated)
     }
 
     pub fn upsert_project_takeover(&self, takeover: &ProjectTakeover) -> Result<()> {

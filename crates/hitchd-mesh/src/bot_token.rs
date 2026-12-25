@@ -252,17 +252,26 @@ pub fn verify_bot_capability_token(
         });
     }
 
-    if let Some(profile) = requested_profile
-        && !token.allowed_profiles.is_empty()
-        && !token
-            .allowed_profiles
-            .iter()
-            .any(|allowed| allowed == profile)
-    {
-        return Err(BotTokenError::ProfileNotAllowed {
-            bot_id: token.bot_id.clone(),
-            requested_profile: profile.to_owned(),
-        });
+    if !token.allowed_profiles.is_empty() {
+        match requested_profile {
+            Some(profile)
+                if token
+                    .allowed_profiles
+                    .iter()
+                    .any(|allowed| allowed == profile) => {}
+            Some(profile) => {
+                return Err(BotTokenError::ProfileNotAllowed {
+                    bot_id: token.bot_id.clone(),
+                    requested_profile: profile.to_owned(),
+                });
+            }
+            None => {
+                return Err(BotTokenError::ProfileNotAllowed {
+                    bot_id: token.bot_id.clone(),
+                    requested_profile: "<unspecified>".to_owned(),
+                });
+            }
+        }
     }
 
     Ok(())

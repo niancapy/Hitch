@@ -57,12 +57,19 @@ async fn receive_tree(wire: &mut Transfer, root: &Path, base: &WorkspaceManifest
     Ok(())
 }
 
+pub(in crate::gateway) struct RemoteBotAuth {
+    pub bot_id: BotId,
+    pub bot_token: BotCapabilityToken,
+    pub requested_profile: Option<String>,
+}
+
 impl GatewayState {
     pub(in crate::gateway) async fn remote_turn(
         &self,
         peer: &NodeId,
         launch: Launch,
         arena: Option<&Path>,
+        bot_auth: Option<RemoteBotAuth>,
     ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
         let router = &self.mesh.router;
         let (_, mut link) = self.mesh.link(peer)?;
@@ -76,25 +83,47 @@ impl GatewayState {
             .transpose()?;
         let mut outgoing = Transfer::new(router, peer, &run.token);
         let mut incoming = Transfer::new(router, peer, &run.token);
-        router
-            .route_binary_stream(
-                peer,
-                MeshFrame::Event(
-                    json!({"transfer":run.token,"worker":launch,"arena":arena.is_some()}),
-                ),
-            )
-            .map_err(mesh_error)?;
-        tokio::select! {
-            _ = link.changed() => return Err(error(502,"Worker disconnected")),
-            ready = timeout(Duration::from_secs(30),incoming.next("ready")) => {ready.map_err(|_|error(408,"Peer did not accept worker"))??;}
+        let mut payload = json!({
+            "transfer": run.token,
+            "worker": launch,
+            "arena": arena.is_some(),
+        });
+        if let Some(auth) = bot_auth {
+            payload["bot_id"] = json!(auth.bot_id);
+            payload["bot_token"] = json!(auth.bot_token);
+            if let Some(profile) = auth.requested_profile {
+                payload["requested_profile"] = json!(profile);
+            }
         }
-        let response = tokio::select! {
+        router
+            .route_binary_stream(peer, MeshFrame::Event(payload))
+            .map_err(mesh_error)?;
+        let early_outcome = tokio::select! {
             _ = link.changed() => return Err(error(502,"Worker disconnected")),
-            Err(err) = outgoing.serve(source.as_ref(),Vec::new()), if source.is_some() => return Err(err),
-            response = timeout(Duration::from_secs(3600),incoming.next("outcome")) => response.map_err(|_|error(408,"Remote worker timeout"))??,
+            msg = timeout(Duration::from_secs(30), incoming.next_any(&["ready", "outcome"])) => {
+                let (field, val) = msg.map_err(|_|error(408,"Peer did not accept worker"))??;
+                if field == "outcome" {
+                    Some(val)
+                } else {
+                    None
+                }
+            }
+        };
+        let response = if let Some(val) = early_outcome {
+            val
+        } else {
+            tokio::select! {
+                _ = link.changed() => return Err(error(502,"Worker disconnected")),
+                Err(err) = outgoing.serve(source.as_ref(),Vec::new()), if source.is_some() => return Err(err),
+                response = timeout(Duration::from_secs(3600),incoming.next("outcome")) => response.map_err(|_|error(408,"Remote worker timeout"))??,
+            }
         };
         if response["failed"] == true {
-            return Err(error(502, "Remote worker exchange failed"));
+            let code = response["error_code"].as_i64().unwrap_or(502) as i32;
+            let msg = response["error"]
+                .as_str()
+                .unwrap_or("Remote worker exchange failed");
+            return Err(error(code, msg));
         }
         let quota: NodeQuotaSummary =
             serde_json::from_value(response["quota"].clone()).map_err(|_| invalid())?;
@@ -161,15 +190,29 @@ impl GatewayState {
         };
         let arena = value["arena"] == true;
         let bot_token = value.get("bot_token").filter(|v| !v.is_null()).cloned();
-        let has_bot_id = value.get("bot_id").is_some_and(|v| !v.is_null());
+        let raw_bot_id = value.get("bot_id").filter(|v| !v.is_null()).cloned();
         let requested_profile = value["requested_profile"].as_str().map(str::to_owned);
-        if has_bot_id || bot_token.is_some() {
-            let valid = bot_token
-                .and_then(|v| serde_json::from_value::<BotCapabilityToken>(v).ok())
-                .is_some_and(|tok| {
-                    self.verify_incoming_bot_token(&tok, requested_profile.as_deref())
-                        .is_ok()
-                });
+        if raw_bot_id.is_some() || bot_token.is_some() {
+            let expected_bot_id = match raw_bot_id {
+                Some(raw) => serde_json::from_value::<BotId>(raw).ok().map(Some),
+                None => Some(None),
+            };
+            let valid = match (expected_bot_id, bot_token) {
+                (Some(expected_bot), Some(raw_tok)) => {
+                    serde_json::from_value::<BotCapabilityToken>(raw_tok)
+                        .ok()
+                        .is_some_and(|tok| {
+                            self.verify_incoming_bot_token_from(
+                                &peer,
+                                expected_bot.as_ref(),
+                                &tok,
+                                requested_profile.as_deref(),
+                            )
+                            .is_ok()
+                        })
+                }
+                _ => false,
+            };
             if !valid {
                 let failure = MeshFrame::Event(json!({
                     "transfer": token,

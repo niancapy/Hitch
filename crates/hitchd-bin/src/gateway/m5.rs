@@ -33,7 +33,7 @@ use hitchd_workspace::{
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 use tokio::time::timeout;
@@ -83,14 +83,20 @@ impl BotMindProvider for StoreBotMindProvider {
     }
 }
 
-/// Tracks resident bot wake injection decisions and sleep transitions in the gateway.
+/// Tracks resident bot wake injection decisions and sleep transitions in the gateway,
+/// releasing idle ACP endpoints for sleeping bots' `home_thread_id`.
 #[derive(Default)]
 pub struct GatewayBotLifecycle {
+    state: OnceLock<Weak<GatewayState>>,
     last_wake: Mutex<HashMap<BotId, (bool, bool)>>,
     sleep_counts: Mutex<HashMap<BotId, u64>>,
 }
 
 impl GatewayBotLifecycle {
+    pub(super) fn bind(&self, state: &Arc<GatewayState>) {
+        let _ = self.state.set(Arc::downgrade(state));
+    }
+
     pub fn last_wake_injection(&self, bot_id: &BotId) -> Option<(bool, bool)> {
         self.last_wake.lock().unwrap().get(bot_id).copied()
     }
@@ -107,8 +113,16 @@ impl GatewayBotLifecycle {
 
 impl BotRuntimeLifecycle for GatewayBotLifecycle {
     fn on_sleep(&self, bot_id: &BotId) {
-        let mut counts = self.sleep_counts.lock().unwrap();
-        *counts.entry(bot_id.clone()).or_insert(0) += 1;
+        {
+            let mut counts = self.sleep_counts.lock().unwrap();
+            *counts.entry(bot_id.clone()).or_insert(0) += 1;
+        }
+        if let Some(state) = self.state.get().and_then(Weak::upgrade)
+            && let Ok(Some(bot)) = state.hub.storage.get_bot(bot_id)
+            && let Some(home_thread_id) = bot.home_thread_id
+        {
+            let _ = state.release_idle_endpoint(&home_thread_id);
+        }
     }
 
     fn on_wake(&self, bot_id: &BotId, inject_soul: bool, inject_memory: bool) {
@@ -296,8 +310,8 @@ impl GatewayState {
             .sweep_idle_bots_default(at_ms)
             .map_err(board_error)?;
         for bot_id in &slept {
-            if let Ok(Some(bot)) = self.hub.storage.get_bot(bot_id) {
-                let _ = self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot));
+            if let Some(bot) = self.hub.storage.get_bot(bot_id).map_err(internal)? {
+                self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
             }
         }
         Ok(slept)
@@ -407,6 +421,27 @@ impl GatewayState {
         .map_err(|err| error(403, &err.to_string()))
     }
 
+    pub fn verify_incoming_bot_token_from(
+        &self,
+        expected_issuer: &NodeId,
+        expected_bot_id: Option<&BotId>,
+        token: &BotCapabilityToken,
+        requested_profile: Option<&str>,
+    ) -> RpcResult<()> {
+        if token.issuer_node_id != *expected_issuer {
+            return Err(error(
+                403,
+                "Bot capability token issuer does not match route origin",
+            ));
+        }
+        if let Some(expected_bot) = expected_bot_id
+            && token.bot_id != *expected_bot
+        {
+            return Err(error(403, "Bot capability token bot_id mismatch"));
+        }
+        self.verify_incoming_bot_token(token, requested_profile)
+    }
+
     /// Host-side first fence + signed token issuance + target-side second fence dispatch.
     pub async fn dispatch_bot_remote_request(
         &self,
@@ -447,11 +482,31 @@ impl GatewayState {
         requested_profile: Option<&str>,
         call: RpcCall,
     ) -> RpcResult<Value> {
+        let bot_id = token.bot_id.clone();
+        self.dispatch_bot_remote_with_token_as(
+            target_node_id,
+            Some(&bot_id),
+            token,
+            requested_profile,
+            call,
+        )
+        .await
+    }
+
+    pub async fn dispatch_bot_remote_with_token_as(
+        &self,
+        target_node_id: &NodeId,
+        claimed_bot_id: Option<&BotId>,
+        token: BotCapabilityToken,
+        requested_profile: Option<&str>,
+        call: RpcCall,
+    ) -> RpcResult<Value> {
         let request_id = Uuid::new_v4().to_string();
         let mut frames = self.mesh.router.subscribe();
         let frame = MeshFrame::Event(json!({
             "bot_dispatch": {
                 "request_id": request_id,
+                "bot_id": claimed_bot_id,
                 "token": token,
                 "requested_profile": requested_profile,
                 "call": call,
@@ -510,8 +565,20 @@ impl GatewayState {
             let outcome: RpcResult<Value> = async {
                 let token: BotCapabilityToken =
                     serde_json::from_value(req["token"].clone()).map_err(|_| error(403, "Invalid bot capability token"))?;
+                let expected_bot_id = match req.get("bot_id") {
+                    None | Some(Value::Null) => None,
+                    Some(raw) => Some(
+                        serde_json::from_value::<BotId>(raw.clone())
+                            .map_err(|_| error(403, "Invalid bot_id in bot dispatch"))?,
+                    ),
+                };
                 let requested_profile = req["requested_profile"].as_str().map(str::to_owned);
-                state.verify_incoming_bot_token(&token, requested_profile.as_deref())?;
+                state.verify_incoming_bot_token_from(
+                    &route.origin_node_id,
+                    expected_bot_id.as_ref(),
+                    &token,
+                    requested_profile.as_deref(),
+                )?;
                 let call: RpcCall =
                     serde_json::from_value(req["call"].clone()).map_err(|_| invalid())?;
                 state
@@ -619,11 +686,27 @@ impl GatewayState {
         let req = req.clone();
         tokio::spawn(async move {
             let outcome: RpcResult<VerifyGateReceipt> = async {
-                if !req["bot_token"].is_null() {
+                let has_bot_token = !req["bot_token"].is_null();
+                let has_bot_id = !req["bot_id"].is_null();
+                if has_bot_token || has_bot_id {
                     let token: BotCapabilityToken =
                         serde_json::from_value(req["bot_token"].clone())
                             .map_err(|_| error(403, "Invalid bot capability token"))?;
-                    state.verify_incoming_bot_token(&token, None)?;
+                    let expected_bot_id = if has_bot_id {
+                        Some(
+                            serde_json::from_value::<BotId>(req["bot_id"].clone())
+                                .map_err(|_| error(403, "Invalid bot_id in board verify"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let requested_profile = req["requested_profile"].as_str();
+                    state.verify_incoming_bot_token_from(
+                        &peer,
+                        expected_bot_id.as_ref(),
+                        &token,
+                        requested_profile,
+                    )?;
                 }
                 let mount_id: MountId =
                     serde_json::from_value(req["mount_id"].clone()).map_err(|_| invalid())?;
@@ -638,23 +721,53 @@ impl GatewayState {
                 if mount.node_id != *state.mesh.identity.node_id() {
                     return Err(error(404, "Mount does not belong to target node"));
                 }
-                // Prefer target mount's local verify_commands; fall back to project-level commands.
-                let local_cmds: Vec<String> = mount
+                if mount.strategy_kind == WorkspaceStrategyKind::ReadOnly {
+                    return Err(error(403, "Read-only mount rejects remote verify execution"));
+                }
+                // Strictly resolve verify_commands from local target Storage only:
+                // prefer mount.verify_commands, else fall back to project.verify_commands.
+                // Never execute arbitrary commands supplied solely by the remote frame.
+                let mount_cmds: Vec<String> = mount
                     .verify_commands
                     .iter()
                     .filter(|c| !c.trim().is_empty())
                     .cloned()
                     .collect();
-                let commands = if !local_cmds.is_empty() {
-                    local_cmds
+                let local_cmds = if !mount_cmds.is_empty() {
+                    mount_cmds
                 } else {
-                    requested_commands
+                    let project = state
+                        .hub
+                        .storage
+                        .get_project(&mount.project_id)
+                        .map_err(internal)?
+                        .ok_or_else(|| error(404, "Unknown project for mount on target node"))?;
+                    project
+                        .verify_commands
+                        .iter()
+                        .filter(|c| !c.trim().is_empty())
+                        .cloned()
+                        .collect()
                 };
+                if local_cmds.is_empty() {
+                    return Err(error(
+                        403,
+                        "Target mount and project have no verify_commands configured",
+                    ));
+                }
+                if requested_commands.iter().any(|c| c.trim().is_empty())
+                    || requested_commands != local_cmds
+                {
+                    return Err(error(
+                        403,
+                        "Requested verify commands do not match target node configuration",
+                    ));
+                }
                 let spec = VerifyCommandSpec::new(
                     mount.mount_id.0,
                     state.mesh.identity.node_id().clone(),
                     &mount.local_path,
-                    commands,
+                    local_cmds,
                 );
                 let result = run_verify_commands(&spec, &state.redactor)
                     .await
@@ -803,72 +916,9 @@ impl GatewayState {
             }
 
             // === Fencing Leases (transparent cross-node routing) ===
-            RpcCall::MountLeaseAcquire(mut p) => {
-                if let Some(target) = self.resolve_remote_mount_owner(&p.mount_id, p.target_node_id.as_ref())? {
-                    p.target_node_id = Some(target.clone());
-                    return self
-                        .mesh
-                        .request(&target, JsonRpcId::Null, RpcCall::MountLeaseAcquire(p))
-                        .await;
-                }
-                if p.run_id.0.trim().is_empty() || p.holder_node_id.0.trim().is_empty() {
-                    return Err(invalid());
-                }
-                let mount = self
-                    .hub
-                    .storage
-                    .get_mount(&p.mount_id)
-                    .map_err(internal)?
-                    .ok_or_else(|| error(404, "Unknown mount"))?;
-                if mount.node_id != *self.mesh.identity.node_id() {
-                    return Err(error(404, "Mount does not belong to this node"));
-                }
-                if mount.strategy_kind == WorkspaceStrategyKind::ReadOnly {
-                    return Err(error(403, "Read-only mount cannot acquire an exclusive lease"));
-                }
-                let mut store = LeaseStore::open(&self.data_dir(), &self.hub.storage)
-                    .map_err(workspace_lease_error)?;
-                let lease = store
-                    .acquire_exclusive_lease(
-                        &p.mount_id,
-                        &p.run_id,
-                        &p.holder_node_id,
-                        p.ttl_ms,
-                        now_ms(),
-                    )
-                    .map_err(workspace_lease_error)?;
-                encode(proto_lease(lease))
-            }
-            RpcCall::MountLeaseRenew(mut p) => {
-                if let Some(target) = self.resolve_remote_mount_owner(&p.mount_id, p.target_node_id.as_ref())? {
-                    p.target_node_id = Some(target.clone());
-                    return self
-                        .mesh
-                        .request(&target, JsonRpcId::Null, RpcCall::MountLeaseRenew(p))
-                        .await;
-                }
-                let store = LeaseStore::open(&self.data_dir(), &self.hub.storage)
-                    .map_err(workspace_lease_error)?;
-                let lease = store
-                    .renew_lease(&p.mount_id, &p.run_id, p.lease_epoch, p.ttl_ms, now_ms())
-                    .map_err(workspace_lease_error)?;
-                encode(proto_lease(lease))
-            }
-            RpcCall::MountLeaseRelease(mut p) => {
-                if let Some(target) = self.resolve_remote_mount_owner(&p.mount_id, p.target_node_id.as_ref())? {
-                    p.target_node_id = Some(target.clone());
-                    return self
-                        .mesh
-                        .request(&target, JsonRpcId::Null, RpcCall::MountLeaseRelease(p))
-                        .await;
-                }
-                let store = LeaseStore::open(&self.data_dir(), &self.hub.storage)
-                    .map_err(workspace_lease_error)?;
-                store
-                    .release_lease(&p.mount_id, &p.run_id, p.lease_epoch)
-                    .map_err(workspace_lease_error)?;
-                Ok(Value::Null)
-            }
+            RpcCall::MountLeaseAcquire(_)
+            | RpcCall::MountLeaseRenew(_)
+            | RpcCall::MountLeaseRelease(_) => self.dispatch_mount_lease(call, None).await,
             RpcCall::MountLeaseVerify(mut p) => {
                 if let Some(target) = self.resolve_remote_mount_owner(&p.mount_id, p.target_node_id.as_ref())? {
                     p.target_node_id = Some(target.clone());
@@ -1044,22 +1094,27 @@ impl GatewayState {
             RpcCall::BotUpsert(p) => {
                 let bot = self.bots.upsert_bot(p, now_ms()).map_err(board_error)?;
                 self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
-                encode(bot)
-            }
-            RpcCall::BotDelete(p) => {
-                let active_takeovers: Vec<TakeoverId> = self
+                let saved = self
                     .hub
                     .storage
-                    .list_project_takeovers(None, Some(&p.bot_id))
+                    .get_bot(&bot.bot_id)
                     .map_err(internal)?
-                    .into_iter()
-                    .filter(|t| t.active)
-                    .map(|t| t.takeover_id)
-                    .collect();
-                let deleted = self.bots.delete_bot(&p.bot_id).map_err(board_error)?;
+                    .unwrap_or(bot);
+                encode(saved)
+            }
+            RpcCall::BotDelete(p) => {
+                let (deleted, deactivated) = self
+                    .bots
+                    .delete_bot_with_deactivated(&p.bot_id)
+                    .map_err(board_error)?;
                 if deleted {
-                    for tid in active_takeovers {
-                        let _ = self.record_and_broadcast_op("takeover", &tid.0, "delete", json!({}));
+                    for takeover in deactivated {
+                        self.record_and_broadcast_op(
+                            "takeover",
+                            &takeover.takeover_id.0,
+                            "delete",
+                            json!({}),
+                        )?;
                     }
                     self.record_and_broadcast_op("bot", &p.bot_id.0, "delete", json!({}))?;
                 }
@@ -1069,7 +1124,9 @@ impl GatewayState {
             RpcCall::BotMindPut(p) => {
                 let bot_id = p.bot_id.clone();
                 let docs = self.bots.put_mind(p, now_ms()).map_err(board_error)?;
-                if let Ok(Some(bot)) = self.hub.storage.get_bot(&bot_id) {
+                if let Some(bot) = self.hub.storage.get_bot(&bot_id).map_err(internal)?
+                    && bot.sleep_status == BotSleepStatus::Awake
+                {
                     self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
                 }
                 encode(docs)
@@ -1082,38 +1139,27 @@ impl GatewayState {
                     "upsert",
                     json!(outcome.bot),
                 )?;
-                encode(outcome.bot)
+                let saved = self
+                    .hub
+                    .storage
+                    .get_bot(&outcome.bot.bot_id)
+                    .map_err(internal)?
+                    .unwrap_or(outcome.bot);
+                encode(saved)
             }
             RpcCall::BotSleep(p) => {
                 let bot = self.bots.sleep_bot(&p.bot_id, now_ms()).map_err(board_error)?;
                 self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
-                encode(bot)
-            }
-            RpcCall::TakeoverList(p) => encode(self.takeovers.list(p).map_err(board_error)?),
-            RpcCall::TakeoverBind(p) => {
-                let prev_active: Vec<TakeoverId> = self
+                let saved = self
                     .hub
                     .storage
-                    .list_project_takeovers(Some(&p.project_id), None)
+                    .get_bot(&bot.bot_id)
                     .map_err(internal)?
-                    .into_iter()
-                    .filter(|t| t.active && t.role == p.role.trim())
-                    .map(|t| t.takeover_id)
-                    .collect();
-                let takeover = self.takeovers.bind(p, now_ms()).map_err(board_error)?;
-                for old_id in prev_active {
-                    if old_id != takeover.takeover_id {
-                        let _ = self.record_and_broadcast_op("takeover", &old_id.0, "delete", json!({}));
-                    }
-                }
-                self.record_and_broadcast_op(
-                    "takeover",
-                    &takeover.takeover_id.0,
-                    "upsert",
-                    json!(takeover),
-                )?;
-                encode(takeover)
+                    .unwrap_or(bot);
+                encode(saved)
             }
+            RpcCall::TakeoverList(p) => encode(self.takeovers.list(p).map_err(board_error)?),
+            RpcCall::TakeoverBind(p) => encode(self.bind_takeover_and_replicate(p)?),
             RpcCall::TakeoverUnbind(p) => {
                 let tid = p.takeover_id.clone();
                 let unbound = self.takeovers.unbind(p, now_ms()).map_err(board_error)?;
@@ -1131,14 +1177,7 @@ impl GatewayState {
                     autonomy_mode: p.autonomy_mode,
                     allowed_profiles: p.allowed_profiles,
                 };
-                let takeover = self.takeovers.bind(bind, now_ms()).map_err(board_error)?;
-                self.record_and_broadcast_op(
-                    "takeover",
-                    &takeover.takeover_id.0,
-                    "upsert",
-                    json!(takeover),
-                )?;
-                encode(takeover)
+                encode(self.bind_takeover_and_replicate(bind)?)
             }
             RpcCall::BotRelease(p) => {
                 let tid = p.takeover_id.clone();
@@ -1152,6 +1191,155 @@ impl GatewayState {
                 Ok(Value::Null)
             }
             _ => Err(error(-32601, "Method not found")),
+        }
+    }
+
+    fn bind_takeover_and_replicate(&self, p: TakeoverBindParams) -> RpcResult<ProjectTakeover> {
+        let (takeover, deactivated) = self
+            .takeovers
+            .bind_with_deactivated(p, now_ms())
+            .map_err(board_error)?;
+        for old in deactivated {
+            self.record_and_broadcast_op("takeover", &old.takeover_id.0, "delete", json!({}))?;
+        }
+        self.record_and_broadcast_op(
+            "takeover",
+            &takeover.takeover_id.0,
+            "upsert",
+            json!(takeover),
+        )?;
+        let saved = self
+            .hub
+            .storage
+            .get_project_takeover(&takeover.takeover_id)
+            .map_err(internal)?
+            .unwrap_or(takeover);
+        Ok(saved)
+    }
+
+    pub(super) async fn dispatch_mount_lease(
+        &self,
+        call: RpcCall,
+        remote_route: Option<&Route>,
+    ) -> RpcResult<Value> {
+        let remote_origin = if let Some(route) = remote_route {
+            if !(route.is_direct() || route.is_origin_verified()) {
+                return Err(error(
+                    403,
+                    "Mount lease mutation requires an authenticated origin",
+                ));
+            }
+            Some(&route.origin_node_id)
+        } else {
+            None
+        };
+        match call {
+            RpcCall::MountLeaseAcquire(mut p) => {
+                if remote_origin.is_none()
+                    && let Some(target) =
+                        self.resolve_remote_mount_owner(&p.mount_id, p.target_node_id.as_ref())?
+                {
+                    p.target_node_id = Some(target.clone());
+                    return self
+                        .mesh
+                        .request(&target, JsonRpcId::Null, RpcCall::MountLeaseAcquire(p))
+                        .await;
+                }
+                if p.run_id.0.trim().is_empty() || p.holder_node_id.0.trim().is_empty() {
+                    return Err(invalid());
+                }
+                if let Some(origin) = remote_origin
+                    && p.holder_node_id != *origin
+                {
+                    return Err(error(
+                        403,
+                        "holder_node_id must match authenticated origin node",
+                    ));
+                }
+                let mount = self
+                    .hub
+                    .storage
+                    .get_mount(&p.mount_id)
+                    .map_err(internal)?
+                    .ok_or_else(|| error(404, "Unknown mount"))?;
+                if mount.node_id != *self.mesh.identity.node_id() {
+                    return Err(error(404, "Mount does not belong to this node"));
+                }
+                if mount.strategy_kind == WorkspaceStrategyKind::ReadOnly {
+                    return Err(error(
+                        403,
+                        "Read-only mount cannot acquire an exclusive lease",
+                    ));
+                }
+                let mut store = LeaseStore::open(&self.data_dir(), &self.hub.storage)
+                    .map_err(workspace_lease_error)?;
+                let lease = store
+                    .acquire_exclusive_lease(
+                        &p.mount_id,
+                        &p.run_id,
+                        &p.holder_node_id,
+                        p.ttl_ms,
+                        now_ms(),
+                    )
+                    .map_err(workspace_lease_error)?;
+                encode(proto_lease(lease))
+            }
+            RpcCall::MountLeaseRenew(mut p) => {
+                if remote_origin.is_none()
+                    && let Some(target) =
+                        self.resolve_remote_mount_owner(&p.mount_id, p.target_node_id.as_ref())?
+                {
+                    p.target_node_id = Some(target.clone());
+                    return self
+                        .mesh
+                        .request(&target, JsonRpcId::Null, RpcCall::MountLeaseRenew(p))
+                        .await;
+                }
+                let store = LeaseStore::open(&self.data_dir(), &self.hub.storage)
+                    .map_err(workspace_lease_error)?;
+                if let Some(origin) = remote_origin
+                    && let Some(existing) = store.get_lease(&p.mount_id).map_err(workspace_lease_error)?
+                    && existing.holder_node_id != *origin
+                {
+                    return Err(error(403, "Mount lease holder does not match origin node"));
+                }
+                let lease = store
+                    .renew_lease_checked(
+                        &p.mount_id,
+                        &p.run_id,
+                        remote_origin,
+                        p.lease_epoch,
+                        p.ttl_ms,
+                        now_ms(),
+                    )
+                    .map_err(workspace_lease_error)?;
+                encode(proto_lease(lease))
+            }
+            RpcCall::MountLeaseRelease(mut p) => {
+                if remote_origin.is_none()
+                    && let Some(target) =
+                        self.resolve_remote_mount_owner(&p.mount_id, p.target_node_id.as_ref())?
+                {
+                    p.target_node_id = Some(target.clone());
+                    return self
+                        .mesh
+                        .request(&target, JsonRpcId::Null, RpcCall::MountLeaseRelease(p))
+                        .await;
+                }
+                let store = LeaseStore::open(&self.data_dir(), &self.hub.storage)
+                    .map_err(workspace_lease_error)?;
+                if let Some(origin) = remote_origin
+                    && let Some(existing) = store.get_lease(&p.mount_id).map_err(workspace_lease_error)?
+                    && existing.holder_node_id != *origin
+                {
+                    return Err(error(403, "Mount lease holder does not match origin node"));
+                }
+                store
+                    .release_lease_checked(&p.mount_id, &p.run_id, remote_origin, p.lease_epoch)
+                    .map_err(workspace_lease_error)?;
+                Ok(Value::Null)
+            }
+            _ => unreachable!(),
         }
     }
 

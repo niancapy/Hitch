@@ -1,10 +1,12 @@
 use crate::{
-    CallerScope, OrchestratorError, Result, board::BoardEngine, context_firewall::bounded,
+    CallerScope, OrchestratorError, Result,
+    board::{BoardEngine, effective_verify_commands, non_empty_commands},
+    context_firewall::bounded,
 };
 use hitchd_protocol::{
-    BoardCommentAddParams, BoardIssue, BoardIssueCreateParams, BoardIssueGetParams,
-    BoardIssueListParams, BoardIssueMoveParams, BoardIssueUpdateParams, BoardVerifyRunParams,
-    MountId, NodeId, ProjectId,
+    BoardColumnState, BoardCommentAddParams, BoardIssue, BoardIssueCreateParams,
+    BoardIssueGetParams, BoardIssueListParams, BoardIssueMoveParams, BoardIssueUpdateParams,
+    BoardVerifyRunParams, MountId, NodeId, ProjectId,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -225,6 +227,14 @@ async fn call(
         }
         "board_issue_create" => {
             let params: BoardIssueCreateParams = serde_json::from_value(args)?;
+            if matches!(
+                params.column_state,
+                Some(BoardColumnState::InReview | BoardColumnState::Done)
+            ) {
+                return Err(OrchestratorError::Invalid(
+                    "board-mcp cannot create issue directly in in_review or done",
+                ));
+            }
             if !is_project_visible(engine, scope, &params.project_id)? {
                 return Err(OrchestratorError::Invalid(
                     "project is outside caller visible_nodes",
@@ -239,8 +249,52 @@ async fn call(
             let params: BoardIssueUpdateParams = serde_json::from_value(args)?;
             let existing = engine.get_issue(&params.issue_id)?;
             ensure_issue_visible(engine, scope, &existing)?;
-            if let Some(Some(ref mount_id)) = params.target_mount_id {
-                ensure_mount_visible(engine, scope, mount_id)?;
+            if let Some(ref next_mount_opt) = params.target_mount_id {
+                if let Some(new_mount_id) = next_mount_opt {
+                    ensure_mount_visible(engine, scope, new_mount_id)?;
+                }
+                if let Some(ref old_mount_id) = existing.target_mount_id {
+                    let project = engine.get_project(&existing.project_id)?;
+                    if let Some(old_mount) = engine.storage().get_mount(old_mount_id)? {
+                        let old_mount_cmds = non_empty_commands(&old_mount.verify_commands);
+                        let old_effective = effective_verify_commands(&project, Some(&old_mount));
+                        if !old_effective.is_empty() {
+                            match next_mount_opt {
+                                None => {
+                                    return Err(OrchestratorError::Invalid(
+                                        "board-mcp cannot clear target_mount_id on an issue with verify_commands",
+                                    ));
+                                }
+                                Some(new_mount_id) if new_mount_id != old_mount_id => {
+                                    let new_mount = engine
+                                        .storage()
+                                        .get_mount(new_mount_id)?
+                                        .ok_or(OrchestratorError::Invalid(
+                                            "target mount not found",
+                                        ))?;
+                                    if new_mount.project_id != existing.project_id {
+                                        return Err(OrchestratorError::Invalid(
+                                            "target mount belongs to another project",
+                                        ));
+                                    }
+                                    let new_mount_cmds =
+                                        non_empty_commands(&new_mount.verify_commands);
+                                    let new_effective =
+                                        effective_verify_commands(&project, Some(&new_mount));
+                                    if new_effective.is_empty()
+                                        || (!old_mount_cmds.is_empty()
+                                            && new_mount_cmds.is_empty())
+                                    {
+                                        return Err(OrchestratorError::Invalid(
+                                            "board-mcp cannot switch target_mount_id to a mount without verify_commands",
+                                        ));
+                                    }
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
             }
             serde_json::to_value(engine.update_issue(params).await?)?
         }
@@ -251,6 +305,17 @@ async fn call(
             // Security invariant: MCP callers (LLMs/Bots) may NEVER bypass the Rust verify gate
             // or unhalt a loop-halted card, even if they supply bypass_gate_by_human: true.
             params.bypass_gate_by_human = None;
+            if params.target_column == BoardColumnState::Done {
+                let has_passed_receipt = existing
+                    .verify_receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.exit_code == 0);
+                if existing.column_state != BoardColumnState::InReview || !has_passed_receipt {
+                    return Err(OrchestratorError::Invalid(
+                        "board-mcp cannot move issue directly to done without passing verify gate in in_review",
+                    ));
+                }
+            }
             serde_json::to_value(engine.move_issue(params).await?)?
         }
         "board_comment_add" => {

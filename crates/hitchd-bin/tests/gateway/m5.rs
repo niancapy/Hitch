@@ -1153,3 +1153,1177 @@ async fn cold_restart_recovers_all_m5_persisted_entities() {
     assert_eq!(takeovers["result"][0]["takeover_id"], "to-persist");
     assert_eq!(takeovers["result"][0]["active"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p0_2_git_worktree_requires_active_lease_and_rejects_expired_or_switched_epoch() {
+    let (a, b) = (node().await, node().await);
+    let mut ws_a = a.connect().await;
+    let mut ws_b = b.connect().await;
+    pair(&mut ws_a, &b).await;
+
+    let src_dir = a.dir.path().join("wt_src");
+    let dst_dir = b.dir.path().join("wt_dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    fs::write(src_dir.join("main.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
+    fs::write(dst_dir.join("main.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+
+    call(
+        &mut ws_a,
+        "project.upsert",
+        json!({"project_id": "proj-p02", "name": "P0-2 Project"}),
+    )
+    .await;
+    wait_until(|| async {
+        b.hub
+            .storage
+            .get_project(&ProjectId("proj-p02".into()))
+            .unwrap()
+            .is_some()
+    })
+    .await;
+
+    call(
+        &mut ws_a,
+        "mount.upsert",
+        json!({
+            "mount_id": "mnt-wt-src",
+            "project_id": "proj-p02",
+            "node_id": a.node,
+            "role": "primary-dev",
+            "local_path": src_dir.to_str().unwrap(),
+            "strategy_kind": "git_worktree"
+        }),
+    )
+    .await;
+    call(
+        &mut ws_b,
+        "mount.upsert",
+        json!({
+            "mount_id": "mnt-wt-dst",
+            "project_id": "proj-p02",
+            "node_id": b.node,
+            "role": "primary-dev",
+            "local_path": dst_dir.to_str().unwrap(),
+            "strategy_kind": "git_worktree"
+        }),
+    )
+    .await;
+    wait_until(|| async {
+        a.hub
+            .storage
+            .get_mount(&MountId("mnt-wt-dst".into()))
+            .unwrap()
+            .is_some()
+    })
+    .await;
+
+    // (a) GitWorktree without any lease (lease_epoch = 0) MUST be rejected with zero disk edits.
+    let no_lease = call(
+        &mut ws_a,
+        "mesh.sync_workspace",
+        json!({
+            "target_node_id": b.node,
+            "source_mount_id": "mnt-wt-src",
+            "target_mount_id": "mnt-wt-dst",
+            "lease_epoch": 0,
+            "hashes": {}
+        }),
+    )
+    .await;
+    assert_eq!(no_lease["error"]["code"], 409, "{no_lease}");
+    assert_eq!(
+        fs::read_to_string(dst_dir.join("main.rs")).unwrap(),
+        "fn main() { println!(\"v1\"); }\n"
+    );
+
+    // (b) Short-lived lease that expires before sync -> rejected with zero disk edits.
+    let short_lease = call(
+        &mut ws_a,
+        "mount.lease_acquire",
+        json!({
+            "target_node_id": b.node,
+            "mount_id": "mnt-wt-dst",
+            "run_id": "run-short",
+            "holder_node_id": a.node,
+            "ttl_ms": 50
+        }),
+    )
+    .await;
+    assert_eq!(short_lease["result"]["lease_epoch"], 1, "{short_lease}");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let expired_sync = call(
+        &mut ws_a,
+        "mesh.sync_workspace",
+        json!({
+            "target_node_id": b.node,
+            "source_mount_id": "mnt-wt-src",
+            "target_mount_id": "mnt-wt-dst",
+            "lease_epoch": 1,
+            "hashes": {}
+        }),
+    )
+    .await;
+    assert_eq!(expired_sync["error"]["code"], 409, "{expired_sync}");
+    assert_eq!(
+        fs::read_to_string(dst_dir.join("main.rs")).unwrap(),
+        "fn main() { println!(\"v1\"); }\n"
+    );
+
+    // Acquire epoch 2, verify old epoch 1 is still rejected, then epoch 2 succeeds.
+    let lease2 = call(
+        &mut ws_a,
+        "mount.lease_acquire",
+        json!({
+            "target_node_id": b.node,
+            "mount_id": "mnt-wt-dst",
+            "run_id": "run-2",
+            "holder_node_id": a.node,
+            "ttl_ms": 60_000
+        }),
+    )
+    .await;
+    assert_eq!(lease2["result"]["lease_epoch"], 2, "{lease2}");
+    let stale_sync = call(
+        &mut ws_a,
+        "mesh.sync_workspace",
+        json!({
+            "target_node_id": b.node,
+            "source_mount_id": "mnt-wt-src",
+            "target_mount_id": "mnt-wt-dst",
+            "lease_epoch": 1,
+            "hashes": {}
+        }),
+    )
+    .await;
+    assert_eq!(stale_sync["error"]["code"], 409, "{stale_sync}");
+    assert_eq!(
+        fs::read_to_string(dst_dir.join("main.rs")).unwrap(),
+        "fn main() { println!(\"v1\"); }\n"
+    );
+
+    let ok_sync = call(
+        &mut ws_a,
+        "mesh.sync_workspace",
+        json!({
+            "target_node_id": b.node,
+            "source_mount_id": "mnt-wt-src",
+            "target_mount_id": "mnt-wt-dst",
+            "lease_epoch": 2,
+            "hashes": {}
+        }),
+    )
+    .await;
+    assert_eq!(ok_sync["result"]["changed_paths"], json!(["main.rs"]), "{ok_sync}");
+    assert_eq!(
+        fs::read_to_string(dst_dir.join("main.rs")).unwrap(),
+        "fn main() { println!(\"v2\"); }\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_8_remote_lease_enforces_origin_node_and_safe_integer_ttl() {
+    let (a, b, c) = (node().await, node().await, node().await);
+    let mut ws_a = a.connect().await;
+    let mut ws_b = b.connect().await;
+    let mut ws_c = c.connect().await;
+    pair(&mut ws_a, &b).await;
+    pair(&mut ws_c, &b).await;
+
+    let repo_b = b.dir.path().join("lease_repo");
+    fs::create_dir_all(&repo_b).unwrap();
+
+    call(
+        &mut ws_b,
+        "project.upsert",
+        json!({"project_id": "proj-p18", "name": "Lease Guard Project"}),
+    )
+    .await;
+    call(
+        &mut ws_b,
+        "mount.upsert",
+        json!({
+            "mount_id": "mnt-p18",
+            "project_id": "proj-p18",
+            "node_id": b.node,
+            "role": "windows-debug",
+            "local_path": repo_b.to_str().unwrap(),
+            "strategy_kind": "in_place_exclusive"
+        }),
+    )
+    .await;
+
+    // (a) ttl_ms = MAX_SAFE_INTEGER overflows safe integer expiry -> rejected & mount stays unlocked.
+    let overflow = call(
+        &mut ws_a,
+        "mount.lease_acquire",
+        json!({
+            "target_node_id": b.node,
+            "mount_id": "mnt-p18",
+            "run_id": "run-overflow",
+            "holder_node_id": a.node,
+            "ttl_ms": hitchd_protocol::MAX_SAFE_INTEGER
+        }),
+    )
+    .await;
+    assert_eq!(overflow["error"]["code"], -32602, "{overflow}");
+
+    // (b-1) Node C tries to impersonate Node A when acquiring a lease on B -> rejected 403.
+    let spoof_acq = call(
+        &mut ws_c,
+        "mount.lease_acquire",
+        json!({
+            "target_node_id": b.node,
+            "mount_id": "mnt-p18",
+            "run_id": "run-spoof",
+            "holder_node_id": a.node,
+            "ttl_ms": 60_000
+        }),
+    )
+    .await;
+    assert_eq!(spoof_acq["error"]["code"], 403, "{spoof_acq}");
+
+    // Node A legitimately acquires epoch 1 on B.
+    let lease_a = call(
+        &mut ws_a,
+        "mount.lease_acquire",
+        json!({
+            "target_node_id": b.node,
+            "mount_id": "mnt-p18",
+            "run_id": "run-a",
+            "holder_node_id": a.node,
+            "ttl_ms": 60_000
+        }),
+    )
+    .await;
+    assert_eq!(lease_a["result"]["lease_epoch"], 1, "{lease_a}");
+
+    // (b-2) Node C tries to renew or release Node A's lease on B -> rejected 403.
+    let hijack_renew = call(
+        &mut ws_c,
+        "mount.lease_renew",
+        json!({
+            "target_node_id": b.node,
+            "mount_id": "mnt-p18",
+            "run_id": "run-a",
+            "lease_epoch": 1,
+            "ttl_ms": 60_000
+        }),
+    )
+    .await;
+    assert_eq!(hijack_renew["error"]["code"], 403, "{hijack_renew}");
+
+    let hijack_release = call(
+        &mut ws_c,
+        "mount.lease_release",
+        json!({
+            "target_node_id": b.node,
+            "mount_id": "mnt-p18",
+            "run_id": "run-a",
+            "lease_epoch": 1
+        }),
+    )
+    .await;
+    assert_eq!(hijack_release["error"]["code"], 403, "{hijack_release}");
+
+    // Node A's lease is still active and valid!
+    let verify = call(
+        &mut ws_a,
+        "mount.lease_verify",
+        json!({
+            "target_node_id": b.node,
+            "mount_id": "mnt-p18",
+            "run_id": "run-a",
+            "lease_epoch": 1
+        }),
+    )
+    .await;
+    assert_eq!(verify["result"]["valid"], true, "{verify}");
+    assert_eq!(verify["result"]["current_epoch"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p0_3_receive_board_verify_rejects_unconfigured_mismatched_and_readonly_commands() {
+    let (a, b) = (node().await, node().await);
+    let mut ws_a = a.connect().await;
+    let mut ws_b = b.connect().await;
+    pair(&mut ws_a, &b).await;
+
+    let repo_empty = b.dir.path().join("repo_empty");
+    let repo_proj = b.dir.path().join("repo_proj");
+    let repo_ro = b.dir.path().join("repo_ro");
+    init_git_repo(&repo_empty);
+    init_git_repo(&repo_proj);
+    init_git_repo(&repo_ro);
+
+    call(
+        &mut ws_b,
+        "project.upsert",
+        json!({"project_id": "proj-no-verify", "name": "No Verify", "verify_commands": []}),
+    )
+    .await;
+    call(
+        &mut ws_b,
+        "mount.upsert",
+        json!({
+            "mount_id": "mnt-no-verify",
+            "project_id": "proj-no-verify",
+            "node_id": b.node,
+            "role": "primary-dev",
+            "local_path": repo_empty.to_str().unwrap(),
+            "strategy_kind": "git_worktree",
+            "verify_commands": []
+        }),
+    )
+    .await;
+
+    call(
+        &mut ws_b,
+        "project.upsert",
+        json!({
+            "project_id": "proj-with-verify",
+            "name": "With Verify",
+            "verify_commands": ["node -e process.exit(0)"]
+        }),
+    )
+    .await;
+    call(
+        &mut ws_b,
+        "mount.upsert",
+        json!({
+            "mount_id": "mnt-inherit-verify",
+            "project_id": "proj-with-verify",
+            "node_id": b.node,
+            "role": "primary-dev",
+            "local_path": repo_proj.to_str().unwrap(),
+            "strategy_kind": "git_worktree",
+            "verify_commands": []
+        }),
+    )
+    .await;
+    call(
+        &mut ws_b,
+        "mount.upsert",
+        json!({
+            "mount_id": "mnt-ro-verify",
+            "project_id": "proj-with-verify",
+            "node_id": b.node,
+            "role": "readonly-spec",
+            "local_path": repo_ro.to_str().unwrap(),
+            "strategy_kind": "read_only",
+            "verify_commands": ["node -e process.exit(0)"]
+        }),
+    )
+    .await;
+
+    let b_node = NodeId(b.node.clone());
+
+    // 1. Neither mount nor project has verify_commands -> forged command MUST be rejected & never run.
+    let err1 = a
+        .state
+        .remote_verify_mount(
+            &b_node,
+            &MountId("mnt-no-verify".into()),
+            &["node -e \"require('node:fs').writeFileSync('hacked.txt','1')\"".into()],
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err1.code, 403, "{err1:?}");
+    assert!(!repo_empty.join("hacked.txt").exists());
+
+    // 2. Project has verify_commands, mount inherits -> forged mismatched command MUST be rejected.
+    let err2 = a
+        .state
+        .remote_verify_mount(
+            &b_node,
+            &MountId("mnt-inherit-verify".into()),
+            &["node -e \"require('node:fs').writeFileSync('hacked2.txt','1')\"".into()],
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code, 403, "{err2:?}");
+    assert!(!repo_proj.join("hacked2.txt").exists());
+
+    let err3 = a
+        .state
+        .remote_verify_mount(
+            &b_node,
+            &MountId("mnt-inherit-verify".into()),
+            &["true".into()],
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err3.code, 403, "{err3:?}");
+
+    // 3. Matching project-level fallback verify command succeeds.
+    let ok = a
+        .state
+        .remote_verify_mount(
+            &b_node,
+            &MountId("mnt-inherit-verify".into()),
+            &["node -e process.exit(0)".into()],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.exit_code, 0);
+
+    // 4. ReadOnly mount rejects remote verify execution.
+    let err_ro = a
+        .state
+        .remote_verify_mount(
+            &b_node,
+            &MountId("mnt-ro-verify".into()),
+            &["node -e process.exit(0)".into()],
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_ro.code, 403, "{err_ro:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p0_4_bot_token_issuer_and_bot_id_checks_reject_spoofing_and_replay() {
+    let (a, b, c) = (node().await, node().await, node().await);
+    let mut ws_a = a.connect().await;
+    let mut ws_b = b.connect().await;
+    let mut ws_c = c.connect().await;
+    pair(&mut ws_a, &b).await;
+    pair(&mut ws_c, &b).await;
+
+    let repo_b = b.dir.path().join("repo_p04");
+    init_git_repo(&repo_b);
+    call(
+        &mut ws_b,
+        "project.upsert",
+        json!({"project_id": "proj-p04", "name": "P0-4 Project", "verify_commands": ["node -e process.exit(0)"]}),
+    )
+    .await;
+    call(
+        &mut ws_b,
+        "mount.upsert",
+        json!({
+            "mount_id": "mnt-p04",
+            "project_id": "proj-p04",
+            "node_id": b.node,
+            "role": "primary-dev",
+            "local_path": repo_b.to_str().unwrap(),
+            "strategy_kind": "git_worktree"
+        }),
+    )
+    .await;
+
+    call(
+        &mut ws_a,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-a",
+            "name": "Bot A",
+            "host_node_id": a.node,
+            "visible_nodes": [a.node, b.node],
+            "default_profile": "prof-rust"
+        }),
+    )
+    .await;
+    call(
+        &mut ws_a,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-b",
+            "name": "Bot B",
+            "host_node_id": a.node,
+            "visible_nodes": [a.node, b.node],
+            "default_profile": "prof-rust"
+        }),
+    )
+    .await;
+
+    let b_node = NodeId(b.node.clone());
+    let token_a = a
+        .state
+        .issue_bot_token(&BotId("bot-a".into()), None, 60_000)
+        .unwrap();
+    let token_b = a
+        .state
+        .issue_bot_token(&BotId("bot-b".into()), None, 60_000)
+        .unwrap();
+    let probe_call = RpcCall::NodeAgentsProbe(NodeTarget {
+        target_node_id: b_node.clone(),
+    });
+
+    // (b) bot-a carrying bot-b's legitimately signed token -> MUST be rejected (bot_id mismatch).
+    let spoof_bot_id = a
+        .state
+        .dispatch_bot_remote_with_token_as(
+            &b_node,
+            Some(&BotId("bot-a".into())),
+            token_b.clone(),
+            None,
+            probe_call.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(spoof_bot_id.code, 403, "{spoof_bot_id:?}");
+
+    // (c-1) Node C replays Node A's legitimately signed token to Node B via bot_dispatch -> MUST be rejected (issuer != origin).
+    let replay_dispatch = c
+        .state
+        .dispatch_bot_remote_with_token(&b_node, token_a.clone(), None, probe_call)
+        .await
+        .unwrap_err();
+    assert_eq!(replay_dispatch.code, 403, "{replay_dispatch:?}");
+
+    // (c-2) Node C replays Node A's legitimately signed token to Node B via board_verify -> MUST be rejected (issuer != origin).
+    let replay_verify = c
+        .state
+        .remote_verify_mount(
+            &b_node,
+            &MountId("mnt-p04".into()),
+            &["node -e process.exit(0)".into()],
+            Some(token_a),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(replay_verify.code, 403, "{replay_verify:?}");
+}
+
+fn write_codex_probe_stub(dir: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        let program = dir.join("fake-codex.cmd");
+        std::fs::write(&program, "@echo off\r\necho logged in 1.0.0\r\n").unwrap();
+        program.display().to_string()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("fake-codex");
+        std::fs::write(&program, "#!/bin/sh\necho 'logged in 1.0.0'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program.display().to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p0_4_real_cross_node_worker_spawn_enforces_bot_capability_token_end_to_end() {
+    use hitchd_acp::config::NodeLocalConfig;
+    use hitchd_orchestrator::{CallerScope, WorkerSpawnRequest, bot_host::build_caller_scope};
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let home_a = HitchHomePaths::new(dir_a.path());
+    let mut cfg_a = NodeLocalConfig::load_or_default(&home_a).unwrap();
+    cfg_a.agents.codex.enabled = true;
+    cfg_a.agents.codex.binary_path = Some(write_codex_probe_stub(dir_a.path()));
+    cfg_a.save_atomic(&home_a).unwrap();
+    let a = Server::bind(dir_a, GatewayState::open(home_a).unwrap()).await;
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let home_b = HitchHomePaths::new(dir_b.path());
+    let mut cfg_b = NodeLocalConfig::load_or_default(&home_b).unwrap();
+    cfg_b.agents.codex.enabled = true;
+    cfg_b.agents.codex.binary_path = Some(write_codex_probe_stub(dir_b.path()));
+    cfg_b.save_atomic(&home_b).unwrap();
+    let mut state_b = GatewayState::open(home_b).unwrap();
+    state_b.spawner = Arc::new(Mock::default());
+    let b = Server::bind(dir_b, state_b).await;
+
+    let mut ws_a = a.connect().await;
+    pair(&mut ws_a, &b).await;
+
+    let b_node = NodeId(b.node.clone());
+    call(
+        &mut ws_a,
+        "project.upsert",
+        json!({"project_id": "proj-worker-cap", "name": "Worker Cap"}),
+    )
+    .await;
+    call(
+        &mut ws_a,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-alpha",
+            "name": "Bot Alpha",
+            "host_node_id": a.node,
+            "visible_nodes": [a.node, b.node],
+            "default_profile": "prof-allowed"
+        }),
+    )
+    .await;
+    call(
+        &mut ws_a,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-beta",
+            "name": "Bot Beta",
+            "host_node_id": a.node,
+            "visible_nodes": [a.node, b.node],
+            "default_profile": "prof-allowed"
+        }),
+    )
+    .await;
+    call(
+        &mut ws_a,
+        "takeover.bind",
+        json!({
+            "takeover_id": "to-alpha",
+            "project_id": "proj-worker-cap",
+            "bot_id": "bot-alpha",
+            "role": "lead",
+            "autonomy_mode": "autonomous",
+            "allowed_profiles": ["prof-allowed"]
+        }),
+    )
+    .await;
+
+    for pid in ["prof-allowed", "prof-disallowed"] {
+        a.hub
+            .storage
+            .upsert_worker_profile(&WorkerProfile {
+                profile_id: ProfileId(pid.into()),
+                name: pid.into(),
+                description: "test profile".into(),
+                primary_adapter: AdapterKind::Codex,
+                default_node_id: Some(b_node.clone()),
+                default_model: None,
+                default_effort: None,
+                system_prompt_prefix: None,
+                fallback_chain: vec![],
+                max_turn_budget_usd: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+    }
+
+    let bot_alpha = a
+        .state
+        .bots()
+        .get_bot(&BotId("bot-alpha".into()))
+        .unwrap()
+        .unwrap();
+    let orchestrator = a.state.orchestrator();
+
+    // 1. Authorized real cross-node worker_spawn with Bot -> remote_turn attaches BotCapabilityToken -> B verifies & executes.
+    let mut ok_scope = build_caller_scope(&bot_alpha, None);
+    ok_scope.project_id = Some(ProjectId("proj-worker-cap".into()));
+    let run = orchestrator
+        .worker_spawn(
+            &ok_scope,
+            WorkerSpawnRequest {
+                prompt: "run authorized cross-node bot task".into(),
+                profile_id: Some(ProfileId("prof-allowed".into())),
+                node_id: Some(b_node.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let report = orchestrator
+        .worker_wait(&ok_scope, &[run.run_id], 5_000)
+        .await
+        .unwrap()
+        .pop()
+        .expect("worker report");
+    assert_eq!(report.status, WorkerRunStatus::Completed, "{report:?}");
+    assert_eq!(report.executed_node_id, b_node);
+
+    // 2. Target-node fence: bot-alpha carries bot-beta's signed token -> B's receive_worker rejects with 403.
+    let token_beta = a
+        .state
+        .issue_bot_token(&BotId("bot-beta".into()), None, 60_000)
+        .unwrap();
+    let mismatched_bot_scope = CallerScope {
+        depth: 0,
+        parent_thread_id: None,
+        visible_nodes: Some(vec![b_node.clone()]),
+        bot_id: Some(BotId("bot-alpha".into())),
+        project_id: Some(ProjectId("proj-worker-cap".into())),
+        bot_capability_token: Some(token_beta),
+    };
+    let bad_run1 = orchestrator
+        .worker_spawn(
+            &mismatched_bot_scope,
+            WorkerSpawnRequest {
+                prompt: "spoofed bot_id".into(),
+                profile_id: Some(ProfileId("prof-allowed".into())),
+                node_id: Some(b_node.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let bad_report1 = orchestrator
+        .worker_wait(&mismatched_bot_scope, &[bad_run1.run_id], 5_000)
+        .await
+        .unwrap()
+        .pop()
+        .expect("bad worker report");
+    assert_eq!(bad_report1.status, WorkerRunStatus::Failed, "{bad_report1:?}");
+    assert!(
+        bad_report1
+            .error_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("bot capability token"),
+        "{bad_report1:?}"
+    );
+
+    // 3. Target-node fence: bot-alpha carries its scoped token (allowed_profiles=["prof-allowed"])
+    //    but attempts to run prof-disallowed -> B's receive_worker rejects with 403!
+    let scoped_token_alpha = a
+        .state
+        .issue_bot_token(
+            &BotId("bot-alpha".into()),
+            Some(&ProjectId("proj-worker-cap".into())),
+            60_000,
+        )
+        .unwrap();
+    let disallowed_profile_scope = CallerScope {
+        depth: 0,
+        parent_thread_id: None,
+        visible_nodes: Some(vec![b_node.clone()]),
+        bot_id: Some(BotId("bot-alpha".into())),
+        project_id: Some(ProjectId("proj-worker-cap".into())),
+        bot_capability_token: Some(scoped_token_alpha),
+    };
+    let bad_run2 = orchestrator
+        .worker_spawn(
+            &disallowed_profile_scope,
+            WorkerSpawnRequest {
+                prompt: "disallowed profile".into(),
+                profile_id: Some(ProfileId("prof-disallowed".into())),
+                node_id: Some(b_node.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let bad_report2 = orchestrator
+        .worker_wait(&disallowed_profile_scope, &[bad_run2.run_id], 5_000)
+        .await
+        .unwrap()
+        .pop()
+        .expect("disallowed profile report");
+    assert_eq!(bad_report2.status, WorkerRunStatus::Failed, "{bad_report2:?}");
+    assert!(
+        bad_report2
+            .error_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("bot capability token"),
+        "{bad_report2:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_5_remote_higher_hlc_bot_and_takeover_updates_not_dropped_after_local_writes() {
+    use hitchd_mesh::{
+        hlc::HlcTimestamp,
+        oplog::{MeshOpRecord, MeshOplogStore},
+    };
+    use uuid::Uuid;
+
+    let a = node().await;
+    let mut ws_a = a.connect().await;
+
+    call(
+        &mut ws_a,
+        "project.upsert",
+        json!({"project_id": "proj-hlc", "name": "HLC Project"}),
+    )
+    .await;
+
+    // Direct local mutations via BotHostManager and ProjectTakeoverManager at the current millisecond
+    // must NOT write a synthetic non-resetting pseudo-HLC that blocks same-ms canonical remote ops!
+    let t_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for i in 0..6 {
+        a.state
+            .bots()
+            .upsert_bot(
+                BotUpsertParams {
+                    bot_id: BotId("bot-hlc-direct".into()),
+                    name: format!("Direct Local Bot v{i}"),
+                    host_node_id: NodeId(a.node.clone()),
+                    visible_nodes: vec![NodeId(a.node.clone())],
+                    default_profile: ProfileId("prof-rust".into()),
+                    home_thread_id: None,
+                },
+                t_now,
+            )
+            .unwrap();
+        a.state
+            .takeovers()
+            .bind(
+                TakeoverBindParams {
+                    takeover_id: Some(TakeoverId("tk-hlc-direct".into())),
+                    project_id: ProjectId("proj-hlc".into()),
+                    bot_id: BotId("bot-hlc-direct".into()),
+                    role: "lead".into(),
+                    autonomy_mode: AutonomyMode::Supervised,
+                    allowed_profiles: vec![ProfileId("prof-rust".into())],
+                },
+                t_now,
+            )
+            .unwrap();
+    }
+    let direct_remote_actor = NodeId("zzzz-remote-direct".into());
+    let mut direct_oplog = MeshOplogStore::open(
+        a.dir.path(),
+        &a.hub.storage,
+        NodeId(a.node.clone()),
+        hitchd_storage::SecretRedactor::default(),
+    )
+    .unwrap();
+    let direct_bot_op = MeshOpRecord {
+        op_id: Uuid::now_v7().to_string(),
+        hlc: HlcTimestamp {
+            physical_ms: t_now as u64,
+            logical: 1,
+            actor_node_id: direct_remote_actor.clone(),
+        },
+        previous_hlc: (0, 0),
+        entity_kind: "bot".into(),
+        entity_id: "bot-hlc-direct".into(),
+        op_action: "upsert".into(),
+        payload_json: json!({
+            "name": "Remote Direct Winner Bot",
+            "host_node_id": a.node,
+            "visible_nodes": [a.node],
+            "default_profile": "prof-rust",
+            "sleep_status": "awake",
+            "last_active_at_ms": t_now
+        }),
+        created_at_ms: t_now as u64,
+    };
+    let direct_tk_op = MeshOpRecord {
+        op_id: Uuid::now_v7().to_string(),
+        hlc: HlcTimestamp {
+            physical_ms: t_now as u64,
+            logical: 2,
+            actor_node_id: direct_remote_actor,
+        },
+        previous_hlc: (t_now as u64, 1),
+        entity_kind: "takeover".into(),
+        entity_id: "tk-hlc-direct".into(),
+        op_action: "upsert".into(),
+        payload_json: json!({
+            "project_id": "proj-hlc",
+            "bot_id": "bot-hlc-direct",
+            "role": "remote-direct-role",
+            "autonomy_mode": "autonomous",
+            "allowed_profiles": ["prof-rust"],
+            "active": true
+        }),
+        created_at_ms: t_now as u64,
+    };
+    let direct_report = direct_oplog
+        .apply_remote_ops(&[direct_bot_op, direct_tk_op])
+        .unwrap();
+    assert_eq!(direct_report.applied, 2, "{direct_report:?}");
+    assert_eq!(
+        a.hub
+            .storage
+            .get_bot(&BotId("bot-hlc-direct".into()))
+            .unwrap()
+            .unwrap()
+            .name,
+        "Remote Direct Winner Bot"
+    );
+    assert_eq!(
+        a.hub
+            .storage
+            .get_project_takeover(&TakeoverId("tk-hlc-direct".into()))
+            .unwrap()
+            .unwrap()
+            .role,
+        "remote-direct-role"
+    );
+
+    // Perform multiple consecutive local bot & takeover RPC mutations as well.
+    for i in 0..6 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let bot_res = call(
+            &mut ws_a,
+            "bot.upsert",
+            json!({
+                "bot_id": "bot-hlc",
+                "name": format!("Local Bot v{i}"),
+                "host_node_id": a.node,
+                "visible_nodes": [a.node],
+                "default_profile": "prof-rust"
+            }),
+        )
+        .await;
+        assert_eq!(bot_res["result"]["bot_id"], "bot-hlc", "{bot_res}");
+    }
+    for i in 0..6 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let tk_res = call(
+            &mut ws_a,
+            "takeover.bind",
+            json!({
+                "takeover_id": "tk-hlc",
+                "project_id": "proj-hlc",
+                "bot_id": "bot-hlc",
+                "role": "lead",
+                "autonomy_mode": if i % 2 == 0 { "supervised" } else { "autonomous" },
+                "allowed_profiles": ["prof-rust"]
+            }),
+        )
+        .await;
+        assert_eq!(tk_res["result"]["takeover_id"], "tk-hlc", "{tk_res}");
+    }
+
+    // Stored last_hlc_key MUST be canonical 3-part HLC key (physical:logical:node_id), never synthetic 2-part.
+    let local_bot = a
+        .hub
+        .storage
+        .get_bot(&BotId("bot-hlc".into()))
+        .unwrap()
+        .unwrap();
+    let bot_parts: Vec<&str> = local_bot.last_hlc_key.split(':').collect();
+    assert_eq!(
+        bot_parts.len(),
+        3,
+        "bot.last_hlc_key must be canonical HLC format: {:?}",
+        local_bot.last_hlc_key
+    );
+    assert_eq!(bot_parts[2], a.node);
+    let bot_phys = u64::from_str_radix(bot_parts[0], 16).unwrap();
+    let bot_log = u32::from_str_radix(bot_parts[1], 16).unwrap();
+
+    let local_tk = a
+        .hub
+        .storage
+        .get_project_takeover(&TakeoverId("tk-hlc".into()))
+        .unwrap()
+        .unwrap();
+    let tk_parts: Vec<&str> = local_tk.last_hlc_key.split(':').collect();
+    assert_eq!(
+        tk_parts.len(),
+        3,
+        "takeover.last_hlc_key must be canonical HLC format: {:?}",
+        local_tk.last_hlc_key
+    );
+    let tk_phys = u64::from_str_radix(tk_parts[0], 16).unwrap();
+    let tk_log = u32::from_str_radix(tk_parts[1], 16).unwrap();
+
+    // Apply same-millisecond remote winning updates (higher logical counter on remote actor).
+    let remote_actor = NodeId("zzzz-remote-winner".into());
+    let mut oplog = MeshOplogStore::open(
+        a.dir.path(),
+        &a.hub.storage,
+        NodeId(a.node.clone()),
+        hitchd_storage::SecretRedactor::default(),
+    )
+    .unwrap();
+    let remote_bot_op = MeshOpRecord {
+        op_id: Uuid::now_v7().to_string(),
+        hlc: HlcTimestamp {
+            physical_ms: bot_phys,
+            logical: bot_log + 1,
+            actor_node_id: remote_actor.clone(),
+        },
+        previous_hlc: (0, 0),
+        entity_kind: "bot".into(),
+        entity_id: "bot-hlc".into(),
+        op_action: "upsert".into(),
+        payload_json: json!({
+            "name": "Remote Winning Bot",
+            "host_node_id": a.node,
+            "visible_nodes": [a.node],
+            "default_profile": "prof-rust",
+            "sleep_status": "awake",
+            "last_active_at_ms": 9999
+        }),
+        created_at_ms: bot_phys,
+    };
+    let remote_tk_op = MeshOpRecord {
+        op_id: Uuid::now_v7().to_string(),
+        hlc: HlcTimestamp {
+            physical_ms: tk_phys.max(bot_phys),
+            logical: tk_log.max(bot_log + 1) + 1,
+            actor_node_id: remote_actor,
+        },
+        previous_hlc: (bot_phys, bot_log + 1),
+        entity_kind: "takeover".into(),
+        entity_id: "tk-hlc".into(),
+        op_action: "upsert".into(),
+        payload_json: json!({
+            "project_id": "proj-hlc",
+            "bot_id": "bot-hlc",
+            "role": "reviewer-remote",
+            "autonomy_mode": "supervised",
+            "allowed_profiles": ["prof-rust"],
+            "active": true
+        }),
+        created_at_ms: tk_phys.max(bot_phys),
+    };
+    let report = oplog
+        .apply_remote_ops(&[remote_bot_op, remote_tk_op])
+        .unwrap();
+    assert_eq!(report.applied, 2, "{report:?}");
+    assert_eq!(report.stale, 0, "{report:?}");
+
+    let winning_bot = a
+        .hub
+        .storage
+        .get_bot(&BotId("bot-hlc".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(winning_bot.name, "Remote Winning Bot");
+    let winning_tk = a
+        .hub
+        .storage
+        .get_project_takeover(&TakeoverId("tk-hlc".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(winning_tk.role, "reviewer-remote");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_7_bot_on_sleep_releases_idle_home_thread_acp_endpoint() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingEndpoint {
+        live: Arc<AtomicUsize>,
+    }
+    impl Drop for CountingEndpoint {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    #[async_trait]
+    impl hitchd_acp::AcpEndpoint for CountingEndpoint {
+        fn adapter(&self) -> &AdapterKind {
+            &AdapterKind::Codex
+        }
+        fn session_id(&self) -> &str {
+            "counting-session"
+        }
+        async fn prompt(
+            &mut self,
+            _text: &str,
+            _events: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
+        ) -> Result<AcpTurnResult, hitchd_acp::AcpError> {
+            Ok(AcpTurnResult {
+                stop_reason: AcpStopReason::EndTurn,
+                final_text: "ok".into(),
+            })
+        }
+        async fn cancel(&mut self) -> Result<(), hitchd_acp::AcpError> {
+            Ok(())
+        }
+        async fn steer(&mut self, _text: &str) -> Result<(), hitchd_acp::AcpError> {
+            Ok(())
+        }
+        async fn set_model(
+            &mut self,
+            _model: &str,
+            _effort: Option<&str>,
+        ) -> Result<(), hitchd_acp::AcpError> {
+            Ok(())
+        }
+        async fn shutdown(self: Box<Self>) -> Result<(), hitchd_acp::AcpError> {
+            Ok(())
+        }
+    }
+    struct CountingSpawner {
+        live: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl EndpointSpawner for CountingSpawner {
+        async fn spawn(
+            &self,
+            _registry: &NodeAgentRegistry,
+            _config: hitchd_acp::AcpSessionConfig,
+            _handler: Arc<dyn hitchd_acp::AcpPermissionHandler>,
+        ) -> Result<Box<dyn hitchd_acp::AcpEndpoint>, hitchd_acp::AcpError> {
+            self.live.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(CountingEndpoint {
+                live: self.live.clone(),
+            }))
+        }
+    }
+
+    let live_endpoints = Arc::new(AtomicUsize::new(0));
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut cfg = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    cfg.agents.codex.enabled = true;
+    cfg.save_atomic(&home).unwrap();
+    let mut state = GatewayState::open(home).unwrap();
+    state.spawner = Arc::new(CountingSpawner {
+        live: live_endpoints.clone(),
+    });
+    let server = Server::bind(dir, state).await;
+    let mut ws = server.connect().await;
+
+    // Create a local thread and run one prompt so an idle ACP endpoint is held in GatewayState.
+    let created = call(
+        &mut ws,
+        "thread.create",
+        json!({
+            "target_node_id": server.node,
+            "adapter": {"slot": "codex"},
+            "thread_kind": "direct",
+            "permission_mode": "ask"
+        }),
+    )
+    .await;
+    let home_thread_id: ThreadId =
+        serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+    let prompt_res = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id": home_thread_id, "text": "hello"}),
+    )
+    .await;
+    assert!(prompt_res.get("error").is_none(), "{prompt_res}");
+    wait_until(|| async {
+        server
+            .hub
+            .storage
+            .query_events_after(&home_thread_id, 0, None)
+            .unwrap()
+            .iter()
+            .any(|ev| ev.event_kind == ThreadEventKind::TurnCompleted)
+    })
+    .await;
+    assert_eq!(
+        live_endpoints.load(Ordering::SeqCst),
+        1,
+        "idle ACP endpoint should be live after turn completes"
+    );
+
+    // Bind resident bot to home_thread_id and put it to sleep.
+    call(
+        &mut ws,
+        "bot.upsert",
+        json!({
+            "bot_id": "bot-sleeper",
+            "name": "Sleeper Bot",
+            "host_node_id": server.node,
+            "visible_nodes": [server.node],
+            "default_profile": "prof-rust",
+            "home_thread_id": home_thread_id
+        }),
+    )
+    .await;
+    let slept = call(&mut ws, "bot.sleep", json!({"bot_id": "bot-sleeper"})).await;
+    assert_eq!(slept["result"]["sleep_status"], "sleeping", "{slept}");
+    assert_eq!(
+        server.state.bot_sleep_count(&BotId("bot-sleeper".into())),
+        1
+    );
+    assert_eq!(
+        live_endpoints.load(Ordering::SeqCst),
+        0,
+        "on_sleep must release the bot's idle home_thread_id ACP endpoint"
+    );
+}

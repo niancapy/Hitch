@@ -119,7 +119,8 @@ fn local_and_trusted_peer_tokens_verify_successfully() {
     )
     .expect("remote verify with profile");
 
-    verify_bot_capability_token(
+    // Non-empty allowed_profiles MUST reject omitted requested_profile (P0-4).
+    let omitted_err = verify_bot_capability_token(
         &decoded,
         &win.trust,
         &win.identity,
@@ -127,7 +128,28 @@ fn local_and_trusted_peer_tokens_verify_successfully() {
         None,
         BASE_NOW_MS + 5_000,
     )
-    .expect("remote verify without profile");
+    .expect_err("non-empty allowed_profiles must reject None requested_profile");
+    assert!(matches!(omitted_err, BotTokenError::ProfileNotAllowed { .. }));
+
+    // Empty allowed_profiles allows None requested_profile.
+    let unrestricted = issue_bot_capability_token(
+        &mac.identity,
+        bot_id,
+        vec![win.id()],
+        vec![],
+        BASE_NOW_MS,
+        ONE_HOUR_MS,
+    )
+    .expect("issue unrestricted token");
+    verify_bot_capability_token(
+        &unrestricted,
+        &win.trust,
+        &win.identity,
+        &win.id(),
+        None,
+        BASE_NOW_MS + 5_000,
+    )
+    .expect("unrestricted token allows None requested_profile");
 }
 
 #[test]
@@ -507,15 +529,21 @@ fn enforces_allowed_profiles_allowlist_and_unrestricted_mode() {
     )
     .expect("allowed profile succeeds");
 
-    verify_bot_capability_token(
+    let omitted = verify_bot_capability_token(
         &restricted,
         &mac.trust,
         &mac.identity,
         &mac.id(),
         None,
         BASE_NOW_MS + 100,
-    )
-    .expect("no requested profile succeeds");
+    );
+    assert!(matches!(
+        omitted,
+        Err(BotTokenError::ProfileNotAllowed {
+            bot_id: ref err_bot,
+            ..
+        }) if err_bot == &bot_id
+    ));
 
     let denied = verify_bot_capability_token(
         &restricted,

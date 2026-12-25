@@ -78,11 +78,30 @@ function formatBytes(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function isLoopHalted(issue: BoardIssue) {
-  return issue.column_state === "blocked" && issue.auto_retry_count >= 3;
+function isLoopHalted(issue: BoardIssue, maxAutoCycles = 3) {
+  const limit = maxAutoCycles > 0 ? maxAutoCycles : 3;
+  return issue.column_state === "blocked" && issue.auto_retry_count >= limit;
 }
 
 type CommentDraft = { body: string; isSteer: boolean; artifactIds: string[] };
+type VerifyReceiptEntry = { base: VerifyGateReceipt | null; receipt: VerifyGateReceipt };
+type IssueStateStamp = { column_state: BoardColumnState; last_hlc_key: string };
+type MoveFeedbackEntry = {
+  result: BoardIssueMoveResult;
+  before: IssueStateStamp | null;
+  after: IssueStateStamp;
+  syncedToAfter: boolean;
+};
+
+function matchesStamp(issue: BoardIssue, stamp: IssueStateStamp) {
+  return issue.column_state === stamp.column_state && issue.last_hlc_key === stamp.last_hlc_key;
+}
+
+function isMoveFeedbackValid(issue: BoardIssue, entry: MoveFeedbackEntry) {
+  if (entry.syncedToAfter) return matchesStamp(issue, entry.after);
+  return matchesStamp(issue, entry.after)
+    || (entry.before !== null && matchesStamp(issue, entry.before));
+}
 
 function ProjectForm({ initial, busy, onSave, onCancel }: {
   initial?: ProjectSummary;
@@ -377,8 +396,8 @@ export function BoardWorkbench({
   const [deletingMountId, setDeletingMountId] = useState("");
   const [issueForm, setIssueForm] = useState<"new" | BoardIssue | null>(null);
   const [confirmDeleteIssue, setConfirmDeleteIssue] = useState(false);
-  const [moveFeedbackByIssue, setMoveFeedbackByIssue] = useState<Record<string, BoardIssueMoveResult>>({});
-  const [verifyReceiptByIssue, setVerifyReceiptByIssue] = useState<Record<string, VerifyGateReceipt>>({});
+  const [moveFeedbackByIssue, setMoveFeedbackByIssue] = useState<Record<string, MoveFeedbackEntry>>({});
+  const [verifyReceiptByIssue, setVerifyReceiptByIssue] = useState<Record<string, VerifyReceiptEntry>>({});
   const [reasonDrafts, setReasonDrafts] = useState<Record<string, string>>({});
   const [commentDrafts, setCommentDrafts] = useState<Record<string, CommentDraft>>({});
 
@@ -412,6 +431,41 @@ export function BoardWorkbench({
     void onLoadArtifacts?.(selectedIssue.issue_id);
   }, [selectedIssue?.issue_id]);
 
+  useEffect(() => {
+    setVerifyReceiptByIssue(current => {
+      let changed = false;
+      const next: Record<string, VerifyReceiptEntry> = {};
+      for (const [id, entry] of Object.entries(current)) {
+        const issue = issueById.get(id);
+        if (issue && issue.verify_receipt === entry.base) {
+          next[id] = entry;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+    setMoveFeedbackByIssue(current => {
+      let changed = false;
+      const next: Record<string, MoveFeedbackEntry> = {};
+      for (const [id, entry] of Object.entries(current)) {
+        const issue = issueById.get(id);
+        if (!issue || !isMoveFeedbackValid(issue, entry)) {
+          changed = true;
+          continue;
+        }
+        if (!entry.syncedToAfter && matchesStamp(issue, entry.after)
+          && (!entry.before || !matchesStamp(issue, entry.before))) {
+          next[id] = { ...entry, syncedToAfter: true };
+          changed = true;
+        } else {
+          next[id] = entry;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [issueById]);
+
   function nodeName(id: string) { return nodes.find(n => n.id === id)?.name ?? id; }
   function profileName(id: string) { return profiles.find(p => p.profile_id === id)?.name ?? id; }
   function mountLabel(id: string) {
@@ -420,12 +474,24 @@ export function BoardWorkbench({
   }
 
   async function handleMove(params: BoardIssueMoveParams) {
+    const currentIssue = issueById.get(params.issue_id);
+    const beforeStamp: IssueStateStamp | null = currentIssue
+      ? { column_state: currentIssue.column_state, last_hlc_key: currentIssue.last_hlc_key }
+      : null;
+    const baseReceipt = currentIssue?.verify_receipt ?? null;
     const result = await onIssueMove(params);
     if (!result) return;
-    setMoveFeedbackByIssue(current => ({ ...current, [params.issue_id]: result }));
+    const afterStamp: IssueStateStamp = {
+      column_state: result.issue.column_state,
+      last_hlc_key: result.issue.last_hlc_key,
+    };
+    setMoveFeedbackByIssue(current => ({
+      ...current,
+      [params.issue_id]: { result, before: beforeStamp, after: afterStamp, syncedToAfter: false },
+    }));
     if (result.receipt) {
       const receipt = result.receipt;
-      setVerifyReceiptByIssue(current => ({ ...current, [params.issue_id]: receipt }));
+      setVerifyReceiptByIssue(current => ({ ...current, [params.issue_id]: { base: baseReceipt, receipt } }));
     }
     if (params.reason) {
       setReasonDrafts(current => ({ ...current, [params.issue_id]: "" }));
@@ -433,8 +499,9 @@ export function BoardWorkbench({
   }
 
   async function handleVerify(issueId: string) {
+    const baseReceipt = issueById.get(issueId)?.verify_receipt ?? null;
     const receipt = await onVerifyRun(issueId);
-    if (receipt) setVerifyReceiptByIssue(current => ({ ...current, [issueId]: receipt }));
+    if (receipt) setVerifyReceiptByIssue(current => ({ ...current, [issueId]: { base: baseReceipt, receipt } }));
   }
 
   const issueDraft = selectedIssue
@@ -453,9 +520,15 @@ export function BoardWorkbench({
     () => new Map(selectedArtifacts.map(a => [a.artifact_id, a])),
     [selectedArtifacts],
   );
-  const selectedMoveFeedback = selectedIssue ? moveFeedbackByIssue[selectedIssue.issue_id] : undefined;
+  const selectedMoveEntry = selectedIssue ? moveFeedbackByIssue[selectedIssue.issue_id] : undefined;
+  const selectedMoveFeedback = selectedIssue && selectedMoveEntry && isMoveFeedbackValid(selectedIssue, selectedMoveEntry)
+    ? selectedMoveEntry.result
+    : undefined;
+  const selectedVerifyEntry = selectedIssue ? verifyReceiptByIssue[selectedIssue.issue_id] : undefined;
   const activeReceipt = selectedIssue
-    ? (verifyReceiptByIssue[selectedIssue.issue_id] ?? selectedIssue.verify_receipt)
+    ? (selectedVerifyEntry && selectedIssue.verify_receipt === selectedVerifyEntry.base
+      ? selectedVerifyEntry.receipt
+      : selectedIssue.verify_receipt)
     : null;
   const selectedChildren = selectedIssue
     ? projectIssues.filter(i => i.parent_issue_id === selectedIssue.issue_id)
@@ -606,7 +679,7 @@ export function BoardWorkbench({
             <div className="kanban-col-body stack">
               {!colIssues.length && <p className="meta kanban-empty">空</p>}
               {colIssues.map(issue => {
-                const halted = isLoopHalted(issue);
+                const halted = isLoopHalted(issue, selectedProject.max_auto_cycles);
                 const parent = issue.parent_issue_id ? issueById.get(issue.parent_issue_id) : undefined;
                 const childCount = childrenCountByParent.get(issue.issue_id) ?? 0;
                 return <article key={issue.issue_id}
@@ -656,7 +729,7 @@ export function BoardWorkbench({
               <h2>{selectedIssue.title}</h2>
               <Badge>{selectedIssue.column_state}</Badge>
               <Badge>{selectedIssue.issue_id}</Badge>
-              {isLoopHalted(selectedIssue) && <span className="badge badge-danger">
+              {isLoopHalted(selectedIssue, selectedProject.max_auto_cycles) && <span className="badge badge-danger">
                 <AlertTriangle /> Loop Halted（已熔断 · 返工 {selectedIssue.auto_retry_count} 次）
               </span>}
             </div>
@@ -746,7 +819,7 @@ export function BoardWorkbench({
                 退回 Todo
               </Button>
             </>}
-            {selectedIssue.column_state === "blocked" && (isLoopHalted(selectedIssue) ? <>
+            {selectedIssue.column_state === "blocked" && (isLoopHalted(selectedIssue, selectedProject.max_auto_cycles) ? <>
               <Button className="primary" disabled={busy}
                 onClick={() => handleMove({
                   issue_id: selectedIssue.issue_id,
@@ -798,7 +871,7 @@ export function BoardWorkbench({
 
           {selectedMoveFeedback?.gate_passed === false && <div role="alert" className="stack">
             <strong>
-              确定性门禁未通过{selectedMoveFeedback.loop_halted ? " · 已触发 3 次返工熔断（Loop Halted）" : ""}
+              确定性门禁未通过{selectedMoveFeedback.loop_halted ? ` · 已触发 ${selectedProject.max_auto_cycles || 3} 次返工熔断（Loop Halted）` : ""}
             </strong>
             {selectedMoveFeedback.receipt?.stderr_tail && <pre>{selectedMoveFeedback.receipt.stderr_tail}</pre>}
           </div>}

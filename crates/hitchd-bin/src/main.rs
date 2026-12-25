@@ -39,9 +39,10 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
         Some("self-test" | "--self-test") if args.next().is_none() => self_test::run()?,
         Some("worker-mcp") => {
             use hitchd_orchestrator::{CallerScope, serve_stdio};
-            use hitchd_protocol::{NodeId, ThreadId};
+            use hitchd_protocol::{BotId, NodeId, ProjectId, ThreadId};
             let mut scope = CallerScope::default();
             let mut depth = None;
+            let mut bot_id: Option<BotId> = None;
             while let Some(arg) = args.next() {
                 let Some(value) = args
                     .next()
@@ -55,6 +56,10 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
                     Some("--parent-thread") if scope.parent_thread_id.is_none() => {
                         scope.parent_thread_id = Some(ThreadId(value))
                     }
+                    Some("--bot-id") if bot_id.is_none() => bot_id = Some(BotId(value)),
+                    Some("--project-id") if scope.project_id.is_none() => {
+                        scope.project_id = Some(ProjectId(value))
+                    }
                     Some("--visible-nodes") if scope.visible_nodes.is_none() => {
                         if value.split(',').any(|s| s.trim().is_empty()) {
                             return Ok(usage());
@@ -67,6 +72,25 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             }
             scope.depth = depth.unwrap_or(0);
             let state = std::sync::Arc::new(GatewayState::open(HitchHomePaths::from_env()?)?);
+            if let Some(ref bid) = bot_id {
+                let bot = state
+                    .bots()
+                    .get_bot(bid)?
+                    .ok_or_else(|| format!("unknown bot_id: {}", bid.0))?;
+                scope.bot_id = Some(bot.bot_id.clone());
+                if scope.parent_thread_id.is_none() {
+                    scope.parent_thread_id = bot.home_thread_id.clone();
+                }
+                scope.visible_nodes = match scope.visible_nodes {
+                    Some(explicit) => Some(
+                        explicit
+                            .into_iter()
+                            .filter(|n| bot.visible_nodes.contains(n))
+                            .collect(),
+                    ),
+                    None => Some(bot.visible_nodes),
+                };
+            }
             serve_stdio(
                 tokio::io::stdin(),
                 tokio::io::stdout(),

@@ -574,8 +574,17 @@ async fn three_consecutive_verify_failures_trigger_loop_halt_and_require_human_o
             "Pre-req",
             Some(&fx.mount_id),
             vec![],
-            Some(BoardColumnState::Done),
+            Some(BoardColumnState::Todo),
         ))
+        .await
+        .unwrap();
+    fx.engine
+        .move_issue(BoardIssueMoveParams {
+            issue_id: blocker.issue_id.clone(),
+            target_column: BoardColumnState::Done,
+            bypass_gate_by_human: Some(true),
+            reason: Some("Human pre-req completed".into()),
+        })
         .await
         .unwrap();
 
@@ -1006,8 +1015,7 @@ async fn board_mcp_stdio_end_to_end_and_ignores_llm_human_bypass() {
     // 10. Child worker (depth >= 1) and invisible-node caller scopes are rejected.
     let child_scope = CallerScope {
         depth: 1,
-        parent_thread_id: None,
-        visible_nodes: None,
+        ..Default::default()
     };
     let denied = handle_board_mcp_request(
         json!({
@@ -1031,8 +1039,8 @@ async fn board_mcp_stdio_end_to_end_and_ignores_llm_human_bypass() {
 
     let restricted_scope = CallerScope {
         depth: 0,
-        parent_thread_id: None,
         visible_nodes: Some(vec![NodeId("other-node".into())]),
+        ..Default::default()
     };
     let invisible = handle_board_mcp_request(
         json!({
@@ -1252,8 +1260,8 @@ async fn dag_auto_unlock_waits_for_all_blockers_and_skips_loop_halted_cards() {
         .move_issue(BoardIssueMoveParams {
             issue_id: a.issue_id.clone(),
             target_column: BoardColumnState::Done,
-            bypass_gate_by_human: None,
-            reason: None,
+            bypass_gate_by_human: Some(true),
+            reason: Some("Human shipped A".into()),
         })
         .await
         .unwrap();
@@ -1273,8 +1281,8 @@ async fn dag_auto_unlock_waits_for_all_blockers_and_skips_loop_halted_cards() {
         .move_issue(BoardIssueMoveParams {
             issue_id: b.issue_id.clone(),
             target_column: BoardColumnState::Done,
-            bypass_gate_by_human: None,
-            reason: None,
+            bypass_gate_by_human: Some(true),
+            reason: Some("Human shipped B".into()),
         })
         .await
         .unwrap();
@@ -1285,6 +1293,33 @@ async fn dag_auto_unlock_waits_for_all_blockers_and_skips_loop_halted_cards() {
     );
 }
 
+#[tokio::test]
+async fn delete_issue_broadcasts_deleted_board_update() {
+    let fx = setup_fixture(vec![], vec![], 3, []);
+    let mut board_rx = fx.engine.subscribe_board();
+    let issue = fx
+        .engine
+        .create_issue(issue_create(
+            &fx.project_id,
+            "iss-del",
+            "Disposable card",
+            None,
+            vec![],
+            Some(BoardColumnState::Todo),
+        ))
+        .await
+        .unwrap();
+    let _ = board_rx.recv().await.unwrap();
+
+    let res = fx.engine.delete_issue(&issue.issue_id).await.unwrap();
+    assert!(res.deleted);
+    let ev = board_rx.recv().await.unwrap();
+    assert_eq!(ev.project_id, fx.project_id);
+    assert_eq!(ev.issue.issue_id, issue.issue_id);
+    assert!(ev.issue.deleted);
+    assert!(ev.latest_comment.is_none());
+}
+
 #[test]
 fn orchestrator_cargo_toml_has_zero_hitchd_pty_dependency() {
     let manifest = include_str!("../Cargo.toml");
@@ -1292,4 +1327,286 @@ fn orchestrator_cargo_toml_has_zero_hitchd_pty_dependency() {
         !manifest.contains("hitchd-pty"),
         "hitchd-orchestrator must remain strictly isolated from hitchd-pty"
     );
+}
+
+#[tokio::test]
+async fn p0_1_board_mcp_and_engine_block_verify_gate_bypasses() {
+    // Mount has verify_commands while project has none, plus a second mount with no verify_commands.
+    let fx = setup_fixture(
+        vec![],
+        vec!["cargo test --mount".into()],
+        3,
+        [ScriptedVerify::pass()],
+    );
+    let unguarded_mount = MountId("mnt-no-verify".into());
+    fx.engine
+        .storage()
+        .upsert_mount(&ProjectMount {
+            mount_id: unguarded_mount.clone(),
+            project_id: fx.project_id.clone(),
+            node_id: NodeId("node-dev".into()),
+            role: MountRole::WindowsDebug,
+            local_path: "/repos/hitch-unguarded".into(),
+            strategy_kind: WorkspaceStrategyKind::GitWorktree,
+            worktree_include: Vec::new(),
+            setup_commands: Vec::new(),
+            verify_commands: Vec::new(),
+            last_hlc_key: String::new(),
+            deleted: false,
+        })
+        .unwrap();
+
+    let scope = CallerScope::default();
+
+    // (b-1) board_issue_create via MCP cannot directly specify in_review or done.
+    for forbidden_col in ["in_review", "done"] {
+        let resp = handle_board_mcp_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_issue_create",
+                    "arguments": {
+                        "project_id": "proj-hitch",
+                        "issue_id": format!("iss-forbid-{forbidden_col}"),
+                        "title": "Sneaky card",
+                        "column_state": forbidden_col
+                    }
+                }
+            }),
+            &fx.engine,
+            &scope,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "board_issue_create({forbidden_col}) must be rejected via MCP: {resp}"
+        );
+    }
+
+    // (b-2) Direct BoardEngine::create_issue(Done) must also be rejected when verify_commands apply.
+    let direct_done_err = fx
+        .engine
+        .create_issue(issue_create(
+            &fx.project_id,
+            "iss-direct-done",
+            "Bypass Done on create",
+            Some(&fx.mount_id),
+            vec![],
+            Some(BoardColumnState::Done),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(direct_done_err, OrchestratorError::Invalid(_)));
+
+    // Create guarded card + downstream blocked card.
+    let guarded = fx
+        .engine
+        .create_issue(issue_create(
+            &fx.project_id,
+            "iss-guarded",
+            "Guarded work",
+            Some(&fx.mount_id),
+            vec![],
+            Some(BoardColumnState::InProgress),
+        ))
+        .await
+        .unwrap();
+    let downstream = fx
+        .engine
+        .create_issue(issue_create(
+            &fx.project_id,
+            "iss-downstream",
+            "Downstream blocked",
+            None,
+            vec!["iss-guarded"],
+            Some(BoardColumnState::Blocked),
+        ))
+        .await
+        .unwrap();
+
+    // (a-1) LLM attempts to clear target_mount_id via board_issue_update to evade verify_commands.
+    let clear_mount_resp = handle_board_mcp_request(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "board_issue_update",
+                "arguments": {
+                    "issue_id": "iss-guarded",
+                    "target_mount_id": null
+                }
+            }
+        }),
+        &fx.engine,
+        &scope,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        clear_mount_resp["result"]["isError"], true,
+        "clearing guarded target_mount_id via MCP must be rejected: {clear_mount_resp}"
+    );
+    assert_eq!(
+        fx.engine.get_issue(&guarded.issue_id).unwrap().target_mount_id,
+        Some(fx.mount_id.clone())
+    );
+
+    // (a-2) LLM attempts to switch target_mount_id to a mount without verify_commands.
+    let switch_mount_resp = handle_board_mcp_request(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "board_issue_update",
+                "arguments": {
+                    "issue_id": "iss-guarded",
+                    "target_mount_id": unguarded_mount.0
+                }
+            }
+        }),
+        &fx.engine,
+        &scope,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        switch_mount_resp["result"]["isError"], true,
+        "switching to unguarded mount via MCP must be rejected: {switch_mount_resp}"
+    );
+    assert_eq!(
+        fx.engine.get_issue(&guarded.issue_id).unwrap().target_mount_id,
+        Some(fx.mount_id.clone())
+    );
+
+    // (c-1) LLM attempts to jump directly to done via MCP (even with bypass_gate_by_human: true).
+    let direct_done_mcp = handle_board_mcp_request(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "board_issue_move",
+                "arguments": {
+                    "issue_id": "iss-guarded",
+                    "target_column": "done",
+                    "bypass_gate_by_human": true
+                }
+            }
+        }),
+        &fx.engine,
+        &scope,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        direct_done_mcp["result"]["isError"], true,
+        "direct move to done without passing gate must be rejected via MCP: {direct_done_mcp}"
+    );
+    assert_eq!(
+        fx.engine.get_issue(&downstream.issue_id).unwrap().column_state,
+        BoardColumnState::Blocked
+    );
+
+    // (c-2) Direct non-human BoardEngine::move_issue(Done) without passing receipt is rejected.
+    let direct_done_engine = fx
+        .engine
+        .move_issue(BoardIssueMoveParams {
+            issue_id: guarded.issue_id.clone(),
+            target_column: BoardColumnState::Done,
+            bypass_gate_by_human: None,
+            reason: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(direct_done_engine, OrchestratorError::Invalid(_)));
+    assert_eq!(
+        fx.engine.get_issue(&downstream.issue_id).unwrap().column_state,
+        BoardColumnState::Blocked
+    );
+
+    // Positive path: pass in_review gate, then move to done unlocks downstream card.
+    let review = fx
+        .engine
+        .move_issue(BoardIssueMoveParams {
+            issue_id: guarded.issue_id.clone(),
+            target_column: BoardColumnState::InReview,
+            bypass_gate_by_human: None,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(review.gate_passed, Some(true));
+    assert_eq!(review.issue.column_state, BoardColumnState::InReview);
+
+    let done = fx
+        .engine
+        .move_issue(BoardIssueMoveParams {
+            issue_id: guarded.issue_id.clone(),
+            target_column: BoardColumnState::Done,
+            bypass_gate_by_human: None,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(done.issue.column_state, BoardColumnState::Done);
+    assert_eq!(done.unlocked_issue_ids, vec![downstream.issue_id]);
+}
+
+#[tokio::test]
+async fn p1_9_sanitize_receipt_preserves_utf8_safe_tail_root_cause() {
+    let mut long_stderr = String::new();
+    for i in 0..400 {
+        long_stderr.push_str(&format!("编译噪音日志行-{i}-🔥\n"));
+    }
+    long_stderr.push_str(&format!("secret={TEST_SECRET}\n"));
+    long_stderr.push_str("error[E0308]: FINAL_ROOT_CAUSE_LINE\n");
+    assert!(long_stderr.len() > 8192);
+
+    let fx = setup_fixture(
+        vec!["cargo test".into()],
+        vec![],
+        3,
+        [ScriptedVerify::fail(long_stderr)],
+    );
+    let issue = fx
+        .engine
+        .create_issue(issue_create(
+            &fx.project_id,
+            "iss-tail",
+            "Long stderr test",
+            Some(&fx.mount_id),
+            vec![],
+            Some(BoardColumnState::InProgress),
+        ))
+        .await
+        .unwrap();
+
+    let res = fx
+        .engine
+        .move_issue(BoardIssueMoveParams {
+            issue_id: issue.issue_id.clone(),
+            target_column: BoardColumnState::InReview,
+            bypass_gate_by_human: None,
+            reason: None,
+        })
+        .await
+        .unwrap();
+
+    let receipt = res.receipt.expect("verify receipt present");
+    let tail = receipt.stderr_tail.as_deref().expect("stderr_tail present");
+    assert!(tail.len() <= 8192, "tail exceeded budget: {}", tail.len());
+    assert!(
+        tail.contains("FINAL_ROOT_CAUSE_LINE"),
+        "expected root cause line at tail, got: {tail}"
+    );
+    assert!(
+        !tail.contains(TEST_SECRET),
+        "secret leaked into tail: {tail}"
+    );
+    assert!(tail.contains("[REDACTED]"));
 }

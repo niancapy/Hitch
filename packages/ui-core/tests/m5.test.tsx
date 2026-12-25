@@ -334,3 +334,83 @@ it("renders unified Global Inbox with Permission, LoopHalted and ReviewReady ite
   fireEvent.click(screen.getByRole("button", { name: "允许本次" }));
   expect(onResolve).toHaveBeenCalledWith({ target_node_id: "linux-dev", request_id: "req-1", decision: "allow_once" });
 });
+
+it("respects custom project max_auto_cycles threshold for Loop Halted state and human bypass", async () => {
+  const customProject: ProjectSummary = { ...project, max_auto_cycles: 2 };
+  const customHalted: BoardIssue = {
+    ...issues[2]!, issue_id: "iss-2x", auto_retry_count: 2, column_state: "blocked",
+  };
+  const onIssueMove = vi.fn().mockResolvedValue({
+    issue: { ...customHalted, column_state: "todo", auto_retry_count: 0 },
+    gate_passed: null, receipt: null, loop_halted: false, unlocked_issue_ids: [],
+  });
+  render(<BoardWorkbench
+    projects={[customProject]} mounts={mounts} issues={[customHalted]} nodes={nodes} profiles={profiles}
+    commentsByIssue={{}} artifactsByIssue={{}} selectedProjectId="proj-1" selectedIssueId="iss-2x"
+    onSelectProject={vi.fn()} onSelectIssue={vi.fn()} busy={false}
+    onProjectUpsert={vi.fn().mockResolvedValue(true)} onProjectDelete={vi.fn().mockResolvedValue(true)}
+    onMountUpsert={vi.fn().mockResolvedValue(true)} onMountDelete={vi.fn().mockResolvedValue(true)}
+    onIssueCreate={vi.fn().mockResolvedValue(undefined)} onIssueUpdate={vi.fn().mockResolvedValue(undefined)}
+    onIssueMove={onIssueMove} onIssueDelete={vi.fn().mockResolvedValue(true)}
+    onLoadComments={vi.fn().mockResolvedValue(undefined)} onCommentAdd={vi.fn().mockResolvedValue(true)}
+    onVerifyRun={vi.fn().mockResolvedValue(undefined)}
+  />);
+  expect(screen.getByText(/Loop Halted（已熔断 · 返工 2 次）/)).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /人工介入重置/ })); });
+  expect(onIssueMove).toHaveBeenCalledWith(expect.objectContaining({
+    issue_id: "iss-2x", target_column: "todo", bypass_gate_by_human: true,
+  }));
+});
+
+it("invalidates local verify receipt and move failure alerts when prop updates arrive from board_updated", async () => {
+  const targetIssue: BoardIssue = {
+    ...issues[1]!,
+    column_state: "in_progress",
+    auto_retry_count: 2,
+    verify_receipt: null,
+    last_hlc_key: "2",
+  };
+  const onIssueMove = vi.fn().mockResolvedValue({
+    issue: { ...targetIssue, column_state: "blocked", auto_retry_count: 3, verify_receipt: receiptFail, last_hlc_key: "3" },
+    gate_passed: false, receipt: receiptFail, loop_halted: true, unlocked_issue_ids: [],
+  } satisfies BoardIssueMoveResult);
+  const onVerifyRun = vi.fn().mockResolvedValue(receiptFail);
+
+  const baseProps = {
+    projects: [project], mounts, issues: [targetIssue], nodes, profiles,
+    commentsByIssue: {}, artifactsByIssue: {},
+    selectedProjectId: "proj-1", selectedIssueId: targetIssue.issue_id,
+    onSelectProject: vi.fn(), onSelectIssue: vi.fn(), busy: false,
+    onProjectUpsert: vi.fn().mockResolvedValue(true), onProjectDelete: vi.fn().mockResolvedValue(true),
+    onMountUpsert: vi.fn().mockResolvedValue(true), onMountDelete: vi.fn().mockResolvedValue(true),
+    onIssueCreate: vi.fn().mockResolvedValue(undefined), onIssueUpdate: vi.fn().mockResolvedValue(undefined),
+    onIssueMove, onIssueDelete: vi.fn().mockResolvedValue(true),
+    onLoadComments: vi.fn().mockResolvedValue(undefined), onCommentAdd: vi.fn().mockResolvedValue(true),
+    onVerifyRun,
+  };
+
+  const { rerender } = render(<BoardWorkbench {...baseProps} />);
+
+  // Trigger gate-failed move + local manual verify failure (exit 101)
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "提交审阅 (InReview)" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /手动运行验证/ })); });
+  expect(screen.getByRole("alert").textContent).toContain("确定性门禁未通过");
+  expect(screen.getByText(/失败 · exit 101/)).toBeTruthy();
+  expect(screen.getByText(/tree: deadbeef99/)).toBeTruthy();
+
+  // Authoritative update arrives via props (exit 0 + column_state: 'in_review')
+  const updatedIssue: BoardIssue = {
+    ...targetIssue,
+    column_state: "in_review",
+    auto_retry_count: 0,
+    verify_receipt: receiptOk,
+    last_hlc_key: "4",
+  };
+  rerender(<BoardWorkbench {...baseProps} issues={[updatedIssue]} />);
+
+  expect(screen.getByText(/通过 · exit 0/)).toBeTruthy();
+  expect(screen.getByText(/tree: abcdef1234/)).toBeTruthy();
+  expect(screen.queryByText(/失败 · exit 101/)).toBeNull();
+  expect(screen.queryByText(/tree: deadbeef99/)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});

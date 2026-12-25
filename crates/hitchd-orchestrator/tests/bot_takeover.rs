@@ -706,3 +706,179 @@ fn takeover_bind_handoff_unbind_and_dispatch_authorization() {
     assert_eq!(only_b.len(), 1);
     assert!(!only_b[0].active);
 }
+
+#[test]
+fn p1_7_sleeping_put_mind_preserves_db_baseline_across_cold_restart() {
+    let (dir, storage) = open_storage();
+    let mind = Arc::new(FsBotMindProvider::new(dir.path().join("mind")));
+    let lifecycle = Arc::new(RecordingLifecycle::default());
+    let bots = BotHostManager::new(storage.clone(), mind.clone(), lifecycle.clone());
+
+    let bot_id = BotId("bot-cold-mind".into());
+    bots.upsert_bot(bot_params("bot-cold-mind", "Cold Mind", &["node-mac"]), 1_000)
+        .unwrap();
+    let v1 = bots
+        .put_mind(
+            BotMindUpdateParams {
+                bot_id: bot_id.clone(),
+                soul_md: Some("# Soul v1".into()),
+                memory_md: Some("# Memory v1".into()),
+            },
+            2_000,
+        )
+        .unwrap();
+
+    bots.sleep_bot(&bot_id, 3_000).unwrap();
+
+    // Update SOUL.md via RPC while sleeping: disk gets v2, DB MUST preserve v1 injected baseline!
+    let v2 = bots
+        .put_mind(
+            BotMindUpdateParams {
+                bot_id: bot_id.clone(),
+                soul_md: Some("# Soul v2 while sleeping".into()),
+                memory_md: None,
+            },
+            4_000,
+        )
+        .unwrap();
+    assert_ne!(v2.soul_sha256, v1.soul_sha256);
+    let persisted_while_sleeping = storage.get_bot(&bot_id).unwrap().unwrap();
+    assert_eq!(
+        persisted_while_sleeping.soul_sha256.as_deref(),
+        Some(v1.soul_sha256.as_str()),
+        "DB must retain last-injected soul_sha256 baseline while bot is sleeping"
+    );
+
+    // Cold restart (brand new BotHostManager with empty in-memory state):
+    // wake_bot MUST detect the sleeping put_mind change and return inject_soul == true!
+    let restarted = BotHostManager::new(storage.clone(), mind, lifecycle);
+    let wake = restarted.wake_bot(&bot_id, 5_000).unwrap();
+    assert!(
+        wake.inject_soul,
+        "cold restart after sleeping put_mind must re-inject updated SOUL.md"
+    );
+    assert!(!wake.inject_memory);
+    assert_eq!(
+        wake.bot.soul_sha256.as_deref(),
+        Some(v2.soul_sha256.as_str())
+    );
+}
+
+#[test]
+fn p1_6_concurrent_bot_delete_and_takeover_bind_maintain_invariants() {
+    use std::sync::Barrier;
+
+    let (_dir, storage) = open_storage();
+    seed_project(&storage, "proj-race", "Race Project");
+
+    let bots = BotHostManager::with_defaults(storage.clone());
+    let takeovers = ProjectTakeoverManager::new(storage.clone());
+
+    // 1. Concurrent bot.delete(B) vs takeover.bind(P, B, role) must never leave a dangling active takeover.
+    for round in 0..30 {
+        let bid = BotId(format!("bot-race-{round}"));
+        bots.upsert_bot(
+            bot_params(&bid.0, "Race Bot", &["node-mac"]),
+            10_000 + round,
+        )
+        .unwrap();
+
+        let barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            let bots_ref = &bots;
+            let takeovers_ref = &takeovers;
+            let bid_del = bid.clone();
+            let bid_bind = bid.clone();
+            let bar = &barrier;
+            s.spawn(move || {
+                bar.wait();
+                let _ = bots_ref.delete_bot(&bid_del);
+            });
+            s.spawn(move || {
+                bar.wait();
+                let _ = takeovers_ref.bind(
+                    TakeoverBindParams {
+                        takeover_id: Some(TakeoverId(format!("tk-race-{round}"))),
+                        project_id: ProjectId("proj-race".into()),
+                        bot_id: bid_bind,
+                        role: "lead".into(),
+                        autonomy_mode: AutonomyMode::Supervised,
+                        allowed_profiles: vec![],
+                    },
+                    20_000 + round,
+                );
+            });
+        });
+
+        assert!(
+            storage.get_bot(&bid).unwrap().is_none(),
+            "round {round}: bot must be deleted"
+        );
+        let active_for_deleted: Vec<_> = storage
+            .list_project_takeovers(Some(&ProjectId("proj-race".into())), Some(&bid))
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.active)
+            .collect();
+        assert!(
+            active_for_deleted.is_empty(),
+            "round {round}: dangling active takeover left for deleted bot: {active_for_deleted:?}"
+        );
+    }
+
+    // 2. Concurrent dual takeover.bind(P, *, same_role) must leave at most 1 active takeover for that role.
+    bots.upsert_bot(bot_params("bot-c1", "C1", &["node-mac"]), 30_000)
+        .unwrap();
+    bots.upsert_bot(bot_params("bot-c2", "C2", &["node-mac"]), 30_001)
+        .unwrap();
+    for round in 0..30 {
+        let barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            let t1 = &takeovers;
+            let t2 = &takeovers;
+            let bar = &barrier;
+            s.spawn(move || {
+                bar.wait();
+                t1.bind(
+                    TakeoverBindParams {
+                        takeover_id: Some(TakeoverId(format!("tk-dual-a-{round}"))),
+                        project_id: ProjectId("proj-race".into()),
+                        bot_id: BotId("bot-c1".into()),
+                        role: "architect".into(),
+                        autonomy_mode: AutonomyMode::Supervised,
+                        allowed_profiles: vec![],
+                    },
+                    40_000 + round,
+                )
+                .unwrap();
+            });
+            s.spawn(move || {
+                bar.wait();
+                t2.bind(
+                    TakeoverBindParams {
+                        takeover_id: Some(TakeoverId(format!("tk-dual-b-{round}"))),
+                        project_id: ProjectId("proj-race".into()),
+                        bot_id: BotId("bot-c2".into()),
+                        role: "architect".into(),
+                        autonomy_mode: AutonomyMode::Autonomous,
+                        allowed_profiles: vec![],
+                    },
+                    40_000 + round,
+                )
+                .unwrap();
+            });
+        });
+
+        let active_arch: Vec<_> = storage
+            .list_project_takeovers(Some(&ProjectId("proj-race".into())), None)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.active && t.role == "architect")
+            .collect();
+        assert_eq!(
+            active_arch.len(),
+            1,
+            "round {round}: expected exactly 1 active takeover for role=architect, got {active_arch:?}"
+        );
+    }
+}

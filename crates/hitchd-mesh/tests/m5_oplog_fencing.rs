@@ -1053,3 +1053,62 @@ fn remote_mount_attack_preserves_local_path_and_fences_stale_workspace_sync() {
     );
     assert!(!dst_ws.path().join("added.rs").exists());
 }
+
+#[test]
+fn p0_2_sqlite_immediate_fencing_validator_uses_live_clock_and_requires_lease_on_worktree() {
+    use hitchd_mesh::workspace_sync::SqliteFencingValidator;
+    use rusqlite::TransactionBehavior;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let home = tempdir().unwrap();
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let storage = Storage::open(home.path(), SecretRedactor::default()).unwrap();
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    seed_mount_and_lease(
+        home.path(),
+        &storage,
+        "mnt-wt-live",
+        WorkspaceStrategyKind::GitWorktree,
+        dst.path(),
+        Some(("run-1", "node-worker", 1, now_ms - 10)),
+    );
+    let (plan, blobs) = prepare_sync_patch(src.path(), dst.path());
+    let options = SyncOptions::default();
+
+    let mut db = Connection::open(home.path().join("state.sqlite")).unwrap();
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let validator = SqliteFencingValidator::new(&tx);
+
+    // Live wall-clock check (no with_now_ms) with require_lease(true) rejects expired GitWorktree lease.
+    let expired_live = FencingCheck::new(MountId("mnt-wt-live".into()), 1)
+        .with_holder_node(NodeId("node-worker".into()))
+        .require_lease(true);
+    assert!(matches!(
+        apply_workspace_sync(
+            dst.path(),
+            &plan,
+            &blobs,
+            &options,
+            Some((&validator, &expired_live))
+        ),
+        Err(SyncError::FencingRejected {
+            expected_epoch: 1,
+            actual_epoch: Some(1),
+            reason: FencingRejectReason::ExpiredLease,
+            ..
+        })
+    ));
+    tx.commit().unwrap();
+    assert_eq!(
+        fs::read(dst.path().join("existing.rs")).unwrap(),
+        b"original-bytes"
+    );
+    assert!(!dst.path().join("added.rs").exists());
+}

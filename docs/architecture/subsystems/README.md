@@ -13,6 +13,8 @@
 
 [M4 Worker 编排、配额、Arena 与交接](m4-orchestrator-arena.md) 记录设备目录、用量结算、候选工作树、跨节点执行与续推。
 
+[M5 跨机多挂载点、看板门禁、常驻 Bot 与接管工作台](m5-board-bots-takeover.md) 记录 Fencing 锁、Board DAG 门禁与熔断、常驻 Bot L0/L1/L2、能力令牌双重围栏、换帅、`board-mcp` 与四大薄工作台。
+
 [M6 自愈热升级看门狗、全链路 Trace 与全网资源仪表盘](m6-watchdog-observability.md) 记录 A/B 双槽看门狗切槽回滚、跨节点 Trace 瀑布流与定点微美元资源聚合。
 
 | 子系统与入口 | 职责 | 约束 |
