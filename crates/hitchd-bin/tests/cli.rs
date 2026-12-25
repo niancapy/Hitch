@@ -375,3 +375,67 @@ async fn promote_and_ssh_trust_bridge_round_trip() {
     child.terminate().await.unwrap();
     task.abort();
 }
+
+#[tokio::test]
+async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
+    use hitchd_acp::config::{HitchHomePaths, NodeLocalConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let home_dir = dir.path().join("node");
+    let home = HitchHomePaths::new(&home_dir);
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    config.listen_addr = addr.to_string();
+    config.save_atomic(&home).unwrap();
+
+    // --observation-ms without --watch must be rejected.
+    let bad = spawn_and_capture(
+        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .cwd(dir.path())
+            .args(["promote", "--self-test", "--observation-ms", "400", "--home"])
+            .arg(&home_dir),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(!bad.status.success());
+
+    // Valid --watch invocation stages hitchd-next, promotes to hitchd-stable, and verifies /health.
+    let health_url = format!("http://{addr}/health");
+    let out = spawn_and_capture(
+        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .cwd(dir.path())
+            .args([
+                "promote",
+                "--self-test",
+                "--watch",
+                "--observation-ms",
+                "400",
+                "--health-url",
+                &health_url,
+                "--expected-version",
+                env!("CARGO_PKG_VERSION"),
+                "--home",
+            ])
+            .arg(&home_dir),
+        Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: Value = serde_json::from_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+    assert_eq!(receipt["outcome"], "promoted");
+    assert_eq!(receipt["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        home_dir
+            .join("bin")
+            .join(format!("hitchd-stable{}", std::env::consts::EXE_SUFFIX))
+            .is_file()
+    );
+}

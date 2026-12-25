@@ -418,11 +418,13 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
         .find(|s| s.span_id == "turn:thread-linux-main:turn-1")
         .unwrap();
     assert_eq!(turn1_span.status, "completed");
-    assert_eq!(turn1_span.detail["tool_call_count"], 1);
-    assert_eq!(turn1_span.detail["approval_count"], 1);
-    assert_eq!(turn1_span.detail["delta_count"], 1);
+    let turn1_detail: serde_json::Value =
+        serde_json::from_str(turn1_span.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(turn1_detail["tool_call_count"], 1);
+    assert_eq!(turn1_detail["approval_count"], 1);
+    assert_eq!(turn1_detail["delta_count"], 1);
     assert_eq!(
-        turn1_span.detail["checkpoint_git_tree_oid"],
+        turn1_detail["checkpoint_git_tree_oid"],
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     );
 
@@ -433,8 +435,10 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
         .find(|s| s.span_id == "turn:thread-linux-main:turn-2")
         .unwrap();
     assert_eq!(turn2_span.status, "rolled_back");
-    assert_eq!(turn2_span.detail["rollback_count"], 1);
-    assert_eq!(turn2_span.detail["error_count"], 1);
+    let turn2_detail: serde_json::Value =
+        serde_json::from_str(turn2_span.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(turn2_detail["rollback_count"], 1);
+    assert_eq!(turn2_detail["error_count"], 1);
 
     // Idempotency: merging the same remote again (or duplicating remotes) produces identical output.
     let merged_twice = merge_remote_waterfalls(merged.clone(), vec![local_win.clone(), local_linux]);
@@ -720,69 +724,68 @@ fn mesh_resource_dashboard_sums_microdollars_without_float_drift_and_reports_ale
 
     // Check individual snapshots first.
     assert_eq!(snap_a.spent_micros, 300_000);
-    assert_eq!(snap_a.spent_usd, 0.30);
+    assert_eq!(snap_a.cap_micros, 1_000_000);
+    assert_eq!(snap_a.today_spent_usd, 0.30);
     assert!(!snap_a.budget_reached);
-    assert_eq!(snap_a.cap_utilization_ratio, Some(0.3));
-    assert_eq!(snap_a.active_cooldowns.len(), 1);
-    assert_eq!(snap_a.active_cooldowns[0].record.adapter, AdapterKind::Codex);
-    assert_eq!(snap_a.active_cooldowns[0].remaining_ms, 45_000);
+    assert_eq!(snap_a.cooldowns.len(), 1);
+    assert_eq!(snap_a.cooldowns[0].adapter, AdapterKind::Codex);
+    assert_eq!(snap_a.cooldowns[0].reset_at_ms, now_ms + 45_000);
     assert_eq!(snap_a.workload.active_threads, 2);
-    assert_eq!(snap_a.workload.awaiting_permission_threads, 1);
-    assert_eq!(snap_a.workload.active_worker_runs, 1);
-    assert_eq!(snap_a.workload.recent_worker_runs_24h, 1);
+    assert_eq!(snap_a.workload.running_workers, 1);
+    assert_eq!(snap_a.workload.open_issues, 0);
 
     assert_eq!(snap_b.spent_micros, 700_000);
-    assert_eq!(snap_b.spent_usd, 0.70);
+    assert_eq!(snap_b.cap_micros, 500_000);
+    assert_eq!(snap_b.today_spent_usd, 0.70);
     assert!(snap_b.budget_reached);
-    assert_eq!(snap_b.cap_utilization_ratio, Some(1.4));
-    assert_eq!(snap_b.workload.completed_worker_runs, 1);
-    assert_eq!(snap_b.workload.failed_worker_runs, 1);
-    assert_eq!(snap_b.workload.recent_worker_runs_24h, 1);
+    assert_eq!(snap_b.workload.running_workers, 0);
 
     assert_eq!(snap_c.spent_micros, 0);
-    assert!(!snap_c.is_constrained());
+    assert!(!snap_c.budget_reached);
+    assert!(snap_c.cooldowns.is_empty());
 
     // Aggregate full mesh dashboard.
-    let dashboard = aggregate_mesh_dashboard(vec![snap_b, snap_c, snap_a], utc_date);
+    let dashboard = aggregate_mesh_dashboard(vec![snap_b, snap_c, snap_a], utc_date, now_ms);
 
     // Exact fixed-point sum: 3 x $0.10 + 7 x $0.10 = 1_000_000 micros = exact $1.00!
     assert_eq!(dashboard.utc_date, utc_date);
     assert_eq!(dashboard.total_spent_micros, 1_000_000);
     assert_eq!(dashboard.total_spent_usd, 1.0);
-    assert_eq!(dashboard.total_daily_cap_micros, 3_500_000);
-    assert_eq!(dashboard.total_daily_cap_usd, 3.5);
-    assert_eq!(dashboard.total_input_tokens, 3 * 1_000 + 7 * 2_000);
-    assert_eq!(dashboard.total_output_tokens, 3 * 500 + 7 * 1_000);
+    assert_eq!(dashboard.total_nodes, 3);
+    assert_eq!(dashboard.online_nodes, 3);
 
-    assert_eq!(dashboard.total_node_count, 3);
-    assert_eq!(dashboard.online_node_count, 3);
-    assert_eq!(dashboard.constrained_node_count, 2); // node_a (cooldown) + node_b (budget reached)
-
-    assert_eq!(dashboard.workload.active_threads, 2);
-    assert_eq!(dashboard.workload.awaiting_permission_threads, 1);
-    assert_eq!(dashboard.workload.active_worker_runs, 1);
-    assert_eq!(dashboard.workload.completed_worker_runs, 1);
-    assert_eq!(dashboard.workload.failed_worker_runs, 1);
-    assert_eq!(dashboard.workload.recent_worker_runs_24h, 2);
+    let total_input_tokens: u64 = dashboard
+        .nodes
+        .iter()
+        .flat_map(|n| &n.cost_entries)
+        .map(|e| e.input_tokens)
+        .sum();
+    let total_output_tokens: u64 = dashboard
+        .nodes
+        .iter()
+        .flat_map(|n| &n.cost_entries)
+        .map(|e| e.output_tokens)
+        .sum();
+    assert_eq!(total_input_tokens, 3 * 1_000 + 7 * 2_000);
+    assert_eq!(total_output_tokens, 3 * 500 + 7 * 1_000);
 
     // Exact alert slot verification.
     assert_eq!(dashboard.alert_slots.len(), 2);
 
     let alert_a = &dashboard.alert_slots[0];
     assert_eq!(alert_a.node_id, node_a);
-    assert_eq!(alert_a.adapter_slot, "codex");
-    assert_eq!(alert_a.adapter, Some(AdapterKind::Codex));
+    assert_eq!(alert_a.node_name, "Linux Box");
+    assert_eq!(alert_a.adapter, AdapterKind::Codex);
     assert_eq!(alert_a.kind, QuotaAlertKind::Cooldown);
     assert_eq!(alert_a.remaining_cooldown_ms, Some(45_000));
-    assert_eq!(alert_a.reset_at_ms, Some(now_ms + 45_000));
 
     let alert_b = &dashboard.alert_slots[1];
     assert_eq!(alert_b.node_id, node_b);
-    assert_eq!(alert_b.adapter_slot, "system_pi");
-    assert_eq!(alert_b.adapter, Some(AdapterKind::SystemPi));
+    assert_eq!(alert_b.node_name, "Windows GPU");
+    assert_eq!(alert_b.adapter, AdapterKind::SystemPi);
     assert_eq!(alert_b.kind, QuotaAlertKind::DailyBudgetReached);
-    assert_eq!(alert_b.spent_micros, Some(700_000));
-    assert_eq!(alert_b.daily_cap_micros, Some(500_000));
+    assert_eq!(alert_b.spent_usd, Some(0.70));
+    assert_eq!(alert_b.cap_usd, Some(0.50));
 }
 
 #[test]
@@ -916,29 +919,30 @@ fn resource_snapshot_validates_cap_and_dashboard_filters_date_and_deduplicates_n
             .is_err()
     );
 
-    // Zero daily cap means unlimited: cap_utilization_ratio is None and budget_reached is false.
+    // Zero daily cap means unlimited: cap_micros is 0 and budget_reached is false.
     storage
         .record_api_cost(utc_date, &AdapterKind::BuiltinPi, "openai", 500, 200, 1.25)
         .unwrap();
     let unlimited =
         build_local_resource_snapshot(&storage, &node_id, "Edge", 0.0, utc_date, now_ms).unwrap();
-    assert_eq!(unlimited.daily_cap_micros, 0);
-    assert_eq!(unlimited.cap_utilization_ratio, None);
+    assert_eq!(unlimited.cap_micros, 0);
     assert!(!unlimited.budget_reached);
     assert_eq!(unlimited.spent_micros, 1_250_000);
 
-    // Older snapshot for same node and snapshot for another UTC date must not double-count.
-    let mut older = unlimited.clone();
-    older.captured_at_ms = now_ms - 60_000;
-    older.spent_micros = 999_000;
-    older.spent_usd = 0.999;
+    // Offline duplicate for same node and snapshot for another UTC date must not overwrite or double-count.
+    let mut offline_dup = unlimited.clone();
+    offline_dup.online = false;
+    offline_dup.spent_micros = 999_000;
+    offline_dup.today_spent_usd = 0.999;
 
     let mut yesterday = unlimited.clone();
     yesterday.node_id = NodeId("node-yesterday".to_owned());
     yesterday.utc_date = "2026-12-24".to_owned();
 
-    let dashboard = aggregate_mesh_dashboard(vec![older, unlimited, yesterday], utc_date);
-    assert_eq!(dashboard.total_node_count, 1);
+    let dashboard =
+        aggregate_mesh_dashboard(vec![unlimited, offline_dup, yesterday], utc_date, now_ms);
+    assert_eq!(dashboard.total_nodes, 1);
+    assert_eq!(dashboard.online_nodes, 1);
     assert_eq!(dashboard.total_spent_micros, 1_250_000);
     assert_eq!(dashboard.total_spent_usd, 1.25);
     assert!(dashboard.alert_slots.is_empty());

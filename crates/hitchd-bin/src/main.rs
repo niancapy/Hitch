@@ -13,7 +13,7 @@ const USAGE: &str = "Usage: hitchd <daemon|worker-mcp|board-mcp|stdio-bridge|pro
        hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback|--confirm]] [--expected-key <hex>] [--home <dir>]
        hitchd [mesh] stdio-bridge [--home <dir>]
        hitchd service ensure-running [--expected-version <ver>] [--home <dir>]
-       hitchd promote --self-test [--expected-version <ver>] [--home <dir>]
+       hitchd promote --self-test [--watch] [--observation-ms <ms>] [--health-url <url>] [--expected-version <ver>] [--home <dir>]
        hitchd probe [--home <dir>] [--json]";
 
 #[tokio::main]
@@ -36,7 +36,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
         Some("--help" | "-h") => {
             println!("{USAGE}\nDefault port: {}", hitchd_protocol::DEFAULT_PORT)
         }
-        Some("self-test") if args.next().is_none() => self_test::run()?,
+        Some("self-test" | "--self-test") if args.next().is_none() => self_test::run()?,
         Some("worker-mcp") => {
             use hitchd_orchestrator::{CallerScope, serve_stdio};
             use hitchd_protocol::{NodeId, ThreadId};

@@ -2,21 +2,22 @@
 //! and mesh-wide daily resource / quota dashboard aggregator.
 
 use hitchd_mesh::artifacts::{ArtifactError, ArtifactStore, RunArtifact};
+pub use hitchd_protocol::{
+    MeshResourceDashboard, NodeResourceSnapshot, NodeWorkloadSummary, QuotaAlertKind,
+    QuotaAlertSlot, TraceSpan, TraceSpanKind, TraceWaterfall,
+};
 use hitchd_protocol::{
-    AdapterKind, BoardColumnState, BoardIssue, IssueId, NodeId, QuotaCooldownRecord, ThreadEvent,
-    ThreadEventKind, ThreadId, ThreadKind, ThreadStatus, ThreadSummary, TraceId, TurnId,
-    WorkerRunStatus, WorkerRunSummary,
+    AdapterKind, BoardColumnState, BoardIssue, DailyApiCostEntry, IssueId, NodeId,
+    QuotaCooldownRecord, ThreadEvent, ThreadEventKind, ThreadId, ThreadKind, ThreadStatus,
+    ThreadSummary, TraceId, TurnId, WorkerRunStatus, WorkerRunSummary,
 };
 use hitchd_storage::{SecretRedactor, Storage, StorageError, micros_to_usd, usd_to_micros};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::Path,
 };
-
-const RECENT_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Debug)]
 pub enum ObservabilityError {
@@ -65,146 +66,39 @@ impl From<serde_json::Error> for ObservabilityError {
 
 pub type Result<T> = std::result::Result<T, ObservabilityError>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TraceSpanKind {
-    Thread,
-    Turn,
-    WorkerRun,
-    VerifyGate,
-    Artifact,
-    Handoff,
-}
-
-impl TraceSpanKind {
-    /// Causal ordering tie-breaker when two spans share an identical `started_at_ms`.
-    fn causal_rank(self) -> u8 {
-        match self {
-            Self::Handoff => 0,
-            Self::WorkerRun => 1,
-            Self::Thread => 2,
-            Self::Turn => 3,
-            Self::VerifyGate => 4,
-            Self::Artifact => 5,
-        }
+/// Causal ordering tie-breaker when two spans share an identical `started_at_ms`.
+fn causal_rank(kind: TraceSpanKind) -> u8 {
+    match kind {
+        TraceSpanKind::Handoff => 0,
+        TraceSpanKind::WorkerRun => 1,
+        TraceSpanKind::Thread => 2,
+        TraceSpanKind::Turn => 3,
+        TraceSpanKind::VerifyGate => 4,
+        TraceSpanKind::Artifact => 5,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TraceSpan {
-    pub span_id: String,
-    pub parent_span_id: Option<String>,
-    pub node_id: NodeId,
-    pub kind: TraceSpanKind,
-    pub label: String,
-    pub adapter: Option<AdapterKind>,
-    pub status: String,
-    pub started_at_ms: i64,
-    pub ended_at_ms: i64,
-    pub duration_ms: u64,
-    pub detail: Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TraceWaterfall {
-    pub trace_id: TraceId,
-    pub issue_id: Option<IssueId>,
-    pub started_at_ms: i64,
-    pub ended_at_ms: i64,
-    pub total_duration_ms: u64,
-    pub nodes_involved: Vec<NodeId>,
-    pub spans: Vec<TraceSpan>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CostBreakdownEntry {
-    pub adapter_slot: String,
-    pub provider_name: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cost_micros: i64,
-    pub est_cost_usd: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActiveCooldownEntry {
-    pub record: QuotaCooldownRecord,
-    pub remaining_ms: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeWorkloadSummary {
-    pub total_threads: u32,
-    pub active_threads: u32,
-    pub awaiting_permission_threads: u32,
-    pub total_worker_runs: u32,
-    pub active_worker_runs: u32,
-    pub completed_worker_runs: u32,
-    pub failed_worker_runs: u32,
-    pub cancelled_worker_runs: u32,
-    pub recent_worker_runs_24h: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NodeResourceSnapshot {
-    pub node_id: NodeId,
-    pub display_name: String,
-    pub utc_date: String,
-    pub captured_at_ms: i64,
-    pub online: bool,
-    pub daily_cap_micros: i64,
-    pub daily_cap_usd: f64,
-    pub spent_micros: i64,
-    pub spent_usd: f64,
-    pub cap_utilization_ratio: Option<f64>,
-    pub budget_reached: bool,
-    pub cost_entries: Vec<CostBreakdownEntry>,
-    pub active_cooldowns: Vec<ActiveCooldownEntry>,
-    pub workload: NodeWorkloadSummary,
-}
-
-impl NodeResourceSnapshot {
-    pub fn is_constrained(&self) -> bool {
-        self.budget_reached || !self.active_cooldowns.is_empty()
+/// Placeholder snapshot for an unreachable peer node so mesh dashboard aggregation never blocks.
+pub fn offline_resource_snapshot(
+    node_id: NodeId,
+    display_name: &str,
+    utc_date: &str,
+) -> NodeResourceSnapshot {
+    let redactor = SecretRedactor::default();
+    NodeResourceSnapshot {
+        node_id,
+        display_name: redactor.redact_str(display_name),
+        online: false,
+        utc_date: utc_date.to_owned(),
+        daily_cap_usd: 0.0,
+        today_spent_usd: 0.0,
+        spent_micros: 0,
+        cap_micros: 0,
+        budget_reached: false,
+        cost_entries: Vec::new(),
+        cooldowns: Vec::new(),
+        workload: NodeWorkloadSummary::default(),
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuotaAlertKind {
-    Cooldown,
-    DailyBudgetReached,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QuotaAlertSlot {
-    pub node_id: NodeId,
-    pub display_name: String,
-    pub adapter_slot: String,
-    pub adapter: Option<AdapterKind>,
-    pub kind: QuotaAlertKind,
-    pub remaining_cooldown_ms: Option<u64>,
-    pub reset_at_ms: Option<i64>,
-    pub spent_micros: Option<i64>,
-    pub daily_cap_micros: Option<i64>,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MeshResourceDashboard {
-    pub utc_date: String,
-    pub total_spent_micros: i64,
-    pub total_spent_usd: f64,
-    pub total_daily_cap_micros: i64,
-    pub total_daily_cap_usd: f64,
-    pub total_input_tokens: u64,
-    pub total_output_tokens: u64,
-    pub total_node_count: u32,
-    pub online_node_count: u32,
-    pub constrained_node_count: u32,
-    pub alert_slots: Vec<QuotaAlertSlot>,
-    pub workload: NodeWorkloadSummary,
-    pub nodes: Vec<NodeResourceSnapshot>,
 }
 
 /// Resolve the canonical `TraceId` associated with an `IssueId` from local threads.
@@ -335,7 +229,7 @@ pub fn merge_remote_waterfalls(
 }
 
 /// Build a read-only local resource & quota snapshot for a single node on `utc_date`.
-/// Uses fixed-point microdollars (`i64`) to prevent floating-point drift.
+/// Uses fixed-point microdollars (`u64`) to prevent floating-point drift.
 pub fn build_local_resource_snapshot(
     storage: &Storage,
     node_id: &NodeId,
@@ -344,75 +238,71 @@ pub fn build_local_resource_snapshot(
     utc_date: &str,
     now_ms: i64,
 ) -> Result<NodeResourceSnapshot> {
-    let daily_cap_micros = usd_to_micros(daily_cap_usd)?;
-    let (spent_micros, raw_entries) = storage.daily_api_costs(utc_date)?;
+    let cap_micros_i64 = usd_to_micros(daily_cap_usd)?;
+    let (spent_micros_i64, raw_entries) = storage.daily_api_costs(utc_date)?;
+    let cap_micros = cap_micros_i64.max(0) as u64;
+    let spent_micros = spent_micros_i64.max(0) as u64;
+
+    let redactor = SecretRedactor::default();
     let mut cost_entries = Vec::with_capacity(raw_entries.len());
     for entry in raw_entries {
-        let cost_micros = usd_to_micros(entry.est_cost_usd)?;
-        cost_entries.push(CostBreakdownEntry {
-            adapter_slot: entry.adapter_slot,
-            provider_name: entry.provider_name,
+        let entry_micros = usd_to_micros(entry.est_cost_usd)?;
+        cost_entries.push(DailyApiCostEntry {
+            adapter_slot: redactor.redact_str(&entry.adapter_slot),
+            provider_name: redactor.redact_str(&entry.provider_name),
             input_tokens: entry.input_tokens,
             output_tokens: entry.output_tokens,
-            cost_micros,
-            est_cost_usd: micros_to_usd(cost_micros),
+            est_cost_usd: micros_to_usd(entry_micros),
         });
     }
 
-    let redactor = SecretRedactor::default();
-    let active_cooldowns = storage
+    let cooldowns: Vec<QuotaCooldownRecord> = storage
         .list_active_quota_cooldowns(node_id, now_ms)?
         .into_iter()
         .map(|mut record| {
             record.reason = redactor.redact_str(&record.reason);
-            let remaining_ms = record.reset_at_ms.saturating_sub(now_ms).max(0) as u64;
-            ActiveCooldownEntry {
-                record,
-                remaining_ms,
-            }
+            record
         })
         .collect();
 
     let threads = storage.list_threads()?;
     let worker_runs = storage.list_worker_runs()?;
-    let workload = summarize_workload(&threads, &worker_runs, now_ms);
+    let issues = storage.list_board_issues(None, None)?;
+    let workload = summarize_workload(&threads, &worker_runs, &issues);
 
-    let budget_reached = daily_cap_micros > 0 && spent_micros >= daily_cap_micros;
-    let cap_utilization_ratio = (daily_cap_micros > 0)
-        .then(|| spent_micros as f64 / daily_cap_micros as f64);
+    let budget_reached = cap_micros > 0 && spent_micros >= cap_micros;
 
     Ok(NodeResourceSnapshot {
         node_id: node_id.clone(),
         display_name: redactor.redact_str(display_name),
-        utc_date: utc_date.to_owned(),
-        captured_at_ms: now_ms,
         online: true,
-        daily_cap_micros,
-        daily_cap_usd: micros_to_usd(daily_cap_micros),
+        utc_date: utc_date.to_owned(),
+        daily_cap_usd: micros_to_usd(cap_micros_i64),
+        today_spent_usd: micros_to_usd(spent_micros_i64),
         spent_micros,
-        spent_usd: micros_to_usd(spent_micros),
-        cap_utilization_ratio,
+        cap_micros,
         budget_reached,
         cost_entries,
-        active_cooldowns,
+        cooldowns,
         workload,
     })
 }
 
 /// Aggregate resource and quota snapshots from multiple mesh nodes into a unified dashboard.
-/// Accumulates costs strictly in fixed-point microdollars (`i64`) so sums are drift-free.
+/// Accumulates costs strictly in fixed-point microdollars (`u64`) so sums are drift-free.
 pub fn aggregate_mesh_dashboard(
     snapshots: Vec<NodeResourceSnapshot>,
     utc_date: &str,
+    now_ms: i64,
 ) -> MeshResourceDashboard {
-    // Deduplicate by node_id (keep the latest snapshot for utc_date).
+    // Deduplicate by node_id for the requested UTC date, preferring online and richer snapshots.
     let mut by_node: BTreeMap<NodeId, NodeResourceSnapshot> = BTreeMap::new();
     for snapshot in snapshots {
         if snapshot.utc_date != utc_date {
             continue;
         }
         match by_node.get(&snapshot.node_id) {
-            Some(existing) if existing.captured_at_ms > snapshot.captured_at_ms => {}
+            Some(existing) if existing.online && !snapshot.online => {}
             _ => {
                 by_node.insert(snapshot.node_id.clone(), snapshot);
             }
@@ -420,106 +310,64 @@ pub fn aggregate_mesh_dashboard(
     }
 
     let nodes: Vec<NodeResourceSnapshot> = by_node.into_values().collect();
-    let mut total_spent_micros: i64 = 0;
-    let mut total_daily_cap_micros: i64 = 0;
-    let mut total_input_tokens: u64 = 0;
-    let mut total_output_tokens: u64 = 0;
-    let mut online_node_count: u32 = 0;
-    let mut constrained_node_count: u32 = 0;
-    let mut workload = NodeWorkloadSummary::default();
+    let mut total_spent_micros: u64 = 0;
+    let mut online_nodes: u32 = 0;
     let mut alert_slots = Vec::new();
 
     for node in &nodes {
         total_spent_micros = total_spent_micros.saturating_add(node.spent_micros);
-        total_daily_cap_micros = total_daily_cap_micros.saturating_add(node.daily_cap_micros);
         if node.online {
-            online_node_count = online_node_count.saturating_add(1);
+            online_nodes = online_nodes.saturating_add(1);
         }
-        if node.is_constrained() {
-            constrained_node_count = constrained_node_count.saturating_add(1);
-        }
-
-        workload.total_threads = workload
-            .total_threads
-            .saturating_add(node.workload.total_threads);
-        workload.active_threads = workload
-            .active_threads
-            .saturating_add(node.workload.active_threads);
-        workload.awaiting_permission_threads = workload
-            .awaiting_permission_threads
-            .saturating_add(node.workload.awaiting_permission_threads);
-        workload.total_worker_runs = workload
-            .total_worker_runs
-            .saturating_add(node.workload.total_worker_runs);
-        workload.active_worker_runs = workload
-            .active_worker_runs
-            .saturating_add(node.workload.active_worker_runs);
-        workload.completed_worker_runs = workload
-            .completed_worker_runs
-            .saturating_add(node.workload.completed_worker_runs);
-        workload.failed_worker_runs = workload
-            .failed_worker_runs
-            .saturating_add(node.workload.failed_worker_runs);
-        workload.cancelled_worker_runs = workload
-            .cancelled_worker_runs
-            .saturating_add(node.workload.cancelled_worker_runs);
-        workload.recent_worker_runs_24h = workload
-            .recent_worker_runs_24h
-            .saturating_add(node.workload.recent_worker_runs_24h);
 
         let mut billed_slots: BTreeSet<String> = BTreeSet::new();
         for entry in &node.cost_entries {
-            total_input_tokens = total_input_tokens.saturating_add(entry.input_tokens);
-            total_output_tokens = total_output_tokens.saturating_add(entry.output_tokens);
             billed_slots.insert(entry.adapter_slot.clone());
         }
 
-        for cooldown in &node.active_cooldowns {
+        for cooldown in &node.cooldowns {
+            let remaining_ms = cooldown.reset_at_ms.saturating_sub(now_ms).max(0) as u64;
             alert_slots.push(QuotaAlertSlot {
                 node_id: node.node_id.clone(),
-                display_name: node.display_name.clone(),
-                adapter_slot: adapter_slot_key(&cooldown.record.adapter),
-                adapter: Some(cooldown.record.adapter.clone()),
+                node_name: node.display_name.clone(),
+                adapter: cooldown.adapter.clone(),
                 kind: QuotaAlertKind::Cooldown,
-                remaining_cooldown_ms: Some(cooldown.remaining_ms),
-                reset_at_ms: Some(cooldown.record.reset_at_ms),
-                spent_micros: None,
-                daily_cap_micros: None,
-                reason: cooldown.record.reason.clone(),
+                reason: cooldown.reason.clone(),
+                remaining_cooldown_ms: Some(remaining_ms),
+                spent_usd: None,
+                cap_usd: None,
             });
         }
 
         if node.budget_reached {
             let reason = format!(
                 "Daily API budget reached (${:.6} / ${:.6})",
-                node.spent_usd, node.daily_cap_usd
+                node.today_spent_usd, node.daily_cap_usd
             );
             if billed_slots.is_empty() {
                 alert_slots.push(QuotaAlertSlot {
                     node_id: node.node_id.clone(),
-                    display_name: node.display_name.clone(),
-                    adapter_slot: "daily_api_budget".to_owned(),
-                    adapter: None,
+                    node_name: node.display_name.clone(),
+                    adapter: AdapterKind::BuiltinPi,
                     kind: QuotaAlertKind::DailyBudgetReached,
-                    remaining_cooldown_ms: None,
-                    reset_at_ms: None,
-                    spent_micros: Some(node.spent_micros),
-                    daily_cap_micros: Some(node.daily_cap_micros),
                     reason,
+                    remaining_cooldown_ms: None,
+                    spent_usd: Some(node.today_spent_usd),
+                    cap_usd: Some(node.daily_cap_usd),
                 });
             } else {
                 for slot in billed_slots {
+                    let adapter = parse_adapter_slot_key(&slot)
+                        .unwrap_or(AdapterKind::CustomAcp { slot_id: slot });
                     alert_slots.push(QuotaAlertSlot {
                         node_id: node.node_id.clone(),
-                        display_name: node.display_name.clone(),
-                        adapter: parse_adapter_slot_key(&slot),
-                        adapter_slot: slot,
+                        node_name: node.display_name.clone(),
+                        adapter,
                         kind: QuotaAlertKind::DailyBudgetReached,
-                        remaining_cooldown_ms: None,
-                        reset_at_ms: None,
-                        spent_micros: Some(node.spent_micros),
-                        daily_cap_micros: Some(node.daily_cap_micros),
                         reason: reason.clone(),
+                        remaining_cooldown_ms: None,
+                        spent_usd: Some(node.today_spent_usd),
+                        cap_usd: Some(node.daily_cap_usd),
                     });
                 }
             }
@@ -529,23 +377,17 @@ pub fn aggregate_mesh_dashboard(
     alert_slots.sort_by(|a, b| {
         a.node_id
             .cmp(&b.node_id)
-            .then_with(|| a.adapter_slot.cmp(&b.adapter_slot))
+            .then_with(|| adapter_slot_key(&a.adapter).cmp(&adapter_slot_key(&b.adapter)))
             .then_with(|| a.kind.cmp(&b.kind))
     });
 
     MeshResourceDashboard {
         utc_date: utc_date.to_owned(),
+        total_spent_usd: micros_to_usd(i64::try_from(total_spent_micros).unwrap_or(i64::MAX)),
         total_spent_micros,
-        total_spent_usd: micros_to_usd(total_spent_micros),
-        total_daily_cap_micros,
-        total_daily_cap_usd: micros_to_usd(total_daily_cap_micros),
-        total_input_tokens,
-        total_output_tokens,
-        total_node_count: nodes.len() as u32,
-        online_node_count,
-        constrained_node_count,
+        online_nodes,
+        total_nodes: nodes.len() as u32,
         alert_slots,
-        workload,
         nodes,
     }
 }
@@ -671,14 +513,15 @@ fn build_local_waterfall_inner(
                         started_at_ms: event.created_at_ms,
                         ended_at_ms: event.created_at_ms,
                         duration_ms: 0,
-                        detail: json!({
-                            "from_thread_id": from_thread,
-                            "to_thread_id": thread.thread_id.0,
-                            "turn_id": event.turn_id.0,
-                            "seq": event.seq,
-                            "payload": event.payload,
-                        }),
+                        detail: None,
                     },
+                    &json!({
+                        "from_thread_id": from_thread,
+                        "to_thread_id": thread.thread_id.0,
+                        "turn_id": event.turn_id.0,
+                        "seq": event.seq,
+                        "payload": event.payload,
+                    }),
                     redactor,
                 );
                 insert_or_prefer_span(&mut spans, span);
@@ -727,17 +570,18 @@ fn build_local_waterfall_inner(
                 started_at_ms: thread_start,
                 ended_at_ms: thread_end,
                 duration_ms: duration_ms(thread_start, thread_end),
-                detail: json!({
-                    "thread_id": thread.thread_id.0,
-                    "thread_kind": thread_kind_label(thread.thread_kind),
-                    "project_id": thread.project_id.as_ref().map(|id| &id.0),
-                    "issue_id": thread.issue_id.as_ref().map(|id| &id.0),
-                    "bot_id": thread.bot_id.as_ref().map(|id| &id.0),
-                    "workspace_path": thread.workspace_path,
-                    "last_seq": thread.last_seq,
-                    "event_count": events.len(),
-                }),
+                detail: None,
             },
+            &json!({
+                "thread_id": thread.thread_id.0,
+                "thread_kind": thread_kind_label(thread.thread_kind),
+                "project_id": thread.project_id.as_ref().map(|id| &id.0),
+                "issue_id": thread.issue_id.as_ref().map(|id| &id.0),
+                "bot_id": thread.bot_id.as_ref().map(|id| &id.0),
+                "workspace_path": thread.workspace_path,
+                "last_seq": thread.last_seq,
+                "event_count": events.len(),
+            }),
             redactor,
         );
         insert_or_prefer_span(&mut spans, thread_span);
@@ -931,22 +775,23 @@ fn build_turn_spans(
                 started_at_ms,
                 ended_at_ms,
                 duration_ms: duration_ms(started_at_ms, ended_at_ms),
-                detail: json!({
-                    "thread_id": thread.thread_id.0,
-                    "turn_id": turn_id.0,
-                    "seq_start": seq_start,
-                    "seq_end": seq_end,
-                    "event_count": turn_events.len(),
-                    "delta_count": delta_count,
-                    "tool_call_count": tool_call_count,
-                    "approval_count": approval_count,
-                    "rollback_count": rollback_count,
-                    "error_count": error_count,
-                    "has_handoff": has_handoff,
-                    "checkpoint_git_tree_oid": checkpoint_oid,
-                    "milestones": milestones,
-                }),
+                detail: None,
             },
+            &json!({
+                "thread_id": thread.thread_id.0,
+                "turn_id": turn_id.0,
+                "seq_start": seq_start,
+                "seq_end": seq_end,
+                "event_count": turn_events.len(),
+                "delta_count": delta_count,
+                "tool_call_count": tool_call_count,
+                "approval_count": approval_count,
+                "rollback_count": rollback_count,
+                "error_count": error_count,
+                "has_handoff": has_handoff,
+                "checkpoint_git_tree_oid": checkpoint_oid,
+                "milestones": milestones,
+            }),
             redactor,
         );
         result.push(span);
@@ -1002,18 +847,19 @@ fn build_worker_run_span(run: &WorkerRunSummary, redactor: &SecretRedactor) -> T
             started_at_ms,
             ended_at_ms,
             duration_ms: duration_ms(started_at_ms, ended_at_ms),
-            detail: json!({
-                "run_id": run.run_id.0,
-                "thread_id": run.thread_id.0,
-                "parent_thread_id": run.parent_thread_id.as_ref().map(|id| &id.0),
-                "profile_id": run.profile_id.as_ref().map(|id| &id.0),
-                "target_node_id": run.node_id.0,
-                "depth": run.depth,
-                "workspace_path": run.workspace_path,
-                "pending_question": run.pending_question,
-                "report": run.report,
-            }),
+            detail: None,
         },
+        &json!({
+            "run_id": run.run_id.0,
+            "thread_id": run.thread_id.0,
+            "parent_thread_id": run.parent_thread_id.as_ref().map(|id| &id.0),
+            "profile_id": run.profile_id.as_ref().map(|id| &id.0),
+            "target_node_id": run.node_id.0,
+            "depth": run.depth,
+            "workspace_path": run.workspace_path,
+            "pending_question": run.pending_question,
+            "report": run.report,
+        }),
         redactor,
     )
 }
@@ -1066,21 +912,22 @@ fn build_verify_gate_span(
             started_at_ms,
             ended_at_ms,
             duration_ms: receipt.duration_ms,
-            detail: json!({
-                "issue_id": issue.issue_id.0,
-                "project_id": issue.project_id.0,
-                "issue_title": issue.title,
-                "column_state": board_column_label(issue.column_state),
-                "auto_retry_count": issue.auto_retry_count,
-                "mount_id": receipt.mount_id.0,
-                "executed_on_node": receipt.executed_on_node.0,
-                "git_tree_oid": receipt.git_tree_oid,
-                "commands_run": receipt.commands_run,
-                "exit_code": receipt.exit_code,
-                "duration_ms": receipt.duration_ms,
-                "stderr_tail": receipt.stderr_tail,
-            }),
+            detail: None,
         },
+        &json!({
+            "issue_id": issue.issue_id.0,
+            "project_id": issue.project_id.0,
+            "issue_title": issue.title,
+            "column_state": board_column_label(issue.column_state),
+            "auto_retry_count": issue.auto_retry_count,
+            "mount_id": receipt.mount_id.0,
+            "executed_on_node": receipt.executed_on_node.0,
+            "git_tree_oid": receipt.git_tree_oid,
+            "commands_run": receipt.commands_run,
+            "exit_code": receipt.exit_code,
+            "duration_ms": receipt.duration_ms,
+            "stderr_tail": receipt.stderr_tail,
+        }),
         redactor,
     ))
 }
@@ -1108,25 +955,27 @@ fn build_artifact_span(
             started_at_ms: artifact.created_at_ms,
             ended_at_ms: artifact.created_at_ms,
             duration_ms: 0,
-            detail: json!({
-                "artifact_id": artifact.artifact_id.0,
-                "issue_id": artifact.issue_id.as_ref().map(|id| &id.0),
-                "thread_id": artifact.thread_id.as_ref().map(|id| &id.0),
-                "origin_node_id": artifact.origin_node_id.0,
-                "file_name": artifact.file_name,
-                "mime_type": artifact.mime_type,
-                "byte_size": artifact.byte_size,
-                "sha256_hex": artifact.sha256_hex,
-            }),
+            detail: None,
         },
+        &json!({
+            "artifact_id": artifact.artifact_id.0,
+            "issue_id": artifact.issue_id.as_ref().map(|id| &id.0),
+            "thread_id": artifact.thread_id.as_ref().map(|id| &id.0),
+            "origin_node_id": artifact.origin_node_id.0,
+            "file_name": artifact.file_name,
+            "mime_type": artifact.mime_type,
+            "byte_size": artifact.byte_size,
+            "sha256_hex": artifact.sha256_hex,
+        }),
         redactor,
     )
 }
 
-fn make_redacted_span(mut span: TraceSpan, redactor: &SecretRedactor) -> TraceSpan {
+fn make_redacted_span(mut span: TraceSpan, detail: &Value, redactor: &SecretRedactor) -> TraceSpan {
     span.label = redactor.redact_str(&span.label);
     span.status = redactor.redact_str(&span.status);
-    span.detail = redactor.redact_json(&span.detail);
+    let redacted_detail = redactor.redact_json(detail);
+    span.detail = Some(redactor.redact_str(&redacted_detail.to_string()));
     span
 }
 
@@ -1172,12 +1021,8 @@ fn insert_or_prefer_span(map: &mut BTreeMap<String, TraceSpan>, candidate: Trace
 }
 
 fn prefer_candidate(existing: &TraceSpan, candidate: &TraceSpan) -> bool {
-    let existing_detail_len = serde_json::to_string(&existing.detail)
-        .map(|s| s.len())
-        .unwrap_or(0);
-    let candidate_detail_len = serde_json::to_string(&candidate.detail)
-        .map(|s| s.len())
-        .unwrap_or(0);
+    let existing_detail_len = existing.detail.as_deref().map(str::len).unwrap_or(0);
+    let candidate_detail_len = candidate.detail.as_deref().map(str::len).unwrap_or(0);
 
     let existing_rank = (
         existing.ended_at_ms,
@@ -1206,7 +1051,7 @@ fn sort_spans(spans: &mut [TraceSpan]) {
     spans.sort_by(|a, b| {
         a.started_at_ms
             .cmp(&b.started_at_ms)
-            .then_with(|| a.kind.causal_rank().cmp(&b.kind.causal_rank()))
+            .then_with(|| causal_rank(a.kind).cmp(&causal_rank(b.kind)))
             .then_with(|| a.ended_at_ms.cmp(&b.ended_at_ms))
             .then_with(|| a.node_id.cmp(&b.node_id))
             .then_with(|| a.span_id.cmp(&b.span_id))
@@ -1241,49 +1086,31 @@ fn load_workspace_env_best_effort(workspace: Option<&str>, redactor: &SecretReda
 fn summarize_workload(
     threads: &[ThreadSummary],
     worker_runs: &[WorkerRunSummary],
-    now_ms: i64,
+    issues: &[BoardIssue],
 ) -> NodeWorkloadSummary {
-    let mut summary = NodeWorkloadSummary {
-        total_threads: threads.len() as u32,
-        total_worker_runs: worker_runs.len() as u32,
-        ..Default::default()
-    };
+    let mut summary = NodeWorkloadSummary::default();
 
     for thread in threads {
-        match thread.status {
-            ThreadStatus::Running => {
-                summary.active_threads = summary.active_threads.saturating_add(1);
-            }
-            ThreadStatus::AwaitingPermission => {
-                summary.active_threads = summary.active_threads.saturating_add(1);
-                summary.awaiting_permission_threads =
-                    summary.awaiting_permission_threads.saturating_add(1);
-            }
-            ThreadStatus::Idle
-            | ThreadStatus::Completed
-            | ThreadStatus::Failed
-            | ThreadStatus::Cancelled => {}
+        if matches!(
+            thread.status,
+            ThreadStatus::Running | ThreadStatus::AwaitingPermission
+        ) {
+            summary.active_threads = summary.active_threads.saturating_add(1);
         }
     }
 
-    let cutoff = now_ms.saturating_sub(RECENT_WINDOW_MS);
     for run in worker_runs {
-        match run.status {
-            WorkerRunStatus::Queued | WorkerRunStatus::Running | WorkerRunStatus::WaitingReply => {
-                summary.active_worker_runs = summary.active_worker_runs.saturating_add(1);
-            }
-            WorkerRunStatus::Completed => {
-                summary.completed_worker_runs = summary.completed_worker_runs.saturating_add(1);
-            }
-            WorkerRunStatus::Failed => {
-                summary.failed_worker_runs = summary.failed_worker_runs.saturating_add(1);
-            }
-            WorkerRunStatus::Cancelled => {
-                summary.cancelled_worker_runs = summary.cancelled_worker_runs.saturating_add(1);
-            }
+        if matches!(
+            run.status,
+            WorkerRunStatus::Queued | WorkerRunStatus::Running | WorkerRunStatus::WaitingReply
+        ) {
+            summary.running_workers = summary.running_workers.saturating_add(1);
         }
-        if run.updated_at_ms >= cutoff && run.updated_at_ms <= now_ms {
-            summary.recent_worker_runs_24h = summary.recent_worker_runs_24h.saturating_add(1);
+    }
+
+    for issue in issues {
+        if !issue.deleted && issue.column_state != BoardColumnState::Done {
+            summary.open_issues = summary.open_issues.saturating_add(1);
         }
     }
 

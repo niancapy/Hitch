@@ -92,6 +92,17 @@ impl Mesh {
         self.start_links(state)
     }
     pub async fn request(&self, target: &NodeId, id: JsonRpcId, call: RpcCall) -> RpcResult<Value> {
+        self.request_with_timeout(target, id, call, Duration::from_secs(30))
+            .await
+    }
+
+    pub async fn request_with_timeout(
+        &self,
+        target: &NodeId,
+        id: JsonRpcId,
+        call: RpcCall,
+        limit: Duration,
+    ) -> RpcResult<Value> {
         let req = JsonRpcRequest {
             jsonrpc: JsonRpcVersion::V2,
             id,
@@ -99,7 +110,7 @@ impl Mesh {
         };
         match self
             .router
-            .route_rpc(target, req)
+            .route_rpc_with_timeout(target, req, limit)
             .await
             .map_err(mesh_error)?
         {
@@ -193,6 +204,14 @@ impl GatewayState {
                 let _ = self.quota_updates.send(summary);
                 Ok(result)
             }
+            RpcCall::NodeSelfUpgrade(ref p) => {
+                let window_ms = p
+                    .observation_window_ms
+                    .unwrap_or(DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS)
+                    .min(MAX_SAFE_INTEGER);
+                let limit = Duration::from_millis(window_ms).saturating_add(Duration::from_secs(45));
+                self.mesh.request_with_timeout(target, id, call, limit).await
+            }
             _ => self.mesh.request(target, id, call).await,
         }
     }
@@ -226,6 +245,15 @@ impl GatewayState {
             | RpcCall::PtyWriteInput(_) => pty::incoming(self, route, id, call).await,
             RpcCall::MeshPushArtifact(_) | RpcCall::MeshSyncWorkspace(_) => {
                 self.receive_transfer(route, id, call).await
+            }
+            RpcCall::ObservabilityTraceWaterfall(mut p) => {
+                // Single-hop anti-recursion guard: never fan out again on inbound mesh queries.
+                p.include_remote_nodes = Some(false);
+                encode(self.trace_waterfall(p).await?)
+            }
+            RpcCall::ObservabilityMeshDashboard(p) => {
+                // Single-hop anti-recursion guard: return only this node's local resource snapshot.
+                encode(self.mesh_dashboard(p, false).await?)
             }
             _ => self.dispatch(call).await,
         }

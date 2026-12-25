@@ -13,6 +13,8 @@
 
 [M4 Worker 编排、配额、Arena 与交接](m4-orchestrator-arena.md) 记录设备目录、用量结算、候选工作树、跨节点执行与续推。
 
+[M6 自愈热升级看门狗、全链路 Trace 与全网资源仪表盘](m6-watchdog-observability.md) 记录 A/B 双槽看门狗切槽回滚、跨节点 Trace 瀑布流与定点微美元资源聚合。
+
 | 子系统与入口 | 职责 | 约束 |
 | --- | --- | --- |
 | [hitchd-protocol](../../../crates/hitchd-protocol/src/lib.rs) | 领域模型、JSON-RPC 方法、TS 导出 | [导出验证](../../rules/test-standards.md) |

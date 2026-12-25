@@ -35,6 +35,7 @@
 mod events;
 mod inbox;
 mod m5;
+mod m6;
 mod mesh;
 mod orchestration;
 mod pty;
@@ -106,9 +107,19 @@ pub struct GatewayState {
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
     bot_lifecycle: Arc<m5::GatewayBotLifecycle>,
     quota_updates: tokio::sync::broadcast::Sender<hitchd_protocol::NodeQuotaSummary>,
+    active_version: Mutex<String>,
+    upgrade: Arc<tokio::sync::Mutex<m6::UpgradeController>>,
 }
 
 impl GatewayState {
+    pub(super) fn daemon_version(&self) -> String {
+        self.active_version.lock().unwrap().clone()
+    }
+
+    pub(super) fn set_daemon_version(&self, version: String) {
+        *self.active_version.lock().unwrap() = version;
+    }
+
     pub fn open(home: HitchHomePaths) -> Result<Self, Box<dyn std::error::Error>> {
         let redactor = SecretRedactor::default();
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
@@ -121,6 +132,7 @@ impl GatewayState {
         ));
         let (bots, takeovers, bot_lifecycle) =
             Self::build_bots_and_takeovers(&home, hub.storage.clone(), redactor.clone());
+        let upgrade = Arc::new(tokio::sync::Mutex::new(m6::UpgradeController::new(&home)));
         let state = Self {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
@@ -130,6 +142,8 @@ impl GatewayState {
             takeovers,
             bot_lifecycle,
             quota_updates: tokio::sync::broadcast::channel(64).0,
+            active_version: Mutex::new(VERSION.to_owned()),
+            upgrade,
             registry,
             hub,
             spawner: Arc::new(runtime::DefaultSpawner),
@@ -236,7 +250,7 @@ async fn health(State(state): State<Arc<GatewayState>>) -> Json<Value> {
     let config = state.registry.config();
     Json(
         json!({"status":"ok","service":"hitchd","protocol":"hitch-rpc-v2",
-            "node_id":config.node_id,"display_name":config.display_name,"daemon_version":VERSION}),
+            "node_id":config.node_id,"display_name":config.display_name,"daemon_version":state.daemon_version()}),
     )
 }
 

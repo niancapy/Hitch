@@ -8,14 +8,19 @@ use hitchd_mesh::{
     peer_store::PeerTrustStore,
     ssh_bootstrap::{RemotePeer, SshTrustOperation},
 };
-use hitchd_protocol::NodeId;
+use hitchd_bin::watchdog::{
+    DualSlotPaths, HttpHealthProbe, PromoteOutcome, WatchdogConfig, promote_and_watch,
+};
+use hitchd_protocol::{DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS, MAX_SAFE_INTEGER, NodeId};
 use hitchd_storage::{SecretRedactor, Storage, StorageError};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::SocketAddr,
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -36,6 +41,9 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
     let mut alias = None;
     let mut print_self = false;
     let mut self_test = false;
+    let mut watch = false;
+    let mut observation_ms: Option<u64> = None;
+    let mut health_url: Option<String> = None;
     let mut expected_version = None;
     let mut expected_key = None;
     let mut attempt = None;
@@ -94,6 +102,18 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
             }
             ("peer", Some("--print-self")) if !print_self => print_self = true,
             ("promote", Some("--self-test")) if !self_test => self_test = true,
+            ("promote", Some("--watch")) if !watch => watch = true,
+            ("promote", Some("--observation-ms")) if observation_ms.is_none() => {
+                let raw = value()?.into_string().map_err(|_| "invalid observation-ms")?;
+                let parsed: u64 = raw.parse().map_err(|_| "invalid observation-ms")?;
+                if parsed == 0 || parsed > MAX_SAFE_INTEGER {
+                    return Err("observation-ms out of range".into());
+                }
+                observation_ms = Some(parsed);
+            }
+            ("promote", Some("--health-url")) if health_url.is_none() => {
+                health_url = Some(value()?.into_string().map_err(|_| "invalid health-url")?);
+            }
             _ => return Err("invalid argument".into()),
         }
     }
@@ -101,7 +121,10 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
         Some(home) => home,
         None => HitchHomePaths::from_env()?,
     };
-    if let Some(expected) = expected_version {
+    if !watch && (observation_ms.is_some() || health_url.is_some()) {
+        return Err("--observation-ms and --health-url require --watch".into());
+    }
+    if let Some(ref expected) = expected_version {
         let spec = ManagedCommandSpec::new(env::current_exe()?).arg("--version");
         let version = spawn_and_capture(spec, Duration::from_secs(5)).await?;
         if !version.status.success()
@@ -111,6 +134,78 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
         }
     }
     match command {
+        "promote" if self_test && watch => {
+            let paths = DualSlotPaths::from_home(&home);
+            let current_exe = env::current_exe()?;
+            let next_path = paths.next_path();
+            if current_exe != next_path {
+                let sha = sha256_file(&current_exe)?;
+                paths.stage_next_binary(&current_exe, &sha)?;
+            }
+            let (default_addr, node_id) = endpoint(&home)?;
+            let addr = match health_url.as_deref() {
+                Some(url) => parse_loopback_health_url(url)?,
+                None => default_addr,
+            };
+            let window_ms = observation_ms.unwrap_or(DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS);
+            let observation_window = Duration::from_millis(window_ms);
+            let probe_interval = (observation_window / 4)
+                .clamp(Duration::from_millis(50), Duration::from_secs(1));
+            let config = WatchdogConfig {
+                observation_window,
+                probe_interval,
+                probe_failure_budget: Duration::from_secs(10),
+                expected_version,
+                ..WatchdogConfig::default()
+            };
+            let home_dir = home
+                .state_sqlite()
+                .parent()
+                .ok_or("invalid home directory")?
+                .to_path_buf();
+            let spawn_args = vec![
+                OsString::from("daemon"),
+                OsString::from("--listen"),
+                OsString::from(addr.to_string()),
+                OsString::from("--home"),
+                home_dir.into_os_string(),
+            ];
+            let probe = HttpHealthProbe::new(addr).with_expected_node_id(&node_id);
+            let watched = promote_and_watch(&paths, &config, &spawn_args, &probe).await?;
+            match watched.outcome {
+                PromoteOutcome::Promoted {
+                    version,
+                    pid,
+                    observed_ms,
+                } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "outcome": "promoted",
+                            "version": version,
+                            "pid": pid,
+                            "observed_ms": observed_ms,
+                        })
+                    );
+                }
+                PromoteOutcome::RolledBack {
+                    reason,
+                    restored_pid,
+                    rollback_ms,
+                } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "outcome": "rolled_back",
+                            "reason": reason.to_string(),
+                            "restored_pid": restored_pid,
+                            "rollback_ms": rollback_ms,
+                        })
+                    );
+                    return Err(format!("promotion rolled back: {reason}").into());
+                }
+            }
+        }
         "promote" if self_test => {
             let bin = home.state_sqlite().with_file_name("bin");
             fs::create_dir_all(&bin)?;
@@ -233,6 +328,42 @@ fn endpoint(home: &HitchHomePaths) -> Result<(SocketAddr, String)> {
         return Err("invalid local daemon address".into());
     }
     Ok((addr, config.node_id))
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn parse_loopback_health_url(url: &str) -> Result<SocketAddr> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .ok_or("health-url must start with http://")?;
+    let authority = match rest.split_once('/') {
+        Some((host_port, path)) if path.is_empty() || path == "health" => host_port,
+        Some(_) => return Err("health-url path must be /health".into()),
+        None => rest,
+    };
+    let normalized = if let Some(port) = authority.strip_prefix("localhost:") {
+        format!("127.0.0.1:{port}")
+    } else {
+        authority.to_owned()
+    };
+    let addr: SocketAddr = normalized.parse().map_err(|_| "invalid health-url address")?;
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err("health-url must target a loopback host and non-zero port".into());
+    }
+    Ok(addr)
 }
 
 async fn http(addr: SocketAddr, request: &str) -> io::Result<Vec<u8>> {

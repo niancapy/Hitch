@@ -375,6 +375,16 @@ impl MeshRouter {
         target: &NodeId,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse> {
+        self.route_rpc_with_timeout(target, request, Duration::from_secs(30))
+            .await
+    }
+
+    pub async fn route_rpc_with_timeout(
+        &self,
+        target: &NodeId,
+        request: JsonRpcRequest,
+        limit: Duration,
+    ) -> Result<JsonRpcResponse> {
         let route = self.route_to(target)?;
         if target == self.node_id() {
             return Ok((self.handler)(route, request).await);
@@ -395,7 +405,7 @@ impl MeshRouter {
         let _guard = Guard(&self.pending, trace);
         let id = request.id.clone();
         self.send(route, MeshFrame::RpcRequest(Box::new(request)))?;
-        let response = timeout(Duration::from_secs(30), rx)
+        let response = timeout(limit, rx)
             .await?
             .map_err(|_| MeshError::Offline)??;
         let response_id = match &response {

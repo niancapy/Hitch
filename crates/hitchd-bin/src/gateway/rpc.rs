@@ -28,6 +28,9 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::NodeSettingsPatch(p) => Some(&p.target_node_id),
         RpcCall::NodeBuiltinPiProvidersGet(p) => Some(&p.target_node_id),
         RpcCall::NodeBuiltinPiProvidersPut(p) => Some(&p.target_node_id),
+        RpcCall::NodeSelfUpgrade(p) => p.target_node_id.as_ref(),
+        RpcCall::ObservabilityTraceWaterfall(_) => None,
+        RpcCall::ObservabilityMeshDashboard(_) => None,
         RpcCall::WorkspaceDiff(p) => p.target_node_id.as_ref(),
         RpcCall::QuotaStatusGet(p) => p.target_node_id.as_ref(),
         RpcCall::QuotaCooldownClear(p) => p.target_node_id.as_ref(),
@@ -333,6 +336,9 @@ impl GatewayState {
                 self.local(&p.target_node_id)?;
                 encode(self.providers(Some(p))?)
             }
+            RpcCall::NodeSelfUpgrade(p) => encode(self.self_upgrade(p).await?),
+            RpcCall::ObservabilityTraceWaterfall(p) => encode(self.trace_waterfall(p).await?),
+            RpcCall::ObservabilityMeshDashboard(p) => encode(self.mesh_dashboard(p, true).await?),
             RpcCall::ThreadPrompt(p) => {
                 encode(self.prompt(p.thread_id, Prompt::Text(p.text)).await?)
             }

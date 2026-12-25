@@ -1,5 +1,5 @@
 use super::{
-    GatewayState, VERSION,
+    GatewayState,
     rpc::{RpcResult, conflict, error, internal, invalid},
 };
 use hitchd_acp::config::ConfigError;
@@ -133,9 +133,10 @@ impl GatewayState {
         for probe in probes.iter_mut() {
             probe.quota_state = self.health(&probe.adapter)?;
         }
+        let daemon_version = self.daemon_version();
         let mut snapshot = self.registry.build_settings_snapshot(
             format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-            VERSION,
+            &daemon_version,
             spent,
             probes.clone(),
         );

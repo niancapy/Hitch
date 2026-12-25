@@ -22,6 +22,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 mod m4;
 #[path = "gateway/m5.rs"]
 mod m5;
+#[path = "gateway/m6.rs"]
+mod m6;
 #[path = "gateway/mesh.rs"]
 mod mesh;
 #[path = "gateway/pty.rs"]
