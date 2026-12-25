@@ -22,6 +22,20 @@ fs.writeFileSync('started', String(process.pid));
 assert.equal(process.env.MOCK_API_TOKEN, 'fixture-only');
 assert.deepEqual(process.argv.slice(2), ['slot arg', 'session arg']);
 const send = message => console.log(JSON.stringify({jsonrpc:'2.0', ...message}));
+function writeAllSync(fd, text) {
+    const buf = Buffer.from(text, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+        try {
+            const written = fs.writeSync(fd, buf, offset, buf.length - offset);
+            if (written <= 0) break;
+            offset += written;
+        } catch (err) {
+            if (err && (err.code === 'EAGAIN' || err.code === 'EINTR')) continue;
+            throw err;
+        }
+    }
+}
 const sessionId = 'mock-session';
 const update = data => send({method:'session/update', params:{sessionId, update:data}});
 const chunk = text => update({sessionUpdate:'agent_message_chunk', content:{type:'text', text}});
@@ -61,7 +75,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
             assert.equal(params.clientCapabilities.fs.writeTextFile, false);
             assert.equal(params.clientCapabilities.terminal, false);
         }
-        fs.writeSync(2, 'x'.repeat(256 * 1024) + '\n');
+        writeAllSync(2, 'x'.repeat(256 * 1024) + '\n');
         initialized = true;
         return reply({protocolVersion:1, agentCapabilities:{}});
     }
@@ -143,13 +157,22 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                 finish();
             });
         case 'broken':
+            promptId = undefined;
+            return send({id, result:{stopReason:'end_turn'}, error:{code:-1,message:'both'}});
+        case 'broken-with-stderr':
+            promptId = undefined;
+            writeAllSync(2, 'before-error\n');
             return send({id, result:{stopReason:'end_turn'}, error:{code:-1,message:'both'}});
         case 'ambiguous':
             options[0].optionId = 'reject-once';
             return ask(write);
         case 'stderr':
-            fs.writeSync(2, 'streamed\n' + 'z'.repeat(256*1024) + '\n');
+            writeAllSync(2, 'streamed\n' + 'z'.repeat(256*1024) + '\n');
             chunk('done');
+            return finish();
+        case 'stderr-fast':
+            writeAllSync(2, 'fast-line-1\nfast-line-2\n');
+            chunk('fast-done');
             return finish();
         default:
             assert.fail(scenario);
@@ -517,11 +540,46 @@ async fn stderr_drain_and_invalid_response() {
     let root = tempdir().unwrap();
     let (registry, config) = fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, true);
     let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
-    let (result, events) = prompt(&mut *endpoint, "stderr").await;
-    assert_eq!(result.final_text, "done");
-    assert!(events.contains(&AcpTurnEvent::StderrLine {
-        line: "streamed".into()
+    for _ in 0..10 {
+        let (result, events) = prompt(&mut *endpoint, "stderr").await;
+        assert_eq!(result.final_text, "done");
+        assert!(events.contains(&AcpTurnEvent::StderrLine {
+            line: "streamed".into()
+        }));
+        // Handshake stderr burst must never leak into turn events.
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AcpTurnEvent::StderrLine { line } if line.starts_with("xxxx")
+        )));
+
+        // Short stderr written right before a fast stdout response must still be
+        // drained deterministically before TurnFinished.
+        let (fast, fast_events) = prompt(&mut *endpoint, "stderr-fast").await;
+        assert_eq!(fast.final_text, "fast-done");
+        assert!(fast_events.contains(&AcpTurnEvent::StderrLine {
+            line: "fast-line-1".into()
+        }));
+        assert!(fast_events.contains(&AcpTurnEvent::StderrLine {
+            line: "fast-line-2".into()
+        }));
+    }
+
+    // Stderr written right before an invalid/error response must also be drained.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(matches!(
+        timeout(LIMIT, endpoint.prompt("broken-with-stderr", Some(tx)))
+            .await
+            .unwrap(),
+        Err(AcpError::Json(_))
+    ));
+    let mut err_events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        err_events.push(event);
+    }
+    assert!(err_events.contains(&AcpTurnEvent::StderrLine {
+        line: "before-error".into()
     }));
+
     assert!(matches!(
         endpoint.prompt("broken", None).await,
         Err(AcpError::Json(_))

@@ -9,13 +9,289 @@ use hitchd_protocol::{AdapterKind, JsonRpcId, JsonRpcResponse, PermissionMode};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, watch};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 type Events = mpsc::UnboundedSender<AcpTurnEvent>;
+
+const MAX_SYNC_STDERR_DRAIN_BYTES: usize = 4 * 1024 * 1024;
+
+enum StderrCommand {
+    /// Drain any already-readable stale stderr bytes while detached, then
+    /// attach the new turn observer and acknowledge.
+    Attach {
+        events: Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>,
+        ack: oneshot::Sender<()>,
+    },
+    /// Drain all currently-readable stderr bytes into the active turn observer,
+    /// then detach and acknowledge.
+    FlushAndDetach { ack: oneshot::Sender<()> },
+}
+
+struct StderrLineBuffer {
+    pending: Vec<u8>,
+}
+
+impl StderrLineBuffer {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn push_bytes(
+        &mut self,
+        chunk: &[u8],
+        observer: &Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>,
+    ) {
+        let mut slice = chunk;
+        while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            self.pending.extend_from_slice(&slice[..pos]);
+            self.emit_pending(observer);
+            slice = &slice[pos + 1..];
+        }
+        if !slice.is_empty() {
+            self.pending.extend_from_slice(slice);
+        }
+    }
+
+    fn finish_eof(&mut self, observer: &Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>) {
+        if !self.pending.is_empty() {
+            self.emit_pending(observer);
+        }
+    }
+
+    fn emit_pending(&mut self, observer: &Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>) {
+        let bytes = std::mem::take(&mut self.pending);
+        if let Some(tx) = observer
+            .as_ref()
+            .and_then(mpsc::WeakUnboundedSender::upgrade)
+        {
+            let line = String::from_utf8_lossy(&bytes)
+                .trim_end_matches('\r')
+                .to_owned();
+            let _ = tx.send(AcpTurnEvent::StderrLine { line });
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn drain_available_stderr(
+    stderr: &mut ChildStderr,
+    lines: &mut StderrLineBuffer,
+    observer: &Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>,
+) -> std::io::Result<bool> {
+    use nix::errno::Errno;
+    use nix::libc;
+    use std::os::fd::AsRawFd;
+
+    let fd = stderr.as_raw_fd();
+    let mut chunk = [0u8; 8192];
+    let mut drained = 0usize;
+    while drained < MAX_SYNC_STDERR_DRAIN_BYTES {
+        let immediate = tokio::select! {
+            biased;
+            read = stderr.read(&mut chunk) => Some(read?),
+            _ = std::future::ready(()) => None,
+        };
+        if let Some(n) = immediate {
+            if n == 0 {
+                lines.finish_eof(observer);
+                return Ok(true);
+            }
+            drained = drained.saturating_add(n);
+            lines.push_bytes(&chunk[..n], observer);
+            continue;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready < 0 {
+            let err = Errno::last();
+            if err == Errno::EINTR {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if ready == 0 {
+            return Ok(false);
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+            return Ok(false);
+        }
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            let count = n as usize;
+            drained = drained.saturating_add(count);
+            lines.push_bytes(&chunk[..count], observer);
+            continue;
+        }
+        if n == 0 {
+            lines.finish_eof(observer);
+            return Ok(true);
+        }
+        let err = Errno::last();
+        match err {
+            Errno::EINTR => continue,
+            Errno::EAGAIN => return Ok(false),
+            other => return Err(other.into()),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+async fn drain_available_stderr(
+    stderr: &mut ChildStderr,
+    lines: &mut StderrLineBuffer,
+    observer: &Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>,
+) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
+
+    // On Windows, `tokio::process::ChildStderr` reads anonymous pipes via Tokio's
+    // blocking thread pool (`ReadFile`). When the child writes stderr right before
+    // stdout, the blocking thread may have already popped the bytes out of the
+    // kernel pipe (so `PeekNamedPipe` sees 0) while still completing its JoinHandle.
+    // Give one scheduler tick for an in-flight read to land when observing a turn.
+    const WINDOWS_IN_FLIGHT_SETTLE: Duration = Duration::from_millis(20);
+
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            h_named_pipe: HANDLE,
+            lp_buffer: *mut core::ffi::c_void,
+            n_buffer_size: u32,
+            lp_bytes_read: *mut u32,
+            lp_total_bytes_avail: *mut u32,
+            lp_bytes_left_this_message: *mut u32,
+        ) -> i32;
+    }
+
+    let mut chunk = [0u8; 8192];
+    let mut drained = 0usize;
+    while drained < MAX_SYNC_STDERR_DRAIN_BYTES {
+        let immediate = tokio::select! {
+            biased;
+            read = stderr.read(&mut chunk) => Some(read?),
+            _ = std::future::ready(()) => None,
+        };
+        if let Some(n) = immediate {
+            if n == 0 {
+                lines.finish_eof(observer);
+                return Ok(true);
+            }
+            drained = drained.saturating_add(n);
+            lines.push_bytes(&chunk[..n], observer);
+            continue;
+        }
+        let mut avail = 0u32;
+        let ok = unsafe {
+            PeekNamedPipe(
+                stderr.as_raw_handle() as HANDLE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                lines.finish_eof(observer);
+                return Ok(true);
+            }
+            return Err(err);
+        }
+        if avail > 0 {
+            match stderr.read(&mut chunk).await? {
+                0 => {
+                    lines.finish_eof(observer);
+                    return Ok(true);
+                }
+                n => {
+                    drained = drained.saturating_add(n);
+                    lines.push_bytes(&chunk[..n], observer);
+                }
+            }
+            continue;
+        }
+        if observer.is_some() {
+            let landed = tokio::select! {
+                biased;
+                read = stderr.read(&mut chunk) => Some(read?),
+                _ = tokio::time::sleep(WINDOWS_IN_FLIGHT_SETTLE) => None,
+            };
+            if let Some(n) = landed {
+                if n == 0 {
+                    lines.finish_eof(observer);
+                    return Ok(true);
+                }
+                drained = drained.saturating_add(n);
+                lines.push_bytes(&chunk[..n], observer);
+                continue;
+            }
+        }
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+async fn run_stderr_task(
+    mut stderr: ChildStderr,
+    mut commands: mpsc::UnboundedReceiver<StderrCommand>,
+) -> std::io::Result<()> {
+    let mut observer: Option<mpsc::WeakUnboundedSender<AcpTurnEvent>> = None;
+    let mut lines = StderrLineBuffer::new();
+    let mut buf = [0u8; 8192];
+    let mut control_closed = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            read = stderr.read(&mut buf) => {
+                match read? {
+                    0 => {
+                        lines.finish_eof(&observer);
+                        return Ok(());
+                    }
+                    n => lines.push_bytes(&buf[..n], &observer),
+                }
+            }
+            cmd = commands.recv(), if !control_closed => {
+                match cmd {
+                    Some(StderrCommand::Attach { events, ack }) => {
+                        let eof = drain_available_stderr(&mut stderr, &mut lines, &observer).await?;
+                        observer = events;
+                        let _ = ack.send(());
+                        if eof {
+                            return Ok(());
+                        }
+                    }
+                    Some(StderrCommand::FlushAndDetach { ack }) => {
+                        let eof = drain_available_stderr(&mut stderr, &mut lines, &observer).await?;
+                        observer = None;
+                        let _ = ack.send(());
+                        if eof {
+                            return Ok(());
+                        }
+                    }
+                    None => {
+                        observer = None;
+                        control_closed = true;
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub struct StdioAcpEndpoint {
     child: ManagedChild,
@@ -24,7 +300,7 @@ pub struct StdioAcpEndpoint {
     permissions: Arc<dyn AcpPermissionHandler>,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
-    stderr_events: watch::Sender<Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>>,
+    stderr_control: mpsc::UnboundedSender<StderrCommand>,
     stderr_task: JoinHandle<std::io::Result<()>>,
     session_id: String,
     next_id: i64,
@@ -147,20 +423,9 @@ impl StdioAcpEndpoint {
         let mut child = ManagedChild::spawn(spec)?;
         let stdin = child.take_stdin().expect("piped stdin");
         let stdout = BufReader::new(child.take_stdout().expect("piped stdout")).lines();
-        let mut stderr = BufReader::new(child.take_stderr().expect("piped stderr")).split(b'\n');
-        let (stderr_events, observer) =
-            watch::channel::<Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>>(None);
-        let stderr_task = tokio::spawn(async move {
-            while let Some(bytes) = stderr.next_segment().await? {
-                if let Some(tx) = observer.borrow().as_ref().and_then(|weak| weak.upgrade()) {
-                    let line = String::from_utf8_lossy(&bytes)
-                        .trim_end_matches('\r')
-                        .to_owned();
-                    let _ = tx.send(AcpTurnEvent::StderrLine { line });
-                }
-            }
-            Ok(())
-        });
+        let stderr = child.take_stderr().expect("piped stderr");
+        let (stderr_control, stderr_commands) = mpsc::unbounded_channel();
+        let stderr_task = tokio::spawn(run_stderr_task(stderr, stderr_commands));
         let mut endpoint = Self {
             child,
             _lease: lease,
@@ -168,7 +433,7 @@ impl StdioAcpEndpoint {
             permissions,
             stdin,
             stdout,
-            stderr_events,
+            stderr_control,
             stderr_task,
             session_id: String::new(),
             next_id: 0,
@@ -399,6 +664,28 @@ impl StdioAcpEndpoint {
         Ok(())
     }
 
+    async fn attach_stderr(&self, events: Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>) {
+        let (ack, done) = oneshot::channel();
+        if self
+            .stderr_control
+            .send(StderrCommand::Attach { events, ack })
+            .is_ok()
+        {
+            let _ = done.await;
+        }
+    }
+
+    async fn flush_and_detach_stderr(&self) {
+        let (ack, done) = oneshot::channel();
+        if self
+            .stderr_control
+            .send(StderrCommand::FlushAndDetach { ack })
+            .is_ok()
+        {
+            let _ = done.await;
+        }
+    }
+
     async fn notify_cancel(&mut self) -> Result<(), AcpError> {
         self.write(json!({
             "jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.session_id}
@@ -425,8 +712,8 @@ impl AcpEndpoint for StdioAcpEndpoint {
             events: event_tx,
             ..Turn::default()
         };
-        self.stderr_events
-            .send_replace(turn.events.as_ref().map(Events::downgrade));
+        self.attach_stderr(turn.events.as_ref().map(Events::downgrade))
+            .await;
         let result = self
             .request(
                 "session/prompt",
@@ -436,7 +723,7 @@ impl AcpEndpoint for StdioAcpEndpoint {
                 &mut turn,
             )
             .await;
-        self.stderr_events.send_replace(None);
+        self.flush_and_detach_stderr().await;
         let response = result?;
         // A final usage snapshot supersedes cumulative updates from the same turn.
         if let Some(usage) = AcpTurnEvent::usage(&response)?.or(turn.usage.take()) {
@@ -493,7 +780,7 @@ impl AcpEndpoint for StdioAcpEndpoint {
     }
 
     async fn cancel(&mut self) -> Result<(), AcpError> {
-        self.stderr_events.send_replace(None);
+        self.flush_and_detach_stderr().await;
         self.notify_cancel().await?;
         // Dropping the prompt future releases &mut self. Drain its final updates before reuse.
         if let Some(id) = self.pending_prompt {
@@ -518,6 +805,7 @@ impl AcpEndpoint for StdioAcpEndpoint {
 
     async fn shutdown(mut self: Box<Self>) -> Result<(), AcpError> {
         self.child.terminate().await?;
+        drop(self.stderr_control);
         self.stderr_task.await.map_err(std::io::Error::other)??;
         Ok(())
     }

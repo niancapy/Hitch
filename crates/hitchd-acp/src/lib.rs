@@ -1,5 +1,6 @@
 //! Agent registry, ACP endpoints and managed process trees.
 
+pub mod capability_cache;
 pub mod config;
 pub mod endpoint;
 pub mod permission_broker;
@@ -12,6 +13,10 @@ pub mod registry;
 pub mod stdio_acp;
 mod system_pi;
 
+pub use capability_cache::{
+    CapabilityCacheGuard, CapabilityProbeMergeResult, DEFAULT_CAPABILITY_TTL_MS, LaunchProbeInput,
+    build_cached_capability, compute_env_fingerprint, degraded_catalog_reason,
+};
 pub use endpoint::{AcpEndpoint, AcpError, AcpPermissionHandler, AcpSessionConfig};
 pub use hitchd_protocol::AdapterKind;
 use registry::NodeAgentRegistry;
