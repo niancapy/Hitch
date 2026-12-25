@@ -3,6 +3,8 @@
 //! Each instance owns its live runs. Scope and depth come only from the gateway.
 
 mod arena;
+pub mod board;
+pub mod board_mcp;
 mod context_firewall;
 mod handoff;
 mod profiles;
