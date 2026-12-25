@@ -359,8 +359,47 @@ impl WorkerExecutor for GatewayWorker<'_> {
             .map_err(backend_error)?
             .is_some();
         let (result, mut report) = if state.remote(&req.node_id) {
+            let bot_auth = if let Some(bot_token) = req.bot_capability_token {
+                let bot_id = req.bot_id.unwrap_or_else(|| bot_token.bot_id.clone());
+                Some(remote::RemoteBotAuth {
+                    bot_id,
+                    bot_token,
+                    requested_profile: req.profile_id.map(|p| p.0),
+                })
+            } else if let Some(bot_id) = req.bot_id {
+                let bot = state
+                    .bots()
+                    .get_bot(&bot_id)
+                    .map_err(|err| OrchestratorError::Backend(err.to_string()))?
+                    .ok_or(OrchestratorError::Invalid("unknown bot"))?;
+                hitchd_orchestrator::bot_host::assert_node_visible(&bot, &req.node_id)?;
+                if let (Some(project_id), Some(profile_id)) =
+                    (req.project_id.as_ref(), req.profile_id.as_ref())
+                {
+                    state.takeovers().assert_bot_can_dispatch(
+                        project_id,
+                        &bot_id,
+                        profile_id,
+                        &req.node_id,
+                    )?;
+                }
+                let bot_token = state
+                    .issue_bot_token(
+                        &bot_id,
+                        req.project_id.as_ref(),
+                        super::m5::DEFAULT_BOT_TOKEN_TTL_MS,
+                    )
+                    .map_err(backend_error)?;
+                Some(remote::RemoteBotAuth {
+                    bot_id,
+                    bot_token,
+                    requested_profile: req.profile_id.map(|p| p.0),
+                })
+            } else {
+                None
+            };
             state
-                .remote_turn(&req.node_id, launch, arena.then_some(root.as_path()))
+                .remote_turn(&req.node_id, launch, arena.then_some(root.as_path()), bot_auth)
                 .await
         } else {
             let handler: Arc<dyn AcpPermissionHandler> = if arena {

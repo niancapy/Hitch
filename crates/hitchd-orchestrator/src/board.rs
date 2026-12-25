@@ -1,4 +1,4 @@
-use crate::{OrchestratorError, Result, context_firewall::bounded, id, now_ms};
+use crate::{OrchestratorError, Result, id, now_ms};
 use async_trait::async_trait;
 use hitchd_protocol::{
     BoardColumnState, BoardComment, BoardCommentAddParams, BoardCommentAuthorKind, BoardIssue,
@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, broadcast};
 
 const DEFAULT_MAX_AUTO_CYCLES: u32 = 3;
 const CHANNEL_CAPACITY: usize = 256;
-const MAX_STDERR_BYTES: usize = 4096;
+const MAX_STDERR_BYTES: usize = 8_192;
 
 #[async_trait]
 pub trait BoardVerifyExecutor: Send + Sync {
@@ -164,14 +164,14 @@ impl BoardEngine {
                     "cannot create issue in in_progress while blocked_by dependencies are incomplete",
                 ));
             }
-            Some(BoardColumnState::InReview) => {
+            Some(state @ (BoardColumnState::InReview | BoardColumnState::Done)) => {
                 let effective_cmds = effective_verify_commands(&project, target_mount.as_ref());
                 if !effective_cmds.is_empty() {
                     return Err(OrchestratorError::Invalid(
-                        "cannot create issue directly in in_review when verify_commands are configured",
+                        "cannot create issue directly in in_review or done when verify_commands are configured",
                     ));
                 }
-                BoardColumnState::InReview
+                state
             }
             Some(state) => state,
             None => {
@@ -223,6 +223,9 @@ impl BoardEngine {
         if let Some(opt_mount) = params.target_mount_id {
             if let Some(ref mount_id) = opt_mount {
                 let _ = self.require_project_mount(&issue.project_id, mount_id)?;
+            }
+            if issue.target_mount_id != opt_mount {
+                issue.verify_receipt = None;
             }
             issue.target_mount_id = opt_mount;
         }
@@ -293,6 +296,16 @@ impl BoardEngine {
                         "cannot move issue to in_progress while blocked_by dependencies are not done",
                     ));
                 }
+            }
+
+            if params.target_column == BoardColumnState::Done
+                && !bypass_human
+                && let Some((mount, commands)) = self.resolve_verify_target(&project, &issue)?
+                && !self.has_valid_verify_receipt(&issue, &mount, &commands)
+            {
+                return Err(OrchestratorError::Invalid(
+                    "cannot move issue to done without a passing verify_receipt for the current mount",
+                ));
             }
 
             if params.target_column == BoardColumnState::InReview && !bypass_human {
@@ -599,6 +612,25 @@ impl BoardEngine {
         Ok(unlocked)
     }
 
+    fn has_valid_verify_receipt(
+        &self,
+        issue: &BoardIssue,
+        mount: &ProjectMount,
+        commands: &[String],
+    ) -> bool {
+        let Some(receipt) = &issue.verify_receipt else {
+            return false;
+        };
+        if receipt.exit_code != 0 || receipt.mount_id != mount.mount_id {
+            return false;
+        }
+        let expected_cmds: Vec<String> = commands
+            .iter()
+            .map(|cmd| self.redactor.redact_str(cmd))
+            .collect();
+        receipt.commands_run == expected_cmds
+    }
+
     fn sanitize_receipt(&self, mut receipt: VerifyGateReceipt) -> VerifyGateReceipt {
         receipt.commands_run = receipt
             .commands_run
@@ -607,7 +639,7 @@ impl BoardEngine {
             .collect();
         receipt.stderr_tail = receipt
             .stderr_tail
-            .map(|tail| bounded(&tail, MAX_STDERR_BYTES, &self.redactor, &mut false));
+            .map(|tail| bounded_tail(&tail, MAX_STDERR_BYTES, &self.redactor));
         receipt
     }
 
@@ -638,7 +670,19 @@ fn effective_max_auto_cycles(project: &Project) -> u32 {
     }
 }
 
-fn non_empty_commands(commands: &[String]) -> Vec<String> {
+fn bounded_tail(value: &str, limit: usize, redactor: &SecretRedactor) -> String {
+    let clean = redactor.redact_str(value);
+    if clean.len() <= limit {
+        return clean;
+    }
+    let mut start = clean.len() - limit;
+    while start < clean.len() && !clean.is_char_boundary(start) {
+        start += 1;
+    }
+    clean[start..].to_owned()
+}
+
+pub(crate) fn non_empty_commands(commands: &[String]) -> Vec<String> {
     commands
         .iter()
         .filter(|cmd| !cmd.trim().is_empty())
@@ -646,7 +690,10 @@ fn non_empty_commands(commands: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn effective_verify_commands(project: &Project, mount: Option<&ProjectMount>) -> Vec<String> {
+pub(crate) fn effective_verify_commands(
+    project: &Project,
+    mount: Option<&ProjectMount>,
+) -> Vec<String> {
     if let Some(mount) = mount {
         let mount_cmds = non_empty_commands(&mount.verify_commands);
         if !mount_cmds.is_empty() {

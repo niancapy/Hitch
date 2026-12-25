@@ -8,13 +8,10 @@ use hitchd_protocol::{
     BotId, NodeId, ProfileId, ProjectId, ProjectTakeover, TakeoverBindParams, TakeoverId,
     TakeoverListParams, TakeoverUnbindParams,
 };
-use hitchd_storage::Storage;
+use hitchd_storage::{Storage, StorageError};
 use std::{
     collections::BTreeSet,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast;
 
@@ -23,7 +20,6 @@ use tokio::sync::broadcast;
 pub struct ProjectTakeoverManager {
     storage: Arc<Storage>,
     updates: broadcast::Sender<ProjectTakeover>,
-    hlc_seq: Arc<AtomicU64>,
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -32,7 +28,6 @@ impl ProjectTakeoverManager {
         Self {
             storage,
             updates: broadcast::channel(64).0,
-            hlc_seq: Arc::new(AtomicU64::new(0)),
             write_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -47,6 +42,15 @@ impl ProjectTakeoverManager {
     }
 
     pub fn bind(&self, params: TakeoverBindParams, now_ms: i64) -> Result<ProjectTakeover> {
+        let (saved, _) = self.bind_with_deactivated(params, now_ms)?;
+        Ok(saved)
+    }
+
+    pub fn bind_with_deactivated(
+        &self,
+        params: TakeoverBindParams,
+        now_ms: i64,
+    ) -> Result<(ProjectTakeover, Vec<ProjectTakeover>)> {
         validate_timestamp(now_ms)?;
         validate_bot_id(&params.bot_id)?;
         if params.project_id.0.trim().is_empty() {
@@ -74,30 +78,6 @@ impl ProjectTakeoverManager {
         let allowed_profiles = normalize_profiles(params.allowed_profiles)?;
 
         let _guard = self.lock_writes()?;
-        self.storage
-            .get_project(&params.project_id)?
-            .ok_or(OrchestratorError::Invalid("unknown or deleted project"))?;
-        self.storage
-            .get_bot(&params.bot_id)?
-            .ok_or(OrchestratorError::Invalid("unknown or deleted bot"))?;
-
-        let existing = self
-            .storage
-            .list_project_takeovers(Some(&params.project_id), None)?;
-        for prev in existing {
-            if prev.active && prev.role == role && prev.takeover_id != takeover_id {
-                let hlc = self.next_hlc(now_ms);
-                if self
-                    .storage
-                    .deactivate_project_takeover(&prev.takeover_id.0, &hlc)?
-                    && let Some(deactivated) =
-                        self.storage.get_project_takeover(&prev.takeover_id)?
-                {
-                    let _ = self.updates.send(deactivated);
-                }
-            }
-        }
-
         let record = ProjectTakeover {
             takeover_id: takeover_id.clone(),
             project_id: params.project_id,
@@ -106,9 +86,21 @@ impl ProjectTakeoverManager {
             autonomy_mode: params.autonomy_mode,
             allowed_profiles,
             active: true,
-            last_hlc_key: self.next_hlc(now_ms),
+            last_hlc_key: String::new(),
         };
-        self.storage.upsert_project_takeover(&record)?;
+        let deactivated = match self.storage.bind_takeover_atomic(&record) {
+            Ok(deactivated) => deactivated,
+            Err(StorageError::ProjectNotFound) => {
+                return Err(OrchestratorError::Invalid("unknown or deleted project"));
+            }
+            Err(StorageError::BotNotFound) => {
+                return Err(OrchestratorError::Invalid("unknown or deleted bot"));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        for prev in &deactivated {
+            let _ = self.updates.send(prev.clone());
+        }
         let saved = self
             .storage
             .get_project_takeover(&takeover_id)?
@@ -116,7 +108,7 @@ impl ProjectTakeoverManager {
                 "failed to load saved project takeover",
             ))?;
         let _ = self.updates.send(saved.clone());
-        Ok(saved)
+        Ok((saved, deactivated))
     }
 
     pub fn unbind(&self, params: TakeoverUnbindParams, now_ms: i64) -> Result<bool> {
@@ -127,10 +119,9 @@ impl ProjectTakeoverManager {
             ));
         }
         let _guard = self.lock_writes()?;
-        let hlc = self.next_hlc(now_ms);
         let changed = self
             .storage
-            .deactivate_project_takeover(&params.takeover_id.0, &hlc)?;
+            .deactivate_project_takeover(&params.takeover_id.0, "")?;
         if changed
             && let Some(updated) = self.storage.get_project_takeover(&params.takeover_id)?
         {
@@ -215,12 +206,6 @@ impl ProjectTakeoverManager {
         self.write_lock
             .lock()
             .map_err(|_| OrchestratorError::Backend("takeover write lock poisoned".into()))
-    }
-
-    fn next_hlc(&self, now_ms: i64) -> String {
-        let seq = self.hlc_seq.fetch_add(1, Ordering::Relaxed);
-        let physical = u64::try_from(now_ms.max(0)).unwrap_or(0);
-        format!("{physical:016x}:{seq:08x}")
     }
 }
 

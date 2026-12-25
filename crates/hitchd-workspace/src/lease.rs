@@ -37,7 +37,7 @@ fn lease_row(row: &Row<'_>) -> rusqlite::Result<MountLease> {
 fn expiry(ttl_ms: i64, now_ms: i64) -> Result<i64> {
     now_ms
         .checked_add(ttl_ms)
-        .filter(|end| *end > now_ms)
+        .filter(|end| *end > now_ms && *end <= hitchd_protocol::MAX_SAFE_INTEGER as i64)
         .ok_or(WorkspaceError::InvalidExpiry)
 }
 
@@ -161,28 +161,70 @@ impl<'a> LeaseStore<'a> {
         ttl_ms: i64,
         now_ms: i64,
     ) -> Result<MountLease> {
+        self.renew_lease_checked(mount, run, None, epoch, ttl_ms, now_ms)
+    }
+
+    pub fn renew_lease_checked(
+        &self,
+        mount: &MountId,
+        run: &RunId,
+        expected_holder_node: Option<&NodeId>,
+        epoch: u64,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<MountLease> {
         let end = expiry(ttl_ms, now_ms)?;
         let epoch_i64 = epoch_sql(epoch)?;
-        self.db
-            .query_row(
-                "UPDATE mount_exclusive_leases SET expires_at_ms=?4
-             WHERE mount_id=?1 AND holder_run_id=?2 AND lease_epoch=?3 AND expires_at_ms>?5
-             RETURNING mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms",
-                params![mount.0, run.0, epoch_i64, end, now_ms],
-                lease_row,
-            )
-            .optional()?
-            .ok_or(WorkspaceError::StaleLease)
+        let result = match expected_holder_node {
+            Some(holder) => self
+                .db
+                .query_row(
+                    "UPDATE mount_exclusive_leases SET expires_at_ms=?4
+                 WHERE mount_id=?1 AND holder_run_id=?2 AND holder_node_id=?6 AND lease_epoch=?3 AND expires_at_ms>?5
+                 RETURNING mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms",
+                    params![mount.0, run.0, epoch_i64, end, now_ms, holder.0],
+                    lease_row,
+                )
+                .optional()?,
+            None => self
+                .db
+                .query_row(
+                    "UPDATE mount_exclusive_leases SET expires_at_ms=?4
+                 WHERE mount_id=?1 AND holder_run_id=?2 AND lease_epoch=?3 AND expires_at_ms>?5
+                 RETURNING mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms",
+                    params![mount.0, run.0, epoch_i64, end, now_ms],
+                    lease_row,
+                )
+                .optional()?,
+        };
+        result.ok_or(WorkspaceError::StaleLease)
     }
 
     /// An expired tombstone preserves the high-water mark across restarts.
     pub fn release_lease(&self, mount: &MountId, run: &RunId, epoch: u64) -> Result<()> {
+        self.release_lease_checked(mount, run, None, epoch)
+    }
+
+    pub fn release_lease_checked(
+        &self,
+        mount: &MountId,
+        run: &RunId,
+        expected_holder_node: Option<&NodeId>,
+        epoch: u64,
+    ) -> Result<()> {
         let epoch_i64 = epoch_sql(epoch)?;
-        let changed = self.db.execute(
-            "UPDATE mount_exclusive_leases SET expires_at_ms=?4
-             WHERE mount_id=?1 AND holder_run_id=?2 AND lease_epoch=?3 AND expires_at_ms>?4",
-            params![mount.0, run.0, epoch_i64, i64::MIN],
-        )?;
+        let changed = match expected_holder_node {
+            Some(holder) => self.db.execute(
+                "UPDATE mount_exclusive_leases SET expires_at_ms=?4
+                 WHERE mount_id=?1 AND holder_run_id=?2 AND holder_node_id=?5 AND lease_epoch=?3 AND expires_at_ms>?4",
+                params![mount.0, run.0, epoch_i64, i64::MIN, holder.0],
+            )?,
+            None => self.db.execute(
+                "UPDATE mount_exclusive_leases SET expires_at_ms=?4
+                 WHERE mount_id=?1 AND holder_run_id=?2 AND lease_epoch=?3 AND expires_at_ms>?4",
+                params![mount.0, run.0, epoch_i64, i64::MIN],
+            )?,
+        };
         if changed == 0 {
             return Err(WorkspaceError::StaleLease);
         }

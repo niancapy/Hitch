@@ -40,6 +40,10 @@ pub enum StorageError {
     WalUnavailable,
     #[error("thread does not exist")]
     ThreadNotFound,
+    #[error("project does not exist or was deleted")]
+    ProjectNotFound,
+    #[error("bot does not exist or was deleted")]
+    BotNotFound,
     #[error("PTY session does not exist")]
     PtySessionNotFound,
     #[error("invalid PTY session metadata")]

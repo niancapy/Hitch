@@ -365,7 +365,7 @@ impl GatewayState {
                         };
                         tokio::select! {
                             _ = &mut rx => AcpTurnResult{stop_reason:AcpStopReason::Cancelled,final_text:String::new()},
-                            result = state.remote_turn(&target,launch,None) => {
+                            result = state.remote_turn(&target,launch,None,None) => {
                                 let (turn, _) = result?;
                                 events.delta(Kind::AssistantDelta,&turn.final_text)?;
                                 turn
@@ -519,6 +519,21 @@ impl GatewayState {
             turn.steering.push(text.to_owned());
         }
         Some(turn.id.clone())
+    }
+
+    /// Releases an idle ACP endpoint handle for `thread_id` without interrupting any active turn.
+    pub(super) fn release_idle_endpoint(&self, thread_id: &ThreadId) -> bool {
+        let session = self.sessions.lock().unwrap().get(thread_id).cloned();
+        let Some(session) = session else {
+            return false;
+        };
+        if session.active.lock().unwrap().is_some() {
+            return false;
+        }
+        let Ok(mut guard) = session.endpoint.try_lock() else {
+            return false;
+        };
+        guard.take().is_some()
     }
 
     pub(super) async fn release_for_handoff(

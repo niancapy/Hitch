@@ -13,9 +13,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use hitchd_protocol::{MountId, NodeId, RunId, WorkspaceStrategyKind};
+use hitchd_protocol::{MAX_SAFE_INTEGER, MountId, MountLease, NodeId, RunId, WorkspaceStrategyKind};
 use hitchd_storage::{Storage, StorageError};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -142,80 +143,158 @@ impl<'a> StorageFencingValidator<'a> {
     }
 }
 
+fn validate_fencing_parts(
+    check: &FencingCheck,
+    strategy_kind: Option<WorkspaceStrategyKind>,
+    lease: Option<MountLease>,
+) -> Result<()> {
+    let enforce_lease = match strategy_kind {
+        Some(WorkspaceStrategyKind::ReadOnly) => {
+            return Err(SyncError::ReadOnlyMount {
+                mount_id: check.mount_id.clone(),
+            });
+        }
+        Some(WorkspaceStrategyKind::InPlaceExclusive) => true,
+        Some(WorkspaceStrategyKind::GitWorktree) => check.require_lease,
+        // Fail closed when no active project_mounts row exists.
+        None => true,
+    };
+    if !enforce_lease {
+        return Ok(());
+    }
+
+    let Some(lease) = lease else {
+        return Err(SyncError::FencingRejected {
+            mount_id: check.mount_id.clone(),
+            expected_epoch: check.expected_epoch,
+            actual_epoch: None,
+            reason: FencingRejectReason::MissingLease,
+        });
+    };
+
+    if check.expected_epoch == 0 || lease.lease_epoch != check.expected_epoch {
+        return Err(SyncError::FencingRejected {
+            mount_id: check.mount_id.clone(),
+            expected_epoch: check.expected_epoch,
+            actual_epoch: Some(lease.lease_epoch),
+            reason: FencingRejectReason::StaleEpoch,
+        });
+    }
+
+    let now_ms = match check.now_ms {
+        Some(ts) => ts,
+        None => i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX),
+    };
+    if lease.expires_at_ms <= now_ms {
+        return Err(SyncError::FencingRejected {
+            mount_id: check.mount_id.clone(),
+            expected_epoch: check.expected_epoch,
+            actual_epoch: Some(lease.lease_epoch),
+            reason: FencingRejectReason::ExpiredLease,
+        });
+    }
+
+    if check
+        .holder_node_id
+        .as_ref()
+        .is_some_and(|expected| expected != &lease.holder_node_id)
+        || check
+            .holder_run_id
+            .as_ref()
+            .is_some_and(|expected| expected != &lease.holder_run_id)
+    {
+        return Err(SyncError::FencingRejected {
+            mount_id: check.mount_id.clone(),
+            expected_epoch: check.expected_epoch,
+            actual_epoch: Some(lease.lease_epoch),
+            reason: FencingRejectReason::HolderMismatch,
+        });
+    }
+
+    Ok(())
+}
+
 impl FencingEpochValidator for StorageFencingValidator<'_> {
     fn validate_fencing(&self, check: &FencingCheck) -> Result<()> {
-        let enforce_lease = match self.storage.get_mount(&check.mount_id)? {
-            Some(mount) => match mount.strategy_kind {
-                WorkspaceStrategyKind::ReadOnly => {
-                    return Err(SyncError::ReadOnlyMount {
-                        mount_id: check.mount_id.clone(),
-                    });
-                }
-                WorkspaceStrategyKind::InPlaceExclusive => true,
-                WorkspaceStrategyKind::GitWorktree => check.require_lease,
-            },
-            // Fail closed when no active project_mounts row exists.
-            None => true,
-        };
-        if !enforce_lease {
-            return Ok(());
-        }
+        let strategy_kind = self
+            .storage
+            .get_mount(&check.mount_id)?
+            .map(|m| m.strategy_kind);
+        let lease = self.storage.get_mount_lease(&check.mount_id)?;
+        validate_fencing_parts(check, strategy_kind, lease)
+    }
+}
 
-        let Some(lease) = self.storage.get_mount_lease(&check.mount_id)? else {
-            return Err(SyncError::FencingRejected {
-                mount_id: check.mount_id.clone(),
-                expected_epoch: check.expected_epoch,
-                actual_epoch: None,
-                reason: FencingRejectReason::MissingLease,
-            });
-        };
+/// SQLite connection/transaction-backed fencing validator for holding `TransactionBehavior::Immediate`
+/// across final fencing validation and disk sync application without TOCTOU races.
+pub struct SqliteFencingValidator<'a> {
+    conn: &'a Connection,
+}
 
-        if check.expected_epoch == 0 || lease.lease_epoch != check.expected_epoch {
-            return Err(SyncError::FencingRejected {
-                mount_id: check.mount_id.clone(),
-                expected_epoch: check.expected_epoch,
-                actual_epoch: Some(lease.lease_epoch),
-                reason: FencingRejectReason::StaleEpoch,
-            });
-        }
+impl<'a> SqliteFencingValidator<'a> {
+    pub fn new(conn: &'a Connection) -> Self {
+        Self { conn }
+    }
+}
 
-        let now_ms = match check.now_ms {
-            Some(ts) => ts,
-            None => i64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis(),
+impl FencingEpochValidator for SqliteFencingValidator<'_> {
+    fn validate_fencing(&self, check: &FencingCheck) -> Result<()> {
+        let strategy_raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT strategy_kind FROM project_mounts WHERE mount_id = ?1 AND deleted = 0",
+                [&check.mount_id.0],
+                |row| row.get(0),
             )
-            .unwrap_or(i64::MAX),
+            .optional()
+            .map_err(StorageError::from)?;
+        let strategy_kind = match strategy_raw {
+            Some(raw) => Some(
+                serde_json::from_value::<WorkspaceStrategyKind>(serde_json::Value::String(raw))
+                    .map_err(StorageError::from)?,
+            ),
+            None => None,
         };
-        if lease.expires_at_ms <= now_ms {
-            return Err(SyncError::FencingRejected {
-                mount_id: check.mount_id.clone(),
-                expected_epoch: check.expected_epoch,
-                actual_epoch: Some(lease.lease_epoch),
-                reason: FencingRejectReason::ExpiredLease,
-            });
-        }
-
-        if check
-            .holder_node_id
-            .as_ref()
-            .is_some_and(|expected| expected != &lease.holder_node_id)
-            || check
-                .holder_run_id
-                .as_ref()
-                .is_some_and(|expected| expected != &lease.holder_run_id)
-        {
-            return Err(SyncError::FencingRejected {
-                mount_id: check.mount_id.clone(),
-                expected_epoch: check.expected_epoch,
-                actual_epoch: Some(lease.lease_epoch),
-                reason: FencingRejectReason::HolderMismatch,
-            });
-        }
-
-        Ok(())
+        let lease = self
+            .conn
+            .query_row(
+                "SELECT mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms
+                 FROM mount_exclusive_leases WHERE mount_id = ?1",
+                [&check.mount_id.0],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)?
+            .map(
+                |(mount_id, holder_run_id, holder_node_id, raw_epoch, raw_expiry)| {
+                    let lease_epoch = u64::try_from(raw_epoch)
+                        .map_err(|_| StorageError::InvalidLeaseEpoch)?;
+                    let limit = MAX_SAFE_INTEGER as i64;
+                    Ok::<_, StorageError>(MountLease {
+                        mount_id: MountId(mount_id),
+                        holder_run_id: RunId(holder_run_id),
+                        holder_node_id: NodeId(holder_node_id),
+                        lease_epoch,
+                        expires_at_ms: raw_expiry.clamp(-limit, limit),
+                    })
+                },
+            )
+            .transpose()?;
+        validate_fencing_parts(check, strategy_kind, lease)
     }
 }
 

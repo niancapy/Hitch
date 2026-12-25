@@ -182,6 +182,7 @@ impl GatewayServer {
         state.mesh.listen = peer_listener.as_ref().unwrap_or(&listener).local_addr()?;
         let state = Arc::new(state);
         state.mesh.bind(&state)?;
+        state.bot_lifecycle.bind(&state);
         let _ = state.board();
         state.start_bot_idle_sweeper();
         if let Some(workspace) = &state.workspace {

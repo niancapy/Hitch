@@ -227,6 +227,11 @@ impl GatewayState {
             RpcCall::MeshPushArtifact(_) | RpcCall::MeshSyncWorkspace(_) => {
                 self.receive_transfer(route, id, call).await
             }
+            RpcCall::MountLeaseAcquire(_)
+            | RpcCall::MountLeaseRenew(_)
+            | RpcCall::MountLeaseRelease(_) => {
+                self.dispatch_mount_lease(call, Some(&route)).await
+            }
             _ => self.dispatch(call).await,
         }
     }

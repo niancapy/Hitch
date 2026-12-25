@@ -10,10 +10,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast;
 
@@ -172,8 +169,6 @@ pub struct BotWakeOutcome {
     pub inject_memory: bool,
 }
 
-type DigestPair = (Option<String>, Option<String>);
-
 /// Manages resident bot records, sleep/wake transitions, mind fingerprints, and visibility fences.
 #[derive(Clone)]
 pub struct BotHostManager {
@@ -182,8 +177,6 @@ pub struct BotHostManager {
     lifecycle: Arc<dyn BotRuntimeLifecycle>,
     updates: broadcast::Sender<BotRecord>,
     takeover_updates: Option<broadcast::Sender<ProjectTakeover>>,
-    sleep_baselines: Arc<Mutex<HashMap<BotId, DigestPair>>>,
-    hlc_seq: Arc<AtomicU64>,
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -199,8 +192,6 @@ impl BotHostManager {
             lifecycle,
             updates: broadcast::channel(64).0,
             takeover_updates: None,
-            sleep_baselines: Arc::new(Mutex::new(HashMap::new())),
-            hlc_seq: Arc::new(AtomicU64::new(0)),
             write_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -276,7 +267,7 @@ impl BotHostManager {
             home_thread_id: params.home_thread_id,
             sleep_status,
             last_active_at_ms,
-            last_hlc_key: self.next_hlc(now_ms),
+            last_hlc_key: String::new(),
             deleted: false,
         };
         self.storage.upsert_bot(&record)?;
@@ -298,36 +289,32 @@ impl BotHostManager {
     }
 
     pub fn delete_bot(&self, bot_id: &BotId) -> Result<bool> {
+        let (deleted, _) = self.delete_bot_with_deactivated(bot_id)?;
+        Ok(deleted)
+    }
+
+    pub fn delete_bot_with_deactivated(
+        &self,
+        bot_id: &BotId,
+    ) -> Result<(bool, Vec<ProjectTakeover>)> {
         validate_bot_id(bot_id)?;
         let _guard = self.lock_writes()?;
         let existing = self.storage.get_bot(bot_id)?;
-        let takeovers = self.storage.list_project_takeovers(None, Some(bot_id))?;
-        let hlc_now = crate::now_ms();
-        for takeover in takeovers {
-            if takeover.active {
-                let hlc = self.next_hlc(hlc_now);
-                if self
-                    .storage
-                    .deactivate_project_takeover(&takeover.takeover_id.0, &hlc)?
-                    && let Some(sender) = &self.takeover_updates
-                    && let Some(updated) =
-                        self.storage.get_project_takeover(&takeover.takeover_id)?
-                {
-                    let _ = sender.send(updated);
-                }
-            }
-        }
-        let deleted = self.storage.delete_bot(bot_id)?;
+        let (deleted, deactivated) = self
+            .storage
+            .delete_bot_and_deactivate_takeovers(bot_id, "")?;
         if deleted {
-            if let Ok(mut baselines) = self.sleep_baselines.lock() {
-                baselines.remove(bot_id);
+            if let Some(sender) = &self.takeover_updates {
+                for takeover in &deactivated {
+                    let _ = sender.send(takeover.clone());
+                }
             }
             if let Some(mut bot) = existing {
                 bot.deleted = true;
                 let _ = self.updates.send(bot);
             }
         }
-        Ok(deleted)
+        Ok((deleted, deactivated))
     }
 
     pub fn get_mind(&self, bot_id: &BotId) -> Result<BotMindDocuments> {
@@ -346,29 +333,25 @@ impl BotHostManager {
             .storage
             .get_bot(&params.bot_id)?
             .ok_or(OrchestratorError::Invalid("unknown bot"))?;
-        if bot.sleep_status == BotSleepStatus::Sleeping {
-            let mut baselines = self.lock_baselines()?;
-            baselines
-                .entry(params.bot_id.clone())
-                .or_insert_with(|| (bot.soul_sha256.clone(), bot.memory_sha256.clone()));
-        }
         let docs = self.mind.write_mind(
             &params.bot_id,
             params.soul_md.as_deref(),
             params.memory_md.as_deref(),
         )?;
-        bot.soul_sha256 = Some(docs.soul_sha256.clone());
-        bot.memory_sha256 = Some(docs.memory_sha256.clone());
+        // While sleeping, persist the updated mind documents on disk but keep the last-injected
+        // SHA-256 baseline in SQLite until wake_bot actually compares and re-injects them.
         if bot.sleep_status == BotSleepStatus::Awake {
+            bot.soul_sha256 = Some(docs.soul_sha256.clone());
+            bot.memory_sha256 = Some(docs.memory_sha256.clone());
             bot.last_active_at_ms = now_ms;
+            bot.last_hlc_key = String::new();
+            self.storage.upsert_bot(&bot)?;
+            let saved = self
+                .storage
+                .get_bot(&params.bot_id)?
+                .ok_or(OrchestratorError::Invalid("failed to load updated bot"))?;
+            let _ = self.updates.send(saved);
         }
-        bot.last_hlc_key = self.next_hlc(now_ms);
-        self.storage.upsert_bot(&bot)?;
-        let saved = self
-            .storage
-            .get_bot(&params.bot_id)?
-            .ok_or(OrchestratorError::Invalid("failed to load updated bot"))?;
-        let _ = self.updates.send(saved);
         Ok(docs)
     }
 
@@ -382,17 +365,14 @@ impl BotHostManager {
                 .get_bot(bot_id)?
                 .ok_or(OrchestratorError::Invalid("unknown bot"))?;
             let docs = self.mind.read_mind(bot_id)?;
-            let baseline = self.lock_baselines()?.remove(bot_id);
-            let (prev_soul, prev_memory) =
-                baseline.unwrap_or_else(|| (bot.soul_sha256.clone(), bot.memory_sha256.clone()));
-            let inject_soul = prev_soul.as_deref() != Some(docs.soul_sha256.as_str());
-            let inject_memory = prev_memory.as_deref() != Some(docs.memory_sha256.as_str());
+            let inject_soul = bot.soul_sha256.as_deref() != Some(docs.soul_sha256.as_str());
+            let inject_memory = bot.memory_sha256.as_deref() != Some(docs.memory_sha256.as_str());
 
             bot.soul_sha256 = Some(docs.soul_sha256);
             bot.memory_sha256 = Some(docs.memory_sha256);
             bot.sleep_status = BotSleepStatus::Awake;
             bot.last_active_at_ms = now_ms;
-            bot.last_hlc_key = self.next_hlc(now_ms);
+            bot.last_hlc_key = String::new();
             self.storage.upsert_bot(&bot)?;
             let saved = self
                 .storage
@@ -419,11 +399,8 @@ impl BotHostManager {
                 .get_bot(bot_id)?
                 .ok_or(OrchestratorError::Invalid("unknown bot"))?;
             let was_awake = bot.sleep_status == BotSleepStatus::Awake;
-            self.lock_baselines()?
-                .entry(bot_id.clone())
-                .or_insert_with(|| (bot.soul_sha256.clone(), bot.memory_sha256.clone()));
             bot.sleep_status = BotSleepStatus::Sleeping;
-            bot.last_hlc_key = self.next_hlc(now_ms);
+            bot.last_hlc_key = String::new();
             self.storage.upsert_bot(&bot)?;
             let saved = self
                 .storage
@@ -453,11 +430,8 @@ impl BotHostManager {
                 if bot.sleep_status == BotSleepStatus::Awake
                     && now_ms.saturating_sub(bot.last_active_at_ms) >= idle_threshold_ms
                 {
-                    self.lock_baselines()?
-                        .entry(bot.bot_id.clone())
-                        .or_insert_with(|| (bot.soul_sha256.clone(), bot.memory_sha256.clone()));
                     bot.sleep_status = BotSleepStatus::Sleeping;
-                    bot.last_hlc_key = self.next_hlc(now_ms);
+                    bot.last_hlc_key = String::new();
                     self.storage.upsert_bot(&bot)?;
                     let saved = self
                         .storage
@@ -499,18 +473,6 @@ impl BotHostManager {
             .lock()
             .map_err(|_| OrchestratorError::Backend("bot host write lock poisoned".into()))
     }
-
-    fn lock_baselines(&self) -> Result<std::sync::MutexGuard<'_, HashMap<BotId, DigestPair>>> {
-        self.sleep_baselines
-            .lock()
-            .map_err(|_| OrchestratorError::Backend("bot sleep baseline lock poisoned".into()))
-    }
-
-    fn next_hlc(&self, now_ms: i64) -> String {
-        let seq = self.hlc_seq.fetch_add(1, Ordering::Relaxed);
-        let physical = u64::try_from(now_ms.max(0)).unwrap_or(0);
-        format!("{physical:016x}:{seq:08x}")
-    }
 }
 
 /// Rejects dispatch if `target_node_id` is outside the bot's `visible_nodes` fence.
@@ -541,6 +503,9 @@ pub fn build_caller_scope(bot: &BotRecord, home_thread_id: Option<ThreadId>) -> 
         depth: 0,
         parent_thread_id: home_thread_id.or_else(|| bot.home_thread_id.clone()),
         visible_nodes: Some(bot.visible_nodes.clone()),
+        bot_id: Some(bot.bot_id.clone()),
+        project_id: None,
+        bot_capability_token: None,
     }
 }
 

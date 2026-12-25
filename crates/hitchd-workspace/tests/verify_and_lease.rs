@@ -652,3 +652,41 @@ fn lease_store_contention_queries_expiry_takeover_and_fencing() {
         .verify_fencing_epoch(&m1, &winner.holder_run_id, 3, 210)
         .unwrap();
 }
+
+#[test]
+fn p1_8_lease_rejects_expiry_exceeding_max_safe_integer_without_locking() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let mut store = LeaseStore::open(dir.path(), &storage).unwrap();
+    let mount = MountId("mount-safe-int".into());
+    let run = RunId("run-1".into());
+    let node = NodeId("node-a".into());
+    let max_safe = hitchd_protocol::MAX_SAFE_INTEGER as i64;
+
+    // ttl_ms = MAX_SAFE_INTEGER with now_ms > 0 overflows MAX_SAFE_INTEGER -> rejected before write.
+    let err = store
+        .acquire_exclusive_lease(&mount, &run, &node, max_safe, 1_000)
+        .unwrap_err();
+    assert!(matches!(err, WorkspaceError::InvalidExpiry), "{err:?}");
+    assert!(
+        store.get_lease(&mount).unwrap().is_none(),
+        "invalid expiry must not persist or lock the mount"
+    );
+
+    // Valid lease can still be acquired, and renew with overflowing ttl_ms is rejected without mutating.
+    let lease = store
+        .acquire_exclusive_lease(&mount, &run, &node, 5_000, 1_000)
+        .unwrap();
+    assert_eq!(lease.expires_at_ms, 6_000);
+    let renew_err = store
+        .renew_lease(&mount, &run, lease.lease_epoch, max_safe, 2_000)
+        .unwrap_err();
+    assert!(
+        matches!(renew_err, WorkspaceError::InvalidExpiry),
+        "{renew_err:?}"
+    );
+    assert_eq!(
+        store.get_lease(&mount).unwrap().unwrap().expires_at_ms,
+        6_000
+    );
+}

@@ -1,9 +1,8 @@
 //! Transfer requests carry typed metadata only. The recipient pulls content in
 //! bounded chunks while the originating RPC is live. No remote path is opened.
 use super::*;
-use crate::gateway::now_ms;
 use hitchd_mesh::{artifacts::ArtifactStore, transport::MeshFrame, workspace_sync::*};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -49,6 +48,31 @@ impl Transfer {
                 if event["transfer"] == self.token && event.get(field).is_some() {
                     authorize_transfer(&route)?;
                     return Ok(event[field].take());
+                }
+            }
+        }
+    }
+    pub(in crate::gateway) async fn next_any(
+        &mut self,
+        fields: &[&'static str],
+    ) -> RpcResult<(&'static str, Value)> {
+        loop {
+            let (route, frame) = self
+                .frames
+                .recv()
+                .await
+                .map_err(|_| error(502, "Transfer interrupted"))?;
+            if route.origin_node_id != self.peer {
+                continue;
+            }
+            if let MeshFrame::Event(mut event) = frame {
+                if event["transfer"] == self.token {
+                    for &field in fields {
+                        if event.get(field).is_some() {
+                            authorize_transfer(&route)?;
+                            return Ok((field, event[field].take()));
+                        }
+                    }
                 }
             }
         }
@@ -294,36 +318,59 @@ impl GatewayState {
                     )
                 }
                 RpcCall::MeshSyncWorkspace(p) => {
-                    let local = self.mesh.identity.node_id();
+                    let local = self.mesh.identity.node_id().clone();
+                    let peer = wire.peer.clone();
                     let validator = StorageFencingValidator::new(&self.hub.storage);
                     let initial_check = FencingCheck::new(p.target_mount_id.clone(), p.lease_epoch)
-                        .with_holder_node(wire.peer.clone())
-                        .with_now_ms(now_ms());
-                    let path = local_target_mount(&self.hub.storage, &p.target_mount_id, local)?;
+                        .with_holder_node(peer.clone())
+                        .require_lease(true);
+                    let path = local_target_mount(&self.hub.storage, &p.target_mount_id, &local)?;
                     validator
                         .validate_fencing(&initial_check)
                         .map_err(sync_fencing_error)?;
                     let target = manifest(&path)?;
                     let (plan, blobs) = wire.patch(&target).await?;
-                    if local_target_mount(&self.hub.storage, &p.target_mount_id, local)? != path {
-                        return Err(error(409, "Workspace mount changed"));
-                    }
-                    if manifest(&path)?.files != target.files {
-                        return Err(error(409, "Target workspace changed"));
-                    }
-                    let final_check = FencingCheck::new(p.target_mount_id.clone(), p.lease_epoch)
-                        .with_holder_node(wire.peer.clone())
-                        .with_now_ms(now_ms());
-                    apply_workspace_sync(
-                        &path,
-                        &plan,
-                        &blobs,
-                        &SyncOptions::default(),
-                        Some((&validator, &final_check)),
-                    )
-                    .map_err(sync_fencing_error)?;
-                    let mut changed_paths = plan.files_to_delete;
-                    changed_paths.extend(plan.files_to_write.into_iter().map(|e| e.rel_path));
+                    let target_files = target.files;
+                    let sqlite_path = self.home.state_sqlite();
+                    let target_mount_id = p.target_mount_id.clone();
+                    let lease_epoch = p.lease_epoch;
+                    let changed_paths = tokio::task::spawn_blocking(move || -> RpcResult<Vec<String>> {
+                        let mut db = Connection::open_with_flags(
+                            &sqlite_path,
+                            OpenFlags::SQLITE_OPEN_READ_WRITE,
+                        )
+                        .map_err(internal)?;
+                        db.busy_timeout(Duration::from_secs(5)).map_err(internal)?;
+                        let tx = db
+                            .transaction_with_behavior(TransactionBehavior::Immediate)
+                            .map_err(internal)?;
+                        if mount(&tx, &target_mount_id, &local)? != path {
+                            return Err(error(409, "Workspace mount changed"));
+                        }
+                        if manifest(&path)?.files != target_files {
+                            return Err(error(409, "Target workspace changed"));
+                        }
+                        // Live wall-clock check (no frozen with_now_ms) inside Immediate tx
+                        // serializes against lease release/switch and prevents TOCTOU write-through.
+                        let final_check = FencingCheck::new(target_mount_id, lease_epoch)
+                            .with_holder_node(peer)
+                            .require_lease(true);
+                        let tx_validator = SqliteFencingValidator::new(&tx);
+                        apply_workspace_sync(
+                            &path,
+                            &plan,
+                            &blobs,
+                            &SyncOptions::default(),
+                            Some((&tx_validator, &final_check)),
+                        )
+                        .map_err(sync_fencing_error)?;
+                        tx.commit().map_err(internal)?;
+                        let mut changed_paths = plan.files_to_delete;
+                        changed_paths.extend(plan.files_to_write.into_iter().map(|e| e.rel_path));
+                        Ok(changed_paths)
+                    })
+                    .await
+                    .map_err(internal)??;
                     encode(SyncWorkspaceResult { changed_paths })
                 }
                 _ => unreachable!(),
