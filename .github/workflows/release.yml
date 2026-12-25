@@ -138,7 +138,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-        run: cargo build -p hitchd-bin --release --locked --target ${{ matrix.target }}
+        run: cargo build -p hitchd-bin --release --locked --target "${{ matrix.target }}"
 
       - name: Package hitchd archive
         run: >-
@@ -282,10 +282,11 @@ jobs:
 
       - name: Build Tauri v2 desktop installers
         working-directory: packages/desktop
+        shell: bash
         run: >-
           pnpm dlx @tauri-apps/cli@2 build
-          --target ${{ matrix.target }}
-          --bundles ${{ matrix.bundles }}
+          --target "${{ matrix.target }}"
+          --bundles "${{ matrix.bundles }}"
           --config "${{ runner.temp }}/tauri-release-overlay.json"
           -- --locked
 

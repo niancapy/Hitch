@@ -528,13 +528,25 @@ export function packageHitchd({
   return { archivePath, fileName, sha256, manifestPath };
 }
 
+const WIX_PRERELEASE_CHANNELS = new Map([
+  ["dev", { offset: 0, max: 2999 }],
+  ["nightly", { offset: 3000, max: 2999 }],
+  ["canary", { offset: 6000, max: 2999 }],
+  ["alpha", { offset: 10000, max: 9999 }],
+  ["beta", { offset: 20000, max: 9999 }],
+  ["rc", { offset: 30000, max: 9999 }],
+]);
+const WIX_STABLE_BUILD = 65535;
+const WIX_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$/;
+const NON_NEG_CANONICAL_INT_RE = /^(?:0|[1-9]\d*)$/;
+
 export function toWindowsWixVersion(semverVersion) {
   if (typeof semverVersion !== "string" || !SEMVER_RE.test(semverVersion)) {
     throw new Error(`Invalid semantic version for WiX: ${String(semverVersion)}`);
   }
-  const match = semverVersion.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  const match = semverVersion.match(WIX_SEMVER_RE);
   if (!match) {
-    throw new Error(`Invalid semantic version for WiX: ${semverVersion}`);
+    throw new Error(`Invalid semantic version for WiX (leading zeros not allowed): ${semverVersion}`);
   }
   const major = Number(match[1]);
   const minor = Number(match[2]);
@@ -552,17 +564,40 @@ export function toWindowsWixVersion(semverVersion) {
   }
 
   if (!prerelease) {
-    return `${major}.${minor}.${patch}`;
+    return `${major}.${minor}.${patch}.${WIX_STABLE_BUILD}`;
   }
 
-  const numericSegment = prerelease.split(".").find((part) => /^\d+$/.test(part));
-  let build = 0;
-  if (numericSegment !== undefined) {
-    build = Number(numericSegment);
-    if (!Number.isSafeInteger(build) || build < 0 || build > 65535) {
-      throw new Error(`WiX prerelease numeric segment out of range (0..65535): ${semverVersion}`);
-    }
+  const parts = prerelease.split(".");
+  if (parts.length !== 2) {
+    throw new Error(
+      `Unsupported WiX prerelease format "${prerelease}" in ${semverVersion} (expected "<channel>.<n>")`
+    );
   }
+
+  const channel = parts[0].toLowerCase();
+  const channelSpec = WIX_PRERELEASE_CHANNELS.get(channel);
+  if (!channelSpec) {
+    const supported = [...WIX_PRERELEASE_CHANNELS.keys()].join(", ");
+    throw new Error(
+      `Unsupported WiX prerelease channel "${parts[0]}" in ${semverVersion} (supported: ${supported})`
+    );
+  }
+
+  const rawSeq = parts[1];
+  if (!NON_NEG_CANONICAL_INT_RE.test(rawSeq)) {
+    throw new Error(
+      `Invalid WiX prerelease sequence "${rawSeq}" in ${semverVersion} (expected canonical non-negative integer without leading zeros)`
+    );
+  }
+
+  const seq = Number(rawSeq);
+  if (!Number.isSafeInteger(seq) || seq < 0 || seq > channelSpec.max) {
+    throw new Error(
+      `WiX prerelease sequence out of range for channel "${channel}" (0..${channelSpec.max}): ${semverVersion}`
+    );
+  }
+
+  const build = channelSpec.offset + seq;
   return `${major}.${minor}.${patch}.${build}`;
 }
 

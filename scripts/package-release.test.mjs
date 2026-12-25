@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  DEFAULT_ROOT,
   buildTauriConfigOverlay,
   checkVersions,
   collectDesktopBundles,
@@ -493,28 +494,106 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
   });
 });
 
-describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2)", () => {
-  it("maps stable and prerelease SemVer strings to valid numeric WiX versions", () => {
-    assert.equal(toWindowsWixVersion("2.0.0"), "2.0.0");
-    assert.equal(toWindowsWixVersion("1.2.3"), "1.2.3");
-    assert.equal(toWindowsWixVersion("255.255.65535"), "255.255.65535");
-    assert.equal(toWindowsWixVersion("2.0.0-alpha.1"), "2.0.0.1");
-    assert.equal(toWindowsWixVersion("2.0.0-rc.2"), "2.0.0.2");
-    assert.equal(toWindowsWixVersion("2.0.0-beta.0"), "2.0.0.0");
-    assert.equal(toWindowsWixVersion("2.0.0-alpha.65535"), "2.0.0.65535");
-    assert.equal(toWindowsWixVersion("2.0.0-nightly"), "2.0.0.0");
-    assert.equal(toWindowsWixVersion("2.0.0-alpha.beta"), "2.0.0.0");
+describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1-1)", () => {
+  it("maps prerelease channels into disjoint monotonic ranges and stable to .65535", () => {
+    assert.equal(toWindowsWixVersion("2.0.0-dev.0"), "2.0.0.0");
+    assert.equal(toWindowsWixVersion("2.0.0-dev.1"), "2.0.0.1");
+    assert.equal(toWindowsWixVersion("2.0.0-dev.2999"), "2.0.0.2999");
+
+    assert.equal(toWindowsWixVersion("2.0.0-nightly.0"), "2.0.0.3000");
+    assert.equal(toWindowsWixVersion("2.0.0-nightly.1"), "2.0.0.3001");
+    assert.equal(toWindowsWixVersion("2.0.0-nightly.2999"), "2.0.0.5999");
+
+    assert.equal(toWindowsWixVersion("2.0.0-canary.0"), "2.0.0.6000");
+    assert.equal(toWindowsWixVersion("2.0.0-canary.1"), "2.0.0.6001");
+    assert.equal(toWindowsWixVersion("2.0.0-canary.2999"), "2.0.0.8999");
+
+    assert.equal(toWindowsWixVersion("2.0.0-alpha.0"), "2.0.0.10000");
+    assert.equal(toWindowsWixVersion("2.0.0-alpha.1"), "2.0.0.10001");
+    assert.equal(toWindowsWixVersion("2.0.0-ALPHA.2"), "2.0.0.10002");
+    assert.equal(toWindowsWixVersion("2.0.0-alpha.9999"), "2.0.0.19999");
+
+    assert.equal(toWindowsWixVersion("2.0.0-beta.0"), "2.0.0.20000");
+    assert.equal(toWindowsWixVersion("2.0.0-beta.1"), "2.0.0.20001");
+    assert.equal(toWindowsWixVersion("2.0.0-Beta.2"), "2.0.0.20002");
+    assert.equal(toWindowsWixVersion("2.0.0-beta.9999"), "2.0.0.29999");
+
+    assert.equal(toWindowsWixVersion("2.0.0-rc.0"), "2.0.0.30000");
+    assert.equal(toWindowsWixVersion("2.0.0-rc.1"), "2.0.0.30001");
+    assert.equal(toWindowsWixVersion("2.0.0-RC.2"), "2.0.0.30002");
+    assert.equal(toWindowsWixVersion("2.0.0-rc.9999"), "2.0.0.39999");
+
+    assert.equal(toWindowsWixVersion("2.0.0"), "2.0.0.65535");
+    assert.equal(toWindowsWixVersion("1.2.3"), "1.2.3.65535");
+    assert.equal(toWindowsWixVersion("255.255.65535"), "255.255.65535.65535");
   });
 
-  it("rejects invalid SemVer strings or out-of-range WiX version components", () => {
+  it("enforces strict cross-channel monotonicity and zero collisions from dev through stable", () => {
+    const orderedSemvers = [
+      "2.0.0-dev.0",
+      "2.0.0-dev.1",
+      "2.0.0-dev.2999",
+      "2.0.0-nightly.0",
+      "2.0.0-nightly.1",
+      "2.0.0-nightly.2999",
+      "2.0.0-canary.0",
+      "2.0.0-canary.1",
+      "2.0.0-canary.2999",
+      "2.0.0-alpha.1",
+      "2.0.0-alpha.2",
+      "2.0.0-beta.1",
+      "2.0.0-beta.2",
+      "2.0.0-rc.1",
+      "2.0.0-rc.2",
+      "2.0.0",
+    ];
+    const mapped = orderedSemvers.map((v) => toWindowsWixVersion(v));
+    assert.equal(new Set(mapped).size, orderedSemvers.length, "all channels must map without collisions");
+
+    const parsed = mapped.map((wix) => {
+      const parts = wix.split(".").map(Number);
+      assert.equal(parts.length, 4, `expected 4-part WiX version, got ${wix}`);
+      assert.ok(parts[0] >= 0 && parts[0] <= 255);
+      assert.ok(parts[1] >= 0 && parts[1] <= 255);
+      assert.ok(parts[2] >= 0 && parts[2] <= 65535);
+      assert.ok(parts[3] >= 0 && parts[3] <= 65535);
+      return parts;
+    });
+
+    for (let i = 1; i < parsed.length; i++) {
+      assert.ok(
+        parsed[i - 1][3] < parsed[i][3],
+        `expected ${orderedSemvers[i - 1]} (${mapped[i - 1]}) < ${orderedSemvers[i]} (${mapped[i]})`
+      );
+    }
+  });
+
+  it("rejects invalid SemVer, unknown channels, missing/leading-zero numbers, or out-of-range WiX components", () => {
     for (const bad of [
       "",
       "v2.0.0",
       "2.0",
       "not-a-version",
+      "02.0.0",
+      "2.00.0",
+      "2.0.00",
       "256.0.0",
       "2.256.0",
       "2.0.65536",
+      "2.0.0-nightly",
+      "2.0.0-alpha1",
+      "2.0.0-alpha.beta",
+      "2.0.0-alpha.01",
+      "2.0.0-rc.00",
+      "2.0.0-alpha.1.2",
+      "2.0.0-foo.1",
+      "2.0.0-preview.1",
+      "2.0.0-dev.3000",
+      "2.0.0-nightly.3000",
+      "2.0.0-canary.3000",
+      "2.0.0-alpha.10000",
+      "2.0.0-beta.10000",
+      "2.0.0-rc.10000",
       "2.0.0-alpha.65536",
       "2.0.0-rc.99999",
     ]) {
@@ -522,18 +601,34 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2)", (
     }
   });
 
-  it("generates dynamic Tauri config overlay JSON with sidecar and Windows WiX version", () => {
-    const winOverlay = buildTauriConfigOverlay({
+  it("generates dynamic Tauri config overlay JSON with sidecar and valid Windows WiX version for prerelease and stable", () => {
+    const winPrereleaseOverlay = buildTauriConfigOverlay({
       platform: "windows",
       version: "2.0.0-alpha.1",
       sidecar: true,
     });
-    assert.deepEqual(winOverlay, {
+    assert.deepEqual(winPrereleaseOverlay, {
       bundle: {
         externalBin: ["binaries/hitchd"],
         windows: {
           wix: {
-            version: "2.0.0.1",
+            version: "2.0.0.10001",
+          },
+        },
+      },
+    });
+
+    const winStableOverlay = buildTauriConfigOverlay({
+      platform: "windows",
+      version: "2.0.0",
+      sidecar: true,
+    });
+    assert.deepEqual(winStableOverlay, {
+      bundle: {
+        externalBin: ["binaries/hitchd"],
+        windows: {
+          wix: {
+            version: "2.0.0.65535",
           },
         },
       },
@@ -551,8 +646,8 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2)", (
     });
 
     withTempDir((dir) => {
-      const outPath = path.join(dir, "tauri-overlay.json");
-      const code = main([
+      const prePath = path.join(dir, "tauri-overlay-pre.json");
+      const preCode = main([
         "--kind",
         "tauri-config",
         "--platform",
@@ -561,11 +656,64 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2)", (
         "2.0.0-alpha.1",
         "--sidecar",
         "--output",
-        outPath,
+        prePath,
       ]);
-      assert.equal(code, 0);
-      const parsed = JSON.parse(fs.readFileSync(outPath, "utf8"));
-      assert.deepEqual(parsed, winOverlay);
+      assert.equal(preCode, 0);
+      assert.deepEqual(JSON.parse(fs.readFileSync(prePath, "utf8")), winPrereleaseOverlay);
+
+      const stablePath = path.join(dir, "tauri-overlay-stable.json");
+      const stableCode = main([
+        "--kind",
+        "tauri-config",
+        "--platform",
+        "windows",
+        "--version",
+        "2.0.0",
+        "--sidecar",
+        "--output",
+        stablePath,
+      ]);
+      assert.equal(stableCode, 0);
+      assert.deepEqual(JSON.parse(fs.readFileSync(stablePath, "utf8")), winStableOverlay);
     });
+  });
+});
+
+function extractWorkflowStep(yamlText, stepName) {
+  const escaped = stepName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = yamlText.match(
+    new RegExp(`([ \\t]*)- name: ${escaped}\\r?\\n([\\s\\S]*?)(?=\\r?\\n\\1- name:|\\r?\\n[a-zA-Z0-9_-]+:|$)`)
+  );
+  return match ? match[0] : null;
+}
+
+describe("GitHub Actions workflow quoting and shell regression guards (P1-2)", () => {
+  it("pins release.yml Build Tauri v2 desktop installers to shell: bash with quoted arguments", () => {
+    const releaseYaml = fs.readFileSync(
+      path.join(DEFAULT_ROOT, ".github/workflows/release.yml"),
+      "utf8"
+    );
+    const step = extractWorkflowStep(releaseYaml, "Build Tauri v2 desktop installers");
+    assert.ok(step, "expected Build Tauri v2 desktop installers step in release.yml");
+    assert.match(step, /^\s+shell:\s*bash\s*$/m, "step must declare shell: bash");
+    assert.ok(
+      step.includes('--target "${{ matrix.target }}"'),
+      'step must quote "${{ matrix.target }}"'
+    );
+    assert.ok(
+      step.includes('--bundles "${{ matrix.bundles }}"'),
+      'step must quote "${{ matrix.bundles }}"'
+    );
+    assert.ok(
+      step.includes('--config "${{ runner.temp }}/tauri-release-overlay.json"'),
+      'step must quote "${{ runner.temp }}/tauri-release-overlay.json"'
+    );
+  });
+
+  it("pins ci.yml Windows Cargo clippy step to shell: bash so bare -- is preserved", () => {
+    const ciYaml = fs.readFileSync(path.join(DEFAULT_ROOT, ".github/workflows/ci.yml"), "utf8");
+    const step = extractWorkflowStep(ciYaml, "Cargo clippy desktop Tauri host");
+    assert.ok(step, "expected Cargo clippy desktop Tauri host step in ci.yml");
+    assert.match(step, /^\s+shell:\s*bash\s*$/m, "clippy step with -- must declare shell: bash");
   });
 });

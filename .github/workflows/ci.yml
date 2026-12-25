@@ -117,6 +117,7 @@ jobs:
         run: cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml --locked
 
       - name: Cargo clippy desktop Tauri host
+        shell: bash
         run: cargo clippy --manifest-path packages/desktop/src-tauri/Cargo.toml --locked -- -D warnings
 
       - name: Build hitchd daemon binary
