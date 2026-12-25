@@ -109,13 +109,17 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
 });
 "#).unwrap();
     #[cfg(windows)]
-    fs::write(&program, "@echo off\r\nnode \"%~dp0engine.cjs\" %*\r\n").unwrap();
+    fs::write(
+        &program,
+        "@echo off\r\nif \"%~1\"==\"--version\" (\r\necho logged in 1.2.3\r\nexit /b 0\r\n)\r\nnode \"%~dp0engine.cjs\" %*\r\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::write(
             &program,
-            "#!/bin/sh\nexec node \"$(dirname \"$0\")/engine.cjs\" \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'logged in 1.2.3'; exit 0; fi\nexec node \"$(dirname \"$0\")/engine.cjs\" \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();

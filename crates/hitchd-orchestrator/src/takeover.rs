@@ -20,6 +20,7 @@ use tokio::sync::broadcast;
 pub struct ProjectTakeoverManager {
     storage: Arc<Storage>,
     updates: broadcast::Sender<ProjectTakeover>,
+    auto_broadcast: bool,
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -28,6 +29,7 @@ impl ProjectTakeoverManager {
         Self {
             storage,
             updates: broadcast::channel(64).0,
+            auto_broadcast: true,
             write_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -39,6 +41,17 @@ impl ProjectTakeoverManager {
     /// Exposes the broadcast sender so `BotHostManager` can publish takeover deactivations.
     pub fn update_sender(&self) -> broadcast::Sender<ProjectTakeover> {
         self.updates.clone()
+    }
+
+    /// Defers WebSocket update broadcasts to the gateway after canonical HLC replication commits.
+    pub fn with_deferred_broadcast(mut self) -> Self {
+        self.auto_broadcast = false;
+        self
+    }
+
+    /// Publishes an authoritative takeover record (with canonical `last_hlc_key`) to subscribers.
+    pub fn publish_update(&self, takeover: ProjectTakeover) {
+        let _ = self.updates.send(takeover);
     }
 
     pub fn bind(&self, params: TakeoverBindParams, now_ms: i64) -> Result<ProjectTakeover> {
@@ -78,6 +91,11 @@ impl ProjectTakeoverManager {
         let allowed_profiles = normalize_profiles(params.allowed_profiles)?;
 
         let _guard = self.lock_writes()?;
+        let existing_hlc = self
+            .storage
+            .get_project_takeover(&takeover_id)?
+            .map(|t| t.last_hlc_key)
+            .unwrap_or_default();
         let record = ProjectTakeover {
             takeover_id: takeover_id.clone(),
             project_id: params.project_id,
@@ -86,7 +104,7 @@ impl ProjectTakeoverManager {
             autonomy_mode: params.autonomy_mode,
             allowed_profiles,
             active: true,
-            last_hlc_key: String::new(),
+            last_hlc_key: existing_hlc,
         };
         let deactivated = match self.storage.bind_takeover_atomic(&record) {
             Ok(deactivated) => deactivated,
@@ -98,8 +116,10 @@ impl ProjectTakeoverManager {
             }
             Err(err) => return Err(err.into()),
         };
-        for prev in &deactivated {
-            let _ = self.updates.send(prev.clone());
+        if self.auto_broadcast {
+            for prev in &deactivated {
+                let _ = self.updates.send(prev.clone());
+            }
         }
         let saved = self
             .storage
@@ -107,7 +127,9 @@ impl ProjectTakeoverManager {
             .ok_or(OrchestratorError::Invalid(
                 "failed to load saved project takeover",
             ))?;
-        let _ = self.updates.send(saved.clone());
+        if self.auto_broadcast {
+            let _ = self.updates.send(saved.clone());
+        }
         Ok((saved, deactivated))
     }
 
@@ -123,6 +145,7 @@ impl ProjectTakeoverManager {
             .storage
             .deactivate_project_takeover(&params.takeover_id.0, "")?;
         if changed
+            && self.auto_broadcast
             && let Some(updated) = self.storage.get_project_takeover(&params.takeover_id)?
         {
             let _ = self.updates.send(updated);

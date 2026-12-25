@@ -177,6 +177,7 @@ pub struct BotHostManager {
     lifecycle: Arc<dyn BotRuntimeLifecycle>,
     updates: broadcast::Sender<BotRecord>,
     takeover_updates: Option<broadcast::Sender<ProjectTakeover>>,
+    auto_broadcast: bool,
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -192,6 +193,7 @@ impl BotHostManager {
             lifecycle,
             updates: broadcast::channel(64).0,
             takeover_updates: None,
+            auto_broadcast: true,
             write_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -208,6 +210,17 @@ impl BotHostManager {
     pub fn with_takeover_updates(mut self, sender: broadcast::Sender<ProjectTakeover>) -> Self {
         self.takeover_updates = Some(sender);
         self
+    }
+
+    /// Defers WebSocket update broadcasts to the gateway after canonical HLC replication commits.
+    pub fn with_deferred_broadcast(mut self) -> Self {
+        self.auto_broadcast = false;
+        self
+    }
+
+    /// Publishes an authoritative bot record (with canonical `last_hlc_key`) to subscribers.
+    pub fn publish_update(&self, bot: BotRecord) {
+        let _ = self.updates.send(bot);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BotRecord> {
@@ -237,24 +250,27 @@ impl BotHostManager {
         let existing = self.storage.get_bot(&params.bot_id)?;
         let docs = self.mind.read_mind(&params.bot_id)?;
 
-        let (soul_sha256, memory_sha256, sleep_status, last_active_at_ms) = match existing {
-            Some(prev) => (
-                prev.soul_sha256.or(Some(docs.soul_sha256)),
-                prev.memory_sha256.or(Some(docs.memory_sha256)),
-                prev.sleep_status,
-                if prev.sleep_status == BotSleepStatus::Sleeping {
-                    prev.last_active_at_ms
-                } else {
-                    now_ms
-                },
-            ),
-            None => (
-                Some(docs.soul_sha256),
-                Some(docs.memory_sha256),
-                BotSleepStatus::Awake,
-                now_ms,
-            ),
-        };
+        let (soul_sha256, memory_sha256, sleep_status, last_active_at_ms, last_hlc_key) =
+            match existing {
+                Some(prev) => (
+                    prev.soul_sha256.or(Some(docs.soul_sha256)),
+                    prev.memory_sha256.or(Some(docs.memory_sha256)),
+                    prev.sleep_status,
+                    if prev.sleep_status == BotSleepStatus::Sleeping {
+                        prev.last_active_at_ms
+                    } else {
+                        now_ms
+                    },
+                    prev.last_hlc_key,
+                ),
+                None => (
+                    Some(docs.soul_sha256),
+                    Some(docs.memory_sha256),
+                    BotSleepStatus::Awake,
+                    now_ms,
+                    String::new(),
+                ),
+            };
 
         let record = BotRecord {
             bot_id: params.bot_id.clone(),
@@ -267,7 +283,7 @@ impl BotHostManager {
             home_thread_id: params.home_thread_id,
             sleep_status,
             last_active_at_ms,
-            last_hlc_key: String::new(),
+            last_hlc_key,
             deleted: false,
         };
         self.storage.upsert_bot(&record)?;
@@ -275,7 +291,9 @@ impl BotHostManager {
             .storage
             .get_bot(&record.bot_id)?
             .ok_or(OrchestratorError::Invalid("failed to load saved bot"))?;
-        let _ = self.updates.send(saved.clone());
+        if self.auto_broadcast {
+            let _ = self.updates.send(saved.clone());
+        }
         Ok(saved)
     }
 
@@ -303,7 +321,7 @@ impl BotHostManager {
         let (deleted, deactivated) = self
             .storage
             .delete_bot_and_deactivate_takeovers(bot_id, "")?;
-        if deleted {
+        if deleted && self.auto_broadcast {
             if let Some(sender) = &self.takeover_updates {
                 for takeover in &deactivated {
                     let _ = sender.send(takeover.clone());
@@ -344,13 +362,14 @@ impl BotHostManager {
             bot.soul_sha256 = Some(docs.soul_sha256.clone());
             bot.memory_sha256 = Some(docs.memory_sha256.clone());
             bot.last_active_at_ms = now_ms;
-            bot.last_hlc_key = String::new();
             self.storage.upsert_bot(&bot)?;
             let saved = self
                 .storage
                 .get_bot(&params.bot_id)?
                 .ok_or(OrchestratorError::Invalid("failed to load updated bot"))?;
-            let _ = self.updates.send(saved);
+            if self.auto_broadcast {
+                let _ = self.updates.send(saved);
+            }
         }
         Ok(docs)
     }
@@ -372,13 +391,14 @@ impl BotHostManager {
             bot.memory_sha256 = Some(docs.memory_sha256);
             bot.sleep_status = BotSleepStatus::Awake;
             bot.last_active_at_ms = now_ms;
-            bot.last_hlc_key = String::new();
             self.storage.upsert_bot(&bot)?;
             let saved = self
                 .storage
                 .get_bot(bot_id)?
                 .ok_or(OrchestratorError::Invalid("failed to load awakened bot"))?;
-            let _ = self.updates.send(saved.clone());
+            if self.auto_broadcast {
+                let _ = self.updates.send(saved.clone());
+            }
             (saved, inject_soul, inject_memory)
         };
         self.lifecycle.on_wake(bot_id, inject_soul, inject_memory);
@@ -400,13 +420,14 @@ impl BotHostManager {
                 .ok_or(OrchestratorError::Invalid("unknown bot"))?;
             let was_awake = bot.sleep_status == BotSleepStatus::Awake;
             bot.sleep_status = BotSleepStatus::Sleeping;
-            bot.last_hlc_key = String::new();
             self.storage.upsert_bot(&bot)?;
             let saved = self
                 .storage
                 .get_bot(bot_id)?
                 .ok_or(OrchestratorError::Invalid("failed to load sleeping bot"))?;
-            let _ = self.updates.send(saved.clone());
+            if self.auto_broadcast {
+                let _ = self.updates.send(saved.clone());
+            }
             (saved, was_awake)
         };
         if transitioned {
@@ -431,13 +452,14 @@ impl BotHostManager {
                     && now_ms.saturating_sub(bot.last_active_at_ms) >= idle_threshold_ms
                 {
                     bot.sleep_status = BotSleepStatus::Sleeping;
-                    bot.last_hlc_key = String::new();
                     self.storage.upsert_bot(&bot)?;
                     let saved = self
                         .storage
                         .get_bot(&bot.bot_id)?
                         .ok_or(OrchestratorError::Invalid("failed to load swept bot"))?;
-                    let _ = self.updates.send(saved);
+                    if self.auto_broadcast {
+                        let _ = self.updates.send(saved);
+                    }
                     slept.push(bot.bot_id);
                 }
             }

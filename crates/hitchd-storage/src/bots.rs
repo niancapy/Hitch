@@ -61,7 +61,7 @@ impl Storage {
                 home_thread_id = excluded.home_thread_id,
                 sleep_status = excluded.sleep_status,
                 last_active_at_ms = excluded.last_active_at_ms,
-                last_hlc_key = excluded.last_hlc_key,
+                last_hlc_key = CASE WHEN excluded.last_hlc_key != '' THEN excluded.last_hlc_key ELSE bots.last_hlc_key END,
                 deleted = 0",
             params![
                 bot.bot_id.0,
@@ -83,6 +83,19 @@ impl Storage {
     pub fn get_bot(&self, id: &BotId) -> Result<Option<BotRecord>> {
         self.db()?
             .prepare(&format!("{BOTS} AND bot_id = ?1"))?
+            .query_and_then([&id.0], bot_row)?
+            .next()
+            .transpose()
+    }
+
+    pub fn get_bot_including_deleted(&self, id: &BotId) -> Result<Option<BotRecord>> {
+        self.db()?
+            .prepare(
+                "SELECT bot_id, name, host_node_id, visible_nodes, default_profile,
+                        soul_sha256, memory_sha256, home_thread_id, sleep_status,
+                        last_active_at_ms, last_hlc_key, deleted
+                 FROM bots WHERE bot_id = ?1",
+            )?
             .query_and_then([&id.0], bot_row)?
             .next()
             .transpose()
@@ -112,13 +125,17 @@ impl Storage {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let deleted = tx.execute(
-            "UPDATE bots SET deleted = 1, last_hlc_key = ?2 WHERE bot_id = ?1 AND deleted = 0",
+            "UPDATE bots
+             SET deleted = 1,
+                 last_hlc_key = CASE WHEN ?2 != '' THEN ?2 ELSE last_hlc_key END
+             WHERE bot_id = ?1 AND deleted = 0",
             params![id.0, last_hlc_key],
         )? != 0;
         let deactivated = if deleted {
             let mut stmt = tx.prepare(
                 "UPDATE project_takeovers
-                 SET active = 0, last_hlc_key = ?2
+                 SET active = 0,
+                     last_hlc_key = CASE WHEN ?2 != '' THEN ?2 ELSE last_hlc_key END
                  WHERE bot_id = ?1 AND active = 1
                  RETURNING takeover_id, project_id, bot_id, role, autonomy_mode,
                            allowed_profiles, active, last_hlc_key",
@@ -163,7 +180,8 @@ impl Storage {
         let deactivated = {
             let mut stmt = tx.prepare(
                 "UPDATE project_takeovers
-                 SET active = 0, last_hlc_key = ?4
+                 SET active = 0,
+                     last_hlc_key = CASE WHEN ?4 != '' THEN ?4 ELSE last_hlc_key END
                  WHERE project_id = ?1 AND role = ?2 AND active = 1 AND takeover_id != ?3
                  RETURNING takeover_id, project_id, bot_id, role, autonomy_mode,
                            allowed_profiles, active, last_hlc_key",
@@ -194,7 +212,7 @@ impl Storage {
                 autonomy_mode = excluded.autonomy_mode,
                 allowed_profiles = excluded.allowed_profiles,
                 active = excluded.active,
-                last_hlc_key = excluded.last_hlc_key",
+                last_hlc_key = CASE WHEN excluded.last_hlc_key != '' THEN excluded.last_hlc_key ELSE project_takeovers.last_hlc_key END",
             params![
                 takeover.takeover_id.0,
                 takeover.project_id.0,
@@ -223,7 +241,7 @@ impl Storage {
                 autonomy_mode = excluded.autonomy_mode,
                 allowed_profiles = excluded.allowed_profiles,
                 active = excluded.active,
-                last_hlc_key = excluded.last_hlc_key",
+                last_hlc_key = CASE WHEN excluded.last_hlc_key != '' THEN excluded.last_hlc_key ELSE project_takeovers.last_hlc_key END",
             params![
                 takeover.takeover_id.0,
                 takeover.project_id.0,
@@ -278,7 +296,9 @@ impl Storage {
         last_hlc_key: &str,
     ) -> Result<bool> {
         Ok(self.db()?.execute(
-            "UPDATE project_takeovers SET active = 0, last_hlc_key = ?2
+            "UPDATE project_takeovers
+             SET active = 0,
+                 last_hlc_key = CASE WHEN ?2 != '' THEN ?2 ELSE last_hlc_key END
              WHERE takeover_id = ?1 AND active = 1",
             params![takeover_id, last_hlc_key],
         )? != 0)
