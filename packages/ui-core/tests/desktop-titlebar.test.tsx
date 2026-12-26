@@ -535,4 +535,176 @@ describe("DesktopTitleBar platform rendering & interactions", () => {
     unmount();
     expect(unlistenResize).toHaveBeenCalledTimes(1);
   });
+
+  it("P1-1: rejects custom titlebar and falls back to Web topbar unless handshake strictly returns true", async () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+
+    for (const nonTrueValue of [false, undefined] as const) {
+      const invoke = vi.fn(async (cmd: string) => {
+        if (cmd === "enable_custom_titlebar") return nonTrueValue;
+        return false;
+      });
+      const mockWin = {
+        minimize: vi.fn(async () => {}),
+        toggleMaximize: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+        startDragging: vi.fn(async () => {}),
+        isMaximized: vi.fn(async () => false),
+        isFullscreen: vi.fn(async () => false),
+        onResized: vi.fn(async () => () => {}),
+      };
+      const hostGlobal = {
+        __HITCH_DESKTOP_CHROME__: { version: 1, platform: "windows" as const },
+        __TAURI__: {
+          core: { invoke },
+          window: { getCurrentWindow: () => mockWin },
+        },
+      };
+      const controller = createDesktopWindowController({ globalObj: hostGlobal });
+      const { container, unmount } = render(
+        <Workbench
+          desktopController={controller}
+          title={`非 true 握手回退 ${String(nonTrueValue)}`}
+          rail={<div>rail</div>}
+          sidebar={<div>sidebar</div>}
+          topbar={<button type="button">新建 Worker</button>}
+          inspector={<div>inspector</div>}
+          inspectorOpen={false}
+          onInspectorChange={vi.fn()}
+        >
+          <div>content</div>
+        </Workbench>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(invoke).toHaveBeenCalledWith("enable_custom_titlebar");
+      expect(await controller.enableCustomTitlebar?.()).toBe(false);
+      expect(controller.platform).toBe("web");
+      expect(controller.isDesktop).toBe(false);
+      expect(container.querySelector("header.topbar")).toBeTruthy();
+      expect(container.querySelector("header.desktop-titlebar")).toBeNull();
+      expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
+      expect(mockWin.onResized).not.toHaveBeenCalled();
+      unmount();
+    }
+  });
+
+  it("coalesces dual-source Tauri and DOM resize events into a single window metrics IPC query", async () => {
+    let maximized = false;
+    let fullscreen = false;
+    let resizeHandler: (() => void) | undefined;
+    const unlistenResize = vi.fn();
+
+    const mockWin = {
+      minimize: vi.fn(async () => {}),
+      toggleMaximize: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      startDragging: vi.fn(async () => {}),
+      isMaximized: vi.fn(async () => maximized),
+      isFullscreen: vi.fn(async () => fullscreen),
+      onResized: vi.fn(async (cb: () => void) => {
+        resizeHandler = cb;
+        return unlistenResize;
+      }),
+    };
+    const hostGlobal = {
+      __HITCH_DESKTOP_CHROME__: { version: 1, platform: "macos" as const },
+      __TAURI__: {
+        window: { getCurrentWindow: () => mockWin },
+        event: { listen: vi.fn(async () => () => {}) },
+      },
+    };
+
+    const controller = createDesktopWindowController({ globalObj: hostGlobal });
+    const onState = vi.fn();
+    const unsub = controller.subscribeWindowState(onState);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockWin.isMaximized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isFullscreen).toHaveBeenCalledTimes(1);
+
+    mockWin.isMaximized.mockClear();
+    mockWin.isFullscreen.mockClear();
+    maximized = true;
+    fullscreen = true;
+
+    // Fire Tauri resize + DOM resize + fullscreenchange back-to-back
+    resizeHandler?.();
+    window.dispatchEvent(new Event("resize"));
+    document.dispatchEvent(new Event("fullscreenchange"));
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mockWin.isMaximized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isFullscreen).toHaveBeenCalledTimes(1);
+    expect(onState).toHaveBeenLastCalledWith({ isMaximized: true, isFullscreen: true });
+
+    // A trailing DOM resize event alone must not trigger a duplicate query when Tauri onResized is active
+    window.dispatchEvent(new Event("resize"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockWin.isMaximized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isFullscreen).toHaveBeenCalledTimes(1);
+
+    unsub();
+    expect(unlistenResize).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to coalesced DOM resize listener when Tauri onResized is unavailable", async () => {
+    let maximized = false;
+    const mockWin = {
+      minimize: vi.fn(async () => {}),
+      toggleMaximize: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      startDragging: vi.fn(async () => {}),
+      isMaximized: vi.fn(async () => maximized),
+      isFullscreen: vi.fn(async () => false),
+    };
+    const hostGlobal = {
+      __HITCH_DESKTOP_CHROME__: { version: 1, platform: "macos" as const },
+      __TAURI__: {
+        window: { getCurrentWindow: () => mockWin },
+      },
+    };
+
+    const controller = createDesktopWindowController({ globalObj: hostGlobal });
+    const onState = vi.fn();
+    const unsub = controller.subscribeWindowState(onState);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    mockWin.isMaximized.mockClear();
+    mockWin.isFullscreen.mockClear();
+
+    maximized = true;
+    window.dispatchEvent(new Event("resize"));
+    document.dispatchEvent(new Event("fullscreenchange"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mockWin.isMaximized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isFullscreen).toHaveBeenCalledTimes(1);
+    expect(onState).toHaveBeenLastCalledWith({ isMaximized: true, isFullscreen: false });
+    unsub();
+  });
 });

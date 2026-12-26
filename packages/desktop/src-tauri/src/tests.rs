@@ -102,6 +102,85 @@ fn desktop_chrome_capability_script_and_handshake_policy_are_strict() {
 }
 
 #[test]
+fn same_window_reload_restores_native_decorations_until_handshake_succeeds() -> Result<()> {
+    let mut decorated = true;
+
+    // 1. Initial Windows/Linux handshake hides native decorations and returns Ok(true).
+    let accepted = handle_enable_custom_titlebar("main", false, |value| {
+        decorated = value;
+        Ok(())
+    })?;
+    assert!(accepted);
+    assert!(
+        !decorated,
+        "successful Windows/Linux handshake must hide native border"
+    );
+
+    // 2. Reloading the same window starts a new document: PageLoadEvent::Started restores native border.
+    let restored = handle_page_load_decorations("main", PageLoadEvent::Started, false, |value| {
+        decorated = value;
+        Ok(())
+    })?;
+    assert!(restored);
+    assert!(
+        decorated,
+        "PageLoadEvent::Started must restore native decorations before new document handshake"
+    );
+
+    // 3. PageLoadEvent::Finished without a handshake keeps native decorations intact.
+    let finished_changed =
+        handle_page_load_decorations("main", PageLoadEvent::Finished, false, |value| {
+            decorated = value;
+            Ok(())
+        })?;
+    assert!(!finished_changed);
+    assert!(decorated);
+
+    // 4. Failed handshake (set_decorations error or non-main window) keeps native decorations intact.
+    assert!(
+        handle_enable_custom_titlebar("main", false, |_| Err(tauri::Error::Io(
+            std::io::Error::other("simulated decoration failure"),
+        )))
+        .is_err()
+    );
+    assert!(decorated);
+    assert!(
+        handle_enable_custom_titlebar("secondary", false, |value| {
+            decorated = value;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(decorated);
+
+    // 5. Subsequent valid handshake returns Ok(true) and hides decorations again.
+    let reaccepted = handle_enable_custom_titlebar("main", false, |value| {
+        decorated = value;
+        Ok(())
+    })?;
+    assert!(reaccepted);
+    assert!(!decorated);
+
+    // 6. macOS Overlay never toggles decorations on reload or handshake, while handshake returns Ok(true).
+    let mut macos_calls = 0usize;
+    assert!(!handle_page_load_decorations(
+        "main",
+        PageLoadEvent::Started,
+        true,
+        |_| {
+            macos_calls += 1;
+            Ok(())
+        }
+    )?);
+    assert!(handle_enable_custom_titlebar("main", true, |_| {
+        macos_calls += 1;
+        Ok(())
+    })?);
+    assert_eq!(macos_calls, 0);
+    Ok(())
+}
+
+#[test]
 fn macos_menu_action_mapping_is_exact_and_scoped() {
     assert_eq!(MENU_ACTION_EVENT, "hitch://menu-action");
     assert_eq!(menu_action_for_id("menu-settings"), Some("settings"));

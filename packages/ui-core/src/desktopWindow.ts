@@ -180,6 +180,7 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
   let listening = false;
   let listenGen = 0;
   let refreshSeq = 0;
+  let scheduledRefreshGen = 0;
   let initialQueried = false;
   let unlistenResize: TauriUnlisten | undefined;
 
@@ -259,6 +260,19 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
     });
   };
 
+  const scheduleRefreshWindowMetrics = () => {
+    if (!listening || !currentState.isDesktop) return;
+    const gen = listenGen;
+    if (scheduledRefreshGen === gen) return;
+    scheduledRefreshGen = gen;
+    queueMicrotask(() => {
+      if (scheduledRefreshGen !== gen) return;
+      scheduledRefreshGen = 0;
+      if (!listening || gen !== listenGen || !currentState.isDesktop) return;
+      refreshWindowMetrics();
+    });
+  };
+
   function attachSharedWindowListeners() {
     if (listening || !currentState.isDesktop || stateListeners.size === 0) return;
     listening = true;
@@ -266,40 +280,53 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
 
     refreshWindowMetrics();
 
-    const win = resolveTauriWindow(host);
-    if (typeof win?.onResized === "function") {
-      void win
-        .onResized(() => {
-          if (listening && gen === listenGen) refreshWindowMetrics();
-        })
-        .then(unlisten => {
-          if (!listening || gen !== listenGen) {
-            try {
-              unlisten();
-            } catch {
-              // Ignore teardown errors.
-            }
-          } else {
-            unlistenResize = unlisten;
-          }
-        })
-        .catch(() => {});
-    }
-
     const browserWin = typeof window !== "undefined" ? window : undefined;
     const browserDoc = typeof document !== "undefined" ? document : undefined;
-    browserWin?.addEventListener("resize", refreshWindowMetrics);
-    browserDoc?.addEventListener("fullscreenchange", refreshWindowMetrics);
+    const attachBrowserResizeFallback = () => {
+      if (listening && gen === listenGen) {
+        browserWin?.addEventListener("resize", scheduleRefreshWindowMetrics);
+      }
+    };
+
+    const win = resolveTauriWindow(host);
+    if (typeof win?.onResized === "function") {
+      try {
+        void Promise.resolve(
+          win.onResized(() => {
+            if (listening && gen === listenGen) scheduleRefreshWindowMetrics();
+          }),
+        )
+          .then(unlisten => {
+            if (!listening || gen !== listenGen) {
+              try {
+                unlisten();
+              } catch {
+                // Ignore teardown errors.
+              }
+            } else {
+              unlistenResize = unlisten;
+            }
+          })
+          .catch(attachBrowserResizeFallback);
+      } catch {
+        attachBrowserResizeFallback();
+      }
+    } else {
+      attachBrowserResizeFallback();
+    }
+
+    browserDoc?.addEventListener("fullscreenchange", scheduleRefreshWindowMetrics);
   }
 
   function detachSharedWindowListeners() {
     if (!listening) return;
     listening = false;
     listenGen += 1;
+    scheduledRefreshGen = 0;
     const browserWin = typeof window !== "undefined" ? window : undefined;
     const browserDoc = typeof document !== "undefined" ? document : undefined;
-    browserWin?.removeEventListener("resize", refreshWindowMetrics);
-    browserDoc?.removeEventListener("fullscreenchange", refreshWindowMetrics);
+    browserWin?.removeEventListener("resize", scheduleRefreshWindowMetrics);
+    browserDoc?.removeEventListener("fullscreenchange", scheduleRefreshWindowMetrics);
     if (unlistenResize) {
       const fn = unlistenResize;
       unlistenResize = undefined;
@@ -309,6 +336,18 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
         // Ignore teardown errors.
       }
     }
+  }
+
+  function failHandshake(): false {
+    handshakeStatus = "failed";
+    currentState = {
+      platform: "web",
+      isDesktop: false,
+      isMaximized: false,
+      isFullscreen: false,
+    };
+    notifyListeners({ ...currentState });
+    return false;
   }
 
   async function enableCustomTitlebar(): Promise<boolean> {
@@ -321,13 +360,11 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
       try {
         const invoke = resolveTauriInvoke(host);
         if (typeof invoke !== "function") {
-          handshakeStatus = "failed";
-          return false;
+          return failHandshake();
         }
         const accepted = await invoke("enable_custom_titlebar");
-        if (accepted === false) {
-          handshakeStatus = "failed";
-          return false;
+        if (accepted !== true) {
+          return failHandshake();
         }
         handshakeStatus = "ready";
         currentState = {
@@ -339,15 +376,7 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
         attachSharedWindowListeners();
         return true;
       } catch {
-        handshakeStatus = "failed";
-        currentState = {
-          platform: "web",
-          isDesktop: false,
-          isMaximized: false,
-          isFullscreen: false,
-        };
-        notifyListeners({ ...currentState });
-        return false;
+        return failHandshake();
       } finally {
         handshakePromise = null;
       }

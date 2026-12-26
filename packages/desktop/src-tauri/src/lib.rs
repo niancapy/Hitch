@@ -57,6 +57,31 @@ fn custom_titlebar_handshake_action(
     Ok(!is_macos)
 }
 
+fn handle_page_load_decorations(
+    window_label: &str,
+    event: PageLoadEvent,
+    is_macos: bool,
+    set_decorations: impl FnOnce(bool) -> tauri::Result<()>,
+) -> tauri::Result<bool> {
+    if window_label == "main" && !is_macos && event == PageLoadEvent::Started {
+        set_decorations(true)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn handle_enable_custom_titlebar(
+    window_label: &str,
+    is_macos: bool,
+    set_decorations: impl FnOnce(bool) -> tauri::Result<()>,
+) -> std::result::Result<bool, String> {
+    let strip_decorations = custom_titlebar_handshake_action(window_label, is_macos)?;
+    if strip_decorations {
+        set_decorations(false).map_err(|error| error.to_string())?;
+    }
+    Ok(true)
+}
+
 fn apply_platform_window_chrome(window: &mut WindowConfig, is_macos: bool) {
     window.decorations = true;
     if is_macos {
@@ -163,14 +188,9 @@ async fn get_daemon_status(app: AppHandle) -> DaemonStatusSnapshot {
 
 #[tauri::command]
 fn enable_custom_titlebar(window: WebviewWindow) -> std::result::Result<bool, String> {
-    let strip_decorations =
-        custom_titlebar_handshake_action(window.label(), cfg!(target_os = "macos"))?;
-    if strip_decorations {
-        window
-            .set_decorations(false)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(true)
+    handle_enable_custom_titlebar(window.label(), cfg!(target_os = "macos"), |decorated| {
+        window.set_decorations(decorated)
+    })
 }
 
 fn show(window: &WebviewWindow) -> tauri::Result<()> {
@@ -265,6 +285,16 @@ fn setup(app: &mut tauri::App) -> Result<()> {
     let window = builder
         .on_navigation(move |target| target.origin() == origin)
         .on_page_load(move |window, page| {
+            log_failure(
+                "restore decorations",
+                handle_page_load_decorations(
+                    window.label(),
+                    page.event(),
+                    cfg!(target_os = "macos"),
+                    |decorated| window.set_decorations(decorated),
+                )
+                .map(|_| ()),
+            );
             if page.event() == PageLoadEvent::Finished && first_load.swap(false, Ordering::Relaxed)
             {
                 log_failure("show Hitch", show(&window));
