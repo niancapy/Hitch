@@ -10,7 +10,7 @@
 
 每台机器只跑一个 Rust 单二进制内核 `hitchd`，统一接管引擎调度、权限审批、Git 快照回滚与加密对等路由；Web PWA 与 Tauri v2 桌面端保持极薄，只投影状态与采集交互，零本地副作用。
 
-> **当前状态：** Hitch v2.0 处于发版冲刺阶段（`2.0.0-alpha.1`），核心内核与前端交互已通过 Windows / macOS / Linux 双轨 **1,176+ 项测试**。旧版 TypeScript 实现已归档至 `legacy/v0.4-ts` 分支。
+> **当前状态：** Hitch v2.0 处于发版冲刺阶段（`2.0.0-alpha.1`），由 **Windows / Linux GitHub Actions CI** 持续验证（覆盖 Rust workspace、Web/UI-Core、Tauri 桌面宿主与打包回归测试），并通过 `release.yml` 提供 **Windows / macOS / Linux** 多平台发行打包。旧版 TypeScript 实现已归档至 `legacy/v0.4-ts` 分支。
 
 ## 30 秒看懂 Hitch v2.0 架构
 
@@ -59,7 +59,7 @@ flowchart LR
 
 ### 源码启动（单二进制内嵌 Web 工作台）
 
-环境要求：**Rust 1.85+**（edition 2024）、**Node.js ≥ 26**、**pnpm 12.30.1**。
+环境要求：**Rust 稳定版（stable，与 CI 一致，edition 2024）**、**Node.js ≥ 26**、**pnpm 12.30.1**。
 
 ```sh
 git clone https://github.com/niancapy/Hitch.git
@@ -75,19 +75,22 @@ cargo run -p hitchd-bin --release -- daemon
 cargo run -p hitchd-bin --release -- probe
 ```
 
-需要后台常驻、开放局域网/Tailscale 对等端口，或重定向运行目录：
+执行 `cargo build -p hitchd-bin --release`（或上方 `cargo run --release`）后，可直接运行编译产物 `./target/release/hitchd`（Windows 下为 `.\target\release\hitchd.exe`）。**前台运行 `daemon`** 与 **后台系统服务 `service ensure-running`** 为**二选一**（同一运行目录不要同时启动）：
 
 ```sh
-# 可选：通过 HITCH_HOME 或 --home 自定义 ~/.hitch/ 路径
-hitchd daemon --listen 127.0.0.1:9400 --mesh-listen 0.0.0.0:9401
-hitchd service ensure-running          # 交由 systemd-run / launchctl / Windows 计划任务无黑框常驻
+# 方式 A：前台运行（支持 --listen / --mesh-listen / --home，也可通过 HITCH_HOME 重定向 ~/.hitch/）
+./target/release/hitchd daemon --listen 127.0.0.1:9400 --mesh-listen 0.0.0.0:9401
+
+# 方式 B：交由系统服务后台常驻（systemd-run / launchctl / Windows 计划任务无黑框拉起；
+# 仅以 `daemon --home <dir>` 启动，不会继承 --mesh-listen，如需网格监听请使用方式 A）
+./target/release/hitchd service ensure-running
 ```
 
 ### 两分钟连上第二台机器
 
 在工作台打开 **Remote Hosts（远程主机）**，按网络环境任选其一：
 
-1. **一键 SSH 自动发现与自举（无需公网 IP、无需开入站端口）：** 自动解析 `~/.ssh/config`（递归展开 `Include` 并经 `ssh -G` 去重），核验主机密钥后上传并自检切槽 `hitchd`，沿 SSH 交换 Ed25519 公钥并通过 `hitchd mesh stdio-bridge` 建立加密直连。
+1. **一键 SSH 自动发现与自举（无需公网 IP、无需开入站端口）：** 自动解析 `~/.ssh/config`（递归展开 `Include` 并经 `ssh -G` 去重），核验主机密钥后上传并自检切槽 `hitchd`，沿 SSH 交换 Ed25519 公钥并通过 `hitchd mesh stdio-bridge` 建立加密直连。**前置条件：** 目标机需具备**可达且免交互的 SSH**（公钥 / SSH Agent 登录，`BatchMode=yes`）；远端自动安装目前支持 **Linux / macOS（x64 / arm64）**；首次自动安装或版本升级需在本机预置 `HITCH_HOME/cache/bins/hitchd-<triple>`（否则网关会返回 `404`）。
 2. **`hitch://pair?...` 签名链接配对：** 在局域网或 Tailscale 节点（启用 `--mesh-listen`）生成 5 分钟有效、单次 Nonce 防重放的 Ed25519 签名链接，另一端粘贴即完成双向互信与 Noise 加密连通。
 
 单机引擎开关、预算上限与命令白名单参考 [docs/examples/node.local.example.toml](./docs/examples/node.local.example.toml)。
@@ -96,17 +99,17 @@ hitchd service ensure-running          # 交由 systemd-run / launchctl / Window
 
 Hitch 的底线是**增强你现有的开发工具，绝不劫持宿主配置、绝不偷运你的密钥**：
 
-1. **绝不修改或污染 `~/.pi/agent` 等宿主工具配置：** `BuiltinPi` 独立隔离在 `~/.hitch/runtimes/pi/agent-dir`；`SystemPi` 虽继承本机环境，但始终以 `--no-session` 启动并将 `PI_CODING_AGENT_DIR` 指向 `~/.hitch/runtimes/pi/system-mirror/` 下的临时会话镜像，退出即自动清理——**绝不触碰 `~/.pi/agent`**，也不改动 Codex / Claude Code / Antigravity 的原有全局配置。所有运行数据收敛于 `~/.hitch/`（可由 `HITCH_HOME` 重定向）。
-2. **密钥仅留本机，实时拦截 `.env` 脱敏不落盘不越网：** API Key、节点私钥（`identity.key`）、`node.local.toml` 与 `state.sqlite` 严格属于所属设备，严禁写入跨机 `mesh_oplog`；读取 Provider 仅回传 `has_api_key` 布尔状态。每轮执行前自动加载工作区 `.env*` 字面值并叠加内置凭证正则（`sk-*`、`AIza*`、`ghp_`/`github_pat_*`、`AKIA*`、`xox*`、PEM 私钥、`Bearer`），在流式增量输出、入库和跨机回传前实时替换为 `[REDACTED]`。
-3. **所有 Turn 前自动 Shadow Git 快照，一键无损回滚：** 每次让 Agent 动手前，`hitchd-workspace` 通过独立内存索引把当前工作区保存至 `refs/hitch/checkpoints/`——**绝不移动分支 `HEAD`、不破坏你的暂存区和提交历史**；改歪了随时按 Turn 一键还原。
+1. **绝不修改或污染 `~/.pi/agent` 等宿主工具配置：** `BuiltinPi` 独立隔离在 `~/.hitch/runtimes/pi/agent-dir`；`SystemPi` 虽继承本机环境，但始终以 `--no-session` 启动，并将 `~/.pi/agent` 以**只读镜像**（只读不写）方式复制到 `~/.hitch/runtimes/pi/system-mirror/` 下的临时会话副本中运行，退出即自动清理——**绝不回写或修改 `~/.pi/agent`**，也不改动 Codex / Claude Code / Antigravity 的原有全局配置。所有运行数据收敛于 `~/.hitch/`（可由 `HITCH_HOME` 重定向）。
+2. **密钥仅留本机，线程与协作输出实时 `.env` 脱敏：** API Key、节点私钥（`identity.key`）、`node.local.toml` 与 `state.sqlite` 严格属于所属设备，严禁写入跨机 `mesh_oplog`；读取 Provider 仅回传 `has_api_key` 布尔状态。每轮执行前自动加载工作区 `.env*` 字面值并叠加内置凭证正则（`sk-*`、`AIza*`、`ghp_`/`github_pat_*`、`AKIA*`、`xox*`、PEM 私钥、`Bearer`），在入库、广播和跨机回传前对**识别出的线程事件与 Worker 协作输出**实时替换为 `[REDACTED]`（**原始 PTY 终端字节流与未被 `.gitignore` 忽略文件的 Git 快照不在脱敏范围内**）。
+3. **Turn 前自动 Shadow Git 快照与按轮回滚：** 每次让 Agent 动手前，`hitchd-workspace` 通过独立内存索引把当前工作区保存至 `refs/hitch/checkpoints/`——**绝不移动分支 `HEAD`、不改动你的暂存区和提交历史**；触发 Turn 前 Git 快照回滚时，会将工作区还原至该轮前状态，并删除该轮新建的未忽略文件。
 
 ## 已打穿的核心能力（做深不做宽）
 
-以下能力均已在 v2.0 代码库实装并通过双平台 **1,176+ 项测试** 验证：
+以下能力均已在 v2.0 代码库实装，覆盖 Rust workspace、Web/UI-Core、Tauri 桌面宿主与打包回归测试，持续由 **Windows / Linux GitHub Actions CI** 验证：
 
 - **跨机配对与多节点透明路由：** Ed25519 双向公钥互信 + Noise 加密通道，支持直连 WebSocket、SSH `stdio-bridge` 穿透与一跳受信任中继（端到端逐帧签名 + 60 秒防重放窗口）。按 `target_node_id` 透明路由引擎探测、跨设备设置热更新（`expected_revision` 乐观锁 + 同目录 `fsync + rename`）、远程终端、增量哈希工作区同步（保留 `.git`、`target`、`node_modules` 缓存）及流式脱敏回传。
 - **流式断线续传与 0ms 乐观交互：** 线程事件按 `(thread_id, seq)` 严格递增落盘 SQLite WAL，断线重连凭 `after_seq` 无缝补帧去重；内置可编辑消息队列、流式 Markdown / 代码高亮渲染与本地 0ms 乐观响应。
-- **Turn 前 Git 快照与行级 Diff 审阅：** 基于 `git2` 精确展示 Hunk 与双侧行号，支持多文件行内批注（`Annotate AI Diff`）打包发回原线程继续修改，不满意随时按 Turn 一键无损回滚。
+- **Turn 前 Git 快照与行级 Diff 审阅：** 基于 `git2` 精确展示 Hunk 与双侧行号，支持多文件行内批注（`Annotate AI Diff`）打包发回原线程继续修改，也可随时按 Turn 触发快照回滚（将工作区还原至该轮前状态，并删除该轮新建的未忽略文件）。
 - **输入框上方统一结构化审批：** 权限请求统一汇聚在输入框上方的 `ThreadApprovalBar` 与跨线程 Inbox（Tauri v2 桌面端接入原生系统通知）。拒绝工具调用时以结构化 `reject_once` 继续当前轮次而不粗暴终止整个会话；按审批 ID 保留选择与驳回草稿，刷新队列或切换屏宽不丢稿。
 - **多引擎原生统一调度：** 原生接入 **Codex**、**Claude Code**、**Antigravity**、**Built-in Pi**、**System Pi** 与 **Custom ACP**（如 OpenCode ACP），按节点独立开关（`NodeAgentRegistry::ensure_enabled`）、探针自检、配额冷却与降级链。
 - **独立懒加载工程终端与多 Worker 编排：** 按需打开本机或远端原生 Shell 与交互式 TUI Worker（Windows ConPTY 严格零黑框，`JobObject` / `killpg` 整棵进程树彻底回收）；内置多工种 `WorkerProfile`、Arena 方案对比、任务交接、看板 DAG 门禁、最大深度 2 的子 Worker 编排围栏（物理剥夺编排 MCP 防失控）、A/B 双槽看门狗自愈升级（`hitchd promote --self-test --watch`）与跨节点 Trace 瀑布流。
@@ -134,6 +137,6 @@ pnpm test                        # 前端与共享 UI 单测
 
 ## 许可协议
 
-本项目采用 [MIT + No Capture License (MITNC-1.1)](./LICENSE)（`LicenseRef-MITNC-1.1`）。
+本项目采用 [MIT + No Capture License (MITNC-1.1)](./LICENSE)（`LicenseRef-MITNC-1.1`，源码可用协议，非 OSI 开源）。
 
-个人使用、学习研究与社区自托管完全自由；采用 MITNC-1.1 仅为了防止闭源商业公司拿去直接打包收割。
+在遵守 [`LICENSE`](./LICENSE) 条款的前提下，面向个人使用、学习研究、社区自托管及所有非排除方免费开放；其排除条款专门针对在公开作品上训练基础 AI 模型却对公众施加不对等研究限制或仅限 VIP 开放前沿能力的实体（详见 [`LICENSE`](./LICENSE) 第 2 节）。
