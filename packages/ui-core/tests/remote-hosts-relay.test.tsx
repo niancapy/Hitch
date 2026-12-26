@@ -765,3 +765,129 @@ it("[Hardening] rejects non-integer version, out-of-range version, and non-safe-
   }
   expect(onPairRelay).not.toHaveBeenCalled();
 });
+
+it("[P1-1] immediately clears old invite A and timer when requesting invite B so copying A before B resolves cannot mark B copied", async () => {
+  let resolveCopyA!: () => void;
+  const writeText = vi.fn(
+    () => new Promise<void>(resolve => { resolveCopyA = resolve; }),
+  );
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+
+  const inviteA = sampleInvitation({ kid: "kid-a-r2", psk: "psk_a_r2" });
+  const inviteB = sampleInvitation({ kid: "kid-b-r2", psk: "psk_b_r2" });
+  let resolveInviteB!: (value: { invitation: RelayInvitation }) => void;
+  const onInviteRelay = vi.fn()
+    .mockResolvedValueOnce({ invitation: inviteA })
+    .mockImplementationOnce(() => new Promise<{ invitation: RelayInvitation }>(resolve => {
+      resolveInviteB = resolve;
+    }));
+  const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [],
+    ssh_targets: [],
+  };
+
+  render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onInviteRelay={onInviteRelay}
+    />,
+  );
+
+  const relayCard = within(screen.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+
+  // Issue invite A and confirm it is displayed
+  fireEvent.click(relayCard.getByRole("button", { name: "生成配对邀请" }));
+  expect(JSON.parse(((await relayCard.findByLabelText("一次性配对邀请")) as HTMLTextAreaElement).value)).toEqual(inviteA);
+
+  // Start slow copy on A, then immediately request invite B while B stays pending
+  const copyBtnA = relayCard.getByRole("button", { name: /复制邀请/ });
+  fireEvent.click(copyBtnA);
+  const clearsBeforeInviteB = clearIntervalSpy.mock.calls.length;
+  fireEvent.click(relayCard.getByRole("button", { name: "生成配对邀请" }));
+
+  // Old invite A and its copy button & countdown timer MUST be cleared immediately before B resolves
+  expect(relayCard.queryByLabelText("一次性配对邀请")).toBeNull();
+  expect(relayCard.queryByRole("button", { name: /复制邀请|已复制/ })).toBeNull();
+  expect(clearIntervalSpy.mock.calls.length).toBeGreaterThan(clearsBeforeInviteB);
+
+  // Resolve invite B, then resolve late copy A -> B must NOT be marked as copied
+  await act(async () => { resolveInviteB({ invitation: inviteB }); });
+  expect(JSON.parse(((await relayCard.findByLabelText("一次性配对邀请")) as HTMLTextAreaElement).value)).toEqual(inviteB);
+  await act(async () => { resolveCopyA(); });
+  expect(relayCard.queryByRole("button", { name: /已复制/ })).toBeNull();
+  expect(relayCard.getByRole("button", { name: /复制邀请/ })).toBeTruthy();
+});
+
+it("[P1-5] surfaces stale-list warning on fallback SSH dial + refresh double failure and ignores stale refresh failures", async () => {
+  const client = new HitchRpcClient("ws://test");
+  vi.spyOn(client, "hostsSshTransportSet")
+    .mockRejectedValueOnce(Object.assign(new Error("SSH tunnel unavailable"), { code: 502 }));
+  vi.spyOn(client, "hostsRelayConfigure")
+    .mockResolvedValueOnce({ relay_status: "registered", session_only: true });
+
+  let rejectStaleRefresh!: (reason?: unknown) => void;
+  const refresh = vi.fn()
+    .mockRejectedValueOnce(new Error("temporary list timeout"))
+    .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectStaleRefresh = reject; }))
+    .mockResolvedValueOnce(undefined);
+
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "disabled",
+    servers: [],
+    ssh_targets: [makeTarget({ target_id: "ssh-fb", label: "Fallback Box" })],
+  };
+
+  render(
+    <RemoteHosts
+      client={client}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={refresh}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+    />,
+  );
+
+  // 1. Fallback SSH transport dial fails AND refresh fails -> both dial error and stale-list warning appear
+  const sshCard = within(screen.getByText("Fallback Box").closest("section")!);
+  fireEvent.change(sshCard.getByLabelText("传输模式"), { target: { value: "ssh_forward" } });
+  await waitFor(() => {
+    expect(sshCard.getByRole("alert").textContent).toContain("SSH tunnel unavailable");
+  });
+  expect(screen.getByText(/主机列表刷新失败.*可能已过期/)).toBeTruthy();
+
+  // 2. Fallback write starts slow refresh #2 (will fail); manual refresh #3 succeeds first -> late #2 failure must not re-attach warning
+  const relayCard = within(screen.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+  fireEvent.change(relayCard.getByLabelText("中继地址"), { target: { value: "wss://relay.example.test" } });
+  fireEvent.change(relayCard.getByLabelText("中继凭据"), { target: { value: "reg-key-fallback" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "保存并连接中继" }));
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+
+  fireEvent.click(screen.getByRole("button", { name: "刷新主机列表" }));
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(3));
+  expect(screen.queryByText(/列表刷新失败/)).toBeNull();
+
+  await act(async () => { rejectStaleRefresh(new Error("late refresh error")); });
+  expect(screen.queryByText(/列表刷新失败/)).toBeNull();
+});

@@ -77,6 +77,7 @@ type HostActionKind =
   | "relay_copy";
 
 const HOSTS_REFRESH_FAILED_NOTICE = "操作已生效，列表刷新失败（请重试刷新）";
+const HOSTS_REFRESH_STALE_NOTICE = "主机列表刷新失败，当前列表可能已过期（请手动刷新）";
 
 export type SshBootstrapByTarget = Record<string, {
   inFlight: boolean;
@@ -336,6 +337,7 @@ export function RemoteHosts({
   const [relayInviteError, setRelayInviteError] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const inviteEpochRef = useRef(0);
+  const displayedInviteEpochRef = useRef<number | null>(null);
 
   const [pairInput, setPairInput] = useState("");
   const [relayPairing, setRelayPairing] = useState(false);
@@ -347,6 +349,7 @@ export function RemoteHosts({
   const [revokeErrorByNode, setRevokeErrorByNode] = useState<Record<string, string>>({});
   const [confirmDisableRelay, setConfirmDisableRelay] = useState(false);
   const [refreshWarning, setRefreshWarning] = useState("");
+  const refreshSeqRef = useRef(0);
 
   // hosts.list omits dismissed config entries. Keep aliases only, never connection details.
   const storageKey = "hitch.dismissed." + hosts.local_node_id;
@@ -374,6 +377,7 @@ export function RemoteHosts({
 
   useEffect(() => () => {
     inviteEpochRef.current += 1;
+    displayedInviteEpochRef.current = null;
   }, []);
 
   function clearRelaySensitiveInputs() {
@@ -383,7 +387,9 @@ export function RemoteHosts({
 
   function clearRelayInvite() {
     inviteEpochRef.current += 1;
+    displayedInviteEpochRef.current = null;
     setRelayInvite(undefined);
+    setRelayInviting(false);
     setRelayInviteCopied(false);
     setRelayInviteError("");
   }
@@ -402,12 +408,24 @@ export function RemoteHosts({
     setConfirmDisableRelay(false);
   }
 
-  async function refreshAfterFallbackWrite() {
+  async function runTrackedRefresh() {
+    const seq = ++refreshSeqRef.current;
     try {
       await refresh();
-      setRefreshWarning("");
+      if (refreshSeqRef.current === seq) setRefreshWarning("");
+    } catch (error) {
+      if (refreshSeqRef.current !== seq) return;
+      throw error;
+    }
+  }
+
+  async function refreshAfterFallbackWrite(notice = HOSTS_REFRESH_FAILED_NOTICE) {
+    const seq = ++refreshSeqRef.current;
+    try {
+      await refresh();
+      if (refreshSeqRef.current === seq) setRefreshWarning("");
     } catch {
-      setRefreshWarning(HOSTS_REFRESH_FAILED_NOTICE);
+      if (refreshSeqRef.current === seq) setRefreshWarning(notice);
     }
   }
 
@@ -424,7 +442,7 @@ export function RemoteHosts({
       const next = restore ? ignored.filter(name => name !== ssh_alias) : [...ignored, ssh_alias];
       setIgnored(next);
       sessionStorage.setItem(storageKey, JSON.stringify(next));
-      await refresh();
+      await runTrackedRefresh();
     });
   }
 
@@ -445,7 +463,7 @@ export function RemoteHosts({
         try {
           await client.hostsSshTransportSet({ target_id: id, mode, expected_revision });
         } catch (error) {
-          await refresh().catch(() => {});
+          await refreshAfterFallbackWrite(HOSTS_REFRESH_STALE_NOTICE);
           throw error;
         }
         await refreshAfterFallbackWrite();
@@ -531,33 +549,33 @@ export function RemoteHosts({
   }
 
   async function handleInviteRelay() {
-    const epoch = ++inviteEpochRef.current;
-    setRelayInviteError("");
-    setRelayInviteCopied(false);
+    clearRelayInvite();
+    const epoch = inviteEpochRef.current;
     setRelayInviting(true);
     try {
       const result = onInviteRelay ? await onInviteRelay() : await client.hostsRelayInvite();
       if (inviteEpochRef.current !== epoch) return;
+      displayedInviteEpochRef.current = epoch;
       setRelayInvite(result);
       if (result.invitation.origin) setActiveRelayOrigin(result.invitation.origin);
     } catch (error) {
       if (inviteEpochRef.current !== epoch) return;
       setRelayInviteError(formatErrorMessage(error, "签发配对邀请失败", "relay_invite"));
     } finally {
-      setRelayInviting(false);
+      if (inviteEpochRef.current === epoch) setRelayInviting(false);
     }
   }
 
   async function handleCopyInvite() {
-    if (!inviteJson) return;
-    const epoch = inviteEpochRef.current;
+    const displayedEpoch = displayedInviteEpochRef.current;
+    if (!inviteJson || displayedEpoch === null || inviteEpochRef.current !== displayedEpoch) return;
     setRelayInviteError("");
     try {
       await navigator.clipboard.writeText(inviteJson);
-      if (inviteEpochRef.current !== epoch) return;
+      if (inviteEpochRef.current !== displayedEpoch || displayedInviteEpochRef.current !== displayedEpoch) return;
       setRelayInviteCopied(true);
     } catch (error) {
-      if (inviteEpochRef.current !== epoch) return;
+      if (inviteEpochRef.current !== displayedEpoch || displayedInviteEpochRef.current !== displayedEpoch) return;
       setRelayInviteError(formatErrorMessage(error, "复制邀请失败，请手动全选复制。", "relay_copy"));
     }
   }
@@ -628,10 +646,7 @@ export function RemoteHosts({
         <span className="wb-header-icon" aria-hidden="true"><IconServer size={18} /></span>
         <h1>Remote Hosts</h1>
       </div>
-      <Button className="subtle-outline" disabled={busy} onClick={() => run(async () => {
-        await refresh();
-        setRefreshWarning("");
-      })}><IconRefresh size={14} />刷新主机列表</Button>
+      <Button className="subtle-outline" disabled={busy} onClick={() => run(runTrackedRefresh)}><IconRefresh size={14} />刷新主机列表</Button>
     </header>
     {refreshWarning && <p role="alert">{refreshWarning}</p>}
     <h2>常驻节点服务器</h2>
@@ -667,7 +682,7 @@ export function RemoteHosts({
         void run(async () => {
           await client.hostsServerPairAdd({ alias: String(data.get("alias")).trim(), access_link: String(data.get("link")).trim() });
           form.reset();
-          await refresh();
+          await runTrackedRefresh();
         });
       }}>
         <label>服务器别名<Input name="alias" required /></label>
@@ -847,7 +862,7 @@ export function RemoteHosts({
               <IconClock size={13} />
               <span>{formatCountdown(relayInvite.invitation.expires_at_ms, nowMs)} · {new Date(relayInvite.invitation.expires_at_ms).toLocaleTimeString()} 过期</span>
             </span>
-            <Button className="subtle-outline" onClick={() => void handleCopyInvite()}>
+            <Button className="subtle-outline" disabled={relayInviting} onClick={() => void handleCopyInvite()}>
               {relayInviteCopied ? <IconCheck size={14} /> : <IconCopy size={14} />}
               {relayInviteCopied ? "已复制" : "复制邀请"}
             </Button>
@@ -886,7 +901,7 @@ export function RemoteHosts({
       <h2 className="grow">SSH 远程主机</h2>
       <Button className="subtle-outline" disabled={busy} onClick={() => run(async () => {
         await client.hostsSshScanConfig();
-        await refresh();
+        await runTrackedRefresh();
       })}><IconScanSearch size={14} />扫描 ~/.ssh/config</Button>
       <Button className="subtle-outline" disabled={busy} onClick={() => setManual(true)}><IconPlus size={14} />手动添加 SSH 主机</Button>
     </div>
@@ -897,7 +912,7 @@ export function RemoteHosts({
           const added = await client.hostsSshTargetUpsert({ target });
           if (hidden.includes(added.target_id)) hideManual(hidden.filter(id => id !== added.target_id));
           setManual(false);
-          await run(refresh);
+          await run(runTrackedRefresh);
         } finally { setAdding(false); }
       }} />
     </Dialog>

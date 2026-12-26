@@ -487,3 +487,207 @@ it("[P1-5] preserves write success with independent refresh notice when hosts.li
   fireEvent.click(hostsView.getByRole("button", { name: "刷新主机列表" }));
   await waitFor(() => expect(screen.queryByText("操作已生效，列表刷新失败（请重试刷新）")).toBeNull());
 });
+
+it("[P1-5] guards out-of-order refresh failures, clears blind_relay online state on direct-endpoint revoke fallback, and surfaces SSH dial + refresh double failure", async () => {
+  const hostsState: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [
+      {
+        node_id: "peer-dual-path",
+        alias: "Dual Path Box",
+        endpoint_url: "ws://10.0.0.9:9400/mesh",
+        active_path: "blind_relay",
+        online: true,
+        latency_ms: 19,
+        daemon_version: "0.7.0",
+        enabled_agents: [{ slot: "codex" }],
+        reconnect_on_launch: true,
+      },
+    ],
+    ssh_targets: [
+      {
+        target_id: "ssh-box",
+        label: "GPU Box",
+        source: { kind: "ssh_config", alias: "gpu-box" },
+        hostname: "gpu.internal",
+        port: 22,
+        username: "dev",
+        identity_file: null,
+        proxy_jump: null,
+        use_multiplexing: true,
+        reconnect_on_launch: true,
+        bound_node_id: "node-gpu",
+        transport_mode: "auto",
+        transport_revision: 5,
+        connection_state: { status: "connected", daemon_version: "0.7.0" },
+      },
+    ],
+  };
+
+  let hostsListMode: "ok" | "fail" | "hold_first_then_ok" = "ok";
+  let pendingStaleHostsListId: number | null = null;
+
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: storage.get.bind(storage),
+    setItem: vi.fn((k: string, v: string) => storage.set(k, v)),
+  });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({ node_id: "local", display_name: "Local" }),
+  }));
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), {
+    matches: false,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+  }));
+
+  const replies: Record<string, unknown> = {
+    "prefs.ui_surface_get": {
+      default_worker_surface: "chat",
+      auto_open_project_shell: false,
+      remember_last_launch_choice_per_project: true,
+      terminal_font_family: "monospace",
+      terminal_font_size: 13,
+      terminal_line_height: 1.25,
+      terminal_copy_on_select: false,
+    },
+    "pty.list": [],
+    "profile.list": [],
+    "arena.list": [],
+    "project.list": [],
+    "mount.list": [],
+    "board.issue_list": [],
+    "bot.list": [],
+    "takeover.list": [],
+    "turn.continuation_list": { continuations: [] },
+    "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({ thread_id, items: [] }),
+    "quota.status_get": ({ target_node_id }: { target_node_id: string }) => ({
+      node_id: target_node_id,
+      cooldowns: [],
+      budget: {
+        node_id: target_node_id,
+        utc_date: "2026-12-27",
+        daily_cap_usd: 10,
+        today_spent_usd: 0,
+        budget_reached: false,
+        entries: [],
+      },
+    }),
+    "hosts.ssh_transport_set": () => ({
+      __rpcError: { code: 502, message: "SSH tunnel unavailable" },
+    }),
+    "hosts.relay_configure": (params: { enabled: boolean }) => ({
+      relay_status: params.enabled ? "registered" as const : "disabled" as const,
+      session_only: true,
+    }),
+    "hosts.relay_revoke": () => null,
+    "node.settings_get": settings,
+    "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
+    "thread.list": [],
+    "inbox.list": [],
+    "thread.unsubscribe": { unsubscribed: true },
+  };
+
+  const socket = {
+    onmessage: null as null | ((message: { data: string }) => void),
+    onopen: null as null | (() => void),
+    onclose: null as null | (() => void),
+    close: vi.fn(),
+    send(data: string) {
+      const { id, method, params } = JSON.parse(data);
+      if (method === "hosts.list") {
+        if (hostsListMode === "hold_first_then_ok" && pendingStaleHostsListId === null) {
+          pendingStaleHostsListId = id;
+          hostsListMode = "ok";
+          return;
+        }
+        if (hostsListMode === "fail") {
+          socket.onmessage!({
+            data: JSON.stringify({ jsonrpc: "2.0", id, error: { code: 500, message: "temporary list timeout" } }),
+          });
+          return;
+        }
+        socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result: hostsState }) });
+        return;
+      }
+      if (!(method in replies)) throw new Error("Unexpected call " + method);
+      const reply = replies[method];
+      const out = typeof reply === "function" ? reply(params) : reply;
+      if (out && typeof out === "object" && "__rpcError" in out) {
+        socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, error: (out as { __rpcError: unknown }).__rpcError }) });
+      } else {
+        socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result: out }) });
+      }
+    },
+  };
+
+  render(<App socketFactory={() => socket} />);
+  await act(async () => socket.onopen!());
+
+  fireEvent.click(screen.getByRole("button", { name: "网格主机" }));
+  const hostsHeading = await screen.findByRole("heading", { name: "Remote Hosts" });
+  const hostsView = within(hostsHeading.closest(".hosts") as HTMLElement);
+  await hostsView.findByText("Dual Path Box");
+
+  // 1. Out-of-order refresh race: write triggers slow hosts.list #1, manual refresh #2 succeeds first, then #1 fails -> NO warning
+  hostsListMode = "hold_first_then_ok";
+  const relayCard = within(hostsView.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+  fireEvent.change(relayCard.getByLabelText("中继地址"), { target: { value: "wss://relay.example.test" } });
+  fireEvent.change(relayCard.getByLabelText("中继凭据"), { target: { value: "reg-key-order" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "保存并连接中继" }));
+  await waitFor(() => expect(pendingStaleHostsListId).not.toBeNull());
+
+  fireEvent.click(hostsView.getByRole("button", { name: "刷新主机列表" }));
+  await waitFor(() => expect(screen.queryByText(/列表刷新失败/)).toBeNull());
+
+  await act(async () => {
+    socket.onmessage!({
+      data: JSON.stringify({
+        jsonrpc: "2.0",
+        id: pendingStaleHostsListId,
+        error: { code: 500, message: "stale refresh timeout" },
+      }),
+    });
+  });
+  expect(screen.queryByText(/列表刷新失败/)).toBeNull();
+
+  // 2. Revoking a blind_relay peer that ALSO has a direct endpoint_url while hosts.list fails:
+  //    retained card must immediately clear blind_relay path & online state (no longer shows relay online).
+  hostsListMode = "fail";
+  const dualCard = within(hostsView.getByText("Dual Path Box").closest("section")!);
+  expect(dualCard.getByText("在线")).toBeTruthy();
+  expect(dualCard.getByText("自托管盲中继")).toBeTruthy();
+
+  fireEvent.click(dualCard.getByRole("button", { name: "撤销中继访问" }));
+  fireEvent.click(dualCard.getByRole("button", { name: "确认撤销" }));
+
+  await waitFor(() => expect(dualCard.getByText("离线")).toBeTruthy());
+  expect(dualCard.queryByText("在线")).toBeNull();
+  expect(dualCard.queryByText("自托管盲中继")).toBeNull();
+  expect(dualCard.queryByText(/端到端 Noise 加密/)).toBeNull();
+  expect((dualCard.getByRole("button", { name: "远程终端" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText("操作已生效，列表刷新失败（请重试刷新）")).toBeTruthy();
+
+  // Clear banner via successful refresh before testing SSH double-failure
+  hostsListMode = "ok";
+  fireEvent.click(hostsView.getByRole("button", { name: "刷新主机列表" }));
+  await waitFor(() => expect(screen.queryByText(/列表刷新失败/)).toBeNull());
+
+  // 3. SSH transport dial failure AND subsequent hosts.list failure -> primary dial error AND stale-list warning both shown
+  hostsListMode = "fail";
+  const sshCard = within(hostsView.getByText("GPU Box").closest("section")!);
+  fireEvent.change(sshCard.getByLabelText("传输模式"), { target: { value: "ssh_forward" } });
+  await waitFor(() => {
+    expect(sshCard.getByRole("alert").textContent).toContain("SSH tunnel unavailable");
+  });
+  expect(screen.getByText(/主机列表刷新失败.*可能已过期/)).toBeTruthy();
+
+  // Manual refresh recovery clears the stale-list warning
+  hostsListMode = "ok";
+  fireEvent.click(hostsView.getByRole("button", { name: "刷新主机列表" }));
+  await waitFor(() => expect(screen.queryByText(/主机列表刷新失败.*可能已过期/)).toBeNull());
+});

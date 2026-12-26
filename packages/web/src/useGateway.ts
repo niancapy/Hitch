@@ -28,6 +28,11 @@ import {
 } from "@hitch/protocol";
 
 const HOSTS_REFRESH_FAILED_NOTICE = "操作已生效，列表刷新失败（请重试刷新）";
+const HOSTS_REFRESH_STALE_NOTICE = "主机列表刷新失败，当前列表可能已过期（请手动刷新）";
+
+function isHostsRefreshNotice(message: string) {
+  return message === HOSTS_REFRESH_FAILED_NOTICE || message === HOSTS_REFRESH_STALE_NOTICE;
+}
 
 function socketUrl() {
   const url = new URL("/ws", location.href);
@@ -1469,21 +1474,30 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return prepared.commit();
   }
 
-  async function refreshHosts() {
+  async function runHostsRefresh(failureNotice?: string) {
     const version = ++hostVersion.current;
-    const result = await client.hostsList();
-    if (version === hostVersion.current) {
-      setHosts(result);
-      setError(current => (current === HOSTS_REFRESH_FAILED_NOTICE ? "" : current));
+    try {
+      const result = await client.hostsList();
+      if (version === hostVersion.current) {
+        setHosts(result);
+        setError(current => (isHostsRefreshNotice(current) ? "" : current));
+      }
+    } catch (cause) {
+      if (version !== hostVersion.current) return;
+      if (failureNotice) {
+        setError(failureNotice);
+        return;
+      }
+      throw cause;
     }
   }
 
-  async function refreshHostsAfterWrite() {
-    try {
-      await refreshHosts();
-    } catch {
-      setError(HOSTS_REFRESH_FAILED_NOTICE);
-    }
+  async function refreshHosts() {
+    await runHostsRefresh();
+  }
+
+  async function refreshHostsAfterWrite(notice = HOSTS_REFRESH_FAILED_NOTICE) {
+    await runHostsRefresh(notice);
   }
 
   async function setSshTransport(params: SshTransportSetParams) {
@@ -1491,7 +1505,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     try {
       result = await client.hostsSshTransportSet(params);
     } catch (cause) {
-      await refreshHosts().catch(() => {});
+      await refreshHostsAfterWrite(HOSTS_REFRESH_STALE_NOTICE);
       throw cause;
     }
     setHosts(current => current ? {
@@ -1510,7 +1524,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       servers: params.enabled
         ? current.servers
         : current.servers.map(server => server.active_path === "blind_relay"
-          ? { ...server, active_path: undefined, online: false }
+          ? { ...server, active_path: undefined, online: false, latency_ms: null }
           : server),
     } : current);
     await refreshHostsAfterWrite();
@@ -1545,20 +1559,20 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         const isSshBound = current.ssh_targets.some(target => target.bound_node_id === params.node_id);
         return {
           ...current,
-          servers: isSshBound
-            ? current.servers.map(server => server.node_id === params.node_id && server.active_path === "blind_relay"
-              ? { ...server, active_path: undefined, online: false }
-              : server)
-            : current.servers.filter(server =>
-              server.node_id !== params.node_id
-              || (server.endpoint_url.trim() !== "" && !server.endpoint_url.startsWith("relay://")),
-            ),
+          servers: current.servers.flatMap(server => {
+            if (server.node_id !== params.node_id) return [server];
+            const hasDirectEndpoint = server.endpoint_url.trim() !== "" && !server.endpoint_url.startsWith("relay://");
+            if (!isSshBound && !hasDirectEndpoint) return [];
+            return [server.active_path === "blind_relay"
+              ? { ...server, active_path: undefined, online: false, latency_ms: null }
+              : server];
+          }),
         };
       }
       return {
         ...current,
         servers: current.servers.map(server => server.active_path === "blind_relay"
-          ? { ...server, active_path: undefined, online: false }
+          ? { ...server, active_path: undefined, online: false, latency_ms: null }
           : server),
       };
     });
