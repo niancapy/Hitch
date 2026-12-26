@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { JsonValue, ThreadEvent, TurnContinuationRecord } from "@hitch/protocol";
 import {
   IconAlertTriangle,
@@ -72,7 +72,7 @@ const ACTIVITY_EVENT_KINDS = new Set<ThreadEvent["event_kind"]>([
   "permission_requested",
 ]);
 
-function buildTurnBlocks(turnId: string, events: ThreadEvent[]): RenderBlock[] {
+function buildTurnBlocks(turnId: string, events: readonly ThreadEvent[]): RenderBlock[] {
   const blocks: RenderBlock[] = [];
   const hasAssistantDelta = events.some(e => e.event_kind === "assistant_delta");
 
@@ -221,6 +221,194 @@ function isTurnLive(events: readonly ThreadEvent[]): boolean {
   return !["turn_completed", "turn_failed", "turn_cancelled", "rolled_back"].includes(last.event_kind);
 }
 
+export type ProjectedTurn = {
+  id: string;
+  events: ThreadEvent[];
+  blocks: RenderBlock[];
+  touchedFiles: string[];
+  markdown: string;
+  preview: string;
+  live: boolean;
+  createdAtMs: number;
+  lastActivityIdx: number;
+};
+
+export type TimelineProjectionState = {
+  sourceEvents: readonly ThreadEvent[];
+  sourceLength: number;
+  threadId: string | null;
+  lastSourceSeq: number;
+  visible: ThreadEvent[];
+  turns: ProjectedTurn[];
+  turnIndexById: Map<string, number>;
+  approxTokens: number | null;
+};
+
+function buildProjectedTurn(
+  id: string,
+  items: ThreadEvent[],
+  turnIndex: number,
+  isLast: boolean,
+): ProjectedTurn {
+  const blocks = buildTurnBlocks(id, items);
+  const touchedFiles = extractTouchedFiles(items);
+  const markdown = extractTurnMarkdown(items);
+  const preview = turnPromptPreview(items, turnIndex);
+  const live = isLast && isTurnLive(items);
+  const lastActivityIdx = blocks.reduce((acc, b, idx) => (b.kind === "activity" ? idx : acc), -1);
+  return {
+    id,
+    events: items,
+    blocks,
+    touchedFiles,
+    markdown,
+    preview,
+    live,
+    createdAtMs: items[0]!.created_at_ms,
+    lastActivityIdx,
+  };
+}
+
+function projectTimelineFull(events: readonly ThreadEvent[]): TimelineProjectionState {
+  const visible = projectVisibleEvents(events);
+  const map = new Map<string, ThreadEvent[]>();
+  for (const event of visible) {
+    if (event.event_kind === "model_changed" || event.event_kind === "rolled_back") continue;
+    const items = map.get(event.turn_id) ?? [];
+    items.push(event);
+    map.set(event.turn_id, items);
+  }
+  const entries = Array.from(map.entries());
+  const turns: ProjectedTurn[] = [];
+  const turnIndexById = new Map<string, number>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const [turnId, items] = entries[i]!;
+    turnIndexById.set(turnId, i);
+    turns.push(buildProjectedTurn(turnId, items, i, i === entries.length - 1));
+  }
+  const lastSourceSeq = events.length > 0 ? events.at(-1)!.seq : -1;
+  const threadId = events.length > 0 ? events[0]!.thread_id : null;
+  return {
+    sourceEvents: events,
+    sourceLength: events.length,
+    threadId,
+    lastSourceSeq,
+    visible,
+    turns,
+    turnIndexById,
+    approxTokens: extractLatestTokenCount(visible),
+  };
+}
+
+export function projectTimelineIncremental(
+  prev: TimelineProjectionState | null,
+  events: readonly ThreadEvent[],
+): TimelineProjectionState {
+  if (!prev) return projectTimelineFull(events);
+  if (events === prev.sourceEvents) return prev;
+  if (events.length === 0 && prev.sourceLength === 0) return prev;
+  if (events.length <= prev.sourceLength) return projectTimelineFull(events);
+
+  if (prev.sourceLength > 0) {
+    const mid = prev.sourceLength >> 1;
+    if (
+      events[0] !== prev.sourceEvents[0] ||
+      events[mid] !== prev.sourceEvents[mid] ||
+      events[prev.sourceLength - 1] !== prev.sourceEvents[prev.sourceLength - 1]
+    ) {
+      return projectTimelineFull(events);
+    }
+  }
+
+  let expectedThreadId = prev.threadId;
+  let expectedLastSeq = prev.lastSourceSeq;
+  const lastExistingTurnId = prev.turns.at(-1)?.id ?? null;
+  const delta: ThreadEvent[] = [];
+
+  for (let i = prev.sourceLength; i < events.length; i += 1) {
+    const ev = events[i]!;
+    if (expectedThreadId === null) {
+      expectedThreadId = ev.thread_id;
+    } else if (ev.thread_id !== expectedThreadId) {
+      return projectTimelineFull(events);
+    }
+    if (isRollback(ev)) {
+      return projectTimelineFull(events);
+    }
+    if (ev.seq <= expectedLastSeq) {
+      return projectTimelineFull(events);
+    }
+    expectedLastSeq = ev.seq;
+
+    if (ev.event_kind !== "model_changed") {
+      if (prev.turnIndexById.has(ev.turn_id) && ev.turn_id !== lastExistingTurnId) {
+        return projectTimelineFull(events);
+      }
+    }
+    delta.push(ev);
+  }
+
+  const visible = prev.visible.concat(delta);
+  const nextTurns = prev.turns.slice();
+  const nextTurnIndexById = new Map(prev.turnIndexById);
+
+  // Group appended turn-bearing events by turn_id in sequential order.
+  const appendedTurnOrder: string[] = [];
+  const appendedByTurn = new Map<string, ThreadEvent[]>();
+  for (const ev of delta) {
+    if (ev.event_kind === "model_changed") continue;
+    let bucket = appendedByTurn.get(ev.turn_id);
+    if (!bucket) {
+      bucket = [];
+      appendedByTurn.set(ev.turn_id, bucket);
+      appendedTurnOrder.push(ev.turn_id);
+    }
+    bucket.push(ev);
+  }
+
+  // Ensure an appended batch does not interleave back into a turn opened earlier in the same batch.
+  let seenLastTurn = false;
+  for (let idx = 0; idx < appendedTurnOrder.length; idx += 1) {
+    const turnId = appendedTurnOrder[idx]!;
+    const added = appendedByTurn.get(turnId)!;
+    const isLastTurnInBatch = idx === appendedTurnOrder.length - 1;
+    const existingIdx = nextTurnIndexById.get(turnId);
+
+    if (existingIdx !== undefined) {
+      if (existingIdx !== nextTurns.length - 1 || seenLastTurn) {
+        return projectTimelineFull(events);
+      }
+      seenLastTurn = true;
+      const prevTurn = nextTurns[existingIdx]!;
+      const mergedEvents = prevTurn.events.concat(added);
+      nextTurns[existingIdx] = buildProjectedTurn(turnId, mergedEvents, existingIdx, isLastTurnInBatch);
+    } else {
+      if (nextTurns.length > 0) {
+        const prevLastIdx = nextTurns.length - 1;
+        const prevLast = nextTurns[prevLastIdx]!;
+        if (prevLast.live) {
+          nextTurns[prevLastIdx] = { ...prevLast, live: false };
+        }
+      }
+      const newIdx = nextTurns.length;
+      nextTurnIndexById.set(turnId, newIdx);
+      nextTurns.push(buildProjectedTurn(turnId, added, newIdx, isLastTurnInBatch));
+    }
+  }
+
+  const deltaTokens = extractLatestTokenCount(delta);
+  return {
+    sourceEvents: events,
+    sourceLength: events.length,
+    threadId: expectedThreadId,
+    lastSourceSeq: expectedLastSeq,
+    visible,
+    turns: nextTurns,
+    turnIndexById: nextTurnIndexById,
+    approxTokens: deltaTokens !== null ? deltaTokens : prev.approxTokens,
+  };
+}
+
 export const SILENT_THINKING_THRESHOLD_SEC = 10;
 
 export function formatSilentDuration(elapsedSec: number): string {
@@ -292,6 +480,13 @@ export type TurnWaitState = {
   turnSeqWatermark?: number;
   activeTurnId?: string;
   activeTurnStartSeq?: number;
+};
+
+export type OptimisticTimelineMessage = {
+  id: string;
+  text: string;
+  createdAtMs: number;
+  turnId?: string;
 };
 
 export function isDiagnosticStderrToolResult(event: Pick<ThreadEvent, "event_kind" | "payload">): boolean {
@@ -375,6 +570,193 @@ export function TurnContinuationBanner({ record, busy = false, onCancel }: TurnC
   );
 }
 
+type TimelineTurnRowProps = {
+  turn: ProjectedTurn;
+  turnIndex: number;
+  busy: boolean;
+  copied: boolean;
+  canInspectTrace: boolean;
+  canHandoff: boolean;
+  inlineOptimisticText?: string;
+  onCopy: (turnId: string, markdown: string) => void;
+  onRequestRollback: (turnId: string) => void;
+  onOpenDiff: (path?: string) => void;
+  onHandoff: () => void;
+  onInspectTrace: (turnId: string) => void;
+  registerTurnNode: (turnId: string, el: HTMLElement | null) => void;
+  onRenderForTest?: (turnId: string) => void;
+};
+
+const TimelineTurnRow = memo(function TimelineTurnRow({
+  turn,
+  turnIndex,
+  busy,
+  copied,
+  canInspectTrace,
+  canHandoff,
+  inlineOptimisticText,
+  onCopy,
+  onRequestRollback,
+  onOpenDiff,
+  onHandoff,
+  onInspectTrace,
+  registerTurnNode,
+  onRenderForTest,
+}: TimelineTurnRowProps) {
+  onRenderForTest?.(turn.id);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const date = new Date(turn.createdAtMs);
+  const { id, blocks, touchedFiles, live, lastActivityIdx, markdown } = turn;
+  const hasCopyable = markdown.length > 0;
+  const hasUserBlock = blocks.some(b => b.kind === "user");
+
+  function toggleGroup(groupId: string) {
+    setExpandedGroups(current => ({ ...current, [groupId]: !current[groupId] }));
+  }
+
+  return (
+    <article
+      className="turn"
+      data-turn-id={id}
+      ref={el => registerTurnNode(id, el)}
+    >
+      <div className="turn-meta">
+        <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>
+        <span className="tabular">#{turnIndex + 1}</span>
+      </div>
+
+      {inlineOptimisticText && !hasUserBlock && (
+        <p className="message user optimistic">{inlineOptimisticText}</p>
+      )}
+
+      {blocks.map((block, blockIdx) => {
+        if (block.kind === "user") {
+          return (
+            <p key={block.key} className="message user">
+              {block.text}
+            </p>
+          );
+        }
+        if (block.kind === "assistant") {
+          return (
+            <p key={block.key} className="message">
+              {block.text}
+            </p>
+          );
+        }
+        if (block.kind === "activity") {
+          const isOpen = Boolean(expandedGroups[block.groupId]);
+          const groupLive = live && blockIdx === lastActivityIdx;
+          return (
+            <details key={block.groupId} className="activity-group" open={isOpen}>
+              <summary
+                className="activity-summary"
+                onClick={e => {
+                  e.preventDefault();
+                  toggleGroup(block.groupId);
+                }}
+              >
+                <IconChevronRight className="activity-chevron" size={14} />
+                {groupLive && <span className="status-dot running" aria-hidden="true" />}
+                <span className="activity-count">{activitySummaryLabel(block, groupLive)}</span>
+              </summary>
+              <div className="activity-body">
+                {block.items.map(item => {
+                  if (item.kind === "thought") {
+                    return (
+                      <p key={item.key} className="activity-thought">
+                        {item.text}
+                      </p>
+                    );
+                  }
+                  if (item.kind === "permission") {
+                    return (
+                      <p key={item.key} className="meta">
+                        请求权限 · {item.text}
+                      </p>
+                    );
+                  }
+                  return (
+                    <div key={item.key} className="tool-entry">
+                      <div className="tool-entry-head">
+                        <span>
+                          {item.kind === "tool_call" ? "工具调用" : "工具结果"} · {item.text.slice(0, 72)}
+                        </span>
+                      </div>
+                      <pre>{JSON.stringify(item.payload, null, 2)}</pre>
+                    </div>
+                  );
+                })}
+              </div>
+            </details>
+          );
+        }
+        if (block.kind === "failed") {
+          const p = block.event.payload;
+          if (p && typeof p === "object" && !Array.isArray(p) && p.stop_reason === "quota_exhausted") {
+            return (
+              <p role="alert" key={block.key}>
+                配额已耗尽 · {String(p.reason)}
+              </p>
+            );
+          }
+          return (
+            <p role="alert" key={block.key}>
+              执行失败 · {block.text}
+            </p>
+          );
+        }
+        return (
+          <p className="meta" key={block.key}>
+            本轮已中止
+          </p>
+        );
+      })}
+
+      {touchedFiles.length > 0 && (
+        <div className="edited-files-bar" aria-label="本轮触达文件">
+          <span className="edited-files-label">
+            <IconFileCode size={13} />
+            已触达文件
+          </span>
+          {touchedFiles.map(filePath => (
+            <Button
+              key={filePath}
+              className="edited-file-pill"
+              onClick={() => onOpenDiff(filePath)}
+            >
+              <IconFileCode size={12} />
+              <span>{filePath}</span>
+            </Button>
+          ))}
+        </div>
+      )}
+
+      <div className="turn-actions" role="toolbar" aria-label={`第 ${turnIndex + 1} 轮操作`}>
+        {hasCopyable && (
+          <Button onClick={() => onCopy(id, markdown)}>
+            {copied ? <IconCheck size={13.5} /> : <IconCopy size={13.5} />}
+            {copied ? "已复制" : "复制"}
+          </Button>
+        )}
+        <Button disabled={busy} onClick={() => onRequestRollback(id)}>
+          <IconRollback size={13.5} /> 回滚到此轮前
+        </Button>
+        {canInspectTrace && (
+          <Button disabled={busy} onClick={() => onInspectTrace(id)}>
+            <IconTrace size={13.5} /> 查看 Trace
+          </Button>
+        )}
+        {canHandoff && (
+          <Button disabled={busy} aria-label="从此处换引擎接力" onClick={onHandoff}>
+            <IconHandoff size={13.5} /> 接力
+          </Button>
+        )}
+      </div>
+    </article>
+  );
+});
+
 export type TimelineProps = {
   events: ThreadEvent[];
   onRollback: (turnId: string) => void;
@@ -388,6 +770,9 @@ export type TimelineProps = {
   turnStartedAtMs?: number | null;
   turnWaitState?: TurnWaitState | null;
   estimatedContextTokens?: number | null;
+  optimisticMessages?: readonly OptimisticTimelineMessage[];
+  /** @internal Test-only hook for asserting closed history turn memoization. */
+  __onTurnRenderForTest?: (turnId: string) => void;
 };
 
 export function Timeline({
@@ -403,35 +788,41 @@ export function Timeline({
   turnStartedAtMs,
   turnWaitState,
   estimatedContextTokens,
+  optimisticMessages,
+  __onTurnRenderForTest,
 }: TimelineProps) {
   const [selected, setSelected] = useState<string>();
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [copiedTurnId, setCopiedTurnId] = useState<string>("");
   const [activeTurnId, setActiveTurnId] = useState<string>("");
   const [hoveredTurnId, setHoveredTurnId] = useState<string>("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const turnRefs = useRef(new Map<string, HTMLElement>());
+  const observerRef = useRef<IntersectionObserver | null>(null);
+  const observedElementsRef = useRef(new Map<string, HTMLElement>());
+  const projectionRef = useRef<TimelineProjectionState | null>(null);
 
-  const visible = useMemo(() => projectVisibleEvents(events), [events]);
+  const onOpenDiffRef = useRef(onOpenDiff);
+  onOpenDiffRef.current = onOpenDiff;
+  const onHandoffRef = useRef(onHandoff);
+  onHandoffRef.current = onHandoff;
+  const onInspectTraceRef = useRef(onInspectTrace);
+  onInspectTraceRef.current = onInspectTrace;
+  const onTurnRenderForTestRef = useRef(__onTurnRenderForTest);
+  onTurnRenderForTestRef.current = __onTurnRenderForTest;
 
-  const turns = useMemo(() => {
-    const map = new Map<string, ThreadEvent[]>();
-    for (const event of visible) {
-      if (event.event_kind === "model_changed" || event.event_kind === "rolled_back") continue;
-      const items = map.get(event.turn_id) ?? [];
-      items.push(event);
-      map.set(event.turn_id, items);
-    }
-    return Array.from(map.entries());
-  }, [visible]);
+  const projection = useMemo(() => {
+    const next = projectTimelineIncremental(projectionRef.current, events);
+    projectionRef.current = next;
+    return next;
+  }, [events]);
 
-  const turnIdSet = useMemo(() => new Set(turns.map(([id]) => id)), [turns]);
+  const { visible, turns, turnIndexById } = projection;
 
   const effectiveTurnStartedAtMs = turnWaitState?.startedAtMs ?? turnStartedAtMs ?? null;
 
   const isSilentWaiting = useMemo(() => {
     if (typeof effectiveTurnStartedAtMs !== "number" || !Number.isFinite(effectiveTurnStartedAtMs)) return false;
-    const lastTurnEvents = turns.at(-1)?.[1];
+    const lastTurnEvents = turns.at(-1)?.events;
     if (!lastTurnEvents || lastTurnEvents.length === 0) return true;
 
     if (turnWaitState?.pendingLocal) {
@@ -447,7 +838,8 @@ export function Timeline({
     }
 
     if (turnWaitState?.activeTurnId) {
-      const targetTurn = turns.find(([turnId]) => turnId === turnWaitState.activeTurnId)?.[1];
+      const targetIdx = turnIndexById.get(turnWaitState.activeTurnId);
+      const targetTurn = targetIdx !== undefined ? turns[targetIdx]?.events : undefined;
       if (!targetTurn || targetTurn.length === 0) return true;
       if (!isTurnLive(targetTurn)) return false;
       return !hasTurnStartedOutput(targetTurn);
@@ -464,7 +856,7 @@ export function Timeline({
       return !hasTurnStartedOutput(lastTurnEvents);
     }
     return false;
-  }, [effectiveTurnStartedAtMs, turnWaitState, turns, visible]);
+  }, [effectiveTurnStartedAtMs, turnWaitState, turns, turnIndexById, visible]);
 
   useEffect(() => {
     if (!isSilentWaiting) return;
@@ -475,10 +867,13 @@ export function Timeline({
     return () => window.clearInterval(timer);
   }, [isSilentWaiting, effectiveTurnStartedAtMs]);
 
-  const approxTokens = useMemo(
-    () => extractLatestTokenCount(visible, estimatedContextTokens),
-    [visible, estimatedContextTokens],
-  );
+  const approxTokens = useMemo(() => {
+    if (typeof estimatedContextTokens === "number" && Number.isFinite(estimatedContextTokens) && estimatedContextTokens > 0) {
+      return estimatedContextTokens;
+    }
+    return projection.approxTokens;
+  }, [projection.approxTokens, estimatedContextTokens]);
+
   const silentElapsedSec =
     isSilentWaiting && typeof effectiveTurnStartedAtMs === "number"
       ? Math.max(0, Math.floor((Math.max(nowMs, Date.now()) - effectiveTurnStartedAtMs) / 1000))
@@ -489,194 +884,154 @@ export function Timeline({
       setActiveTurnId("");
       return;
     }
-    if (!activeTurnId || !turnIdSet.has(activeTurnId)) {
-      setActiveTurnId(turns[turns.length - 1]![0]);
+    if (!activeTurnId || !turnIndexById.has(activeTurnId)) {
+      setActiveTurnId(turns[turns.length - 1]!.id);
     }
-  }, [turns, turnIdSet, activeTurnId]);
+  }, [turns, turnIndexById, activeTurnId]);
+
+  // Incrementally maintain IntersectionObserver by turn ID: never disconnect/reconstruct on active-turn deltas.
+  useEffect(() => {
+    if (turns.length < 2 || typeof IntersectionObserver === "undefined") {
+      if (observerRef.current) {
+        observerRef.current.disconnect();
+        observerRef.current = null;
+        observedElementsRef.current.clear();
+      }
+      return;
+    }
+
+    let observer = observerRef.current;
+    if (!observer) {
+      observer = new IntersectionObserver(
+        entries => {
+          const visibleEntry = entries
+            .filter(entry => entry.isIntersecting)
+            .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+          const turnId = visibleEntry?.target.getAttribute("data-turn-id");
+          if (turnId) setActiveTurnId(turnId);
+        },
+        { threshold: [0.15, 0.5] },
+      );
+      observerRef.current = observer;
+    }
+
+    const observed = observedElementsRef.current;
+    for (const [turnId, observedEl] of Array.from(observed.entries())) {
+      const currentEl = turnRefs.current.get(turnId);
+      if (!turnIndexById.has(turnId) || currentEl !== observedEl) {
+        observer.unobserve(observedEl);
+        observed.delete(turnId);
+      }
+    }
+
+    for (const turn of turns) {
+      const el = turnRefs.current.get(turn.id);
+      if (el && !observed.has(turn.id)) {
+        observer.observe(el);
+        observed.set(turn.id, el);
+      }
+    }
+  }, [turns, turnIndexById]);
 
   useEffect(() => {
-    if (turns.length < 2 || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(
-      entries => {
-        const visibleEntry = entries
-          .filter(entry => entry.isIntersecting)
-          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
-        const turnId = visibleEntry?.target.getAttribute("data-turn-id");
-        if (turnId) setActiveTurnId(turnId);
-      },
-      { threshold: [0.15, 0.5] },
-    );
-    for (const [id] of turns) {
-      const el = turnRefs.current.get(id);
-      if (el) observer.observe(el);
-    }
-    return () => observer.disconnect();
-  }, [turns]);
+    return () => {
+      observerRef.current?.disconnect();
+      observerRef.current = null;
+      observedElementsRef.current.clear();
+    };
+  }, []);
 
-  function toggleGroup(groupId: string) {
-    setExpandedGroups(current => ({ ...current, [groupId]: !current[groupId] }));
-  }
+  const registerTurnNode = useCallback((turnId: string, el: HTMLElement | null) => {
+    if (el) turnRefs.current.set(turnId, el);
+    else turnRefs.current.delete(turnId);
+  }, []);
 
-  function copyTurn(turnId: string, items: ThreadEvent[]) {
-    const markdown = extractTurnMarkdown(items);
+  const handleCopy = useCallback((turnId: string, markdown: string) => {
     if (!markdown) return;
     void navigator.clipboard?.writeText(markdown).catch(() => {});
     setCopiedTurnId(turnId);
     setTimeout(() => {
       setCopiedTurnId(current => (current === turnId ? "" : current));
     }, 1600);
-  }
+  }, []);
+
+  const handleRequestRollback = useCallback((turnId: string) => {
+    setSelected(turnId);
+  }, []);
+
+  const handleOpenDiff = useCallback((path?: string) => {
+    onOpenDiffRef.current?.(path);
+  }, []);
+
+  const handleHandoff = useCallback(() => {
+    onHandoffRef.current?.();
+  }, []);
+
+  const handleInspectTrace = useCallback((turnId: string) => {
+    onInspectTraceRef.current?.(turnId);
+  }, []);
+
+  const stableOnTurnRenderForTest = useCallback((turnId: string) => {
+    onTurnRenderForTestRef.current?.(turnId);
+  }, []);
+
+  const canInspectTrace = Boolean(onInspectTrace);
+  const canHandoff = Boolean(onHandoff);
+
+  const inlineOptimisticByTurnId = useMemo(() => {
+    const map = new Map<string, OptimisticTimelineMessage>();
+    if (!optimisticMessages?.length) return map;
+    for (const item of optimisticMessages) {
+      if (item.turnId && turnIndexById.has(item.turnId)) {
+        const target = turns[turnIndexById.get(item.turnId)!];
+        if (target && !target.blocks.some(b => b.kind === "user")) {
+          map.set(item.turnId, item);
+        }
+      }
+    }
+    return map;
+  }, [optimisticMessages, turns, turnIndexById]);
+
+  const trailingOptimistic = useMemo(() => {
+    if (!optimisticMessages?.length) return [];
+    return optimisticMessages.filter(item => !item.turnId || inlineOptimisticByTurnId.get(item.turnId) !== item);
+  }, [optimisticMessages, inlineOptimisticByTurnId]);
 
   return (
     <div className="timeline-shell">
       <div className="timeline-stream">
-        {turns.map(([id, items], turnIndex) => {
-          const date = new Date(items[0]!.created_at_ms);
-          const blocks = buildTurnBlocks(id, items);
-          const touchedFiles = extractTouchedFiles(items);
-          const live = turnIndex === turns.length - 1 && isTurnLive(items);
-          const lastActivityIdx = blocks.reduce((acc, b, idx) => (b.kind === "activity" ? idx : acc), -1);
-          const hasCopyable = extractTurnMarkdown(items).length > 0;
-
+        {turns.map((turn, turnIndex) => (
+          <TimelineTurnRow
+            key={turn.id}
+            turn={turn}
+            turnIndex={turnIndex}
+            busy={busy}
+            copied={copiedTurnId === turn.id}
+            canInspectTrace={canInspectTrace}
+            canHandoff={canHandoff}
+            inlineOptimisticText={inlineOptimisticByTurnId.get(turn.id)?.text}
+            onCopy={handleCopy}
+            onRequestRollback={handleRequestRollback}
+            onOpenDiff={handleOpenDiff}
+            onHandoff={handleHandoff}
+            onInspectTrace={handleInspectTrace}
+            registerTurnNode={registerTurnNode}
+            onRenderForTest={__onTurnRenderForTest ? stableOnTurnRenderForTest : undefined}
+          />
+        ))}
+        {trailingOptimistic.map((item, idx) => {
+          const date = new Date(item.createdAtMs);
           return (
             <article
-              key={id}
-              className="turn"
-              data-turn-id={id}
-              ref={el => {
-                if (el) turnRefs.current.set(id, el);
-                else turnRefs.current.delete(id);
-              }}
+              key={item.id}
+              className="turn optimistic-turn"
+              data-optimistic-id={item.id}
             >
               <div className="turn-meta">
                 <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>
-                <span className="tabular">#{turnIndex + 1}</span>
+                <span className="tabular">#{turns.length + idx + 1}</span>
               </div>
-
-              {blocks.map((block, blockIdx) => {
-                if (block.kind === "user") {
-                  return (
-                    <p key={block.key} className="message user">
-                      {block.text}
-                    </p>
-                  );
-                }
-                if (block.kind === "assistant") {
-                  return (
-                    <p key={block.key} className="message">
-                      {block.text}
-                    </p>
-                  );
-                }
-                if (block.kind === "activity") {
-                  const isOpen = Boolean(expandedGroups[block.groupId]);
-                  const groupLive = live && blockIdx === lastActivityIdx;
-                  return (
-                    <details key={block.groupId} className="activity-group" open={isOpen}>
-                      <summary
-                        className="activity-summary"
-                        onClick={e => {
-                          e.preventDefault();
-                          toggleGroup(block.groupId);
-                        }}
-                      >
-                        <IconChevronRight className="activity-chevron" size={14} />
-                        {groupLive && <span className="status-dot running" aria-hidden="true" />}
-                        <span className="activity-count">{activitySummaryLabel(block, groupLive)}</span>
-                      </summary>
-                      <div className="activity-body">
-                        {block.items.map(item => {
-                          if (item.kind === "thought") {
-                            return (
-                              <p key={item.key} className="activity-thought">
-                                {item.text}
-                              </p>
-                            );
-                          }
-                          if (item.kind === "permission") {
-                            return (
-                              <p key={item.key} className="meta">
-                                请求权限 · {item.text}
-                              </p>
-                            );
-                          }
-                          return (
-                            <div key={item.key} className="tool-entry">
-                              <div className="tool-entry-head">
-                                <span>
-                                  {item.kind === "tool_call" ? "工具调用" : "工具结果"} · {item.text.slice(0, 72)}
-                                </span>
-                              </div>
-                              <pre>{JSON.stringify(item.payload, null, 2)}</pre>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </details>
-                  );
-                }
-                if (block.kind === "failed") {
-                  const p = block.event.payload;
-                  if (p && typeof p === "object" && !Array.isArray(p) && p.stop_reason === "quota_exhausted") {
-                    return (
-                      <p role="alert" key={block.key}>
-                        配额已耗尽 · {String(p.reason)}
-                      </p>
-                    );
-                  }
-                  return (
-                    <p role="alert" key={block.key}>
-                      执行失败 · {block.text}
-                    </p>
-                  );
-                }
-                return (
-                  <p className="meta" key={block.key}>
-                    本轮已中止
-                  </p>
-                );
-              })}
-
-              {touchedFiles.length > 0 && (
-                <div className="edited-files-bar" aria-label="本轮触达文件">
-                  <span className="edited-files-label">
-                    <IconFileCode size={13} />
-                    已触达文件
-                  </span>
-                  {touchedFiles.map(filePath => (
-                    <Button
-                      key={filePath}
-                      className="edited-file-pill"
-                      onClick={() => onOpenDiff?.(filePath)}
-                    >
-                      <IconFileCode size={12} />
-                      <span>{filePath}</span>
-                    </Button>
-                  ))}
-                </div>
-              )}
-
-              <div className="turn-actions" role="toolbar" aria-label={`第 ${turnIndex + 1} 轮操作`}>
-                {hasCopyable && (
-                  <Button onClick={() => copyTurn(id, items)}>
-                    {copiedTurnId === id ? <IconCheck size={13.5} /> : <IconCopy size={13.5} />}
-                    {copiedTurnId === id ? "已复制" : "复制"}
-                  </Button>
-                )}
-                <Button disabled={busy} onClick={() => setSelected(id)}>
-                  <IconRollback size={13.5} /> 回滚到此轮前
-                </Button>
-                {onInspectTrace && (
-                  <Button disabled={busy} onClick={() => onInspectTrace(id)}>
-                    <IconTrace size={13.5} /> 查看 Trace
-                  </Button>
-                )}
-                {onHandoff && (
-                  <Button disabled={busy} aria-label="从此处换引擎接力" onClick={onHandoff}>
-                    <IconHandoff size={13.5} /> 接力
-                  </Button>
-                )}
-              </div>
+              <p className="message user optimistic">{item.text}</p>
             </article>
           );
         })}
@@ -702,34 +1057,33 @@ export function Timeline({
 
       {turns.length >= 2 && (
         <nav className="outline-rail" aria-label="对话大纲">
-          {turns.map(([id, items], index) => {
-            const preview = turnPromptPreview(items, index);
-            const current = activeTurnId === id;
-            const hovered = hoveredTurnId === id;
+          {turns.map((turn, index) => {
+            const current = activeTurnId === turn.id;
+            const hovered = hoveredTurnId === turn.id;
             return (
               <div
-                key={id}
+                key={turn.id}
                 className="outline-tick-wrap"
-                onMouseEnter={() => setHoveredTurnId(id)}
-                onMouseLeave={() => setHoveredTurnId(cur => (cur === id ? "" : cur))}
+                onMouseEnter={() => setHoveredTurnId(turn.id)}
+                onMouseLeave={() => setHoveredTurnId(cur => (cur === turn.id ? "" : cur))}
               >
                 <button
                   type="button"
                   className="outline-tick"
-                  title={preview}
-                  aria-label={`跳转到第 ${index + 1} 轮：${preview}`}
+                  title={turn.preview}
+                  aria-label={`跳转到第 ${index + 1} 轮：${turn.preview}`}
                   aria-current={current ? "true" : undefined}
-                  onFocus={() => setHoveredTurnId(id)}
-                  onBlur={() => setHoveredTurnId(cur => (cur === id ? "" : cur))}
+                  onFocus={() => setHoveredTurnId(turn.id)}
+                  onBlur={() => setHoveredTurnId(cur => (cur === turn.id ? "" : cur))}
                   onClick={() => {
-                    setActiveTurnId(id);
-                    turnRefs.current.get(id)?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+                    setActiveTurnId(turn.id);
+                    turnRefs.current.get(turn.id)?.scrollIntoView?.({ behavior: "smooth", block: "start" });
                   }}
                 />
                 {hovered && (
                   <div className="outline-preview" role="tooltip">
                     <span className="outline-preview-index">#{index + 1}</span>
-                    <span className="outline-preview-text">{preview}</span>
+                    <span className="outline-preview-text">{turn.preview}</span>
                   </div>
                 )}
               </div>
@@ -738,7 +1092,7 @@ export function Timeline({
         </nav>
       )}
 
-      <Dialog title="回滚到此轮前？" open={!!selected && turnIdSet.has(selected)} onOpenChange={() => setSelected(undefined)}>
+      <Dialog title="回滚到此轮前？" open={!!selected && turnIndexById.has(selected)} onOpenChange={() => setSelected(undefined)}>
         <p>工作区将恢复到该轮开始前的快照，此轮及后续对话将从时间线移除。</p>
         <div className="row justify-end">
           <Button onClick={() => setSelected(undefined)}>取消</Button>
