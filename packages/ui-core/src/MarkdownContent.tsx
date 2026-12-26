@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { IconCheck, IconCopy } from "./icons";
 import { tokenizeCode } from "./markdownSyntax";
 import { Button } from "./primitives";
@@ -801,7 +801,7 @@ type CodeBlockViewProps = {
 };
 
 const CodeBlockView = memo(function CodeBlockView({ language, code, unclosed }: CodeBlockViewProps) {
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [copyFeedback, setCopyFeedback] = useState<{ status: "copied" | "failed"; code: string } | null>(null);
   const mountedRef = useRef(true);
   const copySeqRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -814,7 +814,7 @@ const CodeBlockView = memo(function CodeBlockView({ language, code, unclosed }: 
     }
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -823,12 +823,12 @@ const CodeBlockView = memo(function CodeBlockView({ language, code, unclosed }: 
     };
   }, [clearCopyTimer]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (prevCodeRef.current === code) return;
     prevCodeRef.current = code;
     copySeqRef.current += 1;
     clearCopyTimer();
-    setCopyState("idle");
+    setCopyFeedback(null);
   }, [code, clearCopyTimer]);
 
   const scheduleReset = useCallback(
@@ -837,7 +837,7 @@ const CodeBlockView = memo(function CodeBlockView({ language, code, unclosed }: 
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
         if (!mountedRef.current || copySeqRef.current !== reqSeq) return;
-        setCopyState("idle");
+        setCopyFeedback(null);
       }, COPY_FEEDBACK_MS);
     },
     [clearCopyTimer],
@@ -850,7 +850,7 @@ const CodeBlockView = memo(function CodeBlockView({ language, code, unclosed }: 
     const isCurrent = () => mountedRef.current && copySeqRef.current === reqSeq;
     const finish = (ok: boolean) => {
       if (!isCurrent()) return;
-      setCopyState(ok ? "copied" : "failed");
+      setCopyFeedback({ status: ok ? "copied" : "failed", code });
       scheduleReset(reqSeq);
     };
 
@@ -872,6 +872,7 @@ const CodeBlockView = memo(function CodeBlockView({ language, code, unclosed }: 
   }, [code, clearCopyTimer, scheduleReset]);
 
   const tokens = useMemo(() => tokenizeCode(code, language), [code, language]);
+  const copyState = copyFeedback && copyFeedback.code === code ? copyFeedback.status : "idle";
   const displayLang = language || "text";
   const copyLabel =
     copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制";

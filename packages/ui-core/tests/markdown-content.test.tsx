@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { createRoot } from "react-dom/client";
 import type { ThreadEvent } from "@hitch/protocol";
 import { afterEach, expect, it, vi } from "vitest";
 import { MarkdownContent, sanitizeMarkdownUrl, Timeline } from "../src";
@@ -727,4 +728,248 @@ it("clears code copy state on code change and ignores stale or unmounted clipboa
   });
   expect(execCommand).not.toHaveBeenCalled();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+function createDeferred() {
+  let resolve!: () => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function waitForMutation(
+  host: HTMLElement,
+  predicate: () => boolean,
+  onMatched?: () => void,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const observer = new MutationObserver(() => {
+      if (!predicate()) return;
+      observer.disconnect();
+      try {
+        onMatched?.();
+        resolve();
+      } catch (err) {
+        reject(err);
+      }
+    });
+    observer.observe(host, { childList: true, subtree: true, characterData: true });
+    if (predicate()) {
+      observer.disconnect();
+      try {
+        onMatched?.();
+        resolve();
+      } catch (err) {
+        reject(err);
+      }
+    }
+  });
+}
+
+async function flushMacrotask() {
+  await new Promise<void>(resolve => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      channel.port2.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
+}
+
+async function unmountCreateRoot(root: ReturnType<typeof createRoot>, host: HTMLElement) {
+  root.unmount();
+  await flushMacrotask();
+  host.remove();
+}
+
+it("createRoot + MutationObserver: resets copied UI on first committed frame when code changes from A to AB", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+
+  try {
+    const mounted = waitForMutation(host, () => host.querySelector("code")?.textContent === "const A = 1;");
+    root.render(<MarkdownContent content={"```ts\nconst A = 1;\n```"} />);
+    await mounted;
+    await flushMacrotask();
+
+    const copiedCommitted = waitForMutation(
+      host,
+      () => host.querySelector(".md-code-copy")?.textContent === "已复制",
+    );
+    fireEvent.click(host.querySelector(".md-code-copy") as HTMLElement);
+    await copiedCommitted;
+    expect(vi.getTimerCount()).toBe(1);
+
+    let firstFrameLabel: string | null | undefined;
+    let firstFrameAria: string | null | undefined;
+    let firstFrameHasCopiedClass: boolean | undefined;
+    let timersAtFirstCommit: number | undefined;
+
+    const updated = waitForMutation(
+      host,
+      () => host.querySelector("code")?.textContent === "const A = 1;\nconst B = 2;",
+      () => {
+        const btn = host.querySelector(".md-code-copy");
+        firstFrameLabel = btn?.textContent;
+        firstFrameAria = btn?.getAttribute("aria-label");
+        firstFrameHasCopiedClass = btn?.classList.contains("is-copied");
+        timersAtFirstCommit = vi.getTimerCount();
+      },
+    );
+    root.render(<MarkdownContent content={"```ts\nconst A = 1;\nconst B = 2;\n```"} />);
+    await updated;
+
+    expect(firstFrameLabel).toBe("复制");
+    expect(firstFrameAria).toBe("复制代码");
+    expect(firstFrameHasCopiedClass).toBe(false);
+    expect(timersAtFirstCommit).toBe(0);
+  } finally {
+    await unmountCreateRoot(root, host);
+  }
+});
+
+it("createRoot + MutationObserver: rejecting stale writeText(A) right after A->AB DOM commit does not fallback-copy A or schedule a timer", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const deferred = createDeferred();
+  const writeText = vi.fn().mockReturnValue(deferred.promise);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  const execCommand = vi.fn().mockReturnValue(true);
+  Object.defineProperty(document, "execCommand", {
+    configurable: true,
+    value: execCommand,
+  });
+
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+
+  try {
+    const mounted = waitForMutation(host, () => host.querySelector("code")?.textContent === "const A = 1;");
+    root.render(<MarkdownContent content={"```ts\nconst A = 1;\n```"} />);
+    await mounted;
+    await flushMacrotask();
+
+    fireEvent.click(host.querySelector(".md-code-copy") as HTMLElement);
+    expect(writeText).toHaveBeenCalledWith("const A = 1;");
+
+    const updated = waitForMutation(
+      host,
+      () => host.querySelector("code")?.textContent === "const A = 1;\nconst B = 2;",
+      () => {
+        deferred.reject(new Error("stale reject before passive effect"));
+      },
+    );
+    root.render(<MarkdownContent content={"```ts\nconst A = 1;\nconst B = 2;\n```"} />);
+    await updated;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(host.querySelector(".md-code-copy")?.textContent).toBe("复制");
+  } finally {
+    await unmountCreateRoot(root, host);
+  }
+});
+
+it("createRoot + MutationObserver: rejecting writeText(A) right on unmount DOM removal does not fallback-copy A or schedule a timer", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const deferred = createDeferred();
+  const writeText = vi.fn().mockReturnValue(deferred.promise);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  const execCommand = vi.fn().mockReturnValue(true);
+  Object.defineProperty(document, "execCommand", {
+    configurable: true,
+    value: execCommand,
+  });
+
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+
+  try {
+    const mounted = waitForMutation(host, () => host.querySelector("code")?.textContent === "const A = 1;");
+    root.render(<MarkdownContent content={"```ts\nconst A = 1;\n```"} />);
+    await mounted;
+    await flushMacrotask();
+
+    fireEvent.click(host.querySelector(".md-code-copy") as HTMLElement);
+    expect(writeText).toHaveBeenCalledWith("const A = 1;");
+
+    const unmounted = waitForMutation(
+      host,
+      () => host.querySelector(".md-code-block") === null,
+      () => {
+        deferred.reject(new Error("unmount reject before passive cleanup"));
+      },
+    );
+    root.render(null);
+    await unmounted;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await unmountCreateRoot(root, host);
+  }
+});
+
+it("createRoot + MutationObserver: resolving writeText(A) right on unmount DOM removal does not schedule a 1500ms timer", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const deferred = createDeferred();
+  const writeText = vi.fn().mockReturnValue(deferred.promise);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+
+  try {
+    const mounted = waitForMutation(host, () => host.querySelector("code")?.textContent === "const A = 1;");
+    root.render(<MarkdownContent content={"```ts\nconst A = 1;\n```"} />);
+    await mounted;
+    await flushMacrotask();
+
+    fireEvent.click(host.querySelector(".md-code-copy") as HTMLElement);
+    expect(writeText).toHaveBeenCalledWith("const A = 1;");
+
+    const unmounted = waitForMutation(
+      host,
+      () => host.querySelector(".md-code-block") === null,
+      () => {
+        deferred.resolve();
+      },
+    );
+    root.render(null);
+    await unmounted;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await unmountCreateRoot(root, host);
+  }
 });
