@@ -137,8 +137,8 @@ async fn probe_uses_explicit_home_and_reports_all_default_slots() {
         ("codex", "Codex"),
         ("antigravity", "Antigravity"),
         ("claude", "Claude"),
-        ("builtin_pi", "BuiltinPi"),
-        ("system_pi", "SystemPi"),
+        ("builtin_pi", "Hitch Agent"),
+        ("system_pi", "Pi"),
     ] {
         assert!(
             slots

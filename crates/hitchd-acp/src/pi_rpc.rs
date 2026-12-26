@@ -3,6 +3,7 @@
 use crate::{
     AdapterKind,
     config::HitchHomePaths,
+    endpoint::{StartupStderr, command_name},
     permission_broker::{PermissionBroker, PiPermissionDecider},
     process_cage::{ManagedChild, ManagedCommandSpec, OsSandboxPolicy, ProcessCageError},
     registry::{ActiveSessionLease, NodeAgentRegistry, RegistryError},
@@ -19,7 +20,7 @@ use std::{
 use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::ChildStdout,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -27,6 +28,8 @@ use tokio::{
 
 #[derive(Debug, Error)]
 pub enum PiRpcError {
+    #[error("Pi startup failed: {0}")]
+    Startup(String),
     #[error("expected a Pi adapter")]
     InvalidAdapter,
     #[error(transparent)]
@@ -72,6 +75,7 @@ pub struct PiRpcTransport {
     broker: PermissionBroker,
     commands: mpsc::Sender<Command>,
     driver: JoinHandle<io::Result<()>>,
+    startup: StartupStderr,
     // Drop after ManagedChild, including on cancellation.
     mirror: Option<crate::system_pi::Mirror>,
     _lease: ActiveSessionLease,
@@ -131,13 +135,16 @@ impl PiRpcTransport {
         let lease = registry.acquire_session(&adapter)?;
         let slot = &lease.slot.config;
         let home = &registry.home;
-        let program = match slot.binary_path.as_deref().filter(|s| !s.is_empty()) {
-            Some(path) => which::which(path)?,
+        let binary = match slot.binary_path.as_deref().filter(|s| !s.is_empty()) {
+            Some(path) => PathBuf::from(path),
             None if adapter == AdapterKind::BuiltinPi => {
-                which::which(home.root.join("runtimes/pi/node_modules/.bin/pi"))?
+                home.root.join("runtimes/pi/node_modules/.bin/pi")
             }
-            None => which::which("pi")?,
+            None => PathBuf::from("pi"),
         };
+        let name = command_name(&binary);
+        let program = which::which(binary)
+            .map_err(|e| PiRpcError::Startup(format!("{variant} ({name}): {e}")))?;
         let root = std::path::absolute(workspace)?;
         let guard = install_guard(home)?;
         let mut spec = ManagedCommandSpec::new(program)
@@ -195,7 +202,9 @@ impl PiRpcTransport {
                 .env("HITCH_PI_VARIANT", variant)
                 .env("HITCH_BROKER_HTTP_URL", broker.url())
                 .env("HITCH_BROKER_TOKEN", broker.token()),
-        )?;
+        )
+        .map_err(|e| PiRpcError::Startup(format!("{name}: {e}")))?;
+        let (startup, tail) = StartupStderr::new(name);
         let mut stdin = child.take_stdin().unwrap();
         let stdout = child.take_stdout().unwrap();
         let mut stderr = child.take_stderr().unwrap();
@@ -209,14 +218,24 @@ impl PiRpcTransport {
                 }
                 Ok(())
             };
-            let mut sink = tokio::io::sink();
-            let result = tokio::try_join!(
-                dispatch(stdout, rx, out, &active),
-                write,
-                tokio::io::copy(&mut stderr, &mut sink)
-            );
-            active.send_replace(false);
+            let drain = async move {
+                let mut buf = [0; 8192];
+                loop {
+                    let n = stderr.read(&mut buf).await?;
+                    if n == 0 {
+                        return Ok::<_, io::Error>(());
+                    }
+                    StartupStderr::push(&tail, &buf[..n]);
+                }
+            };
+            let rpc = async {
+                let result = tokio::try_join!(dispatch(stdout, rx, out, &active), write);
+                active.send_replace(false);
+                result
+            };
+            let (result, drained) = tokio::join!(rpc, drain);
             result?;
+            drained?;
             Ok(())
         });
         Ok(Self {
@@ -224,6 +243,7 @@ impl PiRpcTransport {
             broker,
             commands,
             driver,
+            startup,
             mirror,
             _lease: lease,
         })
@@ -249,7 +269,12 @@ impl PiRpcTransport {
     }
 
     pub(crate) async fn state(&self) -> Result<Value, PiRpcError> {
-        self.request("get_state", json!({}), None).await
+        match self.request("get_state", json!({}), None).await {
+            Err(PiRpcError::Closed) => Err(PiRpcError::Startup(
+                self.startup.describe(PiRpcError::Closed).await,
+            )),
+            result => result,
+        }
     }
 
     pub async fn prompt(

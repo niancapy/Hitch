@@ -15,6 +15,15 @@ pub struct AdapterQuirkHandler {
     pub(crate) config: AcpSessionConfig,
 }
 
+pub(crate) fn npx() -> which::Result<std::path::PathBuf> {
+    // CreateProcess does not search PATHEXT for npm's .cmd shim.
+    #[cfg(windows)]
+    if let Ok(path) = which::which("npx.cmd") {
+        return Ok(path);
+    }
+    which::which("npx")
+}
+
 impl AdapterQuirkHandler {
     pub fn new(config: AcpSessionConfig) -> Self {
         Self { config }
@@ -43,9 +52,10 @@ impl AdapterQuirkHandler {
                 } else {
                     "@agentclientprotocol/claude-agent-acp"
                 };
-                // Windows CreateProcess does not search PATHEXT for npm's .cmd shim.
-                let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
-                ManagedCommandSpec::new(npx).args(["-y", package])
+                let launcher = npx().map_err(|_| {
+                    AcpError::Protocol("install Node.js with npx for the ACP bridge")
+                })?;
+                ManagedCommandSpec::new(launcher).args(["-y", package])
             }
         };
         for (key, value) in &slot.extra_env {
@@ -105,6 +115,7 @@ impl AdapterQuirkHandler {
         let expected_kind = match decision {
             AllowOnce => "allow_once",
             AllowAlways => "allow_always",
+            // ACP v1 returns the offered optionId only. A reason is local to the client.
             RejectOnce { .. } => "reject_once",
             CancelTurn => return Ok(json!({"outcome":{"outcome":"cancelled"}})),
         };

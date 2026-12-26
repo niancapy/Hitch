@@ -47,6 +47,10 @@ impl StderrLineBuffer {
         chunk: &[u8],
         observer: &Option<mpsc::WeakUnboundedSender<AcpTurnEvent>>,
     ) {
+        if observer.is_none() {
+            self.pending.clear();
+            return;
+        }
         let mut slice = chunk;
         while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
             self.pending.extend_from_slice(&slice[..pos]);
@@ -249,6 +253,7 @@ async fn drain_available_stderr(
 async fn run_stderr_task(
     mut stderr: ChildStderr,
     mut commands: mpsc::UnboundedReceiver<StderrCommand>,
+    startup: tokio::sync::watch::Sender<Vec<u8>>,
 ) -> std::io::Result<()> {
     let mut observer: Option<mpsc::WeakUnboundedSender<AcpTurnEvent>> = None;
     let mut lines = StderrLineBuffer::new();
@@ -288,7 +293,10 @@ async fn run_stderr_task(
                         lines.finish_eof(&observer);
                         return Ok(());
                     }
-                    n => lines.push_bytes(&buf[..n], &observer),
+                    n => {
+                        StartupStderr::push(&startup, &buf[..n]);
+                        lines.push_bytes(&buf[..n], &observer);
+                    }
                 }
             }
         }
@@ -304,6 +312,7 @@ pub struct StdioAcpEndpoint {
     stdout: Lines<BufReader<ChildStdout>>,
     stderr_control: mpsc::UnboundedSender<StderrCommand>,
     stderr_task: JoinHandle<std::io::Result<()>>,
+    startup: Option<StartupStderr>,
     session_id: String,
     next_id: i64,
     pending_prompt: Option<i64>,
@@ -468,12 +477,15 @@ impl StdioAcpEndpoint {
         let quirks = AdapterQuirkHandler::new(config);
         let mut spec = quirks.command(&lease)?;
         spec.env_remove.extend_from_slice(&registry.env_remove);
-        let mut child = ManagedChild::spawn(spec)?;
+        let name = command_name(std::path::Path::new(&spec.program));
+        let mut child =
+            ManagedChild::spawn(spec).map_err(|e| AcpError::Startup(format!("{name}: {e}")))?;
+        let (startup, tail) = StartupStderr::new(name);
         let stdin = child.take_stdin().expect("piped stdin");
         let stdout = BufReader::new(child.take_stdout().expect("piped stdout")).lines();
         let stderr = child.take_stderr().expect("piped stderr");
         let (stderr_control, stderr_commands) = mpsc::unbounded_channel();
-        let stderr_task = tokio::spawn(run_stderr_task(stderr, stderr_commands));
+        let stderr_task = tokio::spawn(run_stderr_task(stderr, stderr_commands, tail));
         let mut endpoint = Self {
             child,
             _lease: lease,
@@ -483,6 +495,7 @@ impl StdioAcpEndpoint {
             stdout,
             stderr_control,
             stderr_task,
+            startup: Some(startup),
             session_id: String::new(),
             next_id: 0,
             pending_prompt: None,
@@ -532,6 +545,7 @@ impl StdioAcpEndpoint {
                 &mut Turn::default(),
             )
             .await?;
+        self.startup = None;
         self.session_id = session["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -559,6 +573,26 @@ impl StdioAcpEndpoint {
     }
 
     async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        turn: &mut Turn,
+    ) -> Result<Value, AcpError> {
+        let result = self.send_request(method, params, turn).await;
+        match (&self.startup, result) {
+            (
+                Some(startup),
+                Err(
+                    error @ (AcpError::Io(_)
+                    | AcpError::Protocol("unexpected ACP EOF")
+                    | AcpError::Json(_)),
+                ),
+            ) => Err(AcpError::Startup(startup.describe(error).await)),
+            (_, result) => result,
+        }
+    }
+
+    async fn send_request(
         &mut self,
         method: &str,
         params: Value,
