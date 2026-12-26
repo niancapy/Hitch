@@ -164,7 +164,7 @@ type ComposerProps = {
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   approvalBar?: ReactNode;
   queueItems?: QueuedMessage[];
-  onEnqueue?: (text: string, frozenConfig: QueuedMessageConfig) => Promise<boolean>;
+  onEnqueue?: (text: string, frozenConfig: QueuedMessageConfig, rawText?: string) => Promise<boolean>;
   onSaveQueueEdit?: (
     queueId: string,
     text: string,
@@ -366,7 +366,7 @@ export function Composer({
           if (isRunning && onEnqueue) {
             setSubmittingQueue(true);
             try {
-              await onEnqueue(trimmed, buildFrozenConfig());
+              await onEnqueue(trimmed, buildFrozenConfig(), text);
             } finally {
               setSubmittingQueue(false);
             }

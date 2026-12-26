@@ -64,7 +64,10 @@ function normalizeQueueItems(items: QueuedMessage[]) {
     .toSorted((a, b) => a.position - b.position || a.created_at_ms - b.created_at_ms);
 }
 
+export type TurnClockSource = "local" | "provisional" | "server";
+
 export type TurnClockEntry = TurnWaitState & {
+  source: TurnClockSource;
   promptToken?: number;
 };
 
@@ -447,28 +450,48 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         );
         updateTurnClock(current => {
           const existing = current[id];
-          if (existing?.pendingLocal) {
-            if (typeof existing.turnSeqWatermark === "number" && event.seq <= existing.turnSeqWatermark) {
-              return current;
+          if (existing?.source === "local") {
+            if (existing.pendingLocal) {
+              if (typeof existing.turnSeqWatermark === "number" && event.seq <= existing.turnSeqWatermark) {
+                return current;
+              }
+              return {
+                ...current,
+                [id]: {
+                  startedAtMs: existing.startedAtMs,
+                  source: "local",
+                  provisional: false,
+                  pendingLocal: false,
+                  turnSeqWatermark: existing.turnSeqWatermark,
+                  activeTurnId: event.turn_id,
+                  activeTurnStartSeq: event.seq,
+                  promptToken: existing.promptToken,
+                },
+              };
             }
-            return {
-              ...current,
-              [id]: {
-                startedAtMs: existing.startedAtMs,
-                provisional: false,
-                pendingLocal: false,
-                turnSeqWatermark: existing.turnSeqWatermark,
-                activeTurnId: event.turn_id,
-                activeTurnStartSeq: event.seq,
-                promptToken: existing.promptToken,
-              },
-            };
+            if (existing.activeTurnId === event.turn_id) {
+              const startSeq =
+                existing.activeTurnStartSeq !== undefined
+                  ? Math.min(existing.activeTurnStartSeq, event.seq)
+                  : event.seq;
+              if (startSeq === existing.activeTurnStartSeq) {
+                return current;
+              }
+              return {
+                ...current,
+                [id]: {
+                  ...existing,
+                  activeTurnStartSeq: startSeq,
+                },
+              };
+            }
           }
-          if (existing?.provisional) {
+          if (existing?.source === "provisional" || existing?.provisional) {
             return {
               ...current,
               [id]: {
                 startedAtMs: fallbackStart,
+                source: "server",
                 provisional: false,
                 pendingLocal: false,
                 activeTurnId: event.turn_id,
@@ -498,6 +521,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
             ...current,
             [id]: {
               startedAtMs: fallbackStart,
+              source: "server",
               provisional: false,
               pendingLocal: false,
               activeTurnId: event.turn_id,
@@ -911,6 +935,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       ...current,
       [params.thread_id]: {
         startedAtMs: startedAt,
+        source: "local",
         provisional: false,
         pendingLocal: true,
         turnSeqWatermark: watermark,
@@ -1196,6 +1221,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
                   if (inspected.kind === "live_waiting") {
                     next[row.thread_id] = {
                       startedAtMs: inspected.startedAtMs,
+                      source: "server",
                       provisional: false,
                       pendingLocal: false,
                       activeTurnId: inspected.turnId,
@@ -1204,11 +1230,12 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
                   } else {
                     next[row.thread_id] = {
                       startedAtMs: resolveFallbackTurnStartMs(row.updated_at_ms),
+                      source: "provisional",
                       provisional: true,
                     };
                   }
                   changed = true;
-                } else if (next[row.thread_id]?.provisional) {
+                } else if (next[row.thread_id]?.source === "provisional" || next[row.thread_id]?.provisional) {
                   delete next[row.thread_id];
                   changed = true;
                 }

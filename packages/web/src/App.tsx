@@ -4,7 +4,7 @@ import type {
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
-  adapterKey, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
+  adapterKey, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
   Composer, eventText, HitchLogo, IconArena, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
   IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconSun, IconTerminal, Inbox, type Message, type ReviewDraft,
@@ -105,6 +105,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
     nodes, online, local, hosts, prefs, terminals, setError } = gateway;
   const { dark, toggleTheme } = useTheme();
   const [page, setPage] = useState("studio");
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const chatNavEpochRef = useRef(0);
+  function bumpChatNavEpoch() {
+    chatNavEpochRef.current += 1;
+  }
+  function navigatePage(nextPage: string) {
+    bumpChatNavEpoch();
+    pageRef.current = nextPage;
+    setPage(nextPage);
+  }
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("all");
   const [obsTab, setObsTab] = useState<"dashboard" | "trace">("dashboard");
   const [traceSeed, setTraceSeed] = useState<{ trace_id?: string; issue_id?: string }>({});
@@ -113,11 +124,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [inspector, setInspector] = useState(() => !window.matchMedia("(max-width: 1000px)").matches);
   const [tab, setTab] = useState("thread");
   const [id, setId] = useState("");
-  const nextNewDraftSeqRef = useRef(1);
-  const [newDraftId, setNewDraftId] = useState("new-draft:1");
-  const draftKey = id || newDraftId;
-  const activeViewRef = useRef({ id: "", newDraftId: "new-draft:1" });
-  activeViewRef.current = { id, newDraftId };
+  const draftKey = id;
   const [openIds, setOpenIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<Layout>("single");
   const [launcher, setLauncher] = useState<NodeSettingsSnapshot>();
@@ -134,28 +141,68 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [file, setFile] = useState<{ path: string; request: number }>();
   const unsubscribe = useRef<() => Promise<void>>(undefined);
-  const [messages, setMessages] = useState<Record<string, string>>({});
-  const draftVersionsRef = useRef<Map<string, number>>(new Map());
+  type ReturnedDraftChunk = { seq: number; text: string };
+  type DraftStore = {
+    messages: Record<string, string>;
+    returned: Record<string, ReturnedDraftChunk[]>;
+  };
+  const [draftStore, setDraftStore] = useState<DraftStore>({ messages: {}, returned: {} });
+  const messages = draftStore.messages;
+  const nextSubmitSeqRef = useRef(0);
   const inFlightPromptsRef = useRef<Set<string>>(new Set());
   const [inFlightPrompts, setInFlightPrompts] = useState<ReadonlySet<string>>(() => new Set());
-  function getDraftVersion(key: string) { return draftVersionsRef.current.get(key) ?? 0; }
-  function bumpDraftVersion(key: string) {
-    const next = (draftVersionsRef.current.get(key) ?? 0) + 1;
-    draftVersionsRef.current.set(key, next);
-    return next;
-  }
+  type ThreadApprovalGuardEntry = {
+    activeIds: Set<string>;
+    lastRequestId: string;
+    guardUntilMs: number;
+    guardedRequestId: string | null;
+  };
+  const approvalGuardByThreadRef = useRef<Map<string, ThreadApprovalGuardEntry>>(new Map());
   function setDraftForKey(key: string, text: string) {
-    bumpDraftVersion(key);
-    setMessages(current => ({ ...current, [key]: text }));
+    setDraftStore(current => ({
+      ...current,
+      messages: { ...current.messages, [key]: text },
+    }));
   }
-  function clearDraftIfVersion(key: string, expectedVersion: number) {
-    if (getDraftVersion(key) !== expectedVersion) return;
-    bumpDraftVersion(key);
-    setMessages(current => (current[key] ? { ...current, [key]: "" } : current));
+  function clearDraftNow(key: string) {
+    setDraftStore(current => {
+      if (!current.messages[key] && !(key in current.returned)) return current;
+      const nextReturned = { ...current.returned };
+      delete nextReturned[key];
+      return {
+        messages: current.messages[key] ? { ...current.messages, [key]: "" } : current.messages,
+        returned: nextReturned,
+      };
+    });
   }
-  function restoreFailedDraft(key: string, rawText: string) {
-    bumpDraftVersion(key);
-    setMessages(prev => giveBackUnsentDraft(prev, key, rawText));
+  function restoreFailedDraft(key: string, rawText: string, submitSeq: number) {
+    if (!rawText.trim()) return;
+    setDraftStore(current => {
+      const existing = current.messages[key] ?? "";
+      const tracked = current.returned[key] ?? [];
+      if (tracked.length > 0) {
+        const currentPrefix = tracked.map(item => item.text).join("\n\n");
+        let tail: string | null = null;
+        if (existing === currentPrefix) {
+          tail = "";
+        } else if (existing.startsWith(currentPrefix + "\n\n")) {
+          tail = existing.slice(currentPrefix.length + 2);
+        }
+        if (tail !== null) {
+          const nextTracked = [...tracked, { seq: submitSeq, text: rawText }].sort((a, b) => a.seq - b.seq);
+          const mergedPrefix = nextTracked.map(item => item.text).join("\n\n");
+          const merged = tail.length > 0 ? `${mergedPrefix}\n\n${tail}` : mergedPrefix;
+          return {
+            messages: current.messages[key] === merged ? current.messages : { ...current.messages, [key]: merged },
+            returned: { ...current.returned, [key]: nextTracked },
+          };
+        }
+      }
+      return {
+        messages: giveBackUnsentDraft(current.messages, key, rawText),
+        returned: { ...current.returned, [key]: [{ seq: submitSeq, text: rawText }] },
+      };
+    });
   }
   function markPromptInFlight(key: string) {
     inFlightPromptsRef.current.add(key);
@@ -164,6 +211,32 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function clearPromptInFlight(key: string) {
     inFlightPromptsRef.current.delete(key);
     setInFlightPrompts(new Set(inFlightPromptsRef.current));
+  }
+  function recordThreadApprovalHandled(threadId: string, requestId: string) {
+    const now = Date.now();
+    let entry = approvalGuardByThreadRef.current.get(threadId);
+    if (!entry) {
+      entry = { activeIds: new Set(), lastRequestId: requestId, guardUntilMs: 0, guardedRequestId: null };
+      approvalGuardByThreadRef.current.set(threadId, entry);
+    }
+    entry.lastRequestId = requestId;
+    entry.guardUntilMs = Math.max(entry.guardUntilMs, now + APPROVAL_AUTO_SWITCH_GUARD_MS);
+    if (entry.guardedRequestId === requestId) {
+      entry.guardedRequestId = null;
+    }
+  }
+  function clearThreadApprovalGuard(threadId: string, requestId: string) {
+    const entry = approvalGuardByThreadRef.current.get(threadId);
+    if (!entry) return;
+    if (entry.guardedRequestId === requestId) {
+      entry.guardedRequestId = null;
+      entry.guardUntilMs = 0;
+    }
+  }
+  function updateThreadApprovalActiveRequest(threadId: string, requestId: string) {
+    const entry = approvalGuardByThreadRef.current.get(threadId);
+    if (!entry) return;
+    entry.lastRequestId = requestId;
   }
   const message = messages[draftKey] ?? "";
   function setMessage(text: string) { setDraftForKey(draftKey, text); }
@@ -239,6 +312,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (key) setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
     if (drawer === key) setDrawer("");
     setFile(undefined);
+    pageRef.current = "studio";
     setPage("studio");
     setId(key);
     if (key.startsWith("pty/")) setTab("diff");
@@ -265,9 +339,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }, [id, terminal, terminals, local, remoteId]);
 
   function startNewDraft() {
-    const nextDraft = `new-draft:${++nextNewDraftSeqRef.current}`;
-    activeViewRef.current = { id: "", newDraftId: nextDraft };
-    setNewDraftId(nextDraft);
+    bumpChatNavEpoch();
     activate("");
   }
 
@@ -290,6 +362,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   async function openHandoff(result: ThreadHandoffResult) {
+    bumpChatNavEpoch();
     const rows = await client.threadList();
     const next = rows.find(t => t.thread_id === result.to_thread_id);
     if (!next) throw new Error("接力会话已创建，正在等待目标线程可用");
@@ -300,13 +373,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function select(key: string) {
-    if (id === key) { setPage("studio"); return; }
+    bumpChatNavEpoch();
+    if (id === key) { pageRef.current = "studio"; setPage("studio"); return; }
     const chat = threads.find(t => t.thread_id === key);
     if (chat) void run(() => selectThread(chat));
     else activate(key);
   }
 
   function close(key: string) {
+    bumpChatNavEpoch();
     const remaining = openIds.filter(other => other !== key);
     setOpenIds(remaining);
     if (key === drawer) setDrawer("");
@@ -332,6 +407,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
     setDrawer(key);
     setCollapsed(false);
+    pageRef.current = "studio";
     setPage("studio");
   }
 
@@ -381,14 +457,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (mod && !e.altKey && e.key === ",") {
         e.preventDefault();
         e.stopPropagation();
-        setPage("settings");
+        navigatePage("settings");
         setTab("thread");
         return;
       }
       if (e.ctrlKey && (e.code === "Backquote" || e.key === "`")) {
         e.preventDefault();
         e.stopPropagation();
-        if (drawer) { setPage("studio"); setCollapsed(!collapsed); }
+        if (drawer) { navigatePage("studio"); setCollapsed(!collapsed); }
         else openShell();
       }
     }
@@ -413,6 +489,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }, [busy, page, prefs?.auto_open_project_shell, workspace, nodeId]);
 
   function launch({ slot, mode, create_new_worktree, ...directory }: WorkerLaunch) {
+    bumpChatNavEpoch();
     return run(async () => {
       const target_node_id = launcher!.node_id;
       if (mode === "chat") {
@@ -435,16 +512,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
     threadId: string,
     queuedText: string,
     frozen_config: QueuedMessageConfig,
+    rawText?: string,
   ): Promise<boolean> {
-    const submittedVersion = getDraftVersion(threadId);
+    const submitSeq = ++nextSubmitSeqRef.current;
+    const rollbackText = rawText ?? queuedText;
+    clearDraftNow(threadId);
     const ok = await gateway.enqueueThreadMessage({
       thread_id: threadId,
       text: queuedText,
       frozen_config,
       attachments: [],
     });
-    if (ok) {
-      clearDraftIfVersion(threadId, submittedVersion);
+    if (!ok) {
+      restoreFailedDraft(threadId, rollbackText, submitSeq);
     }
     return ok;
   }
@@ -455,28 +535,31 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (!rpcText) return false;
 
     const sourceThreadId = id;
-    const sourceDraftKey = sourceThreadId || newDraftId;
-    const sourceNewDraftId = sourceThreadId ? null : newDraftId;
+    const sourceDraftKey = sourceThreadId;
+    const targetClock = sourceThreadId ? gateway.getTurnClockSnapshot(sourceThreadId) : undefined;
 
-    if (inFlightPromptsRef.current.has(sourceDraftKey)) {
+    if (inFlightPromptsRef.current.has(sourceDraftKey) || targetClock?.pendingLocal) {
       if (thread && sourceThreadId && adapterKey(thread.adapter) === adapterKey(adapter)) {
         return enqueueFromDraft(sourceThreadId, rpcText, {
           agent_slot: adapterKey(adapter),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
           permission_mode: permission_mode ?? "ask",
-        });
+        }, rollbackText);
       }
       setError("当前对话正在发送中，请等待创建完成后再试，或新建对话。");
       return false;
     }
 
+    const submitSeq = ++nextSubmitSeqRef.current;
+    const capturedNavEpoch = chatNavEpochRef.current;
+    const lockedKeys = new Set<string>();
     let targetDraftKey = sourceDraftKey;
     markPromptInFlight(sourceDraftKey);
+    lockedKeys.add(sourceDraftKey);
     pinned.current = true;
     setError("");
-    bumpDraftVersion(sourceDraftKey);
-    setMessages(prev => (prev[sourceDraftKey] ? { ...prev, [sourceDraftKey]: "" } : prev));
+    clearDraftNow(sourceDraftKey);
     try {
       if (active && sourceThreadId) {
         await client.threadSteer({ thread_id: sourceThreadId, text: rpcText });
@@ -491,26 +574,33 @@ export function App({ socketFactory, onBackgroundPermission }: {
         });
         const created = current;
         targetDraftKey = created.thread_id;
+        markPromptInFlight(created.thread_id);
+        lockedKeys.add(created.thread_id);
+        if (sourceDraftKey !== created.thread_id) {
+          clearPromptInFlight(sourceDraftKey);
+          lockedKeys.delete(sourceDraftKey);
+        }
         gateway.setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
 
-        const isStillOnSource = () =>
-          sourceNewDraftId !== null
-            ? activeViewRef.current.id === "" && activeViewRef.current.newDraftId === sourceNewDraftId
-            : activeViewRef.current.id === sourceThreadId;
+        const canActivateCreated = () =>
+          chatNavEpochRef.current === capturedNavEpoch && pageRef.current === "studio";
 
-        if (isStillOnSource()) {
-          const activated = await selectThread(created, true, isStillOnSource);
+        if (canActivateCreated()) {
+          const activated = await selectThread(created, true, canActivateCreated);
           if (activated && sourceDraftKey !== targetDraftKey) {
-            bumpDraftVersion(sourceDraftKey);
-            bumpDraftVersion(targetDraftKey);
-            setMessages(prev => {
-              const typedDuringCreate = prev[sourceDraftKey] ?? "";
-              if (typedDuringCreate.length === 0) return prev;
-              const nextExisting = prev[targetDraftKey] ?? "";
+            setDraftStore(current => {
+              const typedDuringCreate = current.messages[sourceDraftKey] ?? "";
+              if (typedDuringCreate.length === 0) return current;
+              const nextExisting = current.messages[targetDraftKey] ?? "";
+              const nextReturned = { ...current.returned };
+              delete nextReturned[sourceDraftKey];
               return {
-                ...prev,
-                [sourceDraftKey]: "",
-                [targetDraftKey]: nextExisting.length > 0 ? `${typedDuringCreate}\n\n${nextExisting}` : typedDuringCreate,
+                messages: {
+                  ...current.messages,
+                  [sourceDraftKey]: "",
+                  [targetDraftKey]: nextExisting.length > 0 ? `${typedDuringCreate}\n\n${nextExisting}` : typedDuringCreate,
+                },
+                returned: nextReturned,
               };
             });
           }
@@ -523,17 +613,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return true;
     } catch (err) {
       const reason = (err as Error)?.message || String(err);
-      restoreFailedDraft(targetDraftKey, rollbackText);
+      restoreFailedDraft(targetDraftKey, rollbackText, submitSeq);
       setError("消息发送失败，已退回草稿 · " + reason);
       return false;
     } finally {
-      clearPromptInFlight(sourceDraftKey);
+      for (const lockedKey of lockedKeys) {
+        clearPromptInFlight(lockedKey);
+      }
     }
   }
 
   async function resolvePermission(params: InboxResolvePermissionParams) {
+    const matched = requests.find(r => r.request_id === params.request_id);
+    if (matched) {
+      recordThreadApprovalHandled(matched.thread_id, params.request_id);
+    }
     const ok = await gateway.resolvePermission(params);
     if (ok) {
+      if (matched) {
+        recordThreadApprovalHandled(matched.thread_id, params.request_id);
+      }
       setDrafts(previous => {
         if (!(params.request_id in previous)) return previous;
         const next = { ...previous };
@@ -571,7 +670,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function showDiff() {
-    setPage("diff");
+    navigatePage("diff");
     setInspector(false);
     setTab("thread");
   }
@@ -638,7 +737,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     <Button onClick={() => {
       pinned.current = true;
       setSent("");
-      setPage("studio");
+      navigatePage("studio");
       setInspector(false);
       setTab("thread");
     }}>{terminal ? "查看终端" : "查看对话"}</Button>
@@ -651,7 +750,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const reviewingInInspector = inspector && tab === "diff" && page === "studio";
 
   function manage(id: string) {
-    setPage("settings");
+    navigatePage("settings");
     setTab("thread");
     setSavedProvider("");
     void gateway.selectSettings(id);
@@ -662,14 +761,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function jumpToIssue(projectId: string, issueId: string) {
     setBoardProjectId(projectId);
     setBoardIssueId(issueId);
-    setPage("board");
+    navigatePage("board");
     setTab("thread");
   }
 
   function inspectIssueTrace(issueId: string) {
     setTraceSeed({ issue_id: issueId });
     setObsTab("trace");
-    setPage("observability");
+    navigatePage("observability");
     setTab("thread");
     void gateway.loadTraceWaterfall({ issue_id: issueId, include_remote_nodes: true });
   }
@@ -693,7 +792,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           setInspector(true);
           setTab("diff");
         } else {
-          setPage(key);
+          navigatePage(key);
           setTab("thread");
         }
       }}>
@@ -710,6 +809,53 @@ export function App({ socketFactory, onBackgroundPermission }: {
     () => (thread ? requests.filter(r => r.thread_id === thread.thread_id) : []),
     [requests, thread],
   );
+
+  const activeThreadApprovalGuard: ApprovalSwitchGuard | null = (() => {
+    if (!thread) return null;
+    const threadId = thread.thread_id;
+    const now = Date.now();
+    let entry = approvalGuardByThreadRef.current.get(threadId);
+    if (!entry) {
+      entry = { activeIds: new Set(), lastRequestId: "", guardUntilMs: 0, guardedRequestId: null };
+      approvalGuardByThreadRef.current.set(threadId, entry);
+    }
+    const nextIds = new Set(activeThreadRequests.map(r => r.request_id));
+    if (activeThreadRequests.length === 0) {
+      if (entry.activeIds.size > 0 && entry.lastRequestId) {
+        entry.guardUntilMs = Math.max(entry.guardUntilMs, now + APPROVAL_AUTO_SWITCH_GUARD_MS);
+      }
+      entry.activeIds = nextIds;
+      entry.guardedRequestId = null;
+      return null;
+    }
+    const primaryId =
+      entry.lastRequestId && nextIds.has(entry.lastRequestId)
+        ? entry.lastRequestId
+        : activeThreadRequests[0]!.request_id;
+    if (entry.lastRequestId && !nextIds.has(entry.lastRequestId) && primaryId !== entry.lastRequestId) {
+      if (entry.activeIds.size > 0) {
+        entry.guardUntilMs = Math.max(entry.guardUntilMs, now + APPROVAL_AUTO_SWITCH_GUARD_MS);
+      }
+      if (now < entry.guardUntilMs) {
+        entry.guardedRequestId = primaryId;
+      } else {
+        entry.guardedRequestId = null;
+        entry.guardUntilMs = 0;
+      }
+    } else if (entry.guardedRequestId && now >= entry.guardUntilMs) {
+      entry.guardedRequestId = null;
+      entry.guardUntilMs = 0;
+    }
+    entry.lastRequestId = primaryId;
+    entry.activeIds = nextIds;
+    if (entry.guardedRequestId && nextIds.has(entry.guardedRequestId) && now < entry.guardUntilMs) {
+      return { requestId: entry.guardedRequestId, untilMs: entry.guardUntilMs };
+    }
+    return null;
+  })();
+
+  const hasPendingLocalTurn = Boolean(thread && gateway.turnClockByThread[thread.thread_id]?.pendingLocal);
+  const composerThreadRunning = Boolean(active) || (Boolean(thread) && (promptInFlight || hasPendingLocalTurn));
 
   const sidebarThreadItems: SidebarThreadItem[] = threads.map(t => {
     const lastEvent = gateway.events[t.thread_id]?.at(-1);
@@ -734,7 +880,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onSelect: () => {
         if (key === "diff" && (thread || terminal)) showDiff();
         else if (key === "diff") { setInspector(true); setTab("diff"); }
-        else { setPage(key); setTab("thread"); }
+        else { navigatePage(key); setTab("thread"); }
       },
     })),
     {
@@ -790,7 +936,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       description: adapterKey(t.adapter),
       keywords: [t.thread_id, t.workspace_path ?? "", adapterKey(t.adapter)],
       icon: <IconChat size={15} />,
-      onSelect: () => { void run(() => selectThread(t)); },
+      onSelect: () => { bumpChatNavEpoch(); void run(() => selectThread(t)); },
     })),
     ...terminals.map(t => ({
       id: "terminal:" + t.pty_id,
@@ -818,8 +964,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       items={sidebarThreadItems}
       selectedId={id}
       busy={busy}
-      onSelect={t => { void run(() => selectThread(t)); }}
+      onSelect={t => { bumpChatNavEpoch(); void run(() => selectThread(t)); }}
       onInspectDiff={t => {
+        bumpChatNavEpoch();
         void run(async () => {
           if (t.thread_id !== id) await selectThread(t);
           showDiff();
@@ -924,7 +1071,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             onInspectTrace={thread.trace_id ? () => {
               setTraceSeed({ trace_id: thread.trace_id });
               setObsTab("trace");
-              setPage("observability");
+              navigatePage("observability");
               setTab("thread");
               void gateway.loadTraceWaterfall({ trace_id: thread.trace_id, include_remote_nodes: true });
             } : undefined}
@@ -959,14 +1106,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
             title: "发起多引擎 Arena",
             description: "并行运行多个模型方案并排 Diff 比选采纳",
             icon: "arena",
-            onClick: () => { setPage("arena"); setTab("thread"); },
+            onClick: () => { navigatePage("arena"); setTab("thread"); },
           },
           {
             id: "open-board",
             title: "打开项目看板",
             description: "管理多节点挂载工程、卡片流转与验证门禁",
             icon: "board",
-            onClick: () => { setPage("board"); setTab("thread"); },
+            onClick: () => { navigatePage("board"); setTab("thread"); },
           },
         ]}
       />}
@@ -976,9 +1123,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
         adapter={thread?.adapter} text={message} onTextChange={setMessage}
         busy={busy}
-        threadRunning={Boolean(active) || (Boolean(thread) && promptInFlight)}
+        threadRunning={composerThreadRunning}
         disabled={busy}
-        approvalBar={activeThreadRequests.length > 0 ? (
+        approvalBar={thread && activeThreadRequests.length > 0 ? (
           <ThreadApprovalBar
             requests={activeThreadRequests}
             drafts={drafts}
@@ -986,11 +1133,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
             onResolve={resolvePermission}
             busy={busy}
             pendingRequestIds={gateway.pendingApprovalIds}
+            switchGuard={activeThreadApprovalGuard}
+            onClearSwitchGuard={requestId => clearThreadApprovalGuard(thread.thread_id, requestId)}
+            onActiveRequestChange={requestId => updateThreadApprovalActiveRequest(thread.thread_id, requestId)}
           />
         ) : undefined}
         queueItems={thread ? (gateway.queueByThread[thread.thread_id] ?? []) : undefined}
-        onEnqueue={thread ? (queuedText, frozen_config) =>
-          enqueueFromDraft(thread.thread_id, queuedText, frozen_config) : undefined}
+        onEnqueue={thread ? (queuedText, frozen_config, rawText) =>
+          enqueueFromDraft(thread.thread_id, queuedText, frozen_config, rawText) : undefined}
         onSaveQueueEdit={thread ? (queue_id, editedText, frozen_config, attachments) =>
           gateway.editThreadQueueItem({
             thread_id: thread.thread_id,
@@ -1005,11 +1155,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         onNodeChange={node => run(async () => {
           const carriedText = message;
           await gateway.loadNode(node);
-          const nextDraft = `new-draft:${++nextNewDraftSeqRef.current}`;
-          activeViewRef.current = { id: "", newDraftId: nextDraft };
-          setNewDraftId(nextDraft);
+          bumpChatNavEpoch();
           activate("");
-          setDraftForKey(nextDraft, carriedText);
+          setDraftForKey("", carriedText);
         })} onSend={send} onCancel={active && last ? () => cancel({ thread_id: id, turn_id: last.turn_id }) : undefined} />}
   </>;
 

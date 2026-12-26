@@ -286,6 +286,7 @@ export function extractLatestTokenCount(
 
 export type TurnWaitState = {
   startedAtMs: number;
+  source?: "local" | "provisional" | "server";
   provisional?: boolean;
   pendingLocal?: boolean;
   turnSeqWatermark?: number;

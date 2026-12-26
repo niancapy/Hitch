@@ -10,7 +10,12 @@ import {
 } from "../icons";
 import { Button, Input } from "../primitives";
 
-export const APPROVAL_AUTO_SWITCH_GUARD_MS = 350;
+export const APPROVAL_AUTO_SWITCH_GUARD_MS = 400;
+
+export type ApprovalSwitchGuard = {
+  requestId: string;
+  untilMs: number;
+};
 
 export type ThreadApprovalBarProps = {
   requests: PermissionRequest[];
@@ -19,6 +24,9 @@ export type ThreadApprovalBarProps = {
   onResolve: (params: InboxResolvePermissionParams) => void | Promise<unknown>;
   busy?: boolean;
   pendingRequestIds?: ReadonlySet<string>;
+  switchGuard?: ApprovalSwitchGuard | null;
+  onClearSwitchGuard?: (requestId: string) => void;
+  onActiveRequestChange?: (requestId: string) => void;
 };
 
 function resolveRejectDecision(options: readonly PermissionDecision[]): PermissionDecision | null {
@@ -34,6 +42,9 @@ export function ThreadApprovalBar({
   onResolve,
   busy = false,
   pendingRequestIds,
+  switchGuard,
+  onClearSwitchGuard,
+  onActiveRequestChange,
 }: ThreadApprovalBarProps) {
   const [selectedId, setSelectedId] = useState<string>(() => requests[0]?.request_id ?? "");
   const [switchGuardedId, setSwitchGuardedId] = useState<string | null>(null);
@@ -41,6 +52,7 @@ export function ThreadApprovalBar({
   const activeIdRef = useRef<string>(requests[0]?.request_id ?? "");
   const pointerDownRequestIdRef = useRef<string | null>(null);
   const switchGuardUntilRef = useRef<{ requestId: string; until: number } | null>(null);
+  const clearedExternalGuardKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!requests.length) {
@@ -80,7 +92,28 @@ export function ThreadApprovalBar({
     }
     prevActiveIdRef.current = currentRequestId;
     activeIdRef.current = currentRequestId;
+    if (switchGuard && switchGuard.requestId === currentRequestId && switchGuard.untilMs > Date.now()) {
+      const externalKey = `${switchGuard.requestId}@${switchGuard.untilMs}`;
+      if (clearedExternalGuardKeyRef.current !== externalKey) {
+        const existingUntil =
+          switchGuardUntilRef.current?.requestId === currentRequestId
+            ? switchGuardUntilRef.current.until
+            : 0;
+        if (switchGuard.untilMs > existingUntil) {
+          switchGuardUntilRef.current = {
+            requestId: currentRequestId,
+            until: switchGuard.untilMs,
+          };
+        }
+      }
+    }
   }
+
+  useEffect(() => {
+    if (currentRequestId) {
+      onActiveRequestChange?.(currentRequestId);
+    }
+  }, [currentRequestId, onActiveRequestChange]);
 
   useEffect(() => {
     if (!currentRequestId) {
@@ -109,7 +142,7 @@ export function ThreadApprovalBar({
       setSwitchGuardedId(prev => (prev === currentRequestId ? null : prev));
     }, remaining);
     return () => window.clearTimeout(timer);
-  }, [currentRequestId]);
+  }, [currentRequestId, switchGuard?.requestId, switchGuard?.untilMs]);
 
   if (!current) return null;
 
@@ -130,6 +163,10 @@ export function ThreadApprovalBar({
   const actionDisabled = isResolving || isSwitchGuarded;
 
   function clearSwitchGuardFor(targetId: string) {
+    if (switchGuard?.requestId === targetId) {
+      clearedExternalGuardKeyRef.current = `${switchGuard.requestId}@${switchGuard.untilMs}`;
+      onClearSwitchGuard?.(targetId);
+    }
     if (switchGuardUntilRef.current?.requestId === targetId) {
       switchGuardUntilRef.current = null;
     }

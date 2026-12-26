@@ -318,6 +318,74 @@ it("P0-1: ThreadApprovalBar unmounts previous button DOM on card switch and bloc
   });
 });
 
+it("R2-P0-1 (unit): ThreadApprovalBar honors external switchGuard across unmount/remount gap and unlocks after window or reason input", () => {
+  vi.useFakeTimers();
+  const t0 = 1_700_000_550_000;
+  vi.setSystemTime(t0);
+  const onResolve = vi.fn();
+  const onClearSwitchGuard = vi.fn();
+  const r2 = makePermission({
+    request_id: "r2",
+    tool_name: "bash.exec",
+    summary: "rm -rf /dangerous",
+    options: ["allow_once", "reject_once"],
+  });
+
+  // Fresh mount with external switchGuard (simulating r1 -> [] unmount -> 50ms -> r2 remount)
+  const { unmount } = render(
+    <ThreadApprovalBar
+      requests={[r2]}
+      drafts={{}}
+      onDraft={vi.fn()}
+      onResolve={onResolve}
+      busy={false}
+      switchGuard={{ requestId: "r2", untilMs: t0 + 350 }}
+      onClearSwitchGuard={onClearSwitchGuard}
+    />,
+  );
+
+  const region = screen.getByRole("region", { name: "当前会话待审批" });
+  const r2AllowBtn = within(region).getByRole("button", { name: "允许一次" }) as HTMLButtonElement;
+  expect(r2AllowBtn.disabled).toBe(true);
+  fireEvent.pointerDown(r2AllowBtn);
+  fireEvent.click(r2AllowBtn);
+  expect(onResolve).not.toHaveBeenCalled();
+
+  // After remaining 350ms passes, button unlocks and deliberate click resolves r2
+  act(() => {
+    vi.advanceTimersByTime(360);
+  });
+  expect(r2AllowBtn.disabled).toBe(false);
+  fireEvent.pointerDown(r2AllowBtn);
+  fireEvent.click(r2AllowBtn);
+  expect(onResolve).toHaveBeenCalledTimes(1);
+  expect(onResolve).toHaveBeenCalledWith({
+    target_node_id: "local",
+    request_id: "r2",
+    decision: "allow_once",
+  });
+
+  // Typing a rejection reason deliberately clears external guard immediately
+  unmount();
+  const onResolve2 = vi.fn();
+  render(
+    <ThreadApprovalBar
+      requests={[r2]}
+      drafts={{}}
+      onDraft={vi.fn()}
+      onResolve={onResolve2}
+      busy={false}
+      switchGuard={{ requestId: "r2", untilMs: Date.now() + 350 }}
+      onClearSwitchGuard={onClearSwitchGuard}
+    />,
+  );
+  const region2 = screen.getByRole("region", { name: "当前会话待审批" });
+  fireEvent.change(within(region2).getByLabelText("审批拒绝理由 r2"), { target: { value: "Not safe" } });
+  expect(onClearSwitchGuard).toHaveBeenCalledWith("r2");
+  fireEvent.click(within(region2).getByRole("button", { name: "拒绝" }));
+  expect(onResolve2).toHaveBeenCalledTimes(1);
+});
+
 it("P1-8: Timeline ignores stderr-only diagnostic tool_result and keeps silent stopwatch running until meaningful output", () => {
   vi.useFakeTimers();
   const t0 = 1_700_000_600_000;
