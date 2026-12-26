@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
-import { isRollback, projectVisibleEvents, type Device, type InboxAlertItem, type SshBootstrapByTarget } from "@hitch/ui-core";
+import {
+  isMeaningfulTurnOutputEvent,
+  isRollback,
+  isTerminalTurnEvent,
+  projectVisibleEvents,
+  type Device,
+  type InboxAlertItem,
+  type SshBootstrapByTarget,
+  type TurnWaitState,
+} from "@hitch/ui-core";
 import {
   HitchRpcClient, type BuiltinPiProvidersSnapshot, type HostsListResult, type ClientOptions, type ConnectionState,
-  type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
+  type InboxResolvePermissionParams, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ArenaSession, type ArenaAdoptResult, type ArenaDiscardResult, type ArenaCreateParams, type ArenaAdoptParams,
   type ProjectSummary, type ProjectMount, type BoardIssue, type BoardComment, type RunArtifact,
@@ -55,6 +64,68 @@ function normalizeQueueItems(items: QueuedMessage[]) {
     .toSorted((a, b) => a.position - b.position || a.created_at_ms - b.created_at_ms);
 }
 
+export type TurnClockSource = "local" | "provisional" | "server";
+
+export type TurnClockEntry = TurnWaitState & {
+  source: TurnClockSource;
+  promptToken?: number;
+};
+
+function extractPayloadStartedAtMs(payload: ThreadEvent["payload"]): number | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const candidate = payload.started_at_ms;
+  return typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0 ? candidate : null;
+}
+
+function resolveFallbackTurnStartMs(candidateMs?: number | null, explicitStartedAtMs?: number | null): number {
+  const now = Date.now();
+  if (typeof explicitStartedAtMs === "number" && Number.isFinite(explicitStartedAtMs) && explicitStartedAtMs > 0) {
+    return Math.min(explicitStartedAtMs, now);
+  }
+  if (typeof candidateMs === "number" && Number.isFinite(candidateMs) && candidateMs > 0) {
+    const age = now - candidateMs;
+    if (age >= -5_000 && age < 86_400_000) {
+      return Math.min(candidateMs, now);
+    }
+  }
+  return now;
+}
+
+function inspectHistoryForRunningThread(
+  history: readonly ThreadEvent[] | undefined,
+):
+  | { kind: "streaming" }
+  | { kind: "live_waiting"; startedAtMs: number; turnId: string; startSeq: number }
+  | { kind: "unknown" } {
+  if (!history || history.length === 0) return { kind: "unknown" };
+  const last = history.at(-1)!;
+  if (isTerminalTurnEvent(last)) {
+    return { kind: "unknown" };
+  }
+  const latestTurnId = last.turn_id;
+  let earliestStartMs: number | null = null;
+  let earliestSeq = last.seq;
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const item = history[i]!;
+    if (item.turn_id !== latestTurnId) break;
+    if (isMeaningfulTurnOutputEvent(item) || isTerminalTurnEvent(item)) {
+      return { kind: "streaming" };
+    }
+    if (item.event_kind === "turn_started" || item.event_kind === "user_message") {
+      const startMs = resolveFallbackTurnStartMs(
+        item.created_at_ms,
+        extractPayloadStartedAtMs(item.payload),
+      );
+      earliestStartMs = earliestStartMs === null ? startMs : Math.min(earliestStartMs, startMs);
+      earliestSeq = Math.min(earliestSeq, item.seq);
+    }
+  }
+  if (earliestStartMs !== null) {
+    return { kind: "live_waiting", startedAtMs: earliestStartMs, turnId: latestTurnId, startSeq: earliestSeq };
+  }
+  return { kind: "unknown" };
+}
+
 type IssueOverlay =
   | { deleted: true }
   | { deleted: false; issue: BoardIssue };
@@ -71,6 +142,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [state, setState] = useState<ConnectionState>("disconnected");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const busyCountRef = useRef(0);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [profiles, setProfiles] = useState<WorkerProfile[]>([]);
   const [quotaByNode, setQuotaByNode] = useState(new Map<string, NodeQuotaSummary>());
@@ -99,6 +171,12 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [prefs, setPrefs] = useState<UiSurfacePreferences>();
   const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
+  const eventsRef = useRef<Record<string, ThreadEvent[]>>({});
+  const [turnClockByThread, setTurnClockByThread] = useState<Record<string, TurnClockEntry>>({});
+  const turnClockRef = useRef<Record<string, TurnClockEntry>>({});
+  const nextPromptTokenRef = useRef(0);
+  const [pendingApprovalIds, setPendingApprovalIds] = useState<ReadonlySet<string>>(() => new Set());
+  const pendingApprovalIdsRef = useRef<Set<string>>(new Set());
   const [queueByThread, setQueueByThread] = useState<Record<string, QueuedMessage[]>>({});
   const queueVersion = useRef(new Map<string, number>());
   const loadedQueueThreads = useRef(new Set<string>());
@@ -134,6 +212,24 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     if (pendingIds.current.has(request.request_id)) return;
     pendingIds.current.add(request.request_id);
     if (document.hidden || !document.hasFocus()) notify.current(request);
+  }
+
+  function updateTurnClock(updater: (current: Record<string, TurnClockEntry>) => Record<string, TurnClockEntry>) {
+    setTurnClockByThread(current => {
+      const next = updater(current);
+      turnClockRef.current = next;
+      return next;
+    });
+  }
+
+  function beginBusy() {
+    busyCountRef.current += 1;
+    setBusy(true);
+  }
+
+  function endBusy() {
+    busyCountRef.current = Math.max(0, busyCountRef.current - 1);
+    if (busyCountRef.current === 0) setBusy(false);
   }
 
   function report(error: Error) {
@@ -324,14 +420,122 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       setEvents(current => {
         const history = [...(current[id] ?? []), event];
         // The client already orders replay and live events by sequence.
-        return { ...current, [id]: isRollback(event) ? projectVisibleEvents(history) : history };
+        const projected = isRollback(event) ? projectVisibleEvents(history) : history;
+        const next = { ...current, [id]: projected };
+        eventsRef.current = next;
+        return next;
       });
+      if (isMeaningfulTurnOutputEvent(event) || isTerminalTurnEvent(event)) {
+        updateTurnClock(current => {
+          const existing = current[id];
+          if (!existing) return current;
+          if (
+            existing.pendingLocal &&
+            typeof existing.turnSeqWatermark === "number" &&
+            event.seq <= existing.turnSeqWatermark
+          ) {
+            return current;
+          }
+          if (existing.activeTurnStartSeq !== undefined && event.seq < existing.activeTurnStartSeq) {
+            return current;
+          }
+          const next = { ...current };
+          delete next[id];
+          return next;
+        });
+      } else if (event.event_kind === "turn_started" || event.event_kind === "user_message") {
+        const fallbackStart = resolveFallbackTurnStartMs(
+          event.created_at_ms,
+          extractPayloadStartedAtMs(event.payload),
+        );
+        updateTurnClock(current => {
+          const existing = current[id];
+          if (existing?.source === "local") {
+            if (existing.pendingLocal) {
+              if (typeof existing.turnSeqWatermark === "number" && event.seq <= existing.turnSeqWatermark) {
+                return current;
+              }
+              return {
+                ...current,
+                [id]: {
+                  startedAtMs: existing.startedAtMs,
+                  source: "local",
+                  provisional: false,
+                  pendingLocal: false,
+                  turnSeqWatermark: existing.turnSeqWatermark,
+                  activeTurnId: event.turn_id,
+                  activeTurnStartSeq: event.seq,
+                  promptToken: existing.promptToken,
+                },
+              };
+            }
+            if (existing.activeTurnId === event.turn_id) {
+              const startSeq =
+                existing.activeTurnStartSeq !== undefined
+                  ? Math.min(existing.activeTurnStartSeq, event.seq)
+                  : event.seq;
+              if (startSeq === existing.activeTurnStartSeq) {
+                return current;
+              }
+              return {
+                ...current,
+                [id]: {
+                  ...existing,
+                  activeTurnStartSeq: startSeq,
+                },
+              };
+            }
+          }
+          if (existing?.source === "provisional" || existing?.provisional) {
+            return {
+              ...current,
+              [id]: {
+                startedAtMs: fallbackStart,
+                source: "server",
+                provisional: false,
+                pendingLocal: false,
+                activeTurnId: event.turn_id,
+                activeTurnStartSeq: event.seq,
+              },
+            };
+          }
+          if (existing && existing.activeTurnId === event.turn_id) {
+            const earliest = Math.min(existing.startedAtMs, fallbackStart);
+            const startSeq =
+              existing.activeTurnStartSeq !== undefined
+                ? Math.min(existing.activeTurnStartSeq, event.seq)
+                : event.seq;
+            if (earliest === existing.startedAtMs && startSeq === existing.activeTurnStartSeq) {
+              return current;
+            }
+            return {
+              ...current,
+              [id]: {
+                ...existing,
+                startedAtMs: earliest,
+                activeTurnStartSeq: startSeq,
+              },
+            };
+          }
+          return {
+            ...current,
+            [id]: {
+              startedAtMs: fallbackStart,
+              source: "server",
+              provisional: false,
+              pendingLocal: false,
+              activeTurnId: event.turn_id,
+              activeTurnStartSeq: event.seq,
+            },
+          };
+        });
+      }
     },
   }));
 
-  async function run(action: () => Promise<void>, revisioned = false) {
+  async function run(action: () => Promise<unknown>, revisioned = false) {
     setError("");
-    setBusy(true);
+    beginBusy();
     try {
       await action();
       return true;
@@ -340,7 +544,29 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       else report(error as Error);
       return false;
     } finally {
-      setBusy(false);
+      endBusy();
+    }
+  }
+
+  async function resolvePermission(params: InboxResolvePermissionParams): Promise<boolean> {
+    const { request_id } = params;
+    if (pendingApprovalIdsRef.current.has(request_id)) return false;
+    pendingApprovalIdsRef.current.add(request_id);
+    setPendingApprovalIds(new Set(pendingApprovalIdsRef.current));
+    setError("");
+    try {
+      await client.inboxResolvePermission(params);
+      inboxVersion.current++;
+      setRequests(rows => rows.filter(r => r.request_id !== request_id));
+      pendingIds.current.delete(request_id);
+      await refreshInbox();
+      return true;
+    } catch (err) {
+      report(err as Error);
+      return false;
+    } finally {
+      pendingApprovalIdsRef.current.delete(request_id);
+      setPendingApprovalIds(new Set(pendingApprovalIdsRef.current));
     }
   }
 
@@ -362,7 +588,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       delete next[nodeKey];
       return next;
     });
-    setBusy(true);
+    beginBusy();
     try {
       const result = await client.nodeSelfUpgrade(params);
       const resultNode = result.node_id || nodeKey;
@@ -382,7 +608,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       return undefined;
     } finally {
       setUpgradingNodeId("");
-      setBusy(false);
+      endBusy();
     }
   }
 
@@ -672,6 +898,63 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     activeQueueThread.current = thread_id;
   }
 
+  function getTurnClockSnapshot(thread_id: string): TurnClockEntry | undefined {
+    return turnClockRef.current[thread_id];
+  }
+
+  function clearTurnStarted(
+    thread_id: string,
+    expected?: { turnId?: string; startedAtMs?: number; promptToken?: number },
+  ) {
+    updateTurnClock(current => {
+      const existing = current[thread_id];
+      if (!existing) return current;
+      if (expected) {
+        if (expected.promptToken !== undefined && existing.promptToken !== expected.promptToken) {
+          return current;
+        }
+        if (expected.turnId && existing.activeTurnId && existing.activeTurnId !== expected.turnId) {
+          return current;
+        }
+        if (expected.startedAtMs !== undefined && existing.startedAtMs !== expected.startedAtMs) {
+          return current;
+        }
+      }
+      const next = { ...current };
+      delete next[thread_id];
+      return next;
+    });
+  }
+
+  async function sendPrompt(params: { thread_id: string; text: string }) {
+    const token = ++nextPromptTokenRef.current;
+    const startedAt = Date.now();
+    const history = eventsRef.current[params.thread_id] ?? [];
+    const watermark = history.reduce((max, ev) => Math.max(max, ev.seq), 0);
+    updateTurnClock(current => ({
+      ...current,
+      [params.thread_id]: {
+        startedAtMs: startedAt,
+        source: "local",
+        provisional: false,
+        pendingLocal: true,
+        turnSeqWatermark: watermark,
+        promptToken: token,
+      },
+    }));
+    try {
+      return await client.threadPrompt(params);
+    } catch (err) {
+      updateTurnClock(current => {
+        if (current[params.thread_id]?.promptToken !== token) return current;
+        const next = { ...current };
+        delete next[params.thread_id];
+        return next;
+      });
+      throw err;
+    }
+  }
+
   async function loadThreadQueue(thread_id: string, signal?: AbortSignal) {
     if (client.state !== "connected") return;
     loadedQueueThreads.current.add(thread_id);
@@ -925,7 +1208,41 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           settingsId && settingsId !== target.current && selectSettings(settingsId),
           refreshHosts(),
           client.profileList().then(setProfiles),
-          client.threadList().then(setThreads),
+          client.threadList().then(rows => {
+            setThreads(rows);
+            updateTurnClock(current => {
+              let changed = false;
+              const next = { ...current };
+              for (const row of rows) {
+                if (row.status === "running") {
+                  if (next[row.thread_id] !== undefined) continue;
+                  const inspected = inspectHistoryForRunningThread(eventsRef.current[row.thread_id]);
+                  if (inspected.kind === "streaming") continue;
+                  if (inspected.kind === "live_waiting") {
+                    next[row.thread_id] = {
+                      startedAtMs: inspected.startedAtMs,
+                      source: "server",
+                      provisional: false,
+                      pendingLocal: false,
+                      activeTurnId: inspected.turnId,
+                      activeTurnStartSeq: inspected.startSeq,
+                    };
+                  } else {
+                    next[row.thread_id] = {
+                      startedAtMs: resolveFallbackTurnStartMs(row.updated_at_ms),
+                      source: "provisional",
+                      provisional: true,
+                    };
+                  }
+                  changed = true;
+                } else if (next[row.thread_id]?.source === "provisional" || next[row.thread_id]?.provisional) {
+                  delete next[row.thread_id];
+                  changed = true;
+                }
+              }
+              return changed ? next : current;
+            });
+          }),
           client.prefsUiSurfaceGet().then(setPrefs),
           refreshInbox(),
           ...Array.from(queueThreadIds, tid => loadThreadQueue(tid, controller.signal)),
@@ -1060,6 +1377,14 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return () => { active = false; };
   }, [client, state, devices]);
 
+  const turnStartedAtMsByThread = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const [threadId, entry] of Object.entries(turnClockByThread)) {
+      out[threadId] = entry.startedAtMs;
+    }
+    return out;
+  }, [turnClockByThread]);
+
   return {
     client, state, error, setError, busy: busy || state !== "connected", run,
     profiles, saveProfile, deleteProfile, quotaByNode, readQuota,
@@ -1070,10 +1395,12 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
     bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
     getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
-    threads, setThreads, events, queueByThread, loadThreadQueue, setActiveQueueThread, reconnectEpoch,
+    threads, setThreads, events, turnStartedAtMsByThread, turnClockByThread,
+    getTurnClockSnapshot, sendPrompt, clearTurnStarted,
+    queueByThread, loadThreadQueue, setActiveQueueThread, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
-    requests, inboxAlerts, refreshInbox,
+    requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, nodes, online, local, hosts, refreshHosts,
     bootstrap, connect,

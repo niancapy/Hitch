@@ -187,7 +187,7 @@ button, summary, select {
   cursor: default;
 }
 
-.tabular, time, .count, .badge, .sidebar-group-count, .activity-count {
+.tabular, time, .count, .badge, .sidebar-group-count, .activity-count, .silent-thinking-metrics, .approval-bar-count {
   font-variant-numeric: tabular-nums;
 }
 
@@ -1836,6 +1836,174 @@ pre {
   }
 }
 
+/* Silent Long-Thinking Stopwatch (PM-512) */
+.silent-thinking-row {
+  margin-top: 12px;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 7px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.silent-thinking-label {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.silent-thinking-metrics {
+  color: var(--text-secondary);
+  font: 12px/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Unified Thread Approval Bar above Composer (PM-540) */
+.approval-bar {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 42%, var(--border-subtle));
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.approval-bar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.approval-bar-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.approval-bar-icon {
+  color: var(--status-warn);
+  flex-shrink: 0;
+}
+
+.approval-bar-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.approval-bar-tool {
+  font: 11.5px/1.4 var(--mono);
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 1px 6px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.approval-bar-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.approval-bar-count {
+  font-size: 11px;
+  padding: 1px 6px;
+}
+
+.approval-bar-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.btn.approval-bar-nav {
+  min-height: 24px;
+  width: 24px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.btn.approval-bar-nav:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+
+.approval-bar-summary {
+  margin: 0;
+  padding: 7px 10px;
+  max-height: 96px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12px/1.5 var(--mono);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+}
+
+.approval-bar-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.approval-bar-reason {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.approval-bar-reason input {
+  min-height: 30px;
+  padding: 4px 9px;
+  font-size: 12px;
+  background: var(--bg-elevated);
+}
+
+.approval-bar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.btn.approval-action-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+  gap: 5px;
+}
+
 /* Turn Continuation Status Banner */
 .continuation-banner {
   margin-top: 12px;
@@ -2502,6 +2670,20 @@ pre {
   .composer-dock {
     width: calc(100% - 16px);
     margin: 6px auto 10px;
+  }
+  .approval-bar {
+    padding: 9px 10px;
+  }
+  .approval-bar-reason {
+    flex: 1 1 100%;
+  }
+  .approval-bar-actions {
+    width: 100%;
+    margin-left: 0;
+  }
+  .btn.approval-action-btn {
+    flex: 1 1 auto;
+    min-height: 34px;
   }
   .composer {
     width: calc(100% - 16px);

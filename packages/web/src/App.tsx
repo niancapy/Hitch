@@ -1,20 +1,21 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  ClientOptions, DiffFile, HitchRpcClient, PermissionRequest, PtySessionKind, PtySessionSummary,
-  NodeSettingsSnapshot, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
+  ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionRequest, PtySessionKind, PtySessionSummary,
+  NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
-  adapterKey, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
+  adapterKey, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
   Composer, eventText, HitchLogo, IconArena, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
   IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconSun, IconTerminal, Inbox, type Message, type ReviewDraft,
   ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
-  type SettingsSection, type SidebarThreadItem, TraceWaterfallPanel, WelcomeEmptyState, WorkerProfilesPanel,
+  type SettingsSection, type SidebarThreadItem, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, WelcomeEmptyState, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
 import { useGateway } from "./useGateway";
 import { useTheme } from "./theme";
+import { giveBackUnsentDraft } from "./unsentDraft";
 
 const TerminalSession = lazy(() => import("./TerminalSession"));
 const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
@@ -30,8 +31,8 @@ function turnActive(last?: ThreadEvent) {
     !["turn_cancelled", "turn_failed", "turn_completed", "rolled_back", "model_changed"].includes(last.event_kind));
 }
 
-function BackgroundChat({ client, id, events, onError, onSelect }: {
-  client: HitchRpcClient; id: string; events: ThreadEvent[]; onError: (message: string) => void; onSelect: () => void;
+function BackgroundChat({ client, id, events, turnStartedAtMs, turnWaitState, onError, onSelect }: {
+  client: HitchRpcClient; id: string; events: ThreadEvent[]; turnStartedAtMs?: number; turnWaitState?: TurnWaitState; onError: (message: string) => void; onSelect: () => void;
 }) {
   useEffect(() => {
     const sub = client.threadSubscribe({ thread_id: id, after_seq: 0 });
@@ -39,7 +40,7 @@ function BackgroundChat({ client, id, events, onError, onSelect }: {
     return () => { sub.unsubscribe().catch(error => onError(error.message)); };
   }, [client, id, onError]);
   return <>
-    <div className="history"><Timeline events={events} busy onRollback={onSelect} /></div>
+    <div className="history"><Timeline events={events} turnStartedAtMs={turnStartedAtMs} turnWaitState={turnWaitState} busy onRollback={onSelect} /></div>
     <Button onClick={onSelect}>切换到此对话</Button>
   </>;
 }
@@ -104,6 +105,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
     nodes, online, local, hosts, prefs, terminals, setError } = gateway;
   const { dark, toggleTheme } = useTheme();
   const [page, setPage] = useState("studio");
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const chatNavEpochRef = useRef(0);
+  function bumpChatNavEpoch() {
+    chatNavEpochRef.current += 1;
+  }
+  function navigatePage(nextPage: string) {
+    bumpChatNavEpoch();
+    pageRef.current = nextPage;
+    setPage(nextPage);
+  }
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("all");
   const [obsTab, setObsTab] = useState<"dashboard" | "trace">("dashboard");
   const [traceSeed, setTraceSeed] = useState<{ trace_id?: string; issue_id?: string }>({});
@@ -112,6 +124,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [inspector, setInspector] = useState(() => !window.matchMedia("(max-width: 1000px)").matches);
   const [tab, setTab] = useState("thread");
   const [id, setId] = useState("");
+  const draftKey = id;
   const [openIds, setOpenIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<Layout>("single");
   const [launcher, setLauncher] = useState<NodeSettingsSnapshot>();
@@ -128,9 +141,106 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [file, setFile] = useState<{ path: string; request: number }>();
   const unsubscribe = useRef<() => Promise<void>>(undefined);
-  const [messages, setMessages] = useState<Record<string, string>>({});
-  const message = messages[id] ?? "";
-  function setMessage(text: string) { setMessages(current => ({ ...current, [id]: text })); }
+  type ReturnedDraftChunk = { seq: number; text: string };
+  type DraftStore = {
+    messages: Record<string, string>;
+    returned: Record<string, ReturnedDraftChunk[]>;
+  };
+  const [draftStore, setDraftStore] = useState<DraftStore>({ messages: {}, returned: {} });
+  const messages = draftStore.messages;
+  const nextSubmitSeqRef = useRef(0);
+  const inFlightPromptsRef = useRef<Set<string>>(new Set());
+  const [inFlightPrompts, setInFlightPrompts] = useState<ReadonlySet<string>>(() => new Set());
+  type ThreadApprovalGuardEntry = {
+    activeIds: Set<string>;
+    lastRequestId: string;
+    guardUntilMs: number;
+    guardedRequestId: string | null;
+  };
+  const approvalGuardByThreadRef = useRef<Map<string, ThreadApprovalGuardEntry>>(new Map());
+  function setDraftForKey(key: string, text: string) {
+    setDraftStore(current => ({
+      ...current,
+      messages: { ...current.messages, [key]: text },
+    }));
+  }
+  function clearDraftNow(key: string) {
+    setDraftStore(current => {
+      if (!current.messages[key] && !(key in current.returned)) return current;
+      const nextReturned = { ...current.returned };
+      delete nextReturned[key];
+      return {
+        messages: current.messages[key] ? { ...current.messages, [key]: "" } : current.messages,
+        returned: nextReturned,
+      };
+    });
+  }
+  function restoreFailedDraft(key: string, rawText: string, submitSeq: number) {
+    if (!rawText.trim()) return;
+    setDraftStore(current => {
+      const existing = current.messages[key] ?? "";
+      const tracked = current.returned[key] ?? [];
+      if (tracked.length > 0) {
+        const currentPrefix = tracked.map(item => item.text).join("\n\n");
+        let tail: string | null = null;
+        if (existing === currentPrefix) {
+          tail = "";
+        } else if (existing.startsWith(currentPrefix + "\n\n")) {
+          tail = existing.slice(currentPrefix.length + 2);
+        }
+        if (tail !== null) {
+          const nextTracked = [...tracked, { seq: submitSeq, text: rawText }].sort((a, b) => a.seq - b.seq);
+          const mergedPrefix = nextTracked.map(item => item.text).join("\n\n");
+          const merged = tail.length > 0 ? `${mergedPrefix}\n\n${tail}` : mergedPrefix;
+          return {
+            messages: current.messages[key] === merged ? current.messages : { ...current.messages, [key]: merged },
+            returned: { ...current.returned, [key]: nextTracked },
+          };
+        }
+      }
+      return {
+        messages: giveBackUnsentDraft(current.messages, key, rawText),
+        returned: { ...current.returned, [key]: [{ seq: submitSeq, text: rawText }] },
+      };
+    });
+  }
+  function markPromptInFlight(key: string) {
+    inFlightPromptsRef.current.add(key);
+    setInFlightPrompts(new Set(inFlightPromptsRef.current));
+  }
+  function clearPromptInFlight(key: string) {
+    inFlightPromptsRef.current.delete(key);
+    setInFlightPrompts(new Set(inFlightPromptsRef.current));
+  }
+  function recordThreadApprovalHandled(threadId: string, requestId: string) {
+    const now = Date.now();
+    let entry = approvalGuardByThreadRef.current.get(threadId);
+    if (!entry) {
+      entry = { activeIds: new Set(), lastRequestId: requestId, guardUntilMs: 0, guardedRequestId: null };
+      approvalGuardByThreadRef.current.set(threadId, entry);
+    }
+    entry.lastRequestId = requestId;
+    entry.guardUntilMs = Math.max(entry.guardUntilMs, now + APPROVAL_AUTO_SWITCH_GUARD_MS);
+    if (entry.guardedRequestId === requestId) {
+      entry.guardedRequestId = null;
+    }
+  }
+  function clearThreadApprovalGuard(threadId: string, requestId: string) {
+    const entry = approvalGuardByThreadRef.current.get(threadId);
+    if (!entry) return;
+    if (entry.guardedRequestId === requestId) {
+      entry.guardedRequestId = null;
+      entry.guardUntilMs = 0;
+    }
+  }
+  function updateThreadApprovalActiveRequest(threadId: string, requestId: string) {
+    const entry = approvalGuardByThreadRef.current.get(threadId);
+    if (!entry) return;
+    entry.lastRequestId = requestId;
+  }
+  const message = messages[draftKey] ?? "";
+  function setMessage(text: string) { setDraftForKey(draftKey, text); }
+  const promptInFlight = inFlightPrompts.has(draftKey);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [reviews, setReviews] = useState<Record<string, ReviewDraft>>({});
   const [sent, setSent] = useState("");
@@ -202,6 +312,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (key) setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
     if (drawer === key) setDrawer("");
     setFile(undefined);
+    pageRef.current = "studio";
     setPage("studio");
     setId(key);
     if (key.startsWith("pty/")) setTab("diff");
@@ -227,8 +338,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
     else sessionStorage.removeItem(key);
   }, [id, terminal, terminals, local, remoteId]);
 
-  async function selectThread(next: ThreadSummary, keepMessage = false) {
-    if (!keepMessage) void gateway.loadThreadQueue(next.thread_id);
+  function startNewDraft() {
+    bumpChatNavEpoch();
+    activate("");
+  }
+
+  async function selectThread(next: ThreadSummary, skipQueueLoad = false, shouldActivate?: () => boolean): Promise<boolean> {
+    if (!skipQueueLoad) void gateway.loadThreadQueue(next.thread_id);
     const subscription = client.threadSubscribe({ thread_id: next.thread_id, after_seq: 0 });
     try {
       await subscription;
@@ -237,11 +353,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
       await subscription.unsubscribe();
       throw error;
     }
-    if (keepMessage) setMessages(current => ({ ...current, [id]: "", [next.thread_id]: message }));
+    if (shouldActivate && !shouldActivate()) {
+      await subscription.unsubscribe().catch(() => {});
+      return false;
+    }
     activate(next.thread_id, subscription.unsubscribe);
+    return true;
   }
 
   async function openHandoff(result: ThreadHandoffResult) {
+    bumpChatNavEpoch();
     const rows = await client.threadList();
     const next = rows.find(t => t.thread_id === result.to_thread_id);
     if (!next) throw new Error("接力会话已创建，正在等待目标线程可用");
@@ -252,13 +373,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function select(key: string) {
-    if (id === key) { setPage("studio"); return; }
+    bumpChatNavEpoch();
+    if (id === key) { pageRef.current = "studio"; setPage("studio"); return; }
     const chat = threads.find(t => t.thread_id === key);
     if (chat) void run(() => selectThread(chat));
     else activate(key);
   }
 
   function close(key: string) {
+    bumpChatNavEpoch();
     const remaining = openIds.filter(other => other !== key);
     setOpenIds(remaining);
     if (key === drawer) setDrawer("");
@@ -284,6 +407,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
     setDrawer(key);
     setCollapsed(false);
+    pageRef.current = "studio";
     setPage("studio");
   }
 
@@ -333,14 +457,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (mod && !e.altKey && e.key === ",") {
         e.preventDefault();
         e.stopPropagation();
-        setPage("settings");
+        navigatePage("settings");
         setTab("thread");
         return;
       }
       if (e.ctrlKey && (e.code === "Backquote" || e.key === "`")) {
         e.preventDefault();
         e.stopPropagation();
-        if (drawer) { setPage("studio"); setCollapsed(!collapsed); }
+        if (drawer) { navigatePage("studio"); setCollapsed(!collapsed); }
         else openShell();
       }
     }
@@ -365,6 +489,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }, [busy, page, prefs?.auto_open_project_shell, workspace, nodeId]);
 
   function launch({ slot, mode, create_new_worktree, ...directory }: WorkerLaunch) {
+    bumpChatNavEpoch();
     return run(async () => {
       const target_node_id = launcher!.node_id;
       if (mode === "chat") {
@@ -383,12 +508,62 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
-  function send({ adapter, text, model, effort, permission_mode }: Message) {
-    return run(async () => {
-      pinned.current = true;
-      if (active) {
-        await client.threadSteer({ thread_id: id, text });
-        return;
+  async function enqueueFromDraft(
+    threadId: string,
+    queuedText: string,
+    frozen_config: QueuedMessageConfig,
+    rawText?: string,
+  ): Promise<boolean> {
+    const submitSeq = ++nextSubmitSeqRef.current;
+    const rollbackText = rawText ?? queuedText;
+    clearDraftNow(threadId);
+    const ok = await gateway.enqueueThreadMessage({
+      thread_id: threadId,
+      text: queuedText,
+      frozen_config,
+      attachments: [],
+    });
+    if (!ok) {
+      restoreFailedDraft(threadId, rollbackText, submitSeq);
+    }
+    return ok;
+  }
+
+  async function send({ adapter, text, rawText, model, effort, permission_mode }: Message): Promise<boolean> {
+    const rpcText = text.trim();
+    const rollbackText = rawText ?? text;
+    if (!rpcText) return false;
+
+    const sourceThreadId = id;
+    const sourceDraftKey = sourceThreadId;
+    const targetClock = sourceThreadId ? gateway.getTurnClockSnapshot(sourceThreadId) : undefined;
+
+    if (inFlightPromptsRef.current.has(sourceDraftKey) || targetClock?.pendingLocal) {
+      if (thread && sourceThreadId && adapterKey(thread.adapter) === adapterKey(adapter)) {
+        return enqueueFromDraft(sourceThreadId, rpcText, {
+          agent_slot: adapterKey(adapter),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          permission_mode: permission_mode ?? "ask",
+        }, rollbackText);
+      }
+      setError("当前对话正在发送中，请等待创建完成后再试，或新建对话。");
+      return false;
+    }
+
+    const submitSeq = ++nextSubmitSeqRef.current;
+    const capturedNavEpoch = chatNavEpochRef.current;
+    const lockedKeys = new Set<string>();
+    let targetDraftKey = sourceDraftKey;
+    markPromptInFlight(sourceDraftKey);
+    lockedKeys.add(sourceDraftKey);
+    pinned.current = true;
+    setError("");
+    clearDraftNow(sourceDraftKey);
+    try {
+      if (active && sourceThreadId) {
+        await client.threadSteer({ thread_id: sourceThreadId, text: rpcText });
+        return true;
       }
       let current = thread;
       if (!current || adapterKey(current.adapter) !== adapterKey(adapter)) {
@@ -398,32 +573,104 @@ export function App({ socketFactory, onBackgroundPermission }: {
           mount_id: null, project_id: null, issue_id: null, bot_id: null,
         });
         const created = current;
-        gateway.setThreads(rows => [created, ...rows]);
-        await selectThread(created, true);
+        targetDraftKey = created.thread_id;
+        markPromptInFlight(created.thread_id);
+        lockedKeys.add(created.thread_id);
+        gateway.setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
+
+        const canActivateCreated = () =>
+          chatNavEpochRef.current === capturedNavEpoch && pageRef.current === "studio";
+
+        if (canActivateCreated()) {
+          const activated = await selectThread(created, true, canActivateCreated);
+          if (activated && sourceDraftKey !== targetDraftKey) {
+            setDraftStore(current => {
+              const typedDuringCreate = current.messages[sourceDraftKey] ?? "";
+              if (typedDuringCreate.length === 0) return current;
+              const nextExisting = current.messages[targetDraftKey] ?? "";
+              const nextReturned = { ...current.returned };
+              delete nextReturned[sourceDraftKey];
+              return {
+                messages: {
+                  ...current.messages,
+                  [sourceDraftKey]: "",
+                  [targetDraftKey]: nextExisting.length > 0 ? `${typedDuringCreate}\n\n${nextExisting}` : typedDuringCreate,
+                },
+                returned: nextReturned,
+              };
+            });
+          }
+        }
+        if (sourceDraftKey !== created.thread_id) {
+          clearPromptInFlight(sourceDraftKey);
+          lockedKeys.delete(sourceDraftKey);
+        }
       }
       const thread_id = current.thread_id;
+      targetDraftKey = thread_id;
       if (model) await client.threadSetModel({ thread_id, adapter, model, effort });
-      await client.threadPrompt({ thread_id, text });
-      setMessages(previous => ({ ...previous, [thread_id]: "" }));
-    });
+      await gateway.sendPrompt({ thread_id, text: rpcText });
+      return true;
+    } catch (err) {
+      const reason = (err as Error)?.message || String(err);
+      restoreFailedDraft(targetDraftKey, rollbackText, submitSeq);
+      setError("消息发送失败，已退回草稿 · " + reason);
+      return false;
+    } finally {
+      for (const lockedKey of lockedKeys) {
+        clearPromptInFlight(lockedKey);
+      }
+    }
+  }
+
+  async function resolvePermission(params: InboxResolvePermissionParams) {
+    const matched = requests.find(r => r.request_id === params.request_id);
+    if (matched) {
+      recordThreadApprovalHandled(matched.thread_id, params.request_id);
+    }
+    const ok = await gateway.resolvePermission(params);
+    if (ok) {
+      if (matched) {
+        recordThreadApprovalHandled(matched.thread_id, params.request_id);
+      }
+      setDrafts(previous => {
+        if (!(params.request_id in previous)) return previous;
+        const next = { ...previous };
+        delete next[params.request_id];
+        return next;
+      });
+    }
+    return ok;
   }
 
   function cancel(params: ThreadTurnParams) {
+    const clockSnapshot = gateway.getTurnClockSnapshot(params.thread_id);
     void run(async () => {
       await client.threadCancel(params);
+      gateway.clearTurnStarted(params.thread_id, {
+        turnId: params.turn_id,
+        startedAtMs: clockSnapshot?.startedAtMs,
+        promptToken: clockSnapshot?.promptToken,
+      });
       await gateway.refreshInbox();
     });
   }
 
   function rollback(turn_id: string) {
+    const targetThreadId = id;
+    const clockSnapshot = gateway.getTurnClockSnapshot(targetThreadId);
     void run(async () => {
-      await client.threadRollback({ thread_id: id, turn_id });
+      await client.threadRollback({ thread_id: targetThreadId, turn_id });
+      gateway.clearTurnStarted(targetThreadId, {
+        startedAtMs: clockSnapshot?.startedAtMs,
+        promptToken: clockSnapshot?.promptToken,
+      });
       await gateway.refreshInbox();
     });
   }
 
   function showDiff() {
-    setPage("diff");
+    navigatePage("diff");
     setInspector(false);
     setTab("thread");
   }
@@ -490,7 +737,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     <Button onClick={() => {
       pinned.current = true;
       setSent("");
-      setPage("studio");
+      navigatePage("studio");
       setInspector(false);
       setTab("thread");
     }}>{terminal ? "查看终端" : "查看对话"}</Button>
@@ -503,7 +750,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const reviewingInInspector = inspector && tab === "diff" && page === "studio";
 
   function manage(id: string) {
-    setPage("settings");
+    navigatePage("settings");
     setTab("thread");
     setSavedProvider("");
     void gateway.selectSettings(id);
@@ -514,14 +761,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function jumpToIssue(projectId: string, issueId: string) {
     setBoardProjectId(projectId);
     setBoardIssueId(issueId);
-    setPage("board");
+    navigatePage("board");
     setTab("thread");
   }
 
   function inspectIssueTrace(issueId: string) {
     setTraceSeed({ issue_id: issueId });
     setObsTab("trace");
-    setPage("observability");
+    navigatePage("observability");
     setTab("thread");
     void gateway.loadTraceWaterfall({ issue_id: issueId, include_remote_nodes: true });
   }
@@ -545,7 +792,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           setInspector(true);
           setTab("diff");
         } else {
-          setPage(key);
+          navigatePage(key);
           setTab("thread");
         }
       }}>
@@ -558,6 +805,57 @@ export function App({ socketFactory, onBackgroundPermission }: {
   </>;
 
   const pendingThreadIds = useMemo(() => new Set(requests.map(r => r.thread_id)), [requests]);
+  const activeThreadRequests = useMemo(
+    () => (thread ? requests.filter(r => r.thread_id === thread.thread_id) : []),
+    [requests, thread],
+  );
+
+  const activeThreadApprovalGuard: ApprovalSwitchGuard | null = (() => {
+    if (!thread) return null;
+    const threadId = thread.thread_id;
+    const now = Date.now();
+    let entry = approvalGuardByThreadRef.current.get(threadId);
+    if (!entry) {
+      entry = { activeIds: new Set(), lastRequestId: "", guardUntilMs: 0, guardedRequestId: null };
+      approvalGuardByThreadRef.current.set(threadId, entry);
+    }
+    const nextIds = new Set(activeThreadRequests.map(r => r.request_id));
+    if (activeThreadRequests.length === 0) {
+      if (entry.activeIds.size > 0 && entry.lastRequestId) {
+        entry.guardUntilMs = Math.max(entry.guardUntilMs, now + APPROVAL_AUTO_SWITCH_GUARD_MS);
+      }
+      entry.activeIds = nextIds;
+      entry.guardedRequestId = null;
+      return null;
+    }
+    const primaryId =
+      entry.lastRequestId && nextIds.has(entry.lastRequestId)
+        ? entry.lastRequestId
+        : activeThreadRequests[0]!.request_id;
+    if (entry.lastRequestId && !nextIds.has(entry.lastRequestId) && primaryId !== entry.lastRequestId) {
+      if (entry.activeIds.size > 0) {
+        entry.guardUntilMs = Math.max(entry.guardUntilMs, now + APPROVAL_AUTO_SWITCH_GUARD_MS);
+      }
+      if (now < entry.guardUntilMs) {
+        entry.guardedRequestId = primaryId;
+      } else {
+        entry.guardedRequestId = null;
+        entry.guardUntilMs = 0;
+      }
+    } else if (entry.guardedRequestId && now >= entry.guardUntilMs) {
+      entry.guardedRequestId = null;
+      entry.guardUntilMs = 0;
+    }
+    entry.lastRequestId = primaryId;
+    entry.activeIds = nextIds;
+    if (entry.guardedRequestId && nextIds.has(entry.guardedRequestId) && now < entry.guardUntilMs) {
+      return { requestId: entry.guardedRequestId, untilMs: entry.guardUntilMs };
+    }
+    return null;
+  })();
+
+  const hasPendingLocalTurn = Boolean(thread && gateway.turnClockByThread[thread.thread_id]?.pendingLocal);
+  const composerThreadRunning = Boolean(active) || (Boolean(thread) && (promptInFlight || hasPendingLocalTurn));
 
   const sidebarThreadItems: SidebarThreadItem[] = threads.map(t => {
     const lastEvent = gateway.events[t.thread_id]?.at(-1);
@@ -582,7 +880,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onSelect: () => {
         if (key === "diff" && (thread || terminal)) showDiff();
         else if (key === "diff") { setInspector(true); setTab("diff"); }
-        else { setPage(key); setTab("thread"); }
+        else { navigatePage(key); setTab("thread"); }
       },
     })),
     {
@@ -591,7 +889,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       group: "快捷操作",
       keywords: ["chat", "new", "对话"],
       icon: <IconPlus size={15} />,
-      onSelect: () => activate(""),
+      onSelect: startNewDraft,
     },
     {
       id: "action:open-terminal",
@@ -638,7 +936,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       description: adapterKey(t.adapter),
       keywords: [t.thread_id, t.workspace_path ?? "", adapterKey(t.adapter)],
       icon: <IconChat size={15} />,
-      onSelect: () => { void run(() => selectThread(t)); },
+      onSelect: () => { bumpChatNavEpoch(); void run(() => selectThread(t)); },
     })),
     ...terminals.map(t => ({
       id: "terminal:" + t.pty_id,
@@ -656,7 +954,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       <span className="row"><HitchLogo size={18} /><span>Hitch</span></span>
     </div>
     <div className="sidebar-actions">
-      <Button className="new" onClick={() => activate("")} disabled={busy}><IconPlus size={15} /> 新建对话</Button>
+      <Button className="new" onClick={startNewDraft} disabled={busy}><IconPlus size={15} /> 新建对话</Button>
       <Button className="command-trigger" aria-label="打开命令面板" onClick={() => setCmdkOpen(true)}>
         <span className="command-trigger-label"><IconSearch size={13.5} />搜索或命令</span>
         <kbd>Ctrl K</kbd>
@@ -666,8 +964,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       items={sidebarThreadItems}
       selectedId={id}
       busy={busy}
-      onSelect={t => { void run(() => selectThread(t)); }}
+      onSelect={t => { bumpChatNavEpoch(); void run(() => selectThread(t)); }}
       onInspectDiff={t => {
+        bumpChatNavEpoch();
         void run(async () => {
           if (t.thread_id !== id) await selectThread(t);
           showDiff();
@@ -759,6 +1058,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
             events={events}
             onRollback={rollback}
             busy={busy || !!active}
+            turnStartedAtMs={gateway.turnStartedAtMsByThread[thread.thread_id]}
+            turnWaitState={gateway.turnClockByThread[thread.thread_id]}
             continuation={gateway.continuationsByThread[thread.thread_id]}
             continuationBusy={busy}
             onCancelContinuation={() => { void gateway.cancelTurnContinuation(thread.thread_id); }}
@@ -770,7 +1071,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             onInspectTrace={thread.trace_id ? () => {
               setTraceSeed({ trace_id: thread.trace_id });
               setObsTab("trace");
-              setPage("observability");
+              navigatePage("observability");
               setTab("thread");
               void gateway.loadTraceWaterfall({ trace_id: thread.trace_id, include_remote_nodes: true });
             } : undefined}
@@ -805,33 +1106,41 @@ export function App({ socketFactory, onBackgroundPermission }: {
             title: "发起多引擎 Arena",
             description: "并行运行多个模型方案并排 Diff 比选采纳",
             icon: "arena",
-            onClick: () => { setPage("arena"); setTab("thread"); },
+            onClick: () => { navigatePage("arena"); setTab("thread"); },
           },
           {
             id: "open-board",
             title: "打开项目看板",
             description: "管理多节点挂载工程、卡片流转与验证门禁",
             icon: "board",
-            onClick: () => { setPage("board"); setTab("thread"); },
+            onClick: () => { navigatePage("board"); setTab("thread"); },
           },
         ]}
       />}
-      {snapshot && <Composer key={[snapshot.node_id, id, thread && adapterKey(thread.adapter)].join("/")}
+      {snapshot && <Composer key={[snapshot.node_id, draftKey, thread && adapterKey(thread.adapter)].join("/")}
         snapshot={snapshot} nodes={online}
         textareaRef={composerRef}
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
         adapter={thread?.adapter} text={message} onTextChange={setMessage}
         busy={busy}
-        threadRunning={Boolean(active)}
+        threadRunning={composerThreadRunning}
         disabled={busy}
+        approvalBar={thread && activeThreadRequests.length > 0 ? (
+          <ThreadApprovalBar
+            requests={activeThreadRequests}
+            drafts={drafts}
+            onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
+            onResolve={resolvePermission}
+            busy={busy}
+            pendingRequestIds={gateway.pendingApprovalIds}
+            switchGuard={activeThreadApprovalGuard}
+            onClearSwitchGuard={requestId => clearThreadApprovalGuard(thread.thread_id, requestId)}
+            onActiveRequestChange={requestId => updateThreadApprovalActiveRequest(thread.thread_id, requestId)}
+          />
+        ) : undefined}
         queueItems={thread ? (gateway.queueByThread[thread.thread_id] ?? []) : undefined}
-        onEnqueue={thread ? (queuedText, frozen_config) =>
-          gateway.enqueueThreadMessage({
-            thread_id: thread.thread_id,
-            text: queuedText,
-            frozen_config,
-            attachments: [],
-          }) : undefined}
+        onEnqueue={thread ? (queuedText, frozen_config, rawText) =>
+          enqueueFromDraft(thread.thread_id, queuedText, frozen_config, rawText) : undefined}
         onSaveQueueEdit={thread ? (queue_id, editedText, frozen_config, attachments) =>
           gateway.editThreadQueueItem({
             thread_id: thread.thread_id,
@@ -844,9 +1153,30 @@ export function App({ socketFactory, onBackgroundPermission }: {
           gateway.removeThreadQueueItem({ thread_id: thread.thread_id, queue_id }) : undefined}
         onOpenTerminal={nodeId && prefs ? () => (online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()) : undefined}
         onNodeChange={node => run(async () => {
+          const sourceDraftKey = draftKey;
           await gateway.loadNode(node);
+          bumpChatNavEpoch();
           activate("");
-          setMessages(current => ({ ...current, "": message }));
+          if (sourceDraftKey !== "") {
+            setDraftStore(current => {
+              const sourceText = current.messages[sourceDraftKey] ?? "";
+              if (sourceText.length === 0) return current;
+              const existingBlank = current.messages[""] ?? "";
+              const mergedBlank = existingBlank.length > 0
+                ? (existingBlank === sourceText ? existingBlank : `${existingBlank}\n\n${sourceText}`)
+                : sourceText;
+              const nextReturned = { ...current.returned };
+              delete nextReturned[sourceDraftKey];
+              return {
+                messages: {
+                  ...current.messages,
+                  [sourceDraftKey]: "",
+                  "": mergedBlank,
+                },
+                returned: nextReturned,
+              };
+            });
+          }
         })} onSend={send} onCancel={active && last ? () => cancel({ thread_id: id, turn_id: last.turn_id }) : undefined} />}
   </>;
 
@@ -982,17 +1312,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
           target_node_id={candidate.node_id} live={candidate.status === "running"} />} />}
     {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
+      pendingRequestIds={gateway.pendingApprovalIds}
       alerts={gateway.inboxAlerts} projects={gateway.projects} nodes={nodes} onJumpToIssue={jumpToIssue}
-      drafts={drafts} onDraft={(key, value) => setDrafts({ ...drafts, [key]: value })}
-      onCancel={cancel} onResolve={params => run(async () => {
-        await client.inboxResolvePermission(params);
-        setDrafts(previous => {
-          const next = { ...previous };
-          delete next[params.request_id];
-          return next;
-        });
-        await gateway.refreshInbox();
-      })} />}
+      drafts={drafts} onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
+      onCancel={cancel} onResolve={resolvePermission} />}
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}
       bootstrap={gateway.bootstrap} connect={gateway.connect}
       refresh={gateway.refreshHosts} onManage={manage}
@@ -1082,6 +1405,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
               onClick={() => select(item.id)}>{item.label}</Button>}
             {item.pty ? terminalPane(item.pty) : selected ? chatPane :
               <BackgroundChat client={client} id={item.id} events={gateway.events[item.id] ?? []}
+                turnStartedAtMs={gateway.turnStartedAtMsByThread[item.id]}
+                turnWaitState={gateway.turnClockByThread[item.id]}
                 onError={gateway.setError} onSelect={() => select(item.id)} />}
           </section>;
         })}

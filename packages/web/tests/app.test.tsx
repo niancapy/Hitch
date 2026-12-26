@@ -2363,3 +2363,1129 @@ it("P1-4: cancelTurnContinuation does not pollute updated_at_ms with client Date
   });
   expect(screen.getByText("自动续推再次中断，已停止自动重试，请手动确认后继续")).toBeTruthy();
 });
+
+it("PM-560: returns failed prompt losslessly when user typed new text, switched threads, or is editing a queued item", async () => {
+  const q1 = {
+    queue_id: "q-edit",
+    thread_id: "t1",
+    position: 1,
+    text: "Queued item content",
+    frozen_config: { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
+    attachments: [],
+    status: "queued",
+    created_at_ms: 100,
+    updated_at_ms: 100,
+  };
+
+  const { replies } = await mount(false, undefined, ["t1", "t2"], {
+    "inbox.list": [],
+    "thread.subscribe": ({ thread_id }: { thread_id: string }) => [
+      {
+        thread_id,
+        turn_id: "turn-done",
+        item_id: null,
+        seq: 1,
+        event_kind: "turn_completed",
+        payload: { final_text: "Ready " + thread_id },
+        created_at_ms: 10,
+      },
+    ],
+    "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({
+      thread_id,
+      items: thread_id === "t1" ? [q1] : [],
+    }),
+  });
+
+  await click("codex · t1");
+
+  // Case 1: User sends Message A, immediately starts typing Message B while prompt is in flight, then A fails
+  let rejectPrompt1!: (value: unknown) => void;
+  replies["thread.prompt"] = () => new Promise(resolve => { rejectPrompt1 = resolve; });
+  typeIn("消息", "Message A");
+  await click("发送");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+  typeIn("消息", "Message B");
+  await act(async () => { rejectPrompt1(new Error("RPC failed")); });
+  expect(screen.getByRole("alert").textContent).toContain("RPC failed");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Message A\n\nMessage B");
+
+  // Case 2: User sends from t1, switches to t2 and types a draft there while t1's prompt fails -> switch back finds it intact
+  let rejectPrompt2!: (value: unknown) => void;
+  replies["thread.prompt"] = () => new Promise(resolve => { rejectPrompt2 = resolve; });
+  typeIn("消息", "Failed while away");
+  await click("发送");
+  await click("codex · t2");
+  typeIn("消息", "Draft in t2");
+  await act(async () => { rejectPrompt2(new Error("Network down")); });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Draft in t2");
+  await click("codex · t1");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed while away");
+
+  // Case 3: User sends from t1, starts editing queued item q-1 while prompt is in flight, then prompt fails
+  // -> MUST NOT pollute queue edit buffer; cancelling edit reveals the restored draft
+  let rejectPrompt3!: (value: unknown) => void;
+  replies["thread.prompt"] = () => new Promise(resolve => { rejectPrompt3 = resolve; });
+  typeIn("消息", "Failed during queue edit");
+  await click("发送");
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  typeIn("消息", "My in-progress queue edit");
+  await act(async () => { rejectPrompt3(new Error("Gateway busy")); });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("My in-progress queue edit");
+  fireEvent.keyDown(screen.getByLabelText("消息"), { key: "Escape" });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed during queue edit");
+});
+
+it("PM-512: starts silent stopwatch on sendPrompt, clears on failure, shows seconds past 10s, and clears on first token or remote start", async () => {
+  vi.useFakeTimers();
+  try {
+    const baseTime = 1_700_500_000_000;
+    vi.setSystemTime(baseTime);
+
+    const { replies, push } = await mount(false, undefined, ["t1", "t2"], {
+      "inbox.list": [],
+      "thread.subscribe": ({ thread_id }: { thread_id: string }) =>
+        thread_id === "t1"
+          ? [
+              {
+                thread_id: "t1",
+                turn_id: "turn-0",
+                item_id: null,
+                seq: 1,
+                event_kind: "turn_completed",
+                payload: { final_text: "Previous reply", usage: { input_tokens: 18_000, output_tokens: 3_800 } },
+                created_at_ms: baseTime - 30_000,
+              },
+            ]
+          : [
+              {
+                thread_id: "t2",
+                turn_id: "turn-remote",
+                item_id: null,
+                seq: 1,
+                event_kind: "turn_started",
+                payload: { started_at_ms: baseTime - 15_000 },
+                created_at_ms: baseTime - 15_000,
+              },
+            ],
+    });
+
+    await click("codex · t1");
+
+    // 1. Failed send MUST clear clock immediately (no ghost stopwatch after 15s)
+    replies["thread.prompt"] = new Error("Model offline");
+    typeIn("消息", "Will fail");
+    await click("发送");
+    act(() => { vi.advanceTimersByTime(15_000); });
+    expect(screen.queryByText(/思考中…/)).toBeNull();
+
+    // 2. Successful send starts clock immediately: quiet < 10s, shows 14s + tokens past 10s, clears on first token
+    replies["thread.prompt"] = "turn-2";
+    typeIn("消息", "Long reasoning prompt");
+    await click("发送");
+    expect(screen.getByText("思考中…")).toBeTruthy();
+    expect(screen.queryByText(/\d+s/)).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(14_000); });
+    expect(screen.getByText("14s")).toBeTruthy();
+    expect(screen.getByText(/~21\.8K tokens/)).toBeTruthy();
+
+    push("event.thread_event", {
+      event: {
+        thread_id: "t1",
+        turn_id: "turn-2",
+        item_id: null,
+        seq: 2,
+        event_kind: "assistant_delta",
+        payload: { text: "First streamed token" },
+        created_at_ms: Date.now(),
+      },
+    });
+    expect(screen.queryByText(/思考中…/)).toBeNull();
+    expect(screen.getByText("First streamed token")).toBeTruthy();
+
+    // 3. Remote-triggered active thread backfills started_at_ms from server event
+    await click("codex · t2");
+    expect(screen.getByText(/思考中…/)).toBeTruthy();
+    expect(screen.getByText(/\d+s/)).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("PM-540: renders unified ThreadApprovalBar above Composer even with empty timeline and syncs resolution with sidebar badge", async () => {
+  const acpReq: PermissionRequest = {
+    request_id: "acp-1",
+    node_id: "local",
+    thread_id: "t1",
+    turn_id: "turn-1",
+    tool_name: "acp.run_command",
+    summary: "cargo check --workspace",
+    options: ["allow_once", "allow_always", "reject_once"],
+    created_at_ms: 1000,
+  };
+  const scriptReq: PermissionRequest = {
+    request_id: "script-2",
+    node_id: "local",
+    thread_id: "t1",
+    turn_id: "turn-1",
+    tool_name: "script.exec",
+    summary: "node scripts/rule-index.mjs check",
+    options: ["allow_once", "reject_once"],
+    created_at_ms: 2000,
+  };
+
+  const { calls, replies } = await mount(false, undefined, ["t1"], {
+    "inbox.list": [acpReq, scriptReq],
+    "thread.subscribe": [],
+  });
+
+  // Sidebar indicates awaiting_permission from the exact same requests store
+  const threadBtn = screen.getByRole("button", { name: "codex · t1" });
+  expect(threadBtn.querySelector(".status-dot.warn")).toBeTruthy();
+
+  await click("codex · t1");
+
+  // Even though timeline has 0 events, unified approval bar appears directly above Composer
+  const bar = screen.getByRole("region", { name: "当前会话待审批" });
+  expect(within(bar).getByText("acp.run_command")).toBeTruthy();
+  expect(within(bar).getByText("cargo check --workspace")).toBeTruthy();
+  expect(within(bar).getByText("1 / 2 待审批")).toBeTruthy();
+
+  // Approve first request with allow_always -> advances to scriptReq
+  replies["inbox.list"] = [scriptReq];
+  await act(async () => {
+    fireEvent.click(within(bar).getByRole("button", { name: "始终允许" }));
+  });
+  expect(calls).toContainEqual({
+    method: "inbox.resolve_permission",
+    params: { target_node_id: "local", request_id: "acp-1", decision: "allow_always" },
+  });
+  expect(within(bar).getByText("script.exec")).toBeTruthy();
+  expect(within(bar).getByText("1 项待审批")).toBeTruthy();
+
+  // Reject second request with reason -> sends reject_once and clears both bar and sidebar warn dot
+  fireEvent.change(within(bar).getByLabelText("审批拒绝理由 script-2"), { target: { value: "Skip for now" } });
+  replies["inbox.list"] = [];
+  await act(async () => {
+    fireEvent.click(within(bar).getByRole("button", { name: "拒绝" }));
+  });
+  expect(calls).toContainEqual({
+    method: "inbox.resolve_permission",
+    params: {
+      target_node_id: "local",
+      request_id: "script-2",
+      decision: "reject_once",
+      reason: "Skip for now",
+    },
+  });
+  expect(screen.queryByRole("region", { name: "当前会话待审批" })).toBeNull();
+  expect(screen.getByRole("button", { name: "codex · t1" }).querySelector(".status-dot.warn")).toBeNull();
+});
+
+it("P0-2: late sendPrompt success does not wipe newly typed identical draft A", async () => {
+  let resolvePrompt!: (value: unknown) => void;
+  const { replies } = await mount(false, undefined, ["t1"], {
+    "inbox.list": [],
+    "thread.subscribe": [{
+      thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Ready" }, created_at_ms: 10,
+    }],
+  });
+
+  await click("codex · t1");
+  replies["thread.prompt"] = () => new Promise(resolve => { resolvePrompt = resolve; });
+
+  typeIn("消息", "Same draft A");
+  await click("发送");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+
+  // User re-types the exact same string while the first thread.prompt is still in flight
+  typeIn("消息", "Same draft A");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Same draft A");
+
+  // Old RPC resolves successfully -> newly typed identical draft MUST stay intact
+  await act(async () => { resolvePrompt("turn-1"); });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Same draft A");
+});
+
+it("P1-1: late thread.create does not steal focus or migrate draft C when user switched threads or opened a new draft", async () => {
+  let resolveCreate1!: (value: unknown) => void;
+  let rejectPrompt1!: (value: unknown) => void;
+  const { replies } = await mount(false, undefined, ["t1"], {
+    "inbox.list": [],
+    "thread.subscribe": ({ thread_id }: { thread_id: string }) => [{
+      thread_id, turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Done " + thread_id }, created_at_ms: 10,
+    }],
+  });
+
+  // Scenario A: User starts from new chat, submits A, then switches to t1 and types T1 draft
+  replies["thread.create"] = () => new Promise(resolve => { resolveCreate1 = resolve; });
+  replies["thread.prompt"] = () => new Promise(resolve => { rejectPrompt1 = resolve; });
+  typeIn("消息", "Message A");
+  await click("发送");
+
+  await click("codex · t1");
+  typeIn("消息", "Draft on t1");
+
+  await act(async () => {
+    resolveCreate1({ thread_id: "new-a", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+  });
+  // Must stay on t1 with Draft on t1 untouched!
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Draft on t1");
+
+  // Even if prompt for new-a fails later, A goes back to new-a without touching t1
+  await act(async () => { rejectPrompt1(new Error("prompt failed")); });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Draft on t1");
+  await click("codex · new-a");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Message A");
+
+  // Scenario B: User clicks 新建对话, submits B, then clicks 新建对话 again and types C
+  let resolveCreate2!: (value: unknown) => void;
+  replies["thread.create"] = () => new Promise(resolve => { resolveCreate2 = resolve; });
+  replies["thread.prompt"] = "turn-b";
+  await click("新建对话");
+  typeIn("消息", "Message B");
+  await click("发送");
+
+  await click("新建对话");
+  typeIn("消息", "Fresh draft C");
+
+  await act(async () => {
+    resolveCreate2({ thread_id: "new-b", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+  });
+  // Focus MUST remain on the fresh new draft page and draft C MUST NOT be stolen into new-b
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Fresh draft C");
+  await click("codex · new-b");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+});
+
+it("P1-2: prevents concurrent plain sendPrompt on same thread by routing follow-up submit to enqueue and guards clock with unique token", async () => {
+  vi.useFakeTimers();
+  try {
+    const baseTime = 1_700_600_000_000;
+    vi.setSystemTime(baseTime);
+    let resolvePromptA!: (value: unknown) => void;
+    let rejectEnqueueB!: (value: unknown) => void;
+    const { calls, replies } = await mount(false, undefined, ["t1"], {
+      "inbox.list": [],
+      "thread.subscribe": [{
+        thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+        event_kind: "turn_completed", payload: { final_text: "Ready" }, created_at_ms: baseTime - 5000,
+      }],
+    });
+
+    await click("codex · t1");
+    replies["thread.prompt"] = () => new Promise(resolve => { resolvePromptA = resolve; });
+    replies["thread.queue_enqueue"] = () => new Promise(resolve => { rejectEnqueueB = resolve; });
+
+    // Submit A (in flight)
+    typeIn("消息", "Prompt A");
+    await click("发送");
+    expect(calls.filter(c => c.method === "thread.prompt")).toHaveLength(1);
+    expect(screen.getByText("思考中…")).toBeTruthy();
+
+    // User can still type B immediately and submit -> MUST enqueue instead of firing a 2nd concurrent thread.prompt
+    typeIn("消息", "Follow-up B");
+    const submitBtn = screen.getByRole("button", { name: "加入队列" });
+    await act(async () => { fireEvent.click(submitBtn); });
+    expect(calls.filter(c => c.method === "thread.prompt")).toHaveLength(1);
+    expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(1);
+
+    // Even if enqueue B fails in the same millisecond, A's silent stopwatch MUST keep running
+    await act(async () => { rejectEnqueueB(new Error("enqueue failed")); });
+    act(() => { vi.advanceTimersByTime(12_000); });
+    expect(screen.getByText("12s")).toBeTruthy();
+
+    await act(async () => { resolvePromptA("turn-a"); });
+    expect(screen.getByText("12s")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("P1-3: clears enqueued draft atomically by version even if tab is closed before enqueue RPC resolves", async () => {
+  let resolveEnqueue1!: (value: unknown) => void;
+  const q1 = {
+    queue_id: "q-close-1", thread_id: "t1", position: 1, text: "Queued before close",
+    frozen_config: { agent_slot: "codex", permission_mode: "ask" },
+    attachments: [], status: "queued", created_at_ms: 100, updated_at_ms: 100,
+  };
+  const { replies } = await mount(false, undefined, ["t1", "t2"], {
+    "inbox.list": [],
+    "thread.subscribe": ({ thread_id }: { thread_id: string }) => [{
+      thread_id, turn_id: "turn-live", item_id: null, seq: 1,
+      event_kind: "user_message", payload: { text: "Running " + thread_id }, created_at_ms: 10,
+    }],
+  });
+
+  await click("codex · t1");
+  replies["thread.queue_enqueue"] = () => new Promise(resolve => { resolveEnqueue1 = resolve; });
+  typeIn("消息", "Queued before close");
+  await click("加入队列");
+
+  // Close t1 tab BEFORE thread.queue_enqueue resolves -> Composer for t1 unmounts
+  await click("关闭 Chat Worker · Running t1");
+
+  // Enqueue RPC resolves while t1 is closed
+  await act(async () => { resolveEnqueue1({ item: q1 }); });
+
+  // Reopen t1 -> draft MUST be empty, NOT left behind! (title became "Running t1" after user_message loaded)
+  await click("Running t1");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+
+  // Also verify: if user edits a new draft before enqueue resolves, new draft is preserved
+  let resolveEnqueue2!: (value: unknown) => void;
+  replies["thread.queue_enqueue"] = () => new Promise(resolve => { resolveEnqueue2 = resolve; });
+  typeIn("消息", "Queued then replaced");
+  await click("加入队列");
+  await click("codex · t2");
+  await click("Running t1");
+  typeIn("消息", "Brand new draft while waiting");
+  await act(async () => { resolveEnqueue2({ item: { ...q1, queue_id: "q-close-2", position: 2, text: "Queued then replaced" } }); });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Brand new draft while waiting");
+
+  // Also verify: if enqueue fails, original draft stays intact
+  replies["thread.queue_enqueue"] = new Error("queue full");
+  await click("加入队列");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Brand new draft while waiting");
+});
+
+it("P1-4: end-to-end prompt rollback preserves indentation, trailing whitespace, and whitespace-only follow-up text", async () => {
+  let rejectPrompt!: (value: unknown) => void;
+  const { calls, replies } = await mount(false, undefined, ["t1"], {
+    "inbox.list": [],
+    "thread.subscribe": [{
+      thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Ready" }, created_at_ms: 10,
+    }],
+  });
+
+  await click("codex · t1");
+  replies["thread.prompt"] = () => new Promise(resolve => { rejectPrompt = resolve; });
+  const rawCode = "  function foo() {\n    return 1;\n  }  ";
+  typeIn("消息", rawCode);
+  await click("发送");
+
+  // RPC sends trimmed text
+  expect(calls.findLast(c => c.method === "thread.prompt")).toEqual({
+    method: "thread.prompt",
+    params: { thread_id: "t1", text: rawCode.trim() },
+  });
+
+  // User types whitespace-only follow-up while in flight
+  typeIn("消息", "   ");
+  await act(async () => { rejectPrompt(new Error("timeout")); });
+
+  // Rollback MUST preserve full rawCode indentation/trailing spaces AND the whitespace-only follow-up
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe(`${rawCode}\n\n   `);
+});
+
+it("P1-5: prevents duplicate inbox.resolve_permission across tab switches, unrelated busy resets, and Inbox navigation", async () => {
+  const req1: PermissionRequest = {
+    request_id: "dup-1", node_id: "local", thread_id: "t1", turn_id: "turn-1",
+    tool_name: "bash.exec", summary: "echo hi", options: ["allow_once", "reject_once"], created_at_ms: 1000,
+  };
+  let resolvePerm!: (value: unknown) => void;
+  const { calls, replies } = await mount(false, undefined, ["t1", "t2"], {
+    "inbox.list": [req1],
+    "thread.subscribe": [],
+  });
+
+  await click("codex · t1");
+  replies["inbox.resolve_permission"] = () => new Promise(resolve => { resolvePerm = resolve; });
+
+  const bar = screen.getByRole("region", { name: "当前会话待审批" });
+  fireEvent.click(within(bar).getByRole("button", { name: "允许一次" }));
+  expect(calls.filter(c => c.method === "inbox.resolve_permission")).toHaveLength(1);
+
+  // Switch to t2 and back to t1 (runs unrelated selectThread which resets global busy to false!)
+  await click("codex · t2");
+  await click("codex · t1");
+
+  const barAfter = screen.getByRole("region", { name: "当前会话待审批" });
+  const allowBtnAfter = within(barAfter).getByRole("button", { name: "允许一次" }) as HTMLButtonElement;
+  expect(allowBtnAfter.disabled).toBe(true);
+  fireEvent.click(allowBtnAfter);
+  expect(calls.filter(c => c.method === "inbox.resolve_permission")).toHaveLength(1);
+
+  // Switch to Inbox page -> same request_id MUST also be disabled there
+  await click("审批");
+  const inboxAllowBtn = screen.getByRole("button", { name: "允许本次" }) as HTMLButtonElement;
+  expect(inboxAllowBtn.disabled).toBe(true);
+  fireEvent.click(inboxAllowBtn);
+  expect(calls.filter(c => c.method === "inbox.resolve_permission")).toHaveLength(1);
+
+  // Failure unlocks and shows error
+  await act(async () => { resolvePerm(new Error("permission error")); });
+  expect(screen.getByRole("alert").textContent).toContain("permission error");
+  expect((screen.getByRole("button", { name: "允许本次" }) as HTMLButtonElement).disabled).toBe(false);
+
+  // Retry succeeds and removes item
+  replies["inbox.resolve_permission"] = null;
+  replies["inbox.list"] = [];
+  await click("允许本次");
+  expect(calls.filter(c => c.method === "inbox.resolve_permission")).toHaveLength(2);
+  expect(screen.queryByText("bash.exec")).toBeNull();
+});
+
+it("P1-6: real replayed turn_started replaces provisional thread.list updated_at_ms start time", async () => {
+  vi.useFakeTimers();
+  try {
+    const now = 1_700_700_000_000;
+    vi.setSystemTime(now);
+
+    await mount(false, undefined, ["trun"], {
+      "inbox.list": [],
+      "thread.list": [{
+        thread_id: "trun",
+        adapter: { slot: "codex" },
+        origin_node_id: "local",
+        workspace_path: "/example",
+        status: "running",
+        updated_at_ms: now - 2_000, // Provisional summary timestamp is only 2s ago
+      }],
+      "thread.subscribe": [{
+        thread_id: "trun",
+        turn_id: "turn-real",
+        item_id: null,
+        seq: 1,
+        event_kind: "turn_started",
+        payload: { started_at_ms: now - 45_000 }, // True start was 45s ago!
+        created_at_ms: now - 45_000,
+      }],
+    });
+
+    await click("codex · trun");
+    expect(screen.getByText("45s")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("P1-7: rejected thread.cancel and thread.rollback keep running turn silent stopwatch alive", async () => {
+  vi.useFakeTimers();
+  try {
+    const t0 = 1_700_800_000_000;
+    vi.setSystemTime(t0);
+
+    const { replies } = await mount(false, undefined, ["t1"], {
+      "inbox.list": [],
+      "thread.subscribe": [
+        {
+          thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+          event_kind: "turn_completed", payload: { final_text: "Old turn" }, created_at_ms: t0 - 60_000,
+        },
+        {
+          thread_id: "t1", turn_id: "turn-live", item_id: null, seq: 2,
+          event_kind: "turn_started", payload: { started_at_ms: t0 - 12_000 }, created_at_ms: t0 - 12_000,
+        },
+      ],
+    });
+
+    await click("codex · t1");
+    expect(screen.getByText("12s")).toBeTruthy();
+
+    // Cancel rejected -> stopwatch MUST survive!
+    replies["thread.cancel"] = new Error("cancel rejected");
+    await click("中止本轮");
+    expect(screen.getByRole("alert").textContent).toContain("cancel rejected");
+    act(() => { vi.advanceTimersByTime(3_000); });
+    expect(screen.getByText("15s")).toBeTruthy();
+
+    // Rollback rejected (from an idle-looking or active button when triggered) -> stopwatch MUST survive!
+    // Trigger rollback on turn-0 while turn-live is waiting (or test via new prompt where rollback dialog is opened)
+    replies["thread.prompt"] = "turn-2";
+    replies["thread.rollback"] = new Error("rollback rejected");
+    const { replies: replies2 } = await (async () => {
+      cleanup();
+      return mount(false, undefined, ["t2"], {
+        "inbox.list": [],
+        "thread.subscribe": [{
+          thread_id: "t2", turn_id: "turn-old", item_id: null, seq: 1,
+          event_kind: "turn_completed", payload: { final_text: "Done" }, created_at_ms: t0 - 30_000,
+        }],
+      });
+    })();
+    await click("codex · t2");
+    replies2["thread.prompt"] = "turn-new";
+    replies2["thread.rollback"] = new Error("rollback rejected");
+    typeIn("消息", "Start silent turn");
+    await click("发送");
+    act(() => { vi.advanceTimersByTime(11_000); });
+    expect(screen.getByText("11s")).toBeTruthy();
+    await click("回滚到此轮前");
+    await click("确认回滚");
+    expect(screen.getByRole("alert").textContent).toContain("rollback rejected");
+    act(() => { vi.advanceTimersByTime(2_000); });
+    expect(screen.getByText("13s")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("P1-8 & P1-9: keeps silent stopwatch across stderr-only diagnostic tool_result and +60s server clock skew", async () => {
+  vi.useFakeTimers();
+  try {
+    const clientNow = 1_700_900_000_000;
+    vi.setSystemTime(clientNow);
+
+    const { replies, push } = await mount(false, undefined, ["t1"], {
+      "inbox.list": [],
+      "thread.subscribe": [{
+        thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+        event_kind: "turn_completed", payload: { final_text: "Prior" },
+        created_at_ms: clientNow + 60_000, // Server clock is 60s ahead of client!
+      }],
+    });
+
+    await click("codex · t1");
+    replies["thread.prompt"] = "turn-1";
+    typeIn("消息", "Run skewed turn");
+    await click("发送");
+
+    // Immediately shows silent waiting despite previous turn_completed being +60s in the future
+    expect(screen.getByText("思考中…")).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(11_000); });
+    expect(screen.getByText("11s")).toBeTruthy();
+
+    // Server sends turn_started + stderr-only diagnostic tool_result (still +60s skewed)
+    push("event.thread_event", {
+      event: {
+        thread_id: "t1", turn_id: "turn-1", item_id: null, seq: 2,
+        event_kind: "turn_started", payload: {}, created_at_ms: clientNow + 60_500,
+      },
+    });
+    push("event.thread_event", {
+      event: {
+        thread_id: "t1", turn_id: "turn-1", item_id: null, seq: 3,
+        event_kind: "tool_result", payload: { stderr: "ACP booting..." }, created_at_ms: clientNow + 61_000,
+      },
+    });
+
+    // Stderr diagnostic line MUST NOT clear stopwatch
+    act(() => { vi.advanceTimersByTime(2_000); });
+    expect(screen.getByText("13s")).toBeTruthy();
+
+    // First real assistant_delta clears stopwatch
+    push("event.thread_event", {
+      event: {
+        thread_id: "t1", turn_id: "turn-1", item_id: null, seq: 4,
+        event_kind: "assistant_delta", payload: { text: "Real answer" }, created_at_ms: clientNow + 73_000,
+      },
+    });
+    expect(screen.queryByText(/思考中…/)).toBeNull();
+    expect(screen.getByText("Real answer")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("P0-1 (App integration): remote resolution switching r1 to r2 unmounts r1 button and blocks laggy click from approving r2", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(1_700_950_000_000);
+    const req1: PermissionRequest = {
+      request_id: "r1", node_id: "local", thread_id: "t1", turn_id: "turn-1",
+      tool_name: "read_file", summary: "cat README.md", options: ["allow_once", "reject_once"], created_at_ms: 1000,
+    };
+    const req2: PermissionRequest = {
+      request_id: "r2", node_id: "local", thread_id: "t1", turn_id: "turn-1",
+      tool_name: "bash.exec", summary: "rm -rf /tmp/prod", options: ["allow_once", "reject_once"], created_at_ms: 2000,
+    };
+    const { calls, push } = await mount(false, undefined, ["t1"], {
+      "inbox.list": [req1, req2],
+      "thread.subscribe": [],
+    });
+
+    await click("codex · t1");
+    const bar = screen.getByRole("region", { name: "当前会话待审批" });
+    const r1Allow = within(bar).getByRole("button", { name: "允许一次" });
+
+    // User starts pressing r1, then r1 vanishes remotely and card switches to r2
+    fireEvent.pointerDown(r1Allow);
+    push("event.inbox_updated", { pending: [req2] });
+
+    expect(r1Allow.isConnected).toBe(false);
+    const r2Allow = within(bar).getByRole("button", { name: "允许一次" });
+    expect(r2Allow).not.toBe(r1Allow);
+
+    // Laggy clicks on detached r1 button or immediate click on r2 MUST NOT fire RPC
+    fireEvent.click(r1Allow);
+    fireEvent.click(r2Allow);
+    expect(calls.filter(c => c.method === "inbox.resolve_permission")).toHaveLength(0);
+
+    // After guard window expires, intentional click approves r2
+    act(() => { vi.advanceTimersByTime(450); });
+    await act(async () => {
+      fireEvent.pointerDown(r2Allow);
+      fireEvent.click(r2Allow);
+    });
+    expect(calls.filter(c => c.method === "inbox.resolve_permission")).toEqual([
+      { method: "inbox.resolve_permission", params: { target_node_id: "local", request_id: "r2", decision: "allow_once" } },
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("R2-P0-1: blocks laggy click on r2 after r1 -> [] -> 50ms -> r2 gap across ThreadApprovalBar unmount", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(1_701_000_000_000);
+    const req1: PermissionRequest = {
+      request_id: "r1", node_id: "local", thread_id: "t1", turn_id: "turn-1",
+      tool_name: "read_file", summary: "cat README.md", options: ["allow_once", "reject_once"], created_at_ms: 1000,
+    };
+    const req2: PermissionRequest = {
+      request_id: "r2", node_id: "local", thread_id: "t1", turn_id: "turn-1",
+      tool_name: "bash.exec", summary: "rm -rf /tmp/danger", options: ["allow_once", "reject_once"], created_at_ms: 2000,
+    };
+    const { calls, replies, push } = await mount(false, undefined, ["t1"], {
+      "inbox.list": [req1],
+      "thread.subscribe": [],
+    });
+
+    await click("codex · t1");
+    const bar1 = screen.getByRole("region", { name: "当前会话待审批" });
+    const r1Allow = within(bar1).getByRole("button", { name: "允许一次" });
+
+    // Click allow on r1 -> inbox.list returns [] -> ThreadApprovalBar unmounts
+    replies["inbox.resolve_permission"] = null;
+    replies["inbox.list"] = [];
+    await act(async () => {
+      fireEvent.pointerDown(r1Allow);
+      fireEvent.click(r1Allow);
+    });
+    expect(screen.queryByRole("region", { name: "当前会话待审批" })).toBeNull();
+    expect(calls.filter(c => c.method === "inbox.resolve_permission").map(c => (c.params as { request_id: string }).request_id)).toEqual(["r1"]);
+
+    // 50ms later (inside guard window), r2 arrives via event.inbox_updated
+    act(() => { vi.advanceTimersByTime(50); });
+    push("event.inbox_updated", { pending: [req2] });
+
+    const bar2 = screen.getByRole("region", { name: "当前会话待审批" });
+    const r2Allow = within(bar2).getByRole("button", { name: "允许一次" }) as HTMLButtonElement;
+    // Immediate laggy click in the same spot MUST NOT approve r2
+    await act(async () => {
+      fireEvent.pointerDown(r2Allow);
+      fireEvent.click(r2Allow);
+    });
+    expect(calls.filter(c => c.method === "inbox.resolve_permission").map(c => (c.params as { request_id: string }).request_id)).toEqual(["r1"]);
+    expect(r2Allow.disabled).toBe(true);
+
+    // After guard window expires, a deliberate click approves r2
+    act(() => { vi.advanceTimersByTime(450); });
+    expect(r2Allow.disabled).toBe(false);
+    await act(async () => {
+      fireEvent.pointerDown(r2Allow);
+      fireEvent.click(r2Allow);
+    });
+    expect(calls.filter(c => c.method === "inbox.resolve_permission").map(c => (c.params as { request_id: string }).request_id)).toEqual(["r1", "r2"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("R2-New-P0: failed thread.create and unsent blank-page drafts stay recoverable in shared blank draft bucket", async () => {
+  let rejectCreate1!: (err: unknown) => void;
+  let rejectCreate2!: (err: unknown) => void;
+  const { replies } = await mount(false, undefined, ["t1"], {
+    "inbox.list": [],
+    "thread.subscribe": [{
+      thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Ready" }, created_at_ms: 10,
+    }],
+  });
+
+  // Case 1: Unsent draft A on blank page -> switch to t1 -> click 新建对话 -> A is still there
+  typeIn("消息", "Unsent blank A");
+  await click("codex · t1");
+  await click("新建对话");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Unsent blank A");
+
+  // Case 2: Send A from blank page -> switch to t1 -> thread.create fails -> click 新建对话 -> A recovered
+  replies["thread.create"] = () => new Promise(resolve => { rejectCreate1 = resolve; });
+  typeIn("消息", "Failed create A");
+  await click("发送");
+  await click("codex · t1");
+  await act(async () => { rejectCreate1(new Error("create offline")); });
+  await click("新建对话");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed create A");
+
+  // Case 3: Send A2 -> switch to t1 -> click 新建对话 & type C -> thread.create fails -> merged as "A2\n\nC"
+  replies["thread.create"] = () => new Promise(resolve => { rejectCreate2 = resolve; });
+  typeIn("消息", "Failed create A2");
+  await click("发送");
+  await click("codex · t1");
+  await click("新建对话");
+  typeIn("消息", "New draft C");
+  await act(async () => { rejectCreate2(new Error("create timeout")); });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed create A2\n\nNew draft C");
+});
+
+it("R2-P1-1: late thread.create does not steal focus or draft C after closing last tab or navigating to Inbox", async () => {
+  let resolveCreate1!: (value: unknown) => void;
+  let resolveCreate2!: (value: unknown) => void;
+  const { calls, replies } = await mount(false, undefined, ["t1"], {
+    "inbox.list": [],
+    "thread.subscribe": ({ thread_id }: { thread_id: string }) => [{
+      thread_id, turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Ready " + thread_id }, created_at_ms: 10,
+    }],
+  });
+
+  // Scenario A: blank page sends A -> switch to t1 -> close last tab t1 (back to blank page) -> type C -> late create resolves
+  replies["thread.create"] = () => new Promise(resolve => { resolveCreate1 = resolve; });
+  replies["thread.prompt"] = "turn-a";
+  typeIn("消息", "Prompt A");
+  await click("发送");
+  await click("codex · t1");
+  await click("关闭 Chat Worker · codex · t1");
+  typeIn("消息", "Draft C after close");
+
+  await act(async () => {
+    resolveCreate1({ thread_id: "new-after-close", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+  });
+  // Must remain on blank page with Draft C untouched and no leaked subscription to new-after-close
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Draft C after close");
+  expect(calls.some(c => c.method === "thread.subscribe" && (c.params as { thread_id: string }).thread_id === "new-after-close")).toBe(false);
+
+  // Scenario B: blank page sends B -> navigate to Inbox ("审批") -> late create resolves
+  replies["thread.create"] = () => new Promise(resolve => { resolveCreate2 = resolve; });
+  replies["thread.prompt"] = "turn-b";
+  typeIn("消息", "Prompt B");
+  await click("发送");
+  await click("审批");
+
+  await act(async () => {
+    resolveCreate2({ thread_id: "new-while-inbox", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+  });
+  // Must stay on Inbox page (pressed) and NOT steal focus back to studio or subscribe leaked thread
+  expect(screen.getByRole("button", { name: "审批" }).getAttribute("aria-pressed")).toBe("true");
+  expect(calls.some(c => c.method === "thread.subscribe" && (c.params as { thread_id: string }).thread_id === "new-while-inbox")).toBe(false);
+});
+
+it("R2-P1-2: locks newly created thread before activation through prompt in-flight and pre-turn_started window so follow-ups enqueue", async () => {
+  vi.useFakeTimers();
+  try {
+    const baseTime = 1_701_100_000_000;
+    vi.setSystemTime(baseTime);
+    let resolveCreate!: (value: unknown) => void;
+    let resolvePromptA!: (value: unknown) => void;
+    const { calls, replies } = await mount(false, undefined, [], {
+      "inbox.list": [],
+      "thread.subscribe": [],
+    });
+
+    replies["thread.create"] = () => new Promise(resolve => { resolveCreate = resolve; });
+    replies["thread.prompt"] = () => new Promise(resolve => { resolvePromptA = resolve; });
+    replies["thread.queue_enqueue"] = ({ thread_id, text, frozen_config }: { thread_id: string; text: string; frozen_config: unknown }) => ({
+      item: {
+        queue_id: "q-" + text, thread_id, position: 1, text, frozen_config,
+        attachments: [], status: "queued", created_at_ms: Date.now(), updated_at_ms: Date.now(),
+      },
+    });
+
+    // Submit A from blank page
+    typeIn("消息", "First A");
+    await click("发送");
+
+    // thread.create resolves -> activates new-locked while thread.prompt(new-locked, A) is still pending
+    await act(async () => {
+      resolveCreate({ thread_id: "new-locked", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+    });
+    expect(calls.filter(c => c.method === "thread.prompt")).toHaveLength(1);
+
+    // Advance 6s, then user submits B on new-locked while A's prompt is still in flight
+    act(() => { vi.advanceTimersByTime(6_000); });
+    typeIn("消息", "Follow-up B");
+    const queueBtn1 = screen.getByRole("button", { name: "加入队列" });
+    await act(async () => { fireEvent.click(queueBtn1); });
+    expect(calls.filter(c => c.method === "thread.prompt")).toHaveLength(1);
+    expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(1);
+
+    // A's thread.prompt resolves, but turn_started has NOT arrived yet -> still locked to enqueue & clock continues from A
+    await act(async () => { resolvePromptA("turn-a"); });
+    act(() => { vi.advanceTimersByTime(5_000); });
+    expect(screen.getByText("11s")).toBeTruthy();
+
+    typeIn("消息", "Follow-up C");
+    const queueBtn2 = screen.getByRole("button", { name: "加入队列" });
+    await act(async () => { fireEvent.click(queueBtn2); });
+    expect(calls.filter(c => c.method === "thread.prompt")).toHaveLength(1);
+    expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(2);
+    expect(screen.getByText("11s")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("R2-P1-3: clears draft on enqueue immediately so A failure + B enqueue success leaves only A, and dual failure restores A then B then C", async () => {
+  let rejectPromptA!: (err: unknown) => void;
+  let resolveEnqueueB!: (value: unknown) => void;
+  const qB = {
+    queue_id: "q-b-1", thread_id: "t1", position: 1, text: "Queued B",
+    frozen_config: { agent_slot: "codex", permission_mode: "ask" },
+    attachments: [], status: "queued", created_at_ms: 100, updated_at_ms: 100,
+  };
+  const { replies } = await mount(false, undefined, ["t1"], {
+    "inbox.list": [],
+    "thread.subscribe": [{
+      thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Ready" }, created_at_ms: 10,
+    }],
+  });
+
+  await click("codex · t1");
+  replies["thread.prompt"] = () => new Promise(resolve => { rejectPromptA = resolve; });
+  replies["thread.queue_enqueue"] = () => new Promise(resolve => { resolveEnqueueB = resolve; });
+
+  // A in flight -> enqueue B -> close tab -> A fails first -> B succeeds -> reopen t1
+  typeIn("消息", "Prompt A");
+  await click("发送");
+  typeIn("消息", "Queued B");
+  await click("加入队列");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+
+  await click("关闭 Chat Worker · codex · t1");
+  await act(async () => { rejectPromptA(new Error("A failed")); });
+  replies["thread.queue_list"] = { items: [qB] };
+  await act(async () => { resolveEnqueueB({ item: qB }); });
+
+  await click("codex · t1");
+  // Queue has B; composer MUST contain only "Prompt A", NOT duplicated "Prompt A\n\nQueued B"
+  expect(screen.getByText("Queued B")).toBeTruthy();
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Prompt A");
+
+  // Dual failure: A2 fails first, B2 enqueue also fails after user typed C -> ordered "Prompt A2\n\nQueued B2\n\nTyped C"
+  let rejectPromptA2!: (err: unknown) => void;
+  let rejectEnqueueB2!: (err: unknown) => void;
+  replies["thread.prompt"] = () => new Promise(resolve => { rejectPromptA2 = resolve; });
+  replies["thread.queue_enqueue"] = () => new Promise(resolve => { rejectEnqueueB2 = resolve; });
+  typeIn("消息", "Prompt A2");
+  await click("发送");
+  typeIn("消息", "Queued B2");
+  await click("加入队列");
+  typeIn("消息", "Typed C");
+
+  await act(async () => { rejectPromptA2(new Error("A2 failed")); });
+  await act(async () => { rejectEnqueueB2(new Error("B2 failed")); });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Prompt A2\n\nQueued B2\n\nTyped C");
+});
+
+it("R2-P1-9: negative server clock skew (-60s) does not jump local stopwatch from 11s to 1m 11s on second turn event", async () => {
+  vi.useFakeTimers();
+  try {
+    const clientNow = 1_701_200_000_000;
+    vi.setSystemTime(clientNow);
+
+    const { replies, push } = await mount(false, undefined, ["t1"], {
+      "inbox.list": [],
+      "thread.subscribe": [{
+        thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+        event_kind: "turn_completed", payload: { final_text: "Prior" },
+        created_at_ms: clientNow - 120_000,
+      }],
+    });
+
+    await click("codex · t1");
+    replies["thread.prompt"] = "turn-neg";
+    typeIn("消息", "Run negative skewed turn");
+    await click("发送");
+
+    // Advance 11s locally -> displays 11s
+    act(() => { vi.advanceTimersByTime(11_000); });
+    expect(screen.getByText("11s")).toBeTruthy();
+
+    // Server clock is 60s BEHIND browser: turn_started then user_message arrive for same turn
+    push("event.thread_event", {
+      event: {
+        thread_id: "t1", turn_id: "turn-neg", item_id: null, seq: 2,
+        event_kind: "turn_started", payload: { started_at_ms: clientNow - 60_000 },
+        created_at_ms: clientNow - 60_000,
+      },
+    });
+    expect(screen.getByText("11s")).toBeTruthy();
+
+    push("event.thread_event", {
+      event: {
+        thread_id: "t1", turn_id: "turn-neg", item_id: null, seq: 3,
+        event_kind: "user_message", payload: { text: "Run negative skewed turn" },
+        created_at_ms: clientNow - 59_900,
+      },
+    });
+    // MUST stay at 11s and NEVER jump to 1m 11s!
+    expect(screen.getByText("11s")).toBeTruthy();
+    expect(screen.queryByText(/1m 11s/)).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("R3-P0a: switching target node from an empty thread preserves blank draft A and safely merges non-empty thread drafts", async () => {
+  await mount(false, undefined, ["t1"], {
+    ...remoteReplies,
+    "inbox.list": [],
+    "thread.subscribe": [{
+      thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Ready" }, created_at_ms: 10,
+    }],
+  });
+
+  // Path A: blank page has draft A -> switch to empty t1 -> switch target node -> blank & 新建对话 still show A
+  typeIn("消息", "Blank draft A");
+  await click("codex · t1");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote" } });
+  });
+  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A");
+
+  await click("新建对话");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A");
+
+  // Safe migration from non-empty active thread t1 merges with existing blank bucket instead of clobbering it
+  await click("codex · t1");
+  typeIn("消息", "Thread draft D");
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "local" } });
+  });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A\n\nThread draft D");
+  await click("codex · t1");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+});
+
+it("R3-P0b: switching target node while pending thread.create fails keeps both returned draft A and newly typed draft C", async () => {
+  let rejectCreate!: (err: unknown) => void;
+  let resolveLoadNode!: (node: NodeSettingsSnapshot) => void;
+  const { replies } = await mount(false, undefined, ["t1"], {
+    ...remoteReplies,
+    "inbox.list": [],
+    "thread.subscribe": [{
+      thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Ready" }, created_at_ms: 10,
+    }],
+  });
+
+  // Path B: send A from blank page (thread.create pending) -> type C -> switch node (loadNode pending)
+  // -> thread.create fails while loadNode is awaiting (prev[""] becomes "Failed A\n\nTyped C")
+  // -> loadNode settles -> MUST retain both A and C without overwriting with stale "Typed C"
+  replies["thread.create"] = () => new Promise(resolve => { rejectCreate = resolve; });
+
+  typeIn("消息", "Failed A");
+  await click("发送");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+  typeIn("消息", "Typed C");
+
+  replies["node.settings_get"] = () => new Promise(resolve => { resolveLoadNode = resolve; });
+  fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote" } });
+
+  await act(async () => {
+    rejectCreate(new Error("create failed during loadNode"));
+  });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed A\n\nTyped C");
+
+  await act(async () => {
+    resolveLoadNode(remote);
+  });
+  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed A\n\nTyped C");
+});
+
+it("R3-P1: holds source blank lock until selectThread settles so concurrent submit B during slow initial subscribe never creates a duplicate thread", async () => {
+  let resolveCreateA!: (value: unknown) => void;
+  let resolveSubscribeA!: (value: unknown) => void;
+  let resolvePromptA!: (value: unknown) => void;
+  const { calls, replies } = await mount(false, undefined, ["t1"], {
+    "inbox.list": [],
+    "thread.subscribe": ({ thread_id }: { thread_id: string }) => {
+      if (thread_id === "new-slow") {
+        return new Promise(resolve => { resolveSubscribeA = resolve; });
+      }
+      if (thread_id === "new-abandoned") {
+        return new Promise(resolve => { resolveSubscribeA = resolve; });
+      }
+      return [{
+        thread_id, turn_id: "turn-0", item_id: null, seq: 1,
+        event_kind: "turn_completed", payload: { final_text: "Ready " + thread_id }, created_at_ms: 10,
+      }];
+    },
+  });
+
+  replies["thread.create"] = () => new Promise(resolve => { resolveCreateA = resolve; });
+  replies["thread.prompt"] = () => new Promise(resolve => { resolvePromptA = resolve; });
+  replies["thread.queue_enqueue"] = ({ thread_id, text, frozen_config }: { thread_id: string; text: string; frozen_config: unknown }) => ({
+    item: {
+      queue_id: "q-" + text, thread_id, position: 1, text, frozen_config,
+      attachments: [], status: "queued", created_at_ms: Date.now(), updated_at_ms: Date.now(),
+    },
+  });
+
+  // 1. Submit A from blank page -> thread.create resolves, but initial thread.subscribe("new-slow") is still pending
+  typeIn("消息", "Prompt A");
+  await click("发送");
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(1);
+
+  await act(async () => {
+    resolveCreateA({ thread_id: "new-slow", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+  });
+  expect(calls.filter(c => c.method === "thread.subscribe" && (c.params as { thread_id: string }).thread_id === "new-slow")).toHaveLength(1);
+
+  // UI is still on blank page while selectThread awaits subscribe -> user types B and clicks 发送
+  typeIn("消息", "Prompt B");
+  await click("发送");
+
+  // MUST NOT trigger a second thread.create, MUST keep B intact, and MUST NOT cause duplicate thread / unsubscribe race
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(1);
+  expect(screen.getByRole("alert").textContent).toContain("当前对话正在发送中");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Prompt B");
+
+  // 2. Now initial subscribe resolves -> activates new-slow, migrates B, and keeps new-slow locked while prompt A is in flight
+  await act(async () => {
+    resolveSubscribeA([]);
+  });
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(1);
+  expect(calls.filter(c => c.method === "thread.prompt")).toHaveLength(1);
+  expect(calls.findLast(c => c.method === "thread.prompt")).toEqual({
+    method: "thread.prompt",
+    params: { thread_id: "new-slow", text: "Prompt A" },
+  });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Prompt B");
+
+  // Submitting B now on activated new-slow enqueues into new-slow instead of sending a 2nd prompt or creating a 2nd thread
+  await click("加入队列");
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(1);
+  expect(calls.filter(c => c.method === "thread.prompt")).toHaveLength(1);
+  expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(1);
+
+  await act(async () => { resolvePromptA("turn-a"); });
+
+  // 3. Navigating away during slow subscribe abandons activation, unsubscribes, and releases blank source lock cleanly
+  let resolveCreate2!: (value: unknown) => void;
+  replies["thread.create"] = () => new Promise(resolve => { resolveCreate2 = resolve; });
+  replies["thread.prompt"] = "turn-abandoned";
+  await click("新建对话");
+  typeIn("消息", "Prompt C");
+  await click("发送");
+  await act(async () => {
+    resolveCreate2({ thread_id: "new-abandoned", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+  });
+  await click("codex · t1");
+  await act(async () => { resolveSubscribeA([]); });
+  expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "new-abandoned" } });
+
+  // Blank lock was released after abandoned selectThread settled -> user can start a new chat normally
+  replies["thread.create"] = { thread_id: "new-ok", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" };
+  replies["thread.prompt"] = "turn-ok";
+  await click("新建对话");
+  typeIn("消息", "Prompt D");
+  await click("发送");
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(3);
+  expect(calls.findLast(c => c.method === "thread.prompt")).toEqual({
+    method: "thread.prompt",
+    params: { thread_id: "new-ok", text: "Prompt D" },
+  });
+});

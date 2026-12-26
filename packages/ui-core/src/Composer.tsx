@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type {
   AdapterKind,
   NodeSettingsSnapshot,
@@ -29,6 +29,7 @@ export function adapterKey(adapter: AdapterKind) {
 
 export type Message = {
   text: string;
+  rawText?: string;
   adapter: AdapterKind;
   model: string;
   effort: string | null;
@@ -161,8 +162,9 @@ type ComposerProps = {
   onCancel?: () => void;
   onOpenTerminal?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  approvalBar?: ReactNode;
   queueItems?: QueuedMessage[];
-  onEnqueue?: (text: string, frozenConfig: QueuedMessageConfig) => Promise<boolean>;
+  onEnqueue?: (text: string, frozenConfig: QueuedMessageConfig, rawText?: string) => Promise<boolean>;
   onSaveQueueEdit?: (
     queueId: string,
     text: string,
@@ -188,6 +190,7 @@ export function Composer({
   onCancel,
   onOpenTerminal,
   textareaRef,
+  approvalBar,
   queueItems,
   onEnqueue,
   onSaveQueueEdit,
@@ -308,6 +311,7 @@ export function Composer({
 
   return (
     <div className="composer-dock">
+      {approvalBar}
       {queueItems !== undefined && (
         <MessageQueueTray
           items={queueItems}
@@ -362,28 +366,25 @@ export function Composer({
           if (isRunning && onEnqueue) {
             setSubmittingQueue(true);
             try {
-              const enqueued = await onEnqueue(trimmed, buildFrozenConfig());
-              if (enqueued) onTextChange("");
+              await onEnqueue(trimmed, buildFrozenConfig(), text);
             } finally {
               setSubmittingQueue(false);
             }
             return;
           }
 
+          const rawText = text;
           const model = modelValue.trim();
           const effort = effortValue.trim();
           const changed = model !== initialModel || effort !== initialEffort;
-          if (
-            await onSend({
-              text: trimmed,
-              adapter: slot.adapter,
-              model: changed ? model : "",
-              effort: effort || null,
-              permission_mode: permMode,
-            })
-          ) {
-            onTextChange("");
-          }
+          await onSend({
+            text: trimmed,
+            rawText,
+            adapter: slot.adapter,
+            model: changed ? model : "",
+            effort: effort || null,
+            permission_mode: permMode,
+          });
         }}
       >
         {editingQueue && (
