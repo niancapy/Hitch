@@ -4,7 +4,10 @@ use super::*;
 use futures::{SinkExt, StreamExt, channel::mpsc, future::poll_fn};
 use hitchd_mesh::transport::blind::{Grant, Records, check_origin};
 use hitchd_relay::protocol::*;
-use std::{collections::VecDeque, task::Poll};
+use std::{
+    collections::VecDeque,
+    task::{Context, Poll},
+};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
@@ -15,7 +18,11 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Result<T> = std::result::Result<T, MeshError>;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_WINDOW: usize = 65536;
+const MAX_WINDOW: usize = 1024 * 1024;
 const MAX_STREAMS: usize = 128;
+
+#[cfg(test)]
+mod tests;
 
 async fn connect(url: String) -> Result<Socket> {
     let mut request = url.into_client_request().map_err(|_| MeshError::Link)?;
@@ -77,14 +84,18 @@ struct Stream {
     input: mpsc::Sender<Bytes>,
     output: mpsc::Receiver<Bytes>,
     received: u64,
+    consumed: u64,
+    acknowledged: u64,
+    inbox: VecDeque<Bytes>,
+    in_flight: bool,
     credit: FlowWindow,
-    retained: VecDeque<Bytes>,
     pending: Option<Bytes>,
 }
 
 impl Stream {
     fn new(id: String, window: usize) -> (Self, Records) {
-        let (input, rx) = mpsc::channel(64);
+        // One sender slot and no extra capacity: readiness returns when rx takes the record.
+        let (input, rx) = mpsc::channel(0);
         let (tx, output) = mpsc::channel(4);
         (
             Self {
@@ -93,36 +104,62 @@ impl Stream {
                 output,
                 credit: FlowWindow::new(window),
                 received: 0,
-                retained: VecDeque::new(),
+                consumed: 0,
+                acknowledged: 0,
+                inbox: VecDeque::new(),
+                in_flight: false,
                 pending: None,
             },
             Records { tx, rx },
         )
     }
 
-    fn ack(&mut self, through: u64) -> Result<()> {
-        let n = self.credit.ack(through).map_err(|_| MeshError::Frame)?;
-        self.retained.drain(..n);
-        Ok(())
-    }
-
-    fn receive(&mut self, frame: DataFrame<'_>) -> Result<()> {
-        if frame.offset != self.received {
+    fn receive(&mut self, frame: DataFrame<'_>, window: usize) -> Result<()> {
+        if frame.offset != self.received
+            || self.received - self.consumed + frame.record.len() as u64 > window as u64
+        {
             return Err(MeshError::Frame);
         }
-        self.input
-            .try_send(Bytes::copy_from_slice(frame.record))
-            .map_err(|_| MeshError::Busy)?;
+        if self.in_flight && self.received == self.consumed {
+            // Resume replays the record already offered to rx. Never offer it twice.
+            if self.inbox[0] != frame.record {
+                return Err(MeshError::Frame);
+            }
+        } else {
+            self.inbox.push_back(Bytes::copy_from_slice(frame.record));
+        }
         self.received += frame.record.len() as u64;
         Ok(())
     }
 
-    fn resume(&self) -> ResumeStream {
+    fn deliver(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        while self.consumed < self.received {
+            match self.input.poll_ready(cx) {
+                Poll::Pending => break,
+                Poll::Ready(Err(_)) => return Err(MeshError::Offline),
+                Poll::Ready(Ok(())) => {}
+            }
+            if self.in_flight {
+                self.consumed += self.inbox.pop_front().unwrap().len() as u64;
+            } else {
+                self.input
+                    .start_send(self.inbox[0].clone())
+                    .map_err(|_| MeshError::Offline)?;
+            }
+            self.in_flight = !self.in_flight;
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> ResumeStream {
+        self.inbox.truncate(usize::from(self.in_flight));
+        self.received = self.consumed;
+        self.acknowledged = self.consumed;
         // v1 accepts only an exact send tail. The relay retains that prefix
         // for the client, so resending it here would duplicate Noise records.
         ResumeStream {
             id: self.id.clone(),
-            recv_through: self.received,
+            recv_through: self.consumed,
             send_through: self.credit.next_offset(),
         }
     }
@@ -132,6 +169,9 @@ async fn outbound(streams: &mut VecDeque<Stream>) -> Result<Message> {
     poll_fn(|cx| {
         for _ in 0..streams.len() {
             let mut stream = streams.pop_front().unwrap();
+            if stream.input.is_closed() || stream.deliver(cx).is_err() {
+                return Poll::Ready(close(stream.id));
+            }
             if stream.pending.is_none() {
                 match stream.output.poll_next_unpin(cx) {
                     Poll::Ready(Some(bytes)) => stream.pending = Some(bytes),
@@ -148,10 +188,8 @@ async fn outbound(streams: &mut VecDeque<Stream>) -> Result<Message> {
                         .credit
                         .push(offset, bytes.len())
                         .map_err(|_| MeshError::Frame)?;
-                    let frame = Bytes::from(frame);
-                    stream.retained.push_back(frame.clone());
                     streams.push_back(stream);
-                    return Poll::Ready(Ok(Message::Binary(frame)));
+                    return Poll::Ready(Ok(Message::binary(frame)));
                 }
                 stream.pending = Some(bytes);
             }
@@ -231,7 +269,7 @@ impl Agent {
                 Ok(Connection {
                     socket,
                     epoch,
-                    window: window.min(1024 * 1024),
+                    window: window.min(MAX_WINDOW),
                     ticket: resume_ticket,
                 })
             }
@@ -266,7 +304,7 @@ impl Agent {
                 }
                 let resume = (!streams.is_empty()).then(|| Resume {
                     ticket: connection.ticket.clone(),
-                    streams: streams.iter().map(Stream::resume).collect(),
+                    streams: streams.iter_mut().map(Stream::resume).collect(),
                 });
                 let result = if resume.is_some() {
                     match tokio::time::timeout_at(deadline, self.register(resume)).await {
@@ -312,15 +350,32 @@ impl Connection {
         let socket = &mut self.socket;
         let epoch = self.epoch;
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        let mut flush = tokio::time::interval(Duration::from_millis(10));
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         heartbeat.tick().await;
         let mut last = Instant::now();
         loop {
             if agent.is_none() && streams.is_empty() {
                 return Ok(());
             }
+            // A credit-blocked sender no longer polls output, so a local drop needs a wakeup.
+            let active = streams.iter().any(|s| {
+                s.received != s.acknowledged || s.credit.next_offset() != s.credit.through()
+            });
             let incoming = tokio::select! {
                 out = outbound(streams) => {
                     send(socket, out?).await?;
+                    continue;
+                }
+                _ = flush.tick(), if active => {
+                    for stream in streams.iter_mut().filter(|s| s.consumed != s.acknowledged) {
+                        control(socket, Control::Ack {
+                            id: stream.id.clone(),
+                            epoch,
+                            through: stream.consumed,
+                        }).await?;
+                        stream.acknowledged = stream.consumed;
+                    }
                     continue;
                 }
                 _ = heartbeat.tick() => {
@@ -356,7 +411,7 @@ impl Connection {
                         epoch: current,
                         through,
                     } => match streams.iter_mut().find(|s| s.id == id) {
-                        Some(s) if epoch == current => s.ack(through).err().map(|_| id),
+                        Some(s) if epoch == current => s.credit.ack(through).err().map(|_| id),
                         _ => Some(id),
                     },
                     Control::Ping => {
@@ -370,16 +425,7 @@ impl Connection {
                     let frame = decode_data(&bytes).map_err(|_| MeshError::Frame)?;
                     let id = frame.id.to_owned();
                     if let Some(s) = streams.iter_mut().find(|s| s.id == id) {
-                        if s.receive(frame).is_ok() {
-                            control(
-                                socket,
-                                Control::Ack {
-                                    id,
-                                    epoch,
-                                    through: s.received,
-                                },
-                            )
-                            .await?;
+                        if s.receive(frame, self.window).is_ok() {
                             continue;
                         }
                     }
@@ -423,7 +469,8 @@ pub(super) async fn dial(router: &Arc<MeshRouter>, grant: Arc<Grant>) -> Result<
         let mut link = Connection {
             socket,
             epoch,
-            window: MIN_WINDOW,
+            // Opened carries no window. Send conservatively but accept the agent's full credit.
+            window: MAX_WINDOW,
             ticket: String::new(),
         };
         let _ = link.pump(&mut VecDeque::from([stream]), None).await;
@@ -495,6 +542,12 @@ impl Mesh {
 }
 
 impl GatewayState {
+    fn register_invitation_secrets(&self, inv: &RelayInvitation) {
+        self.redactor.register_secret(&inv.psk);
+        self.redactor.register_secret(&inv.nonce);
+        self.redactor.register_secret(&inv.routing_token);
+    }
+
     async fn configure_relay(&self, p: RelayConfigureParams) -> RpcResult<RelayState> {
         let mesh = &self.mesh;
         if !p.enabled {
@@ -563,6 +616,7 @@ impl GatewayState {
                 if grants.len() >= MAX_STREAMS {
                     return Err(error(429, "Relay invitation limit reached"));
                 }
+                self.register_invitation_secrets(&invitation);
                 grants.insert(invitation.kid.clone(), grant);
                 encode(RelayInviteResult { invitation })
             }
@@ -580,6 +634,7 @@ impl GatewayState {
                     return Err(error(403, "Invalid relay peer"));
                 }
                 let grant = Arc::new(Grant::accept(inv).map_err(mesh_error)?);
+                self.register_invitation_secrets(grant.invitation());
                 if mesh.router.active_path(&id) == Some(ActivePath::BlindRelay) {
                     return Err(error(409, "Relay already connected"));
                 }

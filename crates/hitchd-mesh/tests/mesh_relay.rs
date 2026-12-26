@@ -603,6 +603,44 @@ async fn blind_relay_rejects_changed_keys_replay_and_via_fallback() {
 }
 
 #[tokio::test]
+async fn blind_bound_redial_replaces_half_open_session() {
+    use futures::channel::mpsc;
+    use hitchd_mesh::transport::blind::{Grant, Records};
+    let a = Node::new("agent");
+    let b = Node::new("client");
+    let grant =
+        Arc::new(Grant::issue(&a.identity, "wss://relay.invalid", &"A".repeat(43)).unwrap());
+    let client = Arc::new(Grant::accept(grant.invitation().clone()).unwrap());
+    let connect = async |stream: &str| {
+        let (c_tx, a_rx) = mpsc::channel(4);
+        let (a_tx, c_rx) = mpsc::channel(4);
+        let keep_open = c_tx.clone();
+        let (agent, peer) = tokio::join!(
+            a.router
+                .attach_blind(Records { tx: a_tx, rx: a_rx }, grant.clone(), stream),
+            b.router
+                .attach_blind(Records { tx: c_tx, rx: c_rx }, client.clone(), stream)
+        );
+        assert_eq!(&peer.unwrap(), a.id());
+        assert_eq!(&agent.unwrap(), b.id());
+        keep_open
+    };
+    let _half_open = connect("0123456789abcdef0123456789abcdef").await;
+    a.rpc(&b, 1, None).await;
+    b.router.disconnect(a.id()).await;
+    let old = a.router.link_epoch(b.id()).unwrap();
+    timeout(
+        Duration::from_secs(2),
+        connect("fedcba9876543210fedcba9876543210"),
+    )
+    .await
+    .unwrap();
+    assert_ne!(a.router.link_epoch(b.id()).unwrap(), old);
+    a.rpc(&b, 1, None).await;
+    b.rpc(&a, 1, None).await;
+}
+
+#[tokio::test]
 async fn modified_relay_ciphertext_cannot_consume_invitation() {
     use futures::{SinkExt, StreamExt, channel::mpsc};
     use hitchd_mesh::transport::blind::{Grant, Records};

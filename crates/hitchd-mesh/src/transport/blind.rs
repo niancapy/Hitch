@@ -22,6 +22,20 @@ pub fn check_origin(raw: &str) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn blind_invitation_allows_bounded_clock_skew() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let identity = NodeIdentity::load_or_generate(&home).unwrap();
+    let grant = Grant::issue(&identity, "wss://relay.invalid", &"A".repeat(43)).unwrap();
+    for (ttl, accepted) in [(330_000, true), (370_000, false), (-1, false)] {
+        let mut inv = grant.invitation().clone();
+        inv.expires_at_ms = now_ms() + ttl;
+        inv.signature = hex::encode(identity.sign(&signed(&inv).unwrap()));
+        assert_eq!(Grant::accept(inv).is_ok(), accepted, "ttl {ttl}");
+    }
+}
+
 fn signed(inv: &RelayInvitation) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
         "hitch/relay/invitation",
@@ -84,7 +98,7 @@ impl Grant {
             || inv.psk.len() != 64
             || !inv.kid.bytes().all(|b| b.is_ascii_hexdigit())
             || inv.expires_at_ms <= now_ms()
-            || inv.expires_at_ms > now_ms() + 300_000
+            || inv.expires_at_ms > now_ms() + 300_000 + 60_000
         {
             return Err(MeshError::Auth);
         }

@@ -257,14 +257,17 @@ impl MeshRouter {
             grant.authenticate(stream, &self.identity, &self.store, stream_id),
         )
         .await??;
-        if self
-            .active_path(&id)
-            .is_some_and(|path| !matches!(path, ActivePath::Via | ActivePath::BlindRelay))
-        {
-            self.disconnect(&id).await;
-        }
         if !grant.live() {
             return Err(MeshError::Auth);
+        }
+        if self
+            .active_path(&id)
+            .is_some_and(|path| path != ActivePath::Via)
+        {
+            self.disconnect(&id).await;
+            if !grant.live() {
+                return Err(MeshError::Auth);
+            }
         }
         self.install(id, session, revoked, ActivePath::BlindRelay)
     }
