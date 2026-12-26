@@ -218,6 +218,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
   const reconnectEpochRef = useRef(0);
   const threadListEpochRef = useRef(0);
+  const threadListSettledEpochRef = useRef(0);
   const threadListWaitersRef = useRef<
     Array<{ epoch: number; resolve: (rows: ThreadSummary[] | undefined) => void }>
   >([]);
@@ -1135,7 +1136,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     if (threadListEpochRef.current >= epoch) {
       return Promise.resolve(threadsRef.current);
     }
-    if (signal?.aborted) {
+    if (threadListSettledEpochRef.current >= epoch || signal?.aborted) {
       return Promise.resolve(undefined);
     }
     return new Promise(resolve => {
@@ -1575,6 +1576,17 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     }, report);
 
     let backgroundStarted = false;
+    let threadListStarted = false;
+    let threadListSettled = false;
+    const settleThreadList = (rows: ThreadSummary[] | undefined) => {
+      if (threadListSettled) return;
+      threadListSettled = true;
+      if (rows !== undefined) {
+        threadListEpochRef.current = Math.max(threadListEpochRef.current, currentReconnectEpoch);
+      }
+      threadListSettledEpochRef.current = Math.max(threadListSettledEpochRef.current, currentReconnectEpoch);
+      resolveThreadListWaiters(currentReconnectEpoch, rows);
+    };
     void run(async () => {
       try {
         const response = await fetch("/health", { signal: controller.signal });
@@ -1767,14 +1779,11 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           if (desiredNodeRef.current && desiredNodeRef.current !== requestedNodeId) return;
           prepared.commit();
         };
-        await Promise.all([
-          loadReconnectNode(),
-          refreshHosts(),
-          client.threadList().then(rows => {
+        const threadListTask = client.threadList().then(
+          rows => {
             if (controller.signal.aborted) return;
             setThreads(rows);
-            threadListEpochRef.current = currentReconnectEpoch;
-            resolveThreadListWaiters(currentReconnectEpoch, rows);
+            settleThreadList(rows);
             updateTurnClock(current => {
               let changed = false;
               const next = { ...current };
@@ -1807,22 +1816,32 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
               }
               return changed ? next : current;
             });
-          }),
+          },
+          err => {
+            if (!controller.signal.aborted) {
+              settleThreadList(undefined);
+            }
+            throw err;
+          },
+        );
+        threadListStarted = true;
+        await Promise.all([
+          loadReconnectNode(),
+          refreshHosts(),
+          threadListTask,
           activeThreadId ? loadThreadQueue(activeThreadId, controller.signal, { silentIfInactive: true }) : Promise.resolve(),
         ]);
       } finally {
         if (!backgroundStarted) releaseOverlays();
-        if (threadListEpochRef.current < currentReconnectEpoch) {
-          resolveThreadListWaiters(currentReconnectEpoch, undefined);
+        if (!threadListStarted) {
+          settleThreadList(undefined);
         }
       }
     });
     return () => {
       controller.abort();
       releaseOverlays();
-      if (threadListEpochRef.current < currentReconnectEpoch) {
-        resolveThreadListWaiters(currentReconnectEpoch, undefined);
-      }
+      settleThreadList(undefined);
     };
   }, [state, client]);
 

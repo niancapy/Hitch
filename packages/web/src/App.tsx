@@ -565,10 +565,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const latestEvents = gateway.getThreadEventsSnapshot(handle.threadId);
     const authoritativeRows =
       freshRows ?? (gateway.getThreadListEpoch() >= expectedEpoch ? gateway.getThreadsSnapshot() : undefined);
+    const hasAuthoritativeRows = authoritativeRows !== undefined;
     const summary = authoritativeRows?.find(t => t.thread_id === handle.threadId);
     const knownLastSeq = typeof summary?.last_seq === "number" ? summary.last_seq : undefined;
 
-    if (!isInitialReplayPotentiallyTruncated(replayEvents, latestEvents, knownLastSeq)) {
+    if (hasAuthoritativeRows && !isInitialReplayPotentiallyTruncated(replayEvents, latestEvents, knownLastSeq)) {
       clearHandleTailSync(handle);
       handle.status = "ready";
       handle.disconnectedDuringSync = false;
