@@ -307,6 +307,53 @@ async fn wave1_cold_model_uses_one_final_request_and_reports_errors() {
 }
 
 #[tokio::test]
+async fn wave1_cold_explicit_model_omits_slot_effort() {
+    let server = fixture_with_defaults("1k", "", true).await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    let response = call(
+        &mut ws,
+        "thread.set_model",
+        json!({
+            "thread_id":id, "adapter":{"slot":"codex"}, "model":"target-model", "effort":null
+        }),
+    )
+    .await;
+    assert!(response.get("result").is_some(), "{response}");
+    let calls = handshake_log(&server, &id);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[2]["method"], "session/set_model");
+    assert_eq!(calls[2]["params"]["modelId"], "target-model");
+    assert_eq!(calls[2]["params"].get("effort"), None);
+    let events = server.hub.storage.query_events_after(&id, 0, None).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_kind, ThreadEventKind::ModelChanged);
+    assert_eq!(events[0].payload["model"], "target-model");
+    assert_eq!(events[0].payload.get("effort"), Some(&Value::Null));
+
+    // A queued model override inherits the live session's spawned effort.
+    let queued = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({"thread_id":id, "text":"next", "frozen_config":{"model":"next-model"}}),
+    )
+    .await;
+    assert!(queued.get("result").is_some(), "{queued}");
+    let turn = server
+        .state
+        .dispatch_next_queued_message(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+    let calls = handshake_log(&server, &id);
+    assert_eq!(calls[3]["sessionId"], calls[2]["sessionId"]);
+    assert_eq!(calls[3]["method"], "session/set_model");
+    assert_eq!(calls[3]["params"]["modelId"], "next-model");
+    assert_eq!(calls[3]["params"].get("effort"), None);
+}
+
+#[tokio::test]
 async fn wave1_hot_turn_prewarms_only_initialize_and_reuses_pid() {
     let server = fixture("1k", "").await;
     let mut ws = server.connect().await;

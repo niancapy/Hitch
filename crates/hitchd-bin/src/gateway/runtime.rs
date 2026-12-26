@@ -424,11 +424,14 @@ impl GatewayState {
                 }
             }
         }
-        let slot = self
+        let mut slot = self
             .registry
             .ensure_enabled(&adapter)
             .map_err(disabled)?
             .config;
+        if explicit_model {
+            slot.default_effort = None;
+        }
         self.retire_endpoint(&thread.thread_id, session, &mut endpoint);
         let config = self.session_config(slot.clone(), root.to_owned(), mode, model, effort);
         self.spawn_session(session, &mut endpoint, &slot, config)
