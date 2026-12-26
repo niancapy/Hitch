@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { InboxResolvePermissionParams, PermissionDecision, PermissionRequest } from "@hitch/protocol";
 import {
   IconCheck,
@@ -10,12 +10,15 @@ import {
 } from "../icons";
 import { Button, Input } from "../primitives";
 
+export const APPROVAL_AUTO_SWITCH_GUARD_MS = 350;
+
 export type ThreadApprovalBarProps = {
   requests: PermissionRequest[];
   drafts: Record<string, string>;
   onDraft: (requestId: string, reason: string) => void;
   onResolve: (params: InboxResolvePermissionParams) => void | Promise<unknown>;
   busy?: boolean;
+  pendingRequestIds?: ReadonlySet<string>;
 };
 
 function resolveRejectDecision(options: readonly PermissionDecision[]): PermissionDecision | null {
@@ -30,8 +33,14 @@ export function ThreadApprovalBar({
   onDraft,
   onResolve,
   busy = false,
+  pendingRequestIds,
 }: ThreadApprovalBarProps) {
   const [selectedId, setSelectedId] = useState<string>(() => requests[0]?.request_id ?? "");
+  const [switchGuardedId, setSwitchGuardedId] = useState<string | null>(null);
+  const prevActiveIdRef = useRef<string>(requests[0]?.request_id ?? "");
+  const activeIdRef = useRef<string>(requests[0]?.request_id ?? "");
+  const pointerDownRequestIdRef = useRef<string | null>(null);
+  const switchGuardUntilRef = useRef<{ requestId: string; until: number } | null>(null);
 
   useEffect(() => {
     if (!requests.length) {
@@ -43,13 +52,67 @@ export function ThreadApprovalBar({
     }
   }, [requests, selectedId]);
 
-  if (!requests.length) return null;
+  const hasRequests = requests.length > 0;
+  const activeIndex = hasRequests
+    ? Math.max(
+        0,
+        requests.findIndex(item => item.request_id === selectedId),
+      )
+    : -1;
+  const current = hasRequests ? (requests[activeIndex] ?? requests[0]!) : null;
+  const currentRequestId = current?.request_id ?? "";
 
-  const activeIndex = Math.max(
-    0,
-    requests.findIndex(item => item.request_id === selectedId),
-  );
-  const current = requests[activeIndex] ?? requests[0]!;
+  if (!currentRequestId) {
+    prevActiveIdRef.current = "";
+    activeIdRef.current = "";
+    pointerDownRequestIdRef.current = null;
+    switchGuardUntilRef.current = null;
+  } else {
+    const prevId = prevActiveIdRef.current;
+    if (prevId && prevId !== currentRequestId) {
+      const previousDisappeared = !requests.some(item => item.request_id === prevId);
+      if (previousDisappeared) {
+        switchGuardUntilRef.current = {
+          requestId: currentRequestId,
+          until: Date.now() + APPROVAL_AUTO_SWITCH_GUARD_MS,
+        };
+      }
+    }
+    prevActiveIdRef.current = currentRequestId;
+    activeIdRef.current = currentRequestId;
+  }
+
+  useEffect(() => {
+    if (!currentRequestId) {
+      setSwitchGuardedId(null);
+      return;
+    }
+    const guard = switchGuardUntilRef.current;
+    if (!guard || guard.requestId !== currentRequestId) {
+      setSwitchGuardedId(prev => (prev === null ? prev : null));
+      return;
+    }
+    const remaining = guard.until - Date.now();
+    if (remaining <= 0) {
+      switchGuardUntilRef.current = null;
+      setSwitchGuardedId(null);
+      return;
+    }
+    setSwitchGuardedId(currentRequestId);
+    const timer = window.setTimeout(() => {
+      if (switchGuardUntilRef.current?.requestId === currentRequestId) {
+        switchGuardUntilRef.current = null;
+      }
+      if (pointerDownRequestIdRef.current && pointerDownRequestIdRef.current !== currentRequestId) {
+        pointerDownRequestIdRef.current = null;
+      }
+      setSwitchGuardedId(prev => (prev === currentRequestId ? null : prev));
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [currentRequestId]);
+
+  if (!current) return null;
+
   const { request_id, node_id, tool_name, summary, options } = current;
   const reasonDraft = drafts[request_id] ?? "";
   const trimmedReason = reasonDraft.trim();
@@ -58,6 +121,34 @@ export function ThreadApprovalBar({
   const allowAlwaysEnabled = options.includes("allow_always");
   const rejectDecision = resolveRejectDecision(options);
   const total = requests.length;
+  const isResolving = Boolean(busy || pendingRequestIds?.has(request_id));
+  const guardNow = switchGuardUntilRef.current;
+  const isSwitchGuarded = Boolean(
+    (guardNow && guardNow.requestId === request_id && Date.now() < guardNow.until) ||
+      switchGuardedId === request_id,
+  );
+  const actionDisabled = isResolving || isSwitchGuarded;
+
+  function clearSwitchGuardFor(targetId: string) {
+    if (switchGuardUntilRef.current?.requestId === targetId) {
+      switchGuardUntilRef.current = null;
+    }
+    if (pointerDownRequestIdRef.current && pointerDownRequestIdRef.current !== targetId) {
+      pointerDownRequestIdRef.current = null;
+    }
+    setSwitchGuardedId(prev => (prev === targetId ? null : prev));
+  }
+
+  function submitDecision(expectedRequestId: string, params: InboxResolvePermissionParams) {
+    const downId = pointerDownRequestIdRef.current;
+    pointerDownRequestIdRef.current = null;
+    if (expectedRequestId !== activeIdRef.current) return;
+    if (isResolving) return;
+    if (downId !== null && downId !== expectedRequestId) return;
+    const guard = switchGuardUntilRef.current;
+    if (guard && guard.requestId === expectedRequestId && Date.now() < guard.until) return;
+    void onResolve(params);
+  }
 
   return (
     <section
@@ -65,9 +156,18 @@ export function ThreadApprovalBar({
       role="region"
       aria-label="当前会话待审批"
       aria-live="polite"
+      onPointerDownCapture={() => {
+        pointerDownRequestIdRef.current = request_id;
+      }}
+      onMouseDownCapture={() => {
+        pointerDownRequestIdRef.current = request_id;
+      }}
+      onPointerCancelCapture={() => {
+        pointerDownRequestIdRef.current = null;
+      }}
     >
       <div className="approval-bar-header">
-        <div className="approval-bar-title-group">
+        <div key={`title:${request_id}`} className="approval-bar-title-group">
           <span className="status-dot warn" aria-hidden="true" />
           <IconShieldAlert size={15} className="approval-bar-icon" />
           <span className="approval-bar-title">等待审批</span>
@@ -110,42 +210,53 @@ export function ThreadApprovalBar({
         </div>
       </div>
 
-      <pre className="approval-bar-summary">{summary}</pre>
+      <pre key={`summary:${request_id}`} className="approval-bar-summary">
+        {summary}
+      </pre>
 
-      <div className="approval-bar-footer">
+      <div key={`footer:${request_id}`} className="approval-bar-footer">
         <div className="approval-bar-reason">
           <Input
             aria-label={"审批拒绝理由 " + request_id}
             placeholder="拒绝理由（可选）"
             value={reasonDraft}
-            disabled={busy}
-            onChange={e => onDraft(request_id, e.target.value)}
+            disabled={isResolving}
+            onChange={e => {
+              clearSwitchGuardFor(request_id);
+              onDraft(request_id, e.target.value);
+            }}
           />
         </div>
         <div className="approval-bar-actions">
           <Button
+            key={`allow-once:${request_id}`}
+            data-request-id={request_id}
             className="primary approval-action-btn"
-            disabled={busy || !allowOnceEnabled}
-            onClick={() => void onResolve({ ...target, decision: "allow_once" })}
+            disabled={actionDisabled || !allowOnceEnabled}
+            onClick={() => submitDecision(request_id, { ...target, decision: "allow_once" })}
           >
             <IconCheck size={13.5} />
             <span>允许一次</span>
           </Button>
           <Button
+            key={`allow-always:${request_id}`}
+            data-request-id={request_id}
             className="subtle-outline approval-action-btn"
-            disabled={busy || !allowAlwaysEnabled}
+            disabled={actionDisabled || !allowAlwaysEnabled}
             title={allowAlwaysEnabled ? "本会话始终允许该工具" : "当前工具仅支持单次放行"}
-            onClick={() => void onResolve({ ...target, decision: "allow_always" })}
+            onClick={() => submitDecision(request_id, { ...target, decision: "allow_always" })}
           >
             <IconShieldCheck size={13.5} />
             <span>始终允许</span>
           </Button>
           <Button
+            key={`reject:${request_id}`}
+            data-request-id={request_id}
             className="danger danger-outline approval-action-btn"
-            disabled={busy || !rejectDecision}
+            disabled={actionDisabled || !rejectDecision}
             onClick={() => {
               if (!rejectDecision) return;
-              void onResolve({
+              submitDecision(request_id, {
                 ...target,
                 decision: rejectDecision,
                 ...(trimmedReason ? { reason: trimmedReason } : {}),

@@ -24,3 +24,14 @@ it("ignores blank failed text and returns the original reference", () => {
   const prev = { t1: "Keep me" };
   expect(giveBackUnsentDraft(prev, "t1", "   ")).toBe(prev);
 });
+
+it("P1-4: preserves leading indentation, multiline indentation, trailing whitespace, and whitespace-only follow-up drafts", () => {
+  const indented = "    if (ok) {\n      return true;\n    }  ";
+  expect(giveBackUnsentDraft({ t1: "" }, "t1", indented)).toEqual({ t1: indented });
+  expect(giveBackUnsentDraft({ t1: "   " }, "t1", indented)).toEqual({
+    t1: `${indented}\n\n   `,
+  });
+  expect(giveBackUnsentDraft({ t1: "\n  " }, "t1", "  keep indent ")).toEqual({
+    t1: "  keep indent \n\n\n  ",
+  });
+});

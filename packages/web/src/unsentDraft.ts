@@ -12,10 +12,9 @@ export function giveBackUnsentDraft(
   threadId: string,
   failedText: string,
 ): Record<string, string> {
-  const restored = failedText.trim();
-  if (!restored) return prevDrafts;
+  if (!failedText.trim()) return prevDrafts;
   const existing = prevDrafts[threadId] ?? "";
-  const merged = existing.trim() ? `${restored}\n\n${existing}` : restored;
+  const merged = existing.length > 0 ? `${failedText}\n\n${existing}` : failedText;
   if (prevDrafts[threadId] === merged) return prevDrafts;
   return { ...prevDrafts, [threadId]: merged };
 }

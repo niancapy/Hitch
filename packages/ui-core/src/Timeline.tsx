@@ -284,15 +284,49 @@ export function extractLatestTokenCount(
   return null;
 }
 
-const FIRST_OUTPUT_EVENT_KINDS = new Set<ThreadEvent["event_kind"]>([
-  "assistant_delta",
-  "thought_delta",
-  "tool_call",
-  "tool_result",
-]);
+export type TurnWaitState = {
+  startedAtMs: number;
+  provisional?: boolean;
+  pendingLocal?: boolean;
+  turnSeqWatermark?: number;
+  activeTurnId?: string;
+  activeTurnStartSeq?: number;
+};
+
+export function isDiagnosticStderrToolResult(event: Pick<ThreadEvent, "event_kind" | "payload">): boolean {
+  if (event.event_kind !== "tool_result") return false;
+  const payload = event.payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const keys = Object.keys(payload);
+  if (keys.length === 0) return false;
+  return typeof payload.stderr === "string" && keys.every(key => key === "stderr");
+}
+
+export function isMeaningfulTurnOutputEvent(event: Pick<ThreadEvent, "event_kind" | "payload">): boolean {
+  if (
+    event.event_kind === "assistant_delta" ||
+    event.event_kind === "thought_delta" ||
+    event.event_kind === "tool_call"
+  ) {
+    return true;
+  }
+  if (event.event_kind === "tool_result") {
+    return !isDiagnosticStderrToolResult(event);
+  }
+  return false;
+}
+
+export function isTerminalTurnEvent(event: Pick<ThreadEvent, "event_kind" | "payload">): boolean {
+  return (
+    event.event_kind === "turn_completed" ||
+    event.event_kind === "turn_cancelled" ||
+    event.event_kind === "turn_failed" ||
+    isRollback(event as ThreadEvent)
+  );
+}
 
 function hasTurnStartedOutput(events: readonly ThreadEvent[]): boolean {
-  return events.some(event => FIRST_OUTPUT_EVENT_KINDS.has(event.event_kind));
+  return events.some(isMeaningfulTurnOutputEvent);
 }
 
 export type TurnContinuationBannerProps = {
@@ -351,6 +385,7 @@ export type TimelineProps = {
   onCancelContinuation?: () => void;
   continuationBusy?: boolean;
   turnStartedAtMs?: number | null;
+  turnWaitState?: TurnWaitState | null;
   estimatedContextTokens?: number | null;
 };
 
@@ -365,6 +400,7 @@ export function Timeline({
   onCancelContinuation,
   continuationBusy = false,
   turnStartedAtMs,
+  turnWaitState,
   estimatedContextTokens,
 }: TimelineProps) {
   const [selected, setSelected] = useState<string>();
@@ -390,16 +426,44 @@ export function Timeline({
 
   const turnIdSet = useMemo(() => new Set(turns.map(([id]) => id)), [turns]);
 
+  const effectiveTurnStartedAtMs = turnWaitState?.startedAtMs ?? turnStartedAtMs ?? null;
+
   const isSilentWaiting = useMemo(() => {
-    if (typeof turnStartedAtMs !== "number" || !Number.isFinite(turnStartedAtMs)) return false;
+    if (typeof effectiveTurnStartedAtMs !== "number" || !Number.isFinite(effectiveTurnStartedAtMs)) return false;
     const lastTurnEvents = turns.at(-1)?.[1];
     if (!lastTurnEvents || lastTurnEvents.length === 0) return true;
+
+    if (turnWaitState?.pendingLocal) {
+      const watermark = turnWaitState.turnSeqWatermark;
+      const afterWatermark =
+        typeof watermark === "number"
+          ? visible.filter(e => e.seq > watermark && e.event_kind !== "model_changed" && e.event_kind !== "rolled_back")
+          : [];
+      if (afterWatermark.length === 0) return true;
+      const lastNewEvent = afterWatermark.at(-1)!;
+      if (isTerminalTurnEvent(lastNewEvent)) return false;
+      return !hasTurnStartedOutput(afterWatermark);
+    }
+
+    if (turnWaitState?.activeTurnId) {
+      const targetTurn = turns.find(([turnId]) => turnId === turnWaitState.activeTurnId)?.[1];
+      if (!targetTurn || targetTurn.length === 0) return true;
+      if (!isTurnLive(targetTurn)) return false;
+      return !hasTurnStartedOutput(targetTurn);
+    }
+
+    if (turnWaitState?.provisional) {
+      if (isTurnLive(lastTurnEvents)) {
+        return !hasTurnStartedOutput(lastTurnEvents);
+      }
+      return true;
+    }
+
     if (isTurnLive(lastTurnEvents)) {
       return !hasTurnStartedOutput(lastTurnEvents);
     }
-    const terminalEvent = lastTurnEvents.at(-1)!;
-    return terminalEvent.created_at_ms < turnStartedAtMs;
-  }, [turnStartedAtMs, turns]);
+    return false;
+  }, [effectiveTurnStartedAtMs, turnWaitState, turns, visible]);
 
   useEffect(() => {
     if (!isSilentWaiting) return;
@@ -408,15 +472,15 @@ export function Timeline({
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [isSilentWaiting, turnStartedAtMs]);
+  }, [isSilentWaiting, effectiveTurnStartedAtMs]);
 
   const approxTokens = useMemo(
     () => extractLatestTokenCount(visible, estimatedContextTokens),
     [visible, estimatedContextTokens],
   );
   const silentElapsedSec =
-    isSilentWaiting && typeof turnStartedAtMs === "number"
-      ? Math.max(0, Math.floor((Math.max(nowMs, Date.now()) - turnStartedAtMs) / 1000))
+    isSilentWaiting && typeof effectiveTurnStartedAtMs === "number"
+      ? Math.max(0, Math.floor((Math.max(nowMs, Date.now()) - effectiveTurnStartedAtMs) / 1000))
       : 0;
 
   useEffect(() => {

@@ -19,9 +19,10 @@ type InboxProps = {
   threads: ThreadSummary[];
   drafts: Record<string, string>;
   onDraft: (id: string, reason: string) => void;
-  onResolve: (params: InboxResolvePermissionParams) => void;
+  onResolve: (params: InboxResolvePermissionParams) => void | Promise<unknown>;
   onCancel: (params: ThreadTurnParams) => void;
   busy: boolean;
+  pendingRequestIds?: ReadonlySet<string>;
   alerts?: InboxAlertItem[];
   projects?: ProjectSummary[];
   nodes?: Device[];
@@ -29,7 +30,7 @@ type InboxProps = {
 };
 
 export function Inbox({
-  requests, drafts, threads, onDraft, onResolve, onCancel, busy,
+  requests, drafts, threads, onDraft, onResolve, onCancel, busy, pendingRequestIds,
   alerts = [], projects = [], nodes = [], onJumpToIssue,
 }: InboxProps) {
   const [filter, setFilter] = useState<InboxFilter>("all");
@@ -105,6 +106,7 @@ export function Inbox({
       const thread = threads.find(t => t.thread_id === thread_id);
       const reason = drafts[request_id]?.trim();
       const target = { target_node_id: node_id, request_id };
+      const resolving = Boolean(busy || pendingRequestIds?.has(request_id));
       return <Card key={request_id}>
         <div className="row flex-wrap">
           <span className="status-dot warn" aria-hidden="true" />
@@ -116,14 +118,15 @@ export function Inbox({
         </p>
         <pre>{request.summary}</pre>
         <Textarea aria-label={"拒绝理由 " + request_id} placeholder="拒绝理由（可选）" rows={2}
+          disabled={resolving}
           value={drafts[request_id] ?? ""} onChange={e => onDraft(request_id, e.target.value)} />
         <div className="row flex-wrap">
-          <Button className="primary" disabled={busy || !options.includes("allow_once")}
-            onClick={() => onResolve({ ...target, decision: "allow_once" })}>
+          <Button className="primary" disabled={resolving || !options.includes("allow_once")}
+            onClick={() => { if (!resolving) void onResolve({ ...target, decision: "allow_once" }); }}>
             <IconCheck size={14} />允许本次
           </Button>
-          <Button className="subtle-outline" disabled={busy || !options.includes("reject_once")}
-            onClick={() => onResolve({ ...target, decision: "reject_once", ...(reason && { reason }) })}>
+          <Button className="subtle-outline" disabled={resolving || !options.includes("reject_once")}
+            onClick={() => { if (!resolving) void onResolve({ ...target, decision: "reject_once", ...(reason && { reason }) }); }}>
             拒绝并继续
           </Button>
           <Button className="danger danger-outline" disabled={busy} onClick={() => onCancel({ thread_id, turn_id })}>

@@ -248,6 +248,7 @@ it("Composer supports enqueueing while busy, in-place queue editing with lossles
                 frozen_config: frozenConfig,
               }),
             ]);
+            setText("");
           }
           return ok;
         }}

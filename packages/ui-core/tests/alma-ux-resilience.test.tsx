@@ -262,3 +262,134 @@ it("protects new ThreadApprovalBar CSS button selectors against .btn cascade", a
   expect(stylesCss).toMatch(/\.btn\.approval-action-btn\s*\{/);
   expect(stylesCss).toMatch(/\.silent-thinking-metrics[\s\S]*?font-variant-numeric:\s*tabular-nums/);
 });
+
+it("P0-1: ThreadApprovalBar unmounts previous button DOM on card switch and blocks double-click/pointer-across-card misfire onto next request", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(1_700_000_500_000);
+  const onResolve = vi.fn();
+  const r1 = makePermission({
+    request_id: "r1",
+    tool_name: "bash.exec",
+    summary: "echo safe",
+    options: ["allow_once", "allow_always", "reject_once"],
+  });
+  const r2 = makePermission({
+    request_id: "r2",
+    tool_name: "bash.exec",
+    summary: "rm -rf /dangerous",
+    options: ["allow_once", "allow_always", "reject_once"],
+  });
+
+  const { rerender } = render(
+    <ThreadApprovalBar requests={[r1, r2]} drafts={{}} onDraft={vi.fn()} onResolve={onResolve} busy={false} />,
+  );
+
+  const region = screen.getByRole("region", { name: "当前会话待审批" });
+  const r1AllowBtn = within(region).getByRole("button", { name: "允许一次" });
+
+  // Pointer presses down on r1, then r1 resolves/disappears and auto-switches to r2 before click lands
+  fireEvent.pointerDown(r1AllowBtn);
+  rerender(
+    <ThreadApprovalBar requests={[r2]} drafts={{}} onDraft={vi.fn()} onResolve={onResolve} busy={false} />,
+  );
+
+  // Old button DOM node MUST be unmounted (keyed by request_id)
+  expect(r1AllowBtn.isConnected).toBe(false);
+  const r2AllowBtn = within(region).getByRole("button", { name: "允许一次" });
+  expect(r2AllowBtn).not.toBe(r1AllowBtn);
+
+  // Stale click on detached r1 button MUST NOT resolve r2
+  fireEvent.click(r1AllowBtn);
+  // Rapid second click / immediate click on newly revealed r2 button MUST be blocked by switch guard
+  fireEvent.click(r2AllowBtn);
+  expect(onResolve).not.toHaveBeenCalled();
+
+  // After switch guard window passes, a fresh intentional click on r2 succeeds
+  act(() => {
+    vi.advanceTimersByTime(450);
+  });
+  fireEvent.pointerDown(r2AllowBtn);
+  fireEvent.click(r2AllowBtn);
+  expect(onResolve).toHaveBeenCalledTimes(1);
+  expect(onResolve).toHaveBeenCalledWith({
+    target_node_id: "local",
+    request_id: "r2",
+    decision: "allow_once",
+  });
+});
+
+it("P1-8: Timeline ignores stderr-only diagnostic tool_result and keeps silent stopwatch running until meaningful output", () => {
+  vi.useFakeTimers();
+  const t0 = 1_700_000_600_000;
+  vi.setSystemTime(t0 + 12_000);
+
+  const eventsWithStderr: ThreadEvent[] = [
+    makeEvent(1, "turn_started", { started_at_ms: t0 }, { turn_id: "turn-1", created_at_ms: t0 }),
+    makeEvent(2, "user_message", { text: "Check ACP startup" }, { turn_id: "turn-1", created_at_ms: t0 + 10 }),
+    makeEvent(3, "tool_result", { stderr: "Starting MCP server..." }, { turn_id: "turn-1", created_at_ms: t0 + 1_000 }),
+  ];
+
+  const { rerender } = render(
+    <Timeline events={eventsWithStderr} turnStartedAtMs={t0} busy onRollback={vi.fn()} />,
+  );
+
+  // Stderr-only diagnostic line MUST NOT dismiss silent stopwatch
+  expect(screen.getByRole("status").textContent).toContain("思考中…");
+  expect(screen.getByRole("status").textContent).toContain("12s");
+
+  // Real tool_result (with call_id/output) DOES dismiss silent stopwatch
+  rerender(
+    <Timeline
+      events={[
+        ...eventsWithStderr,
+        makeEvent(
+          4,
+          "tool_result",
+          { call_id: "call-1", output: "ok", is_error: false },
+          { turn_id: "turn-1", created_at_ms: t0 + 12_100 },
+        ),
+      ]}
+      turnStartedAtMs={t0}
+      busy
+      onRollback={vi.fn()}
+    />,
+  );
+  expect(screen.queryByText(/思考中…/)).toBeNull();
+});
+
+it("P1-9: Timeline keeps silent stopwatch visible despite server clock skew ahead of client by 60s", () => {
+  vi.useFakeTimers();
+  const clientNow = 1_700_000_700_000;
+  vi.setSystemTime(clientNow);
+
+  const skewedPriorEvents: ThreadEvent[] = [
+    makeEvent(1, "user_message", { text: "Prior turn" }, { turn_id: "turn-0", created_at_ms: clientNow + 55_000 }),
+    makeEvent(
+      2,
+      "turn_completed",
+      { final_text: "Prior answer" },
+      { turn_id: "turn-0", created_at_ms: clientNow + 60_000 },
+    ),
+  ];
+
+  render(
+    <Timeline
+      events={skewedPriorEvents}
+      turnStartedAtMs={clientNow}
+      turnWaitState={{
+        startedAtMs: clientNow,
+        provisional: false,
+        pendingLocal: true,
+        turnSeqWatermark: 2,
+      }}
+      busy
+      onRollback={vi.fn()}
+    />,
+  );
+
+  expect(screen.getByRole("status").textContent?.trim()).toBe("思考中…");
+  act(() => {
+    vi.advanceTimersByTime(11_000);
+  });
+  expect(screen.getByRole("status").textContent).toContain("11s");
+});

@@ -29,6 +29,7 @@ export function adapterKey(adapter: AdapterKind) {
 
 export type Message = {
   text: string;
+  rawText?: string;
   adapter: AdapterKind;
   model: string;
   effort: string | null;
@@ -197,15 +198,6 @@ export function Composer({
 }: ComposerProps) {
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const resolvedTextareaRef = textareaRef ?? internalTextareaRef;
-  const latestTextRef = useRef(text);
-  latestTextRef.current = text;
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   const [choice, setChoice] = useState(adapter && adapterKey(adapter));
   const [modelRequired, setModelRequired] = useState(false);
@@ -372,36 +364,27 @@ export function Composer({
           if (!slot) return;
 
           if (isRunning && onEnqueue) {
-            const submittedText = text;
             setSubmittingQueue(true);
             try {
-              const enqueued = await onEnqueue(trimmed, buildFrozenConfig());
-              if (enqueued && mountedRef.current && latestTextRef.current === submittedText) {
-                onTextChange("");
-              }
+              await onEnqueue(trimmed, buildFrozenConfig());
             } finally {
               setSubmittingQueue(false);
             }
             return;
           }
 
-          const submittedText = text;
+          const rawText = text;
           const model = modelValue.trim();
           const effort = effortValue.trim();
           const changed = model !== initialModel || effort !== initialEffort;
-          if (
-            (await onSend({
-              text: trimmed,
-              adapter: slot.adapter,
-              model: changed ? model : "",
-              effort: effort || null,
-              permission_mode: permMode,
-            })) &&
-            mountedRef.current &&
-            latestTextRef.current === submittedText
-          ) {
-            onTextChange("");
-          }
+          await onSend({
+            text: trimmed,
+            rawText,
+            adapter: slot.adapter,
+            model: changed ? model : "",
+            effort: effort || null,
+            permission_mode: permMode,
+          });
         }}
       >
         {editingQueue && (
