@@ -154,6 +154,7 @@ type ComposerProps = {
   busy: boolean;
   threadRunning?: boolean;
   disabled?: boolean;
+  submitDisabled?: boolean;
   permissionMode?: PermissionMode;
   text: string;
   onTextChange: (text: string) => void;
@@ -182,6 +183,7 @@ export function Composer({
   busy,
   threadRunning,
   disabled,
+  submitDisabled,
   permissionMode: initialPermissionMode = "ask",
   text,
   onTextChange,
@@ -251,6 +253,7 @@ export function Composer({
   const hasRunningProp = threadRunning !== undefined;
   const isRunning = hasRunningProp ? Boolean(threadRunning) : Boolean(onCancel || (busy && onEnqueue));
   const inputDisabled = Boolean(disabled || submittingQueue || (hasRunningProp ? busy : busy && !onEnqueue));
+  const submitBlocked = Boolean(inputDisabled || submitDisabled);
 
   function cancelQueueEdit() {
     if (!editingQueue) return;
@@ -339,7 +342,7 @@ export function Composer({
         onSubmit={async e => {
           e.preventDefault();
           const trimmed = activeText.trim();
-          if (inputDisabled || !trimmed) return;
+          if (inputDisabled || (!editingQueue && submitDisabled) || !trimmed) return;
 
           if (editingQueue) {
             const frozenConfig = buildEditFrozenConfig(editingQueue);
@@ -621,7 +624,7 @@ export function Composer({
                     aria-label="加入队列"
                     title="加入待发送队列 (Enter)"
                     className="primary composer-enqueue-btn"
-                    disabled={inputDisabled || !slot || !text.trim()}
+                    disabled={submitBlocked || !slot || !text.trim()}
                   >
                     <IconListQueue size={14} />
                     <span>加入队列</span>
@@ -632,7 +635,7 @@ export function Composer({
                     aria-label="发送"
                     title="发送 (Enter)"
                     className="primary"
-                    disabled={inputDisabled || !slot || !text.trim()}
+                    disabled={submitBlocked || !slot || !text.trim()}
                   >
                     <IconSend size={16} />
                   </Button>

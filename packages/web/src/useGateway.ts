@@ -2,14 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
 import {
   isMeaningfulTurnOutputEvent,
-  isRollback,
   isTerminalTurnEvent,
-  projectVisibleEvents,
   type Device,
   type InboxAlertItem,
   type SshBootstrapByTarget,
   type TurnWaitState,
 } from "@hitch/ui-core";
+import { appendThreadEventsBatch, isBatchableDeltaEvent } from "./threadEventBatch";
 import {
   HitchRpcClient, type BuiltinPiProvidersSnapshot, type HostsListResult, type ClientOptions, type ConnectionState,
   type InboxResolvePermissionParams, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
@@ -130,6 +129,18 @@ type IssueOverlay =
   | { deleted: true }
   | { deleted: false; issue: BoardIssue };
 
+type ProjectOverlay =
+  | { deleted: true }
+  | { deleted: false; project: ProjectSummary };
+
+type MountOverlay =
+  | { deleted: true }
+  | { deleted: false; mount: ProjectMount };
+
+type ProfileOverlay =
+  | { deleted: true }
+  | { deleted: false; profile: WorkerProfile };
+
 type BotOverlay =
   | { deleted: true }
   | { deleted: false; bot: BotRecord };
@@ -140,16 +151,25 @@ type TakeoverOverlay =
 
 export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBackgroundPermission = notifyDesktop) {
   const [state, setState] = useState<ConnectionState>("disconnected");
+  const stateRef = useRef<ConnectionState>("disconnected");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const busyCountRef = useRef(0);
-  const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [threads, setThreadsState] = useState<ThreadSummary[]>([]);
+  const threadsRef = useRef<ThreadSummary[]>([]);
+  function setThreads(updater: ThreadSummary[] | ((current: ThreadSummary[]) => ThreadSummary[])) {
+    const next = typeof updater === "function" ? updater(threadsRef.current) : updater;
+    threadsRef.current = next;
+    setThreadsState(next);
+  }
   const [profiles, setProfiles] = useState<WorkerProfile[]>([]);
   const [quotaByNode, setQuotaByNode] = useState(new Map<string, NodeQuotaSummary>());
   const quotaVersion = useRef(new Map<string, number>());
   const [arenas, setArenas] = useState<ArenaSession[]>([]);
   const [arenaResults, setArenaResults] = useState<Record<string, ArenaAdoptResult | ArenaDiscardResult>>({});
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const projectsRef = useRef<ProjectSummary[]>([]);
+  projectsRef.current = projects;
   const [mounts, setMounts] = useState<ProjectMount[]>([]);
   const [issues, setIssues] = useState<BoardIssue[]>([]);
   const [commentsByIssue, setCommentsByIssue] = useState<Record<string, BoardComment[]>>({});
@@ -172,6 +192,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
   const eventsRef = useRef<Record<string, ThreadEvent[]>>({});
+  const deltaBufferByThreadRef = useRef(new Map<string, ThreadEvent[]>());
+  const firstDeltaSeenRef = useRef(new Map<string, Set<string>>());
+  const flushRafRef = useRef<number | null>(null);
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nodeLoadVersion = useRef(0);
+  const pendingNodeLoads = useRef(new Map<number, { signal?: AbortSignal }>());
+  const lastCommittedNodeVersion = useRef(0);
   const [turnClockByThread, setTurnClockByThread] = useState<Record<string, TurnClockEntry>>({});
   const turnClockRef = useRef<Record<string, TurnClockEntry>>({});
   const nextPromptTokenRef = useRef(0);
@@ -181,13 +208,28 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const queueVersion = useRef(new Map<string, number>());
   const loadedQueueThreads = useRef(new Set<string>());
   const activeQueueThread = useRef("");
+  const activeQueueEpoch = useRef(0);
+  const deferredQueueErrorRef = useRef<{
+    threadId: string;
+    navEpoch: number;
+    version: number;
+    error: Error;
+  } | null>(null);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
+  const reconnectEpochRef = useRef(0);
+  const threadListEpochRef = useRef(0);
+  const threadListSettledEpochRef = useRef(0);
+  const threadListWaitersRef = useRef<
+    Array<{ epoch: number; resolve: (rows: ThreadSummary[] | undefined) => void }>
+  >([]);
   const [continuationsByThread, setContinuationsByThread] = useState<Record<string, TurnContinuationRecord>>({});
   const [requests, setRequests] = useState<PermissionRequest[]>([]);
   const [snapshot, setSnapshot] = useState<NodeSettingsSnapshot>();
   const [settings, setSettings] = useState<NodeSettingsSnapshot>();
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
   const [settingsId, setSettingsId] = useState("");
+  const settingsIdRef = useRef("");
+  settingsIdRef.current = settingsId;
   const [metadata, setMetadata] = useState(() => new Map<string, Pick<Device, "os" | "version">>());
   const selection = useRef(0);
   const [hosts, setHosts] = useState<HostsListResult>();
@@ -198,9 +240,14 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const notify = useRef(onBackgroundPermission);
   useEffect(() => { notify.current = onBackgroundPermission; }, [onBackgroundPermission]);
   const target = useRef("");
+  const desiredNodeRef = useRef("");
+  const committedNodeIdRef = useRef("");
   const hostVersion = useRef(0);
   const inFlightIssueOverlay = useRef<Map<string, IssueOverlay> | null>(null);
   const inFlightIssueReceipts = useRef<Map<string, VerifyGateReceipt> | null>(null);
+  const inFlightProjectOverlay = useRef<Map<string, ProjectOverlay> | null>(null);
+  const inFlightMountOverlay = useRef<Map<string, MountOverlay> | null>(null);
+  const inFlightProfileOverlay = useRef<Map<string, ProfileOverlay> | null>(null);
   const inFlightBotOverlay = useRef<Map<string, BotOverlay> | null>(null);
   const inFlightBotMind = useRef<Map<string, { soul_sha256: string; memory_sha256: string }> | null>(null);
   const inFlightTakeoverOverlay = useRef<Map<string, TakeoverOverlay> | null>(null);
@@ -352,6 +399,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     const id = notification.thread_id;
     loadedQueueThreads.current.add(id);
     queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+    clearDeferredQueueError({ threadId: id });
     setQueueByThread(current => ({ ...current, [id]: normalizeQueueItems(notification.items) }));
   }
 
@@ -374,8 +422,242 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     upsertContinuationState(notification.record);
   }
 
+  function applyTurnClockEvent(
+    current: Record<string, TurnClockEntry>,
+    event: ThreadEvent,
+  ): Record<string, TurnClockEntry> {
+    const id = event.thread_id;
+    if (isMeaningfulTurnOutputEvent(event) || isTerminalTurnEvent(event)) {
+      const existing = current[id];
+      if (!existing) return current;
+      if (
+        existing.pendingLocal &&
+        typeof existing.turnSeqWatermark === "number" &&
+        event.seq <= existing.turnSeqWatermark
+      ) {
+        return current;
+      }
+      if (existing.activeTurnStartSeq !== undefined && event.seq < existing.activeTurnStartSeq) {
+        return current;
+      }
+      const next = { ...current };
+      delete next[id];
+      return next;
+    }
+    if (event.event_kind === "turn_started" || event.event_kind === "user_message") {
+      const fallbackStart = resolveFallbackTurnStartMs(
+        event.created_at_ms,
+        extractPayloadStartedAtMs(event.payload),
+      );
+      const existing = current[id];
+      if (existing?.source === "local") {
+        if (existing.pendingLocal) {
+          if (typeof existing.turnSeqWatermark === "number" && event.seq <= existing.turnSeqWatermark) {
+            return current;
+          }
+          return {
+            ...current,
+            [id]: {
+              startedAtMs: existing.startedAtMs,
+              source: "local",
+              provisional: false,
+              pendingLocal: false,
+              turnSeqWatermark: existing.turnSeqWatermark,
+              activeTurnId: event.turn_id,
+              activeTurnStartSeq: event.seq,
+              promptToken: existing.promptToken,
+            },
+          };
+        }
+        if (existing.activeTurnId === event.turn_id) {
+          const startSeq =
+            existing.activeTurnStartSeq !== undefined
+              ? Math.min(existing.activeTurnStartSeq, event.seq)
+              : event.seq;
+          if (startSeq === existing.activeTurnStartSeq) {
+            return current;
+          }
+          return {
+            ...current,
+            [id]: {
+              ...existing,
+              activeTurnStartSeq: startSeq,
+            },
+          };
+        }
+      }
+      if (existing?.source === "provisional" || existing?.provisional) {
+        return {
+          ...current,
+          [id]: {
+            startedAtMs: fallbackStart,
+            source: "server",
+            provisional: false,
+            pendingLocal: false,
+            activeTurnId: event.turn_id,
+            activeTurnStartSeq: event.seq,
+          },
+        };
+      }
+      if (existing && existing.activeTurnId === event.turn_id) {
+        const earliest = Math.min(existing.startedAtMs, fallbackStart);
+        const startSeq =
+          existing.activeTurnStartSeq !== undefined
+            ? Math.min(existing.activeTurnStartSeq, event.seq)
+            : event.seq;
+        if (earliest === existing.startedAtMs && startSeq === existing.activeTurnStartSeq) {
+          return current;
+        }
+        return {
+          ...current,
+          [id]: {
+            ...existing,
+            startedAtMs: earliest,
+            activeTurnStartSeq: startSeq,
+          },
+        };
+      }
+      return {
+        ...current,
+        [id]: {
+          startedAtMs: fallbackStart,
+          source: "server",
+          provisional: false,
+          pendingLocal: false,
+          activeTurnId: event.turn_id,
+          activeTurnStartSeq: event.seq,
+        },
+      };
+    }
+    return current;
+  }
+
+  function cancelScheduledDeltaFlush() {
+    if (flushRafRef.current !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+  }
+
+  function commitThreadEventsBatch(batches: Map<string, ThreadEvent[]>) {
+    if (batches.size === 0) return;
+    const current = eventsRef.current;
+    let next: Record<string, ThreadEvent[]> | null = null;
+    for (const [tid, incoming] of batches) {
+      if (incoming.length === 0) continue;
+      const prevList = current[tid];
+      const merged = appendThreadEventsBatch(prevList, incoming);
+      if (merged !== prevList) {
+        if (!next) next = { ...current };
+        next[tid] = merged;
+      }
+    }
+    if (next) {
+      eventsRef.current = next;
+      setEvents(next);
+    }
+    updateTurnClock(currentClock => {
+      let nextClock = currentClock;
+      for (const incoming of batches.values()) {
+        for (const ev of incoming) {
+          nextClock = applyTurnClockEvent(nextClock, ev);
+        }
+      }
+      return nextClock;
+    });
+  }
+
+  function flushPendingThreadEvents(threadId?: string) {
+    const buffer = deltaBufferByThreadRef.current;
+    if (threadId !== undefined) {
+      const pending = buffer.get(threadId);
+      if (!pending || pending.length === 0) return;
+      buffer.delete(threadId);
+      if (buffer.size === 0) cancelScheduledDeltaFlush();
+      commitThreadEventsBatch(new Map([[threadId, pending]]));
+      return;
+    }
+    cancelScheduledDeltaFlush();
+    if (buffer.size === 0) return;
+    const snapshot = new Map(buffer);
+    buffer.clear();
+    commitThreadEventsBatch(snapshot);
+  }
+
+  function scheduleDeltaFlush() {
+    if (flushRafRef.current !== null || flushTimerRef.current !== null) return;
+    const runFlush = () => {
+      flushRafRef.current = null;
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      flushPendingThreadEvents();
+    };
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function" &&
+      (typeof document === "undefined" || !document.hidden)
+    ) {
+      flushRafRef.current = window.requestAnimationFrame(runFlush);
+    }
+    flushTimerRef.current = setTimeout(runFlush, 32);
+  }
+
+  function handleIncomingThreadEvent(event: ThreadEvent) {
+    const tid = event.thread_id;
+    const buffer = deltaBufferByThreadRef.current;
+
+    if (isBatchableDeltaEvent(event)) {
+      let seen = firstDeltaSeenRef.current.get(tid);
+      if (!seen) {
+        seen = new Set<string>();
+        firstDeltaSeenRef.current.set(tid, seen);
+      }
+      const turnPrefix = `${event.turn_id}:`;
+      for (const key of Array.from(seen)) {
+        if (!key.startsWith(turnPrefix)) seen.delete(key);
+      }
+      const firstKey = `${turnPrefix}${event.event_kind}`;
+      if (!seen.has(firstKey)) {
+        // First assistant/thought delta in a turn flushes immediately (0ms).
+        seen.add(firstKey);
+        const queued = buffer.get(tid);
+        buffer.delete(tid);
+        if (buffer.size === 0) cancelScheduledDeltaFlush();
+        const batch = queued ? queued.concat(event) : [event];
+        commitThreadEventsBatch(new Map([[tid, batch]]));
+        return;
+      }
+
+      let queued = buffer.get(tid);
+      if (!queued) {
+        queued = [];
+        buffer.set(tid, queued);
+      }
+      queued.push(event);
+      scheduleDeltaFlush();
+      return;
+    }
+
+    // Boundary event: synchronously flush any buffered deltas for this thread first.
+    if (isTerminalTurnEvent(event)) {
+      firstDeltaSeenRef.current.delete(tid);
+    }
+    const queued = buffer.get(tid);
+    buffer.delete(tid);
+    if (buffer.size === 0) cancelScheduledDeltaFlush();
+    const batch = queued ? queued.concat(event) : [event];
+    commitThreadEventsBatch(new Map([[tid, batch]]));
+  }
+
   function applyInboxItem(item: InboxItem) {
     if (item.kind === "permission") {
+      flushPendingThreadEvents(item.thread_id);
       const { kind: _kind, ...request } = item;
       inboxVersion.current++;
       setRequests(rows => [...rows.filter(r => r.request_id !== request.request_id), request]);
@@ -388,7 +670,18 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
     socketFactory,
-    onStateChange: setState,
+    onStateChange(nextState) {
+      const prevState = stateRef.current;
+      stateRef.current = nextState;
+      if (nextState !== "connected") {
+        flushPendingThreadEvents();
+        deferredQueueErrorRef.current = null;
+      } else if (prevState !== "connected") {
+        reconnectEpochRef.current += 1;
+        setReconnectEpoch(reconnectEpochRef.current);
+      }
+      setState(nextState);
+    },
     onError: report,
     onQuotaUpdated(quota) {
       try { updateQuota(quota); } catch (error) { report(error as Error); }
@@ -405,132 +698,19 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         ? { ...current, [target_id]: { inFlight: true, stage, detail } } : current);
     },
     onInboxUpdated(pending) {
+      for (const req of pending) flushPendingThreadEvents(req.thread_id);
       inboxVersion.current++;
       setRequests(pending);
       pending.forEach(notifyNew);
       pendingIds.current = new Set(pending.map(request => request.request_id));
     },
     onPermissionRequested(request) {
+      flushPendingThreadEvents(request.thread_id);
       inboxVersion.current++;
       setRequests(rows => [...rows.filter(r => r.request_id !== request.request_id), request]);
       notifyNew(request);
     },
-    onThreadEvent(event) {
-      const id = event.thread_id;
-      setEvents(current => {
-        const history = [...(current[id] ?? []), event];
-        // The client already orders replay and live events by sequence.
-        const projected = isRollback(event) ? projectVisibleEvents(history) : history;
-        const next = { ...current, [id]: projected };
-        eventsRef.current = next;
-        return next;
-      });
-      if (isMeaningfulTurnOutputEvent(event) || isTerminalTurnEvent(event)) {
-        updateTurnClock(current => {
-          const existing = current[id];
-          if (!existing) return current;
-          if (
-            existing.pendingLocal &&
-            typeof existing.turnSeqWatermark === "number" &&
-            event.seq <= existing.turnSeqWatermark
-          ) {
-            return current;
-          }
-          if (existing.activeTurnStartSeq !== undefined && event.seq < existing.activeTurnStartSeq) {
-            return current;
-          }
-          const next = { ...current };
-          delete next[id];
-          return next;
-        });
-      } else if (event.event_kind === "turn_started" || event.event_kind === "user_message") {
-        const fallbackStart = resolveFallbackTurnStartMs(
-          event.created_at_ms,
-          extractPayloadStartedAtMs(event.payload),
-        );
-        updateTurnClock(current => {
-          const existing = current[id];
-          if (existing?.source === "local") {
-            if (existing.pendingLocal) {
-              if (typeof existing.turnSeqWatermark === "number" && event.seq <= existing.turnSeqWatermark) {
-                return current;
-              }
-              return {
-                ...current,
-                [id]: {
-                  startedAtMs: existing.startedAtMs,
-                  source: "local",
-                  provisional: false,
-                  pendingLocal: false,
-                  turnSeqWatermark: existing.turnSeqWatermark,
-                  activeTurnId: event.turn_id,
-                  activeTurnStartSeq: event.seq,
-                  promptToken: existing.promptToken,
-                },
-              };
-            }
-            if (existing.activeTurnId === event.turn_id) {
-              const startSeq =
-                existing.activeTurnStartSeq !== undefined
-                  ? Math.min(existing.activeTurnStartSeq, event.seq)
-                  : event.seq;
-              if (startSeq === existing.activeTurnStartSeq) {
-                return current;
-              }
-              return {
-                ...current,
-                [id]: {
-                  ...existing,
-                  activeTurnStartSeq: startSeq,
-                },
-              };
-            }
-          }
-          if (existing?.source === "provisional" || existing?.provisional) {
-            return {
-              ...current,
-              [id]: {
-                startedAtMs: fallbackStart,
-                source: "server",
-                provisional: false,
-                pendingLocal: false,
-                activeTurnId: event.turn_id,
-                activeTurnStartSeq: event.seq,
-              },
-            };
-          }
-          if (existing && existing.activeTurnId === event.turn_id) {
-            const earliest = Math.min(existing.startedAtMs, fallbackStart);
-            const startSeq =
-              existing.activeTurnStartSeq !== undefined
-                ? Math.min(existing.activeTurnStartSeq, event.seq)
-                : event.seq;
-            if (earliest === existing.startedAtMs && startSeq === existing.activeTurnStartSeq) {
-              return current;
-            }
-            return {
-              ...current,
-              [id]: {
-                ...existing,
-                startedAtMs: earliest,
-                activeTurnStartSeq: startSeq,
-              },
-            };
-          }
-          return {
-            ...current,
-            [id]: {
-              startedAtMs: fallbackStart,
-              source: "server",
-              provisional: false,
-              pendingLocal: false,
-              activeTurnId: event.turn_id,
-              activeTurnStartSeq: event.seq,
-            },
-          };
-        });
-      }
-    },
+    onThreadEvent: handleIncomingThreadEvent,
   }));
 
   async function run(action: () => Promise<unknown>, revisioned = false) {
@@ -657,6 +837,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function saveProfile(profile: WorkerProfile) {
     return run(async () => {
       const saved = await client.profileUpsert(profile);
+      inFlightProfileOverlay.current?.set(saved.profile_id, { deleted: false, profile: saved });
       setProfiles(rows => [saved, ...rows.filter(p => p.profile_id !== saved.profile_id)]);
     });
   }
@@ -665,6 +846,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.profileDelete({ profile_id });
       if (!result.deleted) throw new Error("工种删除失败，请刷新后重试");
+      inFlightProfileOverlay.current?.set(profile_id, { deleted: true });
       setProfiles(rows => rows.filter(p => p.profile_id !== profile_id));
     });
   }
@@ -697,19 +879,26 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function upsertProject(params: ProjectUpsertParams) {
     return run(async () => {
       const saved = await client.projectUpsert(params);
+      inFlightDeletedProjects.current?.delete(saved.project_id);
+      const existing = projectsRef.current.find(p => p.project_id === saved.project_id);
+      const summary: ProjectSummary = {
+        project_id: saved.project_id,
+        name: saved.name,
+        conventions_path: saved.conventions_path,
+        max_auto_cycles: saved.max_auto_cycles,
+        verify_commands: saved.verify_commands,
+        mount_count: existing?.mount_count ?? 0,
+        active_issue_count: existing?.active_issue_count ?? 0,
+        last_hlc_key: saved.last_hlc_key,
+      };
+      inFlightProjectOverlay.current?.set(saved.project_id, { deleted: false, project: summary });
       setProjects(rows => {
         const previous = rows.find(p => p.project_id === saved.project_id);
-        const summary: ProjectSummary = {
-          project_id: saved.project_id,
-          name: saved.name,
-          conventions_path: saved.conventions_path,
-          max_auto_cycles: saved.max_auto_cycles,
-          verify_commands: saved.verify_commands,
-          mount_count: previous?.mount_count ?? 0,
-          active_issue_count: previous?.active_issue_count ?? 0,
-          last_hlc_key: saved.last_hlc_key,
-        };
-        return previous ? rows.map(p => p.project_id === saved.project_id ? summary : p) : [...rows, summary];
+        const nextSummary: ProjectSummary = previous
+          ? { ...summary, mount_count: previous.mount_count, active_issue_count: previous.active_issue_count }
+          : summary;
+        inFlightProjectOverlay.current?.set(saved.project_id, { deleted: false, project: nextSummary });
+        return previous ? rows.map(p => p.project_id === saved.project_id ? nextSummary : p) : [...rows, nextSummary];
       });
     });
   }
@@ -719,6 +908,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const result = await client.projectDelete({ project_id });
       if (!result.deleted) throw new Error("工程删除失败，请刷新后重试");
       inFlightDeletedProjects.current?.add(project_id);
+      inFlightProjectOverlay.current?.set(project_id, { deleted: true });
       setProjects(rows => rows.filter(p => p.project_id !== project_id));
       setMounts(rows => rows.filter(m => m.project_id !== project_id));
       setIssues(rows => rows.filter(i => i.project_id !== project_id));
@@ -730,11 +920,20 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function upsertMount(params: MountUpsertParams) {
     return run(async () => {
       const saved = await client.mountUpsert(params);
+      inFlightMountOverlay.current?.set(saved.mount_id, { deleted: false, mount: saved });
       setMounts(rows => {
         const exists = rows.some(m => m.mount_id === saved.mount_id);
         const next = exists ? rows.map(m => m.mount_id === saved.mount_id ? saved : m) : [...rows, saved];
         const count = next.filter(m => !m.deleted && m.project_id === saved.project_id).length;
-        setProjects(ps => ps.map(p => p.project_id === saved.project_id ? { ...p, mount_count: count } : p));
+        setProjects(ps => ps.map(p => {
+          if (p.project_id !== saved.project_id) return p;
+          const updated = { ...p, mount_count: count };
+          const projOverlay = inFlightProjectOverlay.current?.get(saved.project_id);
+          if (projOverlay && !projOverlay.deleted) {
+            inFlightProjectOverlay.current!.set(saved.project_id, { deleted: false, project: updated });
+          }
+          return updated;
+        }));
         return next;
       });
     });
@@ -744,12 +943,21 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.mountDelete({ mount_id });
       if (!result.deleted) throw new Error("挂载点删除失败，请刷新后重试");
+      inFlightMountOverlay.current?.set(mount_id, { deleted: true });
       setMounts(rows => {
         const targetMount = rows.find(m => m.mount_id === mount_id);
         const next = rows.filter(m => m.mount_id !== mount_id);
         if (targetMount) {
           const count = next.filter(m => !m.deleted && m.project_id === targetMount.project_id).length;
-          setProjects(ps => ps.map(p => p.project_id === targetMount.project_id ? { ...p, mount_count: count } : p));
+          setProjects(ps => ps.map(p => {
+            if (p.project_id !== targetMount.project_id) return p;
+            const updated = { ...p, mount_count: count };
+            const projOverlay = inFlightProjectOverlay.current?.get(targetMount.project_id);
+            if (projOverlay && !projOverlay.deleted) {
+              inFlightProjectOverlay.current!.set(targetMount.project_id, { deleted: false, project: updated });
+            }
+            return updated;
+          }));
         }
         return next;
       });
@@ -894,8 +1102,79 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return result;
   }
 
-  function setActiveQueueThread(thread_id: string) {
-    activeQueueThread.current = thread_id;
+  function clearDeferredQueueError(match?: { threadId?: string; navEpoch?: number }) {
+    const current = deferredQueueErrorRef.current;
+    if (!current) return;
+    if (!match) {
+      deferredQueueErrorRef.current = null;
+      return;
+    }
+    if (
+      (match.threadId === undefined || current.threadId === match.threadId) &&
+      (match.navEpoch === undefined || current.navEpoch === match.navEpoch)
+    ) {
+      deferredQueueErrorRef.current = null;
+    }
+  }
+
+  function resolveThreadListWaiters(epoch: number, rows: ThreadSummary[] | undefined) {
+    const pending = threadListWaitersRef.current;
+    if (pending.length === 0) return;
+    const remaining: typeof pending = [];
+    for (const waiter of pending) {
+      if (waiter.epoch <= epoch) {
+        waiter.resolve(rows);
+      } else {
+        remaining.push(waiter);
+      }
+    }
+    threadListWaitersRef.current = remaining;
+  }
+
+  function waitForThreadList(epoch: number, signal?: AbortSignal): Promise<ThreadSummary[] | undefined> {
+    if (epoch <= 0) return Promise.resolve(threadsRef.current);
+    if (threadListEpochRef.current >= epoch) {
+      return Promise.resolve(threadsRef.current);
+    }
+    if (threadListSettledEpochRef.current >= epoch || signal?.aborted) {
+      return Promise.resolve(undefined);
+    }
+    return new Promise(resolve => {
+      const entry = {
+        epoch,
+        resolve: (rows: ThreadSummary[] | undefined) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(rows);
+        },
+      };
+      const onAbort = () => {
+        threadListWaitersRef.current = threadListWaitersRef.current.filter(item => item !== entry);
+        resolve(undefined);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      threadListWaitersRef.current.push(entry);
+    });
+  }
+
+  function setActiveQueueThread(thread_id: string, navEpoch?: number) {
+    if (activeQueueThread.current !== thread_id) {
+      activeQueueThread.current = thread_id;
+      activeQueueEpoch.current = navEpoch ?? activeQueueEpoch.current + 1;
+    } else if (navEpoch !== undefined) {
+      activeQueueEpoch.current = navEpoch;
+    }
+    const deferred = deferredQueueErrorRef.current;
+    if (!deferred) return;
+    if (navEpoch !== undefined && deferred.navEpoch !== navEpoch) {
+      deferredQueueErrorRef.current = null;
+      return;
+    }
+    if (deferred.threadId === thread_id && (navEpoch === undefined || deferred.navEpoch === navEpoch)) {
+      deferredQueueErrorRef.current = null;
+      if (queueVersion.current.get(thread_id) === deferred.version) {
+        report(deferred.error);
+      }
+    }
   }
 
   function getTurnClockSnapshot(thread_id: string): TurnClockEntry | undefined {
@@ -927,6 +1206,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }
 
   async function sendPrompt(params: { thread_id: string; text: string }) {
+    flushPendingThreadEvents(params.thread_id);
     const token = ++nextPromptTokenRef.current;
     const startedAt = Date.now();
     const history = eventsRef.current[params.thread_id] ?? [];
@@ -955,19 +1235,48 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     }
   }
 
-  async function loadThreadQueue(thread_id: string, signal?: AbortSignal) {
+  async function loadThreadQueue(
+    thread_id: string,
+    signal?: AbortSignal,
+    options?: {
+      silentIfInactive?: boolean;
+      deferUntilActive?: boolean;
+      navEpoch?: number;
+      isStillCurrent?: () => boolean;
+    },
+  ) {
     if (client.state !== "connected") return;
     loadedQueueThreads.current.add(thread_id);
     const version = (queueVersion.current.get(thread_id) ?? 0) + 1;
     queueVersion.current.set(thread_id, version);
+    clearDeferredQueueError({ threadId: thread_id });
     try {
       const result = await client.threadQueueList({ thread_id });
       if (signal?.aborted) return;
       if (queueVersion.current.get(thread_id) === version) {
+        clearDeferredQueueError({ threadId: thread_id });
         setQueueByThread(current => ({ ...current, [thread_id]: normalizeQueueItems(result.items) }));
       }
     } catch (err) {
-      if (!signal?.aborted) report(err as Error);
+      if (signal?.aborted) return;
+      if (queueVersion.current.get(thread_id) !== version) return;
+      if (options?.isStillCurrent && !options.isStillCurrent()) return;
+      if (
+        options?.deferUntilActive &&
+        options.navEpoch !== undefined &&
+        activeQueueThread.current !== thread_id
+      ) {
+        deferredQueueErrorRef.current = {
+          threadId: thread_id,
+          navEpoch: options.navEpoch,
+          version,
+          error: err as Error,
+        };
+        return;
+      }
+      if (options?.navEpoch !== undefined && activeQueueEpoch.current !== options.navEpoch) return;
+      if (options?.silentIfInactive && activeQueueThread.current !== thread_id) return;
+      report(err as Error);
     }
   }
 
@@ -977,6 +1286,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const id = params.thread_id;
       loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+      clearDeferredQueueError({ threadId: id });
       setQueueByThread(current => {
         const next = [...(current[id] ?? []).filter(i => i.queue_id !== result.item.queue_id), result.item];
         return { ...current, [id]: normalizeQueueItems(next) };
@@ -990,6 +1300,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const id = params.thread_id;
       loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+      clearDeferredQueueError({ threadId: id });
       setQueueByThread(current => {
         const rows = current[id] ?? [];
         const exists = rows.some(i => i.queue_id === result.item.queue_id);
@@ -1008,6 +1319,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const id = params.thread_id;
       loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+      clearDeferredQueueError({ threadId: id });
       setQueueByThread(current => ({
         ...current,
         [id]: (current[id] ?? []).filter(i => i.queue_id !== params.queue_id),
@@ -1098,16 +1410,60 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     }
   }
 
-  async function loadNode(id: string, signal?: AbortSignal) {
-    const { node, config } = await readNode(id);
-    if (signal?.aborted) return;
-    target.current = id;
-    setSnapshot(node);
-    if (!settingsId || settingsId === id) {
-      setSettingsId(id);
-      updateSettings(node, config);
-      void readQuota(id).catch(report);
+  function setDesiredNode(nodeId: string) {
+    desiredNodeRef.current = nodeId;
+  }
+
+  function getCommittedNodeId() {
+    return committedNodeIdRef.current;
+  }
+
+  async function prepareNodeLoad(id: string, signal?: AbortSignal) {
+    const version = ++nodeLoadVersion.current;
+    pendingNodeLoads.current.set(version, { signal });
+    let loaded: Awaited<ReturnType<typeof readNode>>;
+    try {
+      loaded = await readNode(id);
+    } catch (err) {
+      pendingNodeLoads.current.delete(version);
+      throw err;
     }
+    const { node, config } = loaded;
+    return {
+      node,
+      config,
+      commit() {
+        for (const [v, entry] of pendingNodeLoads.current) {
+          if (entry.signal?.aborted) {
+            pendingNodeLoads.current.delete(v);
+          }
+        }
+        pendingNodeLoads.current.delete(version);
+        if (signal?.aborted) return false;
+        if (version < lastCommittedNodeVersion.current) return false;
+        for (const [otherVersion, entry] of pendingNodeLoads.current) {
+          if (otherVersion > version && !entry.signal?.aborted) {
+            return false;
+          }
+        }
+        lastCommittedNodeVersion.current = version;
+        target.current = id;
+        committedNodeIdRef.current = node.node_id;
+        setSnapshot(node);
+        if (!settingsIdRef.current || settingsIdRef.current === id) {
+          settingsIdRef.current = id;
+          setSettingsId(id);
+          updateSettings(node, config);
+          void readQuota(id).catch(report);
+        }
+        return true;
+      },
+    };
+  }
+
+  async function loadNode(id: string, signal?: AbortSignal) {
+    const prepared = await prepareNodeLoad(id, signal);
+    return prepared.commit();
   }
 
   async function refreshHosts() {
@@ -1142,7 +1498,10 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   useEffect(() => {
     client.connect();
-    return () => client.disconnect();
+    return () => {
+      cancelScheduledDeltaFlush();
+      client.disconnect();
+    };
   }, [client]);
 
   useEffect(() => {
@@ -1154,14 +1513,18 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   useEffect(() => {
     if (state !== "connected") return;
-    setReconnectEpoch(epoch => epoch + 1);
+    flushPendingThreadEvents();
+    const currentReconnectEpoch = reconnectEpochRef.current;
     const controller = new AbortController();
-    const queueThreadIds = new Set(loadedQueueThreads.current);
-    if (activeQueueThread.current) queueThreadIds.add(activeQueueThread.current);
+    const activeThreadId = activeQueueThread.current;
+    const inactiveQueueThreadIds = Array.from(loadedQueueThreads.current).filter(tid => tid !== activeThreadId);
     // Rebuild lists on reconnect without ever overwriting the live chat thread event ledger.
     const beforeArenas = new Set(arenas);
     const issueOverlay = new Map<string, IssueOverlay>();
     const issueReceipts = new Map<string, VerifyGateReceipt>();
+    const projectOverlay = new Map<string, ProjectOverlay>();
+    const mountOverlay = new Map<string, MountOverlay>();
+    const profileOverlay = new Map<string, ProfileOverlay>();
     const botOverlay = new Map<string, BotOverlay>();
     const botMind = new Map<string, { soul_sha256: string; memory_sha256: string }>();
     const takeoverOverlay = new Map<string, TakeoverOverlay>();
@@ -1170,6 +1533,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     const continuationOverlay = new Map<string, TurnContinuationRecord>();
     inFlightIssueOverlay.current = issueOverlay;
     inFlightIssueReceipts.current = issueReceipts;
+    inFlightProjectOverlay.current = projectOverlay;
+    inFlightMountOverlay.current = mountOverlay;
+    inFlightProfileOverlay.current = profileOverlay;
     inFlightBotOverlay.current = botOverlay;
     inFlightBotMind.current = botMind;
     inFlightTakeoverOverlay.current = takeoverOverlay;
@@ -1180,12 +1546,24 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     function releaseOverlays() {
       if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
       if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
+      if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
+      if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
+      if (inFlightProfileOverlay.current === profileOverlay) inFlightProfileOverlay.current = null;
       if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
       if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
       if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
       if (inFlightDeletedProjects.current === deletedProjects) inFlightDeletedProjects.current = null;
       if (inFlightDeletedBots.current === deletedBots) inFlightDeletedBots.current = null;
       if (inFlightContinuationOverlay.current === continuationOverlay) inFlightContinuationOverlay.current = null;
+    }
+
+    function safeBackground(promise: Promise<unknown>): Promise<void> {
+      return promise.then(
+        () => {},
+        err => {
+          if (!controller.signal.aborted) report(err as Error);
+        },
+      );
     }
 
     void client.arenaList().then(list => {
@@ -1196,20 +1574,216 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         return [...newer, ...list.filter(a => !newer.some(b => a.arena_id === b.arena_id))];
       });
     }, report);
+
+    let backgroundStarted = false;
+    let threadListStarted = false;
+    let threadListSettled = false;
+    const settleThreadList = (rows: ThreadSummary[] | undefined) => {
+      if (threadListSettled) return;
+      threadListSettled = true;
+      if (rows !== undefined) {
+        threadListEpochRef.current = Math.max(threadListEpochRef.current, currentReconnectEpoch);
+      }
+      threadListSettledEpochRef.current = Math.max(threadListSettledEpochRef.current, currentReconnectEpoch);
+      resolveThreadListWaiters(currentReconnectEpoch, rows);
+    };
     void run(async () => {
       try {
         const response = await fetch("/health", { signal: controller.signal });
         if (!response.ok) throw new Error("设备信息读取失败 · " + response.status);
         const health = await response.json();
         if (!health.node_id) throw new Error("设备缺少 node_id");
+        if (controller.signal.aborted) return;
         setLocal(health);
-        await Promise.all([
-          loadNode(target.current || health.node_id),
-          settingsId && settingsId !== target.current && selectSettings(settingsId),
-          refreshHosts(),
-          client.profileList().then(setProfiles),
-          client.threadList().then(rows => {
+
+        // Kick off non-critical workbench lists concurrently without blocking global `busy` / chat input.
+        backgroundStarted = true;
+        const backgroundTasks: Promise<void>[] = [
+          ...(settingsId && settingsId !== target.current ? [safeBackground(selectSettings(settingsId))] : []),
+          safeBackground(client.profileList().then(list => {
+            if (controller.signal.aborted) return;
+            const map = new Map(list.map(p => [p.profile_id, p]));
+            for (const [id, entry] of profileOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else {
+                const snap = map.get(id);
+                if (!snap || entry.profile.updated_at_ms >= snap.updated_at_ms) {
+                  map.set(id, entry.profile);
+                }
+              }
+            }
+            if (inFlightProfileOverlay.current === profileOverlay) inFlightProfileOverlay.current = null;
+            setProfiles(Array.from(map.values()));
+          })),
+          safeBackground(client.prefsUiSurfaceGet().then(p => {
+            if (!controller.signal.aborted) setPrefs(p);
+          })),
+          safeBackground(refreshInbox()),
+          ...inactiveQueueThreadIds.map(tid =>
+            safeBackground(loadThreadQueue(tid, controller.signal, { silentIfInactive: true })),
+          ),
+          safeBackground(client.turnContinuationList().then(({ continuations }) => {
+            if (controller.signal.aborted) return;
+            const map = new Map<string, TurnContinuationRecord>();
+            for (const record of continuations) {
+              const prev = map.get(record.thread_id);
+              if (!prev || record.updated_at_ms >= prev.updated_at_ms) {
+                map.set(record.thread_id, record);
+              }
+            }
+            for (const [threadId, record] of continuationOverlay) {
+              const prev = map.get(threadId);
+              if (!prev || record.updated_at_ms >= prev.updated_at_ms) {
+                map.set(threadId, record);
+              }
+            }
+            if (inFlightContinuationOverlay.current === continuationOverlay) {
+              inFlightContinuationOverlay.current = null;
+            }
+            setContinuationsByThread(Object.fromEntries(map.entries()));
+          })),
+          safeBackground(client.projectList().then(list => {
+            if (controller.signal.aborted) return;
+            const map = new Map(
+              list.filter(p => !deletedProjects.has(p.project_id)).map(p => [p.project_id, p]),
+            );
+            for (const [id, entry] of projectOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else if (!deletedProjects.has(id)) {
+                const snap = map.get(id);
+                if (!snap || entry.project.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(
+                    id,
+                    snap
+                      ? {
+                          ...entry.project,
+                          mount_count: Math.max(entry.project.mount_count, snap.mount_count),
+                          active_issue_count: Math.max(entry.project.active_issue_count, snap.active_issue_count),
+                        }
+                      : entry.project,
+                  );
+                }
+              }
+            }
+            if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
+            setProjects(Array.from(map.values()));
+          })),
+          safeBackground(client.mountList().then(list => {
+            if (controller.signal.aborted) return;
+            const map = new Map(
+              list.filter(m => !m.deleted && !deletedProjects.has(m.project_id)).map(m => [m.mount_id, m]),
+            );
+            for (const [id, entry] of mountOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else if (!deletedProjects.has(entry.mount.project_id)) {
+                const snap = map.get(id);
+                if (!snap || entry.mount.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(id, entry.mount);
+                }
+              }
+            }
+            if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
+            const merged = Array.from(map.values());
+            setMounts(merged);
+            if (mountOverlay.size > 0) {
+              const countsByProject = new Map<string, number>();
+              for (const m of merged) {
+                if (!m.deleted) {
+                  countsByProject.set(m.project_id, (countsByProject.get(m.project_id) ?? 0) + 1);
+                }
+              }
+              setProjects(ps =>
+                ps.map(p => ({ ...p, mount_count: countsByProject.get(p.project_id) ?? p.mount_count })),
+              );
+            }
+          })),
+          safeBackground(client.boardIssueList().then(list => {
+            if (controller.signal.aborted) return;
+            const map = new Map(
+              list.filter(i => !i.deleted && !deletedProjects.has(i.project_id)).map(i => [i.issue_id, i]),
+            );
+            for (const [id, entry] of issueOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else if (!deletedProjects.has(entry.issue.project_id)) {
+                const snap = map.get(id);
+                if (!snap || entry.issue.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(id, entry.issue);
+                }
+              }
+            }
+            for (const [id, receipt] of issueReceipts) {
+              const existing = map.get(id);
+              if (existing) map.set(id, { ...existing, verify_receipt: receipt });
+            }
+            if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
+            if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
+            const merged = Array.from(map.values());
+            setIssues(merged);
+            reconcileAlertsWithIssues(merged);
+          })),
+          safeBackground(client.botList().then(list => {
+            if (controller.signal.aborted) return;
+            const map = new Map(
+              list.filter(b => !b.deleted && !deletedBots.has(b.bot_id)).map(b => [b.bot_id, b]),
+            );
+            for (const [id, entry] of botOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else {
+                const snap = map.get(id);
+                if (!snap || entry.bot.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(id, entry.bot);
+                }
+              }
+            }
+            for (const [id, hashes] of botMind) {
+              const existing = map.get(id);
+              if (existing) map.set(id, { ...existing, ...hashes });
+            }
+            if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
+            if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
+            setBots(Array.from(map.values()));
+          })),
+          safeBackground(client.takeoverList().then(list => {
+            if (controller.signal.aborted) return;
+            const map = new Map(
+              list.filter(t => !deletedProjects.has(t.project_id) && !deletedBots.has(t.bot_id))
+                .map(t => [t.takeover_id, t]),
+            );
+            for (const [id, entry] of takeoverOverlay) {
+              if (entry.kind === "unbound") {
+                const snap = map.get(id);
+                if (snap) map.set(id, { ...snap, active: false });
+              } else if (!deletedProjects.has(entry.takeover.project_id) && !deletedBots.has(entry.takeover.bot_id)) {
+                const snap = map.get(id);
+                if (!snap || entry.takeover.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(id, entry.takeover);
+                }
+              }
+            }
+            if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
+            setTakeovers(Array.from(map.values()));
+          })),
+        ];
+        void Promise.allSettled(backgroundTasks).finally(releaseOverlays);
+
+        // Critical chat path only: release global `busy` as soon as core chat is ready.
+        const loadReconnectNode = async () => {
+          const requestedNodeId = desiredNodeRef.current || target.current || health.node_id;
+          const prepared = await prepareNodeLoad(requestedNodeId, controller.signal);
+          if (controller.signal.aborted) return;
+          if (desiredNodeRef.current && desiredNodeRef.current !== requestedNodeId) return;
+          prepared.commit();
+        };
+        const threadListTask = client.threadList().then(
+          rows => {
+            if (controller.signal.aborted) return;
             setThreads(rows);
+            settleThreadList(rows);
             updateTurnClock(current => {
               let changed = false;
               const next = { ...current };
@@ -1242,108 +1816,32 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
               }
               return changed ? next : current;
             });
-          }),
-          client.prefsUiSurfaceGet().then(setPrefs),
-          refreshInbox(),
-          ...Array.from(queueThreadIds, tid => loadThreadQueue(tid, controller.signal)),
-          client.turnContinuationList().then(({ continuations }) => {
-            if (controller.signal.aborted) return;
-            const map = new Map<string, TurnContinuationRecord>();
-            for (const record of continuations) {
-              const prev = map.get(record.thread_id);
-              if (!prev || record.updated_at_ms >= prev.updated_at_ms) {
-                map.set(record.thread_id, record);
-              }
+          },
+          err => {
+            if (!controller.signal.aborted) {
+              settleThreadList(undefined);
             }
-            for (const [threadId, record] of continuationOverlay) {
-              const prev = map.get(threadId);
-              if (!prev || record.updated_at_ms >= prev.updated_at_ms) {
-                map.set(threadId, record);
-              }
-            }
-            if (inFlightContinuationOverlay.current === continuationOverlay) {
-              inFlightContinuationOverlay.current = null;
-            }
-            setContinuationsByThread(Object.fromEntries(map.entries()));
-          }),
-          client.projectList().then(setProjects),
-          client.mountList().then(list => setMounts(list.filter(m => !m.deleted))),
-          client.boardIssueList().then(list => {
-            if (controller.signal.aborted) return;
-            const map = new Map(
-              list.filter(i => !i.deleted && !deletedProjects.has(i.project_id)).map(i => [i.issue_id, i]),
-            );
-            for (const [id, entry] of issueOverlay) {
-              if (entry.deleted) {
-                map.delete(id);
-              } else if (!deletedProjects.has(entry.issue.project_id)) {
-                const snap = map.get(id);
-                if (!snap || entry.issue.last_hlc_key >= snap.last_hlc_key) {
-                  map.set(id, entry.issue);
-                }
-              }
-            }
-            for (const [id, receipt] of issueReceipts) {
-              const existing = map.get(id);
-              if (existing) map.set(id, { ...existing, verify_receipt: receipt });
-            }
-            if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
-            if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
-            const merged = Array.from(map.values());
-            setIssues(merged);
-            reconcileAlertsWithIssues(merged);
-          }),
-          client.botList().then(list => {
-            if (controller.signal.aborted) return;
-            const map = new Map(
-              list.filter(b => !b.deleted && !deletedBots.has(b.bot_id)).map(b => [b.bot_id, b]),
-            );
-            for (const [id, entry] of botOverlay) {
-              if (entry.deleted) {
-                map.delete(id);
-              } else {
-                const snap = map.get(id);
-                if (!snap || entry.bot.last_hlc_key >= snap.last_hlc_key) {
-                  map.set(id, entry.bot);
-                }
-              }
-            }
-            for (const [id, hashes] of botMind) {
-              const existing = map.get(id);
-              if (existing) map.set(id, { ...existing, ...hashes });
-            }
-            if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
-            if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
-            setBots(Array.from(map.values()));
-          }),
-          client.takeoverList().then(list => {
-            if (controller.signal.aborted) return;
-            const map = new Map(
-              list.filter(t => !deletedProjects.has(t.project_id) && !deletedBots.has(t.bot_id))
-                .map(t => [t.takeover_id, t]),
-            );
-            for (const [id, entry] of takeoverOverlay) {
-              if (entry.kind === "unbound") {
-                const snap = map.get(id);
-                if (snap) map.set(id, { ...snap, active: false });
-              } else if (!deletedProjects.has(entry.takeover.project_id) && !deletedBots.has(entry.takeover.bot_id)) {
-                const snap = map.get(id);
-                if (!snap || entry.takeover.last_hlc_key >= snap.last_hlc_key) {
-                  map.set(id, entry.takeover);
-                }
-              }
-            }
-            if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
-            setTakeovers(Array.from(map.values()));
-          }),
+            throw err;
+          },
+        );
+        threadListStarted = true;
+        await Promise.all([
+          loadReconnectNode(),
+          refreshHosts(),
+          threadListTask,
+          activeThreadId ? loadThreadQueue(activeThreadId, controller.signal, { silentIfInactive: true }) : Promise.resolve(),
         ]);
       } finally {
-        releaseOverlays();
+        if (!backgroundStarted) releaseOverlays();
+        if (!threadListStarted) {
+          settleThreadList(undefined);
+        }
       }
     });
     return () => {
       controller.abort();
       releaseOverlays();
+      settleThreadList(undefined);
     };
   }, [state, client]);
 
@@ -1395,14 +1893,18 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
     bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
     getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
-    threads, setThreads, events, turnStartedAtMsByThread, turnClockByThread,
+    threads, setThreads, getThreadsSnapshot: () => threadsRef.current,
+    getThreadListEpoch: () => threadListEpochRef.current, waitForThreadList,
+    events, flushPendingThreadEvents,
+    getThreadEventsSnapshot: (threadId: string) => eventsRef.current[threadId] ?? [],
+    turnStartedAtMsByThread, turnClockByThread,
     getTurnClockSnapshot, sendPrompt, clearTurnStarted,
-    queueByThread, loadThreadQueue, setActiveQueueThread, reconnectEpoch,
+    queueByThread, loadThreadQueue, setActiveQueueThread, clearDeferredQueueError, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
-    snapshot, loadNode, nodes, online, local, hosts, refreshHosts,
+    snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, selectSettings, updateSettings,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
