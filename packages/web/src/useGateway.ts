@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
 import {
+  adapterSlotDisplayName,
   isMeaningfulTurnOutputEvent,
   isTerminalTurnEvent,
   type Device,
@@ -1489,7 +1490,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           return { ...current, [nodeId]: merged };
         });
         if (degradedSlots.length > 0) {
-          setError(`模型能力刷新部分降级（${degradedSlots.join(", ")}），已保留原有模型候选`);
+          setError(`模型能力刷新部分降级（${degradedSlots.map(slot => adapterSlotDisplayName(slot)).join(", ")}），已保留原有模型候选`);
         }
       }
     } catch (err) {

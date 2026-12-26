@@ -1030,4 +1030,21 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
     expect(screen.getByRole("switch", { name: "Hitch Agent" })).toBeTruthy();
     expect(screen.getByRole("switch", { name: "Pi" })).toBeTruthy();
   });
+
+  it("[P1-6] maps degraded_slots keys to display names in global capability warning without leaking raw builtin_pi or system_pi", async () => {
+    await mountApp({
+      replies: {
+        "agent.capabilities_refresh": {
+          entries: [],
+          degraded_slots: ["builtin_pi", "system_pi"],
+        } satisfies AgentCapabilitiesRefreshResult,
+      },
+    });
+
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("Hitch Agent");
+    expect(alert.textContent).toContain("Pi");
+    expect(alert.textContent).not.toContain("builtin_pi");
+    expect(alert.textContent).not.toContain("system_pi");
+  });
 });
