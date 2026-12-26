@@ -72,6 +72,14 @@ pub enum AcpPermissionResolution {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AcpTurnEvent {
+    ContextUsage {
+        /// A cost-only reply signal has no window measurement.
+        used_tokens: Option<usize>,
+        is_reply_usage: bool,
+    },
+    AvailableCommands {
+        commands: Vec<String>,
+    },
     ApiUsage {
         /// Cumulative ACP snapshots are estimates until the response settles.
         provisional: bool,

@@ -14,7 +14,7 @@ use hitchd_acp::{
     registry::NodeAgentRegistry,
     scheduling::{
         AcpCompactGuard, AcpReplayBudget, AcpTurnGuardState, CompactDecision,
-        ToolResultSideChannel, settle_dangling_tool_calls,
+        ToolResultSideChannel, settle_dangling_tool_calls, strip_dup_suffix,
     },
 };
 use hitchd_orchestrator::WorkerProfileRegistry;
@@ -93,6 +93,7 @@ struct SpawnedConfig {
     compact_guard: AcpCompactGuard,
     window_override: Option<usize>,
     last_used_tokens: usize,
+    reports_context_usage: bool,
     replay: Option<AcpReplayBudget>,
 }
 
@@ -116,6 +117,7 @@ impl SpawnedConfig {
             window_override,
             compact_guard: AcpCompactGuard::new(window, mark).with_advertised_commands(commands),
             last_used_tokens: 0,
+            reports_context_usage: false,
             replay: Some(budget),
         }
     }
@@ -697,7 +699,7 @@ impl GatewayState {
                                 state.charge(&adapter, &event, &mut budget)?;
                                 match event {
                                     AcpTurnEvent::AssistantDelta { .. } | AcpTurnEvent::ThoughtDelta { .. } => Ok(()),
-                                    _ => record(&mut events, event),
+                                    _ => record(&session, &mut events, event),
                                 }
                             }).await?;
                             session.turn_guard.set_end_at_reply(end_at_reply);
@@ -709,13 +711,8 @@ impl GatewayState {
                             session.spawned.lock().unwrap().as_mut().unwrap().last_used_tokens = 0;
                         }
                         let result = drive(&mut endpoint, handoff_text.as_deref().unwrap_or(&text), &mut rx, &session.turn_guard, state.reply_end_grace, |event| {
-                            if let AcpTurnEvent::ApiUsage { input_tokens, output_tokens, .. } = &event {
-                                let used = input_tokens.saturating_add(*output_tokens);
-                                session.spawned.lock().unwrap().as_mut().unwrap().last_used_tokens =
-                                    usize::try_from(used).unwrap_or(usize::MAX);
-                            }
                             state.charge(&adapter, &event, &mut budget)?;
-                            record(&mut events, event)
+                            record(&session, &mut events, event)
                         }).await?;
                         state.cooldown(&adapter, &result.stop_reason)?;
                         result
@@ -998,36 +995,37 @@ pub(super) async fn drive(
 ) -> RpcResult<AcpTurnResult> {
     let mut side_channel = ToolResultSideChannel::new();
     let mut pending = Vec::<String>::new();
-    let result = drive_prompt(endpoint, text, cancel, guard, reply_grace, |event| {
-        match &event {
+    let result = drive_prompt(endpoint, text, cancel, guard, reply_grace, |mut event| {
+        match &mut event {
             AcpTurnEvent::ToolCallStarted { call_id, .. } => {
+                guard.clear_reply_note();
                 side_channel.delete_stale(call_id);
                 let id = call_id.clone();
                 observe(event)?;
                 pending.push(id);
-                return Ok(());
+                return Ok(false);
             }
             AcpTurnEvent::ToolCallCompleted {
                 call_id,
                 output,
                 is_error,
             } => {
-                if let Some(index) = pending.iter().position(|id| id == call_id) {
-                    observe(event)?;
-                    side_channel.delete_stale(&pending.remove(index));
-                    return Ok(());
-                }
-                side_channel.record(call_id, output.clone(), *is_error);
-                if pending
-                    .iter()
-                    .any(|id| hitchd_acp::scheduling::strip_dup_suffix(id) == call_id)
-                {
-                    return Ok(());
+                let index = pending.iter().position(|id| id == call_id).or_else(|| {
+                    pending
+                        .iter()
+                        .position(|id| strip_dup_suffix(id) == call_id)
+                });
+                if let Some(index) = index {
+                    *call_id = pending.remove(index);
+                    side_channel.delete_stale(call_id);
+                } else {
+                    side_channel.record(call_id.as_str(), output.clone(), *is_error);
                 }
             }
             _ => {}
         }
-        observe(event)
+        observe(event)?;
+        Ok(pending.is_empty())
     })
     .await;
     if !pending.is_empty() {
@@ -1048,11 +1046,11 @@ async fn drive_prompt(
     cancel: &mut oneshot::Receiver<()>,
     guard: &AcpTurnGuardState,
     reply_grace: Duration,
-    mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<()>,
+    mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<bool>,
 ) -> RpcResult<AcpTurnResult> {
     let engine = endpoint.as_mut().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut receive = |event: AcpTurnEvent| {
+    let mut receive = |event: AcpTurnEvent, reply_signal: bool| {
         if let AcpTurnEvent::TurnFinished {
             stop_reason: reason @ AcpStopReason::QuotaExhausted { .. },
             final_text,
@@ -1063,7 +1061,10 @@ async fn drive_prompt(
                 final_text,
             }));
         }
-        observe(event)?;
+        let tools_idle = observe(event)?;
+        if reply_signal && tools_idle {
+            guard.note_reply();
+        }
         Ok::<_, JsonRpcError>(None)
     };
     let mut reply = String::new();
@@ -1080,30 +1081,25 @@ async fn drive_prompt(
                     break None;
                 }
                 result = &mut prompt => break Some(result),
-                _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
-                    ended_at_reply = true;
-                    break Some(Ok(AcpTurnResult { stop_reason: AcpStopReason::EndTurn, final_text: reply }));
-                }
                 Some(event) = rx.recv() => {
+                    let mut reply_signal = false;
                     if guard.end_at_reply() {
                         match &event {
                             AcpTurnEvent::AssistantDelta { text } => reply.push_str(text),
-                            AcpTurnEvent::TurnFinished { stop_reason: AcpStopReason::EndTurn, final_text } => {
-                                if !final_text.is_empty() {
-                                    reply.clone_from(final_text);
-                                }
-                                guard.note_reply();
+                            AcpTurnEvent::ContextUsage { is_reply_usage: true, .. } => {
+                                reply_signal = !reply.is_empty();
                             }
                             AcpTurnEvent::ApiUsage { provisional, .. } => {
                                 last_estimate = provisional.then(|| event.clone());
-                                if !reply.is_empty() {
-                                    guard.note_reply();
-                                }
                             }
                             _ => {}
                         }
                     }
-                    if let Some(stop) = receive(event)? {break Some(Ok(stop))}
+                    if let Some(stop) = receive(event, reply_signal)? {break Some(Ok(stop))}
+                }
+                _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
+                    ended_at_reply = true;
+                    break Some(Ok(AcpTurnResult { stop_reason: AcpStopReason::EndTurn, final_text: reply }));
                 }
             }
         }
@@ -1117,7 +1113,7 @@ async fn drive_prompt(
                     if let AcpTurnEvent::ApiUsage { provisional, .. } = &mut estimate {
                         *provisional = false;
                     }
-                    receive(estimate)?;
+                    receive(estimate, false)?;
                 }
             }
             result
@@ -1150,7 +1146,7 @@ async fn drive_prompt(
         if budget_error.is_some() && !settled {
             continue;
         }
-        match receive(event) {
+        match receive(event, false) {
             Err(err) if settled && err.code == 429 => budget_error = Some(err),
             Err(err) => return Err(err),
             Ok(Some(stop)) => return Ok(stop),
@@ -1172,7 +1168,7 @@ async fn drive_prompt(
     }
 }
 
-fn record(events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
+fn record(session: &Session, events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
     // Stderr and permission notifications can interleave two parts of one credential.
     if matches!(
         event,
@@ -1181,7 +1177,37 @@ fn record(events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
         events.flush()?;
     }
     let (kind, payload) = match event {
-        AcpTurnEvent::ApiUsage { .. } => return Ok(()),
+        AcpTurnEvent::AvailableCommands { commands } => {
+            let mut spawned = session.spawned.lock().unwrap();
+            spawned
+                .as_mut()
+                .unwrap()
+                .compact_guard
+                .set_advertised_commands(commands);
+            return Ok(());
+        }
+        AcpTurnEvent::ContextUsage { used_tokens, .. } => {
+            if let Some(used) = used_tokens {
+                let mut spawned = session.spawned.lock().unwrap();
+                let engine = spawned.as_mut().unwrap();
+                engine.reports_context_usage = true;
+                engine.last_used_tokens = used;
+            }
+            return Ok(());
+        }
+        AcpTurnEvent::ApiUsage {
+            input_tokens,
+            output_tokens,
+            ..
+        } => {
+            let used = input_tokens.saturating_add(output_tokens);
+            let mut spawned = session.spawned.lock().unwrap();
+            let engine = spawned.as_mut().unwrap();
+            if !engine.reports_context_usage && used > 0 {
+                engine.last_used_tokens = usize::try_from(used).unwrap_or(usize::MAX);
+            }
+            return Ok(());
+        }
         AcpTurnEvent::AssistantDelta { text } => return events.delta(Kind::AssistantDelta, &text),
         AcpTurnEvent::ThoughtDelta { text } => return events.delta(Kind::ThoughtDelta, &text),
         AcpTurnEvent::ToolCallStarted {

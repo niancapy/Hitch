@@ -349,6 +349,26 @@ impl Turn {
             self.emit(estimate);
         }
         match update["sessionUpdate"].as_str() {
+            Some("usage_update") => {
+                let used_tokens = crate::scheduling::extract_usage_used_tokens(update);
+                let is_reply_usage = crate::scheduling::is_reply_usage_update(update);
+                if used_tokens.is_some() || is_reply_usage {
+                    self.emit(AcpTurnEvent::ContextUsage {
+                        used_tokens,
+                        is_reply_usage,
+                    });
+                }
+            }
+            Some("available_commands_update") => {
+                if let Some(available) = update["availableCommands"].as_array() {
+                    let commands = available
+                        .iter()
+                        .filter_map(|command| command["name"].as_str())
+                        .map(|name| name.trim().trim_start_matches('/').to_owned())
+                        .collect();
+                    self.emit(AcpTurnEvent::AvailableCommands { commands });
+                }
+            }
             Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
                 if let Some(chunk) = update["content"]["text"].as_str() {
                     let text = chunk.to_owned();

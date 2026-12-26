@@ -14,15 +14,15 @@
 
 预算取上下文的 25%，agy 和 agy-acp 另受命令字节预算约束。超限时先裁剪旧大段，再按用户边界从最早轮次省略。JSON 转义和外层标记计入普通重放预算。最新用户原文单独超限时仍完整发送。裁剪日志仅含 omitted_messages 和 clipped_parts。
 
-窗口按槽位 extra_env、宿主环境的 CLAUDE_CODE_AUTO_COMPACT_WINDOW、模型名末尾的窗口标记（如 [1m]）、默认 200000 依次解析。槽位可通过 extra_env 中的 HITCH_ACP_ADVERTISED_COMMANDS 显式声明压缩命令，逗号或空格分隔。用量达到 90% 后，在下一条用户指令前优先执行 /compact，其次 /compress。命令也经过费用、取消、权限与工具结算，只有成功结束才继续。未声明命令时重建并重放。
+窗口按槽位 extra_env、宿主环境的 CLAUDE_CODE_AUTO_COMPACT_WINDOW、模型名末尾的窗口标记（如 [1m]）、默认 200000 依次解析。槽位可通过 extra_env 中的 HITCH_ACP_ADVERTISED_COMMANDS 声明初始命令，逗号或空格分隔。收到 available_commands_update 后用 availableCommands[].name 替换当前列表，名称允许带前导斜杠。用量达到 90% 后，在下一条用户指令前优先执行 /compact，其次 /compress。命令也经过费用、取消、权限与工具结算，只有成功结束才继续。未声明命令时重建并重放。
 
-当前 AcpTurnEvent 只投影 ApiUsage，网关用 input_tokens 与 output_tokens 之和更新用量，包括零。原始 used、命令列表和任务来源元数据在 stdio 层未透传，因此仅含 used 的帧无法刷新窗口，网关也无法识别仅由原始来源字段标记的后台回声。
+stdio 将 usage_update.used 作为 ContextUsage 传给网关，显式零可清空窗口用量。端点首次上报 used 前，网关用 ApiUsage 的正数 input_tokens 与 output_tokens 之和估算用量。仅含费用的快照保留已有窗口用量。ApiUsage 继续独立计费，轮末累计快照只结算一次。
 
 ## 轮次收口
 
 - 取消请求记录首次时刻。沿用 3 秒取消期限，超时后丢弃端点并写入 TurnCancelled。交接等待原轮次释放工作区。
-- BotHome、WorkerRun 和编排 Worker 开启 EndAtReply。主回复结束信号取 EndTurn 事件或可见回复后的用量事件。宽限默认 2 秒，期间优先采用正常返回值。超期时按完成收口，保留回复，退役悬挂端点，并结算最后的临时费用快照。普通 Direct 会话等待正常结束或显式取消。
-- 每次派发独立维护待结算调用和有界结果缓存。开始时清除同 ID 及其去重前缀的旧值。结束前为悬空调用补写 ToolResult，优先消费侧通道结果，缺失时采用 NO_TOOL_RESULT_RECORDED 与 is_error=true。所有记录经过原有脱敏与持久化广播路径。
+- BotHome、WorkerRun 和编排 Worker 开启 EndAtReply。已有可见回复且无在途工具时，带 cost 对象的 usage_update 才能启动默认 2 秒宽限，排除 _meta 中 _claude/origin.kind 为 task-notification 的后台回声。新工具启动即撤销倒计时，工具结束后需再次收到主回复信号。宽限期间优先采用正常返回值。超期时按完成收口，保留回复，退役悬挂端点，并结算最后的临时费用快照。普通 Direct 会话等待正常结束或显式取消。
+- 每次派发独立维护待结算调用和有界结果缓存。开始时清除同 ID 及其去重前缀的旧值。完成时先精确匹配，再按开始顺序匹配去掉 _dup_N 后的基 ID，立即用原在途 ID 写入 ToolResult。仅未匹配的结果进入侧通道。结束前为悬空调用补写 ToolResult，优先消费侧通道结果，缺失时采用 NO_TOOL_RESULT_RECORDED 与 is_error=true。所有记录经过原有脱敏与持久化广播路径。
 - 后台 Worker 的整条无输出哨兵转为空摘要。Bot 和 Worker 的纯哨兵评论保留在本地评论记录中，跳过 steer、本机通知和 Mesh 广播。带正文、带附件和人工评论照常投递。Inbox 的审批、验收和熔断事件沿用业务状态。
 
 [网关回归](../../../crates/hitchd-bin/tests/gateway/alma_scheduling.rs) 通过本地 Node ACP 替身、WebSocket、SQLite、Git 回滚和可注入时钟验证。运行 `cargo test -p hitchd-bin --test gateway alma_scheduling --locked`。

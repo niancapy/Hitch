@@ -13,6 +13,7 @@ async fn fixture(window: &str, commands: &str) -> Server {
         r#"
 const fs = require("node:fs");
 const path = require("node:path");
+const {setTimeout: delay} = require("node:timers/promises");
 const log = path.join(__dirname, path.basename(process.cwd()) + ".jsonl");
 const send = msg => console.log(JSON.stringify({jsonrpc:"2.0", ...msg}));
 const sessionId = String(process.pid);
@@ -22,7 +23,7 @@ const finish = (toolCallId, rawOutput) => update({
     sessionUpdate:"tool_call_update", toolCallId, status:"completed", rawOutput
 });
 const usage = input => update({sessionUpdate:"usage_update", input, cost:{amount:0}});
-require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+require("node:readline").createInterface({input:process.stdin}).on("line", async line => {
     const {method, id, params} = JSON.parse(line);
     if (method === "initialize") return send({id,result:{protocolVersion:1}});
     if (method === "session/new") return send({id,result:{sessionId}});
@@ -36,7 +37,8 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
         finish("reused","old");
         start("reused");
         start("wire_dup_1");
-        finish("wire","fresh");
+        finish("wire","result_1");
+        start("wire_dup_2");
         return send({id,error:{code:-32000,message:"interrupted"}});
     }
     if (text === "large") {
@@ -45,11 +47,44 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     }
     update({sessionUpdate:"agent_message_chunk",content:{text:"reply"}});
     if (text === "monitor") return usage(30);
+    if (text === "echo" || text === "progress" || text === "slow tool") {
+        if (text === "echo") {
+            update({sessionUpdate:"usage_update",used:123,cost:{amount:0},
+                _meta:{"_claude/origin":{kind:"task-notification"}}});
+        } else if (text === "progress") {
+            update({sessionUpdate:"usage_update",input:30});
+        } else {
+            update({sessionUpdate:"usage_update",cost:{amount:0}});
+            start("slow");
+            update({sessionUpdate:"usage_update",used:123,cost:{amount:0}});
+        }
+        await delay(200);
+        if (text === "slow tool") finish("slow","done");
+        update({sessionUpdate:"agent_message_chunk",content:{text:" complete"}});
+    }
+    if (text === "used") update({sessionUpdate:"usage_update",used:185000,size:200000});
+    if (text === "used and cost") {
+        update({sessionUpdate:"usage_update",used:185000,size:200000,cost:{amount:0.01}});
+    }
+    if (text === "commands") {
+        update({sessionUpdate:"available_commands_update",availableCommands:[{name:"/compress"},{name:"compact"}]});
+        usage(185000);
+        update({sessionUpdate:"usage_update",cost:{amount:0}});
+    }
     if (text === "full" || text === "reset") usage(900);
-    if (text === "reset") usage(0);
+    if (text === "reset") update({sessionUpdate:"usage_update",used:0,input:900,cost:{amount:0}});
     if (text.endsWith("after cancel")) {
         const previous = Number(fs.readFileSync("cancelled","utf8"));
-        require("node:assert/strict").throws(() => process.kill(previous,0), {code:"ESRCH"});
+        for (let retry = 0; ; retry++) {
+            try {
+                process.kill(previous,0);
+            } catch (error) {
+                if (error.code === "ESRCH") break;
+                throw error;
+            }
+            if (retry === 50) throw new Error("cancelled agent still alive");
+            await delay(20);
+        }
     }
     send({id,result:{stopReason:"end_turn"}});
 });
@@ -248,6 +283,33 @@ async fn compact_precedes_user_and_zero_usage_clears_pressure() {
 }
 
 #[tokio::test]
+async fn standard_used_without_billing_triggers_compaction() {
+    assert_compacts("used", "/compact").await;
+}
+
+#[tokio::test]
+async fn cost_snapshot_preserves_standard_used() {
+    assert_compacts("used and cost", "/compact").await;
+}
+
+#[tokio::test]
+async fn advertised_commands_prefer_compact_over_replay() {
+    assert_compacts("commands", "").await;
+}
+
+async fn assert_compacts(text: &str, commands: &str) {
+    let server = fixture("200k", commands).await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    complete(&server, &mut ws, &id, text).await;
+    complete(&server, &mut ws, &id, "next").await;
+    let log = prompts(&server, &id);
+    assert_eq!(log[1]["text"], "/compact");
+    assert_eq!(log[2]["text"], "next");
+    assert_eq!(log[0]["sessionId"], log[2]["sessionId"]);
+}
+
+#[tokio::test]
 async fn missing_command_and_rollback_rebuild_once_without_reverted_text() {
     let server = fixture("1k", "").await;
     let mut ws = server.connect().await;
@@ -298,6 +360,47 @@ async fn end_at_reply_finishes_background_monitor_and_drops_engine() {
 }
 
 #[tokio::test]
+async fn background_echo_and_costless_progress_do_not_end_reply() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, true).await;
+    for text in ["echo", "progress"] {
+        let turn = start(&mut ws, &id, text).await;
+        let events = wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+        assert_eq!(
+            events.last().unwrap().payload["final_text"],
+            "reply complete",
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn worker_tool_revokes_reply_grace_and_blocks_rearming_until_done() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let mut params = server.create_params();
+    params["thread_kind"] = json!("worker_run");
+    let response = call(&mut ws, "thread.create", params).await;
+    let id = serde_json::from_value(response["result"]["thread_id"].clone()).unwrap();
+    let turn = start(&mut ws, &id, "slow tool").await;
+    let events = wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+    let results: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_kind == ThreadEventKind::ToolResult)
+        .map(|e| &e.payload)
+        .collect();
+    assert_eq!(
+        results,
+        [&json!({"call_id":"slow","output":"done","is_error":false})]
+    );
+    assert_eq!(
+        events.last().unwrap().payload["final_text"],
+        "reply complete"
+    );
+}
+
+#[tokio::test]
 async fn dangling_calls_settle_before_failure_without_reusing_old_output() {
     let server = fixture("1k", "").await;
     let mut ws = server.connect().await;
@@ -313,8 +416,9 @@ async fn dangling_calls_settle_before_failure_without_reusing_old_output() {
         results,
         [
             &json!({"call_id":"reused","output":"old","is_error":false}),
+            &json!({"call_id":"wire_dup_1","output":"result_1","is_error":false}),
             &json!({"call_id":"reused","output":NO_TOOL_RESULT_RECORDED,"is_error":true}),
-            &json!({"call_id":"wire_dup_1","output":"fresh","is_error":false}),
+            &json!({"call_id":"wire_dup_2","output":NO_TOOL_RESULT_RECORDED,"is_error":true}),
         ]
     );
 }

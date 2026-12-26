@@ -674,6 +674,13 @@ impl AcpTurnGuardState {
         self.note_reply_at(Instant::now());
     }
 
+    pub fn clear_reply_note(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reply_noted_at = None;
+    }
+
     pub fn note_reply_at(&self, now: Instant) {
         let mut inner = self
             .inner

@@ -220,12 +220,7 @@ fn write_all_raw(fd: i32, buf: &[u8]) -> Result<(), Errno> {
 }
 
 fn reap_child(pid: Pid) {
-    loop {
-        match waitpid(pid, None) {
-            Err(Errno::EINTR) => continue,
-            _ => break,
-        }
-    }
+    while let Err(Errno::EINTR) = waitpid(pid, None) {}
 }
 
 fn watch_parent(reader: i32, ready_write: i32, max_fd: libc::c_long, grace: Duration) -> ! {
