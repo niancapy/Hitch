@@ -14,7 +14,7 @@ use globset::Glob;
 use hitchd_acp::process_cage::{
     ManagedChild, ManagedCommandSpec, ProcessCageError, StdioMode, spawn_and_capture,
 };
-use hitchd_protocol::{NodeId, SshConnectionState, SshHostTarget, SshTargetSource};
+use hitchd_protocol::{NodeId, SshConnectionState, SshHostTarget, SshTargetSource, TransportMode};
 use hitchd_storage::Storage;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use tokio::fs::File;
@@ -243,6 +243,10 @@ fn collect(
 
 async fn resolve(alias: &str, runner: &dyn SshCommandRunner) -> Result<SshHostTarget> {
     let output = runner.run(ssh().args(["-G", "--", alias]), None).await?;
+    parse_target(alias, &output)
+}
+
+fn parse_target(alias: &str, output: &str) -> Result<SshHostTarget> {
     let mut fields = HashMap::new();
     for line in output.lines() {
         if let Some((key, value)) = line.split_once(char::is_whitespace) {
@@ -284,10 +288,131 @@ async fn resolve(alias: &str, runner: &dyn SshCommandRunner) -> Result<SshHostTa
         use_multiplexing: cfg!(unix),
         reconnect_on_launch: true,
         bound_node_id: None,
+        transport_mode: None,
+        transport_revision: None,
         connection_state: SshConnectionState::Disconnected,
     };
     validate(&target)?;
     Ok(target)
+}
+
+pub struct ForwardTarget {
+    destination: String,
+    args: Vec<String>,
+}
+
+impl ForwardTarget {
+    pub async fn resolve(target: &SshHostTarget, runner: &dyn SshCommandRunner) -> Result<Self> {
+        validate(target)?;
+        let unsupported = SshError::Invalid("forwarding configuration; select ssh_stdio");
+        let mut args = vec!["-p".into(), target.port.to_string()];
+        match &target.source {
+            SshTargetSource::Manual => {
+                if let Some(path) = &target.identity_file {
+                    args.extend(["-i".into(), path.clone()]);
+                }
+            }
+            SshTargetSource::SshConfig { alias } => {
+                let output = runner.run(ssh().args(["-G", "--", alias]), None).await?;
+                let current = parse_target(alias, &output)?;
+                if endpoint(&current) != endpoint(target)
+                    || current.identity_file != target.identity_file
+                {
+                    return Err(SshError::TargetChanged);
+                }
+                for line in output.lines() {
+                    let Some((key, value)) = line.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    let value = value.trim();
+                    match key.to_ascii_lowercase().as_str() {
+                        "proxycommand" | "knownhostscommand" | "localcommand"
+                            if value != "none" =>
+                        {
+                            return Err(unsupported);
+                        }
+                        "identityfile" if !value.contains("%n") => {
+                            args.extend(["-i".into(), value.to_owned()])
+                        }
+                        "identityfile" => return Err(unsupported),
+                        "certificatefile"
+                        | "identitiesonly"
+                        | "identityagent"
+                        | "userknownhostsfile"
+                        | "globalknownhostsfile"
+                        | "hostkeyalias"
+                        | "hostkeyalgorithms"
+                        | "pubkeyacceptedalgorithms"
+                        | "pubkeyauthentication"
+                        | "casignaturealgorithms"
+                        | "checkhostip"
+                        | "verifyhostkeydns"
+                        | "revokedhostkeys" => {
+                            if value.contains("%n") || value.contains(['\r', '\n']) {
+                                return Err(unsupported);
+                            }
+                            args.push(format!("-o{key}={value}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(jump) = &target.proxy_jump {
+            if !jump.split(',').all(valid_jump) {
+                return Err(unsupported);
+            }
+            args.extend(["-J".into(), jump.clone()]);
+        }
+        Ok(Self {
+            destination: format!("{}@{}", target.username, target.hostname),
+            args,
+        })
+    }
+
+    pub fn discovery(&self) -> ManagedCommandSpec {
+        ssh()
+            .args([
+                "-F",
+                "none",
+                "-T",
+                "-oBatchMode=yes",
+                "-oStrictHostKeyChecking=yes",
+                "-oConnectTimeout=15",
+                "-oControlPath=none",
+                "-oForwardAgent=no",
+            ])
+            .args(&self.args)
+            .arg("--")
+            .arg(&self.destination)
+            .arg("~/.hitch/bin/hitchd-stable service ensure-running --print-mesh-port")
+            .stdin(StdioMode::Null)
+    }
+
+    pub fn tunnel(&self, local: u16, mesh: u16) -> ManagedCommandSpec {
+        ssh()
+            .args([
+                "-F",
+                "none",
+                "-N",
+                "-T",
+                "-oBatchMode=yes",
+                "-oStrictHostKeyChecking=yes",
+                "-oExitOnForwardFailure=yes",
+                "-oConnectTimeout=15",
+                "-oServerAliveInterval=15",
+                "-oServerAliveCountMax=3",
+                "-oControlPath=none",
+                "-oForwardAgent=no",
+                "-L",
+            ])
+            .arg(format!("127.0.0.1:{local}:127.0.0.1:{mesh}"))
+            .args(&self.args)
+            .arg("--")
+            .arg(&self.destination)
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Null)
+    }
 }
 
 fn target_row(row: &Row<'_>) -> rusqlite::Result<SshHostTarget> {
@@ -308,6 +433,8 @@ fn target_row(row: &Row<'_>) -> rusqlite::Result<SshHostTarget> {
         reconnect_on_launch: row.get("reconnect_on_launch")?,
         bound_node_id: row.get::<_, Option<String>>("bound_node_id")?.map(NodeId),
         // A previous successful bootstrap is not a live transport.
+        transport_mode: None,
+        transport_revision: None,
         connection_state: SshConnectionState::Disconnected,
     })
 }
@@ -335,13 +462,42 @@ fn endpoint(target: &SshHostTarget) -> (String, String, u16, String) {
     )
 }
 
+fn fingerprint(target: &SshHostTarget) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes =
+        serde_json::to_vec(&(endpoint(target), &target.identity_file, &target.source)).unwrap();
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn with_policy(db: &Connection, mut target: SshHostTarget) -> Result<SshHostTarget> {
+    let policy: Option<(String, u32)> = db
+        .query_row(
+            "SELECT mode,revision FROM mesh_transport WHERE target_id=?1 AND fingerprint=?2",
+            params![target.target_id, fingerprint(&target)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (mode, revision) = match policy {
+        Some((mode, revision)) => (
+            serde_json::from_str(&mode).map_err(|_| SshError::Invalid("transport mode"))?,
+            revision,
+        ),
+        None => (TransportMode::Auto, 0),
+    };
+    target.transport_mode = Some(mode);
+    target.transport_revision = Some(revision);
+    Ok(target)
+}
+
 fn save(db: &Connection, target: &SshHostTarget) -> Result<SshHostTarget> {
     let (kind, alias) = match &target.source {
         SshTargetSource::SshConfig { alias } => ("ssh_config", Some(alias)),
         SshTargetSource::Manual => ("manual", None),
     };
-    Ok(db.query_row(
-        "INSERT INTO ssh_host_targets
+    with_policy(
+        db,
+        db.query_row(
+            "INSERT INTO ssh_host_targets
          (target_id,label,source_kind,ssh_config_alias,hostname,port,username,identity_file,
           proxy_jump,use_multiplexing,reconnect_on_launch)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
@@ -349,21 +505,22 @@ fn save(db: &Connection, target: &SshHostTarget) -> Result<SshHostTarget> {
          label=?2, source_kind=?3, ssh_config_alias=?4, hostname=?5, port=?6, username=?7,
          identity_file=?8, proxy_jump=?9, use_multiplexing=?10, reconnect_on_launch=?11
          RETURNING *",
-        params![
-            target.target_id,
-            target.label,
-            kind,
-            alias,
-            target.hostname,
-            target.port,
-            target.username,
-            target.identity_file,
-            target.proxy_jump,
-            target.use_multiplexing,
-            target.reconnect_on_launch
-        ],
-        target_row,
-    )?)
+            params![
+                target.target_id,
+                target.label,
+                kind,
+                alias,
+                target.hostname,
+                target.port,
+                target.username,
+                target.identity_file,
+                target.proxy_jump,
+                target.use_multiplexing,
+                target.reconnect_on_launch
+            ],
+            target_row,
+        )?,
+    )
 }
 
 /// Open alongside Storage using the same data directory and single-instance lock.
@@ -378,6 +535,7 @@ impl<'a> SshConfigScanner<'a> {
             data_dir.join("state.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
+        crate::peer_store::init_transports(&db)?;
         Ok(Self {
             db: Mutex::new(db),
             _storage: storage,
@@ -474,18 +632,23 @@ impl<'a> SshConfigScanner<'a> {
 
     pub fn list_ssh_targets(&self) -> Result<Vec<SshHostTarget>> {
         let db = self.db()?;
-        Ok(db
-            .prepare(
-                "SELECT * FROM ssh_host_targets t WHERE NOT EXISTS (
+        db.prepare(
+            "SELECT * FROM ssh_host_targets t WHERE NOT EXISTS (
             SELECT 1 FROM dismissed_ssh_aliases d WHERE d.ssh_alias=t.ssh_config_alias)
             ORDER BY label, target_id",
-            )?
-            .query_map([], target_row)?
-            .collect::<rusqlite::Result<_>>()?)
+        )?
+        .query_map([], target_row)?
+        .map(|row| with_policy(&db, row?))
+        .collect()
     }
 
     pub(crate) fn target(&self, id: &str) -> Result<SshHostTarget> {
-        self.db()?
+        let db = self.db()?;
+        Self::read_target(&db, id)
+    }
+
+    fn read_target(db: &Connection, id: &str) -> Result<SshHostTarget> {
+        let target = db
             .query_row(
                 "SELECT * FROM ssh_host_targets t WHERE target_id=?1 AND NOT EXISTS (
              SELECT 1 FROM dismissed_ssh_aliases d WHERE d.ssh_alias=t.ssh_config_alias)",
@@ -493,7 +656,28 @@ impl<'a> SshConfigScanner<'a> {
                 target_row,
             )
             .optional()?
-            .ok_or(SshError::TargetChanged)
+            .ok_or(SshError::TargetChanged)?;
+        with_policy(db, target)
+    }
+
+    pub fn set_transport(
+        &self,
+        id: &str,
+        mode: TransportMode,
+        expected: u32,
+    ) -> Result<SshHostTarget> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target = Self::read_target(&tx, id)?;
+        if target.transport_revision != Some(expected) {
+            return Err(SshError::TargetChanged);
+        }
+        let revision = expected.checked_add(1).ok_or(SshError::TargetChanged)?;
+        tx.execute("INSERT OR REPLACE INTO mesh_transport(target_id,fingerprint,mode,revision) VALUES(?1,?2,?3,?4)",
+            params![id,fingerprint(&target),serde_json::to_string(&mode).unwrap(),revision])?;
+        let target = Self::read_target(&tx, id)?;
+        tx.commit()?;
+        Ok(target)
     }
 
     pub fn upsert_manual_target(&self, mut target: SshHostTarget) -> Result<SshHostTarget> {
@@ -557,6 +741,10 @@ impl<'a> SshConfigScanner<'a> {
             SshTargetSource::Manual => None,
             SshTargetSource::SshConfig { alias } => Some(alias),
         };
+        if Self::read_target(db, &target.target_id)?.transport_revision != target.transport_revision
+        {
+            return Err(SshError::TargetChanged);
+        }
         if db.execute(
             "UPDATE ssh_host_targets SET bound_node_id=?2,
             last_bootstrapped_ver=?3, last_connected_ms=?4

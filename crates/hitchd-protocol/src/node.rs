@@ -184,6 +184,9 @@ pub struct RemoteDaemonServerEntry {
     pub node_id: NodeId,
     pub alias: String,
     pub endpoint_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub active_path: Option<ActivePath>,
     pub online: bool,
     pub latency_ms: Option<u32>,
     pub daemon_version: Option<String>,
@@ -215,6 +218,12 @@ pub struct SshHostTarget {
     pub use_multiplexing: bool,
     pub reconnect_on_launch: bool,
     pub bound_node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub transport_mode: Option<TransportMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub transport_revision: Option<u32>,
     pub connection_state: SshConnectionState,
 }
 
@@ -301,4 +310,34 @@ pub struct NodeSelfUpgradeResult {
     #[ts(type = "number")]
     pub observed_ms: u64,
     pub rollback_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    #[default]
+    Auto,
+    SshStdio,
+    SshForward,
+    BlindRelay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivePath {
+    DirectWs,
+    SshStdio,
+    SshForward,
+    BlindRelay,
+    Via,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayStatus {
+    Disabled,
+    Registered,
+    Reconnecting,
+    Rejected,
+    CredentialsRequired,
 }

@@ -351,12 +351,17 @@ it("sends hosts and mesh requests with the generated parameter shapes", async ()
     bound_node_id: null, connection_state: { status: "disconnected" } } as const;
   const artifact = { artifact_id: "a", thread_id: "t", issue_id: null, origin_node_id: "local",
     file_name: "a.txt", mime_type: "text/plain", byte_size: 1, sha256_hex: "0".repeat(64), created_at_ms: 1 };
+  const invitation = { v: 1, role: "mesh", origin: "wss://relay.invalid", routing_token: "route",
+    kid: "kid", psk: "psk", node_id: "dev", public_key_hex: "key", nonce: "nonce", expires_at_ms: 1, signature: "signature" };
   const requests = [
     client.hostsList(), client.hostsAdvertiseLinkCreate({ bind_addr: "127.0.0.1:9400" }),
     client.hostsServerPairAdd({ alias: "dev", access_link: "hitch://pair?test" }),
     client.hostsSshScanConfig(), client.hostsSshTargetUpsert({ target }),
     client.hostsSshTargetDismiss({ ssh_alias: "dev" }), client.hostsSshTargetRestore({ ssh_alias: "dev" }),
     client.hostsSshConnectBootstrap({ target_id: "ssh" }),
+    client.hostsSshTransportSet({ target_id: "ssh", mode: "ssh_forward", expected_revision: 0 }),
+    client.hostsRelayConfigure({ enabled: true, origin: "wss://relay.invalid", credential: "fixture" }),
+    client.hostsRelayInvite(), client.hostsRelayPair({ invitation }), client.hostsRelayRevoke({ node_id: "dev" }),
     client.meshSyncWorkspace({ source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }),
     client.meshSyncWorkspace({ target_node_id: "dev", source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }),
     client.meshPushArtifact({ target_node_id: "dev", artifact }),
@@ -368,6 +373,9 @@ it("sends hosts and mesh requests with the generated parameter shapes", async ()
     ["hosts.ssh_scan_config", {}], ["hosts.ssh_target_upsert", { target }],
     ["hosts.ssh_target_dismiss", { ssh_alias: "dev" }], ["hosts.ssh_target_restore", { ssh_alias: "dev" }],
     ["hosts.ssh_connect_bootstrap", { target_id: "ssh" }],
+    ["hosts.ssh_transport_set", { target_id: "ssh", mode: "ssh_forward", expected_revision: 0 }],
+    ["hosts.relay_configure", { enabled: true, origin: "wss://relay.invalid", credential: "fixture" }],
+    ["hosts.relay_invite", {}], ["hosts.relay_pair", { invitation }], ["hosts.relay_revoke", { node_id: "dev" }],
     ["mesh.sync_workspace", { source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }],
     ["mesh.sync_workspace", { target_node_id: "dev", source_mount_id: "s", target_mount_id: "d", lease_epoch: 2, hashes: {} }],
     ["mesh.push_artifact", { target_node_id: "dev", artifact }],

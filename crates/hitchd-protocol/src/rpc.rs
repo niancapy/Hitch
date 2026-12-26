@@ -164,6 +164,11 @@ methods! {
     HostsSshTargetUpsert: "hosts.ssh_target_upsert" (SshTargetUpsertParams) -> SshHostTarget,
     HostsSshTargetDismiss: "hosts.ssh_target_dismiss" (SshAliasParams) -> (),
     HostsSshTargetRestore: "hosts.ssh_target_restore" (SshAliasParams) -> (),
+    HostsSshTransportSet: "hosts.ssh_transport_set" (SshTransportSetParams) -> SshHostTarget,
+    HostsRelayConfigure: "hosts.relay_configure" (RelayConfigureParams) -> RelayState,
+    HostsRelayInvite: "hosts.relay_invite" (EmptyParams) -> RelayInviteResult,
+    HostsRelayPair: "hosts.relay_pair" (RelayPairParams) -> RemoteDaemonServerEntry,
+    HostsRelayRevoke: "hosts.relay_revoke" (RelayRevokeParams) -> (),
     HostsSshConnectBootstrap: "hosts.ssh_connect_bootstrap" (SshConnectBootstrapParams) -> SshBootstrapCompleted,
     ThreadCreate: "thread.create" (ThreadCreateParams) -> ThreadSummary,
     ThreadList: "thread.list" (ThreadListParams) -> Vec<ThreadSummary>,
@@ -277,6 +282,9 @@ pub struct HostsListResult {
     pub local_display_name: String,
     pub servers: Vec<RemoteDaemonServerEntry>,
     pub ssh_targets: Vec<SshHostTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub relay_status: Option<RelayStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -444,4 +452,70 @@ pub struct ListArtifactsParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread_id: Option<ThreadId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SshTransportSetParams {
+    pub target_id: String,
+    pub mode: TransportMode,
+    pub expected_revision: u32,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RelayConfigureParams {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub credential: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub routing_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RelayState {
+    pub relay_status: RelayStatus,
+    pub session_only: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RelayInvitation {
+    pub v: u8,
+    pub role: String,
+    pub origin: String,
+    pub routing_token: String,
+    pub kid: String,
+    pub psk: String,
+    pub node_id: NodeId,
+    pub public_key_hex: String,
+    pub nonce: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub expires_at_ms: i64,
+    pub signature: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RelayInviteResult {
+    pub invitation: RelayInvitation,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RelayPairParams {
+    pub invitation: RelayInvitation,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RelayRevokeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_id: Option<NodeId>,
 }

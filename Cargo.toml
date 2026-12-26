@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["packages/desktop/src-tauri"]
 members = [
     "crates/hitchd-bin",
+    "crates/hitchd-relay",
     "crates/hitchd-protocol",
     "crates/hitchd-storage",
     "crates/hitchd-acp",
@@ -43,7 +44,7 @@ thiserror = "2"
 ts-rs = { version = "12.0.1", features = ["serde-compat", "serde-json-impl"] }
 tempfile = "3"
 tokio = { version = "1.43", features = ["io-util", "macros", "process", "rt", "time"] }
-tokio-tungstenite = "0.29"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 toml = "1"
 url = "2"

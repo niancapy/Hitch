@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 async-trait = "0.1"
 axum.workspace = true
 ed25519-dalek.workspace = true

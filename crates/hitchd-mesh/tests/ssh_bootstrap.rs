@@ -33,6 +33,8 @@ fn manual() -> SshHostTarget {
         use_multiplexing: true,
         reconnect_on_launch: false,
         bound_node_id: None,
+        transport_mode: None,
+        transport_revision: None,
         connection_state: SshConnectionState::Disconnected,
     }
 }
@@ -946,4 +948,37 @@ async fn release_direct_and_local_relay() {
         assert_eq!(calls[1], "download");
         assert_eq!(calls.contains(&"upload"), fail == "download");
     }
+}
+
+#[tokio::test]
+async fn isolated_forward_rechecks_alias_and_rejects_shell_proxy() {
+    use hitchd_mesh::ssh_scanner::ForwardTarget;
+    let mut target = manual();
+    let runner = Resolver::default();
+    let manual = ForwardTarget::resolve(&target, &runner).await.unwrap();
+    let spec = manual.tunnel(19000, 19001);
+    assert!(arguments(&spec).ends_with(&[
+        "-L",
+        "127.0.0.1:19000:127.0.0.1:19001",
+        "-p",
+        "2222",
+        "-i",
+        "key with spaces",
+        "-J",
+        "alice@jump:22",
+        "--",
+        "User@box.example"
+    ]));
+    target.source = SshTargetSource::SshConfig {
+        alias: "first".into(),
+    };
+    target.identity_file = Some("~/key one".into());
+    assert!(
+        matches!(ForwardTarget::resolve(&target,&runner).await,Err(SshError::Invalid(msg)) if msg.contains("ssh_stdio"))
+    );
+    target.hostname = "changed.invalid".into();
+    assert!(matches!(
+        ForwardTarget::resolve(&target, &runner).await,
+        Err(SshError::TargetChanged)
+    ));
 }

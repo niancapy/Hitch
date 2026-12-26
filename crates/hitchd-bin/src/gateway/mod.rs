@@ -207,6 +207,13 @@ impl GatewayServer {
             None => None,
         };
         state.mesh.listen = peer_listener.as_ref().unwrap_or(&listener).local_addr()?;
+        if peer_listener.is_some() && state.mesh.listen.ip() == Ipv4Addr::LOCALHOST {
+            state
+                .mesh
+                .loopback_port
+                .set(state.mesh.listen.port())
+                .unwrap();
+        }
         let state = Arc::new(state);
         state.mesh.bind(&state)?;
         state.bot_lifecycle.bind(&state);
@@ -221,6 +228,10 @@ impl GatewayServer {
             .with_state(state.clone());
         let router = Router::new()
             .route("/health", get(health))
+            .route(
+                "/local/mesh-port/{ticket}",
+                axum::routing::post(mesh::mesh_port),
+            )
             .route(
                 "/local/trust/{ticket}",
                 axum::routing::post(mesh::trust_ticket),

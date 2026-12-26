@@ -202,6 +202,8 @@ async fn check_offline_sync(ssh: bool) {
                 use_multiplexing: false,
                 reconnect_on_launch: true,
                 bound_node_id: None,
+                transport_mode: None,
+                transport_revision: None,
                 connection_state: SshConnectionState::Disconnected,
             })
             .unwrap();
@@ -658,3 +660,6 @@ async fn dedicated_mesh_listener_isolated_from_loopback_controls() {
     assert_eq!(paired["result"]["online"], true, "{paired}");
     child.terminate().await.unwrap();
 }
+
+#[path = "relay_gateway.rs"]
+mod relay_gateway;

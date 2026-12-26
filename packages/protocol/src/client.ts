@@ -509,6 +509,19 @@ export class HitchRpcClient implements RpcClient {
   hostsSshTargetRestore(params: Params<"hosts.ssh_target_restore">) {
     return this.call("hosts.ssh_target_restore", params);
   }
+  hostsSshTransportSet(params: Params<"hosts.ssh_transport_set">) {
+    return this.call("hosts.ssh_transport_set", params);
+  }
+  hostsRelayConfigure(params: Params<"hosts.relay_configure">) {
+    return this.call("hosts.relay_configure", params);
+  }
+  hostsRelayInvite() { return this.call("hosts.relay_invite", {}); }
+  hostsRelayPair(params: Params<"hosts.relay_pair">) {
+    return this.call("hosts.relay_pair", params);
+  }
+  hostsRelayRevoke(params: Params<"hosts.relay_revoke">) {
+    return this.call("hosts.relay_revoke", params);
+  }
   hostsSshConnectBootstrap(params: Params<"hosts.ssh_connect_bootstrap">) {
     return this.call("hosts.ssh_connect_bootstrap", params);
   }

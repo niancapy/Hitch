@@ -2,5 +2,6 @@
 import type { NodeId } from "./NodeId";
 import type { SshConnectionState } from "./SshConnectionState";
 import type { SshTargetSource } from "./SshTargetSource";
+import type { TransportMode } from "./TransportMode";
 
-export type SshHostTarget = { target_id: string, label: string, source: SshTargetSource, hostname: string, port: number, username: string, identity_file: string | null, proxy_jump: string | null, use_multiplexing: boolean, reconnect_on_launch: boolean, bound_node_id: NodeId | null, connection_state: SshConnectionState, };
+export type SshHostTarget = { target_id: string, label: string, source: SshTargetSource, hostname: string, port: number, username: string, identity_file: string | null, proxy_jump: string | null, use_multiplexing: boolean, reconnect_on_launch: boolean, bound_node_id: NodeId | null, transport_mode?: TransportMode, transport_revision?: number, connection_state: SshConnectionState, };

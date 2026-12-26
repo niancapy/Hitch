@@ -24,7 +24,15 @@ import {
   type MeshResourceDashboard, type QueuedMessage, type QueueUpdatedNotification,
   type ThreadQueueEnqueueParams, type ThreadQueueEditParams, type ThreadQueueRemoveParams,
   type TurnContinuationRecord, type TurnContinuationUpdatedNotification,
+  type SshHostTarget, type SshTransportSetParams, type RelayConfigureParams, type RelayPairParams, type RelayRevokeParams,
 } from "@hitch/protocol";
+
+const HOSTS_REFRESH_FAILED_NOTICE = "操作已生效，列表刷新失败（请重试刷新）";
+const HOSTS_REFRESH_STALE_NOTICE = "主机列表刷新失败，当前列表可能已过期（请手动刷新）";
+
+function isHostsRefreshNotice(message: string) {
+  return message === HOSTS_REFRESH_FAILED_NOTICE || message === HOSTS_REFRESH_STALE_NOTICE;
+}
 
 function socketUrl() {
   const url = new URL("/ws", location.href);
@@ -1466,10 +1474,129 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return prepared.commit();
   }
 
-  async function refreshHosts() {
+  async function runHostsRefresh(failureNotice?: string) {
     const version = ++hostVersion.current;
-    const result = await client.hostsList();
-    if (version === hostVersion.current) setHosts(result);
+    try {
+      const result = await client.hostsList();
+      if (version === hostVersion.current) {
+        setHosts(result);
+        setError(current => (isHostsRefreshNotice(current) ? "" : current));
+      }
+    } catch (cause) {
+      if (version !== hostVersion.current) return;
+      if (failureNotice) {
+        setError(failureNotice);
+        return;
+      }
+      throw cause;
+    }
+  }
+
+  async function refreshHosts() {
+    await runHostsRefresh();
+  }
+
+  async function refreshHostsAfterWrite(notice = HOSTS_REFRESH_FAILED_NOTICE) {
+    await runHostsRefresh(notice);
+  }
+
+  async function setSshTransport(params: SshTransportSetParams) {
+    let result: SshHostTarget;
+    try {
+      result = await client.hostsSshTransportSet(params);
+    } catch (cause) {
+      await refreshHostsAfterWrite(HOSTS_REFRESH_STALE_NOTICE);
+      throw cause;
+    }
+    setHosts(current => current ? {
+      ...current,
+      ssh_targets: current.ssh_targets.map(target => target.target_id === result.target_id ? result : target),
+    } : current);
+    await refreshHostsAfterWrite();
+    return result;
+  }
+
+  async function configureRelay(params: RelayConfigureParams) {
+    const result = await client.hostsRelayConfigure(params);
+    setHosts(current => current ? {
+      ...current,
+      relay_status: result.relay_status,
+      servers: params.enabled
+        ? current.servers
+        : current.servers.map(server => server.active_path === "blind_relay"
+          ? { ...server, active_path: undefined, online: false, latency_ms: null }
+          : server),
+    } : current);
+    await refreshHostsAfterWrite();
+    return result;
+  }
+
+  async function inviteRelay() {
+    return client.hostsRelayInvite();
+  }
+
+  async function pairRelay(params: RelayPairParams) {
+    const result = await client.hostsRelayPair(params);
+    setHosts(current => {
+      if (!current) return current;
+      const exists = current.servers.some(server => server.node_id === result.node_id);
+      return {
+        ...current,
+        servers: exists
+          ? current.servers.map(server => server.node_id === result.node_id ? result : server)
+          : [...current.servers, result],
+      };
+    });
+    await refreshHostsAfterWrite();
+    return result;
+  }
+
+  async function revokeRelay(params: RelayRevokeParams) {
+    await client.hostsRelayRevoke(params);
+    setHosts(current => {
+      if (!current) return current;
+      if (params.node_id) {
+        const isSshBound = current.ssh_targets.some(target => target.bound_node_id === params.node_id);
+        const wasBlindRelay = current.servers.some(
+          server => server.node_id === params.node_id && server.active_path === "blind_relay",
+        );
+        return {
+          ...current,
+          servers: current.servers.flatMap(server => {
+            if (server.node_id !== params.node_id) return [server];
+            const hasDirectEndpoint = server.endpoint_url.trim() !== "" && !server.endpoint_url.startsWith("relay://");
+            if (!isSshBound && !hasDirectEndpoint) return [];
+            return [server.active_path === "blind_relay"
+              ? { ...server, active_path: undefined, online: false, latency_ms: null }
+              : server];
+          }),
+          ssh_targets: wasBlindRelay
+            ? current.ssh_targets.map(target =>
+              target.bound_node_id === params.node_id && target.connection_state.status === "connected"
+                ? { ...target, connection_state: { status: "disconnected" } }
+                : target)
+            : current.ssh_targets,
+        };
+      }
+      const blindNodeIds = new Set(
+        current.servers
+          .filter(server => server.active_path === "blind_relay")
+          .map(server => server.node_id),
+      );
+      return {
+        ...current,
+        servers: current.servers.map(server => server.active_path === "blind_relay"
+          ? { ...server, active_path: undefined, online: false, latency_ms: null }
+          : server),
+        ssh_targets: blindNodeIds.size > 0
+          ? current.ssh_targets.map(target =>
+            target.bound_node_id && blindNodeIds.has(target.bound_node_id) && target.connection_state.status === "connected"
+              ? { ...target, connection_state: { status: "disconnected" } }
+              : target)
+          : current.ssh_targets,
+      };
+    });
+    await refreshHostsAfterWrite();
   }
 
   async function connect(target_id: string) {
@@ -1905,6 +2032,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
+    setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, selectSettings, updateSettings,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,

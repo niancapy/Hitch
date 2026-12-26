@@ -1,0 +1,18 @@
+{
+	admin off
+	log {
+		output discard
+	}
+}
+
+{$RELAY_DOMAIN} {
+	@relay path /healthz /agent /c/*/session
+	handle @relay {
+		reverse_proxy relay:8787 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 403
+	}
+}

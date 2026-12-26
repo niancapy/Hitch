@@ -22,6 +22,24 @@
 
 远端按节点和 UUID 在 `mesh_ssh_tickets` 中逐票暂存新信任，打开时迁入旧表的单张票据。预存的已确认信任保留原端点和属性。本地在同一 SQLite 事务内复查并绑定目标、提交信任和端点。绑定前失败时，`--rollback` 仅撤回本次票据，最后一票撤回时删除暂存节点。绑定提交后用原票据执行 `--confirm`，确认或独立配对均使该节点的所有撤回票据失效。撤回或确认失败显式报错。
 
+## 传输策略与独立回环隧道
+
+本机调用 `hosts.ssh_transport_set(target_id, mode, expected_revision)` 写入 `mesh_transport`。首次版本为 0，成功递增，冲突返回 409。`auto` 沿用原先的启动顺序，显式模式为 `ssh_stdio`、`ssh_forward` 和 `blind_relay`。目标指纹覆盖用户名、主机、端口、跳板、身份文件及来源。目标改址、删除、移除互信时由 SQLite 触发器在同一事务清理关联策略和绑定。附表沿用原数据库版本。`hosts.list` 在 SSH 目标上投影 `transport_mode`、`transport_revision`，在服务器上投影实时 `active_path`，另有本机 `relay_status`。
+
+`ssh_forward` 每次重拨都调用 `service ensure-running --print-mesh-port`。CLI 核验健康状态后凭一次性文件票据向本机申请端口，输出 `{"v":1,"node_id":"…","mesh_port":12345}`。守护进程复用独立的 IPv4 回环 Mesh 监听，或按需创建单例 `127.0.0.1:0`，唯一路由为 `/mesh`。主监听和广告地址独立。扫描目标重新核对 `ssh -G` 及身份文件，依赖 ProxyCommand 的目标须选择 stdio。独立受管的 `ssh -F none -N -T -L` 使用严格主机密钥检查，绑定冲突最多尝试三个临时端口。发布连接前核验 SSH 存活、Noise 和已绑定的 Ed25519 身份。
+
+[连接调度](../../../crates/hitchd-bin/src/gateway/mesh/links.rs) 按节点串行切换，先停旧代 Mesh 会话再回收进程树。已保存的策略和信任在拨号失败时保留。暂时不可达从 250 毫秒开始带抖动指数退避，最长 30 秒。身份拒绝时终止重试。手动拨号的断线恢复限本次运行，启动时另查自动重连开关。
+
+## 出站盲中继
+
+四个中继 RPC 和传输设置限本机。`hosts.relay_configure` 接收 `enabled`、`origin`、`credential` 及可选 `routing_token`。共享键模式可自动生成路由值，签名 Token 模式须提供与签发时 th 匹配的路由值。使用 WSS 和 `hitch-relay.v1`，测试可使用字面回环地址的 WS。注册、邀请、配对密钥只驻留会话，返回 `session_only: true`。SQLite 的 `mesh_blind_profile` 和 `mesh_blind_bindings` 只保存 origin、角色、公开 kid、节点公钥及信任来源。重启后桌面显示 `credentials_required`，需要重新配置并签发新邀请。
+
+`hosts.relay_invite({})` 返回 `invitation`，经可信带外渠道交给对端 `hosts.relay_pair({ invitation })`。Ed25519 签名覆盖版本、mesh 用途、origin、独立路由值、kid、32 字节 PSK、身份、公钥、nonce 和五分钟有效期。接收端允许签发端时钟快 60 秒，签发端仍按五分钟校验首配。双方将 PSK、nonce 和路由值注册到脱敏器。客户端访问 `/c/<token>/session?kid=…`，中继向 `/agent?th=…` 发送 Open。Opened 后执行 [Noise_NNpsk0 握手](../../../crates/hitchd-mesh/src/transport/blind.rs)。prologue 绑定版本、mesh、th、kid、流 ID。加密签名证明绑定双方各自角色、身份和握手摘要。首配还需一次性 nonce，成功绑定后才发送 ready。后续重拨须持原 PSK 并通过已钉扎身份的新握手，旧邀请重放失败。认证通过且授权有效时，新会话替换同节点的旧直连或盲中继会话。
+
+[连接器](../../../crates/hitchd-bin/src/gateway/mesh/blind.rs) 按每流接收窗口的字节数限制密文队列，Mesh 取走完整记录后才累计确认。慢流独立等待读取，发送窗口耗尽时仍检查本地关闭。桌面短断最多保留 30 秒的原会话和偏移。v1 要求发往客户端的尾偏移与中继一致，中继保留未确认数据。恢复时按桌面已消费偏移补发，已交给读取通道的首条记录核对一致后只消费一次。偏移缺口、认证或密文错误关闭相应流，业务写入和终端输入由上层决定是否重试。认证后路径为 `via=None`，RPC、PTY、oplog 和产物共用已有 Mesh 会话。有盲中继绑定或策略的节点间禁止退回可信第三节点一跳路由。
+
+`hosts.relay_revoke({ node_id })` 逐节点清除绑定并断开。`hosts.relay_revoke({})` 作废本机出站注册及其邀请并轮换路由，签名 Token 若绑定旧 th，需为新路由重新签发注册凭据。`hosts.relay_configure({ enabled: false })` 停用本机出站注册。回归见[真实网关与 SSH 替身](../../../crates/hitchd-bin/tests/gateway/relay_gateway.rs)。
+
 ## 操作日志、工作区与产物
 
 `HlcClock` 恢复持久化时钟并限制远端时间漂移。`MeshOplogStore` 在写入前脱敏，按 `op_id` 去重，在事务内更新投影。启动时按配置重连 WebSocket 对端。没有 WebSocket 端点时，按节点 ID 查找允许自动重连的已绑定 SSH 目标，经受管的 `ssh … hitchd-stable mesh stdio-bridge` 恢复认证直连。失败按 250 毫秒至 30 秒退避。直连建立时及每 15 秒按版本向量同步，每页最多 64 条。每条操作携带同一来源的前序 HLC，仅连续历史推进向量，缺页可在重启后补取。远端操作涉及原属或拟属本机的挂载时保留本机投影，并使已有租约失效、递增世代。

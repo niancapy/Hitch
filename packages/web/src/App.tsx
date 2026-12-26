@@ -2418,6 +2418,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}
       bootstrap={gateway.bootstrap} connect={gateway.connect}
       refresh={gateway.refreshHosts} onManage={manage}
+      onSetSshTransport={gateway.setSshTransport}
+      onConfigureRelay={gateway.configureRelay}
+      onInviteRelay={gateway.inviteRelay}
+      onPairRelay={gateway.pairRelay}
+      onRevokeRelay={gateway.revokeRelay}
       onTerminal={id => run(() => spawn(id, shell, { cwd: "", project_id: null, mount_id: null }))} />
       : <Button disabled={busy} onClick={() => run(gateway.refreshHosts)}>刷新主机列表</Button>)}
     {page === "settings" && local && <div className="page settings-page">

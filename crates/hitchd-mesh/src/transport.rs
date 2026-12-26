@@ -1,6 +1,7 @@
 //! Both carriers exchange bounded records. The two Noise NN messages carry
 //! fresh challenges. Ed25519 authenticates their transcript (including both
 //! ephemeral keys) before any ticket or application data can be sent.
+pub mod blind;
 use crate::{
     identity::{MeshError, NodeIdentity, Result, now_ms},
     peer_store::{PeerSource, PeerTrustStore, TrustedPeer},

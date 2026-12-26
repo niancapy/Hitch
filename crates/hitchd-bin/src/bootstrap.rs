@@ -41,6 +41,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
     let mut key = None;
     let mut alias = None;
     let mut print_self = false;
+    let mut print_mesh_port = false;
     let mut self_test = false;
     let mut watch = false;
     let mut observation_ms: Option<u64> = None;
@@ -76,6 +77,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
         };
         match (command, arg.to_str()) {
             (_, Some("--home")) if home.is_none() => home = Some(HitchHomePaths::new(value()?)),
+            ("service", Some("--print-mesh-port")) if !print_mesh_port => print_mesh_port = true,
             ("service" | "promote", Some("--expected-version")) if expected_version.is_none() => {
                 expected_version = Some(value()?.into_string().map_err(|_| "invalid version")?);
             }
@@ -327,19 +329,38 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
         }
         "service" => {
             let (addr, node) = endpoint(&home)?;
-            if healthy(addr, &node).await? {
-                return Ok(());
-            }
-            start_service(&home).await?;
-            timeout(Duration::from_secs(20), async {
-                loop {
-                    if healthy(addr, &node).await? {
-                        return Ok::<(), Box<dyn std::error::Error>>(());
+            if !healthy(addr, &node).await? {
+                start_service(&home).await?;
+                timeout(Duration::from_secs(20), async {
+                    while !healthy(addr, &node).await? {
+                        sleep(Duration::from_millis(150)).await;
                     }
-                    sleep(Duration::from_millis(150)).await;
+                    Ok::<(), Box<dyn std::error::Error>>(())
+                })
+                .await??;
+            }
+            if print_mesh_port {
+                let ticket = uuid::Uuid::new_v4();
+                let path = home
+                    .state_sqlite()
+                    .with_file_name(format!("mesh-port-{ticket}"));
+                let file = fs::File::create_new(&path)?;
+                drop(file);
+                let response = http(addr, &format!("POST /local/mesh-port/{ticket}")).await;
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
                 }
-            })
-            .await??;
+                let port = serde_json::from_slice::<u16>(&response?)?;
+                if port == 0 || port == addr.port() {
+                    return Err("unsafe mesh port".into());
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({"v":1,"node_id":node,"mesh_port":port})
+                );
+            }
         }
         "stdio-bridge" => {
             let (addr, node) = endpoint(&home)?;

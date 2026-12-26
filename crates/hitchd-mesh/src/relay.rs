@@ -11,7 +11,8 @@ use crate::{
 };
 use futures::future::BoxFuture;
 use hitchd_protocol::{
-    JsonRpcError, JsonRpcFailure, JsonRpcRequest, JsonRpcResponse, JsonRpcVersion, NodeId, TraceId,
+    ActivePath, JsonRpcError, JsonRpcFailure, JsonRpcRequest, JsonRpcResponse, JsonRpcVersion,
+    NodeId, TraceId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -128,6 +129,8 @@ impl Route {
 
 struct Neighbor {
     channels: Channels,
+    path: ActivePath,
+    cancel: tokio_util::sync::CancellationToken,
     link_epoch: u64,
     direct_peers: BTreeMap<NodeId, u64>,
 }
@@ -192,17 +195,27 @@ impl MeshRouter {
     pub async fn pair(self: &Arc<Self>, raw: &str) -> Result<NodeId> {
         let (link, alias) = parse_pair(raw)?;
         let wire = Wire::connect(&link.endpoint_url).await?;
-        self.attach(wire, Mode::Pair(link, alias)).await
+        self.attach(wire, Mode::Pair(link, alias), ActivePath::DirectWs)
+            .await
     }
 
     pub async fn connect_ws(self: &Arc<Self>, endpoint: &str, expected: &NodeId) -> Result<NodeId> {
         validate_endpoint(endpoint)?;
-        self.attach(Wire::connect(endpoint).await?, Mode::Trusted(expected))
-            .await
+        self.attach(
+            Wire::connect(endpoint).await?,
+            Mode::Trusted(expected),
+            ActivePath::DirectWs,
+        )
+        .await
     }
 
     pub async fn accept_ws(self: &Arc<Self>, socket: TcpStream) -> Result<NodeId> {
-        self.attach(Wire::accept(socket).await?, Mode::Accept).await
+        self.attach(
+            Wire::accept(socket).await?,
+            Mode::Accept,
+            ActivePath::DirectWs,
+        )
+        .await
     }
 
     /// For the gateway's /mesh WebSocketUpgrade callback.
@@ -210,7 +223,8 @@ impl MeshRouter {
         self: &Arc<Self>,
         socket: axum::extract::ws::WebSocket,
     ) -> Result<NodeId> {
-        self.attach(Wire::upgraded(socket), Mode::Accept).await
+        self.attach(Wire::upgraded(socket), Mode::Accept, ActivePath::DirectWs)
+            .await
     }
 
     /// The SSH caller pins the expected peer. The remote stdio-bridge accepts
@@ -226,17 +240,115 @@ impl MeshRouter {
         self.attach(
             Wire::stream(stream),
             expected.map_or(Mode::Accept, Mode::Trusted),
+            ActivePath::SshStdio,
         )
         .await
     }
 
-    async fn attach(self: &Arc<Self>, wire: Wire, mode: Mode<'_>) -> Result<NodeId> {
-        let mut revoked = self.store.revocations();
+    pub async fn attach_blind(
+        self: &Arc<Self>,
+        stream: crate::transport::blind::Records,
+        grant: Arc<crate::transport::blind::Grant>,
+        stream_id: &str,
+    ) -> Result<NodeId> {
+        let revoked = self.store.revocations();
+        let (id, session) = timeout(
+            HANDSHAKE_TIMEOUT,
+            grant.authenticate(stream, &self.identity, &self.store, stream_id),
+        )
+        .await??;
+        if !grant.live() {
+            return Err(MeshError::Auth);
+        }
+        if self
+            .active_path(&id)
+            .is_some_and(|path| path != ActivePath::Via)
+        {
+            self.disconnect(&id).await;
+            if !grant.live() {
+                return Err(MeshError::Auth);
+            }
+        }
+        self.install(id, session, revoked, ActivePath::BlindRelay)
+    }
+
+    pub async fn connect_forward(
+        self: &Arc<Self>,
+        local: u16,
+        expected: &NodeId,
+        child: &mut hitchd_acp::process_cage::ManagedChild,
+    ) -> Result<NodeId> {
+        let url = format!("ws://127.0.0.1:{local}/mesh");
+        let revoked = self.store.revocations();
+        let (id, session) = tokio::select! {
+            biased;
+            status = child.wait() => {
+                status.map_err(|_| MeshError::Offline)?;
+                return Err(MeshError::Offline);
+            }
+            result = async {
+                let wire = Wire::connect(&url).await?;
+                let auth = wire.authenticate(&self.identity, self.store.clone(), Mode::Trusted(expected));
+                timeout(HANDSHAKE_TIMEOUT, auth).await?
+            } => result?,
+        };
+        if child.try_wait().map_err(|_| MeshError::Offline)?.is_some() {
+            return Err(MeshError::Offline);
+        }
+        self.install(id, session, revoked, ActivePath::SshForward)
+    }
+
+    pub fn active_path(&self, id: &NodeId) -> Option<ActivePath> {
+        if let Some(peer) = self.neighbors.lock().unwrap().get(id) {
+            return Some(peer.path);
+        }
+        self.link_epoch(id).ok().map(|_| ActivePath::Via)
+    }
+
+    pub async fn disconnect(&self, id: &NodeId) {
+        let mut changes = self.link_changes();
+        let Some(epoch) = self.neighbors.lock().unwrap().get(id).map(|peer| {
+            peer.cancel.cancel();
+            peer.link_epoch
+        }) else {
+            return;
+        };
+        while self
+            .neighbors
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|peer| peer.link_epoch == epoch)
+        {
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn attach(
+        self: &Arc<Self>,
+        wire: Wire,
+        mode: Mode<'_>,
+        path: ActivePath,
+    ) -> Result<NodeId> {
+        let revoked = self.store.revocations();
         let (id, session) = timeout(
             HANDSHAKE_TIMEOUT,
             wire.authenticate(&self.identity, self.store.clone(), mode),
         )
         .await??;
+        self.install(id, session, revoked, path)
+    }
+
+    fn install(
+        self: &Arc<Self>,
+        id: NodeId,
+        session: crate::transport::Session,
+        mut revoked: broadcast::Receiver<NodeId>,
+        path: ActivePath,
+    ) -> Result<NodeId> {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let (channels, queues) = Channels::new();
         {
             let mut neighbors = self.neighbors.lock().unwrap();
@@ -247,6 +359,8 @@ impl MeshRouter {
                 id.clone(),
                 Neighbor {
                     channels,
+                    cancel: cancel.clone(),
+                    path,
                     link_epoch: *self.changes.borrow() + 1,
                     direct_peers: BTreeMap::new(),
                 },
@@ -272,6 +386,7 @@ impl MeshRouter {
             let result = loop {
                 tokio::select! {
                     biased;
+                    _ = cancel.cancelled() => break Ok(()),
                     removed = revoked.recv() => match removed {
                         Ok(id) if id != peer => continue,
                         _ => break Err(MeshError::Auth),
@@ -313,6 +428,9 @@ impl MeshRouter {
                 second: 0,
             });
         }
+        if self.store.requires_blind(target)? {
+            return Err(MeshError::Offline);
+        }
         for (via, peer) in neighbors.iter() {
             if let Some(second) = peer.direct_peers.get(target) {
                 return Ok(LinkEpoch {
@@ -345,6 +463,9 @@ impl MeshRouter {
 
     fn send(&self, mut route: Route, frame: MeshFrame) -> Result<()> {
         if route.via.is_some() && route.hop_count == 0 {
+            if self.store.requires_blind(&route.target_node_id)? {
+                return Err(MeshError::Offline);
+            }
             route.sign(&self.identity, &frame, now_ms())?;
         }
         let next = match (&route.via, route.hop_count) {
@@ -491,6 +612,12 @@ impl MeshRouter {
             };
         };
         route.validate(from, self.node_id())?;
+        if route.via.is_some()
+            && &route.target_node_id == self.node_id()
+            && self.store.requires_blind(&route.origin_node_id)?
+        {
+            return Err(MeshError::Auth);
+        }
         if &route.target_node_id != self.node_id() {
             // A stale advertisement or full downstream queue must not tear
             // down the upstream connection and all its unrelated RPCs.

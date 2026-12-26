@@ -5,14 +5,15 @@ use hitchd_acp::{config::HitchHomePaths, probe::DefaultProbeRunner, registry::No
 use hitchd_bin::gateway::{GatewayServer, GatewayState};
 use std::{env, error::Error, process::ExitCode};
 
-const USAGE: &str = "Usage: hitchd <daemon|worker-mcp|board-mcp|stdio-bridge|promote|self-test|peer|service> | --version
+const USAGE: &str = "Usage: hitchd <daemon|relay|worker-mcp|board-mcp|stdio-bridge|promote|self-test|peer|service> | --version
+       hitchd relay [--listen <addr>] [--flow-stream-window-kb <KiB>] [--resume-grace-s <seconds>]
        hitchd worker-mcp [--depth <u8>] [--parent-thread <id>] [--visible-nodes <id1,id2>]
        hitchd board-mcp [--depth <u8>] [--bot-id <id>] [--visible-nodes <id1,id2>] [--home <dir>]
        hitchd daemon [--listen <addr>] [--mesh-listen <addr>] [--home <dir>]
        hitchd peer identity [--home <dir>]
        hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback|--confirm]] [--expected-key <hex>] [--home <dir>]
        hitchd [mesh] stdio-bridge [--home <dir>]
-       hitchd service ensure-running [--expected-version <ver>] [--home <dir>]
+       hitchd service ensure-running [--print-mesh-port] [--expected-version <ver>] [--home <dir>]
        hitchd promote --self-test [--watch] [--observation-ms <ms>] [--health-url <url>] [--expected-version <ver>] [--home <dir>]
        hitchd probe [--home <dir>] [--json]";
 
@@ -30,6 +31,7 @@ async fn main() -> ExitCode {
 async fn run() -> Result<ExitCode, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     match args.next().as_ref().and_then(|arg| arg.to_str()) {
+        Some("relay") => run_relay(args).await?,
         Some("--version" | "-V") if args.next().is_none() => {
             println!("hitchd {}", env!("CARGO_PKG_VERSION"));
         }
@@ -250,6 +252,74 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
         _ => return Ok(usage()),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn run_relay(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn Error>> {
+    use hitchd_relay::{
+        auth::Auth,
+        server::{Config, router},
+    };
+    use std::{net::SocketAddr, time::Duration};
+
+    fn secret(name: &str) -> Result<Option<String>, Box<dyn Error>> {
+        if let Some(path) = env::var_os(format!("{name}_FILE")) {
+            return Ok(Some(
+                std::fs::read_to_string(path)?
+                    .trim_end_matches(['\r', '\n'])
+                    .into(),
+            ));
+        }
+        match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err("invalid relay secret encoding".into()),
+        }
+    }
+
+    fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
+        match env::var(name) {
+            Ok(value) => value.parse().map_err(|_| format!("invalid {name}")),
+            Err(env::VarError::NotPresent) => Ok(default),
+            Err(_) => Err(format!("invalid {name}")),
+        }
+    }
+
+    let mut listen = env::var_os("RELAY_LISTEN").unwrap_or_else(|| "127.0.0.1:8787".into());
+    let mut window = env::var_os("FLOW_STREAM_WINDOW_KB").unwrap_or_else(|| "1024".into());
+    let mut grace = env::var_os("RESUME_GRACE_S").unwrap_or_else(|| "30".into());
+    while let Some(flag) = args.next() {
+        let target = match flag.to_str() {
+            Some("--listen") => &mut listen,
+            Some("--flow-stream-window-kb") => &mut window,
+            Some("--resume-grace-s") => &mut grace,
+            _ => return Err("unknown relay option".into()),
+        };
+        *target = args.next().ok_or("missing relay option value")?;
+    }
+    let signed = secret("RELAY_TOKEN_SECRET")?;
+    let shared = if signed.is_none() {
+        secret("RELAY_REGISTRATION_KEY")?
+    } else {
+        None
+    };
+    let mut config = Config::new(Auth::new(signed, shared)?);
+    config.window = window
+        .to_string_lossy()
+        .parse::<usize>()?
+        .checked_mul(1024)
+        .ok_or("window overflow")?;
+    config.grace = Duration::from_secs(grace.to_string_lossy().parse()?);
+    config.stall = Duration::from_secs(setting("STALL_TIMEOUT_S", config.stall.as_secs())?);
+    config.max_agents = setting("MAX_AGENTS", config.max_agents)?;
+    config.max_sockets = setting("MAX_SOCKETS_PER_AGENT", config.max_sockets)?;
+    config.max_buffered_mb = setting("MAX_BUFFERED_MB", config.max_buffered_mb)?;
+    let app = router(config)?;
+    let listener =
+        tokio::net::TcpListener::bind(listen.to_string_lossy().parse::<SocketAddr>()?).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
 }
 
 fn usage() -> ExitCode {

@@ -45,6 +45,34 @@ pub struct PeerTrustStore {
     _storage: Arc<Storage>,
 }
 
+pub(crate) fn init_transports(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS mesh_transport(
+        target_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, mode TEXT NOT NULL, revision INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS mesh_blind_bindings(
+        peer_node_id TEXT PRIMARY KEY, public_key_hex TEXT NOT NULL, kid TEXT UNIQUE NOT NULL,
+        origin TEXT NOT NULL, client INTEGER NOT NULL, owns_pin INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS mesh_blind_profile(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),origin TEXT NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS mesh_transport_delete AFTER DELETE ON ssh_host_targets BEGIN
+        DELETE FROM mesh_transport WHERE target_id=OLD.target_id;
+        DELETE FROM mesh_blind_bindings WHERE peer_node_id=OLD.bound_node_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS mesh_transport_change AFTER UPDATE ON ssh_host_targets
+    WHEN OLD.username!=NEW.username OR lower(OLD.hostname)!=lower(NEW.hostname) OR OLD.port!=NEW.port
+      OR OLD.proxy_jump IS NOT NEW.proxy_jump OR OLD.identity_file IS NOT NEW.identity_file
+      OR OLD.ssh_config_alias IS NOT NEW.ssh_config_alias
+      OR (OLD.bound_node_id IS NOT NULL AND OLD.bound_node_id IS NOT NEW.bound_node_id)
+    BEGIN
+        DELETE FROM mesh_transport WHERE target_id=OLD.target_id;
+        DELETE FROM mesh_blind_bindings WHERE peer_node_id=OLD.bound_node_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS mesh_transport_revoke AFTER DELETE ON mesh_peers BEGIN
+        DELETE FROM mesh_blind_bindings WHERE peer_node_id=OLD.peer_node_id;
+        UPDATE ssh_host_targets SET bound_node_id=NULL,last_bootstrapped_ver=NULL,last_connected_ms=NULL
+            WHERE bound_node_id=OLD.peer_node_id;
+    END;")
+}
+
 impl PeerTrustStore {
     pub fn open(home: &HitchHomePaths, storage: Arc<Storage>) -> Result<Self> {
         let store = Self {
@@ -57,6 +85,7 @@ impl PeerTrustStore {
             _storage: storage,
         };
         store.update::<MeshError>(|tx| {
+            init_transports(tx)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS mesh_relay_seen (
                 origin_node_id TEXT NOT NULL, nonce BLOB NOT NULL, expires_at_ms INTEGER NOT NULL,
@@ -283,6 +312,121 @@ impl PeerTrustStore {
 
     pub fn get_peer(&self, id: &NodeId) -> Result<Option<TrustedPeer>> {
         Ok(Self::read(&self.db.lock().unwrap(), Some(id))?.pop())
+    }
+
+    pub fn relay_profile(&self) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT origin FROM mesh_blind_profile", [], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_relay_profile(&self, origin: Option<&str>) -> Result<()> {
+        self.update(|db| {
+            db.execute("DELETE FROM mesh_blind_profile", [])?;
+            if let Some(origin) = origin {
+                db.execute("INSERT INTO mesh_blind_profile VALUES(1,?1)", [origin])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn bind_blind(
+        &self,
+        id: &NodeId,
+        key: &str,
+        kid: &str,
+        origin: &str,
+        client: bool,
+        first: bool,
+    ) -> Result<()> {
+        self.update(|db| {
+            let pin = Self::read(db, Some(id))?.pop();
+            if pin.as_ref().is_some_and(|p| p.public_key_hex != key) {
+                return Err(MeshError::Auth);
+            }
+            if !first {
+                let bound: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mesh_blind_bindings
+                     WHERE peer_node_id=?1 AND public_key_hex=?2 AND kid=?3 AND origin=?4 AND client=?5)",
+                    params![id.0, key, kid, origin, client],
+                    |r| r.get(0),
+                )?;
+                return if bound && pin.is_some() { Ok(()) } else { Err(MeshError::Auth) };
+            }
+            if pin.is_none() {
+                Self::upsert_in(db, &TrustedPeer {
+                    peer_node_id: id.clone(),
+                    alias: id.0.clone(),
+                    peer_source: PeerSource::AccessLink,
+                    public_key_hex: key.into(),
+                    endpoints: vec![],
+                    reconnect_launch: true,
+                    last_physical_ms: 0,
+                    last_logical: 0,
+                    updated_at_ms: 0,
+                })?;
+            }
+            let changed = db.execute(
+                "INSERT INTO mesh_blind_bindings VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(peer_node_id) DO UPDATE SET kid=excluded.kid,
+                     origin=excluded.origin,client=excluded.client
+                 WHERE mesh_blind_bindings.public_key_hex=excluded.public_key_hex
+                     AND mesh_blind_bindings.kid!=excluded.kid",
+                params![id.0, key, kid, origin, client, pin.is_none()],
+            )?;
+            if changed != 1 {
+                return Err(MeshError::Auth);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn revoke_blind(&self, node: Option<&NodeId>) -> Result<Vec<NodeId>> {
+        let mut removed = Vec::new();
+        self.update::<MeshError>(|db| {
+            let mut stmt = db.prepare(
+                "DELETE FROM mesh_blind_bindings WHERE peer_node_id=?1 OR (?1 IS NULL AND client=0)
+                 RETURNING peer_node_id,owns_pin",
+            )?;
+            let rows = stmt.query_map([node.map(|v| &v.0)], |r| {
+                Ok((NodeId(r.get(0)?), r.get::<_, bool>(1)?))
+            })?;
+            for row in rows {
+                let (id, owns_pin) = row?;
+                if owns_pin {
+                    db.execute(
+                        "DELETE FROM mesh_peers WHERE peer_node_id=?1 AND endpoints_json='[]'
+                         AND NOT EXISTS(SELECT 1 FROM ssh_host_targets WHERE bound_node_id=?1)",
+                        [&id.0],
+                    )?;
+                }
+                db.execute(
+                    "DELETE FROM mesh_transport WHERE mode=json_quote('blind_relay') AND target_id IN
+                     (SELECT target_id FROM ssh_host_targets WHERE bound_node_id=?1)",
+                    [&id.0],
+                )?;
+                removed.push(id);
+            }
+            Ok(())
+        })?;
+        for id in &removed {
+            let _ = self.revoked.send(id.clone());
+        }
+        Ok(removed)
+    }
+
+    pub fn requires_blind(&self, id: &NodeId) -> Result<bool> {
+        Ok(self.db.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM mesh_blind_bindings WHERE peer_node_id=?1)
+            OR EXISTS(SELECT 1 FROM mesh_transport m JOIN ssh_host_targets t USING(target_id)
+                WHERE t.bound_node_id=?1 AND m.mode=json_quote('blind_relay'))",
+            [&id.0],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn remove_peer(&self, id: &NodeId) -> Result<()> {
