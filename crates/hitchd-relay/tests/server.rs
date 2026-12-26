@@ -1,4 +1,4 @@
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, future::join_all};
 use hitchd_relay::{
     auth::{Auth, issue_token},
     protocol::{encode_data, token_hash},
@@ -6,6 +6,7 @@ use hitchd_relay::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -316,6 +317,91 @@ async fn aggregate_limit_rejects_new_clients_and_returns_credit_on_close() {
 }
 
 #[tokio::test]
+async fn concurrent_client_churn_keeps_the_agent_and_rejects_excess_upgrades() {
+    const LIMIT: usize = 160;
+    let mut config = shared();
+    config.max_sockets = LIMIT;
+    let addr = start(config).await;
+    let (mut agent, _) = register(addr, KEY, Value::Null).await;
+    let path = path();
+    for _ in 0..2 {
+        let results = join_all((0..LIMIT + 8).map(|_| connect(addr, &path))).await;
+        let mut clients = Vec::new();
+        for result in results {
+            match result {
+                Ok(client) => clients.push(client),
+                Err(status) => assert_eq!(status, 503),
+            }
+        }
+        assert_eq!(clients.len(), LIMIT);
+        join_all(clients.iter_mut().map(|client| async {
+            client.close(None).await.unwrap();
+        }))
+        .await;
+        let mut live = HashSet::new();
+        for _ in 0..2 * LIMIT {
+            let event = control(&mut agent).await;
+            let id = event["id"].as_str().unwrap();
+            match event["type"].as_str() {
+                Some("open") => assert!(live.insert(id.to_owned())),
+                Some("close") => {
+                    assert_eq!(event["code"], 1012);
+                    assert!(live.remove(id));
+                }
+                _ => panic!("unexpected control: {event}"),
+            }
+        }
+        assert!(live.is_empty());
+    }
+    let _client = open(addr, &mut agent).await;
+}
+
+#[tokio::test]
+async fn excess_resume_entries_do_not_consume_the_ticket() {
+    let mut config = shared();
+    config.max_sockets = 1;
+    let addr = start(config).await;
+    let (mut agent, first) = register(addr, KEY, Value::Null).await;
+    let (_client, id, _) = open(addr, &mut agent).await;
+    disconnect(agent, addr).await;
+    let state = json!({"id":id,"recv_through":"0","send_through":"0"});
+    let resume =
+        |count| json!({"ticket":first["resume_ticket"],"streams":vec![state.clone(); count]});
+    let (mut excess, error) = register(addr, KEY, resume(2)).await;
+    assert_eq!(error["code"], 4002);
+    closed(&mut excess, 4002).await;
+    let (_agent, second) = register(addr, KEY, resume(1)).await;
+    assert_eq!(second["resumed"], true);
+}
+
+#[tokio::test]
+async fn resume_closes_a_gone_client_once() {
+    let mut config = shared();
+    config.max_sockets = 2;
+    let addr = start(config).await;
+    let (mut agent, first) = register(addr, KEY, Value::Null).await;
+    let (_live, _, _) = open(addr, &mut agent).await;
+    let (mut gone, id, _) = open(addr, &mut agent).await;
+    disconnect(agent, addr).await;
+    gone.close(None).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while gone.next().await.is_some() {}
+    })
+    .await
+    .unwrap();
+    let state = json!({"id":id,"recv_through":"0","send_through":"0"});
+    let resume = json!({"ticket":first["resume_ticket"],"streams":[state,state]});
+    let (mut agent, second) = register(addr, KEY, resume).await;
+    assert_eq!(second["resumed"], true);
+    send(&mut agent, json!({"type":"ping"})).await;
+    assert_eq!(
+        control(&mut agent).await,
+        json!({"type":"close","id":id,"code":1012,"reason":"stream closed"})
+    );
+    assert_eq!(control(&mut agent).await["type"], "pong");
+}
+
+#[tokio::test]
 async fn resume_intersection_validates_boundaries_and_returns_grace_period_ack() {
     let addr = start(shared()).await;
     let (mut agent, first) = register(addr, KEY, Value::Null).await;
@@ -344,6 +430,10 @@ async fn resume_intersection_validates_boundaries_and_returns_grace_period_ack()
     )
     .await;
     assert_eq!(second["resumed"], true);
+    assert_eq!(
+        control(&mut agent).await,
+        json!({"type":"close","id":id_b,"code":1012,"reason":"stream closed"})
+    );
     assert_eq!(control(&mut agent).await, ack(&id_a, &second["epoch"], 8));
     assert_eq!(read(&mut agent).await, pending);
     closed(&mut b, 1012).await;

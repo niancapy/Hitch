@@ -20,7 +20,7 @@ use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -197,13 +197,15 @@ async fn client(
     }
     if route.streams.len() >= relay.config.max_sockets
         || relay.budget.available_permits() < MAX_FRAME
-        || route.agent.controls.len() >= CONTROL_LIMIT
+        || route.agent.controls.len().saturating_add(2) > route.agent.limit
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let id = hex::encode(rand::random::<[u8; 16]>());
     let stream = Stream::new(relay.config.window, route.epoch);
     let notify = stream.client.notify.clone();
+    // Under the route lock each stream owns Open and Close until queued or dropped.
+    route.agent.limit -= 2;
     route.streams.insert(id.clone(), stream);
     route.order.push_back(id.clone());
     drop(routes);
@@ -237,21 +239,38 @@ fn close(code: u16) -> Message {
 
 const CONTROL_LIMIT: usize = 256;
 
-#[derive(Default)]
 struct Writer {
     notify: Arc<Notify>,
     controls: VecDeque<Message>,
+    // Queue capacity excluding slots reserved by live streams.
+    limit: usize,
 }
 
 impl Writer {
+    fn new(limit: usize) -> Self {
+        Self {
+            notify: Arc::default(),
+            controls: VecDeque::new(),
+            limit,
+        }
+    }
+
     fn queue(&mut self, message: Message) {
-        if self.controls.len() < CONTROL_LIMIT {
+        if self.controls.len() < self.limit {
             self.controls.push_back(message);
         } else {
             self.controls.clear();
             self.controls.push_back(close(1012));
         }
         self.notify.notify_one();
+    }
+
+    fn close_stream(&mut self, id: String) {
+        self.queue(control(Control::Close {
+            id,
+            code: 1012,
+            reason: "stream closed".into(),
+        }));
     }
 }
 
@@ -357,6 +376,7 @@ impl Direction {
 struct Stream {
     client: Writer,
     client_epoch: u64,
+    open_pending: bool,
     opened: bool,
     to_agent: Direction,
     to_client: Direction,
@@ -365,8 +385,9 @@ struct Stream {
 impl Stream {
     fn new(window: usize, epoch: u64) -> Self {
         Self {
-            client: Writer::default(),
+            client: Writer::new(CONTROL_LIMIT),
             client_epoch: epoch,
+            open_pending: true,
             opened: false,
             to_agent: Direction::new(window),
             to_client: Direction::new(window),
@@ -404,6 +425,7 @@ struct Route {
     deadline: Option<Instant>,
     expiry: Option<tokio::task::AbortHandle>,
     agent: Writer,
+    pending_pongs: usize,
     streams: HashMap<String, Stream>,
     order: VecDeque<String>,
 }
@@ -427,7 +449,11 @@ impl Relay {
         else {
             return Err(4002);
         };
-        if th != claimed {
+        if th != claimed
+            || resume
+                .as_ref()
+                .is_some_and(|r| r.streams.len() > self.config.max_sockets)
+        {
             return Err(4002);
         }
         let subject = self.config.auth.authenticate(&credential, &th)?;
@@ -446,6 +472,7 @@ impl Relay {
         }
         let resumed = resume.is_some();
         let mut streams = HashMap::new();
+        let mut closed = HashSet::new();
         if let Some(resume) = resume {
             let old = routes.get_mut(&th).ok_or(4401u16)?;
             if subject != old.subject
@@ -454,17 +481,28 @@ impl Relay {
                 return Err(4401);
             }
             for state in resume.streams {
+                if streams.contains_key(&state.id) {
+                    continue;
+                }
                 if let Some(mut stream) = old.streams.remove(&state.id) {
                     if stream.resume(&state) {
                         streams.insert(state.id, stream);
+                        continue;
                     }
                 }
+                closed.insert(state.id);
             }
         }
         // The route owns exactly one ticket. Replacing it consumes the old epoch atomically.
         let epoch = rand::random_range(1..=9_007_199_254_740_991u64);
         let ticket = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        let mut agent = Writer::default();
+        let capacity = self
+            .config
+            .max_sockets
+            .saturating_mul(2)
+            .saturating_add(CONTROL_LIMIT);
+        // Resumed streams only need their eventual Close.
+        let mut agent = Writer::new(capacity - streams.len());
         agent.queue(control(Control::Registered {
             v: RELAY_PROTOCOL_VERSION,
             epoch,
@@ -472,6 +510,9 @@ impl Relay {
             resume_ticket: ticket.clone(),
             resumed,
         }));
+        for id in closed {
+            agent.close_stream(id);
+        }
         let notify = agent.notify.clone();
         let order = streams.keys().cloned().collect();
         routes.insert(
@@ -483,6 +524,7 @@ impl Relay {
                 deadline: None,
                 expiry: None,
                 agent,
+                pending_pongs: 0,
                 streams,
                 order,
             },
@@ -529,20 +571,25 @@ impl Relay {
 
 impl Route {
     fn remove(&mut self, id: &str) {
-        if self.streams.remove(id).is_some() {
+        if let Some(stream) = self.streams.remove(id) {
             self.order.retain(|key| key != id);
             if self.deadline.is_none() {
-                self.agent.queue(control(Control::Close {
-                    id: id.into(),
-                    code: 1012,
-                    reason: "stream closed".into(),
-                }));
+                if stream.open_pending {
+                    self.agent.limit += 2;
+                } else {
+                    self.agent.limit += 1;
+                    self.agent.close_stream(id.into());
+                }
             }
         }
     }
 
     fn next_agent(&mut self, wait: &mut Option<Instant>) -> Option<Message> {
         if let Some(message) = self.agent.controls.pop_front() {
+            if self.pending_pongs > 0 {
+                self.pending_pongs -= 1;
+                self.agent.queue(control(Control::Pong));
+            }
             return Some(message);
         }
         for _ in 0..self.order.len() {
@@ -613,7 +660,9 @@ impl Peer {
         };
         let mut routes = self.relay.routes.lock().unwrap();
         if let Some(route) = routes.get_mut(&self.th) {
-            if route.streams.contains_key(id) {
+            if let Some(stream) = route.streams.get_mut(id) {
+                stream.open_pending = false;
+                route.agent.limit += 1;
                 route.agent.queue(control(Control::Open {
                     id: id.clone(),
                     kid,
@@ -707,6 +756,14 @@ impl Peer {
                 Control::Close { id, .. } => self.on_stream(route, &id, |_, _| Err(())),
                 Control::Ping => {
                     let writer = match &self.role {
+                        Role::Agent(_) if route.agent.controls.len() >= route.agent.limit => {
+                            // A heartbeat must not consume the last reserved Close.
+                            if route.pending_pongs == CONTROL_LIMIT {
+                                return Err(());
+                            }
+                            route.pending_pongs += 1;
+                            return Ok(());
+                        }
                         Role::Agent(_) => &mut route.agent,
                         Role::Client(id) => &mut route.streams.get_mut(id).unwrap().client,
                     };
@@ -800,6 +857,78 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_agent_writer_reserves_both_controls_before_upgrade() {
+        use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+        let mut config = Config::new(Auth::new(None, Some("test".into())).unwrap());
+        config.max_sockets = 1;
+        let relay = Arc::new(Relay {
+            config,
+            routes: Mutex::default(),
+            budget: Arc::new(Semaphore::new(MAX_FRAME)),
+        });
+        let token = "A".repeat(43);
+        let th = token_hash(&token);
+        let text = json!({"type":"register","th":th,"v":1,"credential":"test"});
+        let agent = relay.register(th, &text.to_string()).unwrap();
+        agent.next(&mut None).unwrap();
+        // Hold the writer so socket buffering cannot hide the queue boundary.
+        for _ in 0..255 {
+            agent.receive(control(Control::Ping)).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/c/{token}/session", any(client))
+            .with_state(relay);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut request = format!("ws://{addr}/c/{token}/session")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            RELAY_SUBPROTOCOL.parse().unwrap(),
+        );
+        let (mut client, _) = connect_async(request.clone()).await.unwrap();
+        client.close(None).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while client.next().await.is_some() {}
+        })
+        .await
+        .unwrap();
+        let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
+            connect_async(request.clone()).await
+        else {
+            panic!("one free slot cannot cover Open and Close");
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // One heartbeat fills the queue, the next waits for the writer.
+        agent.receive(control(Control::Ping)).unwrap();
+        agent.receive(control(Control::Ping)).unwrap();
+        for _ in 0..3 {
+            assert_eq!(agent.next(&mut None), Some(control(Control::Pong)));
+        }
+        let _next = connect_async(request).await.unwrap();
+        for _ in 0..252 {
+            assert_eq!(agent.next(&mut None), Some(control(Control::Pong)));
+        }
+        let open = agent.next(&mut None).unwrap();
+        let Control::Open { id, .. } = decode_control(open.to_text().unwrap()).unwrap() else {
+            panic!("missing Open");
+        };
+        assert_eq!(
+            agent.next(&mut None),
+            Some(control(Control::Close {
+                id,
+                code: 1012,
+                reason: "stream closed".into(),
+            }))
+        );
+        assert_eq!(agent.next(&mut None), Some(control(Control::Pong)));
+        assert_eq!(agent.next(&mut None), Some(control(Control::Pong)));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn delayed_detach_cannot_delete_new_epoch() {
