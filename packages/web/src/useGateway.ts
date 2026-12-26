@@ -151,10 +151,17 @@ type TakeoverOverlay =
 
 export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBackgroundPermission = notifyDesktop) {
   const [state, setState] = useState<ConnectionState>("disconnected");
+  const stateRef = useRef<ConnectionState>("disconnected");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const busyCountRef = useRef(0);
-  const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [threads, setThreadsState] = useState<ThreadSummary[]>([]);
+  const threadsRef = useRef<ThreadSummary[]>([]);
+  function setThreads(updater: ThreadSummary[] | ((current: ThreadSummary[]) => ThreadSummary[])) {
+    const next = typeof updater === "function" ? updater(threadsRef.current) : updater;
+    threadsRef.current = next;
+    setThreadsState(next);
+  }
   const [profiles, setProfiles] = useState<WorkerProfile[]>([]);
   const [quotaByNode, setQuotaByNode] = useState(new Map<string, NodeQuotaSummary>());
   const quotaVersion = useRef(new Map<string, number>());
@@ -202,7 +209,18 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const loadedQueueThreads = useRef(new Set<string>());
   const activeQueueThread = useRef("");
   const activeQueueEpoch = useRef(0);
+  const deferredQueueErrorRef = useRef<{
+    threadId: string;
+    navEpoch: number;
+    version: number;
+    error: Error;
+  } | null>(null);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
+  const reconnectEpochRef = useRef(0);
+  const threadListEpochRef = useRef(0);
+  const threadListWaitersRef = useRef<
+    Array<{ epoch: number; resolve: (rows: ThreadSummary[] | undefined) => void }>
+  >([]);
   const [continuationsByThread, setContinuationsByThread] = useState<Record<string, TurnContinuationRecord>>({});
   const [requests, setRequests] = useState<PermissionRequest[]>([]);
   const [snapshot, setSnapshot] = useState<NodeSettingsSnapshot>();
@@ -380,6 +398,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     const id = notification.thread_id;
     loadedQueueThreads.current.add(id);
     queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+    clearDeferredQueueError({ threadId: id });
     setQueueByThread(current => ({ ...current, [id]: normalizeQueueItems(notification.items) }));
   }
 
@@ -651,8 +670,14 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
     socketFactory,
     onStateChange(nextState) {
+      const prevState = stateRef.current;
+      stateRef.current = nextState;
       if (nextState !== "connected") {
         flushPendingThreadEvents();
+        deferredQueueErrorRef.current = null;
+      } else if (prevState !== "connected") {
+        reconnectEpochRef.current += 1;
+        setReconnectEpoch(reconnectEpochRef.current);
       }
       setState(nextState);
     },
@@ -1076,12 +1101,78 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return result;
   }
 
+  function clearDeferredQueueError(match?: { threadId?: string; navEpoch?: number }) {
+    const current = deferredQueueErrorRef.current;
+    if (!current) return;
+    if (!match) {
+      deferredQueueErrorRef.current = null;
+      return;
+    }
+    if (
+      (match.threadId === undefined || current.threadId === match.threadId) &&
+      (match.navEpoch === undefined || current.navEpoch === match.navEpoch)
+    ) {
+      deferredQueueErrorRef.current = null;
+    }
+  }
+
+  function resolveThreadListWaiters(epoch: number, rows: ThreadSummary[] | undefined) {
+    const pending = threadListWaitersRef.current;
+    if (pending.length === 0) return;
+    const remaining: typeof pending = [];
+    for (const waiter of pending) {
+      if (waiter.epoch <= epoch) {
+        waiter.resolve(rows);
+      } else {
+        remaining.push(waiter);
+      }
+    }
+    threadListWaitersRef.current = remaining;
+  }
+
+  function waitForThreadList(epoch: number, signal?: AbortSignal): Promise<ThreadSummary[] | undefined> {
+    if (epoch <= 0) return Promise.resolve(threadsRef.current);
+    if (threadListEpochRef.current >= epoch) {
+      return Promise.resolve(threadsRef.current);
+    }
+    if (signal?.aborted) {
+      return Promise.resolve(undefined);
+    }
+    return new Promise(resolve => {
+      const entry = {
+        epoch,
+        resolve: (rows: ThreadSummary[] | undefined) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(rows);
+        },
+      };
+      const onAbort = () => {
+        threadListWaitersRef.current = threadListWaitersRef.current.filter(item => item !== entry);
+        resolve(undefined);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      threadListWaitersRef.current.push(entry);
+    });
+  }
+
   function setActiveQueueThread(thread_id: string, navEpoch?: number) {
     if (activeQueueThread.current !== thread_id) {
       activeQueueThread.current = thread_id;
       activeQueueEpoch.current = navEpoch ?? activeQueueEpoch.current + 1;
     } else if (navEpoch !== undefined) {
       activeQueueEpoch.current = navEpoch;
+    }
+    const deferred = deferredQueueErrorRef.current;
+    if (!deferred) return;
+    if (navEpoch !== undefined && deferred.navEpoch !== navEpoch) {
+      deferredQueueErrorRef.current = null;
+      return;
+    }
+    if (deferred.threadId === thread_id && (navEpoch === undefined || deferred.navEpoch === navEpoch)) {
+      deferredQueueErrorRef.current = null;
+      if (queueVersion.current.get(thread_id) === deferred.version) {
+        report(deferred.error);
+      }
     }
   }
 
@@ -1146,22 +1237,42 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   async function loadThreadQueue(
     thread_id: string,
     signal?: AbortSignal,
-    options?: { silentIfInactive?: boolean; navEpoch?: number; isStillCurrent?: () => boolean },
+    options?: {
+      silentIfInactive?: boolean;
+      deferUntilActive?: boolean;
+      navEpoch?: number;
+      isStillCurrent?: () => boolean;
+    },
   ) {
     if (client.state !== "connected") return;
     loadedQueueThreads.current.add(thread_id);
     const version = (queueVersion.current.get(thread_id) ?? 0) + 1;
     queueVersion.current.set(thread_id, version);
+    clearDeferredQueueError({ threadId: thread_id });
     try {
       const result = await client.threadQueueList({ thread_id });
       if (signal?.aborted) return;
       if (queueVersion.current.get(thread_id) === version) {
+        clearDeferredQueueError({ threadId: thread_id });
         setQueueByThread(current => ({ ...current, [thread_id]: normalizeQueueItems(result.items) }));
       }
     } catch (err) {
       if (signal?.aborted) return;
       if (queueVersion.current.get(thread_id) !== version) return;
       if (options?.isStillCurrent && !options.isStillCurrent()) return;
+      if (
+        options?.deferUntilActive &&
+        options.navEpoch !== undefined &&
+        activeQueueThread.current !== thread_id
+      ) {
+        deferredQueueErrorRef.current = {
+          threadId: thread_id,
+          navEpoch: options.navEpoch,
+          version,
+          error: err as Error,
+        };
+        return;
+      }
       if (options?.navEpoch !== undefined && activeQueueEpoch.current !== options.navEpoch) return;
       if (options?.silentIfInactive && activeQueueThread.current !== thread_id) return;
       report(err as Error);
@@ -1174,6 +1285,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const id = params.thread_id;
       loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+      clearDeferredQueueError({ threadId: id });
       setQueueByThread(current => {
         const next = [...(current[id] ?? []).filter(i => i.queue_id !== result.item.queue_id), result.item];
         return { ...current, [id]: normalizeQueueItems(next) };
@@ -1187,6 +1299,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const id = params.thread_id;
       loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+      clearDeferredQueueError({ threadId: id });
       setQueueByThread(current => {
         const rows = current[id] ?? [];
         const exists = rows.some(i => i.queue_id === result.item.queue_id);
@@ -1205,6 +1318,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const id = params.thread_id;
       loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
+      clearDeferredQueueError({ threadId: id });
       setQueueByThread(current => ({
         ...current,
         [id]: (current[id] ?? []).filter(i => i.queue_id !== params.queue_id),
@@ -1399,7 +1513,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   useEffect(() => {
     if (state !== "connected") return;
     flushPendingThreadEvents();
-    setReconnectEpoch(epoch => epoch + 1);
+    const currentReconnectEpoch = reconnectEpochRef.current;
     const controller = new AbortController();
     const activeThreadId = activeQueueThread.current;
     const inactiveQueueThreadIds = Array.from(loadedQueueThreads.current).filter(tid => tid !== activeThreadId);
@@ -1659,6 +1773,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           client.threadList().then(rows => {
             if (controller.signal.aborted) return;
             setThreads(rows);
+            threadListEpochRef.current = currentReconnectEpoch;
+            resolveThreadListWaiters(currentReconnectEpoch, rows);
             updateTurnClock(current => {
               let changed = false;
               const next = { ...current };
@@ -1696,11 +1812,17 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         ]);
       } finally {
         if (!backgroundStarted) releaseOverlays();
+        if (threadListEpochRef.current < currentReconnectEpoch) {
+          resolveThreadListWaiters(currentReconnectEpoch, undefined);
+        }
       }
     });
     return () => {
       controller.abort();
       releaseOverlays();
+      if (threadListEpochRef.current < currentReconnectEpoch) {
+        resolveThreadListWaiters(currentReconnectEpoch, undefined);
+      }
     };
   }, [state, client]);
 
@@ -1752,11 +1874,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
     bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
     getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
-    threads, setThreads, events, flushPendingThreadEvents,
+    threads, setThreads, getThreadsSnapshot: () => threadsRef.current,
+    getThreadListEpoch: () => threadListEpochRef.current, waitForThreadList,
+    events, flushPendingThreadEvents,
     getThreadEventsSnapshot: (threadId: string) => eventsRef.current[threadId] ?? [],
     turnStartedAtMsByThread, turnClockByThread,
     getTurnClockSnapshot, sendPrompt, clearTurnStarted,
-    queueByThread, loadThreadQueue, setActiveQueueThread, reconnectEpoch,
+    queueByThread, loadThreadQueue, setActiveQueueThread, clearDeferredQueueError, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,

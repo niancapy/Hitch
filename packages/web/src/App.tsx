@@ -120,6 +120,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const gateway = useGateway(socketFactory, onBackgroundPermission);
   const { client, run, snapshot, settings, settingsId, providers, requests, threads, busy, state,
     nodes, online, local, hosts, prefs, terminals, setError } = gateway;
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const reconnectEpochRef = useRef(gateway.reconnectEpoch);
+  reconnectEpochRef.current = gateway.reconnectEpoch;
   const { dark, toggleTheme } = useTheme();
   const [page, setPage] = useState("studio");
   const pageRef = useRef(page);
@@ -138,9 +142,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     threadId: string;
     unsubscribe: () => Promise<void>;
     status: "syncing" | "ready" | "error";
+    connectEpoch: number;
     disconnectedDuringSync?: boolean;
     baselineReplayUncertain?: boolean;
     authoritativeLastSeq?: number;
+    authoritativeReconnectEpoch?: number;
     tailSync?: TailSyncState;
   };
   type PendingSwitchState = {
@@ -176,6 +182,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
     handle.tailSync = undefined;
   }
+  function invalidateHandleForDisconnect(handle: ActiveSubHandle) {
+    clearHandleTailSync(handle);
+    handle.authoritativeLastSeq = undefined;
+    handle.authoritativeReconnectEpoch = undefined;
+    if (handle.status === "error") return;
+    handle.disconnectedDuringSync = true;
+    handle.status = "syncing";
+    handle.baselineReplayUncertain = true;
+    syncActiveSubState(handle);
+  }
   function setPendingSwitchState(next: PendingSwitchState | null) {
     pendingSwitchRef.current = next;
     setPendingSwitch(next);
@@ -184,6 +200,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     chatNavEpochRef.current += 1;
     setChatNavEpoch(chatNavEpochRef.current);
     setPendingSwitchState(null);
+    gateway.clearDeferredQueueError();
     coldSwitchControllerRef.current?.abort();
     coldSwitchControllerRef.current = null;
   }
@@ -465,10 +482,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function checkActiveSubTailSync() {
     const handle = activeSubRef.current;
     if (!handle || handle.status === "error") return;
+    if (stateRef.current !== "connected" || handle.disconnectedDuringSync) return;
+    const currentEpoch = reconnectEpochRef.current;
     const currentEvents = gateway.getThreadEventsSnapshot(handle.threadId);
     const currentMaxSeq = maxEventSeq(currentEvents);
 
-    if (handle.authoritativeLastSeq !== undefined && currentMaxSeq >= handle.authoritativeLastSeq) {
+    if (
+      handle.authoritativeLastSeq !== undefined &&
+      handle.authoritativeReconnectEpoch === currentEpoch &&
+      currentMaxSeq >= handle.authoritativeLastSeq
+    ) {
       const changed = handle.status === "syncing" || Boolean(handle.baselineReplayUncertain);
       clearHandleTailSync(handle);
       handle.status = "ready";
@@ -488,7 +511,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         handle.status = "ready";
         handle.disconnectedDuringSync = false;
         handle.baselineReplayUncertain =
-          handle.authoritativeLastSeq === undefined || currentMaxSeq < handle.authoritativeLastSeq;
+          handle.authoritativeLastSeq === undefined ||
+          handle.authoritativeReconnectEpoch !== currentEpoch ||
+          currentMaxSeq < handle.authoritativeLastSeq;
         syncActiveSubState(handle);
       }
       return;
@@ -509,7 +534,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
       // More non-terminal trailing events arrived -> reset fallback timer.
       if (handle.tailSync.fallbackTimer !== null) clearTimeout(handle.tailSync.fallbackTimer);
       handle.tailSync.fallbackTimer = setTimeout(() => {
-        if (activeSubRef.current?.token !== handle.token || handle.status !== "syncing" || !handle.tailSync) return;
+        if (
+          activeSubRef.current?.token !== handle.token ||
+          handle.status !== "syncing" ||
+          !handle.tailSync ||
+          stateRef.current !== "connected" ||
+          handle.disconnectedDuringSync ||
+          reconnectEpochRef.current !== currentEpoch
+        ) {
+          return;
+        }
         clearHandleTailSync(handle);
         handle.status = "ready";
         handle.disconnectedDuringSync = false;
@@ -519,11 +553,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }
 
-  function finalizeActiveSubAfterReplay(handle: ActiveSubHandle, replayEvents: readonly ThreadEvent[]) {
+  function finalizeActiveSubAfterReplay(
+    handle: ActiveSubHandle,
+    replayEvents: readonly ThreadEvent[],
+    expectedEpoch = reconnectEpochRef.current,
+    freshRows?: readonly ThreadSummary[],
+  ) {
     if (activeSubRef.current?.token !== handle.token) return;
+    if (stateRef.current !== "connected" || reconnectEpochRef.current !== expectedEpoch) return;
     gateway.flushPendingThreadEvents(handle.threadId);
     const latestEvents = gateway.getThreadEventsSnapshot(handle.threadId);
-    const summary = threadsRef.current.find(t => t.thread_id === handle.threadId);
+    const authoritativeRows =
+      freshRows ?? (gateway.getThreadListEpoch() >= expectedEpoch ? gateway.getThreadsSnapshot() : undefined);
+    const summary = authoritativeRows?.find(t => t.thread_id === handle.threadId);
     const knownLastSeq = typeof summary?.last_seq === "number" ? summary.last_seq : undefined;
 
     if (!isInitialReplayPotentiallyTruncated(replayEvents, latestEvents, knownLastSeq)) {
@@ -532,6 +574,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       handle.disconnectedDuringSync = false;
       handle.baselineReplayUncertain = false;
       handle.authoritativeLastSeq = knownLastSeq;
+      handle.authoritativeReconnectEpoch = knownLastSeq !== undefined ? expectedEpoch : undefined;
       syncActiveSubState(handle);
       return;
     }
@@ -546,7 +589,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
       fallbackTimer: null,
     };
     handle.tailSync = tailSync;
-    handle.authoritativeLastSeq = undefined;
+    handle.authoritativeLastSeq =
+      freshRows && initialExpectedLastSeq !== undefined ? initialExpectedLastSeq : undefined;
+    handle.authoritativeReconnectEpoch =
+      handle.authoritativeLastSeq !== undefined ? expectedEpoch : undefined;
     handle.baselineReplayUncertain = true;
     handle.status = "syncing";
     handle.disconnectedDuringSync = false;
@@ -554,7 +600,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
     if (tailSync.expectedLastSeq === undefined) {
       tailSync.fallbackTimer = setTimeout(() => {
-        if (activeSubRef.current?.token !== handle.token || handle.status !== "syncing" || !handle.tailSync) return;
+        if (
+          activeSubRef.current?.token !== handle.token ||
+          handle.status !== "syncing" ||
+          !handle.tailSync ||
+          stateRef.current !== "connected" ||
+          handle.disconnectedDuringSync ||
+          reconnectEpochRef.current !== expectedEpoch
+        ) {
+          return;
+        }
         clearHandleTailSync(handle);
         handle.status = "ready";
         handle.disconnectedDuringSync = false;
@@ -563,24 +618,34 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }, TAIL_REPLAY_FALLBACK_MS);
     }
 
-    void client
-      .threadList()
-      .then(rows => {
-        if (activeSubRef.current?.token !== handle.token) return;
-        const fresh = rows.find(t => t.thread_id === handle.threadId);
-        if (fresh && typeof fresh.last_seq === "number") {
-          handle.authoritativeLastSeq = fresh.last_seq;
-          if (handle.tailSync && fresh.last_seq >= handle.tailSync.initialMaxSeq) {
-            handle.tailSync.expectedLastSeq = fresh.last_seq;
-            if (handle.tailSync.fallbackTimer !== null) {
-              clearTimeout(handle.tailSync.fallbackTimer);
-              handle.tailSync.fallbackTimer = null;
-            }
+    if (handle.authoritativeLastSeq === undefined) {
+      void client
+        .threadList()
+        .then(rows => {
+          if (
+            activeSubRef.current?.token !== handle.token ||
+            stateRef.current !== "connected" ||
+            handle.disconnectedDuringSync ||
+            reconnectEpochRef.current !== expectedEpoch
+          ) {
+            return;
           }
-          checkActiveSubTailSync();
-        }
-      })
-      .catch(() => {});
+          const fresh = rows.find(t => t.thread_id === handle.threadId);
+          if (fresh && typeof fresh.last_seq === "number") {
+            handle.authoritativeLastSeq = fresh.last_seq;
+            handle.authoritativeReconnectEpoch = expectedEpoch;
+            if (handle.tailSync && fresh.last_seq >= handle.tailSync.initialMaxSeq) {
+              handle.tailSync.expectedLastSeq = fresh.last_seq;
+              if (handle.tailSync.fallbackTimer !== null) {
+                clearTimeout(handle.tailSync.fallbackTimer);
+                handle.tailSync.fallbackTimer = null;
+              }
+            }
+            checkActiveSubTailSync();
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   async function ensureNodeCommitted(
@@ -638,20 +703,24 @@ export function App({ socketFactory, onBackgroundPermission }: {
   useEffect(() => {
     if (state === "connected") return;
     const handle = activeSubRef.current;
-    if (!handle || handle.status === "error") return;
-    clearHandleTailSync(handle);
-    handle.disconnectedDuringSync = true;
-    handle.status = "syncing";
-    setActiveSubState({ threadId: handle.threadId, status: "syncing" });
+    if (!handle) return;
+    invalidateHandleForDisconnect(handle);
   }, [state]);
 
   // Recover active thread subscription after disconnect during slow replay or normal reconnect.
   useEffect(() => {
     if (state !== "connected" || gateway.reconnectEpoch === 0) return;
     const handle = activeSubRef.current;
-    if (!handle) return;
-    const needsRecovery = handle.disconnectedDuringSync || handle.status === "syncing";
+    if (!handle || handle.status === "error") return;
+    const needsRecovery =
+      handle.disconnectedDuringSync ||
+      handle.status === "syncing" ||
+      handle.connectEpoch !== gateway.reconnectEpoch;
     if (!needsRecovery) return;
+
+    const capturedEpoch = gateway.reconnectEpoch;
+    handle.connectEpoch = capturedEpoch;
+    invalidateHandleForDisconnect(handle);
 
     const controller = new AbortController();
     const { token, threadId } = handle;
@@ -670,7 +739,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
         ? gateway.prepareNodeLoad(targetNodeId, controller.signal)
         : Promise.resolve(null);
       try {
-        const [replayEvents, preparedNode] = await Promise.all([attach, nodePromise]);
+        const [replayEvents, preparedNode, freshRows] = await Promise.all([
+          attach,
+          nodePromise,
+          gateway.waitForThreadList(capturedEpoch, controller.signal),
+        ]);
         await attach.unsubscribe().catch(() => {});
         if (controller.signal.aborted || activeSubRef.current?.token !== token) return;
         if (targetNodeId) {
@@ -688,14 +761,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
             return;
           }
         }
-        finalizeActiveSubAfterReplay(handle, replayEvents);
+        finalizeActiveSubAfterReplay(handle, replayEvents, capturedEpoch, freshRows);
       } catch (err) {
         await attach.unsubscribe().catch(() => {});
         if (controller.signal.aborted || activeSubRef.current?.token !== token) return;
         if (isUncertainDisconnectError(err, client.state)) {
-          handle.disconnectedDuringSync = true;
-          handle.status = "syncing";
-          setActiveSubState({ threadId, status: "syncing" });
+          invalidateHandleForDisconnect(handle);
         } else {
           handle.status = "error";
           setActiveSubState({ threadId, status: "error" });
@@ -988,6 +1059,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   async function selectThread(next: ThreadSummary, skipQueueLoad = false, shouldActivate?: () => boolean): Promise<boolean> {
     if (id) gateway.flushPendingThreadEvents(id);
     const capturedNavEpoch = chatNavEpochRef.current;
+    const capturedReconnectEpoch = reconnectEpochRef.current;
     const isStillCurrent = () =>
       chatNavEpochRef.current === capturedNavEpoch && (!shouldActivate || shouldActivate());
 
@@ -1018,6 +1090,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         threadId: next.thread_id,
         unsubscribe: subscription.unsubscribe,
         status: "syncing",
+        connectEpoch: capturedReconnectEpoch,
       };
       activate(next.thread_id, handle, controller);
       void Promise.all([subscription, nodePromise]).then(
@@ -1047,13 +1120,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
             if (activeSubControllerRef.current === controller) {
               activeSubControllerRef.current = null;
             }
-            finalizeActiveSubAfterReplay(handle, replayEvents);
+            finalizeActiveSubAfterReplay(handle, replayEvents, capturedReconnectEpoch);
           } catch (retryErr) {
             if (activeSubRef.current?.token !== subToken || controller.signal.aborted) return;
             if (isUncertainDisconnectError(retryErr, client.state)) {
-              handle.disconnectedDuringSync = true;
-              handle.status = "syncing";
-              setActiveSubState({ threadId: next.thread_id, status: "syncing" });
+              invalidateHandleForDisconnect(handle);
               return;
             }
             handle.status = "error";
@@ -1072,9 +1143,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           }
           if (isUncertainDisconnectError(error, client.state)) {
             // Keep the subscription registered so HitchRpcClient auto-resubscribes on reconnect.
-            handle.disconnectedDuringSync = true;
-            handle.status = "syncing";
-            setActiveSubState({ threadId: next.thread_id, status: "syncing" });
+            invalidateHandleForDisconnect(handle);
             return;
           }
           void subscription.unsubscribe().catch(() => {});
@@ -1099,6 +1168,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (!skipQueueLoad) {
       void gateway.loadThreadQueue(next.thread_id, coldController.signal, {
         silentIfInactive: true,
+        deferUntilActive: true,
         navEpoch: capturedNavEpoch,
         isStillCurrent,
       });
@@ -1121,6 +1191,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       const [replayEvents, preparedNode] = await Promise.all([subscription, nodePromise]);
       if (!isStillCurrent() || coldController.signal.aborted) {
         coldController.abort();
+        gateway.clearDeferredQueueError({ threadId: next.thread_id, navEpoch: capturedNavEpoch });
         await releaseSubscription();
         return false;
       }
@@ -1134,10 +1205,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
       );
       if (!isStillCurrent() || coldController.signal.aborted) {
         coldController.abort();
+        gateway.clearDeferredQueueError({ threadId: next.thread_id, navEpoch: capturedNavEpoch });
         await releaseSubscription();
         return false;
       }
       if (!committed) {
+        gateway.clearDeferredQueueError({ threadId: next.thread_id, navEpoch: capturedNavEpoch });
         await releaseSubscription();
         throw new Error("目标设备状态同步失败，请重试");
       }
@@ -1148,12 +1221,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
         threadId: next.thread_id,
         unsubscribe: subscription.unsubscribe,
         status: "syncing",
+        connectEpoch: capturedReconnectEpoch,
       };
       activate(next.thread_id, handle);
-      finalizeActiveSubAfterReplay(handle, replayEvents);
+      finalizeActiveSubAfterReplay(handle, replayEvents, capturedReconnectEpoch);
       return true;
     } catch (error) {
       coldController.abort();
+      gateway.clearDeferredQueueError({ threadId: next.thread_id, navEpoch: capturedNavEpoch });
       await releaseSubscription();
       if (!isStillCurrent()) return false;
       throw error;
