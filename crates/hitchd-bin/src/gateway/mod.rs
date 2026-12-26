@@ -32,6 +32,7 @@
 //! Detach releases the view before backend cleanup and succeeds if the session is gone.
 //! Disconnect releases the socket's views. Only an explicit kill stops a terminal.
 //! Standalone terminal diffs require a live session or an exit within the configured retention.
+pub mod acp_pool;
 mod events;
 mod inbox;
 mod lody;
@@ -40,6 +41,7 @@ mod m6;
 mod mesh;
 mod orchestration;
 mod pty;
+mod replay;
 mod rpc;
 mod runtime;
 mod settings;
@@ -96,6 +98,7 @@ pub struct GatewayState {
     pub registry: Arc<NodeAgentRegistry>,
     pub hub: Arc<ThreadEventHub>,
     pub spawner: Arc<dyn EndpointSpawner>,
+    pub reply_end_grace: std::time::Duration,
     pub workspace: Option<Arc<dyn WorkspaceService>>,
     pub pty: Option<Arc<dyn PtyGatewayService>>,
     home: HitchHomePaths,
@@ -154,6 +157,9 @@ impl GatewayState {
             registry,
             hub,
             spawner: Arc::new(runtime::DefaultSpawner),
+            reply_end_grace: std::time::Duration::from_millis(
+                hitchd_acp::scheduling::DEFAULT_REPLY_END_GRACE_MS,
+            ),
             workspace: Some(Arc::new(workspace::GitWorkspace::new(pty.clone()))),
             pty: Some(pty),
             home,
@@ -243,6 +249,14 @@ impl GatewayServer {
     }
 
     pub async fn serve(self) -> io::Result<()> {
+        let state = self.state.clone();
+        tokio::select! {
+            result = self.serve_listeners() => result,
+            () = state.reap_idle_sessions() => unreachable!(),
+        }
+    }
+
+    async fn serve_listeners(self) -> io::Result<()> {
         let local = axum::serve(self.listener, self.router);
         if let Some((listener, router)) = self.mesh {
             tokio::select! {

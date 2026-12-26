@@ -14,6 +14,7 @@ use hitchd_acp::{
     },
     probe::DefaultProbeRunner,
     registry::NodeAgentRegistry,
+    scheduling::{AcpTurnGuardState, is_whole_no_output_sentinel},
 };
 use hitchd_orchestrator::{
     ApiUsage, ArenaManager, DailyBudgetGuard, HandoffEngine, OrchestratorBackend,
@@ -234,7 +235,7 @@ impl GatewayState {
         let turn = event.turn_id.clone();
         let resume = async {
             self.release_for_handoff(&source, active).await?;
-            self.prompt(id.clone(), Prompt::Handoff(event, fallbacks))
+            self.prompt(id.clone(), Prompt::Handoff(event, fallbacks, Box::new(result.handoff_context.clone())))
                 .await
         };
         if let Err(err) = resume.await {
@@ -348,6 +349,8 @@ impl WorkerExecutor for GatewayWorker<'_> {
             PathBuf::from(&state.registry.config().worktree_root).join(&req.thread_id.0)
         });
         let launch = Launch {
+            end_at_reply: true,
+            handoff: None,
             adapter: req.adapter,
             model: req.model,
             effort: req.effort,
@@ -447,7 +450,11 @@ impl WorkerExecutor for GatewayWorker<'_> {
                         .map_err(backend_error)?;
                 }
                 WorkerRawOutcome::Completed {
-                    summary: result.final_text,
+                    summary: if is_whole_no_output_sentinel(&result.final_text) {
+                        String::new()
+                    } else {
+                        result.final_text
+                    },
                     changed_files: report.files,
                     diff_stats: report.stats,
                     api_usage,
@@ -495,6 +502,10 @@ pub(super) struct Launch {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub end_at_reply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Box<HandoffContext>>,
     pub max_turn_budget_usd: Option<f64>,
 }
 
@@ -641,6 +652,13 @@ impl GatewayState {
             .ensure_enabled(&launch.adapter)
             .map_err(disabled)?
             .config;
+        let text = if let Some(context) = launch.handoff {
+            let model = launch.model.as_deref().or(slot.default_model.as_deref());
+            let window = super::replay::window(super::replay::window_override(&slot), model);
+            super::replay::handoff(&context, super::replay::budget(&slot, window))
+        } else {
+            launch.text
+        };
         let config = self.session_config(
             slot,
             root.to_owned(),
@@ -656,14 +674,18 @@ impl GatewayState {
         );
         let (_cancel, mut rx) = oneshot::channel();
         let mut streamed = String::new();
-        let mut result = runtime::drive(&mut engine, &launch.text, &mut rx, |event| {
+        let guard = AcpTurnGuardState::new(launch.end_at_reply);
+        guard.mark_prompt_start();
+        let result = runtime::drive(&mut engine, &text, &mut rx, &guard, self.reply_end_grace, |event| {
             self.charge(&launch.adapter, &event, &mut budget)?;
             if let AcpTurnEvent::AssistantDelta { text } = event {
                 streamed.push_str(&text);
             }
             Ok(())
         })
-        .await?;
+        .await;
+        guard.mark_prompt_settled();
+        let mut result = result?;
         self.cooldown(&launch.adapter, &result.stop_reason)?;
         if result.final_text.is_empty() {
             result.final_text = streamed;

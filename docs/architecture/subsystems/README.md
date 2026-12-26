@@ -19,6 +19,8 @@
 
 [v2.2 Lody 韧性、队列与心智版本控制](lody-resilience-queue.md) 记录冻结配置可编辑线程队列、至多一次中断续跑、ACP 能力缓存反降级与内存环境指纹、Bot 心智自动 Git 历史、会话期冻结与只读隔离。
 
+[v2.3 Alma ACP 调度](alma-acp-scheduling.md) 记录热会话回收、重放与压缩、取消和后台轮次收口、工具结算与静默通知。
+
 | 子系统与入口 | 职责 | 约束 |
 | --- | --- | --- |
 | [hitchd-protocol](../../../crates/hitchd-protocol/src/lib.rs) | 领域模型、JSON-RPC 方法、TS 导出 | [导出验证](../../rules/test-standards.md) |

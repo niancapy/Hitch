@@ -133,6 +133,12 @@ impl BoardVerifyExecutor for GatewayBoardVerifyExecutor {
     }
 }
 
+pub(super) fn silent_comment(comment: &BoardComment) -> bool {
+    matches!(comment.author_kind, BoardCommentAuthorKind::Bot | BoardCommentAuthorKind::Worker)
+        && comment.artifact_ids.is_empty()
+        && hitchd_acp::scheduling::is_whole_no_output_sentinel(&comment.body_md)
+}
+
 struct GatewayBoardSteerSink(Weak<GatewayState>);
 
 #[async_trait]
@@ -142,6 +148,9 @@ impl BoardSteerSink for GatewayBoardSteerSink {
         issue: &BoardIssue,
         comment: &BoardComment,
     ) -> hitchd_orchestrator::Result<()> {
+        if silent_comment(comment) {
+            return Ok(());
+        }
         let Some(state) = self.0.upgrade() else {
             return Ok(());
         };
@@ -1007,6 +1016,9 @@ impl GatewayState {
                     .list_board_comments(&result.issue.issue_id)
                     .map_err(internal)?;
                 for comment in comments_after.into_iter().skip(comments_before) {
+                    if silent_comment(&comment) {
+                        continue;
+                    }
                     self.record_and_broadcast_op(
                         "comment",
                         &comment.comment_id.0,
@@ -1035,6 +1047,9 @@ impl GatewayState {
             }
             RpcCall::BoardCommentAdd(p) => {
                 let comment = self.board().add_comment(p).await.map_err(board_error)?;
+                if silent_comment(&comment) {
+                    return encode(comment);
+                }
                 self.record_and_broadcast_op(
                     "comment",
                     &comment.comment_id.0,

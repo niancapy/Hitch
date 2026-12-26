@@ -55,7 +55,7 @@ pub(super) fn root(thread: &ThreadSummary) -> RpcResult<&Path> {
 
 pub(super) enum Prompt {
     Text(String),
-    Handoff(ThreadEvent, Vec<hitchd_orchestrator::ResolvedCandidate>),
+    Handoff(ThreadEvent, Vec<hitchd_orchestrator::ResolvedCandidate>, Box<HandoffContext>),
     Review(ReviewBatchSubmission),
 }
 
@@ -87,7 +87,7 @@ impl Prompt {
         let path = root(thread)?;
         let text = match self {
             Self::Text(text) => text,
-            Self::Handoff(event, _) => event.payload["text"]
+            Self::Handoff(event, ..) => event.payload["text"]
                 .as_str()
                 .ok_or_else(super::rpc::invalid)?
                 .to_owned(),
@@ -135,6 +135,7 @@ impl WorkspaceService for GitWorkspace {
             ShadowCheckpointManager::new(storage)
                 .rollback_to_checkpoint(root(&thread)?, &checkpoint)
                 .map_err(internal)?;
+            gateway.mark_compacted(&thread);
             gateway
                 .hub
                 .append(

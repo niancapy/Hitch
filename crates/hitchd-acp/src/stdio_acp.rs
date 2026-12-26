@@ -308,6 +308,7 @@ pub struct StdioAcpEndpoint {
     next_id: i64,
     pending_prompt: Option<i64>,
     pending_permission: Option<JsonRpcId>,
+    pending_available_commands: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -336,7 +337,14 @@ impl Turn {
         }
     }
 
-    fn update(&mut self, update: &Value) -> Result<(), AcpError> {
+    fn update(
+        &mut self,
+        update: &Value,
+        pending_available_commands: &mut Option<Vec<String>>,
+    ) -> Result<(), AcpError> {
+        if crate::scheduling::is_acp_progress_tick(update) {
+            return Ok(());
+        }
         if let Some(usage) = AcpTurnEvent::usage(update)? {
             self.usage = Some(usage.clone());
             let mut estimate = usage;
@@ -346,6 +354,31 @@ impl Turn {
             self.emit(estimate);
         }
         match update["sessionUpdate"].as_str() {
+            Some("usage_update") => {
+                let used_tokens = crate::scheduling::extract_usage_used_tokens(update);
+                let is_reply_usage = crate::scheduling::is_reply_usage_update(update);
+                if used_tokens.is_some() || is_reply_usage {
+                    self.emit(AcpTurnEvent::ContextUsage {
+                        used_tokens,
+                        is_reply_usage,
+                    });
+                }
+            }
+            Some("available_commands_update") => {
+                if let Some(available) = update["availableCommands"].as_array() {
+                    let commands = available
+                        .iter()
+                        .filter_map(|command| command["name"].as_str())
+                        .map(|name| name.trim().trim_start_matches('/').to_owned())
+                        .collect();
+                    if self.events.is_some() {
+                        *pending_available_commands = None;
+                        self.emit(AcpTurnEvent::AvailableCommands { commands });
+                    } else {
+                        *pending_available_commands = Some(commands);
+                    }
+                }
+            }
             Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
                 if let Some(chunk) = update["content"]["text"].as_str() {
                     let text = chunk.to_owned();
@@ -441,12 +474,15 @@ impl StdioAcpEndpoint {
             next_id: 0,
             pending_prompt: None,
             pending_permission: None,
+            pending_available_commands: None,
         };
         endpoint.handshake().await?;
         Ok(endpoint)
     }
 
     async fn handshake(&mut self) -> Result<(), AcpError> {
+        self.session_id.clear();
+        self.pending_available_commands = None;
         let init = self
             .request(
                 "initialize",
@@ -570,7 +606,9 @@ impl StdioAcpEndpoint {
             let same_session =
                 !self.session_id.is_empty() && params["sessionId"] == self.session_id;
             match (method.as_str(), message.get("id")) {
-                (Some("session/update"), None) if same_session => turn.update(&params["update"])?,
+                (Some("session/update"), None) if same_session => {
+                    turn.update(&params["update"], &mut self.pending_available_commands)?;
+                }
                 (Some("session/request_permission"), Some(request_id))
                     if same_session && self.pending_prompt.is_some() =>
                 {
@@ -714,6 +752,12 @@ impl AcpEndpoint for StdioAcpEndpoint {
             events: event_tx,
             ..Turn::default()
         };
+        if let Some(commands) = self
+            .pending_available_commands
+            .take_if(|_| turn.events.is_some())
+        {
+            turn.emit(AcpTurnEvent::AvailableCommands { commands });
+        }
         self.attach_stderr(turn.events.as_ref().map(Events::downgrade))
             .await;
         let result = self

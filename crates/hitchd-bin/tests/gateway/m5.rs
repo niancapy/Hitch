@@ -3,7 +3,7 @@ use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};
 use mesh::{node, pair};
 use std::{fs, path::Path};
 
-fn init_git_repo(root: &Path) {
+pub(super) fn init_git_repo(root: &Path) {
     fs::create_dir_all(root).unwrap();
     let repo = git2::Repository::init(root).unwrap();
     repo.config()
@@ -495,7 +495,7 @@ async fn cross_node_deterministic_verify_gate_loop_halt_and_dag_unlock() {
             "mnt-remote-b",
             NodeId(b.node.clone()),
             &repo_b,
-            vec!["node -e process.exit(0)".into()],
+            vec!["exit 0".into()],
         ),
         &hitchd_storage::SecretRedactor::default(),
     )
@@ -1483,7 +1483,7 @@ async fn p0_3_receive_board_verify_rejects_unconfigured_mismatched_and_readonly_
         json!({
             "project_id": "proj-with-verify",
             "name": "With Verify",
-            "verify_commands": ["node -e process.exit(0)"]
+            "verify_commands": ["exit 0"]
         }),
     )
     .await;
@@ -1511,7 +1511,7 @@ async fn p0_3_receive_board_verify_rejects_unconfigured_mismatched_and_readonly_
             "role": "readonly-spec",
             "local_path": repo_ro.to_str().unwrap(),
             "strategy_kind": "read_only",
-            "verify_commands": ["node -e process.exit(0)"]
+            "verify_commands": ["exit 0"]
         }),
     )
     .await;
@@ -1564,7 +1564,7 @@ async fn p0_3_receive_board_verify_rejects_unconfigured_mismatched_and_readonly_
         .remote_verify_mount(
             &b_node,
             &MountId("mnt-inherit-verify".into()),
-            &["node -e process.exit(0)".into()],
+            &["exit 0".into()],
             None,
         )
         .await
@@ -1577,7 +1577,7 @@ async fn p0_3_receive_board_verify_rejects_unconfigured_mismatched_and_readonly_
         .remote_verify_mount(
             &b_node,
             &MountId("mnt-ro-verify".into()),
-            &["node -e process.exit(0)".into()],
+            &["exit 0".into()],
             None,
         )
         .await
@@ -1599,7 +1599,7 @@ async fn p0_4_bot_token_issuer_and_bot_id_checks_reject_spoofing_and_replay() {
     call(
         &mut ws_b,
         "project.upsert",
-        json!({"project_id": "proj-p04", "name": "P0-4 Project", "verify_commands": ["node -e process.exit(0)"]}),
+        json!({"project_id": "proj-p04", "name": "P0-4 Project", "verify_commands": ["exit 0"]}),
     )
     .await;
     call(
@@ -1682,7 +1682,7 @@ async fn p0_4_bot_token_issuer_and_bot_id_checks_reject_spoofing_and_replay() {
         .remote_verify_mount(
             &b_node,
             &MountId("mnt-p04".into()),
-            &["node -e process.exit(0)".into()],
+            &["exit 0".into()],
             Some(token_a),
         )
         .await

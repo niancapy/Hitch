@@ -10,6 +10,7 @@ pub mod probe;
 pub mod process_cage;
 pub mod quirks;
 pub mod registry;
+pub mod scheduling;
 pub mod stdio_acp;
 mod system_pi;
 
@@ -19,6 +20,18 @@ pub use capability_cache::{
 };
 pub use endpoint::{AcpEndpoint, AcpError, AcpPermissionHandler, AcpSessionConfig};
 pub use hitchd_protocol::AdapterKind;
+pub use scheduling::{
+    AcpCompactGuard, AcpReplayBudget, AcpTurnGuardState, COMPACT_AT_RATIO, CompactDecision,
+    DEFAULT_CANCEL_GRACE_MS, DEFAULT_REPLY_END_GRACE_MS, MAX_COMPACT_WINDOW,
+    MAX_SIDE_CHANNEL_RESULTS, MIN_COMPACT_WINDOW, NO_TOOL_RESULT_RECORDED,
+    REPLAY_AGY_MIN_HISTORY_BYTES, REPLAY_AGY_PROMPT_BYTES, REPLAY_DEFAULT_WINDOW,
+    REPLAY_PART_CHAR_CAP, REPLAY_WINDOW_SHARE, ReplayBudgetConfig, ReplayRole, ReplayTrimResult,
+    ReplayTurnMessage, SettledToolCall, ToolResultRecord, ToolResultSideChannel,
+    estimate_replay_tokens, evaluate_compact_guard, extract_usage_used_tokens,
+    is_acp_progress_tick, is_no_output_sentinel, is_reply_usage_update,
+    is_whole_no_output_sentinel, parse_compact_window, replay_budget_bytes_for_command,
+    settle_dangling_tool_calls, strip_dup_suffix, trim_replay_history,
+};
 use registry::NodeAgentRegistry;
 use std::sync::Arc;
 
