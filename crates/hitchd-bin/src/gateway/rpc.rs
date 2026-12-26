@@ -273,6 +273,11 @@ impl GatewayState {
             | RpcCall::HostsSshTargetUpsert(_)
             | RpcCall::HostsSshTargetDismiss(_)
             | RpcCall::HostsSshTargetRestore(_)
+            | RpcCall::HostsSshTransportSet(_)
+            | RpcCall::HostsRelayConfigure(_)
+            | RpcCall::HostsRelayInvite(_)
+            | RpcCall::HostsRelayPair(_)
+            | RpcCall::HostsRelayRevoke(_)
             | RpcCall::HostsSshConnectBootstrap(_) => self.hosts(call).await,
             RpcCall::PrefsUiSurfaceGet(_) => encode(
                 self.hub

@@ -13,7 +13,7 @@ const USAGE: &str = "Usage: hitchd <daemon|relay|worker-mcp|board-mcp|stdio-brid
        hitchd peer identity [--home <dir>]
        hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback|--confirm]] [--expected-key <hex>] [--home <dir>]
        hitchd [mesh] stdio-bridge [--home <dir>]
-       hitchd service ensure-running [--expected-version <ver>] [--home <dir>]
+       hitchd service ensure-running [--print-mesh-port] [--expected-version <ver>] [--home <dir>]
        hitchd promote --self-test [--watch] [--observation-ms <ms>] [--health-url <url>] [--expected-version <ver>] [--home <dir>]
        hitchd probe [--home <dir>] [--json]";
 

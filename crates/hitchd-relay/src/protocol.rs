@@ -9,6 +9,11 @@ pub const MAX_RECORD: usize = 65535;
 const HEADER: usize = 42;
 pub const MAX_FRAME: usize = HEADER + MAX_RECORD;
 
+pub fn new_routing_token() -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+}
+
 pub fn valid_routing_token(token: &str) -> bool {
     token.len() == 43
         && token

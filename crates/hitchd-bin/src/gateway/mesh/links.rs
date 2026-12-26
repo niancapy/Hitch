@@ -103,16 +103,34 @@ impl Mesh {
         let targets = SshConfigScanner::open(&state.data_dir(), &state.hub.storage)
             .and_then(|scanner| scanner.list_ssh_targets())
             .map_err(std::io::Error::other)?;
-        let ssh_nodes: std::collections::HashSet<_> = targets
-            .into_iter()
-            .filter(|t| t.reconnect_on_launch)
-            .filter_map(|t| t.bound_node_id)
-            .collect();
         for peer in peers {
-            let ws = peer.endpoints.iter().any(|url| url.starts_with("ws://"));
-            if (ws && peer.reconnect_launch) || (!ws && ssh_nodes.contains(&peer.peer_node_id)) {
-                self.reconnect(peer.peer_node_id);
+            let node = peer.peer_node_id;
+            if self
+                .peers
+                .requires_blind(&node)
+                .map_err(std::io::Error::other)?
+            {
+                continue;
             }
+            let ws: Vec<_> = peer
+                .endpoints
+                .into_iter()
+                .filter(|url| url.starts_with("ws://"))
+                .collect();
+            let target = targets
+                .iter()
+                .find(|t| t.reconnect_on_launch && t.bound_node_id.as_ref() == Some(&node));
+            let dial = match target {
+                Some(t) if ws.is_empty() || t.transport_mode != Some(TransportMode::Auto) => {
+                    Dial::Ssh(Box::new(t.clone()))
+                }
+                _ if !ws.is_empty() && peer.reconnect_launch => Dial::Ws(ws),
+                _ => continue,
+            };
+            self.tasks
+                .try_lock()
+                .unwrap()
+                .insert(node.clone(), self.spawn_dial(node, dial, None));
         }
         let owner = self.owner.get().unwrap().clone();
         let mut shutdown = self.shutdown.subscribe();
@@ -172,73 +190,317 @@ impl Mesh {
         Ok(())
     }
 
-    fn reconnect(&self, peer: NodeId) {
+    pub(super) async fn stop(&self, node: &NodeId) -> RpcResult<()> {
+        if let Some(task) = self.tasks.lock().await.remove(node) {
+            task.cancel.cancel();
+            task.handle.await.map_err(internal)?;
+        }
+        self.router.disconnect(node).await;
+        Ok(())
+    }
+
+    pub(super) async fn start_dial(
+        &self,
+        node: NodeId,
+        dial: Dial,
+        edit: tokio::sync::MutexGuard<'_, ()>,
+    ) -> RpcResult<()> {
+        self.stop(&node).await?;
+        let mut tasks = self.tasks.lock().await;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        tasks.insert(node.clone(), self.spawn_dial(node, dial, Some(send)));
+        drop(tasks);
+        drop(edit);
+        recv.await.map_err(|_| error(409, "Connection cancelled"))?
+    }
+
+    fn spawn_dial(
+        &self,
+        peer: NodeId,
+        dial: Dial,
+        mut first: Option<tokio::sync::oneshot::Sender<RpcResult<()>>>,
+    ) -> Task {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = cancel.clone();
         let owner = self.owner.get().unwrap().clone();
+        let router = self.router.clone();
         let mut shutdown = self.shutdown.subscribe();
-        tokio::spawn(async move {
-            let attempts = async {
-                let mut delay = Duration::from_millis(250);
-                loop {
-                    let Some(state) = owner.upgrade() else { return };
-                    let mesh = &state.mesh;
-                    let pin = match mesh.peers.get_peer(&peer) {
-                        Ok(Some(p)) => p,
-                        Ok(None) => return,
+        let mut changes = router.link_changes();
+        let blind = matches!(&dial, Dial::Blind(_));
+        let handle = tokio::spawn(async move {
+            let mut delay = Duration::from_millis(250);
+            loop {
+                let Some(state) = owner.upgrade() else { break };
+                if !matches!(&dial, Dial::Blind(grant) if grant.peer().is_none()) {
+                    match state.mesh.peers.get_peer(&peer) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
                         Err(_) => {
-                            eprintln!("Cannot read reconnect settings");
-                            return;
-                        }
-                    };
-                    let router = mesh.router.clone();
-                    if router.route_to(&peer).is_ok_and(|r| r.via.is_none()) {
-                        return;
-                    }
-                    let ws: Vec<_> = pin
-                        .endpoints
-                        .into_iter()
-                        .filter(|url| url.starts_with("ws://"))
-                        .collect();
-                    if ws.is_empty() {
-                        let targets = SshConfigScanner::open(&state.data_dir(), &state.hub.storage)
-                            .and_then(|scanner| scanner.list_ssh_targets());
-                        let targets = match targets {
-                            Ok(targets) => targets,
-                            Err(_) => {
-                                eprintln!("Cannot read SSH reconnect settings");
-                                return;
-                            }
-                        };
-                        let Some(target) = targets.iter().find(|t| {
-                            t.reconnect_on_launch && t.bound_node_id.as_ref() == Some(&peer)
-                        }) else {
-                            return;
-                        };
-                        if state.connect_ssh(target, &peer).await.is_ok() {
-                            return;
-                        }
-                    } else if !pin.reconnect_launch {
-                        return;
-                    }
-                    drop(state);
-                    for endpoint in ws {
-                        if router.connect_ws(&endpoint, &peer).await.is_ok() {
-                            if let Some(state) = owner.upgrade() {
-                                state.mesh.connected(peer);
-                            }
-                            return;
+                            eprintln!("Cannot read reconnect pin");
+                            break;
                         }
                     }
-                    drop(router);
-                    sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(30));
                 }
-            };
-            tokio::select! {
-                _ = shutdown.changed() => {},
-                _ = attempts => {},
+                let launch = state.ssh_bridge.clone();
+                drop(state);
+                let outcome = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    _ = shutdown.changed() => break,
+                    result = dial.connect(&router, &peer, &launch) => result,
+                };
+                if let Some(send) = first.take() {
+                    let _ = send.send(outcome.as_ref().map(|_| ()).map_err(Clone::clone));
+                }
+                match outcome {
+                    Ok(mut child) => {
+                        let Ok(epoch) = router.link_epoch(&peer) else {
+                            continue;
+                        };
+                        if let Some(state) = owner.upgrade() {
+                            state.mesh.connected(peer.clone());
+                        }
+                        let started = Instant::now();
+                        let disconnected = async {
+                            while router.link_epoch(&peer).is_ok_and(|e| e == epoch) {
+                                if changes.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            _ = stop.cancelled() => {},
+                            _ = shutdown.changed() => {},
+                            _ = disconnected => {},
+                            result = async {
+                                match &mut child {
+                                    Some(child) => child.wait().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => if result.is_err() { eprintln!("SSH child wait failed"); }
+                        }
+                        if router.link_epoch(&peer).is_ok_and(|e| e == epoch) {
+                            router.disconnect(&peer).await;
+                        }
+                        if let Some(mut child) = child {
+                            if child.terminate().await.is_err() {
+                                eprintln!("SSH cleanup failed");
+                                break;
+                            }
+                        }
+                        if started.elapsed() >= Duration::from_secs(15) {
+                            delay = Duration::from_millis(250);
+                        }
+                    }
+                    Err(_) if matches!(&dial, Dial::Blind(grant) if grant.peer().is_none()) => {
+                        break;
+                    }
+                    Err(err) if matches!(err.code, 403 | 409 | -32602) => break,
+                    Err(_) => {}
+                }
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = shutdown.changed() => break,
+                    _ = sleep(backoff(delay)) => {}
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
             }
         });
+        Task {
+            cancel,
+            handle,
+            blind,
+        }
     }
+}
+
+pub(super) struct Task {
+    pub(super) blind: bool,
+    cancel: tokio_util::sync::CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+pub(super) fn backoff(delay: Duration) -> Duration {
+    let jitter = uuid::Uuid::new_v4().as_bytes()[0] as u32;
+    (delay + delay * jitter / 1024).min(Duration::from_secs(30))
+}
+
+pub(super) enum Dial {
+    Blind(Arc<hitchd_mesh::transport::blind::Grant>),
+    Ws(Vec<String>),
+    Ssh(Box<SshHostTarget>),
+}
+
+use hitchd_acp::process_cage::ManagedChild;
+type Launcher = Arc<super::super::BridgeLauncher>;
+
+impl Dial {
+    async fn connect(
+        &self,
+        router: &Arc<MeshRouter>,
+        peer: &NodeId,
+        launch: &Launcher,
+    ) -> RpcResult<Option<ManagedChild>> {
+        if let Some(path) = router.active_path(peer) {
+            if path == ActivePath::BlindRelay && !matches!(self, Self::Blind(_)) {
+                return Err(error(409, "Relay active"));
+            }
+            if path != ActivePath::Via && !matches!(self, Self::Blind(_)) {
+                return Ok(None);
+            }
+        }
+        match self {
+            Self::Blind(grant) => blind::dial(router, grant.clone())
+                .await
+                .map(|_| None)
+                .map_err(mesh_error),
+            Self::Ws(urls) => {
+                for endpoint in urls {
+                    match router.connect_ws(endpoint, peer).await {
+                        Ok(_) => return Ok(None),
+                        Err(MeshError::Auth | MeshError::Noise(_)) => {
+                            return Err(error(403, "Mesh authentication failed"));
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                Err(error(502, "Mesh unavailable"))
+            }
+            Self::Ssh(target) if target.transport_mode == Some(TransportMode::SshForward) => {
+                forward(router, peer, launch, target).await.map(Some)
+            }
+            Self::Ssh(target) => {
+                let spec = build_stdio_bridge_spec(target, &[])
+                    .map_err(internal)?
+                    .stderr(StdioMode::Null);
+                let mut child = launch(spec).map_err(internal)?;
+                let stream =
+                    tokio::io::join(child.take_stdout().unwrap(), child.take_stdin().unwrap());
+                router
+                    .attach_stream(stream, Some(peer))
+                    .await
+                    .map_err(mesh_error)?;
+                Ok(Some(child))
+            }
+        }
+    }
+}
+
+fn ssh_failure(stderr: &[u8]) -> JsonRpcError {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if [
+        "host key",
+        "host identification",
+        "permission denied",
+        "authentication failed",
+        "too many authentication",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        error(403, "SSH authentication or host key rejected")
+    } else if text.contains("invalid argument") || text.contains("unknown option") {
+        error(409, "Upgrade remote hitchd or select ssh_stdio")
+    } else {
+        error(502, "SSH tunnel unavailable")
+    }
+}
+
+async fn forward(
+    router: &Arc<MeshRouter>,
+    peer: &NodeId,
+    launch: &Launcher,
+    target: &SshHostTarget,
+) -> RpcResult<ManagedChild> {
+    use hitchd_mesh::ssh_scanner::ForwardTarget;
+    use tokio::io::AsyncReadExt;
+    let target = ForwardTarget::resolve(target, &SystemSshRunner)
+        .await
+        .map_err(|_| {
+            error(
+                409,
+                "SSH configuration changed or unsupported. Select ssh_stdio",
+            )
+        })?;
+    let mut discovery = launch(target.discovery()).map_err(internal)?;
+    let mut stdout = discovery.take_stdout().unwrap().take(4097);
+    let mut stderr = discovery.take_stderr().unwrap().take(8192);
+    let mut response = Vec::new();
+    let mut errors = Vec::new();
+    let (status, read, diagnostic) = tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::join!(
+            discovery.wait(),
+            stdout.read_to_end(&mut response),
+            stderr.read_to_end(&mut errors)
+        )
+    })
+    .await
+    .map_err(|_| error(502, "SSH discovery timed out"))?;
+    read.map_err(internal)?;
+    diagnostic.map_err(internal)?;
+    if !status.map_err(internal)?.success() {
+        return Err(ssh_failure(&errors));
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Port {
+        v: u8,
+        node_id: NodeId,
+        mesh_port: u16,
+    }
+    if response.len() > 4096 {
+        return Err(error(403, "Invalid SSH discovery reply"));
+    }
+    let port: Port = serde_json::from_slice(&response)
+        .map_err(|_| error(409, "Upgrade remote hitchd or select ssh_stdio"))?;
+    if port.v != 1 || &port.node_id != peer || port.mesh_port == 0 {
+        return Err(error(403, "SSH mesh identity or port rejected"));
+    }
+    for _ in 0..3 {
+        let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(internal)?;
+        let local = socket.local_addr().map_err(internal)?.port();
+        drop(socket);
+        let mut child = launch(target.tunnel(local, port.mesh_port)).map_err(internal)?;
+        let mut stderr = child.take_stderr().unwrap();
+        let drain = tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            let mut errors = Vec::new();
+            loop {
+                let n = stderr.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok::<_, std::io::Error>(errors);
+                }
+                errors.extend_from_slice(&buf[..n.min(8192 - errors.len())]);
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if child.try_wait().map_err(internal)?.is_some() {
+                let errors = drain.await.map_err(internal)?.map_err(internal)?;
+                let message = String::from_utf8_lossy(&errors).to_ascii_lowercase();
+                if message.contains("address already in use")
+                    || message.contains("cannot listen to port")
+                    || message.contains("could not request local forwarding")
+                {
+                    break;
+                }
+                return Err(ssh_failure(&errors));
+            }
+            match tokio::time::timeout_at(deadline, router.connect_forward(local, peer, &mut child))
+                .await
+            {
+                Ok(Ok(_)) => return Ok(child),
+                Ok(Err(MeshError::WebSocket(_) | MeshError::Offline)) => {
+                    sleep(Duration::from_millis(40)).await
+                }
+                Ok(Err(err)) => return Err(mesh_error(err)),
+                Err(_) => return Err(error(502, "SSH tunnel timed out")),
+            }
+        }
+    }
+    Err(error(502, "SSH local port unavailable"))
 }
 
 impl GatewayState {

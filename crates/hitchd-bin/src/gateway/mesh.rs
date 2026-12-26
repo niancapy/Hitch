@@ -1,5 +1,6 @@
 //! The client listener also provides a loopback bridge for SSH. Both /mesh
 //! routes hand the untouched socket to the same authenticated transport.
+mod blind;
 mod links;
 pub(super) mod transfer;
 use super::{
@@ -37,9 +38,13 @@ pub(super) struct Mesh {
     pub peers: Arc<PeerTrustStore>,
     pub router: Arc<MeshRouter>,
     pub listen: SocketAddr,
+    pub loopback_port: tokio::sync::OnceCell<u16>,
     pub progress: broadcast::Sender<SshBootstrapProgressEvent>,
     pub views: Mutex<pty::RemoteViews>,
+    agent: Mutex<Option<blind::Running>>,
     links: Mutex<links::Links>,
+    tasks: tokio::sync::Mutex<HashMap<NodeId, links::Task>>,
+    edits: tokio::sync::Mutex<()>,
     shutdown: tokio::sync::watch::Sender<()>,
     owner: Arc<OnceLock<Weak<GatewayState>>>,
     cache: Mutex<HashMap<NodeId, (String, Vec<AdapterKind>)>>,
@@ -79,10 +84,14 @@ impl Mesh {
             peers,
             router,
             owner,
+            loopback_port: Default::default(),
             listen: ([127, 0, 0, 1], 0).into(),
             progress: broadcast::channel(64).0,
             views: Mutex::default(),
+            agent: Default::default(),
             links: Mutex::default(),
+            tasks: Default::default(),
+            edits: Default::default(),
             shutdown: tokio::sync::watch::channel(()).0,
             cache: Mutex::default(),
         })
@@ -143,6 +152,34 @@ pub(super) async fn upgrade(
                 Err(_) => eprintln!("Rejected mesh connection"),
             }
         })
+}
+
+pub(super) async fn mesh_port(
+    State(state): State<Arc<GatewayState>>,
+    axum::extract::Path(ticket): axum::extract::Path<String>,
+) -> Result<axum::Json<u16>, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let ticket = uuid::Uuid::parse_str(&ticket).map_err(|_| StatusCode::BAD_REQUEST)?;
+    std::fs::remove_file(state.data_dir().join(format!("mesh-port-{ticket}")))
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let port=state.mesh.loopback_port.get_or_try_init(||async {
+        let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await?;
+        let port=listener.local_addr()?.port();
+        let owner=Arc::downgrade(&state);
+        let mut shutdown=state.mesh.shutdown.subscribe();
+        let router=axum::Router::new().route("/mesh", axum::routing::get(move |ws:WebSocketUpgrade|async move{
+            let state=owner.upgrade().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            Ok::<_,StatusCode>(upgrade(State(state),ws).await)
+        }));
+        tokio::spawn(async move {
+            tokio::select!{
+                result=axum::serve(listener,router)=>if result.is_err(){eprintln!("Mesh listener stopped");},
+                _=shutdown.changed()=>{}
+            }
+        });
+        Ok::<_,std::io::Error>(port)
+    }).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(axum::Json(*port))
 }
 
 // Only the CLI with write access to this daemon's home can issue a ticket.
@@ -228,6 +265,11 @@ impl GatewayState {
             self.local(target)?;
         }
         match call {
+            RpcCall::HostsSshTransportSet(_)
+            | RpcCall::HostsRelayConfigure(_)
+            | RpcCall::HostsRelayInvite(_)
+            | RpcCall::HostsRelayPair(_)
+            | RpcCall::HostsRelayRevoke(_) => Err(error(403, "Local transport settings only")),
             RpcCall::ProfileList(_)
             | RpcCall::ProfileUpsert(_)
             | RpcCall::ProfileDelete(_)
@@ -283,26 +325,6 @@ impl GatewayState {
         }
     }
 
-    async fn connect_ssh(&self, target: &SshHostTarget, node: &NodeId) -> RpcResult<()> {
-        let spec = build_stdio_bridge_spec(target, &[])
-            .map_err(internal)?
-            .stderr(StdioMode::Null);
-        let mut child = (self.ssh_bridge)(spec).map_err(internal)?;
-        let stream = tokio::io::join(child.take_stdout().unwrap(), child.take_stdin().unwrap());
-        self.mesh
-            .router
-            .attach_stream(stream, Some(node))
-            .await
-            .map_err(mesh_error)?;
-        self.mesh.connected(node.clone());
-        tokio::spawn(async move {
-            if !matches!(child.wait().await, Ok(status) if status.success()) {
-                eprintln!("SSH bridge stopped unexpectedly");
-            }
-        });
-        Ok(())
-    }
-
     pub(super) fn data_dir(&self) -> PathBuf {
         self.home.state_sqlite().parent().unwrap().to_owned()
     }
@@ -337,6 +359,7 @@ impl GatewayState {
             None => (None, vec![]),
         };
         RemoteDaemonServerEntry {
+            active_path: self.mesh.router.active_path(&node_id),
             node_id,
             alias: peer.alias,
             endpoint_url: peer.endpoints.into_iter().next().unwrap_or_default(),
@@ -379,6 +402,7 @@ impl GatewayState {
                     local_display_name: config.display_name.clone(),
                     servers,
                     ssh_targets,
+                    relay_status: Some(self.mesh.relay_status()?),
                 })
             }
             RpcCall::HostsAdvertiseLinkCreate(p) => {
@@ -428,22 +452,94 @@ impl GatewayState {
                 }
                 encode(self.server_entry(peer).await)
             }
-            RpcCall::HostsSshScanConfig(_) => {
-                let ssh = std::env::home_dir().ok_or_else(invalid)?.join(".ssh");
-                encode(
-                    scanner
-                        .scan_and_merge_ssh_config(&ssh, &SystemSshRunner)
+            RpcCall::HostsRelayConfigure(_)
+            | RpcCall::HostsRelayInvite(_)
+            | RpcCall::HostsRelayPair(_)
+            | RpcCall::HostsRelayRevoke(_) => self.relay_rpc(call).await,
+            RpcCall::HostsSshTransportSet(p) => {
+                let _edit = self.mesh.edits.lock().await;
+                if p.mode == TransportMode::SshForward {
+                    let target = scanner
+                        .list_ssh_targets()
+                        .map_err(internal)?
+                        .into_iter()
+                        .find(|t| t.target_id == p.target_id)
+                        .ok_or_else(|| error(404, "Unknown SSH target"))?;
+                    hitchd_mesh::ssh_scanner::ForwardTarget::resolve(&target, &SystemSshRunner)
                         .await
-                        .map_err(|_| error(502, "SSH config scan failed"))?,
-                )
+                        .map_err(|_| {
+                            error(
+                                409,
+                                "SSH configuration changed or unsupported. Select ssh_stdio",
+                            )
+                        })?;
+                }
+                let target = scanner
+                    .set_transport(&p.target_id, p.mode, p.expected_revision)
+                    .map_err(|err| match err {
+                        SshError::TargetChanged => error(409, "SSH target or revision changed"),
+                        _ => internal(err),
+                    })?;
+                if let Some(node) = &target.bound_node_id {
+                    if p.mode == TransportMode::BlindRelay {
+                        if self.mesh.router.active_path(node) != Some(ActivePath::BlindRelay) {
+                            self.mesh.stop(node).await?;
+                        }
+                    } else {
+                        if self.mesh.peers.requires_blind(node).map_err(mesh_error)? {
+                            self.mesh.revoke(Some(node)).await?;
+                        }
+                        self.mesh
+                            .start_dial(
+                                node.clone(),
+                                links::Dial::Ssh(Box::new(target.clone())),
+                                _edit,
+                            )
+                            .await?;
+                    }
+                }
+                encode(target)
             }
-            RpcCall::HostsSshTargetUpsert(p) => encode(
-                scanner
-                    .upsert_manual_target(p.target)
-                    .map_err(|_| invalid())?,
-            ),
-            RpcCall::HostsSshTargetDismiss(p) => {
-                encode(scanner.dismiss_ssh_alias(&p.ssh_alias).map_err(internal)?)
+            RpcCall::HostsSshScanConfig(_)
+            | RpcCall::HostsSshTargetUpsert(_)
+            | RpcCall::HostsSshTargetDismiss(_) => {
+                let _edit = self.mesh.edits.lock().await;
+                let previous = scanner.list_ssh_targets().map_err(internal)?;
+                let result = match call {
+                    RpcCall::HostsSshScanConfig(_) => {
+                        let ssh = std::env::home_dir().ok_or_else(invalid)?.join(".ssh");
+                        encode(
+                            scanner
+                                .scan_and_merge_ssh_config(&ssh, &SystemSshRunner)
+                                .await
+                                .map_err(|_| error(502, "SSH config scan failed"))?,
+                        )
+                    }
+                    RpcCall::HostsSshTargetUpsert(p) => encode(
+                        scanner
+                            .upsert_manual_target(p.target)
+                            .map_err(|_| invalid())?,
+                    ),
+                    RpcCall::HostsSshTargetDismiss(p) => {
+                        scanner.dismiss_ssh_alias(&p.ssh_alias).map_err(internal)?;
+                        encode(())
+                    }
+                    _ => unreachable!(),
+                };
+                let current = scanner.list_ssh_targets().map_err(internal)?;
+                for old in previous {
+                    if let Some(node) = &old.bound_node_id {
+                        if !current.iter().any(|t| {
+                            t.target_id == old.target_id
+                                && t.bound_node_id == old.bound_node_id
+                                && t.identity_file == old.identity_file
+                                && (!old.reconnect_on_launch || t.reconnect_on_launch)
+                        }) {
+                            self.mesh.stop(node).await?;
+                        }
+                    }
+                }
+                result
             }
             RpcCall::HostsSshTargetRestore(p) => {
                 encode(scanner.restore_ssh_alias(&p.ssh_alias).map_err(internal)?)
@@ -486,8 +582,33 @@ impl GatewayState {
                         _ => error(502, "SSH bootstrap failed"),
                     })?;
                 let node_id = peer.node_id;
-                if !matches!(self.mesh.router.route_to(&node_id),Ok(route) if route.via.is_none()) {
-                    self.connect_ssh(&target, &node_id).await?;
+                {
+                    let _edit = self.mesh.edits.lock().await;
+                    let live = scanner
+                        .list_ssh_targets()
+                        .map_err(internal)?
+                        .into_iter()
+                        .find(|t| {
+                            t.target_id == target.target_id
+                                && t.bound_node_id.as_ref() == Some(&node_id)
+                                && t.transport_revision == target.transport_revision
+                        })
+                        .ok_or_else(|| error(409, "SSH target changed"))?;
+                    let path = self.mesh.router.active_path(&node_id);
+                    let reuse = match live.transport_mode.unwrap_or_default() {
+                        TransportMode::Auto => path.is_some_and(|p| p != ActivePath::Via),
+                        TransportMode::SshForward => path == Some(ActivePath::SshForward),
+                        TransportMode::SshStdio => path == Some(ActivePath::SshStdio),
+                        TransportMode::BlindRelay if path != Some(ActivePath::BlindRelay) => {
+                            return Err(error(409, "Pair blind relay first"));
+                        }
+                        TransportMode::BlindRelay => true,
+                    };
+                    if !reuse {
+                        self.mesh
+                            .start_dial(node_id.clone(), links::Dial::Ssh(Box::new(live)), _edit)
+                            .await?;
+                    }
                 }
                 let probes = self
                     .mesh

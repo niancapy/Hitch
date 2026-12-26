@@ -554,3 +554,86 @@ async fn relay_failure_identifies_one_pty_view_and_direction() {
     }
     a.rpc(&b, 1, None).await;
 }
+
+#[tokio::test]
+async fn blind_relay_rejects_changed_keys_replay_and_via_fallback() {
+    use futures::channel::mpsc;
+    use hitchd_mesh::transport::blind::{Grant, Records};
+    let a = Node::new("agent");
+    let b = Node::new("client");
+    let middle = Node::new("middle");
+    a.pair(&middle).await;
+    b.pair(&middle).await;
+    a.path(&b, Some(&middle)).await;
+    let grant =
+        Arc::new(Grant::issue(&a.identity, "wss://relay.invalid", &"A".repeat(43)).unwrap());
+    let mut bad = grant.invitation().clone();
+    bad.public_key_hex = b.identity.public_key_hex();
+    assert!(Grant::accept(bad).is_err());
+    let client = Arc::new(Grant::accept(grant.invitation().clone()).unwrap());
+    let pair = async |peer: &Node, key: Arc<Grant>| {
+        let (c_tx, a_rx) = mpsc::channel(4);
+        let (a_tx, c_rx) = mpsc::channel(4);
+        let stream = "0123456789abcdef0123456789abcdef";
+        tokio::join!(
+            a.router
+                .attach_blind(Records { tx: a_tx, rx: a_rx }, grant.clone(), stream),
+            peer.router
+                .attach_blind(Records { tx: c_tx, rx: c_rx }, key, stream)
+        )
+    };
+    let (left, right) = pair(&b, client.clone()).await;
+    assert_eq!(&left.unwrap(), b.id());
+    assert_eq!(&right.unwrap(), a.id());
+    a.rpc(&b, 1, None).await;
+    a.router.disconnect(b.id()).await;
+    b.router.disconnect(a.id()).await;
+    assert!(a.router.route_to(b.id()).is_err());
+    assert!(b.router.route_to(a.id()).is_err());
+    let replay = Arc::new(Grant::accept(grant.invitation().clone()).unwrap());
+    assert!(pair(&b, replay).await.0.is_err());
+    let imposter = Node::new("client");
+    assert!(pair(&imposter, client.clone()).await.0.is_err());
+    assert!(pair(&b, client.clone()).await.0.is_ok());
+    a.trust.revoke_blind(Some(b.id())).unwrap();
+    a.router.disconnect(b.id()).await;
+    b.router.disconnect(a.id()).await;
+    assert!(pair(&b, client).await.0.is_err());
+    assert!(a.trust.get_peer(b.id()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn modified_relay_ciphertext_cannot_consume_invitation() {
+    use futures::{SinkExt, StreamExt, channel::mpsc};
+    use hitchd_mesh::transport::blind::{Grant, Records};
+    use tokio_tungstenite::tungstenite::Bytes;
+    let a = Node::new("agent");
+    let b = Node::new("client");
+    let grant =
+        Arc::new(Grant::issue(&a.identity, "wss://relay.invalid", &"A".repeat(43)).unwrap());
+    let client = Arc::new(Grant::accept(grant.invitation().clone()).unwrap());
+    let (c_tx, mut intercept) = mpsc::channel::<Bytes>(4);
+    let (mut forged, a_rx) = mpsc::channel(4);
+    let (a_tx, c_rx) = mpsc::channel(4);
+    let stream = "0123456789abcdef0123456789abcdef";
+    let mut events = a.router.subscribe();
+    let (server, peer, ()) = tokio::join!(
+        a.router
+            .attach_blind(Records { tx: a_tx, rx: a_rx }, grant.clone(), stream),
+        b.router
+            .attach_blind(Records { tx: c_tx, rx: c_rx }, client, stream),
+        async move {
+            let hello = intercept.next().await.unwrap();
+            assert_eq!(hello.len(), 48);
+            forged.send(hello).await.unwrap();
+            let mut proof = intercept.next().await.unwrap().to_vec();
+            assert!(!proof.windows(6).any(|chunk| chunk == b"client"));
+            proof[0] ^= 1;
+            forged.send(proof.into()).await.unwrap();
+        },
+    );
+    assert!(server.is_err() && peer.is_err());
+    assert_eq!(grant.peer(), None);
+    assert!(a.trust.list_peers().unwrap().is_empty());
+    assert!(events.try_recv().is_err());
+}
