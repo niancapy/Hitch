@@ -85,14 +85,26 @@ pub(super) struct ActiveWorkspaces {
 }
 
 pub(super) struct WorkspaceGuard {
-    owners: Owners,
+    owners: Option<Owners>,
     root: PathBuf,
+}
+
+impl WorkspaceGuard {
+    fn release(&mut self) -> Option<WorkspaceOwner> {
+        let owners = self.owners.take()?;
+        Some(owners.lock().unwrap().remove(&self.root).unwrap())
+    }
 }
 
 impl Drop for WorkspaceGuard {
     fn drop(&mut self) {
-        let owner = self.owners.lock().unwrap().remove(&self.root).unwrap();
-        for (id, state) in owner.waiters {
+        self.release();
+    }
+}
+
+impl Drop for WorkspaceOwner {
+    fn drop(&mut self) {
+        for (id, state) in self.waiters.drain() {
             if let Some(state) = state.upgrade() {
                 state.schedule_queue_dispatch(id);
             }
@@ -322,7 +334,7 @@ impl GatewayState {
             },
         );
         Ok(WorkspaceGuard {
-            owners: self.workspaces.owners.clone(),
+            owners: Some(self.workspaces.owners.clone()),
             root,
         })
     }
@@ -846,16 +858,20 @@ impl GatewayState {
             }
             session.turn_guard.mark_prompt_settled();
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
-            let (kind, status, payload) = terminal(result);
-            let completed = status == ThreadStatus::Completed;
+            let outcome = terminal(result);
+            let completed = outcome.1 == ThreadStatus::Completed;
             let prewarm = hot && completed && endpoint.is_some() && !state.remote(&target);
             let id = thread_id.clone();
             let persisted = tokio::task::spawn_blocking(move || {
-                hub.append(&id, &turn, kind, &payload)?;
-                hub.storage.update_thread_status(&id, status, now_ms())?;
-                drop(endpoint);
-                drop(workspace);
-                hitchd_storage::Result::Ok(())
+                let mut workspace = workspace;
+                let mut waiters = None;
+                hub.finish(&id, &turn, outcome, now_ms(), || {
+                    // Handoff waits on the endpoint. Free the root first, then wake queued
+                    // work only after the terminal broadcast and publication lock release.
+                    waiters = workspace.release();
+                    drop(workspace);
+                    drop(endpoint);
+                })
             })
             .await;
             if !matches!(persisted, Ok(Ok(()))) {

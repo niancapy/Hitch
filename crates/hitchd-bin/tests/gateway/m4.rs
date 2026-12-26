@@ -88,6 +88,10 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
             pending = id;
             return;
         }
+        if (text === "cancelled" || text === "error") {
+            send({jsonrpc:"2.0",id,result:{stopReason:text}});
+            return;
+        }
         const reply = text.startsWith("<handoff_context>") ? model + " resumed " + text : "done";
         send({jsonrpc:"2.0",method:"session/update",params:{sessionId:"s",update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:reply}}}});
         result = {stopReason:"end_turn"};
@@ -918,6 +922,63 @@ async fn check_handoff_retry(remote: bool) {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn terminal_subscriber_can_immediately_prompt_and_handoff() {
+    use ThreadEventKind::{TurnCancelled, TurnCompleted, TurnFailed, TurnStarted};
+
+    let server = start(fixture(false)).await;
+    let mut ws = server.connect().await;
+    rpc(&mut ws, "profile.upsert", profile()).await;
+    for (text, terminal) in [
+        ("done", TurnCompleted),
+        ("cancelled", TurnCancelled),
+        ("error", TurnFailed),
+    ] {
+        let source = rpc(&mut ws, "thread.create", server.create_params()).await;
+        let id: ThreadId = serde_json::from_value(source["thread_id"].clone()).unwrap();
+        let mut stream = server.connect().await;
+        assert!(subscribe(&mut stream, &id, 0).await.is_empty());
+        let prompt = json!({"thread_id":id,"text":text});
+        let handoff =
+            json!({"thread_id":id,"target_node_id":server.node,"target_profile_id":"review"});
+        let mut seq = 0;
+        for _ in 0..20 {
+            let turn = rpc(&mut ws, "thread.prompt", prompt.clone()).await;
+            let start = event(&mut stream).await;
+            assert_eq!(start.event_kind, TurnStarted);
+            assert_eq!(start.seq, seq + 1);
+            assert_eq!(json!(start.turn_id), turn);
+            seq = start.seq;
+            loop {
+                let next = event(&mut stream).await;
+                assert_eq!(next.seq, seq + 1);
+                assert_eq!(next.turn_id, start.turn_id);
+                seq = next.seq;
+                if matches!(
+                    next.event_kind,
+                    TurnStarted | TurnCompleted | TurnCancelled | TurnFailed
+                ) {
+                    assert_eq!(next.event_kind, terminal);
+                    break;
+                }
+            }
+        }
+        let result = rpc(&mut ws, "thread.handoff", handoff).await;
+        let dest = serde_json::from_value(result["to_thread_id"].clone()).unwrap();
+        let thread = server.hub.storage.get_thread(&dest).unwrap().unwrap();
+        assert_eq!(json!(thread.workspace_path), source["workspace_path"]);
+        let mut resumed = server.connect().await;
+        let mut history = subscribe(&mut resumed, &dest, 0).await;
+        while !history
+            .iter()
+            .any(|e| matches!(e.event_kind, TurnCompleted | TurnCancelled | TurnFailed))
+        {
+            history.push(event(&mut resumed).await);
+        }
+        assert_eq!(history.last().unwrap().event_kind, TurnCompleted);
+    }
 }
 
 #[tokio::test]

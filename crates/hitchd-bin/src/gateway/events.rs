@@ -1,5 +1,5 @@
 use super::now_ms;
-use hitchd_protocol::{ThreadEvent, ThreadEventKind, ThreadId, TurnId};
+use hitchd_protocol::{ThreadEvent, ThreadEventKind, ThreadId, ThreadStatus, TurnId};
 use hitchd_storage::{Result, Storage};
 use serde_json::Value;
 use std::{
@@ -40,22 +40,72 @@ impl ThreadEventHub {
         .map(Option::unwrap)
     }
 
+    pub(super) fn finish(
+        &self,
+        thread: &ThreadId,
+        turn: &TurnId,
+        (kind, status, payload): (ThreadEventKind, ThreadStatus, Value),
+        now: i64,
+        release: impl FnOnce(),
+    ) -> Result<()> {
+        self.commit(thread, || {
+            // A failed status write must not leave a replayable terminal event.
+            self.storage.update_thread_status(thread, status, now)?;
+            let event = self
+                .storage
+                .append_thread_event(thread, turn, None, kind, &payload, now)?;
+            // The next turn can claim the session now, but its writer must wait for our send.
+            release();
+            Ok(Some(event))
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn fail(
+        &self,
+        thread: &ThreadId,
+        turn: &TurnId,
+        payload: Value,
+        now: i64,
+    ) -> Result<()> {
+        self.finish(
+            thread,
+            turn,
+            (ThreadEventKind::TurnFailed, ThreadStatus::Failed, payload),
+            now,
+            || {},
+        )
+    }
+
+    fn writer(&self, thread: &ThreadId) -> Arc<Mutex<()>> {
+        let mut writers = self.writers.lock().unwrap();
+        if let Some(writer) = writers.get(thread).and_then(Weak::upgrade) {
+            return writer;
+        }
+        writers.retain(|_, writer| writer.strong_count() > 0);
+        let writer = Arc::new(Mutex::new(()));
+        writers.insert(thread.clone(), Arc::downgrade(&writer));
+        writer
+    }
+
+    pub(super) fn history(
+        &self,
+        thread: &ThreadId,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<ThreadEvent>> {
+        // Reconnect and lag recovery must not see a persisted terminal event before release.
+        let writer = self.writer(thread);
+        let _ordered = writer.lock().unwrap();
+        self.storage.query_events_after(thread, cursor, Some(limit))
+    }
+
     pub(super) fn commit(
         &self,
         thread: &ThreadId,
         append: impl FnOnce() -> Result<Option<ThreadEvent>>,
     ) -> Result<Option<ThreadEvent>> {
-        let writer = {
-            let mut writers = self.writers.lock().unwrap();
-            if let Some(writer) = writers.get(thread).and_then(Weak::upgrade) {
-                writer
-            } else {
-                writers.retain(|_, writer| writer.strong_count() > 0);
-                let writer = Arc::new(Mutex::new(()));
-                writers.insert(thread.clone(), Arc::downgrade(&writer));
-                writer
-            }
-        };
+        let writer = self.writer(thread);
         let _ordered = writer.lock().unwrap();
         let _publication = self.publication.read().unwrap();
         let event = append()?;

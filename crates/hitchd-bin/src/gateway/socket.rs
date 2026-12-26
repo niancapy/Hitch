@@ -415,12 +415,10 @@ async fn history(
 ) -> RpcResult<Vec<ThreadEvent>> {
     let id = thread.clone();
     let hub = state.hub.clone();
-    tokio::task::spawn_blocking(move || {
-        hub.storage.query_events_after(&id, cursor, Some(PAGE_SIZE))
-    })
-    .await
-    .map_err(rpc::internal)?
-    .map_err(rpc::internal)
+    tokio::task::spawn_blocking(move || hub.history(&id, cursor, PAGE_SIZE))
+        .await
+        .map_err(rpc::internal)?
+        .map_err(rpc::internal)
 }
 
 async fn subscribe(

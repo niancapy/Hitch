@@ -242,16 +242,7 @@ impl GatewayState {
         };
         if let Err(err) = resume.await {
             self.hub
-                .append(
-                    id,
-                    &turn,
-                    ThreadEventKind::TurnFailed,
-                    &json!({"message":err.message}),
-                )
-                .map_err(internal)?;
-            self.hub
-                .storage
-                .update_thread_status(id, ThreadStatus::Failed, now_ms())
+                .fail(id, &turn, json!({"message":err.message}), now_ms())
                 .map_err(internal)?;
             return Err(err);
         }

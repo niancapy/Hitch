@@ -724,19 +724,17 @@ impl GatewayState {
                 Err(err) => {
                     // Record failure cleanly instead of silently dropping the dispatched message.
                     let failed_turn = TurnId(Uuid::new_v4().to_string());
-                    let _ = self.hub.append(
-                        thread_id,
-                        &failed_turn,
-                        ThreadEventKind::TurnFailed,
-                        &json!({
-                            "message": err.message,
-                            "stop_reason": "queued_dispatch_failed",
-                        }),
-                    );
-                    let _ = self
-                        .hub
-                        .storage
-                        .update_thread_status(thread_id, ThreadStatus::Failed, now_ms());
+                    self.hub
+                        .fail(
+                            thread_id,
+                            &failed_turn,
+                            json!({
+                                "message": err.message,
+                                "stop_reason": "queued_dispatch_failed",
+                            }),
+                            now_ms(),
+                        )
+                        .map_err(lody_storage_error)?;
                     Err(err)
                 }
             }
@@ -843,21 +841,17 @@ impl GatewayState {
 
             // Never replay the old turn: retire it explicitly as interrupted.
             self.hub
-                .append(
+                .fail(
                     &thread.thread_id,
                     &interrupted_turn_id,
-                    ThreadEventKind::TurnFailed,
-                    &json!({
+                    json!({
                         "stop_reason": "interrupted",
                         "interrupted": true,
                         "reason": "daemon_restarted",
                         "message": "Turn interrupted by daemon restart",
                     }),
+                    now,
                 )
-                .map_err(internal)?;
-            self.hub
-                .storage
-                .update_thread_status(&thread.thread_id, ThreadStatus::Failed, now)
                 .map_err(internal)?;
 
             let record = self
@@ -1005,20 +999,18 @@ impl GatewayState {
             Ok(turn_id) => Ok(Some(turn_id)),
             Err(err) if err.code == 409 => Ok(None),
             Err(err) => {
-                let _ = self.hub.append(
-                    thread_id,
-                    &continuation_turn_id,
-                    ThreadEventKind::TurnFailed,
-                    &json!({
-                        "message": err.message,
-                        "stop_reason": "continuation_dispatch_failed",
-                        "continuation": true,
-                    }),
-                );
-                let _ = self
-                    .hub
-                    .storage
-                    .update_thread_status(thread_id, ThreadStatus::Failed, now_ms());
+                self.hub
+                    .fail(
+                        thread_id,
+                        &continuation_turn_id,
+                        json!({
+                            "message": err.message,
+                            "stop_reason": "continuation_dispatch_failed",
+                            "continuation": true,
+                        }),
+                        now_ms(),
+                    )
+                    .map_err(lody_storage_error)?;
                 Err(err)
             }
         }

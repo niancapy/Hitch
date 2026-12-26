@@ -190,6 +190,76 @@ fn remote_stream_busy_preserves_turn_and_retries_outcome() {
 }
 
 #[tokio::test]
+async fn terminal_wake_observes_settled_thread_and_free_workspace() {
+    use std::task::{Context, Wake, Waker};
+
+    // Inspect the exact broadcast wake, before the sender can run its next instruction.
+    struct Subscriber {
+        state: Arc<GatewayState>,
+        id: ThreadId,
+        observed: mpsc::UnboundedSender<(ThreadStatus, RpcResult<()>)>,
+    }
+    impl Wake for Subscriber {
+        fn wake(self: Arc<Self>) {
+            let thread = self.state.thread(&self.id).unwrap();
+            let claim = self.state.try_lock_session_and_workspace(&thread, false);
+            self.observed
+                .send((thread.status, claim.map(drop)))
+                .unwrap();
+        }
+    }
+
+    let (_dir, local, peer, id) = stream_pair(None).await;
+    let mut requests = peer.mesh.router.subscribe();
+    let (observed, mut checks) = mpsc::unbounded_channel();
+    let waker = Waker::from(Arc::new(Subscriber {
+        state: local.clone(),
+        id: id.clone(),
+        observed,
+    }));
+    for (reason, status, kind) in [
+        (
+            "end_turn",
+            ThreadStatus::Completed,
+            ThreadEventKind::TurnCompleted,
+        ),
+        (
+            "cancelled",
+            ThreadStatus::Cancelled,
+            ThreadEventKind::TurnCancelled,
+        ),
+        ("error", ThreadStatus::Failed, ThreadEventKind::TurnFailed),
+    ] {
+        local
+            .prompt(id.clone(), Prompt::Text("go".into()))
+            .await
+            .unwrap();
+        let (route, request) = next_event(&mut requests, "worker").await;
+        let mut live = local.hub.subscribe(&id);
+        let mut next = std::pin::pin!(live.recv());
+        assert!(
+            next.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let response = json!({"transfer":request["transfer"],"outcome":{
+            "quota":peer.quota_summary().unwrap(),"result":{"stop_reason":reason,"message":"fixture"}
+        }});
+        peer.mesh
+            .router
+            .reply_stream(&route, MeshFrame::Event(response))
+            .unwrap();
+        let (actual, claim) = timeout(Duration::from_secs(3), checks.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.await.unwrap().event_kind, kind);
+        assert_eq!(actual, status, "{claim:?}");
+        claim.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn remote_stream_outcome_survives_flood_during_commit() {
     let (_dir, local, peer, id) = stream_pair(None).await;
     let mut requests = peer.mesh.router.subscribe();
