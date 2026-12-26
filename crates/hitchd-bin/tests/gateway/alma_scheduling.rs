@@ -30,6 +30,10 @@ const usage = input => update({sessionUpdate:"usage_update", input, cost:{amount
 let advertised = false;
 require("node:readline").createInterface({input:process.stdin}).on("line", async line => {
     const {method, id, params} = JSON.parse(line);
+    if (["initialize","session/new","session/set_model"].includes(method))
+        fs.appendFileSync(log + ".rpc", JSON.stringify({sessionId,method,params}) + "\n");
+    if (method === "session/set_model" && params.modelId === "invalid")
+        return send({id,error:{code:-32000,message:"model rejected"}});
     if (method === "initialize") return send({id,result:{protocolVersion:1}});
     if (method === "session/new") return send({id,result:{sessionId}});
     if (method === "session/set_model" && params.modelId === "initial" &&
@@ -41,6 +45,21 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
     if (method !== "session/prompt") return send({id,result:{}});
     const text = params.prompt[0].text;
     fs.appendFileSync(log, JSON.stringify({sessionId,text}) + "\n");
+    if (text === "burst") {
+        const chunk = text => update({sessionUpdate:"agent_message_chunk",content:{text}});
+        chunk("first!");
+        while (!fs.existsSync("continue")) await delay(5);
+        fs.writeFileSync(".env", "KEY=late-private-value\n");
+        for (let i = 0; i < 128; i++) chunk("界");
+        chunk("late-private-");
+        chunk("value!");
+        while (!fs.existsSync("finish")) await delay(5);
+        chunk("y".repeat(2048));
+        chunk("tail!");
+        start("boundary");
+        finish("boundary","ok");
+        return send({id,result:{stopReason:"end_turn"}});
+    }
     if (text.endsWith("hang")) return start("hang");
     if (text === "tools") {
         start("reused");
@@ -191,6 +210,241 @@ async fn complete(server: &Server, ws: &mut Client, id: &ThreadId, text: &str) -
     let turn = start(ws, id, text).await;
     wait_for(server, id, &turn, ThreadEventKind::TurnCompleted).await;
     turn
+}
+
+#[tokio::test]
+async fn wave1_first_safe_prefix_then_timed_batch_and_tool_boundary() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    let turn = start(&mut ws, &id, "burst").await;
+    let events = wait_for(&server, &id, &turn, ThreadEventKind::AssistantDelta).await;
+    assert_eq!(events.last().unwrap().payload["text"], "first!");
+    fs::write(root(&server, &id).join("continue"), "").unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let events = server.hub.storage.query_events_after(&id, 0, None).unwrap();
+            if events.iter().any(|e| {
+                e.payload["text"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with("[REDACTED]!"))
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fs::write(root(&server, &id).join("finish"), "").unwrap();
+    let events = wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+    let parts: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_kind == ThreadEventKind::AssistantDelta)
+        .map(|e| e.payload["text"].as_str().unwrap())
+        .collect();
+    assert!(parts.len() <= 8, "{} commits", parts.len());
+    assert_eq!(
+        parts[parts.len() - 2..],
+        ["y".repeat(2048), "tail!".to_owned()]
+    );
+    let expected = format!(
+        "first!{}[REDACTED]!{}tail!",
+        "界".repeat(128),
+        "y".repeat(2048)
+    );
+    assert_eq!(parts.concat(), expected);
+    assert_eq!(events.last().unwrap().payload["final_text"], expected);
+    let tool = events
+        .iter()
+        .position(|e| e.event_kind == ThreadEventKind::ToolCall)
+        .unwrap();
+    assert_eq!(events[tool - 1].payload["text"], "tail!");
+}
+
+fn handshake_log(server: &Server, id: &ThreadId) -> Vec<Value> {
+    fs::read_to_string(server.dir.path().join(format!("{}.jsonl.rpc", id.0)))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn wave1_cold_model_uses_one_final_request_and_reports_errors() {
+    let server = fixture_with_defaults("1k", "", true).await;
+    let mut ws = server.connect().await;
+    for model in ["selected", "invalid"] {
+        let id = create(&server, &mut ws, false).await;
+        let response = call(
+            &mut ws,
+            "thread.set_model",
+            json!({
+                "thread_id":id, "adapter":{"slot":"codex"}, "model":model, "effort":"low"
+            }),
+        )
+        .await;
+        assert_eq!(
+            response.get("error").is_some(),
+            model == "invalid",
+            "{response}"
+        );
+        let calls = handshake_log(&server, &id);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[2]["params"]["modelId"], model);
+        assert_eq!(calls[2]["params"]["effort"], "low");
+        assert_eq!(
+            server
+                .hub
+                .storage
+                .get_thread(&id)
+                .unwrap()
+                .unwrap()
+                .last_seq,
+            u64::from(model == "selected")
+        );
+    }
+}
+
+#[tokio::test]
+async fn wave1_cold_explicit_model_omits_slot_effort() {
+    let server = fixture_with_defaults("1k", "", true).await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    let response = call(
+        &mut ws,
+        "thread.set_model",
+        json!({
+            "thread_id":id, "adapter":{"slot":"codex"}, "model":"target-model", "effort":null
+        }),
+    )
+    .await;
+    assert!(response.get("result").is_some(), "{response}");
+    let calls = handshake_log(&server, &id);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[2]["method"], "session/set_model");
+    assert_eq!(calls[2]["params"]["modelId"], "target-model");
+    assert_eq!(calls[2]["params"].get("effort"), None);
+    let events = server.hub.storage.query_events_after(&id, 0, None).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_kind, ThreadEventKind::ModelChanged);
+    assert_eq!(events[0].payload["model"], "target-model");
+    assert_eq!(events[0].payload.get("effort"), Some(&Value::Null));
+
+    // A queued model override inherits the live session's spawned effort.
+    let queued = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({"thread_id":id, "text":"next", "frozen_config":{"model":"next-model"}}),
+    )
+    .await;
+    assert!(queued.get("result").is_some(), "{queued}");
+    let turn = server
+        .state
+        .dispatch_next_queued_message(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+    let calls = handshake_log(&server, &id);
+    assert_eq!(calls[3]["sessionId"], calls[2]["sessionId"]);
+    assert_eq!(calls[3]["method"], "session/set_model");
+    assert_eq!(calls[3]["params"]["modelId"], "next-model");
+    assert_eq!(calls[3]["params"].get("effort"), None);
+}
+
+#[tokio::test]
+async fn wave1_hot_turn_prewarms_only_initialize_and_reuses_pid() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    complete(&server, &mut ws, &id, "cold").await;
+    complete(&server, &mut ws, &id, "hot").await;
+    timeout(Duration::from_secs(4), async {
+        while handshake_log(&server, &id).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("missing standby initialize");
+    let calls = handshake_log(&server, &id);
+    assert_eq!(calls[2]["method"], "initialize");
+    assert_ne!(calls[2]["sessionId"], calls[0]["sessionId"]);
+    assert_eq!(
+        server.state.reap_idle_sessions_at(
+            Instant::now(),
+            AcpIdlePoolPolicy {
+                ttl: Duration::ZERO,
+                ..Default::default()
+            }
+        ),
+        1
+    );
+    complete(&server, &mut ws, &id, "reopened").await;
+    let calls = handshake_log(&server, &id);
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3]["method"], "session/new");
+    assert_eq!(calls[3]["sessionId"], calls[2]["sessionId"]);
+}
+
+#[tokio::test]
+async fn wave1_standby_caps_processes_and_reaps_by_age_and_revision() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let id = create(&server, &mut ws, false).await;
+        complete(&server, &mut ws, &id, "cold").await;
+        complete(&server, &mut ws, &id, "hot").await;
+        ids.push(id);
+    }
+    timeout(Duration::from_secs(5), async {
+        while ids[..2]
+            .iter()
+            .any(|id| handshake_log(&server, id).len() < 3)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.state.registry.active_session_count(), 5);
+    assert_eq!(handshake_log(&server, &ids[2]).len(), 2);
+    server.state.reap_idle_sessions_at(
+        Instant::now() + Duration::from_secs(121),
+        Default::default(),
+    );
+    assert_eq!(server.state.registry.active_session_count(), 3);
+    complete(&server, &mut ws, &ids[2], "refill").await;
+    timeout(Duration::from_secs(5), async {
+        while handshake_log(&server, &ids[2]).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let settings = call(
+        &mut ws,
+        "node.settings_get",
+        json!({"target_node_id":server.node}),
+    )
+    .await;
+    let mut slot = settings["result"]["agent_configs"][0].clone();
+    slot["enabled"] = json!(false);
+    let result = call(
+        &mut ws,
+        "node.settings_patch",
+        json!({
+            "target_node_id":server.node, "expected_revision":settings["result"]["config_revision"],
+            "patch":{"agent_configs":[slot]}
+        }),
+    )
+    .await;
+    assert!(result.get("result").is_some(), "{result}");
+    server
+        .state
+        .reap_idle_sessions_at(Instant::now(), Default::default());
+    assert_eq!(server.state.registry.active_session_count(), 3);
 }
 
 #[tokio::test]

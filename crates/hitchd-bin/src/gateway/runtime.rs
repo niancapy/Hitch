@@ -19,12 +19,12 @@ use hitchd_acp::{
 };
 use hitchd_orchestrator::WorkerProfileRegistry;
 use hitchd_protocol::{ThreadEventKind as Kind, *};
-use hitchd_storage::{SecretRedactor, StreamingRedactor};
+use hitchd_storage::StreamingRedactor;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot};
@@ -32,6 +32,11 @@ use uuid::Uuid;
 
 #[async_trait]
 pub trait EndpointSpawner: Send + Sync {
+    /// External spawners own their process lifecycle and may defer model selection.
+    fn native_acp(&self) -> bool {
+        false
+    }
+
     async fn spawn(
         &self,
         registry: &NodeAgentRegistry,
@@ -44,6 +49,10 @@ pub(super) struct DefaultSpawner;
 
 #[async_trait]
 impl EndpointSpawner for DefaultSpawner {
+    fn native_acp(&self) -> bool {
+        true
+    }
+
     async fn spawn(
         &self,
         registry: &NodeAgentRegistry,
@@ -62,16 +71,32 @@ struct Active {
 
 pub(super) type Endpoint = Option<Box<dyn AcpEndpoint>>;
 
-pub(super) type ActiveWorkspaces = Arc<Mutex<HashMap<PathBuf, ThreadId>>>;
+pub(super) struct WorkspaceOwner {
+    thread: ThreadId,
+    waiters: HashMap<ThreadId, Weak<GatewayState>>,
+}
+
+type Owners = Arc<Mutex<HashMap<PathBuf, WorkspaceOwner>>>;
+
+#[derive(Default)]
+pub(super) struct ActiveWorkspaces {
+    owners: Owners,
+    pub(super) standby: super::acp_pool::StandbyPool,
+}
 
 pub(super) struct WorkspaceGuard {
-    owners: ActiveWorkspaces,
+    owners: Owners,
     root: PathBuf,
 }
 
 impl Drop for WorkspaceGuard {
     fn drop(&mut self) {
-        self.owners.lock().unwrap().remove(&self.root);
+        let owner = self.owners.lock().unwrap().remove(&self.root).unwrap();
+        for (id, state) in owner.waiters {
+            if let Some(state) = state.upgrade() {
+                state.schedule_queue_dispatch(id);
+            }
+        }
     }
 }
 
@@ -263,17 +288,41 @@ impl GatewayState {
         path: &std::path::Path,
         thread_id: ThreadId,
     ) -> RpcResult<WorkspaceGuard> {
+        self.claim_or_wait(path, thread_id, None)
+    }
+
+    fn claim_or_wait(
+        &self,
+        path: &std::path::Path,
+        thread_id: ThreadId,
+        waiter: Option<Weak<GatewayState>>,
+    ) -> RpcResult<WorkspaceGuard> {
         let root = path
             .canonicalize()
             .or_else(|_| std::path::absolute(path))
             .map_err(internal)?;
-        let mut owners = self.workspaces.lock().unwrap();
-        if let Some(owner) = owners.get(&root) {
-            return Err(error(409, &format!("Workspace busy by thread {}", owner.0)));
+        let mut owners = self.workspaces.owners.lock().unwrap();
+        if let Some(owner) = owners.get_mut(&root) {
+            // Register under the ownership lock so a concurrent drop cannot miss the waiter.
+            if let Some(state) = waiter
+                && owner.thread != thread_id
+            {
+                owner.waiters.insert(thread_id, state);
+            }
+            return Err(error(
+                409,
+                &format!("Workspace busy by thread {}", owner.thread.0),
+            ));
         }
-        owners.insert(root.clone(), thread_id);
+        owners.insert(
+            root.clone(),
+            WorkspaceOwner {
+                thread: thread_id,
+                waiters: HashMap::new(),
+            },
+        );
         Ok(WorkspaceGuard {
-            owners: self.workspaces.clone(),
+            owners: self.workspaces.owners.clone(),
             root,
         })
     }
@@ -285,22 +334,27 @@ impl GatewayState {
         model: Option<String>,
         effort: Option<String>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
-        self.endpoint_with_config(session, thread, None, None, model, effort, None)
+        self.endpoint_with_config(session, thread, None, None, model, effort, None, true)
             .await
     }
 
     pub(super) fn try_lock_session_and_workspace(
-        &self,
+        self: &Arc<Self>,
         thread: &ThreadSummary,
+        wake_queue: bool,
     ) -> RpcResult<LockedSession> {
         let session = self.session(thread, PermissionMode::ReadOnly);
         if session.active.lock().unwrap().is_some() {
             return Err(error(409, "Thread busy"));
         }
-        let endpoint = session.try_lock()?;
         let root = workspace::root(thread)?;
         std::fs::create_dir_all(root).map_err(internal)?;
-        let workspace = self.claim_workspace(thread)?;
+        let workspace = self.claim_or_wait(
+            root,
+            thread.thread_id.clone(),
+            wake_queue.then(|| Arc::downgrade(self)),
+        )?;
+        let endpoint = session.try_lock()?;
         Ok((session, endpoint, workspace))
     }
 
@@ -314,6 +368,7 @@ impl GatewayState {
         model: Option<String>,
         effort: Option<String>,
         prelocked: Option<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)>,
+        explicit_model: bool,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
         let (mut endpoint, mut prelocked_workspace) = match prelocked {
             Some((endpoint, workspace)) => (endpoint, Some(workspace)),
@@ -338,33 +393,45 @@ impl GatewayState {
             Some(ws) => ws,
             None => self.claim_workspace(thread)?,
         };
+        let explicit_model = explicit_model && model.is_some();
         let model = model.or_else(|| compatible.and_then(|prev| prev.model.clone()));
-        let effort = effort.or_else(|| compatible.and_then(|prev| prev.effort.clone()));
+        let effort = if explicit_model {
+            effort
+        } else {
+            effort.or_else(|| compatible.and_then(|prev| prev.effort.clone()))
+        };
         if let Some(prev) = compatible
             && session.decision() != CompactDecision::DropAndReplay
         {
-            if prev.model == model && prev.effort == effort {
+            if !explicit_model && prev.model == model && prev.effort == effort {
                 return Ok((endpoint, workspace));
             }
-            if let Some(id) = model.as_deref()
-                && endpoint
+            if let Some(id) = model.as_deref() {
+                match endpoint
                     .as_mut()
                     .unwrap()
                     .set_model(id, effort.as_deref())
                     .await
-                    .is_ok()
-            {
-                self.update_session_model(session, id, effort.clone());
-                if session.decision() != CompactDecision::DropAndReplay {
-                    return Ok((endpoint, workspace));
+                {
+                    Ok(()) => {
+                        self.update_session_model(session, id, effort.clone());
+                        if session.decision() != CompactDecision::DropAndReplay {
+                            return Ok((endpoint, workspace));
+                        }
+                    }
+                    Err(err) if explicit_model => return Err(internal(err)),
+                    Err(_) => {} // A prompt override may require a fresh session.
                 }
             }
         }
-        let slot = self
+        let mut slot = self
             .registry
             .ensure_enabled(&adapter)
             .map_err(disabled)?
             .config;
+        if explicit_model {
+            slot.default_effort = None;
+        }
         self.retire_endpoint(&thread.thread_id, session, &mut endpoint);
         let config = self.session_config(slot.clone(), root.to_owned(), mode, model, effort);
         self.spawn_session(session, &mut endpoint, &slot, config)
@@ -381,12 +448,19 @@ impl GatewayState {
     ) -> RpcResult<()> {
         let mark = session.thread_compaction_mark.lock().unwrap().clone();
         let spawned = SpawnedConfig::new(slot, &config, mark);
-        *endpoint = Some(
+        *endpoint = Some(if let Some(standby) = self.take_standby(&config)? {
+            Box::new(
+                standby
+                    .open_session(session.handler.clone(), config.model, config.effort)
+                    .await
+                    .map_err(internal)?,
+            ) as Box<dyn AcpEndpoint>
+        } else {
             self.spawner
                 .spawn(&self.registry, config, session.handler.clone())
                 .await
-                .map_err(internal)?,
-        );
+                .map_err(internal)?
+        });
         *session.spawned.lock().unwrap() = Some(spawned);
         if !session.turn_guard.is_in_flight() {
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
@@ -586,6 +660,7 @@ impl GatewayState {
                 model.clone(),
                 effort.clone(),
                 prelocked_guards,
+                false,
             )
             .await?
         };
@@ -603,48 +678,55 @@ impl GatewayState {
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|engine| engine.replay)
-            .filter(|_| handoff.is_none() && !overrides.is_continuation);
+            .and_then(|engine| engine.replay);
+        let hot = !remote && replay.is_none();
+        let user_message = handoff.is_none();
+        let replay = replay.filter(|_| user_message && !overrides.is_continuation);
         let (mut endpoint, workspace, id, text, wire_text, thread) =
             tokio::task::spawn_blocking(move || {
                 let text = prompt.prepare(&hub.storage, &thread, &id)?;
                 let wire_text = replay
                     .map(|budget| replay::prompt(&hub.storage, &thread.thread_id, budget, &text))
                     .transpose()?;
+                let mut turn_started_payload = json!({});
+                if let Some(ref queue_id) = overrides.queue_id {
+                    turn_started_payload["queue_id"] = json!(queue_id);
+                }
+                if let Some(ref frozen) = overrides.frozen_config {
+                    turn_started_payload["frozen_config"] = json!(frozen);
+                }
+                if overrides.is_continuation {
+                    turn_started_payload["continuation"] = json!(true);
+                }
+                hub.append(
+                    &thread.thread_id,
+                    &id,
+                    Kind::TurnStarted,
+                    &turn_started_payload,
+                )
+                .map_err(internal)?;
+                if user_message {
+                    let mut user_payload = json!({"text": text});
+                    if !overrides.attachments.is_empty() {
+                        user_payload["attachments"] = json!(overrides.attachments);
+                    }
+                    if let Some(ref queue_id) = overrides.queue_id {
+                        user_payload["queue_id"] = json!(queue_id);
+                    }
+                    if overrides.is_continuation {
+                        user_payload["continuation"] = json!(true);
+                    }
+                    hub.append(&thread.thread_id, &id, Kind::UserMessage, &user_payload)
+                        .map_err(internal)?;
+                }
+                hub.storage
+                    .update_thread_status(&thread.thread_id, ThreadStatus::Running, now_ms())
+                    .map_err(internal)?;
                 Ok::<_, JsonRpcError>((endpoint, workspace, id, text, wire_text, thread))
             })
             .await
             .map_err(internal)??;
         let hub = self.hub.clone();
-        let mut turn_started_payload = json!({});
-        if let Some(ref queue_id) = overrides.queue_id {
-            turn_started_payload["queue_id"] = json!(queue_id);
-        }
-        if let Some(ref frozen) = overrides.frozen_config {
-            turn_started_payload["frozen_config"] = json!(frozen);
-        }
-        if overrides.is_continuation {
-            turn_started_payload["continuation"] = json!(true);
-        }
-        hub.append(&thread_id, &id, Kind::TurnStarted, &turn_started_payload)
-            .map_err(internal)?;
-        if handoff.is_none() {
-            let mut user_payload = json!({"text": text});
-            if !overrides.attachments.is_empty() {
-                user_payload["attachments"] = json!(overrides.attachments);
-            }
-            if let Some(ref queue_id) = overrides.queue_id {
-                user_payload["queue_id"] = json!(queue_id);
-            }
-            if overrides.is_continuation {
-                user_payload["continuation"] = json!(true);
-            }
-            hub.append(&thread_id, &id, Kind::UserMessage, &user_payload)
-                .map_err(internal)?;
-        }
-        hub.storage
-            .update_thread_status(&thread_id, ThreadStatus::Running, now_ms())
-            .map_err(internal)?;
         let (cancel, mut rx) = oneshot::channel();
         session.turn_guard.set_end_at_reply(end_at_reply);
         session.turn_guard.mark_prompt_start();
@@ -660,13 +742,10 @@ impl GatewayState {
         tokio::spawn(async move {
             let text = wire_text.unwrap_or(text);
             let mut events = TurnEvents {
-                hub: &hub,
-                thread: &thread_id,
-                turn: &turn,
-                root: &workspace.root,
-                redactor: &session.handler.redactor,
-                thought: StreamingRedactor::default(),
-                assistant: StreamingRedactor::default(),
+                hub: hub.clone(),
+                thread: thread_id.clone(),
+                turn: turn.clone(),
+                batch: DeltaBatch::default(),
             };
             let result = async {
                 let mut remaining = fallbacks.into_iter();
@@ -685,7 +764,7 @@ impl GatewayState {
                             _ = &mut rx => AcpTurnResult{stop_reason:AcpStopReason::Cancelled,final_text:String::new()},
                             result = state.remote_turn(&target,launch,None,None) => {
                                 let (turn, _) = result?;
-                                events.delta(Kind::AssistantDelta,&turn.final_text)?;
+                                events.delta(Kind::AssistantDelta,&turn.final_text).await?;
                                 turn
                             }
                         }
@@ -695,11 +774,11 @@ impl GatewayState {
                             .map(|(context, budget)| replay::handoff(context, budget));
                         if let CompactDecision::SendSlashCommand(cmd) = session.decision() {
                             session.turn_guard.set_end_at_reply(false);
-                            let compact = drive(&mut endpoint, &cmd, &mut rx, &session.turn_guard, state.reply_end_grace, |event| {
+                            let compact = drive_inner(&mut endpoint, &cmd, &mut rx, &session.turn_guard, state.reply_end_grace, Some(&mut events), |event| {
                                 state.charge(&adapter, &event, &mut budget)?;
                                 match event {
-                                    AcpTurnEvent::AssistantDelta { .. } | AcpTurnEvent::ThoughtDelta { .. } => Ok(()),
-                                    _ => record(&session, &mut events, event),
+                                    AcpTurnEvent::AssistantDelta { .. } | AcpTurnEvent::ThoughtDelta { .. } => Ok(None),
+                                    _ => record(&session, event),
                                 }
                             }).await?;
                             session.turn_guard.set_end_at_reply(end_at_reply);
@@ -710,9 +789,9 @@ impl GatewayState {
                             }
                             session.spawned.lock().unwrap().as_mut().unwrap().last_used_tokens = 0;
                         }
-                        let result = drive(&mut endpoint, handoff_text.as_deref().unwrap_or(&text), &mut rx, &session.turn_guard, state.reply_end_grace, |event| {
+                        let result = drive_inner(&mut endpoint, handoff_text.as_deref().unwrap_or(&text), &mut rx, &session.turn_guard, state.reply_end_grace, Some(&mut events), |event| {
                             state.charge(&adapter, &event, &mut budget)?;
-                            record(&session, &mut events, event)
+                            record(&session, event)
                         }).await?;
                         state.cooldown(&adapter, &result.stop_reason)?;
                         result
@@ -721,7 +800,7 @@ impl GatewayState {
                         return Ok(result);
                     }
                     state.retire_endpoint(&thread_id, &session, &mut endpoint);
-                    events.flush()?;
+                    events.flush().await?;
                     let catalog = state.orchestrator().worker_catalog(&Default::default()).await.map_err(internal)?;
                     let Some(next) = remaining.find(|candidate| catalog.iter().any(|entry|
                         entry.available && entry.node_id == candidate.node_id && entry.adapter == candidate.adapter
@@ -746,7 +825,7 @@ impl GatewayState {
                     })).map_err(internal)?;
                 }
             }.await;
-            let mut result = events.flush().and(result);
+            let mut result = events.flush().await.and(result);
             *session.handler.turn.lock().unwrap() = None;
             let active = session.active.lock().unwrap().take();
             // AcpEndpoint::prompt borrows the engine exclusively. Apply accepted steering
@@ -768,28 +847,26 @@ impl GatewayState {
             session.turn_guard.mark_prompt_settled();
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
             let (kind, status, payload) = terminal(result);
-            if hub.append(&thread_id, &turn, kind, &payload).is_err() {
-                eprintln!("hitchd: failed to persist terminal event");
+            let completed = status == ThreadStatus::Completed;
+            let prewarm = hot && completed && endpoint.is_some() && !state.remote(&target);
+            let id = thread_id.clone();
+            let persisted = tokio::task::spawn_blocking(move || {
+                hub.append(&id, &turn, kind, &payload)?;
+                hub.storage.update_thread_status(&id, status, now_ms())?;
+                drop(endpoint);
+                drop(workspace);
+                hitchd_storage::Result::Ok(())
+            })
+            .await;
+            if !matches!(persisted, Ok(Ok(()))) {
+                eprintln!("hitchd: failed to persist terminal event or thread status");
+                return;
             }
-            if hub
-                .storage
-                .update_thread_status(&thread_id, status, now_ms())
-                .is_err()
-            {
-                eprintln!("hitchd: failed to persist thread status");
+            if prewarm {
+                state.prewarm_stdio(&adapter, workspace::root(&thread).unwrap(), effective_mode);
             }
-            // Release endpoint and workspace guards before auto-dispatching the next queued message.
-            drop(endpoint);
-            drop(workspace);
-            if status == ThreadStatus::Completed {
-                tokio::spawn(async move {
-                    if let Err(err) = state.dispatch_next_queued_message(&thread_id).await {
-                        eprintln!(
-                            "hitchd: failed to auto-dispatch next queued message for {}: {}",
-                            thread_id.0, err.message
-                        );
-                    }
-                });
+            if completed {
+                state.schedule_queue_dispatch(thread_id);
             }
         });
         Ok(id)
@@ -829,14 +906,24 @@ impl GatewayState {
         params.model = model;
         params.effort = params.effort.as_deref().and_then(nonblank);
         let session = self.session(&thread, PermissionMode::ReadOnly);
-        let (mut endpoint, _workspace) = self.endpoint(&session, &thread, None, None).await?;
-        endpoint
-            .as_mut()
-            .unwrap()
-            .set_model(&params.model, params.effort.as_deref())
-            .await
-            .map_err(internal)?;
-        self.update_session_model(&session, &params.model, params.effort.clone());
+        let native = self.spawner.native_acp();
+        let (mut endpoint, _workspace) = self
+            .endpoint(
+                &session,
+                &thread,
+                native.then(|| params.model.clone()),
+                if native { params.effort.clone() } else { None },
+            )
+            .await?;
+        if !native {
+            endpoint
+                .as_mut()
+                .unwrap()
+                .set_model(&params.model, params.effort.as_deref())
+                .await
+                .map_err(internal)?;
+            self.update_session_model(&session, &params.model, params.effort.clone());
+        }
         self.release_bot_mind_for_thread(&thread.thread_id);
         self.hub
             .append(
@@ -932,56 +1019,114 @@ impl GatewayState {
     }
 }
 
-struct TurnEvents<'a> {
-    hub: &'a ThreadEventHub,
-    thread: &'a ThreadId,
-    turn: &'a TurnId,
-    root: &'a std::path::Path,
-    redactor: &'a SecretRedactor,
-    thought: StreamingRedactor,
-    assistant: StreamingRedactor,
+#[derive(Default)]
+struct DeltaBatch {
+    kind: Option<Kind>,
+    text: String,
+    stream: StreamingRedactor,
+    emitted: bool,
+    deadline: Option<tokio::time::Instant>,
 }
 
-impl TurnEvents<'_> {
-    fn append_delta(&self, kind: Kind, text: String) -> RpcResult<()> {
-        if !text.is_empty() {
-            self.hub
-                .append(self.thread, self.turn, kind, &json!({"text":text}))
+struct TurnEvents {
+    hub: Arc<ThreadEventHub>,
+    thread: ThreadId,
+    turn: TurnId,
+    batch: DeltaBatch,
+}
+
+impl TurnEvents {
+    async fn commit(&mut self, finish: bool) -> RpcResult<()> {
+        let mut batch = std::mem::take(&mut self.batch);
+        let Some(kind) = batch.kind else {
+            return Ok(());
+        };
+        if batch.text.is_empty() && (!finish || !batch.stream.has_pending()) {
+            if !finish {
+                self.batch = batch;
+            }
+            return Ok(());
+        }
+        let hub = self.hub.clone();
+        let thread = self.thread.clone();
+        let turn = self.turn.clone();
+        self.batch = tokio::task::spawn_blocking(move || {
+            let event = hub
+                .commit(&thread, || {
+                    hub.storage.append_stream_delta(
+                        &thread,
+                        &turn,
+                        kind,
+                        &mut batch.stream,
+                        &batch.text,
+                        finish,
+                        now_ms(),
+                    )
+                })
                 .map_err(internal)?;
+            if finish {
+                return Ok::<_, JsonRpcError>(DeltaBatch::default());
+            }
+            batch.emitted |= event.is_some();
+            batch.text.clear();
+            batch.deadline = None;
+            Ok(batch)
+        })
+        .await
+        .map_err(internal)??;
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> RpcResult<()> {
+        self.commit(true).await
+    }
+
+    async fn delta(&mut self, kind: Kind, mut chunk: &str) -> RpcResult<()> {
+        const LIMIT: usize = 2048;
+        if self.batch.kind != Some(kind) {
+            self.flush().await?;
+            self.batch.kind = Some(kind);
+        }
+        while !chunk.is_empty() {
+            let mut end = chunk.len().min(LIMIT - self.batch.text.len());
+            while !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.batch.text.push_str(&chunk[..end]);
+            chunk = &chunk[end..];
+            if !self.batch.emitted || self.batch.text.len() == LIMIT || !chunk.is_empty() {
+                self.commit(false).await?;
+            } else if self.batch.deadline.is_none() {
+                self.batch.deadline = Some(tokio::time::Instant::now() + Duration::from_millis(20));
+            }
         }
         Ok(())
     }
 
-    fn flush(&mut self) -> RpcResult<()> {
-        self.redactor
-            .load_workspace_env_files(self.root)
-            .map_err(internal)?;
-        let thought = self.thought.flush(self.redactor);
-        self.append_delta(Kind::ThoughtDelta, thought)?;
-        let assistant = self.assistant.flush(self.redactor);
-        self.append_delta(Kind::AssistantDelta, assistant)
-    }
-
-    fn delta(&mut self, kind: Kind, chunk: &str) -> RpcResult<()> {
-        // A newly created .env must protect even the first, possibly withheld chunk.
-        self.redactor
-            .load_workspace_env_files(self.root)
-            .map_err(internal)?;
-        let (previous, tail, text) = if kind == Kind::ThoughtDelta {
-            (
-                Kind::AssistantDelta,
-                self.assistant.flush(self.redactor),
-                self.thought.push(chunk, self.redactor),
-            )
-        } else {
-            (
-                Kind::ThoughtDelta,
-                self.thought.flush(self.redactor),
-                self.assistant.push(chunk, self.redactor),
-            )
-        };
-        self.append_delta(previous, tail)?;
-        self.append_delta(kind, text)
+    async fn persist(&mut self, event: AcpTurnEvent) -> RpcResult<()> {
+        match event {
+            AcpTurnEvent::AssistantDelta { text } => {
+                return self.delta(Kind::AssistantDelta, &text).await;
+            }
+            AcpTurnEvent::ThoughtDelta { text } => {
+                return self.delta(Kind::ThoughtDelta, &text).await;
+            }
+            // An interleaved permission or stderr notification can bisect a credential.
+            AcpTurnEvent::PermissionRequested { .. }
+            | AcpTurnEvent::PermissionResolved { .. }
+            | AcpTurnEvent::StderrLine { .. } => {
+                self.commit(false).await?;
+                self.batch.emitted = false;
+            }
+            AcpTurnEvent::TurnFinished { .. } => return self.flush().await,
+            _ => self.flush().await?,
+        }
+        let hub = self.hub.clone();
+        let thread = self.thread.clone();
+        let turn = self.turn.clone();
+        tokio::task::spawn_blocking(move || persist_event(&hub, &thread, &turn, event))
+            .await
+            .map_err(internal)?
     }
 }
 
@@ -993,48 +1138,71 @@ pub(super) async fn drive(
     reply_grace: Duration,
     mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<()>,
 ) -> RpcResult<AcpTurnResult> {
+    drive_inner(endpoint, text, cancel, guard, reply_grace, None, |event| {
+        observe(event)?;
+        Ok(None)
+    })
+    .await
+}
+
+async fn drive_inner(
+    endpoint: &mut Endpoint,
+    text: &str,
+    cancel: &mut oneshot::Receiver<()>,
+    guard: &AcpTurnGuardState,
+    reply_grace: Duration,
+    mut events: Option<&mut TurnEvents>,
+    mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<Option<AcpTurnEvent>>,
+) -> RpcResult<AcpTurnResult> {
     let mut side_channel = ToolResultSideChannel::new();
     let mut pending = Vec::<String>::new();
-    let result = drive_prompt(endpoint, text, cancel, guard, reply_grace, |mut event| {
-        match &mut event {
-            AcpTurnEvent::ToolCallStarted { call_id, .. } => {
-                guard.clear_reply_note();
-                side_channel.delete_stale(call_id);
-                let id = call_id.clone();
-                observe(event)?;
-                pending.push(id);
-                return Ok(false);
-            }
-            AcpTurnEvent::ToolCallCompleted {
-                call_id,
-                output,
-                is_error,
-            } => {
-                let index = pending.iter().position(|id| id == call_id).or_else(|| {
-                    pending
-                        .iter()
-                        .position(|id| strip_dup_suffix(id) == call_id)
-                });
-                if let Some(index) = index {
-                    *call_id = pending.remove(index);
+    let result = drive_prompt(
+        endpoint,
+        text,
+        cancel,
+        guard,
+        reply_grace,
+        &mut events,
+        |mut event| {
+            match &mut event {
+                AcpTurnEvent::ToolCallStarted { call_id, .. } => {
+                    guard.clear_reply_note();
                     side_channel.delete_stale(call_id);
-                } else {
-                    side_channel.record(call_id.as_str(), output.clone(), *is_error);
+                    let id = call_id.clone();
+                    pending.push(id);
                 }
+                AcpTurnEvent::ToolCallCompleted {
+                    call_id,
+                    output,
+                    is_error,
+                } => {
+                    let index = pending.iter().position(|id| id == call_id).or_else(|| {
+                        pending
+                            .iter()
+                            .position(|id| strip_dup_suffix(id) == call_id)
+                    });
+                    if let Some(index) = index {
+                        *call_id = pending.remove(index);
+                        side_channel.delete_stale(call_id);
+                    } else {
+                        side_channel.record(call_id.as_str(), output.clone(), *is_error);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        observe(event)?;
-        Ok(pending.is_empty())
-    })
+            Ok((observe(event)?, pending.is_empty()))
+        },
+    )
     .await;
     if !pending.is_empty() {
         for tool in settle_dangling_tool_calls(&pending, &mut side_channel) {
-            observe(AcpTurnEvent::ToolCallCompleted {
+            if let Some(event) = observe(AcpTurnEvent::ToolCallCompleted {
                 call_id: tool.tool_call_id,
                 output: tool.output,
                 is_error: tool.is_error,
-            })?;
+            })? {
+                events.as_mut().unwrap().persist(event).await?;
+            }
         }
     }
     result
@@ -1046,39 +1214,48 @@ async fn drive_prompt(
     cancel: &mut oneshot::Receiver<()>,
     guard: &AcpTurnGuardState,
     reply_grace: Duration,
-    mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<bool>,
+    events: &mut Option<&mut TurnEvents>,
+    mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<(Option<AcpTurnEvent>, bool)>,
 ) -> RpcResult<AcpTurnResult> {
     let engine = endpoint.as_mut().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut receive = |event: AcpTurnEvent, reply_signal: bool| {
-        if let AcpTurnEvent::TurnFinished {
-            stop_reason: reason @ AcpStopReason::QuotaExhausted { .. },
-            final_text,
-        } = event
-        {
-            return Ok(Some(AcpTurnResult {
-                stop_reason: reason,
+    let mut receive =
+        async |event: AcpTurnEvent, reply_signal: bool, events: &mut Option<&mut TurnEvents>| {
+            if let AcpTurnEvent::TurnFinished {
+                stop_reason: reason @ AcpStopReason::QuotaExhausted { .. },
                 final_text,
-            }));
-        }
-        let tools_idle = observe(event)?;
-        if reply_signal && tools_idle {
-            guard.note_reply();
-        }
-        Ok::<_, JsonRpcError>(None)
-    };
+            } = event
+            {
+                return Ok(Some(AcpTurnResult {
+                    stop_reason: reason,
+                    final_text,
+                }));
+            }
+            let (event, tools_idle) = observe(event)?;
+            if let Some(event) = event {
+                events.as_mut().unwrap().persist(event).await?;
+            }
+            if reply_signal && tools_idle {
+                guard.note_reply();
+            }
+            Ok::<_, JsonRpcError>(None)
+        };
     let mut reply = String::new();
     let mut ended_at_reply = false;
     let mut last_estimate = None;
     let result = {
         let mut prompt = engine.prompt(text, Some(tx));
         loop {
+            let batch_deadline = events.as_ref().and_then(|e| e.batch.deadline);
             let deadline = guard.reply_noted_at().map(|at| at + reply_grace);
             tokio::select! {
                 biased;
                 _ = &mut *cancel => {
                     guard.mark_cancel_requested();
                     break None;
+                }
+                _ = async { tokio::time::sleep_until(batch_deadline.unwrap()).await }, if batch_deadline.is_some() => {
+                    events.as_mut().unwrap().commit(false).await?;
                 }
                 result = &mut prompt => break Some(result),
                 Some(event) = rx.recv() => {
@@ -1095,7 +1272,7 @@ async fn drive_prompt(
                             _ => {}
                         }
                     }
-                    if let Some(stop) = receive(event, reply_signal)? {break Some(Ok(stop))}
+                    if let Some(stop) = receive(event, reply_signal, events).await? {break Some(Ok(stop))}
                 }
                 _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
                     ended_at_reply = true;
@@ -1113,12 +1290,15 @@ async fn drive_prompt(
                     if let AcpTurnEvent::ApiUsage { provisional, .. } = &mut estimate {
                         *provisional = false;
                     }
-                    receive(estimate, false)?;
+                    receive(estimate, false, events).await?;
                 }
             }
             result
         }
         None => {
+            if let Some(events) = events {
+                events.commit(false).await?;
+            }
             let deadline = guard.cancel_requested_at().unwrap() + Duration::from_secs(3);
             let cancelled = match tokio::time::timeout_at(deadline.into(), engine.cancel()).await {
                 Ok(result) => result,
@@ -1146,7 +1326,7 @@ async fn drive_prompt(
         if budget_error.is_some() && !settled {
             continue;
         }
-        match receive(event, false) {
+        match receive(event, false, events).await {
             Err(err) if settled && err.code == 429 => budget_error = Some(err),
             Err(err) => return Err(err),
             Ok(Some(stop)) => return Ok(stop),
@@ -1168,15 +1348,8 @@ async fn drive_prompt(
     }
 }
 
-fn record(session: &Session, events: &mut TurnEvents<'_>, event: AcpTurnEvent) -> RpcResult<()> {
-    // Stderr and permission notifications can interleave two parts of one credential.
-    if matches!(
-        event,
-        AcpTurnEvent::ToolCallStarted { .. } | AcpTurnEvent::ToolCallCompleted { .. }
-    ) {
-        events.flush()?;
-    }
-    let (kind, payload) = match event {
+fn record(session: &Session, event: AcpTurnEvent) -> RpcResult<Option<AcpTurnEvent>> {
+    match event {
         AcpTurnEvent::AvailableCommands { commands } => {
             let mut spawned = session.spawned.lock().unwrap();
             spawned
@@ -1184,7 +1357,7 @@ fn record(session: &Session, events: &mut TurnEvents<'_>, event: AcpTurnEvent) -
                 .unwrap()
                 .compact_guard
                 .set_advertised_commands(commands);
-            return Ok(());
+            Ok(None)
         }
         AcpTurnEvent::ContextUsage { used_tokens, .. } => {
             if let Some(used) = used_tokens {
@@ -1193,7 +1366,7 @@ fn record(session: &Session, events: &mut TurnEvents<'_>, event: AcpTurnEvent) -
                 engine.reports_context_usage = true;
                 engine.last_used_tokens = used;
             }
-            return Ok(());
+            Ok(None)
         }
         AcpTurnEvent::ApiUsage {
             input_tokens,
@@ -1206,10 +1379,19 @@ fn record(session: &Session, events: &mut TurnEvents<'_>, event: AcpTurnEvent) -
             if !engine.reports_context_usage && used > 0 {
                 engine.last_used_tokens = usize::try_from(used).unwrap_or(usize::MAX);
             }
-            return Ok(());
+            Ok(None)
         }
-        AcpTurnEvent::AssistantDelta { text } => return events.delta(Kind::AssistantDelta, &text),
-        AcpTurnEvent::ThoughtDelta { text } => return events.delta(Kind::ThoughtDelta, &text),
+        _ => Ok(Some(event)),
+    }
+}
+
+fn persist_event(
+    hub: &ThreadEventHub,
+    thread: &ThreadId,
+    turn: &TurnId,
+    event: AcpTurnEvent,
+) -> RpcResult<()> {
+    let (kind, payload) = match event {
         AcpTurnEvent::ToolCallStarted {
             call_id,
             tool_name,
@@ -1254,22 +1436,16 @@ fn record(session: &Session, events: &mut TurnEvents<'_>, event: AcpTurnEvent) -
             )
         }
         AcpTurnEvent::StderrLine { line } => (Kind::ToolResult, json!({"stderr":line})),
-        // The returned result is authoritative and also covers endpoints without a final event.
-        AcpTurnEvent::TurnFinished { .. } => return events.flush(),
+        _ => unreachable!("non-persistent events handled before blocking"),
     };
-    events
-        .hub
-        .append(events.thread, events.turn, kind, &payload)
-        .map_err(internal)?;
+    hub.append(thread, turn, kind, &payload).map_err(internal)?;
     let status = match kind {
         Kind::PermissionRequested => ThreadStatus::AwaitingPermission,
         Kind::PermissionResolved => ThreadStatus::Running,
         _ => return Ok(()),
     };
-    events
-        .hub
-        .storage
-        .update_thread_status(events.thread, status, now_ms())
+    hub.storage
+        .update_thread_status(thread, status, now_ms())
         .map_err(internal)
 }
 

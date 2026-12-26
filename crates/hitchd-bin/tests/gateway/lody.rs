@@ -1718,6 +1718,67 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
 // ============================================================================
 
 #[tokio::test]
+async fn wave1_lody_busy_workspace_release_wakes_queue_once() {
+    let spawner = Arc::new(ScriptedSpawner::default());
+    let gate = Arc::new(Notify::new());
+    spawner.push_action(PromptAction::WaitThenOk(gate.clone(), "done".into()));
+    let server = start_scripted(Arc::new(tempfile::tempdir().unwrap()), spawner.clone()).await;
+    let mut ws = server.connect().await;
+    enable_slots(&server, &mut ws, &[AdapterKind::Codex]).await;
+    let a = call(&mut ws, "thread.create", server.create_params()).await;
+    let mut params = server.create_params();
+    params["workspace_path"] = a["result"]["workspace_path"].clone();
+    git2::Repository::init(params["workspace_path"].as_str().unwrap()).unwrap();
+    let b = call(&mut ws, "thread.create", params).await;
+    let id: ThreadId = serde_json::from_value(b["result"]["thread_id"].clone()).unwrap();
+    let response = call(
+        &mut ws,
+        "thread.prompt",
+        json!({
+            "thread_id":a["result"]["thread_id"], "text":"owner"
+        }),
+    )
+    .await;
+    assert!(response.get("result").is_some(), "{response}");
+    let enq = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({"thread_id":id,"text":"waiting"}),
+    )
+    .await;
+    assert!(enq.get("result").is_some(), "{enq}");
+    for _ in 0..2 {
+        assert_eq!(
+            server
+                .state
+                .dispatch_next_queued_message(&id)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(server.hub.storage.list_thread_queue(&id).unwrap().len(), 1);
+    gate.notify_one();
+    timeout(Duration::from_secs(3), async {
+        while server.hub.storage.get_thread(&id).unwrap().unwrap().status != ThreadStatus::Completed
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("queued thread was never woken");
+    assert_eq!(*spawner.prompts.lock().unwrap(), ["owner", "waiting"]);
+    assert!(
+        server
+            .hub
+            .storage
+            .list_thread_queue(&id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn lody_p1_1_concurrent_prompt_preserves_queue_and_running_status() {
     let dir = Arc::new(tempfile::tempdir().unwrap());
     let spawner = Arc::new(ScriptedSpawner::default());

@@ -4,12 +4,14 @@ use hitchd_storage::{Result, Storage};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock, Weak},
 };
 use tokio::sync::broadcast;
 
 pub struct ThreadEventHub {
     pub storage: Arc<Storage>,
+    publication: RwLock<()>,
+    writers: Mutex<HashMap<ThreadId, Weak<Mutex<()>>>>,
     streams: Mutex<HashMap<ThreadId, broadcast::Sender<ThreadEvent>>>,
 }
 
@@ -17,6 +19,8 @@ impl ThreadEventHub {
     pub fn new(storage: Storage) -> Self {
         Self {
             storage: Arc::new(storage),
+            publication: RwLock::default(),
+            writers: Mutex::default(),
             streams: Mutex::default(),
         }
     }
@@ -28,21 +32,44 @@ impl ThreadEventHub {
         kind: ThreadEventKind,
         payload: &Value,
     ) -> Result<ThreadEvent> {
-        // Serialize commit and publish together, including concurrent writers on one thread.
-        let mut streams = self.streams.lock().unwrap();
-        let event =
+        self.commit(thread, || {
             self.storage
-                .append_thread_event(thread, turn, None, kind, payload, now_ms())?;
-        if let Some(tx) = streams.get(thread) {
-            if tx.send(event.clone()).is_err() {
-                streams.remove(thread);
+                .append_thread_event(thread, turn, None, kind, payload, now_ms())
+                .map(Some)
+        })
+        .map(Option::unwrap)
+    }
+
+    pub(super) fn commit(
+        &self,
+        thread: &ThreadId,
+        append: impl FnOnce() -> Result<Option<ThreadEvent>>,
+    ) -> Result<Option<ThreadEvent>> {
+        let writer = {
+            let mut writers = self.writers.lock().unwrap();
+            if let Some(writer) = writers.get(thread).and_then(Weak::upgrade) {
+                writer
+            } else {
+                writers.retain(|_, writer| writer.strong_count() > 0);
+                let writer = Arc::new(Mutex::new(()));
+                writers.insert(thread.clone(), Arc::downgrade(&writer));
+                writer
+            }
+        };
+        let _ordered = writer.lock().unwrap();
+        let _publication = self.publication.read().unwrap();
+        let event = append()?;
+        if let Some(event) = &event {
+            let tx = self.streams.lock().unwrap().get(thread).cloned();
+            if let Some(tx) = tx {
+                let _ = tx.send(event.clone());
             }
         }
         Ok(event)
     }
 
     pub(super) fn pause_appends(&self) -> impl Drop + '_ {
-        self.streams.lock().unwrap()
+        self.publication.write().unwrap()
     }
 
     pub(super) fn subscribe(&self, id: &ThreadId) -> broadcast::Receiver<ThreadEvent> {
@@ -50,7 +77,7 @@ impl ThreadEventHub {
         streams.retain(|_, tx| tx.receiver_count() > 0);
         streams
             .entry(id.clone())
-            .or_insert_with(|| broadcast::channel(32).0)
+            .or_insert_with(|| broadcast::channel(256).0)
             .subscribe()
     }
 }

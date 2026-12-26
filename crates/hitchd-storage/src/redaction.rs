@@ -66,6 +66,10 @@ impl StreamingRedactor {
         output
     }
 
+    pub fn has_pending(&self) -> bool {
+        self.pending.len() > self.context_len
+    }
+
     pub fn flush(&mut self, redactor: &SecretRedactor) -> String {
         let stream = std::mem::take(self);
         if stream.pending.len() == stream.context_len {
