@@ -24,7 +24,8 @@ Options:
   -p, --package <crate>  Scope clippy/test to specific workspace crate (repeatable)
   --test <name>          Run specific integration test target via cargo test --test (repeatable)
   --sync                 Sync workspace to $HOME/.cache/hitch-wsl-src/<hash> via rsync
-                         (excludes target/, node_modules/, .git/) instead of direct /mnt/
+                         (--checksum, --delete --delete-excluded; excludes target/,
+                         node_modules/, dist/, .git) instead of direct /mnt/
   --threads <n>          Set RUST_TEST_THREADS for cargo test (default: 2)
   -h, --help             Show this help message
 `;
@@ -104,69 +105,200 @@ export function parseArgs(argv) {
   return opts;
 }
 
+class WslProbeError extends Error {
+  constructor(message, exitCode = 2) {
+    super(message);
+    this.name = "WslProbeError";
+    this.exitCode = exitCode;
+  }
+}
+
 export function decodeWslListOutput(buf) {
   if (!buf || buf.length === 0) return [];
-  const isUtf16Le = buf.includes(0);
-  const text = (isUtf16Le ? buf.toString("utf16le") : buf.toString("utf8")).replace(/^\uFEFF/, "");
+  let text;
+  if (typeof buf === "string") {
+    text = buf;
+  } else {
+    const hasUtf16LeBom = buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe;
+    const isUtf16Le = hasUtf16LeBom || buf.includes(0);
+    text = isUtf16Le ? buf.toString("utf16le") : buf.toString("utf8");
+  }
   return text
+    .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
     .map((line) => line.replace(/\0/g, "").trim())
     .filter(Boolean);
 }
 
-export function pickDefaultDistro(distros) {
-  const usable = distros.filter((d) => !/^docker-desktop/i.test(d));
-  if (usable.length === 0) return null;
-  const rocky = usable.find((d) => /rocky/i.test(d));
-  if (rocky) return rocky;
-  const ubuntu = usable.find((d) => /ubuntu/i.test(d));
-  if (ubuntu) return ubuntu;
-  return usable[0];
+export function parseWslVerboseList(buf) {
+  const lines = decodeWslListOutput(buf);
+  const entries = [];
+  for (const rawLine of lines) {
+    const isDefault = /^\*/.test(rawLine);
+    const cleaned = rawLine.replace(/^\*\s*/, "").trim();
+    if (!cleaned) continue;
+
+    let name;
+    let state;
+    let versionStr;
+
+    const cols = cleaned.split(/\s{2,}/);
+    if (cols.length >= 3 && /^\d+$/.test(cols[cols.length - 1])) {
+      versionStr = cols[cols.length - 1];
+      state = cols[cols.length - 2];
+      name = cols.slice(0, -2).join(" ").trim();
+    } else {
+      const match = cleaned.match(/^(.+?)\s+(\S+)\s+(\d+)$/);
+      if (!match) continue;
+      [, name, state, versionStr] = match;
+    }
+
+    const version = Number.parseInt(versionStr, 10);
+    if (!name || !Number.isInteger(version)) continue;
+    entries.push({ name, state, version, isDefault });
+  }
+  return entries;
 }
 
-export function detectWslDistro() {
-  const res = spawnSync("wsl.exe", ["-l", "-q"], {
+export function pickDefaultDistro(distros) {
+  const usable = distros.filter((d) => {
+    const name = typeof d === "string" ? d : d.name;
+    const isWsl2 = typeof d === "string" ? true : d.version === 2;
+    return isWsl2 && !/^docker-desktop/i.test(name);
+  });
+  if (usable.length === 0) return null;
+  const nameOf = (d) => (typeof d === "string" ? d : d.name);
+  const rocky = usable.find((d) => /rocky/i.test(nameOf(d)));
+  if (rocky) return nameOf(rocky);
+  const ubuntu = usable.find((d) => /ubuntu/i.test(nameOf(d)));
+  if (ubuntu) return nameOf(ubuntu);
+  return nameOf(usable[0]);
+}
+
+export function listWslDistros(spawnFn = spawnSync) {
+  const res = spawnFn("wsl.exe", ["-l", "-v"], {
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
   if (res.error) {
-    throw new Error(`Failed to invoke wsl.exe: ${res.error.message}`);
+    throw new WslProbeError(`Failed to invoke wsl.exe: ${res.error.message}`, 1);
+  }
+  if (res.signal) {
+    throw new WslProbeError(`wsl.exe -l -v terminated by signal ${res.signal}`, 1);
   }
   if (res.status !== 0) {
     const stderr = decodeWslListOutput(res.stderr).join("\n");
-    throw new Error(`wsl.exe -l -q failed (exit ${res.status}): ${stderr || "unknown error"}`);
+    const stdout = decodeWslListOutput(res.stdout).join("\n");
+    const detail = stderr || stdout || "unknown error";
+    const exitCode = Number.isInteger(res.status) && res.status !== 0 ? res.status : 1;
+    throw new WslProbeError(`wsl.exe -l -v failed (exit ${exitCode}): ${detail}`, exitCode);
   }
-  const distros = decodeWslListOutput(res.stdout);
+  return parseWslVerboseList(res.stdout);
+}
+
+export function resolveWslDistro({
+  requestedDistro = null,
+  uncDistro = null,
+  spawnSync: spawnFn = spawnSync,
+} = {}) {
+  if (uncDistro && requestedDistro && requestedDistro.toLowerCase() !== uncDistro.toLowerCase()) {
+    throw new WslProbeError(
+      `UNC workspace path belongs to WSL distribution "${uncDistro}", which conflicts with --distro "${requestedDistro}". Omit --distro or pass --distro ${uncDistro}.`,
+      2
+    );
+  }
+
+  const targetDistro = requestedDistro ?? uncDistro;
+  const distros = listWslDistros(spawnFn);
+
+  if (targetDistro) {
+    const matched = distros.find((d) => d.name.toLowerCase() === targetDistro.toLowerCase());
+    if (!matched) {
+      const available =
+        distros.length > 0
+          ? distros.map((d) => `${d.name} (WSL${d.version})`).join(", ")
+          : "none";
+      throw new WslProbeError(
+        `WSL distribution "${targetDistro}" was not found via "wsl -l -v" (available: ${available}).`,
+        2
+      );
+    }
+    if (matched.version !== 2) {
+      throw new WslProbeError(
+        `WSL distribution "${matched.name}" is WSL${matched.version}; WSL2 is required. Upgrade it with "wsl --set-version ${matched.name} 2".`,
+        2
+      );
+    }
+    return matched.name;
+  }
+
   const chosen = pickDefaultDistro(distros);
   if (!chosen) {
-    throw new Error(
-      "No usable WSL2 Linux distribution found. Install Rocky Linux or Ubuntu in WSL2 or pass --distro <name>."
+    const wsl1 = distros.filter(
+      (d) => d.version === 1 && !/^docker-desktop/i.test(d.name)
+    );
+    if (wsl1.length > 0) {
+      const names = wsl1.map((d) => d.name).join(", ");
+      throw new WslProbeError(
+        `Only WSL1 distribution(s) found (${names}); WSL2 is required. Upgrade with "wsl --set-version ${wsl1[0].name} 2" or install a WSL2 distribution.`,
+        2
+      );
+    }
+    throw new WslProbeError(
+      "No usable WSL2 Linux distribution found. Install Rocky Linux or Ubuntu in WSL2 or pass --distro <name>.",
+      2
     );
   }
   return chosen;
 }
 
-export function toWslPath(winPath) {
+export function detectWslDistro(spawnFn = spawnSync) {
+  return resolveWslDistro({ spawnSync: spawnFn });
+}
+
+export function parseWslPath(winPath) {
   const normalized = winPath.trim();
   const driveMatch = normalized.match(/^([A-Za-z]):[\\/](.*)$/);
   if (driveMatch) {
     const drive = driveMatch[1].toLowerCase();
     const rest = driveMatch[2].replace(/\\/g, "/").replace(/\/+$/, "");
-    return rest ? `/mnt/${drive}/${rest}` : `/mnt/${drive}`;
+    return {
+      wslPath: rest ? `/mnt/${drive}/${rest}` : `/mnt/${drive}`,
+      uncDistro: null,
+    };
   }
   const driveOnly = normalized.match(/^([A-Za-z]):$/);
   if (driveOnly) {
-    return `/mnt/${driveOnly[1].toLowerCase()}`;
+    return {
+      wslPath: `/mnt/${driveOnly[1].toLowerCase()}`,
+      uncDistro: null,
+    };
   }
-  const wslUnc = normalized.match(/^\\\\wsl(?:\$|\.localhost)\\[^\\]+\\?(.*)$/i);
-  if (wslUnc) {
-    const rest = wslUnc[1].replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
-    return rest ? `/${rest}` : "/";
+  if (/^(?:\\\\|\/\/)wsl(?:\$|\.localhost)(?:[\\/]|$)/i.test(normalized)) {
+    const wslUnc = normalized.match(
+      /^(?:\\\\|\/\/)wsl(?:\$|\.localhost)[\\/]([^\\/]+)(?:[\\/](.*))?$/i
+    );
+    if (!wslUnc) {
+      throw new Error(`Cannot convert WSL UNC path (missing distribution name): ${winPath}`);
+    }
+    const uncDistro = wslUnc[1];
+    const rest = (wslUnc[2] ?? "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+    return {
+      wslPath: rest ? `/${rest}` : "/",
+      uncDistro,
+    };
   }
   if (normalized.startsWith("/")) {
-    return normalized;
+    return {
+      wslPath: normalized,
+      uncDistro: null,
+    };
   }
   throw new Error(`Cannot convert path to WSL format: ${winPath}`);
+}
+
+export function toWslPath(winPath) {
+  return parseWslPath(winPath).wslPath;
 }
 
 export function shellQuote(value) {
@@ -239,7 +371,7 @@ export function buildBashScript({ winRoot, wslRoot, opts }) {
       "  exit 127",
       "fi",
       'echo "[test-linux-wsl] Syncing workspace to $WORK_DIR ..."',
-      'rsync -a --delete --exclude=/target/ --exclude=/node_modules/ --exclude=/.git/ --exclude=/packages/desktop/src-tauri/target/ "$SRC_DIR/" "$WORK_DIR/"',
+      'rsync -a --checksum --delete --delete-excluded --exclude \'target/\' --exclude \'node_modules/\' --exclude \'dist/\' --exclude \'.git\' "$SRC_DIR/" "$WORK_DIR/"',
       'cd "$WORK_DIR"'
     );
   } else {
@@ -282,7 +414,11 @@ export function buildBashScript({ winRoot, wslRoot, opts }) {
   return `${lines.join("\n")}\n`;
 }
 
-export function main(argv = process.argv.slice(2), rootDir = DEFAULT_ROOT) {
+export function main(argv = process.argv.slice(2), rootDir = DEFAULT_ROOT, deps = {}) {
+  const spawnFn = deps.spawnSync ?? spawnSync;
+  const existsFn = deps.existsSync ?? fs.existsSync;
+  const platform = deps.platform ?? process.platform;
+
   let opts;
   try {
     opts = parseArgs(argv);
@@ -297,14 +433,14 @@ export function main(argv = process.argv.slice(2), rootDir = DEFAULT_ROOT) {
     return 0;
   }
 
-  if (!fs.existsSync(path.join(rootDir, "Cargo.toml"))) {
+  if (!existsFn(path.join(rootDir, "Cargo.toml"))) {
     console.error(`[test-linux-wsl] Cargo.toml not found in ${rootDir}`);
     return 2;
   }
 
-  if (process.platform === "linux") {
+  if (platform === "linux") {
     const bashScript = buildBashScript({ winRoot: rootDir, wslRoot: rootDir, opts });
-    const res = spawnSync("bash", ["-s"], {
+    const res = spawnFn("bash", ["-s"], {
       input: bashScript,
       stdio: ["pipe", "inherit", "inherit"],
     });
@@ -312,29 +448,39 @@ export function main(argv = process.argv.slice(2), rootDir = DEFAULT_ROOT) {
       console.error(`[test-linux-wsl] Failed to invoke bash: ${res.error.message}`);
       return 1;
     }
+    if (res.signal) {
+      console.error(`[test-linux-wsl] bash process terminated by signal ${res.signal}`);
+      return 1;
+    }
     return res.status ?? 1;
   }
 
-  if (process.platform !== "win32") {
+  if (platform !== "win32") {
     console.error(
-      `[test-linux-wsl] Unsupported host platform "${process.platform}". Run on Windows (WSL2) or Linux.`
+      `[test-linux-wsl] Unsupported host platform "${platform}". Run on Windows (WSL2) or Linux.`
     );
     return 2;
   }
 
+  let wslRoot;
   let distro;
   try {
-    distro = opts.distro ?? detectWslDistro();
+    const parsedPath = parseWslPath(rootDir);
+    wslRoot = parsedPath.wslPath;
+    distro = resolveWslDistro({
+      requestedDistro: opts.distro,
+      uncDistro: parsedPath.uncDistro,
+      spawnSync: spawnFn,
+    });
   } catch (err) {
     console.error(`[test-linux-wsl] ${err.message}`);
-    return 2;
+    return Number.isInteger(err.exitCode) && err.exitCode !== 0 ? err.exitCode : 2;
   }
 
-  const wslRoot = toWslPath(rootDir);
   console.log(`[test-linux-wsl] Distro  : ${distro}`);
   const bashScript = buildBashScript({ winRoot: rootDir, wslRoot, opts });
 
-  const res = spawnSync("wsl.exe", ["-d", distro, "--", "bash", "-s"], {
+  const res = spawnFn("wsl.exe", ["-d", distro, "--", "bash", "-s"], {
     input: bashScript,
     windowsHide: true,
     stdio: ["pipe", "inherit", "inherit"],
