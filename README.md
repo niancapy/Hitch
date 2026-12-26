@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="./assets/hitch_github_readme_banner_light_16x9.jpg" alt="Hitch - Cross-Device Multi-Agent Workbench" width="100%" />
+  <img src="./assets/hitch_github_readme_banner_en_light_16x9.jpg" alt="Hitch — Cross-device Agent Workbench" width="100%" />
 </p>
 
 <p align="center">
   <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
-# Hitch
+# Hitch — Cross-device Agent Workbench
 
-**A cross-device engineering workbench for coding agents.** One Rust binary (`hitchd`) owns execution, approvals, Git checkpoints, and encrypted peer routing on every machine; a thin Web PWA / Tauri v2 client projects state with zero local side effects.
+One Rust binary (`hitchd`) owns execution, approvals, Git checkpoints, and encrypted peer routing on every machine; a thin Web PWA / Tauri v2 client projects state with zero local side effects.
 
 > **Status:** Hitch v2.0 is in active pre-release (`2.0.0-alpha.1`), backed by **1,176+ cross-platform tests** across Windows, macOS, and Linux. The legacy TypeScript v0.4 codebase is archived on the `legacy/v0.4-ts` branch.
 

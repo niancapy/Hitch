@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="./assets/hitch_github_readme_banner_light_16x9.jpg" alt="Hitch - 跨设备多 Agent 工程工作台" width="100%" />
+  <img src="./assets/hitch_github_readme_banner_light_16x9.jpg" alt="Hitch — 跨设备 Agent 工作台" width="100%" />
 </p>
 
 <p align="center">
   <a href="./README.md">English</a> · <strong>简体中文</strong>
 </p>
 
-# Hitch
+# Hitch — 跨设备 Agent 工作台
 
-**面向开发者的跨设备多 Agent 工程工作台。** 每台机器只跑一个 Rust 单二进制内核 `hitchd`，统一接管引擎调度、权限审批、Git 快照回滚与加密对等路由；Web PWA 与 Tauri v2 桌面端保持极薄，只投影状态与采集交互，零本地副作用。
+每台机器只跑一个 Rust 单二进制内核 `hitchd`，统一接管引擎调度、权限审批、Git 快照回滚与加密对等路由；Web PWA 与 Tauri v2 桌面端保持极薄，只投影状态与采集交互，零本地副作用。
 
 > **当前状态：** Hitch v2.0 处于发版冲刺阶段（`2.0.0-alpha.1`），核心内核与前端交互已通过 Windows / macOS / Linux 双轨 **1,176+ 项测试**。旧版 TypeScript 实现已归档至 `legacy/v0.4-ts` 分支。
 
