@@ -717,6 +717,29 @@ describe("GitHub Actions workflow quoting and shell regression guards (P1-2)", (
     assert.match(step, /^\s+shell:\s*bash\s*$/m, "clippy step with -- must declare shell: bash");
   });
 
+  it("runs cargo test --workspace --locked --no-fail-fast in both Linux and Windows CI jobs", () => {
+    const ciYaml = fs.readFileSync(path.join(DEFAULT_ROOT, ".github/workflows/ci.yml"), "utf8");
+    const linuxJob = ciYaml.match(/^  linux-kernel-and-web:\r?\n([\s\S]*?)(?=^  windows-desktop-and-packaging:)/m)?.[0];
+    const winJob = ciYaml.match(/^  windows-desktop-and-packaging:\r?\n([\s\S]*)$/m)?.[0];
+    assert.ok(linuxJob, "expected linux-kernel-and-web job in ci.yml");
+    assert.ok(winJob, "expected windows-desktop-and-packaging job in ci.yml");
+
+    const linuxTestStep = extractWorkflowStep(linuxJob, "Cargo test workspace");
+    const winTestStep = extractWorkflowStep(winJob, "Cargo test workspace");
+    assert.ok(linuxTestStep, "expected Cargo test workspace step in linux-kernel-and-web");
+    assert.ok(winTestStep, "expected Cargo test workspace step in windows-desktop-and-packaging");
+    assert.match(
+      linuxTestStep,
+      /^\s+run:\s*cargo test --workspace --locked --no-fail-fast\s*$/m,
+      "Linux CI workspace tests must pass --no-fail-fast"
+    );
+    assert.match(
+      winTestStep,
+      /^\s+run:\s*cargo test --workspace --locked --no-fail-fast\s*$/m,
+      "Windows CI workspace tests must pass --no-fail-fast"
+    );
+  });
+
   it("consolidates macOS hitchd and desktop targets onto single macos-15 runners and keeps fail-fast: false on both matrices", () => {
     const releaseYaml = fs.readFileSync(
       path.join(DEFAULT_ROOT, ".github/workflows/release.yml"),

@@ -51,7 +51,7 @@ jobs:
         run: cargo check --workspace --tests --locked
 
       - name: Cargo test workspace
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Cargo clippy workspace
         run: cargo clippy --workspace --locked -- -D warnings
@@ -108,7 +108,7 @@ jobs:
       - name: Cargo test workspace
         env:
           RUST_TEST_THREADS: "2"
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Cargo check desktop Tauri host
         run: cargo check --manifest-path packages/desktop/src-tauri/Cargo.toml --tests --locked
