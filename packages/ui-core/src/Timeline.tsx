@@ -14,6 +14,7 @@ import {
   IconTrace,
 } from "./icons";
 import { Button, Dialog } from "./primitives";
+import { MarkdownContent } from "./MarkdownContent";
 
 export function isRollback({ event_kind, payload }: ThreadEvent) {
   return (
@@ -600,6 +601,7 @@ type TimelineTurnRowProps = {
   onInspectTrace: (turnId: string) => void;
   registerTurnNode: (turnId: string, el: HTMLElement | null) => void;
   onRenderForTest?: (turnId: string) => void;
+  onMarkdownParseForTest?: (turnId?: string) => void;
 };
 
 const TimelineTurnRow = memo(function TimelineTurnRow({
@@ -617,6 +619,7 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
   onInspectTrace,
   registerTurnNode,
   onRenderForTest,
+  onMarkdownParseForTest,
 }: TimelineTurnRowProps) {
   onRenderForTest?.(turn.id);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -654,9 +657,13 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
         }
         if (block.kind === "assistant") {
           return (
-            <p key={block.key} className="message">
-              {block.text}
-            </p>
+            <MarkdownContent
+              key={block.key}
+              content={block.text}
+              className="message"
+              __onParseForTest={onMarkdownParseForTest}
+              __parseKeyForTest={id}
+            />
           );
         }
         if (block.kind === "activity") {
@@ -788,6 +795,8 @@ export type TimelineProps = {
   optimisticMessages?: readonly OptimisticTimelineMessage[];
   /** @internal Test-only hook for asserting closed history turn memoization. */
   __onTurnRenderForTest?: (turnId: string) => void;
+  /** @internal Test-only hook for asserting closed history turn Markdown parse memoization. */
+  __onMarkdownParseForTest?: (turnId: string) => void;
 };
 
 export function Timeline({
@@ -805,6 +814,7 @@ export function Timeline({
   estimatedContextTokens,
   optimisticMessages,
   __onTurnRenderForTest,
+  __onMarkdownParseForTest,
 }: TimelineProps) {
   const [selected, setSelected] = useState<string>();
   const [copiedTurnId, setCopiedTurnId] = useState<string>("");
@@ -824,6 +834,8 @@ export function Timeline({
   onInspectTraceRef.current = onInspectTrace;
   const onTurnRenderForTestRef = useRef(__onTurnRenderForTest);
   onTurnRenderForTestRef.current = __onTurnRenderForTest;
+  const onMarkdownParseForTestRef = useRef(__onMarkdownParseForTest);
+  onMarkdownParseForTestRef.current = __onMarkdownParseForTest;
 
   const projection = useMemo(() => {
     const next = projectTimelineIncremental(projectionRef.current, events);
@@ -990,6 +1002,10 @@ export function Timeline({
     onTurnRenderForTestRef.current?.(turnId);
   }, []);
 
+  const stableOnMarkdownParseForTest = useCallback((turnId?: string) => {
+    if (turnId) onMarkdownParseForTestRef.current?.(turnId);
+  }, []);
+
   const canInspectTrace = Boolean(onInspectTrace);
   const canHandoff = Boolean(onHandoff);
 
@@ -1040,6 +1056,7 @@ export function Timeline({
             onInspectTrace={handleInspectTrace}
             registerTurnNode={registerTurnNode}
             onRenderForTest={__onTurnRenderForTest ? stableOnTurnRenderForTest : undefined}
+            onMarkdownParseForTest={__onMarkdownParseForTest ? stableOnMarkdownParseForTest : undefined}
           />
         ))}
         {trailingOptimistic.map((item, idx) => {
