@@ -17,11 +17,14 @@ import { useGateway } from "./useGateway";
 import { useTheme } from "./theme";
 import { giveBackUnsentDraft } from "./unsentDraft";
 import {
+  isReplayPotentiallyIncomplete,
   isUncertainDisconnectError,
   reconcileOptimisticWithEvents,
   selectOptimisticForView,
   type OptimisticUserMessage,
 } from "./optimisticMessages";
+
+const RECONNECT_REPLAY_QUIET_MS = 1500;
 
 const TerminalSession = lazy(() => import("./TerminalSession"));
 const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
@@ -116,9 +119,33 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const chatNavEpochRef = useRef(0);
   const [chatNavEpoch, setChatNavEpoch] = useState(0);
   const nodeLoadControllerRef = useRef<AbortController | null>(null);
+  type ActiveSubHandle = {
+    token: number;
+    threadId: string;
+    unsubscribe: () => Promise<void>;
+    status: "syncing" | "ready" | "error";
+    disconnectedDuringSync?: boolean;
+  };
+  type PendingSwitchState = {
+    epoch: number;
+    targetId: string;
+  };
+  const nextSubTokenRef = useRef(0);
+  const activeSubRef = useRef<ActiveSubHandle | null>(null);
+  const [activeSubState, setActiveSubState] = useState<{
+    threadId: string;
+    status: "syncing" | "ready" | "error";
+  } | null>(null);
+  const pendingSwitchRef = useRef<PendingSwitchState | null>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<PendingSwitchState | null>(null);
+  function setPendingSwitchState(next: PendingSwitchState | null) {
+    pendingSwitchRef.current = next;
+    setPendingSwitch(next);
+  }
   function bumpChatNavEpoch() {
     chatNavEpochRef.current += 1;
     setChatNavEpoch(chatNavEpochRef.current);
+    setPendingSwitchState(null);
     nodeLoadControllerRef.current?.abort();
     nodeLoadControllerRef.current = null;
   }
@@ -151,7 +178,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [atBottom, setAtBottom] = useState(true);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [file, setFile] = useState<{ path: string; request: number }>();
-  const unsubscribe = useRef<() => Promise<void>>(undefined);
+  const threadsRef = useRef(threads);
+  threadsRef.current = threads;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const pendingReconnectQuietRef = useRef<Map<string, () => void>>(new Map());
   type ReturnedDraftChunk = { seq: number; text: string };
   type DraftStore = {
     messages: Record<string, string>;
@@ -281,13 +312,78 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function deviceName(id: string) { return nodes.find(node => node.id === id)?.name ?? id; }
   const events = gateway.events[id] ?? [];
   const activeOptimistic = useMemo(
-    () => selectOptimisticForView(optimisticMessages, id, chatNavEpoch),
-    [optimisticMessages, id, chatNavEpoch],
+    () => selectOptimisticForView(optimisticMessages, id, chatNavEpoch, events),
+    [optimisticMessages, id, chatNavEpoch, events],
   );
   useEffect(() => {
-    if (optimisticMessagesRef.current.length === 0) return;
-    updateOptimisticMessages(current => reconcileOptimisticWithEvents(current, gateway.events));
+    if (optimisticMessagesRef.current.length > 0) {
+      updateOptimisticMessages(current => reconcileOptimisticWithEvents(current, gateway.events));
+    }
+    if (pendingReconnectQuietRef.current.size > 0) {
+      for (const [tid, notifyActivity] of Array.from(pendingReconnectQuietRef.current.entries())) {
+        if (tid in gateway.events) {
+          notifyActivity();
+        }
+      }
+    }
   }, [gateway.events]);
+
+  // Track disconnect on active thread subscription so reconnect always awaits replay confirmation.
+  useEffect(() => {
+    if (state === "connected") return;
+    const handle = activeSubRef.current;
+    if (!handle || handle.status === "error") return;
+    handle.disconnectedDuringSync = true;
+    handle.status = "syncing";
+    setActiveSubState({ threadId: handle.threadId, status: "syncing" });
+  }, [state]);
+
+  // Recover active thread subscription after disconnect during slow replay or normal reconnect.
+  useEffect(() => {
+    if (state !== "connected" || gateway.reconnectEpoch === 0) return;
+    const handle = activeSubRef.current;
+    if (!handle) return;
+    const needsRecovery = handle.disconnectedDuringSync || handle.status === "syncing";
+    if (!needsRecovery) return;
+
+    const controller = new AbortController();
+    const { token, threadId } = handle;
+    void (async () => {
+      const attach = client.threadSubscribe({ thread_id: threadId, after_seq: 0 });
+      const targetThread = threadsRef.current.find(t => t.thread_id === threadId);
+      const needsNodeLoad = Boolean(
+        targetThread && snapshotRef.current && targetThread.origin_node_id !== snapshotRef.current.node_id,
+      );
+      const nodePromise = needsNodeLoad && targetThread
+        ? gateway.prepareNodeLoad(targetThread.origin_node_id, controller.signal)
+        : Promise.resolve(null);
+      try {
+        const [, preparedNode] = await Promise.all([attach, nodePromise]);
+        await attach.unsubscribe().catch(() => {});
+        if (controller.signal.aborted || activeSubRef.current?.token !== token) return;
+        preparedNode?.commit();
+        handle.disconnectedDuringSync = false;
+        handle.status = "ready";
+        setActiveSubState({ threadId, status: "ready" });
+      } catch (err) {
+        await attach.unsubscribe().catch(() => {});
+        if (controller.signal.aborted || activeSubRef.current?.token !== token) return;
+        if (isUncertainDisconnectError(err, client.state)) {
+          handle.disconnectedDuringSync = true;
+          handle.status = "syncing";
+          setActiveSubState({ threadId, status: "syncing" });
+        } else {
+          handle.status = "error";
+          setActiveSubState({ threadId, status: "error" });
+          gateway.setError((err as Error)?.message || String(err));
+        }
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [state, gateway.reconnectEpoch, client]);
 
   // Reconcile uncertain disconnect optimistic bubbles only after reconnect replay finishes.
   useEffect(() => {
@@ -301,44 +397,137 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (uncertain.length === 0) return;
 
     let cancelled = false;
+    const activeCleanups: Array<() => void> = [];
     const threadIds = Array.from(new Set(uncertain.map(item => item.bucketKey)));
+
+    function retractLostItems(tid: string, lostItems: OptimisticUserMessage[], latestEvents: ThreadEvent[]) {
+      if (lostItems.length === 0) return;
+      const lostIds = new Set(lostItems.map(item => item.id));
+      updateOptimisticMessages(current => {
+        const reconciled = reconcileOptimisticWithEvents(current, { [tid]: latestEvents });
+        const next = reconciled.filter(item => !lostIds.has(item.id));
+        return next.length === current.length && reconciled === current ? current : next;
+      });
+      for (const lost of lostItems) {
+        restoreFailedDraft(lost.bucketKey, lost.rawText, lost.submitSeq);
+      }
+    }
+
     void (async () => {
       for (const tid of threadIds) {
         if (cancelled) return;
         const syncSub = client.threadSubscribe({ thread_id: tid, after_seq: 0 });
+        let replayEvents: ThreadEvent[];
         try {
-          await syncSub;
+          replayEvents = await syncSub;
         } catch {
           await syncSub.unsubscribe().catch(() => {});
           continue;
         }
-        await syncSub.unsubscribe().catch(() => {});
-        if (cancelled) return;
+        if (cancelled) {
+          await syncSub.unsubscribe().catch(() => {});
+          continue;
+        }
         gateway.flushPendingThreadEvents(tid);
         const latestEvents = gateway.getThreadEventsSnapshot(tid);
 
-        const currentSnapshot = optimisticMessagesRef.current;
-        const reconciledSnapshot = reconcileOptimisticWithEvents(currentSnapshot, { [tid]: latestEvents });
-        const lostItems = reconciledSnapshot.filter(
+        const reconciledSnapshot = reconcileOptimisticWithEvents(optimisticMessagesRef.current, { [tid]: latestEvents });
+        if (reconciledSnapshot !== optimisticMessagesRef.current) {
+          updateOptimisticMessages(current => reconcileOptimisticWithEvents(current, { [tid]: latestEvents }));
+        }
+
+        const remainingUncertain = reconciledSnapshot.filter(
           item =>
             item.bucketKey === tid &&
             item.uncertainDisconnect &&
             item.disconnectReconnectEpoch !== gateway.reconnectEpoch,
         );
-        const lostIds = new Set(lostItems.map(item => item.id));
-        updateOptimisticMessages(current => {
-          const reconciled = reconcileOptimisticWithEvents(current, { [tid]: latestEvents });
-          if (lostIds.size === 0) return reconciled;
-          const next = reconciled.filter(item => !lostIds.has(item.id));
-          return next.length === current.length && reconciled === current ? current : next;
-        });
-        for (const lost of lostItems) {
-          restoreFailedDraft(lost.bucketKey, lost.rawText, lost.submitSeq);
+        if (remainingUncertain.length === 0) {
+          await syncSub.unsubscribe().catch(() => {});
+          continue;
         }
+
+        const waitItems: OptimisticUserMessage[] = [];
+        const immediateLost: OptimisticUserMessage[] = [];
+        for (const item of remainingUncertain) {
+          if (isReplayPotentiallyIncomplete(item, replayEvents, latestEvents)) {
+            waitItems.push(item);
+          } else {
+            immediateLost.push(item);
+          }
+        }
+
+        if (immediateLost.length > 0) {
+          retractLostItems(tid, immediateLost, latestEvents);
+        }
+
+        if (waitItems.length === 0) {
+          await syncSub.unsubscribe().catch(() => {});
+          continue;
+        }
+
+        // Keep syncSub alive until trailing replay notifications arrive or a quiet boundary elapses.
+        const trackedIds = new Set(waitItems.map(item => item.id));
+        let lastSeenCount = latestEvents.length;
+        let lastSeenSeq = latestEvents.at(-1)?.seq ?? -1;
+        let settled = false;
+        let quietTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const finishWait = (retractRemaining: boolean) => {
+          if (settled) return;
+          settled = true;
+          if (quietTimer !== null) {
+            clearTimeout(quietTimer);
+            quietTimer = null;
+          }
+          pendingReconnectQuietRef.current.delete(tid);
+          if (retractRemaining && !cancelled) {
+            gateway.flushPendingThreadEvents(tid);
+            const finalEvents = gateway.getThreadEventsSnapshot(tid);
+            const finalReconciled = reconcileOptimisticWithEvents(optimisticMessagesRef.current, { [tid]: finalEvents });
+            const stillLost = finalReconciled.filter(
+              item =>
+                trackedIds.has(item.id) &&
+                item.bucketKey === tid &&
+                item.uncertainDisconnect &&
+                item.disconnectReconnectEpoch !== gateway.reconnectEpoch,
+            );
+            retractLostItems(tid, stillLost, finalEvents);
+          }
+          void syncSub.unsubscribe().catch(() => {});
+        };
+
+        const armQuietTimer = () => {
+          if (quietTimer !== null) clearTimeout(quietTimer);
+          quietTimer = setTimeout(() => finishWait(true), RECONNECT_REPLAY_QUIET_MS);
+        };
+
+        const onThreadActivity = () => {
+          if (settled || cancelled) return;
+          const currentEvents = gateway.getThreadEventsSnapshot(tid);
+          const nextCount = currentEvents.length;
+          const nextSeq = currentEvents.at(-1)?.seq ?? -1;
+          const stillPending = optimisticMessagesRef.current.some(item => trackedIds.has(item.id));
+          if (!stillPending) {
+            finishWait(false);
+            return;
+          }
+          if (nextCount !== lastSeenCount || nextSeq !== lastSeenSeq) {
+            lastSeenCount = nextCount;
+            lastSeenSeq = nextSeq;
+            armQuietTimer();
+          }
+        };
+
+        pendingReconnectQuietRef.current.set(tid, onThreadActivity);
+        activeCleanups.push(() => finishWait(false));
+        armQuietTimer();
       }
     })();
+
     return () => {
       cancelled = true;
+      for (const cleanup of activeCleanups) cleanup();
     };
   }, [state, gateway.reconnectEpoch, client]);
   const switched = events.findLast(handoffTargetChanged);
@@ -384,10 +573,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return prompt ? eventText(prompt) : adapterKey(t.adapter) + " · " + t.thread_id.slice(0, 8);
   }
 
-  function activate(key: string, release?: () => Promise<void>) {
+  function activate(key: string, subHandle?: ActiveSubHandle) {
     if (id) gateway.flushPendingThreadEvents(id);
-    unsubscribe.current?.().catch(error => gateway.setError(error.message));
-    unsubscribe.current = release;
+    const previous = activeSubRef.current;
+    if (previous && previous.token !== subHandle?.token) {
+      previous.unsubscribe().catch(error => gateway.setError(error.message));
+    }
+    activeSubRef.current = subHandle ?? null;
+    setActiveSubState(subHandle ? { threadId: subHandle.threadId, status: subHandle.status } : null);
     pinned.current = true;
     setAtBottom(true);
     if (key) setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
@@ -432,69 +625,117 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
     if (!skipQueueLoad) void gateway.loadThreadQueue(next.thread_id);
     const subscription = client.threadSubscribe({ thread_id: next.thread_id, after_seq: 0 });
-    const needsNodeLoad = next.origin_node_id !== snapshot?.node_id;
+    const needsNodeLoad = next.origin_node_id !== snapshotRef.current?.node_id;
     let nodeController: AbortController | undefined;
-    let nodePromise: Promise<void> = Promise.resolve();
+    let nodePromise: Promise<Awaited<ReturnType<typeof gateway.prepareNodeLoad>> | null> = Promise.resolve(null);
     if (needsNodeLoad) {
       nodeLoadControllerRef.current?.abort();
       nodeController = new AbortController();
       nodeLoadControllerRef.current = nodeController;
-      nodePromise = gateway.loadNode(next.origin_node_id, nodeController.signal);
+      nodePromise = gateway.prepareNodeLoad(next.origin_node_id, nodeController.signal);
     }
 
     const hasCachedHistory = !shouldActivate && gateway.getThreadEventsSnapshot(next.thread_id).length > 0;
     if (hasCachedHistory) {
-      activate(next.thread_id, subscription.unsubscribe);
+      setPendingSwitchState(null);
+      const subToken = ++nextSubTokenRef.current;
+      const handle: ActiveSubHandle = {
+        token: subToken,
+        threadId: next.thread_id,
+        unsubscribe: subscription.unsubscribe,
+        status: "syncing",
+      };
+      activate(next.thread_id, handle);
       void Promise.all([subscription, nodePromise]).then(
-        () => {
+        ([, preparedNode]) => {
           if (nodeController && nodeLoadControllerRef.current === nodeController) {
             nodeLoadControllerRef.current = null;
           }
-          if (!isStillCurrent()) {
+          if (activeSubRef.current?.token !== subToken) {
             nodeController?.abort();
             void subscription.unsubscribe().catch(() => {});
+            return;
           }
+          preparedNode?.commit();
+          handle.status = "ready";
+          handle.disconnectedDuringSync = false;
+          setActiveSubState({ threadId: next.thread_id, status: "ready" });
         },
         error => {
           nodeController?.abort();
           if (nodeController && nodeLoadControllerRef.current === nodeController) {
             nodeLoadControllerRef.current = null;
           }
-          void subscription.unsubscribe().catch(() => {});
-          if (isStillCurrent()) {
-            gateway.setError((error as Error)?.message || String(error));
+          if (activeSubRef.current?.token !== subToken) {
+            void subscription.unsubscribe().catch(() => {});
+            return;
           }
+          if (isUncertainDisconnectError(error, client.state)) {
+            // Keep the subscription registered so HitchRpcClient auto-resubscribes on reconnect.
+            handle.disconnectedDuringSync = true;
+            handle.status = "syncing";
+            setActiveSubState({ threadId: next.thread_id, status: "syncing" });
+            return;
+          }
+          void subscription.unsubscribe().catch(() => {});
+          handle.status = "error";
+          setActiveSubState({ threadId: next.thread_id, status: "error" });
+          gateway.setError((error as Error)?.message || String(error));
         },
       );
       return true;
     }
 
+    // Cold switch initiated by navigation: lock submit actions for this epoch until both subscribe and node load commit atomically.
+    // Blank-page thread.create activation passes `shouldActivate` and is already guarded by `inFlightPromptsRef`.
+    const trackColdSwitchLock = !shouldActivate;
+    if (trackColdSwitchLock) {
+      setPendingSwitchState({ epoch: capturedNavEpoch, targetId: next.thread_id });
+    }
+    let preparedNode: Awaited<ReturnType<typeof gateway.prepareNodeLoad>> | null = null;
     try {
-      await Promise.all([subscription, nodePromise]);
+      [, preparedNode] = await Promise.all([subscription, nodePromise]);
     } catch (error) {
       nodeController?.abort();
       if (nodeController && nodeLoadControllerRef.current === nodeController) {
         nodeLoadControllerRef.current = null;
       }
+      if (trackColdSwitchLock && pendingSwitchRef.current?.epoch === capturedNavEpoch) {
+        setPendingSwitchState(null);
+      }
       await subscription.unsubscribe().catch(() => {});
+      if (!isStillCurrent()) return false;
       throw error;
     }
     if (nodeController && nodeLoadControllerRef.current === nodeController) {
       nodeLoadControllerRef.current = null;
+    }
+    if (trackColdSwitchLock && pendingSwitchRef.current?.epoch === capturedNavEpoch) {
+      setPendingSwitchState(null);
     }
     if (!isStillCurrent()) {
       nodeController?.abort();
       await subscription.unsubscribe().catch(() => {});
       return false;
     }
-    activate(next.thread_id, subscription.unsubscribe);
+    preparedNode?.commit();
+    const handle: ActiveSubHandle = {
+      token: ++nextSubTokenRef.current,
+      threadId: next.thread_id,
+      unsubscribe: subscription.unsubscribe,
+      status: "ready",
+    };
+    activate(next.thread_id, handle);
     return true;
   }
 
   function openThreadFromUi(chat: ThreadSummary) {
+    const capturedEpoch = chatNavEpochRef.current;
     setError("");
     void selectThread(chat).catch(error => {
-      gateway.setError((error as Error)?.message || String(error));
+      if (chatNavEpochRef.current === capturedEpoch) {
+        gateway.setError((error as Error)?.message || String(error));
+      }
     });
   }
 
@@ -510,19 +751,34 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function select(key: string) {
+    if (id === key) {
+      pageRef.current = "studio";
+      setPage("studio");
+      const activeSub = activeSubRef.current;
+      if (activeSub && activeSub.threadId === key && activeSub.status === "error") {
+        const chat = threads.find(t => t.thread_id === key);
+        if (chat) {
+          bumpChatNavEpoch();
+          openThreadFromUi(chat);
+        }
+      }
+      return;
+    }
     bumpChatNavEpoch();
-    if (id === key) { pageRef.current = "studio"; setPage("studio"); return; }
     const chat = threads.find(t => t.thread_id === key);
     if (chat) openThreadFromUi(chat);
     else activate(key);
   }
 
   function close(key: string) {
-    bumpChatNavEpoch();
     const remaining = openIds.filter(other => other !== key);
     setOpenIds(remaining);
     if (key === drawer) setDrawer("");
-    if (key === id) select(remaining.filter(other => other !== drawer).at(-1) ?? "");
+    if (key === id) {
+      select(remaining.filter(other => other !== drawer).at(-1) ?? "");
+    } else if (pendingSwitchRef.current?.targetId === key) {
+      bumpChatNavEpoch();
+    }
   }
 
   const directories = new Map<string, WorkerDirectory>();
@@ -645,12 +901,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
+  function isSubmitBlockedForThread(threadId: string): boolean {
+    if (pendingSwitchRef.current && pendingSwitchRef.current.epoch === chatNavEpochRef.current) {
+      return true;
+    }
+    if (threadId && !threadId.startsWith("pty/")) {
+      const sub = activeSubRef.current;
+      if (!sub || sub.threadId !== threadId || sub.status !== "ready") {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async function enqueueFromDraft(
     threadId: string,
     queuedText: string,
     frozen_config: QueuedMessageConfig,
     rawText?: string,
   ): Promise<boolean> {
+    if (isSubmitBlockedForThread(threadId)) return false;
     const submitSeq = ++nextSubmitSeqRef.current;
     const rollbackText = rawText ?? queuedText;
     clearDraftNow(threadId);
@@ -670,6 +940,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const rpcText = text.trim();
     const rollbackText = rawText ?? text;
     if (!rpcText) return false;
+
+    if (isSubmitBlockedForThread(id)) {
+      return false;
+    }
 
     if (thread && snapshot && thread.origin_node_id !== snapshot.node_id) {
       return false;
@@ -711,6 +985,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       rawText: rollbackText,
       createdAtMs: Date.now(),
       baseSeqWatermark,
+      inFlight: true,
       navEpoch: capturedNavEpoch,
     };
 
@@ -724,6 +999,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (active && sourceThreadId) {
         promptDispatched = true;
         await client.threadSteer({ thread_id: sourceThreadId, text: rpcText });
+        updateOptimisticMessages(items => {
+          const updated = items.map(item => (item.id === optimisticId ? { ...item, inFlight: false } : item));
+          return reconcileOptimisticWithEvents(updated, {
+            [sourceThreadId]: gateway.getThreadEventsSnapshot(sourceThreadId),
+          });
+        });
         return true;
       }
       let current = thread;
@@ -797,14 +1078,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
           : promptResult && typeof promptResult === "object" && "turn_id" in promptResult && typeof (promptResult as { turn_id?: unknown }).turn_id === "string"
             ? (promptResult as { turn_id: string }).turn_id
             : undefined;
-      if (returnedTurnId) {
-        updateOptimisticMessages(items => {
-          const updated = items.map(item => (item.id === optimisticId ? { ...item, turnId: returnedTurnId } : item));
-          return reconcileOptimisticWithEvents(updated, {
-            [thread_id]: gateway.getThreadEventsSnapshot(thread_id),
-          });
+      updateOptimisticMessages(items => {
+        const updated = items.map(item =>
+          item.id === optimisticId
+            ? { ...item, inFlight: false, ...(returnedTurnId ? { turnId: returnedTurnId } : {}) }
+            : item,
+        );
+        return reconcileOptimisticWithEvents(updated, {
+          [thread_id]: gateway.getThreadEventsSnapshot(thread_id),
         });
-      }
+      });
       return true;
     } catch (err) {
       const reason = (err as Error)?.message || String(err);
@@ -815,6 +1098,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             item.id === optimisticId
               ? {
                   ...item,
+                  inFlight: false,
                   uncertainDisconnect: true,
                   disconnectReconnectEpoch: gateway.reconnectEpoch,
                   pendingBlankEpoch: undefined,
@@ -1257,6 +1541,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   const nodeSyncPending = Boolean(thread && snapshot && thread.origin_node_id !== snapshot.node_id);
+  const threadSyncPending = Boolean(
+    thread && (activeSubState?.threadId !== thread.thread_id || activeSubState.status !== "ready"),
+  );
+  const coldSwitchPending = Boolean(pendingSwitch && pendingSwitch.epoch === chatNavEpoch);
+  const submitSyncBlocked = threadSyncPending || coldSwitchPending;
 
   const chatPane = <>
       {handoff && thread && <HandoffSummary result={{ ...handoff, to_node_id: thread.origin_node_id,
@@ -1351,6 +1640,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         busy={busy}
         threadRunning={composerThreadRunning}
         disabled={busy || nodeSyncPending}
+        submitDisabled={submitSyncBlocked}
         approvalBar={thread && activeThreadRequests.length > 0 ? (
           <ThreadApprovalBar
             requests={activeThreadRequests}

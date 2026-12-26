@@ -239,3 +239,63 @@ it("Wave1A-1: Timeline renders optimistic user bubbles immediately without fake 
   expect(screen.getByText("Optimistic prompt")).toBeTruthy();
   expect(screen.getAllByRole("button", { name: /回滚到此轮前/ })).toHaveLength(1);
 });
+
+it("Fix-8 [P1]: out-of-order input watermark uses sorted max seq so subsequent appends never misorder text or resurrect rolled-back content", async () => {
+  const mod = await import("../src/Timeline") as Record<string, unknown>;
+  const projectTimelineIncremental = mod.projectTimelineIncremental as (
+    prev: unknown,
+    events: readonly ThreadEvent[],
+  ) => {
+    turns: Array<{ id: string; markdown: string }>;
+    visible: ThreadEvent[];
+  };
+
+  // Case A: Out-of-order [1, 5, 2] then append 3 -> must produce "1235" (matching full baseline), never "1253"
+  const oooInitial: ThreadEvent[] = [
+    ev(1, "turn-1", "assistant_delta", { text: "1" }),
+    ev(5, "turn-1", "assistant_delta", { text: "5" }),
+    ev(2, "turn-1", "assistant_delta", { text: "2" }),
+  ];
+  const oooNext: ThreadEvent[] = [
+    ...oooInitial,
+    ev(3, "turn-1", "assistant_delta", { text: "3" }),
+  ];
+
+  const baselineA = projectTimelineIncremental(null, oooNext);
+  const incA1 = projectTimelineIncremental(null, oooInitial);
+  const incA2 = projectTimelineIncremental(incA1, oooNext);
+
+  expect(baselineA.turns[0]?.markdown).toBe("1235");
+  expect(incA2.turns[0]?.markdown).toBe("1235");
+
+  // Also verify DOM rendering via Timeline rerender
+  const { rerender, unmount } = render(
+    <Timeline events={oooInitial} busy={false} onRollback={vi.fn()} />,
+  );
+  rerender(<Timeline events={oooNext} busy={false} onRollback={vi.fn()} />);
+  expect(screen.getByText("1235")).toBeTruthy();
+  unmount();
+
+  // Case B: Out-of-order [1, rollback(seq=5, before=1), 2] then append 3 -> must produce "1", never resurrect "13"
+  const rbInitial: ThreadEvent[] = [
+    ev(1, "turn-1", "assistant_delta", { text: "1" }),
+    ev(5, "marker", "rolled_back", { kind: "rolled_back", seq_before_turn: 1 }),
+    ev(2, "turn-1", "assistant_delta", { text: "2" }),
+  ];
+  const rbNext: ThreadEvent[] = [
+    ...rbInitial,
+    ev(3, "turn-1", "assistant_delta", { text: "3" }),
+  ];
+
+  const baselineB = projectTimelineIncremental(null, rbNext);
+  const incB1 = projectTimelineIncremental(null, rbInitial);
+  const incB2 = projectTimelineIncremental(incB1, rbNext);
+
+  expect(baselineB.turns[0]?.markdown).toBe("1");
+  expect(incB2.turns[0]?.markdown).toBe("1");
+
+  const r2 = render(<Timeline events={rbInitial} busy={false} onRollback={vi.fn()} />);
+  r2.rerender(<Timeline events={rbNext} busy={false} onRollback={vi.fn()} />);
+  expect(screen.getByText("1")).toBeTruthy();
+  expect(screen.queryByText("13")).toBeNull();
+});

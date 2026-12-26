@@ -238,6 +238,7 @@ export type TimelineProjectionState = {
   sourceLength: number;
   threadId: string | null;
   lastSourceSeq: number;
+  sourceWasOutOfOrder: boolean;
   visible: ThreadEvent[];
   turns: ProjectedTurn[];
   turnIndexById: Map<string, number>;
@@ -286,13 +287,26 @@ function projectTimelineFull(events: readonly ThreadEvent[]): TimelineProjection
     turnIndexById.set(turnId, i);
     turns.push(buildProjectedTurn(turnId, items, i, i === entries.length - 1));
   }
-  const lastSourceSeq = events.length > 0 ? events.at(-1)!.seq : -1;
+  let lastSourceSeq = -1;
+  let sourceWasOutOfOrder = false;
+  let prevSeq = -1;
+  for (let i = 0; i < events.length; i += 1) {
+    const seq = events[i]!.seq;
+    if (i > 0 && seq <= prevSeq) {
+      sourceWasOutOfOrder = true;
+    }
+    prevSeq = seq;
+    if (i === 0 || seq > lastSourceSeq) {
+      lastSourceSeq = seq;
+    }
+  }
   const threadId = events.length > 0 ? events[0]!.thread_id : null;
   return {
     sourceEvents: events,
     sourceLength: events.length,
     threadId,
     lastSourceSeq,
+    sourceWasOutOfOrder,
     visible,
     turns,
     turnIndexById,
@@ -402,6 +416,7 @@ export function projectTimelineIncremental(
     sourceLength: events.length,
     threadId: expectedThreadId,
     lastSourceSeq: expectedLastSeq,
+    sourceWasOutOfOrder: prev.sourceWasOutOfOrder,
     visible,
     turns: nextTurns,
     turnIndexById: nextTurnIndexById,
@@ -978,24 +993,32 @@ export function Timeline({
   const canInspectTrace = Boolean(onInspectTrace);
   const canHandoff = Boolean(onHandoff);
 
-  const inlineOptimisticByTurnId = useMemo(() => {
-    const map = new Map<string, OptimisticTimelineMessage>();
-    if (!optimisticMessages?.length) return map;
+  const { inlineOptimisticByTurnId, suppressedOptimisticIds } = useMemo(() => {
+    const inline = new Map<string, OptimisticTimelineMessage>();
+    const suppressed = new Set<string>();
+    if (!optimisticMessages?.length) {
+      return { inlineOptimisticByTurnId: inline, suppressedOptimisticIds: suppressed };
+    }
     for (const item of optimisticMessages) {
       if (item.turnId && turnIndexById.has(item.turnId)) {
         const target = turns[turnIndexById.get(item.turnId)!];
-        if (target && !target.blocks.some(b => b.kind === "user")) {
-          map.set(item.turnId, item);
+        if (target) {
+          if (target.blocks.some(b => b.kind === "user")) {
+            suppressed.add(item.id);
+          } else if (!inline.has(item.turnId)) {
+            inline.set(item.turnId, item);
+            suppressed.add(item.id);
+          }
         }
       }
     }
-    return map;
+    return { inlineOptimisticByTurnId: inline, suppressedOptimisticIds: suppressed };
   }, [optimisticMessages, turns, turnIndexById]);
 
   const trailingOptimistic = useMemo(() => {
     if (!optimisticMessages?.length) return [];
-    return optimisticMessages.filter(item => !item.turnId || inlineOptimisticByTurnId.get(item.turnId) !== item);
-  }, [optimisticMessages, inlineOptimisticByTurnId]);
+    return optimisticMessages.filter(item => !suppressedOptimisticIds.has(item.id));
+  }, [optimisticMessages, suppressedOptimisticIds]);
 
   return (
     <div className="timeline-shell">

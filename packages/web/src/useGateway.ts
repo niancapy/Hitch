@@ -129,6 +129,18 @@ type IssueOverlay =
   | { deleted: true }
   | { deleted: false; issue: BoardIssue };
 
+type ProjectOverlay =
+  | { deleted: true }
+  | { deleted: false; project: ProjectSummary };
+
+type MountOverlay =
+  | { deleted: true }
+  | { deleted: false; mount: ProjectMount };
+
+type ProfileOverlay =
+  | { deleted: true }
+  | { deleted: false; profile: WorkerProfile };
+
 type BotOverlay =
   | { deleted: true }
   | { deleted: false; bot: BotRecord };
@@ -149,6 +161,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [arenas, setArenas] = useState<ArenaSession[]>([]);
   const [arenaResults, setArenaResults] = useState<Record<string, ArenaAdoptResult | ArenaDiscardResult>>({});
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const projectsRef = useRef<ProjectSummary[]>([]);
+  projectsRef.current = projects;
   const [mounts, setMounts] = useState<ProjectMount[]>([]);
   const [issues, setIssues] = useState<BoardIssue[]>([]);
   const [commentsByIssue, setCommentsByIssue] = useState<Record<string, BoardComment[]>>({});
@@ -192,6 +206,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [settings, setSettings] = useState<NodeSettingsSnapshot>();
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
   const [settingsId, setSettingsId] = useState("");
+  const settingsIdRef = useRef("");
+  settingsIdRef.current = settingsId;
   const [metadata, setMetadata] = useState(() => new Map<string, Pick<Device, "os" | "version">>());
   const selection = useRef(0);
   const [hosts, setHosts] = useState<HostsListResult>();
@@ -205,6 +221,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const hostVersion = useRef(0);
   const inFlightIssueOverlay = useRef<Map<string, IssueOverlay> | null>(null);
   const inFlightIssueReceipts = useRef<Map<string, VerifyGateReceipt> | null>(null);
+  const inFlightProjectOverlay = useRef<Map<string, ProjectOverlay> | null>(null);
+  const inFlightMountOverlay = useRef<Map<string, MountOverlay> | null>(null);
+  const inFlightProfileOverlay = useRef<Map<string, ProfileOverlay> | null>(null);
   const inFlightBotOverlay = useRef<Map<string, BotOverlay> | null>(null);
   const inFlightBotMind = useRef<Map<string, { soul_sha256: string; memory_sha256: string }> | null>(null);
   const inFlightTakeoverOverlay = useRef<Map<string, TakeoverOverlay> | null>(null);
@@ -787,6 +806,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function saveProfile(profile: WorkerProfile) {
     return run(async () => {
       const saved = await client.profileUpsert(profile);
+      inFlightProfileOverlay.current?.set(saved.profile_id, { deleted: false, profile: saved });
       setProfiles(rows => [saved, ...rows.filter(p => p.profile_id !== saved.profile_id)]);
     });
   }
@@ -795,6 +815,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.profileDelete({ profile_id });
       if (!result.deleted) throw new Error("工种删除失败，请刷新后重试");
+      inFlightProfileOverlay.current?.set(profile_id, { deleted: true });
       setProfiles(rows => rows.filter(p => p.profile_id !== profile_id));
     });
   }
@@ -827,19 +848,26 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function upsertProject(params: ProjectUpsertParams) {
     return run(async () => {
       const saved = await client.projectUpsert(params);
+      inFlightDeletedProjects.current?.delete(saved.project_id);
+      const existing = projectsRef.current.find(p => p.project_id === saved.project_id);
+      const summary: ProjectSummary = {
+        project_id: saved.project_id,
+        name: saved.name,
+        conventions_path: saved.conventions_path,
+        max_auto_cycles: saved.max_auto_cycles,
+        verify_commands: saved.verify_commands,
+        mount_count: existing?.mount_count ?? 0,
+        active_issue_count: existing?.active_issue_count ?? 0,
+        last_hlc_key: saved.last_hlc_key,
+      };
+      inFlightProjectOverlay.current?.set(saved.project_id, { deleted: false, project: summary });
       setProjects(rows => {
         const previous = rows.find(p => p.project_id === saved.project_id);
-        const summary: ProjectSummary = {
-          project_id: saved.project_id,
-          name: saved.name,
-          conventions_path: saved.conventions_path,
-          max_auto_cycles: saved.max_auto_cycles,
-          verify_commands: saved.verify_commands,
-          mount_count: previous?.mount_count ?? 0,
-          active_issue_count: previous?.active_issue_count ?? 0,
-          last_hlc_key: saved.last_hlc_key,
-        };
-        return previous ? rows.map(p => p.project_id === saved.project_id ? summary : p) : [...rows, summary];
+        const nextSummary: ProjectSummary = previous
+          ? { ...summary, mount_count: previous.mount_count, active_issue_count: previous.active_issue_count }
+          : summary;
+        inFlightProjectOverlay.current?.set(saved.project_id, { deleted: false, project: nextSummary });
+        return previous ? rows.map(p => p.project_id === saved.project_id ? nextSummary : p) : [...rows, nextSummary];
       });
     });
   }
@@ -849,6 +877,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       const result = await client.projectDelete({ project_id });
       if (!result.deleted) throw new Error("工程删除失败，请刷新后重试");
       inFlightDeletedProjects.current?.add(project_id);
+      inFlightProjectOverlay.current?.set(project_id, { deleted: true });
       setProjects(rows => rows.filter(p => p.project_id !== project_id));
       setMounts(rows => rows.filter(m => m.project_id !== project_id));
       setIssues(rows => rows.filter(i => i.project_id !== project_id));
@@ -860,11 +889,20 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function upsertMount(params: MountUpsertParams) {
     return run(async () => {
       const saved = await client.mountUpsert(params);
+      inFlightMountOverlay.current?.set(saved.mount_id, { deleted: false, mount: saved });
       setMounts(rows => {
         const exists = rows.some(m => m.mount_id === saved.mount_id);
         const next = exists ? rows.map(m => m.mount_id === saved.mount_id ? saved : m) : [...rows, saved];
         const count = next.filter(m => !m.deleted && m.project_id === saved.project_id).length;
-        setProjects(ps => ps.map(p => p.project_id === saved.project_id ? { ...p, mount_count: count } : p));
+        setProjects(ps => ps.map(p => {
+          if (p.project_id !== saved.project_id) return p;
+          const updated = { ...p, mount_count: count };
+          const projOverlay = inFlightProjectOverlay.current?.get(saved.project_id);
+          if (projOverlay && !projOverlay.deleted) {
+            inFlightProjectOverlay.current!.set(saved.project_id, { deleted: false, project: updated });
+          }
+          return updated;
+        }));
         return next;
       });
     });
@@ -874,12 +912,21 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return run(async () => {
       const result = await client.mountDelete({ mount_id });
       if (!result.deleted) throw new Error("挂载点删除失败，请刷新后重试");
+      inFlightMountOverlay.current?.set(mount_id, { deleted: true });
       setMounts(rows => {
         const targetMount = rows.find(m => m.mount_id === mount_id);
         const next = rows.filter(m => m.mount_id !== mount_id);
         if (targetMount) {
           const count = next.filter(m => !m.deleted && m.project_id === targetMount.project_id).length;
-          setProjects(ps => ps.map(p => p.project_id === targetMount.project_id ? { ...p, mount_count: count } : p));
+          setProjects(ps => ps.map(p => {
+            if (p.project_id !== targetMount.project_id) return p;
+            const updated = { ...p, mount_count: count };
+            const projOverlay = inFlightProjectOverlay.current?.get(targetMount.project_id);
+            if (projOverlay && !projOverlay.deleted) {
+              inFlightProjectOverlay.current!.set(targetMount.project_id, { deleted: false, project: updated });
+            }
+            return updated;
+          }));
         }
         return next;
       });
@@ -1229,17 +1276,30 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     }
   }
 
-  async function loadNode(id: string, signal?: AbortSignal) {
+  async function prepareNodeLoad(id: string, signal?: AbortSignal) {
     const version = ++nodeLoadVersion.current;
     const { node, config } = await readNode(id);
-    if (signal?.aborted || version !== nodeLoadVersion.current) return;
-    target.current = id;
-    setSnapshot(node);
-    if (!settingsId || settingsId === id) {
-      setSettingsId(id);
-      updateSettings(node, config);
-      void readQuota(id).catch(report);
-    }
+    return {
+      node,
+      config,
+      commit() {
+        if (signal?.aborted || version !== nodeLoadVersion.current) return false;
+        target.current = id;
+        setSnapshot(node);
+        if (!settingsIdRef.current || settingsIdRef.current === id) {
+          settingsIdRef.current = id;
+          setSettingsId(id);
+          updateSettings(node, config);
+          void readQuota(id).catch(report);
+        }
+        return true;
+      },
+    };
+  }
+
+  async function loadNode(id: string, signal?: AbortSignal) {
+    const prepared = await prepareNodeLoad(id, signal);
+    prepared.commit();
   }
 
   async function refreshHosts() {
@@ -1298,6 +1358,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     const beforeArenas = new Set(arenas);
     const issueOverlay = new Map<string, IssueOverlay>();
     const issueReceipts = new Map<string, VerifyGateReceipt>();
+    const projectOverlay = new Map<string, ProjectOverlay>();
+    const mountOverlay = new Map<string, MountOverlay>();
+    const profileOverlay = new Map<string, ProfileOverlay>();
     const botOverlay = new Map<string, BotOverlay>();
     const botMind = new Map<string, { soul_sha256: string; memory_sha256: string }>();
     const takeoverOverlay = new Map<string, TakeoverOverlay>();
@@ -1306,6 +1369,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     const continuationOverlay = new Map<string, TurnContinuationRecord>();
     inFlightIssueOverlay.current = issueOverlay;
     inFlightIssueReceipts.current = issueReceipts;
+    inFlightProjectOverlay.current = projectOverlay;
+    inFlightMountOverlay.current = mountOverlay;
+    inFlightProfileOverlay.current = profileOverlay;
     inFlightBotOverlay.current = botOverlay;
     inFlightBotMind.current = botMind;
     inFlightTakeoverOverlay.current = takeoverOverlay;
@@ -1316,6 +1382,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     function releaseOverlays() {
       if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
       if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
+      if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
+      if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
+      if (inFlightProfileOverlay.current === profileOverlay) inFlightProfileOverlay.current = null;
       if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
       if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
       if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
@@ -1357,7 +1426,20 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         const backgroundTasks: Promise<void>[] = [
           ...(settingsId && settingsId !== target.current ? [safeBackground(selectSettings(settingsId))] : []),
           safeBackground(client.profileList().then(list => {
-            if (!controller.signal.aborted) setProfiles(list);
+            if (controller.signal.aborted) return;
+            const map = new Map(list.map(p => [p.profile_id, p]));
+            for (const [id, entry] of profileOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else {
+                const snap = map.get(id);
+                if (!snap || entry.profile.updated_at_ms >= snap.updated_at_ms) {
+                  map.set(id, entry.profile);
+                }
+              }
+            }
+            if (inFlightProfileOverlay.current === profileOverlay) inFlightProfileOverlay.current = null;
+            setProfiles(Array.from(map.values()));
           })),
           safeBackground(client.prefsUiSurfaceGet().then(p => {
             if (!controller.signal.aborted) setPrefs(p);
@@ -1385,10 +1467,61 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
             setContinuationsByThread(Object.fromEntries(map.entries()));
           })),
           safeBackground(client.projectList().then(list => {
-            if (!controller.signal.aborted) setProjects(list);
+            if (controller.signal.aborted) return;
+            const map = new Map(
+              list.filter(p => !deletedProjects.has(p.project_id)).map(p => [p.project_id, p]),
+            );
+            for (const [id, entry] of projectOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else if (!deletedProjects.has(id)) {
+                const snap = map.get(id);
+                if (!snap || entry.project.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(
+                    id,
+                    snap
+                      ? {
+                          ...entry.project,
+                          mount_count: Math.max(entry.project.mount_count, snap.mount_count),
+                          active_issue_count: Math.max(entry.project.active_issue_count, snap.active_issue_count),
+                        }
+                      : entry.project,
+                  );
+                }
+              }
+            }
+            if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
+            setProjects(Array.from(map.values()));
           })),
           safeBackground(client.mountList().then(list => {
-            if (!controller.signal.aborted) setMounts(list.filter(m => !m.deleted));
+            if (controller.signal.aborted) return;
+            const map = new Map(
+              list.filter(m => !m.deleted && !deletedProjects.has(m.project_id)).map(m => [m.mount_id, m]),
+            );
+            for (const [id, entry] of mountOverlay) {
+              if (entry.deleted) {
+                map.delete(id);
+              } else if (!deletedProjects.has(entry.mount.project_id)) {
+                const snap = map.get(id);
+                if (!snap || entry.mount.last_hlc_key >= snap.last_hlc_key) {
+                  map.set(id, entry.mount);
+                }
+              }
+            }
+            if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
+            const merged = Array.from(map.values());
+            setMounts(merged);
+            if (mountOverlay.size > 0) {
+              const countsByProject = new Map<string, number>();
+              for (const m of merged) {
+                if (!m.deleted) {
+                  countsByProject.set(m.project_id, (countsByProject.get(m.project_id) ?? 0) + 1);
+                }
+              }
+              setProjects(ps =>
+                ps.map(p => ({ ...p, mount_count: countsByProject.get(p.project_id) ?? p.mount_count })),
+              );
+            }
           })),
           safeBackground(client.boardIssueList().then(list => {
             if (controller.signal.aborted) return;
@@ -1570,7 +1703,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
-    snapshot, loadNode, nodes, online, local, hosts, refreshHosts,
+    snapshot, loadNode, prepareNodeLoad, nodes, online, local, hosts, refreshHosts,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, selectSettings, updateSettings,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
