@@ -741,17 +741,17 @@ impl GatewayState {
         let state = self.clone();
         tokio::spawn(async move {
             let text = wire_text.unwrap_or(text);
-            let mut events = TurnEvents {
+            let mut events = TurnEvents::new(EventSink::Thread {
                 hub: hub.clone(),
                 thread: thread_id.clone(),
                 turn: turn.clone(),
-                batch: DeltaBatch::default(),
-            };
+            });
             let result = async {
                 let mut remaining = fallbacks.into_iter();
                 loop {
                     let result = if state.remote(&target) {
                         let launch = super::orchestration::Launch {
+                            stream: true,
                             adapter: adapter.clone(),
                             model: model.clone(),
                             effort: effort.clone(),
@@ -760,14 +760,7 @@ impl GatewayState {
                             handoff: handoff.clone(),
                             text: text.clone(),
                         };
-                        tokio::select! {
-                            _ = &mut rx => AcpTurnResult{stop_reason:AcpStopReason::Cancelled,final_text:String::new()},
-                            result = state.remote_turn(&target,launch,None,None) => {
-                                let (turn, _) = result?;
-                                events.delta(Kind::AssistantDelta,&turn.final_text).await?;
-                                turn
-                            }
-                        }
+                        state.remote_turn(&target,launch,None,None,Some((&mut events, &mut rx))).await?.0
                     } else {
                         let replay = session.spawned.lock().unwrap().as_mut().unwrap().replay.take();
                         let handoff_text = handoff.as_deref().zip(replay)
@@ -799,6 +792,7 @@ impl GatewayState {
                     if !matches!(result.stop_reason, AcpStopReason::QuotaExhausted { .. }) || remaining.len() == 0 {
                         return Ok(result);
                     }
+                    let partial_reply = state.remote(&target) && events.batch.kind == Some(Kind::AssistantDelta);
                     state.retire_endpoint(&thread_id, &session, &mut endpoint);
                     events.flush().await?;
                     let catalog = state.orchestrator().worker_catalog(&Default::default()).await.map_err(internal)?;
@@ -807,6 +801,12 @@ impl GatewayState {
                     )) else {
                         return Ok(result);
                     };
+                    // The timeline hides ModelChanged and joins adjacent assistant chunks.
+                    if partial_reply {
+                        hub.append(&thread_id, &turn, Kind::ThoughtDelta, &json!({
+                            "text": "429 · Retrying with fallback"
+                        })).map_err(internal)?;
+                    }
                     session.turn_guard.mark_prompt_start();
                     target = next.node_id;
                     adapter = next.adapter;
@@ -1028,14 +1028,28 @@ struct DeltaBatch {
     deadline: Option<tokio::time::Instant>,
 }
 
-struct TurnEvents {
-    hub: Arc<ThreadEventHub>,
-    thread: ThreadId,
-    turn: TurnId,
+pub(super) enum EventSink {
+    Thread {
+        hub: Arc<ThreadEventHub>,
+        thread: ThreadId,
+        turn: TurnId,
+    },
+    Mesh(super::orchestration::MeshStream),
+}
+
+pub(super) struct TurnEvents {
+    pub(super) sink: EventSink,
     batch: DeltaBatch,
 }
 
 impl TurnEvents {
+    pub(super) fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            batch: DeltaBatch::default(),
+        }
+    }
+
     async fn commit(&mut self, finish: bool) -> RpcResult<()> {
         let mut batch = std::mem::take(&mut self.batch);
         let Some(kind) = batch.kind else {
@@ -1047,38 +1061,54 @@ impl TurnEvents {
             }
             return Ok(());
         }
-        let hub = self.hub.clone();
-        let thread = self.thread.clone();
-        let turn = self.turn.clone();
-        self.batch = tokio::task::spawn_blocking(move || {
-            let event = hub
-                .commit(&thread, || {
-                    hub.storage.append_stream_delta(
-                        &thread,
-                        &turn,
-                        kind,
-                        &mut batch.stream,
-                        &batch.text,
-                        finish,
-                        now_ms(),
-                    )
+        let emitted = match &mut self.sink {
+            EventSink::Thread { hub, thread, turn } => {
+                let hub = hub.clone();
+                let thread = thread.clone();
+                let turn = turn.clone();
+                let (updated, emitted) = tokio::task::spawn_blocking(move || {
+                    let event = hub
+                        .commit(&thread, || {
+                            hub.storage.append_stream_delta(
+                                &thread,
+                                &turn,
+                                kind,
+                                &mut batch.stream,
+                                &batch.text,
+                                finish,
+                                now_ms(),
+                            )
+                        })
+                        .map_err(internal)?;
+                    Ok::<_, JsonRpcError>((batch, event.is_some()))
                 })
-                .map_err(internal)?;
-            if finish {
-                return Ok::<_, JsonRpcError>(DeltaBatch::default());
+                .await
+                .map_err(internal)??;
+                batch = updated;
+                emitted
             }
-            batch.emitted |= event.is_some();
+            EventSink::Mesh(mesh) => {
+                mesh.send(kind, &mut batch.stream, &batch.text, finish)
+                    .await?
+            }
+        };
+        if !finish {
+            batch.emitted |= emitted;
             batch.text.clear();
             batch.deadline = None;
-            Ok(batch)
-        })
-        .await
-        .map_err(internal)??;
+            self.batch = batch;
+        }
         Ok(())
     }
 
-    async fn flush(&mut self) -> RpcResult<()> {
+    pub(super) async fn flush(&mut self) -> RpcResult<()> {
         self.commit(true).await
+    }
+
+    // Mesh already batches on the target's clock. Persist each frame without another 20ms wait.
+    pub(super) async fn remote_delta(&mut self, kind: Kind, text: &str) -> RpcResult<()> {
+        self.delta(kind, text).await?;
+        self.commit(false).await
     }
 
     async fn delta(&mut self, kind: Kind, mut chunk: &str) -> RpcResult<()> {
@@ -1111,6 +1141,26 @@ impl TurnEvents {
             AcpTurnEvent::ThoughtDelta { text } => {
                 return self.delta(Kind::ThoughtDelta, &text).await;
             }
+            _ => {}
+        }
+        // Non-text ACP updates can bisect a credential. They never end a Mesh segment.
+        let (hub, thread, turn) = match &mut self.sink {
+            EventSink::Thread { hub, thread, turn } => (hub.clone(), thread.clone(), turn.clone()),
+            EventSink::Mesh(mesh) => {
+                if let AcpTurnEvent::ApiUsage {
+                    provisional: false,
+                    input_tokens,
+                    output_tokens,
+                    ..
+                } = event
+                {
+                    mesh.input_tokens = mesh.input_tokens.saturating_add(input_tokens);
+                    mesh.output_tokens = mesh.output_tokens.saturating_add(output_tokens);
+                }
+                return Ok(());
+            }
+        };
+        match event {
             // An interleaved permission or stderr notification can bisect a credential.
             AcpTurnEvent::PermissionRequested { .. }
             | AcpTurnEvent::PermissionResolved { .. }
@@ -1121,31 +1171,13 @@ impl TurnEvents {
             AcpTurnEvent::TurnFinished { .. } => return self.flush().await,
             _ => self.flush().await?,
         }
-        let hub = self.hub.clone();
-        let thread = self.thread.clone();
-        let turn = self.turn.clone();
         tokio::task::spawn_blocking(move || persist_event(&hub, &thread, &turn, event))
             .await
             .map_err(internal)?
     }
 }
 
-pub(super) async fn drive(
-    endpoint: &mut Endpoint,
-    text: &str,
-    cancel: &mut oneshot::Receiver<()>,
-    guard: &AcpTurnGuardState,
-    reply_grace: Duration,
-    mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<()>,
-) -> RpcResult<AcpTurnResult> {
-    drive_inner(endpoint, text, cancel, guard, reply_grace, None, |event| {
-        observe(event)?;
-        Ok(None)
-    })
-    .await
-}
-
-async fn drive_inner(
+pub(super) async fn drive_inner(
     endpoint: &mut Endpoint,
     text: &str,
     cancel: &mut oneshot::Receiver<()>,

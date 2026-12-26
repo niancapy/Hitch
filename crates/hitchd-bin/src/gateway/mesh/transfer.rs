@@ -57,11 +57,14 @@ impl Transfer {
         fields: &[&'static str],
     ) -> RpcResult<(&'static str, Value)> {
         loop {
-            let (route, frame) = self
-                .frames
-                .recv()
-                .await
-                .map_err(|_| error(502, "Transfer interrupted"))?;
+            let (route, frame) = match self.frames.recv().await {
+                Ok(frame) => frame,
+                // Sequenced worker deltas can skip to the authoritative outcome.
+                Err(broadcast::error::RecvError::Lagged(_)) if fields.contains(&"delta") => {
+                    continue;
+                }
+                Err(_) => return Err(error(502, "Transfer interrupted")),
+            };
             if route.origin_node_id != self.peer {
                 continue;
             }

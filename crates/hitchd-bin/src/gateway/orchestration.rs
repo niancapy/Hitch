@@ -1,4 +1,5 @@
 mod remote;
+pub(super) use remote::MeshStream;
 
 use super::{
     GatewayState, RpcResult, now_ms,
@@ -396,6 +397,7 @@ impl WorkerExecutor for GatewayWorker<'_> {
             PathBuf::from(&state.registry.config().worktree_root).join(&req.thread_id.0)
         });
         let launch = Launch {
+            stream: false,
             end_at_reply: true,
             handoff: None,
             adapter: req.adapter,
@@ -449,7 +451,13 @@ impl WorkerExecutor for GatewayWorker<'_> {
                 None
             };
             state
-                .remote_turn(&req.node_id, launch, arena.then_some(root.as_path()), bot_auth)
+                .remote_turn(
+                    &req.node_id,
+                    launch,
+                    arena.then_some(root.as_path()),
+                    bot_auth,
+                    None,
+                )
                 .await
         } else {
             let handler: Arc<dyn AcpPermissionHandler> = if arena {
@@ -470,6 +478,7 @@ impl WorkerExecutor for GatewayWorker<'_> {
                     req.strip_orchestration_mcp || req.depth >= 1,
                     handler,
                     &mut self.workspace,
+                    None,
                 )
                 .await
         }
@@ -545,6 +554,8 @@ fn catalog_entries(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Launch {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream: bool,
     pub adapter: AdapterKind,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -664,6 +675,7 @@ impl GatewayState {
         strip: bool,
         handler: Arc<dyn AcpPermissionHandler>,
         workspace: &mut Option<WorkerWorkspace>,
+        remote: Option<(&mut runtime::TurnEvents, &mut oneshot::Receiver<()>)>,
     ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
         let mut budget =
             TurnBudget::new(launch.max_turn_budget_usd).map_err(orchestration_error)?;
@@ -720,18 +732,33 @@ impl GatewayState {
                 .map_err(internal)?,
         );
         let (_cancel, mut rx) = oneshot::channel();
+        let (mut events, cancel) = match remote {
+            Some((events, cancel)) => (Some(events), cancel),
+            None => (None, &mut rx),
+        };
         let mut streamed = String::new();
         let guard = AcpTurnGuardState::new(launch.end_at_reply);
         guard.mark_prompt_start();
-        let result = runtime::drive(&mut engine, &text, &mut rx, &guard, self.reply_end_grace, |event| {
-            self.charge(&launch.adapter, &event, &mut budget)?;
-            if let AcpTurnEvent::AssistantDelta { text } = event {
-                streamed.push_str(&text);
-            }
-            Ok(())
-        })
+        let result = runtime::drive_inner(
+            &mut engine,
+            &text,
+            cancel,
+            &guard,
+            self.reply_end_grace,
+            events.as_deref_mut(),
+            |event| {
+                self.charge(&launch.adapter, &event, &mut budget)?;
+                if let AcpTurnEvent::AssistantDelta { text } = &event {
+                    streamed.push_str(text);
+                }
+                Ok(launch.stream.then_some(event))
+            },
+        )
         .await;
         guard.mark_prompt_settled();
+        if let Some(events) = events {
+            events.flush().await?;
+        }
         let mut result = result?;
         self.cooldown(&launch.adapter, &result.stop_reason)?;
         if result.final_text.is_empty() {

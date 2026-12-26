@@ -57,6 +57,9 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
             }
         }
         if (text === "throttle" || model === "limited") {
+            if (text.includes("remote retry")) {
+                send({jsonrpc:"2.0",method:"session/update",params:{sessionId:"s",update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"partial!"}}}});
+            }
             send({jsonrpc:"2.0",id,error:{code:429,message:"quota exhausted",data:{reset_at_ms:4102444800000}}});
             return;
         }
@@ -811,13 +814,36 @@ async fn arena_real_worktrees_diff_adopt_and_discard() {
 
 #[tokio::test]
 async fn handoff_retries_after_first_turn_quota() {
+    check_handoff_retry(false).await;
+}
+
+#[tokio::test]
+async fn remote_stream_429_isolates_attempts() {
+    check_handoff_retry(true).await;
+}
+
+async fn check_handoff_retry(remote: bool) {
     let dir = fixture(false);
     let home = HitchHomePaths::new(dir.path());
     let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
     config.agents.claude = config.agents.codex.clone();
     config.save_atomic(&home).unwrap();
-    let server = start(dir).await;
+    let target = start(dir).await;
+    let caller = if remote {
+        Some(start(fixture(false)).await)
+    } else {
+        None
+    };
+    let server = caller.as_ref().unwrap_or(&target);
     let mut ws = server.connect().await;
+    if remote {
+        mesh::pair_agents(
+            &mut ws,
+            &target,
+            json!([{"slot":"codex"},{"slot":"claude"}]),
+        )
+        .await;
+    }
     let mut events = server.connect().await;
     let mut params = server.create_params();
     params["workspace_path"] = json!(repo(&server));
@@ -825,7 +851,12 @@ async fn handoff_retries_after_first_turn_quota() {
     let mut limited = profile();
     limited["default_model"] = json!("limited");
     rpc(&mut ws, "profile.upsert", limited).await;
-    let handoff = rpc(&mut ws, "thread.handoff", json!({"thread_id":thread["thread_id"],"target_profile_id":"review","extra_instruction":"continue"})).await;
+    let mut request = json!({"thread_id":thread["thread_id"],"target_profile_id":"review","extra_instruction":"continue"});
+    if remote {
+        request["target_node_id"] = json!(target.node);
+        request["extra_instruction"] = json!("remote retry");
+    }
+    let handoff = rpc(&mut ws, "thread.handoff", request).await;
     let id = serde_json::from_value(handoff["to_thread_id"].clone()).unwrap();
     let quota = update(&mut events, "event.quota_updated").await;
     assert_eq!(quota["cooldowns"][0]["adapter"]["slot"], "claude");
@@ -855,7 +886,27 @@ async fn handoff_retries_after_first_turn_quota() {
         .find(|e| e.event_kind == ThreadEventKind::ModelChanged)
         .unwrap();
     assert_eq!(changed.payload["model"], "alternate");
-    assert_eq!(changed.payload["origin_node_id"], server.node);
+    assert_eq!(changed.payload["origin_node_id"], target.node);
+    if remote {
+        assert!(
+            history
+                .iter()
+                .any(|e| e.event_kind == ThreadEventKind::AssistantDelta
+                    && e.payload["text"] == "partial!")
+        );
+        let after: String = history
+            .iter()
+            .filter(|e| e.seq > changed.seq && e.event_kind == ThreadEventKind::AssistantDelta)
+            .map(|e| e.payload["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(after, last.payload["final_text"]);
+        assert!(
+            history
+                .iter()
+                .any(|e| e.event_kind == ThreadEventKind::ThoughtDelta
+                    && e.payload["text"].as_str().unwrap().contains("429"))
+        );
+    }
     assert_eq!(
         server.hub.storage.get_thread(&id).unwrap().unwrap().adapter,
         AdapterKind::Codex

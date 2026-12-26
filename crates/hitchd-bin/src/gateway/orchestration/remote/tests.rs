@@ -1,9 +1,323 @@
 use super::*;
 use crate::gateway::rpc;
 use hitchd_acp::config::HitchHomePaths;
+use hitchd_acp::{AcpEndpoint, AcpError, AcpSessionConfig, config::NodeLocalConfig};
 use hitchd_mesh::{access_link::create_access_link, relay::MeshRouter};
 use hitchd_orchestrator::{CallerScope, WorkerSpawnRequest};
 use tokio::net::TcpListener;
+use tokio::sync::{Notify, mpsc};
+
+#[derive(Clone, Default)]
+struct Gate(Arc<Notify>);
+
+#[async_trait]
+impl runtime::EndpointSpawner for Gate {
+    async fn spawn(
+        &self,
+        _: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        _: Arc<dyn AcpPermissionHandler>,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        std::fs::write(config.workspace_root.join(".env"), "TOKEN=target-only-密钥").unwrap();
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl AcpEndpoint for Gate {
+    fn adapter(&self) -> &AdapterKind {
+        &AdapterKind::Codex
+    }
+    fn session_id(&self) -> &str {
+        "gate"
+    }
+    async fn prompt(
+        &mut self,
+        prompt: &str,
+        tx: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
+    ) -> Result<AcpTurnResult, AcpError> {
+        let tx = tx.unwrap();
+        if prompt.ends_with("burst") {
+            tx.send(AcpTurnEvent::AssistantDelta {
+                text: "恢复!".repeat(50_000),
+            })
+            .unwrap();
+            return Ok(AcpTurnResult {
+                stop_reason: AcpStopReason::EndTurn,
+                final_text: String::new(),
+            });
+        }
+        for text in ["first!target-", "only-密钥", " done!"] {
+            tx.send(AcpTurnEvent::AssistantDelta { text: text.into() })
+                .unwrap();
+            if text == "first!target-" {
+                tx.send(AcpTurnEvent::ApiUsage {
+                    provisional: false,
+                    provider_name: "test".into(),
+                    input_tokens: 11,
+                    output_tokens: 2,
+                    est_cost_usd: 0.0,
+                })
+                .unwrap();
+            }
+        }
+        self.0.notified().await;
+        Ok(AcpTurnResult {
+            stop_reason: AcpStopReason::EndTurn,
+            final_text: "first!target-only-密钥 done! tail".into(),
+        })
+    }
+    async fn steer(&mut self, _: &str) -> Result<(), AcpError> {
+        unreachable!()
+    }
+    async fn set_model(&mut self, _: &str, _: Option<&str>) -> Result<(), AcpError> {
+        unreachable!()
+    }
+    async fn cancel(&mut self) -> Result<(), AcpError> {
+        Ok(())
+    }
+    async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
+        Ok(())
+    }
+}
+
+async fn stream_pair(
+    gate: Option<Gate>,
+) -> (
+    tempfile::TempDir,
+    Arc<GatewayState>,
+    Arc<GatewayState>,
+    ThreadId,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        let home = HitchHomePaths::new(root.path().join(name));
+        let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+        config.agents.codex.enabled = true;
+        config.save_atomic(&home).unwrap();
+        GatewayState::open(home).unwrap()
+    };
+    let local = Arc::new(open("caller"));
+    local.mesh.bind(&local).unwrap();
+    let mut peer = open("target");
+    if let Some(gate) = &gate {
+        peer.spawner = Arc::new(gate.clone());
+    }
+    let peer = Arc::new(peer);
+    if gate.is_some() {
+        peer.mesh.bind(&peer).unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (link, _) = create_access_link(&peer.mesh.identity, "peer", &addr, &[]).unwrap();
+    let (node, accepted) = tokio::join!(local.mesh.router.pair(&link), async {
+        peer.mesh
+            .router
+            .accept_ws(listener.accept().await.unwrap().0)
+            .await
+    });
+    accepted.unwrap();
+    let params = serde_json::from_value(
+        json!({"target_node_id":node.unwrap(), "adapter":{"slot":"codex"},
+        "thread_kind":"direct","permission_mode":"ask","project_id":"project"}),
+    )
+    .unwrap();
+    let id = local.create(params, None).unwrap().thread_id;
+    (root, local, peer, id)
+}
+
+#[tokio::test]
+async fn remote_stream_disconnect_ends_gated_turn() {
+    let (_dir, local, peer, id) = stream_pair(Some(Gate::default())).await;
+    let mut live = local.hub.subscribe(&id);
+    local.prompt(id, Prompt::Text("go".into())).await.unwrap();
+    loop {
+        let event = timeout(Duration::from_secs(3), live.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.event_kind {
+            ThreadEventKind::AssistantDelta if event.payload["text"] == "first!" => local
+                .mesh
+                .peers
+                .remove_peer(peer.mesh.router.node_id())
+                .unwrap(),
+            ThreadEventKind::TurnFailed => break,
+            ThreadEventKind::TurnCompleted => panic!("disconnected turn completed"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_stream_burst_recovers_after_slow_storage() {
+    let (_dir, local, _peer, id) = stream_pair(Some(Gate::default())).await;
+    let mut live = local.hub.subscribe(&id);
+    local
+        .prompt(id, Prompt::Text("burst".into()))
+        .await
+        .unwrap();
+    let mut body = String::new();
+    loop {
+        let e = timeout(Duration::from_secs(10), live.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match e.event_kind {
+            ThreadEventKind::AssistantDelta => body.push_str(e.payload["text"].as_str().unwrap()),
+            ThreadEventKind::TurnCompleted => {
+                assert_eq!(body.len(), 350_000);
+                assert_eq!(body, "恢复!".repeat(50_000));
+                assert_eq!(body, e.payload["final_text"]);
+                break;
+            }
+            ThreadEventKind::TurnStarted | ThreadEventKind::UserMessage => (),
+            _ => panic!("{e:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_stream_first_delta_before_outcome() {
+    let gate = Gate::default();
+    let (_dir, local, _peer, id) = stream_pair(Some(gate.clone())).await;
+    let mut live = local.hub.subscribe(&id);
+    local.prompt(id, Prompt::Text("go".into())).await.unwrap();
+    let mut next = async || {
+        timeout(Duration::from_secs(3), live.recv())
+            .await
+            .expect("remote prompt is still gated")
+            .unwrap()
+    };
+    assert_eq!(next().await.event_kind, ThreadEventKind::TurnStarted);
+    assert_eq!(next().await.event_kind, ThreadEventKind::UserMessage);
+    let first = next().await;
+    assert_eq!(first.event_kind, ThreadEventKind::AssistantDelta);
+    assert_eq!(first.payload["text"], "first!");
+    let second = next().await;
+    assert_eq!(second.payload["text"], "[REDACTED] done!");
+    gate.0.notify_one();
+    assert_eq!(next().await.payload["text"], " tail");
+    let end = next().await;
+    assert_eq!(end.event_kind, ThreadEventKind::TurnCompleted);
+    assert_eq!(end.payload["final_text"], "first![REDACTED] done! tail");
+}
+
+#[tokio::test]
+async fn remote_stream_redacted_wire() {
+    let gate = Gate::default();
+    gate.0.notify_one();
+    let (_dir, local, _peer, id) = stream_pair(Some(gate)).await;
+    let mut wire = local.mesh.router.subscribe();
+    local.prompt(id, Prompt::Text("go".into())).await.unwrap();
+    let mut body = String::new();
+    let mut seq = 0;
+    loop {
+        let (_, frame) = timeout(Duration::from_secs(3), wire.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let MeshFrame::Event(msg) = frame else {
+            continue;
+        };
+        assert!(!msg.to_string().contains("target-only-密钥"));
+        if let Some(delta) = msg.get("delta") {
+            seq += 1;
+            assert_eq!(delta["stream_seq"], seq);
+            assert_eq!(delta["attempt_id"], msg["transfer"]);
+            assert_eq!(delta["kind"], "assistant_delta");
+            body.push_str(delta["text"].as_str().unwrap());
+        }
+        if let Some(outcome) = msg.get("outcome") {
+            assert_eq!(body, "first![REDACTED] done!");
+            assert_eq!(outcome["stream_seq"], seq);
+            assert_eq!(outcome["status"], "completed");
+            assert_eq!(outcome["usage"]["spent_micros"], 0);
+            assert_eq!(outcome["usage"]["input_tokens"], 11);
+            assert_eq!(outcome["usage"]["output_tokens"], 2);
+            assert_eq!(
+                outcome["result"]["final_text"],
+                "first![REDACTED] done! tail"
+            );
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_stream_legacy_duplicate_gap_and_stale_attempt() {
+    let (_dir, local, peer, id) = stream_pair(None).await;
+    let mut frames = peer.mesh.router.subscribe();
+    let mut live = local.hub.subscribe(&id);
+    let mut previous = Value::Null;
+    for legacy in [true, false] {
+        local
+            .prompt(id.clone(), Prompt::Text("go".into()))
+            .await
+            .unwrap();
+        let (route, request) = loop {
+            let (route, frame) = timeout(Duration::from_secs(3), frames.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let MeshFrame::Event(msg) = frame {
+                if msg.get("worker").is_some() {
+                    break (route, msg);
+                }
+            }
+        };
+        let token = &request["transfer"];
+        let send = |mut msg: Value| {
+            msg["transfer"] = token.clone();
+            peer.mesh
+                .router
+                .reply_stream(&route, MeshFrame::Event(msg))
+                .unwrap();
+        };
+        send(json!({"ready":true}));
+        if !legacy {
+            assert_ne!(token, &previous);
+            for (attempt, seq, text) in [
+                (&previous, 1, "stale"),
+                (token, 2, "early"),
+                (token, 1, "ok!"),
+                (token, 1, "dup"),
+                (token, 3, "gap"),
+            ] {
+                send(
+                    json!({"delta":{"attempt_id":attempt,"stream_seq":seq,"kind":"assistant_delta","text":text}}),
+                );
+            }
+        }
+        let mut outcome = json!({"quota":peer.quota_summary().unwrap(),"result":{"stop_reason":"end_turn","final_text":"ok! done!"}});
+        if !legacy {
+            outcome["attempt_id"] = token.clone();
+            outcome["stream_seq"] = json!(3);
+        }
+        send(json!({"outcome":outcome}));
+        previous = token.clone();
+        let mut chunks = vec![];
+        loop {
+            let e = timeout(Duration::from_secs(3), live.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match e.event_kind {
+                ThreadEventKind::AssistantDelta => {
+                    chunks.push(e.payload["text"].as_str().unwrap().to_owned())
+                }
+                ThreadEventKind::TurnCompleted => break,
+                ThreadEventKind::TurnStarted | ThreadEventKind::UserMessage => (),
+                _ => panic!("{e:?}"),
+            }
+        }
+        if legacy {
+            assert_eq!(chunks, ["ok! done!"]);
+        } else {
+            assert_eq!(chunks, ["ok!", " done!"]);
+        }
+    }
+}
 
 async fn remote_429(changes: Value, limit: Option<f64>) -> WorkerTaskReport {
     let root = tempfile::tempdir().unwrap();
@@ -82,6 +396,7 @@ async fn remote_429(changes: Value, limit: Option<f64>) -> WorkerTaskReport {
             continue;
         };
         let launch: Launch = serde_json::from_value(worker.clone()).unwrap();
+        assert!(!launch.stream);
         assert_eq!(launch.max_turn_budget_usd, limit);
         attempts.push(launch.adapter.clone());
         let (result, report) = match launch.adapter {

@@ -2,6 +2,109 @@ use super::*;
 use hitchd_acp::config::NodeLocalConfig;
 use pty_shell::{input, output_until};
 
+#[tokio::test]
+async fn remote_stream_live_and_replay_match_final_once() {
+    remote_stream_case("stream credentials", ThreadEventKind::TurnCompleted).await;
+}
+
+#[tokio::test]
+async fn remote_stream_cancel() {
+    remote_stream_case("stream then cancel", ThreadEventKind::TurnCancelled).await;
+}
+
+#[tokio::test]
+async fn remote_stream_failure() {
+    remote_stream_case("stream then fail", ThreadEventKind::TurnFailed).await;
+}
+
+async fn remote_stream_case(prompt: &str, terminal: ThreadEventKind) {
+    use ThreadEventKind::*;
+    let caller = node().await;
+    let mock = Arc::new(Mock {
+        edit_workspace: true,
+        ..Default::default()
+    });
+    let peer = Server::start(mock.clone()).await;
+    peer.create(&mut peer.connect().await).await;
+    let mut ws = caller.connect().await;
+    pair(&mut ws, &peer).await;
+    let created = call(&mut ws, "thread.create", caller.create_params()).await;
+    let id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+    caller
+        .hub
+        .storage
+        .update_thread_target(&id, &NodeId(peer.node.clone()), &AdapterKind::Codex)
+        .unwrap();
+    let mut live = caller.connect().await;
+    assert!(subscribe(&mut live, &id, 0).await.is_empty());
+    let reply = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":prompt}),
+    )
+    .await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    assert_eq!(event(&mut live).await.event_kind, TurnStarted);
+    assert_eq!(event(&mut live).await.event_kind, UserMessage);
+    let mut body = String::new();
+    let mut thoughts = String::new();
+    loop {
+        let e = event(&mut live).await;
+        assert!(!e.payload.to_string().contains("workspace-密钥-42"));
+        match e.event_kind {
+            ThoughtDelta => thoughts.push_str(e.payload["text"].as_str().unwrap()),
+            AssistantDelta => {
+                if terminal == TurnCancelled && body.is_empty() {
+                    assert_eq!(e.payload["text"], "保留🔑");
+                    let cancel = call(
+                        &mut ws,
+                        "thread.cancel",
+                        json!({"thread_id":id,"turn_id":reply["result"]}),
+                    )
+                    .await;
+                    assert_eq!(cancel.get("result"), Some(&Value::Null));
+                }
+                body.push_str(e.payload["text"].as_str().unwrap());
+            }
+            kind => {
+                assert_eq!(kind, terminal);
+                if terminal == TurnCompleted {
+                    assert!(thoughts.starts_with("思考🧠：[REDACTED]"), "{thoughts}");
+                    assert_eq!(body, e.payload["final_text"]);
+                    assert!(body.starts_with("回答："));
+                } else {
+                    assert_eq!(body, "保留🔑ghp");
+                }
+                break;
+            }
+        }
+    }
+    if terminal == TurnCancelled {
+        assert!(mock.observed.lock().unwrap().iter().any(|s| s == "cancel"));
+    }
+    if terminal != TurnCompleted {
+        return;
+    }
+    let replay = subscribe(&mut ws, &id, 0).await;
+    let completed = replay
+        .iter()
+        .position(|e| e.event_kind == TurnCompleted)
+        .unwrap();
+    assert!(
+        replay[..completed]
+            .iter()
+            .filter(|e| e.event_kind == AssistantDelta)
+            .count()
+            > 1
+    );
+    let body: String = replay[..completed]
+        .iter()
+        .filter(|e| e.event_kind == AssistantDelta)
+        .map(|e| e.payload["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(body, replay[completed].payload["final_text"]);
+}
+
 pub(super) async fn node() -> Server {
     let dir = tempfile::tempdir().unwrap();
     let home = HitchHomePaths::new(dir.path());
@@ -16,6 +119,10 @@ pub(super) async fn node() -> Server {
 }
 
 pub(super) async fn pair(a: &mut Client, b: &Server) {
+    pair_agents(a, b, json!([{"slot":"codex"}])).await;
+}
+
+pub(super) async fn pair_agents(a: &mut Client, b: &Server, enabled: Value) {
     let mut ws = b.connect().await;
     let ticket = call(
         &mut ws,
@@ -34,7 +141,7 @@ pub(super) async fn pair(a: &mut Client, b: &Server) {
     assert_eq!(pair["result"]["online"], true);
     assert_eq!(pair["result"]["alias"], "lab");
     assert!(pair["result"]["latency_ms"].is_number());
-    assert_eq!(pair["result"]["enabled_agents"], json!([{"slot":"codex"}]));
+    assert_eq!(pair["result"]["enabled_agents"], enabled);
 }
 
 pub(super) fn trust_relay_endpoints(a: &Server, c: &Server) {

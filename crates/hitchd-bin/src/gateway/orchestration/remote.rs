@@ -1,15 +1,74 @@
 //! Worker turns outlive the mesh RPC deadline. Scope each exchange to a verified
 //! peer, connection epoch and fresh token. Only Arena round-trips an isolated tree.
+//! Interactive callers opt in with worker.stream. The transfer UUID doubles as
+//! the attempt ID. Only a contiguous prefix is committed; outcome owns the tail.
 use super::*;
 use crate::gateway::mesh::{mesh_error, transfer::Transfer};
-use hitchd_mesh::{relay::Route, transport::MeshFrame, workspace_sync::*};
+use hitchd_mesh::{
+    relay::{MeshRouter, Route},
+    transport::MeshFrame,
+    workspace_sync::*,
+};
+use hitchd_storage::{SecretRedactor, StreamingRedactor};
 use serde_json::Value;
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
+
+pub(in crate::gateway) struct MeshStream {
+    router: Arc<MeshRouter>,
+    peer: NodeId,
+    token: String,
+    root: PathBuf,
+    redactor: SecretRedactor,
+    seq: u64,
+    pub(in crate::gateway) input_tokens: u64,
+    pub(in crate::gateway) output_tokens: u64,
+}
+
+impl MeshStream {
+    pub(in crate::gateway) async fn send(
+        &mut self,
+        kind: ThreadEventKind,
+        stream: &mut StreamingRedactor,
+        chunk: &str,
+        finish: bool,
+    ) -> RpcResult<bool> {
+        // The agent can create or update .env during the prompt.
+        let root = self.root.clone();
+        let redactor = self.redactor.clone();
+        tokio::task::spawn_blocking(move || redactor.load_workspace_env_files(&root))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+        let mut text = stream.push(chunk, &self.redactor);
+        if finish {
+            text.push_str(&stream.flush(&self.redactor));
+        }
+        if text.is_empty() {
+            return Ok(false);
+        }
+        self.router.route_binary_stream(&self.peer, MeshFrame::Event(json!({
+            "transfer": self.token,
+            "delta": {"attempt_id": self.token, "stream_seq": self.seq + 1, "kind": kind, "text": text}
+        }))).map_err(mesh_error)?;
+        self.seq += 1;
+        Ok(true)
+    }
+}
+
+fn cancelled() -> (AcpTurnResult, AttemptReport) {
+    (
+        AcpTurnResult {
+            stop_reason: AcpStopReason::Cancelled,
+            final_text: String::new(),
+        },
+        AttemptReport::default(),
+    )
+}
 
 struct RemoteRun<'a> {
     state: &'a GatewayState,
@@ -70,6 +129,7 @@ impl GatewayState {
         launch: Launch,
         arena: Option<&Path>,
         bot_auth: Option<RemoteBotAuth>,
+        mut interactive: Option<(&mut runtime::TurnEvents, &mut oneshot::Receiver<()>)>,
     ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
         let router = &self.mesh.router;
         let (_, mut link) = self.mesh.link(peer)?;
@@ -98,19 +158,67 @@ impl GatewayState {
         router
             .route_binary_stream(peer, MeshFrame::Event(payload))
             .map_err(mesh_error)?;
-        let early_outcome = tokio::select! {
+        let (field, ready) = tokio::select! {
             _ = link.changed() => return Err(error(502,"Worker disconnected")),
+            _ = async { (&mut *interactive.as_mut().unwrap().1).await }, if interactive.is_some() => return Ok(cancelled()),
             msg = timeout(Duration::from_secs(30), incoming.next_any(&["ready", "outcome"])) => {
-                let (field, val) = msg.map_err(|_|error(408,"Peer did not accept worker"))??;
-                if field == "outcome" {
-                    Some(val)
-                } else {
-                    None
-                }
+                msg.map_err(|_|error(408,"Peer did not accept worker"))??
             }
         };
-        let response = if let Some(val) = early_outcome {
-            val
+        let mut body = String::new();
+        let mut seq = 0u64;
+        let mut cancelling = false;
+        let response = if field == "outcome" {
+            ready
+        } else if let Some((events, cancel)) = &mut interactive {
+            let mut deadline = Instant::now() + Duration::from_secs(3600);
+            loop {
+                let (field, value) = tokio::select! {
+                    biased;
+                    _ = &mut **cancel, if !cancelling => {
+                        if ready["stream"] != true && seq == 0 {
+                            return Ok(cancelled());
+                        }
+                        let frame = MeshFrame::Event(json!({"transfer":run.token,"cancel":true}));
+                        router.route_binary_stream(peer, frame).map_err(mesh_error)?;
+                        cancelling = true;
+                        deadline = Instant::now() + Duration::from_secs(4);
+                        continue;
+                    }
+                    _ = link.changed() => return Err(error(502,"Worker disconnected")),
+                    msg = timeout_at(deadline, incoming.next_any(&["outcome","delta"])) => match msg {
+                        Ok(msg) => msg?,
+                        Err(_) if cancelling => return Ok(cancelled()),
+                        Err(_) => return Err(error(408,"Remote worker timeout")),
+                    }
+                };
+                if field == "outcome" {
+                    if value.get("attempt_id").is_some_and(|id| id != &run.token) {
+                        continue;
+                    }
+                    if value["stream_seq"].as_u64().is_some_and(|last| last < seq) {
+                        return Err(invalid());
+                    }
+                    break value;
+                }
+                if value["attempt_id"] != run.token || value["stream_seq"].as_u64() != Some(seq + 1)
+                {
+                    continue;
+                }
+                let kind = match value["kind"].as_str() {
+                    Some("assistant_delta") => ThreadEventKind::AssistantDelta,
+                    Some("thought_delta") => ThreadEventKind::ThoughtDelta,
+                    _ => continue,
+                };
+                let Some(text) = value["text"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                events.remote_delta(kind, text).await?;
+                if kind == ThreadEventKind::AssistantDelta {
+                    body.push_str(text);
+                }
+                seq += 1;
+            }
         } else {
             tokio::select! {
                 _ = link.changed() => return Err(error(502,"Worker disconnected")),
@@ -164,10 +272,33 @@ impl GatewayState {
             Some(value) => serde_json::from_value(value.clone()).map_err(|_| invalid())?,
             None => AttemptReport::default(),
         };
+        let final_text = result["final_text"].as_str().unwrap_or_default();
+        if cancelling {
+            return Ok(cancelled());
+        }
+        if let Some((events, _)) = interactive {
+            match final_text.strip_prefix(&body) {
+                Some(tail) if !tail.is_empty() => {
+                    events
+                        .remote_delta(ThreadEventKind::AssistantDelta, tail)
+                        .await?
+                }
+                // Pi may replace the draft after retrying internally.
+                None if !body.ends_with(final_text) => {
+                    events
+                        .remote_delta(ThreadEventKind::ThoughtDelta, "Remote reply revised")
+                        .await?;
+                    events
+                        .remote_delta(ThreadEventKind::AssistantDelta, final_text)
+                        .await?;
+                }
+                _ => {}
+            }
+        }
         Ok((
             AcpTurnResult {
                 stop_reason,
-                final_text: result["final_text"].as_str().unwrap_or_default().to_owned(),
+                final_text: final_text.to_owned(),
             },
             changes,
         ))
@@ -230,17 +361,37 @@ impl GatewayState {
         let mut cancel = Transfer::new(&router, &peer, &token);
         tokio::spawn(async move {
             let mut wire = Transfer::new(&router, &peer, &token);
+            let (cancel_tx, mut cancel_rx) = oneshot::channel();
+            let mut cancel_tx = Some(cancel_tx);
+            let streaming = launch.stream;
             let execute = async {
+                let ready = if streaming {
+                    json!({"stream":true})
+                } else {
+                    json!(true)
+                };
                 router
                     .route_binary_stream(
                         &peer,
-                        MeshFrame::Event(json!({"transfer":token,"ready":true})),
+                        MeshFrame::Event(json!({"transfer":token,"ready":ready})),
                     )
                     .map_err(mesh_error)?;
                 let initial = state.quota_summary()?;
                 let dir = tempfile::tempdir();
+                let root = dir.as_ref().map_err(internal)?.path();
+                let mut events = streaming.then(|| {
+                    runtime::TurnEvents::new(runtime::EventSink::Mesh(MeshStream {
+                        router: router.clone(),
+                        peer: peer.clone(),
+                        token: token.clone(),
+                        root: root.to_owned(),
+                        redactor: state.redactor.clone(),
+                        seq: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                    }))
+                });
                 let result = async {
-                    let root = dir.as_ref().map_err(internal)?.path();
                     state
                         .registry
                         .ensure_enabled(&launch.adapter)
@@ -256,19 +407,27 @@ impl GatewayState {
                             true,
                             Arc::new(WorkerPermission(None)),
                             &mut None,
+                            events.as_mut().map(|events| (events, &mut cancel_rx)),
                         )
                         .await
                 }
                 .await;
                 let mut changes = AttemptReport::default();
-                let (kind, _, payload) = runtime::terminal(result.map(|(turn, report)| {
+                let (kind, status, payload) = runtime::terminal(result.map(|(turn, report)| {
                     changes = report;
                     turn
                 }));
                 let quota = state.quota_summary()?;
-                let outcome = json!({"quota_changed":quota!=initial,"quota":quota,
+                let mut outcome = json!({"quota_changed":quota!=initial,"quota":quota,
                     "changes":state.redactor.redact_json(&json!(changes)),
                     "result":state.redactor.redact_json(&payload)});
+                if let Some(runtime::EventSink::Mesh(stream)) = events.map(|e| e.sink) {
+                    outcome["attempt_id"] = json!(token);
+                    outcome["stream_seq"] = json!(stream.seq);
+                    outcome["status"] = json!(status);
+                    outcome["usage"] = json!({"spent_micros":changes.spent_micros,
+                        "input_tokens":stream.input_tokens,"output_tokens":stream.output_tokens});
+                }
                 router
                     .route_binary_stream(
                         &peer,
@@ -276,22 +435,33 @@ impl GatewayState {
                     )
                     .map_err(mesh_error)?;
                 if arena && kind == ThreadEventKind::TurnCompleted {
-                    let root = dir.as_ref().map_err(internal)?.path();
                     let source = (root.to_owned(), snapshot(root)?);
                     wire.serve(Some(&source), Vec::new()).await?;
                 }
                 Ok::<_, JsonRpcError>(())
             };
-            tokio::select! {
-                _ = link.changed() => {},
-                _ = cancel.next("finish") => {},
-                result = timeout(Duration::from_secs(3600), execute) => {
-                    if !matches!(result, Ok(Ok(()))) {
-                        eprintln!("hitchd: remote worker exchange interrupted");
-                        let failure = MeshFrame::Event(json!({"transfer":token,"outcome":{"failed":true}}));
-                        if router.route_binary_stream(&peer, failure).is_err() {
-                            eprintln!("hitchd: unable to deliver worker failure");
+            let run = timeout(Duration::from_secs(3600), execute);
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    _ = link.changed() => break,
+                    msg = cancel.next_any(&["finish", "cancel"]) => {
+                        if !matches!(msg, Ok(("cancel", _))) || !streaming {
+                            break;
                         }
+                        if let Some(tx) = cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    },
+                    result = &mut run => {
+                        if !matches!(result, Ok(Ok(()))) {
+                            eprintln!("hitchd: remote worker exchange interrupted");
+                            let failure = MeshFrame::Event(json!({"transfer":token,"outcome":{"failed":true}}));
+                            if router.route_binary_stream(&peer, failure).is_err() {
+                                eprintln!("hitchd: unable to deliver worker failure");
+                            }
+                        }
+                        break;
                     }
                 }
             }
