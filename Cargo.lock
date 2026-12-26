@@ -789,6 +789,7 @@ dependencies = [
  "hitchd-orchestrator",
  "hitchd-protocol",
  "hitchd-pty",
+ "hitchd-relay",
  "hitchd-storage",
  "hitchd-workspace",
  "humantime",
@@ -882,6 +883,25 @@ dependencies = [
  "uuid",
  "which",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "hitchd-relay"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "axum",
+ "base64",
+ "futures",
+ "hex",
+ "rand",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

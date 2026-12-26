@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["packages/desktop/src-tauri"]
 members = [
     "crates/hitchd-bin",
+    "crates/hitchd-relay",
     "crates/hitchd-protocol",
     "crates/hitchd-storage",
     "crates/hitchd-acp",

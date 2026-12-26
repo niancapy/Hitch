@@ -19,6 +19,7 @@ hitchd-orchestrator = { path = "../hitchd-orchestrator" }
 hex.workspace = true
 rusqlite.workspace = true
 hitchd-protocol.workspace = true
+hitchd-relay = { path = "../hitchd-relay" }
 hitchd-pty = { path = "../hitchd-pty" }
 hitchd-storage.workspace = true
 hitchd-workspace = { path = "../hitchd-workspace" }
