@@ -2,7 +2,7 @@ use super::{
     GatewayState, ThreadEventHub,
     inbox::GatewayPermissionHandler,
     lody::{parse_adapter_slot_str, parse_permission_mode_str},
-    now_ms,
+    now_ms, replay,
     rpc::{RpcResult, error, internal, invalid},
     workspace::{self, Prompt},
 };
@@ -12,6 +12,10 @@ use hitchd_acp::{
     endpoint::{AcpPermissionResolution, AcpStopReason, AcpTurnEvent, AcpTurnResult},
     process_cage::OsSandboxPolicy,
     registry::NodeAgentRegistry,
+    scheduling::{
+        AcpCompactGuard, AcpReplayBudget, AcpTurnGuardState, CompactDecision,
+        ToolResultSideChannel, settle_dangling_tool_calls,
+    },
 };
 use hitchd_orchestrator::WorkerProfileRegistry;
 use hitchd_protocol::{ThreadEventKind as Kind, *};
@@ -21,7 +25,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot};
 use uuid::Uuid;
@@ -56,7 +60,7 @@ struct Active {
     steering: Vec<String>,
 }
 
-type Endpoint = Option<Box<dyn AcpEndpoint>>;
+pub(super) type Endpoint = Option<Box<dyn AcpEndpoint>>;
 
 pub(super) type ActiveWorkspaces = Arc<Mutex<HashMap<PathBuf, ThreadId>>>;
 
@@ -86,17 +90,60 @@ struct SpawnedConfig {
     mode: PermissionMode,
     model: Option<String>,
     effort: Option<String>,
+    compact_guard: AcpCompactGuard,
+    window_override: Option<usize>,
+    last_used_tokens: usize,
+    replay: Option<AcpReplayBudget>,
+}
+
+impl SpawnedConfig {
+    fn new(slot: &NodeAgentSlotConfig, config: &AcpSessionConfig, mark: String) -> Self {
+        let window_override = replay::window_override(slot);
+        let window = replay::window(window_override, config.model.as_deref());
+        let budget = replay::budget(slot, window);
+        let commands = slot
+            .extra_env
+            .get("HITCH_ACP_ADVERTISED_COMMANDS")
+            .into_iter()
+            .flat_map(|raw| raw.split([',', ' ']))
+            .filter_map(nonblank)
+            .collect();
+        Self {
+            adapter: config.adapter.clone(),
+            mode: config.permission_mode,
+            model: config.model.clone(),
+            effort: config.effort.clone(),
+            window_override,
+            compact_guard: AcpCompactGuard::new(window, mark).with_advertised_commands(commands),
+            last_used_tokens: 0,
+            replay: Some(budget),
+        }
+    }
 }
 
 pub(super) struct Session {
     mode: PermissionMode,
     handler: Arc<GatewayPermissionHandler>,
-    endpoint: Arc<AsyncMutex<Endpoint>>,
+    pub(super) endpoint: Arc<AsyncMutex<Endpoint>>,
+    pub(super) turn_guard: Arc<AcpTurnGuardState>,
+    pub(super) last_idle_since: Mutex<Option<Instant>>,
+    thread_compaction_mark: Mutex<String>,
     spawned: Mutex<Option<SpawnedConfig>>,
     active: Mutex<Option<Active>>,
 }
 
 impl Session {
+    fn decision(&self) -> CompactDecision {
+        let spawned = self.spawned.lock().unwrap();
+        match spawned.as_ref() {
+            Some(engine) => engine.compact_guard.evaluate(
+                engine.last_used_tokens,
+                &self.thread_compaction_mark.lock().unwrap(),
+            ),
+            None => CompactDecision::None,
+        }
+    }
+
     fn try_lock(&self) -> RpcResult<OwnedMutexGuard<Endpoint>> {
         self.endpoint
             .clone()
@@ -187,6 +234,9 @@ impl GatewayState {
                         redactor: self.redactor.clone(),
                     }),
                     endpoint: Arc::default(),
+                    turn_guard: Arc::default(),
+                    last_idle_since: Mutex::default(),
+                    thread_compaction_mark: Mutex::default(),
                     spawned: Mutex::default(),
                     active: Mutex::default(),
                 })
@@ -277,108 +327,107 @@ impl GatewayState {
         self.check_quota(&adapter)?;
 
         let existing = session.spawned.lock().unwrap().clone();
-        let needs_respawn = endpoint.is_none()
-            || existing
-                .as_ref()
-                .is_some_and(|prev| prev.adapter != adapter || prev.mode != mode);
-
-        let workspace = if needs_respawn {
-            let slot = self
-                .registry
-                .ensure_enabled(&adapter)
-                .map_err(disabled)?
-                .config;
-            let root = workspace::root(thread)?.to_owned();
-            std::fs::create_dir_all(&root).map_err(internal)?;
-            let workspace = match prelocked_workspace.take() {
-                Some(ws) => ws,
-                None => self.claim_workspace(thread)?,
-            };
-            *endpoint = None;
-            *session.spawned.lock().unwrap() = None;
-            self.release_bot_mind_for_thread(&thread.thread_id);
-            let config = self.session_config(slot, root, mode, model.clone(), effort.clone());
-            let effective_model = config.model.clone();
-            let effective_effort = config.effort.clone();
-            *endpoint = Some(
-                self.spawner
-                    .spawn(&self.registry, config, session.handler.clone())
+        let compatible = existing
+            .as_ref()
+            .filter(|prev| prev.adapter == adapter && prev.mode == mode);
+        let root = workspace::root(thread)?;
+        std::fs::create_dir_all(root).map_err(internal)?;
+        let workspace = match prelocked_workspace.take() {
+            Some(ws) => ws,
+            None => self.claim_workspace(thread)?,
+        };
+        let model = model.or_else(|| compatible.and_then(|prev| prev.model.clone()));
+        let effort = effort.or_else(|| compatible.and_then(|prev| prev.effort.clone()));
+        if let Some(prev) = compatible
+            && session.decision() != CompactDecision::DropAndReplay
+        {
+            if prev.model == model && prev.effort == effort {
+                return Ok((endpoint, workspace));
+            }
+            if let Some(id) = model.as_deref()
+                && endpoint
+                    .as_mut()
+                    .unwrap()
+                    .set_model(id, effort.as_deref())
                     .await
-                    .map_err(internal)?,
-            );
-            *session.spawned.lock().unwrap() = Some(SpawnedConfig {
-                adapter,
-                mode,
-                model: effective_model,
-                effort: effective_effort,
-            });
-            workspace
-        } else {
-            let workspace = match prelocked_workspace.take() {
-                Some(ws) => ws,
-                None => self.claim_workspace(thread)?,
-            };
-            let model_or_effort_changed = existing.as_ref().is_some_and(|prev| {
-                (model.is_some() && prev.model != model)
-                    || (effort.is_some() && prev.effort != effort)
-            });
-            if model_or_effort_changed {
-                let target_model = model
-                    .clone()
-                    .or_else(|| existing.as_ref().and_then(|p| p.model.clone()));
-                let target_effort = effort
-                    .clone()
-                    .or_else(|| existing.as_ref().and_then(|p| p.effort.clone()));
-                let switched_inline = if let (Some(engine), Some(m)) =
-                    (endpoint.as_mut(), target_model.as_deref())
-                {
-                    engine.set_model(m, target_effort.as_deref()).await.is_ok()
-                } else {
-                    false
-                };
-                if switched_inline {
-                    *session.spawned.lock().unwrap() = Some(SpawnedConfig {
-                        adapter,
-                        mode,
-                        model: target_model,
-                        effort: target_effort,
-                    });
-                } else {
-                    *endpoint = None;
-                    *session.spawned.lock().unwrap() = None;
-                    self.release_bot_mind_for_thread(&thread.thread_id);
-                    let slot = self
-                        .registry
-                        .ensure_enabled(&adapter)
-                        .map_err(disabled)?
-                        .config;
-                    let root = workspace::root(thread)?.to_owned();
-                    let config = self.session_config(
-                        slot,
-                        root,
-                        mode,
-                        target_model.clone(),
-                        target_effort.clone(),
-                    );
-                    let effective_model = config.model.clone();
-                    let effective_effort = config.effort.clone();
-                    *endpoint = Some(
-                        self.spawner
-                            .spawn(&self.registry, config, session.handler.clone())
-                            .await
-                            .map_err(internal)?,
-                    );
-                    *session.spawned.lock().unwrap() = Some(SpawnedConfig {
-                        adapter,
-                        mode,
-                        model: effective_model,
-                        effort: effective_effort,
-                    });
+                    .is_ok()
+            {
+                self.update_session_model(session, id, effort.clone());
+                if session.decision() != CompactDecision::DropAndReplay {
+                    return Ok((endpoint, workspace));
                 }
             }
-            workspace
-        };
+        }
+        let slot = self
+            .registry
+            .ensure_enabled(&adapter)
+            .map_err(disabled)?
+            .config;
+        self.retire_endpoint(&thread.thread_id, session, &mut endpoint);
+        let config = self.session_config(slot.clone(), root.to_owned(), mode, model, effort);
+        self.spawn_session(session, &mut endpoint, &slot, config)
+            .await?;
         Ok((endpoint, workspace))
+    }
+
+    async fn spawn_session(
+        &self,
+        session: &Session,
+        endpoint: &mut Endpoint,
+        slot: &NodeAgentSlotConfig,
+        config: AcpSessionConfig,
+    ) -> RpcResult<()> {
+        let mark = session.thread_compaction_mark.lock().unwrap().clone();
+        let spawned = SpawnedConfig::new(slot, &config, mark);
+        *endpoint = Some(
+            self.spawner
+                .spawn(&self.registry, config, session.handler.clone())
+                .await
+                .map_err(internal)?,
+        );
+        *session.spawned.lock().unwrap() = Some(spawned);
+        if !session.turn_guard.is_in_flight() {
+            *session.last_idle_since.lock().unwrap() = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    fn update_session_model(&self, session: &Session, model: &str, effort: Option<String>) {
+        let mut spawned = session.spawned.lock().unwrap();
+        let engine = spawned.as_mut().unwrap();
+        engine.model = Some(model.to_owned());
+        engine.effort = effort;
+        let context_window = replay::window(engine.window_override, Some(model));
+        engine.compact_guard.set_window_tokens(context_window);
+        if let Some(budget) = engine.replay {
+            engine.replay = Some(AcpReplayBudget::new(
+                hitchd_acp::scheduling::ReplayBudgetConfig {
+                    context_window,
+                    ..budget.config()
+                },
+            ));
+        }
+    }
+
+    pub(super) fn retire_endpoint(
+        &self,
+        id: &ThreadId,
+        session: &Session,
+        endpoint: &mut Endpoint,
+    ) {
+        // Dropping the endpoint synchronously closes the ManagedChild process tree.
+        *endpoint = None;
+        *session.spawned.lock().unwrap() = None;
+        *session.last_idle_since.lock().unwrap() = None;
+        self.release_bot_mind_for_thread(id);
+    }
+
+    pub(super) fn mark_compacted(&self, thread: &ThreadSummary) {
+        *self
+            .session(thread, PermissionMode::ReadOnly)
+            .thread_compaction_mark
+            .lock()
+            .unwrap() = Uuid::new_v4().to_string();
     }
 
     pub(super) fn session_config(
@@ -462,7 +511,7 @@ impl GatewayState {
         };
         let (mut id, mut model, mut effort, mut max_turn_budget_usd, fallbacks) = match &mut prompt
         {
-            Prompt::Handoff(event, fallbacks) => (
+            Prompt::Handoff(event, fallbacks, _) => (
                 event.turn_id.clone(),
                 event.payload["model"].as_str().map(str::to_owned),
                 event.payload["effort"].as_str().map(str::to_owned),
@@ -509,7 +558,14 @@ impl GatewayState {
         }
         let mut budget = hitchd_orchestrator::TurnBudget::new(max_turn_budget_usd)
             .map_err(super::orchestration::orchestration_error)?;
-        let handoff = matches!(prompt, Prompt::Handoff(..));
+        let handoff = match &prompt {
+            Prompt::Handoff(_, _, context) => Some(context.clone()),
+            _ => None,
+        };
+        let end_at_reply = matches!(
+            thread.thread_kind,
+            ThreadKind::BotHome | ThreadKind::WorkerRun
+        );
         let remote = self.remote(&target);
         let (endpoint, workspace) = if remote {
             match prelocked_guards {
@@ -540,12 +596,23 @@ impl GatewayState {
             effort.as_deref(),
         );
         let hub = self.hub.clone();
-        let (mut endpoint, workspace, id, text) = tokio::task::spawn_blocking(move || {
-            let text = prompt.prepare(&hub.storage, &thread, &id)?;
-            Ok::<_, JsonRpcError>((endpoint, workspace, id, text))
-        })
-        .await
-        .map_err(internal)??;
+        let replay = session
+            .spawned
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|engine| engine.replay)
+            .filter(|_| handoff.is_none() && !overrides.is_continuation);
+        let (mut endpoint, workspace, id, text, wire_text, thread) =
+            tokio::task::spawn_blocking(move || {
+                let text = prompt.prepare(&hub.storage, &thread, &id)?;
+                let wire_text = replay
+                    .map(|budget| replay::prompt(&hub.storage, &thread.thread_id, budget, &text))
+                    .transpose()?;
+                Ok::<_, JsonRpcError>((endpoint, workspace, id, text, wire_text, thread))
+            })
+            .await
+            .map_err(internal)??;
         let hub = self.hub.clone();
         let mut turn_started_payload = json!({});
         if let Some(ref queue_id) = overrides.queue_id {
@@ -559,7 +626,7 @@ impl GatewayState {
         }
         hub.append(&thread_id, &id, Kind::TurnStarted, &turn_started_payload)
             .map_err(internal)?;
-        if !handoff {
+        if handoff.is_none() {
             let mut user_payload = json!({"text": text});
             if !overrides.attachments.is_empty() {
                 user_payload["attachments"] = json!(overrides.attachments);
@@ -577,6 +644,9 @@ impl GatewayState {
             .update_thread_status(&thread_id, ThreadStatus::Running, now_ms())
             .map_err(internal)?;
         let (cancel, mut rx) = oneshot::channel();
+        session.turn_guard.set_end_at_reply(end_at_reply);
+        session.turn_guard.mark_prompt_start();
+        *session.last_idle_since.lock().unwrap() = None;
         *session.handler.turn.lock().unwrap() = Some(id.clone());
         *session.active.lock().unwrap() = Some(Active {
             id: id.clone(),
@@ -586,6 +656,7 @@ impl GatewayState {
         let turn = id.clone();
         let state = self.clone();
         tokio::spawn(async move {
+            let text = wire_text.unwrap_or(text);
             let mut events = TurnEvents {
                 hub: &hub,
                 thread: &thread_id,
@@ -604,6 +675,8 @@ impl GatewayState {
                             model: model.clone(),
                             effort: effort.clone(),
                             max_turn_budget_usd,
+                            end_at_reply,
+                            handoff: handoff.clone(),
                             text: text.clone(),
                         };
                         tokio::select! {
@@ -615,7 +688,32 @@ impl GatewayState {
                             }
                         }
                     } else {
-                        let result = drive(&mut endpoint, &text, &mut rx, |event| {
+                        let replay = session.spawned.lock().unwrap().as_mut().unwrap().replay.take();
+                        let handoff_text = handoff.as_deref().zip(replay)
+                            .map(|(context, budget)| replay::handoff(context, budget));
+                        if let CompactDecision::SendSlashCommand(cmd) = session.decision() {
+                            session.turn_guard.set_end_at_reply(false);
+                            let compact = drive(&mut endpoint, &cmd, &mut rx, &session.turn_guard, state.reply_end_grace, |event| {
+                                state.charge(&adapter, &event, &mut budget)?;
+                                match event {
+                                    AcpTurnEvent::AssistantDelta { .. } | AcpTurnEvent::ThoughtDelta { .. } => Ok(()),
+                                    _ => record(&mut events, event),
+                                }
+                            }).await?;
+                            session.turn_guard.set_end_at_reply(end_at_reply);
+                            state.cooldown(&adapter, &compact.stop_reason)?;
+                            if compact.stop_reason != AcpStopReason::EndTurn || endpoint.is_none() {
+                                state.retire_endpoint(&thread_id, &session, &mut endpoint);
+                                return Ok(compact);
+                            }
+                            session.spawned.lock().unwrap().as_mut().unwrap().last_used_tokens = 0;
+                        }
+                        let result = drive(&mut endpoint, handoff_text.as_deref().unwrap_or(&text), &mut rx, &session.turn_guard, state.reply_end_grace, |event| {
+                            if let AcpTurnEvent::ApiUsage { input_tokens, output_tokens, .. } = &event {
+                                let used = input_tokens.saturating_add(*output_tokens);
+                                session.spawned.lock().unwrap().as_mut().unwrap().last_used_tokens =
+                                    usize::try_from(used).unwrap_or(usize::MAX);
+                            }
                             state.charge(&adapter, &event, &mut budget)?;
                             record(&mut events, event)
                         }).await?;
@@ -625,7 +723,7 @@ impl GatewayState {
                     if !matches!(result.stop_reason, AcpStopReason::QuotaExhausted { .. }) || remaining.len() == 0 {
                         return Ok(result);
                     }
-                    *endpoint = None;
+                    state.retire_endpoint(&thread_id, &session, &mut endpoint);
                     events.flush()?;
                     let catalog = state.orchestrator().worker_catalog(&Default::default()).await.map_err(internal)?;
                     let Some(next) = remaining.find(|candidate| catalog.iter().any(|entry|
@@ -633,6 +731,7 @@ impl GatewayState {
                     )) else {
                         return Ok(result);
                     };
+                    session.turn_guard.mark_prompt_start();
                     target = next.node_id;
                     adapter = next.adapter;
                     model = next.model;
@@ -640,8 +739,9 @@ impl GatewayState {
                     if !state.remote(&target) {
                         let slot = state.registry.ensure_enabled(&adapter).map_err(disabled)?.config;
                         state.check_quota(&adapter)?;
-                        let config = state.session_config(slot, workspace.root.clone(), session.mode, model.clone(), effort.clone());
-                        *endpoint = Some(state.spawner.spawn(&state.registry, config, session.handler.clone()).await.map_err(internal)?);
+                        let config = state.session_config(slot.clone(), workspace.root.clone(), session.mode, model.clone(), effort.clone());
+                        state.spawn_session(&session, &mut endpoint, &slot, config).await?;
+                        state.freeze_bot_mind_for_thread(&thread, &adapter, session.mode, model.as_deref(), effort.as_deref());
                     }
                     hub.storage.update_thread_target(&thread_id, &target, &adapter).map_err(internal)?;
                     hub.append(&thread_id, &turn, Kind::ModelChanged, &json!({
@@ -666,10 +766,10 @@ impl GatewayState {
                 || endpoint.is_none()
                 || matches!(&result,Ok(r) if matches!(r.stop_reason,AcpStopReason::QuotaExhausted{..}))
             {
-                *endpoint = None;
-                *session.spawned.lock().unwrap() = None;
-                state.release_bot_mind_for_thread(&thread_id);
+                state.retire_endpoint(&thread_id, &session, &mut endpoint);
             }
+            session.turn_guard.mark_prompt_settled();
+            *session.last_idle_since.lock().unwrap() = Some(Instant::now());
             let (kind, status, payload) = terminal(result);
             if hub.append(&thread_id, &turn, kind, &payload).is_err() {
                 eprintln!("hitchd: failed to persist terminal event");
@@ -739,10 +839,7 @@ impl GatewayState {
             .set_model(&params.model, params.effort.as_deref())
             .await
             .map_err(internal)?;
-        if let Some(spawned) = session.spawned.lock().unwrap().as_mut() {
-            spawned.model = Some(params.model.clone());
-            spawned.effort = params.effort.clone();
-        }
+        self.update_session_model(&session, &params.model, params.effort.clone());
         self.release_bot_mind_for_thread(&thread.thread_id);
         self.hub
             .append(
@@ -762,6 +859,7 @@ impl GatewayState {
         let turn = active
             .take_if(|t| t.id == params.turn_id)
             .ok_or_else(invalid)?;
+        session.turn_guard.mark_cancel_requested();
         turn.cancel.send(()).map_err(|_| invalid())
     }
 
@@ -803,11 +901,8 @@ impl GatewayState {
         let Ok(mut guard) = session.endpoint.try_lock() else {
             return false;
         };
-        let released = guard.take().is_some();
-        if released {
-            *session.spawned.lock().unwrap() = None;
-        }
-        self.release_bot_mind_for_thread(thread_id);
+        let released = guard.is_some();
+        self.retire_endpoint(thread_id, &session, &mut guard);
         released
     }
 
@@ -826,6 +921,7 @@ impl GatewayState {
                 return Err(error(409, "Source turn changed"));
             }
             if let Some(turn) = active.take() {
+                session.turn_guard.mark_cancel_requested();
                 let _ = turn.cancel.send(());
             }
         }
@@ -833,6 +929,7 @@ impl GatewayState {
         let _endpoint = tokio::time::timeout(Duration::from_secs(5), session.endpoint.lock())
             .await
             .map_err(|_| error(409, "Source thread busy"))?;
+        self.mark_compacted(source);
         self.release_bot_mind_for_thread(&source.thread_id);
         Ok(())
     }
@@ -895,6 +992,62 @@ pub(super) async fn drive(
     endpoint: &mut Endpoint,
     text: &str,
     cancel: &mut oneshot::Receiver<()>,
+    guard: &AcpTurnGuardState,
+    reply_grace: Duration,
+    mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<()>,
+) -> RpcResult<AcpTurnResult> {
+    let mut side_channel = ToolResultSideChannel::new();
+    let mut pending = Vec::<String>::new();
+    let result = drive_prompt(endpoint, text, cancel, guard, reply_grace, |event| {
+        match &event {
+            AcpTurnEvent::ToolCallStarted { call_id, .. } => {
+                side_channel.delete_stale(call_id);
+                let id = call_id.clone();
+                observe(event)?;
+                pending.push(id);
+                return Ok(());
+            }
+            AcpTurnEvent::ToolCallCompleted {
+                call_id,
+                output,
+                is_error,
+            } => {
+                if let Some(index) = pending.iter().position(|id| id == call_id) {
+                    observe(event)?;
+                    side_channel.delete_stale(&pending.remove(index));
+                    return Ok(());
+                }
+                side_channel.record(call_id, output.clone(), *is_error);
+                if pending
+                    .iter()
+                    .any(|id| hitchd_acp::scheduling::strip_dup_suffix(id) == call_id)
+                {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        observe(event)
+    })
+    .await;
+    if !pending.is_empty() {
+        for tool in settle_dangling_tool_calls(&pending, &mut side_channel) {
+            observe(AcpTurnEvent::ToolCallCompleted {
+                call_id: tool.tool_call_id,
+                output: tool.output,
+                is_error: tool.is_error,
+            })?;
+        }
+    }
+    result
+}
+
+async fn drive_prompt(
+    endpoint: &mut Endpoint,
+    text: &str,
+    cancel: &mut oneshot::Receiver<()>,
+    guard: &AcpTurnGuardState,
+    reply_grace: Duration,
     mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<()>,
 ) -> RpcResult<AcpTurnResult> {
     let engine = endpoint.as_mut().unwrap();
@@ -913,28 +1066,71 @@ pub(super) async fn drive(
         observe(event)?;
         Ok::<_, JsonRpcError>(None)
     };
+    let mut reply = String::new();
+    let mut ended_at_reply = false;
+    let mut last_estimate = None;
     let result = {
         let mut prompt = engine.prompt(text, Some(tx));
         loop {
+            let deadline = guard.reply_noted_at().map(|at| at + reply_grace);
             tokio::select! {
                 biased;
-                _ = &mut *cancel => break None,
+                _ = &mut *cancel => {
+                    guard.mark_cancel_requested();
+                    break None;
+                }
                 result = &mut prompt => break Some(result),
-                Some(event) = rx.recv() => if let Some(stop) = receive(event)? {break Some(Ok(stop))},
+                _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
+                    ended_at_reply = true;
+                    break Some(Ok(AcpTurnResult { stop_reason: AcpStopReason::EndTurn, final_text: reply }));
+                }
+                Some(event) = rx.recv() => {
+                    if guard.end_at_reply() {
+                        match &event {
+                            AcpTurnEvent::AssistantDelta { text } => reply.push_str(text),
+                            AcpTurnEvent::TurnFinished { stop_reason: AcpStopReason::EndTurn, final_text } => {
+                                if !final_text.is_empty() {
+                                    reply.clone_from(final_text);
+                                }
+                                guard.note_reply();
+                            }
+                            AcpTurnEvent::ApiUsage { provisional, .. } => {
+                                last_estimate = provisional.then(|| event.clone());
+                                if !reply.is_empty() {
+                                    guard.note_reply();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(stop) = receive(event)? {break Some(Ok(stop))}
+                }
             }
         }
     };
     let result = match result {
-        Some(result) => result,
-        None => {
-            let cancelled =
-                match tokio::time::timeout(Duration::from_secs(3), engine.cancel()).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        *endpoint = None;
-                        Ok(())
+        Some(result) => {
+            if ended_at_reply {
+                *endpoint = None;
+                // Retiring stdio prevents its final cumulative usage event.
+                if let Some(mut estimate) = last_estimate {
+                    if let AcpTurnEvent::ApiUsage { provisional, .. } = &mut estimate {
+                        *provisional = false;
                     }
-                };
+                    receive(estimate)?;
+                }
+            }
+            result
+        }
+        None => {
+            let deadline = guard.cancel_requested_at().unwrap() + Duration::from_secs(3);
+            let cancelled = match tokio::time::timeout_at(deadline.into(), engine.cancel()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    *endpoint = None;
+                    Ok(())
+                }
+            };
             cancelled.map(|_| AcpTurnResult {
                 stop_reason: AcpStopReason::Cancelled,
                 final_text: String::new(),

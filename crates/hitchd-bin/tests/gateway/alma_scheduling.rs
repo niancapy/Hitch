@@ -1,0 +1,358 @@
+use super::*;
+use hitchd_acp::scheduling::NO_TOOL_RESULT_RECORDED;
+use hitchd_bin::gateway::acp_pool::*;
+use std::{fs, path::PathBuf};
+
+async fn fixture(window: &str, commands: &str) -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    let script = dir.path().join("agent.cjs");
+    fs::write(
+        &script,
+        r#"
+const fs = require("node:fs");
+const path = require("node:path");
+const log = path.join(__dirname, path.basename(process.cwd()) + ".jsonl");
+const send = msg => console.log(JSON.stringify({jsonrpc:"2.0", ...msg}));
+const sessionId = String(process.pid);
+const update = update => send({method:"session/update", params:{sessionId, update}});
+const start = toolCallId => update({sessionUpdate:"tool_call", toolCallId, name:"read"});
+const finish = (toolCallId, rawOutput) => update({
+    sessionUpdate:"tool_call_update", toolCallId, status:"completed", rawOutput
+});
+const usage = input => update({sessionUpdate:"usage_update", input, cost:{amount:0}});
+require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+    const {method, id, params} = JSON.parse(line);
+    if (method === "initialize") return send({id,result:{protocolVersion:1}});
+    if (method === "session/new") return send({id,result:{sessionId}});
+    if (method === "session/cancel") return fs.writeFileSync("cancelled", sessionId);
+    if (method !== "session/prompt") return send({id,result:{}});
+    const text = params.prompt[0].text;
+    fs.appendFileSync(log, JSON.stringify({sessionId,text}) + "\n");
+    if (text.endsWith("hang")) return start("hang");
+    if (text === "tools") {
+        start("reused");
+        finish("reused","old");
+        start("reused");
+        start("wire_dup_1");
+        finish("wire","fresh");
+        return send({id,error:{code:-32000,message:"interrupted"}});
+    }
+    if (text === "large") {
+        start("large");
+        finish("large","x".repeat(50000));
+    }
+    update({sessionUpdate:"agent_message_chunk",content:{text:"reply"}});
+    if (text === "monitor") return usage(30);
+    if (text === "full" || text === "reset") usage(900);
+    if (text === "reset") usage(0);
+    if (text.endsWith("after cancel")) {
+        const previous = Number(fs.readFileSync("cancelled","utf8"));
+        require("node:assert/strict").throws(() => process.kill(previous,0), {code:"ESRCH"});
+    }
+    send({id,result:{stopReason:"end_turn"}});
+});
+"#,
+    )
+    .unwrap();
+    let slot = &mut config.agents.codex;
+    slot.enabled = true;
+    slot.binary_path = Some("node".into());
+    slot.args = vec![script.to_str().unwrap().into()];
+    slot.default_model = None;
+    slot.default_effort = None;
+    slot.extra_env
+        .insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), window.into());
+    slot.extra_env
+        .insert("HITCH_ACP_ADVERTISED_COMMANDS".into(), commands.into());
+    config.save_atomic(&home).unwrap();
+    let mut state = GatewayState::open(home).unwrap();
+    state.reply_end_grace = Duration::from_millis(40);
+    Server::bind(dir, state).await
+}
+
+async fn create(server: &Server, ws: &mut Client, bot: bool) -> ThreadId {
+    let mut params = server.create_params();
+    if bot {
+        params["thread_kind"] = json!("bot_home");
+        params["bot_id"] = json!("bot");
+    }
+    let response = call(ws, "thread.create", params).await;
+    let id: ThreadId = serde_json::from_value(response["result"]["thread_id"].clone()).unwrap();
+    if bot {
+        let bot = call(ws,"bot.upsert",json!({
+            "bot_id":"bot","name":"Bot","host_node_id":server.node,"visible_nodes":[server.node],
+            "default_profile":"profile","home_thread_id":id
+        })).await;
+        assert!(bot.get("result").is_some(), "{bot}");
+    }
+    id
+}
+
+fn root(server: &Server, id: &ThreadId) -> PathBuf {
+    server
+        .hub
+        .storage
+        .get_thread(id)
+        .unwrap()
+        .unwrap()
+        .workspace_path
+        .unwrap()
+        .into()
+}
+
+fn prompts(server: &Server, id: &ThreadId) -> Vec<Value> {
+    fs::read_to_string(server.dir.path().join(format!("{}.jsonl", id.0)))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+async fn start(ws: &mut Client, id: &ThreadId, text: &str) -> TurnId {
+    let result = call(ws, "thread.prompt", json!({"thread_id":id,"text":text})).await;
+    assert!(result["result"].is_string(), "{result}");
+    serde_json::from_value(result["result"].clone()).unwrap()
+}
+
+async fn wait_for(
+    server: &Server,
+    id: &ThreadId,
+    turn: &TurnId,
+    kind: ThreadEventKind,
+) -> Vec<ThreadEvent> {
+    timeout(Duration::from_secs(7), async {
+        loop {
+            let events: Vec<_> = server
+                .hub
+                .storage
+                .query_events_after(id, 0, None)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.turn_id == *turn)
+                .collect();
+            if events.last().is_some_and(|e| e.event_kind == kind) {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {kind:?} for {turn:?}"))
+}
+
+async fn complete(server: &Server, ws: &mut Client, id: &ThreadId, text: &str) -> TurnId {
+    let turn = start(ws, id, text).await;
+    wait_for(server, id, &turn, ThreadEventKind::TurnCompleted).await;
+    turn
+}
+
+#[tokio::test]
+async fn pool_protects_recent_and_active_then_reaps_lru_and_ttl_with_mind() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let first = create(&server, &mut ws, true).await;
+    complete(&server, &mut ws, &first, "oldest").await;
+    let bot = BotId("bot".into());
+    assert!(server.state.bots().has_frozen_session(&bot));
+    for _ in 0..4 {
+        let id = create(&server, &mut ws, false).await;
+        complete(&server, &mut ws, &id, "recent").await;
+    }
+    let busy = create(&server, &mut ws, false).await;
+    complete(&server, &mut ws, &busy, "before cancel").await;
+    let turn = start(&mut ws, &busy, "hang").await;
+    wait_for(&server, &busy, &turn, ThreadEventKind::ToolCall).await;
+    let now = Instant::now();
+    let reap = |age| {
+        server
+            .state
+            .reap_idle_sessions_at(now + Duration::from_secs(age), Default::default())
+    };
+    assert_eq!(reap(15), 0);
+    assert_eq!(reap(120), 1);
+    assert!(!server.state.bots().has_frozen_session(&bot));
+    assert_eq!(server.state.registry.active_session_count(), 5);
+    assert_eq!(reap(600), 4);
+    assert_eq!(server.state.registry.active_session_count(), 1);
+    let cancel = call(
+        &mut ws,
+        "thread.cancel",
+        json!({"thread_id":busy,"turn_id":turn}),
+    )
+    .await;
+    assert_eq!(cancel.get("result"), Some(&Value::Null));
+    let events = wait_for(&server, &busy, &turn, ThreadEventKind::TurnCancelled).await;
+    assert_eq!(
+        events[events.len() - 2].payload["output"],
+        NO_TOOL_RESULT_RECORDED
+    );
+    assert_eq!(server.state.registry.active_session_count(), 0);
+    complete(&server, &mut ws, &busy, "after cancel").await;
+    let log = prompts(&server, &busy);
+    let resumed = log[2]["text"].as_str().unwrap();
+    assert!(resumed.contains("before cancel") && resumed.ends_with("after cancel"));
+    assert!(!resumed.contains("hang"));
+}
+
+#[tokio::test]
+async fn fresh_replay_clips_tools_omits_whole_old_turns_and_protects_current_user() {
+    let server = fixture("14k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    let old = "旧".repeat(1800);
+    complete(&server, &mut ws, &id, &old).await;
+    complete(&server, &mut ws, &id, "large").await;
+    let reap = || {
+        server
+            .state
+            .reap_idle_sessions_at(Instant::now() + ACP_IDLE_TTL, Default::default())
+    };
+    assert_eq!(reap(), 1);
+    complete(&server, &mut ws, &id, "next").await;
+    let log = prompts(&server, &id);
+    let wire = log[2]["text"].as_str().unwrap();
+    assert!(!wire.contains("旧"));
+    assert!(wire.contains("large") && wire.contains("...[truncated]"));
+    assert!(wire.ends_with("\nnext"));
+    assert_eq!(reap(), 1);
+    let latest = format!("  {}\n", "完整🦀".repeat(4000));
+    let turn = complete(&server, &mut ws, &id, &latest).await;
+    assert_eq!(prompts(&server, &id)[3]["text"], latest);
+    let events = server.hub.storage.query_events_after(&id, 0, None).unwrap();
+    assert!(events.iter().any(|e| e.turn_id == turn
+        && e.event_kind == ThreadEventKind::UserMessage
+        && e.payload["text"] == latest));
+}
+
+#[tokio::test]
+async fn compact_precedes_user_and_zero_usage_clears_pressure() {
+    let server = fixture("1k", "/compress,/compact").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    for text in ["full", "reset", "next"] {
+        complete(&server, &mut ws, &id, text).await;
+    }
+    let log = prompts(&server, &id);
+    assert_eq!(
+        log.iter()
+            .map(|p| p["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["full", "/compact", "reset", "next"]
+    );
+    assert!(
+        log.iter()
+            .all(|entry| entry["sessionId"] == log[0]["sessionId"])
+    );
+}
+
+#[tokio::test]
+async fn missing_command_and_rollback_rebuild_once_without_reverted_text() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    m5::init_git_repo(&root(&server, &id));
+    complete(&server, &mut ws, &id, "full").await;
+    let turn = complete(&server, &mut ws, &id, "undo me").await;
+    let result = call(
+        &mut ws,
+        "thread.rollback",
+        json!({"thread_id":id,"turn_id":turn}),
+    )
+    .await;
+    assert!(result.get("result").is_some(), "{result}");
+    complete(&server, &mut ws, &id, "new").await;
+    complete(&server, &mut ws, &id, "reuse").await;
+    let log = prompts(&server, &id);
+    assert_eq!(log.len(), 4);
+    assert_ne!(log[0]["sessionId"], log[1]["sessionId"]);
+    assert_ne!(log[1]["sessionId"], log[2]["sessionId"]);
+    assert_eq!(log[2]["sessionId"], log[3]["sessionId"]);
+    assert!(log[1]["text"].as_str().unwrap().contains("full"));
+    assert!(log[2]["text"].as_str().unwrap().contains("full"));
+    assert!(!log[2]["text"].as_str().unwrap().contains("undo me"));
+    assert_eq!(log[3]["text"], "reuse");
+}
+
+#[tokio::test]
+async fn end_at_reply_finishes_background_monitor_and_drops_engine() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, true).await;
+    let turn = start(&mut ws, &id, "monitor").await;
+    let events = wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+    assert_eq!(events.last().unwrap().payload["final_text"], "reply");
+    let quota = call(
+        &mut ws,
+        "quota.status_get",
+        json!({"target_node_id":server.node}),
+    )
+    .await;
+    assert_eq!(
+        quota["result"]["budget"]["entries"][0]["input_tokens"], 30,
+        "{quota}"
+    );
+    assert_eq!(server.state.registry.active_session_count(), 0);
+    assert!(!server.state.bots().has_frozen_session(&BotId("bot".into())));
+}
+
+#[tokio::test]
+async fn dangling_calls_settle_before_failure_without_reusing_old_output() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    let turn = start(&mut ws, &id, "tools").await;
+    let events = wait_for(&server, &id, &turn, ThreadEventKind::TurnFailed).await;
+    let results: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_kind == ThreadEventKind::ToolResult)
+        .map(|e| &e.payload)
+        .collect();
+    assert_eq!(
+        results,
+        [
+            &json!({"call_id":"reused","output":"old","is_error":false}),
+            &json!({"call_id":"reused","output":NO_TOOL_RESULT_RECORDED,"is_error":true}),
+            &json!({"call_id":"wire_dup_1","output":"fresh","is_error":false}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn board_only_silences_whole_background_sentinels() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let project = call(
+        &mut ws,
+        "project.upsert",
+        json!({"project_id":"p","name":"Project","max_auto_cycles":3}),
+    )
+    .await;
+    assert!(project.get("result").is_some(), "{project}");
+    let issue = call(
+        &mut ws,
+        "board.issue_create",
+        json!({"project_id":"p","issue_id":"i","title":"Issue"}),
+    )
+    .await;
+    assert!(issue.get("result").is_some(), "{issue}");
+    let mut observer = server.connect().await;
+    for (author, body) in [
+        ("bot", "(no output)"),
+        ("worker", "（无输出）"),
+        ("bot", "nothing to report"),
+        ("bot", "(no output)\nfixed"),
+        ("human", "（无输出）"),
+    ] {
+        let result = call(&mut ws,"board.comment_add",json!({
+            "issue_id":"i","author_kind":author,"author_id":"author","is_steer":false,"body_md":body
+        })).await;
+        assert!(result.get("result").is_some(), "{result}");
+    }
+    for expected in ["(no output)\nfixed", "（无输出）"] {
+        let msg = next(&mut observer).await;
+        assert_eq!(msg["method"], "event.board_updated");
+        assert_eq!(msg["params"]["latest_comment"]["body_md"], expected);
+    }
+}

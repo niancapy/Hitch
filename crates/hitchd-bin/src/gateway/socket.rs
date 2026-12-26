@@ -200,6 +200,9 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 event = board_updates.recv() => {
                     match event {
                         Ok(ev) => {
+                            if ev.latest_comment.as_ref().is_some_and(super::m5::silent_comment) {
+                                continue;
+                            }
                             let message = notification(RpcEvent::BoardUpdated(Box::new(ev)))?;
                             out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
                         }

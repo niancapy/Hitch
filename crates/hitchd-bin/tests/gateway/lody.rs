@@ -600,7 +600,17 @@ async fn lody_auto_dispatch_uses_frozen_config_and_cancel_preserves_queue() {
     assert_eq!(spawns[1].effort.as_deref(), Some("high"));
 
     let prompts = spawner.prompts.lock().unwrap().clone();
-    assert_eq!(prompts, vec!["active turn 1", "queued with frozen config"]);
+    assert_eq!(
+        prompts,
+        [
+            "active turn 1",
+            concat!(
+                "<history>\n",
+                r#"[{"role":"user","text":"active turn 1"},{"role":"assistant","text":"turn 1 finished"}]"#,
+                "\n</history>\nqueued with frozen config"
+            )
+        ]
+    );
 
     // Find the dispatched turn_id from stored events and verify frozen metadata persisted.
     let events = server
