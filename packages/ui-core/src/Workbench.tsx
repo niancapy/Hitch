@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ThreadSummary } from "@hitch/protocol";
+import { DesktopTitleBar } from "./components/DesktopTitleBar";
+import { useDesktopWindowState, type DesktopWindowController } from "./desktopWindow";
 import {
   IconChat,
   IconClose,
@@ -259,6 +261,7 @@ type WorkbenchProps = {
   rail: ReactNode;
   sidebar: ReactNode;
   topbar: ReactNode;
+  title?: ReactNode;
   children: ReactNode;
   inspector: ReactNode;
   inspectorOpen: boolean;
@@ -266,9 +269,13 @@ type WorkbenchProps = {
   sidebarCollapsed?: boolean;
   onSidebarCollapsedChange?: (collapsed: boolean) => void;
   scrolled?: boolean;
+  desktopController?: DesktopWindowController;
+  onOpenCommandPalette?: () => void;
+  commandPaletteVisible?: boolean;
 };
 
 export function Workbench(props: WorkbenchProps) {
+  const desktop = useDesktopWindowState(props.desktopController);
   const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 1000px)").matches);
   const [internalCollapsed, setInternalCollapsed] = useState(false);
   const [drawer, setDrawer] = useState(false);
@@ -356,9 +363,11 @@ export function Workbench(props: WorkbenchProps) {
   }
 
   const isScrolled = props.scrolled ?? autoScrolled;
+  const sidebarOpen = compact ? drawer : !collapsed;
+  const toggleSidebar = () => (compact ? setDrawer(!drawer) : setCollapsed(!collapsed));
 
-  return (
-    <div className="workbench">
+  const bodyContent = (
+    <>
       <nav className="rail" aria-label="工作台">
         {props.rail}
       </nav>
@@ -411,25 +420,28 @@ export function Workbench(props: WorkbenchProps) {
           }
         }}
       >
-        <header className="topbar" data-scrolled={isScrolled ? "true" : "false"}>
-          <Button
-            aria-label="切换侧栏"
-            title="切换侧栏 (Ctrl+B)"
-            aria-expanded={compact ? drawer : !collapsed}
-            onClick={() => (compact ? setDrawer(!drawer) : setCollapsed(!collapsed))}
-          >
-            <IconSidebarToggle size={16} />
-          </Button>
-          {props.topbar}
-          <Button
-            aria-label="切换检查器"
-            title="切换检查器"
-            aria-expanded={props.inspectorOpen}
-            onClick={() => props.onInspectorChange(!props.inspectorOpen)}
-          >
-            <IconInspectorToggle size={16} />
-          </Button>
-        </header>
+        {!desktop.isDesktop && (
+          <header className="topbar" data-scrolled={isScrolled ? "true" : "false"}>
+            <Button
+              aria-label="切换侧栏"
+              title="切换侧栏 (Ctrl+B)"
+              aria-expanded={sidebarOpen}
+              onClick={toggleSidebar}
+            >
+              <IconSidebarToggle size={16} />
+            </Button>
+            {props.title && <h2 className="grow truncate">{props.title}</h2>}
+            {props.topbar}
+            <Button
+              aria-label="切换检查器"
+              title="切换检查器"
+              aria-expanded={props.inspectorOpen}
+              onClick={() => props.onInspectorChange(!props.inspectorOpen)}
+            >
+              <IconInspectorToggle size={16} />
+            </Button>
+          </header>
+        )}
         {props.children}
       </main>
       {compact ? (
@@ -439,6 +451,29 @@ export function Workbench(props: WorkbenchProps) {
       ) : (
         props.inspectorOpen && <aside className="inspector">{props.inspector}</aside>
       )}
-    </div>
+    </>
   );
+
+  if (desktop.isDesktop) {
+    return (
+      <div className="workbench workbench-desktop" data-desktop-platform={desktop.platform}>
+        <DesktopTitleBar
+          controller={desktop.controller}
+          title={props.title}
+          sidebarOpen={sidebarOpen}
+          sidebarColumnWidth={!compact && !collapsed ? 48 + sidebarWidth : undefined}
+          onToggleSidebar={toggleSidebar}
+          inspectorOpen={props.inspectorOpen}
+          onToggleInspector={() => props.onInspectorChange(!props.inspectorOpen)}
+          onOpenCommandPalette={props.onOpenCommandPalette}
+          commandPaletteVisible={props.commandPaletteVisible}
+          actions={props.topbar}
+          scrolled={isScrolled}
+        />
+        <div className="workbench-body">{bodyContent}</div>
+      </div>
+    );
+  }
+
+  return <div className="workbench">{bodyContent}</div>;
 }

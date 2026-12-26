@@ -713,3 +713,28 @@ export function IconLock(props: IconProps) {
     </svg>
   );
 }
+
+export function IconWindowMinimize(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M5 12h14" />
+    </svg>
+  );
+}
+
+export function IconWindowMaximize(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <rect x="5" y="5" width="14" height="14" rx="1.5" />
+    </svg>
+  );
+}
+
+export function IconWindowRestore(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <rect x="4.5" y="8.5" width="11" height="11" rx="1.2" />
+      <path d="M8.5 8.5V6a1.5 1.5 0 0 1 1.5-1.5h8A1.5 1.5 0 0 1 19.5 6v8a1.5 1.5 0 0 1-1.5 1.5h-2.5" />
+    </svg>
+  );
+}

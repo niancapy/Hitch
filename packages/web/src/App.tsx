@@ -5,11 +5,11 @@ import type {
 } from "@hitch/protocol";
 import {
   adapterKey, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
-  Composer, eventText, HitchLogo, IconArena, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
+  Composer, eventText, formatShortcut, HitchLogo, IconArena, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
   IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconSun, IconTerminal, Inbox, isTerminalTurnEvent, type Message, type ReviewDraft,
   ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
-  type SettingsSection, type SidebarThreadItem, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, WelcomeEmptyState, WorkerProfilesPanel,
+  type SettingsSection, type SidebarThreadItem, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
@@ -125,6 +125,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const reconnectEpochRef = useRef(gateway.reconnectEpoch);
   reconnectEpochRef.current = gateway.reconnectEpoch;
   const { dark, toggleTheme } = useTheme();
+  const desktop = useDesktopWindowState();
   const [page, setPage] = useState("studio");
   const pageRef = useRef(page);
   pageRef.current = page;
@@ -1904,13 +1905,43 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return { thread: t, title: title(t), status: threadStatus };
   });
 
+  const cmdKShortcut = formatShortcut("K", desktop.platform);
+  const cmdBShortcut = formatShortcut("B", desktop.platform);
+  const cmdCommaShortcut = formatShortcut(",", desktop.platform);
+
+  const menuActionsRef = useRef({
+    onNewChat: () => {},
+    onSettings: () => {},
+    onToggleSidebar: () => {},
+    onCommandPalette: () => {},
+  });
+  menuActionsRef.current = {
+    onNewChat: startNewDraft,
+    onSettings: () => {
+      navigatePage("settings");
+      setTab("thread");
+    },
+    onToggleSidebar: () => setSidebarCollapsed(value => !value),
+    onCommandPalette: () => setCmdkOpen(open => !open),
+  };
+
+  useEffect(() => {
+    if (!desktop.isDesktop) return;
+    return desktop.controller.subscribeMenuAction(action => {
+      if (action === "new-chat") menuActionsRef.current.onNewChat();
+      else if (action === "settings") menuActionsRef.current.onSettings();
+      else if (action === "toggle-sidebar") menuActionsRef.current.onToggleSidebar();
+      else if (action === "command-palette") menuActionsRef.current.onCommandPalette();
+    });
+  }, [desktop.controller, desktop.isDesktop]);
+
   const commandItems: CommandItem[] = [
     ...navigation.map(([key, label, Icon]) => ({
       id: "nav:" + key,
       label: `切换到 ${label}`,
       group: "工作台",
       keywords: [key, label],
-      shortcut: key === "settings" ? "Ctrl ," : undefined,
+      shortcut: key === "settings" ? cmdCommaShortcut : undefined,
       icon: <Icon size={15} />,
       onSelect: () => {
         if (key === "diff" && (thread || terminal)) showDiff();
@@ -1952,7 +1983,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       label: sidebarCollapsed ? "展开侧栏" : "折叠侧栏",
       group: "快捷操作",
       keywords: ["sidebar", "collapse", "侧栏"],
-      shortcut: "Ctrl B",
+      shortcut: cmdBShortcut,
       icon: <IconSidebarToggle size={15} />,
       onSelect: () => setSidebarCollapsed(value => !value),
     },
@@ -1992,7 +2023,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       <Button className="new" onClick={startNewDraft} disabled={busy}><IconPlus size={15} /> 新建对话</Button>
       <Button className="command-trigger" aria-label="打开命令面板" onClick={() => setCmdkOpen(true)}>
         <span className="command-trigger-label"><IconSearch size={13.5} />搜索或命令</span>
-        <kbd>Ctrl K</kbd>
+        <kbd>{cmdKShortcut}</kbd>
       </Button>
     </div>
     <SidebarThreadList
@@ -2241,16 +2272,21 @@ export function App({ socketFactory, onBackgroundPermission }: {
         })} onSend={send} onCancel={active && last ? () => cancel({ thread_id: id, turn_id: last.turn_id }) : undefined} />}
   </>;
 
+  const pageTitle = page === "studio" && terminal ? terminal.title
+    : page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1];
+
   return <Workbench rail={rail} sidebar={sidebar} inspector={details} inspectorOpen={inspector}
     onInspectorChange={setInspector}
     sidebarCollapsed={sidebarCollapsed}
     onSidebarCollapsedChange={setSidebarCollapsed}
+    desktopController={desktop.controller}
+    title={pageTitle}
+    onOpenCommandPalette={() => setCmdkOpen(true)}
+    commandPaletteVisible={desktop.isDesktop && (sidebarCollapsed || desktop.platform === "macos")}
     topbar={<>
-      <h2 className="grow truncate">{page === "studio" && terminal ? terminal.title
-        : page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1]}</h2>
-      {sidebarCollapsed && <Button className="topbar-command-pill" aria-label="搜索或命令" title="打开命令面板 (Ctrl+K)"
+      {!desktop.isDesktop && sidebarCollapsed && <Button className="topbar-command-pill" aria-label="搜索或命令" title={`打开命令面板 (${cmdKShortcut})`}
         onClick={() => setCmdkOpen(true)}>
-        <IconSearch size={13.5} /><span>搜索或命令</span><kbd>Ctrl K</kbd>
+        <IconSearch size={13.5} /><span>搜索或命令</span><kbd>{cmdKShortcut}</kbd>
       </Button>}
       {page === "studio" && thread && <Button aria-label="换引擎接力" title="换引擎接力" disabled={busy || !snapshot}
         onClick={() => { setError(""); setHandoffOpen(true); }}><IconHandoff size={15} /><span>接力</span></Button>}

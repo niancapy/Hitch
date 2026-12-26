@@ -1,5 +1,7 @@
 export type { NodeSettingsSnapshot, ThreadSummary } from "@hitch/protocol";
 export * from "./icons";
+export * from "./desktopWindow";
+export * from "./components/DesktopTitleBar";
 export * from "./primitives";
 export * from "./Workbench";
 export * from "./WorkerLauncher";

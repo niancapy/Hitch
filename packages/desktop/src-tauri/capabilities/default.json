@@ -1,7 +1,18 @@
 {
   "identifier": "desktop",
-  "description": "Allow the Hitch main window to report daemon health and post Inbox notifications.",
+  "description": "Allow the Hitch main window to report daemon health, post Inbox notifications, and drive custom desktop titlebar controls.",
   "windows": ["main"],
   "local": true,
-  "permissions": ["allow-notify-inbox", "allow-get-daemon-status"]
+  "permissions": [
+    "allow-notify-inbox",
+    "allow-get-daemon-status",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-is-maximized",
+    "core:window:allow-is-fullscreen",
+    "core:event:default"
+  ]
 }

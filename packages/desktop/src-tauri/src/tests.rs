@@ -33,9 +33,57 @@ fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
     assert!(acl.get("remote").is_none());
     assert_eq!(
         acl["permissions"],
-        serde_json::json!(["allow-notify-inbox", "allow-get-daemon-status"])
+        serde_json::json!([
+            "allow-notify-inbox",
+            "allow-get-daemon-status",
+            "core:window:allow-minimize",
+            "core:window:allow-toggle-maximize",
+            "core:window:allow-internal-toggle-maximize",
+            "core:window:allow-close",
+            "core:window:allow-start-dragging",
+            "core:window:allow-is-maximized",
+            "core:window:allow-is-fullscreen",
+            "core:event:default"
+        ])
     );
     Ok(())
+}
+
+#[test]
+fn platform_window_chrome_uses_borderless_on_win_linux_and_overlay_on_macos() -> Result<()> {
+    let context = desktop_context("127.0.0.1:9797".parse()?)?;
+    let mut win_cfg = context.config().app.windows[0].clone();
+
+    apply_platform_window_chrome(&mut win_cfg, false);
+    assert!(!win_cfg.decorations);
+
+    apply_platform_window_chrome(&mut win_cfg, true);
+    assert!(win_cfg.decorations);
+    assert_eq!(win_cfg.title_bar_style, TitleBarStyle::Overlay);
+    assert!(win_cfg.hidden_title);
+    let pos = win_cfg
+        .traffic_light_position
+        .as_ref()
+        .expect("macOS traffic light position");
+    assert_eq!((pos.x, pos.y), (MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y));
+    Ok(())
+}
+
+#[test]
+fn macos_menu_action_mapping_is_exact_and_scoped() {
+    assert_eq!(MENU_ACTION_EVENT, "hitch://menu-action");
+    assert_eq!(menu_action_for_id("menu-settings"), Some("settings"));
+    assert_eq!(menu_action_for_id("menu-new-chat"), Some("new-chat"));
+    assert_eq!(
+        menu_action_for_id("menu-toggle-sidebar"),
+        Some("toggle-sidebar")
+    );
+    assert_eq!(
+        menu_action_for_id("menu-command-palette"),
+        Some("command-palette")
+    );
+    assert_eq!(menu_action_for_id("toggle"), None);
+    assert_eq!(menu_action_for_id("quit"), None);
 }
 
 #[test]

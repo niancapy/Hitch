@@ -13,16 +13,115 @@ const TERMINATION_SIGNALS: [nix::sys::signal::Signal; 2] =
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use daemon::{Daemon, DaemonStatusSnapshot};
+#[cfg(target_os = "macos")]
+use tauri::Emitter;
 use tauri::menu::MenuBuilder;
+#[cfg(target_os = "macos")]
+use tauri::menu::{AboutMetadataBuilder, Menu, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::utils::config::FrontendDist;
+use tauri::utils::config::{FrontendDist, LogicalPosition as ConfigLogicalPosition, WindowConfig};
 use tauri::webview::PageLoadEvent;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, TitleBarStyle, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const WAKE: &str = "CmdOrCtrl+Shift+H";
+const MACOS_TRAFFIC_LIGHT_X: f64 = 14.0;
+const MACOS_TRAFFIC_LIGHT_Y: f64 = 22.0;
+#[cfg(any(target_os = "macos", test))]
+const MENU_ACTION_EVENT: &str = "hitch://menu-action";
+
+fn apply_platform_window_chrome(window: &mut WindowConfig, is_macos: bool) {
+    if is_macos {
+        window.decorations = true;
+        window.title_bar_style = TitleBarStyle::Overlay;
+        window.hidden_title = true;
+        window.traffic_light_position = Some(ConfigLogicalPosition {
+            x: MACOS_TRAFFIC_LIGHT_X,
+            y: MACOS_TRAFFIC_LIGHT_Y,
+        });
+    } else {
+        window.decorations = false;
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn menu_action_for_id(menu_id: &str) -> Option<&'static str> {
+    match menu_id {
+        "menu-settings" => Some("settings"),
+        "menu-new-chat" => Some("new-chat"),
+        "menu-toggle-sidebar" => Some("toggle-sidebar"),
+        "menu-command-palette" => Some("command-palette"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
+    let about = AboutMetadataBuilder::new()
+        .name(Some("Hitch"))
+        .version(Some(env!("CARGO_PKG_VERSION")))
+        .copyright(Some("Copyright (c) 2026 Nian"))
+        .build();
+    let settings = MenuItemBuilder::with_id("menu-settings", "设置…")
+        .accelerator("Cmd+,")
+        .build(app)?;
+    let app_menu = SubmenuBuilder::new(app, "Hitch")
+        .about_with_text("关于 Hitch", Some(about))
+        .separator()
+        .item(&settings)
+        .separator()
+        .services()
+        .separator()
+        .hide_with_text("隐藏 Hitch")
+        .hide_others_with_text("隐藏其他")
+        .show_all_with_text("显示全部")
+        .separator()
+        .quit_with_text("退出 Hitch")
+        .build()?;
+
+    let new_chat = MenuItemBuilder::with_id("menu-new-chat", "新建对话")
+        .accelerator("Cmd+N")
+        .build(app)?;
+    let file_menu = SubmenuBuilder::new(app, "文件")
+        .item(&new_chat)
+        .separator()
+        .close_window_with_text("关闭窗口")
+        .build()?;
+
+    let edit_menu = SubmenuBuilder::new(app, "编辑")
+        .undo_with_text("撤销")
+        .redo_with_text("重做")
+        .separator()
+        .cut_with_text("剪切")
+        .copy_with_text("复制")
+        .paste_with_text("粘贴")
+        .select_all_with_text("全选")
+        .build()?;
+
+    let toggle_sidebar = MenuItemBuilder::with_id("menu-toggle-sidebar", "切换侧栏")
+        .accelerator("Cmd+B")
+        .build(app)?;
+    let command_palette = MenuItemBuilder::with_id("menu-command-palette", "命令面板")
+        .accelerator("Cmd+K")
+        .build(app)?;
+    let view_menu = SubmenuBuilder::new(app, "视图")
+        .item(&toggle_sidebar)
+        .item(&command_palette)
+        .build()?;
+
+    let window_menu = SubmenuBuilder::new(app, "窗口")
+        .minimize_with_text("最小化")
+        .maximize_with_text("缩放")
+        .separator()
+        .fullscreen_with_text("切换全屏")
+        .build()?;
+
+    MenuBuilder::new(app)
+        .items(&[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu])
+        .build()
+}
 
 #[tauri::command]
 fn notify_inbox(app: AppHandle, title: String, body: String) -> std::result::Result<(), String> {
@@ -97,10 +196,36 @@ fn tray(app: &tauri::App, window: WebviewWindow) -> tauri::Result<()> {
 }
 
 fn setup(app: &mut tauri::App) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        app.set_menu(build_macos_menu(app)?)?;
+        app.on_menu_event(|app, event| {
+            let Some(action) = menu_action_for_id(event.id().as_ref()) else {
+                return;
+            };
+            if let Some(window) = app.get_webview_window("main") {
+                log_failure("show Hitch", show(&window));
+                log_failure("emit menu action", window.emit(MENU_ACTION_EVENT, action));
+            }
+        });
+    }
+
     let url = app.config().build.dev_url.as_ref().expect("daemon URL");
     let origin = url.origin();
     let first_load = AtomicBool::new(true);
-    let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+    let builder = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .decorations(true)
+        .title_bar_style(TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(
+            MACOS_TRAFFIC_LIGHT_X,
+            MACOS_TRAFFIC_LIGHT_Y,
+        ));
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.decorations(false);
+    let window = builder
         .on_navigation(move |target| target.origin() == origin)
         .on_page_load(move |window, page| {
             if page.event() == PageLoadEvent::Finished && first_load.swap(false, Ordering::Relaxed)
@@ -130,6 +255,7 @@ fn desktop_context(address: std::net::SocketAddr) -> Result<tauri::Context<tauri
     config.build.dev_url = Some(url.clone());
     config.build.frontend_dist = Some(FrontendDist::Url(url.clone()));
     config.app.windows[0].url = WebviewUrl::External(url);
+    apply_platform_window_chrome(&mut config.app.windows[0], cfg!(target_os = "macos"));
     Ok(context)
 }
 
