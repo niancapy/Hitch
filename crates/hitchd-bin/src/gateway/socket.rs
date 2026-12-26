@@ -73,6 +73,7 @@ type BulkFrame = (
 pub(super) struct Out {
     // None flushes the automatic pong queued by the WebSocket implementation.
     pub(super) high_priority_tx: mpsc::Sender<Option<Message>>,
+    replay_tx: mpsc::Sender<Message>,
     pub(super) bulk_tx: mpsc::Sender<BulkFrame>,
 }
 
@@ -99,8 +100,8 @@ impl Out {
         let response = rpc::response(id, result);
         let text = encode_frame(&response)?;
         if text.len() > BULK_THRESHOLD && matches!(response, JsonRpcResponse::Success(_)) {
-            self.bulk_tx
-                .send((Message::text(text), None, None))
+            self.replay_tx
+                .send(Message::text(text))
                 .await
                 .map_err(|_| ())
         } else {
@@ -115,9 +116,11 @@ impl Out {
 pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     let (mut sink, mut incoming) = ws.split();
     let (high_priority_tx, mut high) = mpsc::channel(32);
+    let (replay_tx, mut replay) = mpsc::channel(2);
     let (bulk_tx, mut bulk) = mpsc::channel(2);
     let out = Out {
         high_priority_tx,
+        replay_tx,
         bulk_tx,
     };
     let mut updates = state.inbox.updates.subscribe();
@@ -159,7 +162,13 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 biased;
                 Some(control) = high.recv() => control,
                 _ = heartbeat.tick() => Some(Message::Ping(Default::default())),
-                Some((data, view, completion)) = bulk.recv() => {
+                // Keep control priority while sharing the writer fairly between chat and PTY.
+                Some((data, view, completion)) = async {
+                    tokio::select! {
+                        message = replay.recv() => message.map(|data| (data, None, None)),
+                        frame = bulk.recv() => frame,
+                    }
+                } => {
                     if view.is_some_and(|v| v.upgrade().is_none()) {
                         continue;
                     }
@@ -459,12 +468,10 @@ async fn subscribe(
                 continue;
             }
             let seq = event.seq;
-            out.bulk_tx
-                .send((
-                    notification(RpcEvent::ThreadEvent(ThreadEventNotification { event }))?,
-                    None,
-                    None,
-                ))
+            out.replay_tx
+                .send(notification(RpcEvent::ThreadEvent(
+                    ThreadEventNotification { event },
+                ))?)
                 .await
                 .map_err(|_| ())?;
             cursor = seq;

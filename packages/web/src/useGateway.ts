@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
 import {
+  adapterSlotDisplayName,
   isMeaningfulTurnOutputEvent,
   isTerminalTurnEvent,
   type Device,
@@ -10,8 +11,8 @@ import {
 } from "@hitch/ui-core";
 import { appendThreadEventsBatch, isBatchableDeltaEvent } from "./threadEventBatch";
 import {
-  HitchRpcClient, type BuiltinPiProvidersSnapshot, type HostsListResult, type ClientOptions, type ConnectionState,
-  type InboxResolvePermissionParams, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
+  HitchRpcClient, type BuiltinPiProvidersSnapshot, type CachedAgentCapability, type HostsListResult, type ClientOptions, type ConnectionState,
+  type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ArenaSession, type ArenaAdoptResult, type ArenaDiscardResult, type ArenaCreateParams, type ArenaAdoptParams,
   type ProjectSummary, type ProjectMount, type BoardIssue, type BoardComment, type RunArtifact,
@@ -235,6 +236,12 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [snapshot, setSnapshot] = useState<NodeSettingsSnapshot>();
   const [settings, setSettings] = useState<NodeSettingsSnapshot>();
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
+  const [capabilitiesByNode, setCapabilitiesByNode] = useState<Record<string, CachedAgentCapability[]>>({});
+  const capabilitiesVersion = useRef(new Map<string, number>());
+  const capabilitiesAppliedVersion = useRef(new Map<string, number>());
+  const capabilitiesAttemptedRef = useRef(new Set<string>());
+  const capabilitiesConfigSigRef = useRef(new Map<string, string>());
+  const capabilitiesForceRevisionRef = useRef(new Map<string, number>());
   const [settingsId, setSettingsId] = useState("");
   const settingsIdRef = useRef("");
   settingsIdRef.current = settingsId;
@@ -684,6 +691,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       if (nextState !== "connected") {
         flushPendingThreadEvents();
         deferredQueueErrorRef.current = null;
+        capabilitiesAttemptedRef.current.clear();
+        capabilitiesConfigSigRef.current.clear();
       } else if (prevState !== "connected") {
         reconnectEpochRef.current += 1;
         setReconnectEpoch(reconnectEpochRef.current);
@@ -783,7 +792,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       setUpgradeResults(current => ({ ...current, [nodeKey]: result, [resultNode]: result }));
       if (result.outcome === "promoted") {
         void readNode(resultNode).then(({ node, config }) => {
-          if (settingsId === resultNode) updateSettings(node, config);
+          if (settingsIdRef.current === resultNode) updateSettings(node, config);
           else setMetadata(current => new Map(current).set(node.node_id, { os: node.os_arch, version: node.daemon_version }));
         }, err => report(err as Error));
         void refreshHosts().catch(report);
@@ -1213,7 +1222,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     });
   }
 
-  async function sendPrompt(params: { thread_id: string; text: string }) {
+  async function sendPrompt(params: ThreadPromptParams) {
     flushPendingThreadEvents(params.thread_id);
     const token = ++nextPromptTokenRef.current;
     const startedAt = Date.now();
@@ -1397,14 +1406,114 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }
 
   function updateSettings(node: NodeSettingsSnapshot, config?: BuiltinPiProvidersSnapshot) {
-    setSettings(node);
-    if (config) setProviders(config);
+    if (settingsIdRef.current === node.node_id) {
+      setSettings(node);
+      if (config && config.node_id === node.node_id) setProviders(config);
+    }
     setSnapshot(current => current?.node_id === node.node_id ? node : current);
     setMetadata(current => new Map(current).set(node.node_id, { os: node.os_arch, version: node.daemon_version }));
   }
 
+  function updateProviders(config: BuiltinPiProvidersSnapshot) {
+    if (settingsIdRef.current === config.node_id) {
+      setProviders(config);
+    }
+  }
+
+  function applyAgentProbes(nodeId: string, agent_probes: NodeAgentProbeStatus[]) {
+    setSettings(current => current?.node_id === nodeId ? { ...current, agent_probes } : current);
+    setSnapshot(current => current?.node_id === nodeId ? { ...current, agent_probes } : current);
+  }
+
+  function getCapabilitiesConfigSig(nodeId: string) {
+    return capabilitiesConfigSigRef.current.get(nodeId);
+  }
+
+  async function loadNodeCapabilities(
+    nodeId: string,
+    force = false,
+    configSig?: string,
+    settingsRevision?: number,
+  ) {
+    if (client.state !== "connected" || !nodeId) return;
+    if (force) {
+      if (settingsRevision !== undefined) {
+        const lastForceRev = capabilitiesForceRevisionRef.current.get(nodeId);
+        if (lastForceRev !== undefined && settingsRevision <= lastForceRev) return;
+        capabilitiesForceRevisionRef.current.set(nodeId, settingsRevision);
+      }
+    } else {
+      if (configSig !== undefined) {
+        const prevSig = capabilitiesConfigSigRef.current.get(nodeId);
+        if (prevSig === configSig) return;
+        if (prevSig === undefined && capabilitiesAttemptedRef.current.has(nodeId)) {
+          capabilitiesConfigSigRef.current.set(nodeId, configSig);
+          if (settingsRevision !== undefined && !capabilitiesForceRevisionRef.current.has(nodeId)) {
+            capabilitiesForceRevisionRef.current.set(nodeId, settingsRevision);
+          }
+          return;
+        }
+      } else if (capabilitiesAttemptedRef.current.has(nodeId)) {
+        return;
+      }
+    }
+    capabilitiesAttemptedRef.current.add(nodeId);
+    if (configSig !== undefined) {
+      capabilitiesConfigSigRef.current.set(nodeId, configSig);
+    }
+    const version = (capabilitiesVersion.current.get(nodeId) ?? 0) + 1;
+    capabilitiesVersion.current.set(nodeId, version);
+    try {
+      const result = await client.agentCapabilitiesRefresh({ node_id: nodeId, force });
+      const entries = Array.isArray(result?.entries) ? result.entries : null;
+      const degradedSlots = Array.isArray(result?.degraded_slots) ? result.degraded_slots : [];
+      const lastApplied = capabilitiesAppliedVersion.current.get(nodeId) ?? 0;
+      if (entries && version > lastApplied) {
+        capabilitiesAppliedVersion.current.set(nodeId, version);
+        setCapabilitiesByNode(current => {
+          const existing = current[nodeId] ?? [];
+          if (degradedSlots.length === 0 && !entries.some(e => e.models.length === 0 && e.stale_reason)) {
+            return { ...current, [nodeId]: entries };
+          }
+          const degradedSet = new Set(degradedSlots);
+          const prevBySlot = new Map(existing.map(item => [item.adapter_slot, item]));
+          const merged = entries.map(entry => {
+            const prev = prevBySlot.get(entry.adapter_slot);
+            if (
+              prev &&
+              prev.models.length > 0 &&
+              entry.models.length === 0 &&
+              (degradedSet.has(entry.adapter_slot) || Boolean(entry.stale_reason))
+            ) {
+              return { ...entry, models: prev.models };
+            }
+            return entry;
+          });
+          const mergedSlots = new Set(merged.map(item => item.adapter_slot));
+          for (const prev of existing) {
+            if (prev.models.length > 0 && degradedSet.has(prev.adapter_slot) && !mergedSlots.has(prev.adapter_slot)) {
+              merged.push(prev);
+            }
+          }
+          return { ...current, [nodeId]: merged };
+        });
+        if (degradedSlots.length > 0) {
+          setError(`模型能力刷新部分降级（${degradedSlots.map(slot => adapterSlotDisplayName(slot)).join(", ")}），已保留原有模型候选`);
+        }
+      }
+    } catch (err) {
+      // Preserve previously succeeded model candidates for this node on refresh failure.
+      // Surface real RPC failures while ignoring missing-method (-32601) and unmocked test stubs.
+      const code = (err as { code?: unknown } | null)?.code;
+      if (typeof code === "number" && code !== -32601) {
+        setError("模型能力刷新失败，已保留原有模型候选 · " + ((err as Error)?.message || String(err)));
+      }
+    }
+  }
+
   async function selectSettings(id: string) {
     const version = ++selection.current;
+    settingsIdRef.current = id;
     setSettingsId(id);
     setSettings(undefined);
     setProviders(undefined);
@@ -1639,7 +1748,12 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }, [client]);
 
   useEffect(() => {
-    if (state !== "connected") return;
+    if (state !== "connected") {
+      capabilitiesAttemptedRef.current.clear();
+      capabilitiesConfigSigRef.current.clear();
+      capabilitiesForceRevisionRef.current.clear();
+      return;
+    }
     flushPendingThreadEvents();
     const currentReconnectEpoch = reconnectEpochRef.current;
     const controller = new AbortController();
@@ -1727,6 +1841,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         backgroundStarted = true;
         const backgroundTasks: Promise<void>[] = [
           ...(settingsId && settingsId !== target.current ? [safeBackground(selectSettings(settingsId))] : []),
+          loadNodeCapabilities(health.node_id, false),
           safeBackground(client.profileList().then(list => {
             if (controller.signal.aborted) return;
             const map = new Map(list.map(p => [p.profile_id, p]));
@@ -2034,7 +2149,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
     setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,
     bootstrap, connect,
-    settings, settingsId, providers, setProviders, selectSettings, updateSettings,
+    settings, settingsId, providers, setProviders, updateProviders, selectSettings, updateSettings, applyAgentProbes,
+    capabilitiesByNode, loadNodeCapabilities, getCapabilitiesConfigSig,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
     meshDashboard, meshDashboardError, meshDashboardLoading, loadMeshDashboard,
     traceWaterfall, traceWaterfallError, traceWaterfallLoading, loadTraceWaterfall,

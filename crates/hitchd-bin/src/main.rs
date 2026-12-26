@@ -1,21 +1,48 @@
-mod bootstrap;
-mod self_test;
+mod bootstrap {
+    include!("bootstrap.rs");
 
-use hitchd_acp::{config::HitchHomePaths, probe::DefaultProbeRunner, registry::NodeAgentRegistry};
+    pub(super) async fn start_background(
+        home: &HitchHomePaths,
+        probe: &HttpHealthProbe,
+    ) -> Result<()> {
+        start_service_with(&env::current_exe()?, home, Some(probe.addr())).await?;
+        wait_detached_healthy(
+            probe,
+            Some(env!("CARGO_PKG_VERSION")),
+            Duration::from_secs(20),
+        )
+        .await?;
+        Ok(())
+    }
+}
+mod self_test;
+mod up;
+
+use hitchd_acp::{
+    AdapterKind, config::HitchHomePaths, probe::DefaultProbeRunner, registry::NodeAgentRegistry,
+};
 use hitchd_bin::gateway::{GatewayServer, GatewayState};
 use std::{env, error::Error, process::ExitCode};
 
-const USAGE: &str = "Usage: hitchd <daemon|relay|worker-mcp|board-mcp|stdio-bridge|promote|self-test|peer|service> | --version
+const USAGE: &str = "Usage: hitchd <command> | --version
+
+Common commands
+       hitchd up [--listen <addr>] [--home <dir>] [--no-open] [--pair] [--background] [--dry-run]
+       hitchd status [--listen <addr>] [--home <dir>] [--json]
+       hitchd probe [--home <dir>] [--json]
+       hitchd daemon [--listen <addr>] [--mesh-listen <addr>] [--home <dir>]
        hitchd relay [--listen <addr>] [--flow-stream-window-kb <KiB>] [--resume-grace-s <seconds>]
+       hitchd service ensure-running [--print-mesh-port] [--expected-version <ver>] [--home <dir>]
+       hitchd pair [--listen <addr>] [--home <dir>]
+       hitchd peer identity [--home <dir>]
+       hitchd self-test
+
+Internal / Plumbing commands
        hitchd worker-mcp [--depth <u8>] [--parent-thread <id>] [--visible-nodes <id1,id2>]
        hitchd board-mcp [--depth <u8>] [--bot-id <id>] [--visible-nodes <id1,id2>] [--home <dir>]
-       hitchd daemon [--listen <addr>] [--mesh-listen <addr>] [--home <dir>]
-       hitchd peer identity [--home <dir>]
        hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback|--confirm]] [--expected-key <hex>] [--home <dir>]
        hitchd [mesh] stdio-bridge [--home <dir>]
-       hitchd service ensure-running [--print-mesh-port] [--expected-version <ver>] [--home <dir>]
-       hitchd promote --self-test [--watch] [--observation-ms <ms>] [--health-url <url>] [--expected-version <ver>] [--home <dir>]
-       hitchd probe [--home <dir>] [--json]";
+       hitchd promote --self-test [--watch] [--observation-ms <ms>] [--health-url <url>] [--expected-version <ver>] [--home <dir>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -159,6 +186,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             )
             .await?;
         }
+        Some(command @ ("up" | "status" | "pair")) => return up::run(command, args).await,
         Some("daemon") => {
             let mut home = None;
             let mut listen = None;
@@ -185,6 +213,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
                 Some(home) => home,
                 None => HitchHomePaths::from_env()?,
             };
+            hitchd_acp::config::NodeLocalConfig::initialize(&home, &DefaultProbeRunner).await?;
             let state = GatewayState::open(home.clone())?;
             let addr = match listen {
                 Some(addr) => addr,
@@ -234,8 +263,8 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
                         "missing"
                     };
                     println!(
-                        "{:?} {enabled}  binary={binary}  version={}  auth={:?}  {}",
-                        status.adapter,
+                        "{} {enabled}  binary={binary}  version={}  auth={:?}  {}",
+                        engine_name(&status.adapter),
                         status.version.as_deref().unwrap_or("-"),
                         status.auth_state,
                         status.detail_note.as_deref().unwrap_or("")
@@ -320,6 +349,14 @@ async fn run_relay(
         tokio::net::TcpListener::bind(listen.to_string_lossy().parse::<SocketAddr>()?).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn engine_name(adapter: &AdapterKind) -> String {
+    match adapter {
+        AdapterKind::BuiltinPi => "Hitch Agent".into(),
+        AdapterKind::SystemPi => "Pi".into(),
+        other => format!("{other:?}"),
+    }
 }
 
 fn usage() -> ExitCode {

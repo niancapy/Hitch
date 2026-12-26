@@ -221,7 +221,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
       "thread.subscribe": [mkEvent("t1", 1, "turn-0", "turn_completed", { final_text: "Ready" })],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = () => new Promise(() => {});
 
     typeIn("消息", "  again  ");
@@ -322,7 +322,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
       },
     );
 
-    await click("codex · t1");
+    await click("Codex · t1");
 
     // Server pushes seq 101 turn_completed for old turn while other-client history seq 102..104 has not arrived yet
     push("event.thread_event", {
@@ -389,15 +389,15 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
     );
 
     // 1. Warm remote r -> local l -> return to cached r (pauses remote settings #2)
-    await click("codex · r");
+    await click("Codex · r");
     expect(screen.getByText("Remote R body")).toBeTruthy();
-    await click("codex · l");
+    await click("Codex · l");
     expect(screen.getByText("Local L body")).toBeTruthy();
-    await click("codex · r");
+    await click("Codex · r");
     expect(remoteSettingsCalls).toBe(2);
 
     // 2. Cold-select c on same remote node (remote settings #3 returns immediately, c subscribe hangs)
-    await click("codex · c");
+    await click("Codex · c");
     expect(remoteSettingsCalls).toBe(3);
 
     // 3. Release #2 -> r's commit loses to #3 and triggers r retry #4 (hangs)
@@ -414,7 +414,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
 
     // 5. Click current top tab for r -> must cancel c's pending cold switch during retry phase!
     const tabsNav = screen.getByRole("navigation", { name: "会话标签" });
-    const rTab = within(tabsNav).getByRole("button", { name: /^Chat Worker · codex · r/ });
+    const rTab = within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · r/ });
     await act(async () => {
       fireEvent.click(rTab);
     });
@@ -438,7 +438,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "r", text: "Stay on r" },
+      params: { thread_id: "r", text: "Stay on r", permission_mode: "read_only" },
     });
   });
 
@@ -464,13 +464,13 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
     );
 
     // Open t1 -> cold-open t2 (subscribe completes and T2 body is visible, only t2 queue_list hangs)
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getByText("T1 body")).toBeTruthy();
-    await click("codex · t2");
+    await click("Codex · t2");
     expect(screen.getByText("T2 body")).toBeTruthy();
 
     // Switch back to t1 and confirm T1 body is visible
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getByText("T1 body")).toBeTruthy();
 
     // Now reject stale t2 queue_list -> MUST NOT surface "stale t2 queue" alert on t1!
@@ -533,8 +533,8 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
     );
 
     // 1. Cache t1 with seq 1 user_message -> switch to t2 -> return to t1 (receives 100 assistant_delta seq 2..101)
-    await click("codex · t1");
-    await click("codex · t2");
+    await click("Codex · t1");
+    await click("Codex · t2");
     await click("Running turn");
 
     // 2. Type "fresh" while delayed thread.list & seq 102 turn_completed haven't arrived, then advance 1201ms
@@ -576,7 +576,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
     expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(0);
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "fresh" },
+      params: { thread_id: "t1", text: "fresh", permission_mode: "read_only" },
     });
   });
 
@@ -586,7 +586,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
       "thread.subscribe": [mkEvent("t1", 1, "turn-0", "turn_completed", { final_text: "Ready" })],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = () => new Promise(() => {});
 
     typeIn("消息", "  again  ");
@@ -675,8 +675,8 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
       },
     );
 
-    await click("codex · t1");
-    await click("codex · t2");
+    await click("Codex · t1");
+    await click("Codex · t2");
     await click("Still running");
 
     const textarea = screen.getByLabelText("消息") as HTMLTextAreaElement;

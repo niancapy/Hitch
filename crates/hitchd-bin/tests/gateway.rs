@@ -61,6 +61,7 @@ impl Server {
         let dir = tempfile::tempdir().unwrap();
         let home = HitchHomePaths::new(dir.path());
         let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+        config.display_name = "Hitch".into();
         config.agents.codex.extra_env = [
             ("NO_COLOR".into(), "1".into()),
             ("API_KEY".into(), "local-test-secret".into()),

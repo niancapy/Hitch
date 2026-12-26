@@ -614,6 +614,41 @@ async fn disabled_slot_never_starts_node() {
     assert_eq!(registry.active_session_count(), 0);
 }
 
+#[tokio::test]
+async fn cold_start_includes_only_stderr_tail_and_command() {
+    let root = tempdir().unwrap();
+    let (registry, config) = fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, true);
+    fs::write(
+        root.path().join("acp"),
+        "console.error('discard-me' + 'x'.repeat(8192) + 'bridge failed'); process.exitCode = 7;",
+    )
+    .unwrap();
+    let error = timeout(
+        LIMIT,
+        spawn_endpoint(&registry, config.clone(), Arc::new(Pending)),
+    )
+    .await
+    .unwrap()
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        error.contains("node") && error.contains("bridge failed"),
+        "{error}"
+    );
+    assert!(!error.contains("discard-me") && error.matches('x').count() <= 512);
+
+    let mut settings = (*registry.config()).clone();
+    settings.agents.codex.binary_path = Some("missing-bridge-test".into());
+    let registry = NodeAgentRegistry::new(HitchHomePaths::new(root.path()), settings);
+    let error = spawn_endpoint(&registry, config, Arc::new(Pending))
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("missing-bridge-test"), "{error}");
+}
+
 struct Pending;
 
 #[async_trait]

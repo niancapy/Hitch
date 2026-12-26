@@ -1,10 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import type { InboxResolvePermissionParams, PermissionDecision, PermissionRequest } from "@hitch/protocol";
+import type {
+  AdapterKind,
+  InboxResolvePermissionParams,
+  PermissionDecision,
+  PermissionRequest,
+} from "@hitch/protocol";
 import {
   IconCheck,
   IconChevronLeft,
   IconChevronRight,
   IconClose,
+  IconFileCode,
   IconShieldAlert,
   IconShieldCheck,
 } from "../icons";
@@ -19,6 +25,7 @@ export type ApprovalSwitchGuard = {
 
 export type ThreadApprovalBarProps = {
   requests: PermissionRequest[];
+  adapter?: AdapterKind;
   drafts: Record<string, string>;
   onDraft: (requestId: string, reason: string) => void;
   onResolve: (params: InboxResolvePermissionParams) => void | Promise<unknown>;
@@ -29,6 +36,57 @@ export type ThreadApprovalBarProps = {
   onActiveRequestChange?: (requestId: string) => void;
 };
 
+type ParsedApprovalSummary = {
+  command: string | null;
+  filePath: string | null;
+  explanation: string | null;
+  prettyJson: string;
+};
+
+function readNonEmptyString(obj: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  return null;
+}
+
+function parseApprovalSummary(raw: string): ParsedApprovalSummary | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const root = parsed as Record<string, unknown>;
+    const sources: Record<string, unknown>[] = [root];
+    for (const nestedKey of ["input", "arguments", "params"]) {
+      const nested = root[nestedKey];
+      if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+        sources.push(nested as Record<string, unknown>);
+      }
+    }
+    let command: string | null = null;
+    let filePath: string | null = null;
+    let explanation: string | null = null;
+    for (const source of sources) {
+      command ??= readNonEmptyString(source, ["command", "cmd"]);
+      filePath ??= readNonEmptyString(source, ["file_path", "path", "filePath", "target_file"]);
+      explanation ??= readNonEmptyString(source, ["explanation", "description", "reason", "summary"]);
+    }
+    if (!command && !filePath) return null;
+    return {
+      command,
+      filePath,
+      explanation,
+      prettyJson: JSON.stringify(parsed, null, 2),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function resolveRejectDecision(options: readonly PermissionDecision[]): PermissionDecision | null {
   if (options.includes("reject_once")) return "reject_once";
   if (options.includes("reject_always")) return "reject_always";
@@ -37,6 +95,7 @@ function resolveRejectDecision(options: readonly PermissionDecision[]): Permissi
 
 export function ThreadApprovalBar({
   requests,
+  adapter,
   drafts,
   onDraft,
   onResolve,
@@ -147,6 +206,8 @@ export function ThreadApprovalBar({
   if (!current) return null;
 
   const { request_id, node_id, tool_name, summary, options } = current;
+  const structuredSummary = parseApprovalSummary(summary);
+  const isStdioAcp = adapter !== undefined && adapter.slot !== "builtin_pi" && adapter.slot !== "system_pi";
   const reasonDraft = drafts[request_id] ?? "";
   const trimmedReason = reasonDraft.trim();
   const target = { target_node_id: node_id, request_id };
@@ -247,9 +308,32 @@ export function ThreadApprovalBar({
         </div>
       </div>
 
-      <pre key={`summary:${request_id}`} className="approval-bar-summary">
-        {summary}
-      </pre>
+      {structuredSummary ? (
+        <div key={`summary:${request_id}`} className="approval-bar-structured">
+          {structuredSummary.command && (
+            <pre className="approval-bar-command">
+              <code>$ {structuredSummary.command}</code>
+            </pre>
+          )}
+          {structuredSummary.filePath && (
+            <div className="approval-bar-file">
+              <IconFileCode size={13.5} />
+              <code>{structuredSummary.filePath}</code>
+            </div>
+          )}
+          {structuredSummary.explanation && (
+            <p className="approval-bar-desc">{structuredSummary.explanation}</p>
+          )}
+          <details className="approval-bar-raw">
+            <summary>查看原始参数</summary>
+            <pre className="approval-bar-summary">{structuredSummary.prettyJson}</pre>
+          </details>
+        </div>
+      ) : (
+        <pre key={`summary:${request_id}`} className="approval-bar-summary">
+          {summary}
+        </pre>
+      )}
 
       <div key={`footer:${request_id}`} className="approval-bar-footer">
         <div className="approval-bar-reason">
@@ -263,6 +347,9 @@ export function ThreadApprovalBar({
               onDraft(request_id, e.target.value);
             }}
           />
+          {isStdioAcp && (
+            <span className="approval-bar-reason-hint">拒绝理由会记入时间线审计</span>
+          )}
         </div>
         <div className="approval-bar-actions">
           <Button

@@ -219,8 +219,9 @@ it("Wave1A-4: memoizes closed history turns in Timeline so streaming deltas into
 
 it("Wave1A-1: Timeline renders optimistic user bubbles immediately without fake rollback buttons", () => {
   const baseEvents: ThreadEvent[] = [
-    ev(1, "turn-1", "user_message", { text: "Saved prompt" }),
-    ev(2, "turn-1", "turn_completed", { final_text: "Saved answer" }),
+    ev(1, "turn-1", "turn_started", { has_checkpoint: true }),
+    ev(2, "turn-1", "user_message", { text: "Saved prompt" }),
+    ev(3, "turn-1", "turn_completed", { final_text: "Saved answer" }),
   ];
 
   render(

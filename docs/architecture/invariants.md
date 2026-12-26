@@ -27,7 +27,8 @@
 
 ## 高风险边界
 
-- 所有进程都用 `ManagedChild`，Windows 交互会话与后台窗口控制分开。默认 CLI 探针通过 `spawn_and_capture` 执行，超时或取消时回收整棵进程树，超时返回 `io::ErrorKind::TimedOut`。
+- Hitch 托管的进程都用 `ManagedChild`，Windows 交互会话与后台窗口控制分开。默认 CLI 探针通过 `spawn_and_capture` 执行，超时或取消时回收整棵进程树，超时返回 `io::ErrorKind::TimedOut`。
+- `hitchd up` 仅将已校验的回环 URL 交给系统浏览器。启动器使用独立的 `std::process::Command`，标准流置空，Windows 设置 `CREATE_NO_WINDOW`。后台只等待启动器退出，浏览器由用户管理。启动失败时仍可使用已打印的 URL。
 - Windows 创建时挂起进程，绑定 JobObject 后才恢复。任务终态和孙进程退出分别断言，见 [进程树与探针回归](../../crates/hitchd-acp/tests/process_cage.rs)（`44e9f3c`、`204cd90`、`88c9a3a`、`a3efc2f`）。
 - 文件路径授权须核对链接目标。Pi 自动放行前同时检查词法范围与真实路径，目标尚未创建时解析最近已存在的父目录。持有文件句柄的操作按句柄核对身份。见 [目录联接越界回归](../../crates/hitchd-acp/tests/pi_rpc.rs)（`8a5c6be`、`915186e`、M1 守卫加固）。
 - 子 Worker 不得获得编排 MCP，Bot 操作同时受 `visible_nodes` 与能力令牌限制。

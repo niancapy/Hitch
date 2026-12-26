@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::time::timeout;
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
 pub struct ProbeProgram<'a> {
@@ -58,16 +58,21 @@ impl ProbeCommandRunner for DefaultProbeRunner {
             .stdin(StdioMode::Null);
         let probe;
         if let Some(dir) = program.isolated_agent_dir {
-            spec = spec.env("PI_CODING_AGENT_DIR", dir);
-        } else if let Some(package) = crate::system_pi::managed_package(program.path)? {
-            probe = tempfile::tempdir()?;
-            fs::copy(
-                package.join("package.json"),
-                probe.path().join("package.json"),
-            )?;
             spec = spec
-                .env("PI_PACKAGE_DIR", probe.path())
+                .env("PI_CODING_AGENT_DIR", dir)
+                .env("PI_CODING_AGENT_SESSION_DIR", dir.join("sessions"));
+        } else {
+            probe = tempfile::tempdir()?;
+            spec = spec
+                .env("PI_CODING_AGENT_SESSION_DIR", probe.path())
                 .env("PI_CODING_AGENT_DIR", probe.path());
+            if let Some(package) = crate::system_pi::managed_package(program.path)? {
+                fs::copy(
+                    package.join("package.json"),
+                    probe.path().join("package.json"),
+                )?;
+                spec = spec.env("PI_PACKAGE_DIR", probe.path());
+            }
         }
         let output = spawn_and_capture(spec, limit)
             .await
@@ -90,6 +95,22 @@ impl NodeAgentRegistry {
         runner: &dyn ProbeCommandRunner,
         host_pi_dir: Option<&Path>,
     ) -> Vec<NodeAgentProbeStatus> {
+        self.probe_slots(runner, host_pi_dir, false).await
+    }
+
+    pub(crate) async fn discover(
+        &self,
+        runner: &dyn ProbeCommandRunner,
+    ) -> Vec<NodeAgentProbeStatus> {
+        self.probe_slots(runner, None, true).await
+    }
+
+    async fn probe_slots(
+        &self,
+        runner: &dyn ProbeCommandRunner,
+        host_pi_dir: Option<&Path>,
+        discover: bool,
+    ) -> Vec<NodeAgentProbeStatus> {
         let host = host_pi_dir
             .map(Path::to_owned)
             .or_else(|| env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from))
@@ -97,7 +118,7 @@ impl NodeAgentRegistry {
         join_all(
             self.all_slot_configs()
                 .into_iter()
-                .map(|slot| self.probe_slot(slot, runner, host.as_deref())),
+                .map(|slot| self.probe_slot(slot, runner, host.as_deref(), discover)),
         )
         .await
     }
@@ -107,6 +128,7 @@ impl NodeAgentRegistry {
         slot: NodeAgentSlotConfig,
         runner: &dyn ProbeCommandRunner,
         host: Option<&Path>,
+        discover: bool,
     ) -> NodeAgentProbeStatus {
         let mut status = empty_status(slot.adapter.clone(), slot.enabled);
         let mut notes = Vec::new();
@@ -120,10 +142,10 @@ impl NodeAgentRegistry {
                         {
                             AgentAuthState::Ready
                         } else {
-                            missing_credentials()
+                            missing_credentials(&slot.adapter)
                         };
                     }
-                    Err(_) => notes.push("Cannot read managed Pi models.json".into()),
+                    Err(_) => notes.push("Cannot read Hitch Agent models.json".into()),
                 }
                 Some(dir)
             }
@@ -148,7 +170,44 @@ impl NodeAgentRegistry {
             }
             _ => None,
         };
-        match resolve_binary(&self.home, &slot) {
+        let mut usable = false;
+        let mut bridge_ready = true;
+        let binary = resolve_binary(&self.home, &slot);
+        if matches!(slot.adapter, AdapterKind::Codex | AdapterKind::Claude) {
+            if let Some(binary) = slot.binary_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                let (name, bridge) = if slot.adapter == AdapterKind::Codex {
+                    ("codex", "codex-acp")
+                } else {
+                    ("claude", "claude-agent-acp")
+                };
+                if Path::new(binary)
+                    .file_stem()
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+                {
+                    notes.push(format!("binary_path requires {bridge}, not {name}. Clear it to use the npx ACP bridge"));
+                }
+            } else {
+                bridge_ready = match crate::quirks::npx() {
+                    Ok(path)
+                        if binary.is_ok()
+                            && slot.enabled
+                            && self.ensure_enabled(&slot.adapter).is_ok() =>
+                    {
+                        let npx = ProbeProgram {
+                            path: &path,
+                            isolated_agent_dir: None,
+                        };
+                        matches!(run_probe(runner, npx, &["--version"]).await, Ok(output) if output.exit_code == 0)
+                    }
+                    Ok(_) => true,
+                    Err(_) => false,
+                };
+                if !bridge_ready {
+                    notes.push("Install Node.js with working npx for the ACP bridge".into());
+                }
+            }
+        }
+        match binary {
             Ok(path) => {
                 status.resolved_path = Some(path.to_string_lossy().into_owned());
                 status.binary_found = true;
@@ -158,16 +217,21 @@ impl NodeAgentRegistry {
                         path: &path,
                         isolated_agent_dir: isolated.as_deref(),
                     };
-                    let result =
-                        timeout(PROBE_TIMEOUT, check_cli(self, runner, program, &mut status))
-                            .await
-                            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                    let result = check_cli(self, runner, program, &mut status).await;
                     if self.ensure_enabled(&slot.adapter).is_err() {
                         return empty_status(slot.adapter, false);
                     }
                     match result {
                         Ok(None) => return empty_status(slot.adapter, false),
-                        Ok(Some(0)) => {}
+                        Ok(Some(0)) => {
+                            usable = bridge_ready
+                                && (slot.adapter != AdapterKind::BuiltinPi
+                                    || status.auth_state == AgentAuthState::Ready)
+                                && !matches!(
+                                    status.auth_state,
+                                    AgentAuthState::MissingCredentials { .. }
+                                )
+                        }
                         Ok(Some(code)) => notes.push(format!("CLI probe exited with code {code}")),
                         Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                             notes.push("CLI probe timed out".into())
@@ -176,8 +240,34 @@ impl NodeAgentRegistry {
                     }
                 }
             }
-            Err(which::Error::CannotFindBinaryPath) => notes.push("Executable not found".into()),
+            Err(which::Error::CannotFindBinaryPath) => {}
             Err(error) => notes.push(error.to_string()),
+        }
+        if discover {
+            status.enabled = usable;
+        }
+        if !status.binary_found || (slot.enabled && !usable && bridge_ready) {
+            notes.push(
+                match slot.adapter {
+                    AdapterKind::Codex => {
+                        "Install Codex CLI (npm i -g @openai/codex), then run codex login"
+                    }
+                    AdapterKind::Claude => "Install Claude Code, then run claude auth login",
+                    AdapterKind::Antigravity => "Install Antigravity CLI, then run agy to sign in",
+                    AdapterKind::BuiltinPi => {
+                        "Install Hitch Agent and configure its provider in Settings"
+                    }
+                    AdapterKind::SystemPi => {
+                        "Install Pi CLI on PATH and run pi to configure a provider"
+                    }
+                    AdapterKind::CustomAcp { .. } => "Check the custom ACP command in Settings",
+                }
+                .into(),
+            );
+        } else if slot.adapter == AdapterKind::Antigravity
+            && status.auth_state == AgentAuthState::Unknown
+        {
+            notes.push("Sign-in not verified. Run agy to check your account".into());
         }
         if !notes.is_empty() {
             status.detail_note = Some(notes.join(". "));
@@ -200,7 +290,11 @@ pub(crate) fn empty_status(adapter: AdapterKind, enabled: bool) -> NodeAgentProb
 }
 
 fn resolve_binary(home: &HitchHomePaths, slot: &NodeAgentSlotConfig) -> which::Result<PathBuf> {
-    if let Some(name) = slot.binary_path.as_deref().filter(|path| !path.is_empty()) {
+    if let Some(name) = slot
+        .binary_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+    {
         return which::which(name);
     }
     match slot.adapter {
@@ -229,10 +323,26 @@ fn skill_count(skills: &Path) -> io::Result<usize> {
     Ok(count)
 }
 
-fn missing_credentials() -> AgentAuthState {
+fn missing_credentials(adapter: &AdapterKind) -> AgentAuthState {
     AgentAuthState::MissingCredentials {
-        hint: "Configure credentials on the target node".into(),
+        hint: match adapter {
+            AdapterKind::Codex => "Run codex login",
+            AdapterKind::Claude => "Run claude auth login",
+            AdapterKind::Antigravity => "Run agy to sign in",
+            AdapterKind::BuiltinPi => "Configure the Hitch Agent provider in Settings",
+            AdapterKind::SystemPi => "Run pi to configure a provider",
+            AdapterKind::CustomAcp { .. } => "Configure credentials on the target node",
+        }
+        .into(),
     }
+}
+
+async fn run_probe(
+    runner: &dyn ProbeCommandRunner,
+    program: ProbeProgram<'_>,
+    args: &[&str],
+) -> io::Result<ProbeCommandOutput> {
+    timeout(PROBE_TIMEOUT, runner.run(program, args, PROBE_TIMEOUT)).await?
 }
 
 async fn check_cli(
@@ -244,7 +354,7 @@ async fn check_cli(
     if registry.ensure_enabled(&status.adapter).is_err() {
         return Ok(None);
     }
-    let output = runner.run(program, &["--version"], PROBE_TIMEOUT).await?;
+    let output = run_probe(runner, program, &["--version"]).await?;
     if output.exit_code == 0 {
         status.version = output
             .stdout
@@ -266,7 +376,7 @@ async fn check_cli(
         if registry.ensure_enabled(&status.adapter).is_err() {
             return Ok(None);
         }
-        let auth = runner.run(program, &args, PROBE_TIMEOUT).await?;
+        let auth = run_probe(runner, program, &args).await?;
         apply_health(status, &auth);
         if auth.exit_code == 0 && status.auth_state == AgentAuthState::Unknown {
             status.auth_state = AgentAuthState::Ready;
@@ -283,7 +393,7 @@ fn apply_health(status: &mut NodeAgentProbeStatus, output: &ProbeCommandOutput) 
             || lower.contains("missing credentials")
             || lower.contains("unauthorized")
         {
-            status.auth_state = missing_credentials();
+            status.auth_state = missing_credentials(&status.adapter);
         } else if lower.contains("logged in") && status.auth_state == AgentAuthState::Unknown {
             status.auth_state = AgentAuthState::Ready;
         }
@@ -292,7 +402,7 @@ fn apply_health(status: &mut NodeAgentProbeStatus, output: &ProbeCommandOutput) 
                 status.auth_state = if logged_in {
                     AgentAuthState::Ready
                 } else {
-                    missing_credentials()
+                    missing_credentials(&status.adapter)
                 };
             }
             if json["error"] == "rate_limit" {

@@ -23,7 +23,7 @@ use hitchd_storage::StreamingRedactor;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -114,6 +114,7 @@ impl Drop for WorkspaceOwner {
 
 #[derive(Default)]
 pub(super) struct PromptOverrides {
+    pub permission_mode: Option<PermissionMode>,
     pub turn_id: Option<TurnId>,
     pub frozen_config: Option<QueuedMessageConfig>,
     pub queue_id: Option<QueuedMessageId>,
@@ -161,7 +162,7 @@ impl SpawnedConfig {
 }
 
 pub(super) struct Session {
-    mode: PermissionMode,
+    mode: Mutex<PermissionMode>,
     handler: Arc<GatewayPermissionHandler>,
     pub(super) endpoint: Arc<AsyncMutex<Endpoint>>,
     pub(super) turn_guard: Arc<AcpTurnGuardState>,
@@ -228,9 +229,12 @@ impl GatewayState {
         let id = Uuid::new_v4().to_string();
         let root = match path.or(mount_path) {
             Some(path) => {
-                let root = path.canonicalize().map_err(|_| invalid())?;
+                let root = path.canonicalize().map_err(|err| {
+                    let diagnostic = self.diagnostic("Open workspace", err);
+                    error(-32602, &diagnostic.message)
+                })?;
                 if !root.is_dir() {
-                    return Err(invalid());
+                    return Err(error(-32602, "Workspace must be a directory"));
                 }
                 root
             }
@@ -246,25 +250,28 @@ impl GatewayState {
             issue_id: params.issue_id,
             bot_id: params.bot_id,
             adapter: params.adapter,
+            permission_mode: params.permission_mode,
             workspace_path: Some(root.into_os_string().into_string().map_err(|_| invalid())?),
             last_seq: 0,
             status: ThreadStatus::Idle,
             created_at_ms: now,
             updated_at_ms: now,
         };
-        self.hub.storage.create_thread(&thread).map_err(internal)?;
-        self.session(&thread, params.permission_mode);
+        self.hub
+            .storage
+            .create_thread(&thread)
+            .map_err(|err| self.diagnostic("Create thread", err))?;
         Ok(thread)
     }
 
-    fn session(&self, thread: &ThreadSummary, mode: PermissionMode) -> Arc<Session> {
+    fn session(&self, thread: &ThreadSummary) -> Arc<Session> {
         self.sessions
             .lock()
             .unwrap()
             .entry(thread.thread_id.clone())
             .or_insert_with(|| {
                 Arc::new(Session {
-                    mode,
+                    mode: Mutex::new(thread.permission_mode),
                     handler: Arc::new(GatewayPermissionHandler {
                         node: self.mesh.identity.node_id().clone(),
                         thread: thread.thread_id.clone(),
@@ -314,7 +321,10 @@ impl GatewayState {
             .or_else(|_| std::path::absolute(path))
             .map_err(internal)?;
         let mut owners = self.workspaces.owners.lock().unwrap();
-        if let Some(owner) = owners.get_mut(&root) {
+        if let Some((_, owner)) = owners
+            .iter_mut()
+            .find(|(path, _)| root.starts_with(path) || path.starts_with(&root))
+        {
             // Register under the ownership lock so a concurrent drop cannot miss the waiter.
             if let Some(state) = waiter
                 && owner.thread != thread_id
@@ -346,6 +356,7 @@ impl GatewayState {
         model: Option<String>,
         effort: Option<String>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
+        self.check_quota(&thread.adapter)?;
         self.endpoint_with_config(session, thread, None, None, model, effort, None, true)
             .await
     }
@@ -355,12 +366,12 @@ impl GatewayState {
         thread: &ThreadSummary,
         wake_queue: bool,
     ) -> RpcResult<LockedSession> {
-        let session = self.session(thread, PermissionMode::ReadOnly);
+        let session = self.session(thread);
         if session.active.lock().unwrap().is_some() {
             return Err(error(409, "Thread busy"));
         }
         let root = workspace::root(thread)?;
-        std::fs::create_dir_all(root).map_err(internal)?;
+        std::fs::create_dir_all(root).map_err(|err| self.diagnostic("Create workspace", err))?;
         let workspace = self.claim_or_wait(
             root,
             thread.thread_id.clone(),
@@ -382,7 +393,7 @@ impl GatewayState {
         prelocked: Option<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)>,
         explicit_model: bool,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
-        let (mut endpoint, mut prelocked_workspace) = match prelocked {
+        let (mut endpoint, prelocked_workspace) = match prelocked {
             Some((endpoint, workspace)) => (endpoint, Some(workspace)),
             None => (session.try_lock()?, None),
         };
@@ -390,27 +401,31 @@ impl GatewayState {
             return Err(error(409, "Remote command unavailable"));
         }
         let adapter = adapter_override.unwrap_or_else(|| thread.adapter.clone());
-        let mode = mode_override.unwrap_or(session.mode);
+        let mode = mode_override.unwrap_or_else(|| *session.mode.lock().unwrap());
         let model = model.as_deref().and_then(nonblank);
         let effort = effort.as_deref().and_then(nonblank);
-        self.check_quota(&adapter)?;
 
         let existing = session.spawned.lock().unwrap().clone();
-        let compatible = existing
-            .as_ref()
-            .filter(|prev| prev.adapter == adapter && prev.mode == mode);
+        let same_adapter = existing.as_ref().filter(|prev| prev.adapter == adapter);
+        let compatible = same_adapter.filter(|prev| prev.mode == mode);
         let root = workspace::root(thread)?;
-        std::fs::create_dir_all(root).map_err(internal)?;
-        let workspace = match prelocked_workspace.take() {
+        let workspace = match prelocked_workspace {
             Some(ws) => ws,
-            None => self.claim_workspace(thread)?,
+            None => {
+                std::fs::create_dir_all(root)
+                    .map_err(|err| self.diagnostic("Create workspace", err))?;
+                self.claim_workspace(thread)?
+            }
         };
+        self.redactor
+            .load_workspace_env_files(root)
+            .map_err(|err| self.diagnostic("Load workspace environment", err))?;
         let explicit_model = explicit_model && model.is_some();
-        let model = model.or_else(|| compatible.and_then(|prev| prev.model.clone()));
+        let model = model.or_else(|| same_adapter.and_then(|prev| prev.model.clone()));
         let effort = if explicit_model {
             effort
         } else {
-            effort.or_else(|| compatible.and_then(|prev| prev.effort.clone()))
+            effort.or_else(|| same_adapter.and_then(|prev| prev.effort.clone()))
         };
         if let Some(prev) = compatible
             && session.decision() != CompactDecision::DropAndReplay
@@ -431,7 +446,7 @@ impl GatewayState {
                             return Ok((endpoint, workspace));
                         }
                     }
-                    Err(err) if explicit_model => return Err(internal(err)),
+                    Err(err) if explicit_model => return Err(self.diagnostic("ACP set_model", err)),
                     Err(_) => {} // A prompt override may require a fresh session.
                 }
             }
@@ -465,13 +480,18 @@ impl GatewayState {
                 standby
                     .open_session(session.handler.clone(), config.model, config.effort)
                     .await
-                    .map_err(internal)?,
+                    .map_err(|err| self.diagnostic("ACP session handshake", err))?,
             ) as Box<dyn AcpEndpoint>
         } else {
             self.spawner
                 .spawn(&self.registry, config, session.handler.clone())
                 .await
-                .map_err(internal)?
+                .map_err(|err| {
+                    self.diagnostic(
+                        "ACP CLI startup or handshake (check installation and login)",
+                        err,
+                    )
+                })?
         });
         *session.spawned.lock().unwrap() = Some(spawned);
         if !session.turn_guard.is_in_flight() {
@@ -511,11 +531,7 @@ impl GatewayState {
     }
 
     pub(super) fn mark_compacted(&self, thread: &ThreadSummary) {
-        *self
-            .session(thread, PermissionMode::ReadOnly)
-            .thread_compaction_mark
-            .lock()
-            .unwrap() = Uuid::new_v4().to_string();
+        *self.session(thread).thread_compaction_mark.lock().unwrap() = Uuid::new_v4().to_string();
     }
 
     pub(super) fn session_config(
@@ -561,7 +577,7 @@ impl GatewayState {
         &self,
         thread: &ThreadSummary,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
-        let endpoint = self.session(thread, PermissionMode::ReadOnly).try_lock()?;
+        let endpoint = self.session(thread).try_lock()?;
         Ok((endpoint, self.claim_workspace(thread)?))
     }
 
@@ -592,11 +608,6 @@ impl GatewayState {
         prelocked: Option<LockedSession>,
     ) -> RpcResult<TurnId> {
         let thread = self.thread(&thread_id)?;
-        // M1 ThreadSummary does not persist permission_mode. Reopened sessions start read-only.
-        let (session, prelocked_guards) = match prelocked {
-            Some((session, endpoint, workspace)) => (session, Some((endpoint, workspace))),
-            None => (self.session(&thread, PermissionMode::ReadOnly), None),
-        };
         let (mut id, mut model, mut effort, mut max_turn_budget_usd, fallbacks) = match &mut prompt
         {
             Prompt::Handoff(event, fallbacks, _) => (
@@ -657,14 +668,22 @@ impl GatewayState {
             ThreadKind::BotHome | ThreadKind::WorkerRun
         );
         let remote = self.remote(&target);
+        if !remote {
+            self.check_quota(&adapter)?;
+        }
+        let (session, endpoint, workspace) = match prelocked {
+            Some(locked) => locked,
+            None => self.try_lock_session_and_workspace(&thread, false)?,
+        };
+        if let Some(mode) = overrides.permission_mode {
+            self.hub
+                .storage
+                .update_thread_permission_mode(&thread_id, mode)
+                .map_err(|err| self.diagnostic("Save thread permissions", err))?;
+            *session.mode.lock().unwrap() = mode;
+        }
         let (mut endpoint, workspace) = if remote {
-            match prelocked_guards {
-                Some((endpoint, workspace)) => (endpoint, workspace),
-                None => {
-                    std::fs::create_dir_all(workspace::root(&thread)?).map_err(internal)?;
-                    (session.try_lock()?, self.claim_workspace(&thread)?)
-                }
-            }
+            (endpoint, workspace)
         } else {
             self.endpoint_with_config(
                 &session,
@@ -673,16 +692,12 @@ impl GatewayState {
                 mode_override,
                 model.clone(),
                 effort.clone(),
-                prelocked_guards,
+                Some((endpoint, workspace)),
                 false,
             )
             .await?
         };
-        let effective_mode = if remote {
-            PermissionMode::Ask
-        } else {
-            mode_override.unwrap_or(session.mode)
-        };
+        let effective_mode = mode_override.unwrap_or_else(|| *session.mode.lock().unwrap());
         let user_message = handoff.is_none();
         let resident =
             user_message && thread.thread_kind == ThreadKind::BotHome && thread.bot_id.is_some();
@@ -736,12 +751,12 @@ impl GatewayState {
             tokio::task::spawn_blocking(move || {
                 let prepare = || {
                     let hub = &state.hub;
-                    let text = prompt.prepare(&hub.storage, &thread, &id)?;
-                    if remote || resident {
+                    let (text, has_checkpoint) = prompt.prepare(&state, &thread, &id)?;
+                    if remote {
                         state
                             .redactor
                             .load_workspace_env_files(&workspace.root)
-                            .map_err(internal)?;
+                            .map_err(|err| state.diagnostic("Load workspace environment", err))?;
                     }
                     let prefix = match binding {
                         Some((adapter, model, effort)) => state.freeze_bot_mind_for_thread(
@@ -769,23 +784,19 @@ impl GatewayState {
                         None if injected_mind => Some(prefix + input),
                         None => outgoing,
                     };
-                    let mut turn_started_payload = json!({});
-                    if let Some(ref queue_id) = overrides.queue_id {
-                        turn_started_payload["queue_id"] = json!(queue_id);
-                    }
-                    if let Some(ref frozen) = overrides.frozen_config {
-                        turn_started_payload["frozen_config"] = json!(frozen);
-                    }
-                    if overrides.is_continuation {
-                        turn_started_payload["continuation"] = json!(true);
-                    }
+                    let turn_started_payload = json!(TurnStartedPayload {
+                        has_checkpoint: Some(has_checkpoint),
+                        queue_id: overrides.queue_id.clone(),
+                        frozen_config: overrides.frozen_config.clone(),
+                        continuation: overrides.is_continuation.then_some(true),
+                    });
                     hub.append(
                         &thread.thread_id,
                         &id,
                         Kind::TurnStarted,
                         &turn_started_payload,
                     )
-                    .map_err(internal)?;
+                    .map_err(|err| state.diagnostic("Record turn start", err))?;
                     if user_message {
                         let mut user_payload = json!({"text": text});
                         if !overrides.attachments.is_empty() {
@@ -798,11 +809,11 @@ impl GatewayState {
                             user_payload["continuation"] = json!(true);
                         }
                         hub.append(&thread.thread_id, &id, Kind::UserMessage, &user_payload)
-                            .map_err(internal)?;
+                            .map_err(|err| state.diagnostic("Record user message", err))?;
                     }
                     hub.storage
                         .update_thread_status(&thread.thread_id, ThreadStatus::Running, now_ms())
-                        .map_err(internal)?;
+                        .map_err(|err| state.diagnostic("Start turn", err))?;
                     Ok::<_, JsonRpcError>((text, wire_text, injected_mind))
                 };
                 let prepared = prepare().inspect_err(|_| {
@@ -842,6 +853,7 @@ impl GatewayState {
                     let result = if state.remote(&target) {
                         let launch = super::orchestration::Launch {
                             stream: true,
+                            permission_mode: Some(effective_mode),
                             adapter: adapter.clone(),
                             model: model.clone(),
                             effort: effort.clone(),
@@ -857,7 +869,7 @@ impl GatewayState {
                             .map(|(context, budget)| replay::handoff(context, budget));
                         if let CompactDecision::SendSlashCommand(cmd) = session.decision() {
                             session.turn_guard.set_end_at_reply(false);
-                            let compact = drive_inner(&mut endpoint, &cmd, &mut rx, &session.turn_guard, state.reply_end_grace, Some(&mut events), |event| {
+                            let compact = drive_inner(&mut endpoint, &cmd, &mut rx, &session.turn_guard, (&state, &workspace.root), Some(&mut events), |event| {
                                 state.charge(&adapter, &event, &mut budget)?;
                                 match event {
                                     AcpTurnEvent::AssistantDelta { .. } | AcpTurnEvent::ThoughtDelta { .. } => Ok(None),
@@ -872,7 +884,7 @@ impl GatewayState {
                             }
                             session.spawned.lock().unwrap().as_mut().unwrap().last_used_tokens = 0;
                         }
-                        let result = drive_inner(&mut endpoint, handoff_text.as_deref().unwrap_or(&text), &mut rx, &session.turn_guard, state.reply_end_grace, Some(&mut events), |event| {
+                        let result = drive_inner(&mut endpoint, handoff_text.as_deref().unwrap_or(&text), &mut rx, &session.turn_guard, (&state, &workspace.root), Some(&mut events), |event| {
                             state.charge(&adapter, &event, &mut budget)?;
                             record(&session, event)
                         }).await?;
@@ -905,7 +917,7 @@ impl GatewayState {
                     if !state.remote(&target) {
                         let slot = state.registry.ensure_enabled(&adapter).map_err(disabled)?.config;
                         state.check_quota(&adapter)?;
-                        let config = state.session_config(slot.clone(), workspace.root.clone(), session.mode, model.clone(), effort.clone());
+                        let config = state.session_config(slot.clone(), workspace.root.clone(), effective_mode, model.clone(), effort.clone());
                         state.spawn_session(&session, &mut endpoint, &slot, config).await?;
                     }
                     hub.storage.update_thread_target(&thread_id, &target, &adapter).map_err(internal)?;
@@ -922,7 +934,7 @@ impl GatewayState {
             if let (Some(active), Some(engine)) = (active, endpoint.as_mut()) {
                 for text in active.steering {
                     if let Err(e) = engine.steer(&text).await {
-                        result = Err(internal(e));
+                        result = Err(state.turn_diagnostic(&workspace.root, "ACP steer", e));
                         break;
                     }
                 }
@@ -939,7 +951,7 @@ impl GatewayState {
             }
             session.turn_guard.mark_prompt_settled();
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
-            let outcome = terminal(result);
+            let outcome = terminal(&state, result);
             let prewarm = hot && completed && endpoint.is_some() && !state.remote(&target);
             let id = thread_id.clone();
             let persisted = tokio::task::spawn_blocking(move || {
@@ -968,10 +980,18 @@ impl GatewayState {
         Ok(id)
     }
 
+    fn turn_diagnostic(&self, root: &Path, context: &str, cause: AcpError) -> JsonRpcError {
+        // The first diagnostic reaches stderr before terminal event persistence.
+        match self.redactor.load_workspace_env_files(root) {
+            Ok(()) => self.diagnostic(context, cause),
+            Err(err) => internal(err),
+        }
+    }
+
     pub(super) async fn steer(&self, params: ThreadMessageParams) -> RpcResult<()> {
         let thread = self.thread(&params.thread_id)?;
         self.local(&thread.origin_node_id)?;
-        let session = self.session(&thread, PermissionMode::ReadOnly);
+        let session = self.session(&thread);
         if let Some(active) = session.active.lock().unwrap().as_mut() {
             if active.steering.len() >= 16 {
                 return Err(error(409, "Steering queue full"));
@@ -979,13 +999,13 @@ impl GatewayState {
             active.steering.push(params.text);
             return Ok(());
         }
-        let (mut endpoint, _workspace) = self.endpoint(&session, &thread, None, None).await?;
+        let (mut endpoint, workspace) = self.endpoint(&session, &thread, None, None).await?;
         endpoint
             .as_mut()
             .unwrap()
             .steer(&params.text)
             .await
-            .map_err(internal)
+            .map_err(|err| self.turn_diagnostic(&workspace.root, "ACP steer", err))
     }
 
     pub(super) async fn set_model(
@@ -1001,7 +1021,7 @@ impl GatewayState {
         };
         params.model = model;
         params.effort = params.effort.as_deref().and_then(nonblank);
-        let session = self.session(&thread, PermissionMode::ReadOnly);
+        let session = self.session(&thread);
         let native = self.spawner.native_acp();
         let (mut endpoint, _workspace) = self
             .endpoint(
@@ -1017,7 +1037,7 @@ impl GatewayState {
                 .unwrap()
                 .set_model(&params.model, params.effort.as_deref())
                 .await
-                .map_err(internal)?;
+                .map_err(|err| self.diagnostic("ACP set_model", err))?;
             self.update_session_model(&session, &params.model, params.effort.clone());
         }
         self.release_bot_mind_for_thread(&thread.thread_id);
@@ -1028,7 +1048,7 @@ impl GatewayState {
                 Kind::ModelChanged,
                 &json!(params),
             )
-            .map_err(internal)?;
+            .map_err(|err| self.diagnostic("Record model change", err))?;
         self.thread(&thread.thread_id)
     }
 
@@ -1044,12 +1064,12 @@ impl GatewayState {
     }
 
     pub(super) fn is_session_busy(&self, source: &ThreadSummary) -> bool {
-        let session = self.session(source, PermissionMode::ReadOnly);
+        let session = self.session(source);
         session.active.lock().unwrap().is_some() || session.endpoint.try_lock().is_err()
     }
 
     pub(super) fn active_turn(&self, source: &ThreadSummary) -> Option<TurnId> {
-        self.session(source, PermissionMode::ReadOnly)
+        self.session(source)
             .active
             .lock()
             .unwrap()
@@ -1091,7 +1111,7 @@ impl GatewayState {
         source: &ThreadSummary,
         expected: Option<TurnId>,
     ) -> RpcResult<()> {
-        let session = self.session(source, PermissionMode::ReadOnly);
+        let session = self.session(source);
         {
             let mut active = session.active.lock().unwrap();
             if active
@@ -1278,7 +1298,7 @@ pub(super) async fn drive_inner(
     text: &str,
     cancel: &mut oneshot::Receiver<()>,
     guard: &AcpTurnGuardState,
-    reply_grace: Duration,
+    workspace: (&GatewayState, &Path),
     mut events: Option<&mut TurnEvents>,
     mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<Option<AcpTurnEvent>>,
 ) -> RpcResult<AcpTurnResult> {
@@ -1289,7 +1309,7 @@ pub(super) async fn drive_inner(
         text,
         cancel,
         guard,
-        reply_grace,
+        workspace,
         &mut events,
         |mut event| {
             match &mut event {
@@ -1333,6 +1353,15 @@ pub(super) async fn drive_inner(
             }
         }
     }
+    if matches!(&result, Ok(turn) if matches!(
+        turn.stop_reason, AcpStopReason::Error { .. } | AcpStopReason::QuotaExhausted { .. }
+    )) {
+        let (state, root) = workspace;
+        state
+            .redactor
+            .load_workspace_env_files(root)
+            .map_err(internal)?;
+    }
     result
 }
 
@@ -1341,7 +1370,7 @@ async fn drive_prompt(
     text: &str,
     cancel: &mut oneshot::Receiver<()>,
     guard: &AcpTurnGuardState,
-    reply_grace: Duration,
+    (state, root): (&GatewayState, &Path),
     events: &mut Option<&mut TurnEvents>,
     mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<(Option<AcpTurnEvent>, bool)>,
 ) -> RpcResult<AcpTurnResult> {
@@ -1375,7 +1404,7 @@ async fn drive_prompt(
         let mut prompt = engine.prompt(text, Some(tx));
         loop {
             let batch_deadline = events.as_ref().and_then(|e| e.batch.deadline);
-            let deadline = guard.reply_noted_at().map(|at| at + reply_grace);
+            let deadline = guard.reply_noted_at().map(|at| at + state.reply_end_grace);
             tokio::select! {
                 biased;
                 _ = &mut *cancel => {
@@ -1472,7 +1501,7 @@ async fn drive_prompt(
             },
             final_text: String::new(),
         }),
-        result => result.map_err(internal),
+        result => result.map_err(|err| state.turn_diagnostic(root, "ACP turn", err)),
     }
 }
 
@@ -1577,7 +1606,10 @@ fn persist_event(
         .map_err(internal)
 }
 
-pub(super) fn terminal(result: RpcResult<AcpTurnResult>) -> (Kind, ThreadStatus, Value) {
+pub(super) fn terminal(
+    state: &GatewayState,
+    result: RpcResult<AcpTurnResult>,
+) -> (Kind, ThreadStatus, Value) {
     let result = match result {
         Ok(result) => result,
         Err(err) if err.code == 429 => AcpTurnResult {
@@ -1586,11 +1618,11 @@ pub(super) fn terminal(result: RpcResult<AcpTurnResult>) -> (Kind, ThreadStatus,
             },
             final_text: String::new(),
         },
-        Err(_) => {
+        Err(err) => {
             return (
                 Kind::TurnFailed,
                 ThreadStatus::Failed,
-                json!({"message":"ACP turn failed"}),
+                json!({"message":state.redactor.redact_diagnostic(&err.message)}),
             );
         }
     };
@@ -1598,7 +1630,7 @@ pub(super) fn terminal(result: RpcResult<AcpTurnResult>) -> (Kind, ThreadStatus,
     let (kind, status, reason) = match result.stop_reason {
         AcpStopReason::Cancelled => (Kind::TurnCancelled, ThreadStatus::Cancelled, "cancelled"),
         AcpStopReason::Error { message } => {
-            payload["message"] = json!(message);
+            payload["message"] = json!(state.diagnostic("ACP turn", message).message);
             (Kind::TurnFailed, ThreadStatus::Failed, "error")
         }
         AcpStopReason::QuotaExhausted {
@@ -1606,7 +1638,7 @@ pub(super) fn terminal(result: RpcResult<AcpTurnResult>) -> (Kind, ThreadStatus,
             reason,
         } => {
             payload["reset_at_ms"] = json!(reset_at_ms);
-            payload["reason"] = json!(reason);
+            payload["reason"] = json!(state.redactor.redact_diagnostic(&reason));
             (Kind::TurnFailed, ThreadStatus::Failed, "quota_exhausted")
         }
         AcpStopReason::MaxTokens => (Kind::TurnCompleted, ThreadStatus::Completed, "max_tokens"),

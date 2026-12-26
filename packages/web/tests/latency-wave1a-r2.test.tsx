@@ -247,7 +247,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
       },
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = () => new Promise(() => {});
 
     // Attempt to send "  again  " BEFORE page 2 (seq 101..103) arrives
@@ -299,7 +299,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
       ],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = () => new Promise(() => {});
 
     typeIn("消息", "  must survive rollback  ");
@@ -367,15 +367,15 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
       },
     );
 
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getByText("T1 active body")).toBeTruthy();
 
     // Start cold switch to t2 (subscribe hangs)
-    await click("codex · t2");
+    await click("Codex · t2");
 
     // Click the top session tab for current t1!
     const tabsNav = screen.getByRole("navigation", { name: "会话标签" });
-    const t1Tab = within(tabsNav).getByRole("button", { name: /^Chat Worker · codex · t1/ });
+    const t1Tab = within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t1/ });
     await act(async () => {
       fireEvent.click(t1Tab);
     });
@@ -394,7 +394,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "Send to t1" },
+      params: { thread_id: "t1", text: "Send to t1", permission_mode: "read_only" },
     });
   });
 
@@ -431,14 +431,14 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     );
 
     // Warm remote r -> switch to local l -> switch back to cached r (delay remote settings)
-    await click("codex · r");
+    await click("Codex · r");
     expect(screen.getByText("Remote R cached")).toBeTruthy();
-    await click("codex · l");
+    await click("Codex · l");
     expect(screen.getByText("Local L cached")).toBeTruthy();
-    await click("codex · r");
+    await click("Codex · r");
 
     // Cold switch to local c and fail its subscribe
-    await click("codex · c");
+    await click("Codex · c");
     await act(async () => {
       resolveCSub(new Error("cold switch failed"));
     });
@@ -458,7 +458,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "r", text: "Works on remote" },
+      params: { thread_id: "r", text: "Works on remote", permission_mode: "read_only" },
     });
   });
 
@@ -484,11 +484,11 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
       },
     );
 
-    await click("codex · t1");
-    await click("codex · t2");
+    await click("Codex · t1");
+    await click("Codex · t2");
 
     // Re-select t1 from sidebar while t2's subscribe & queue_list are hanging
-    await click("codex · t1");
+    await click("Codex · t1");
 
     // Now reject stale t2 queue_list and resolve stale t2 subscribe
     await act(async () => {
@@ -536,10 +536,10 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     );
 
     // Warm remote r -> switch to local l -> switch back to cached r with paused RPCs
-    await click("codex · r");
-    await click("codex · l");
+    await click("Codex · r");
+    await click("Codex · l");
     pauseRemote = true;
-    await click("codex · r");
+    await click("Codex · r");
 
     // Disconnect for 500ms, then reconnect with all RPCs succeeding
     const settingsCountBeforeReconnect = calls.filter(c => c.method === "node.settings_get").length;
@@ -572,7 +572,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "r", text: "After reconnect on remote" },
+      params: { thread_id: "r", text: "After reconnect on remote", permission_mode: "read_only" },
     });
   });
 
@@ -600,9 +600,9 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
       },
     );
 
-    await click("codex · r");
-    await click("codex · l");
-    await click("codex · r");
+    await click("Codex · r");
+    await click("Codex · l");
+    await click("Codex · r");
 
     // Cached history renders immediately AND textarea MUST remain enabled for typing!
     expect(screen.getByText("History r")).toBeTruthy();
@@ -629,7 +629,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "r", text: "Typing while remote node loads" },
+      params: { thread_id: "r", text: "Typing while remote node loads", permission_mode: "read_only" },
     });
   });
 
@@ -669,8 +669,8 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
       },
     );
 
-    await click("codex · t1");
-    await click("codex · t2");
+    await click("Codex · t1");
+    await click("Codex · t2");
 
     // Return to cached t1: initial subscribe returns 100 assistant_delta events (seq 2..101),
     // while seq 102 turn_completed has NOT yet arrived via event.thread_event!
@@ -697,7 +697,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(0);
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "fresh" },
+      params: { thread_id: "t1", text: "fresh", permission_mode: "read_only" },
     });
   });
 
@@ -709,7 +709,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
       "thread.subscribe": [mkEvent("t1", 1, "turn-0", "turn_completed", { final_text: "Ready" })],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
 
     // Case 9a: 2,000ms delayed user_message after turn_started leaves 1 bubble and empty draft
     replies["thread.prompt"] = () => new Promise(() => {});

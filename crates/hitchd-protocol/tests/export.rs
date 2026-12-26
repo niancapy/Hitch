@@ -1,7 +1,7 @@
 use hitchd_protocol::{
     BotCapabilityToken, BotDefinition, BotMindAccessMode, JsonRpcFailure, JsonRpcNotification,
     JsonRpcRequest, JsonRpcResponse, JsonRpcSuccess, MountStrategyConfig, RpcCall, RpcContract,
-    RpcEvent, RpcMethod, RunId, WorkerCatalogEntry, WorkerRunSummary,
+    RpcEvent, RpcMethod, RunId, TurnStartedPayload, WorkerCatalogEntry, WorkerRunSummary,
 };
 use std::{
     collections::BTreeMap,
@@ -39,6 +39,7 @@ fn export_bindings() -> Result<(), Box<dyn Error>> {
     RpcContract::export_all(&cfg)?;
     // Keep standalone protocol models exported independently of RPC signatures.
     RunId::export_all(&cfg)?;
+    TurnStartedPayload::export_all(&cfg)?;
     WorkerCatalogEntry::export_all(&cfg)?;
     WorkerRunSummary::export_all(&cfg)?;
     BotDefinition::export_all(&cfg)?;

@@ -245,11 +245,11 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
       },
     );
 
-    await click("codex · t1");
-    await click("codex · t2");
+    await click("Codex · t1");
+    await click("Codex · t2");
 
     // Switch back to cached t1 while replay is stalled
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = () => new Promise(() => {});
 
     typeIn("消息", "  again  ");
@@ -291,7 +291,7 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
       "thread.subscribe": [mkEvent("t1", 1, "turn-0", "turn_completed", { final_text: "Ready" })],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = "second";
 
     typeIn("消息", "again");
@@ -360,11 +360,11 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
       },
     );
 
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getByText("Local T1 history")).toBeTruthy();
 
     // Start cold switch to uncached remote thread
-    await click("codex · t-remote");
+    await click("Codex · t-remote");
 
     // Attempt to type & submit while cold switch is in flight -> MUST NOT send thread.prompt to t1!
     replies["thread.prompt"] = "turn-bad";
@@ -393,7 +393,7 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "Should not go to t1" },
+      params: { thread_id: "t1", text: "Should not go to t1", permission_mode: "read_only" },
     });
   });
 
@@ -417,16 +417,16 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
       },
     );
 
-    await click("codex · t1");
-    await click("codex · t2");
-    await click("codex · t1");
+    await click("Codex · t1");
+    await click("Codex · t2");
+    await click("Codex · t1");
 
     const unsubBeforeClose = calls.filter(
       c => c.method === "thread.unsubscribe" && (c.params as { thread_id: string }).thread_id === "t1",
     ).length;
 
     // Close background tab t2 while t1 subscribe is paused
-    await click("关闭 Chat Worker · codex · t2");
+    await click("关闭 Chat Worker · Codex · t2");
 
     // Release slow subscribe for t1
     await act(async () => {
@@ -471,9 +471,9 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
       },
     );
 
-    await click("codex · t1");
-    await click("codex · t2");
-    await click("codex · t1");
+    await click("Codex · t1");
+    await click("Codex · t2");
+    await click("Codex · t1");
 
     const subsBeforeDrop = calls.filter(
       c => c.method === "thread.subscribe" && (c.params as { thread_id: string }).thread_id === "t1",
@@ -533,8 +533,8 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
       },
     );
 
-    await click("codex · t1");
-    await click("codex · t2");
+    await click("Codex · t1");
+    await click("Codex · t2");
 
     // Return to cached t1 while replay is pending (title updated to first user_message)
     await click("Old running turn");
@@ -564,7 +564,7 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
     expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(0);
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "New prompt" },
+      params: { thread_id: "t1", text: "New prompt", permission_mode: "read_only" },
     });
   });
 
@@ -576,7 +576,7 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
       "thread.subscribe": [mkEvent("t1", 1, "turn-0", "turn_completed", { final_text: "Ready" })],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = () => new Promise(() => {});
     typeIn("消息", hugeText);
     await click("发送");
@@ -641,7 +641,7 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
       "thread.subscribe": [mkEvent("t1", 1, "turn-0", "turn_completed", { final_text: "Ready" })],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = "turn-no-flash";
 
     typeIn("消息", "Zero flash bubble");

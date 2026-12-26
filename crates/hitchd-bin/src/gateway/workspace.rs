@@ -5,7 +5,6 @@ use super::{
 use async_trait::async_trait;
 use hitchd_protocol::*;
 use hitchd_pty::PtySessionManager;
-use hitchd_storage::Storage;
 use hitchd_workspace::{ShadowCheckpointManager, format_review_batch_prompt, workspace_diff};
 use serde_json::json;
 use std::{
@@ -80,10 +79,11 @@ impl GatewayState {
 impl Prompt {
     pub(super) fn prepare(
         self,
-        storage: &Storage,
+        state: &GatewayState,
         thread: &ThreadSummary,
         turn: &TurnId,
-    ) -> RpcResult<String> {
+    ) -> RpcResult<(String, bool)> {
+        let storage = &state.hub.storage;
         let path = root(thread)?;
         let text = match self {
             Self::Text(text) => text,
@@ -92,23 +92,25 @@ impl Prompt {
                 .ok_or_else(super::rpc::invalid)?
                 .to_owned(),
             Self::Review(batch) => {
-                let files = workspace_diff(path, None).map_err(internal)?;
+                let files = workspace_diff(path, None)
+                    .map_err(|err| state.diagnostic("Workspace diff", err))?;
                 format_review_batch_prompt(&batch, &files)
             }
         };
-        // A linked worktree has a .git file in place of the normal directory.
-        if path.join(".git").try_exists().map_err(internal)? {
-            // A prior turn may have finished between thread lookup and the session lock.
-            let last_seq = storage
-                .get_thread(&thread.thread_id)
-                .map_err(internal)?
-                .ok_or_else(|| error(404, "Unknown thread"))?
-                .last_seq;
-            ShadowCheckpointManager::new(storage)
-                .capture_turn_checkpoint(path, &thread.thread_id, turn, last_seq, now_ms())
-                .map_err(internal)?;
-        }
-        Ok(text)
+        // A prior turn may have finished between thread lookup and the session lock.
+        let last_seq = state.thread(&thread.thread_id)?.last_seq;
+        let has_checkpoint = match ShadowCheckpointManager::new(storage).capture_turn_checkpoint(
+            path,
+            &thread.thread_id,
+            turn,
+            last_seq,
+            now_ms(),
+        ) {
+            Ok(_) => true,
+            Err(hitchd_workspace::WorkspaceError::NotAGitRepository { .. }) => false,
+            Err(err) => return Err(state.diagnostic("Capture Git checkpoint", err)),
+        };
+        Ok((text, has_checkpoint))
     }
 }
 
@@ -132,9 +134,14 @@ impl WorkspaceService for GitWorkspace {
                 .get_turn_checkpoint(&params.thread_id, &params.turn_id)
                 .map_err(internal)?
                 .ok_or_else(|| error(404, "Unknown turn checkpoint"))?;
-            ShadowCheckpointManager::new(storage)
-                .rollback_to_checkpoint(root(&thread)?, &checkpoint)
+            let root = root(&thread)?;
+            gateway
+                .redactor
+                .load_workspace_env_files(root)
                 .map_err(internal)?;
+            ShadowCheckpointManager::new(storage)
+                .rollback_to_checkpoint(root, &checkpoint)
+                .map_err(|err| gateway.diagnostic("Restore Git checkpoint", err))?;
             gateway.mark_compacted(&thread);
             gateway
                 .hub

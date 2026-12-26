@@ -4,11 +4,13 @@ use tokio::sync::broadcast;
 
 const ID: &str = "π";
 
+type OutputSender = broadcast::Sender<(u64, Vec<u8>)>;
+
 struct Terminal {
     id: Mutex<String>,
     input_gate: tokio::sync::Mutex<()>,
     bytes: Mutex<Vec<u8>>,
-    output: Mutex<Option<broadcast::Sender<(u64, Vec<u8>)>>>,
+    output: Mutex<Option<OutputSender>>,
     spawn_gate: tokio::sync::Mutex<()>,
     exits: broadcast::Sender<PtyExitedNotification>,
     clients: Mutex<Vec<String>>,

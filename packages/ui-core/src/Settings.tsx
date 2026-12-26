@@ -4,7 +4,7 @@ import type {
   NodeAgentProbeStatus, NodeAgentSlotPatch, NodeSelfUpgradeParams, NodeSelfUpgradeResult,
   NodeSettingsPatchParams, NodeSettingsSnapshot, UiSurfacePreferences,
 } from "@hitch/protocol";
-import { adapterKey } from "./Composer";
+import { adapterDisplayName, adapterKey } from "./Composer";
 import {
   IconArrowUpCircle, IconKeyboard, IconMoon, IconPlus, IconRefresh, IconScanSearch, IconSun,
 } from "./icons";
@@ -75,7 +75,7 @@ export function ProviderEditor({ providers, onSave, onClone, busy }: ProviderPro
     onSave({ target_node_id: providers.node_id, expected_revision: providers.config_revision, providers: configs, api_keys });
   }}>
     <div className="row flex-wrap">
-      <h2 className="grow">BuiltinPi 供应商</h2>
+      <h2 className="grow">Hitch Agent 模型供应商</h2>
       <select aria-label="供应商类型" value={preset} onChange={e => setPreset(e.target.value as keyof typeof presets)}>
         {Object.keys(presets).map(name => <option key={name}>{name}</option>)}
       </select>
@@ -123,15 +123,139 @@ export function ProviderEditor({ providers, onSave, onClone, busy }: ProviderPro
   </form>;
 }
 
-function Probe({ probe }: { probe?: NodeAgentProbeStatus }) {
-  if (!probe) return <p className="meta">尚未探测</p>;
+type ProbeHintItem = {
+  text: string;
+  command?: string;
+};
+
+function localizeProbeNote(raw: string): ProbeHintItem {
+  const text = raw.trim();
+  if (/^Run codex login$/i.test(text)) {
+    return { text: "尚未完成登录，请运行登录命令：", command: "codex login" };
+  }
+  if (/^Run claude auth login$/i.test(text)) {
+    return { text: "尚未完成登录，请运行登录命令：", command: "claude auth login" };
+  }
+  if (/^Run agy to sign in$/i.test(text)) {
+    return { text: "尚未完成登录，请运行命令完成账号登录：", command: "agy" };
+  }
+  if (/^Configure (?:the )?(?:Hitch Agent|BuiltinPi) provider in Settings$/i.test(text) || /^Configure credentials on the target node$/i.test(text)) {
+    return { text: "请在下方「Hitch Agent 模型供应商」配置模型地址与 API Key。" };
+  }
+  if (/^Run pi to configure a provider$/i.test(text)) {
+    return { text: "请先运行 Pi 命令配置模型供应商：", command: "pi" };
+  }
+  if (/Install Codex CLI/i.test(text)) {
+    return { text: "请先安装 Codex CLI 并登录：", command: "npm i -g @openai/codex && codex login" };
+  }
+  if (/Install Claude Code/i.test(text)) {
+    return { text: "请先安装 Claude Code 后执行登录：", command: "claude auth login" };
+  }
+  if (/Install Antigravity CLI/i.test(text)) {
+    return { text: "请先安装 Antigravity CLI 后执行登录：", command: "agy" };
+  }
+  if (/Install Hitch Agent/i.test(text)) {
+    return { text: "请确保 Hitch Agent 运行时已就绪，并在下方配置模型供应商。" };
+  }
+  if (/Install Pi CLI/i.test(text)) {
+    return { text: "请将 Pi CLI 安装到 PATH，然后运行命令配置供应商：", command: "pi" };
+  }
+  if (/Sign-in not verified|Run agy to check your account/i.test(text)) {
+    return { text: "登录态待确认，可运行命令检查当前账号：", command: "agy" };
+  }
+  if (/Install Node\.js with working npx/i.test(text)) {
+    return { text: "需安装可用的 Node.js（含 npx）以自动启动 ACP 桥接适配器。" };
+  }
+  const wrongBridge = text.match(/binary_path requires ([\w-]+), not ([\w-]+)/i);
+  if (wrongBridge) {
+    return {
+      text: `高级 ACP 适配器路径需指向 ${wrongBridge[1]}，请勿填写普通 ${wrongBridge[2]} CLI；留空即可自动使用 npx ACP 桥接。`,
+    };
+  }
+  const skills = text.match(/Detected (\d+) local skills in (.+)/i);
+  if (skills) {
+    return { text: `已检测到本机 ${skills[2]} 下 ${skills[1]} 项 Skills` };
+  }
+  if (/Cannot read local Pi skills/i.test(text)) {
+    return { text: "无法读取本机 ~/.pi/agent/skills 目录。" };
+  }
+  if (/Cannot read Hitch Agent models\.json/i.test(text)) {
+    return { text: "无法读取 Hitch Agent 的模型配置文件 models.json。" };
+  }
+  if (/CLI probe timed out/i.test(text)) {
+    return { text: "引擎探测超时，请检查本机环境或稍后点击「重新探测」。" };
+  }
+  const exitCode = text.match(/CLI probe exited with code (-?\d+)/i);
+  if (exitCode) {
+    return { text: `引擎探测异常退出（退出码 ${exitCode[1]}），请检查本机安装与登录状态。` };
+  }
+  if (/Check the custom ACP command/i.test(text)) {
+    return { text: "请检查下方自定义 ACP 适配器路径与启动参数。" };
+  }
+  return { text };
+}
+
+function Probe({ probe, probing }: { probe?: NodeAgentProbeStatus; probing?: boolean }) {
+  if (!probe) {
+    return <p className="meta">{probing ? "正在探测本机引擎状态…" : "等待探测"}</p>;
+  }
   const { quota_state: quota, auth_state: auth } = probe;
-  return <div className="meta tabular">
-    <p>{probe.resolved_path ?? (probe.binary_found ? "已找到程序" : "未找到程序")} · {probe.version ?? "版本未知"}</p>
-    <p>认证 {typeof auth === "string" ? auth : auth.missing_credentials.hint} · 配额 {quota.state}
-      {quota.state === "cooldown" && " · " + quota.reason + " · " + new Date(quota.reset_at_ms).toLocaleString()}
-      {quota.state === "daily_budget_reached" && " · $" + quota.spent_usd + " / $" + quota.cap_usd}</p>
-    {probe.detail_note && <p>{probe.detail_note}</p>}
+  const authMeta =
+    auth === "ready"
+      ? { label: "就绪", badge: "badge-success", hint: null as string | null }
+      : auth === "unknown"
+        ? { label: "待确认", badge: "", hint: null as string | null }
+        : { label: "缺少认证", badge: "badge-warn", hint: auth.missing_credentials.hint };
+  const quotaMeta =
+    quota.state === "healthy"
+      ? { label: "健康", detail: "" }
+      : quota.state === "cooldown"
+        ? { label: "冷却中", detail: ` · ${quota.reason} · ${new Date(quota.reset_at_ms).toLocaleString()}` }
+        : { label: "已达每日预算上限", detail: ` · $${quota.spent_usd} / $${quota.cap_usd}` };
+
+  const noteItems: ProbeHintItem[] = [];
+  if (probe.detail_note) {
+    for (const part of probe.detail_note.split(/\.\s+/)) {
+      const trimmed = part.trim().replace(/\.$/, "");
+      if (!trimmed) continue;
+      const localized = localizeProbeNote(trimmed);
+      if (!noteItems.some(item => item.text === localized.text && item.command === localized.command)) {
+        noteItems.push(localized);
+      }
+    }
+  }
+  if (authMeta.hint) {
+    const localized = localizeProbeNote(authMeta.hint);
+    const alreadyCovered = noteItems.some(
+      item =>
+        (item.text === localized.text && item.command === localized.command) ||
+        (localized.command && item.command === localized.command),
+    );
+    if (!alreadyCovered) {
+      noteItems.unshift(localized);
+    }
+  }
+
+  return <div className="probe-panel meta tabular">
+    <p>{probe.resolved_path ?? (probe.binary_found ? "已找到程序" : "未检测到本机程序")} · {probe.version ?? "版本待确认"}</p>
+    <div className="probe-status-row">
+      <span>认证</span>
+      <span className={"badge " + authMeta.badge}>{authMeta.label}</span>
+      <span>配额</span>
+      <span className={"badge " + (quota.state === "healthy" ? "badge-success" : "badge-warn")}>
+        {quotaMeta.label}{quotaMeta.detail}
+      </span>
+    </div>
+    {noteItems.length > 0 && (
+      <div className="probe-hint-list">
+        {noteItems.map((item, idx) => (
+          <p key={idx} className="probe-hint-item">
+            <span>{item.text}</span>
+            {item.command && <code className="probe-code">{item.command}</code>}
+          </p>
+        ))}
+      </div>
+    )}
   </div>;
 }
 
@@ -177,6 +301,7 @@ type SettingsProps = {
   upgradeResult?: NodeSelfUpgradeResult;
   upgradeError?: string;
   upgrading?: boolean;
+  probing?: boolean;
   busy: boolean;
 };
 
@@ -357,7 +482,7 @@ function WorkbenchSettings({ prefs, onSavePrefs, busy, dark, onToggleTheme }: Pi
 }
 
 export function Settings({ snapshot, localNodeId, section = "all", dark, onToggleTheme, providers, onPatch, onSave,
-  onProbe, onRefresh, busy, prefs, onSavePrefs, onClone, onSelfUpgrade, upgradeResult, upgradeError, upgrading }: SettingsProps) {
+  onProbe, onRefresh, busy, probing, prefs, onSavePrefs, onClone, onSelfUpgrade, upgradeResult, upgradeError, upgrading }: SettingsProps) {
   function patch(slot: NodeAgentSlotPatch) {
     onPatch({
       target_node_id: snapshot.node_id, expected_revision: snapshot.config_revision,
@@ -408,18 +533,22 @@ export function Settings({ snapshot, localNodeId, section = "all", dark, onToggl
     {showModels && <>
       {snapshot.agent_configs.map(slot => {
         const key = adapterKey(slot.adapter);
+        const displayName = adapterDisplayName(slot.adapter, { compact: true, fallbackLabel: slot.label });
         const probe = snapshot.agent_probes.find(p => adapterKey(p.adapter) === key);
+        const isAcpBridgeSlot = slot.adapter.slot === "codex" || slot.adapter.slot === "claude";
+        const bridgeName = slot.adapter.slot === "codex" ? "codex-acp" : "claude-agent-acp";
+        const cliName = slot.adapter.slot === "codex" ? "codex" : "claude";
         return <Card key={key}>
           <div className="row">
-            <h2 className="grow">{slot.label} {key === "builtin_pi" && <Badge>内置托管</Badge>}
-              {key === "system_pi" && <Badge>设备原生</Badge>}
-              {slot.adapter.slot === "custom_acp" && <Badge>CustomAcp · {slot.adapter.slot_id}</Badge>}</h2>
-            <Switch aria-label={slot.label} checked={slot.enabled} disabled={busy}
+            <h2 className="grow">{displayName}
+              {slot.adapter.slot === "custom_acp" && <> <Badge>自定义 ACP · {slot.adapter.slot_id}</Badge></>}
+            </h2>
+            <Switch aria-label={displayName} checked={slot.enabled} disabled={busy}
               onCheckedChange={enabled => patch({ adapter: slot.adapter, enabled })} />
           </div>
-          <Probe probe={probe} />
+          <Probe probe={probe} probing={probing} />
           <label className="row flex-wrap">默认打开方式 (Opens as)
-            <select aria-label={slot.label + " 默认打开方式"} value={slot.opens_as} disabled={busy}
+            <select aria-label={displayName + " 默认打开方式"} value={slot.opens_as} disabled={busy}
               onChange={e => patch({ adapter: slot.adapter, opens_as: e.target.value as NodeAgentSlotPatch["opens_as"] })}>
               <option value="follow_default">跟随全局默认</option>
               <option value="chat">聊天形式</option>
@@ -447,23 +576,51 @@ export function Settings({ snapshot, localNodeId, section = "all", dark, onToggl
               }}>
               <fieldset className="stack" disabled={busy}>
                 <legend>Chat (ACP) 驱动参数</legend>
-                <label>程序路径<Input name="path" required={slot.adapter.slot === "custom_acp"}
-                  placeholder={slot.adapter.slot === "custom_acp" ? "必填" : "自动发现"} defaultValue={slot.binary_path ?? ""} /></label>
+                <label>
+                  {isAcpBridgeSlot
+                    ? "高级 ACP 适配器路径（非普通 CLI）"
+                    : slot.adapter.slot === "custom_acp"
+                      ? "ACP 适配器路径"
+                      : "CLI / 适配器路径"}
+                  <Input name="path" required={slot.adapter.slot === "custom_acp"}
+                    placeholder={
+                      slot.adapter.slot === "custom_acp"
+                        ? "必填"
+                        : isAcpBridgeSlot
+                          ? `留空自动通过 npx 桥接（勿填普通 ${cliName} CLI）`
+                          : "自动发现"
+                    }
+                    defaultValue={slot.binary_path ?? ""} />
+                </label>
+                {isAcpBridgeSlot && (
+                  <p className="meta">
+                    仅用于覆盖 ACP 协议适配器（如 <code>{bridgeName}</code>），切勿填入普通 <code>{cliName}</code> CLI 以免握手失败；如需自定义普通 CLI 路径，请填写右侧「启动命令」。
+                  </p>
+                )}
                 <label>默认模型<Input name="model" defaultValue={slot.default_model ?? ""} /></label>
                 <label>默认档位<Input name="effort" defaultValue={slot.default_effort ?? ""} /></label>
                 {key === "builtin_pi" && <label>默认供应商<Input name="provider" defaultValue={slot.default_provider ?? ""} /></label>}
               </fieldset>
               <fieldset className="stack" disabled={busy}>
                 <legend>Terminal (TUI) 启动参数</legend>
-                <label>启动命令<Input name="command" placeholder="使用默认命令" defaultValue={slot.tui_command ?? ""} /></label>
+                <label>启动命令<Input name="command" placeholder="使用默认 CLI 命令" defaultValue={slot.tui_command ?? ""} /></label>
+                <p className="meta">用于交互终端（TUI）的普通 CLI 命令或完整路径。</p>
                 <label>附加参数（每行一个）<Textarea name="arguments" rows={4} defaultValue={slot.tui_extra_args.join("\n")} /></label>
               </fieldset>
-              <Button type="submit" className="col-span-full" disabled={busy}>保存 {slot.label}</Button>
+              <Button type="submit" className="col-span-full" disabled={busy}>保存 {displayName}</Button>
             </form>
           </details>
         </Card>;
       })}
-      {providers && <ProviderEditor key={providers.config_revision} providers={providers} busy={busy} onSave={onSave} onClone={onClone} />}
+      {providers && providers.node_id === snapshot.node_id && (
+        <ProviderEditor
+          key={`${providers.node_id}:${providers.config_revision}`}
+          providers={providers}
+          busy={busy}
+          onSave={onSave}
+          onClone={onClone}
+        />
+      )}
     </>}
 
     {showAppearance && <WorkbenchSettings key={JSON.stringify(prefs)} prefs={prefs} onSavePrefs={onSavePrefs}

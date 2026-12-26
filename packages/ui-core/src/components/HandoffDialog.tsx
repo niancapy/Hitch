@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { NodeSettingsSnapshot, ThreadHandoffParams, ThreadHandoffResult, WorkerProfile } from "@hitch/protocol";
-import { adapterKey } from "../Composer";
+import { adapterDisplayName, adapterKey } from "../Composer";
 import { IconHandoff } from "../icons";
 import type { Device } from "../Settings";
 import { Button, Dialog, Input, Textarea } from "../primitives";
@@ -44,7 +44,7 @@ export function HandoffDialog({ profiles, nodes, current, busy, error, onLoadNod
         </div>
         <div className="fields" hidden={manual}>
           <label>目标工种<select name="profile" required={!manual}>
-            {profiles.map(p => <option key={p.profile_id} value={p.profile_id}>{p.name} · {adapterKey(p.primary_adapter)}</option>)}
+            {profiles.map(p => <option key={p.profile_id} value={p.profile_id}>{p.name} · {adapterDisplayName(p.primary_adapter, { compact: true })}</option>)}
           </select></label>
         </div>
         <div className="fields" hidden={!manual}>
@@ -55,7 +55,7 @@ export function HandoffDialog({ profiles, nodes, current, busy, error, onLoadNod
             {nodes.map(node => <option key={node.id} value={node.id}>{node.name}</option>)}
           </select></label>
           <label>目标引擎<select name="engine" key={target.node_id} required={manual}>
-            {enabled.map(({ adapter, label }) => <option key={adapterKey(adapter)} value={adapterKey(adapter)}>{label}</option>)}
+            {enabled.map(({ adapter, label }) => <option key={adapterKey(adapter)} value={adapterKey(adapter)}>{adapterDisplayName(adapter, { compact: true, fallbackLabel: label })}</option>)}
           </select></label>
           {manual && !enabled.length && <p role="alert">此设备没有已启用的引擎</p>}
           <label>模型<Input name="model" /></label>
@@ -79,8 +79,8 @@ export function HandoffSummary({ result, deviceName }: {
     <summary className="row">
       <IconHandoff size={14} />
       <span>
-        接力上下文 · {deviceName(context.from_node_id)} / {adapterKey(context.from_adapter)}
-        {" → "}{deviceName(to_node_id)} / {adapterKey(to_adapter)}
+        接力上下文 · {deviceName(context.from_node_id)} / {adapterDisplayName(context.from_adapter, { compact: true })}
+        {" → "}{deviceName(to_node_id)} / {adapterDisplayName(to_adapter, { compact: true })}
       </span>
     </summary>
     <div className="handoff-rows">

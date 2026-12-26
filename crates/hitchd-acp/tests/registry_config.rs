@@ -515,6 +515,106 @@ async fn hot_disable_blocks_pending_version_and_login_probes() {
     }
 }
 
+#[tokio::test]
+async fn cold_start_probes_get_independent_deadlines() {
+    struct ColdCli;
+    #[async_trait]
+    impl ProbeCommandRunner for ColdCli {
+        async fn run(
+            &self,
+            _: ProbeProgram<'_>,
+            args: &[&str],
+            _: Duration,
+        ) -> io::Result<ProbeCommandOutput> {
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+            Ok(ProbeCommandOutput {
+                exit_code: 0,
+                stdout: match args {
+                    ["--version"] => "codex 1.2.3",
+                    ["login", "status"] => "Logged in",
+                    _ => panic!("unexpected probe"),
+                }
+                .into(),
+                stderr: String::new(),
+            })
+        }
+    }
+    let temp = tempdir().unwrap();
+    let home = HitchHomePaths::new(temp.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.agents.codex.binary_path =
+        Some(std::env::current_exe().unwrap().to_str().unwrap().into());
+    let registry = NodeAgentRegistry::new(home, config);
+    let results = registry.probe_all_agents(&ColdCli, Some(temp.path())).await;
+    assert_eq!(
+        results[0].auth_state,
+        AgentAuthState::Ready,
+        "{:?}",
+        results[0]
+    );
+    assert_eq!(results[0].version.as_deref(), Some("1.2.3"));
+}
+
+#[tokio::test]
+async fn first_start_persists_only_usable_slots_once() {
+    struct Installed;
+    #[async_trait]
+    impl ProbeCommandRunner for Installed {
+        async fn run(
+            &self,
+            program: ProbeProgram<'_>,
+            _: &[&str],
+            _: Duration,
+        ) -> io::Result<ProbeCommandOutput> {
+            Ok(ProbeCommandOutput {
+                exit_code: if program.isolated_agent_dir.is_some() {
+                    0
+                } else {
+                    1
+                },
+                stdout: "1.2.3".into(),
+                stderr: String::new(),
+            })
+        }
+    }
+    let temp = tempdir().unwrap();
+    let home = HitchHomePaths::new(temp.path());
+    let bin = temp.path().join("runtimes/pi/node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(
+        std::env::current_exe().unwrap(),
+        bin.join(format!("pi{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    fs::create_dir_all(home.builtin_pi_agent_dir()).unwrap();
+    fs::write(home.builtin_pi_agent_dir().join("auth.json"), "{}").unwrap();
+    let probes = NodeLocalConfig::initialize(&home, &Installed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(probes.iter().filter(|p| p.enabled).count(), 1);
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    assert!(config.agents.builtin_pi.enabled);
+    if let Ok(host) = std::env::var(if cfg!(windows) {
+        "COMPUTERNAME"
+    } else {
+        "HOSTNAME"
+    }) && !host.trim().is_empty()
+    {
+        assert_eq!(config.display_name, host.trim());
+    }
+    config.agents.builtin_pi.enabled = false;
+    config.save_atomic(&home).unwrap();
+    assert!(
+        NodeLocalConfig::initialize(&home, &Installed)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(NodeLocalConfig::load_or_default(&home).unwrap(), config);
+}
+
 struct MockRunner {
     started: tokio::sync::Barrier,
     managed: PathBuf,
@@ -528,7 +628,7 @@ impl ProbeCommandRunner for MockRunner {
         args: &[&str],
         timeout: Duration,
     ) -> io::Result<ProbeCommandOutput> {
-        assert_eq!(timeout, Duration::from_millis(500));
+        assert_eq!(timeout, Duration::from_secs(3));
         let name = program.path.file_stem().unwrap().to_str().unwrap();
         if name == "managed" {
             assert_eq!(program.isolated_agent_dir, Some(self.managed.as_path()));
@@ -636,6 +736,20 @@ async fn parallel_probes_keep_pi_isolated_and_never_write_host_skills() {
     assert_eq!(probes[0].adapter, AdapterKind::Codex);
     assert_eq!(probes[0].version.as_deref(), Some("1.2.3"));
     assert_eq!(probes[0].auth_state, AgentAuthState::Ready);
+    assert!(
+        probes[0]
+            .detail_note
+            .as_deref()
+            .unwrap()
+            .contains("codex-acp")
+    );
+    assert!(
+        probes[2]
+            .detail_note
+            .as_deref()
+            .unwrap()
+            .contains("claude-agent-acp")
+    );
     assert_eq!(probes[0].quota_state, QuotaHealthState::Healthy);
     assert!(probes[1].binary_found);
     assert!(

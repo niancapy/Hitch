@@ -1,5 +1,6 @@
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use git2::{
     Delta, DiffOptions, FileMode, Index, IndexEntry, IndexEntryExtendedFlag, IndexEntryFlag,
@@ -51,7 +52,40 @@ fn workdir_files(repo: &Repository) -> Result<git2::Diff<'_>> {
     Ok(repo.diff_index_to_workdir(None, Some(&mut options))?)
 }
 
-fn snapshot(repo: &Repository) -> Result<Oid> {
+fn workspace_prefix(repo: &Repository, path: &Path) -> Result<PathBuf> {
+    let root = repo.workdir().ok_or(WorkspaceError::UnsafePath)?;
+    let prefix = path
+        .canonicalize()?
+        .strip_prefix(root.canonicalize()?)
+        .map_err(|_| WorkspaceError::UnsafePath)?
+        .to_owned();
+    checked_path(root, &prefix, false)?;
+    Ok(prefix)
+}
+
+// Git omits empty directories. The workspace root sorts before all of its descendants.
+fn workspace_dirs(repo: &Repository, prefix: &Path) -> Result<BTreeSet<PathBuf>> {
+    let root = repo.workdir().ok_or(WorkspaceError::UnsafePath)?;
+    let mut dirs = BTreeSet::from([prefix.to_owned()]);
+    let mut pending = vec![prefix.to_owned()];
+    while let Some(parent) = pending.pop() {
+        for entry in fs::read_dir(root.join(&parent))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || entry.file_name().eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let path = parent.join(entry.file_name());
+            dirs.insert(path.clone());
+            if !repo.is_path_ignored(&path)? && !entry.path().join(".git").try_exists()? {
+                checked_path(root, &path, false)?;
+                pending.push(path);
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+fn snapshot(repo: &Repository, prefix: &Path) -> Result<Oid> {
     let root = repo.workdir().ok_or(WorkspaceError::UnsafePath)?;
     let files = workdir_files(repo)?;
     let index = repo.index()?;
@@ -63,6 +97,9 @@ fn snapshot(repo: &Repository) -> Result<Oid> {
         }
         let file = delta.new_file();
         let path = file.path().ok_or(WorkspaceError::UnsafePath)?;
+        if !path.starts_with(prefix) {
+            continue;
+        }
         let indexed = delta.old_file().id();
         let id = match file.mode() {
             FileMode::Link => {
@@ -121,14 +158,14 @@ pub(crate) fn snapshot_workdir_tree_oid(root: &Path) -> Result<String> {
             root.display()
         )));
     }
-    Ok(snapshot(&repo)?.to_string())
+    Ok(snapshot(&repo, Path::new(""))?.to_string())
 }
 
 pub struct WorktreeSnapshot(Oid);
 
 impl WorktreeSnapshot {
     pub fn capture(root: &Path) -> Result<Self> {
-        Ok(Self(snapshot(&Repository::open(root)?)?))
+        Ok(Self(snapshot(&Repository::open(root)?, Path::new(""))?))
     }
 
     pub fn tree_oid(&self) -> String {
@@ -138,7 +175,7 @@ impl WorktreeSnapshot {
     pub fn changes(&self, root: &Path) -> Result<(Vec<String>, String)> {
         let repo = Repository::open(root)?;
         let before = repo.find_tree(self.0)?;
-        let after = repo.find_tree(snapshot(&repo)?)?;
+        let after = repo.find_tree(snapshot(&repo, Path::new(""))?)?;
         let diff = repo.diff_tree_to_tree(Some(&before), Some(&after), None)?;
         let paths = diff
             .deltas()
@@ -177,8 +214,25 @@ impl<'a> ShadowCheckpointManager<'a> {
         seq_before_turn: u64,
         created_at_ms: i64,
     ) -> Result<TurnCheckpoint> {
-        let repo = Repository::open(repo_path)?;
-        let oid = snapshot(&repo)?;
+        let repo = Repository::discover(repo_path).map_err(|source| {
+            if source.code() == git2::ErrorCode::NotFound {
+                WorkspaceError::NotAGitRepository {
+                    path: repo_path.to_owned(),
+                    source,
+                }
+            } else {
+                source.into()
+            }
+        })?;
+        if repo.is_bare() {
+            return Err(WorkspaceError::NotAGitRepository {
+                path: repo_path.to_owned(),
+                source: git2::Error::from_str("bare repository has no working tree"),
+            });
+        }
+        let prefix = workspace_prefix(&repo, repo_path)?;
+        let dirs = workspace_dirs(&repo, &prefix)?;
+        let oid = snapshot(&repo, &prefix)?;
         let checkpoint = TurnCheckpoint {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
@@ -188,7 +242,10 @@ impl<'a> ShadowCheckpointManager<'a> {
         };
         let name = checkpoint_ref(thread_id, turn_id);
         let mut anchor = repo.reference(&name, oid, false, "Hitch turn checkpoint")?;
-        if let Err(error) = self.storage.insert_turn_checkpoint(&checkpoint) {
+        if let Err(error) = self
+            .storage
+            .insert_checkpoint_with_dirs(&checkpoint, Some(&dirs))
+        {
             anchor.delete()?;
             return Err(error.into());
         }
@@ -201,7 +258,8 @@ impl<'a> ShadowCheckpointManager<'a> {
         repo_path: &Path,
         checkpoint: &TurnCheckpoint,
     ) -> Result<RollbackReport> {
-        let repo = Repository::open(repo_path)?;
+        let repo = Repository::discover(repo_path)?;
+        let prefix = workspace_prefix(&repo, repo_path)?;
         let root = repo.workdir().ok_or(WorkspaceError::UnsafePath)?;
         let oid = Oid::from_str(&checkpoint.git_tree_oid)?;
         let name = checkpoint_ref(&checkpoint.thread_id, &checkpoint.turn_id);
@@ -212,6 +270,14 @@ impl<'a> ShadowCheckpointManager<'a> {
                 .as_ref()
                 != Some(checkpoint)
         {
+            return Err(WorkspaceError::InvalidCheckpoint);
+        }
+        let dirs = self.storage.checkpoint_dirs(checkpoint)?;
+        let scope = dirs
+            .as_ref()
+            .and_then(|dirs| dirs.first())
+            .map_or(Path::new(""), PathBuf::as_path);
+        if scope != prefix {
             return Err(WorkspaceError::InvalidCheckpoint);
         }
         let tree = repo.find_tree(oid)?;
@@ -233,6 +299,9 @@ impl<'a> ShadowCheckpointManager<'a> {
             let path = Path::new(
                 std::str::from_utf8(&entry.path).map_err(|_| WorkspaceError::UnsafePath)?,
             );
+            if !path.starts_with(&prefix) {
+                return Err(WorkspaceError::InvalidCheckpoint);
+            }
             let absolute = checked_path(root, path, true)?;
             if absolute.is_dir() || (absolute.try_exists()? && repo.is_path_ignored(path)?) {
                 return Err(WorkspaceError::UnsafePath);
@@ -247,7 +316,10 @@ impl<'a> ShadowCheckpointManager<'a> {
                 continue;
             }
             let path = file.path().ok_or(WorkspaceError::UnsafePath)?;
-            if target.get_path(path, 0).is_none() && !repo.is_path_ignored(path)? {
+            if path.starts_with(&prefix)
+                && target.get_path(path, 0).is_none()
+                && !repo.is_path_ignored(path)?
+            {
                 extra.push(path.to_owned());
             }
         }
@@ -255,12 +327,26 @@ impl<'a> ShadowCheckpointManager<'a> {
             repo.checkout_index(Some(&mut target), Some(&mut checkout))?;
         }
         // A turn can delete .gitignore. Respect both the pre-rollback and restored rules.
-        let restored = Repository::open(repo_path)?;
+        let restored = Repository::open(root)?;
         let mut removed_files = 0;
         for path in extra {
             if !restored.is_path_ignored(&path)? {
                 fs::remove_file(checked_path(root, &path, true)?)?;
                 removed_files += 1;
+                let Some(dirs) = &dirs else { continue };
+                for parent in path.ancestors().skip(1) {
+                    if parent == prefix
+                        || dirs.contains(parent)
+                        || restored.is_path_ignored(parent)?
+                    {
+                        break;
+                    }
+                    match fs::remove_dir(checked_path(root, parent, false)?) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
             }
         }
         Ok(RollbackReport {

@@ -134,6 +134,28 @@ impl SecretRedactor {
         self.redact_prefix(input, 0, 0, false).0
     }
 
+    /// Agent diagnostics may echo credentials that were never registered with the daemon.
+    pub fn redact_diagnostic(&self, input: &str) -> String {
+        static INLINE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"(?i)\b(?:[a-z0-9]+[_-])*(?:",
+                r"(?:api|route|routing|relay|access|auth|signing|private)[\s_-]?key",
+                r"|(?:(?:routing|access|refresh|auth|session|bearer)[\s_-]?)?token",
+                r#"|(?:client[\s_-]?)?secret|password|passwd|authorization)["']?\s*[:=]\s*"#,
+                r#"(?:"[^"]*"|'[^']*'|(?:Bearer\s+)?[^\s,;}]+)"#,
+                r"|\bBearer\s+[^\s,;]+|(?-u:\b)sk-[a-z0-9_-]+",
+            ))
+            .unwrap()
+        });
+        let redacted = self.redact_str(input);
+        INLINE
+            .replace_all(&redacted, MASK)
+            .chars()
+            .take(512)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    }
+
     // Return safe text, the first pending byte and the end of the last mask.
     fn redact_prefix(
         &self,

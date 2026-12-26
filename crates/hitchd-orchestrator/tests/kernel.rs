@@ -921,6 +921,7 @@ async fn handoff_inherits_context_without_secrets() {
     let (dir, store, svc) = setup(1);
     fs::write(dir.path().join(".env"), "TOKEN=workspace-secret\n").unwrap();
     let source = ThreadSummary {
+        permission_mode: Default::default(),
         thread_id: ThreadId("source".into()),
         origin_node_id: node("a"),
         trace_id: TraceId("trace".into()),

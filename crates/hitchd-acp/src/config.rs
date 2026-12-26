@@ -1,8 +1,9 @@
 //! Device-local settings. Only a missing file permits initialization.
 pub use crate::system_pi::Mirror as SystemPiMirror;
+use crate::{probe::ProbeCommandRunner, registry::NodeAgentRegistry};
 use hitchd_protocol::{
-    AdapterKind, AgentOpensAs, DEFAULT_PORT, HOME_ENV, NodeAgentSlotConfig, NodeAgentSlotPatch,
-    NodeSettingsPatchParams,
+    AdapterKind, AgentOpensAs, DEFAULT_PORT, HOME_ENV, NodeAgentProbeStatus, NodeAgentSlotConfig,
+    NodeAgentSlotPatch, NodeSettingsPatchParams,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -177,7 +178,41 @@ pub struct CustomAcpSlotConfig {
     pub tui_extra_args: Vec<String>,
 }
 
+fn hostname() -> String {
+    let key = if cfg!(windows) {
+        "COMPUTERNAME"
+    } else {
+        "HOSTNAME"
+    };
+    let name = env::var(key).ok().filter(|name| !name.trim().is_empty());
+    #[cfg(unix)]
+    let name = name.or_else(|| fs::read_to_string("/etc/hostname").ok());
+    name.as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Hitch")
+        .into()
+}
+
 impl NodeLocalConfig {
+    /// Only first startup may run discovery. A competing creator owns its settings.
+    pub async fn initialize(
+        home: &HitchHomePaths,
+        runner: &dyn ProbeCommandRunner,
+    ) -> Result<Option<Vec<NodeAgentProbeStatus>>, ConfigError> {
+        if home.node_local_toml().try_exists()? {
+            return Ok(None);
+        }
+        let mut config = Self::defaults(home);
+        config.agents.set_enabled(|_| true);
+        let registry = NodeAgentRegistry::new(home.clone(), config.clone());
+        let probes = registry.discover(runner).await;
+        config
+            .agents
+            .set_enabled(|adapter| probes.iter().any(|p| p.adapter == adapter && p.enabled));
+        Ok(config.create(home)?.then_some(probes))
+    }
+
     pub fn load_or_default(home: &HitchHomePaths) -> Result<Self, ConfigError> {
         Self::load(home, true)
     }
@@ -195,27 +230,31 @@ impl NodeLocalConfig {
                 Ok(config)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let config = Self {
-                    config_revision: 1,
-                    node_id: uuid::Uuid::new_v4().to_string(),
-                    display_name: "Hitch".into(),
-                    listen_addr: format!("127.0.0.1:{DEFAULT_PORT}"),
-                    worktree_root: home.worktrees_dir().to_string_lossy().into_owned(),
-                    budget_and_safety: BudgetAndSafety {
-                        daily_api_cap_usd: 15.0,
-                        enable_os_sandbox: false,
-                        auto_allow_command_prefixes: Vec::new(),
-                    },
-                    agents: Agents::default(),
-                    ssh_preferences: SshPreferences::default(),
-                    terminal_and_surface: TerminalAndSurfaceConfig::default(),
-                };
-                if persist_default {
-                    config.save_atomic(home)?;
+                let config = Self::defaults(home);
+                if persist_default && !config.create(home)? {
+                    return Self::load(home, false);
                 }
                 Ok(config)
             }
             Err(error) => Err(error.into()),
+        }
+    }
+
+    fn defaults(home: &HitchHomePaths) -> Self {
+        Self {
+            config_revision: 1,
+            node_id: uuid::Uuid::new_v4().to_string(),
+            display_name: hostname(),
+            listen_addr: format!("127.0.0.1:{DEFAULT_PORT}"),
+            worktree_root: home.worktrees_dir().to_string_lossy().into_owned(),
+            budget_and_safety: BudgetAndSafety {
+                daily_api_cap_usd: 15.0,
+                enable_os_sandbox: false,
+                auto_allow_command_prefixes: Vec::new(),
+            },
+            agents: Agents::default(),
+            ssh_preferences: SshPreferences::default(),
+            terminal_and_surface: TerminalAndSurfaceConfig::default(),
         }
     }
 
@@ -244,14 +283,27 @@ impl NodeLocalConfig {
         Ok(())
     }
 
-    pub fn save_atomic(&self, home: &HitchHomePaths) -> Result<(), ConfigError> {
+    fn stage(&self, home: &HitchHomePaths) -> Result<NamedTempFile, ConfigError> {
         self.validate()?;
         let text = toml::to_string_pretty(self)?;
         fs::create_dir_all(&home.root)?;
         let mut file = NamedTempFile::new_in(&home.root)?;
         file.write_all(text.as_bytes())?;
         file.as_file().sync_all()?;
-        file.persist(home.node_local_toml())
+        Ok(file)
+    }
+
+    fn create(&self, home: &HitchHomePaths) -> Result<bool, ConfigError> {
+        match self.stage(home)?.persist_noclobber(home.node_local_toml()) {
+            Ok(_) => Ok(true),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.error.into()),
+        }
+    }
+
+    pub fn save_atomic(&self, home: &HitchHomePaths) -> Result<(), ConfigError> {
+        self.stage(home)?
+            .persist(home.node_local_toml())
             .map_err(|error| error.error)?;
         Ok(())
     }
@@ -296,6 +348,14 @@ impl NodeLocalConfig {
 }
 
 impl Agents {
+    fn set_enabled(&mut self, enabled: impl Fn(AdapterKind) -> bool) {
+        self.codex.enabled = enabled(AdapterKind::Codex);
+        self.claude.enabled = enabled(AdapterKind::Claude);
+        self.antigravity.enabled = enabled(AdapterKind::Antigravity);
+        self.system_pi.enabled = enabled(AdapterKind::SystemPi);
+        self.builtin_pi.enabled = enabled(AdapterKind::BuiltinPi);
+    }
+
     pub(crate) fn slots(&self) -> impl Iterator<Item = NodeAgentSlotConfig> + '_ {
         let standard = [
             (AdapterKind::Codex, "Codex", &self.codex),

@@ -57,7 +57,8 @@ export function eventText({ payload }: ThreadEvent) {
 type ActivityItem =
   | { kind: "thought"; key: number; text: string }
   | { kind: "tool_call" | "tool_result"; key: number; text: string; payload: JsonValue }
-  | { kind: "permission"; key: number; text: string };
+  | { kind: "permission"; key: number; text: string }
+  | { kind: "permission_resolved"; key: number; decision: string; reason: string | null };
 
 type RenderBlock =
   | { kind: "user"; key: number; text: string }
@@ -71,7 +72,35 @@ const ACTIVITY_EVENT_KINDS = new Set<ThreadEvent["event_kind"]>([
   "tool_call",
   "tool_result",
   "permission_requested",
+  "permission_resolved",
 ]);
+
+function formatPermissionDecision(decision: string): { label: string; tone: "success" | "danger" | "neutral" } {
+  switch (decision) {
+    case "allow_once":
+      return { label: "已允许（本次）", tone: "success" };
+    case "allow_always":
+      return { label: "已允许（始终）", tone: "success" };
+    case "reject_once":
+      return { label: "已拒绝（本次）", tone: "danger" };
+    case "reject_always":
+      return { label: "已拒绝（始终）", tone: "danger" };
+    case "cancel_turn":
+    case "cancelled":
+      return { label: "已取消", tone: "neutral" };
+    default:
+      return { label: decision || "已处理", tone: "neutral" };
+  }
+}
+
+function parsePermissionResolvedPayload(payload: JsonValue): { decision: string; reason: string | null } {
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const decision = typeof payload.decision === "string" ? payload.decision : "";
+    const reason = typeof payload.reason === "string" && payload.reason.trim() ? payload.reason.trim() : null;
+    return { decision, reason };
+  }
+  return { decision: typeof payload === "string" ? payload : "", reason: null };
+}
 
 function buildTurnBlocks(turnId: string, events: readonly ThreadEvent[]): RenderBlock[] {
   const blocks: RenderBlock[] = [];
@@ -100,6 +129,9 @@ function buildTurnBlocks(turnId: string, events: readonly ThreadEvent[]): Render
       } else if (event.event_kind === "permission_requested") {
         last.items.push({ kind: "permission", key: event.seq, text });
         last.toolCount += 1;
+      } else if (event.event_kind === "permission_resolved") {
+        const { decision, reason } = parsePermissionResolvedPayload(event.payload);
+        last.items.push({ kind: "permission_resolved", key: event.seq, decision, reason });
       }
       continue;
     }
@@ -182,6 +214,9 @@ function activitySummaryLabel(block: Extract<RenderBlock, { kind: "activity" }>,
   }
   if (thoughtCount > 0 && toolCount > 0) return `已思考并执行 ${toolCount} 项操作`;
   if (toolCount > 0) return `已执行 ${toolCount} 项操作`;
+  if (thoughtCount === 0 && block.items.some(item => item.kind === "permission_resolved")) {
+    return "已记录审批决议";
+  }
   return "已思考";
 }
 
@@ -222,6 +257,17 @@ function isTurnLive(events: readonly ThreadEvent[]): boolean {
   return !["turn_completed", "turn_failed", "turn_cancelled", "rolled_back"].includes(last.event_kind);
 }
 
+function turnHasCheckpoint(events: readonly ThreadEvent[]): boolean {
+  return events.some(
+    event =>
+      event.event_kind === "turn_started" &&
+      event.payload !== null &&
+      typeof event.payload === "object" &&
+      !Array.isArray(event.payload) &&
+      event.payload.has_checkpoint === true,
+  );
+}
+
 export type ProjectedTurn = {
   id: string;
   events: ThreadEvent[];
@@ -230,6 +276,7 @@ export type ProjectedTurn = {
   markdown: string;
   preview: string;
   live: boolean;
+  hasCheckpoint: boolean;
   createdAtMs: number;
   lastActivityIdx: number;
 };
@@ -257,6 +304,7 @@ function buildProjectedTurn(
   const markdown = extractTurnMarkdown(items);
   const preview = turnPromptPreview(items, turnIndex);
   const live = isLast && isTurnLive(items);
+  const hasCheckpoint = turnHasCheckpoint(items);
   const lastActivityIdx = blocks.reduce((acc, b, idx) => (b.kind === "activity" ? idx : acc), -1);
   return {
     id,
@@ -266,6 +314,7 @@ function buildProjectedTurn(
     markdown,
     preview,
     live,
+    hasCheckpoint,
     createdAtMs: items[0]!.created_at_ms,
     lastActivityIdx,
   };
@@ -699,6 +748,28 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
                       </p>
                     );
                   }
+                  if (item.kind === "permission_resolved") {
+                    const meta = formatPermissionDecision(item.decision);
+                    return (
+                      <div key={item.key} className="activity-permission-resolved">
+                        <span
+                          className={
+                            "badge " +
+                            (meta.tone === "success"
+                              ? "badge-success"
+                              : meta.tone === "danger"
+                                ? "badge-danger"
+                                : "")
+                          }
+                        >
+                          {meta.label}
+                        </span>
+                        {item.reason && (
+                          <span className="activity-permission-reason">理由：{item.reason}</span>
+                        )}
+                      </div>
+                    );
+                  }
                   return (
                     <div key={item.key} className="tool-entry">
                       <div className="tool-entry-head">
@@ -762,9 +833,11 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
             {copied ? "已复制" : "复制"}
           </Button>
         )}
-        <Button disabled={busy} onClick={() => onRequestRollback(id)}>
-          <IconRollback size={13.5} /> 回滚到此轮前
-        </Button>
+        {turn.hasCheckpoint && (
+          <Button disabled={busy} onClick={() => onRequestRollback(id)}>
+            <IconRollback size={13.5} /> 回滚到此轮前
+          </Button>
+        )}
         {canInspectTrace && (
           <Button disabled={busy} onClick={() => onInspectTrace(id)}>
             <IconTrace size={13.5} /> 查看 Trace

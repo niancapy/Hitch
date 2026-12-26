@@ -4,6 +4,8 @@ use serde_json::{from_value, json, to_value};
 #[test]
 fn gateway_extensions_round_trip_with_optional_fields_and_safe_sequences() {
     for wire in [
+        json!({"method":"thread.prompt","params":{"thread_id":"t","text":"hi"}}),
+        json!({"method":"thread.prompt","params":{"thread_id":"t","text":"hi","permission_mode":"ask"}}),
         json!({"method":"thread.list","params":{}}),
         json!({"method":"thread.list","params":{"project_id":"p"}}),
         json!({"method":"inbox.resolve_permission","params":{

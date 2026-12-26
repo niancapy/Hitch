@@ -1,15 +1,15 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionRequest, PtySessionKind, PtySessionSummary,
+  ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
-  adapterKey, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
-  Composer, eventText, formatShortcut, HitchLogo, IconArena, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
+  adapterDisplayName, adapterKey, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
+  Composer, type ComposerDirectoryOption, eventText, formatShortcut, HitchLogo, IconArena, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
   IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconSun, IconTerminal, Inbox, isTerminalTurnEvent, type Message, type ReviewDraft,
   ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
-  type SettingsSection, type SidebarThreadItem, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, WorkerProfilesPanel,
+  type SettingsSection, type SidebarThreadItem, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
@@ -38,6 +38,20 @@ const TerminalSession = lazy(() => import("./TerminalSession"));
 const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
 
 function terminalKey(session: Pick<PtySessionSummary, "pty_id">) { return "pty/" + session.pty_id; }
+
+function agentConfigsCapabilitySig(node: Pick<NodeSettingsSnapshot, "agent_configs">): string {
+  return node.agent_configs
+    .map(slot =>
+      [
+        adapterKey(slot.adapter),
+        slot.enabled ? "1" : "0",
+        slot.binary_path ?? "",
+        slot.default_model ?? "",
+        slot.default_provider ?? "",
+      ].join("="),
+    )
+    .join("|");
+}
 
 function handoffTargetChanged({ event_kind, payload }: ThreadEvent) {
   return event_kind === "model_changed" && !!payload && typeof payload === "object" && "origin_node_id" in payload;
@@ -211,6 +225,68 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setPage(nextPage);
   }
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("all");
+  const [probingNodes, setProbingNodes] = useState<Record<string, boolean>>({});
+  const inFlightProbesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const completedAutoProbeKeysRef = useRef<Set<string>>(new Set());
+  const failedAutoProbeKeysRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  type WorkspaceDraftEntry = { path: string; version: number };
+  const [draftWorkspaceByNode, setDraftWorkspaceByNode] = useState<Record<string, WorkspaceDraftEntry>>({});
+  const draftWorkspaceByNodeRef = useRef<Record<string, WorkspaceDraftEntry>>({});
+  type PermissionDraftEntry = { mode: PermissionMode; editVersion: number };
+  const [permissionDraftByThread, setPermissionDraftByThread] = useState<Record<string, PermissionDraftEntry>>({});
+  const permissionDraftByThreadRef = useRef<Record<string, PermissionDraftEntry>>({});
+  const nextPermDraftVersionRef = useRef(0);
+  const promptPermCommitSeqRef = useRef<Map<string, number>>(new Map());
+  function setDraftWorkspaceForNode(targetNodeId: string, path: string) {
+    setDraftWorkspaceByNode(cur => {
+      const prev = cur[targetNodeId];
+      const next = { ...cur, [targetNodeId]: { path, version: (prev?.version ?? 0) + 1 } };
+      draftWorkspaceByNodeRef.current = next;
+      return next;
+    });
+  }
+  function clearDraftWorkspaceIfVersionMatches(targetNodeId: string, expectedVersion: number) {
+    setDraftWorkspaceByNode(cur => {
+      const current = cur[targetNodeId];
+      if (!current || current.version !== expectedVersion || current.path === "") return cur;
+      const next = { ...cur, [targetNodeId]: { path: "", version: current.version } };
+      draftWorkspaceByNodeRef.current = next;
+      return next;
+    });
+  }
+  function setPermissionDraft(key: string, mode: PermissionMode) {
+    const nextVersion = ++nextPermDraftVersionRef.current;
+    setPermissionDraftByThread(cur => {
+      const next = { ...cur, [key]: { mode, editVersion: nextVersion } };
+      permissionDraftByThreadRef.current = next;
+      return next;
+    });
+  }
+  function clearPermissionDraftIfVersionMatches(key: string, expectedVersion: number) {
+    setPermissionDraftByThread(cur => {
+      const current = cur[key];
+      if (!current || current.editVersion !== expectedVersion) return cur;
+      const next = { ...cur };
+      delete next[key];
+      permissionDraftByThreadRef.current = next;
+      return next;
+    });
+  }
+  function migratePermissionDraftIfNewer(fromKey: string, toKey: string, capturedVersion: number) {
+    if (fromKey === toKey) return;
+    setPermissionDraftByThread(cur => {
+      const pending = cur[fromKey];
+      if (!pending || pending.editVersion <= capturedVersion) return cur;
+      const next = { ...cur };
+      delete next[fromKey];
+      if (!next[toKey]) {
+        next[toKey] = { mode: pending.mode, editVersion: ++nextPermDraftVersionRef.current };
+      }
+      permissionDraftByThreadRef.current = next;
+      return next;
+    });
+  }
   const [obsTab, setObsTab] = useState<"dashboard" | "trace">("dashboard");
   const [traceSeed, setTraceSeed] = useState<{ trace_id?: string; issue_id?: string }>({});
   const [boardProjectId, setBoardProjectId] = useState("");
@@ -681,7 +757,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      inFlightProbesRef.current.clear();
       clearHandleTailSync(activeSubRef.current);
       coldSwitchControllerRef.current?.abort();
       activeSubControllerRef.current?.abort();
@@ -729,7 +808,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const controller = new AbortController();
     const { token, threadId } = handle;
     void (async () => {
-      const attach = client.threadSubscribe({ thread_id: threadId, after_seq: 0 });
+      const localMaxSeq = maxEventSeq(gateway.getThreadEventsSnapshot(threadId));
+      const attach = client.threadSubscribe({ thread_id: threadId, after_seq: localMaxSeq });
       const targetThread = threadsRef.current.find(t => t.thread_id === threadId);
       const targetNodeId = targetThread?.origin_node_id;
       if (targetNodeId) {
@@ -827,7 +907,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     void (async () => {
       for (const tid of threadIds) {
         if (cancelled) return;
-        const syncSub = client.threadSubscribe({ thread_id: tid, after_seq: 0 });
+        const localMaxSeq = maxEventSeq(gateway.getThreadEventsSnapshot(tid));
+        const syncSub = client.threadSubscribe({ thread_id: tid, after_seq: localMaxSeq });
         let replayEvents: ThreadEvent[];
         try {
           replayEvents = await syncSub;
@@ -992,7 +1073,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function title(t: ThreadSummary) {
     const prompt = gateway.events[t.thread_id]?.find(event => event.event_kind === "user_message");
-    return prompt ? eventText(prompt) : adapterKey(t.adapter) + " · " + t.thread_id.slice(0, 8);
+    return prompt ? eventText(prompt) : adapterDisplayName(t.adapter, { compact: true }) + " · " + t.thread_id.slice(0, 8);
   }
 
   function activate(key: string, subHandle?: ActiveSubHandle, activeController?: AbortController) {
@@ -1081,7 +1162,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
           isStillCurrent: () => chatNavEpochRef.current === capturedNavEpoch,
         });
       }
-      const subscription = client.threadSubscribe({ thread_id: next.thread_id, after_seq: 0 });
+      const localMaxSeq = maxEventSeq(gateway.getThreadEventsSnapshot(next.thread_id));
+      const subscription = client.threadSubscribe({ thread_id: next.thread_id, after_seq: localMaxSeq });
       const nodePromise = needsNodeLoad
         ? gateway.prepareNodeLoad(next.origin_node_id, controller.signal)
         : Promise.resolve(null);
@@ -1472,7 +1554,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return ok;
   }
 
-  async function send({ adapter, text, rawText, model, effort, permission_mode }: Message): Promise<boolean> {
+  async function send({ adapter, text, rawText, model, effort, modelChanged, effortChanged, permission_mode, workspace_path }: Message): Promise<boolean> {
     const rpcText = text.trim();
     const rollbackText = rawText ?? text;
     if (!rpcText) return false;
@@ -1495,7 +1577,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           agent_slot: adapterKey(adapter),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
-          permission_mode: permission_mode ?? "ask",
+          permission_mode: permission_mode ?? thread.permission_mode ?? "read_only",
         }, rollbackText);
       }
       setError("当前对话正在发送中，请等待创建完成后再试，或新建对话。");
@@ -1504,6 +1586,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
     const submitSeq = ++nextSubmitSeqRef.current;
     const capturedNavEpoch = chatNavEpochRef.current;
+    const capturedPermVersion = permissionDraftByThreadRef.current[sourceDraftKey]?.editVersion ?? 0;
+    const capturedWorkspaceNodeId = snapshot?.node_id ?? "";
+    const capturedWorkspaceVersion = capturedWorkspaceNodeId
+      ? (draftWorkspaceByNodeRef.current[capturedWorkspaceNodeId]?.version ?? 0)
+      : 0;
     const lockedKeys = new Set<string>();
     let targetDraftKey = sourceDraftKey;
     let promptDispatched = false;
@@ -1549,13 +1636,28 @@ export function App({ socketFactory, onBackgroundPermission }: {
         return true;
       }
       let current = thread;
+      let isNewThread = false;
       if (!current || adapterKey(current.adapter) !== adapterKey(adapter)) {
+        isNewThread = true;
+        const chosenPermissionMode = permission_mode ?? "ask";
+        const trimmedWorkspace = workspace_path?.trim();
         current = await client.threadCreate({
           target_node_id: snapshot!.node_id, adapter, thread_kind: "direct",
-          permission_mode: permission_mode ?? "ask",
+          permission_mode: chosenPermissionMode,
           mount_id: null, project_id: null, issue_id: null, bot_id: null,
+          ...(trimmedWorkspace ? { workspace_path: trimmedWorkspace } : {}),
         });
-        const created = current;
+        const created: ThreadSummary = {
+          ...current,
+          permission_mode: current.permission_mode ?? chosenPermissionMode,
+        };
+        if (sourceDraftKey === "" && capturedWorkspaceNodeId) {
+          clearDraftWorkspaceIfVersionMatches(capturedWorkspaceNodeId, capturedWorkspaceVersion);
+        }
+        if (sourceDraftKey === "" && capturedPermVersion > 0) {
+          clearPermissionDraftIfVersionMatches(sourceDraftKey, capturedPermVersion);
+        }
+        current = created;
         targetDraftKey = created.thread_id;
         markPromptInFlight(created.thread_id);
         lockedKeys.add(created.thread_id);
@@ -1597,6 +1699,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
                 returned: nextReturned,
               };
             });
+            migratePermissionDraftIfNewer(sourceDraftKey, targetDraftKey, capturedPermVersion);
           }
         } else {
           updateOptimisticMessages(items =>
@@ -1610,9 +1713,43 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
       const thread_id = current.thread_id;
       targetDraftKey = thread_id;
-      if (model) await client.threadSetModel({ thread_id, adapter, model, effort });
+      const trimmedModel = model.trim();
+      const needsModelChange = Boolean(modelChanged || effortChanged);
+      const resolvedModel =
+        trimmedModel ||
+        (needsModelChange
+          ? snapshot?.agent_configs.find(s => adapterKey(s.adapter) === adapterKey(adapter))?.default_model?.trim() ||
+            (adapter.slot === "builtin_pi"
+              ? snapshot?.builtin_pi_providers.flatMap(p => p.models.map(m => `${p.name}/${m}`))[0]?.trim()
+              : "") ||
+            gateway.capabilitiesByNode[snapshot?.node_id ?? ""]?.find(c => c.adapter_slot === adapterKey(adapter))?.models[0]?.trim() ||
+            ""
+          : "");
+      if (resolvedModel) {
+        await client.threadSetModel({ thread_id, adapter, model: resolvedModel, effort });
+      } else if (needsModelChange) {
+        throw new Error("当前引擎未配置默认模型，调整或清空模型/推理档位需同时填写模型名称");
+      }
       promptDispatched = true;
-      const promptResult = await gateway.sendPrompt({ thread_id, text: rpcText });
+      const effectivePermissionMode = permission_mode ?? current.permission_mode ?? "read_only";
+      const permCommitSeq = (promptPermCommitSeqRef.current.get(thread_id) ?? 0) + 1;
+      const promptResult = await gateway.sendPrompt({
+        thread_id,
+        text: rpcText,
+        ...(!isNewThread ? { permission_mode: effectivePermissionMode } : {}),
+      });
+      if (!isNewThread) {
+        const latestCommitSeq = promptPermCommitSeqRef.current.get(thread_id) ?? 0;
+        if (permCommitSeq >= latestCommitSeq) {
+          promptPermCommitSeqRef.current.set(thread_id, permCommitSeq);
+          gateway.setThreads(rows =>
+            rows.map(row => (row.thread_id === thread_id ? { ...row, permission_mode: effectivePermissionMode } : row)),
+          );
+        }
+        if (capturedPermVersion > 0) {
+          clearPermissionDraftIfVersionMatches(sourceDraftKey, capturedPermVersion);
+        }
+      }
       const returnedTurnId =
         typeof promptResult === "string"
           ? promptResult
@@ -1811,6 +1948,110 @@ export function App({ socketFactory, onBackgroundPermission }: {
     void gateway.loadTraceWaterfall({ issue_id: issueId, include_remote_nodes: true });
   }
 
+  function syncProbingNodes() {
+    if (!mountedRef.current) return;
+    const active: Record<string, boolean> = {};
+    for (const key of inFlightProbesRef.current.keys()) {
+      const sep = key.lastIndexOf(":");
+      const nodeIdKey = sep >= 0 ? key.slice(0, sep) : key;
+      active[nodeIdKey] = true;
+    }
+    setProbingNodes(cur => {
+      const curKeys = Object.keys(cur);
+      const nextKeys = Object.keys(active);
+      if (curKeys.length === nextKeys.length && nextKeys.every(k => cur[k] === active[k])) {
+        return cur;
+      }
+      return active;
+    });
+  }
+
+  function runNodeAgentsProbe(targetId: string, revision: number, options?: { manual?: boolean }): Promise<void> {
+    const probeKey = `${targetId}:${revision}`;
+    const existing = inFlightProbesRef.current.get(probeKey);
+    if (existing) {
+      return existing;
+    }
+    if (options?.manual) {
+      failedAutoProbeKeysRef.current.delete(probeKey);
+      setError("");
+    }
+    const promise = client
+      .nodeAgentsProbe({ target_node_id: targetId })
+      .then(
+        probes => {
+          if (!mountedRef.current) return;
+          completedAutoProbeKeysRef.current.add(probeKey);
+          failedAutoProbeKeysRef.current.delete(probeKey);
+          gateway.applyAgentProbes(targetId, probes);
+        },
+        err => {
+          if (!mountedRef.current) return;
+          failedAutoProbeKeysRef.current.add(probeKey);
+          const message = (err as Error)?.message || String(err);
+          setError("引擎探测失败 · " + message);
+        },
+      )
+      .finally(() => {
+        if (inFlightProbesRef.current.get(probeKey) === promise) {
+          inFlightProbesRef.current.delete(probeKey);
+        }
+        syncProbingNodes();
+      });
+    inFlightProbesRef.current.set(probeKey, promise);
+    syncProbingNodes();
+    return promise;
+  }
+
+  useEffect(() => {
+    if (state !== "connected") {
+      inFlightProbesRef.current.clear();
+      completedAutoProbeKeysRef.current.clear();
+      failedAutoProbeKeysRef.current.clear();
+      setProbingNodes({});
+      return;
+    }
+    const targetNode =
+      page === "settings"
+        ? settings && settings.node_id === settingsId
+          ? settings
+          : undefined
+        : page === "studio" && snapshot && snapshot.agent_configs.every(slot => !slot.enabled)
+          ? snapshot
+          : undefined;
+    if (!targetNode || targetNode.agent_probes.length > 0) return;
+    const probeKey = `${targetNode.node_id}:${targetNode.config_revision}`;
+    if (
+      completedAutoProbeKeysRef.current.has(probeKey) ||
+      failedAutoProbeKeysRef.current.has(probeKey) ||
+      inFlightProbesRef.current.has(probeKey)
+    ) {
+      return;
+    }
+    void runNodeAgentsProbe(targetNode.node_id, targetNode.config_revision);
+  }, [
+    page,
+    settingsId,
+    settings?.node_id,
+    settings?.config_revision,
+    settings?.agent_probes.length,
+    snapshot?.node_id,
+    snapshot?.config_revision,
+    snapshot?.agent_probes.length,
+    snapshot?.agent_configs,
+    state,
+    client,
+  ]);
+
+  const snapshotCapSig = snapshot ? agentConfigsCapabilitySig(snapshot) : "";
+  useEffect(() => {
+    if (state !== "connected" || !snapshot?.node_id) return;
+    const prevSig = gateway.getCapabilitiesConfigSig(snapshot.node_id);
+    if (prevSig === snapshotCapSig) return;
+    const isConfigChange = prevSig !== undefined;
+    void gateway.loadNodeCapabilities(snapshot.node_id, isConfigChange, snapshotCapSig, snapshot.config_revision);
+  }, [state, snapshot?.node_id, snapshot?.config_revision, snapshotCapSig]);
+
   useEffect(() => {
     if (page === "observability" && obsTab === "dashboard" && state === "connected") {
       void gateway.loadMeshDashboard();
@@ -2001,8 +2242,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       id: "thread:" + t.thread_id,
       label: title(t),
       group: "最近对话",
-      description: adapterKey(t.adapter),
-      keywords: [t.thread_id, t.workspace_path ?? "", adapterKey(t.adapter)],
+      description: adapterDisplayName(t.adapter, { compact: true }),
+      keywords: [t.thread_id, t.workspace_path ?? "", adapterKey(t.adapter), adapterDisplayName(t.adapter, { compact: true })],
       icon: <IconChat size={15} />,
       onSelect: () => select(t.thread_id),
     })),
@@ -2066,7 +2307,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       {terminal && <><h2>终端</h2><p>{terminal.title}</p><h2>工作区</h2><p>{terminal.cwd}</p></>}
       {thread && <>
         <h2>线程</h2><p>{thread.thread_id}</p>
-        <h2>引擎</h2><p>{adapterKey(thread.adapter)}</p>
+        <h2>引擎</h2><p>{adapterDisplayName(thread.adapter, { compact: true })}</p>
         <h2>工作区</h2><p>{thread.workspace_path ?? "未挂载"}</p>
       </>}
     </Tabs.Content>
@@ -2124,6 +2365,91 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const coldSwitchPending = Boolean(pendingSwitch && pendingSwitch.epoch === chatNavEpoch);
   const submitSyncBlocked = nodeSyncPending || threadSyncPending || coldSwitchPending || staleRunningQueueBlocked;
 
+  const enabledSnapshotSlots = useMemo(
+    () => snapshot?.agent_configs.filter(slot => slot.enabled === true) ?? [],
+    [snapshot],
+  );
+  const openModelsSettings = () => {
+    setSettingsSection("models");
+    if (snapshot?.node_id) {
+      manage(snapshot.node_id);
+    } else {
+      navigatePage("settings");
+      setTab("thread");
+    }
+  };
+  const welcomeOnboarding: WelcomeOnboarding | undefined = useMemo(() => {
+    if (!snapshot || enabledSnapshotSlots.length > 0) return undefined;
+    const detectedSlots = snapshot.agent_configs.filter(slot => {
+      const probe = snapshot.agent_probes.find(p => adapterKey(p.adapter) === adapterKey(slot.adapter));
+      return Boolean(probe && probe.binary_found && typeof probe.auth_state === "string");
+    });
+    return {
+      probing: Boolean(probingNodes[snapshot.node_id]),
+      detectedLabels: detectedSlots.map(slot => adapterDisplayName(slot.adapter, { compact: true, fallbackLabel: slot.label })),
+      busy,
+      onOpenSettings: openModelsSettings,
+      onRetryProbe: () => {
+        void runNodeAgentsProbe(snapshot.node_id, snapshot.config_revision, { manual: true });
+      },
+      onEnableDetected:
+        detectedSlots.length > 0
+          ? () => {
+              void run(async () => {
+                const updated = await client.nodeSettingsPatch({
+                  target_node_id: snapshot.node_id,
+                  expected_revision: snapshot.config_revision,
+                  patch: {
+                    agent_configs: detectedSlots.map(slot => ({ adapter: slot.adapter, enabled: true })),
+                  },
+                });
+                gateway.updateSettings(updated);
+                void gateway.loadNodeCapabilities(
+                  updated.node_id,
+                  true,
+                  agentConfigsCapabilitySig(updated),
+                  updated.config_revision,
+                );
+              }, true);
+            }
+          : undefined,
+    };
+  }, [snapshot, enabledSnapshotSlots.length, probingNodes, busy, client]);
+
+  const composerDirectories: ComposerDirectoryOption[] = useMemo(() => {
+    if (!snapshot) return [];
+    const seen = new Map<string, ComposerDirectoryOption>();
+    const projectNames = new Map(gateway.projects.map(p => [p.project_id, p.name]));
+    for (const mount of gateway.mounts) {
+      if (mount.deleted || mount.node_id !== snapshot.node_id || !mount.local_path.trim()) continue;
+      if (!seen.has(mount.local_path)) {
+        seen.set(mount.local_path, {
+          cwd: mount.local_path,
+          label: projectNames.get(mount.project_id),
+        });
+      }
+    }
+    for (const t of threads) {
+      if (t.origin_node_id !== snapshot.node_id || !t.workspace_path?.trim()) continue;
+      if (!seen.has(t.workspace_path)) {
+        seen.set(t.workspace_path, {
+          cwd: t.workspace_path,
+          label: t.project_id ? projectNames.get(t.project_id) : undefined,
+        });
+      }
+    }
+    for (const t of terminals) {
+      if (t.origin_node_id !== snapshot.node_id || !t.cwd.trim()) continue;
+      if (!seen.has(t.cwd)) {
+        seen.set(t.cwd, {
+          cwd: t.cwd,
+          label: t.project_id ? projectNames.get(t.project_id) : undefined,
+        });
+      }
+    }
+    return Array.from(seen.values());
+  }, [snapshot, gateway.mounts, gateway.projects, threads, terminals]);
+
   const chatPane = <>
       {handoff && thread && <HandoffSummary result={{ ...handoff, to_node_id: thread.origin_node_id,
         to_adapter: thread.adapter }} deviceName={deviceName} />}
@@ -2174,14 +2500,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
         </div>
       </div> : <WelcomeEmptyState
         deviceName={snapshot?.display_name}
+        onboarding={welcomeOnboarding}
         actions={[
-          {
+          ...(enabledSnapshotSlots.length > 0 ? [{
             id: "coding-chat",
             title: "发起编码对话",
             description: "直接向当前设备引擎下达代码分析或修改任务",
-            icon: "chat",
+            icon: "chat" as const,
             onClick: () => composerRef.current?.focus(),
-          },
+          }] : []),
           {
             id: "open-terminal",
             title: "打开工程终端",
@@ -2211,9 +2538,18 @@ export function App({ socketFactory, onBackgroundPermission }: {
       />}
       {snapshot && <Composer key={[snapshot.node_id, draftKey, thread && adapterKey(thread.adapter)].join("/")}
         snapshot={snapshot} nodes={online}
+        capabilities={gateway.capabilitiesByNode[snapshot.node_id]}
+        threadId={draftKey}
         textareaRef={composerRef}
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
-        adapter={thread?.adapter} text={message} onTextChange={setMessage}
+        adapter={thread?.adapter}
+        permissionMode={permissionDraftByThread[draftKey]?.mode ?? (thread ? (thread.permission_mode ?? "read_only") : "ask")}
+        onPermissionModeChange={mode => setPermissionDraft(draftKey, mode)}
+        workspacePath={!thread ? (draftWorkspaceByNode[snapshot.node_id]?.path ?? "") : undefined}
+        workspaceDirectories={!thread ? composerDirectories : undefined}
+        onWorkspacePathChange={!thread ? (cwd => setDraftWorkspaceForNode(snapshot.node_id, cwd)) : undefined}
+        onOpenSettings={openModelsSettings}
+        text={message} onTextChange={setMessage}
         busy={busy}
         threadRunning={composerThreadRunning}
         disabled={busy}
@@ -2221,6 +2557,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         approvalBar={thread && activeThreadRequests.length > 0 ? (
           <ThreadApprovalBar
             requests={activeThreadRequests}
+            adapter={thread.adapter}
             drafts={drafts}
             onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
             onResolve={resolvePermission}
@@ -2455,26 +2792,34 @@ export function App({ socketFactory, onBackgroundPermission }: {
             <WorkerProfilesPanel nodes={nodes} profiles={gateway.profiles} busy={busy}
               onSave={gateway.saveProfile} onDelete={gateway.deleteProfile} />
           )}
-          {settingsSection !== "profiles" && (settings && providers && prefs ? <Settings key={settings.node_id}
+          {settingsSection !== "profiles" && (settings && providers && prefs && settings.node_id === settingsId && providers.node_id === settingsId ? <Settings key={settings.node_id}
             snapshot={settings} localNodeId={local.node_id} section={settingsSection}
             dark={dark} onToggleTheme={toggleTheme}
             providers={providers}
             prefs={prefs} onSavePrefs={prefs => run(async () => { gateway.setPrefs(await client.prefsUiSurfacePut({ prefs })); })}
-            busy={busy} onRefresh={() => manage(settingsId)}
+            busy={busy} probing={Boolean(probingNodes[settings.node_id])} onRefresh={() => manage(settingsId)}
             onSelfUpgrade={gateway.selfUpgrade}
             upgradeResult={gateway.upgradeResults[settings.node_id]}
             upgradeError={gateway.upgradeErrors[settings.node_id]}
             upgrading={gateway.upgradingNodeId === settings.node_id}
             onPatch={params => run(async () => {
+              const targetNodeId = params.target_node_id ?? settings.node_id;
               const updated = await client.nodeSettingsPatch(params);
               gateway.updateSettings(updated);
-              gateway.setProviders(await client.builtinPiProvidersGet({ target_node_id: settingsId }));
-              if (params.patch.daily_api_cap_usd !== undefined) await gateway.readQuota(settingsId);
+              gateway.updateProviders(await client.builtinPiProvidersGet({ target_node_id: targetNodeId }));
+              if (params.patch.daily_api_cap_usd !== undefined) await gateway.readQuota(targetNodeId);
+              if (params.patch.agent_configs?.length) {
+                void gateway.loadNodeCapabilities(
+                  updated.node_id,
+                  true,
+                  agentConfigsCapabilitySig(updated),
+                  updated.config_revision,
+                );
+              }
             }, true)}
-            onProbe={() => run(async () => {
-              const agent_probes = await client.nodeAgentsProbe({ target_node_id: settingsId });
-              gateway.updateSettings({ ...settings, agent_probes });
-            })}
+            onProbe={() => {
+              void runNodeAgentsProbe(settings.node_id, settings.config_revision, { manual: true });
+            }}
             onClone={settingsId !== local.node_id && online.some(n => n.id === settingsId) ? async () => {
               let source;
               await run(async () => {
@@ -2485,8 +2830,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
               return source;
             } : undefined}
             onSave={params => run(async () => {
+              const targetNodeId = params.target_node_id ?? settings.node_id;
+              if (targetNodeId !== settings.node_id) {
+                throw new Error("供应商保存目标与当前设备设置页不一致，请刷新后重试");
+              }
               setSavedProvider("");
               const updated = await client.builtinPiProvidersPut(params);
+              if (updated.node_id !== settings.node_id) {
+                throw new Error("设备供应商回包与当前设置设备不匹配");
+              }
               gateway.updateSettings({ ...settings, builtin_pi_providers: updated.providers }, updated);
               setSavedProvider(settings.display_name + " 的 Provider 配置已保存");
             }, true)} /> : <Button disabled={busy} onClick={() => manage(settingsId)}>刷新设备设置</Button>)}
