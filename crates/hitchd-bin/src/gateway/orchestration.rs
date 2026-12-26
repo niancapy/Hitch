@@ -738,7 +738,7 @@ impl GatewayState {
             &text,
             cancel,
             &guard,
-            self,
+            (self, root),
             events.as_deref_mut(),
             |event| {
                 self.charge(&launch.adapter, &event, &mut budget)?;
@@ -753,14 +753,14 @@ impl GatewayState {
         if let Some(events) = events {
             events.flush().await?;
         }
+        self.redactor
+            .load_workspace_env_files(root)
+            .map_err(internal)?;
         let mut result = result?;
         self.cooldown(&launch.adapter, &result.stop_reason)?;
         if result.final_text.is_empty() {
             result.final_text = streamed;
         }
-        self.redactor
-            .load_workspace_env_files(root)
-            .map_err(internal)?;
         result.final_text = self.redactor.redact_str(&result.final_text);
         let mut report = AttemptReport {
             spent_micros: Some(budget.spent_micros()),

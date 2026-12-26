@@ -23,7 +23,7 @@ use hitchd_storage::StreamingRedactor;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -869,7 +869,7 @@ impl GatewayState {
                             .map(|(context, budget)| replay::handoff(context, budget));
                         if let CompactDecision::SendSlashCommand(cmd) = session.decision() {
                             session.turn_guard.set_end_at_reply(false);
-                            let compact = drive_inner(&mut endpoint, &cmd, &mut rx, &session.turn_guard, &state, Some(&mut events), |event| {
+                            let compact = drive_inner(&mut endpoint, &cmd, &mut rx, &session.turn_guard, (&state, &workspace.root), Some(&mut events), |event| {
                                 state.charge(&adapter, &event, &mut budget)?;
                                 match event {
                                     AcpTurnEvent::AssistantDelta { .. } | AcpTurnEvent::ThoughtDelta { .. } => Ok(None),
@@ -884,7 +884,7 @@ impl GatewayState {
                             }
                             session.spawned.lock().unwrap().as_mut().unwrap().last_used_tokens = 0;
                         }
-                        let result = drive_inner(&mut endpoint, handoff_text.as_deref().unwrap_or(&text), &mut rx, &session.turn_guard, &state, Some(&mut events), |event| {
+                        let result = drive_inner(&mut endpoint, handoff_text.as_deref().unwrap_or(&text), &mut rx, &session.turn_guard, (&state, &workspace.root), Some(&mut events), |event| {
                             state.charge(&adapter, &event, &mut budget)?;
                             record(&session, event)
                         }).await?;
@@ -934,7 +934,7 @@ impl GatewayState {
             if let (Some(active), Some(engine)) = (active, endpoint.as_mut()) {
                 for text in active.steering {
                     if let Err(e) = engine.steer(&text).await {
-                        result = Err(state.diagnostic("ACP steer", e));
+                        result = Err(state.turn_diagnostic(&workspace.root, "ACP steer", e));
                         break;
                     }
                 }
@@ -980,6 +980,14 @@ impl GatewayState {
         Ok(id)
     }
 
+    fn turn_diagnostic(&self, root: &Path, context: &str, cause: AcpError) -> JsonRpcError {
+        // The first diagnostic reaches stderr before terminal event persistence.
+        match self.redactor.load_workspace_env_files(root) {
+            Ok(()) => self.diagnostic(context, cause),
+            Err(err) => internal(err),
+        }
+    }
+
     pub(super) async fn steer(&self, params: ThreadMessageParams) -> RpcResult<()> {
         let thread = self.thread(&params.thread_id)?;
         self.local(&thread.origin_node_id)?;
@@ -991,13 +999,13 @@ impl GatewayState {
             active.steering.push(params.text);
             return Ok(());
         }
-        let (mut endpoint, _workspace) = self.endpoint(&session, &thread, None, None).await?;
+        let (mut endpoint, workspace) = self.endpoint(&session, &thread, None, None).await?;
         endpoint
             .as_mut()
             .unwrap()
             .steer(&params.text)
             .await
-            .map_err(|err| self.diagnostic("ACP steer", err))
+            .map_err(|err| self.turn_diagnostic(&workspace.root, "ACP steer", err))
     }
 
     pub(super) async fn set_model(
@@ -1290,7 +1298,7 @@ pub(super) async fn drive_inner(
     text: &str,
     cancel: &mut oneshot::Receiver<()>,
     guard: &AcpTurnGuardState,
-    state: &GatewayState,
+    workspace: (&GatewayState, &Path),
     mut events: Option<&mut TurnEvents>,
     mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<Option<AcpTurnEvent>>,
 ) -> RpcResult<AcpTurnResult> {
@@ -1301,7 +1309,7 @@ pub(super) async fn drive_inner(
         text,
         cancel,
         guard,
-        state,
+        workspace,
         &mut events,
         |mut event| {
             match &mut event {
@@ -1345,6 +1353,15 @@ pub(super) async fn drive_inner(
             }
         }
     }
+    if matches!(&result, Ok(turn) if matches!(
+        turn.stop_reason, AcpStopReason::Error { .. } | AcpStopReason::QuotaExhausted { .. }
+    )) {
+        let (state, root) = workspace;
+        state
+            .redactor
+            .load_workspace_env_files(root)
+            .map_err(internal)?;
+    }
     result
 }
 
@@ -1353,7 +1370,7 @@ async fn drive_prompt(
     text: &str,
     cancel: &mut oneshot::Receiver<()>,
     guard: &AcpTurnGuardState,
-    state: &GatewayState,
+    (state, root): (&GatewayState, &Path),
     events: &mut Option<&mut TurnEvents>,
     mut observe: impl FnMut(AcpTurnEvent) -> RpcResult<(Option<AcpTurnEvent>, bool)>,
 ) -> RpcResult<AcpTurnResult> {
@@ -1484,7 +1501,7 @@ async fn drive_prompt(
             },
             final_text: String::new(),
         }),
-        result => result.map_err(|err| state.diagnostic("ACP turn", err)),
+        result => result.map_err(|err| state.turn_diagnostic(root, "ACP turn", err)),
     }
 }
 

@@ -138,10 +138,14 @@ impl SecretRedactor {
     pub fn redact_diagnostic(&self, input: &str) -> String {
         static INLINE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
-                r#"(?i)\b(?:[a-z0-9]+[_-])*(?:api[_-]?key|route[_-]?key|routing[_-]?key|token|password|secret|authorization)["']?\s*[:=]\s*"#,
+                r"(?i)\b(?:[a-z0-9]+[_-])*(?:",
+                r"(?:api|route|routing|relay|access|auth|signing|private)[\s_-]?key",
+                r"|(?:(?:routing|access|refresh|auth|session|bearer)[\s_-]?)?token",
+                r#"|(?:client[\s_-]?)?secret|password|passwd|authorization)["']?\s*[:=]\s*"#,
                 r#"(?:"[^"]*"|'[^']*'|(?:Bearer\s+)?[^\s,;}]+)"#,
-                r"|\bBearer\s+[^\s,;]+|sk-[a-z0-9_-]+",
-            )).unwrap()
+                r"|\bBearer\s+[^\s,;]+|(?-u:\b)sk-[a-z0-9_-]+",
+            ))
+            .unwrap()
         });
         let redacted = self.redact_str(input);
         INLINE

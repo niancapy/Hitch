@@ -134,8 +134,13 @@ impl WorkspaceService for GitWorkspace {
                 .get_turn_checkpoint(&params.thread_id, &params.turn_id)
                 .map_err(internal)?
                 .ok_or_else(|| error(404, "Unknown turn checkpoint"))?;
+            let root = root(&thread)?;
+            gateway
+                .redactor
+                .load_workspace_env_files(root)
+                .map_err(internal)?;
             ShadowCheckpointManager::new(storage)
-                .rollback_to_checkpoint(root(&thread)?, &checkpoint)
+                .rollback_to_checkpoint(root, &checkpoint)
                 .map_err(|err| gateway.diagnostic("Restore Git checkpoint", err))?;
             gateway.mark_compacted(&thread);
             gateway

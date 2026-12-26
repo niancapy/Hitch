@@ -344,6 +344,36 @@ fn pty_metadata_round_trips_filters_exits_and_deletes() {
 }
 
 #[test]
+fn diagnostic_masks_inline_credentials() {
+    let redactor = SecretRedactor::default();
+    for field in [
+        "relay_key=fixture",
+        "relay-key: fixture",
+        r#"RELAY_KEY="quoted fixture""#,
+        "relayKey=fixture",
+        "routing_token=fixture",
+        "routingToken=fixture",
+        "accessToken=fixture",
+        "clientSecret=fixture",
+        "relay key: fixture",
+        "routing token: fixture",
+        "sk-abc",
+    ] {
+        assert_eq!(
+            redactor.redact_diagnostic(&format!("invalid {field} here")),
+            "invalid [REDACTED] here",
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn diagnostic_preserves_words_containing_sk() {
+    let message = "task-123 disk-full ask-mode";
+    assert_eq!(SecretRedactor::default().redact_diagnostic(message), message);
+}
+
+#[test]
 fn raw_sql_and_replay_only_see_redacted_output() {
     let dir = tempdir().unwrap();
     let redactor = SecretRedactor::default();

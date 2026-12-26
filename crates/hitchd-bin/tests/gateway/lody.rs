@@ -2531,7 +2531,10 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     if (method === "initialize") return send({id, result:{protocolVersion:1}});
     if (method === "session/new") return send({id, result:{sessionId:"session"}});
     if (method === "session/set_model" || params?.prompt?.[0].text === "fail") {
-        return send({id, error:{code:-32001, message:"invalid model env-fixture-key sk-test123456789 Bearer sample-token route_key=route-secret " + "\u754c".repeat(600)}});
+        const rotated = "rotated-fixture".repeat(40);
+        if (method === "session/prompt") require("node:fs").writeFileSync(".env", "API_KEY=" + rotated);
+        const detail = method === "session/prompt" ? "rotated " + rotated + " end" : "";
+        return send({id, error:{code:-32001, message:"invalid model env-fixture-key sk-test123456789 Bearer sample-token route_key=route-secret " + detail + "\u754c".repeat(600)}});
     }
     if (method === "session/prompt") {
         turn = id;
@@ -2565,25 +2568,43 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     Server::bind(dir, GatewayState::open(home).unwrap()).await
 }
 
+async fn restart_dogfood_server(first: Server) -> Server {
+    use hitchd_storage::StorageError;
+
+    let dir = first.dir.clone();
+    let storage = Arc::downgrade(&first.hub.storage);
+    drop(first);
+    let reopened = timeout(Duration::from_secs(5), async {
+        while storage.strong_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The last Arc can still be closing SQLite and releasing the OS lock.
+        loop {
+            let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+            match GatewayState::open(home) {
+                Ok(state) => return state,
+                Err(err) => match err.downcast_ref::<StorageError>() {
+                    Some(StorageError::InstanceAlreadyLocked { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    _ => panic!("reopen gateway: {err}"),
+                },
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the previous gateway to release storage");
+    Server::bind(dir, reopened).await
+}
+
 #[tokio::test]
 async fn dogfood_ask_survives_restart_and_prompt_replaces_live_policy() {
     let first = dogfood_server(false).await;
     let mut ws = first.connect().await;
     let created = call(&mut ws, "thread.create", first.create_params()).await;
     let id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
-    let dir = first.dir.clone();
-    let weak = Arc::downgrade(&first.state);
     drop(ws);
-    drop(first);
-    timeout(Duration::from_secs(3), async {
-        while weak.upgrade().is_some() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
-    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let server = restart_dogfood_server(first).await;
     let mut ws = server.connect().await;
     let mut observer = server.connect().await;
     let mut live = server.connect().await;
@@ -2680,6 +2701,10 @@ async fn dogfood_model_and_turn_errors_are_bounded_and_redacted() {
             break event.payload;
         }
     };
+    // A literal cut by the diagnostic length limit cannot be masked later by storage.
+    let message = failure["message"].as_str().unwrap();
+    assert!(!message.contains("rotated-fixture"));
+    assert!(message.contains("rotated [REDACTED] end"));
     for message in [&reply["error"]["message"], &failure["message"]] {
         let message = message.as_str().unwrap();
         assert!(message.contains("invalid model"), "{message}");
@@ -2728,6 +2753,27 @@ async fn dogfood_turn_started_reports_actual_checkpoint() {
             .await;
             assert!(rollback.get("result").is_some(), "{rollback}");
             assert_eq!(std::fs::read(root.join("before")).unwrap(), b"initial");
+
+            drop(ws);
+            drop(live);
+            let restarted = restart_dogfood_server(server).await;
+            let mut ws = restarted.connect().await;
+            // Git echoes the missing ref, including the turn ID used as a fresh secret.
+            let repo = git2::Repository::discover(root).unwrap();
+            let name = format!("refs/hitch/checkpoints/{}/{}", id.0, started.turn_id.0);
+            repo.find_reference(&name).unwrap().delete().unwrap();
+            std::fs::write(root.join(".env"), format!("TOKEN={}", started.turn_id.0)).unwrap();
+            let failure = call(
+                &mut ws,
+                "thread.rollback",
+                json!({"thread_id":id,"turn_id":started.turn_id}),
+            )
+            .await;
+            let message = failure["error"]["message"].as_str().unwrap();
+            assert!(message.contains("Restore Git checkpoint"));
+            assert!(!message.contains(&started.turn_id.0));
+            assert!(message.contains("[REDACTED]"));
+            break;
         }
     }
 }
