@@ -173,6 +173,18 @@ impl FrozenMindSessionCache {
         binding_key: &str,
         loader: impl FnOnce() -> std::result::Result<BotMindSnapshot, BotMindError>,
     ) -> std::result::Result<BotMindSnapshot, BotMindError> {
+        self.freeze_session(bot_id, session_key, binding_key, loader)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Only the caller installing the binding should inject its prefix.
+    pub(crate) fn freeze_session(
+        &self,
+        bot_id: &BotId,
+        session_key: &str,
+        binding_key: &str,
+        loader: impl FnOnce() -> std::result::Result<BotMindSnapshot, BotMindError>,
+    ) -> std::result::Result<(BotMindSnapshot, bool), BotMindError> {
         if bot_id.0.trim().is_empty() {
             return Err(BotMindError::Invalid("bot_id must not be empty"));
         }
@@ -196,7 +208,7 @@ impl FrozenMindSessionCache {
             if let Some(entry) = guard.get(&key)
                 && entry.binding_key == binding_key
             {
-                return Ok(entry.snapshot.clone());
+                return Ok((entry.snapshot.clone(), false));
             }
         }
 
@@ -209,7 +221,7 @@ impl FrozenMindSessionCache {
         if let Some(existing) = guard.get(&key)
             && existing.binding_key == binding_key
         {
-            return Ok(existing.snapshot.clone());
+            return Ok((existing.snapshot.clone(), false));
         }
         guard.insert(
             key,
@@ -218,7 +230,7 @@ impl FrozenMindSessionCache {
                 snapshot: loaded.clone(),
             },
         );
-        Ok(loaded)
+        Ok((loaded, true))
     }
 
     /// Releases a frozen session snapshot when the session ends.

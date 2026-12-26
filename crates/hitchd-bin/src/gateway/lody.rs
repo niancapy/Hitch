@@ -1194,31 +1194,57 @@ impl GatewayState {
     pub(super) fn freeze_bot_mind_for_thread(
         &self,
         thread: &ThreadSummary,
+        profile: Option<&str>,
         adapter: &AdapterKind,
         permission_mode: PermissionMode,
         model: Option<&str>,
         effort: Option<&str>,
-    ) {
-        let Some(ref bot_id) = thread.bot_id else {
-            return;
+    ) -> RpcResult<String> {
+        let (ThreadKind::BotHome, Some(bot_id)) = (&thread.thread_kind, &thread.bot_id) else {
+            return Ok(String::new());
         };
-        let Ok(Some(bot)) = self.hub.storage.get_bot(bot_id) else {
-            return;
-        };
+        let bot = self
+            .bots
+            .get_bot(bot_id)
+            .map_err(lody_bot_error)?
+            .ok_or_else(|| error(404, "Unknown bot"))?;
+        // A copied bot_id (e.g. a handoff) does not transfer ownership of the home thread.
+        if bot.host_node_id != *self.mesh.identity.node_id()
+            || bot.home_thread_id.as_ref() != Some(&thread.thread_id)
+        {
+            return Ok(String::new());
+        }
+        if self.remote(&thread.origin_node_id) {
+            hitchd_orchestrator::bot_host::assert_node_visible(&bot, &thread.origin_node_id)
+                .map_err(lody_bot_error)?;
+        }
         let binding_key = format!(
             "profile={}|host={}|adapter={}|mode={}|model={}|effort={}",
-            bot.default_profile.0,
+            profile.unwrap_or(&bot.default_profile.0),
             bot.host_node_id.0,
             canonical_adapter_slot(adapter),
             canonical_permission_mode(permission_mode),
             model.unwrap_or(""),
             effort.unwrap_or(""),
         );
-        let _ = self.bots.get_or_freeze_mind_session(
-            bot_id,
-            &thread.thread_id.0,
-            &binding_key,
-        );
+        let (snapshot, fresh) = self
+            .bots
+            .freeze_verified_mind_session(&bot, &thread.thread_id.0, &binding_key)
+            .map_err(lody_bot_error)?;
+        if !fresh
+            || (snapshot.soul_md.is_empty()
+                && snapshot.memory_md.is_empty()
+                && snapshot.topic_files.is_empty())
+        {
+            return Ok(String::new());
+        }
+        // BotMindStore lists topics in lexical order. Escape delimiters inside the JSON payload.
+        let data = self
+            .redactor
+            .redact_json(&json!(snapshot))
+            .to_string()
+            .replace('<', "\\u003c");
+        Ok(format!("<bot_mind>\n{data}\n</bot_mind>\n"))
     }
 
     pub(super) fn release_bot_mind_for_thread(&self, thread_id: &ThreadId) {

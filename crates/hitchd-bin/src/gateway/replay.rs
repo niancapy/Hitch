@@ -7,7 +7,7 @@ use hitchd_orchestrator::format_handoff_prompt;
 use hitchd_protocol::{
     AdapterKind, HandoffContext, NodeAgentSlotConfig, ThreadEventKind as Kind, ThreadId,
 };
-use hitchd_storage::Storage;
+use hitchd_storage::{SecretRedactor, Storage};
 use serde_json::json;
 
 pub(super) fn window_override(slot: &NodeAgentSlotConfig) -> Option<usize> {
@@ -30,9 +30,17 @@ pub(super) fn window(configured: Option<usize>, model: Option<&str>) -> usize {
 }
 
 pub(super) fn budget(slot: &NodeAgentSlotConfig, context_window: usize) -> AcpReplayBudget {
-    let command = match slot.binary_path.as_deref().filter(|s| !s.trim().is_empty()) {
+    command_budget(&slot.adapter, slot.binary_path.as_deref(), context_window)
+}
+
+pub(super) fn command_budget(
+    adapter: &AdapterKind,
+    binary: Option<&str>,
+    context_window: usize,
+) -> AcpReplayBudget {
+    let command = match binary.filter(|s| !s.trim().is_empty()) {
         Some(path) => path,
-        None if slot.adapter == AdapterKind::Antigravity => "agy",
+        None if *adapter == AdapterKind::Antigravity => "agy",
         None => "",
     };
     AcpReplayBudget::new(ReplayBudgetConfig {
@@ -88,8 +96,10 @@ pub(super) fn handoff(context: &HandoffContext, budget: AcpReplayBudget) -> Stri
 
 pub(super) fn prompt(
     storage: &Storage,
+    redactor: &SecretRedactor,
     thread: &ThreadId,
     budget: AcpReplayBudget,
+    prefix: &str,
     text: &str,
 ) -> RpcResult<String> {
     // Only settled dialogue is context. Replaying interrupted instructions would defeat Lody recovery.
@@ -158,12 +168,16 @@ pub(super) fn prompt(
         }
         cursor = cursor.min(start);
     }
+    // Workspace keys may have rotated since persistence. Mask before clipping or escaping.
+    for message in &mut history {
+        message.text = redactor.redact_str(&message.text);
+    }
     history.reverse();
-    history.push(ReplayTurnMessage::user(text));
+    history.push(ReplayTurnMessage::user(format!("{prefix}{text}")));
     let mut kept = trim(budget, &history);
     kept.pop();
     if kept.is_empty() {
-        return Ok(text.to_owned());
+        return Ok(format!("{prefix}{text}"));
     }
     // Account for JSON escaping and framing without ever clipping serialized JSON.
     for message in &mut kept {
@@ -178,7 +192,7 @@ pub(super) fn prompt(
         message.text.push(',');
     }
     kept.push(ReplayTurnMessage::user(format!(
-        "<history>\n[]\n</history>\n{text}"
+        "{prefix}<history>\n[]\n</history>\n{text}"
     )));
     let wire_budget = AcpReplayBudget::new(ReplayBudgetConfig {
         part_char_cap: usize::MAX,
@@ -187,9 +201,9 @@ pub(super) fn prompt(
     let mut wire = trim(wire_budget, &kept);
     wire.pop();
     if wire.is_empty() {
-        return Ok(text.to_owned());
+        return Ok(format!("{prefix}{text}"));
     }
     let mut data: String = wire.into_iter().map(|m| m.text).collect();
     data.pop();
-    Ok(format!("<history>\n[{data}]\n</history>\n{text}"))
+    Ok(format!("{prefix}<history>\n[{data}]\n</history>\n{text}"))
 }

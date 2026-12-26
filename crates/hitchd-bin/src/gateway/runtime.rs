@@ -613,13 +613,15 @@ impl GatewayState {
         }
         let mut target = thread.origin_node_id.clone();
         let mut adapter = thread.adapter.clone();
+        let mut profile_id = None;
         let mut mode_override = None;
         if let Some(ref frozen) = overrides.frozen_config {
-            if let Some(ref profile_id) = frozen.profile_id
+            if let Some(ref id) = frozen.profile_id
                 && let Some(profile) = WorkerProfileRegistry::new(self.hub.storage.clone())
-                    .get(profile_id)
+                    .get(id)
                     .map_err(super::orchestration::orchestration_error)?
             {
+                profile_id = Some(id.0.clone());
                 adapter = profile.primary_adapter;
                 if model.is_none() {
                     model = profile.default_model;
@@ -676,30 +678,94 @@ impl GatewayState {
             )
             .await?
         };
-        let effective_mode = mode_override.unwrap_or(session.mode);
-        self.freeze_bot_mind_for_thread(
-            &thread,
-            &adapter,
-            effective_mode,
-            model.as_deref(),
-            effort.as_deref(),
-        );
-        let hub = self.hub.clone();
-        let replay = session
-            .spawned
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|engine| engine.replay);
-        let hot = !remote && replay.is_none();
+        let effective_mode = if remote {
+            PermissionMode::Ask
+        } else {
+            mode_override.unwrap_or(session.mode)
+        };
         let user_message = handoff.is_none();
+        let resident =
+            user_message && thread.thread_kind == ThreadKind::BotHome && thread.bot_id.is_some();
+        let state = self.clone();
+        // Remote interactive launches open a new ACP session on every turn.
+        let replay = if remote {
+            let mut binary = None;
+            if resident {
+                let call = RpcCall::NodeSettingsGet(NodeTarget {
+                    target_node_id: target.clone(),
+                });
+                let settings: NodeSettingsSnapshot = serde_json::from_value(
+                    self.mesh.request(&target, JsonRpcId::Null, call).await?,
+                )
+                .map_err(internal)?;
+                if settings.node_id != target {
+                    return Err(invalid());
+                }
+                let mut slot = settings
+                    .agent_configs
+                    .into_iter()
+                    .find(|slot| slot.adapter == adapter && slot.enabled)
+                    .ok_or_else(|| disabled(&adapter))?;
+                binary = slot.binary_path.take();
+                let config = self.session_config(
+                    slot,
+                    workspace.root.clone(),
+                    effective_mode,
+                    model,
+                    effort,
+                );
+                model = config.model;
+                effort = config.effort;
+            }
+            let window = replay::window(None, model.as_deref());
+            Some(replay::command_budget(&adapter, binary.as_deref(), window))
+        } else {
+            let spawned = session.spawned.lock().unwrap();
+            let engine = spawned.as_ref().unwrap();
+            if resident {
+                model.clone_from(&engine.model);
+                effort.clone_from(&engine.effort);
+            }
+            engine.replay
+        };
+        let binding = resident.then(|| (adapter.clone(), model.clone(), effort.clone()));
+        let hot = !remote && replay.is_none();
         let replay = replay.filter(|_| user_message && !overrides.is_continuation);
         let (mut endpoint, workspace, id, text, wire_text, thread) =
             tokio::task::spawn_blocking(move || {
+                let hub = &state.hub;
                 let text = prompt.prepare(&hub.storage, &thread, &id)?;
-                let wire_text = replay
-                    .map(|budget| replay::prompt(&hub.storage, &thread.thread_id, budget, &text))
-                    .transpose()?;
+                if remote || resident {
+                    state
+                        .redactor
+                        .load_workspace_env_files(&workspace.root)
+                        .map_err(internal)?;
+                }
+                let prefix = match binding {
+                    Some((adapter, model, effort)) => state.freeze_bot_mind_for_thread(
+                        &thread,
+                        profile_id.as_deref(),
+                        &adapter,
+                        effective_mode,
+                        model.as_deref(),
+                        effort.as_deref(),
+                    )?,
+                    None => String::new(),
+                };
+                let outgoing = remote.then(|| state.redactor.redact_str(&text));
+                let input = outgoing.as_deref().unwrap_or(&text);
+                let wire_text = match replay {
+                    Some(budget) => Some(replay::prompt(
+                        &hub.storage,
+                        &state.redactor,
+                        &thread.thread_id,
+                        budget,
+                        &prefix,
+                        input,
+                    )?),
+                    None if !prefix.is_empty() => Some(prefix + input),
+                    None => outgoing,
+                };
                 let mut turn_started_payload = json!({});
                 if let Some(ref queue_id) = overrides.queue_id {
                     turn_started_payload["queue_id"] = json!(queue_id);
@@ -737,7 +803,13 @@ impl GatewayState {
                 Ok::<_, JsonRpcError>((endpoint, workspace, id, text, wire_text, thread))
             })
             .await
-            .map_err(internal)??;
+            .map_err(internal)?
+            .inspect_err(|_| {
+                // A failed preparation must not consume the first injection on retry.
+                if resident {
+                    self.release_idle_endpoint(&thread_id);
+                }
+            })?;
         let hub = self.hub.clone();
         let (cancel, mut rx) = oneshot::channel();
         session.turn_guard.set_end_at_reply(end_at_reply);
@@ -829,7 +901,6 @@ impl GatewayState {
                         state.check_quota(&adapter)?;
                         let config = state.session_config(slot.clone(), workspace.root.clone(), session.mode, model.clone(), effort.clone());
                         state.spawn_session(&session, &mut endpoint, &slot, config).await?;
-                        state.freeze_bot_mind_for_thread(&thread, &adapter, session.mode, model.as_deref(), effort.as_deref());
                     }
                     hub.storage.update_thread_target(&thread_id, &target, &adapter).map_err(internal)?;
                     hub.append(&thread_id, &turn, Kind::ModelChanged, &json!({

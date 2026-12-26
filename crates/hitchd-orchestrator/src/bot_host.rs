@@ -359,14 +359,24 @@ impl BotHostManager {
         session_key: &str,
         binding_key: &str,
     ) -> Result<BotMindSnapshot> {
-        validate_bot_id(bot_id)?;
-        self.storage
+        let bot = self
             .get_bot(bot_id)?
             .ok_or(OrchestratorError::Invalid("unknown bot"))?;
+        self.freeze_verified_mind_session(&bot, session_key, binding_key)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Reuse the record used to resolve the binding. The flag marks a newly frozen snapshot.
+    pub fn freeze_verified_mind_session(
+        &self,
+        bot: &BotRecord,
+        session_key: &str,
+        binding_key: &str,
+    ) -> Result<(BotMindSnapshot, bool)> {
         self.session_cache
-            .get_or_freeze_session(bot_id, session_key, binding_key, || {
+            .freeze_session(&bot.bot_id, session_key, binding_key, || {
                 self.mind
-                    .read_snapshot(bot_id)
+                    .read_snapshot(&bot.bot_id)
                     .map_err(orchestrator_err_to_mind)
             })
             .map_err(mind_err_to_orchestrator)

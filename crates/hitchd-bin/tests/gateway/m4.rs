@@ -46,6 +46,9 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     if (method === "session/set_model") model = params.modelId;
     if (method === "session/prompt") {
         const text = params.prompt[0].text;
+        if (text.endsWith("wire check")) {
+            fs.appendFileSync(__dirname + "/prompts.jsonl", JSON.stringify({pid:process.pid,text}) + "\n");
+        }
         if (text.startsWith("retry ")) {
             const primary = model === "limited";
             fs.writeFileSync(primary ? "a.txt" : "b.txt", "new\n");
@@ -191,6 +194,242 @@ async fn update(ws: &mut Client, method: &str) -> Value {
 fn profile() -> Value {
     json!({"profile_id":"review","name":"Review","description":"fixture","primary_adapter":{"slot":"claude"},
         "fallback_chain":[{"adapter":{"slot":"codex"},"model":"alternate"}],"updated_at_ms":42})
+}
+
+fn wire_prompts(server: &Server) -> Vec<Value> {
+    fs::read_to_string(server.dir.path().join("prompts.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+async fn wire_turn(ws: &mut Client, live: &mut Client, id: &ThreadId, text: &str) {
+    use ThreadEventKind::*;
+    let turn = rpc(ws, "thread.prompt", json!({"thread_id":id,"text":text})).await;
+    let mut body = String::new();
+    loop {
+        let next = event(live).await;
+        assert_eq!(json!(next.turn_id), turn);
+        match next.event_kind {
+            AssistantDelta => body.push_str(next.payload["text"].as_str().unwrap()),
+            TurnCompleted => {
+                assert_eq!(body, "done");
+                assert_eq!(next.payload["final_text"], body);
+                break;
+            }
+            TurnFailed | TurnCancelled => panic!("{next:?}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn bot_mind_wire_prefix_freezes_until_rebind_or_rebuild_and_excludes_child() {
+    use hitchd_orchestrator::{CallerScope, WorkerSpawnRequest};
+    let dir = fixture(false);
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.default_model = Some("initial".into());
+    config.agents.codex.default_effort = Some("high".into());
+    config.save_atomic(&home).unwrap();
+    let server = start(dir).await;
+    let peer = start(fixture(false)).await;
+    let mut ws = server.connect().await;
+    let mut params = server.create_params();
+    params["thread_kind"] = json!("bot_home");
+    params["bot_id"] = json!("resident");
+    let thread = rpc(&mut ws, "thread.create", params).await;
+    let id: ThreadId = serde_json::from_value(thread["thread_id"].clone()).unwrap();
+    rpc(
+        &mut ws,
+        "bot.upsert",
+        json!({
+            "bot_id":"resident","name":"Resident","host_node_id":server.node,
+            "visible_nodes":[server.node,peer.node],"default_profile":"profile","home_thread_id":id
+        }),
+    )
+    .await;
+    let mind = home.mind_dir().join("bots/resident");
+    let topics = mind.join("memory");
+    fs::create_dir_all(&topics).unwrap();
+    fs::write(topics.join("zulu.md"), "private topic body").unwrap();
+    fs::write(topics.join("alpha.md"), "").unwrap();
+    fs::write(mind.join("SOUL.md"), "steady soul").unwrap();
+    fs::write(mind.join("MEMORY.md"), "memory-v1 fixture-private-42").unwrap();
+    let root = Path::new(thread["workspace_path"].as_str().unwrap());
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join(".env"), "TOKEN=fixture-private-42\n").unwrap();
+    let mut live = server.connect().await;
+    assert!(subscribe(&mut live, &id, 0).await.is_empty());
+    wire_turn(&mut ws, &mut live, &id, "first wire check").await;
+    let log = wire_prompts(&server);
+    let first = log[0]["text"].as_str().unwrap();
+    assert!(first.starts_with("<bot_mind"), "{first}");
+    assert!(first.ends_with("</bot_mind>\nfirst wire check"));
+    assert!(first.contains("steady soul") && first.contains("memory-v1 [REDACTED]"));
+    assert!(!first.contains("fixture-private-42") && !first.contains("private topic body"));
+    assert!(first.find("alpha").unwrap() < first.find("zulu").unwrap());
+
+    fs::write(mind.join("MEMORY.md"), "memory-v2").unwrap();
+    wire_turn(&mut ws, &mut live, &id, "second wire check").await;
+    let log = wire_prompts(&server);
+    assert_eq!(log[0]["pid"], log[1]["pid"]);
+    assert_eq!(log[1]["text"], "second wire check");
+    let binding = format!(
+        "profile=profile|host={}|adapter=codex|mode=ask|model=initial|effort=high",
+        server.node
+    );
+    let bot_id = BotId("resident".into());
+    let frozen = server
+        .state
+        .bots()
+        .get_or_freeze_mind_session(&bot_id, &id.0, &binding)
+        .unwrap();
+    assert_eq!(frozen.memory_md, "memory-v1 fixture-private-42");
+
+    rpc(
+        &mut ws,
+        "thread.set_model",
+        json!({
+            "thread_id":id,"adapter":{"slot":"codex"},"model":"next","effort":"low"
+        }),
+    )
+    .await;
+    assert_eq!(
+        event(&mut live).await.event_kind,
+        ThreadEventKind::ModelChanged
+    );
+    wire_turn(&mut ws, &mut live, &id, "third wire check").await;
+    let log = wire_prompts(&server);
+    let third = log[2]["text"].as_str().unwrap();
+    assert_eq!(log[1]["pid"], log[2]["pid"]);
+    assert!(third.starts_with("<bot_mind") && third.contains("memory-v2"));
+    assert!(!third.contains("memory-v1"));
+    server.state.reap_idle_sessions_at(
+        Instant::now() + Duration::from_secs(600),
+        Default::default(),
+    );
+    wire_turn(&mut ws, &mut live, &id, "fourth wire check").await;
+    let log = wire_prompts(&server);
+    let fourth = log[3]["text"].as_str().unwrap();
+    assert_eq!(
+        fourth.split_once("</bot_mind>").unwrap().0,
+        third.split_once("</bot_mind>").unwrap().0
+    );
+    assert!(fourth.contains("</bot_mind>\n<history>"));
+    assert!(fourth.ends_with("</history>\nfourth wire check"));
+    assert_eq!(fourth.matches("<bot_mind").count(), 1);
+
+    let scope = CallerScope {
+        parent_thread_id: Some(id.clone()),
+        bot_id: Some(bot_id),
+        ..Default::default()
+    };
+    let service = server.state.orchestrator();
+    let child = service
+        .worker_spawn(
+            &scope,
+            WorkerSpawnRequest {
+                adapter: Some(AdapterKind::Codex),
+                prompt: "child wire check".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .worker_wait(&scope, &[child.run_id], 5000)
+        .await
+        .unwrap();
+    assert_eq!(wire_prompts(&server)[4]["text"], "child wire check");
+
+    mesh::pair(&mut ws, &peer).await;
+    server.state.reap_idle_sessions_at(
+        Instant::now() + Duration::from_secs(600),
+        Default::default(),
+    );
+    server
+        .hub
+        .storage
+        .update_thread_target(&id, &NodeId(peer.node.clone()), &AdapterKind::Codex)
+        .unwrap();
+    for text in ["remote one wire check", "remote two wire check"] {
+        wire_turn(&mut ws, &mut live, &id, text).await;
+    }
+    let remote = wire_prompts(&peer);
+    assert_eq!(remote.len(), 2);
+    for entry in remote {
+        let text = entry["text"].as_str().unwrap();
+        assert!(text.starts_with("<bot_mind") && text.contains("memory-v2"));
+        assert!(text.contains("</bot_mind>\n<history>"));
+        assert_eq!(text.matches("<bot_mind").count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn remote_wire_history_redacts_before_transfer_and_streams_once() {
+    let caller = start(fixture(false)).await;
+    let peer = start(fixture(false)).await;
+    let mut ws = caller.connect().await;
+    mesh::pair(&mut ws, &peer).await;
+    let thread = rpc(&mut ws, "thread.create", caller.create_params()).await;
+    let id: ThreadId = serde_json::from_value(thread["thread_id"].clone()).unwrap();
+    caller
+        .hub
+        .storage
+        .update_thread_target(&id, &NodeId(peer.node.clone()), &AdapterKind::Codex)
+        .unwrap();
+    let mut live = caller.connect().await;
+    assert!(subscribe(&mut live, &id, 0).await.is_empty());
+    let root = Path::new(thread["workspace_path"].as_str().unwrap());
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join(".env"), "TOKEN=caller-private-42\n").unwrap();
+    let first = format!(
+        "remember caller-private-42 rotated-value {} wire check",
+        "界".repeat(51000)
+    );
+    wire_turn(&mut ws, &mut live, &id, &first).await;
+    fs::write(root.join(".env"), "TOKEN=rotated-value\n").unwrap();
+    wire_turn(&mut ws, &mut live, &id, "follow up wire check").await;
+    let log = wire_prompts(&peer);
+    assert_eq!(log.len(), 2);
+    let second = log[1]["text"].as_str().unwrap();
+    assert!(second.starts_with("<history>\n"), "{second}");
+    assert!(!log[0]["text"].as_str().unwrap().contains("<history>"));
+    assert!(
+        !log[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("caller-private-42")
+    );
+    let data = second
+        .strip_prefix("<history>\n")
+        .unwrap()
+        .strip_suffix("\n</history>\nfollow up wire check")
+        .unwrap();
+    let messages: Vec<Value> = serde_json::from_str(data).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    let user = messages[0]["text"].as_str().unwrap();
+    assert!(user.starts_with("remember [REDACTED] [REDACTED] "));
+    assert_eq!(user.chars().count(), 8000);
+    assert_eq!(messages[1], json!({"role":"assistant","text":"done"}));
+    let events = caller.hub.storage.query_events_after(&id, 0, None).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_kind == ThreadEventKind::TurnCompleted)
+            .count(),
+        2
+    );
+    let body: String = events
+        .iter()
+        .filter(|e| e.event_kind == ThreadEventKind::AssistantDelta)
+        .map(|e| e.payload["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(body, "donedone");
+    assert!(!json!(events).to_string().contains("<history>"));
 }
 
 #[tokio::test]
