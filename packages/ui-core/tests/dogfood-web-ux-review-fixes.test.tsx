@@ -8,7 +8,7 @@ import type {
   UiSurfacePreferences,
   WorkerProfile,
 } from "@hitch/protocol";
-import { Composer, HandoffDialog, HandoffSummary, Settings } from "../src";
+import { adapterDisplayName, adapterSlotDisplayName, Composer, HandoffDialog, HandoffSummary, Settings } from "../src";
 
 afterEach(() => {
   cleanup();
@@ -313,5 +313,146 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
     expect(summaryText).toContain("Node A / Pi");
     expect(summaryText).not.toContain("builtin_pi");
     expect(summaryText).not.toContain("system_pi");
+  });
+});
+
+describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
+  it("[P1-4] clearing both existing model and non-empty effort resolves effective default model or shows inline alert without silently skipping", () => {
+    const modelEvent = {
+      thread_id: "t-1",
+      turn_id: "turn-1",
+      item_id: null,
+      seq: 1,
+      event_kind: "model_changed" as const,
+      payload: { model: "o4-mini", effort: "high" },
+      created_at_ms: 1_700_000_000_100,
+    };
+
+    // Case A: default_model exists -> clearing both model & effort resolves default model with effort: null
+    const onSendResolved = vi.fn().mockResolvedValue(true);
+    const snapshotWithDefault: NodeSettingsSnapshot = {
+      ...sampleSnapshot,
+      agent_configs: [
+        { ...baseSlot, default_model: "gpt-5.3-codex" },
+        ...sampleSnapshot.agent_configs.slice(1),
+      ],
+    };
+    const { unmount } = render(
+      <Composer
+        nodes={[{ id: "node-a", name: "Node A" }]}
+        snapshot={snapshotWithDefault}
+        threadId="t-1"
+        adapter={{ slot: "codex" }}
+        modelEvent={modelEvent}
+        busy={false}
+        text="Reset model and effort"
+        onTextChange={vi.fn()}
+        onNodeChange={vi.fn()}
+        onSend={onSendResolved}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("模型"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "" } });
+    fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
+
+    expect(onSendResolved).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: "Reset model and effort",
+        model: "gpt-5.3-codex",
+        effort: null,
+        effortChanged: true,
+      }),
+    );
+
+    unmount();
+
+    // Case B: NO default_model and empty capabilities -> clearing both model & effort shows inline alert and refuses silent submit
+    const onSendBlocked = vi.fn().mockResolvedValue(true);
+    const { unmount: unmountB } = render(
+      <Composer
+        nodes={[{ id: "node-a", name: "Node A" }]}
+        snapshot={sampleSnapshot}
+        capabilities={[]}
+        threadId="t-1"
+        adapter={{ slot: "codex" }}
+        modelEvent={modelEvent}
+        busy={false}
+        text="Cannot reset silently"
+        onTextChange={vi.fn()}
+        onNodeChange={vi.fn()}
+        onSend={onSendBlocked}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("模型"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "" } });
+    expect(screen.getByRole("alert").textContent).toMatch(/模型/);
+
+    fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
+    expect(onSendBlocked).not.toHaveBeenCalled();
+
+    unmountB();
+
+    // Case C: clearing non-empty effort alone when model is empty & no default model -> shows inline alert and blocks submit
+    const onSendEffortClearBlocked = vi.fn().mockResolvedValue(true);
+    const snapshotWithEffortOnly: NodeSettingsSnapshot = {
+      ...sampleSnapshot,
+      agent_configs: [
+        { ...baseSlot, default_model: null, default_effort: "high" },
+        ...sampleSnapshot.agent_configs.slice(1),
+      ],
+    };
+    render(
+      <Composer
+        nodes={[{ id: "node-a", name: "Node A" }]}
+        snapshot={snapshotWithEffortOnly}
+        capabilities={[]}
+        threadId="t-1"
+        adapter={{ slot: "codex" }}
+        busy={false}
+        text="Clear effort only"
+        onTextChange={vi.fn()}
+        onNodeChange={vi.fn()}
+        onSend={onSendEffortClearBlocked}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "" } });
+    expect(screen.getByRole("alert").textContent).toMatch(/模型/);
+
+    fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
+    expect(onSendEffortClearBlocked).not.toHaveBeenCalled();
+  });
+
+  it("[P1-5] adapterDisplayName, adapterSlotDisplayName and Settings consistently render Hitch Agent and Pi without 内置", () => {
+    expect(adapterDisplayName({ slot: "builtin_pi" })).toBe("Hitch Agent");
+    expect(adapterDisplayName({ slot: "builtin_pi" }, { compact: true })).toBe("Hitch Agent");
+    expect(adapterDisplayName({ slot: "system_pi" })).toBe("Pi");
+    expect(adapterSlotDisplayName("builtin_pi")).toBe("Hitch Agent");
+    expect(adapterSlotDisplayName("system_pi")).toBe("Pi");
+
+    const { container } = render(
+      <Settings
+        snapshot={sampleSnapshot}
+        localNodeId="node-a"
+        section="models"
+        prefs={samplePrefs}
+        providers={{ node_id: "node-a", config_revision: 1, providers: [] }}
+        onSavePrefs={vi.fn()}
+        onPatch={vi.fn()}
+        onSave={vi.fn()}
+        onProbe={vi.fn()}
+        onRefresh={vi.fn()}
+        busy={false}
+      />,
+    );
+
+    const text = container.textContent ?? "";
+    expect(text).toContain("Hitch Agent");
+    expect(text).toContain("Pi");
+    expect(text).not.toContain("内置");
+    expect(screen.getByRole("switch", { name: "Hitch Agent" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Pi" })).toBeTruthy();
   });
 });

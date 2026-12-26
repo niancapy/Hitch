@@ -35,10 +35,10 @@ export function adapterDisplayName(
   adapter: AdapterKind,
   options: { compact?: boolean; fallbackLabel?: string } = {},
 ): string {
-  const { compact = false, fallbackLabel } = options;
+  const { fallbackLabel } = options;
   switch (adapter.slot) {
     case "builtin_pi":
-      return compact ? "Hitch Agent" : "Hitch 内置 Agent";
+      return "Hitch Agent";
     case "system_pi":
       return "Pi";
     case "codex":
@@ -52,8 +52,8 @@ export function adapterDisplayName(
   }
 }
 
-export function adapterSlotDisplayName(slot: string, compact = false): string {
-  if (slot === "builtin_pi") return compact ? "Hitch Agent" : "Hitch 内置 Agent";
+export function adapterSlotDisplayName(slot: string, _compact = false): string {
+  if (slot === "builtin_pi") return "Hitch Agent";
   if (slot === "system_pi") return "Pi";
   if (slot === "codex") return "Codex";
   if (slot === "antigravity") return "Antigravity";
@@ -68,6 +68,7 @@ export type Message = {
   adapter: AdapterKind;
   model: string;
   effort: string | null;
+  modelChanged?: boolean;
   effortChanged?: boolean;
   permission_mode?: PermissionMode;
   workspace_path?: string;
@@ -409,11 +410,15 @@ export function Composer({
   }
 
   const trimmedModelValue = modelValue.trim();
+  const trimmedInitialModel = initialModel.trim();
   const trimmedEffortValue = effortValue.trim();
-  const effortChanged = trimmedEffortValue !== initialEffort.trim();
-  const fallbackDefaultModel = (initialModel || slot?.default_model || models[0] || "").trim();
+  const trimmedInitialEffort = initialEffort.trim();
+  const modelChanged = trimmedModelValue !== trimmedInitialModel;
+  const effortChanged = trimmedEffortValue !== trimmedInitialEffort;
+  const modelOrEffortChanged = modelChanged || effortChanged;
+  const fallbackDefaultModel = (slot?.default_model || models[0] || "").trim();
   const effortNeedsModel = Boolean(
-    !editingQueue && !trimmedModelValue && effortChanged && trimmedEffortValue && !fallbackDefaultModel,
+    !editingQueue && !trimmedModelValue && modelOrEffortChanged && !fallbackDefaultModel,
   );
 
   const queuedItems = useMemo(
@@ -462,7 +467,7 @@ export function Composer({
   function buildFrozenConfig(profileId?: string): QueuedMessageConfig {
     const trimmedModel = modelValue.trim();
     const trimmedEffort = effortValue.trim();
-    const effectiveModel = trimmedModel || (effortChanged && trimmedEffort ? fallbackDefaultModel : "");
+    const effectiveModel = trimmedModel || (modelOrEffortChanged ? fallbackDefaultModel : "");
     return {
       ...(key ? { agent_slot: key } : {}),
       ...(profileId ? { profile_id: profileId } : {}),
@@ -563,8 +568,8 @@ export function Composer({
           const rawText = text;
           const model = modelValue.trim();
           const effort = effortValue.trim();
-          const changed = model !== initialModel || effortChanged;
-          const effectiveModel = model || (effortChanged && effort ? fallbackDefaultModel : "");
+          const changed = modelOrEffortChanged;
+          const effectiveModel = model || (changed ? fallbackDefaultModel : "");
           const trimmedWorkspace = workspacePath?.trim();
           const submitPermEditVersion = permEditVersionRef.current;
           const sent = await onSend({
@@ -573,6 +578,7 @@ export function Composer({
             adapter: slot.adapter,
             model: changed ? effectiveModel : "",
             effort: effort || null,
+            modelChanged,
             effortChanged,
             permission_mode: permMode,
             ...(trimmedWorkspace ? { workspace_path: trimmedWorkspace } : {}),
@@ -856,7 +862,7 @@ export function Composer({
             )}
             {effortNeedsModel && (
               <span role="alert" className="composer-effort-hint">
-                当前引擎未配置默认模型，调整推理档位需同时填写模型名称
+                当前引擎未配置默认模型，调整或清空模型/推理档位需填写模型名称
               </span>
             )}
             {!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key && (

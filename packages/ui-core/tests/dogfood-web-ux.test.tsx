@@ -138,15 +138,15 @@ describe("Item 69 Package 3 (dogfood-web-ux) ui-core contracts", () => {
     );
 
     const text = container.textContent ?? "";
-    expect(text).toContain("Hitch 内置 Agent");
+    expect(text).toContain("Hitch Agent");
     expect(text).toContain("Hitch Agent 模型供应商");
-    expect(screen.getByRole("switch", { name: "Hitch 内置 Agent" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Hitch Agent" })).toBeTruthy();
     expect(screen.getByRole("switch", { name: "Pi" })).toBeTruthy();
 
     // Forbidden legacy / low-level source labels must be completely absent
     expect(text).not.toContain("BuiltinPi");
     expect(text).not.toContain("SystemPi");
-    expect(text).not.toContain("内置托管");
+    expect(text).not.toContain("内置");
     expect(text).not.toContain("设备原生");
     expect(EMOJI_OR_SYMBOL_ICON_RE.test(text)).toBe(false);
 

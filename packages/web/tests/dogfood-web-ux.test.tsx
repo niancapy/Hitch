@@ -358,11 +358,11 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
     });
 
     const settingsPage = document.querySelector(".settings-page") as HTMLElement;
-    expect(settingsPage.textContent).toContain("Hitch 内置 Agent");
+    expect(settingsPage.textContent).toContain("Hitch Agent");
     expect(settingsPage.textContent).toContain("Hitch Agent 模型供应商");
     expect(settingsPage.textContent).not.toContain("BuiltinPi");
     expect(settingsPage.textContent).not.toContain("SystemPi");
-    expect(settingsPage.textContent).not.toContain("内置托管");
+    expect(settingsPage.textContent).not.toContain("内置");
     expect(settingsPage.textContent).not.toContain("设备原生");
     expect(settingsPage.textContent).toContain("就绪");
     expect(settingsPage.textContent).toContain("健康");

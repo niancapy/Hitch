@@ -725,3 +725,309 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
     expect(dialog.textContent).not.toContain("system_pi");
   });
 });
+
+describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
+  it("[P0-1] migrates in-flight new-thread permission change with draft text so second queue_enqueue and follow-up prompt stay read_only", async () => {
+    let resolveCreate!: (val: unknown) => void;
+    let resolveFirstPrompt!: (val: unknown) => void;
+
+    const { calls, push } = await mountApp({
+      replies: {
+        "thread.create": () => new Promise(resolve => { resolveCreate = resolve; }),
+        "thread.subscribe": [],
+        "thread.prompt": () => new Promise(resolve => { resolveFirstPrompt = resolve; }),
+        "thread.queue_enqueue": ({
+          thread_id,
+          text,
+          frozen_config,
+        }: {
+          thread_id: string;
+          text: string;
+          frozen_config: Record<string, unknown>;
+        }) => ({
+          item: {
+            queue_id: "q-migrated",
+            thread_id,
+            position: 0,
+            text,
+            frozen_config,
+            attachments: [],
+            status: "queued",
+            created_at_ms: 1_700_000_001_000,
+          },
+        }),
+      },
+    });
+
+    // 1. Blank draft: pick auto and send msg 1 (thread.create stays pending)
+    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "auto" } });
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "First auto message" } });
+    await clickButton("发送");
+
+    expect(calls).toContainEqual({
+      method: "thread.create",
+      params: expect.objectContaining({ permission_mode: "auto" }),
+    });
+
+    // 2. While thread.create is still in flight, switch permission to read_only and type next draft
+    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "read_only" } });
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Second read_only draft" } });
+
+    // 3. thread.create resolves with permission_mode: "auto" and activates the new thread
+    await act(async () => {
+      resolveCreate(makeThread({ thread_id: "t-new-perm", permission_mode: "auto", last_seq: 0 }));
+    });
+
+    // Draft text AND read_only permission choice must BOTH migrate to t-new-perm
+    expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Second read_only draft");
+    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+
+    // 4. Enqueue second draft while first prompt is still running -> must carry read_only (NOT auto!)
+    await clickButton(/加入队列/);
+    expect(calls).toContainEqual({
+      method: "thread.queue_enqueue",
+      params: expect.objectContaining({
+        thread_id: "t-new-perm",
+        text: "Second read_only draft",
+        frozen_config: expect.objectContaining({ permission_mode: "read_only" }),
+      }),
+    });
+
+    // 5. After first prompt finishes (turn_completed), follow-up thread.prompt on t-new-perm must ALSO use read_only
+    await act(async () => {
+      resolveFirstPrompt("turn-1");
+    });
+    push("event.thread_event", {
+      event: makeEvent("t-new-perm", 1, "turn_started", { has_checkpoint: true }, "turn-1"),
+    });
+    push("event.thread_event", {
+      event: makeEvent("t-new-perm", 2, "turn_completed", { final_text: "Done" }, "turn-1"),
+    });
+    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Third read_only prompt" } });
+    await clickButton("发送");
+    expect(calls).toContainEqual({
+      method: "thread.prompt",
+      params: {
+        thread_id: "t-new-perm",
+        text: "Third read_only prompt",
+        permission_mode: "read_only",
+      },
+    });
+  });
+
+  it("[P1-2] deduplicates capability force-refresh per (nodeId, settingsRevision) despite delayed providers_get and preserves existing models on refresh failure", async () => {
+    let capCalls = 0;
+    let resolveDelayedProviders!: (val: BuiltinPiProvidersSnapshot) => void;
+    let delayProviders = false;
+
+    const initialSettings = makeSettings({
+      config_revision: 4,
+      agent_configs: [
+        { ...baseSlot, adapter: { slot: "codex" }, label: "Codex", enabled: true },
+        { ...baseSlot, adapter: { slot: "claude" }, label: "Claude", enabled: false },
+      ],
+    });
+    const rev5Settings: NodeSettingsSnapshot = {
+      ...initialSettings,
+      config_revision: 5,
+      agent_configs: [
+        { ...baseSlot, adapter: { slot: "codex" }, label: "Codex", enabled: true },
+        { ...baseSlot, adapter: { slot: "claude" }, label: "Claude", enabled: true },
+      ],
+    };
+    const rev6Settings: NodeSettingsSnapshot = {
+      ...rev5Settings,
+      config_revision: 6,
+      agent_configs: [
+        { ...baseSlot, adapter: { slot: "codex" }, label: "Codex", enabled: true },
+        { ...baseSlot, adapter: { slot: "claude" }, label: "Claude", enabled: false },
+      ],
+    };
+    const rev7Settings: NodeSettingsSnapshot = {
+      ...rev6Settings,
+      config_revision: 7,
+      agent_configs: [
+        { ...baseSlot, adapter: { slot: "codex" }, label: "Codex", enabled: true },
+        { ...baseSlot, adapter: { slot: "claude" }, label: "Claude", enabled: true },
+      ],
+    };
+    let patchCount = 0;
+
+    const { calls } = await mountApp({
+      settings: initialSettings,
+      replies: {
+        "node.builtin_pi_providers_get": ({ target_node_id }: { target_node_id?: string }) => {
+          if (delayProviders) {
+            delayProviders = false;
+            return new Promise<BuiltinPiProvidersSnapshot>(resolve => {
+              resolveDelayedProviders = resolve;
+            });
+          }
+          return {
+            node_id: target_node_id ?? "local",
+            config_revision: 1,
+            providers: [],
+          } satisfies BuiltinPiProvidersSnapshot;
+        },
+        "node.settings_patch": () => {
+          patchCount += 1;
+          if (patchCount === 1) return rev5Settings;
+          if (patchCount === 2) return rev6Settings;
+          return rev7Settings;
+        },
+        "agent.capabilities_refresh": () => {
+          capCalls += 1;
+          if (capCalls <= 2) {
+            return {
+              entries: [
+                {
+                  adapter_slot: "codex",
+                  capability_source_version: "0.180.0",
+                  models: ["gpt-5.3-codex", "o4-mini"],
+                  modes: ["ask", "auto", "read_only"],
+                  has_model_select: true,
+                  authority: "authoritative",
+                  stale_reason: null,
+                  probed_at_ms: 1_700_000_000_000,
+                },
+              ],
+              degraded_slots: [],
+            } satisfies AgentCapabilitiesRefreshResult;
+          }
+          if (capCalls === 3) {
+            return new Error("capability refresh daemon timeout");
+          }
+          return {
+            entries: [],
+            degraded_slots: ["codex"],
+          } satisfies AgentCapabilitiesRefreshResult;
+        },
+      },
+    });
+
+    expect(calls.filter(c => c.method === "agent.capabilities_refresh")).toHaveLength(1);
+
+    // 1. Patch rev 4 -> 5 while builtin_pi_providers_get is delayed
+    await clickButton("设备设置");
+    delayProviders = true;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("switch", { name: "Claude" }));
+    });
+    // Effect has already triggered the single force refresh for (local, rev 5)
+    expect(calls.filter(c => c.method === "agent.capabilities_refresh")).toHaveLength(2);
+
+    // Delayed providers_get now resolves -> MUST NOT trigger a 3rd duplicate refresh for rev 5!
+    await act(async () => {
+      resolveDelayedProviders({ node_id: "local", config_revision: 2, providers: [] });
+    });
+    expect(calls.filter(c => c.method === "agent.capabilities_refresh")).toHaveLength(2);
+
+    // 2. Patch rev 5 -> 6 whose capability refresh throws an RPC error -> must preserve existing models & report alert
+    await act(async () => {
+      fireEvent.click(screen.getByRole("switch", { name: "Claude" }));
+    });
+    expect(calls.filter(c => c.method === "agent.capabilities_refresh")).toHaveLength(3);
+    expect(screen.getByRole("alert").textContent).toContain("capability refresh daemon timeout");
+
+    // 3. Patch rev 6 -> 7 whose capability refresh returns empty degraded_slots: ["codex"] -> must ALSO preserve existing models!
+    await act(async () => {
+      fireEvent.click(screen.getByRole("switch", { name: "Claude" }));
+    });
+    expect(calls.filter(c => c.method === "agent.capabilities_refresh")).toHaveLength(4);
+
+    await clickButton("对话");
+    const modelOptions = Array.from(document.querySelectorAll("#models option")).map(el => el.getAttribute("value"));
+    expect(modelOptions).toContain("gpt-5.3-codex");
+    expect(modelOptions).toContain("o4-mini");
+  });
+
+  it("[P1-4] clearing both existing model and non-empty effort resolves effective default model instead of silently skipping thread.set_model", async () => {
+    const t1 = makeThread({ thread_id: "t-clear-me", permission_mode: "ask", last_seq: 3 });
+
+    const { calls } = await mountApp({
+      settings: makeSettings({
+        agent_configs: [
+          { ...baseSlot, adapter: { slot: "codex" }, label: "Codex", enabled: true, default_model: "gpt-5.3-codex" },
+        ],
+      }),
+      threads: [t1],
+      replies: {
+        "thread.subscribe": [
+          makeEvent("t-clear-me", 1, "model_changed", { model: "o4-mini", effort: "high" }),
+          makeEvent("t-clear-me", 2, "turn_started", { has_checkpoint: true }),
+          makeEvent("t-clear-me", 3, "turn_completed", { final_text: "Done" }),
+        ],
+        "thread.set_model": t1,
+        "thread.prompt": "turn-2",
+      },
+    });
+
+    await clickButton("Codex · t-clear-");
+    expect((screen.getByLabelText("模型") as HTMLInputElement).value).toBe("o4-mini");
+    expect((screen.getByLabelText("推理档位") as HTMLInputElement).value).toBe("high");
+
+    // Clear BOTH model and effort back to empty
+    fireEvent.change(screen.getByLabelText("模型"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Reset to default model and effort" } });
+    await clickButton("发送");
+
+    expect(calls).toContainEqual({
+      method: "thread.set_model",
+      params: {
+        thread_id: "t-clear-me",
+        adapter: { slot: "codex" },
+        model: "gpt-5.3-codex",
+        effort: null,
+      },
+    });
+  });
+
+  it("[P1-5] welcome onboarding and settings use concise Hitch Agent and Pi without any 内置 source tag", async () => {
+    const emptySettings = makeSettings({
+      agent_configs: [
+        { ...baseSlot, adapter: { slot: "builtin_pi" }, label: "BuiltinPi", enabled: false },
+        { ...baseSlot, adapter: { slot: "system_pi" }, label: "SystemPi", enabled: false },
+      ],
+      agent_probes: [
+        {
+          adapter: { slot: "builtin_pi" },
+          enabled: false,
+          binary_found: true,
+          resolved_path: null,
+          version: "1.0.0",
+          auth_state: "ready",
+          quota_state: { state: "healthy" },
+          detail_note: null,
+        },
+        {
+          adapter: { slot: "system_pi" },
+          enabled: false,
+          binary_found: true,
+          resolved_path: "C:/npm/pi.cmd",
+          version: "1.11.0",
+          auth_state: "ready",
+          quota_state: { state: "healthy" },
+          detail_note: null,
+        },
+      ],
+    });
+
+    await mountApp({ settings: emptySettings });
+
+    const welcomeRegion = screen.getByRole("region", { name: "引擎就绪引导" });
+    expect(welcomeRegion.textContent).toContain("Hitch Agent");
+    expect(welcomeRegion.textContent).toContain("Pi");
+    expect(welcomeRegion.textContent).not.toContain("内置");
+
+    await clickButton("设备设置");
+    const settingsPage = document.querySelector(".settings-page") as HTMLElement;
+    expect(settingsPage.textContent).toContain("Hitch Agent");
+    expect(settingsPage.textContent).toContain("Pi");
+    expect(settingsPage.textContent).not.toContain("内置");
+    expect(screen.getByRole("switch", { name: "Hitch Agent" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Pi" })).toBeTruthy();
+  });
+});

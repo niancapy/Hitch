@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { AdapterKind, ProfileFallbackStep } from "@hitch/protocol";
+import { adapterSlotDisplayName } from "../Composer";
 import type { Device } from "../Settings";
 import { Input } from "../primitives";
 
@@ -27,7 +28,7 @@ export function TargetFields({ nodes, prefix, initial, manual = false }: {
   return <div className="fields">
     <label>{prefix === "primary" ? "主引擎" : "引擎"}
       <select name={prefix + "slot"} value={slot} onChange={event => setSlot(event.target.value)}>
-        {slots.map(key => <option key={key}>{key}</option>)}
+        {slots.map(key => <option key={key} value={key}>{adapterSlotDisplayName(key, true)}</option>)}
       </select>
     </label>
     {slot === "custom_acp" && <label>槽位 ID<Input name={prefix + "id"} required pattern=".*\S.*"

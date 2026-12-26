@@ -236,6 +236,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   type PermissionDraftEntry = { mode: PermissionMode; editVersion: number };
   const [permissionDraftByThread, setPermissionDraftByThread] = useState<Record<string, PermissionDraftEntry>>({});
   const permissionDraftByThreadRef = useRef<Record<string, PermissionDraftEntry>>({});
+  const nextPermDraftVersionRef = useRef(0);
   const promptPermCommitSeqRef = useRef<Map<string, number>>(new Map());
   function setDraftWorkspaceForNode(targetNodeId: string, path: string) {
     setDraftWorkspaceByNode(cur => {
@@ -255,9 +256,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
   function setPermissionDraft(key: string, mode: PermissionMode) {
+    const nextVersion = ++nextPermDraftVersionRef.current;
     setPermissionDraftByThread(cur => {
-      const prev = cur[key];
-      const next = { ...cur, [key]: { mode, editVersion: (prev?.editVersion ?? 0) + 1 } };
+      const next = { ...cur, [key]: { mode, editVersion: nextVersion } };
       permissionDraftByThreadRef.current = next;
       return next;
     });
@@ -268,6 +269,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (!current || current.editVersion !== expectedVersion) return cur;
       const next = { ...cur };
       delete next[key];
+      permissionDraftByThreadRef.current = next;
+      return next;
+    });
+  }
+  function migratePermissionDraftIfNewer(fromKey: string, toKey: string, capturedVersion: number) {
+    if (fromKey === toKey) return;
+    setPermissionDraftByThread(cur => {
+      const pending = cur[fromKey];
+      if (!pending || pending.editVersion <= capturedVersion) return cur;
+      const next = { ...cur };
+      delete next[fromKey];
+      if (!next[toKey]) {
+        next[toKey] = { mode: pending.mode, editVersion: ++nextPermDraftVersionRef.current };
+      }
       permissionDraftByThreadRef.current = next;
       return next;
     });
@@ -1539,7 +1554,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return ok;
   }
 
-  async function send({ adapter, text, rawText, model, effort, effortChanged, permission_mode, workspace_path }: Message): Promise<boolean> {
+  async function send({ adapter, text, rawText, model, effort, modelChanged, effortChanged, permission_mode, workspace_path }: Message): Promise<boolean> {
     const rpcText = text.trim();
     const rollbackText = rawText ?? text;
     if (!rpcText) return false;
@@ -1684,6 +1699,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
                 returned: nextReturned,
               };
             });
+            migratePermissionDraftIfNewer(sourceDraftKey, targetDraftKey, capturedPermVersion);
           }
         } else {
           updateOptimisticMessages(items =>
@@ -1698,17 +1714,21 @@ export function App({ socketFactory, onBackgroundPermission }: {
       const thread_id = current.thread_id;
       targetDraftKey = thread_id;
       const trimmedModel = model.trim();
+      const needsModelChange = Boolean(modelChanged || effortChanged);
       const resolvedModel =
         trimmedModel ||
-        (effortChanged && effort
+        (needsModelChange
           ? snapshot?.agent_configs.find(s => adapterKey(s.adapter) === adapterKey(adapter))?.default_model?.trim() ||
+            (adapter.slot === "builtin_pi"
+              ? snapshot?.builtin_pi_providers.flatMap(p => p.models.map(m => `${p.name}/${m}`))[0]?.trim()
+              : "") ||
             gateway.capabilitiesByNode[snapshot?.node_id ?? ""]?.find(c => c.adapter_slot === adapterKey(adapter))?.models[0]?.trim() ||
             ""
           : "");
       if (resolvedModel) {
         await client.threadSetModel({ thread_id, adapter, model: resolvedModel, effort });
-      } else if (effortChanged && effort) {
-        throw new Error("当前引擎未配置默认模型，调整推理档位需同时填写模型名称");
+      } else if (needsModelChange) {
+        throw new Error("当前引擎未配置默认模型，调整或清空模型/推理档位需同时填写模型名称");
       }
       promptDispatched = true;
       const effectivePermissionMode = permission_mode ?? current.permission_mode ?? "read_only";
@@ -2029,8 +2049,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const prevSig = gateway.getCapabilitiesConfigSig(snapshot.node_id);
     if (prevSig === snapshotCapSig) return;
     const isConfigChange = prevSig !== undefined;
-    void gateway.loadNodeCapabilities(snapshot.node_id, isConfigChange, snapshotCapSig);
-  }, [state, snapshot?.node_id, snapshotCapSig]);
+    void gateway.loadNodeCapabilities(snapshot.node_id, isConfigChange, snapshotCapSig, snapshot.config_revision);
+  }, [state, snapshot?.node_id, snapshot?.config_revision, snapshotCapSig]);
 
   useEffect(() => {
     if (page === "observability" && obsTab === "dashboard" && state === "connected") {
@@ -2366,7 +2386,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
     return {
       probing: Boolean(probingNodes[snapshot.node_id]),
-      detectedLabels: detectedSlots.map(slot => adapterDisplayName(slot.adapter, { fallbackLabel: slot.label })),
+      detectedLabels: detectedSlots.map(slot => adapterDisplayName(slot.adapter, { compact: true, fallbackLabel: slot.label })),
       busy,
       onOpenSettings: openModelsSettings,
       onRetryProbe: () => {
@@ -2384,7 +2404,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
                   },
                 });
                 gateway.updateSettings(updated);
-                void gateway.loadNodeCapabilities(updated.node_id, true, agentConfigsCapabilitySig(updated));
+                void gateway.loadNodeCapabilities(
+                  updated.node_id,
+                  true,
+                  agentConfigsCapabilitySig(updated),
+                  updated.config_revision,
+                );
               }, true);
             }
           : undefined,
@@ -2779,7 +2804,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
               gateway.updateProviders(await client.builtinPiProvidersGet({ target_node_id: targetNodeId }));
               if (params.patch.daily_api_cap_usd !== undefined) await gateway.readQuota(targetNodeId);
               if (params.patch.agent_configs?.length) {
-                void gateway.loadNodeCapabilities(updated.node_id, true, agentConfigsCapabilitySig(updated));
+                void gateway.loadNodeCapabilities(
+                  updated.node_id,
+                  true,
+                  agentConfigsCapabilitySig(updated),
+                  updated.config_revision,
+                );
               }
             }, true)}
             onProbe={() => {

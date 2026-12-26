@@ -229,8 +229,10 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
   const [capabilitiesByNode, setCapabilitiesByNode] = useState<Record<string, CachedAgentCapability[]>>({});
   const capabilitiesVersion = useRef(new Map<string, number>());
+  const capabilitiesAppliedVersion = useRef(new Map<string, number>());
   const capabilitiesAttemptedRef = useRef(new Set<string>());
   const capabilitiesConfigSigRef = useRef(new Map<string, string>());
+  const capabilitiesForceRevisionRef = useRef(new Map<string, number>());
   const [settingsId, setSettingsId] = useState("");
   const settingsIdRef = useRef("");
   settingsIdRef.current = settingsId;
@@ -1418,14 +1420,28 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return capabilitiesConfigSigRef.current.get(nodeId);
   }
 
-  async function loadNodeCapabilities(nodeId: string, force = false, configSig?: string) {
+  async function loadNodeCapabilities(
+    nodeId: string,
+    force = false,
+    configSig?: string,
+    settingsRevision?: number,
+  ) {
     if (client.state !== "connected" || !nodeId) return;
-    if (!force) {
+    if (force) {
+      if (settingsRevision !== undefined) {
+        const lastForceRev = capabilitiesForceRevisionRef.current.get(nodeId);
+        if (lastForceRev !== undefined && settingsRevision <= lastForceRev) return;
+        capabilitiesForceRevisionRef.current.set(nodeId, settingsRevision);
+      }
+    } else {
       if (configSig !== undefined) {
         const prevSig = capabilitiesConfigSigRef.current.get(nodeId);
         if (prevSig === configSig) return;
         if (prevSig === undefined && capabilitiesAttemptedRef.current.has(nodeId)) {
           capabilitiesConfigSigRef.current.set(nodeId, configSig);
+          if (settingsRevision !== undefined && !capabilitiesForceRevisionRef.current.has(nodeId)) {
+            capabilitiesForceRevisionRef.current.set(nodeId, settingsRevision);
+          }
           return;
         }
       } else if (capabilitiesAttemptedRef.current.has(nodeId)) {
@@ -1441,11 +1457,48 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     try {
       const result = await client.agentCapabilitiesRefresh({ node_id: nodeId, force });
       const entries = Array.isArray(result?.entries) ? result.entries : null;
-      if (entries && capabilitiesVersion.current.get(nodeId) === version) {
-        setCapabilitiesByNode(current => ({ ...current, [nodeId]: entries }));
+      const degradedSlots = Array.isArray(result?.degraded_slots) ? result.degraded_slots : [];
+      const lastApplied = capabilitiesAppliedVersion.current.get(nodeId) ?? 0;
+      if (entries && version > lastApplied) {
+        capabilitiesAppliedVersion.current.set(nodeId, version);
+        setCapabilitiesByNode(current => {
+          const existing = current[nodeId] ?? [];
+          if (degradedSlots.length === 0 && !entries.some(e => e.models.length === 0 && e.stale_reason)) {
+            return { ...current, [nodeId]: entries };
+          }
+          const degradedSet = new Set(degradedSlots);
+          const prevBySlot = new Map(existing.map(item => [item.adapter_slot, item]));
+          const merged = entries.map(entry => {
+            const prev = prevBySlot.get(entry.adapter_slot);
+            if (
+              prev &&
+              prev.models.length > 0 &&
+              entry.models.length === 0 &&
+              (degradedSet.has(entry.adapter_slot) || Boolean(entry.stale_reason))
+            ) {
+              return { ...entry, models: prev.models };
+            }
+            return entry;
+          });
+          const mergedSlots = new Set(merged.map(item => item.adapter_slot));
+          for (const prev of existing) {
+            if (prev.models.length > 0 && degradedSet.has(prev.adapter_slot) && !mergedSlots.has(prev.adapter_slot)) {
+              merged.push(prev);
+            }
+          }
+          return { ...current, [nodeId]: merged };
+        });
+        if (degradedSlots.length > 0) {
+          setError(`模型能力刷新部分降级（${degradedSlots.join(", ")}），已保留原有模型候选`);
+        }
       }
-    } catch {
-      // Background capability refresh is best-effort and must never surface noise on older nodes/mocks.
+    } catch (err) {
+      // Preserve previously succeeded model candidates for this node on refresh failure.
+      // Surface real RPC failures while ignoring missing-method (-32601) and unmocked test stubs.
+      const code = (err as { code?: unknown } | null)?.code;
+      if (typeof code === "number" && code !== -32601) {
+        setError("模型能力刷新失败，已保留原有模型候选 · " + ((err as Error)?.message || String(err)));
+      }
     }
   }
 
@@ -1570,6 +1623,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     if (state !== "connected") {
       capabilitiesAttemptedRef.current.clear();
       capabilitiesConfigSigRef.current.clear();
+      capabilitiesForceRevisionRef.current.clear();
       return;
     }
     flushPendingThreadEvents();

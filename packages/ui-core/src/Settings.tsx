@@ -155,7 +155,7 @@ function localizeProbeNote(raw: string): ProbeHintItem {
     return { text: "请先安装 Antigravity CLI 后执行登录：", command: "agy" };
   }
   if (/Install Hitch Agent/i.test(text)) {
-    return { text: "请确保 Hitch 内置 Agent 运行时已就绪，并在下方配置模型供应商。" };
+    return { text: "请确保 Hitch Agent 运行时已就绪，并在下方配置模型供应商。" };
   }
   if (/Install Pi CLI/i.test(text)) {
     return { text: "请将 Pi CLI 安装到 PATH，然后运行命令配置供应商：", command: "pi" };
@@ -180,7 +180,7 @@ function localizeProbeNote(raw: string): ProbeHintItem {
     return { text: "无法读取本机 ~/.pi/agent/skills 目录。" };
   }
   if (/Cannot read Hitch Agent models\.json/i.test(text)) {
-    return { text: "无法读取 Hitch 内置 Agent 的模型配置文件 models.json。" };
+    return { text: "无法读取 Hitch Agent 的模型配置文件 models.json。" };
   }
   if (/CLI probe timed out/i.test(text)) {
     return { text: "引擎探测超时，请检查本机环境或稍后点击「重新探测」。" };
@@ -533,7 +533,7 @@ export function Settings({ snapshot, localNodeId, section = "all", dark, onToggl
     {showModels && <>
       {snapshot.agent_configs.map(slot => {
         const key = adapterKey(slot.adapter);
-        const displayName = adapterDisplayName(slot.adapter, { fallbackLabel: slot.label });
+        const displayName = adapterDisplayName(slot.adapter, { compact: true, fallbackLabel: slot.label });
         const probe = snapshot.agent_probes.find(p => adapterKey(p.adapter) === key);
         const isAcpBridgeSlot = slot.adapter.slot === "codex" || slot.adapter.slot === "claude";
         const bridgeName = slot.adapter.slot === "codex" ? "codex-acp" : "claude-agent-acp";
