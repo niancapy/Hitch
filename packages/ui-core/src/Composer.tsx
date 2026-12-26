@@ -68,6 +68,7 @@ export type Message = {
   adapter: AdapterKind;
   model: string;
   effort: string | null;
+  effortChanged?: boolean;
   permission_mode?: PermissionMode;
   workspace_path?: string;
 };
@@ -84,6 +85,7 @@ export type WelcomeOnboarding = {
   probing?: boolean;
   detectedLabels: string[];
   onEnableDetected?: () => void;
+  onRetryProbe?: () => void;
   onOpenSettings: () => void;
   busy?: boolean;
 };
@@ -155,14 +157,25 @@ export function WelcomeEmptyState({
                 </Button>
               </>
             ) : (
-              <Button
-                className="primary"
-                disabled={onboarding.busy}
-                onClick={onboarding.onOpenSettings}
-              >
-                <IconSettings size={14} />
-                <span>前往设备设置查看安装指引</span>
-              </Button>
+              <>
+                <Button
+                  className="primary"
+                  disabled={onboarding.busy}
+                  onClick={onboarding.onOpenSettings}
+                >
+                  <IconSettings size={14} />
+                  <span>前往设备设置查看安装指引</span>
+                </Button>
+                {onboarding.onRetryProbe && !onboarding.probing && (
+                  <Button
+                    className="subtle-outline"
+                    disabled={onboarding.busy}
+                    onClick={onboarding.onRetryProbe}
+                  >
+                    <span>重新探测</span>
+                  </Button>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -266,6 +279,7 @@ type ComposerProps = {
   nodes: { id: string; name: string }[];
   snapshot: NodeSettingsSnapshot;
   capabilities?: readonly CachedAgentCapability[];
+  threadId?: string;
   adapter?: AdapterKind;
   modelEvent?: ThreadEvent;
   busy: boolean;
@@ -273,6 +287,7 @@ type ComposerProps = {
   disabled?: boolean;
   submitDisabled?: boolean;
   permissionMode?: PermissionMode;
+  onPermissionModeChange?: (mode: PermissionMode, editVersion: number) => void;
   workspacePath?: string;
   workspaceDirectories?: readonly ComposerDirectoryOption[];
   onWorkspacePathChange?: (cwd: string) => void;
@@ -300,6 +315,7 @@ export function Composer({
   nodes,
   snapshot,
   capabilities,
+  threadId = "",
   adapter,
   modelEvent,
   busy,
@@ -307,6 +323,7 @@ export function Composer({
   disabled,
   submitDisabled,
   permissionMode: initialPermissionMode = "ask",
+  onPermissionModeChange,
   workspacePath,
   workspaceDirectories,
   onWorkspacePathChange,
@@ -364,8 +381,12 @@ export function Composer({
   const [syncedSource, setSyncedSource] = useState(sourceKey);
   const [modelValue, setModelValue] = useState(initialModel);
   const [effortValue, setEffortValue] = useState(initialEffort);
+  const [syncedThreadId, setSyncedThreadId] = useState(threadId);
   const [syncedPermMode, setSyncedPermMode] = useState<PermissionMode>(initialPermissionMode);
   const [permMode, setPermMode] = useState<PermissionMode>(initialPermissionMode);
+  const [permEditVersion, setPermEditVersion] = useState(0);
+  const [committedPermEditVersion, setCommittedPermEditVersion] = useState(0);
+  const permEditVersionRef = useRef(0);
 
   if (syncedSource !== sourceKey) {
     setSyncedSource(sourceKey);
@@ -373,10 +394,27 @@ export function Composer({
     setEffortValue(initialEffort);
   }
 
-  if (syncedPermMode !== initialPermissionMode) {
+  if (syncedThreadId !== threadId) {
+    setSyncedThreadId(threadId);
     setSyncedPermMode(initialPermissionMode);
     setPermMode(initialPermissionMode);
+    setPermEditVersion(0);
+    setCommittedPermEditVersion(0);
+    permEditVersionRef.current = 0;
+  } else if (syncedPermMode !== initialPermissionMode) {
+    setSyncedPermMode(initialPermissionMode);
+    if (permEditVersion === committedPermEditVersion) {
+      setPermMode(initialPermissionMode);
+    }
   }
+
+  const trimmedModelValue = modelValue.trim();
+  const trimmedEffortValue = effortValue.trim();
+  const effortChanged = trimmedEffortValue !== initialEffort.trim();
+  const fallbackDefaultModel = (initialModel || slot?.default_model || models[0] || "").trim();
+  const effortNeedsModel = Boolean(
+    !editingQueue && !trimmedModelValue && effortChanged && trimmedEffortValue && !fallbackDefaultModel,
+  );
 
   const queuedItems = useMemo(
     () =>
@@ -424,10 +462,11 @@ export function Composer({
   function buildFrozenConfig(profileId?: string): QueuedMessageConfig {
     const trimmedModel = modelValue.trim();
     const trimmedEffort = effortValue.trim();
+    const effectiveModel = trimmedModel || (effortChanged && trimmedEffort ? fallbackDefaultModel : "");
     return {
       ...(key ? { agent_slot: key } : {}),
       ...(profileId ? { profile_id: profileId } : {}),
-      ...(trimmedModel ? { model: trimmedModel } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(trimmedEffort ? { effort: trimmedEffort } : {}),
       permission_mode: permMode,
     };
@@ -507,6 +546,10 @@ export function Composer({
 
           if (!slot) return;
 
+          if (effortNeedsModel) {
+            return;
+          }
+
           if (isRunning && onEnqueue) {
             setSubmittingQueue(true);
             try {
@@ -520,17 +563,23 @@ export function Composer({
           const rawText = text;
           const model = modelValue.trim();
           const effort = effortValue.trim();
-          const changed = model !== initialModel || effort !== initialEffort;
+          const changed = model !== initialModel || effortChanged;
+          const effectiveModel = model || (effortChanged && effort ? fallbackDefaultModel : "");
           const trimmedWorkspace = workspacePath?.trim();
-          await onSend({
+          const submitPermEditVersion = permEditVersionRef.current;
+          const sent = await onSend({
             text: trimmed,
             rawText,
             adapter: slot.adapter,
-            model: changed ? model : "",
+            model: changed ? effectiveModel : "",
             effort: effort || null,
+            effortChanged,
             permission_mode: permMode,
             ...(trimmedWorkspace ? { workspace_path: trimmedWorkspace } : {}),
           });
+          if (sent && permEditVersionRef.current === submitPermEditVersion) {
+            setCommittedPermEditVersion(v => Math.max(v, submitPermEditVersion));
+          }
         }}
       >
         {editingQueue && (
@@ -750,7 +799,11 @@ export function Composer({
                     if (editingQueue) {
                       setEditingQueue(current => (current ? { ...current, draftPermissionMode: nextMode } : current));
                     } else {
+                      const nextVersion = permEditVersionRef.current + 1;
+                      permEditVersionRef.current = nextVersion;
+                      setPermEditVersion(nextVersion);
                       setPermMode(nextMode);
+                      onPermissionModeChange?.(nextMode, nextVersion);
                     }
                   }}
                 >
@@ -800,6 +853,11 @@ export function Composer({
               ) : (
                 <span role="status">请在设备设置启用引擎</span>
               )
+            )}
+            {effortNeedsModel && (
+              <span role="alert" className="composer-effort-hint">
+                当前引擎未配置默认模型，调整推理档位需同时填写模型名称
+              </span>
             )}
             {!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key && (
               <span role="status">将用新引擎开启新对话</span>

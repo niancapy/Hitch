@@ -612,7 +612,15 @@ export function Settings({ snapshot, localNodeId, section = "all", dark, onToggl
           </details>
         </Card>;
       })}
-      {providers && <ProviderEditor key={providers.config_revision} providers={providers} busy={busy} onSave={onSave} onClone={onClone} />}
+      {providers && providers.node_id === snapshot.node_id && (
+        <ProviderEditor
+          key={`${providers.node_id}:${providers.config_revision}`}
+          providers={providers}
+          busy={busy}
+          onSave={onSave}
+          onClone={onClone}
+        />
+      )}
     </>}
 
     {showAppearance && <WorkbenchSettings key={JSON.stringify(prefs)} prefs={prefs} onSavePrefs={onSavePrefs}

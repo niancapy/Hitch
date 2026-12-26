@@ -217,7 +217,7 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
     });
 
     // Open ask thread -> Composer reflects "ask"
-    await clickButton("codex · t-ask");
+    await clickButton("Codex · t-ask");
     expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("ask");
 
     // Switch dropdown to read_only and send -> thread.prompt MUST carry permission_mode: "read_only"
@@ -234,11 +234,11 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
     push("event.thread_event", { event: makeEvent("t-ask", 3, "turn_completed", { final_text: "Safe done" }, "turn-2") });
 
     // Switch to legacy thread without permission_mode -> Composer defaults to "read_only"
-    await clickButton("codex · t-legacy");
+    await clickButton("Codex · t-legacy");
     expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
 
     // Switch back to t-ask -> cached summary was updated to "read_only"
-    await clickButton("codex · t-ask");
+    await clickButton("Codex · t-ask");
     expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
 
     // Upgrade back to auto and send -> thread.prompt carries permission_mode: "auto"
@@ -412,6 +412,7 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
         },
         "thread.create": makeThread({ thread_id: "t-bound", workspace_path: "E:/WorkSpace/Hitch", permission_mode: "ask" }),
         "thread.subscribe": [],
+        "thread.set_model": makeThread({ thread_id: "t-bound", workspace_path: "E:/WorkSpace/Hitch", permission_mode: "ask" }),
         "thread.prompt": "turn-1",
       },
     });
@@ -438,6 +439,15 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
         workspace_path: "E:/WorkSpace/Hitch",
       }),
     });
+    expect(calls).toContainEqual({
+      method: "thread.set_model",
+      params: {
+        thread_id: "t-bound",
+        adapter: { slot: "codex" },
+        model: "gpt-5.3-codex",
+        effort: "high",
+      },
+    });
   });
 
   it("P2-1: reconnect after WS drop resumes once from lastSeq without redundant after_seq: 0 subscribe", async () => {
@@ -457,7 +467,7 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
       },
     });
 
-    await clickButton("codex · t-reconn");
+    await clickButton("Codex · t-reconn");
     expect(screen.getByText("World")).toBeTruthy();
 
     const subCallsBeforeDrop = calls.filter(c => c.method === "thread.subscribe").length;
@@ -504,7 +514,7 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
       },
     });
 
-    await clickButton("codex · t-appr");
+    await clickButton("Codex · t-appr");
     const region = screen.getByRole("region", { name: "当前会话待审批" });
     expect(within(region).getByText("$ git diff --stat")).toBeTruthy();
     expect(within(region).getByText("查看原始参数")).toBeTruthy();

@@ -273,7 +273,7 @@ describe("Wave 1A round-4 final 2-point closures (stale reconnect watermark + co
     );
 
     // 1. Open t1 cleanly at seq 1 (authoritativeLastSeq = 1)
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getByText("T1 initial")).toBeTruthy();
 
     // 2. Disconnect, then reconnect with new thread.list reporting t1 last_seq=4 while t1 subscribe hangs
@@ -288,7 +288,7 @@ describe("Wave 1A round-4 final 2-point closures (stale reconnect watermark + co
     });
 
     // 3. Cold-open remote t2: t2 replay arrives first (updating gateway.events), then remote node load fails
-    await click("codex · t2");
+    await click("Codex · t2");
     await act(async () => {
       resolveT2Sub!([mkEvent("t2", 1, "turn-t2", "turn_completed", { final_text: "T2 remote" })]);
     });
@@ -408,7 +408,7 @@ describe("Wave 1A round-4 final 2-point closures (stale reconnect watermark + co
     );
 
     // 1. Open running t1 at seq 1 (authoritativeLastSeq = 1)
-    await click("codex · t1");
+    await click("Codex · t1");
 
     // 2. Disconnect, then reconnect with thread.list showing idle (last_seq=2) while t1 subscribe hangs
     await act(async () => { socket.onclose!(); });
@@ -422,7 +422,7 @@ describe("Wave 1A round-4 final 2-point closures (stale reconnect watermark + co
     });
 
     // 3. Failed cold-open of remote t2 + unrelated thread event must NOT unlock stale running t1
-    await click("codex · t2");
+    await click("Codex · t2");
     await act(async () => {
       resolveT2Sub!([mkEvent("t2", 1, "turn-t2", "turn_completed", { final_text: "T2 remote" })]);
     });
@@ -461,7 +461,7 @@ describe("Wave 1A round-4 final 2-point closures (stale reconnect watermark + co
     expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(0);
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "should not enqueue" },
+      params: { thread_id: "t1", text: "should not enqueue", permission_mode: "read_only" },
     });
   });
 
@@ -496,11 +496,11 @@ describe("Wave 1A round-4 final 2-point closures (stale reconnect watermark + co
     );
 
     // 1. Open t1 cleanly
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getByText("T1 body")).toBeTruthy();
 
     // 2. Cold-open t2: queue_list(t2) fails BEFORE subscribe(t2) resolves
-    await click("codex · t2");
+    await click("Codex · t2");
     await act(async () => {
       resolveT2Queue(new Error("t2 queue unavailable"));
     });
@@ -517,16 +517,16 @@ describe("Wave 1A round-4 final 2-point closures (stale reconnect watermark + co
     expect(screen.getByRole("alert").textContent).toContain("t2 queue unavailable");
 
     // 3. Switch back to t1 (clears alert), then cold-open t3 whose queue_list fails BEFORE user cancels back to t1
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getByText("T1 body")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
 
-    await click("codex · t3");
+    await click("Codex · t3");
     await act(async () => {
       resolveT3Queue(new Error("t3 queue cancelled"));
     });
     // Cancel t3 by clicking t1 before t3 activates, then settle t3's stale subscribe
-    await click("codex · t1");
+    await click("Codex · t1");
     await act(async () => {
       resolveT3Sub([mkEvent("t3", 1, "turn-3", "turn_completed", { final_text: "T3 body" })]);
     });

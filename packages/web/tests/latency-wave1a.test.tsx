@@ -261,7 +261,7 @@ it("Wave1A-1a: shows 0ms optimistic user bubble on blank & existing threads, rec
   expect(document.querySelectorAll(".timeline-stream [data-optimistic-id]")).toHaveLength(0);
 
   // 2. Existing thread RPC failure: optimistic bubble appears immediately, then retracts on error with lossless draft rollback
-  await click("codex · t1");
+  await click("Codex · t1");
   replies["thread.prompt"] = () => new Promise(resolve => { rejectPrompt2 = resolve; });
   typeIn("消息", "Will fail prompt");
   await click("发送");
@@ -281,16 +281,16 @@ it("Wave1A-1a: shows 0ms optimistic user bubble on blank & existing threads, rec
   await click("发送");
   expect(timelineUserBubbles("Only in t1")).toHaveLength(1);
 
-  await click("codex · t2");
+  await click("Codex · t2");
   expect(timelineUserBubbles("Only in t1")).toHaveLength(0);
 
   // Closing t1 tab while t2 is open never leaks t1 optimistic bubble into t2
-  await click("codex · t1");
+  await click("Codex · t1");
   expect(timelineUserBubbles("Only in t1")).toHaveLength(1);
-  await click("关闭 Chat Worker · codex · t1");
+  await click("关闭 Chat Worker · Codex · t1");
   expect(timelineUserBubbles("Only in t1")).toHaveLength(0);
 
-  await click("codex · t1");
+  await click("Codex · t1");
   expect(timelineUserBubbles("Only in t1")).toHaveLength(1);
 
   await act(async () => {
@@ -327,7 +327,7 @@ it("Wave1A-1b: keeps optimistic bubble across disconnect and reconciles after re
     ],
   });
 
-  await click("codex · t1");
+  await click("Codex · t1");
 
   // Case A: Prompt sent -> WebSocket disconnects before RPC reply -> server actually received it
   replies["thread.prompt"] = () => new Promise(() => {});
@@ -442,13 +442,13 @@ it("Wave1A-2: renders cached threads immediately (stale-while-revalidate) and ru
   );
 
   // Warm cache for t1 then switch to t2
-  await click("codex · t1");
+  await click("Codex · t1");
   expect(screen.getByText("Cached history in t1")).toBeTruthy();
-  await click("codex · t2");
+  await click("Codex · t2");
   expect(screen.getByText("History in t2")).toBeTruthy();
 
   // Switching back to cached t1 MUST render cached history immediately BEFORE slow subscribe resolves, and not block Composer
-  await click("codex · t1");
+  await click("Codex · t1");
   expect(screen.getByText("Cached history in t1")).toBeTruthy();
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).disabled).toBe(false);
 
@@ -474,7 +474,7 @@ it("Wave1A-2: renders cached threads immediately (stale-while-revalidate) and ru
     }
     return localSettings;
   };
-  await click("codex · t-remote");
+  await click("Codex · t-remote");
 
   expect(
     calls.some(c => c.method === "thread.subscribe" && (c.params as { thread_id: string }).thread_id === "t-remote"),
@@ -484,7 +484,7 @@ it("Wave1A-2: renders cached threads immediately (stale-while-revalidate) and ru
   ).toBe(true);
 
   // Navigate back to t2 before remote responses settle -> late remote responses MUST NOT overwrite active thread or node
-  await click("codex · t2");
+  await click("Codex · t2");
   expect(screen.getByText("History in t2")).toBeTruthy();
 
   await act(async () => {
@@ -514,7 +514,7 @@ it("Wave1A-2: renders cached threads immediately (stale-while-revalidate) and ru
       ? new Promise(resolve => { resolveRemoteSettings2 = resolve; })
       : localSettings;
 
-  await click("codex · t-remote");
+  await click("Codex · t-remote");
   expect(screen.getByText("Remote answer")).toBeTruthy();
   // Guard active while snapshot is still "local" for a "remote" thread:
   // user can still type in textarea, while submit button stays disabled until remote node resolves.
@@ -556,7 +556,7 @@ it("Wave1A-3a: flushes first streaming delta immediately (0ms), batches subseque
     ],
   });
 
-  await click("codex · t1");
+  await click("Codex · t1");
 
   // 1. First assistant_delta renders immediately at 0ms without advancing rAF or timers
   push("event.thread_event", {

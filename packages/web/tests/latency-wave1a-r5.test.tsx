@@ -244,7 +244,7 @@ describe("Wave 1A round-5 P0 closure (independent thread.list waiter settlement 
     );
 
     // 1. Open running t1 at seq 1
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getAllByText("Still running before drop").length).toBeGreaterThan(0);
 
     // 2. Disconnect, then reconnect where hosts.list fails BEFORE thread.list resolves
@@ -318,7 +318,7 @@ describe("Wave 1A round-5 P0 closure (independent thread.list waiter settlement 
     expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(0);
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "should not enqueue" },
+      params: { thread_id: "t1", text: "should not enqueue", permission_mode: "read_only" },
     });
   });
 
@@ -377,7 +377,7 @@ describe("Wave 1A round-5 P0 closure (independent thread.list waiter settlement 
     );
 
     // 1. Open idle t1 at seq 1
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getByText("T1 initial")).toBeTruthy();
 
     // 2. Disconnect, then reconnect where hosts.list fails BEFORE thread.list resolves
@@ -497,7 +497,7 @@ describe("Wave 1A round-5 P0 closure (independent thread.list waiter settlement 
       },
     );
 
-    await click("codex · t1");
+    await click("Codex · t1");
 
     await act(async () => { socket.onclose!(); });
     reconnectPhase = 1;
@@ -570,7 +570,7 @@ describe("Wave 1A round-5 P0 closure (independent thread.list waiter settlement 
       },
     );
 
-    await click("codex · t1");
+    await click("Codex · t1");
 
     // Reconnect #1: thread.list genuinely fails (returns Error -> waitForThreadList resolves undefined)
     await act(async () => { socket.onclose!(); });

@@ -44,7 +44,7 @@ export function HandoffDialog({ profiles, nodes, current, busy, error, onLoadNod
         </div>
         <div className="fields" hidden={manual}>
           <label>目标工种<select name="profile" required={!manual}>
-            {profiles.map(p => <option key={p.profile_id} value={p.profile_id}>{p.name} · {adapterKey(p.primary_adapter)}</option>)}
+            {profiles.map(p => <option key={p.profile_id} value={p.profile_id}>{p.name} · {adapterDisplayName(p.primary_adapter, { compact: true })}</option>)}
           </select></label>
         </div>
         <div className="fields" hidden={!manual}>
@@ -79,8 +79,8 @@ export function HandoffSummary({ result, deviceName }: {
     <summary className="row">
       <IconHandoff size={14} />
       <span>
-        接力上下文 · {deviceName(context.from_node_id)} / {adapterKey(context.from_adapter)}
-        {" → "}{deviceName(to_node_id)} / {adapterKey(to_adapter)}
+        接力上下文 · {deviceName(context.from_node_id)} / {adapterDisplayName(context.from_adapter, { compact: true })}
+        {" → "}{deviceName(to_node_id)} / {adapterDisplayName(to_adapter, { compact: true })}
       </span>
     </summary>
     <div className="handoff-rows">

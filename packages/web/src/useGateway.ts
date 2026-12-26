@@ -230,6 +230,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [capabilitiesByNode, setCapabilitiesByNode] = useState<Record<string, CachedAgentCapability[]>>({});
   const capabilitiesVersion = useRef(new Map<string, number>());
   const capabilitiesAttemptedRef = useRef(new Set<string>());
+  const capabilitiesConfigSigRef = useRef(new Map<string, string>());
   const [settingsId, setSettingsId] = useState("");
   const settingsIdRef = useRef("");
   settingsIdRef.current = settingsId;
@@ -680,6 +681,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         flushPendingThreadEvents();
         deferredQueueErrorRef.current = null;
         capabilitiesAttemptedRef.current.clear();
+        capabilitiesConfigSigRef.current.clear();
       } else if (prevState !== "connected") {
         reconnectEpochRef.current += 1;
         setReconnectEpoch(reconnectEpochRef.current);
@@ -779,7 +781,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       setUpgradeResults(current => ({ ...current, [nodeKey]: result, [resultNode]: result }));
       if (result.outcome === "promoted") {
         void readNode(resultNode).then(({ node, config }) => {
-          if (settingsId === resultNode) updateSettings(node, config);
+          if (settingsIdRef.current === resultNode) updateSettings(node, config);
           else setMetadata(current => new Map(current).set(node.node_id, { os: node.os_arch, version: node.daemon_version }));
         }, err => report(err as Error));
         void refreshHosts().catch(report);
@@ -1393,10 +1395,18 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }
 
   function updateSettings(node: NodeSettingsSnapshot, config?: BuiltinPiProvidersSnapshot) {
-    setSettings(node);
-    if (config) setProviders(config);
+    if (settingsIdRef.current === node.node_id) {
+      setSettings(node);
+      if (config && config.node_id === node.node_id) setProviders(config);
+    }
     setSnapshot(current => current?.node_id === node.node_id ? node : current);
     setMetadata(current => new Map(current).set(node.node_id, { os: node.os_arch, version: node.daemon_version }));
+  }
+
+  function updateProviders(config: BuiltinPiProvidersSnapshot) {
+    if (settingsIdRef.current === config.node_id) {
+      setProviders(config);
+    }
   }
 
   function applyAgentProbes(nodeId: string, agent_probes: NodeAgentProbeStatus[]) {
@@ -1404,10 +1414,28 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     setSnapshot(current => current?.node_id === nodeId ? { ...current, agent_probes } : current);
   }
 
-  async function loadNodeCapabilities(nodeId: string, force = false) {
+  function getCapabilitiesConfigSig(nodeId: string) {
+    return capabilitiesConfigSigRef.current.get(nodeId);
+  }
+
+  async function loadNodeCapabilities(nodeId: string, force = false, configSig?: string) {
     if (client.state !== "connected" || !nodeId) return;
-    if (!force && capabilitiesAttemptedRef.current.has(nodeId)) return;
+    if (!force) {
+      if (configSig !== undefined) {
+        const prevSig = capabilitiesConfigSigRef.current.get(nodeId);
+        if (prevSig === configSig) return;
+        if (prevSig === undefined && capabilitiesAttemptedRef.current.has(nodeId)) {
+          capabilitiesConfigSigRef.current.set(nodeId, configSig);
+          return;
+        }
+      } else if (capabilitiesAttemptedRef.current.has(nodeId)) {
+        return;
+      }
+    }
     capabilitiesAttemptedRef.current.add(nodeId);
+    if (configSig !== undefined) {
+      capabilitiesConfigSigRef.current.set(nodeId, configSig);
+    }
     const version = (capabilitiesVersion.current.get(nodeId) ?? 0) + 1;
     capabilitiesVersion.current.set(nodeId, version);
     try {
@@ -1423,6 +1451,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   async function selectSettings(id: string) {
     const version = ++selection.current;
+    settingsIdRef.current = id;
     setSettingsId(id);
     setSettings(undefined);
     setProviders(undefined);
@@ -1538,7 +1567,11 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   }, [client]);
 
   useEffect(() => {
-    if (state !== "connected") return;
+    if (state !== "connected") {
+      capabilitiesAttemptedRef.current.clear();
+      capabilitiesConfigSigRef.current.clear();
+      return;
+    }
     flushPendingThreadEvents();
     const currentReconnectEpoch = reconnectEpochRef.current;
     const controller = new AbortController();
@@ -1933,8 +1966,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
     bootstrap, connect,
-    settings, settingsId, providers, setProviders, selectSettings, updateSettings, applyAgentProbes,
-    capabilitiesByNode, loadNodeCapabilities,
+    settings, settingsId, providers, setProviders, updateProviders, selectSettings, updateSettings, applyAgentProbes,
+    capabilitiesByNode, loadNodeCapabilities, getCapabilitiesConfigSig,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
     meshDashboard, meshDashboardError, meshDashboardLoading, loadMeshDashboard,
     traceWaterfall, traceWaterfallError, traceWaterfallLoading, loadTraceWaterfall,

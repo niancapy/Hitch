@@ -143,7 +143,7 @@ it("retains the full review across navigation, resize, refresh and RPC failure, 
   const event = { thread_id: "t", turn_id: "turn", item_id: null, created_at_ms: 1 };
   replies["thread.subscribe"] = [{ ...event, seq: 1, event_kind: "turn_completed", payload: {} }];
   replies["workspace.diff"] = changes;
-  await click("codex · t");
+  await click("Codex · t");
   await click("变更");
   expect(calls.at(-1)).toEqual({ method: "workspace.diff", params: { thread_id: "t", turn_id: "turn" } });
   expect(document.documentElement.dataset.theme).toBe("light");
@@ -211,7 +211,7 @@ it("keeps thread drafts isolated through the inspector, a mobile failure and a s
   const event = { seq: 1, event_kind: "turn_completed", created_at_ms: 1, payload: {}, turn_id: "turn" };
   replies["thread.subscribe"] = [{ ...event, thread_id: "t" }];
   replies["workspace.diff"] = changes;
-  await click("codex · t");
+  await click("Codex · t");
   fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
   fireEvent.click(await screen.findByText("removed"));
   typeIn("行批注", "first draft");
@@ -232,7 +232,7 @@ it("keeps thread drafts isolated through the inspector, a mobile failure and a s
     media.dispatchEvent(new Event("change"));
   });
   replies["thread.subscribe"] = [{ ...event, thread_id: "other" }];
-  await click("codex · other");
+  await click("Codex · other");
   await click("变更");
   expect(screen.getByText("待发批注 · 0")).toBeTruthy();
   expect(screen.queryByDisplayValue("original")).toBeNull();
@@ -244,7 +244,7 @@ it("keeps thread drafts isolated through the inspector, a mobile failure and a s
   expect(screen.queryByLabelText("行批注")).toBeNull();
   replies["thread.subscribe"] = [];
   replies["workspace.diff"] = new Error("Read failed");
-  await click("codex · t");
+  await click("Codex · t");
   await click("变更");
   expect(screen.getByRole("alert").textContent).toContain("Read failed");
   replies["workspace.diff"] = changes;
@@ -484,7 +484,7 @@ it("projects a remote rollback identically on replay and keeps the next turn", a
   const next = { ...original, seq: 3, turn_id: "new", event_kind: "assistant_delta", payload: "new response" };
   const live = await mount();
   live.replies["thread.subscribe"] = [original];
-  await click("codex · t");
+  await click("Codex · t");
   expect(screen.getByRole("button", { name: "old prompt" })).toBeTruthy();
   live.push("event.thread_event", { event: rollback });
   expect(screen.queryAllByText("old prompt")).toHaveLength(0);
@@ -496,7 +496,7 @@ it("projects a remote rollback identically on replay and keeps the next turn", a
   cleanup();
   const replay = await mount();
   replay.replies["thread.subscribe"] = [original, rollback, next];
-  await click("codex · t");
+  await click("Codex · t");
   expect(replay.calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "t", after_seq: 0 } });
   expect(screen.queryAllByText("old prompt")).toHaveLength(0);
   expect(screen.getByText("new response")).toBeTruthy();
@@ -506,13 +506,13 @@ it("releases threads when switching or starting a new conversation and resumes a
   const { calls, replies } = await mount(false, undefined, ["t", "other"]);
   replies["thread.subscribe"] = [{ thread_id: "t", turn_id: "old", seq: 5,
     created_at_ms: 1, item_id: null, event_kind: "turn_completed", payload: { final_text: "saved" } }];
-  await click("codex · t");
+  await click("Codex · t");
   replies["thread.subscribe"] = [];
-  await click("codex · other");
+  await click("Codex · other");
   expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "t" } });
   await click("新建对话");
   expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "other" } });
-  await click("codex · t");
+  await click("Codex · t");
   expect(calls.at(-1)).toEqual({ method: "thread.subscribe", params: { thread_id: "t", after_seq: 5 } });
   expect(screen.getByText("saved")).toBeTruthy();
 });
@@ -691,7 +691,7 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   replies["workspace.diff"] = changes;
   replies["pty.spawn"] = tui;
   replies["pty.attach"] = { ...tui, snapshot_base64: "" };
-  await click("codex · t");
+  await click("Codex · t");
   await click("新建 Worker");
   typeIn("Agent", "system_pi");
   await click("终端");
@@ -1091,7 +1091,7 @@ const handoff = {
 
 it("retains a rejected handoff and subscribes to the new device thread with structured context", async () => {
   const { calls, replies, push } = await mount(false, undefined, ["t"], { ...remoteReplies, "thread.subscribe": [] });
-  await click("codex · t");
+  await click("Codex · t");
   await click("换引擎接力");
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.queryByRole("option", { name: "Claude" })).toBeNull();
@@ -1129,7 +1129,7 @@ it("retains a rejected handoff and subscribes to the new device thread with stru
   replies["thread.list"] = [target];
   await act(async () => push("event.thread_event", { event: { thread_id: "new", turn_id: "turn", seq: 2,
     event_kind: "model_changed", payload: { ...target, model: "alternate", effort: "high" }, created_at_ms: 2 } }));
-  expect(screen.getByText(/Local.*→.*Local.*system_pi/)).toBeTruthy();
+  expect(screen.getByText(/Local.*→.*Local.*Pi/)).toBeTruthy();
   expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("local");
   expect((screen.getByLabelText("引擎") as HTMLSelectElement).value).toBe("system_pi");
   expect(screen.getByDisplayValue("alternate")).toBeTruthy();
@@ -1254,7 +1254,7 @@ it("operates Projects, Multi-Mounts, Kanban Board, VerifyGate, Steer and preserv
   });
 
   // Open chat thread first so we can verify Pure Alma ledger invariant later
-  await click("codex · t");
+  await click("Codex · t");
   expect(screen.getByText("Active chat ledger")).toBeTruthy();
 
   // Navigate to Board workbench
@@ -1342,7 +1342,7 @@ it("manages Bot Studio live updates, mind persistence and takeovers, plus Global
   });
 
   // Subscribe to thread first
-  await click("codex · t");
+  await click("Codex · t");
   expect(screen.getByText("Survived reconnect")).toBeTruthy();
 
   // Push loop_halted & review_ready via event.inbox_item -> badge becomes 1 (existing perm) + 2 = 3
@@ -1528,7 +1528,7 @@ it("opens cross-node Trace Waterfall from Board issue detail, queries by trace_i
   });
 
   // Subscribe chat first to verify no overwrite
-  await click("codex · t");
+  await click("Codex · t");
   expect(screen.getByText("Chat kept during M6")).toBeTruthy();
 
   // Board -> select issue -> click "展开执行追踪瀑布流（Trace）"
@@ -2024,7 +2024,7 @@ it("supports Ctrl+K CommandPalette, Ctrl+B sidebar collapse, Ctrl+, settings and
   await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "k" }); });
   const palette2 = screen.getByRole("dialog", { name: "命令面板" });
   const search2 = within(palette2).getByLabelText("搜索命令");
-  fireEvent.change(search2, { target: { value: "codex · t" } });
+  fireEvent.change(search2, { target: { value: "Codex · t" } });
   await act(async () => { fireEvent.keyDown(search2, { key: "Enter" }); });
   expect(await screen.findByText("Done editing")).toBeTruthy();
   await click("src/index.ts");
@@ -2125,7 +2125,7 @@ it("wires Lody message queue events/RPCs, turn continuation lifecycle, and Bot m
   });
 
   // 1. Select active thread -> shows pending continuation banner + queued message tray loaded via thread.queue_list
-  await click("codex · t");
+  await click("Codex · t");
   expect(calls).toContainEqual({ method: "turn.continuation_list", params: {} });
   expect(calls).toContainEqual({ method: "thread.queue_list", params: { thread_id: "t" } });
   expect(screen.getByText("检测到上次重启中断，将自动续推一次（continue）")).toBeTruthy();
@@ -2245,14 +2245,14 @@ it("P0 & P1-1: keeps unsent draft intact when switching threads mid-queue-edit, 
         : [],
   });
 
-  await click("codex · t1");
+  await click("Codex · t1");
   typeIn("消息", "Unsent draft for t1");
 
   // Enter queue edit mode and type a temporary edit, then switch to t2 and back to t1
   fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
   typeIn("消息", "Half-edited queued text");
-  await click("codex · t2");
-  await click("codex · t1");
+  await click("Codex · t2");
+  await click("Codex · t1");
 
   // P0: Original unsent draft MUST still be intact!
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Unsent draft for t1");
@@ -2303,7 +2303,7 @@ it("P1-2: refreshes active thread queue via thread.queue_list on WS reconnect an
     }],
   });
 
-  await click("codex · t");
+  await click("Codex · t");
   expect(screen.getByText("Initial queued")).toBeTruthy();
   const listCountBefore = calls.filter(c => c.method === "thread.queue_list").length;
 
@@ -2350,7 +2350,7 @@ it("P1-4: cancelTurnContinuation does not pollute updated_at_ms with client Date
     }],
   });
 
-  await click("codex · t");
+  await click("Codex · t");
   expect(screen.getByText("检测到上次重启中断，将自动续推一次（continue）")).toBeTruthy();
 
   replies["turn.continuation_cancel"] = { cancelled: true };
@@ -2397,7 +2397,7 @@ it("PM-560: returns failed prompt losslessly when user typed new text, switched 
     }),
   });
 
-  await click("codex · t1");
+  await click("Codex · t1");
 
   // Case 1: User sends Message A, immediately starts typing Message B while prompt is in flight, then A fails
   let rejectPrompt1!: (value: unknown) => void;
@@ -2415,11 +2415,11 @@ it("PM-560: returns failed prompt losslessly when user typed new text, switched 
   replies["thread.prompt"] = () => new Promise(resolve => { rejectPrompt2 = resolve; });
   typeIn("消息", "Failed while away");
   await click("发送");
-  await click("codex · t2");
+  await click("Codex · t2");
   typeIn("消息", "Draft in t2");
   await act(async () => { rejectPrompt2(new Error("Network down")); });
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Draft in t2");
-  await click("codex · t1");
+  await click("Codex · t1");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed while away");
 
   // Case 3: User sends from t1, starts editing queued item q-1 while prompt is in flight, then prompt fails
@@ -2470,7 +2470,7 @@ it("PM-512: starts silent stopwatch on sendPrompt, clears on failure, shows seco
             ],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
 
     // 1. Failed send MUST clear clock immediately (no ghost stopwatch after 15s)
     replies["thread.prompt"] = new Error("Model offline");
@@ -2505,7 +2505,7 @@ it("PM-512: starts silent stopwatch on sendPrompt, clears on failure, shows seco
     expect(screen.getByText("First streamed token")).toBeTruthy();
 
     // 3. Remote-triggered active thread backfills started_at_ms from server event
-    await click("codex · t2");
+    await click("Codex · t2");
     expect(screen.getByText(/思考中…/)).toBeTruthy();
     expect(screen.getByText(/\d+s/)).toBeTruthy();
   } finally {
@@ -2541,10 +2541,10 @@ it("PM-540: renders unified ThreadApprovalBar above Composer even with empty tim
   });
 
   // Sidebar indicates awaiting_permission from the exact same requests store
-  const threadBtn = screen.getByRole("button", { name: "codex · t1" });
+  const threadBtn = screen.getByRole("button", { name: "Codex · t1" });
   expect(threadBtn.querySelector(".status-dot.warn")).toBeTruthy();
 
-  await click("codex · t1");
+  await click("Codex · t1");
 
   // Even though timeline has 0 events, unified approval bar appears directly above Composer
   const bar = screen.getByRole("region", { name: "当前会话待审批" });
@@ -2580,7 +2580,7 @@ it("PM-540: renders unified ThreadApprovalBar above Composer even with empty tim
     },
   });
   expect(screen.queryByRole("region", { name: "当前会话待审批" })).toBeNull();
-  expect(screen.getByRole("button", { name: "codex · t1" }).querySelector(".status-dot.warn")).toBeNull();
+  expect(screen.getByRole("button", { name: "Codex · t1" }).querySelector(".status-dot.warn")).toBeNull();
 });
 
 it("P0-2: late sendPrompt success does not wipe newly typed identical draft A", async () => {
@@ -2593,7 +2593,7 @@ it("P0-2: late sendPrompt success does not wipe newly typed identical draft A", 
     }],
   });
 
-  await click("codex · t1");
+  await click("Codex · t1");
   replies["thread.prompt"] = () => new Promise(resolve => { resolvePrompt = resolve; });
 
   typeIn("消息", "Same draft A");
@@ -2626,7 +2626,7 @@ it("P1-1: late thread.create does not steal focus or migrate draft C when user s
   typeIn("消息", "Message A");
   await click("发送");
 
-  await click("codex · t1");
+  await click("Codex · t1");
   typeIn("消息", "Draft on t1");
 
   await act(async () => {
@@ -2638,7 +2638,7 @@ it("P1-1: late thread.create does not steal focus or migrate draft C when user s
   // Even if prompt for new-a fails later, A goes back to new-a without touching t1
   await act(async () => { rejectPrompt1(new Error("prompt failed")); });
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Draft on t1");
-  await click("codex · new-a");
+  await click("Codex · new-a");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Message A");
 
   // Scenario B: User clicks 新建对话, submits B, then clicks 新建对话 again and types C
@@ -2657,7 +2657,7 @@ it("P1-1: late thread.create does not steal focus or migrate draft C when user s
   });
   // Focus MUST remain on the fresh new draft page and draft C MUST NOT be stolen into new-b
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Fresh draft C");
-  await click("codex · new-b");
+  await click("Codex · new-b");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
 });
 
@@ -2676,7 +2676,7 @@ it("P1-2: prevents concurrent plain sendPrompt on same thread by routing follow-
       }],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = () => new Promise(resolve => { resolvePromptA = resolve; });
     replies["thread.queue_enqueue"] = () => new Promise(resolve => { rejectEnqueueB = resolve; });
 
@@ -2720,7 +2720,7 @@ it("P1-3: clears enqueued draft atomically by version even if tab is closed befo
     }],
   });
 
-  await click("codex · t1");
+  await click("Codex · t1");
   replies["thread.queue_enqueue"] = () => new Promise(resolve => { resolveEnqueue1 = resolve; });
   typeIn("消息", "Queued before close");
   await click("加入队列");
@@ -2740,7 +2740,7 @@ it("P1-3: clears enqueued draft atomically by version even if tab is closed befo
   replies["thread.queue_enqueue"] = () => new Promise(resolve => { resolveEnqueue2 = resolve; });
   typeIn("消息", "Queued then replaced");
   await click("加入队列");
-  await click("codex · t2");
+  await click("Codex · t2");
   await click("Running t1");
   typeIn("消息", "Brand new draft while waiting");
   await act(async () => { resolveEnqueue2({ item: { ...q1, queue_id: "q-close-2", position: 2, text: "Queued then replaced" } }); });
@@ -2762,7 +2762,7 @@ it("P1-4: end-to-end prompt rollback preserves indentation, trailing whitespace,
     }],
   });
 
-  await click("codex · t1");
+  await click("Codex · t1");
   replies["thread.prompt"] = () => new Promise(resolve => { rejectPrompt = resolve; });
   const rawCode = "  function foo() {\n    return 1;\n  }  ";
   typeIn("消息", rawCode);
@@ -2771,7 +2771,7 @@ it("P1-4: end-to-end prompt rollback preserves indentation, trailing whitespace,
   // RPC sends trimmed text
   expect(calls.findLast(c => c.method === "thread.prompt")).toEqual({
     method: "thread.prompt",
-    params: { thread_id: "t1", text: rawCode.trim() },
+    params: { thread_id: "t1", text: rawCode.trim(), permission_mode: "read_only" },
   });
 
   // User types whitespace-only follow-up while in flight
@@ -2793,7 +2793,7 @@ it("P1-5: prevents duplicate inbox.resolve_permission across tab switches, unrel
     "thread.subscribe": [],
   });
 
-  await click("codex · t1");
+  await click("Codex · t1");
   replies["inbox.resolve_permission"] = () => new Promise(resolve => { resolvePerm = resolve; });
 
   const bar = screen.getByRole("region", { name: "当前会话待审批" });
@@ -2801,8 +2801,8 @@ it("P1-5: prevents duplicate inbox.resolve_permission across tab switches, unrel
   expect(calls.filter(c => c.method === "inbox.resolve_permission")).toHaveLength(1);
 
   // Switch to t2 and back to t1 (runs unrelated selectThread which resets global busy to false!)
-  await click("codex · t2");
-  await click("codex · t1");
+  await click("Codex · t2");
+  await click("Codex · t1");
 
   const barAfter = screen.getByRole("region", { name: "当前会话待审批" });
   const allowBtnAfter = within(barAfter).getByRole("button", { name: "允许一次" }) as HTMLButtonElement;
@@ -2857,7 +2857,7 @@ it("P1-6: real replayed turn_started replaces provisional thread.list updated_at
       }],
     });
 
-    await click("codex · trun");
+    await click("Codex · trun");
     expect(screen.getByText("45s")).toBeTruthy();
   } finally {
     vi.useRealTimers();
@@ -2884,7 +2884,7 @@ it("P1-7: rejected thread.cancel and thread.rollback keep running turn silent st
       ],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     expect(screen.getByText("12s")).toBeTruthy();
 
     // Cancel rejected -> stopwatch MUST survive!
@@ -2914,7 +2914,7 @@ it("P1-7: rejected thread.cancel and thread.rollback keep running turn silent st
         ],
       });
     })();
-    await click("codex · t2");
+    await click("Codex · t2");
     replies2["thread.prompt"] = "turn-new";
     replies2["thread.rollback"] = new Error("rollback rejected");
     typeIn("消息", "Start silent turn");
@@ -2946,7 +2946,7 @@ it("P1-8 & P1-9: keeps silent stopwatch across stderr-only diagnostic tool_resul
       }],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = "turn-1";
     typeIn("消息", "Run skewed turn");
     await click("发送");
@@ -3005,7 +3005,7 @@ it("P0-1 (App integration): remote resolution switching r1 to r2 unmounts r1 but
       "thread.subscribe": [],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     const bar = screen.getByRole("region", { name: "当前会话待审批" });
     const r1Allow = within(bar).getByRole("button", { name: "允许一次" });
 
@@ -3053,7 +3053,7 @@ it("R2-P0-1: blocks laggy click on r2 after r1 -> [] -> 50ms -> r2 gap across Th
       "thread.subscribe": [],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     const bar1 = screen.getByRole("region", { name: "当前会话待审批" });
     const r1Allow = within(bar1).getByRole("button", { name: "允许一次" });
 
@@ -3107,7 +3107,7 @@ it("R2-New-P0: failed thread.create and unsent blank-page drafts stay recoverabl
 
   // Case 1: Unsent draft A on blank page -> switch to t1 -> click 新建对话 -> A is still there
   typeIn("消息", "Unsent blank A");
-  await click("codex · t1");
+  await click("Codex · t1");
   await click("新建对话");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Unsent blank A");
 
@@ -3115,7 +3115,7 @@ it("R2-New-P0: failed thread.create and unsent blank-page drafts stay recoverabl
   replies["thread.create"] = () => new Promise(resolve => { rejectCreate1 = resolve; });
   typeIn("消息", "Failed create A");
   await click("发送");
-  await click("codex · t1");
+  await click("Codex · t1");
   await act(async () => { rejectCreate1(new Error("create offline")); });
   await click("新建对话");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed create A");
@@ -3124,7 +3124,7 @@ it("R2-New-P0: failed thread.create and unsent blank-page drafts stay recoverabl
   replies["thread.create"] = () => new Promise(resolve => { rejectCreate2 = resolve; });
   typeIn("消息", "Failed create A2");
   await click("发送");
-  await click("codex · t1");
+  await click("Codex · t1");
   await click("新建对话");
   typeIn("消息", "New draft C");
   await act(async () => { rejectCreate2(new Error("create timeout")); });
@@ -3147,8 +3147,8 @@ it("R2-P1-1: late thread.create does not steal focus or draft C after closing la
   replies["thread.prompt"] = "turn-a";
   typeIn("消息", "Prompt A");
   await click("发送");
-  await click("codex · t1");
-  await click("关闭 Chat Worker · codex · t1");
+  await click("Codex · t1");
+  await click("关闭 Chat Worker · Codex · t1");
   typeIn("消息", "Draft C after close");
 
   await act(async () => {
@@ -3244,7 +3244,7 @@ it("R2-P1-3: clears draft on enqueue immediately so A failure + B enqueue succes
     }],
   });
 
-  await click("codex · t1");
+  await click("Codex · t1");
   replies["thread.prompt"] = () => new Promise(resolve => { rejectPromptA = resolve; });
   replies["thread.queue_enqueue"] = () => new Promise(resolve => { resolveEnqueueB = resolve; });
 
@@ -3255,12 +3255,12 @@ it("R2-P1-3: clears draft on enqueue immediately so A failure + B enqueue succes
   await click("加入队列");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
 
-  await click("关闭 Chat Worker · codex · t1");
+  await click("关闭 Chat Worker · Codex · t1");
   await act(async () => { rejectPromptA(new Error("A failed")); });
   replies["thread.queue_list"] = { items: [qB] };
   await act(async () => { resolveEnqueueB({ item: qB }); });
 
-  await click("codex · t1");
+  await click("Codex · t1");
   // Queue has B; composer MUST contain only "Prompt A", NOT duplicated "Prompt A\n\nQueued B"
   expect(screen.getByText("Queued B")).toBeTruthy();
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Prompt A");
@@ -3296,7 +3296,7 @@ it("R2-P1-9: negative server clock skew (-60s) does not jump local stopwatch fro
       }],
     });
 
-    await click("codex · t1");
+    await click("Codex · t1");
     replies["thread.prompt"] = "turn-neg";
     typeIn("消息", "Run negative skewed turn");
     await click("发送");
@@ -3342,7 +3342,7 @@ it("R3-P0a: switching target node from an empty thread preserves blank draft A a
 
   // Path A: blank page has draft A -> switch to empty t1 -> switch target node -> blank & 新建对话 still show A
   typeIn("消息", "Blank draft A");
-  await click("codex · t1");
+  await click("Codex · t1");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
 
   await act(async () => {
@@ -3355,13 +3355,13 @@ it("R3-P0a: switching target node from an empty thread preserves blank draft A a
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A");
 
   // Safe migration from non-empty active thread t1 merges with existing blank bucket instead of clobbering it
-  await click("codex · t1");
+  await click("Codex · t1");
   typeIn("消息", "Thread draft D");
   await act(async () => {
     fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "local" } });
   });
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A\n\nThread draft D");
-  await click("codex · t1");
+  await click("Codex · t1");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
 });
 
@@ -3480,7 +3480,7 @@ it("R3-P1: holds source blank lock until selectThread settles so concurrent subm
   await act(async () => {
     resolveCreate2({ thread_id: "new-abandoned", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
   });
-  await click("codex · t1");
+  await click("Codex · t1");
   await act(async () => { resolveSubscribeA([]); });
   expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "new-abandoned" } });
 
