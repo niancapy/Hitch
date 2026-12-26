@@ -5,9 +5,9 @@ use async_trait::async_trait;
 use hitchd_protocol::{AdapterKind, PermissionMode};
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Clone)]
 pub struct AcpSessionConfig {
@@ -175,8 +175,56 @@ impl AcpTurnEvent {
     }
 }
 
+pub(crate) fn command_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(crate) struct StartupStderr {
+    command: String,
+    tail: watch::Receiver<Vec<u8>>,
+}
+
+impl StartupStderr {
+    pub fn new(command: String) -> (Self, watch::Sender<Vec<u8>>) {
+        let (tx, tail) = watch::channel(Vec::new());
+        (Self { command, tail }, tx)
+    }
+
+    pub fn push(tx: &watch::Sender<Vec<u8>>, bytes: &[u8]) {
+        const LIMIT: usize = 512;
+        if !tx.is_closed() {
+            tx.send_modify(|tail| {
+                let chunk = &bytes[bytes.len().saturating_sub(LIMIT)..];
+                tail.drain(..(tail.len() + chunk.len()).saturating_sub(LIMIT));
+                tail.extend_from_slice(chunk);
+            });
+        }
+    }
+
+    pub async fn describe(&self, error: impl std::fmt::Display) -> String {
+        // stdout EOF can precede the final stderr read. Descendants may hold the pipe open.
+        let mut tail = self.tail.clone();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while tail.changed().await.is_ok() {}
+        })
+        .await;
+        let bytes = tail.borrow();
+        let mut message = format!("{}: {error}", self.command);
+        if !bytes.is_empty() {
+            message.push_str(" | stderr: ");
+            message.push_str(String::from_utf8_lossy(&bytes).trim());
+        }
+        message
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AcpError {
+    #[error("ACP startup failed: {0}")]
+    Startup(String),
     #[error(transparent)]
     Pi(#[from] crate::pi_rpc::PiRpcError),
     #[error(transparent)]

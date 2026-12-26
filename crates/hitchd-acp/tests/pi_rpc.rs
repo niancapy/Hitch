@@ -217,6 +217,29 @@ fn session(root: &Path, adapter: AdapterKind) -> AcpSessionConfig {
     }
 }
 
+#[tokio::test]
+async fn cold_start_pi_includes_only_stderr_tail_and_command() {
+    let dir = tempdir().unwrap();
+    let registry = registry(dir.path(), true);
+    fs::write(
+        dir.path().join("pi.mjs"),
+        "console.error('discard-me' + 'x'.repeat(8192) + 'pi failed'); process.exitCode = 7;",
+    )
+    .unwrap();
+    let config = session(dir.path(), AdapterKind::BuiltinPi);
+    let error = timeout(LIMIT, spawn_endpoint(&registry, config, Arc::new(Pending)))
+        .await
+        .unwrap()
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("pi") && error.contains("pi failed"),
+        "{error}"
+    );
+    assert!(!error.contains("discard-me") && error.matches('x').count() <= 512);
+}
+
 struct Pending;
 
 #[async_trait]
