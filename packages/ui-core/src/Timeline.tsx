@@ -661,6 +661,7 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
               key={block.key}
               content={block.text}
               className="message"
+              streaming={live && blockIdx === blocks.length - 1}
               __onParseForTest={onMarkdownParseForTest}
               __parseKeyForTest={id}
             />

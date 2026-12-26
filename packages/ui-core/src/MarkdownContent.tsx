@@ -67,6 +67,13 @@ function isFenceClose(line: string, char: "`" | "~", minLen: number): boolean {
   return fence[0] === char && fence.length >= minLen;
 }
 
+function isStreamingFenceClosePrefix(line: string, char: "`" | "~", fenceLen: number): boolean {
+  const match = /^ {0,3}(`+|~+)$/.exec(line);
+  if (!match) return false;
+  const run = match[1]!;
+  return run[0] === char && run.length >= 1 && run.length < fenceLen;
+}
+
 function matchHeading(line: string): { level: 1 | 2 | 3 | 4; text: string } | null {
   const match = /^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/.exec(line);
   if (!match) return null;
@@ -299,7 +306,7 @@ function parseListBlock(
   };
 }
 
-function parseBlocksInternal(lines: readonly string[], depth: number): MarkdownBlock[] {
+function parseBlocksInternal(lines: readonly string[], depth: number, streaming: boolean): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = [];
   let i = 0;
 
@@ -327,6 +334,12 @@ function parseBlocksInternal(lines: readonly string[], depth: number): MarkdownB
         }
         codeLines.push(candidate);
         i += 1;
+      }
+      if (!closed && streaming && codeLines.length > 0) {
+        const tail = codeLines.at(-1)!;
+        if (isStreamingFenceClosePrefix(tail, fence.char, fence.len)) {
+          codeLines.pop();
+        }
       }
       blocks.push({
         kind: "code",
@@ -359,9 +372,10 @@ function parseBlocksInternal(lines: readonly string[], depth: number): MarkdownB
         quoteLines.push(lines[i]!.replace(/^ {0,3}>\s?/, ""));
         i += 1;
       }
+      const isAtStreamEnd = streaming && i === lines.length;
       const innerBlocks =
         depth < MAX_BLOCKQUOTE_DEPTH
-          ? parseBlocksInternal(quoteLines, depth + 1)
+          ? parseBlocksInternal(quoteLines, depth + 1, isAtStreamEnd)
           : [{ kind: "paragraph" as const, lines: quoteLines }];
       blocks.push({ kind: "blockquote", blocks: innerBlocks });
       continue;
@@ -407,10 +421,10 @@ function parseBlocksInternal(lines: readonly string[], depth: number): MarkdownB
   return blocks;
 }
 
-export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
+export function parseMarkdownBlocks(markdown: string, options?: { streaming?: boolean }): MarkdownBlock[] {
   if (!markdown) return [];
   const normalized = markdown.replace(/\r\n?/g, "\n");
-  return parseBlocksInternal(normalized.split("\n"), 0);
+  return parseBlocksInternal(normalized.split("\n"), 0, Boolean(options?.streaming));
 }
 
 function isWordChar(ch: string | undefined): boolean {
@@ -506,7 +520,7 @@ function findClosingDelimiter(text: string, from: number, delim: string, require
   return -1;
 }
 
-function renderInline(text: string, depth: number, keyPrefix: string): ReactNode[] {
+function renderInline(text: string, depth: number, keyPrefix: string, allowLinks = true): ReactNode[] {
   if (!text) return [];
   if (depth >= MAX_INLINE_DEPTH) return [text];
 
@@ -572,7 +586,7 @@ function renderInline(text: string, depth: number, keyPrefix: string): ReactNode
     }
 
     // 4. Markdown link [label](url) with strict URL whitelist
-    if (ch === "[") {
+    if (allowLinks && ch === "[") {
       const closeBracket = findMatchingBracket(text, i);
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
         const parsed = findLinkUrlEnd(text, closeBracket + 1);
@@ -589,7 +603,7 @@ function renderInline(text: string, depth: number, keyPrefix: string): ReactNode
                 rel="noopener noreferrer"
                 className="md-link"
               >
-                {renderInline(label, depth + 1, `${keyPrefix}-al-${tokenIdx}`)}
+                {renderInline(label, depth + 1, `${keyPrefix}-al-${tokenIdx}`, false)}
               </a>,
             );
           } else {
@@ -603,7 +617,7 @@ function renderInline(text: string, depth: number, keyPrefix: string): ReactNode
     }
 
     // 5. Angle-bracket autolink <https://...> or <mailto:...>
-    if (ch === "<") {
+    if (allowLinks && ch === "<") {
       const gt = text.indexOf(">", i + 1);
       if (gt !== -1 && gt - i < 2048) {
         const candidate = text.slice(i + 1, gt);
@@ -631,6 +645,7 @@ function renderInline(text: string, depth: number, keyPrefix: string): ReactNode
 
     // 6. Bare http:// or https:// autolink
     if (
+      allowLinks &&
       (ch === "h" || ch === "H") &&
       (i === 0 || /[\s([{"']/.test(text[i - 1]!)) &&
       /^https?:\/\/[^\s<>]+/i.test(text.slice(i))
@@ -673,7 +688,7 @@ function renderInline(text: string, depth: number, keyPrefix: string): ReactNode
         flushPlain();
         nodes.push(
           <del key={`${keyPrefix}-d-${tokenIdx++}`}>
-            {renderInline(text.slice(i + 2, closeIdx), depth + 1, `${keyPrefix}-dl-${tokenIdx}`)}
+            {renderInline(text.slice(i + 2, closeIdx), depth + 1, `${keyPrefix}-dl-${tokenIdx}`, allowLinks)}
           </del>,
         );
         i = closeIdx + 2;
@@ -691,7 +706,7 @@ function renderInline(text: string, depth: number, keyPrefix: string): ReactNode
           flushPlain();
           nodes.push(
             <strong key={`${keyPrefix}-bi-${tokenIdx++}`}>
-              <em>{renderInline(text.slice(i + 3, closeIdx), depth + 1, `${keyPrefix}-bil-${tokenIdx}`)}</em>
+              <em>{renderInline(text.slice(i + 3, closeIdx), depth + 1, `${keyPrefix}-bil-${tokenIdx}`, allowLinks)}</em>
             </strong>,
           );
           i = closeIdx + 3;
@@ -710,7 +725,7 @@ function renderInline(text: string, depth: number, keyPrefix: string): ReactNode
           flushPlain();
           nodes.push(
             <strong key={`${keyPrefix}-b-${tokenIdx++}`}>
-              {renderInline(text.slice(i + 2, closeIdx), depth + 1, `${keyPrefix}-bl-${tokenIdx}`)}
+              {renderInline(text.slice(i + 2, closeIdx), depth + 1, `${keyPrefix}-bl-${tokenIdx}`, allowLinks)}
             </strong>,
           );
           i = closeIdx + 2;
@@ -728,7 +743,7 @@ function renderInline(text: string, depth: number, keyPrefix: string): ReactNode
           flushPlain();
           nodes.push(
             <em key={`${keyPrefix}-i-${tokenIdx++}`}>
-              {renderInline(text.slice(i + 1, closeIdx), depth + 1, `${keyPrefix}-il-${tokenIdx}`)}
+              {renderInline(text.slice(i + 1, closeIdx), depth + 1, `${keyPrefix}-il-${tokenIdx}`, allowLinks)}
             </em>,
           );
           i = closeIdx + 1;
@@ -787,41 +802,74 @@ type CodeBlockViewProps = {
 
 const CodeBlockView = memo(function CodeBlockView({ language, code, unclosed }: CodeBlockViewProps) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const mountedRef = useRef(true);
+  const copySeqRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevCodeRef = useRef(code);
+
+  const clearCopyTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
+      mountedRef.current = false;
+      copySeqRef.current += 1;
+      clearCopyTimer();
     };
-  }, []);
+  }, [clearCopyTimer]);
 
-  const scheduleReset = useCallback(() => {
-    if (timerRef.current !== null) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      setCopyState("idle");
-      timerRef.current = null;
-    }, COPY_FEEDBACK_MS);
-  }, []);
+  useEffect(() => {
+    if (prevCodeRef.current === code) return;
+    prevCodeRef.current = code;
+    copySeqRef.current += 1;
+    clearCopyTimer();
+    setCopyState("idle");
+  }, [code, clearCopyTimer]);
+
+  const scheduleReset = useCallback(
+    (reqSeq: number) => {
+      clearCopyTimer();
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        if (!mountedRef.current || copySeqRef.current !== reqSeq) return;
+        setCopyState("idle");
+      }, COPY_FEEDBACK_MS);
+    },
+    [clearCopyTimer],
+  );
 
   const handleCopy = useCallback(() => {
+    const reqSeq = ++copySeqRef.current;
+    clearCopyTimer();
+
+    const isCurrent = () => mountedRef.current && copySeqRef.current === reqSeq;
     const finish = (ok: boolean) => {
+      if (!isCurrent()) return;
       setCopyState(ok ? "copied" : "failed");
-      scheduleReset();
+      scheduleReset(reqSeq);
     };
 
     const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
     if (clipboard && typeof clipboard.writeText === "function") {
       void clipboard.writeText(code).then(
-        () => finish(true),
-        () => finish(fallbackCopyText(code)),
+        () => {
+          if (!isCurrent()) return;
+          finish(true);
+        },
+        () => {
+          if (!isCurrent()) return;
+          finish(fallbackCopyText(code));
+        },
       );
       return;
     }
     finish(fallbackCopyText(code));
-  }, [code, scheduleReset]);
+  }, [code, clearCopyTimer, scheduleReset]);
 
   const tokens = useMemo(() => tokenizeCode(code, language), [code, language]);
   const displayLang = language || "text";
@@ -976,6 +1024,7 @@ function renderBlocks(blocks: readonly MarkdownBlock[], keyPrefix: string): Reac
 export type MarkdownContentProps = {
   content: string;
   className?: string;
+  streaming?: boolean;
   /** @internal Test-only hook invoked only when markdown AST is parsed. */
   __onParseForTest?: (parseKey?: string) => void;
   /** @internal Test-only identifier passed to __onParseForTest. */
@@ -985,6 +1034,7 @@ export type MarkdownContentProps = {
 export const MarkdownContent = memo(function MarkdownContent({
   content,
   className,
+  streaming = false,
   __onParseForTest,
   __parseKeyForTest,
 }: MarkdownContentProps) {
@@ -995,8 +1045,8 @@ export const MarkdownContent = memo(function MarkdownContent({
 
   const blocks = useMemo(() => {
     onParseRef.current?.(parseKeyRef.current);
-    return parseMarkdownBlocks(content);
-  }, [content]);
+    return parseMarkdownBlocks(content, { streaming });
+  }, [content, streaming]);
 
   const combinedClass = className ? `${className} markdown-body` : "markdown-body";
   return <div className={combinedClass}>{renderBlocks(blocks, "md")}</div>;

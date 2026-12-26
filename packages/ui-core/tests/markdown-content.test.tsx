@@ -488,3 +488,243 @@ it("protects Markdown code copy button specificity (.btn.md-code-copy) and scrol
   expect(stylesCss).toMatch(/\.btn\.md-code-copy\s*\{/);
   expect(stylesCss).toMatch(/\.md-table-wrap\s*\{[\s\S]*?overflow-x:\s*auto/);
 });
+
+it("never nests <a> elements inside Markdown link labels (autolinks, angle links, and nested Markdown links)", () => {
+  const md = [
+    "[https://example.com](https://example.com/docs_(v2))",
+    "[**https://example.org**](https://example.org/bold-target)",
+    "[<https://angle.example.com>](https://example.com/angle-target)",
+    "[outer [inner](https://inner.example.com)](https://example.com/outer-target)",
+  ].join("\n\n");
+
+  const { container } = render(<MarkdownContent content={md} />);
+
+  // Must never emit nested <a> inside <a>
+  expect(container.querySelector("a a")).toBeNull();
+
+  const links = Array.from(container.querySelectorAll("a"));
+  expect(links).toHaveLength(4);
+
+  expect(links[0]!.getAttribute("href")).toBe("https://example.com/docs_(v2)");
+  expect(links[0]!.textContent).toBe("https://example.com");
+
+  expect(links[1]!.getAttribute("href")).toBe("https://example.org/bold-target");
+  expect(links[1]!.querySelector("strong")?.textContent).toBe("https://example.org");
+
+  expect(links[2]!.getAttribute("href")).toBe("https://example.com/angle-target");
+  expect(links[2]!.textContent).toBe("<https://angle.example.com>");
+
+  expect(links[3]!.getAttribute("href")).toBe("https://example.com/outer-target");
+  expect(links[3]!.textContent).toBe("outer [inner](https://inner.example.com)");
+});
+
+it("hides streaming closing fence prefix until disambiguated or streaming ends, and Timeline passes streaming only to the last block of an active turn", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+
+  // 1. Streaming char-by-char closing fence: ` -> `` -> ```
+  const { container, rerender } = render(
+    <MarkdownContent content={"```rust\nfn main() {}\n`"} streaming />,
+  );
+  let codeBlock = container.querySelector(".md-code-block") as HTMLElement;
+  expect(codeBlock.getAttribute("data-streaming")).toBe("true");
+  expect(codeBlock.querySelector("code")?.textContent).toBe("fn main() {}");
+
+  await act(async () => {
+    fireEvent.click(within(codeBlock).getByRole("button", { name: "复制代码" }));
+    await Promise.resolve();
+  });
+  expect(writeText).toHaveBeenLastCalledWith("fn main() {}");
+
+  // Up to 3 leading spaces + 2 backticks is still a closing fence candidate
+  rerender(<MarkdownContent content={"```rust\nfn main() {}\n   ``"} streaming />);
+  codeBlock = container.querySelector(".md-code-block") as HTMLElement;
+  expect(codeBlock.getAttribute("data-streaming")).toBe("true");
+  expect(codeBlock.querySelector("code")?.textContent).toBe("fn main() {}");
+
+  // Once closed with ```, body stays identical and data-streaming clears
+  rerender(<MarkdownContent content={"```rust\nfn main() {}\n```"} streaming />);
+  codeBlock = container.querySelector(".md-code-block") as HTMLElement;
+  expect(codeBlock.getAttribute("data-streaming")).toBeNull();
+  expect(codeBlock.querySelector("code")?.textContent).toBe("fn main() {}");
+
+  // 2. Non-closing continuation immediately restores literal characters
+  rerender(<MarkdownContent content={"```rust\nfn main() {}\n`"} streaming />);
+  expect(container.querySelector(".md-code-block code")?.textContent).toBe("fn main() {}");
+
+  rerender(<MarkdownContent content={"```rust\nfn main() {}\n`not-a-fence`"} streaming />);
+  expect(container.querySelector(".md-code-block code")?.textContent).toBe("fn main() {}\n`not-a-fence`");
+
+  // 4-space indent or mismatched fence char is NOT a closing candidate
+  rerender(<MarkdownContent content={"```rust\nfn main() {}\n    `"} streaming />);
+  expect(container.querySelector(".md-code-block code")?.textContent).toBe("fn main() {}\n    `");
+
+  rerender(<MarkdownContent content={"```rust\nfn main() {}\n~"} streaming />);
+  expect(container.querySelector(".md-code-block code")?.textContent).toBe("fn main() {}\n~");
+
+  // 3. When streaming turns false (or default false), pending candidate prefix restores immediately
+  rerender(<MarkdownContent content={"```rust\nfn main() {}\n``"} streaming />);
+  expect(container.querySelector(".md-code-block code")?.textContent).toBe("fn main() {}");
+
+  rerender(<MarkdownContent content={"```rust\nfn main() {}\n``"} streaming={false} />);
+  expect(container.querySelector(".md-code-block code")?.textContent).toBe("fn main() {}\n``");
+
+  rerender(<MarkdownContent content={"```rust\nfn main() {}\n``"} />);
+  expect(container.querySelector(".md-code-block code")?.textContent).toBe("fn main() {}\n``");
+
+  // 4. Timeline passes streaming=true ONLY to the last block of an active turn
+  const activeEvents: ThreadEvent[] = [
+    ev(1, "turn-1", "user_message", { text: "Completed turn" }),
+    ev(2, "turn-1", "turn_completed", { final_text: "```rust\nlet done = 1;\n``" }),
+    ev(3, "turn-2", "user_message", { text: "Active turn" }),
+    ev(4, "turn-2", "assistant_delta", { text: "```rust\nlet first = 1;\n``" }),
+    ev(5, "turn-2", "tool_call", { text: "read_file" }),
+    ev(6, "turn-2", "assistant_delta", { text: "```rust\nfn main() {}\n``" }),
+  ];
+
+  const timelineRender = render(
+    <Timeline
+      events={activeEvents}
+      busy
+      onRollback={() => {}}
+      onOpenDiff={() => {}}
+      onHandoff={() => {}}
+      onInspectTrace={() => {}}
+    />,
+  );
+
+  const turn1Codes = timelineRender.container.querySelectorAll('article[data-turn-id="turn-1"] .md-code-block code');
+  expect(turn1Codes).toHaveLength(1);
+  expect(turn1Codes[0]!.textContent).toBe("let done = 1;\n``");
+
+  const turn2Codes = timelineRender.container.querySelectorAll('article[data-turn-id="turn-2"] .md-code-block code');
+  expect(turn2Codes).toHaveLength(2);
+  // Earlier assistant block before tool_call is not the last block -> not streaming
+  expect(turn2Codes[0]!.textContent).toBe("let first = 1;\n``");
+  // Final assistant block of live turn -> streaming hides candidate closing prefix
+  expect(turn2Codes[1]!.textContent).toBe("fn main() {}");
+
+  // Once turn-2 completes, streaming becomes false and the literal prefix restores
+  timelineRender.rerender(
+    <Timeline
+      events={[...activeEvents, ev(7, "turn-2", "turn_completed", {})]}
+      busy={false}
+      onRollback={() => {}}
+      onOpenDiff={() => {}}
+      onHandoff={() => {}}
+      onInspectTrace={() => {}}
+    />,
+  );
+  const turn2CodesAfter = timelineRender.container.querySelectorAll(
+    'article[data-turn-id="turn-2"] .md-code-block code',
+  );
+  expect(turn2CodesAfter[1]!.textContent).toBe("fn main() {}\n``");
+});
+
+it("clears code copy state on code change and ignores stale or unmounted clipboard settlements without fallback or timer leaks", async () => {
+  vi.useFakeTimers();
+
+  const createDeferred = () => {
+    let resolve!: () => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  // 1. Copying code A then appending to AB resets "已复制" and clears the 1500ms timer
+  const writeImmediate = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: writeImmediate },
+  });
+
+  const view1 = render(<MarkdownContent content={"```ts\nconst a = 1;\n```"} />);
+  await act(async () => {
+    fireEvent.click(within(view1.container).getByRole("button", { name: "复制代码" }));
+    await Promise.resolve();
+  });
+  expect(within(view1.container).getByText("已复制")).toBeTruthy();
+  expect(vi.getTimerCount()).toBe(1);
+
+  view1.rerender(<MarkdownContent content={"```ts\nconst a = 1;\nconst b = 2;\n```"} />);
+  expect(within(view1.container).queryByText("已复制")).toBeNull();
+  expect(within(view1.container).getByText("复制")).toBeTruthy();
+  expect(vi.getTimerCount()).toBe(0);
+  view1.unmount();
+
+  // 2. Rejecting a stale writeText(A) after code changed to AB must NOT fallback-copy A or schedule a timer
+  const dStaleReject = createDeferred();
+  const writeStale = vi.fn().mockReturnValue(dStaleReject.promise);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: writeStale },
+  });
+  const execCommand = vi.fn().mockReturnValue(true);
+  Object.defineProperty(document, "execCommand", {
+    configurable: true,
+    value: execCommand,
+  });
+
+  const view2 = render(<MarkdownContent content={"```ts\nconst oldCode = 1;\n```"} />);
+  fireEvent.click(within(view2.container).getByRole("button", { name: "复制代码" }));
+  expect(writeStale).toHaveBeenCalledWith("const oldCode = 1;");
+
+  view2.rerender(<MarkdownContent content={"```ts\nconst oldCode = 1;\nconst nextCode = 2;\n```"} />);
+
+  await act(async () => {
+    dStaleReject.reject(new Error("stale permission denied"));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  expect(execCommand).not.toHaveBeenCalled();
+  expect(within(view2.container).queryByText("已复制")).toBeNull();
+  expect(within(view2.container).queryByText("复制失败")).toBeNull();
+  expect(within(view2.container).getByText("复制")).toBeTruthy();
+  expect(vi.getTimerCount()).toBe(0);
+  view2.unmount();
+
+  // 3a. Settling writeText (resolve) after unmount must NOT schedule a new 1500ms timer
+  const dUnmountResolve = createDeferred();
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: vi.fn().mockReturnValue(dUnmountResolve.promise) },
+  });
+
+  const view3 = render(<MarkdownContent content={"```ts\nconst u1 = 1;\n```"} />);
+  fireEvent.click(within(view3.container).getByRole("button", { name: "复制代码" }));
+  view3.unmount();
+
+  await act(async () => {
+    dUnmountResolve.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(vi.getTimerCount()).toBe(0);
+
+  // 3b. Settling writeText (reject) after unmount must NOT fallback-copy or schedule a timer
+  const dUnmountReject = createDeferred();
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: vi.fn().mockReturnValue(dUnmountReject.promise) },
+  });
+  execCommand.mockClear();
+
+  const view4 = render(<MarkdownContent content={"```ts\nconst u2 = 2;\n```"} />);
+  fireEvent.click(within(view4.container).getByRole("button", { name: "复制代码" }));
+  view4.unmount();
+
+  await act(async () => {
+    dUnmountReject.reject(new Error("unmounted failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(execCommand).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
