@@ -114,9 +114,20 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     switch (method) {
         case 'session/set_model':
             model = params.modelId + '/' + params.effort;
+            if (params.modelId === 'switch') {
+                update({sessionUpdate:'available_commands_update', availableCommands:[{name:'/compress'}]});
+                update({sessionUpdate:'available_commands_update', availableCommands:[{name:'compact'}]});
+            }
+            return reply({});
+        case 'session/set_config_option':
+            assert.equal(params.configId, 'effort');
+            update({sessionUpdate:'available_commands_update', availableCommands:[{name:'/compact'}]});
             return reply({});
         case 'session/steer':
             steered = params.text;
+            if (steered === 'clear') {
+                update({sessionUpdate:'available_commands_update', availableCommands:[]});
+            }
             return reply({});
         case 'session/cancel':
             assert.equal(id, undefined);
@@ -330,6 +341,59 @@ async fn prompt(endpoint: &mut dyn AcpEndpoint, text: &str) -> (AcpTurnResult, V
         })
     );
     (result, events)
+}
+
+fn assert_replayed_commands(events: &[AcpTurnEvent], expected: &[&str]) {
+    let AcpTurnEvent::AvailableCommands { commands } = &events[0] else {
+        panic!(
+            "expected commands before the first delta, got {:?}",
+            events[0]
+        );
+    };
+    assert_eq!(commands, expected);
+    assert!(
+        !events[1..]
+            .iter()
+            .any(|e| matches!(e, AcpTurnEvent::AvailableCommands { .. }))
+    );
+}
+
+#[tokio::test]
+async fn effort_handshake_preserves_commands_until_observed() {
+    let root = tempdir().unwrap();
+    let (registry, mut config) =
+        fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, true);
+    config.model = None;
+    let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+    timeout(LIMIT, endpoint.prompt("first", None))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, events) = prompt(&mut *endpoint, "second").await;
+    assert_replayed_commands(&events, &["compact"]);
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn commands_between_turns_replay_only_the_latest_update_once() {
+    let root = tempdir().unwrap();
+    let (registry, config) = fixture(root.path(), AdapterKind::Codex, PermissionMode::Ask, true);
+    let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+    prompt(&mut *endpoint, "first").await;
+    endpoint.set_model("switch", None).await.unwrap();
+    let (_, events) = prompt(&mut *endpoint, "second").await;
+    assert_replayed_commands(&events, &["compact"]);
+    endpoint.set_model("switch", None).await.unwrap();
+    endpoint.steer("clear").await.unwrap();
+    let (_, events) = prompt(&mut *endpoint, "second").await;
+    assert_replayed_commands(&events, &[]);
+    let (_, events) = prompt(&mut *endpoint, "second").await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AcpTurnEvent::AvailableCommands { .. }))
+    );
+    endpoint.shutdown().await.unwrap();
 }
 
 #[tokio::test]

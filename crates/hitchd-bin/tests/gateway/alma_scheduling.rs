@@ -4,6 +4,10 @@ use hitchd_bin::gateway::acp_pool::*;
 use std::{fs, path::PathBuf};
 
 async fn fixture(window: &str, commands: &str) -> Server {
+    fixture_with_defaults(window, commands, false).await
+}
+
+async fn fixture_with_defaults(window: &str, commands: &str, defaults: bool) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let home = HitchHomePaths::new(dir.path());
     let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
@@ -23,10 +27,16 @@ const finish = (toolCallId, rawOutput) => update({
     sessionUpdate:"tool_call_update", toolCallId, status:"completed", rawOutput
 });
 const usage = input => update({sessionUpdate:"usage_update", input, cost:{amount:0}});
+let advertised = false;
 require("node:readline").createInterface({input:process.stdin}).on("line", async line => {
     const {method, id, params} = JSON.parse(line);
     if (method === "initialize") return send({id,result:{protocolVersion:1}});
     if (method === "session/new") return send({id,result:{sessionId}});
+    if (method === "session/set_model" && params.modelId === "initial" &&
+        params.effort === "high" && !advertised) {
+        advertised = true;
+        update({sessionUpdate:"available_commands_update",availableCommands:[{name:"compact"}]});
+    }
     if (method === "session/cancel") return fs.writeFileSync("cancelled", sessionId);
     if (method !== "session/prompt") return send({id,result:{}});
     const text = params.prompt[0].text;
@@ -95,8 +105,8 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
     slot.enabled = true;
     slot.binary_path = Some("node".into());
     slot.args = vec![script.to_str().unwrap().into()];
-    slot.default_model = None;
-    slot.default_effort = None;
+    slot.default_model = defaults.then(|| "initial".into());
+    slot.default_effort = defaults.then(|| "high".into());
     slot.extra_env
         .insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), window.into());
     slot.extra_env
@@ -290,6 +300,20 @@ async fn standard_used_without_billing_triggers_compaction() {
 #[tokio::test]
 async fn cost_snapshot_preserves_standard_used() {
     assert_compacts("used and cost", "/compact").await;
+}
+
+#[tokio::test]
+async fn handshake_commands_compact_at_ninety_percent_without_replay() {
+    let server = fixture_with_defaults("1k", "", true).await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    complete(&server, &mut ws, &id, "full").await;
+    complete(&server, &mut ws, &id, "next").await;
+    let log = prompts(&server, &id);
+    assert_eq!(log[1]["text"], "/compact");
+    assert_eq!(log[2]["text"], "next");
+    assert_eq!(log[0]["sessionId"], log[1]["sessionId"]);
+    assert_eq!(log[0]["sessionId"], log[2]["sessionId"]);
 }
 
 #[tokio::test]
