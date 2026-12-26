@@ -24,6 +24,7 @@ import {
   type MeshResourceDashboard, type QueuedMessage, type QueueUpdatedNotification,
   type ThreadQueueEnqueueParams, type ThreadQueueEditParams, type ThreadQueueRemoveParams,
   type TurnContinuationRecord, type TurnContinuationUpdatedNotification,
+  type SshTransportSetParams, type RelayConfigureParams, type RelayPairParams, type RelayRevokeParams,
 } from "@hitch/protocol";
 
 function socketUrl() {
@@ -1472,6 +1473,33 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     if (version === hostVersion.current) setHosts(result);
   }
 
+  async function setSshTransport(params: SshTransportSetParams) {
+    const result = await client.hostsSshTransportSet(params);
+    await refreshHosts();
+    return result;
+  }
+
+  async function configureRelay(params: RelayConfigureParams) {
+    const result = await client.hostsRelayConfigure(params);
+    await refreshHosts();
+    return result;
+  }
+
+  async function inviteRelay() {
+    return client.hostsRelayInvite();
+  }
+
+  async function pairRelay(params: RelayPairParams) {
+    const result = await client.hostsRelayPair(params);
+    await refreshHosts();
+    return result;
+  }
+
+  async function revokeRelay(params: RelayRevokeParams) {
+    await client.hostsRelayRevoke(params);
+    await refreshHosts();
+  }
+
   async function connect(target_id: string) {
     setBootstrap(current => ({ ...current, [target_id]: { inFlight: true } }));
     try {
@@ -1905,6 +1933,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
+    setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, selectSettings, updateSettings,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,

@@ -1,0 +1,358 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  HitchRpcClient,
+  type HostsListResult,
+  type RelayInvitation,
+  type RemoteDaemonServerEntry,
+  type SshHostTarget,
+} from "@hitch/protocol";
+import { RemoteHosts } from "../src";
+
+const EMOJI_RE = /[\u{2300}-\u{23FF}\u{25A0}-\u{27BF}\u{2B00}-\u{2BFF}\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{FE0F}]/u;
+
+function sampleInvitation(overrides: Partial<RelayInvitation> = {}): RelayInvitation {
+  return {
+    v: 1,
+    role: "mesh",
+    origin: "wss://relay.example.test",
+    routing_token: "rt_ephemeral_token_0123456789",
+    kid: "kid-1",
+    psk: "psk_ephemeral_secret_0123456789",
+    node_id: "remote-relay-1",
+    public_key_hex: "a".repeat(64),
+    nonce: "nonce_ephemeral_0123456789",
+    expires_at_ms: Date.now() + 300_000,
+    signature: "sig_0123456789",
+    ...overrides,
+  };
+}
+
+function makeTarget(overrides: Partial<SshHostTarget> = {}): SshHostTarget {
+  return {
+    target_id: "ssh-dev",
+    label: "Dev Linux",
+    source: { kind: "ssh_config", alias: "dev-linux" },
+    hostname: "dev.internal",
+    port: 22,
+    username: "ubuntu",
+    identity_file: null,
+    proxy_jump: null,
+    use_multiplexing: true,
+    reconnect_on_launch: true,
+    bound_node_id: "node-ssh",
+    transport_mode: "auto",
+    transport_revision: 3,
+    connection_state: { status: "connected", daemon_version: "0.7.0" },
+    ...overrides,
+  };
+}
+
+function makeServer(overrides: Partial<RemoteDaemonServerEntry> = {}): RemoteDaemonServerEntry {
+  return {
+    node_id: "node-direct",
+    alias: "Studio Mac",
+    endpoint_url: "ws://10.0.0.5:9400/mesh",
+    active_path: "direct_ws",
+    online: true,
+    latency_ms: 8,
+    daemon_version: "0.7.0",
+    enabled_agents: [{ slot: "codex" }],
+    reconnect_on_launch: true,
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  sessionStorage.clear();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+it("switches SSH transport mode with expected_revision, disables in-flight selector, handles errors, and renders ActivePath badges", async () => {
+  const servers: RemoteDaemonServerEntry[] = [
+    makeServer({ node_id: "n-direct", alias: "Direct Box", active_path: "direct_ws" }),
+    makeServer({ node_id: "n-fwd", alias: "Tunnel Box", active_path: "ssh_forward" }),
+    makeServer({ node_id: "n-stdio", alias: "Stdio Box", active_path: "ssh_stdio" }),
+    makeServer({ node_id: "n-relay", alias: "Relay Box", endpoint_url: "relay://n-relay", active_path: "blind_relay" }),
+    makeServer({ node_id: "n-via", alias: "Via Box", active_path: "via" }),
+  ];
+  const target = makeTarget({ target_id: "ssh-1", label: "Build Box", bound_node_id: "n-fwd", transport_mode: "auto", transport_revision: 4 });
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local Workstation",
+    relay_status: "disabled",
+    servers,
+    ssh_targets: [target],
+  };
+
+  let resolveSwitch!: () => void;
+  const onSetSshTransport = vi.fn()
+    .mockImplementationOnce(() => new Promise<void>(resolve => { resolveSwitch = resolve; }))
+    .mockRejectedValueOnce(Object.assign(new Error("Revision conflict"), { code: 409 }));
+
+  const { container } = render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onSetSshTransport={onSetSshTransport}
+    />,
+  );
+
+  // ActivePath badges on servers
+  expect(within(screen.getByText("Direct Box").closest("section")!).getByText("直连 Mesh")).toBeTruthy();
+  expect(within(screen.getByText("Tunnel Box").closest("section")!).getByText("SSH -L 隧道")).toBeTruthy();
+  expect(within(screen.getByText("Stdio Box").closest("section")!).getByText("SSH Stdio")).toBeTruthy();
+  expect(within(screen.getByText("Relay Box").closest("section")!).getByText("自托管盲中继")).toBeTruthy();
+  expect(within(screen.getByText("Via Box").closest("section")!).getByText("中转路由")).toBeTruthy();
+  expect(screen.getAllByText(/端到端 Noise 加密/).length).toBeGreaterThanOrEqual(1);
+
+  const sshCard = within(screen.getByText("Build Box").closest("section")!);
+  const select = sshCard.getByLabelText("传输模式") as HTMLSelectElement;
+  expect(select.value).toBe("auto");
+
+  fireEvent.change(select, { target: { value: "ssh_forward" } });
+  expect(onSetSshTransport).toHaveBeenCalledWith({
+    target_id: "ssh-1",
+    mode: "ssh_forward",
+    expected_revision: 4,
+  });
+  expect(select.disabled).toBe(true);
+
+  await act(async () => { resolveSwitch(); });
+  await waitFor(() => expect(select.disabled).toBe(false));
+
+  // Trigger a 409 conflict error
+  fireEvent.change(select, { target: { value: "ssh_stdio" } });
+  await waitFor(() => {
+    expect(sshCard.getByRole("alert").textContent).toMatch(/版本|冲突|刷新/);
+  });
+
+  // Zero emoji anywhere
+  expect(container.textContent).not.toMatch(EMOJI_RE);
+});
+
+it("configures blind relay using password inputs with zero storage persistence and renders all desensitized statuses", async () => {
+  const localSet = vi.spyOn(Storage.prototype, "setItem");
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "credentials_required",
+    servers: [],
+    ssh_targets: [],
+  };
+  const onConfigureRelay = vi.fn().mockResolvedValue({ relay_status: "registered", session_only: true });
+
+  const { rerender } = render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onConfigureRelay={onConfigureRelay}
+    />,
+  );
+
+  const relayCard = within(screen.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+  expect(relayCard.getByText(/需要重新提供凭据/)).toBeTruthy();
+
+  const originInput = relayCard.getByLabelText("中继地址") as HTMLInputElement;
+  const credInput = relayCard.getByLabelText("中继凭据") as HTMLInputElement;
+  expect(credInput.type).toBe("password");
+
+  fireEvent.change(originInput, { target: { value: "wss://relay.company.internal" } });
+  fireEvent.change(credInput, { target: { value: "super-secret-reg-key" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "保存并连接中继" }));
+
+  await waitFor(() => {
+    expect(onConfigureRelay).toHaveBeenCalledWith({
+      enabled: true,
+      origin: "wss://relay.company.internal",
+      credential: "super-secret-reg-key",
+    });
+  });
+
+  // Secret input must be cleared after submit and never written to Web Storage
+  await waitFor(() => expect(credInput.value).toBe(""));
+  expect(localSet).not.toHaveBeenCalled();
+
+  // Signed token mode exposes routing_token password input
+  const authMode = relayCard.getByLabelText("凭据模式") as HTMLSelectElement;
+  fireEvent.change(authMode, { target: { value: "signed_token" } });
+  const tokenInput = relayCard.getByLabelText("路由令牌 (Routing Token)") as HTMLInputElement;
+  expect(tokenInput.type).toBe("password");
+
+  fireEvent.change(originInput, { target: { value: "wss://relay.company.internal" } });
+  fireEvent.change(credInput, { target: { value: "jwt.header.sig" } });
+  fireEvent.change(tokenInput, { target: { value: "rt_bound_12345" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "保存并连接中继" }));
+
+  await waitFor(() => {
+    expect(onConfigureRelay).toHaveBeenLastCalledWith({
+      enabled: true,
+      origin: "wss://relay.company.internal",
+      credential: "jwt.header.sig",
+      routing_token: "rt_bound_12345",
+    });
+  });
+  expect(localSet).not.toHaveBeenCalled();
+
+  // Rerender across remaining RelayStatus states
+  rerender(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={{ ...hosts, relay_status: "registered" }}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onConfigureRelay={onConfigureRelay}
+    />,
+  );
+  expect(relayCard.getByText(/已连接注册/)).toBeTruthy();
+  expect(relayCard.getByText("wss://relay.company.internal")).toBeTruthy();
+  expect(relayCard.queryByText(/super-secret-reg-key/)).toBeNull();
+  expect(relayCard.queryByText(/jwt\.header\.sig/)).toBeNull();
+
+  rerender(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={{ ...hosts, relay_status: "reconnecting" }}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onConfigureRelay={onConfigureRelay}
+    />,
+  );
+  expect(relayCard.getByText(/重连中/)).toBeTruthy();
+
+  rerender(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={{ ...hosts, relay_status: "rejected" }}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onConfigureRelay={onConfigureRelay}
+    />,
+  );
+  expect(relayCard.getByText(/凭据被拒绝|连接被拒绝/)).toBeTruthy();
+});
+
+it("issues and copies one-time relay invitation, validates and pairs invitations, and revokes blind-relay peers", async () => {
+  const localSet = vi.spyOn(Storage.prototype, "setItem");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+
+  const invitation = sampleInvitation();
+  const onInviteRelay = vi.fn().mockResolvedValue({ invitation });
+  const onPairRelay = vi.fn().mockResolvedValue(
+    makeServer({ node_id: invitation.node_id, alias: "Paired Peer", active_path: "blind_relay" }),
+  );
+  const onRevokeRelay = vi.fn().mockResolvedValue(undefined);
+
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [
+      makeServer({
+        node_id: "peer-blind-1",
+        alias: "Home Desktop",
+        endpoint_url: "relay://peer-blind-1",
+        active_path: "blind_relay",
+      }),
+    ],
+    ssh_targets: [],
+  };
+
+  render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onInviteRelay={onInviteRelay}
+      onPairRelay={onPairRelay}
+      onRevokeRelay={onRevokeRelay}
+    />,
+  );
+
+  const relayCard = within(screen.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+
+  // 1. Issue invitation
+  fireEvent.click(relayCard.getByRole("button", { name: "生成配对邀请" }));
+  await waitFor(() => expect(onInviteRelay).toHaveBeenCalledTimes(1));
+
+  const inviteDisplay = await relayCard.findByLabelText("一次性配对邀请") as HTMLTextAreaElement;
+  expect(JSON.parse(inviteDisplay.value)).toEqual(invitation);
+
+  // Copy invitation
+  fireEvent.click(relayCard.getByRole("button", { name: /复制邀请/ }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(inviteDisplay.value));
+  expect(relayCard.getByRole("button", { name: /已复制/ })).toBeTruthy();
+
+  // Clear invitation display
+  fireEvent.click(relayCard.getByRole("button", { name: "清空显示" }));
+  expect(relayCard.queryByLabelText("一次性配对邀请")).toBeNull();
+  expect(localSet).not.toHaveBeenCalled();
+
+  // 2. Pair validation: invalid JSON -> alert without calling onPairRelay
+  const pairInput = relayCard.getByLabelText("粘贴对端配对邀请") as HTMLTextAreaElement;
+  fireEvent.change(pairInput, { target: { value: "{not-json" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "配对连接" }));
+  expect(relayCard.getByRole("alert").textContent).toMatch(/JSON|格式/);
+  expect(onPairRelay).not.toHaveBeenCalled();
+
+  // Incomplete JSON object -> alert without calling onPairRelay
+  fireEvent.change(pairInput, { target: { value: JSON.stringify({ v: 1, origin: "wss://relay.example.test" }) } });
+  fireEvent.click(relayCard.getByRole("button", { name: "配对连接" }));
+  expect(relayCard.getByRole("alert").textContent).toMatch(/缺少|必填|字段/);
+  expect(onPairRelay).not.toHaveBeenCalled();
+
+  // Valid invitation -> calls onPairRelay and clears textarea
+  fireEvent.change(pairInput, { target: { value: JSON.stringify(invitation) } });
+  fireEvent.click(relayCard.getByRole("button", { name: "配对连接" }));
+  await waitFor(() => expect(onPairRelay).toHaveBeenCalledWith({ invitation }));
+  await waitFor(() => expect(pairInput.value).toBe(""));
+  expect(localSet).not.toHaveBeenCalled();
+
+  // 3. Revoke blind-relay peer with inline confirmation
+  const serverCard = within(screen.getByText("Home Desktop").closest("section")!);
+  fireEvent.click(serverCard.getByRole("button", { name: "撤销中继访问" }));
+  expect(onRevokeRelay).not.toHaveBeenCalled();
+  fireEvent.click(serverCard.getByRole("button", { name: "确认撤销" }));
+  await waitFor(() => expect(onRevokeRelay).toHaveBeenCalledWith({ node_id: "peer-blind-1" }));
+});

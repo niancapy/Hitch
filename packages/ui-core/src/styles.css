@@ -930,6 +930,107 @@ main, .studio {
 
 .hosts input[name="bind"] {
   width: 15em;
+  max-width: 100%;
+}
+
+.host-endpoint,
+.relay-origin-code {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.relay-status-bar {
+  align-items: flex-start;
+}
+
+.relay-status-copy {
+  gap: 4px;
+  min-width: 0;
+}
+
+.relay-icon-ok {
+  color: var(--status-success);
+}
+
+.relay-icon-warn {
+  color: var(--status-warn);
+}
+
+.relay-security-note {
+  align-items: flex-start;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.relay-security-note svg {
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.relay-e2ee-inline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.relay-e2ee-inline svg {
+  color: var(--accent);
+}
+
+.relay-section {
+  gap: 10px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 12px;
+}
+
+.relay-config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.relay-config-grid label select {
+  width: 100%;
+  margin-top: 4px;
+  color: var(--text-primary);
+}
+
+.relay-invite-box {
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.relay-mono-field {
+  margin-top: 4px;
+  font: 12px/1.45 var(--mono);
+  word-break: break-all;
+}
+
+.ssh-transport-row {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+  justify-content: space-between;
+}
+
+.ssh-transport-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ssh-transport-control select {
+  min-width: 152px;
+  max-width: 100%;
+  color: var(--text-primary);
 }
 
 .pair-form {
@@ -2586,8 +2687,19 @@ pre {
 }
 
 @media (max-width: 650px) {
-  .pair-form {
+  .pair-form,
+  .relay-config-grid {
     grid-template-columns: 1fr;
+  }
+  .hosts input[name="bind"] {
+    width: 100%;
+  }
+  .ssh-transport-control {
+    width: 100%;
+  }
+  .ssh-transport-control select {
+    flex: 1;
+    min-width: 0;
   }
   .node-switcher {
     grid-template-columns: repeat(2, minmax(0, 1fr));

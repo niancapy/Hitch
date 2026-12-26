@@ -1,0 +1,269 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import type {
+  HostsListResult,
+  NodeAgentSlotConfig,
+  NodeSettingsSnapshot,
+  RelayInvitation,
+} from "@hitch/protocol";
+import { App } from "../src/App";
+
+const codex: NodeAgentSlotConfig = {
+  adapter: { slot: "codex" },
+  label: "Codex",
+  enabled: true,
+  binary_path: null,
+  default_model: null,
+  default_effort: null,
+  default_provider: null,
+  args: [],
+  extra_env: {},
+  opens_as: "follow_default",
+  tui_command: null,
+  tui_extra_args: [],
+};
+
+const settings: NodeSettingsSnapshot = {
+  node_id: "local",
+  display_name: "Local",
+  os_arch: "test",
+  daemon_version: "0.7.0",
+  config_revision: 1,
+  worktree_root: "/test",
+  enable_os_sandbox: false,
+  auto_allow_command_prefixes: [],
+  today_api_spent_usd: 0,
+  daily_api_cap_usd: 10,
+  builtin_pi_providers: [],
+  agent_configs: [codex],
+  agent_probes: [],
+};
+
+const sampleInvite: RelayInvitation = {
+  v: 1,
+  role: "mesh",
+  origin: "wss://relay.example.test",
+  routing_token: "rt_wire_test_token",
+  kid: "kid-wire",
+  psk: "psk_wire_test_secret",
+  node_id: "remote-node-2",
+  public_key_hex: "b".repeat(64),
+  nonce: "nonce_wire_test",
+  expires_at_ms: Date.now() + 300_000,
+  signature: "sig_wire_test",
+};
+
+afterEach(() => {
+  cleanup();
+  sessionStorage.clear();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+it("wires SSH transport mode switching and all blind relay RPCs through App and useGateway with hosts.list refresh", async () => {
+  let hostsState: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "disabled",
+    servers: [
+      {
+        node_id: "peer-relay",
+        alias: "Office Box",
+        endpoint_url: "relay://peer-relay",
+        active_path: "blind_relay",
+        online: true,
+        latency_ms: 14,
+        daemon_version: "0.7.0",
+        enabled_agents: [{ slot: "codex" }],
+        reconnect_on_launch: true,
+      },
+    ],
+    ssh_targets: [
+      {
+        target_id: "ssh-box",
+        label: "GPU Box",
+        source: { kind: "ssh_config", alias: "gpu-box" },
+        hostname: "gpu.internal",
+        port: 22,
+        username: "dev",
+        identity_file: null,
+        proxy_jump: null,
+        use_multiplexing: true,
+        reconnect_on_launch: true,
+        bound_node_id: null,
+        transport_mode: "auto",
+        transport_revision: 2,
+        connection_state: { status: "disconnected" },
+      },
+    ],
+  };
+
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: storage.get.bind(storage),
+    setItem: vi.fn((k: string, v: string) => storage.set(k, v)),
+  });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({ node_id: "local", display_name: "Local" }),
+  }));
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), {
+    matches: false,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+  }));
+
+  const calls: { method: string; params: unknown }[] = [];
+  const replies: Record<string, unknown> = {
+    "prefs.ui_surface_get": {
+      default_worker_surface: "chat",
+      auto_open_project_shell: false,
+      remember_last_launch_choice_per_project: true,
+      terminal_font_family: "monospace",
+      terminal_font_size: 13,
+      terminal_line_height: 1.25,
+      terminal_copy_on_select: false,
+    },
+    "pty.list": [],
+    "profile.list": [],
+    "arena.list": [],
+    "project.list": [],
+    "mount.list": [],
+    "board.issue_list": [],
+    "bot.list": [],
+    "takeover.list": [],
+    "turn.continuation_list": { continuations: [] },
+    "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({ thread_id, items: [] }),
+    "quota.status_get": ({ target_node_id }: { target_node_id: string }) => ({
+      node_id: target_node_id,
+      cooldowns: [],
+      budget: {
+        node_id: target_node_id,
+        utc_date: "2026-12-27",
+        daily_cap_usd: 10,
+        today_spent_usd: 0,
+        budget_reached: false,
+        entries: [],
+      },
+    }),
+    "hosts.list": () => hostsState,
+    "hosts.ssh_transport_set": (params: { target_id: string; mode: "auto" | "ssh_stdio" | "ssh_forward" | "blind_relay"; expected_revision: number }) => {
+      const updated = {
+        ...hostsState.ssh_targets[0]!,
+        transport_mode: params.mode,
+        transport_revision: params.expected_revision + 1,
+      };
+      hostsState = { ...hostsState, ssh_targets: [updated] };
+      return updated;
+    },
+    "hosts.relay_configure": (params: { enabled: boolean }) => {
+      const relay_status = params.enabled ? "registered" as const : "disabled" as const;
+      hostsState = { ...hostsState, relay_status };
+      return { relay_status, session_only: true };
+    },
+    "hosts.relay_invite": () => ({ invitation: sampleInvite }),
+    "hosts.relay_pair": () => {
+      const added = {
+        node_id: sampleInvite.node_id,
+        alias: "Paired Relay Node",
+        endpoint_url: "relay://" + sampleInvite.node_id,
+        active_path: "blind_relay" as const,
+        online: true,
+        latency_ms: 21,
+        daemon_version: "0.7.0",
+        enabled_agents: [],
+        reconnect_on_launch: true,
+      };
+      hostsState = { ...hostsState, servers: [...hostsState.servers, added] };
+      return added;
+    },
+    "hosts.relay_revoke": ({ node_id }: { node_id?: string }) => {
+      hostsState = { ...hostsState, servers: hostsState.servers.filter(s => s.node_id !== node_id) };
+      return null;
+    },
+    "node.settings_get": settings,
+    "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
+    "thread.list": [],
+    "inbox.list": [],
+    "thread.unsubscribe": { unsubscribed: true },
+  };
+
+  const socket = {
+    onmessage: null as null | ((message: { data: string }) => void),
+    onopen: null as null | (() => void),
+    onclose: null as null | (() => void),
+    close: vi.fn(),
+    send(data: string) {
+      const { id, method, params } = JSON.parse(data);
+      calls.push({ method, params });
+      if (!(method in replies)) throw new Error("Unexpected call " + method);
+      const reply = replies[method];
+      const result = typeof reply === "function" ? reply(params) : reply;
+      socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result }) });
+    },
+  };
+
+  render(<App socketFactory={() => socket} />);
+  await act(async () => socket.onopen!());
+
+  // Navigate to Remote Hosts
+  fireEvent.click(screen.getByRole("button", { name: "网格主机" }));
+  await screen.findByText("GPU Box");
+  const hostsView = within(screen.getByRole("heading", { name: "Remote Hosts" }).closest(".hosts") as HTMLElement);
+
+  // 1. Switch SSH transport mode
+  const sshCard = within(hostsView.getByText("GPU Box").closest("section")!);
+  fireEvent.change(sshCard.getByLabelText("传输模式"), { target: { value: "ssh_forward" } });
+  await waitFor(() => {
+    expect(calls).toContainEqual({
+      method: "hosts.ssh_transport_set",
+      params: { target_id: "ssh-box", mode: "ssh_forward", expected_revision: 2 },
+    });
+  });
+
+  // 2. Configure relay
+  const relayCard = within(hostsView.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+  fireEvent.change(relayCard.getByLabelText("中继地址"), { target: { value: "wss://relay.example.test" } });
+  fireEvent.change(relayCard.getByLabelText("中继凭据"), { target: { value: "reg-key-abc" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "保存并连接中继" }));
+  await waitFor(() => {
+    expect(calls).toContainEqual({
+      method: "hosts.relay_configure",
+      params: { enabled: true, origin: "wss://relay.example.test", credential: "reg-key-abc" },
+    });
+  });
+  await waitFor(() => expect(relayCard.getByText(/已连接注册/)).toBeTruthy());
+
+  // 3. Issue invitation
+  fireEvent.click(relayCard.getByRole("button", { name: "生成配对邀请" }));
+  await waitFor(() => {
+    expect(calls).toContainEqual({ method: "hosts.relay_invite", params: {} });
+  });
+  expect(await relayCard.findByLabelText("一次性配对邀请")).toBeTruthy();
+
+  // 4. Pair invitation
+  fireEvent.change(relayCard.getByLabelText("粘贴对端配对邀请"), {
+    target: { value: JSON.stringify(sampleInvite) },
+  });
+  fireEvent.click(relayCard.getByRole("button", { name: "配对连接" }));
+  await waitFor(() => {
+    expect(calls).toContainEqual({
+      method: "hosts.relay_pair",
+      params: { invitation: sampleInvite },
+    });
+  });
+  await hostsView.findByText("Paired Relay Node");
+
+  // 5. Revoke peer
+  const peerCard = within(hostsView.getByText("Office Box").closest("section")!);
+  fireEvent.click(peerCard.getByRole("button", { name: "撤销中继访问" }));
+  fireEvent.click(peerCard.getByRole("button", { name: "确认撤销" }));
+  await waitFor(() => {
+    expect(calls).toContainEqual({
+      method: "hosts.relay_revoke",
+      params: { node_id: "peer-relay" },
+    });
+  });
+  await waitFor(() => expect(hostsView.queryByText("Office Box")).toBeNull());
+});
