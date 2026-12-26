@@ -209,8 +209,9 @@ it("wires SSH transport mode switching and all blind relay RPCs through App and 
 
   // Navigate to Remote Hosts
   fireEvent.click(screen.getByRole("button", { name: "网格主机" }));
-  await screen.findByText("GPU Box");
-  const hostsView = within(screen.getByRole("heading", { name: "Remote Hosts" }).closest(".hosts") as HTMLElement);
+  const hostsHeading = await screen.findByRole("heading", { name: "Remote Hosts" });
+  const hostsView = within(hostsHeading.closest(".hosts") as HTMLElement);
+  await hostsView.findByText("GPU Box");
 
   // 1. Switch SSH transport mode
   const sshCard = within(hostsView.getByText("GPU Box").closest("section")!);
@@ -266,4 +267,223 @@ it("wires SSH transport mode switching and all blind relay RPCs through App and 
     });
   });
   await waitFor(() => expect(hostsView.queryByText("Office Box")).toBeNull());
+});
+
+it("[P1-5] preserves write success with independent refresh notice when hosts.list fails, and refreshes revision when ssh_transport_set fails post-commit", async () => {
+  let hostsState: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "disabled",
+    servers: [
+      {
+        node_id: "peer-relay",
+        alias: "Office Box",
+        endpoint_url: "",
+        active_path: "blind_relay",
+        online: true,
+        latency_ms: 14,
+        daemon_version: "0.7.0",
+        enabled_agents: [{ slot: "codex" }],
+        reconnect_on_launch: true,
+      },
+    ],
+    ssh_targets: [
+      {
+        target_id: "ssh-box",
+        label: "GPU Box",
+        source: { kind: "ssh_config", alias: "gpu-box" },
+        hostname: "gpu.internal",
+        port: 22,
+        username: "dev",
+        identity_file: null,
+        proxy_jump: null,
+        use_multiplexing: true,
+        reconnect_on_launch: true,
+        bound_node_id: "node-gpu",
+        transport_mode: "auto",
+        transport_revision: 2,
+        connection_state: { status: "connected", daemon_version: "0.7.0" },
+      },
+    ],
+  };
+
+  let failHostsList = false;
+  let sshTransportAttempts = 0;
+
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: storage.get.bind(storage),
+    setItem: vi.fn((k: string, v: string) => storage.set(k, v)),
+  });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({ node_id: "local", display_name: "Local" }),
+  }));
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), {
+    matches: false,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+  }));
+
+  const calls: { method: string; params: unknown }[] = [];
+  const replies: Record<string, unknown> = {
+    "prefs.ui_surface_get": {
+      default_worker_surface: "chat",
+      auto_open_project_shell: false,
+      remember_last_launch_choice_per_project: true,
+      terminal_font_family: "monospace",
+      terminal_font_size: 13,
+      terminal_line_height: 1.25,
+      terminal_copy_on_select: false,
+    },
+    "pty.list": [],
+    "profile.list": [],
+    "arena.list": [],
+    "project.list": [],
+    "mount.list": [],
+    "board.issue_list": [],
+    "bot.list": [],
+    "takeover.list": [],
+    "turn.continuation_list": { continuations: [] },
+    "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({ thread_id, items: [] }),
+    "quota.status_get": ({ target_node_id }: { target_node_id: string }) => ({
+      node_id: target_node_id,
+      cooldowns: [],
+      budget: {
+        node_id: target_node_id,
+        utc_date: "2026-12-27",
+        daily_cap_usd: 10,
+        today_spent_usd: 0,
+        budget_reached: false,
+        entries: [],
+      },
+    }),
+    "hosts.list": () => {
+      if (failHostsList) {
+        return { __rpcError: { code: 500, message: "temporary list timeout" } };
+      }
+      return hostsState;
+    },
+    "hosts.ssh_transport_set": (params: { target_id: string; mode: "auto" | "ssh_stdio" | "ssh_forward" | "blind_relay"; expected_revision: number }) => {
+      sshTransportAttempts += 1;
+      const updated = {
+        ...hostsState.ssh_targets[0]!,
+        transport_mode: params.mode,
+        transport_revision: params.expected_revision + 1,
+      };
+      hostsState = { ...hostsState, ssh_targets: [updated] };
+      if (sshTransportAttempts === 1) {
+        // Server committed revision 3, then dial failed
+        return { __rpcError: { code: 502, message: "SSH tunnel unavailable" } };
+      }
+      return updated;
+    },
+    "hosts.relay_configure": (params: { enabled: boolean }) => {
+      const relay_status = params.enabled ? "registered" as const : "disabled" as const;
+      hostsState = { ...hostsState, relay_status };
+      return { relay_status, session_only: true };
+    },
+    "hosts.relay_pair": () => {
+      const added = {
+        node_id: sampleInvite.node_id,
+        alias: "Paired Relay Node",
+        endpoint_url: "",
+        active_path: "blind_relay" as const,
+        online: true,
+        latency_ms: 21,
+        daemon_version: "0.7.0",
+        enabled_agents: [],
+        reconnect_on_launch: true,
+      };
+      hostsState = { ...hostsState, servers: [...hostsState.servers, added] };
+      return added;
+    },
+    "hosts.relay_revoke": ({ node_id }: { node_id?: string }) => {
+      hostsState = { ...hostsState, servers: hostsState.servers.filter(s => s.node_id !== node_id) };
+      return null;
+    },
+    "node.settings_get": settings,
+    "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
+    "thread.list": [],
+    "inbox.list": [],
+    "thread.unsubscribe": { unsubscribed: true },
+  };
+
+  const socket = {
+    onmessage: null as null | ((message: { data: string }) => void),
+    onopen: null as null | (() => void),
+    onclose: null as null | (() => void),
+    close: vi.fn(),
+    send(data: string) {
+      const { id, method, params } = JSON.parse(data);
+      calls.push({ method, params });
+      if (!(method in replies)) throw new Error("Unexpected call " + method);
+      const reply = replies[method];
+      const out = typeof reply === "function" ? reply(params) : reply;
+      if (out && typeof out === "object" && "__rpcError" in out) {
+        socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, error: (out as { __rpcError: unknown }).__rpcError }) });
+      } else {
+        socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result: out }) });
+      }
+    },
+  };
+
+  render(<App socketFactory={() => socket} />);
+  await act(async () => socket.onopen!());
+
+  fireEvent.click(screen.getByRole("button", { name: "网格主机" }));
+  const hostsHeading = await screen.findByRole("heading", { name: "Remote Hosts" });
+  const hostsView = within(hostsHeading.closest(".hosts") as HTMLElement);
+  await hostsView.findByText("GPU Box");
+
+  // 1. SSH transport set commits revision 3 then fails dial -> must keep primary error AND refresh revision to 3
+  const sshCard = within(hostsView.getByText("GPU Box").closest("section")!);
+  const select = sshCard.getByLabelText("传输模式") as HTMLSelectElement;
+  fireEvent.change(select, { target: { value: "ssh_forward" } });
+  await waitFor(() => {
+    expect(sshCard.getByRole("alert").textContent).toContain("SSH tunnel unavailable");
+  });
+
+  // Next retry MUST send expected_revision: 3 (synced via hosts.list after dial error)
+  fireEvent.change(select, { target: { value: "ssh_stdio" } });
+  await waitFor(() => {
+    expect(calls).toContainEqual({
+      method: "hosts.ssh_transport_set",
+      params: { target_id: "ssh-box", mode: "ssh_stdio", expected_revision: 3 },
+    });
+  });
+
+  // 2. Now make hosts.list fail after successful writes (configure / pair / revoke)
+  failHostsList = true;
+  const relayCard = within(hostsView.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+
+  // 2a. Configure succeeds while hosts.list fails -> status updates, no false configure error, independent refresh notice shown
+  fireEvent.change(relayCard.getByLabelText("中继地址"), { target: { value: "wss://relay.example.test" } });
+  fireEvent.change(relayCard.getByLabelText("中继凭据"), { target: { value: "reg-key-abc" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "保存并连接中继" }));
+  await waitFor(() => expect(relayCard.getByText(/已连接注册/)).toBeTruthy());
+  expect(relayCard.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("操作已生效，列表刷新失败（请重试刷新）")).toBeTruthy();
+
+  // 2b. Pair succeeds while hosts.list fails -> input cleared, node rendered, no false pair error
+  const pairInput = relayCard.getByLabelText("粘贴对端配对邀请") as HTMLTextAreaElement;
+  fireEvent.change(pairInput, { target: { value: JSON.stringify(sampleInvite) } });
+  fireEvent.click(relayCard.getByRole("button", { name: "配对连接" }));
+  await waitFor(() => expect(pairInput.value).toBe(""));
+  expect(hostsView.getByText("Paired Relay Node")).toBeTruthy();
+  expect(relayCard.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("操作已生效，列表刷新失败（请重试刷新）")).toBeTruthy();
+
+  // 2c. Revoke succeeds while hosts.list fails -> revoked node removed (no stale remnant), no false revoke error
+  const peerCard = within(hostsView.getByText("Office Box").closest("section")!);
+  fireEvent.click(peerCard.getByRole("button", { name: "撤销中继访问" }));
+  fireEvent.click(peerCard.getByRole("button", { name: "确认撤销" }));
+  await waitFor(() => expect(hostsView.queryByText("Office Box")).toBeNull());
+  expect(screen.getByText("操作已生效，列表刷新失败（请重试刷新）")).toBeTruthy();
+
+  // 2d. Manual refresh recovery clears the refresh-failed notice
+  failHostsList = false;
+  fireEvent.click(hostsView.getByRole("button", { name: "刷新主机列表" }));
+  await waitFor(() => expect(screen.queryByText("操作已生效，列表刷新失败（请重试刷新）")).toBeNull());
 });

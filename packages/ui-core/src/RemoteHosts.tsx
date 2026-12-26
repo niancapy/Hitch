@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AccessLinkResult, ActivePath, HitchRpcClient, HostsListResult, RelayConfigureParams,
   RelayInvitation, RelayInviteResult, RelayPairParams, RelayRevokeParams, RelayState,
@@ -67,6 +67,17 @@ const RELAY_STATUS_META: Record<RelayStatus, { label: string; tone: string; summ
 
 type RelayAuthMode = "static_key" | "signed_token";
 
+type HostActionKind =
+  | "ssh_transport"
+  | "relay_configure"
+  | "relay_disable"
+  | "relay_invite"
+  | "relay_pair"
+  | "relay_revoke"
+  | "relay_copy";
+
+const HOSTS_REFRESH_FAILED_NOTICE = "操作已生效，列表刷新失败（请重试刷新）";
+
 export type SshBootstrapByTarget = Record<string, {
   inFlight: boolean;
   stage?: SshBootstrapStage;
@@ -89,12 +100,78 @@ function isBlindRelayServer(server: RemoteDaemonServerEntry) {
   return server.active_path === "blind_relay" || server.endpoint_url.startsWith("relay://");
 }
 
-function formatErrorMessage(error: unknown, fallback: string) {
-  const err = error as { code?: number; message?: string } | null | undefined;
-  if (err?.code === 409 || (err?.message && /revision conflict/i.test(err.message))) {
-    return "配置版本冲突，请刷新主机列表后重试。";
+function canRevokeRelayServer(
+  server: RemoteDaemonServerEntry,
+  sshTargets: readonly SshHostTarget[],
+) {
+  if (isBlindRelayServer(server)) return true;
+  if (sshTargets.some(target => target.bound_node_id === server.node_id && target.transport_mode === "blind_relay")) {
+    return true;
   }
-  return err?.message || fallback;
+  return !server.active_path && server.endpoint_url.trim() === "";
+}
+
+function formatErrorMessage(error: unknown, fallback: string, action: HostActionKind) {
+  const err = error as { code?: number; message?: string } | null | undefined;
+  const rawMessage = typeof err?.message === "string" ? err.message.trim() : "";
+  const lower = rawMessage.toLowerCase();
+
+  if (err?.code === 409 || /revision conflict|target or revision changed|ssh target changed/i.test(rawMessage)) {
+    if (lower.includes("relay is disabled")) {
+      return "自托管盲中继尚未启用，请先保存并连接中继。";
+    }
+    if (lower.includes("relay unavailable")) {
+      return "自托管盲中继当前未就绪，请等待连接恢复或重新提供凭据后再试。";
+    }
+    if (lower.includes("relay already connected")) {
+      return "该对端节点已通过盲中继连接，无需重复配对。";
+    }
+    if (lower.includes("relay active")) {
+      return action === "ssh_transport"
+        ? "当前节点正在通过盲中继连接，请先撤销中继访问后再切换传输模式。"
+        : "该对端节点当前已有活跃的盲中继连接，请先撤销中继访问后再试。";
+    }
+    if (lower.includes("pair blind relay first")) {
+      return "请先通过自托管盲中继完成配对，再使用盲中继连接。";
+    }
+    if (lower.includes("upgrade remote hitchd")) {
+      return "远端 hitchd 版本不支持 SSH 隧道，请升级远端 hitchd 或改选 SSH Stdio。";
+    }
+    if (lower.includes("select ssh_stdio")) {
+      return "当前 SSH 配置已变更或不支持隧道模式，请刷新主机列表或改选 SSH Stdio。";
+    }
+    if (lower.includes("connection cancelled")) {
+      return "连接过程已取消，请稍后重试。";
+    }
+    if (
+      lower.includes("revision conflict")
+      || lower.includes("target or revision changed")
+      || lower.includes("ssh target changed")
+    ) {
+      return "配置版本冲突，请刷新主机列表后重试。";
+    }
+    switch (action) {
+      case "ssh_transport":
+        return "传输模式状态冲突，请刷新主机列表后重试。";
+      case "relay_invite":
+        return "当前中继状态不允许签发配对邀请，请确认中继已连接后重试。";
+      case "relay_pair":
+        return "对端连接状态冲突，请刷新主机列表后重试。";
+      case "relay_configure":
+      case "relay_disable":
+        return "中继配置状态发生冲突，请刷新主机列表后重试。";
+      case "relay_revoke":
+        return "撤销中继访问时状态已变更，请刷新主机列表后重试。";
+      default:
+        return fallback;
+    }
+  }
+
+  if (err?.code === 429 && lower.includes("invitation limit")) {
+    return "有效配对邀请数量已达上限，请稍后再试或撤销旧访问。";
+  }
+
+  return rawMessage || fallback;
 }
 
 function formatCountdown(expiresAtMs: number, nowMs: number) {
@@ -128,11 +205,22 @@ function parseRelayInvitation(raw: string): { ok: true; invitation: RelayInvitat
     "role", "origin", "routing_token", "kid", "psk", "node_id", "public_key_hex", "nonce", "signature",
   ] as const;
   const missing: string[] = [];
-  if (typeof candidate.v !== "number" || !Number.isFinite(candidate.v)) missing.push("v");
+  if (
+    typeof candidate.v !== "number"
+    || !Number.isInteger(candidate.v)
+    || candidate.v < 0
+    || candidate.v > 255
+  ) {
+    missing.push("v");
+  }
   for (const key of requiredStrings) {
     if (typeof candidate[key] !== "string" || !(candidate[key] as string).trim()) missing.push(key);
   }
-  if (typeof candidate.expires_at_ms !== "number" || !Number.isFinite(candidate.expires_at_ms) || candidate.expires_at_ms <= 0) {
+  if (
+    typeof candidate.expires_at_ms !== "number"
+    || !Number.isSafeInteger(candidate.expires_at_ms)
+    || candidate.expires_at_ms <= 0
+  ) {
     missing.push("expires_at_ms");
   }
   if (missing.length > 0) {
@@ -247,15 +335,18 @@ export function RemoteHosts({
   const [relayInviteCopied, setRelayInviteCopied] = useState(false);
   const [relayInviteError, setRelayInviteError] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const inviteEpochRef = useRef(0);
 
   const [pairInput, setPairInput] = useState("");
   const [relayPairing, setRelayPairing] = useState(false);
   const [relayPairError, setRelayPairError] = useState("");
 
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
-  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const revokingIdsRef = useRef<Set<string>>(new Set());
+  const [revokingIds, setRevokingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [revokeErrorByNode, setRevokeErrorByNode] = useState<Record<string, string>>({});
   const [confirmDisableRelay, setConfirmDisableRelay] = useState(false);
+  const [refreshWarning, setRefreshWarning] = useState("");
 
   // hosts.list omits dismissed config entries. Keep aliases only, never connection details.
   const storageKey = "hitch.dismissed." + hosts.local_node_id;
@@ -280,6 +371,45 @@ export function RemoteHosts({
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [relayInvite]);
+
+  useEffect(() => () => {
+    inviteEpochRef.current += 1;
+  }, []);
+
+  function clearRelaySensitiveInputs() {
+    setRelayCredential("");
+    setRelayRoutingToken("");
+  }
+
+  function clearRelayInvite() {
+    inviteEpochRef.current += 1;
+    setRelayInvite(undefined);
+    setRelayInviteCopied(false);
+    setRelayInviteError("");
+  }
+
+  function handleRelayOriginChange(nextOrigin: string) {
+    setRelayOriginInput(nextOrigin);
+    clearRelaySensitiveInputs();
+    setRelayConfigError("");
+    setConfirmDisableRelay(false);
+  }
+
+  function handleRelayAuthModeChange(nextMode: RelayAuthMode) {
+    setRelayAuthMode(nextMode);
+    clearRelaySensitiveInputs();
+    setRelayConfigError("");
+    setConfirmDisableRelay(false);
+  }
+
+  async function refreshAfterFallbackWrite() {
+    try {
+      await refresh();
+      setRefreshWarning("");
+    } catch {
+      setRefreshWarning(HOSTS_REFRESH_FAILED_NOTICE);
+    }
+  }
 
   // Manual targets have no SSH config alias, so hiding them is a tab preference.
   function hideManual(ids: string[]) {
@@ -312,13 +442,18 @@ export function RemoteHosts({
       if (onSetSshTransport) {
         await onSetSshTransport({ target_id: id, mode, expected_revision });
       } else {
-        await client.hostsSshTransportSet({ target_id: id, mode, expected_revision });
-        await refresh();
+        try {
+          await client.hostsSshTransportSet({ target_id: id, mode, expected_revision });
+        } catch (error) {
+          await refresh().catch(() => {});
+          throw error;
+        }
+        await refreshAfterFallbackWrite();
       }
     } catch (error) {
       setTransportError(current => ({
         ...current,
-        [id]: formatErrorMessage(error, "切换传输模式失败"),
+        [id]: formatErrorMessage(error, "切换传输模式失败", "ssh_transport"),
       }));
     } finally {
       setPendingTransport(current => {
@@ -332,8 +467,9 @@ export function RemoteHosts({
   async function handleConfigureRelaySubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const origin = relayOriginInput.trim();
+    const mode = relayAuthMode;
     const credential = relayCredential.trim();
-    const routing_token = relayAuthMode === "signed_token" ? relayRoutingToken.trim() : "";
+    const routing_token = mode === "signed_token" ? relayRoutingToken.trim() : "";
     setRelayConfigError("");
 
     if (!origin || (!origin.startsWith("wss://") && !origin.startsWith("ws://"))) {
@@ -344,31 +480,30 @@ export function RemoteHosts({
       setRelayConfigError("请输入中继注册密钥或签发令牌。");
       return;
     }
-    if (relayAuthMode === "signed_token" && !routing_token) {
+    if (mode === "signed_token" && !routing_token) {
       setRelayConfigError("签发令牌模式需要同时填写对应的路由令牌 (Routing Token)。");
       return;
     }
 
-    const params: RelayConfigureParams = {
-      enabled: true,
-      origin,
-      credential,
-      ...(routing_token ? { routing_token } : {}),
-    };
+    const params: RelayConfigureParams = mode === "signed_token"
+      ? { enabled: true, origin, credential, routing_token }
+      : { enabled: true, origin, credential };
+
+    // Immediately zero sensitive inputs and invalidate stale invitation before awaiting RPC.
+    clearRelaySensitiveInputs();
+    clearRelayInvite();
     setRelaySaving(true);
     try {
       if (onConfigureRelay) {
         await onConfigureRelay(params);
       } else {
         await client.hostsRelayConfigure(params);
-        await refresh();
+        await refreshAfterFallbackWrite();
       }
       setActiveRelayOrigin(origin);
-      setRelayCredential("");
-      setRelayRoutingToken("");
       setConfirmDisableRelay(false);
     } catch (error) {
-      setRelayConfigError(formatErrorMessage(error, "配置自托管盲中继失败"));
+      setRelayConfigError(formatErrorMessage(error, "配置自托管盲中继失败", "relay_configure"));
     } finally {
       setRelaySaving(false);
     }
@@ -376,35 +511,38 @@ export function RemoteHosts({
 
   async function handleDisableRelay() {
     setRelayConfigError("");
+    clearRelaySensitiveInputs();
+    clearRelayInvite();
     setRelaySaving(true);
     try {
       if (onConfigureRelay) {
         await onConfigureRelay({ enabled: false });
       } else {
         await client.hostsRelayConfigure({ enabled: false });
-        await refresh();
+        await refreshAfterFallbackWrite();
       }
       setActiveRelayOrigin("");
-      setRelayInvite(undefined);
-      setRelayInviteCopied(false);
       setConfirmDisableRelay(false);
     } catch (error) {
-      setRelayConfigError(formatErrorMessage(error, "停用自托管盲中继失败"));
+      setRelayConfigError(formatErrorMessage(error, "停用自托管盲中继失败", "relay_disable"));
     } finally {
       setRelaySaving(false);
     }
   }
 
   async function handleInviteRelay() {
+    const epoch = ++inviteEpochRef.current;
     setRelayInviteError("");
     setRelayInviteCopied(false);
     setRelayInviting(true);
     try {
       const result = onInviteRelay ? await onInviteRelay() : await client.hostsRelayInvite();
+      if (inviteEpochRef.current !== epoch) return;
       setRelayInvite(result);
       if (result.invitation.origin) setActiveRelayOrigin(result.invitation.origin);
     } catch (error) {
-      setRelayInviteError(formatErrorMessage(error, "签发配对邀请失败"));
+      if (inviteEpochRef.current !== epoch) return;
+      setRelayInviteError(formatErrorMessage(error, "签发配对邀请失败", "relay_invite"));
     } finally {
       setRelayInviting(false);
     }
@@ -412,12 +550,15 @@ export function RemoteHosts({
 
   async function handleCopyInvite() {
     if (!inviteJson) return;
+    const epoch = inviteEpochRef.current;
     setRelayInviteError("");
     try {
       await navigator.clipboard.writeText(inviteJson);
+      if (inviteEpochRef.current !== epoch) return;
       setRelayInviteCopied(true);
     } catch (error) {
-      setRelayInviteError(formatErrorMessage(error, "复制邀请失败，请手动全选复制。"));
+      if (inviteEpochRef.current !== epoch) return;
+      setRelayInviteError(formatErrorMessage(error, "复制邀请失败，请手动全选复制。", "relay_copy"));
     }
   }
 
@@ -435,18 +576,20 @@ export function RemoteHosts({
         await onPairRelay({ invitation: parsed.invitation });
       } else {
         await client.hostsRelayPair({ invitation: parsed.invitation });
-        await refresh();
+        await refreshAfterFallbackWrite();
       }
       setPairInput("");
     } catch (error) {
-      setRelayPairError(formatErrorMessage(error, "盲中继配对连接失败"));
+      setRelayPairError(formatErrorMessage(error, "盲中继配对连接失败", "relay_pair"));
     } finally {
       setRelayPairing(false);
     }
   }
 
   async function handleRevokePeer(nodeId: string) {
-    setRevokingId(nodeId);
+    if (revokingIdsRef.current.has(nodeId)) return;
+    revokingIdsRef.current.add(nodeId);
+    setRevokingIds(new Set(revokingIdsRef.current));
     setRevokeErrorByNode(current => {
       if (!(nodeId in current)) return current;
       const next = { ...current };
@@ -458,16 +601,17 @@ export function RemoteHosts({
         await onRevokeRelay({ node_id: nodeId });
       } else {
         await client.hostsRelayRevoke({ node_id: nodeId });
-        await refresh();
+        await refreshAfterFallbackWrite();
       }
-      setConfirmRevokeId(null);
+      setConfirmRevokeId(current => (current === nodeId ? null : current));
     } catch (error) {
       setRevokeErrorByNode(current => ({
         ...current,
-        [nodeId]: formatErrorMessage(error, "撤销中继访问失败"),
+        [nodeId]: formatErrorMessage(error, "撤销中继访问失败", "relay_revoke"),
       }));
     } finally {
-      setRevokingId(null);
+      revokingIdsRef.current.delete(nodeId);
+      setRevokingIds(new Set(revokingIdsRef.current));
     }
   }
 
@@ -484,8 +628,12 @@ export function RemoteHosts({
         <span className="wb-header-icon" aria-hidden="true"><IconServer size={18} /></span>
         <h1>Remote Hosts</h1>
       </div>
-      <Button className="subtle-outline" disabled={busy} onClick={() => run(refresh)}><IconRefresh size={14} />刷新主机列表</Button>
+      <Button className="subtle-outline" disabled={busy} onClick={() => run(async () => {
+        await refresh();
+        setRefreshWarning("");
+      })}><IconRefresh size={14} />刷新主机列表</Button>
     </header>
+    {refreshWarning && <p role="alert">{refreshWarning}</p>}
     <h2>常驻节点服务器</h2>
     <Card>
       <div className="row flex-wrap">
@@ -529,8 +677,9 @@ export function RemoteHosts({
     </Card>
     {hosts.servers.map(server => {
       const blindPeer = isBlindRelayServer(server);
+      const canRevoke = canRevokeRelayServer(server, hosts.ssh_targets);
       const confirmingRevoke = confirmRevokeId === server.node_id;
-      const revoking = revokingId === server.node_id;
+      const revoking = revokingIds.has(server.node_id);
       const revokeError = revokeErrorByNode[server.node_id];
       return <Card key={server.node_id}>
         <div className="row flex-wrap">
@@ -550,15 +699,15 @@ export function RemoteHosts({
           </div>
           <div className="row flex-wrap">
             {actions(server.node_id, server.online)}
-            {blindPeer && (confirmingRevoke
+            {canRevoke && (confirmingRevoke
               ? <>
                 <Button className="danger danger-outline" disabled={busy || revoking} onClick={() => void handleRevokePeer(server.node_id)}>
                   <IconUnlink size={14} />{revoking ? "撤销中…" : "确认撤销"}
                 </Button>
-                <Button disabled={revoking} onClick={() => setConfirmRevokeId(null)}>取消</Button>
+                <Button disabled={revoking} onClick={() => setConfirmRevokeId(current => (current === server.node_id ? null : current))}>取消</Button>
               </>
               : <Button className="danger danger-outline" disabled={busy || revoking} onClick={() => setConfirmRevokeId(server.node_id)}>
-                <IconUnlink size={14} />撤销中继访问
+                <IconUnlink size={14} />{revoking ? "撤销中…" : "撤销中继访问"}
               </Button>)}
           </div>
         </div>
@@ -614,7 +763,7 @@ export function RemoteHosts({
               name="relay-origin"
               placeholder="wss://relay.example.com"
               value={relayOriginInput}
-              onChange={e => setRelayOriginInput(e.target.value)}
+              onChange={e => handleRelayOriginChange(e.target.value)}
               autoComplete="off"
               disabled={busy || relaySaving}
             />
@@ -624,7 +773,7 @@ export function RemoteHosts({
             <select
               name="relay-auth-mode"
               value={relayAuthMode}
-              onChange={e => setRelayAuthMode(e.target.value as RelayAuthMode)}
+              onChange={e => handleRelayAuthModeChange(e.target.value as RelayAuthMode)}
               disabled={busy || relaySaving}
             >
               <option value="static_key">静态注册密钥</option>
@@ -702,7 +851,7 @@ export function RemoteHosts({
               {relayInviteCopied ? <IconCheck size={14} /> : <IconCopy size={14} />}
               {relayInviteCopied ? "已复制" : "复制邀请"}
             </Button>
-            <Button onClick={() => { setRelayInvite(undefined); setRelayInviteCopied(false); }}>
+            <Button onClick={clearRelayInvite}>
               清空显示
             </Button>
           </div>

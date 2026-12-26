@@ -24,8 +24,10 @@ import {
   type MeshResourceDashboard, type QueuedMessage, type QueueUpdatedNotification,
   type ThreadQueueEnqueueParams, type ThreadQueueEditParams, type ThreadQueueRemoveParams,
   type TurnContinuationRecord, type TurnContinuationUpdatedNotification,
-  type SshTransportSetParams, type RelayConfigureParams, type RelayPairParams, type RelayRevokeParams,
+  type SshHostTarget, type SshTransportSetParams, type RelayConfigureParams, type RelayPairParams, type RelayRevokeParams,
 } from "@hitch/protocol";
+
+const HOSTS_REFRESH_FAILED_NOTICE = "操作已生效，列表刷新失败（请重试刷新）";
 
 function socketUrl() {
   const url = new URL("/ws", location.href);
@@ -1470,18 +1472,48 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   async function refreshHosts() {
     const version = ++hostVersion.current;
     const result = await client.hostsList();
-    if (version === hostVersion.current) setHosts(result);
+    if (version === hostVersion.current) {
+      setHosts(result);
+      setError(current => (current === HOSTS_REFRESH_FAILED_NOTICE ? "" : current));
+    }
+  }
+
+  async function refreshHostsAfterWrite() {
+    try {
+      await refreshHosts();
+    } catch {
+      setError(HOSTS_REFRESH_FAILED_NOTICE);
+    }
   }
 
   async function setSshTransport(params: SshTransportSetParams) {
-    const result = await client.hostsSshTransportSet(params);
-    await refreshHosts();
+    let result: SshHostTarget;
+    try {
+      result = await client.hostsSshTransportSet(params);
+    } catch (cause) {
+      await refreshHosts().catch(() => {});
+      throw cause;
+    }
+    setHosts(current => current ? {
+      ...current,
+      ssh_targets: current.ssh_targets.map(target => target.target_id === result.target_id ? result : target),
+    } : current);
+    await refreshHostsAfterWrite();
     return result;
   }
 
   async function configureRelay(params: RelayConfigureParams) {
     const result = await client.hostsRelayConfigure(params);
-    await refreshHosts();
+    setHosts(current => current ? {
+      ...current,
+      relay_status: result.relay_status,
+      servers: params.enabled
+        ? current.servers
+        : current.servers.map(server => server.active_path === "blind_relay"
+          ? { ...server, active_path: undefined, online: false }
+          : server),
+    } : current);
+    await refreshHostsAfterWrite();
     return result;
   }
 
@@ -1491,13 +1523,46 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   async function pairRelay(params: RelayPairParams) {
     const result = await client.hostsRelayPair(params);
-    await refreshHosts();
+    setHosts(current => {
+      if (!current) return current;
+      const exists = current.servers.some(server => server.node_id === result.node_id);
+      return {
+        ...current,
+        servers: exists
+          ? current.servers.map(server => server.node_id === result.node_id ? result : server)
+          : [...current.servers, result],
+      };
+    });
+    await refreshHostsAfterWrite();
     return result;
   }
 
   async function revokeRelay(params: RelayRevokeParams) {
     await client.hostsRelayRevoke(params);
-    await refreshHosts();
+    setHosts(current => {
+      if (!current) return current;
+      if (params.node_id) {
+        const isSshBound = current.ssh_targets.some(target => target.bound_node_id === params.node_id);
+        return {
+          ...current,
+          servers: isSshBound
+            ? current.servers.map(server => server.node_id === params.node_id && server.active_path === "blind_relay"
+              ? { ...server, active_path: undefined, online: false }
+              : server)
+            : current.servers.filter(server =>
+              server.node_id !== params.node_id
+              || (server.endpoint_url.trim() !== "" && !server.endpoint_url.startsWith("relay://")),
+            ),
+        };
+      }
+      return {
+        ...current,
+        servers: current.servers.map(server => server.active_path === "blind_relay"
+          ? { ...server, active_path: undefined, online: false }
+          : server),
+      };
+    });
+    await refreshHostsAfterWrite();
   }
 
   async function connect(target_id: string) {

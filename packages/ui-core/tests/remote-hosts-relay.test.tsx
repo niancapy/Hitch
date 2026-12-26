@@ -356,3 +356,412 @@ it("issues and copies one-time relay invitation, validates and pairs invitations
   fireEvent.click(serverCard.getByRole("button", { name: "确认撤销" }));
   await waitFor(() => expect(onRevokeRelay).toHaveBeenCalledWith({ node_id: "peer-blind-1" }));
 });
+
+it("[P0] clears relay secrets on submit failure, auth mode switch, origin change, and disable to prevent cross-relay leak", async () => {
+  const onConfigureRelay = vi.fn()
+    .mockRejectedValueOnce(new Error("Relay A rejected"))
+    .mockResolvedValueOnce({ relay_status: "registered", session_only: true })
+    .mockResolvedValueOnce({ relay_status: "disabled", session_only: true });
+
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [],
+    ssh_targets: [],
+  };
+
+  render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onConfigureRelay={onConfigureRelay}
+    />,
+  );
+
+  const relayCard = within(screen.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+  const originInput = relayCard.getByLabelText("中继地址") as HTMLInputElement;
+  const authMode = relayCard.getByLabelText("凭据模式") as HTMLSelectElement;
+  const credInput = relayCard.getByLabelText("中继凭据") as HTMLInputElement;
+
+  // 1. Submit in signed_token mode to Relay A -> fails; secrets must be cleared immediately upon submit.
+  fireEvent.change(authMode, { target: { value: "signed_token" } });
+  const tokenInput = relayCard.getByLabelText("路由令牌 (Routing Token)") as HTMLInputElement;
+  fireEvent.change(originInput, { target: { value: "wss://relay-a.example.test" } });
+  fireEvent.change(credInput, { target: { value: "jwt-secret-for-relay-a" } });
+  fireEvent.change(tokenInput, { target: { value: "rt-secret-for-relay-a" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "保存并连接中继" }));
+
+  await waitFor(() => expect(relayCard.getByRole("alert").textContent).toContain("Relay A rejected"));
+  expect(credInput.value).toBe("");
+  expect(tokenInput.value).toBe("");
+
+  // 2. Typing secrets and switching auth mode clears both credential and routing token.
+  fireEvent.change(credInput, { target: { value: "jwt-never-leak" } });
+  fireEvent.change(tokenInput, { target: { value: "rt-never-leak" } });
+  fireEvent.change(authMode, { target: { value: "static_key" } });
+  expect(credInput.value).toBe("");
+  fireEvent.change(authMode, { target: { value: "signed_token" } });
+  expect((relayCard.getByLabelText("路由令牌 (Routing Token)") as HTMLInputElement).value).toBe("");
+
+  // 3. Switching back to static_key and changing origin to Relay B clears typed secrets and never sends routing_token.
+  fireEvent.change(authMode, { target: { value: "static_key" } });
+  fireEvent.change(credInput, { target: { value: "stale-key-for-a" } });
+  fireEvent.change(originInput, { target: { value: "wss://relay-b.example.test" } });
+  expect(credInput.value).toBe("");
+
+  fireEvent.change(credInput, { target: { value: "static-key-for-b" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "保存并连接中继" }));
+  await waitFor(() => expect(onConfigureRelay).toHaveBeenCalledTimes(2));
+  expect(onConfigureRelay).toHaveBeenNthCalledWith(2, {
+    enabled: true,
+    origin: "wss://relay-b.example.test",
+    credential: "static-key-for-b",
+  });
+  expect("routing_token" in onConfigureRelay.mock.calls[1]![0]).toBe(false);
+
+  // 4. Disabling relay immediately clears typed secrets.
+  fireEvent.change(credInput, { target: { value: "typed-before-disable" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "停用中继" }));
+  fireEvent.click(relayCard.getByRole("button", { name: "确认停用" }));
+  await waitFor(() => expect(onConfigureRelay).toHaveBeenCalledTimes(3));
+  expect(credInput.value).toBe("");
+});
+
+it("[P1-1] clears stale invitation on reconfigure/disable, guards copy race with epoch, and clears timer on unmount", async () => {
+  let resolveCopyA!: () => void;
+  const writeText = vi.fn()
+    .mockImplementationOnce(() => new Promise<void>(resolve => { resolveCopyA = resolve; }))
+    .mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+
+  const inviteA = sampleInvitation({ kid: "kid-a", psk: "psk_a" });
+  const inviteB = sampleInvitation({ kid: "kid-b", psk: "psk_b" });
+  const inviteC = sampleInvitation({ kid: "kid-c", psk: "psk_c" });
+  const onInviteRelay = vi.fn()
+    .mockResolvedValueOnce({ invitation: inviteA })
+    .mockResolvedValueOnce({ invitation: inviteB })
+    .mockResolvedValueOnce({ invitation: inviteC });
+  const onConfigureRelay = vi.fn().mockResolvedValue({ relay_status: "registered", session_only: true });
+  const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [],
+    ssh_targets: [],
+  };
+
+  const { unmount } = render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onConfigureRelay={onConfigureRelay}
+      onInviteRelay={onInviteRelay}
+    />,
+  );
+
+  const relayCard = within(screen.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+
+  // Issue invite A and start slow clipboard copy
+  fireEvent.click(relayCard.getByRole("button", { name: "生成配对邀请" }));
+  expect(JSON.parse(((await relayCard.findByLabelText("一次性配对邀请")) as HTMLTextAreaElement).value)).toEqual(inviteA);
+  fireEvent.click(relayCard.getByRole("button", { name: /复制邀请/ }));
+
+  // Issue invite B before invite A copy resolves
+  fireEvent.click(relayCard.getByRole("button", { name: "生成配对邀请" }));
+  await waitFor(() => {
+    expect(JSON.parse((relayCard.getByLabelText("一次性配对邀请") as HTMLTextAreaElement).value)).toEqual(inviteB);
+  });
+
+  // Late invite A copy resolution must NOT mark invite B as copied
+  await act(async () => { resolveCopyA(); });
+  expect(relayCard.queryByRole("button", { name: /已复制/ })).toBeNull();
+  expect(relayCard.getByRole("button", { name: /复制邀请/ })).toBeTruthy();
+
+  // Reconfiguring relay immediately clears displayed invitation B and its countdown timer
+  const clearsBeforeReconfig = clearIntervalSpy.mock.calls.length;
+  fireEvent.change(relayCard.getByLabelText("中继地址"), { target: { value: "wss://relay-new.example.test" } });
+  fireEvent.change(relayCard.getByLabelText("中继凭据"), { target: { value: "new-key-123" } });
+  fireEvent.click(relayCard.getByRole("button", { name: "保存并连接中继" }));
+  await waitFor(() => expect(onConfigureRelay).toHaveBeenCalledTimes(1));
+  expect(relayCard.queryByLabelText("一次性配对邀请")).toBeNull();
+  expect(clearIntervalSpy.mock.calls.length).toBeGreaterThan(clearsBeforeReconfig);
+
+  // Issue invite C, then unmount -> timer must be cleaned up
+  fireEvent.click(relayCard.getByRole("button", { name: "生成配对邀请" }));
+  await relayCard.findByLabelText("一次性配对邀请");
+  const clearsBeforeUnmount = clearIntervalSpy.mock.calls.length;
+  unmount();
+  expect(clearIntervalSpy.mock.calls.length).toBeGreaterThan(clearsBeforeUnmount);
+});
+
+it("[P1-2] allows revoking offline blind-relay bound servers with empty endpoint_url and no active_path", async () => {
+  const onRevokeRelay = vi.fn().mockResolvedValue(undefined);
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [
+      makeServer({
+        node_id: "peer-offline-blind",
+        alias: "Offline Blind Box",
+        endpoint_url: "",
+        active_path: undefined,
+        online: false,
+        latency_ms: null,
+      }),
+      makeServer({
+        node_id: "peer-direct",
+        alias: "Direct Online Box",
+        endpoint_url: "ws://10.0.0.5:9400/mesh",
+        active_path: "direct_ws",
+        online: true,
+      }),
+    ],
+    ssh_targets: [],
+  };
+
+  render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onRevokeRelay={onRevokeRelay}
+    />,
+  );
+
+  const offlineCard = within(screen.getByText("Offline Blind Box").closest("section")!);
+  fireEvent.click(offlineCard.getByRole("button", { name: "撤销中继访问" }));
+  expect(onRevokeRelay).not.toHaveBeenCalled();
+  fireEvent.click(offlineCard.getByRole("button", { name: "确认撤销" }));
+  await waitFor(() => expect(onRevokeRelay).toHaveBeenCalledWith({ node_id: "peer-offline-blind" }));
+
+  const directCard = within(screen.getByText("Direct Online Box").closest("section")!);
+  expect(directCard.queryByRole("button", { name: "撤销中继访问" })).toBeNull();
+});
+
+it("[P1-3] locks revocation per node with Set<string> to block A -> B -> A concurrent re-entry", async () => {
+  let resolveA!: () => void;
+  let resolveB!: () => void;
+  const onRevokeRelay = vi.fn(({ node_id }: { node_id?: string }) => {
+    if (node_id === "peer-a") return new Promise<void>(resolve => { resolveA = resolve; });
+    if (node_id === "peer-b") return new Promise<void>(resolve => { resolveB = resolve; });
+    return Promise.resolve();
+  });
+
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [
+      makeServer({ node_id: "peer-a", alias: "Peer Alpha", endpoint_url: "", active_path: "blind_relay" }),
+      makeServer({ node_id: "peer-b", alias: "Peer Beta", endpoint_url: "", active_path: "blind_relay" }),
+    ],
+    ssh_targets: [],
+  };
+
+  render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onRevokeRelay={onRevokeRelay}
+    />,
+  );
+
+  const cardA = within(screen.getByText("Peer Alpha").closest("section")!);
+  const cardB = within(screen.getByText("Peer Beta").closest("section")!);
+
+  // Start revoking A
+  fireEvent.click(cardA.getByRole("button", { name: "撤销中继访问" }));
+  fireEvent.click(cardA.getByRole("button", { name: "确认撤销" }));
+  expect(onRevokeRelay).toHaveBeenCalledTimes(1);
+  expect((cardA.getByRole("button", { name: "撤销中…" }) as HTMLButtonElement).disabled).toBe(true);
+
+  // Start revoking B while A is still in flight
+  fireEvent.click(cardB.getByRole("button", { name: "撤销中继访问" }));
+  fireEvent.click(cardB.getByRole("button", { name: "确认撤销" }));
+  expect(onRevokeRelay).toHaveBeenCalledTimes(2);
+
+  // A MUST remain disabled while B is in flight (blocks A -> B -> A re-entry)
+  const buttonAWhileBInFlight = cardA.getByRole("button", { name: /撤销/ }) as HTMLButtonElement;
+  expect(buttonAWhileBInFlight.disabled).toBe(true);
+  fireEvent.click(buttonAWhileBInFlight);
+  expect(onRevokeRelay).toHaveBeenCalledTimes(2);
+
+  // Even after B finishes, A MUST remain locked until A resolves
+  await act(async () => { resolveB(); });
+  await waitFor(() => expect((cardB.getByRole("button", { name: "撤销中继访问" }) as HTMLButtonElement).disabled).toBe(false));
+  expect((cardA.getByRole("button", { name: /撤销/ }) as HTMLButtonElement).disabled).toBe(true);
+
+  await act(async () => { resolveA(); });
+  await waitFor(() => expect((cardA.getByRole("button", { name: "撤销中继访问" }) as HTMLButtonElement).disabled).toBe(false));
+  expect(onRevokeRelay).toHaveBeenCalledTimes(2);
+});
+
+it("[P1-4] maps 409 errors accurately by action and reason instead of blanket version conflict", async () => {
+  const onInviteRelay = vi.fn()
+    .mockRejectedValueOnce(Object.assign(new Error("Relay is disabled"), { code: 409 }))
+    .mockRejectedValueOnce(Object.assign(new Error("Relay unavailable"), { code: 409 }));
+  const onPairRelay = vi.fn()
+    .mockRejectedValueOnce(Object.assign(new Error("Relay already connected"), { code: 409 }));
+  const onSetSshTransport = vi.fn()
+    .mockRejectedValueOnce(Object.assign(new Error("SSH configuration changed or unsupported. Select ssh_stdio"), { code: 409 }))
+    .mockRejectedValueOnce(Object.assign(new Error("Upgrade remote hitchd or select ssh_stdio"), { code: 409 }))
+    .mockRejectedValueOnce(Object.assign(new Error("Relay active"), { code: 409 }));
+
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [],
+    ssh_targets: [makeTarget({ target_id: "ssh-409", label: "Target 409" })],
+  };
+
+  render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onInviteRelay={onInviteRelay}
+      onPairRelay={onPairRelay}
+      onSetSshTransport={onSetSshTransport}
+    />,
+  );
+
+  const relayCard = within(screen.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+  const sshCard = within(screen.getByText("Target 409").closest("section")!);
+
+  // 1. Invite 409: Relay is disabled
+  fireEvent.click(relayCard.getByRole("button", { name: "生成配对邀请" }));
+  await waitFor(() => {
+    const text = relayCard.getByRole("alert").textContent ?? "";
+    expect(text).toMatch(/尚未启用|未启用/);
+    expect(text).not.toContain("版本冲突");
+  });
+
+  // 2. Invite 409: Relay unavailable
+  fireEvent.click(relayCard.getByRole("button", { name: "生成配对邀请" }));
+  await waitFor(() => {
+    const text = relayCard.getByRole("alert").textContent ?? "";
+    expect(text).toMatch(/未就绪|凭据/);
+    expect(text).not.toContain("版本冲突");
+  });
+
+  // 3. Pair 409: Relay already connected
+  fireEvent.change(relayCard.getByLabelText("粘贴对端配对邀请"), {
+    target: { value: JSON.stringify(sampleInvitation()) },
+  });
+  fireEvent.click(relayCard.getByRole("button", { name: "配对连接" }));
+  await waitFor(() => {
+    const alerts = relayCard.getAllByRole("alert").map(node => node.textContent ?? "");
+    expect(alerts.some(text => /已通过盲中继连接|无需重复配对/.test(text) && !text.includes("版本冲突"))).toBe(true);
+  });
+
+  // 4. SSH transport 409: SSH unsupported -> mentions SSH Stdio, not version conflict
+  const select = sshCard.getByLabelText("传输模式") as HTMLSelectElement;
+  fireEvent.change(select, { target: { value: "ssh_forward" } });
+  await waitFor(() => {
+    const text = sshCard.getByRole("alert").textContent ?? "";
+    expect(text).toContain("SSH Stdio");
+    expect(text).not.toContain("版本冲突");
+  });
+
+  // 5. SSH transport 409: Upgrade remote hitchd -> mentions upgrading remote hitchd
+  fireEvent.change(select, { target: { value: "ssh_forward" } });
+  await waitFor(() => {
+    const text = sshCard.getByRole("alert").textContent ?? "";
+    expect(text).toMatch(/升级远端/);
+    expect(text).not.toContain("版本冲突");
+  });
+
+  // 6. SSH transport 409: Relay active -> mentions revoking blind relay first
+  fireEvent.change(select, { target: { value: "ssh_stdio" } });
+  await waitFor(() => {
+    const text = sshCard.getByRole("alert").textContent ?? "";
+    expect(text).toMatch(/盲中继|撤销/);
+    expect(text).not.toContain("版本冲突");
+  });
+});
+
+it("[Hardening] rejects non-integer version, out-of-range version, and non-safe-integer expires_at_ms in pasted invitation JSON", () => {
+  const onPairRelay = vi.fn().mockResolvedValue(undefined);
+  const hosts: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [],
+    ssh_targets: [],
+  };
+
+  render(
+    <RemoteHosts
+      client={new HitchRpcClient("ws://test")}
+      hosts={hosts}
+      busy={false}
+      run={vi.fn(async fn => { await fn(); return true; })}
+      refresh={vi.fn(async () => {})}
+      bootstrap={{}}
+      connect={vi.fn()}
+      onManage={vi.fn()}
+      onTerminal={vi.fn()}
+      onPairRelay={onPairRelay}
+    />,
+  );
+
+  const relayCard = within(screen.getByRole("heading", { name: "自托管盲中继" }).nextElementSibling as HTMLElement);
+  const pairInput = relayCard.getByLabelText("粘贴对端配对邀请") as HTMLTextAreaElement;
+  const submitBtn = relayCard.getByRole("button", { name: "配对连接" });
+
+  const invalidCases = [
+    sampleInvitation({ v: 1.5 }),
+    sampleInvitation({ v: -1 }),
+    sampleInvitation({ v: 256 }),
+    sampleInvitation({ expires_at_ms: Date.now() + 1000.5 }),
+    sampleInvitation({ expires_at_ms: Number.MAX_SAFE_INTEGER + 1 }),
+  ];
+
+  for (const invalid of invalidCases) {
+    fireEvent.change(pairInput, { target: { value: JSON.stringify(invalid) } });
+    fireEvent.click(submitBtn);
+    expect(relayCard.getByRole("alert").textContent).toMatch(/v|expires_at_ms|格式/);
+  }
+  expect(onPairRelay).not.toHaveBeenCalled();
+});
