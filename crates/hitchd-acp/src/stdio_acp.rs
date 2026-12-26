@@ -337,6 +337,9 @@ impl Turn {
     }
 
     fn update(&mut self, update: &Value) -> Result<(), AcpError> {
+        if crate::scheduling::is_acp_progress_tick(update) {
+            return Ok(());
+        }
         if let Some(usage) = AcpTurnEvent::usage(update)? {
             self.usage = Some(usage.clone());
             let mut estimate = usage;
