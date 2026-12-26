@@ -70,6 +70,16 @@ pub(super) fn internal<T>(_: T) -> JsonRpcError {
     error(-32603, "Internal error")
 }
 
+impl GatewayState {
+    pub(super) fn diagnostic(&self, context: &str, cause: impl std::fmt::Display) -> JsonRpcError {
+        let message = self
+            .redactor
+            .redact_diagnostic(&format!("{context}: {cause}"));
+        eprintln!("{}", json!({"component":"gateway","message":message}));
+        error(-32603, &message)
+    }
+}
+
 pub(super) fn invalid() -> JsonRpcError {
     error(-32602, "Invalid params")
 }
@@ -349,7 +359,14 @@ impl GatewayState {
             RpcCall::ObservabilityMeshDashboard(p) => encode(self.mesh_dashboard(p, true).await?),
             RpcCall::ThreadPrompt(p) => {
                 let _ = self.cancel_pending_continuations(&p.thread_id, "user_message");
-                encode(self.prompt(p.thread_id, Prompt::Text(p.text)).await?)
+                let overrides = super::runtime::PromptOverrides {
+                    permission_mode: p.permission_mode,
+                    ..Default::default()
+                };
+                encode(
+                    self.prompt_with_overrides(p.thread_id, Prompt::Text(p.text), overrides)
+                        .await?,
+                )
             }
             RpcCall::ThreadSteer(p) => {
                 let _ = self.cancel_pending_continuations(&p.thread_id, "user_steer");

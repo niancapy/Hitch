@@ -1159,7 +1159,7 @@ async fn check_handoff_retry(remote: bool) {
     }
     let mut events = server.connect().await;
     let mut params = server.create_params();
-    params["workspace_path"] = json!(repo(&server));
+    params["workspace_path"] = json!(repo(server));
     let thread = rpc(&mut ws, "thread.create", params).await;
     let mut limited = profile();
     limited["default_model"] = json!("limited");

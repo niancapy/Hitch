@@ -168,7 +168,7 @@ methods! {
     ThreadCreate: "thread.create" (ThreadCreateParams) -> ThreadSummary,
     ThreadList: "thread.list" (ThreadListParams) -> Vec<ThreadSummary>,
     ThreadSubscribe: "thread.subscribe" (ThreadSubscribeParams) -> Vec<ThreadEvent>,
-    ThreadPrompt: "thread.prompt" (ThreadMessageParams) -> TurnId,
+    ThreadPrompt: "thread.prompt" (ThreadPromptParams) -> TurnId,
     ThreadSteer: "thread.steer" (ThreadMessageParams) -> (),
     ThreadSetModel: "thread.set_model" (ThreadSetModelParams) -> ThreadSummary,
     ThreadCancel: "thread.cancel" (ThreadTurnParams) -> (),
@@ -343,6 +343,15 @@ pub struct ThreadSubscribeParams {
     #[serde(with = "crate::safe_int")]
     #[ts(type = "number")]
     pub after_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadPromptParams {
+    pub thread_id: ThreadId,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_mode: Option<PermissionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

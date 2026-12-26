@@ -41,7 +41,7 @@ fn migration_0005_upgrades_v4_idempotently_and_preserves_legacy_bots() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        6
+        7
     );
     let idx_count: i64 = db
         .query_row(
@@ -125,7 +125,7 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
     assert_eq!(saved_mount.strategy_config().worktree_include, [".env.local"]);
     assert_eq!(
         storage.list_mounts(Some(&project.project_id)).unwrap(),
-        [saved_mount.clone()]
+        std::slice::from_ref(&saved_mount)
     );
     assert_eq!(storage.list_mounts(None).unwrap().len(), 2);
 
@@ -187,7 +187,7 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
         storage
             .list_board_issues(Some(&project.project_id), Some(BoardColumnState::Todo))
             .unwrap(),
-        [saved_issue.clone()]
+        std::slice::from_ref(&saved_issue)
     );
     assert_eq!(
         storage
@@ -296,7 +296,7 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
         storage
             .list_project_takeovers(Some(&project.project_id), Some(&bot.bot_id))
             .unwrap(),
-        [saved_tk.clone()]
+        std::slice::from_ref(&saved_tk)
     );
     assert!(
         storage

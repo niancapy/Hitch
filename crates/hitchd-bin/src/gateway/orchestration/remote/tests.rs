@@ -37,6 +37,12 @@ impl AcpEndpoint for Gate {
         tx: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
     ) -> Result<AcpTurnResult, AcpError> {
         let tx = tx.unwrap();
+        if prompt.ends_with("fail before streaming") {
+            return Err(AcpError::Rpc {
+                code: -32001,
+                message: "failed with target-only-密钥".into(),
+            });
+        }
         if prompt.ends_with("burst") {
             tx.send(AcpTurnEvent::AssistantDelta {
                 text: "恢复!".repeat(50_000),
@@ -423,6 +429,26 @@ async fn remote_stream_first_delta_before_outcome() {
     let end = next().await;
     assert_eq!(end.event_kind, ThreadEventKind::TurnCompleted);
     assert_eq!(end.payload["final_text"], "first![REDACTED] done! tail");
+}
+
+#[tokio::test]
+async fn dogfood_remote_failure_masks_new_env_on_wire() {
+    let (_dir, local, _peer, id) = stream_pair(Some(Gate::default())).await;
+    let mut wire = local.mesh.router.subscribe();
+    local
+        .prompt(id, Prompt::Text("fail before streaming".into()))
+        .await
+        .unwrap();
+    let (_, frame) = next_event(&mut wire, "outcome").await;
+    let outcome = &frame["outcome"];
+    assert_eq!(outcome["status"], "failed");
+    assert!(!outcome.to_string().contains("target-only-密钥"));
+    assert!(
+        outcome["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("failed with [REDACTED]")
+    );
 }
 
 #[tokio::test]

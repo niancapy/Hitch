@@ -1,15 +1,16 @@
 use crate::{Result, Storage, StorageError, StreamingRedactor, adapter_slot, parse_adapter_slot};
 use hitchd_protocol::{
-    BotId, IssueId, ItemId, NodeId, ProjectId, ThreadEvent, ThreadEventKind, ThreadId,
-    ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
+    BotId, IssueId, ItemId, NodeId, PermissionMode, ProjectId, ThreadEvent, ThreadEventKind,
+    ThreadId, ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
 };
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::Value;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 const THREADS: &str = "SELECT thread_id, origin_node_id, trace_id, thread_kind, project_id,
-    issue_id, bot_id, adapter_slot, workspace_path, last_seq, status, created_at_ms, updated_at_ms
+    issue_id, bot_id, adapter_slot, workspace_path, last_seq, status, created_at_ms, updated_at_ms, permission_mode
     FROM threads";
 
 const CHECKPOINTS: &str = "SELECT thread_id, turn_id, seq_before_turn, git_tree_oid, created_at_ms
@@ -35,6 +36,7 @@ fn thread_row(row: &Row<'_>) -> Result<ThreadSummary> {
         status: serde_json::from_value(Value::String(row.get(10)?))?,
         created_at_ms: row.get(11)?,
         updated_at_ms: row.get(12)?,
+        permission_mode: serde_json::from_value(Value::String(row.get(13)?))?,
     })
 }
 
@@ -68,8 +70,8 @@ impl Storage {
         self.db()?.execute(
             "INSERT INTO threads
              (thread_id, origin_node_id, trace_id, thread_kind, project_id, issue_id, bot_id,
-              adapter_slot, workspace_path, status, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+              adapter_slot, workspace_path, status, created_at_ms, updated_at_ms, permission_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 thread.thread_id.0,
                 thread.origin_node_id.0,
@@ -83,6 +85,7 @@ impl Storage {
                 label(thread.status)?,
                 thread.created_at_ms,
                 thread.updated_at_ms,
+                label(thread.permission_mode)?,
             ],
         )?;
         Ok(())
@@ -130,6 +133,17 @@ impl Storage {
         let count = self.db()?.execute(
             "UPDATE threads SET origin_node_id = ?2, adapter_slot = ?3 WHERE thread_id = ?1",
             params![id.0, node.0, adapter_slot(adapter)?],
+        )?;
+        if count == 0 {
+            return Err(StorageError::ThreadNotFound);
+        }
+        Ok(())
+    }
+
+    pub fn update_thread_permission_mode(&self, id: &ThreadId, mode: PermissionMode) -> Result<()> {
+        let count = self.db()?.execute(
+            "UPDATE threads SET permission_mode = ?2 WHERE thread_id = ?1",
+            params![id.0, label(mode)?],
         )?;
         if count == 0 {
             return Err(StorageError::ThreadNotFound);
@@ -286,19 +300,40 @@ impl Storage {
     }
 
     pub fn insert_turn_checkpoint(&self, checkpoint: &TurnCheckpoint) -> Result<()> {
+        self.insert_checkpoint_with_dirs(checkpoint, None)
+    }
+
+    pub fn insert_checkpoint_with_dirs(
+        &self,
+        checkpoint: &TurnCheckpoint,
+        directories: Option<&BTreeSet<PathBuf>>,
+    ) -> Result<()> {
         self.db()?.execute(
             "INSERT INTO turn_checkpoints
-             (thread_id, turn_id, seq_before_turn, git_tree_oid, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (thread_id, turn_id, seq_before_turn, git_tree_oid, created_at_ms, workspace_dirs_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 checkpoint.thread_id.0,
                 checkpoint.turn_id.0,
                 checkpoint.seq_before_turn,
                 checkpoint.git_tree_oid,
-                checkpoint.created_at_ms
+                checkpoint.created_at_ms,
+                directories.map(serde_json::to_string).transpose()?,
             ],
         )?;
         Ok(())
+    }
+
+    pub fn checkpoint_dirs(
+        &self,
+        checkpoint: &TurnCheckpoint,
+    ) -> Result<Option<BTreeSet<PathBuf>>> {
+        let raw: Option<String> = self.db()?.query_row(
+            "SELECT workspace_dirs_json FROM turn_checkpoints WHERE thread_id = ?1 AND turn_id = ?2",
+            params![checkpoint.thread_id.0, checkpoint.turn_id.0],
+            |row| row.get(0),
+        )?;
+        Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
     }
 
     pub fn list_turn_checkpoints(&self, id: &ThreadId) -> Result<Vec<TurnCheckpoint>> {
