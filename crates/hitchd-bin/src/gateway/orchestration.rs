@@ -388,6 +388,7 @@ impl WorkerExecutor for GatewayWorker<'_> {
             PathBuf::from(&state.registry.config().worktree_root).join(&req.thread_id.0)
         });
         let launch = Launch {
+            permission_mode: None,
             stream: false,
             end_at_reply: true,
             handoff: None,
@@ -545,6 +546,8 @@ fn catalog_entries(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Launch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stream: bool,
     pub adapter: AdapterKind,
@@ -712,7 +715,7 @@ impl GatewayState {
         let config = self.session_config(
             slot,
             root.to_owned(),
-            PermissionMode::Ask,
+            launch.permission_mode.unwrap_or(PermissionMode::Ask),
             launch.model,
             launch.effort,
         );
@@ -720,7 +723,7 @@ impl GatewayState {
             self.spawner
                 .spawn(registry, config, handler)
                 .await
-                .map_err(internal)?,
+                .map_err(|err| self.diagnostic("ACP CLI startup or handshake", err))?,
         );
         let (_cancel, mut rx) = oneshot::channel();
         let (mut events, cancel) = match remote {
@@ -735,7 +738,7 @@ impl GatewayState {
             &text,
             cancel,
             &guard,
-            self.reply_end_grace,
+            self,
             events.as_deref_mut(),
             |event| {
                 self.charge(&launch.adapter, &event, &mut budget)?;

@@ -501,10 +501,13 @@ impl GatewayState {
                 }
                 .await;
                 let mut changes = AttemptReport::default();
-                let (kind, status, payload) = runtime::terminal(result.map(|(turn, report)| {
-                    changes = report;
-                    turn
-                }));
+                let (kind, status, payload) = runtime::terminal(
+                    &state,
+                    result.map(|(turn, report)| {
+                        changes = report;
+                        turn
+                    }),
+                );
                 let quota = state.quota_summary()?;
                 let mut outcome = json!({"quota_changed":quota!=initial,"quota":quota,
                     "changes":state.redactor.redact_json(&json!(changes)),

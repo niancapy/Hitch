@@ -22,9 +22,10 @@ pub enum ThreadStatus {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
+    #[default]
     ReadOnly,
     Ask,
     Auto,
@@ -73,6 +74,22 @@ pub enum ThreadEventKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TurnStartedPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub has_checkpoint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queue_id: Option<crate::QueuedMessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub frozen_config: Option<crate::QueuedMessageConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub continuation: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ThreadEvent {
     pub thread_id: ThreadId,
     #[serde(with = "crate::safe_int")]
@@ -110,6 +127,10 @@ pub struct ThreadSummary {
     pub issue_id: Option<IssueId>,
     pub bot_id: Option<BotId>,
     pub adapter: AdapterKind,
+    // Older daemons omit this field. The Rust decoder defaults to read-only.
+    #[serde(default)]
+    #[ts(as = "Option<PermissionMode>", optional)]
+    pub permission_mode: PermissionMode,
     pub workspace_path: Option<String>,
     #[serde(with = "crate::safe_int")]
     #[ts(type = "number")]

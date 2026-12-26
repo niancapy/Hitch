@@ -9,6 +9,7 @@ use tempfile::tempdir;
 
 fn thread(id: &str) -> ThreadSummary {
     ThreadSummary {
+        permission_mode: Default::default(),
         thread_id: ThreadId(id.into()),
         origin_node_id: NodeId("local".into()),
         trace_id: TraceId("trace".into()),
@@ -25,6 +26,27 @@ fn thread(id: &str) -> ThreadSummary {
         created_at_ms: 123,
         updated_at_ms: 123,
     }
+}
+
+#[test]
+fn dogfood_thread_mode_roundtrip_and_legacy_default() {
+    let dir = tempdir().unwrap();
+    let mut legacy = json!(thread("legacy"));
+    legacy.as_object_mut().unwrap().remove("permission_mode");
+    let old: ThreadSummary = serde_json::from_value(legacy).unwrap();
+    assert_eq!(json!(old)["permission_mode"], "read_only");
+    let mut fresh = json!(thread("fresh"));
+    fresh["permission_mode"] = json!("ask");
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    storage
+        .create_thread(&serde_json::from_value(fresh).unwrap())
+        .unwrap();
+    drop(storage);
+    let reopened = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    assert_eq!(
+        json!(reopened.list_threads().unwrap())[0]["permission_mode"],
+        "ask"
+    );
 }
 
 #[test]
@@ -55,7 +77,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 6),
+        ("user_version", 7),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -81,10 +103,10 @@ fn migration_and_thread_roundtrip() {
         26
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=7").unwrap();
+    conn.execute_batch("PRAGMA user_version=8").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(7))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(8))));
 }
 
 #[test]
@@ -95,6 +117,8 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         .unwrap();
     db.execute_batch(
         "PRAGMA user_version = 1;
+        INSERT INTO threads (thread_id, origin_node_id, trace_id, thread_kind, adapter_slot, status, created_at_ms, updated_at_ms)
+        VALUES ('legacy', 'local', 'trace', 'direct', 'codex', 'idle', 0, 0);
         INSERT INTO projects (project_id, name, board_cfg_json, last_hlc_key)
         VALUES ('p', 'legacy', '{}', 'clock-1')",
     )
@@ -115,9 +139,41 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            7
         );
+        let mode: String = db
+            .query_row(
+                "SELECT permission_mode FROM threads WHERE thread_id = 'legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mode, "read_only");
         for sql in &old_tables {
+            if sql.contains("CREATE TABLE turn_checkpoints ") {
+                let updated: String = db
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE name = 'turn_checkpoints'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(updated.contains(", workspace_dirs_json TEXT"));
+                assert_eq!(updated.replace(", workspace_dirs_json TEXT", ""), *sql);
+                continue;
+            }
+            if sql.contains("CREATE TABLE threads ") {
+                let updated: String = db
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE name = 'threads'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(updated.starts_with(sql.strip_suffix(')').unwrap()));
+                assert!(updated.contains("permission_mode TEXT NOT NULL DEFAULT 'read_only'"));
+                continue;
+            }
             if sql.contains("CREATE TABLE daily_api_cost_ledger") {
                 let column: String = db.query_row("SELECT type FROM pragma_table_info('daily_api_cost_ledger') WHERE name='cost_micros'", [], |r| r.get(0)).unwrap();
                 assert_eq!(column, "INTEGER");

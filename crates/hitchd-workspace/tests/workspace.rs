@@ -40,6 +40,7 @@ fn thread(storage: &Storage) -> ThreadId {
     let id = ThreadId("thread".into());
     storage
         .create_thread(&ThreadSummary {
+            permission_mode: Default::default(),
             thread_id: id.clone(),
             origin_node_id: NodeId("local".into()),
             trace_id: TraceId("trace".into()),
@@ -56,6 +57,57 @@ fn thread(storage: &Storage) -> ThreadId {
         })
         .unwrap();
     id
+}
+
+#[test]
+fn dogfood_prunes_only_new_empty_parents() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("repo");
+    init(&path, &[(".gitignore", b"cache/\n")]);
+    let storage = Storage::open(dir.path().join("data"), SecretRedactor::default()).unwrap();
+    let manager = ShadowCheckpointManager::new(&storage);
+    fs::create_dir_all(path.join("old/empty")).unwrap();
+    let before = manager
+        .capture_turn_checkpoint(&path, &thread(&storage), &TurnId("first".into()), 0, 1)
+        .unwrap();
+    for parent in ["old/empty/new/deep", "nested/new", "cache", "kept/cache"] {
+        fs::create_dir_all(path.join(parent)).unwrap();
+        fs::write(path.join(parent).join("file"), "temp").unwrap();
+    }
+    fs::write(path.join("kept/remove"), "temp").unwrap();
+    manager.rollback_to_checkpoint(&path, &before).unwrap();
+    assert!(path.join("old/empty").is_dir());
+    assert!(path.join("kept/cache/file").is_file());
+    assert!(path.join("cache/file").is_file());
+    assert!(!path.join("kept/remove").exists());
+    assert!(!path.join("old/empty/new").exists());
+    assert!(!path.join("nested").exists());
+}
+
+#[test]
+fn dogfood_subdirectory_checkpoint_is_scoped() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("repo");
+    init(&path, &[("outside", b"before")]);
+    let sub = path.join("app");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("inside"), "before").unwrap();
+    let storage = Storage::open(dir.path().join("data"), SecretRedactor::default()).unwrap();
+    let manager = ShadowCheckpointManager::new(&storage);
+    let before = manager
+        .capture_turn_checkpoint(&sub, &thread(&storage), &TurnId("first".into()), 0, 1)
+        .unwrap();
+    fs::write(sub.join("inside"), "after").unwrap();
+    fs::write(sub.join("new"), "after").unwrap();
+    fs::write(path.join("outside"), "after").unwrap();
+    fs::create_dir(path.join("app2")).unwrap();
+    fs::write(path.join("app2/new"), "after").unwrap();
+    assert!(manager.rollback_to_checkpoint(&path, &before).is_err());
+    manager.rollback_to_checkpoint(&sub, &before).unwrap();
+    assert_eq!(fs::read(sub.join("inside")).unwrap(), b"before");
+    assert!(!sub.join("new").exists());
+    assert_eq!(fs::read(path.join("outside")).unwrap(), b"after");
+    assert!(path.join("app2/new").is_file());
 }
 
 #[test]

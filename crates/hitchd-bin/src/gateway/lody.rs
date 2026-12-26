@@ -704,6 +704,7 @@ impl GatewayState {
             );
 
             let overrides = PromptOverrides {
+                permission_mode: None,
                 turn_id: None,
                 frozen_config: Some(item.frozen_config),
                 queue_id: Some(item.queue_id),
@@ -981,6 +982,7 @@ impl GatewayState {
             .publish_continuation_updated(dispatched, "dispatched");
 
         let overrides = PromptOverrides {
+            permission_mode: None,
             turn_id: Some(continuation_turn_id.clone()),
             frozen_config: None,
             queue_id: None,

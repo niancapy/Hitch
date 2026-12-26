@@ -93,11 +93,13 @@ enum PromptAction {
     SimulateCrash,
 }
 
+type ModelSelection = (String, Option<String>);
+
 #[derive(Default)]
 struct ScriptedSpawner {
     spawns: Arc<Mutex<Vec<SpawnRecord>>>,
     prompts: Arc<Mutex<Vec<String>>>,
-    set_models: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    set_models: Arc<Mutex<Vec<ModelSelection>>>,
     actions: Arc<Mutex<VecDeque<PromptAction>>>,
     prompt_entered: Arc<Notify>,
     spawn_entered: Arc<Notify>,
@@ -128,7 +130,7 @@ impl ScriptedSpawner {
 struct ScriptedEndpoint {
     adapter: AdapterKind,
     prompts: Arc<Mutex<Vec<String>>>,
-    set_models: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    set_models: Arc<Mutex<Vec<ModelSelection>>>,
     actions: Arc<Mutex<VecDeque<PromptAction>>>,
     prompt_entered: Arc<Notify>,
     steer_entered: Arc<Notify>,
@@ -295,6 +297,7 @@ fn seed_interrupted_thread(
     std::fs::create_dir_all(&workspace).unwrap();
     let tid = ThreadId(thread_id.to_owned());
     let thread = ThreadSummary {
+        permission_mode: Default::default(),
         thread_id: tid.clone(),
         origin_node_id: node_id.clone(),
         trace_id: TraceId(format!("trace-{thread_id}")),
@@ -2513,4 +2516,218 @@ async fn lody_p1_4_cancel_timeout_and_permission_mode_respawn_release_frozen_bot
         frozen_auto.soul_md, "# Soul v3\n",
         "permission_mode respawn must release old v2 frozen mind and load latest v3"
     );
+}
+
+async fn dogfood_server(missing_cli: bool) -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    let script = dir.path().join("agent.cjs");
+    std::fs::write(&script, r#"
+const send = msg => console.log(JSON.stringify({jsonrpc:"2.0", ...msg}));
+let turn;
+require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+    const {method, id, params, result} = JSON.parse(line);
+    if (method === "initialize") return send({id, result:{protocolVersion:1}});
+    if (method === "session/new") return send({id, result:{sessionId:"session"}});
+    if (method === "session/set_model" || params?.prompt?.[0].text === "fail") {
+        return send({id, error:{code:-32001, message:"invalid model env-fixture-key sk-test123456789 Bearer sample-token route_key=route-secret " + "\u754c".repeat(600)}});
+    }
+    if (method === "session/prompt") {
+        turn = id;
+        return send({id:17, method:"session/request_permission", params:{
+            sessionId:"session", toolCall:{toolCallId:"edit", name:"write", kind:"edit"},
+            options:[{optionId:"yes",name:"Allow",kind:"allow_once"},{optionId:"no",name:"Reject",kind:"reject_once"}]
+        }});
+    }
+    if (result?.outcome) {
+        send({method:"session/update",params:{sessionId:"session",update:{
+            sessionUpdate:"agent_message_chunk", content:{text:result.outcome.optionId}
+        }}});
+        send({id:turn, result:{stopReason:"end_turn"}});
+    }
+});
+"#).unwrap();
+    let slot = &mut config.agents.codex;
+    slot.enabled = true;
+    slot.binary_path = Some(
+        if missing_cli {
+            "missing-dogfood-cli"
+        } else {
+            "node"
+        }
+        .into(),
+    );
+    slot.args = vec![script.to_str().unwrap().into()];
+    slot.default_model = None;
+    slot.default_effort = None;
+    config.save_atomic(&home).unwrap();
+    Server::bind(dir, GatewayState::open(home).unwrap()).await
+}
+
+#[tokio::test]
+async fn dogfood_ask_survives_restart_and_prompt_replaces_live_policy() {
+    let first = dogfood_server(false).await;
+    let mut ws = first.connect().await;
+    let created = call(&mut ws, "thread.create", first.create_params()).await;
+    let id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+    let dir = first.dir.clone();
+    let weak = Arc::downgrade(&first.state);
+    drop(ws);
+    drop(first);
+    timeout(Duration::from_secs(3), async {
+        while weak.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let mut observer = server.connect().await;
+    let mut live = server.connect().await;
+    super::subscribe(&mut live, &id, 0).await;
+    for (mode, ask) in [
+        (None, true),
+        (Some("read_only"), false),
+        (None, false),
+        (Some("ask"), true),
+    ] {
+        let mut params = json!({"thread_id":id,"text":"edit"});
+        if let Some(mode) = mode {
+            params["permission_mode"] = json!(mode);
+        }
+        let response = call(&mut ws, "thread.prompt", params).await;
+        assert!(response["result"].is_string(), "{response}");
+        if ask {
+            let pending = super::pending(&mut observer).await;
+            let resolved = call(&mut ws, "inbox.resolve_permission", json!({
+                "request_id":pending[0]["request_id"],"target_node_id":server.node,"decision":"allow_once"
+            })).await;
+            assert!(resolved.get("result").is_some(), "{resolved}");
+            super::pending(&mut observer).await;
+        }
+        loop {
+            let msg = super::next(&mut live).await;
+            if msg["method"] != "event.thread_event" {
+                continue;
+            }
+            let event = &msg["params"]["event"];
+            assert_ne!(event["event_kind"], "turn_failed", "{event}");
+            if event["event_kind"] == "turn_completed" {
+                assert_eq!(
+                    event["payload"]["final_text"],
+                    if ask { "yes" } else { "no" }
+                );
+                break;
+            }
+        }
+        let persisted = server.hub.storage.get_thread(&id).unwrap().unwrap();
+        assert_eq!(
+            json!(persisted)["permission_mode"],
+            if ask { "ask" } else { "read_only" }
+        );
+    }
+    assert_eq!(created["result"]["permission_mode"], "ask");
+}
+
+#[tokio::test]
+async fn dogfood_missing_cli_reports_startup_failure() {
+    let server = dogfood_server(true).await;
+    let mut ws = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let reply = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":created["result"]["thread_id"],"text":"test"}),
+    )
+    .await;
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("ACP") && message.contains("CLI"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn dogfood_model_and_turn_errors_are_bounded_and_redacted() {
+    let server = dogfood_server(false).await;
+    let mut ws = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+    let root = Path::new(created["result"]["workspace_path"].as_str().unwrap());
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join(".env"), "API_KEY=env-fixture-key").unwrap();
+    let reply = call(
+        &mut ws,
+        "thread.set_model",
+        json!({"thread_id":id,"adapter":{"slot":"codex"},"model":"bad"}),
+    )
+    .await;
+    let mut live = server.connect().await;
+    super::subscribe(&mut live, &id, 0).await;
+    let turn = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"fail"}),
+    )
+    .await;
+    assert!(turn["result"].is_string(), "{turn}");
+    let failure = loop {
+        let event = super::event(&mut live).await;
+        if event.event_kind == ThreadEventKind::TurnFailed {
+            break event.payload;
+        }
+    };
+    for message in [&reply["error"]["message"], &failure["message"]] {
+        let message = message.as_str().unwrap();
+        assert!(message.contains("invalid model"), "{message}");
+        assert!(message.chars().count() <= 512);
+        assert!(message.matches("[REDACTED]").count() >= 4);
+        for secret in ["env-fixture-key", "sk-test", "sample-token", "route-secret"] {
+            assert!(!message.contains(secret));
+        }
+    }
+}
+
+#[tokio::test]
+async fn dogfood_turn_started_reports_actual_checkpoint() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    enable_codex_on_disk(dir.path());
+    let server = start_scripted(dir, Arc::default()).await;
+    let mut ws = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+    let root = Path::new(created["result"]["workspace_path"].as_str().unwrap());
+    let mut live = server.connect().await;
+    super::subscribe(&mut live, &id, 0).await;
+    for git in [false, true] {
+        if git {
+            git2::Repository::init(root.parent().unwrap()).unwrap();
+            std::fs::write(root.join("before"), "initial").unwrap();
+        }
+        let reply = call(
+            &mut ws,
+            "thread.prompt",
+            json!({"thread_id":id,"text":"test"}),
+        )
+        .await;
+        assert!(reply["result"].is_string(), "{reply}");
+        let started = super::event(&mut live).await;
+        assert_eq!(started.event_kind, ThreadEventKind::TurnStarted);
+        assert_eq!(started.payload["has_checkpoint"], git);
+        while super::event(&mut live).await.event_kind != ThreadEventKind::TurnCompleted {}
+        if git {
+            std::fs::write(root.join("before"), "changed").unwrap();
+            let rollback = call(
+                &mut ws,
+                "thread.rollback",
+                json!({"thread_id":id,"turn_id":started.turn_id}),
+            )
+            .await;
+            assert!(rollback.get("result").is_some(), "{rollback}");
+            assert_eq!(std::fs::read(root.join("before")).unwrap(), b"initial");
+        }
+    }
 }

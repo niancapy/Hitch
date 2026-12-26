@@ -127,7 +127,7 @@ impl Storage {
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if !(0..=6).contains(&version) {
+        if !(0..=7).contains(&version) {
             return Err(StorageError::UnsupportedVersion(version));
         }
         if version == 0 {
@@ -154,6 +154,10 @@ impl Storage {
                 "../migrations/0006_lody_resilience_and_queue.sql"
             ))?;
             tx.execute_batch("PRAGMA user_version = 6;")?;
+        }
+        if version < 7 {
+            tx.execute_batch(include_str!("../migrations/0007_thread_permission_mode.sql"))?;
+            tx.execute_batch("PRAGMA user_version = 7;")?;
         }
         tx.commit()?;
         Ok(Self {
