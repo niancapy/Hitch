@@ -3,7 +3,6 @@ use futures::{SinkExt, StreamExt};
 use hitchd_acp::{
     config::{HitchHomePaths, NodeLocalConfig},
     probe::DefaultProbeRunner,
-    process_cage::{ManagedCommandSpec, StdioMode, spawn_and_capture},
     registry::NodeAgentRegistry,
 };
 use hitchd_bin::{
@@ -19,7 +18,7 @@ use std::{
     fs,
     io::{self, IsTerminal},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
-    process::ExitCode,
+    process::{Command, ExitCode, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -159,7 +158,8 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
             print_pair(addr, &config.node_id).await?;
         }
         if !dry_run && !no_open && io::stdout().is_terminal() {
-            open_browser(&url).await;
+            // The printed URL is also usable when no desktop opener is installed.
+            let _ = open_browser(&url);
         }
         Ok::<_, Box<dyn Error>>(())
     };
@@ -234,18 +234,90 @@ async fn print_pair(addr: SocketAddr, node_id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn open_browser(url: &str) {
+fn open_browser(url: &str) -> io::Result<()> {
     #[cfg(windows)]
-    let command = ManagedCommandSpec::new("cmd.exe").args(["/d", "/c", "start", "", url]);
+    let mut command = Command::new("cmd.exe");
     #[cfg(target_os = "macos")]
-    let command = ManagedCommandSpec::new("open").arg(url);
+    let mut command = Command::new("open");
     #[cfg(all(unix, not(target_os = "macos")))]
-    let command = ManagedCommandSpec::new("xdg-open").arg(url);
-    let command = command
-        .stdin(StdioMode::Null)
-        .stdout(StdioMode::Null)
-        .stderr(StdioMode::Null);
-    let _ = spawn_and_capture(command, Duration::from_secs(2)).await;
+    let mut command = Command::new("xdg-open");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command
+            .args(["/d", "/c", "start", ""])
+            .creation_flags(hitchd_acp::BACKGROUND_CREATION_FLAGS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    // Reap only the opener. ManagedChild would also kill the user's browser.
+    let mut child = command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::Builder::new().spawn(move || child.wait())?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn browser_survives_opener_exit() {
+    use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Isolate the fake xdg-open from other tests that use PATH.
+    if env::var_os("HITCH_TEST_OPENER").is_some() {
+        open_browser("http://127.0.0.1:9400/").unwrap();
+        fs::write("returned", []).unwrap();
+        timeout(Duration::from_secs(3), async {
+            while !std::path::Path::new("visited").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("browser died before open_browser returned");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let opener = dir.path().join("xdg-open");
+    fs::write(
+        &opener,
+        r#"#!/bin/sh
+echo "$1" > url
+(
+    while kill -0 "$$" 2>/dev/null || [ ! -f returned ]; do
+        [ -f xdg-open ] || exit 1
+        /bin/sleep 0.01
+    done
+    : > visited
+) &
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
+    let test = ManagedCommandSpec::new(env::current_exe().unwrap())
+        .args(["--exact", "up::browser_survives_opener_exit", "--nocapture"])
+        .cwd(dir.path())
+        .env("HITCH_TEST_OPENER", "1")
+        .env("PATH", dir.path());
+    let result = spawn_and_capture(test, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("url")).unwrap(),
+        "http://127.0.0.1:9400/\n"
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
