@@ -59,11 +59,12 @@ impl Transfer {
         loop {
             let (route, frame) = match self.frames.recv().await {
                 Ok(frame) => frame,
-                // Sequenced worker deltas can skip to the authoritative outcome.
-                Err(broadcast::error::RecvError::Lagged(_)) if fields.contains(&"delta") => {
-                    continue;
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    return Err(error(502, "Transfer frames lost"));
                 }
-                Err(_) => return Err(error(502, "Transfer interrupted")),
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(error(502, "Transfer interrupted"));
+                }
             };
             if route.origin_node_id != self.peer {
                 continue;

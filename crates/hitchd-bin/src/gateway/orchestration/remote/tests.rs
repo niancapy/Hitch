@@ -5,7 +5,7 @@ use hitchd_acp::{AcpEndpoint, AcpError, AcpSessionConfig, config::NodeLocalConfi
 use hitchd_mesh::{access_link::create_access_link, relay::MeshRouter};
 use hitchd_orchestrator::{CallerScope, WorkerSpawnRequest};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 #[derive(Clone, Default)]
 struct Gate(Arc<Notify>);
@@ -100,9 +100,7 @@ async fn stream_pair(
     let local = Arc::new(open("caller"));
     local.mesh.bind(&local).unwrap();
     let mut peer = open("target");
-    if let Some(gate) = &gate {
-        peer.spawner = Arc::new(gate.clone());
-    }
+    peer.spawner = Arc::new(gate.clone().unwrap_or_default());
     let peer = Arc::new(peer);
     if gate.is_some() {
         peer.mesh.bind(&peer).unwrap();
@@ -124,6 +122,156 @@ async fn stream_pair(
     .unwrap();
     let id = local.create(params, None).unwrap().thread_id;
     (root, local, peer, id)
+}
+
+async fn next_event(
+    frames: &mut broadcast::Receiver<(Route, MeshFrame)>,
+    field: &str,
+) -> (Route, Value) {
+    loop {
+        let (route, frame) = timeout(Duration::from_secs(4), frames.recv())
+            .await
+            .unwrap_or_else(|_| panic!("missing worker {field}"))
+            .unwrap();
+        if let MeshFrame::Event(msg) = frame {
+            if msg.get(field).is_some() {
+                return (route, msg);
+            }
+        }
+    }
+}
+
+#[test]
+fn remote_stream_busy_preserves_turn_and_retries_outcome() {
+    // Freeze just the transport while the target runs on a separate executor.
+    let network = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_dir, local, peer, id) = network.block_on(stream_pair(None));
+    let mut request = peer.mesh.router.subscribe();
+    let mut wire = local.mesh.router.subscribe();
+    let mut live = local.hub.subscribe(&id);
+    let (route, worker) = network.block_on(async {
+        local
+            .prompt(id, Prompt::Text("burst".into()))
+            .await
+            .unwrap();
+        next_event(&mut request, "worker").await
+    });
+    // Leave exactly one bulk slot for ready. Both the first delta and outcome hit Busy.
+    let fill = || {
+        peer.mesh
+            .router
+            .reply_stream(&route, MeshFrame::Event(json!({})))
+    };
+    for _ in 0..15 {
+        fill().unwrap();
+    }
+    let target = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    target.block_on(async {
+        peer.receive_worker(route.clone(), worker);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(matches!(
+            fill(),
+            Err(hitchd_mesh::identity::MeshError::Busy)
+        ));
+    });
+    network.block_on(async {
+        let (_, msg) = next_event(&mut wire, "outcome").await;
+        assert_eq!(msg["outcome"]["status"], "completed");
+        assert_eq!(msg["outcome"]["stream_seq"], 0);
+        assert_burst(&mut live).await;
+    });
+}
+
+#[tokio::test]
+async fn remote_stream_outcome_survives_flood_during_commit() {
+    let (_dir, local, peer, id) = stream_pair(None).await;
+    let mut requests = peer.mesh.router.subscribe();
+    let mut wire = local.mesh.router.subscribe();
+    let mut live = local.hub.subscribe(&id);
+    local.prompt(id, Prompt::Text("go".into())).await.unwrap();
+    let (route, request) = next_event(&mut requests, "worker").await;
+    let token = &request["transfer"];
+    let pause = local.hub.pause_appends();
+    let send = |mut msg: Value| {
+        msg["transfer"] = token.clone();
+        peer.mesh
+            .router
+            .reply_stream(&route, MeshFrame::Event(msg))
+            .unwrap();
+    };
+    send(json!({"ready":{"stream":true}}));
+    for seq in 1..=80 {
+        send(
+            json!({"delta":{"attempt_id":token,"stream_seq":seq,"kind":"assistant_delta","text":"ok!"}}),
+        );
+        let (_, msg) = next_event(&mut wire, "delta").await;
+        assert_eq!(msg["delta"]["stream_seq"], seq);
+    }
+    let expected = "ok!".repeat(80) + " tail!";
+    send(
+        json!({"outcome":{"attempt_id":token,"stream_seq":80,"quota":peer.quota_summary().unwrap(),
+        "result":{"stop_reason":"end_turn","final_text":expected}}}),
+    );
+    next_event(&mut wire, "outcome").await;
+    for _ in 0..128 {
+        local
+            .mesh
+            .router
+            .route_binary_stream(
+                local.mesh.router.node_id(),
+                MeshFrame::Event(json!({"transfer":"other"})),
+            )
+            .unwrap();
+        tokio::task::yield_now().await;
+    }
+    drop(pause);
+    let mut chunks = Vec::new();
+    loop {
+        let event = timeout(Duration::from_secs(3), live.recv())
+            .await
+            .expect("outcome evicted during commit")
+            .unwrap();
+        match event.event_kind {
+            ThreadEventKind::AssistantDelta => {
+                chunks.push(event.payload["text"].as_str().unwrap().to_owned())
+            }
+            ThreadEventKind::TurnCompleted => {
+                assert_eq!(chunks[0], "ok!");
+                assert_eq!(chunks.concat(), expected);
+                assert_eq!(event.payload["final_text"], expected);
+                break;
+            }
+            ThreadEventKind::TurnStarted | ThreadEventKind::UserMessage => (),
+            _ => panic!("{event:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_stream_lag_fails_promptly() {
+    let (_dir, local, peer, _id) = stream_pair(None).await;
+    let router = &local.mesh.router;
+    let mut incoming = Transfer::new(router, peer.mesh.router.node_id(), "lost");
+    for _ in 0..65 {
+        router
+            .route_binary_stream(router.node_id(), MeshFrame::Event(json!({})))
+            .unwrap();
+    }
+    let err = timeout(
+        Duration::from_secs(1),
+        incoming.next_any(&["outcome", "delta"]),
+    )
+    .await
+    .expect("lag must fail before the worker deadline")
+    .unwrap_err();
+    assert_eq!(err.code, 502);
 }
 
 #[tokio::test]
@@ -157,6 +305,10 @@ async fn remote_stream_burst_recovers_after_slow_storage() {
         .prompt(id, Prompt::Text("burst".into()))
         .await
         .unwrap();
+    assert_burst(&mut live).await;
+}
+
+async fn assert_burst(live: &mut broadcast::Receiver<ThreadEvent>) {
     let mut body = String::new();
     loop {
         let e = timeout(Duration::from_secs(10), live.recv())
@@ -255,17 +407,7 @@ async fn remote_stream_legacy_duplicate_gap_and_stale_attempt() {
             .prompt(id.clone(), Prompt::Text("go".into()))
             .await
             .unwrap();
-        let (route, request) = loop {
-            let (route, frame) = timeout(Duration::from_secs(3), frames.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            if let MeshFrame::Event(msg) = frame {
-                if msg.get("worker").is_some() {
-                    break (route, msg);
-                }
-            }
-        };
+        let (route, request) = next_event(&mut frames, "worker").await;
         let token = &request["transfer"];
         let send = |mut msg: Value| {
             msg["transfer"] = token.clone();
