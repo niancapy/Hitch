@@ -320,13 +320,33 @@ impl GatewayState {
         op_action: &str,
         payload: Value,
     ) -> RpcResult<()> {
-        let mut store = MeshOplogStore::open(
+        self.record_with_store(
+            &mut self.oplog_store()?,
+            entity_kind,
+            entity_id,
+            op_action,
+            payload,
+        )
+    }
+
+    fn oplog_store(&self) -> RpcResult<MeshOplogStore<'_>> {
+        MeshOplogStore::open(
             &self.data_dir(),
             &self.hub.storage,
             self.mesh.identity.node_id().clone(),
             self.redactor.clone(),
         )
-        .map_err(internal)?;
+        .map_err(internal)
+    }
+
+    fn record_with_store(
+        &self,
+        store: &mut MeshOplogStore<'_>,
+        entity_kind: &str,
+        entity_id: &str,
+        op_action: &str,
+        payload: Value,
+    ) -> RpcResult<()> {
         let op = store
             .record_local_op(entity_kind, entity_id, op_action, payload)
             .map_err(internal)?;
@@ -993,22 +1013,20 @@ impl GatewayState {
                     .list_board_comments(&p.issue_id)
                     .map_err(internal)?
                     .len();
-                let result = self.board().move_issue(p).await.map_err(board_error)?;
-                self.record_and_broadcast_op(
-                    "issue",
-                    &result.issue.issue_id.0,
-                    "upsert",
-                    json!(result.issue),
-                )?;
-                for unlocked_id in &result.unlocked_issue_ids {
-                    if let Ok(Some(unlocked)) = self.hub.storage.get_board_issue(unlocked_id) {
-                        self.record_and_broadcast_op(
-                            "issue",
-                            &unlocked.issue_id.0,
-                            "upsert",
-                            json!(unlocked),
-                        )?;
-                    }
+                let (result, unlocked) = self
+                    .board()
+                    .move_issue_with_unlocks(p)
+                    .await
+                    .map_err(board_error)?;
+                let mut store = self.oplog_store()?;
+                for issue in std::iter::once(&result.issue).chain(&unlocked) {
+                    self.record_with_store(
+                        &mut store,
+                        "issue",
+                        &issue.issue_id.0,
+                        "upsert",
+                        json!(issue),
+                    )?;
                 }
                 let comments_after = self
                     .hub
@@ -1019,7 +1037,8 @@ impl GatewayState {
                     if silent_comment(&comment) {
                         continue;
                     }
-                    self.record_and_broadcast_op(
+                    self.record_with_store(
+                        &mut store,
                         "comment",
                         &comment.comment_id.0,
                         "upsert",

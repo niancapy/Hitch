@@ -47,6 +47,13 @@ fn daily_total(db: &Connection, utc_date: &str) -> Result<i64> {
     )?)
 }
 
+fn prune_expired(db: &Connection, now_ms: i64) -> Result<usize> {
+    Ok(db.execute(
+        "DELETE FROM quota_cooldowns WHERE reset_at_ms <= ?1",
+        [now_ms],
+    )?)
+}
+
 impl Storage {
     /// Add one usage increment and read the UTC day's total in the same transaction.
     pub fn record_api_cost(
@@ -151,7 +158,10 @@ impl Storage {
             AdapterKind::CustomAcp { slot_id } => format!("custom_acp:{slot_id}"),
             adapter => adapter_slot(adapter)?,
         };
-        self.db()?.execute(
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        prune_expired(&tx, updated_at_ms)?;
+        tx.execute(
             "INSERT INTO quota_cooldowns (node_id, adapter_key, adapter_json, reset_at_ms, reason, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (node_id, adapter_key) DO UPDATE SET
@@ -166,6 +176,7 @@ impl Storage {
                 updated_at_ms,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -198,9 +209,7 @@ impl Storage {
     }
 
     pub fn prune_expired_quota_cooldowns(&self, now_ms: i64) -> Result<usize> {
-        Ok(self.db()?.execute(
-            "DELETE FROM quota_cooldowns WHERE reset_at_ms <= ?1",
-            [now_ms],
-        )?)
+        let db = self.db()?;
+        prune_expired(&db, now_ms)
     }
 }

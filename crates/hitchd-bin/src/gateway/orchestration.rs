@@ -7,6 +7,7 @@ use super::{
     workspace::{self, Prompt},
 };
 use async_trait::async_trait;
+use futures::{StreamExt, stream::FuturesUnordered};
 use hitchd_acp::{
     AcpPermissionHandler,
     endpoint::{
@@ -259,6 +260,46 @@ impl GatewayState {
 
 struct GatewayOrchestratorBackend(Weak<GatewayState>);
 
+async fn discover_peers<T>(requests: impl Iterator<Item = impl Future<Output = T>>) -> Vec<T> {
+    let mut active = FuturesUnordered::new();
+    let mut results = Vec::new();
+    for (index, request) in requests.enumerate() {
+        active.push(async move { (index, request.await) });
+        if active.len() == 8 {
+            results.push(active.next().await.unwrap());
+        }
+    }
+    while let Some(result) = active.next().await {
+        results.push(result);
+    }
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_discovery_bounds_concurrency_and_preserves_order() {
+    use std::cell::Cell;
+    use tokio::time::{Duration, Instant, sleep};
+
+    let active = Cell::new(0);
+    let peak = Cell::new(0);
+    let start = Instant::now();
+    let results = discover_peers((0..12).map(|index| {
+        let (active, peak) = (&active, &peak);
+        async move {
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            sleep(Duration::from_secs(if index == 0 { 5 } else { 1 })).await;
+            active.set(active.get() - 1);
+            index
+        }
+    }))
+    .await;
+    assert_eq!(results, (0..12).collect::<Vec<_>>());
+    assert_eq!(peak.get(), 8);
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+}
+
 impl GatewayOrchestratorBackend {
     fn state(&self) -> hitchd_orchestrator::Result<Arc<GatewayState>> {
         self.0
@@ -285,29 +326,35 @@ impl OrchestratorBackend for GatewayOrchestratorBackend {
                 .retain(|slot| state.registry.ensure_enabled(&slot.adapter).is_ok());
             entries.extend(catalog_entries(settings, probes));
         }
-        for peer in state
+        let nodes = state
             .mesh
             .peers
             .list_peers()
             .map_err(|e| OrchestratorError::Backend(e.to_string()))?
-        {
-            let node = peer.peer_node_id;
-            if !visible(&node) || state.mesh.router.route_to(&node).is_err() {
-                continue;
+            .into_iter()
+            .map(|peer| peer.peer_node_id)
+            .filter(|node| visible(node) && state.mesh.router.route_to(node).is_ok())
+            .collect::<Vec<_>>();
+        let requests = nodes.into_iter().map(move |node| {
+            let state = state.clone();
+            async move {
+                let mesh = &state.mesh;
+                let target = NodeTarget {
+                    target_node_id: node.clone(),
+                };
+                let responses = tokio::join!(
+                    mesh.request(
+                        &node,
+                        JsonRpcId::Null,
+                        RpcCall::NodeSettingsGet(target.clone())
+                    ),
+                    mesh.request(&node, JsonRpcId::Null, RpcCall::NodeAgentsProbe(target))
+                );
+                (node, responses)
             }
-            let target = NodeTarget {
-                target_node_id: node.clone(),
-            };
-            let (Ok(settings), Ok(probes)) = tokio::join!(
-                state.mesh.request(
-                    &node,
-                    JsonRpcId::Null,
-                    RpcCall::NodeSettingsGet(target.clone())
-                ),
-                state
-                    .mesh
-                    .request(&node, JsonRpcId::Null, RpcCall::NodeAgentsProbe(target))
-            ) else {
+        });
+        for (node, responses) in discover_peers(requests).await {
+            let (Ok(settings), Ok(probes)) = responses else {
                 eprintln!("hitchd: peer unavailable during worker discovery");
                 continue;
             };

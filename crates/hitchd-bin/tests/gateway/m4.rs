@@ -679,7 +679,20 @@ async fn arena_real_worktrees_diff_adopt_and_discard() {
     assert_eq!(rows[0]["effort"], "high");
     let quota = rpc(&mut ws, "quota.status_get", json!({})).await;
     assert_eq!(quota["cooldowns"][0]["adapter"]["slot"], "claude");
+    let source = git2::Repository::open(&root).unwrap();
     for (row, expected) in rows.iter().zip(["left", "right"]) {
+        let other = if expected == "left" {
+            &rows[1]
+        } else {
+            &rows[0]
+        };
+        let sibling = source
+            .find_worktree(&format!(
+                "hitch-{}",
+                other["candidate_id"].as_str().unwrap()
+            ))
+            .unwrap();
+        sibling.lock(Some("other candidate busy")).unwrap();
         let id = &row["thread_id"];
         let diff = rpc(
             &mut ws,
@@ -693,6 +706,7 @@ async fn arena_real_worktrees_diff_adopt_and_discard() {
             rpc(&mut ws, "workspace.diff", json!({"thread_id":id})).await,
             diff
         );
+        sibling.unlock().unwrap();
     }
     let mut thread_params = server.create_params();
     thread_params["workspace_path"] = json!(root.join("."));

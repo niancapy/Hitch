@@ -441,14 +441,26 @@ async fn dag_auto_unlocks_downstream_blocked_issue_when_blocker_reaches_done() {
         .unwrap_err();
     assert!(matches!(err, OrchestratorError::Invalid(_)));
 
+    let c = fx
+        .engine
+        .create_issue(issue_create(
+            &fx.project_id,
+            "iss-c",
+            "Downstream C",
+            None,
+            vec!["iss-a"],
+            Some(BoardColumnState::Blocked),
+        ))
+        .await
+        .unwrap();
     // Drain creation events.
     let _ = board_rx.try_recv();
     let _ = board_rx.try_recv();
+    let _ = board_rx.try_recv();
 
-    // Moving A to Done auto-unlocks B from Blocked -> Todo.
-    let move_res = fx
+    let (move_res, unlocked) = fx
         .engine
-        .move_issue(BoardIssueMoveParams {
+        .move_issue_with_unlocks(BoardIssueMoveParams {
             issue_id: a.issue_id.clone(),
             target_column: BoardColumnState::Done,
             bypass_gate_by_human: None,
@@ -457,18 +469,25 @@ async fn dag_auto_unlocks_downstream_blocked_issue_when_blocker_reaches_done() {
         .await
         .unwrap();
     assert_eq!(move_res.issue.column_state, BoardColumnState::Done);
-    assert_eq!(move_res.unlocked_issue_ids, vec![b.issue_id.clone()]);
+    assert_eq!(
+        move_res.unlocked_issue_ids,
+        vec![b.issue_id.clone(), c.issue_id.clone()]
+    );
 
     let refreshed_b = fx.engine.get_issue(&b.issue_id).unwrap();
     assert_eq!(refreshed_b.column_state, BoardColumnState::Todo);
 
-    // Both A's move and B's auto-unlock are broadcast.
+    let refreshed_c = fx.engine.get_issue(&c.issue_id).unwrap();
+    assert_eq!(refreshed_c.column_state, BoardColumnState::Todo);
+    assert_eq!(unlocked, [refreshed_b, refreshed_c]);
+
     let ev1 = board_rx.recv().await.unwrap();
     let ev2 = board_rx.recv().await.unwrap();
     assert_eq!(ev1.issue.issue_id, a.issue_id);
     assert_eq!(ev1.issue.column_state, BoardColumnState::Done);
     assert_eq!(ev2.issue.issue_id, b.issue_id);
     assert_eq!(ev2.issue.column_state, BoardColumnState::Todo);
+    assert_eq!(board_rx.recv().await.unwrap().issue, unlocked[1]);
 
     // B can now enter InProgress.
     let started_b = fx

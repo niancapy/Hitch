@@ -266,6 +266,13 @@ impl BoardEngine {
     }
 
     pub async fn move_issue(&self, params: BoardIssueMoveParams) -> Result<BoardIssueMoveResult> {
+        Ok(self.move_issue_with_unlocks(params).await?.0)
+    }
+
+    pub async fn move_issue_with_unlocks(
+        &self,
+        params: BoardIssueMoveParams,
+    ) -> Result<(BoardIssueMoveResult, Vec<BoardIssue>)> {
         let bypass_human = params.bypass_gate_by_human == Some(true);
 
         // Phase 1: Validate preconditions under lock and determine whether an external
@@ -317,13 +324,16 @@ impl BoardEngine {
                     self.storage.upsert_board_issue(&issue)?;
                     self.emit_board_update(&issue, None);
                     self.emit_review_ready(&issue);
-                    return Ok(BoardIssueMoveResult {
-                        issue,
-                        gate_passed: None,
-                        receipt: None,
-                        loop_halted: false,
-                        unlocked_issue_ids: Vec::new(),
-                    });
+                    return Ok((
+                        BoardIssueMoveResult {
+                            issue,
+                            gate_passed: None,
+                            receipt: None,
+                            loop_halted: false,
+                            unlocked_issue_ids: Vec::new(),
+                        },
+                        Vec::new(),
+                    ));
                 }
             } else {
                 if bypass_human
@@ -343,19 +353,25 @@ impl BoardEngine {
                     self.emit_review_ready(&issue);
                 }
 
-                let unlocked_issue_ids = if params.target_column == BoardColumnState::Done {
+                let unlocked = if params.target_column == BoardColumnState::Done {
                     self.unlock_downstream_issues(&project, &issue.issue_id)?
                 } else {
                     Vec::new()
                 };
 
-                return Ok(BoardIssueMoveResult {
-                    issue,
-                    gate_passed: None,
-                    receipt: None,
-                    loop_halted: false,
-                    unlocked_issue_ids,
-                });
+                return Ok((
+                    BoardIssueMoveResult {
+                        issue,
+                        gate_passed: None,
+                        receipt: None,
+                        loop_halted: false,
+                        unlocked_issue_ids: unlocked
+                            .iter()
+                            .map(|item| item.issue_id.clone())
+                            .collect(),
+                    },
+                    unlocked,
+                ));
             }
         };
 
@@ -387,13 +403,16 @@ impl BoardEngine {
             self.storage.upsert_board_issue(&issue)?;
             self.emit_board_update(&issue, None);
             self.emit_review_ready(&issue);
-            Ok(BoardIssueMoveResult {
-                issue,
-                gate_passed: Some(true),
-                receipt: Some(receipt),
-                loop_halted: false,
-                unlocked_issue_ids: Vec::new(),
-            })
+            Ok((
+                BoardIssueMoveResult {
+                    issue,
+                    gate_passed: Some(true),
+                    receipt: Some(receipt),
+                    loop_halted: false,
+                    unlocked_issue_ids: Vec::new(),
+                },
+                Vec::new(),
+            ))
         } else {
             issue.auto_retry_count = issue.auto_retry_count.saturating_add(1);
             let loop_halted = issue.auto_retry_count >= max_cycles;
@@ -438,13 +457,16 @@ impl BoardEngine {
                 });
             }
 
-            Ok(BoardIssueMoveResult {
-                issue,
-                gate_passed: Some(false),
-                receipt: Some(receipt),
-                loop_halted,
-                unlocked_issue_ids: Vec::new(),
-            })
+            Ok((
+                BoardIssueMoveResult {
+                    issue,
+                    gate_passed: Some(false),
+                    receipt: Some(receipt),
+                    loop_halted,
+                    unlocked_issue_ids: Vec::new(),
+                },
+                Vec::new(),
+            ))
         }
     }
 
@@ -573,7 +595,7 @@ impl BoardEngine {
         &self,
         project: &Project,
         completed_issue_id: &IssueId,
-    ) -> Result<Vec<IssueId>> {
+    ) -> Result<Vec<BoardIssue>> {
         let max_cycles = effective_max_auto_cycles(project);
         let project_issues = self
             .storage
@@ -606,7 +628,7 @@ impl BoardEngine {
                 candidate.column_state = BoardColumnState::Todo;
                 self.storage.upsert_board_issue(&candidate)?;
                 self.emit_board_update(&candidate, None);
-                unlocked.push(candidate.issue_id);
+                unlocked.push(candidate);
             }
         }
         Ok(unlocked)

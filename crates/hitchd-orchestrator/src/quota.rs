@@ -137,7 +137,6 @@ impl QuotaCircuitBreaker {
         now_ms: i64,
     ) -> Result<QuotaHealthState> {
         let cap = usd_to_micros(daily_cap_usd)?;
-        self.0.prune_expired_quota_cooldowns(now_ms)?;
         if let Some(c) = self
             .0
             .list_active_quota_cooldowns(node, now_ms)?
@@ -169,7 +168,6 @@ impl QuotaCircuitBreaker {
         now_ms: i64,
     ) -> Result<NodeQuotaSummary> {
         let cap = usd_to_micros(daily_cap_usd)?;
-        self.0.prune_expired_quota_cooldowns(now_ms)?;
         let (spent, entries) = self.0.daily_api_costs(utc_date)?;
         Ok(NodeQuotaSummary {
             node_id: node.clone(),

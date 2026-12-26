@@ -8,20 +8,39 @@ use hitchd_workspace::{WorktreeManager, workspace_diff};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, broadcast},
+    sync::{Mutex, OwnedMutexGuard, broadcast},
     task::spawn_blocking,
 };
+
+type Gates<K> = Arc<Mutex<BTreeMap<K, Weak<Mutex<()>>>>>;
+
+// Never await a per-key lock under the registry lock. Acquire session before source.
+async fn lock<K: Ord>(gates: &Gates<K>, key: K) -> OwnedMutexGuard<()> {
+    let gate = {
+        let mut gates = gates.lock().await;
+        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+            gate
+        } else {
+            gates.retain(|_, gate| gate.strong_count() != 0);
+            let gate = Arc::new(Mutex::new(()));
+            gates.insert(key, Arc::downgrade(&gate));
+            gate
+        }
+    };
+    gate.lock_owned().await
+}
 
 #[derive(Clone)]
 pub struct ArenaManager {
     service: WorkerOrchestrator,
     root: PathBuf,
     updates: broadcast::Sender<ArenaSession>,
-    gate: Arc<Mutex<()>>,
+    sessions: Gates<ArenaId>,
+    sources: Gates<PathBuf>,
 }
 
 impl ArenaManager {
@@ -30,11 +49,17 @@ impl ArenaManager {
             service,
             root: worktree_root,
             updates: broadcast::channel(64).0,
-            gate: Default::default(),
+            sessions: Default::default(),
+            sources: Default::default(),
         }
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ArenaSession> {
         self.updates.subscribe()
+    }
+
+    async fn lock_source(&self, source: &str) -> Result<OwnedMutexGuard<()>> {
+        let common = Repository::open(source)?.commondir().canonicalize()?;
+        Ok(lock(&self.sources, common).await)
     }
 
     fn manager(&self, source: &str) -> WorktreeManager {
@@ -67,14 +92,16 @@ impl ArenaManager {
                 "arena needs a prompt and at least two candidates",
             ));
         }
-        let base = {
+        let (base, common) = {
             let repo = Repository::open(&params.source_repo_path)?;
             if repo.is_bare() {
                 return Err(OrchestratorError::Invalid("bare repository"));
             }
-            repo.revparse_single(params.base_ref.as_deref().unwrap_or("HEAD"))?
+            let base = repo
+                .revparse_single(params.base_ref.as_deref().unwrap_or("HEAD"))?
                 .peel_to_commit()?
-                .id()
+                .id();
+            (base, repo.commondir().canonicalize()?)
         };
         let mut arena = ArenaSession {
             arena_id: ArenaId(id()),
@@ -88,6 +115,9 @@ impl ArenaManager {
             updated_at_ms: 0,
         };
         let mut plans = vec![];
+        let scope = CallerScope::default();
+        let registry = WorkerProfileRegistry::new(self.service.storage.clone())
+            .with_catalog(self.service.worker_catalog(&scope).await?);
         for spec in params.candidates {
             let request = WorkerSpawnRequest {
                 profile_id: spec.profile_id.clone(),
@@ -98,11 +128,8 @@ impl ArenaManager {
                 prompt: params.prompt.clone(),
                 workspace_path: None,
             };
-            let (plan, target, error) = match self
-                .service
-                .plan(&CallerScope::default(), request.clone())
-                .await
-            {
+            let planned = WorkerOrchestrator::plan_with_registry(&registry, request.clone());
+            let (plan, target, error) = match planned {
                 Ok(plan) => {
                     let target = plan.target.clone();
                     (Some(plan), target, None)
@@ -164,7 +191,7 @@ impl ArenaManager {
             });
             plans.push(plan);
         }
-        let _guard = self.gate.lock().await;
+        let _guard = lock(&self.sessions, arena.arena_id.clone()).await;
         self.save(&mut arena)?;
         let manager = self.manager(&arena.source_repo_path);
         let mut targets = BTreeMap::new();
@@ -172,7 +199,10 @@ impl ArenaManager {
             let Some(mut plan) = plan else { continue };
             let name = &candidate.candidate_id;
             let result: Result<()> = async {
-                let path = manager.prepare_worktree(name, &[], &[], |_| {}).await?;
+                let path = {
+                    let _source = lock(&self.sources, common.clone()).await;
+                    manager.prepare_worktree(name, &[], &[], |_| {}).await?
+                };
                 candidate.worktree_path = Some(
                     path.to_str()
                         .ok_or(OrchestratorError::Invalid("non-UTF8 worktree path"))?
@@ -193,7 +223,7 @@ impl ArenaManager {
                 let (_, selected) = self
                     .service
                     .start(
-                        &CallerScope::default(),
+                        &scope,
                         plan,
                         WorkerRunId(name.clone()),
                         candidate.thread_id.clone(),
@@ -233,9 +263,18 @@ impl ArenaManager {
     }
 
     async fn clean_failed(&self, source: &str, candidate: &mut ArenaCandidate) -> Result<()> {
+        if candidate.worktree_path.is_none() {
+            return Ok(());
+        }
         let manager = self.manager(source);
         let failed = candidate.clone();
-        match spawn_blocking(move || remove_candidate(&manager, &failed)).await? {
+        let guard = self.lock_source(source).await;
+        match spawn_blocking(move || {
+            let _source = guard?;
+            remove_candidate(&manager, &failed)
+        })
+        .await?
+        {
             Ok(_) => candidate.worktree_path = None,
             Err(err) => {
                 let message = format!(
@@ -256,7 +295,7 @@ impl ArenaManager {
         let mut changes = self.service.changes.subscribe();
         loop {
             {
-                let _guard = self.gate.lock().await;
+                let _guard = lock(&self.sessions, id.clone()).await;
                 let Some(mut arena) = self.service.storage.get_arena_session(id)? else {
                     return Ok(());
                 };
@@ -320,10 +359,33 @@ impl ArenaManager {
     }
 
     pub async fn candidate_diffs(&self, id: &ArenaId) -> Result<BTreeMap<String, Vec<DiffFile>>> {
-        let _guard = self.gate.lock().await;
-        let arena = self.get(id)?;
+        self.diffs(id, None).await
+    }
+
+    pub async fn candidate_diff(
+        &self,
+        id: &ArenaId,
+        candidate_id: &str,
+    ) -> Result<Option<Vec<DiffFile>>> {
+        Ok(self
+            .diffs(id, Some(candidate_id))
+            .await?
+            .remove(candidate_id))
+    }
+
+    async fn diffs(
+        &self,
+        id: &ArenaId,
+        only: Option<&str>,
+    ) -> Result<BTreeMap<String, Vec<DiffFile>>> {
+        let guard = lock(&self.sessions, id.clone()).await;
+        let mut arena = self.get(id)?;
+        if let Some(candidate_id) = only {
+            arena.candidates.retain(|c| c.candidate_id == candidate_id);
+        }
         let manager = self.manager(&arena.source_repo_path);
         spawn_blocking(move || {
+            let _guard = guard;
             let repo = Repository::open(&manager.source)?;
             let base = repo
                 .find_commit(Oid::from_str(&arena.base_ref)?)?
@@ -363,15 +425,16 @@ impl ArenaManager {
         id: &ArenaId,
         candidate_id: &str,
     ) -> Result<ArenaAdoptResult> {
-        let guard = self.gate.clone().lock_owned().await;
+        let guard = lock(&self.sessions, id.clone()).await;
         let mut arena = self.get(id)?;
         if arena.adopted_candidate_id.as_deref() == Some(candidate_id)
             && arena.candidates.iter().any(|c| c.worktree_path.is_some())
         {
             let manager = self.manager(&arena.source_repo_path);
             let service = self.clone();
+            let source = self.lock_source(&arena.source_repo_path).await?;
             return spawn_blocking(move || {
-                let _guard = guard;
+                let _guards = (source, guard);
                 let cleaned_worktrees = cleanup(&manager, &mut arena);
                 service.save(&mut arena)?;
                 Ok(ArenaAdoptResult {
@@ -401,8 +464,9 @@ impl ArenaManager {
             }
         }
         self.cancel(&arena).await?;
+        let source = self.lock_source(&arena.source_repo_path).await?;
         spawn_blocking(move || {
-            let _guard = guard;
+            let _guards = (source, guard);
             arena.adopted_candidate_id = Some(winner.candidate_id.clone());
             for candidate in &mut arena.candidates {
                 candidate.status = if candidate.candidate_id == winner.candidate_id {
@@ -425,16 +489,22 @@ impl ArenaManager {
     }
 
     pub async fn discard_arena(&self, id: &ArenaId) -> Result<ArenaDiscardResult> {
-        let guard = self.gate.clone().lock_owned().await;
+        let guard = lock(&self.sessions, id.clone()).await;
         let mut arena = self.get(id)?;
         if arena.adopted_candidate_id.is_some() {
             return Err(OrchestratorError::Invalid("arena already adopted"));
         }
         self.cancel(&arena).await?;
         let service = self.clone();
+        let source = if arena.candidates.iter().any(|c| c.worktree_path.is_some()) {
+            Some(self.lock_source(&arena.source_repo_path).await?)
+        } else {
+            None
+        };
         spawn_blocking(move || {
             let _guard = guard;
             let cleaned_worktrees = cleanup(&service.manager(&arena.source_repo_path), &mut arena)?;
+            drop(source);
             for candidate in &mut arena.candidates {
                 candidate.status = ArenaCandidateStatus::Discarded;
             }

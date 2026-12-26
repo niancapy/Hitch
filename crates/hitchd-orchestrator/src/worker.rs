@@ -234,6 +234,13 @@ impl WorkerOrchestrator {
     ) -> Result<Plan> {
         let registry = WorkerProfileRegistry::new(self.storage.clone())
             .with_catalog(self.worker_catalog(scope).await?);
+        Self::plan_with_registry(&registry, request)
+    }
+
+    pub(crate) fn plan_with_registry(
+        registry: &WorkerProfileRegistry,
+        request: WorkerSpawnRequest,
+    ) -> Result<Plan> {
         let (candidates, profile) = match (&request.profile_id, &request.adapter) {
             (Some(id), None) => {
                 let mut profile = registry

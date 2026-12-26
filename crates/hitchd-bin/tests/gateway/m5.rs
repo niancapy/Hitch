@@ -407,6 +407,12 @@ async fn cross_node_deterministic_verify_gate_loop_halt_and_dag_unlock() {
     )
     .await;
     assert_eq!(issue2["result"]["column_state"], "blocked", "{issue2}");
+    let issue3 = call(
+        &mut ws_a,
+        "board.issue_create",
+        json!({"project_id":"proj-board", "issue_id":"issue-3", "title":"Publish", "blocked_by":["issue-1"]}),
+    ).await;
+    assert_eq!(issue3["result"]["column_state"], "blocked", "{issue3}");
 
     // Move issue-1 into in_progress.
     let moved = call(
@@ -528,7 +534,7 @@ async fn cross_node_deterministic_verify_gate_loop_halt_and_dag_unlock() {
         expected_tree_oid
     );
 
-    // Ship & Done automatically unlocks downstream issue-2 from blocked -> todo.
+    // The move and each unlock must replicate in HLC order.
     let shipped = call(
         &mut ws_a,
         "board.issue_move",
@@ -536,7 +542,29 @@ async fn cross_node_deterministic_verify_gate_loop_halt_and_dag_unlock() {
     )
     .await;
     assert_eq!(shipped["result"]["issue"]["column_state"], "done");
-    assert_eq!(shipped["result"]["unlocked_issue_ids"], json!(["issue-2"]));
+    assert_eq!(
+        shipped["result"]["unlocked_issue_ids"],
+        json!(["issue-2", "issue-3"])
+    );
+    wait_until(|| async {
+        ["issue-2", "issue-3"].iter().all(|id| {
+            b.hub
+                .storage
+                .get_board_issue(&IssueId((*id).into()))
+                .unwrap()
+                .is_some_and(|issue| issue.column_state == BoardColumnState::Todo)
+        })
+    })
+    .await;
+    let keys = ["issue-1", "issue-2", "issue-3"].map(|id| {
+        b.hub
+            .storage
+            .get_board_issue(&IssueId(id.into()))
+            .unwrap()
+            .unwrap()
+            .last_hlc_key
+    });
+    assert!(keys[0] < keys[1] && keys[1] < keys[2], "{keys:?}");
 
     let issue2_after = call(&mut ws_a, "board.issue_get", json!({"issue_id": "issue-2"})).await;
     assert_eq!(issue2_after["result"]["column_state"], "todo");

@@ -164,10 +164,9 @@ impl WorkspaceService for GitWorkspace {
             if let Some((arena_id, candidate)) = gateway.candidate(&params.thread_id)? {
                 return gateway
                     .arenas()
-                    .candidate_diffs(&arena_id)
+                    .candidate_diff(&arena_id, &candidate.candidate_id)
                     .await
                     .map_err(super::orchestration::orchestration_error)?
-                    .remove(&candidate.candidate_id)
                     .ok_or_else(|| error(404, "Candidate worktree unavailable"));
             }
         }

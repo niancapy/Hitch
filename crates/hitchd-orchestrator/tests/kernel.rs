@@ -4,6 +4,7 @@ use hitchd_orchestrator::*;
 use hitchd_protocol::*;
 use hitchd_storage::{SecretRedactor, Storage};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -16,11 +17,15 @@ fn node(name: &str) -> NodeId {
     NodeId(name.into())
 }
 
-struct Backend(Barrier);
+struct Backend {
+    barrier: Barrier,
+    discoveries: AtomicUsize,
+}
 
 #[async_trait]
 impl OrchestratorBackend for Backend {
     async fn catalog(&self, _: Option<&[NodeId]>) -> Result<Vec<WorkerCatalogEntry>> {
+        self.discoveries.fetch_add(1, Ordering::Relaxed);
         Ok([
             ("a", AdapterKind::Antigravity),
             ("a", AdapterKind::Codex),
@@ -76,7 +81,7 @@ impl WorkerExecutor for &Backend {
             "question" => mailbox.ask(format!("continue {SECRET}?")).await?,
             "concurrent" | "verbose" => {
                 if req.prompt == "concurrent" {
-                    self.0.wait().await;
+                    self.barrier.wait().await;
                 }
                 changed_files = (0..200).map(|i| format!("src/{i}-{SECRET}")).collect();
                 format!("{SECRET}{}", "测".repeat(18000))
@@ -87,7 +92,7 @@ impl WorkerExecutor for &Backend {
                 fs::write(dir.join("edit"), &req.node_id.0)?;
                 fs::write(dir.join("new"), [0, 1, 2, 3])?;
                 fs::remove_file(dir.join("delete"))?;
-                self.0.wait().await;
+                self.barrier.wait().await;
                 fs::read_to_string(dir.join("edit"))?
             }
             "fail" => {
@@ -114,17 +119,28 @@ impl WorkerExecutor for &Backend {
 }
 
 fn setup(parties: usize) -> (tempfile::TempDir, Arc<Storage>, WorkerOrchestrator) {
+    let (root, store, service, _) = setup_with_backend(parties);
+    (root, store, service)
+}
+
+fn setup_with_backend(
+    parties: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<Storage>,
+    WorkerOrchestrator,
+    Arc<Backend>,
+) {
     let root = tempfile::tempdir().unwrap();
     let redactor = SecretRedactor::default();
     redactor.register_secret(SECRET);
     let store = Arc::new(Storage::open(root.path().join("db"), redactor.clone()).unwrap());
-    let service = WorkerOrchestrator::new(
-        store.clone(),
-        Arc::new(Backend(Barrier::new(parties))),
-        redactor,
-        1.0,
-    );
-    (root, store, service)
+    let backend = Arc::new(Backend {
+        barrier: Barrier::new(parties),
+        discoveries: AtomicUsize::new(0),
+    });
+    let service = WorkerOrchestrator::new(store.clone(), backend.clone(), redactor, 1.0);
+    (root, store, service, backend)
 }
 
 fn request(prompt: &str) -> WorkerSpawnRequest {
@@ -166,7 +182,7 @@ async fn wait(service: &WorkerOrchestrator, id: &WorkerRunId) -> WorkerTaskRepor
 
 #[tokio::test]
 async fn quota_fallback_and_cooldown_are_persistent() {
-    let (_dir, store, svc) = setup(1);
+    let (_dir, store, svc, backend) = setup_with_backend(1);
     let scope = CallerScope::default();
     let registry = WorkerProfileRegistry::new(store.clone());
     registry.upsert(profile()).unwrap();
@@ -180,6 +196,7 @@ async fn quota_fallback_and_cooldown_are_persistent() {
     assert_eq!(report.executed_adapter, AdapterKind::Codex);
     assert_eq!(report.status, WorkerRunStatus::Completed);
     assert!(report.fallback_used);
+    assert_eq!(backend.discoveries.load(Ordering::Relaxed), 2);
     let rows = store
         .list_active_quota_cooldowns(&node("a"), run.created_at_ms)
         .unwrap();
@@ -596,6 +613,77 @@ fn arena_params(path: &Path) -> ArenaCreateParams {
 }
 
 #[tokio::test]
+async fn arena_shares_discovery_and_isolates_unavailable_candidates() {
+    let (dir, _, svc, backend) = setup_with_backend(1);
+    let source = dir.path().join("repo");
+    let _repo = arena_repo(&source);
+    let manager = ArenaManager::new(svc, dir.path().join("trees"));
+    let mut params = arena_params(&source);
+    params.prompt = "block".into();
+    params.candidates.extend_from_within(..);
+    params.candidates[1].node_id = Some(node("offline"));
+    let arena = manager.create_arena(params).await.unwrap();
+    let nodes: Vec<_> = arena
+        .candidates
+        .iter()
+        .map(|c| c.node_id.0.as_str())
+        .collect();
+    assert_eq!(nodes, ["a", "offline", "a", "b"]);
+    assert_eq!(arena.candidates[1].status, ArenaCandidateStatus::Failed);
+    assert_eq!(
+        manager
+            .discard_arena(&arena.arena_id)
+            .await
+            .unwrap()
+            .cleaned_worktrees
+            .len(),
+        3
+    );
+    assert_eq!(backend.discoveries.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn arena_pending_diff_only_locks_its_own_session() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (dir, _, svc) = setup(1);
+        let source = dir.path().join("repo");
+        let _repo = arena_repo(&source);
+        let manager = ArenaManager::new(svc, dir.path().join("trees"));
+        let mut params = arena_params(&source);
+        params.prompt = "block".into();
+        let arena = manager.create_arena(params).await.unwrap();
+        // Occupy the only blocking thread so Git cannot finish between polls.
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let blocked = tokio::task::spawn_blocking(move || wait.blocking_recv());
+        let first = manager.candidate_diffs(&arena.arena_id);
+        tokio::pin!(first);
+        // Poll once to enter the blocking Git operation while retaining its session lock.
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("diff completed synchronously"),
+            _ = std::future::ready(()) => {}
+        }
+        let other = ArenaId("absent".into());
+        tokio::select! {
+            biased;
+            result = manager.discard_arena(&other) => {
+                assert!(matches!(result, Err(OrchestratorError::Invalid(_))));
+            }
+            _ = std::future::ready(()) => panic!("unrelated arena queued behind diff"),
+        }
+        release.send(()).unwrap();
+        blocked.await.unwrap().unwrap();
+        assert_eq!(first.await.unwrap().len(), 2);
+        manager.discard_arena(&arena.arena_id).await.unwrap();
+    });
+}
+
+#[tokio::test]
 async fn arena_failed_candidates_release_their_trees() {
     let (dir, store, svc) = setup(1);
     let source = dir.path().join("repo");
@@ -970,12 +1058,25 @@ async fn custom_slot_expiry_budget_and_profile_validation() {
             .unwrap(),
         QuotaHealthState::Healthy
     );
+    let summary = breaker.node_quota_summary(&node_id, 1.0, date, 15).unwrap();
+    assert!(summary.cooldowns.is_empty());
+    assert_eq!(
+        store
+            .list_active_quota_cooldowns(&node_id, 14)
+            .unwrap()
+            .len(),
+        1
+    );
+    breaker
+        .record_quota_exhausted(&node("b"), &adapter, 20, "busy", 15)
+        .unwrap();
     assert!(
         store
             .list_active_quota_cooldowns(&node_id, 0)
             .unwrap()
             .is_empty()
     );
+    assert_eq!(store.prune_expired_quota_cooldowns(20).unwrap(), 1);
     for cost in [f64::INFINITY, -1.0, f64::NAN] {
         assert!(
             guard
