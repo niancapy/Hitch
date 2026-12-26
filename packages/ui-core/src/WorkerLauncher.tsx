@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { resolveWorkerSurfaceMode, type NodeAgentSlotConfig, type NodeSettingsSnapshot,
   type UiSurfacePreferences, type WorkerSurfaceMode } from "@hitch/protocol";
-import { adapterKey } from "./Composer";
+import { adapterDisplayName, adapterKey } from "./Composer";
 import { IconChat, IconTerminal } from "./icons";
 import { Button, Input } from "./primitives";
 
@@ -51,7 +51,7 @@ export function WorkerLauncher({ snapshot, nodes, directories, initialCwd, prefs
     <datalist id="worker-directories">{directories.map(d => <option key={d.cwd} value={d.cwd} />)}</datalist>
     <label>Agent<select value={slot && adapterKey(slot.adapter)} disabled={busy || !slot}
       onChange={e => { setAgent(e.target.value); setChoice(undefined); }}>
-      {enabled.map(s => <option key={adapterKey(s.adapter)} value={adapterKey(s.adapter)}>{s.label}</option>)}
+      {enabled.map(s => <option key={adapterKey(s.adapter)} value={adapterKey(s.adapter)}>{adapterDisplayName(s.adapter, { compact: true, fallbackLabel: s.label })}</option>)}
     </select></label>
     {!slot && <span role="status">请在设备设置启用引擎</span>}
     <div className="surface-choice" role="group" aria-label="打开方式">

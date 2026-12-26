@@ -10,8 +10,8 @@ import {
 } from "@hitch/ui-core";
 import { appendThreadEventsBatch, isBatchableDeltaEvent } from "./threadEventBatch";
 import {
-  HitchRpcClient, type BuiltinPiProvidersSnapshot, type HostsListResult, type ClientOptions, type ConnectionState,
-  type InboxResolvePermissionParams, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadSummary,
+  HitchRpcClient, type BuiltinPiProvidersSnapshot, type CachedAgentCapability, type HostsListResult, type ClientOptions, type ConnectionState,
+  type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ArenaSession, type ArenaAdoptResult, type ArenaDiscardResult, type ArenaCreateParams, type ArenaAdoptParams,
   type ProjectSummary, type ProjectMount, type BoardIssue, type BoardComment, type RunArtifact,
@@ -227,6 +227,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [snapshot, setSnapshot] = useState<NodeSettingsSnapshot>();
   const [settings, setSettings] = useState<NodeSettingsSnapshot>();
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
+  const [capabilitiesByNode, setCapabilitiesByNode] = useState<Record<string, CachedAgentCapability[]>>({});
+  const capabilitiesVersion = useRef(new Map<string, number>());
+  const capabilitiesAttemptedRef = useRef(new Set<string>());
   const [settingsId, setSettingsId] = useState("");
   const settingsIdRef = useRef("");
   settingsIdRef.current = settingsId;
@@ -676,6 +679,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       if (nextState !== "connected") {
         flushPendingThreadEvents();
         deferredQueueErrorRef.current = null;
+        capabilitiesAttemptedRef.current.clear();
       } else if (prevState !== "connected") {
         reconnectEpochRef.current += 1;
         setReconnectEpoch(reconnectEpochRef.current);
@@ -1205,7 +1209,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     });
   }
 
-  async function sendPrompt(params: { thread_id: string; text: string }) {
+  async function sendPrompt(params: ThreadPromptParams) {
     flushPendingThreadEvents(params.thread_id);
     const token = ++nextPromptTokenRef.current;
     const startedAt = Date.now();
@@ -1393,6 +1397,28 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     if (config) setProviders(config);
     setSnapshot(current => current?.node_id === node.node_id ? node : current);
     setMetadata(current => new Map(current).set(node.node_id, { os: node.os_arch, version: node.daemon_version }));
+  }
+
+  function applyAgentProbes(nodeId: string, agent_probes: NodeAgentProbeStatus[]) {
+    setSettings(current => current?.node_id === nodeId ? { ...current, agent_probes } : current);
+    setSnapshot(current => current?.node_id === nodeId ? { ...current, agent_probes } : current);
+  }
+
+  async function loadNodeCapabilities(nodeId: string, force = false) {
+    if (client.state !== "connected" || !nodeId) return;
+    if (!force && capabilitiesAttemptedRef.current.has(nodeId)) return;
+    capabilitiesAttemptedRef.current.add(nodeId);
+    const version = (capabilitiesVersion.current.get(nodeId) ?? 0) + 1;
+    capabilitiesVersion.current.set(nodeId, version);
+    try {
+      const result = await client.agentCapabilitiesRefresh({ node_id: nodeId, force });
+      const entries = Array.isArray(result?.entries) ? result.entries : null;
+      if (entries && capabilitiesVersion.current.get(nodeId) === version) {
+        setCapabilitiesByNode(current => ({ ...current, [nodeId]: entries }));
+      }
+    } catch {
+      // Background capability refresh is best-effort and must never surface noise on older nodes/mocks.
+    }
   }
 
   async function selectSettings(id: string) {
@@ -1600,6 +1626,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         backgroundStarted = true;
         const backgroundTasks: Promise<void>[] = [
           ...(settingsId && settingsId !== target.current ? [safeBackground(selectSettings(settingsId))] : []),
+          loadNodeCapabilities(health.node_id, false),
           safeBackground(client.profileList().then(list => {
             if (controller.signal.aborted) return;
             const map = new Map(list.map(p => [p.profile_id, p]));
@@ -1906,7 +1933,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
     bootstrap, connect,
-    settings, settingsId, providers, setProviders, selectSettings, updateSettings,
+    settings, settingsId, providers, setProviders, selectSettings, updateSettings, applyAgentProbes,
+    capabilitiesByNode, loadNodeCapabilities,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
     meshDashboard, meshDashboardError, meshDashboardLoading, loadMeshDashboard,
     traceWaterfall, traceWaterfallError, traceWaterfallLoading, loadTraceWaterfall,

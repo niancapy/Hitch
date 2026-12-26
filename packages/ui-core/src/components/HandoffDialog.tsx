@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { NodeSettingsSnapshot, ThreadHandoffParams, ThreadHandoffResult, WorkerProfile } from "@hitch/protocol";
-import { adapterKey } from "../Composer";
+import { adapterDisplayName, adapterKey } from "../Composer";
 import { IconHandoff } from "../icons";
 import type { Device } from "../Settings";
 import { Button, Dialog, Input, Textarea } from "../primitives";
@@ -55,7 +55,7 @@ export function HandoffDialog({ profiles, nodes, current, busy, error, onLoadNod
             {nodes.map(node => <option key={node.id} value={node.id}>{node.name}</option>)}
           </select></label>
           <label>目标引擎<select name="engine" key={target.node_id} required={manual}>
-            {enabled.map(({ adapter, label }) => <option key={adapterKey(adapter)} value={adapterKey(adapter)}>{label}</option>)}
+            {enabled.map(({ adapter, label }) => <option key={adapterKey(adapter)} value={adapterKey(adapter)}>{adapterDisplayName(adapter, { compact: true, fallbackLabel: label })}</option>)}
           </select></label>
           {manual && !enabled.length && <p role="alert">此设备没有已启用的引擎</p>}
           <label>模型<Input name="model" /></label>

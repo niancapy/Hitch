@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type {
   AdapterKind,
+  CachedAgentCapability,
   NodeSettingsSnapshot,
   PermissionMode,
   QueuedMessage,
@@ -14,9 +15,12 @@ import {
   IconChat,
   IconCheck,
   IconClose,
+  IconFolderGit,
   IconListQueue,
   IconPencil,
   IconSend,
+  IconSettings,
+  IconSparkles,
   IconStop,
   IconTerminal,
 } from "./icons";
@@ -27,6 +31,37 @@ export function adapterKey(adapter: AdapterKind) {
   return adapter.slot === "custom_acp" ? "custom_acp:" + adapter.slot_id : adapter.slot;
 }
 
+export function adapterDisplayName(
+  adapter: AdapterKind,
+  options: { compact?: boolean; fallbackLabel?: string } = {},
+): string {
+  const { compact = false, fallbackLabel } = options;
+  switch (adapter.slot) {
+    case "builtin_pi":
+      return compact ? "Hitch Agent" : "Hitch 内置 Agent";
+    case "system_pi":
+      return "Pi";
+    case "codex":
+      return fallbackLabel?.trim() || "Codex";
+    case "antigravity":
+      return fallbackLabel?.trim() || "Antigravity";
+    case "claude":
+      return fallbackLabel?.trim() || "Claude";
+    case "custom_acp":
+      return fallbackLabel?.trim() || adapter.slot_id;
+  }
+}
+
+export function adapterSlotDisplayName(slot: string, compact = false): string {
+  if (slot === "builtin_pi") return compact ? "Hitch Agent" : "Hitch 内置 Agent";
+  if (slot === "system_pi") return "Pi";
+  if (slot === "codex") return "Codex";
+  if (slot === "antigravity") return "Antigravity";
+  if (slot === "claude") return "Claude";
+  if (slot.startsWith("custom_acp:")) return slot.slice("custom_acp:".length) || slot;
+  return slot;
+}
+
 export type Message = {
   text: string;
   rawText?: string;
@@ -34,6 +69,7 @@ export type Message = {
   model: string;
   effort: string | null;
   permission_mode?: PermissionMode;
+  workspace_path?: string;
 };
 
 export type WelcomeAction = {
@@ -44,12 +80,22 @@ export type WelcomeAction = {
   onClick: () => void;
 };
 
+export type WelcomeOnboarding = {
+  probing?: boolean;
+  detectedLabels: string[];
+  onEnableDetected?: () => void;
+  onOpenSettings: () => void;
+  busy?: boolean;
+};
+
 export function WelcomeEmptyState({
   deviceName,
   actions,
+  onboarding,
 }: {
   deviceName?: string;
   actions: WelcomeAction[];
+  onboarding?: WelcomeOnboarding;
 }) {
   const iconMap = {
     chat: IconChat,
@@ -65,22 +111,80 @@ export function WelcomeEmptyState({
       <h1>Hitch</h1>
       <p className="welcome-subtitle">跨设备 AI 工程工作台 · 在本地与远端节点间自由切换对话、终端、多引擎比选与看板交付。</p>
       {deviceName && <Badge>{deviceName}</Badge>}
-      <div className="welcome-actions">
-        {actions.map(action => {
-          const Icon = iconMap[action.icon];
-          return (
-            <Button key={action.id} className="welcome-action" onClick={action.onClick}>
-              <span className="welcome-action-icon" aria-hidden="true">
-                <Icon size={15} />
-              </span>
-              <span className="welcome-action-copy">
-                <span className="welcome-action-title">{action.title}</span>
-                <span className="welcome-action-desc">{action.description}</span>
-              </span>
-            </Button>
-          );
-        })}
-      </div>
+      {onboarding && (
+        <div className="welcome-onboarding" role="region" aria-label="引擎就绪引导">
+          <div className="welcome-onboarding-head">
+            <span className="welcome-action-icon" aria-hidden="true">
+              <IconSparkles size={15} />
+            </span>
+            <div className="welcome-onboarding-copy">
+              <strong className="welcome-onboarding-title">
+                {onboarding.detectedLabels.length > 0
+                  ? "一步就绪 · 检测到本机可用引擎"
+                  : onboarding.probing
+                    ? "一步就绪 · 正在探测本机引擎"
+                    : "一步就绪 · 启用首个引擎"}
+              </strong>
+              <p className="welcome-onboarding-desc">
+                {onboarding.detectedLabels.length > 0
+                  ? `已在本机检测到 ${onboarding.detectedLabels.join("、")}，一键启用即可开始对话。`
+                  : onboarding.probing
+                    ? "正在只读检查本机已安装的引擎与环境，请稍候…"
+                    : "当前设备尚未启用引擎，前往设备设置可查看安装与登录指引并开启引擎。"}
+              </p>
+            </div>
+          </div>
+          <div className="welcome-onboarding-actions">
+            {onboarding.detectedLabels.length > 0 && onboarding.onEnableDetected ? (
+              <>
+                <Button
+                  className="primary"
+                  disabled={onboarding.busy}
+                  onClick={onboarding.onEnableDetected}
+                >
+                  <IconCheck size={14} />
+                  <span>一键启用检测到的引擎</span>
+                </Button>
+                <Button
+                  className="subtle-outline"
+                  disabled={onboarding.busy}
+                  onClick={onboarding.onOpenSettings}
+                >
+                  <IconSettings size={14} />
+                  <span>前往设备设置</span>
+                </Button>
+              </>
+            ) : (
+              <Button
+                className="primary"
+                disabled={onboarding.busy}
+                onClick={onboarding.onOpenSettings}
+              >
+                <IconSettings size={14} />
+                <span>前往设备设置查看安装指引</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+      {actions.length > 0 && (
+        <div className="welcome-actions">
+          {actions.map(action => {
+            const Icon = iconMap[action.icon];
+            return (
+              <Button key={action.id} className="welcome-action" onClick={action.onClick}>
+                <span className="welcome-action-icon" aria-hidden="true">
+                  <Icon size={15} />
+                </span>
+                <span className="welcome-action-copy">
+                  <span className="welcome-action-title">{action.title}</span>
+                  <span className="welcome-action-desc">{action.description}</span>
+                </span>
+              </Button>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }
@@ -146,9 +250,22 @@ function isQueueEditUnchanged(
   return origAttachments.every((att, idx) => att === nextAttachments[idx]);
 }
 
+function pathBasename(path: string): string {
+  const normalized = path.trim().replace(/[\\/]+$/, "");
+  if (!normalized) return "";
+  const parts = normalized.split(/[\\/]/);
+  return parts.at(-1) || normalized;
+}
+
+export type ComposerDirectoryOption = {
+  cwd: string;
+  label?: string;
+};
+
 type ComposerProps = {
   nodes: { id: string; name: string }[];
   snapshot: NodeSettingsSnapshot;
+  capabilities?: readonly CachedAgentCapability[];
   adapter?: AdapterKind;
   modelEvent?: ThreadEvent;
   busy: boolean;
@@ -156,6 +273,10 @@ type ComposerProps = {
   disabled?: boolean;
   submitDisabled?: boolean;
   permissionMode?: PermissionMode;
+  workspacePath?: string;
+  workspaceDirectories?: readonly ComposerDirectoryOption[];
+  onWorkspacePathChange?: (cwd: string) => void;
+  onOpenSettings?: () => void;
   text: string;
   onTextChange: (text: string) => void;
   onNodeChange: (id: string) => void;
@@ -178,6 +299,7 @@ type ComposerProps = {
 export function Composer({
   nodes,
   snapshot,
+  capabilities,
   adapter,
   modelEvent,
   busy,
@@ -185,6 +307,10 @@ export function Composer({
   disabled,
   submitDisabled,
   permissionMode: initialPermissionMode = "ask",
+  workspacePath,
+  workspaceDirectories,
+  onWorkspacePathChange,
+  onOpenSettings,
   text,
   onTextChange,
   onNodeChange,
@@ -202,16 +328,15 @@ export function Composer({
   const resolvedTextareaRef = textareaRef ?? internalTextareaRef;
 
   const [choice, setChoice] = useState(adapter && adapterKey(adapter));
-  const [modelRequired, setModelRequired] = useState(false);
   const [editingQueue, setEditingQueue] = useState<EditingQueueState | null>(null);
   const [submittingQueue, setSubmittingQueue] = useState(false);
+  const [dirPickerOpen, setDirPickerOpen] = useState(false);
 
   const enabled = snapshot.agent_configs.filter(slot => slot.enabled === true);
   const slot = enabled.find(s => adapterKey(s.adapter) === choice) ?? enabled[0];
   const key = slot && adapterKey(slot.adapter);
   if (choice !== key) {
     setChoice(key);
-    setModelRequired(false);
   }
 
   const activeSlotKey = editingQueue ? (editingQueue.draftSlot ?? key) : key;
@@ -220,10 +345,16 @@ export function Composer({
     editingQueue?.draftSlot && !enabled.some(s => adapterKey(s.adapter) === editingQueue.draftSlot),
   );
 
+  const capabilityModels = activeSlotKey
+    ? (capabilities?.find(c => c.adapter_slot === activeSlotKey)?.models ?? [])
+    : [];
   const models =
     activeSlot?.adapter.slot === "builtin_pi"
-      ? snapshot.builtin_pi_providers.flatMap(p => p.models.map(model => p.name + "/" + model))
-      : [];
+      ? [
+          ...snapshot.builtin_pi_providers.flatMap(p => p.models.map(model => p.name + "/" + model)),
+          ...capabilityModels,
+        ]
+      : capabilityModels;
   const payload = adapter && adapterKey(adapter) === key && modelEvent?.payload;
   const selected = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : undefined;
   const initialModel = typeof selected?.model === "string" ? selected.model : slot?.default_model ?? "";
@@ -233,13 +364,18 @@ export function Composer({
   const [syncedSource, setSyncedSource] = useState(sourceKey);
   const [modelValue, setModelValue] = useState(initialModel);
   const [effortValue, setEffortValue] = useState(initialEffort);
+  const [syncedPermMode, setSyncedPermMode] = useState<PermissionMode>(initialPermissionMode);
   const [permMode, setPermMode] = useState<PermissionMode>(initialPermissionMode);
 
   if (syncedSource !== sourceKey) {
     setSyncedSource(sourceKey);
     setModelValue(initialModel);
     setEffortValue(initialEffort);
-    setModelRequired(false);
+  }
+
+  if (syncedPermMode !== initialPermissionMode) {
+    setSyncedPermMode(initialPermissionMode);
+    setPermMode(initialPermissionMode);
   }
 
   const queuedItems = useMemo(
@@ -334,9 +470,14 @@ export function Composer({
       <form
         className={"composer" + (editingQueue ? " is-editing-queue" : "")}
         onKeyDown={e => {
-          if (e.key === "Escape" && editingQueue) {
-            e.preventDefault();
-            cancelQueueEdit();
+          if (e.key === "Escape") {
+            if (editingQueue) {
+              e.preventDefault();
+              cancelQueueEdit();
+            } else if (dirPickerOpen) {
+              e.preventDefault();
+              setDirPickerOpen(false);
+            }
           }
         }}
         onSubmit={async e => {
@@ -380,6 +521,7 @@ export function Composer({
           const model = modelValue.trim();
           const effort = effortValue.trim();
           const changed = model !== initialModel || effort !== initialEffort;
+          const trimmedWorkspace = workspacePath?.trim();
           await onSend({
             text: trimmed,
             rawText,
@@ -387,6 +529,7 @@ export function Composer({
             model: changed ? model : "",
             effort: effort || null,
             permission_mode: permMode,
+            ...(trimmedWorkspace ? { workspace_path: trimmedWorkspace } : {}),
           });
         }}
       >
@@ -463,6 +606,62 @@ export function Composer({
             }
           }}
         />
+        {dirPickerOpen && !editingQueue && onWorkspacePathChange && (
+          <div className="composer-dir-panel" role="region" aria-label="绑定工作目录">
+            <div className="composer-dir-input-row">
+              <IconFolderGit size={14} />
+              <Input
+                aria-label="工作目录路径"
+                placeholder="输入本地 Git 仓库或目录路径（留空使用默认目录）"
+                value={workspacePath ?? ""}
+                disabled={controlsDisabled}
+                onChange={e => onWorkspacePathChange(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDirPickerOpen(false);
+                  }
+                }}
+              />
+              {workspacePath?.trim() && (
+                <Button
+                  className="subtle-outline composer-dir-action"
+                  disabled={controlsDisabled}
+                  onClick={() => onWorkspacePathChange("")}
+                >
+                  清除
+                </Button>
+              )}
+              <Button
+                className="subtle-outline composer-dir-action"
+                onClick={() => setDirPickerOpen(false)}
+              >
+                完成
+              </Button>
+            </div>
+            {workspaceDirectories && workspaceDirectories.length > 0 && (
+              <div className="composer-dir-list" role="list" aria-label="已知项目与最近目录">
+                {workspaceDirectories.map(dir => (
+                  <Button
+                    key={dir.cwd}
+                    className="composer-dir-option"
+                    aria-pressed={workspacePath?.trim() === dir.cwd}
+                    disabled={controlsDisabled}
+                    onClick={() => {
+                      onWorkspacePathChange(dir.cwd);
+                      setDirPickerOpen(false);
+                    }}
+                  >
+                    <IconFolderGit size={13} />
+                    {dir.label && <Badge>{dir.label}</Badge>}
+                    <span className="composer-dir-path truncate">{dir.cwd}</span>
+                  </Button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <div className="composer-footer">
           <fieldset className="row flex-wrap grow" disabled={controlsDisabled}>
             <select
@@ -487,16 +686,17 @@ export function Composer({
                   setEditingQueue(current => (current ? { ...current, draftSlot: nextSlot || undefined } : current));
                 } else {
                   setChoice(nextSlot);
-                  setModelRequired(false);
                 }
               }}
             >
               {hasUnlistedEditSlot && editingQueue?.draftSlot && (
-                <option value={editingQueue.draftSlot}>{editingQueue.draftSlot}</option>
+                <option value={editingQueue.draftSlot}>
+                  {adapterSlotDisplayName(editingQueue.draftSlot, true)}
+                </option>
               )}
               {enabled.map(s => (
                 <option key={adapterKey(s.adapter)} value={adapterKey(s.adapter)}>
-                  {s.label}
+                  {adapterDisplayName(s.adapter, { compact: true, fallbackLabel: s.label })}
                 </option>
               ))}
             </select>
@@ -506,7 +706,6 @@ export function Composer({
                   aria-label="模型"
                   name="model"
                   list="models"
-                  required={!editingQueue && !isRunning && modelRequired}
                   value={activeModel}
                   onChange={e => {
                     const nextModel = e.target.value;
@@ -516,7 +715,7 @@ export function Composer({
                       setModelValue(nextModel);
                     }
                   }}
-                  placeholder={modelRequired ? "请指定模型" : "默认模型"}
+                  placeholder="默认模型"
                 />
                 <datalist id="models">
                   {[...new Set(models)].map(m => (
@@ -535,9 +734,6 @@ export function Composer({
                       setEditingQueue(current => (current ? { ...current, draftEffort: next } : current));
                     } else {
                       setEffortValue(next);
-                      if (!isRunning) {
-                        setModelRequired(next.trim() !== initialEffort);
-                      }
                     }
                   }}
                 />
@@ -566,6 +762,19 @@ export function Composer({
                 </select>
               </div>
             )}
+            {!editingQueue && onWorkspacePathChange && (
+              <Button
+                className={"composer-surface-pill composer-dir-pill" + (workspacePath?.trim() ? " is-bound" : "")}
+                aria-label={workspacePath?.trim() ? `工作目录：${workspacePath.trim()}` : "选择工作目录"}
+                aria-expanded={dirPickerOpen}
+                title={workspacePath?.trim() || "选择或填写本地工作目录（支持 Git 快照与一键回滚）"}
+                disabled={controlsDisabled}
+                onClick={() => setDirPickerOpen(open => !open)}
+              >
+                <IconFolderGit size={13} />
+                <span className="truncate">{workspacePath?.trim() ? pathBasename(workspacePath) : "工作目录"}</span>
+              </Button>
+            )}
             {onOpenTerminal && !editingQueue && (
               <Button
                 className="composer-surface-pill"
@@ -578,7 +787,20 @@ export function Composer({
                 <span>终端模式</span>
               </Button>
             )}
-            {!slot && <span role="status">请在设备设置启用引擎</span>}
+            {!slot && (
+              onOpenSettings ? (
+                <Button
+                  className="subtle-outline composer-enable-cta"
+                  disabled={busy}
+                  onClick={onOpenSettings}
+                >
+                  <IconSettings size={13} />
+                  <span>前往启用引擎</span>
+                </Button>
+              ) : (
+                <span role="status">请在设备设置启用引擎</span>
+              )
+            )}
             {!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key && (
               <span role="status">将用新引擎开启新对话</span>
             )}

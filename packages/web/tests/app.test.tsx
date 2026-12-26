@@ -316,7 +316,7 @@ it("sends null when clearing the program path, model and effort", async () => {
   replies["node.settings_patch"] = { ...settings, config_revision: 8, agent_configs: [populated] };
   fireEvent.click(screen.getAllByText("路径与默认模型")[0]!);
   const form = () => within(screen.getByText("保存 Codex").closest("form")!);
-  const fields = [["程序路径", "codex"], ["默认模型", "gpt-5"], ["默认档位", "high"]] as const;
+  const fields = [["高级 ACP 适配器路径（非普通 CLI）", "codex"], ["默认模型", "gpt-5"], ["默认档位", "high"]] as const;
   for (const [label, value] of fields) {
     fireEvent.change(form().getByLabelText(label), { target: { value } });
   }
@@ -353,15 +353,15 @@ it("uses only enabled engines and immediately reselects after a revisioned patch
   expect((screen.getByLabelText("引擎") as HTMLSelectElement).value).toBe("system_pi");
   await click("设备设置");
   replies["node.settings_patch"] = new Error("Revision conflict");
-  await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "SystemPi" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Pi" })); });
   expect(screen.getByRole("alert").textContent).toContain("请刷新设备设置");
-  expect(screen.getByRole("switch", { name: "SystemPi" }).getAttribute("aria-checked")).toBe("true");
+  expect(screen.getByRole("switch", { name: "Pi" }).getAttribute("aria-checked")).toBe("true");
   replies["node.settings_patch"] = {
     ...settings, config_revision: 9, agent_configs: settings.agent_configs.map(slot => ({ ...slot, enabled: false })),
   };
-  await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "SystemPi" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Pi" })); });
   await click("对话");
-  expect(screen.getByText("请在设备设置启用引擎")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /前往启用引擎/ })).toBeTruthy();
   expect((screen.getByLabelText("引擎") as HTMLSelectElement).options.length).toBe(0);
 });
 
@@ -463,14 +463,15 @@ it("creates and subscribes before prompting, streams responses and removes rolle
     { method: "thread.prompt", params: { thread_id: "new", text: "Hello" } },
   ]);
   const event = { thread_id: "new", turn_id: "turn", created_at_ms: 123, item_id: null };
-  push("event.thread_event", { event: { ...event, seq: 1, event_kind: "assistant_delta", payload: { text: "answer" } } });
-  push("event.thread_event", { event: { ...event, seq: 2, event_kind: "turn_completed", payload: {} } });
+  push("event.thread_event", { event: { ...event, seq: 1, event_kind: "turn_started", payload: { has_checkpoint: true } } });
+  push("event.thread_event", { event: { ...event, seq: 2, event_kind: "assistant_delta", payload: { text: "answer" } } });
+  push("event.thread_event", { event: { ...event, seq: 3, event_kind: "turn_completed", payload: {} } });
   expect(screen.getByText("answer")).toBeTruthy();
   await click("回滚到此轮前");
   await click("确认回滚");
   expect(calls).toContainEqual({ method: "thread.rollback", params: { thread_id: "new", turn_id: "turn" } });
   expect(screen.getByText("answer")).toBeTruthy();
-  push("event.thread_event", { event: { ...event, seq: 3, event_kind: "rolled_back",
+  push("event.thread_event", { event: { ...event, seq: 4, event_kind: "rolled_back",
     payload: { kind: "rolled_back", rolled_back_to_turn_id: "turn", seq_before_turn: 0, git_tree_oid: "abc" } } });
   await waitFor(() => expect(screen.queryByText("answer")).toBeNull());
 });
@@ -537,7 +538,7 @@ it("saves terminal preferences and follows the global, per-device and per-launch
   const pi = { ...settings.agent_configs[1]!, opens_as: "terminal", tui_command: "pi", tui_extra_args: ["--flag"] };
   const updated = { ...settings, config_revision: 8, agent_configs: [codex, pi] };
   replies["node.settings_patch"] = updated;
-  await act(async () => typeIn("SystemPi 默认打开方式", "terminal"));
+  await act(async () => typeIn("Pi 默认打开方式", "terminal"));
   expect(calls).toContainEqual({ method: "node.settings_patch", params: { target_node_id: "local", expected_revision: 7,
     patch: { agent_configs: [{ adapter: { slot: "system_pi" }, opens_as: "terminal" }] } } });
   replies["node.settings_patch"] = { ...updated, config_revision: 9, agent_configs: [{ ...codex, opens_as: "chat" }, pi] };
@@ -550,10 +551,10 @@ it("saves terminal preferences and follows the global, per-device and per-launch
   expect(screen.getByText("聊天").getAttribute("aria-pressed")).toBe("true");
   await click("关闭");
   fireEvent.click(screen.getAllByText("路径与默认模型")[1]!);
-  const form = within(screen.getByText("保存 SystemPi").closest("form")!);
+  const form = within(screen.getByText("保存 Pi").closest("form")!);
   fireEvent.change(form.getByLabelText("启动命令"), { target: { value: "  " } });
   fireEvent.change(form.getByLabelText("附加参数（每行一个）"), { target: { value: "" } });
-  await click("保存 SystemPi");
+  await click("保存 Pi");
   expect(calls).toContainEqual({ method: "node.settings_patch", params: { target_node_id: "local", expected_revision: 9,
     patch: { agent_configs: [expect.objectContaining({ adapter: { slot: "system_pi" }, tui_command: null, tui_extra_args: [] })] } } });
 });
@@ -2901,10 +2902,16 @@ it("P1-7: rejected thread.cancel and thread.rollback keep running turn silent st
       cleanup();
       return mount(false, undefined, ["t2"], {
         "inbox.list": [],
-        "thread.subscribe": [{
-          thread_id: "t2", turn_id: "turn-old", item_id: null, seq: 1,
-          event_kind: "turn_completed", payload: { final_text: "Done" }, created_at_ms: t0 - 30_000,
-        }],
+        "thread.subscribe": [
+          {
+            thread_id: "t2", turn_id: "turn-old", item_id: null, seq: 1,
+            event_kind: "turn_started", payload: { has_checkpoint: true }, created_at_ms: t0 - 31_000,
+          },
+          {
+            thread_id: "t2", turn_id: "turn-old", item_id: null, seq: 2,
+            event_kind: "turn_completed", payload: { final_text: "Done" }, created_at_ms: t0 - 30_000,
+          },
+        ],
       });
     })();
     await click("codex · t2");

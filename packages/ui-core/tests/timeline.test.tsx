@@ -44,7 +44,10 @@ it("groups streamed content and shows tools, thoughts and quota failures", () =>
 
 it("requires confirmation, sends the turn id and clears rolled-back content on replay", () => {
   const onRollback = vi.fn();
-  const events = [event(1, "user_message", "before")];
+  const events = [
+    event(1, "turn_started", { has_checkpoint: true }),
+    event(2, "user_message", "before"),
+  ];
   const { rerender } = render(<Timeline busy={false} events={events} onRollback={onRollback} />);
   fireEvent.click(screen.getByText("回滚到此轮前"));
   fireEvent.click(screen.getByText("取消"));
@@ -53,6 +56,6 @@ it("requires confirmation, sends the turn id and clears rolled-back content on r
   fireEvent.click(screen.getByText("确认回滚"));
   expect(onRollback).toHaveBeenCalledWith("turn-1");
   expect(screen.queryByRole("dialog")).toBeNull();
-  rerender(<Timeline busy={false} events={[...events, event(2, "rolled_back", {})]} onRollback={onRollback} />);
+  rerender(<Timeline busy={false} events={[...events, event(3, "rolled_back", {})]} onRollback={onRollback} />);
   expect(screen.queryByText("before")).toBeNull();
 });
