@@ -218,6 +218,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const notify = useRef(onBackgroundPermission);
   useEffect(() => { notify.current = onBackgroundPermission; }, [onBackgroundPermission]);
   const target = useRef("");
+  const desiredNodeRef = useRef("");
+  const committedNodeIdRef = useRef("");
   const hostVersion = useRef(0);
   const inFlightIssueOverlay = useRef<Map<string, IssueOverlay> | null>(null);
   const inFlightIssueReceipts = useRef<Map<string, VerifyGateReceipt> | null>(null);
@@ -1133,7 +1135,11 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     }
   }
 
-  async function loadThreadQueue(thread_id: string, signal?: AbortSignal) {
+  async function loadThreadQueue(
+    thread_id: string,
+    signal?: AbortSignal,
+    options?: { silentIfInactive?: boolean },
+  ) {
     if (client.state !== "connected") return;
     loadedQueueThreads.current.add(thread_id);
     const version = (queueVersion.current.get(thread_id) ?? 0) + 1;
@@ -1145,7 +1151,10 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         setQueueByThread(current => ({ ...current, [thread_id]: normalizeQueueItems(result.items) }));
       }
     } catch (err) {
-      if (!signal?.aborted) report(err as Error);
+      if (signal?.aborted) return;
+      if (queueVersion.current.get(thread_id) !== version) return;
+      if (options?.silentIfInactive && activeQueueThread.current !== thread_id) return;
+      report(err as Error);
     }
   }
 
@@ -1276,6 +1285,14 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     }
   }
 
+  function setDesiredNode(nodeId: string) {
+    desiredNodeRef.current = nodeId;
+  }
+
+  function getCommittedNodeId() {
+    return committedNodeIdRef.current;
+  }
+
   async function prepareNodeLoad(id: string, signal?: AbortSignal) {
     const version = ++nodeLoadVersion.current;
     const { node, config } = await readNode(id);
@@ -1285,6 +1302,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       commit() {
         if (signal?.aborted || version !== nodeLoadVersion.current) return false;
         target.current = id;
+        committedNodeIdRef.current = node.node_id;
         setSnapshot(node);
         if (!settingsIdRef.current || settingsIdRef.current === id) {
           settingsIdRef.current = id;
@@ -1299,7 +1317,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   async function loadNode(id: string, signal?: AbortSignal) {
     const prepared = await prepareNodeLoad(id, signal);
-    prepared.commit();
+    return prepared.commit();
   }
 
   async function refreshHosts() {
@@ -1445,7 +1463,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
             if (!controller.signal.aborted) setPrefs(p);
           })),
           safeBackground(refreshInbox()),
-          ...inactiveQueueThreadIds.map(tid => safeBackground(loadThreadQueue(tid, controller.signal))),
+          ...inactiveQueueThreadIds.map(tid =>
+            safeBackground(loadThreadQueue(tid, controller.signal, { silentIfInactive: true })),
+          ),
           safeBackground(client.turnContinuationList().then(({ continuations }) => {
             if (controller.signal.aborted) return;
             const map = new Map<string, TurnContinuationRecord>();
@@ -1595,8 +1615,15 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         void Promise.allSettled(backgroundTasks).finally(releaseOverlays);
 
         // Critical chat path only: release global `busy` as soon as core chat is ready.
+        const loadReconnectNode = async () => {
+          const requestedNodeId = desiredNodeRef.current || target.current || health.node_id;
+          const prepared = await prepareNodeLoad(requestedNodeId, controller.signal);
+          if (controller.signal.aborted) return;
+          if (desiredNodeRef.current && desiredNodeRef.current !== requestedNodeId) return;
+          prepared.commit();
+        };
         await Promise.all([
-          loadNode(target.current || health.node_id, controller.signal),
+          loadReconnectNode(),
           refreshHosts(),
           client.threadList().then(rows => {
             if (controller.signal.aborted) return;
@@ -1703,7 +1730,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
-    snapshot, loadNode, prepareNodeLoad, nodes, online, local, hosts, refreshHosts,
+    snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, selectSettings, updateSettings,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,

@@ -516,14 +516,19 @@ it("Wave1A-2: renders cached threads immediately (stale-while-revalidate) and ru
 
   await click("codex · t-remote");
   expect(screen.getByText("Remote answer")).toBeTruthy();
-  // Guard active while snapshot is still "local" for a "remote" thread
-  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).disabled).toBe(true);
+  // Guard active while snapshot is still "local" for a "remote" thread:
+  // user can still type in textarea, while submit button stays disabled until remote node resolves.
+  const remoteTextarea = screen.getByLabelText("消息") as HTMLTextAreaElement;
+  expect(remoteTextarea.disabled).toBe(false);
+  typeIn("消息", "Draft during cross-node load");
+  expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(true);
 
   await act(async () => {
     resolveRemoteSettings2(remoteSettings);
   });
   expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).disabled).toBe(false);
+  expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(false);
 });
 
 it("Wave1A-3a: flushes first streaming delta immediately (0ms), batches subsequent deltas per frame (<=32ms), and synchronously flushes on boundary events", async () => {

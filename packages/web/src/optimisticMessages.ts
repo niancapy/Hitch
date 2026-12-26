@@ -14,13 +14,15 @@ export type OptimisticUserMessage = {
   inFlight?: boolean;
   uncertainDisconnect?: boolean;
   disconnectReconnectEpoch?: number;
+  /** True when the thread's pre-send paginated replay had not been confirmed caught up via authoritative last_seq. */
+  baselineReplayUncertain?: boolean;
   navEpoch: number;
   /** Non-null only while a blank-page thread.create is finishing activation. */
   pendingBlankEpoch?: number;
 };
 
-const SERVER_REPLAY_PAGE_SIZE = 100;
-const SERVER_REPLAY_BYTE_CAP = 96 * 1024;
+export const SERVER_REPLAY_PAGE_SIZE = 100;
+export const SERVER_REPLAY_BYTE_CAP = 96 * 1024;
 const LARGE_MESSAGE_BYTE_THRESHOLD = 64 * 1024;
 
 export function isUncertainDisconnectError(err: unknown, connectionState: string): boolean {
@@ -32,6 +34,15 @@ export function isUncertainDisconnectError(err: unknown, connectionState: string
 
 function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength;
+}
+
+export function maxEventSeq(events: readonly ThreadEvent[] | undefined): number {
+  if (!events || events.length === 0) return 0;
+  let max = 0;
+  for (const ev of events) {
+    if (ev.seq > max) max = ev.seq;
+  }
+  return max;
 }
 
 function approxEventsBytes(events: readonly ThreadEvent[]): number {
@@ -48,6 +59,62 @@ function approxEventsBytes(events: readonly ThreadEvent[]): number {
 }
 
 /**
+ * Determines whether the initial `thread.subscribe` RPC response hit the server's
+ * page/byte cap (100 events or ~127 KiB) or lags behind a known authoritative `last_seq`,
+ * meaning trailing `event.thread_event` replay notifications may still be in flight.
+ */
+export function isInitialReplayPotentiallyTruncated(
+  replayEvents: readonly ThreadEvent[],
+  latestEvents: readonly ThreadEvent[],
+  knownLastSeq?: number,
+): boolean {
+  if (typeof knownLastSeq === "number" && maxEventSeq(latestEvents) < knownLastSeq) {
+    return true;
+  }
+  if (replayEvents.length >= SERVER_REPLAY_PAGE_SIZE) return true;
+  if (approxEventsBytes(replayEvents) >= SERVER_REPLAY_BYTE_CAP) return true;
+  return false;
+}
+
+/**
+ * Returns true when the server has given an explicit signal that more replay events
+ * are still streaming (e.g., page/byte truncation, `maxSeq < knownLastSeq`, or a
+ * `turn_started` event after the watermark whose `user_message` has not arrived yet).
+ */
+export function hasExplicitIncompleteReplaySignal(
+  item: Pick<OptimisticUserMessage, "baseSeqWatermark">,
+  replayEvents: readonly ThreadEvent[],
+  latestEvents: readonly ThreadEvent[],
+  knownLastSeq?: number,
+): boolean {
+  if (isInitialReplayPotentiallyTruncated(replayEvents, latestEvents, knownLastSeq)) {
+    return true;
+  }
+
+  const afterWatermark = latestEvents.filter(ev => ev.seq > item.baseSeqWatermark);
+  if (afterWatermark.length >= SERVER_REPLAY_PAGE_SIZE) return true;
+  if (approxEventsBytes(afterWatermark) >= SERVER_REPLAY_BYTE_CAP) return true;
+
+  const turnsWithUserMessage = new Set<string>();
+  const terminalTurns = new Set<string>();
+  const startedTurns = new Set<string>();
+  for (const ev of afterWatermark) {
+    if (ev.event_kind === "user_message") {
+      turnsWithUserMessage.add(ev.turn_id);
+    } else if (ev.event_kind === "turn_started") {
+      startedTurns.add(ev.turn_id);
+    } else if (isTerminalTurnEvent(ev)) {
+      terminalTurns.add(ev.turn_id);
+    }
+  }
+  for (const turnId of startedTurns) {
+    if (!turnsWithUserMessage.has(turnId) && !terminalTurns.has(turnId)) return true;
+  }
+
+  return false;
+}
+
+/**
  * Determines whether the initial `thread.subscribe` RPC response might still be
  * followed by streamed replay `event.thread_event` notifications (for example,
  * because the server truncated the initial response at ~127 KiB / 100 events,
@@ -58,29 +125,10 @@ export function isReplayPotentiallyIncomplete(
   item: Pick<OptimisticUserMessage, "text" | "baseSeqWatermark" | "turnId">,
   replayEvents: readonly ThreadEvent[],
   latestEvents: readonly ThreadEvent[],
+  knownLastSeq?: number,
 ): boolean {
   if (utf8ByteLength(item.text) >= LARGE_MESSAGE_BYTE_THRESHOLD) return true;
-  if (replayEvents.length >= SERVER_REPLAY_PAGE_SIZE) return true;
-  if (approxEventsBytes(replayEvents) >= SERVER_REPLAY_BYTE_CAP) return true;
-
-  const afterWatermark = latestEvents.filter(ev => ev.seq > item.baseSeqWatermark);
-  if (afterWatermark.length >= SERVER_REPLAY_PAGE_SIZE) return true;
-  if (approxEventsBytes(afterWatermark) >= SERVER_REPLAY_BYTE_CAP) return true;
-
-  const turnsWithUserMessage = new Set<string>();
-  const startedTurns = new Set<string>();
-  for (const ev of afterWatermark) {
-    if (ev.event_kind === "user_message") {
-      turnsWithUserMessage.add(ev.turn_id);
-    } else if (ev.event_kind === "turn_started") {
-      startedTurns.add(ev.turn_id);
-    }
-  }
-  for (const turnId of startedTurns) {
-    if (!turnsWithUserMessage.has(turnId)) return true;
-  }
-
-  return false;
+  return hasExplicitIncompleteReplaySignal(item, replayEvents, latestEvents, knownLastSeq);
 }
 
 function eventMatchesOptimistic(
@@ -93,15 +141,13 @@ function eventMatchesOptimistic(
   if (consumedEventSeqs.has(ev.seq)) return false;
 
   if (isRollback(ev)) {
+    // Unrelated rollbacks of older turns (seq_before_turn <= baseSeqWatermark) MUST NEVER
+    // cancel an unknown-turn or different-turn optimistic submission and destroy its draft.
+    if (!item.turnId) return false;
     const payload = ev.payload;
-    const before =
-      payload && typeof payload === "object" && !Array.isArray(payload) ? payload.seq_before_turn : undefined;
     const rolledTurn =
       payload && typeof payload === "object" && !Array.isArray(payload) ? payload.rolled_back_to_turn_id : undefined;
-    if (item.turnId && rolledTurn === item.turnId) return true;
-    if (allowTextFallback && typeof before === "number" && before <= item.baseSeqWatermark) return true;
-    if (item.turnId && typeof before === "number" && before <= item.baseSeqWatermark) return true;
-    return false;
+    return ev.turn_id === item.turnId || rolledTurn === item.turnId;
   }
 
   if (ev.event_kind === "user_message") {
@@ -128,13 +174,42 @@ function eventMatchesOptimistic(
 }
 
 /**
+ * Checks whether an authoritative `user_message` matching an auto-restored draft
+ * has arrived after its watermark, so an unedited auto-restored duplicate draft
+ * can be safely retracted.
+ */
+export function matchesAuthoritativeUserMessageForDraft(
+  events: readonly ThreadEvent[] | undefined,
+  draft: {
+    trimmedText: string;
+    baseSeqWatermark: number;
+    turnId?: string;
+    baselineReplayUncertain?: boolean;
+  },
+): boolean {
+  if (!events || events.length === 0) return false;
+  for (const ev of events) {
+    if (ev.seq <= draft.baseSeqWatermark) continue;
+    if (ev.event_kind !== "user_message") continue;
+    if (draft.turnId) {
+      if (ev.turn_id === draft.turnId) return true;
+      continue;
+    }
+    if (!draft.baselineReplayUncertain && eventText(ev).trim() === draft.trimmedText) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Reconciles optimistic entries for a given thread against authoritative server
  * events. Returns the original list reference when nothing changes.
  *
- * Entries still `inFlight` without a known `turnId` are NOT destroyed by
- * text-only fallback so recoverable `rawText` is preserved until the RPC
- * confirms or fails; render-time display deduplication is handled separately in
- * `selectOptimisticForView`.
+ * Entries still `inFlight` without a known `turnId`, or sent while paginated
+ * replay baseline was unconfirmed (`baselineReplayUncertain`), are NOT destroyed
+ * by text-only fallback so recoverable `rawText` is never lost; render-time
+ * display deduplication is handled separately in `selectOptimisticForView`.
  */
 export function reconcileOptimisticWithEvents(
   items: readonly OptimisticUserMessage[],
@@ -156,7 +231,7 @@ export function reconcileOptimisticWithEvents(
       next.push(item);
       continue;
     }
-    const allowTextFallback = !item.turnId && !item.inFlight;
+    const allowTextFallback = !item.turnId && !item.inFlight && !item.baselineReplayUncertain;
     if (!item.turnId && !allowTextFallback) {
       next.push(item);
       continue;
