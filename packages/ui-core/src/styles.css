@@ -38,6 +38,19 @@
   --status-danger: #c43232;
   --status-danger-soft: rgba(196, 50, 50, 0.1);
 
+  /* Syntax Highlighting (Editorial Neutral Light · High Contrast, Zero Neon) */
+  --syntax-keyword: #1e4fd6;
+  --syntax-string: #1f7a4c;
+  --syntax-comment: #6e7781;
+  --syntax-number: #b45309;
+  --syntax-type: #5b3cc4;
+  --syntax-property: #0f6277;
+  --syntax-macro: #a1421f;
+  --syntax-diff-add: #1f8354;
+  --syntax-diff-add-bg: rgba(31, 131, 84, 0.1);
+  --syntax-diff-del: #c43232;
+  --syntax-diff-del-bg: rgba(196, 50, 50, 0.1);
+
   /* Geometry, Elevation & Motion */
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -105,6 +118,19 @@
   --status-warn-soft: rgba(229, 169, 59, 0.15);
   --status-danger: #f07171;
   --status-danger-soft: rgba(240, 113, 113, 0.14);
+
+  /* Syntax Highlighting (Official Hitch Charcoal Dark · Soft High Contrast) */
+  --syntax-keyword: #7aa2f7;
+  --syntax-string: #73c991;
+  --syntax-comment: #7d8594;
+  --syntax-number: #e0af68;
+  --syntax-type: #b497e7;
+  --syntax-property: #73b8c9;
+  --syntax-macro: #e08d6d;
+  --syntax-diff-add: #52c98e;
+  --syntax-diff-add-bg: rgba(82, 201, 142, 0.13);
+  --syntax-diff-del: #f07171;
+  --syntax-diff-del-bg: rgba(240, 113, 113, 0.13);
 
   /* Elevation */
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
@@ -1160,6 +1186,8 @@ pre {
   padding: 20px 0 22px;
   border-bottom: 1px solid var(--border-subtle);
   overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
   scroll-margin-top: 16px;
 }
 
@@ -1199,6 +1227,341 @@ pre {
   width: fit-content;
   margin-left: auto;
   max-width: min(86%, 60ch);
+}
+
+/* ============================================================================
+   Safe Streaming Markdown Content & Syntax Highlighting
+   ============================================================================ */
+
+.message.markdown-body,
+.markdown-body {
+  white-space: normal;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 14px;
+  line-height: 1.72;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.markdown-body > * {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+.markdown-body > * + * {
+  margin-top: 10px;
+}
+
+.markdown-body .md-h1,
+.markdown-body .md-h2,
+.markdown-body .md-h3,
+.markdown-body .md-h4 {
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-top: 16px;
+}
+
+.markdown-body > .md-h1:first-child,
+.markdown-body > .md-h2:first-child,
+.markdown-body > .md-h3:first-child,
+.markdown-body > .md-h4:first-child {
+  margin-top: 0;
+}
+
+.markdown-body .md-h1 {
+  font-size: 17.5px;
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.markdown-body .md-h2 {
+  font-size: 15.5px;
+  line-height: 1.38;
+  letter-spacing: -0.015em;
+}
+
+.markdown-body .md-h3 {
+  font-size: 14.5px;
+  line-height: 1.42;
+}
+
+.markdown-body .md-h4 {
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.markdown-body strong {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.markdown-body del {
+  color: var(--text-muted);
+}
+
+.markdown-body .md-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  transition:
+    color var(--duration-fast) var(--ease-standard),
+    text-decoration-color var(--duration-fast) var(--ease-standard);
+}
+
+.markdown-body .md-link:hover {
+  color: var(--accent-hover);
+  text-decoration-color: currentColor;
+}
+
+.markdown-body .md-inline-code {
+  font: 12.5px/1.45 var(--mono);
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.markdown-body .md-list {
+  padding-left: 1.45em;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.markdown-body .md-ul {
+  list-style: disc;
+}
+
+.markdown-body .md-ul .md-ul {
+  list-style: circle;
+  margin-top: 4px;
+}
+
+.markdown-body .md-ol {
+  list-style: decimal;
+  padding-left: 1.55em;
+}
+
+.markdown-body .md-ol .md-ol {
+  margin-top: 4px;
+}
+
+.markdown-body .md-task-item {
+  list-style: none;
+  margin-left: -1.15em;
+}
+
+.markdown-body .md-task-label {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: inherit;
+  color: var(--text-primary);
+  cursor: default;
+}
+
+.markdown-body .md-task-checkbox {
+  margin-top: 4px;
+  flex-shrink: 0;
+}
+
+.markdown-body .md-blockquote {
+  padding: 7px 12px;
+  border-left: 3px solid var(--border-strong);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.markdown-body .md-blockquote > * + * {
+  margin-top: 6px;
+}
+
+.markdown-body .md-hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 14px 0;
+}
+
+/* Scrollable GFM Table Container (zero page-level overflow at 390px) */
+.md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.md-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: normal;
+}
+
+.md-table th,
+.md-table td {
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+}
+
+.md-table th + th,
+.md-table td + td {
+  border-left: 1px solid var(--border-subtle);
+}
+
+.md-table thead th {
+  background: var(--bg-elevated);
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.md-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.md-table tbody tr:hover {
+  background: var(--bg-hover);
+}
+
+/* Fenced Code Block with Language Toolbar & Copy Action */
+.md-code-block {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.md-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 8px 4px 12px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.md-code-lang {
+  font: 11.5px/1.3 var(--mono);
+  font-weight: 500;
+  color: var(--text-secondary);
+  letter-spacing: 0.01em;
+  user-select: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn.md-code-copy {
+  min-height: 24px;
+  padding: 2px 8px;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
+.btn.md-code-copy:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.btn.md-code-copy.is-copied {
+  color: var(--status-success);
+}
+
+.btn.md-code-copy svg {
+  width: 13px;
+  height: 13px;
+}
+
+.md-code-pre {
+  margin: 0;
+  padding: 11px 14px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  white-space: pre;
+  overflow-wrap: normal;
+  font: 12.5px/1.6 var(--mono);
+  tab-size: 2;
+}
+
+.md-code {
+  font: inherit;
+  color: var(--text-primary);
+}
+
+.md-tok-keyword {
+  color: var(--syntax-keyword);
+  font-weight: 500;
+}
+
+.md-tok-string {
+  color: var(--syntax-string);
+}
+
+.md-tok-comment {
+  color: var(--syntax-comment);
+  font-style: italic;
+}
+
+.md-tok-number {
+  color: var(--syntax-number);
+}
+
+.md-tok-type {
+  color: var(--syntax-type);
+}
+
+.md-tok-property {
+  color: var(--syntax-property);
+}
+
+.md-tok-macro {
+  color: var(--syntax-macro);
+}
+
+.md-tok-diff-add {
+  display: inline-block;
+  min-width: 100%;
+  color: var(--syntax-diff-add);
+  background: var(--syntax-diff-add-bg);
+}
+
+.md-tok-diff-del {
+  display: inline-block;
+  min-width: 100%;
+  color: var(--syntax-diff-del);
+  background: var(--syntax-diff-del-bg);
 }
 
 /* Lody Default-Collapsed Activity Group */
@@ -2708,6 +3071,10 @@ pre {
   }
   .turn-actions {
     opacity: 1;
+  }
+  .btn.md-code-copy {
+    min-height: 28px;
+    padding: 3px 9px;
   }
   .page, .history {
     padding: 12px;
