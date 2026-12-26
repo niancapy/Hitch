@@ -31,11 +31,11 @@
   border-top: 1px solid var(--border-subtle);
 }
 
-.usage, .profiles .row, .candidate-grid .row {
+.usage, .profiles .row {
   font-variant-numeric: tabular-nums;
 }
 
-.profiles.stack, .arena .stack {
+.profiles.stack {
   gap: 10px;
 }
 
@@ -44,7 +44,7 @@
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.profiles .fields, .arena .fields {
+.profiles .fields {
   grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
 }
 
@@ -116,120 +116,11 @@
 
 .modal .fields[hidden] { display: none; }
 .modal .stack { overflow-wrap: anywhere; }
-.modal label textarea, .arena label textarea, .profiles label textarea {
+.modal label textarea, .profiles label textarea {
   margin-top: 4px;
   color: var(--text-primary);
 }
 
-/* Arena Workbench */
-.page.arena {
-  padding: 20px;
-  gap: 16px;
-  max-width: 100%;
-  container-type: inline-size;
-}
-
-.arena-selector {
-  min-width: 0;
-  max-width: 340px;
-}
-
-.arena-summary {
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-}
-
-.arena-manual-entry {
-  padding: 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-}
-
-.candidate-grid, .comparison, .compare-controls {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.candidate-grid {
-  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
-}
-
-.candidate-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 13px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--surface);
-  min-width: 0;
-  transition: border-color var(--duration-fast) var(--ease-standard);
-}
-
-.candidate-card:hover {
-  border-color: var(--border-strong);
-}
-
-.candidate-card.adopted {
-  border-color: color-mix(in srgb, var(--status-success) 48%, var(--border-subtle));
-}
-
-.candidate-summary {
-  font-size: 13px;
-  line-height: 1.55;
-  color: var(--text-primary);
-}
-
-.arena .compare-tabs { display: none; }
-
-.comparison section {
-  min-width: 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  overflow: auto;
-  max-height: 64dvh;
-}
-
-.comparison .row,
-.comparison summary,
-.comparison section > .meta {
-  padding: 6px 10px;
-}
-
-.comparison summary {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--text-primary);
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.comparison .diff-line {
-  user-select: text;
-  grid-template-columns: 4ch 4ch 2ch minmax(0, 1fr);
-}
-
-.cleanup {
-  padding: 10px 12px;
-  background: var(--accent-soft);
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-subtle));
-  border-radius: var(--radius-sm);
-}
-
-@container (max-width: 590px) {
-  .arena .compare-tabs { display: flex; }
-  .compare-controls[data-pair-only="true"] { display: none; }
-  .arena .compare-tabs .btn { min-width: 0; }
-  .comparison { grid-template-columns: minmax(0, 1fr); }
-  .comparison section[data-active="false"] { display: none; }
-}
-
 @media (max-width: 650px), (min-width: 1001px) and (max-width: 1160px) {
   .topbar .btn > span { display: none; }
-  .page.arena { padding: 12px; }
 }

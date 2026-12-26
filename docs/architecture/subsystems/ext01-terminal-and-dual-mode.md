@@ -8,7 +8,7 @@ Chat、常驻 Bot 和自动派单由 ACP 与编排层通过 JSON-RPC / JSONL 执
 
 Windows 用 ConPTY 挂起创建进程（`CREATE_SUSPENDED`），绑定每会话独立的 JobObject（`KILL_ON_JOB_CLOSE`）后才恢复主线程。退出时终止 Job、关闭输入，在 `spawn_blocking` 内释放伪控制台，独立读线程持续排空输出。Unix 按会话 SID 回收进程组，非阻塞读取输出。断开连接释放视图，`pty.kill` 等待回收，`event.pty_exited` 通知退出。
 
-SystemPi 的 RPC 与 TUI 共用[镜像实现](../../../crates/hitchd-acp/src/system_pi.rs)。每个会话在 `HITCH_HOME/runtimes/pi/system-mirror/` 下隔离用户配置和托管安装包资源，持有 `fs4` 独占文件租约。退出时删除会话副本，启动和新建镜像时只清扫失去租约的遗留副本。
+Pi 的 RPC 与 TUI 共用[镜像实现](../../../crates/hitchd-acp/src/system_pi.rs)。每个会话在 `HITCH_HOME/runtimes/pi/system-mirror/` 下隔离用户配置和托管安装包资源，持有 `fs4` 独占文件租约。退出时删除会话副本，启动和新建镜像时只清扫失去租约的遗留副本。
 
 ## 字节流与恢复
 

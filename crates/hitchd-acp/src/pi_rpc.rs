@@ -144,7 +144,7 @@ impl PiRpcTransport {
         };
         let name = command_name(&binary);
         let program = which::which(binary)
-            .map_err(|e| PiRpcError::Startup(format!("{variant} ({name}): {e}")))?;
+            .map_err(|e| PiRpcError::Startup(format!("{adapter} ({name}): {e}")))?;
         let root = std::path::absolute(workspace)?;
         let guard = install_guard(home)?;
         let mut spec = ManagedCommandSpec::new(program)

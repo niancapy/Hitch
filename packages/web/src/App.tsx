@@ -5,10 +5,10 @@ import type {
 } from "@hitch/protocol";
 import {
   adapterDisplayName, adapterKey, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
-  Composer, type ComposerDirectoryOption, eventText, formatShortcut, HitchLogo, IconArena, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
+  Composer, type ComposerDirectoryOption, eventText, formatShortcut, HitchLogo, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
   IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconSun, IconTerminal, Inbox, isTerminalTurnEvent, type Message, type ReviewDraft,
-  ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
+  HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
   type SettingsSection, type SidebarThreadItem, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
@@ -79,7 +79,7 @@ function BackgroundChat({ client, id, events, turnStartedAtMs, turnWaitState, on
 const navigation = [
   ["studio", "对话", IconMessages], ["board", "看板", IconBoard], ["bots", "Bots", IconBots],
   ["observability", "资源与追踪", IconObservability],
-  ["inbox", "审批", IconInbox], ["diff", "变更", IconDiff], ["arena", "竞技场", IconArena],
+  ["inbox", "审批", IconInbox], ["diff", "变更", IconDiff],
   ["hosts", "网格主机", IconServer], ["settings", "设备设置", IconSettings],
 ] as const;
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
@@ -87,8 +87,6 @@ const status = { connected: "已连接", connecting: "连接中", reconnecting: 
 type ReviewProps = ThreadTurnParams & {
   client: HitchRpcClient;
   live: boolean;
-} & ({ comparison: true } | {
-  comparison?: false;
   draft: ReviewDraft;
   busy: boolean;
   readOnly: boolean;
@@ -96,7 +94,7 @@ type ReviewProps = ThreadTurnParams & {
   submitLabel?: string;
   onDraft: (draft: ReviewDraft) => void;
   onSubmitReviewBatch: (batch: ReviewBatchSubmission) => void;
-});
+};
 
 function WorkspaceReview({ client, thread_id, turn_id, target_node_id, live, ...props }: ReviewProps) {
   const [files, setFiles] = useState<DiffFile[]>();
@@ -122,7 +120,6 @@ function WorkspaceReview({ client, thread_id, turn_id, target_node_id, live, ...
   const reload = () => setRefresh(value => value + 1);
   if (error) return <div role="alert">{error}<Button onClick={reload}>刷新变更</Button></div>;
   if (!files) return <div className="page" role="status">正在读取变更…</div>;
-  if (props.comparison) return <ComparisonDiff files={files} onRefresh={reload} />;
   // workspace.diff compares with HEAD and exposes no checkpoint OID.
   return <AnnotateDiffView {...props} files={files} onRefresh={reload} target={{ thread_id, turn_id, git_tree_oid: "HEAD" }} />;
 }
@@ -2521,13 +2518,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
             },
           },
           {
-            id: "start-arena",
-            title: "发起多引擎 Arena",
-            description: "并行运行多个模型方案并排 Diff 比选采纳",
-            icon: "arena",
-            onClick: () => { navigatePage("arena"); setTab("thread"); },
-          },
-          {
             id: "open-board",
             title: "打开项目看板",
             description: "管理多节点挂载工程、卡片流转与验证门禁",
@@ -2740,12 +2730,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onMindHistory={gateway.getBotMindHistory} onMindRollback={gateway.rollbackBotMind}
       onTakeoverBind={gateway.bindTakeover} onTakeoverUnbind={gateway.unbindTakeover}
     />}
-    {page === "arena" && <ArenaPanel nodes={online} profiles={gateway.profiles} arenas={gateway.arenas} busy={busy}
-      onCreate={gateway.createArena} onAdopt={gateway.adopt} onDiscard={gateway.discard} results={gateway.arenaResults}
-      renderDiff={candidate =>
-        // Arena has no turn ID. The gateway resolves the workspace by thread ID alone.
-        <WorkspaceReview comparison client={client} thread_id={candidate.thread_id} turn_id={candidate.thread_id}
-          target_node_id={candidate.node_id} live={candidate.status === "running"} />} />}
     {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
       pendingRequestIds={gateway.pendingApprovalIds}

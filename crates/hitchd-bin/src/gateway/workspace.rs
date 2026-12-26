@@ -58,24 +58,6 @@ pub(super) enum Prompt {
     Review(ReviewBatchSubmission),
 }
 
-impl GatewayState {
-    pub(super) fn candidate(
-        &self,
-        thread: &ThreadId,
-    ) -> RpcResult<Option<(ArenaId, ArenaCandidate)>> {
-        for arena in self.hub.storage.list_arena_sessions().map_err(internal)? {
-            if let Some(candidate) = arena
-                .candidates
-                .into_iter()
-                .find(|c| &c.thread_id == thread)
-            {
-                return Ok(Some((arena.arena_id, candidate)));
-            }
-        }
-        Ok(None)
-    }
-}
-
 impl Prompt {
     pub(super) fn prepare(
         self,
@@ -167,16 +149,6 @@ impl WorkspaceService for GitWorkspace {
         let gateway = self.gateway()?;
         let storage = gateway.hub.storage.clone();
         let thread = storage.get_thread(&params.thread_id).map_err(internal)?;
-        if thread.is_none() {
-            if let Some((arena_id, candidate)) = gateway.candidate(&params.thread_id)? {
-                return gateway
-                    .arenas()
-                    .candidate_diff(&arena_id, &candidate.candidate_id)
-                    .await
-                    .map_err(super::orchestration::orchestration_error)?
-                    .ok_or_else(|| error(404, "Candidate worktree unavailable"));
-            }
-        }
         let pty = self.pty.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(thread) = thread {

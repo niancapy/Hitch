@@ -19,7 +19,6 @@ export * from "./components/annotate-diff";
 export * from "./components/WorkerProfilesPanel";
 export * from "./components/QuotaPanel";
 export * from "./components/HandoffDialog";
-export * from "./components/ArenaPanel";
 export * from "./components/BoardWorkbench";
 export * from "./components/BotStudioPanel";
 export * from "./components/TraceWaterfallPanel";

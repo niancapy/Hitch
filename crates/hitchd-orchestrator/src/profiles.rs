@@ -82,12 +82,12 @@ impl WorkerProfileRegistry {
                 })
                 .peekable();
             if matching.peek().is_none() {
-                skipped.push(format!("{:?} disabled or outside catalog", step.adapter));
+                skipped.push(format!("{} disabled or outside catalog", step.adapter));
             }
             for entry in matching {
                 if !entry.available || entry.quota_state != QuotaHealthState::Healthy {
                     skipped.push(format!(
-                        "{} {:?} unavailable ({:?})",
+                        "{} {} unavailable ({:?})",
                         entry.node_id.0, entry.adapter, entry.quota_state
                     ));
                     continue;

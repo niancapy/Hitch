@@ -358,16 +358,16 @@ impl Agents {
 
     pub(crate) fn slots(&self) -> impl Iterator<Item = NodeAgentSlotConfig> + '_ {
         let standard = [
-            (AdapterKind::Codex, "Codex", &self.codex),
-            (AdapterKind::Antigravity, "Antigravity", &self.antigravity),
-            (AdapterKind::Claude, "Claude", &self.claude),
-            (AdapterKind::BuiltinPi, "BuiltinPi", &self.builtin_pi),
-            (AdapterKind::SystemPi, "SystemPi", &self.system_pi),
+            (AdapterKind::Codex, &self.codex),
+            (AdapterKind::Antigravity, &self.antigravity),
+            (AdapterKind::Claude, &self.claude),
+            (AdapterKind::BuiltinPi, &self.builtin_pi),
+            (AdapterKind::SystemPi, &self.system_pi),
         ]
         .into_iter()
-        .map(|(adapter, label, slot)| NodeAgentSlotConfig {
+        .map(|(adapter, slot)| NodeAgentSlotConfig {
+            label: adapter.to_string(),
             adapter,
-            label: label.into(),
             enabled: slot.enabled,
             binary_path: slot.binary_path.clone(),
             default_provider: slot.default_provider.clone(),

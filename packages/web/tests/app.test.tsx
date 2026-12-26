@@ -52,7 +52,6 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     },
     "pty.list": [],
     "profile.list": [],
-    "arena.list": [],
     "project.list": [],
     "mount.list": [],
     "board.issue_list": [],
@@ -395,7 +394,7 @@ it("renders the SystemPi probe and writes masked provider credentials with the p
 it("keeps drafts by request id through push reorder and navigation, then sends only the intended decision", async () => {
   const { calls, push, replies } = await mount();
   await click("审批");
-  expect(screen.getByText(/codex.*\/example/)).toBeTruthy();
+  expect(screen.getByText(/Codex.*\/example/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText("拒绝理由 r1"), { target: { value: "保留文件" } });
   const second = { ...request, request_id: "r2" };
   push("event.inbox_updated", { pending: [second, request] });
@@ -1137,75 +1136,8 @@ it("retains a rejected handoff and subscribes to the new device thread with stru
   expect(screen.getByLabelText("中止本轮")).toBeTruthy();
 });
 
-const race = {
-  arena_id: "a", title: "Race", source_repo_path: "/repo", base_ref: "HEAD", prompt: "Fix it",
-  adopted_candidate_id: null, created_at_ms: 1, updated_at_ms: 1,
-  candidates: ["One", "Two", "Three"].map(label => ({
-    candidate_id: label, label, status: "completed", adapter: codex.adapter, thread_id: "thread-" + label,
-    node_id: label === "Two" ? "remote" : "local", worktree_path: "/tree/" + label, profile_id: null,
-    model: null, effort: null, summary: null, error: null,
-  })),
-};
-
-it("creates a race, switches comparison threads and adopts a completed candidate", async () => {
-  const { calls, push, replies } = await mount(false, undefined, [], { ...remoteReplies,
-    "profile.list": [reviewer, { ...reviewer, profile_id: "build", name: "Builder" }],
-    "arena.create": race,
-    "workspace.diff": ({ thread_id }: { thread_id: string }) => [{ ...changes[0], new_path: thread_id, old_path: null }],
-  });
-  await click("竞技场");
-  await click("新建竞技场");
-  typeIn("标题", "Race");
-  typeIn("源仓库路径", "/repo");
-  typeIn("任务提示词", "Fix it");
-  for (const input of screen.getAllByRole("checkbox")) fireEvent.click(input);
-  await click("发起比选");
-  expect(calls).toContainEqual({ method: "arena.create", params: { title: "Race", source_repo_path: "/repo",
-    prompt: "Fix it", base_ref: "HEAD", candidates: [{ profile_id: "review" }, { profile_id: "build" }] } });
-  expect(calls).toContainEqual({ method: "workspace.diff", params: { thread_id: "thread-Two", turn_id: "thread-Two",
-    target_node_id: "remote" } });
-  expect(within(screen.getByLabelText("One Diff")).getByText("thread-One")).toBeTruthy();
-  expect(within(screen.getByLabelText("Two Diff")).getByText("added")).toBeTruthy();
-  await act(async () => typeIn("左侧候选", "Three"));
-  expect(screen.getByText("thread-Three")).toBeTruthy();
-  expect(screen.queryByText("thread-One")).toBeNull();
-  push("event.arena_updated", { ...race, updated_at_ms: 5, candidates: race.candidates.map(c =>
-    c.label === "Two" ? { ...c, status: "failed", error: "compile failed", worktree_path: null } : c) });
-  push("event.arena_updated", race);
-  expect(screen.getByText("compile failed")).toBeTruthy();
-  expect(screen.queryByLabelText("采纳此方案 Two")).toBeNull();
-  replies["arena.adopt"] = { adopted_candidate_id: "Three", applied_files: ["a", "b"], cleaned_worktrees: ["/tree/One", "/tree/Three"],
-    arena: { ...race, updated_at_ms: 6, adopted_candidate_id: "Three", candidates: race.candidates.map(c =>
-      ({ ...c, worktree_path: null, status: c.label === "Three" ? "adopted" : "discarded" })) } };
-  await click("采纳此方案 Three");
-  expect(calls.at(-1)).toEqual({ method: "arena.adopt", params: { arena_id: "a", candidate_id: "Three" } });
-  expect(screen.getByText(/已应用 2 个文件/)).toBeTruthy();
-  expect(screen.getByText("/tree/One")).toBeTruthy();
-  expect(screen.getAllByText("Discarded")).toHaveLength(2);
-  expect(screen.queryByText("放弃并清理 Worktree")).toBeNull();
-  expect(screen.queryByText(/重试清理/)).toBeNull();
-});
-
-it("retries cleanup for the saved winner after a partial adoption update", async () => {
-  const { calls, push, replies } = await mount(false, undefined, []);
-  const partial = { ...race, adopted_candidate_id: "Three", candidates: race.candidates.map(c => ({
-    ...c, status: c.label === "Three" ? "adopted" : "discarded", worktree_path: c.label === "Two" ? c.worktree_path : null,
-  })) };
-  push("event.arena_updated", partial);
-  await click("竞技场");
-  expect(screen.getByText("/tree/Two")).toBeTruthy();
-  replies["arena.adopt"] = { adopted_candidate_id: "Three", applied_files: [], cleaned_worktrees: ["/tree/Two"],
-    arena: { ...partial, updated_at_ms: 2, candidates: partial.candidates.map(c => ({ ...c, worktree_path: null })) } };
-  await click("重试清理剩余 Worktree");
-  expect(calls.at(-1)).toEqual({ method: "arena.adopt", params: { arena_id: "a", candidate_id: "Three" } });
-  expect(screen.getByText("已清理 Worktree · 1")).toBeTruthy();
-  expect(screen.queryByText(/重试清理/)).toBeNull();
-});
-
-it("refreshes profiles, quota and arenas on reconnect and scopes discard receipts to one arena", async () => {
-  const { calls, socket, replies, push } = await mount(false, undefined, []);
-  replies["arena.list"] = [race];
-  replies["workspace.diff"] = [];
+it("refreshes profiles and quota on reconnect", async () => {
+  const { socket, replies } = await mount(false, undefined, []);
   replies["quota.status_get"] = quota("local", 7);
   replies["profile.list"] = [reviewer];
   vi.useFakeTimers();
@@ -1216,18 +1148,6 @@ it("refreshes profiles, quota and arenas on reconnect and scopes discard receipt
   await click("设备设置");
   expect(screen.getByText("Reviewer")).toBeTruthy();
   expect(screen.getByText("$7 / $10")).toBeTruthy();
-  await click("竞技场");
-  replies["arena.discard"] = { discarded: true, cleaned_worktrees: ["/tree/Two", "/tree/Three"] };
-  await click("放弃并清理 Worktree");
-  expect(calls.at(-1)).toEqual({ method: "arena.discard", params: { arena_id: "a" } });
-  expect(screen.getByText("/tree/Two")).toBeTruthy();
-  expect(screen.getByText("/tree/Three")).toBeTruthy();
-  expect(screen.queryByText("采纳此方案")).toBeNull();
-  push("event.arena_updated", { ...race, arena_id: "b", title: "Another" });
-  expect(screen.getByText("/tree/Three")).toBeTruthy();
-  await act(async () => typeIn("竞技场列表", "b"));
-  expect(screen.queryByText("/tree/Three")).toBeNull();
-  expect(screen.getByText("放弃并清理 Worktree")).toBeTruthy();
 });
 
 it("operates Projects, Multi-Mounts, Kanban Board, VerifyGate, Steer and preserves live chat events across board pushes", async () => {

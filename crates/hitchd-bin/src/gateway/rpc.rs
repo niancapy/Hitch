@@ -140,12 +140,6 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
     }
     let call: RpcCall = serde_json::from_value(value).map_err(|_| invalid())?;
     match &call {
-        // A remote Arena worker returns its edits to the initiating node's worktree.
-        RpcCall::WorkspaceDiff(p)
-            if p.target_node_id.as_ref().is_some_and(|n| state.remote(n))
-                && state
-                    .candidate(&p.thread_id)?
-                    .is_some_and(|(_, c)| Some(c.node_id) == p.target_node_id) => {}
         RpcCall::ThreadCancel(p) | RpcCall::ThreadRollback(p) => {
             if let Some(id) = &p.target_node_id {
                 state.local(id)?;
@@ -222,48 +216,6 @@ impl GatewayState {
                     .map_err(internal)?;
                 encode(self.publish_quota()?)
             }
-            RpcCall::ArenaCreate(p) => encode(
-                self.arenas()
-                    .create_arena(p)
-                    .await
-                    .map_err(orchestration_error)?,
-            ),
-            RpcCall::ArenaList(_) => {
-                encode(self.hub.storage.list_arena_sessions().map_err(internal)?)
-            }
-            RpcCall::ArenaGet(p) => encode(
-                self.hub
-                    .storage
-                    .get_arena_session(&p.arena_id)
-                    .map_err(internal)?
-                    .ok_or_else(|| error(404, "Unknown arena"))?,
-            ),
-            RpcCall::ArenaAdopt(p) => {
-                let arena = self
-                    .hub
-                    .storage
-                    .get_arena_session(&p.arena_id)
-                    .map_err(internal)?
-                    .ok_or_else(|| error(404, "Unknown arena"))?;
-                let root = std::fs::canonicalize(arena.source_repo_path).map_err(internal)?;
-                let guard = self.claim_root(&root, ThreadId(p.arena_id.0.clone()))?;
-                let manager = self.arenas().clone();
-                // The blocking apply must keep ownership even if the RPC disconnects.
-                let adopted = tokio::spawn(async move {
-                    let _guard = guard;
-                    manager.adopt_candidate(&p.arena_id, &p.candidate_id).await
-                })
-                .await
-                .map_err(internal)?
-                .map_err(orchestration_error)?;
-                encode(adopted)
-            }
-            RpcCall::ArenaDiscard(p) => encode(
-                self.arenas()
-                    .discard_arena(&p.arena_id)
-                    .await
-                    .map_err(orchestration_error)?,
-            ),
             RpcCall::ThreadHandoff(p) => {
                 let _ = self.cancel_pending_continuations(&p.thread_id, "user_handoff");
                 encode(self.handoff(p).await?)

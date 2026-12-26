@@ -167,7 +167,7 @@ it("MessageQueueTray keeps user-collapsed state across new enqueued items and sh
 
   // Second item differs on all 4 fields -> displays compact diff badges
   const diffWrap = within(rows[1]!).getByLabelText("冻结配置差异");
-  expect(within(diffWrap).getByText("引擎: claude")).toBeTruthy();
+  expect(within(diffWrap).getByText("引擎: Claude")).toBeTruthy();
   expect(within(diffWrap).getByText("模型: sonnet-4")).toBeTruthy();
   expect(within(diffWrap).getByText("档位: low")).toBeTruthy();
   expect(within(diffWrap).getByText("权限: 自动")).toBeTruthy();

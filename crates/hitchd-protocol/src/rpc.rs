@@ -95,8 +95,6 @@ pub enum RpcEvent {
     PermissionRequested(PermissionRequest),
     #[serde(rename = "event.quota_updated")]
     QuotaUpdated(NodeQuotaSummary),
-    #[serde(rename = "event.arena_updated")]
-    ArenaUpdated(ArenaSession),
     #[serde(rename = "event.board_updated")]
     BoardUpdated(Box<BoardUpdateEvent>),
     #[serde(rename = "event.bot_updated")]
@@ -224,11 +222,6 @@ methods! {
     ProfileDelete: "profile.delete" (ProfileDeleteParams) -> ProfileDeleteResult,
     QuotaStatusGet: "quota.status_get" (QuotaStatusGetParams) -> NodeQuotaSummary,
     QuotaCooldownClear: "quota.cooldown_clear" (QuotaCooldownClearParams) -> NodeQuotaSummary,
-    ArenaCreate: "arena.create" (ArenaCreateParams) -> ArenaSession,
-    ArenaList: "arena.list" (EmptyParams) -> Vec<ArenaSession>,
-    ArenaGet: "arena.get" (ArenaParams) -> ArenaSession,
-    ArenaAdopt: "arena.adopt" (ArenaAdoptParams) -> ArenaAdoptResult,
-    ArenaDiscard: "arena.discard" (ArenaParams) -> ArenaDiscardResult,
     ThreadHandoff: "thread.handoff" (ThreadHandoffParams) -> ThreadHandoffResult,
     MeshSyncWorkspace: "mesh.sync_workspace" (SyncWorkspaceParams) -> SyncWorkspaceResult,
     MeshPushArtifact: "mesh.push_artifact" (PushArtifactParams) -> RunArtifact,

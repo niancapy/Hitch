@@ -46,28 +46,20 @@ it("sends the M4 methods and resolves the matching typed results", async () => {
     node_id: "n", cooldowns: [], budget: { node_id: "n", utc_date: "2026-12-24", daily_cap_usd: 10,
       today_spent_usd: 0, budget_reached: false, entries: [] },
   };
-  const create = { title: "Race", prompt: "Fix", source_repo_path: "repo", candidates: [{ profile_id: "p" }] };
-  const arena = { ...create, candidates: [], arena_id: "a", base_ref: "main",
-    adopted_candidate_id: null, created_at_ms: 1, updated_at_ms: 2 };
   const clear = { target_node_id: "n", adapter: { slot: "codex" } } as const;
-  const adopt = { arena_id: "a", candidate_id: "c" };
   const handoff = { thread_id: "t", target_profile_id: "p", extra_instruction: "continue" };
   const requests = [
     client.profileList(), client.profileUpsert(profile), client.profileDelete({ profile_id: "p" }),
-    client.quotaStatusGet(), client.quotaCooldownClear(clear), client.arenaCreate(create), client.arenaList(),
-    client.arenaGet({ arena_id: "a" }), client.arenaAdopt(adopt), client.arenaDiscard({ arena_id: "a" }),
+    client.quotaStatusGet(), client.quotaCooldownClear(clear),
     client.threadHandoff(handoff),
   ];
   expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
     ["profile.list", {}], ["profile.upsert", profile], ["profile.delete", { profile_id: "p" }],
-    ["quota.status_get", {}], ["quota.cooldown_clear", clear], ["arena.create", create], ["arena.list", {}],
-    ["arena.get", { arena_id: "a" }], ["arena.adopt", adopt], ["arena.discard", { arena_id: "a" }],
+    ["quota.status_get", {}], ["quota.cooldown_clear", clear],
     ["thread.handoff", handoff],
   ]);
   const results = [
-    [profile], profile, { deleted: true }, quota, quota, arena, [arena], arena,
-    { arena, adopted_candidate_id: "c", applied_files: ["a.rs"], cleaned_worktrees: [] },
-    { discarded: true, cleaned_worktrees: ["tree"] },
+    [profile], profile, { deleted: true }, quota, quota,
     { from_thread_id: "t", to_thread_id: "u", to_node_id: "n", to_adapter: { slot: "codex" },
       handoff_context: { from_thread_id: "t", from_node_id: "n", from_adapter: { slot: "claude" },
         goal_summary: "fix", completed_steps: [], touched_files: [], diff_excerpt: null, next_instruction: "continue" } },
@@ -78,20 +70,14 @@ it("sends the M4 methods and resolves the matching typed results", async () => {
   await expect(Promise.all(requests)).resolves.toEqual(results);
 });
 
-it("routes quota and arena updates independently and releases listeners", () => {
+it("routes quota updates and releases listeners", () => {
   const { client, first } = setup();
   const quota = vi.fn();
-  const arena = vi.fn();
   const offQuota = client.onQuotaUpdated(quota);
-  const offArena = client.onArenaUpdated(arena);
   first.receive({ method: "event.quota_updated", params: { node_id: "n" } });
-  first.receive({ method: "event.arena_updated", params: { arena_id: "a" } });
   offQuota();
-  offArena();
   first.receive({ method: "event.quota_updated", params: { node_id: "other" } });
-  first.receive({ method: "event.arena_updated", params: { arena_id: "other" } });
   expect(quota.mock.calls).toEqual([[{ node_id: "n" }]]);
-  expect(arena.mock.calls).toEqual([[{ arena_id: "a" }]]);
 });
 
 it("sends all M5 project, mount, lease, board, bot and takeover methods", async () => {

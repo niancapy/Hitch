@@ -826,32 +826,19 @@ fn mount_strategy_json(obj: &Map<String, Value>) -> Result<String> {
 }
 
 #[cfg(test)]
+#[path = "../../hitchd-storage/migrations/mod.rs"]
+mod migrations;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     fn memory_store<'a>(storage: &'a Storage, actor: &str) -> MeshOplogStore<'a> {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!(
-            "../../hitchd-storage/migrations/0001_initial.sql"
-        ))
-        .unwrap();
-        db.execute_batch(include_str!(
-            "../../hitchd-storage/migrations/0002_ext_pty_and_surface_mode.sql"
-        ))
-        .unwrap();
-        db.execute_batch(include_str!(
-            "../../hitchd-storage/migrations/0003_m4_orchestrator_arena.sql"
-        ))
-        .unwrap();
-        db.execute_batch(include_str!(
-            "../../hitchd-storage/migrations/0004_api_cost_micros.sql"
-        ))
-        .unwrap();
-        db.execute_batch(include_str!(
-            "../../hitchd-storage/migrations/0005_m5_board_bots_takeovers.sql"
-        ))
-        .unwrap();
+        for sql in migrations::MIGRATIONS {
+            db.execute_batch(sql).unwrap();
+        }
         MeshOplogStore {
             db,
             _storage: storage,

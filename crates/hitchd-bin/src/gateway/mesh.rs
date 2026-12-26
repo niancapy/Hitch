@@ -273,11 +273,6 @@ impl GatewayState {
             RpcCall::ProfileList(_)
             | RpcCall::ProfileUpsert(_)
             | RpcCall::ProfileDelete(_)
-            | RpcCall::ArenaCreate(_)
-            | RpcCall::ArenaList(_)
-            | RpcCall::ArenaGet(_)
-            | RpcCall::ArenaAdopt(_)
-            | RpcCall::ArenaDiscard(_)
             | RpcCall::ThreadHandoff(_) => Err(error(403, "Local orchestration only")),
             RpcCall::PtySpawn(_)
             | RpcCall::PtyList(_)

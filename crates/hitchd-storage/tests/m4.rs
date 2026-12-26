@@ -121,13 +121,24 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
         .unwrap();
+    db.execute_batch("PRAGMA user_version = 7").unwrap();
     drop(db);
     let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
     assert_eq!(storage.list_daily_api_costs(day).unwrap(), entries);
+    drop(storage);
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    assert_eq!(storage.list_daily_api_costs(day).unwrap(), entries);
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    assert!(!db.table_exists(None, "arena_sessions").unwrap());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        8
+    );
 }
 
 #[test]
@@ -326,70 +337,4 @@ fn worker_mailbox_recovers_and_rejects_stale_updates_without_leaking_secrets() {
             .unwrap(),
         0
     );
-}
-
-#[test]
-fn arena_redacts_nested_content_before_commit_and_recovers_adoption() {
-    let dir = tempdir().unwrap();
-    let repo = tempdir().unwrap();
-    let redactor = SecretRedactor::default();
-    redactor.register_secret("fixture-secret");
-    let storage = Storage::open(dir.path(), redactor).unwrap();
-    let id = ArenaId("a".into());
-    let mut arena = ArenaSession {
-        arena_id: id.clone(),
-        title: "race".into(),
-        prompt: "fix fixture-secret".into(),
-        source_repo_path: repo.path().to_str().unwrap().into(),
-        base_ref: "main".into(),
-        candidates: vec![ArenaCandidate {
-            candidate_id: "c".into(),
-            profile_id: None,
-            label: "A".into(),
-            node_id: NodeId("n".into()),
-            adapter: AdapterKind::Claude,
-            model: None,
-            effort: None,
-            thread_id: ThreadId("child".into()),
-            worktree_path: Some("tree".into()),
-            status: ArenaCandidateStatus::Completed,
-            summary: Some("summary fixture-secret".into()),
-            error: Some("fixture-secret".into()),
-        }],
-        adopted_candidate_id: None,
-        created_at_ms: 1,
-        updated_at_ms: 2,
-    };
-    storage.upsert_arena_session(&arena).unwrap();
-    arena.adopted_candidate_id = Some("c".into());
-    arena.candidates[0].status = ArenaCandidateStatus::Adopted;
-    arena.updated_at_ms = 3;
-    storage.upsert_arena_session(&arena).unwrap();
-    drop(storage);
-    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
-    let (prompt, candidates): (String, String) = db
-        .query_row(
-            "SELECT prompt,candidates_json FROM arena_sessions",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(prompt, "fix [REDACTED]");
-    assert!(!candidates.contains("fixture-secret"));
-    drop(db);
-    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
-    arena.prompt = "fix [REDACTED]".into();
-    arena.candidates[0].summary = Some("summary [REDACTED]".into());
-    arena.candidates[0].error = Some("[REDACTED]".into());
-    assert_eq!(
-        storage.get_arena_session(&id).unwrap().as_ref(),
-        Some(&arena)
-    );
-    assert_eq!(storage.list_arena_sessions().unwrap(), [arena.clone()]);
-    assert!(storage.delete_arena_session(&id).unwrap());
-    assert!(!storage.delete_arena_session(&id).unwrap());
-    assert!(storage.get_arena_session(&id).unwrap().is_none());
-    assert!(storage.list_arena_sessions().unwrap().is_empty());
-    storage.upsert_arena_session(&arena).unwrap();
-    assert_eq!(storage.list_arena_sessions().unwrap(), [arena]);
 }

@@ -120,7 +120,6 @@ async function mountApp(
     },
     "pty.list": [],
     "profile.list": [],
-    "arena.list": [],
     "project.list": [],
     "mount.list": [],
     "board.issue_list": [],

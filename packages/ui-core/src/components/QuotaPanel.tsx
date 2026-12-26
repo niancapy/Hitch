@@ -1,5 +1,5 @@
 import type { AdapterKind, NodeQuotaSummary } from "@hitch/protocol";
-import { adapterKey } from "../Composer";
+import { adapterDisplayName, adapterKey, adapterSlotDisplayName } from "../adapter";
 import { IconAlertTriangle, IconClock, IconCoins } from "../icons";
 import { Badge, Button, Card } from "../primitives";
 
@@ -27,7 +27,7 @@ export function QuotaPanel({ quota, busy, onClear }: {
       {!!budget.entries.length && <details key={String(budget.budget_reached)} open={budget.budget_reached}>
         <summary className="tabular">{budget.utc_date} UTC · 用量明细</summary>
         {budget.entries.map(entry => <div className="row flex-wrap usage" key={JSON.stringify([entry.adapter_slot, entry.provider_name])}>
-          <span className="grow">{entry.adapter_slot} · {entry.provider_name}</span>
+          <span className="grow">{adapterSlotDisplayName(entry.adapter_slot)} · {entry.provider_name}</span>
           <span className="meta tabular">输入 {entry.input_tokens} · 输出 {entry.output_tokens} Tokens</span>
           <strong className="tabular">${entry.est_cost_usd}</strong>
         </div>)}
@@ -37,7 +37,7 @@ export function QuotaPanel({ quota, busy, onClear }: {
       </div>
       {cooldowns.map(({ adapter, reason, reset_at_ms }) => <div key={adapterKey(adapter)} className="row flex-wrap usage">
         <div className="grow">
-          <span className="warning"><Badge>{adapterKey(adapter)}</Badge></span> {reason}
+          <span className="warning"><Badge>{adapterDisplayName(adapter)}</Badge></span> {reason}
           <p className="meta tabular">预计恢复 · {new Date(reset_at_ms).toLocaleString()}</p>
         </div>
         <Button className="subtle-outline" disabled={busy} onClick={() => onClear(adapter)}>解除冷却</Button>

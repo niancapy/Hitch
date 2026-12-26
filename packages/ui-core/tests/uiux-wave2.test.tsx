@@ -2,7 +2,6 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, expect, it, vi } from "vitest";
 import {
   HitchRpcClient,
-  type ArenaSession,
   type BoardIssue,
   type BotMindDocuments,
   type BotRecord,
@@ -20,7 +19,6 @@ import {
 } from "@hitch/protocol";
 import {
   AnnotateDiffView,
-  ArenaPanel,
   BoardWorkbench,
   BotStudioPanel,
   ComparisonDiff,
@@ -433,65 +431,14 @@ it("ResourceDashboardPanel & QuotaPanel apply three-tier budget progress bars (n
   assertCleanIconsAndNoEmoji(qView.container);
 });
 
-it("ArenaPanel, ComparisonDiff, AnnotateDiffView, TraceWaterfallPanel, Settings, WorkerProfiles, RemoteHosts and Dialog render with zero emojis and full a11y", () => {
+it("ComparisonDiff, AnnotateDiffView, TraceWaterfallPanel, Settings, WorkerProfiles, RemoteHosts and Dialog render with zero emojis and full a11y", () => {
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 
-  // 1. Arena + ComparisonDiff
-  const arena: ArenaSession = {
-    arena_id: "ar-1",
-    title: "Refactor CSS",
-    prompt: "Unify workbenches",
-    source_repo_path: "/repo",
-    base_ref: "HEAD",
-    adopted_candidate_id: null,
-    created_at_ms: 1,
-    updated_at_ms: 2,
-    candidates: [
-      {
-        candidate_id: "c1",
-        profile_id: null,
-        label: "Codex-High",
-        node_id: "linux-dev",
-        adapter: { slot: "codex" },
-        model: "o3",
-        effort: "high",
-        thread_id: "th-c1",
-        worktree_path: "/wt/1",
-        status: "completed",
-        summary: "Clean refactor",
-        error: null,
-      },
-      {
-        candidate_id: "c2",
-        profile_id: null,
-        label: "Claude-Sonnet",
-        node_id: "win-pc",
-        adapter: { slot: "claude" },
-        model: "sonnet-4",
-        effort: "medium",
-        thread_id: "th-c2",
-        worktree_path: "/wt/2",
-        status: "completed",
-        summary: "Minimal patch",
-        error: null,
-      },
-    ],
-  };
-  const arenaView = render(
-    <ArenaPanel
-      nodes={nodes}
-      profiles={profiles}
-      arenas={[arena]}
-      busy={false}
-      onCreate={vi.fn().mockResolvedValue(undefined)}
-      onAdopt={vi.fn()}
-      onDiscard={vi.fn()}
-      renderDiff={() => <ComparisonDiff files={diffFiles} onRefresh={vi.fn()} />}
-    />,
-  );
+  // 1. ComparisonDiff
+  const comparison = render(<ComparisonDiff files={diffFiles} onRefresh={vi.fn()} />);
   expect(screen.getAllByText("+2").length).toBeGreaterThanOrEqual(2);
   expect(screen.getAllByText("−1").length).toBeGreaterThanOrEqual(2);
-  assertCleanIconsAndNoEmoji(arenaView.container);
+  assertCleanIconsAndNoEmoji(comparison.container);
   cleanup();
 
   // 2. AnnotateDiffView

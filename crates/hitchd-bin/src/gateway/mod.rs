@@ -108,7 +108,6 @@ pub struct GatewayState {
     sessions: Mutex<HashMap<ThreadId, Arc<runtime::Session>>>,
     workspaces: runtime::ActiveWorkspaces,
     mesh: mesh::Mesh,
-    arenas: std::sync::OnceLock<hitchd_orchestrator::ArenaManager>,
     board: std::sync::OnceLock<Arc<hitchd_orchestrator::board::BoardEngine>>,
     bots: hitchd_orchestrator::bot_host::BotHostManager,
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
@@ -145,7 +144,6 @@ impl GatewayState {
         let state = Self {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
-            arenas: Default::default(),
             board: Default::default(),
             bots,
             takeovers,

@@ -1,5 +1,5 @@
 import type {
-  ArenaSession, BoardUpdateEvent, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse,
+  BoardUpdateEvent, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse,
   NodeQuotaSummary, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
@@ -20,7 +20,6 @@ export interface ClientOptions {
   onPermissionRequested?: (request: PermissionRequest) => void;
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
   onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
-  onArenaUpdated?: (arena: ArenaSession) => void;
   onBoardUpdated?: (event: BoardUpdateEvent) => void;
   onBotUpdated?: (bot: BotRecord) => void;
   onTakeoverUpdated?: (takeover: ProjectTakeover) => void;
@@ -59,7 +58,6 @@ export class HitchRpcClient implements RpcClient {
   private offsets = new Map<string, { target_node_id: string; offset: number }>();
   private exitListeners = new Set<(event: PtyExitedNotification) => void>();
   private quotaListeners = new Set<(quota: NodeQuotaSummary) => void>();
-  private arenaListeners = new Set<(arena: ArenaSession) => void>();
   private inboxItemListeners = new Set<(item: InboxItem) => void>();
   private boardListeners = new Set<(event: BoardUpdateEvent) => void>();
   private botListeners = new Set<(bot: BotRecord) => void>();
@@ -146,7 +144,6 @@ export class HitchRpcClient implements RpcClient {
     this.offsets.clear();
     this.exitListeners.clear();
     this.quotaListeners.clear();
-    this.arenaListeners.clear();
     this.inboxItemListeners.clear();
     this.boardListeners.clear();
     this.botListeners.clear();
@@ -182,10 +179,6 @@ export class HitchRpcClient implements RpcClient {
         case "event.quota_updated":
           this.options.onQuotaUpdated?.(frame.params);
           for (const notify of this.quotaListeners) notify(frame.params);
-          return;
-        case "event.arena_updated":
-          this.options.onArenaUpdated?.(frame.params);
-          for (const notify of this.arenaListeners) notify(frame.params);
           return;
         case "event.board_updated":
           this.options.onBoardUpdated?.(frame.params);
@@ -568,11 +561,6 @@ export class HitchRpcClient implements RpcClient {
     return () => { this.quotaListeners.delete(listener); };
   }
 
-  onArenaUpdated(listener: (arena: ArenaSession) => void) {
-    this.arenaListeners.add(listener);
-    return () => { this.arenaListeners.delete(listener); };
-  }
-
   onInboxItem(listener: (item: InboxItem) => void) {
     this.inboxItemListeners.add(listener);
     return () => { this.inboxItemListeners.delete(listener); };
@@ -745,26 +733,6 @@ export class HitchRpcClient implements RpcClient {
 
   quotaCooldownClear(params: Params<"quota.cooldown_clear">) {
     return this.call("quota.cooldown_clear", params);
-  }
-
-  arenaCreate(params: Params<"arena.create">) {
-    return this.call("arena.create", params);
-  }
-
-  arenaList(params: Params<"arena.list"> = {}) {
-    return this.call("arena.list", params);
-  }
-
-  arenaGet(params: Params<"arena.get">) {
-    return this.call("arena.get", params);
-  }
-
-  arenaAdopt(params: Params<"arena.adopt">) {
-    return this.call("arena.adopt", params);
-  }
-
-  arenaDiscard(params: Params<"arena.discard">) {
-    return this.call("arena.discard", params);
   }
 
   threadHandoff(params: Params<"thread.handoff">) {

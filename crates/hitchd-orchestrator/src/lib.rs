@@ -2,7 +2,6 @@
 //! The gateway supplies enabled slots, a shared redactor and an ACP/Mesh backend.
 //! Each instance owns its live runs. Scope and depth come only from the gateway.
 
-mod arena;
 pub mod board;
 pub mod board_mcp;
 pub mod bot_host;
@@ -15,7 +14,6 @@ pub mod takeover;
 mod worker;
 pub mod worker_mcp;
 
-pub use arena::*;
 pub use context_firewall::*;
 pub use handoff::*;
 pub use profiles::*;

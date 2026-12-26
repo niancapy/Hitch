@@ -20,8 +20,8 @@ export function readTarget(data: FormData, prefix: string): ProfileFallbackStep 
   };
 }
 
-export function TargetFields({ nodes, prefix, initial, manual = false }: {
-  nodes: Device[]; prefix: string; initial?: ProfileFallbackStep; manual?: boolean;
+export function TargetFields({ nodes, prefix, initial }: {
+  nodes: Device[]; prefix: string; initial?: ProfileFallbackStep;
 }) {
   const [slot, setSlot] = useState<string>(initial?.adapter.slot ?? "codex");
   const node = initial?.node_id;
@@ -34,8 +34,8 @@ export function TargetFields({ nodes, prefix, initial, manual = false }: {
     {slot === "custom_acp" && <label>槽位 ID<Input name={prefix + "id"} required pattern=".*\S.*"
       defaultValue={initial?.adapter.slot === "custom_acp" ? initial.adapter.slot_id : ""} /></label>}
     <label>{prefix === "primary" ? "默认设备" : "设备"}
-      <select name={prefix + "node"} required={manual} defaultValue={node ?? (manual ? nodes[0]?.id : "")}>
-        {!manual && <option value="">跟随当前设备</option>}
+      <select name={prefix + "node"} defaultValue={node ?? ""}>
+        <option value="">跟随当前设备</option>
         {node && !nodes.some(n => n.id === node) && <option value={node}>{node}</option>}
         {nodes.map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
       </select>

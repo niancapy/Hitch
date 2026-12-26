@@ -2,10 +2,11 @@
 //! Calls are synchronous. Use a blocking thread when calling from async tasks.
 //! Only committed, redacted events are returned for broadcast and replay.
 
-mod arena;
 mod board;
 mod bots;
 mod lody;
+#[path = "../migrations/mod.rs"]
+mod migrations;
 mod profiles;
 mod projects;
 mod pty;
@@ -127,37 +128,15 @@ impl Storage {
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if !(0..=7).contains(&version) {
+        let latest = migrations::MIGRATIONS.len() as i64;
+        if !(0..=latest).contains(&version) {
             return Err(StorageError::UnsupportedVersion(version));
         }
-        if version == 0 {
-            tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
-        }
-        if version < 2 {
-            tx.execute_batch(include_str!(
-                "../migrations/0002_ext_pty_and_surface_mode.sql"
-            ))?;
-        }
-        if version < 3 {
-            tx.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))?;
-        }
-        if version < 4 {
-            tx.execute_batch(include_str!("../migrations/0004_api_cost_micros.sql"))?;
-        }
-        if version < 5 {
-            tx.execute_batch(include_str!(
-                "../migrations/0005_m5_board_bots_takeovers.sql"
-            ))?;
-        }
-        if version < 6 {
-            tx.execute_batch(include_str!(
-                "../migrations/0006_lody_resilience_and_queue.sql"
-            ))?;
-            tx.execute_batch("PRAGMA user_version = 6;")?;
-        }
-        if version < 7 {
-            tx.execute_batch(include_str!("../migrations/0007_thread_permission_mode.sql"))?;
-            tx.execute_batch("PRAGMA user_version = 7;")?;
+        if version < latest {
+            for sql in &migrations::MIGRATIONS[version as usize..] {
+                tx.execute_batch(sql)?;
+            }
+            tx.pragma_update(None, "user_version", latest)?;
         }
         tx.commit()?;
         Ok(Self {

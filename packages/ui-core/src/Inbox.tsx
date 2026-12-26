@@ -2,7 +2,7 @@ import { useState } from "react";
 import type {
   InboxItem, InboxResolvePermissionParams, PermissionRequest, ProjectSummary, ThreadSummary, ThreadTurnParams,
 } from "@hitch/protocol";
-import { adapterKey } from "./Composer";
+import { adapterDisplayName } from "./adapter";
 import {
   IconAlertTriangle, IconCheck, IconCheckCircle, IconExternalLink, IconInbox, IconRocket,
   IconShieldAlert,
@@ -114,7 +114,7 @@ export function Inbox({
           <span className="badge badge-warn"><IconShieldAlert size={12} /> Permission</span>
         </div>
         <p className="meta tabular">
-          {node_id} / {thread_id} · {thread && adapterKey(thread.adapter)} {thread?.workspace_path}
+          {node_id} / {thread_id} · {thread && adapterDisplayName(thread.adapter)} {thread?.workspace_path}
         </p>
         <pre>{request.summary}</pre>
         <Textarea aria-label={"拒绝理由 " + request_id} placeholder="拒绝理由（可选）" rows={2}

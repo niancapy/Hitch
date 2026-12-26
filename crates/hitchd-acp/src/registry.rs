@@ -14,7 +14,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum RegistryError {
-    #[error("adapter disabled: {0:?}")]
+    #[error("adapter disabled: {0}")]
     AdapterDisabled(AdapterKind),
 }
 

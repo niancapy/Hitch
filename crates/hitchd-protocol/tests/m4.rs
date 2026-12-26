@@ -66,15 +66,6 @@ fn m4_requests_and_notifications_round_trip() {
             json!({"target_node_id":"n","adapter":{"slot":"builtin_pi"}}),
         ),
         (
-            "arena.create",
-            json!({"title":"race","prompt":"fix","source_repo_path":"repo",
-            "candidates":[{"profile_id":"p"},{"node_id":"n","adapter":{"slot":"codex"}}]}),
-        ),
-        ("arena.list", json!({})),
-        ("arena.get", json!({"arena_id":"a"})),
-        ("arena.adopt", json!({"arena_id":"a","candidate_id":"c"})),
-        ("arena.discard", json!({"arena_id":"a"})),
-        (
             "thread.handoff",
             json!({"thread_id":"t","target_profile_id":"p"}),
         ),
@@ -92,22 +83,12 @@ fn m4_requests_and_notifications_round_trip() {
             method
         );
     }
-    for (method, params) in [
-        (
-            "event.quota_updated",
-            json!({"node_id":"n","cooldowns":[],"budget":{"node_id":"n",
-            "utc_date":"2026-12-24","daily_cap_usd":4.0,"today_spent_usd":0.0,"budget_reached":false,"entries":[]}}),
-        ),
-        (
-            "event.arena_updated",
-            json!({"arena_id":"a","title":"race","prompt":"fix","source_repo_path":"repo",
-            "base_ref":"main","candidates":[],"adopted_candidate_id":null,"created_at_ms":0,"updated_at_ms":1}),
-        ),
-    ] {
-        let wire = json!({"jsonrpc":"2.0","method":method,"params":params});
-        assert_eq!(
-            to_value(from_value::<JsonRpcNotification>(wire.clone()).unwrap()).unwrap(),
-            wire
-        );
-    }
+    let wire = json!({"jsonrpc":"2.0","method":"event.quota_updated","params":{
+        "node_id":"n","cooldowns":[],"budget":{"node_id":"n",
+        "utc_date":"2026-12-24","daily_cap_usd":4.0,"today_spent_usd":0.0,"budget_reached":false,"entries":[]}
+    }});
+    assert_eq!(
+        to_value(from_value::<JsonRpcNotification>(wire.clone()).unwrap()).unwrap(),
+        wire
+    );
 }

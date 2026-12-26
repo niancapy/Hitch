@@ -23,7 +23,7 @@ flowchart LR
   subgraph Local["本机 hitchd（单二进制 Rust 内核 · 127.0.0.1:9400）"]
     GW["本机 WS 网关 · JSON-RPC 2.0 + 二进制终端帧"]
     subgraph Ctrl["控制与自治轨道（零 PTY 抓屏）"]
-      ACP["hitchd-acp · Codex / Claude Code / Antigravity / Pi / Custom ACP"]
+      ACP["hitchd-acp · Codex / Claude Code / Antigravity / Hitch Agent / Pi / Custom ACP"]
       ORCH["hitchd-orchestrator · 结构化审批 · 多 Worker · 看板"]
     end
     subgraph Term["交互终端轨道（物理隔离 PTY）"]
@@ -40,7 +40,7 @@ flowchart LR
   end
 
   subgraph Mesh["跨设备对等网（hitchd-mesh · Ed25519 + Noise）"]
-    NET["直连 WS / SSH stdio-bridge 穿透 / 一跳受信任中继"]
+    NET["直连 WS / SSH -L / stdio-bridge / 受信任节点中继 / 盲中继"]
   end
 
   subgraph Remote["远端 hitchd 节点（Linux / macOS / Windows）"]
@@ -66,32 +66,26 @@ git clone https://github.com/niancapy/Hitch.git
 cd Hitch
 pnpm install --frozen-lockfile
 pnpm --filter @hitch/web build          # 编译 Web 产物，由 rust-embed 打进 hitchd
-cargo run -p hitchd-bin --release -- daemon
+cargo run -p hitchd-bin --release -- up
 ```
 
-浏览器打开 `http://127.0.0.1:9400` 即可使用。想先确认本机哪些 Agent CLI 已被发现及登录态如何：
+运行 `hitchd up` 会启动或复用本机网关，打印工作台地址（默认 `http://127.0.0.1:9400`），在交互式终端中还会尝试打开浏览器。无桌面的机器可加 `--no-open`，需要后台常驻时可用 `--background` 启动系统服务。
+
+另开终端查看运行状态。Windows 下使用 `.\target\release\hitchd.exe`。
 
 ```sh
-cargo run -p hitchd-bin --release -- probe
+./target/release/hitchd status        # 查看网关在线状态和已启用引擎
+./target/release/hitchd status --json
+./target/release/hitchd probe         # 探测本机 Agent CLI
 ```
 
-执行 `cargo build -p hitchd-bin --release`（或上方 `cargo run --release`）后，可直接运行编译产物 `./target/release/hitchd`（Windows 下为 `.\target\release\hitchd.exe`）。**前台运行 `daemon`** 与 **后台系统服务 `service ensure-running`** 为**二选一**（同一运行目录不要同时启动）：
+### 连接第二台机器
 
-```sh
-# 方式 A：前台运行（支持 --listen / --mesh-listen / --home，也可通过 HITCH_HOME 重定向 ~/.hitch/）
-./target/release/hitchd daemon --listen 127.0.0.1:9400 --mesh-listen 0.0.0.0:9401
+在工作台的**网格主机**中选择连接方式。
 
-# 方式 B：交由系统服务后台常驻（systemd-run / launchctl / Windows 计划任务无黑框拉起；
-# 仅以 `daemon --home <dir>` 启动，不会继承 --mesh-listen，如需网格监听请使用方式 A）
-./target/release/hitchd service ensure-running
-```
-
-### 两分钟连上第二台机器
-
-在工作台打开 **Remote Hosts（远程主机）**，按网络环境任选其一：
-
-1. **一键 SSH 自动发现与自举（无需公网 IP、无需开入站端口）：** 自动解析 `~/.ssh/config`（递归展开 `Include` 并经 `ssh -G` 去重），核验主机密钥后上传并自检切槽 `hitchd`，沿 SSH 交换 Ed25519 公钥并通过 `hitchd mesh stdio-bridge` 建立加密直连。**前置条件：** 目标机需具备**可达且免交互的 SSH**（公钥 / SSH Agent 登录，`BatchMode=yes`）；远端自动安装目前支持 **Linux / macOS（x64 / arm64）**；首次自动安装或版本升级需在本机预置 `HITCH_HOME/cache/bins/hitchd-<triple>`（否则网关会返回 `404`）。
-2. **`hitch://pair?...` 签名链接配对：** 在局域网或 Tailscale 节点（启用 `--mesh-listen`）生成 5 分钟有效、单次 Nonce 防重放的 Ed25519 签名链接，另一端粘贴即完成双向互信与 Noise 加密连通。
+1. **SSH 自举**会扫描 `~/.ssh/config`、核验主机密钥、安装并自检远端程序，再交换 Ed25519 公钥。目标机须支持免交互登录（`BatchMode=yes`）。在 Linux 或 macOS（x64、arm64）上自动安装或升级前，请在本机预置 `HITCH_HOME/cache/bins/hitchd-<triple>`。选择 **SSH 隧道 (-L)** 时，仅转发远端独立回环端口上的 `/mesh`。依赖 `ProxyCommand` 的主机可选 **SSH Stdio**。
+2. **直连配对**使用有效期五分钟的单次签名链接 `hitch://pair?...`。在局域网或 Tailscale 节点上运行 `hitchd daemon --mesh-listen <可达的IP>:9401`，另开终端运行 `hitchd pair`。Web 管理入口仍绑定本机回环地址。
+3. **盲中继**由独立的 `hitchd relay` 服务转发。按 [deploy/relay/](./deploy/relay/) 中的 Docker Compose 和 Caddy 示例配置凭据与 TLS，再在网格主机页交换中继邀请。
 
 单机引擎开关、预算上限与命令白名单参考 [docs/examples/node.local.example.toml](./docs/examples/node.local.example.toml)。
 
@@ -99,20 +93,20 @@ cargo run -p hitchd-bin --release -- probe
 
 Hitch 的底线是**增强你现有的开发工具，绝不劫持宿主配置、绝不偷运你的密钥**：
 
-1. **绝不修改或污染 `~/.pi/agent` 等宿主工具配置：** `BuiltinPi` 独立隔离在 `~/.hitch/runtimes/pi/agent-dir`；`SystemPi` 虽继承本机环境，但始终以 `--no-session` 启动，**仅以只读方式读取 `~/.pi/agent`**，并在 `~/.hitch/runtimes/pi/system-mirror/` 下隔离的**可写临时副本/镜像**中运行，退出即自动清理——**绝不修改原始 `~/.pi/agent` 目录**，也不改动 Codex / Claude Code / Antigravity 的原有全局配置。所有运行数据收敛于 `~/.hitch/`（可由 `HITCH_HOME` 重定向）。
+1. **隔离引擎配置。** Hitch 基于 Pi 构建内置 Agent。引擎列表中，**Hitch Agent** 对应内置 Agent，**Pi** 对应本机安装的 Pi。Hitch Agent 使用 `~/.hitch/runtimes/pi/agent-dir`。Pi 以 `--no-session` 运行，只读访问 `~/.pi/agent`，在 `~/.hitch/runtimes/pi/system-mirror/` 下使用独立可写副本，退出时清理副本。可通过 `HITCH_HOME` 更改 Hitch 数据目录。
 2. **密钥仅留本机，线程与协作输出实时 `.env` 脱敏：** API Key、节点私钥（`identity.key`）、`node.local.toml` 与 `state.sqlite` 严格属于所属设备，严禁写入跨机 `mesh_oplog`；读取 Provider 仅回传 `has_api_key` 布尔状态。每轮执行前自动加载工作区 `.env*` 字面值并叠加内置凭证正则（`sk-*`、`AIza*`、`ghp_`/`github_pat_*`、`AKIA*`、`xox*`、PEM 私钥、`Bearer`），在入库、广播和跨机回传前对**识别出的线程事件与 Worker 协作输出**实时替换为 `[REDACTED]`（**原始 PTY 终端字节流与未被 `.gitignore` 忽略文件的 Git 快照不在脱敏范围内**）。
 3. **Turn 前自动 Shadow Git 快照与按轮回滚：** 每次让 Agent 动手前，`hitchd-workspace` 通过独立内存索引把当前工作区保存至 `refs/hitch/checkpoints/`——**绝不移动分支 `HEAD`、不改动你的暂存区和提交历史**；触发 Turn 前 Git 快照回滚时，会还原工作区至目标快照状态，并可能删除目标快照之后新增的未忽略文件（包括后续轮次或人工新增的文件）。
 
-## 已打穿的核心能力（做深不做宽）
+## 核心能力
 
-以下能力均已在 v2.0 代码库实装，覆盖 Rust workspace、Web/UI-Core、Tauri 桌面宿主与打包回归测试，持续由 **Windows / Linux GitHub Actions CI** 验证：
-
-- **跨机配对与多节点透明路由：** Ed25519 双向公钥互信 + Noise 加密通道，支持直连 WebSocket、SSH `stdio-bridge` 穿透与一跳受信任中继（端到端逐帧签名 + 60 秒防重放窗口）。按 `target_node_id` 透明路由引擎探测、跨设备设置热更新（`expected_revision` 乐观锁 + 同目录 `fsync + rename`）、远程终端、增量哈希工作区同步（保留 `.git`、`target`、`node_modules` 缓存）及流式脱敏回传。
+- **启动与诊断。** `hitchd up` 打开工作台，`hitchd status` 显示网关在线状态与已启用引擎，支持用 `--json` 输出供脚本读取。
+- **桌面标题栏。** Windows 和 Linux 在桌面宿主与 Web 界面握手成功后启用 Hitch 品牌标题栏。macOS 将工作台顶栏与原生标题栏融为一体，保留原生窗口按钮与菜单栏。
+- **跨设备路由。** 探针、设置、远程终端、增量工作区同步与脱敏输出按 `target_node_id` 路由。支持 WebSocket 直连、SSH `-L` 独立 `/mesh` 隧道、SSH stdio、受信任节点一跳中继和自建盲中继。使用 `hitchd relay` 时，通信双方执行身份校验与端到端加密，中继转发密文。[中继部署指南](./deploy/relay/README.md)
 - **流式断线续传与 0ms 乐观交互：** 线程事件按 `(thread_id, seq)` 严格递增落盘 SQLite WAL，断线重连凭 `after_seq` 无缝补帧去重；内置可编辑消息队列、流式 Markdown / 代码高亮渲染与本地 0ms 乐观响应。
 - **Turn 前 Git 快照与行级 Diff 审阅：** 基于 `git2` 精确展示 Hunk 与双侧行号，支持多文件行内批注（`Annotate AI Diff`）打包发回原线程继续修改，也可随时按 Turn 触发快照回滚（会还原工作区至目标快照状态，并可能删除目标快照之后新增的未忽略文件，包括后续轮次或人工新增的文件）。
 - **输入框上方统一结构化审批：** 权限请求统一汇聚在输入框上方的 `ThreadApprovalBar` 与跨线程 Inbox（Tauri v2 桌面端接入原生系统通知）。拒绝工具调用时以结构化 `reject_once` 继续当前轮次而不粗暴终止整个会话；按审批 ID 保留选择与驳回草稿，刷新队列或切换屏宽不丢稿。
-- **多引擎原生统一调度：** 原生接入 **Codex**、**Claude Code**、**Antigravity**、**Built-in Pi**、**System Pi** 与 **Custom ACP**（如 OpenCode ACP），按节点独立开关（`NodeAgentRegistry::ensure_enabled`）、探针自检、配额冷却与降级链。
-- **独立懒加载工程终端与多 Worker 编排：** 按需打开本机或远端原生 Shell 与交互式 TUI Worker（Windows ConPTY 严格零黑框，`JobObject` / `killpg` 整棵进程树彻底回收）；内置多工种 `WorkerProfile`、Arena 方案对比、任务交接、看板 DAG 门禁、最大深度 2 的子 Worker 编排围栏（物理剥夺编排 MCP 防失控）、A/B 双槽看门狗自愈升级（`hitchd promote --self-test --watch`）与跨节点 Trace 瀑布流。
+- **引擎调度。** 可按设备启用 Codex、Claude Code、Antigravity、Hitch Agent、Pi 和自定义 ACP。基于 Pi 构建的 Hitch Agent 与 Pi 各自管理配置、健康探测与配额冷却，工种配置可指定降级链。
+- **独立懒加载工程终端与多 Worker 编排：** 按需打开本机或远端原生 Shell 与交互式 TUI Worker（Windows ConPTY 严格零黑框，`JobObject` / `killpg` 整棵进程树彻底回收）；内置多工种 `WorkerProfile`、任务交接、看板 DAG 门禁、最大深度 2 的子 Worker 编排围栏（物理剥夺编排 MCP 防失控）、A/B 双槽看门狗自愈升级（`hitchd promote --self-test --watch`）与跨节点 Trace 瀑布流。
 
 ## 全平台安装包与发版现状
 

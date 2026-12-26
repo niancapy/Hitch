@@ -14,7 +14,6 @@ import {
   HitchRpcClient, type BuiltinPiProvidersSnapshot, type CachedAgentCapability, type HostsListResult, type ClientOptions, type ConnectionState,
   type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
-  type ArenaSession, type ArenaAdoptResult, type ArenaDiscardResult, type ArenaCreateParams, type ArenaAdoptParams,
   type ProjectSummary, type ProjectMount, type BoardIssue, type BoardComment, type RunArtifact,
   type BotRecord, type ProjectTakeover, type InboxItem, type BoardUpdateEvent,
   type ProjectUpsertParams, type MountUpsertParams, type BoardIssueCreateParams, type BoardIssueUpdateParams,
@@ -174,8 +173,6 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [profiles, setProfiles] = useState<WorkerProfile[]>([]);
   const [quotaByNode, setQuotaByNode] = useState(new Map<string, NodeQuotaSummary>());
   const quotaVersion = useRef(new Map<string, number>());
-  const [arenas, setArenas] = useState<ArenaSession[]>([]);
-  const [arenaResults, setArenaResults] = useState<Record<string, ArenaAdoptResult | ArenaDiscardResult>>({});
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const projectsRef = useRef<ProjectSummary[]>([]);
   projectsRef.current = projects;
@@ -305,15 +302,6 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     }
     quotaVersion.current.set(id, (quotaVersion.current.get(id) ?? 0) + 1);
     setQuotaByNode(current => new Map(current).set(id, quota));
-  }
-
-  function updateArena(arena: ArenaSession) {
-    setArenas(rows => {
-      const previous = rows.find(a => a.arena_id === arena.arena_id);
-      if (!previous) return [...rows, arena];
-      if (previous.updated_at_ms > arena.updated_at_ms) return rows;
-      return rows.map(a => a === previous ? arena : a);
-    });
   }
 
   function reconcileIssueAlerts(issue: BoardIssue) {
@@ -703,7 +691,6 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     onQuotaUpdated(quota) {
       try { updateQuota(quota); } catch (error) { report(error as Error); }
     },
-    onArenaUpdated: updateArena,
     onBoardUpdated: applyBoardUpdate,
     onBotUpdated: upsertBotState,
     onTakeoverUpdated: upsertTakeoverState,
@@ -865,31 +852,6 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       if (!result.deleted) throw new Error("工种删除失败，请刷新后重试");
       inFlightProfileOverlay.current?.set(profile_id, { deleted: true });
       setProfiles(rows => rows.filter(p => p.profile_id !== profile_id));
-    });
-  }
-
-  async function createArena(params: ArenaCreateParams) {
-    let created: ArenaSession | undefined;
-    await run(async () => {
-      created = await client.arenaCreate(params);
-      updateArena(created);
-    });
-    return created;
-  }
-
-  function adopt(params: ArenaAdoptParams) {
-    return run(async () => {
-      const result = await client.arenaAdopt(params);
-      updateArena(result.arena);
-      setArenaResults(current => ({ ...current, [params.arena_id]: result }));
-    });
-  }
-
-  function discard(arena_id: string) {
-    return run(async () => {
-      const result = await client.arenaDiscard({ arena_id });
-      if (!result.discarded) throw new Error("竞技场未能放弃，请检查清理状态");
-      setArenaResults(current => ({ ...current, [arena_id]: result }));
     });
   }
 
@@ -1760,7 +1722,6 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     const activeThreadId = activeQueueThread.current;
     const inactiveQueueThreadIds = Array.from(loadedQueueThreads.current).filter(tid => tid !== activeThreadId);
     // Rebuild lists on reconnect without ever overwriting the live chat thread event ledger.
-    const beforeArenas = new Set(arenas);
     const issueOverlay = new Map<string, IssueOverlay>();
     const issueReceipts = new Map<string, VerifyGateReceipt>();
     const projectOverlay = new Map<string, ProjectOverlay>();
@@ -1806,15 +1767,6 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
         },
       );
     }
-
-    void client.arenaList().then(list => {
-      if (controller.signal.aborted) return;
-      setArenas(current => {
-        const newer = current.filter(a => !beforeArenas.has(a) &&
-          !list.some(b => a.arena_id === b.arena_id && b.updated_at_ms > a.updated_at_ms));
-        return [...newer, ...list.filter(a => !newer.some(b => a.arena_id === b.arena_id))];
-      });
-    }, report);
 
     let backgroundStarted = false;
     let threadListStarted = false;
@@ -2128,7 +2080,6 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   return {
     client, state, error, setError, busy: busy || state !== "connected", run,
     profiles, saveProfile, deleteProfile, quotaByNode, readQuota,
-    arenas, arenaResults, createArena, adopt, discard,
     projects, mounts, issues, commentsByIssue, artifactsByIssue,
     upsertProject, deleteProject, upsertMount, deleteMount,
     createIssue, updateIssue, moveIssue, deleteIssue,

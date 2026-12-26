@@ -93,15 +93,6 @@ export function IconBots(props: IconProps) {
   );
 }
 
-export function IconArena(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <rect x="3" y="4" width="18" height="16" rx="2.5" />
-      <path d="M12 4v16" />
-    </svg>
-  );
-}
-
 export function IconInbox(props: IconProps) {
   return (
     <svg {...svgProps(props)}>

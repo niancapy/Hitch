@@ -5,7 +5,7 @@
 ## 会话与投影
 
 - `src/useGateway.ts` 从 `GET /health` 读取本机 ID。其余读写走 `HitchRpcClient`。页面 URL 中可选的 `token` 仅转交同源 WebSocket。主题偏好存储在 `hitch.theme`。
-- 设置与 BuiltinPi 供应商分别使用各自快照中的 `config_revision`。程序路径、默认模型和默认档位去掉首尾空白后，空值以 `null` 提交。冲突后显式刷新。供应商快照只展示 `has_api_key`。地址相同时留空可保留密钥，提交时在 `api_keys` 中省略对应名称。
+- 设置与 Hitch Agent 供应商分别使用各自快照中的 `config_revision`。程序路径、默认模型和默认档位去掉首尾空白后，空值以 `null` 提交。冲突后显式刷新。供应商快照只展示 `has_api_key`。地址相同时留空可保留密钥，提交时在 `api_keys` 中省略对应名称。
 - `threadSubscribe` 返回的 Promise 可等待首批回放，也可调用其 `unsubscribe()`。最后一个监听者退出时，在线连接发送 `thread.unsubscribe`。切回线程从本页保留的最后序号补帧。断线拒绝在途请求，重连仅恢复活跃订阅。回放与推送按序号合并去重，UI 只消费 `onThreadEvent`。
 - 回滚成功后，时间线、标题和审阅目标统一按事件流投影。`rolled_back` 的 `payload.seq_before_turn` 给出保留边界，标记本身和后续新轮次继续按序追加。刷新页面从 `after_seq: 0` 重放同一规则。
 - Rust 方法表和通知类型生成 `thread.list({ project_id? })`、`inbox.resolve_permission` 的可选 `reason`、`event.thread_event({ event })` 和 `event.inbox_updated({ pending })`。
@@ -23,7 +23,6 @@
 - 工种画像全局共享。新增时生成稳定的 `profile_id`，重试沿用同一 ID。保存整条有序降级链，设备留空表示跟随，实际选择与降级由守护进程执行。
 - 设备配额按 `node_id` 缓存。切换设置目标和重连会重新读取，解除冷却直接使用响应快照。同设备推送使在途旧快照失效。每日费用按网关返回的 UTC 日期显示。
 - 接力手动模式仅列出目标设备已启用的引擎。成功后从 `thread.list` 找到目标线程并订阅，按目标线程在本页保留交接摘要。若打开失败，在弹窗中重试打开已创建的线程。
-- 竞技场按 `arena_id` 合并列表与推送。候选只有线程 ID，当前网关按线程定位工作区，因此 `workspace.diff` 的两个 ID 均使用候选线程 ID，目标设备取候选节点。比选只读，采纳和清理结果来自网关回执。
 
 ## 双模工作台
 

@@ -8,7 +8,7 @@ Hitch 在每台设备运行一个 `hitchd`。Web 和桌面端通过 JSON-RPC 2.0
 
 [子系统索引](docs/architecture/subsystems/README.md) 列出八个 crate 和五个包的职责。EXT01-T01 定义交互终端协议、存储与独立骨架。
 
-- **设备设置**由目标节点执行版本校验、持久化和热重载。[配置示例](docs/examples/node.local.example.toml) 中每个引擎有独立开关。`BuiltinPi` 与 `SystemPi` 共用 RPC 传输，各自使用独立配置作用域。
+- **设备设置**由目标节点执行版本校验、持久化和热重载。[配置示例](docs/examples/node.local.example.toml) 中每个引擎有独立开关。`Hitch Agent` 与 `Pi` 共用 RPC 传输，各自使用独立配置作用域。
 - **执行与审阅**由 Rust 管理进程树、工作区独占租约、Turn 前 Git 树快照和门禁。线程内事件用 `seq` 排序，订阅从 `after_seq` 之后补发。审批在 Inbox 汇合，行批注以 `ReviewBatchSubmission` 送回原线程。
 - **节点与个人数据**分别保存在设备运行目录和 `mind/`。跨机关联通过配对、公钥信任和授权路由完成。控制面同步工程、看板与 Bot 变更，单机密钥和路径留在所属设备。
 - **编排**限制 Bot 的可见节点和子 Worker 能力，按 `WorkerProfile` 选择引擎和降级链。配额冷却、每日成本上限、验收失败计数由内核裁决。

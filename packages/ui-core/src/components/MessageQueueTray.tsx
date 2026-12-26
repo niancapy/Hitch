@@ -1,5 +1,6 @@
 import { useId, useMemo, useState } from "react";
 import type { QueuedMessage, QueuedMessageConfig } from "@hitch/protocol";
+import { adapterSlotDisplayName } from "../adapter";
 import { IconChevronDown, IconChevronRight, IconListQueue, IconPencil, IconTrash } from "../icons";
 import { Button } from "../primitives";
 
@@ -29,7 +30,7 @@ export function computeQueueConfigDiffs(
     prefix: string;
     format?: (val: string) => string;
   }[] = [
-    { key: "agent_slot", prefix: "引擎" },
+    { key: "agent_slot", prefix: "引擎", format: adapterSlotDisplayName },
     { key: "model", prefix: "模型" },
     { key: "effort", prefix: "档位" },
     { key: "permission_mode", prefix: "权限", format: v => PERMISSION_LABELS[v] ?? v },

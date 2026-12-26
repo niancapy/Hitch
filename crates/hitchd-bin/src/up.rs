@@ -184,7 +184,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
 
 fn engine(probe: &NodeAgentProbeStatus) -> String {
     let note = probe.detail_note.as_deref().unwrap_or("");
-    let name = crate::engine_name(&probe.adapter);
+    let name = &probe.adapter;
     if !probe.binary_found {
         return format!("{name} missing  {note}");
     }

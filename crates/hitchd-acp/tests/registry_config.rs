@@ -356,6 +356,8 @@ fn hot_disable_preserves_lease_and_private_slot_values() {
         .build_settings_snapshot("linux", "2", 0.0, vec![])
         .agent_configs;
     assert_eq!(slots.len(), 6);
+    assert_eq!(slots[3].label, "Hitch Agent");
+    assert_eq!(slots[4].label, "Pi");
     assert_eq!(slots[5].extra_env["TOKEN"], "[REDACTED]");
     assert!(!serde_json::to_string(&slots).unwrap().contains("fixture"));
     slots[0].enabled = false;

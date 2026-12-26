@@ -1,5 +1,5 @@
 //! Worker turns outlive the mesh RPC deadline. Scope each exchange to a verified
-//! peer, connection epoch and fresh token. Only Arena round-trips an isolated tree.
+//! peer, connection epoch and fresh token.
 //! Interactive callers opt in with worker.stream. The transfer UUID doubles as
 //! the attempt ID. Only a contiguous prefix is committed; outcome owns the tail.
 use super::*;
@@ -178,19 +178,6 @@ pub(super) fn snapshot(root: &Path) -> RpcResult<WorkspaceManifest> {
     Ok(tree)
 }
 
-async fn receive_tree(wire: &mut Transfer, root: &Path, base: &WorkspaceManifest) -> RpcResult<()> {
-    let (plan, blobs) = timeout(Duration::from_secs(30), wire.patch(base))
-        .await
-        .map_err(|_| error(408, "Worker sync timeout"))??;
-    if plan.files_to_write.iter().any(|f| !allowed(&f.rel_path))
-        || snapshot(root)?.files != base.files
-    {
-        return Err(error(409, "Candidate tree changed"));
-    }
-    apply_sync_patch(root, &plan, &blobs, &SyncOptions::default()).map_err(internal)?;
-    Ok(())
-}
-
 pub(in crate::gateway) struct RemoteBotAuth {
     pub bot_id: BotId,
     pub bot_token: BotCapabilityToken,
@@ -202,7 +189,6 @@ impl GatewayState {
         &self,
         peer: &NodeId,
         launch: Launch,
-        arena: Option<&Path>,
         bot_auth: Option<RemoteBotAuth>,
         mut interactive: Option<(&mut runtime::TurnEvents, &mut oneshot::Receiver<()>)>,
     ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
@@ -213,15 +199,10 @@ impl GatewayState {
             peer,
             token: Uuid::new_v4().to_string(),
         };
-        let source = arena
-            .map(|p| snapshot(p).map(|tree| (p.to_owned(), tree)))
-            .transpose()?;
-        let mut outgoing = Transfer::new(router, peer, &run.token);
         let mut incoming = Transfer::new(router, peer, &run.token);
         let mut payload = json!({
             "transfer": run.token,
             "worker": launch,
-            "arena": arena.is_some(),
         });
         if let Some(auth) = bot_auth {
             payload["bot_id"] = json!(auth.bot_id);
@@ -297,7 +278,6 @@ impl GatewayState {
             } else {
                 tokio::select! {
                     _ = link.changed() => return Err(error(502,"Worker disconnected")),
-                    Err(err) = outgoing.serve(source.as_ref(),Vec::new()), if source.is_some() => return Err(err),
                     response = timeout(Duration::from_secs(3600),incoming.next("outcome")) => response.map_err(|_|error(408,"Remote worker timeout"))??,
                 }
             }
@@ -328,17 +308,8 @@ impl GatewayState {
         }
         let result = &response["result"];
         let stop_reason = match result["stop_reason"].as_str() {
-            Some("end_turn" | "max_tokens") => {
-                if let Some((root, base)) = source {
-                    let mut incoming = Transfer::new(router, peer, &run.token);
-                    receive_tree(&mut incoming, &root, &base).await?;
-                }
-                if result["stop_reason"] == "end_turn" {
-                    AcpStopReason::EndTurn
-                } else {
-                    AcpStopReason::MaxTokens
-                }
-            }
+            Some("end_turn") => AcpStopReason::EndTurn,
+            Some("max_tokens") => AcpStopReason::MaxTokens,
             Some("quota_exhausted") => AcpStopReason::QuotaExhausted {
                 reset_at_ms: result["reset_at_ms"].as_i64(),
                 reason: result["reason"].as_str().ok_or_else(invalid)?.into(),
@@ -402,7 +373,6 @@ impl GatewayState {
         let Ok(launch) = serde_json::from_value::<Launch>(value["worker"].take()) else {
             return;
         };
-        let arena = value["arena"] == true;
         let Ok((_, mut link)) = self.mesh.link(&peer) else {
             return;
         };
@@ -450,7 +420,6 @@ impl GatewayState {
         let state = self.clone();
         let mut cancel = Transfer::new(&router, &peer, &token);
         tokio::spawn(async move {
-            let mut wire = Transfer::new(&router, &peer, &token);
             let (cancel_tx, mut cancel_rx) = oneshot::channel();
             let mut cancel_tx = Some(cancel_tx);
             let streaming = launch.stream;
@@ -485,9 +454,6 @@ impl GatewayState {
                         .ensure_enabled(&launch.adapter)
                         .map_err(disabled)?;
                     state.check_quota(&launch.adapter)?;
-                    if arena {
-                        receive_tree(&mut wire, root, &WorkspaceManifest::default()).await?;
-                    }
                     state
                         .local_turn(
                             launch,
@@ -501,7 +467,7 @@ impl GatewayState {
                 }
                 .await;
                 let mut changes = AttemptReport::default();
-                let (kind, status, payload) = runtime::terminal(
+                let (_, status, payload) = runtime::terminal(
                     &state,
                     result.map(|(turn, report)| {
                         changes = report;
@@ -521,10 +487,6 @@ impl GatewayState {
                 }
                 let outcome = MeshFrame::Event(json!({"transfer":token,"outcome":outcome}));
                 send_worker_control(&router, &peer, outcome, control_link).await?;
-                if arena && kind == ThreadEventKind::TurnCompleted {
-                    let source = (root.to_owned(), snapshot(root)?);
-                    wire.serve(Some(&source), Vec::new()).await?;
-                }
                 Ok::<_, JsonRpcError>(())
             };
             let run = timeout(Duration::from_secs(3600), execute);

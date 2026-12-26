@@ -393,7 +393,7 @@ impl WorkerOrchestrator {
             profile,
             ..
         } = plan;
-        // Time can pass in the queue, especially while preparing an arena worktree.
+        // Recheck quota after waiting in the queue.
         let breaker = QuotaCircuitBreaker::new(self.storage.clone());
         let current = breaker.evaluate_quota_health(
             &target.node_id,

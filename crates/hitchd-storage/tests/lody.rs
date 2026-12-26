@@ -3,6 +3,9 @@ use hitchd_storage::{CapabilityCacheUpsertOutcome, SecretRedactor, Storage, Stor
 use rusqlite::Connection;
 use tempfile::tempdir;
 
+#[path = "../migrations/mod.rs"]
+mod migrations;
+
 fn make_thread(id: &str) -> ThreadSummary {
     ThreadSummary {
         permission_mode: Default::default(),
@@ -26,20 +29,9 @@ fn make_thread(id: &str) -> ThreadSummary {
 fn migration_0006_upgrades_v5_idempotently_and_excludes_env_columns() {
     let dir = tempdir().unwrap();
     let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
-    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
-        .unwrap();
-    db.execute_batch(include_str!(
-        "../migrations/0002_ext_pty_and_surface_mode.sql"
-    ))
-    .unwrap();
-    db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
-        .unwrap();
-    db.execute_batch(include_str!("../migrations/0004_api_cost_micros.sql"))
-        .unwrap();
-    db.execute_batch(include_str!(
-        "../migrations/0005_m5_board_bots_takeovers.sql"
-    ))
-    .unwrap();
+    for sql in &migrations::MIGRATIONS[..5] {
+        db.execute_batch(sql).unwrap();
+    }
     db.execute_batch(
         "PRAGMA user_version = 5;
          INSERT INTO threads (thread_id, origin_node_id, trace_id, thread_kind, adapter_slot, status, created_at_ms, updated_at_ms)
@@ -64,7 +56,7 @@ fn migration_0006_upgrades_v5_idempotently_and_excludes_env_columns() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     // Replaying 0006 SQL directly must be strictly idempotent.
     db.execute_batch(include_str!(

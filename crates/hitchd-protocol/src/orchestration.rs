@@ -216,3 +216,48 @@ mod report_bounds {
         Ok(value)
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct HandoffContext {
+    pub from_thread_id: ThreadId,
+    pub from_node_id: NodeId,
+    pub from_adapter: AdapterKind,
+    pub goal_summary: String,
+    pub completed_steps: Vec<String>,
+    pub touched_files: Vec<String>,
+    pub diff_excerpt: Option<String>,
+    pub next_instruction: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadHandoffResult {
+    pub from_thread_id: ThreadId,
+    pub to_thread_id: ThreadId,
+    pub to_node_id: NodeId,
+    pub to_adapter: AdapterKind,
+    pub handoff_context: HandoffContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadHandoffParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_adapter: Option<AdapterKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_profile_id: Option<ProfileId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub extra_instruction: Option<String>,
+}

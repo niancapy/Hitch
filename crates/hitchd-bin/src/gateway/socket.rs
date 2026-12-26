@@ -125,7 +125,6 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     };
     let mut updates = state.inbox.updates.subscribe();
     let mut progress = state.mesh.progress.subscribe();
-    let mut arenas = state.arenas().subscribe();
     let mut quotas = state.quota_updates.subscribe();
     let mut board_updates = state.board().subscribe_board();
     let mut inbox_items = state.board().subscribe_inbox();
@@ -196,11 +195,6 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     Err(e) if e.is_cancelled() => continue,
                     _ => return Err(()),
                 },
-                event = arenas.recv() => {
-                    let message = notification(RpcEvent::ArenaUpdated(event.map_err(|_| ())?))?;
-                    out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
-                    continue;
-                }
                 event = quotas.recv() => {
                     let message = notification(RpcEvent::QuotaUpdated(event.map_err(|_| ())?))?;
                     out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;

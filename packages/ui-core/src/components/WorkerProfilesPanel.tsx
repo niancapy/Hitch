@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import type { ProfileFallbackStep, WorkerProfile } from "@hitch/protocol";
-import { adapterKey } from "../Composer";
+import { adapterDisplayName } from "../adapter";
 import { IconArrowDown, IconArrowUp, IconLayers, IconPlus, IconTrash } from "../icons";
 import type { Device } from "../Settings";
 import { Badge, Button, Card, Input, Textarea } from "../primitives";
@@ -87,7 +87,7 @@ export function WorkerProfilesPanel({ profiles, nodes, busy, onSave, onDelete }:
   const [deleting, setDeleting] = useState<string>();
   function describe(step: ProfileFallbackStep) {
     const device = nodes.find(n => n.id === step.node_id)?.name ?? step.node_id ?? "跟随当前设备";
-    return [adapterKey(step.adapter), device, step.model || "默认模型", step.effort || "默认档位"].join(" · ");
+    return [adapterDisplayName(step.adapter), device, step.model || "默认模型", step.effort || "默认档位"].join(" · ");
   }
   return <section className="profiles stack">
     <div className="row flex-wrap">

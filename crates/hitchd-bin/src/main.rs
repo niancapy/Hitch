@@ -19,7 +19,7 @@ mod self_test;
 mod up;
 
 use hitchd_acp::{
-    AdapterKind, config::HitchHomePaths, probe::DefaultProbeRunner, registry::NodeAgentRegistry,
+    config::HitchHomePaths, probe::DefaultProbeRunner, registry::NodeAgentRegistry,
 };
 use hitchd_bin::gateway::{GatewayServer, GatewayState};
 use std::{env, error::Error, process::ExitCode};
@@ -264,7 +264,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
                     };
                     println!(
                         "{} {enabled}  binary={binary}  version={}  auth={:?}  {}",
-                        engine_name(&status.adapter),
+                        status.adapter,
                         status.version.as_deref().unwrap_or("-"),
                         status.auth_state,
                         status.detail_note.as_deref().unwrap_or("")
@@ -349,14 +349,6 @@ async fn run_relay(
         tokio::net::TcpListener::bind(listen.to_string_lossy().parse::<SocketAddr>()?).await?;
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-fn engine_name(adapter: &AdapterKind) -> String {
-    match adapter {
-        AdapterKind::BuiltinPi => "Hitch Agent".into(),
-        AdapterKind::SystemPi => "Pi".into(),
-        other => format!("{other:?}"),
-    }
 }
 
 fn usage() -> ExitCode {

@@ -19,10 +19,9 @@ use hitchd_acp::{
     scheduling::{AcpTurnGuardState, is_whole_no_output_sentinel},
 };
 use hitchd_orchestrator::{
-    ApiUsage, ArenaManager, DailyBudgetGuard, HandoffEngine, OrchestratorBackend,
-    OrchestratorError, QuotaCircuitBreaker, TurnBudget, WorkerExecutor, WorkerLaunchRequest,
-    WorkerMailboxHandle, WorkerOrchestrator, WorkerRawOutcome, strip_orchestration_args,
-    strip_orchestration_env,
+    ApiUsage, DailyBudgetGuard, HandoffEngine, OrchestratorBackend, OrchestratorError,
+    QuotaCircuitBreaker, TurnBudget, WorkerExecutor, WorkerLaunchRequest, WorkerMailboxHandle,
+    WorkerOrchestrator, WorkerRawOutcome, strip_orchestration_args, strip_orchestration_env,
 };
 use hitchd_protocol::*;
 use serde_json::json;
@@ -56,15 +55,6 @@ impl GatewayState {
             self.redactor.clone(),
             0.0,
         )
-    }
-
-    pub(super) fn arenas(self: &Arc<Self>) -> &ArenaManager {
-        self.arenas.get_or_init(|| {
-            ArenaManager::new(
-                self.orchestrator(),
-                PathBuf::from(&self.registry.config().worktree_root),
-            )
-        })
     }
 
     fn cap(&self) -> f64 {
@@ -398,11 +388,7 @@ impl WorkerExecutor for GatewayWorker<'_> {
             max_turn_budget_usd: req.max_turn_budget_usd,
             text,
         };
-        let arena = state
-            .candidate(&req.thread_id)
-            .map_err(backend_error)?
-            .is_some();
-        let (result, mut report) = if state.remote(&req.node_id) {
+        let (result, report) = if state.remote(&req.node_id) {
             let bot_auth = if let Some(bot_token) = req.bot_capability_token {
                 let bot_id = req.bot_id.unwrap_or_else(|| bot_token.bot_id.clone());
                 Some(remote::RemoteBotAuth {
@@ -443,32 +429,15 @@ impl WorkerExecutor for GatewayWorker<'_> {
                 None
             };
             state
-                .remote_turn(
-                    &req.node_id,
-                    launch,
-                    arena.then_some(root.as_path()),
-                    bot_auth,
-                    None,
-                )
+                .remote_turn(&req.node_id, launch, bot_auth, None)
                 .await
         } else {
-            let handler: Arc<dyn AcpPermissionHandler> = if arena {
-                Arc::new(super::inbox::GatewayPermissionHandler {
-                    node: req.node_id,
-                    thread: req.thread_id,
-                    turn: std::sync::Mutex::new(Some(TurnId(req.run_id.0))),
-                    inbox: state.inbox.clone(),
-                    redactor: state.redactor.clone(),
-                })
-            } else {
-                Arc::new(WorkerPermission(Some(mailbox)))
-            };
             state
                 .local_turn(
                     launch,
                     &root,
                     req.strip_orchestration_mcp || req.depth >= 1,
-                    handler,
+                    Arc::new(WorkerPermission(Some(mailbox))),
                     &mut self.workspace,
                     None,
                 )
@@ -489,25 +458,16 @@ impl WorkerExecutor for GatewayWorker<'_> {
             },
             AcpStopReason::Cancelled => WorkerRawOutcome::Cancelled,
             AcpStopReason::Error { message } => WorkerRawOutcome::Failed { error: message },
-            _ => {
-                // A remote Arena fallback syncs its final tree back to the local worktree.
-                if let Some(workspace) = self.workspace.take().filter(|_| arena) {
-                    workspace
-                        .fill_changes(&mut report)
-                        .await
-                        .map_err(backend_error)?;
-                }
-                WorkerRawOutcome::Completed {
-                    summary: if is_whole_no_output_sentinel(&result.final_text) {
-                        String::new()
-                    } else {
-                        result.final_text
-                    },
-                    changed_files: report.files,
-                    diff_stats: report.stats,
-                    api_usage,
-                }
-            }
+            _ => WorkerRawOutcome::Completed {
+                summary: if is_whole_no_output_sentinel(&result.final_text) {
+                    String::new()
+                } else {
+                    result.final_text
+                },
+                changed_files: report.files,
+                diff_stats: report.stats,
+                api_usage,
+            },
         })
     }
 }

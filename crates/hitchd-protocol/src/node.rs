@@ -14,6 +14,16 @@ pub enum AdapterKind {
     CustomAcp { slot_id: String },
 }
 
+impl std::fmt::Display for AdapterKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BuiltinPi => f.write_str("Hitch Agent"),
+            Self::SystemPi => f.write_str("Pi"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct NodeAgentSlotConfig {
     pub adapter: AdapterKind,

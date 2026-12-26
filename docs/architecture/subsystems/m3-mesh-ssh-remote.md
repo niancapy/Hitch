@@ -53,7 +53,7 @@
 [hitchd-bin](../../../crates/hitchd-bin/src/gateway/mesh.rs) 将 `/ws`、健康检查和本地管理限制在回环监听器。回环也提供 `/mesh` 供 SSH 桥接，可选的 `--mesh-listen` 只开放同一认证入口。远端 RPC 按方法白名单和目标节点校验，主机管理仅经本机 `/ws`。
 
 - [Remote Hosts](../../../packages/ui-core/src/RemoteHosts.tsx) 调用 `hosts.list` 展示本机、服务器及 SSH 目标。`bound_node_id` 表示已绑定，网关仅在本次探测成功后返回 `connected` 和版本。并发自举按 `target_id` 独立记录进度和错误，仅处理进行中目标的事件，成功后刷新列表。
-- 设置顶栏按 `target_node_id` 切换设备。设置与 BuiltinPi Provider 各使用自己的 `config_revision` 作为 `expected_revision`，冲突返回 409。读取 Provider 仅返回 `has_api_key` 表示密钥状态。修改已有密钥的 `base_url`（含克隆）须换新密钥或显式传空串清除，遗漏或复用旧密钥返回 `-32602`。仅无查询和片段的地址忽略尾斜杠。探针在目标机执行。
+- 设置顶栏按 `target_node_id` 切换设备。设置与 Hitch Agent Provider 各使用自己的 `config_revision` 作为 `expected_revision`，冲突返回 409。读取 Provider 仅返回 `has_api_key` 表示密钥状态。修改已有密钥的 `base_url`（含克隆）须换新密钥或显式传空串清除，遗漏或复用旧密钥返回 `-32602`。仅无查询和片段的地址忽略尾斜杠。探针在目标机执行。
 - 一键远程终端从 `pty.spawn` 取得所属节点与会话 ID。`pty.attach` 按 `last_byte_offset` 续传。浏览器输入帧为 `0x01 | u16 大端 ID 字节数 | UTF-8 ID | 输入`，输出在 ID 后增加 u64 大端结束偏移。Mesh 以视图标识隔离挂载，目标节点的内存环形缓冲区负责回放，原始字节禁止进入事件库。批注经 `pty.write_input` 确认写入字节数，退出按 `event.pty_exited` 的 `origin_node_id` 和 `pty_id` 匹配。
 - 每个对端最多 128 个终端视图，逐视图确认输出偏移并重发未确认块。仅接受当前中继发来的 `PtyRouteFailed`，按目标节点、`pty_id`、`view_id` 和方向匹配。输入失败回报客户端，输出拥塞限时重试，离线释放对应视图。通用 `RouteFailed` 只处理 RPC。链路或中继断开时两端清理旧挂载，重连后重新挂载。
 - 每次直连建立或断开都推进路由器代次。邻居表携带每条直连的代次，两端通过 watch 核对第一跳和中继第二跳的代次，即使断开和重连合并为一次通知也清理旧挂载。

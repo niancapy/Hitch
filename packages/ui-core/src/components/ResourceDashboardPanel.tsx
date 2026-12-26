@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { AdapterKind, MeshResourceDashboard } from "@hitch/protocol";
-import { adapterKey } from "../Composer";
+import { adapterDisplayName, adapterKey, adapterSlotDisplayName } from "../adapter";
 import {
   IconAlertTriangle, IconCheckCircle, IconClock, IconCoins, IconRefresh, IconServer,
   IconSettings, IconShieldAlert,
@@ -125,7 +125,7 @@ export function ResourceDashboardPanel({
                     <span className="badge badge-danger"><IconAlertTriangle size={12} /> 预算超限 · Daily Budget Reached</span>
                   )}
                   <strong>{slot.node_name}</strong>
-                  <Badge>{slotAdapter}</Badge>
+                  <Badge>{adapterDisplayName(slot.adapter)}</Badge>
                   {isCooldown && <Badge>剩余冷却 {formatCooldownMs(slot.remaining_cooldown_ms)}</Badge>}
                   {!isCooldown && slot.spent_usd !== null && slot.cap_usd !== null && (
                     <span className="badge badge-danger">
@@ -216,7 +216,7 @@ export function ResourceDashboardPanel({
                   <p className="meta">当日暂无 Provider 费用记录</p>
                 ) : node.cost_entries.map(entry => (
                   <div className="obs-cost-row" key={`${entry.adapter_slot}:${entry.provider_name}`}>
-                    <span className="grow"><strong>{entry.adapter_slot}</strong> · {entry.provider_name}</span>
+                    <span className="grow"><strong>{adapterSlotDisplayName(entry.adapter_slot)}</strong> · {entry.provider_name}</span>
                     <span className="meta tabular">
                       输入 {entry.input_tokens.toLocaleString()} · 输出 {entry.output_tokens.toLocaleString()} Tokens
                     </span>
@@ -229,7 +229,7 @@ export function ResourceDashboardPanel({
                 <span className="meta tabular">节点冷却记录（{node.cooldowns.length}）</span>
                 {node.cooldowns.map(cd => (
                   <div className="obs-cost-row" key={adapterKey(cd.adapter)}>
-                    <span className="badge badge-warn">{adapterKey(cd.adapter)}</span>
+                    <span className="badge badge-warn">{adapterDisplayName(cd.adapter)}</span>
                     <span className="grow meta">{cd.reason}</span>
                     <span className="meta tabular">恢复 {new Date(cd.reset_at_ms).toLocaleTimeString()}</span>
                   </div>

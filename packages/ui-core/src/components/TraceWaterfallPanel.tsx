@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type {
   BoardIssue, TraceSpan, TraceSpanKind, TraceWaterfall, TraceWaterfallParams,
 } from "@hitch/protocol";
-import { adapterKey } from "../Composer";
+import { adapterDisplayName } from "../adapter";
 import {
   IconChevronDown, IconChevronRight, IconClock, IconCpu, IconGitBranch, IconObservability,
   IconSearch, IconServer, IconTrace,
@@ -290,7 +290,7 @@ export function TraceWaterfallPanel({
                 <div className="trace-badges">
                   <Badge>{SPAN_KIND_LABELS[span.kind]}</Badge>
                   <span className="badge badge-accent" title={span.node_id}>{nodeLabel(span.node_id)}</span>
-                  {span.adapter && <Badge><IconCpu size={11} /> {adapterKey(span.adapter)}</Badge>}
+                  {span.adapter && <Badge><IconCpu size={11} /> {adapterDisplayName(span.adapter)}</Badge>}
                   <span className={statusClass}>{span.status}</span>
                   <span className="meta tabular">{formatDurationMs(span.duration_ms)}</span>
                 </div>
@@ -317,7 +317,7 @@ export function TraceWaterfallPanel({
                 <div><span className="meta">Parent:</span> {span.parent_span_id ?? "root"}</div>
                 <div><span className="meta">节点:</span> {nodeHint(span.node_id)} ({span.node_id})</div>
                 <div><span className="meta">类型:</span> {span.kind}</div>
-                <div><span className="meta">引擎:</span> {span.adapter ? adapterKey(span.adapter) : "无"}</div>
+                <div><span className="meta">引擎:</span> {span.adapter ? adapterDisplayName(span.adapter) : "无"}</div>
                 <div><span className="meta">状态:</span> {span.status}</div>
                 <div><span className="meta">相对偏移:</span> +{Math.max(0, span.started_at_ms - baseStart)} ms</div>
                 <div><span className="meta">耗时:</span> {span.duration_ms} ms ({span.started_at_ms} ~ {span.ended_at_ms})</div>

@@ -5,7 +5,7 @@ import type {
   RelayStatus, RemoteDaemonServerEntry, SshBootstrapStage, SshHostTarget,
   SshTransportSetParams, TransportMode,
 } from "@hitch/protocol";
-import { adapterKey } from "./Composer";
+import { adapterDisplayName, adapterKey } from "./adapter";
 import {
   IconCheck, IconClock, IconCopy, IconLink, IconLock, IconPlus, IconRefresh,
   IconScanSearch, IconServer, IconSettings, IconShieldAlert, IconShieldCheck,
@@ -728,7 +728,7 @@ export function RemoteHosts({
         </div>
         {revokeError && <p role="alert">{revokeError}</p>}
         {!!server.enabled_agents.length && <div className="row flex-wrap">
-          {server.enabled_agents.map(agent => <Badge key={adapterKey(agent)}>{adapterKey(agent)}</Badge>)}
+          {server.enabled_agents.map(agent => <Badge key={adapterKey(agent)}>{adapterDisplayName(agent)}</Badge>)}
         </div>}
       </Card>;
     })}

@@ -862,7 +862,7 @@ impl GatewayState {
                             handoff: handoff.clone(),
                             text: text.clone(),
                         };
-                        state.remote_turn(&target,launch,None,None,Some((&mut events, &mut rx))).await?.0
+                        state.remote_turn(&target,launch,None,Some((&mut events, &mut rx))).await?.0
                     } else {
                         let replay = session.spawned.lock().unwrap().as_mut().unwrap().replay.take();
                         let handoff_text = handoff.as_deref().zip(replay)

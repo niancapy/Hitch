@@ -10,7 +10,6 @@ import type {
 } from "@hitch/protocol";
 import {
   HitchLogo,
-  IconArena,
   IconBoard,
   IconChat,
   IconCheck,
@@ -24,43 +23,11 @@ import {
   IconStop,
   IconTerminal,
 } from "./icons";
+import { adapterDisplayName, adapterKey, adapterSlotDisplayName } from "./adapter";
 import { MessageQueueTray } from "./components/MessageQueueTray";
 import { Badge, Button, Input, Textarea } from "./primitives";
 
-export function adapterKey(adapter: AdapterKind) {
-  return adapter.slot === "custom_acp" ? "custom_acp:" + adapter.slot_id : adapter.slot;
-}
-
-export function adapterDisplayName(
-  adapter: AdapterKind,
-  options: { compact?: boolean; fallbackLabel?: string } = {},
-): string {
-  const { fallbackLabel } = options;
-  switch (adapter.slot) {
-    case "builtin_pi":
-      return "Hitch Agent";
-    case "system_pi":
-      return "Pi";
-    case "codex":
-      return fallbackLabel?.trim() || "Codex";
-    case "antigravity":
-      return fallbackLabel?.trim() || "Antigravity";
-    case "claude":
-      return fallbackLabel?.trim() || "Claude";
-    case "custom_acp":
-      return fallbackLabel?.trim() || adapter.slot_id;
-  }
-}
-
-export function adapterSlotDisplayName(slot: string, _compact = false): string {
-  if (slot === "builtin_pi") return "Hitch Agent";
-  if (slot === "system_pi") return "Pi";
-  if (slot === "codex") return "Codex";
-  if (slot === "antigravity") return "Antigravity";
-  if (slot === "claude") return "Claude";
-  if (slot.startsWith("custom_acp:")) return slot.slice("custom_acp:".length) || slot;
-  return slot;
-}
+export { adapterDisplayName, adapterKey, adapterSlotDisplayName } from "./adapter";
 
 export type Message = {
   text: string;
@@ -78,7 +45,7 @@ export type WelcomeAction = {
   id: string;
   title: string;
   description: string;
-  icon: "chat" | "terminal" | "arena" | "board";
+  icon: "chat" | "terminal" | "board";
   onClick: () => void;
 };
 
@@ -103,7 +70,6 @@ export function WelcomeEmptyState({
   const iconMap = {
     chat: IconChat,
     terminal: IconTerminal,
-    arena: IconArena,
     board: IconBoard,
   };
   return (
@@ -112,7 +78,7 @@ export function WelcomeEmptyState({
         <HitchLogo size={28} />
       </div>
       <h1>Hitch</h1>
-      <p className="welcome-subtitle">跨设备 AI 工程工作台 · 在本地与远端节点间自由切换对话、终端、多引擎比选与看板交付。</p>
+      <p className="welcome-subtitle">跨设备 AI 工程工作台 · 在本地与远端节点间自由切换对话、终端与看板交付。</p>
       {deviceName && <Badge>{deviceName}</Badge>}
       {onboarding && (
         <div className="welcome-onboarding" role="region" aria-label="引擎就绪引导">

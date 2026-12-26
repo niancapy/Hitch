@@ -3,20 +3,16 @@ use hitchd_storage::{SecretRedactor, Storage, StorageError};
 use rusqlite::Connection;
 use tempfile::tempdir;
 
+#[path = "../migrations/mod.rs"]
+mod migrations;
+
 #[test]
 fn migration_0005_upgrades_v4_idempotently_and_preserves_legacy_bots() {
     let dir = tempdir().unwrap();
     let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
-    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
-        .unwrap();
-    db.execute_batch(include_str!(
-        "../migrations/0002_ext_pty_and_surface_mode.sql"
-    ))
-    .unwrap();
-    db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
-        .unwrap();
-    db.execute_batch(include_str!("../migrations/0004_api_cost_micros.sql"))
-        .unwrap();
+    for sql in &migrations::MIGRATIONS[..4] {
+        db.execute_batch(sql).unwrap();
+    }
     db.execute_batch(
         "PRAGMA user_version = 4;
          INSERT INTO bots (bot_id, name, host_node_id, visible_nodes, default_profile, last_hlc_key)
@@ -41,7 +37,7 @@ fn migration_0005_upgrades_v4_idempotently_and_preserves_legacy_bots() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     let idx_count: i64 = db
         .query_row(
