@@ -190,6 +190,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const flushRafRef = useRef<number | null>(null);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nodeLoadVersion = useRef(0);
+  const pendingNodeLoads = useRef(new Map<number, { signal?: AbortSignal }>());
+  const lastCommittedNodeVersion = useRef(0);
   const [turnClockByThread, setTurnClockByThread] = useState<Record<string, TurnClockEntry>>({});
   const turnClockRef = useRef<Record<string, TurnClockEntry>>({});
   const nextPromptTokenRef = useRef(0);
@@ -199,6 +201,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const queueVersion = useRef(new Map<string, number>());
   const loadedQueueThreads = useRef(new Set<string>());
   const activeQueueThread = useRef("");
+  const activeQueueEpoch = useRef(0);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
   const [continuationsByThread, setContinuationsByThread] = useState<Record<string, TurnContinuationRecord>>({});
   const [requests, setRequests] = useState<PermissionRequest[]>([]);
@@ -1073,8 +1076,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return result;
   }
 
-  function setActiveQueueThread(thread_id: string) {
-    activeQueueThread.current = thread_id;
+  function setActiveQueueThread(thread_id: string, navEpoch?: number) {
+    if (activeQueueThread.current !== thread_id) {
+      activeQueueThread.current = thread_id;
+      activeQueueEpoch.current = navEpoch ?? activeQueueEpoch.current + 1;
+    } else if (navEpoch !== undefined) {
+      activeQueueEpoch.current = navEpoch;
+    }
   }
 
   function getTurnClockSnapshot(thread_id: string): TurnClockEntry | undefined {
@@ -1138,7 +1146,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   async function loadThreadQueue(
     thread_id: string,
     signal?: AbortSignal,
-    options?: { silentIfInactive?: boolean },
+    options?: { silentIfInactive?: boolean; navEpoch?: number; isStillCurrent?: () => boolean },
   ) {
     if (client.state !== "connected") return;
     loadedQueueThreads.current.add(thread_id);
@@ -1153,6 +1161,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     } catch (err) {
       if (signal?.aborted) return;
       if (queueVersion.current.get(thread_id) !== version) return;
+      if (options?.isStillCurrent && !options.isStillCurrent()) return;
+      if (options?.navEpoch !== undefined && activeQueueEpoch.current !== options.navEpoch) return;
       if (options?.silentIfInactive && activeQueueThread.current !== thread_id) return;
       report(err as Error);
     }
@@ -1295,12 +1305,33 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   async function prepareNodeLoad(id: string, signal?: AbortSignal) {
     const version = ++nodeLoadVersion.current;
-    const { node, config } = await readNode(id);
+    pendingNodeLoads.current.set(version, { signal });
+    let loaded: Awaited<ReturnType<typeof readNode>>;
+    try {
+      loaded = await readNode(id);
+    } catch (err) {
+      pendingNodeLoads.current.delete(version);
+      throw err;
+    }
+    const { node, config } = loaded;
     return {
       node,
       config,
       commit() {
-        if (signal?.aborted || version !== nodeLoadVersion.current) return false;
+        for (const [v, entry] of pendingNodeLoads.current) {
+          if (entry.signal?.aborted) {
+            pendingNodeLoads.current.delete(v);
+          }
+        }
+        pendingNodeLoads.current.delete(version);
+        if (signal?.aborted) return false;
+        if (version < lastCommittedNodeVersion.current) return false;
+        for (const [otherVersion, entry] of pendingNodeLoads.current) {
+          if (otherVersion > version && !entry.signal?.aborted) {
+            return false;
+          }
+        }
+        lastCommittedNodeVersion.current = version;
         target.current = id;
         committedNodeIdRef.current = node.node_id;
         setSnapshot(node);
@@ -1661,7 +1692,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
               return changed ? next : current;
             });
           }),
-          activeThreadId ? loadThreadQueue(activeThreadId, controller.signal) : Promise.resolve(),
+          activeThreadId ? loadThreadQueue(activeThreadId, controller.signal, { silentIfInactive: true }) : Promise.resolve(),
         ]);
       } finally {
         if (!backgroundStarted) releaseOverlays();

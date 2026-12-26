@@ -174,9 +174,84 @@ function eventMatchesOptimistic(
 }
 
 /**
+ * Infers a pending `turn_id` for a retracted uncertain-disconnect submission ONLY when
+ * continuous post-watermark replay observed a single newly started turn awaiting its
+ * `user_message` (no empty replay, no other turns, no terminal turns, and baseline replay
+ * was certain). This preserves delayed confirmation for huge messages without ever letting
+ * an unbound draft match an unrelated future turn.
+ */
+export function inferPendingTurnIdForRetractedOptimistic(
+  item: Pick<OptimisticUserMessage, "baseSeqWatermark" | "turnId" | "baselineReplayUncertain">,
+  latestEvents: readonly ThreadEvent[] | undefined,
+): string | undefined {
+  if (item.turnId || item.baselineReplayUncertain) return undefined;
+  if (!latestEvents || latestEvents.length === 0) return undefined;
+
+  const afterWatermark = latestEvents.filter(ev => ev.seq > item.baseSeqWatermark);
+  if (afterWatermark.length === 0) return undefined;
+
+  const startedTurns = new Set<string>();
+  for (const ev of afterWatermark) {
+    if (ev.event_kind === "user_message" || isTerminalTurnEvent(ev) || isRollback(ev)) {
+      return undefined;
+    }
+    if (ev.event_kind === "turn_started") {
+      startedTurns.add(ev.turn_id);
+      if (startedTurns.size > 1) return undefined;
+    }
+  }
+
+  if (startedTurns.size !== 1) return undefined;
+  return startedTurns.values().next().value;
+}
+
+/**
+ * Returns true when an auto-restored draft bound only by an `inferredTurnId` has lost
+ * its attribution evidence (e.g., another turn arrived, the inferred turn received a
+ * different `user_message`, or the inferred turn terminated/rolled back). Once disarmed,
+ * the draft is permanently preserved and will never be auto-retracted by future turns.
+ */
+export function shouldDisarmAutoRestoredDraft(
+  events: readonly ThreadEvent[] | undefined,
+  draft: {
+    trimmedText: string;
+    baseSeqWatermark: number;
+    turnId?: string;
+    inferredTurnId?: string;
+    baselineReplayUncertain?: boolean;
+  },
+): boolean {
+  if (draft.turnId) return false;
+  if (draft.baselineReplayUncertain || !draft.inferredTurnId) return true;
+  if (!events || events.length === 0) return false;
+
+  for (const ev of events) {
+    if (ev.seq <= draft.baseSeqWatermark) continue;
+    if (ev.turn_id !== draft.inferredTurnId) {
+      if (ev.event_kind === "turn_started" || ev.event_kind === "user_message") {
+        return true;
+      }
+      continue;
+    }
+    if (ev.event_kind === "user_message") {
+      if (eventText(ev).trim() !== draft.trimmedText) return true;
+      continue;
+    }
+    if (isTerminalTurnEvent(ev) || isRollback(ev)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Checks whether an authoritative `user_message` matching an auto-restored draft
  * has arrived after its watermark, so an unedited auto-restored duplicate draft
  * can be safely retracted.
+ *
+ * Requires explicit attribution evidence: either an exact known `turnId`, or an
+ * `inferredTurnId` captured from a continuous post-watermark `turn_started` while
+ * baseline replay was certain. Never falls back to unbound text matching.
  */
 export function matchesAuthoritativeUserMessageForDraft(
   events: readonly ThreadEvent[] | undefined,
@@ -184,10 +259,14 @@ export function matchesAuthoritativeUserMessageForDraft(
     trimmedText: string;
     baseSeqWatermark: number;
     turnId?: string;
+    inferredTurnId?: string;
     baselineReplayUncertain?: boolean;
   },
 ): boolean {
   if (!events || events.length === 0) return false;
+  if (!draft.turnId && (draft.baselineReplayUncertain || !draft.inferredTurnId)) {
+    return false;
+  }
   for (const ev of events) {
     if (ev.seq <= draft.baseSeqWatermark) continue;
     if (ev.event_kind !== "user_message") continue;
@@ -195,7 +274,7 @@ export function matchesAuthoritativeUserMessageForDraft(
       if (ev.turn_id === draft.turnId) return true;
       continue;
     }
-    if (!draft.baselineReplayUncertain && eventText(ev).trim() === draft.trimmedText) {
+    if (ev.turn_id === draft.inferredTurnId && eventText(ev).trim() === draft.trimmedText) {
       return true;
     }
   }
