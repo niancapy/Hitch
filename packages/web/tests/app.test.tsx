@@ -3322,3 +3322,170 @@ it("R2-P1-9: negative server clock skew (-60s) does not jump local stopwatch fro
     vi.useRealTimers();
   }
 });
+
+it("R3-P0a: switching target node from an empty thread preserves blank draft A and safely merges non-empty thread drafts", async () => {
+  await mount(false, undefined, ["t1"], {
+    ...remoteReplies,
+    "inbox.list": [],
+    "thread.subscribe": [{
+      thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Ready" }, created_at_ms: 10,
+    }],
+  });
+
+  // Path A: blank page has draft A -> switch to empty t1 -> switch target node -> blank & 新建对话 still show A
+  typeIn("消息", "Blank draft A");
+  await click("codex · t1");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote" } });
+  });
+  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A");
+
+  await click("新建对话");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A");
+
+  // Safe migration from non-empty active thread t1 merges with existing blank bucket instead of clobbering it
+  await click("codex · t1");
+  typeIn("消息", "Thread draft D");
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "local" } });
+  });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A\n\nThread draft D");
+  await click("codex · t1");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+});
+
+it("R3-P0b: switching target node while pending thread.create fails keeps both returned draft A and newly typed draft C", async () => {
+  let rejectCreate!: (err: unknown) => void;
+  let resolveLoadNode!: (node: NodeSettingsSnapshot) => void;
+  const { replies } = await mount(false, undefined, ["t1"], {
+    ...remoteReplies,
+    "inbox.list": [],
+    "thread.subscribe": [{
+      thread_id: "t1", turn_id: "turn-0", item_id: null, seq: 1,
+      event_kind: "turn_completed", payload: { final_text: "Ready" }, created_at_ms: 10,
+    }],
+  });
+
+  // Path B: send A from blank page (thread.create pending) -> type C -> switch node (loadNode pending)
+  // -> thread.create fails while loadNode is awaiting (prev[""] becomes "Failed A\n\nTyped C")
+  // -> loadNode settles -> MUST retain both A and C without overwriting with stale "Typed C"
+  replies["thread.create"] = () => new Promise(resolve => { rejectCreate = resolve; });
+
+  typeIn("消息", "Failed A");
+  await click("发送");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
+  typeIn("消息", "Typed C");
+
+  replies["node.settings_get"] = () => new Promise(resolve => { resolveLoadNode = resolve; });
+  fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote" } });
+
+  await act(async () => {
+    rejectCreate(new Error("create failed during loadNode"));
+  });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed A\n\nTyped C");
+
+  await act(async () => {
+    resolveLoadNode(remote);
+  });
+  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed A\n\nTyped C");
+});
+
+it("R3-P1: holds source blank lock until selectThread settles so concurrent submit B during slow initial subscribe never creates a duplicate thread", async () => {
+  let resolveCreateA!: (value: unknown) => void;
+  let resolveSubscribeA!: (value: unknown) => void;
+  let resolvePromptA!: (value: unknown) => void;
+  const { calls, replies } = await mount(false, undefined, ["t1"], {
+    "inbox.list": [],
+    "thread.subscribe": ({ thread_id }: { thread_id: string }) => {
+      if (thread_id === "new-slow") {
+        return new Promise(resolve => { resolveSubscribeA = resolve; });
+      }
+      if (thread_id === "new-abandoned") {
+        return new Promise(resolve => { resolveSubscribeA = resolve; });
+      }
+      return [{
+        thread_id, turn_id: "turn-0", item_id: null, seq: 1,
+        event_kind: "turn_completed", payload: { final_text: "Ready " + thread_id }, created_at_ms: 10,
+      }];
+    },
+  });
+
+  replies["thread.create"] = () => new Promise(resolve => { resolveCreateA = resolve; });
+  replies["thread.prompt"] = () => new Promise(resolve => { resolvePromptA = resolve; });
+  replies["thread.queue_enqueue"] = ({ thread_id, text, frozen_config }: { thread_id: string; text: string; frozen_config: unknown }) => ({
+    item: {
+      queue_id: "q-" + text, thread_id, position: 1, text, frozen_config,
+      attachments: [], status: "queued", created_at_ms: Date.now(), updated_at_ms: Date.now(),
+    },
+  });
+
+  // 1. Submit A from blank page -> thread.create resolves, but initial thread.subscribe("new-slow") is still pending
+  typeIn("消息", "Prompt A");
+  await click("发送");
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(1);
+
+  await act(async () => {
+    resolveCreateA({ thread_id: "new-slow", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+  });
+  expect(calls.filter(c => c.method === "thread.subscribe" && (c.params as { thread_id: string }).thread_id === "new-slow")).toHaveLength(1);
+
+  // UI is still on blank page while selectThread awaits subscribe -> user types B and clicks 发送
+  typeIn("消息", "Prompt B");
+  await click("发送");
+
+  // MUST NOT trigger a second thread.create, MUST keep B intact, and MUST NOT cause duplicate thread / unsubscribe race
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(1);
+  expect(screen.getByRole("alert").textContent).toContain("当前对话正在发送中");
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Prompt B");
+
+  // 2. Now initial subscribe resolves -> activates new-slow, migrates B, and keeps new-slow locked while prompt A is in flight
+  await act(async () => {
+    resolveSubscribeA([]);
+  });
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(1);
+  expect(calls.filter(c => c.method === "thread.prompt")).toHaveLength(1);
+  expect(calls.findLast(c => c.method === "thread.prompt")).toEqual({
+    method: "thread.prompt",
+    params: { thread_id: "new-slow", text: "Prompt A" },
+  });
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Prompt B");
+
+  // Submitting B now on activated new-slow enqueues into new-slow instead of sending a 2nd prompt or creating a 2nd thread
+  await click("加入队列");
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(1);
+  expect(calls.filter(c => c.method === "thread.prompt")).toHaveLength(1);
+  expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(1);
+
+  await act(async () => { resolvePromptA("turn-a"); });
+
+  // 3. Navigating away during slow subscribe abandons activation, unsubscribes, and releases blank source lock cleanly
+  let resolveCreate2!: (value: unknown) => void;
+  replies["thread.create"] = () => new Promise(resolve => { resolveCreate2 = resolve; });
+  replies["thread.prompt"] = "turn-abandoned";
+  await click("新建对话");
+  typeIn("消息", "Prompt C");
+  await click("发送");
+  await act(async () => {
+    resolveCreate2({ thread_id: "new-abandoned", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+  });
+  await click("codex · t1");
+  await act(async () => { resolveSubscribeA([]); });
+  expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "new-abandoned" } });
+
+  // Blank lock was released after abandoned selectThread settled -> user can start a new chat normally
+  replies["thread.create"] = { thread_id: "new-ok", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" };
+  replies["thread.prompt"] = "turn-ok";
+  await click("新建对话");
+  typeIn("消息", "Prompt D");
+  await click("发送");
+  expect(calls.filter(c => c.method === "thread.create")).toHaveLength(3);
+  expect(calls.findLast(c => c.method === "thread.prompt")).toEqual({
+    method: "thread.prompt",
+    params: { thread_id: "new-ok", text: "Prompt D" },
+  });
+});

@@ -576,10 +576,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
         targetDraftKey = created.thread_id;
         markPromptInFlight(created.thread_id);
         lockedKeys.add(created.thread_id);
-        if (sourceDraftKey !== created.thread_id) {
-          clearPromptInFlight(sourceDraftKey);
-          lockedKeys.delete(sourceDraftKey);
-        }
         gateway.setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
 
         const canActivateCreated = () =>
@@ -604,6 +600,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
               };
             });
           }
+        }
+        if (sourceDraftKey !== created.thread_id) {
+          clearPromptInFlight(sourceDraftKey);
+          lockedKeys.delete(sourceDraftKey);
         }
       }
       const thread_id = current.thread_id;
@@ -1153,11 +1153,30 @@ export function App({ socketFactory, onBackgroundPermission }: {
           gateway.removeThreadQueueItem({ thread_id: thread.thread_id, queue_id }) : undefined}
         onOpenTerminal={nodeId && prefs ? () => (online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()) : undefined}
         onNodeChange={node => run(async () => {
-          const carriedText = message;
+          const sourceDraftKey = draftKey;
           await gateway.loadNode(node);
           bumpChatNavEpoch();
           activate("");
-          setDraftForKey("", carriedText);
+          if (sourceDraftKey !== "") {
+            setDraftStore(current => {
+              const sourceText = current.messages[sourceDraftKey] ?? "";
+              if (sourceText.length === 0) return current;
+              const existingBlank = current.messages[""] ?? "";
+              const mergedBlank = existingBlank.length > 0
+                ? (existingBlank === sourceText ? existingBlank : `${existingBlank}\n\n${sourceText}`)
+                : sourceText;
+              const nextReturned = { ...current.returned };
+              delete nextReturned[sourceDraftKey];
+              return {
+                messages: {
+                  ...current.messages,
+                  [sourceDraftKey]: "",
+                  "": mergedBlank,
+                },
+                returned: nextReturned,
+              };
+            });
+          }
         })} onSend={send} onCancel={active && last ? () => cancel({ thread_id: id, turn_id: last.turn_id }) : undefined} />}
   </>;
 
