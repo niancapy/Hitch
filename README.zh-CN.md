@@ -99,9 +99,9 @@ cargo run -p hitchd-bin --release -- probe
 
 Hitch 的底线是**增强你现有的开发工具，绝不劫持宿主配置、绝不偷运你的密钥**：
 
-1. **绝不修改或污染 `~/.pi/agent` 等宿主工具配置：** `BuiltinPi` 独立隔离在 `~/.hitch/runtimes/pi/agent-dir`；`SystemPi` 虽继承本机环境，但始终以 `--no-session` 启动，并将 `~/.pi/agent` 以**只读镜像**（只读不写）方式复制到 `~/.hitch/runtimes/pi/system-mirror/` 下的临时会话副本中运行，退出即自动清理——**绝不回写或修改 `~/.pi/agent`**，也不改动 Codex / Claude Code / Antigravity 的原有全局配置。所有运行数据收敛于 `~/.hitch/`（可由 `HITCH_HOME` 重定向）。
+1. **绝不修改或污染 `~/.pi/agent` 等宿主工具配置：** `BuiltinPi` 独立隔离在 `~/.hitch/runtimes/pi/agent-dir`；`SystemPi` 虽继承本机环境，但始终以 `--no-session` 启动，**仅以只读方式读取 `~/.pi/agent`**，并在 `~/.hitch/runtimes/pi/system-mirror/` 下隔离的**可写临时副本/镜像**中运行，退出即自动清理——**绝不修改原始 `~/.pi/agent` 目录**，也不改动 Codex / Claude Code / Antigravity 的原有全局配置。所有运行数据收敛于 `~/.hitch/`（可由 `HITCH_HOME` 重定向）。
 2. **密钥仅留本机，线程与协作输出实时 `.env` 脱敏：** API Key、节点私钥（`identity.key`）、`node.local.toml` 与 `state.sqlite` 严格属于所属设备，严禁写入跨机 `mesh_oplog`；读取 Provider 仅回传 `has_api_key` 布尔状态。每轮执行前自动加载工作区 `.env*` 字面值并叠加内置凭证正则（`sk-*`、`AIza*`、`ghp_`/`github_pat_*`、`AKIA*`、`xox*`、PEM 私钥、`Bearer`），在入库、广播和跨机回传前对**识别出的线程事件与 Worker 协作输出**实时替换为 `[REDACTED]`（**原始 PTY 终端字节流与未被 `.gitignore` 忽略文件的 Git 快照不在脱敏范围内**）。
-3. **Turn 前自动 Shadow Git 快照与按轮回滚：** 每次让 Agent 动手前，`hitchd-workspace` 通过独立内存索引把当前工作区保存至 `refs/hitch/checkpoints/`——**绝不移动分支 `HEAD`、不改动你的暂存区和提交历史**；触发 Turn 前 Git 快照回滚时，会将工作区还原至该轮前状态，并删除该轮新建的未忽略文件。
+3. **Turn 前自动 Shadow Git 快照与按轮回滚：** 每次让 Agent 动手前，`hitchd-workspace` 通过独立内存索引把当前工作区保存至 `refs/hitch/checkpoints/`——**绝不移动分支 `HEAD`、不改动你的暂存区和提交历史**；触发 Turn 前 Git 快照回滚时，会还原工作区至目标快照状态，并可能删除目标快照之后新增的未忽略文件（包括后续轮次或人工新增的文件）。
 
 ## 已打穿的核心能力（做深不做宽）
 
@@ -109,7 +109,7 @@ Hitch 的底线是**增强你现有的开发工具，绝不劫持宿主配置、
 
 - **跨机配对与多节点透明路由：** Ed25519 双向公钥互信 + Noise 加密通道，支持直连 WebSocket、SSH `stdio-bridge` 穿透与一跳受信任中继（端到端逐帧签名 + 60 秒防重放窗口）。按 `target_node_id` 透明路由引擎探测、跨设备设置热更新（`expected_revision` 乐观锁 + 同目录 `fsync + rename`）、远程终端、增量哈希工作区同步（保留 `.git`、`target`、`node_modules` 缓存）及流式脱敏回传。
 - **流式断线续传与 0ms 乐观交互：** 线程事件按 `(thread_id, seq)` 严格递增落盘 SQLite WAL，断线重连凭 `after_seq` 无缝补帧去重；内置可编辑消息队列、流式 Markdown / 代码高亮渲染与本地 0ms 乐观响应。
-- **Turn 前 Git 快照与行级 Diff 审阅：** 基于 `git2` 精确展示 Hunk 与双侧行号，支持多文件行内批注（`Annotate AI Diff`）打包发回原线程继续修改，也可随时按 Turn 触发快照回滚（将工作区还原至该轮前状态，并删除该轮新建的未忽略文件）。
+- **Turn 前 Git 快照与行级 Diff 审阅：** 基于 `git2` 精确展示 Hunk 与双侧行号，支持多文件行内批注（`Annotate AI Diff`）打包发回原线程继续修改，也可随时按 Turn 触发快照回滚（会还原工作区至目标快照状态，并可能删除目标快照之后新增的未忽略文件，包括后续轮次或人工新增的文件）。
 - **输入框上方统一结构化审批：** 权限请求统一汇聚在输入框上方的 `ThreadApprovalBar` 与跨线程 Inbox（Tauri v2 桌面端接入原生系统通知）。拒绝工具调用时以结构化 `reject_once` 继续当前轮次而不粗暴终止整个会话；按审批 ID 保留选择与驳回草稿，刷新队列或切换屏宽不丢稿。
 - **多引擎原生统一调度：** 原生接入 **Codex**、**Claude Code**、**Antigravity**、**Built-in Pi**、**System Pi** 与 **Custom ACP**（如 OpenCode ACP），按节点独立开关（`NodeAgentRegistry::ensure_enabled`）、探针自检、配额冷却与降级链。
 - **独立懒加载工程终端与多 Worker 编排：** 按需打开本机或远端原生 Shell 与交互式 TUI Worker（Windows ConPTY 严格零黑框，`JobObject` / `killpg` 整棵进程树彻底回收）；内置多工种 `WorkerProfile`、Arena 方案对比、任务交接、看板 DAG 门禁、最大深度 2 的子 Worker 编排围栏（物理剥夺编排 MCP 防失控）、A/B 双槽看门狗自愈升级（`hitchd promote --self-test --watch`）与跨节点 Trace 瀑布流。
@@ -139,4 +139,4 @@ pnpm test                        # 前端与共享 UI 单测
 
 本项目采用 [MIT + No Capture License (MITNC-1.1)](./LICENSE)（`LicenseRef-MITNC-1.1`，源码可用协议，非 OSI 开源）。
 
-在遵守 [`LICENSE`](./LICENSE) 条款的前提下，面向个人使用、学习研究、社区自托管及所有非排除方免费开放；其排除条款专门针对在公开作品上训练基础 AI 模型却对公众施加不对等研究限制或仅限 VIP 开放前沿能力的实体（详见 [`LICENSE`](./LICENSE) 第 2 节）。
+在遵守 [`LICENSE`](./LICENSE) 条款的前提下，所有非排除方均享有完整 MIT 权利（包括使用、复制、修改、合并、发布、分发、再许可及商用/销售）；排除范围（针对在通用或前沿 AI 能力上实行不对等限制的实体及其受控集团等相关方）以 [`LICENSE`](./LICENSE) 第 2 节（Section 2）原文定义为准。
