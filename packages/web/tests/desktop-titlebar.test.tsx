@@ -40,6 +40,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   delete (globalThis as Record<string, unknown>).__TAURI__;
+  delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
+  delete (globalThis as Record<string, unknown>).__HITCH_DESKTOP_CHROME__;
   document.head.innerHTML = "";
 });
 
@@ -129,13 +131,24 @@ describe("App desktop titlebar integration", () => {
       isFullscreen: vi.fn(async () => false),
       onResized: vi.fn(async () => () => {}),
     };
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "enable_custom_titlebar") return true;
+      return false;
+    });
+    vi.stubGlobal("__HITCH_DESKTOP_CHROME__", { version: 1, platform: "windows" });
     vi.stubGlobal("__TAURI__", {
+      core: { invoke },
       window: { getCurrentWindow: () => mockWin },
       event: { listen: vi.fn(async () => () => {}) },
     });
     vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
 
     const { container } = await mountApp();
+
+    expect(invoke).toHaveBeenCalledWith("enable_custom_titlebar");
+    expect(mockWin.onResized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isMaximized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isFullscreen).toHaveBeenCalledTimes(1);
 
     const header = container.querySelector("header.desktop-titlebar") as HTMLElement;
     expect(header).toBeTruthy();
@@ -167,6 +180,7 @@ describe("App desktop titlebar integration", () => {
       isFullscreen: vi.fn(async () => false),
       onResized: vi.fn(async () => () => {}),
     };
+    vi.stubGlobal("__HITCH_DESKTOP_CHROME__", { version: 1, platform: "macos" });
     vi.stubGlobal("__TAURI__", {
       window: { getCurrentWindow: () => mockWin },
       event: {
@@ -209,5 +223,178 @@ describe("App desktop titlebar integration", () => {
     expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
     expect(screen.queryByRole("button", { name: "最大化" })).toBeNull();
     expect(screen.queryByRole("button", { name: "关闭窗口" })).toBeNull();
+  });
+
+  it("P1-1: degrades safely to Web topbar on old Tauri hosts without __HITCH_DESKTOP_CHROME__", async () => {
+    const invoke = vi.fn(async () => true);
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+
+    const { container } = await mountApp();
+
+    expect(container.querySelector("header.topbar")).toBeTruthy();
+    expect(container.querySelector("header.desktop-titlebar")).toBeNull();
+    expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
+    expect(invoke).not.toHaveBeenCalledWith("enable_custom_titlebar");
+  });
+
+  it("P1-1: falls back to Web topbar when Windows enable_custom_titlebar handshake rejects", async () => {
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "enable_custom_titlebar") throw new Error("handshake failed");
+      return false;
+    });
+    const mockWin = {
+      minimize: vi.fn(async () => {}),
+      toggleMaximize: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      startDragging: vi.fn(async () => {}),
+      isMaximized: vi.fn(async () => false),
+      isFullscreen: vi.fn(async () => false),
+      onResized: vi.fn(async () => () => {}),
+    };
+    vi.stubGlobal("__HITCH_DESKTOP_CHROME__", { version: 1, platform: "windows" });
+    vi.stubGlobal("__TAURI__", {
+      core: { invoke },
+      window: { getCurrentWindow: () => mockWin },
+      event: { listen: vi.fn(async () => () => {}) },
+    });
+
+    const { container } = await mountApp();
+
+    expect(invoke).toHaveBeenCalledWith("enable_custom_titlebar");
+    expect(container.querySelector("header.topbar")).toBeTruthy();
+    expect(container.querySelector("header.desktop-titlebar")).toBeNull();
+    expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
+    expect(mockWin.onResized).not.toHaveBeenCalled();
+  });
+
+  it("P1-2: synchronizes narrow-window (980px) sidebar drawer across button, Cmd/Ctrl+B, and macOS menu event", async () => {
+    let menuListener: ((event: { payload: unknown }) => void) | undefined;
+    const mockWin = {
+      minimize: vi.fn(async () => {}),
+      toggleMaximize: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      startDragging: vi.fn(async () => {}),
+      isMaximized: vi.fn(async () => false),
+      isFullscreen: vi.fn(async () => false),
+      onResized: vi.fn(async () => () => {}),
+    };
+    vi.stubGlobal("__HITCH_DESKTOP_CHROME__", { version: 1, platform: "macos" });
+    vi.stubGlobal("__HITCH_DESKTOP_CHROME__", { version: 1, platform: "macos" });
+    vi.stubGlobal("__TAURI__", {
+      window: { getCurrentWindow: () => mockWin },
+      event: {
+        listen: vi.fn(async (name: string, cb: (event: { payload: unknown }) => void) => {
+          if (name === "hitch://menu-action") menuListener = cb;
+          return () => {};
+        }),
+      },
+    });
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+
+    // Mount with narrow 980px viewport (max-width: 1000px matches = true)
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: true, json: async () => ({ node_id: "local", display_name: "Local" }) }),
+    );
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    vi.stubGlobal("matchMedia", (query: string) =>
+      Object.assign(new EventTarget(), {
+        matches: query.includes("1000px"),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      }),
+    );
+
+    const replies: Record<string, unknown> = {
+      "prefs.ui_surface_get": {
+        default_worker_surface: "chat",
+        auto_open_project_shell: false,
+        remember_last_launch_choice_per_project: true,
+        terminal_font_family: "monospace",
+        terminal_font_size: 13,
+        terminal_line_height: 1.25,
+        terminal_copy_on_select: false,
+      },
+      "pty.list": [],
+      "profile.list": [],
+      "arena.list": [],
+      "project.list": [],
+      "mount.list": [],
+      "board.issue_list": [],
+      "board.comment_list": [],
+      "mesh.list_artifacts": [],
+      "bot.list": [],
+      "takeover.list": [],
+      "turn.continuation_list": { continuations: [] },
+      "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({ thread_id, items: [] }),
+      "quota.status_get": ({ target_node_id }: { target_node_id: string }) => ({
+        node_id: target_node_id,
+        cooldowns: [],
+        budget: {
+          node_id: target_node_id,
+          utc_date: "2026-12-27",
+          today_spent_usd: 0,
+          daily_cap_usd: 10,
+          budget_reached: false,
+          entries: [],
+        },
+      }),
+      "hosts.list": { local_node_id: "local", local_display_name: "Local", servers: [], ssh_targets: [] },
+      "node.settings_get": settings,
+      "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
+      "thread.list": [],
+      "inbox.list": [],
+    };
+    const socket = {
+      onmessage: null as null | ((message: { data: string }) => void),
+      onopen: null as null | (() => void),
+      onclose: null as null | (() => void),
+      close: vi.fn(),
+      send(data: string | Uint8Array) {
+        if (typeof data !== "string") return;
+        const { id, method, params } = JSON.parse(data);
+        const reply = replies[method];
+        const result = typeof reply === "function" ? reply(params) : reply ?? null;
+        socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result }) });
+      },
+    };
+
+    render(<App socketFactory={() => socket as unknown as WebSocket} />);
+    await act(async () => socket.onopen!());
+
+    const toggleBtn = screen.getByRole("button", { name: "切换侧栏" });
+    // Initially closed in narrow 980px drawer mode
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("dialog", { name: "对话列表" })).toBeNull();
+
+    // 1. macOS menu toggle-sidebar opens drawer and flips aria-expanded to true
+    act(() => {
+      menuListener?.({ payload: "toggle-sidebar" });
+    });
+    expect(screen.getByRole("dialog", { name: "对话列表" })).toBeTruthy();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+
+    // 2. Cmd+B closes drawer and flips aria-expanded to false
+    fireEvent.keyDown(window, { key: "b", metaKey: true });
+    expect(screen.queryByRole("dialog", { name: "对话列表" })).toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // 3. Ctrl+B opens drawer again and flips aria-expanded to true
+    fireEvent.keyDown(window, { key: "b", ctrlKey: true });
+    expect(screen.getByRole("dialog", { name: "对话列表" })).toBeTruthy();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+
+    // 4. Button click closes drawer and flips aria-expanded to false
+    fireEvent.click(toggleBtn);
+    expect(screen.queryByRole("dialog", { name: "对话列表" })).toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // Optimization check: single shared resize listener and single initial state query in App
+    expect(mockWin.onResized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isMaximized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isFullscreen).toHaveBeenCalledTimes(1);
   });
 });

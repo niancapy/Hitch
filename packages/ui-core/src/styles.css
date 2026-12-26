@@ -436,9 +436,18 @@ label input {
 
 .workbench {
   display: flex;
+  flex-direction: column;
   height: 100dvh;
   overflow: hidden;
   background: var(--bg-canvas);
+}
+
+.workbench-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .rail, main, .studio {
@@ -2983,8 +2992,10 @@ pre {
     scroll-snap-align: start;
   }
   .workbench {
-    flex-direction: column-reverse;
     padding-top: env(safe-area-inset-top);
+  }
+  .workbench-body {
+    flex-direction: column-reverse;
   }
   .rail {
     flex-direction: row;

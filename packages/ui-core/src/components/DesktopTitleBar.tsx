@@ -38,7 +38,12 @@ export type DesktopTitleBarProps = {
 };
 
 export function DesktopTitleBar(props: DesktopTitleBarProps) {
-  const winState = useDesktopWindowState(props.controller);
+  const fullyControlled =
+    props.platform !== undefined &&
+    props.isMaximized !== undefined &&
+    props.isFullscreen !== undefined &&
+    Boolean(props.onMinimize && props.onToggleMaximize && props.onClose);
+  const winState = useDesktopWindowState(props.controller, { enabled: !fullyControlled });
   const platform = props.platform ?? winState.platform;
   const isDesktop = platform !== "web";
   const isMac = platform === "macos";

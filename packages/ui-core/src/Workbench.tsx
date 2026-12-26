@@ -277,12 +277,15 @@ type WorkbenchProps = {
 export function Workbench(props: WorkbenchProps) {
   const desktop = useDesktopWindowState(props.desktopController);
   const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 1000px)").matches);
-  const [internalCollapsed, setInternalCollapsed] = useState(false);
-  const [drawer, setDrawer] = useState(false);
+  const [internalCollapsed, setInternalCollapsed] = useState(
+    () => window.matchMedia("(max-width: 1000px)").matches,
+  );
   const [sidebarWidth, setSidebarWidth] = useState(readStoredSidebarWidth);
   const [resizing, setResizing] = useState(false);
   const [autoScrolled, setAutoScrolled] = useState(false);
   const cleanupResizeRef = useRef<(() => void) | null>(null);
+  const onSidebarCollapsedChangeRef = useRef(props.onSidebarCollapsedChange);
+  onSidebarCollapsedChangeRef.current = props.onSidebarCollapsedChange;
 
   const collapsed = props.sidebarCollapsed ?? internalCollapsed;
   function setCollapsed(next: boolean) {
@@ -294,7 +297,8 @@ export function Workbench(props: WorkbenchProps) {
     const media = window.matchMedia("(max-width: 1000px)");
     function resize() {
       setCompact(media.matches);
-      setDrawer(false);
+      if (onSidebarCollapsedChangeRef.current) onSidebarCollapsedChangeRef.current(media.matches);
+      else setInternalCollapsed(media.matches);
       props.onInspectorChange(false);
     }
     media.addEventListener("change", resize);
@@ -363,8 +367,8 @@ export function Workbench(props: WorkbenchProps) {
   }
 
   const isScrolled = props.scrolled ?? autoScrolled;
-  const sidebarOpen = compact ? drawer : !collapsed;
-  const toggleSidebar = () => (compact ? setDrawer(!drawer) : setCollapsed(!collapsed));
+  const sidebarOpen = !collapsed;
+  const toggleSidebar = () => setCollapsed(!collapsed);
 
   const bodyContent = (
     <>
@@ -372,12 +376,12 @@ export function Workbench(props: WorkbenchProps) {
         {props.rail}
       </nav>
       {compact ? (
-        <Sheet side="left" title="对话列表" open={drawer} onOpenChange={setDrawer}>
+        <Sheet side="left" title="对话列表" open={sidebarOpen} onOpenChange={open => setCollapsed(!open)}>
           <nav
             onClick={event => {
               const target = event.target as Element;
               if (target.closest(".sidebar-filter-clear")) return;
-              if (target.closest("button")) setDrawer(false);
+              if (target.closest("button")) setCollapsed(true);
             }}
           >
             {props.sidebar}
@@ -454,11 +458,20 @@ export function Workbench(props: WorkbenchProps) {
     </>
   );
 
-  if (desktop.isDesktop) {
-    return (
-      <div className="workbench workbench-desktop" data-desktop-platform={desktop.platform}>
+  return (
+    <div
+      className={desktop.isDesktop ? "workbench workbench-desktop" : "workbench"}
+      data-desktop-platform={desktop.isDesktop ? desktop.platform : undefined}
+    >
+      {desktop.isDesktop && (
         <DesktopTitleBar
           controller={desktop.controller}
+          platform={desktop.platform}
+          isMaximized={desktop.isMaximized}
+          isFullscreen={desktop.isFullscreen}
+          onMinimize={desktop.minimize}
+          onToggleMaximize={desktop.toggleMaximize}
+          onClose={desktop.close}
           title={props.title}
           sidebarOpen={sidebarOpen}
           sidebarColumnWidth={!compact && !collapsed ? 48 + sidebarWidth : undefined}
@@ -470,10 +483,8 @@ export function Workbench(props: WorkbenchProps) {
           actions={props.topbar}
           scrolled={isScrolled}
         />
-        <div className="workbench-body">{bodyContent}</div>
-      </div>
-    );
-  }
-
-  return <div className="workbench">{bodyContent}</div>;
+      )}
+      <div className="workbench-body">{bodyContent}</div>
+    </div>
+  );
 }

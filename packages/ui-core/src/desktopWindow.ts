@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+export const DESKTOP_CHROME_PROTOCOL_VERSION = 1;
+
 export type DesktopPlatform = "macos" | "windows" | "linux" | "web";
+
+export interface HitchDesktopChromeCapability {
+  version: number;
+  platform: Exclude<DesktopPlatform, "web">;
+}
 
 export type DesktopMenuAction =
   | "new-chat"
@@ -15,18 +22,20 @@ export interface DesktopWindowState {
   isFullscreen: boolean;
 }
 
+export type DesktopWindowStatePatch = Partial<DesktopWindowState>;
+
 export interface DesktopWindowController {
-  platform: DesktopPlatform;
-  isDesktop: boolean;
+  readonly platform: DesktopPlatform;
+  readonly isDesktop: boolean;
+  getSnapshot?(): DesktopWindowState;
+  enableCustomTitlebar?(): Promise<boolean>;
   minimize(): Promise<void>;
   toggleMaximize(): Promise<boolean>;
   close(): Promise<void>;
   startDragging(): Promise<void>;
   isMaximized(): Promise<boolean>;
   isFullscreen(): Promise<boolean>;
-  subscribeWindowState(
-    listener: (patch: Partial<Pick<DesktopWindowState, "isMaximized" | "isFullscreen">>) => void,
-  ): () => void;
+  subscribeWindowState(listener: (patch: DesktopWindowStatePatch) => void): () => void;
   subscribeMenuAction(listener: (action: DesktopMenuAction) => void): () => void;
 }
 
@@ -45,6 +54,7 @@ interface TauriWindowHandle {
 
 interface TauriGlobal {
   isTauri?: boolean;
+  __HITCH_DESKTOP_CHROME__?: unknown;
   __TAURI_INTERNALS__?: {
     invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
   };
@@ -80,6 +90,12 @@ const MENU_ACTION_SET = new Set<DesktopMenuAction>([
   "command-palette",
 ]);
 
+const DESKTOP_CHROME_PLATFORMS = new Set<Exclude<DesktopPlatform, "web">>([
+  "macos",
+  "windows",
+  "linux",
+]);
+
 function asTauriGlobal(globalObj?: unknown): TauriGlobal {
   if (globalObj && typeof globalObj === "object") {
     return globalObj as TauriGlobal;
@@ -92,23 +108,36 @@ export function isTauriRuntime(globalObj?: unknown): boolean {
   return Boolean(host.__TAURI__ || host.__TAURI_INTERNALS__ || host.isTauri === true);
 }
 
-export function detectDesktopPlatform(env?: DesktopPlatformEnv): DesktopPlatform {
-  if (!isTauriRuntime(env?.globalObj)) {
-    return "web";
+export function readDesktopChromeCapability(
+  globalObj?: unknown,
+): HitchDesktopChromeCapability | null {
+  if (!isTauriRuntime(globalObj)) {
+    return null;
   }
-  const nav =
-    env?.navigatorObj ??
-    (typeof navigator !== "undefined"
-      ? (navigator as DesktopPlatformEnv["navigatorObj"])
-      : undefined);
-  const hint = [nav?.userAgentData?.platform, nav?.platform, nav?.userAgent]
-    .filter((part): part is string => typeof part === "string" && part.length > 0)
-    .join(" ");
+  const host = asTauriGlobal(globalObj);
+  const raw = host.__HITCH_DESKTOP_CHROME__;
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const candidate = raw as { version?: unknown; platform?: unknown };
+  if (candidate.version !== DESKTOP_CHROME_PROTOCOL_VERSION) {
+    return null;
+  }
+  if (
+    typeof candidate.platform !== "string" ||
+    !DESKTOP_CHROME_PLATFORMS.has(candidate.platform as Exclude<DesktopPlatform, "web">)
+  ) {
+    return null;
+  }
+  return {
+    version: DESKTOP_CHROME_PROTOCOL_VERSION,
+    platform: candidate.platform as Exclude<DesktopPlatform, "web">,
+  };
+}
 
-  if (/mac|darwin/i.test(hint)) return "macos";
-  if (/win/i.test(hint)) return "windows";
-  if (/linux|x11|cros/i.test(hint)) return "linux";
-  return "linux";
+export function detectDesktopPlatform(env?: DesktopPlatformEnv): DesktopPlatform {
+  const capability = readDesktopChromeCapability(env?.globalObj);
+  return capability ? capability.platform : "web";
 }
 
 export function formatShortcut(key: string, platform: DesktopPlatform): string {
@@ -134,8 +163,31 @@ function resolveTauriInvoke(
 
 export function createDesktopWindowController(env?: DesktopPlatformEnv): DesktopWindowController {
   const host = asTauriGlobal(env?.globalObj);
-  const platform = detectDesktopPlatform(env);
-  const isDesktop = platform !== "web";
+  const capability = readDesktopChromeCapability(host);
+  const detectedPlatform: DesktopPlatform = capability ? capability.platform : "web";
+  const needsHandshake = detectedPlatform === "windows" || detectedPlatform === "linux";
+
+  let currentState: DesktopWindowState =
+    detectedPlatform === "macos"
+      ? { platform: "macos", isDesktop: true, isMaximized: false, isFullscreen: false }
+      : { platform: "web", isDesktop: false, isMaximized: false, isFullscreen: false };
+
+  let handshakeStatus: "idle" | "pending" | "ready" | "failed" =
+    detectedPlatform === "macos" ? "ready" : needsHandshake ? "idle" : "failed";
+  let handshakePromise: Promise<boolean> | null = null;
+
+  const stateListeners = new Set<(patch: DesktopWindowStatePatch) => void>();
+  let listening = false;
+  let listenGen = 0;
+  let refreshSeq = 0;
+  let initialQueried = false;
+  let unlistenResize: TauriUnlisten | undefined;
+
+  function notifyListeners(patch: DesktopWindowStatePatch) {
+    for (const listener of Array.from(stateListeners)) {
+      listener(patch);
+    }
+  }
 
   async function safeInvokeWindow<T>(
     method: keyof Pick<
@@ -145,7 +197,7 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
     pluginCmd: string,
     fallback: T,
   ): Promise<T> {
-    if (!isDesktop) return fallback;
+    if (!currentState.isDesktop) return fallback;
     try {
       const win = resolveTauriWindow(host);
       const fn = win?.[method];
@@ -177,9 +229,12 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
   }
 
   async function toggleMaximize(): Promise<boolean> {
-    if (!isDesktop) return false;
+    if (!currentState.isDesktop) return false;
     await safeInvokeWindow("toggleMaximize", "toggle_maximize", undefined);
-    return isMaximized();
+    const next = await isMaximized();
+    currentState = { ...currentState, isMaximized: next };
+    notifyListeners({ isMaximized: next });
+    return next;
   }
 
   async function close(): Promise<void> {
@@ -190,32 +245,35 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
     await safeInvokeWindow("startDragging", "start_dragging", undefined);
   }
 
-  function subscribeWindowState(
-    listener: (patch: Partial<Pick<DesktopWindowState, "isMaximized" | "isFullscreen">>) => void,
-  ): () => void {
-    if (!isDesktop) return () => {};
-    let active = true;
-    let refreshSeq = 0;
-    let unlistenResize: TauriUnlisten | undefined;
+  const refreshWindowMetrics = () => {
+    if (!currentState.isDesktop) return;
+    const seq = ++refreshSeq;
+    void Promise.all([isMaximized(), isFullscreen()]).then(([max, full]) => {
+      if (!listening || seq !== refreshSeq || !currentState.isDesktop) return;
+      const changed = currentState.isMaximized !== max || currentState.isFullscreen !== full;
+      currentState = { ...currentState, isMaximized: max, isFullscreen: full };
+      if (changed || !initialQueried) {
+        initialQueried = true;
+        notifyListeners({ isMaximized: max, isFullscreen: full });
+      }
+    });
+  };
 
-    const refresh = () => {
-      const seq = ++refreshSeq;
-      void Promise.all([isMaximized(), isFullscreen()]).then(([max, full]) => {
-        if (!active || seq !== refreshSeq) return;
-        listener({ isMaximized: max, isFullscreen: full });
-      });
-    };
+  function attachSharedWindowListeners() {
+    if (listening || !currentState.isDesktop || stateListeners.size === 0) return;
+    listening = true;
+    const gen = ++listenGen;
 
-    refresh();
+    refreshWindowMetrics();
 
     const win = resolveTauriWindow(host);
     if (typeof win?.onResized === "function") {
       void win
         .onResized(() => {
-          if (active) refresh();
+          if (listening && gen === listenGen) refreshWindowMetrics();
         })
         .then(unlisten => {
-          if (!active) {
+          if (!listening || gen !== listenGen) {
             try {
               unlisten();
             } catch {
@@ -230,25 +288,100 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
 
     const browserWin = typeof window !== "undefined" ? window : undefined;
     const browserDoc = typeof document !== "undefined" ? document : undefined;
-    browserWin?.addEventListener("resize", refresh);
-    browserDoc?.addEventListener("fullscreenchange", refresh);
+    browserWin?.addEventListener("resize", refreshWindowMetrics);
+    browserDoc?.addEventListener("fullscreenchange", refreshWindowMetrics);
+  }
+
+  function detachSharedWindowListeners() {
+    if (!listening) return;
+    listening = false;
+    listenGen += 1;
+    const browserWin = typeof window !== "undefined" ? window : undefined;
+    const browserDoc = typeof document !== "undefined" ? document : undefined;
+    browserWin?.removeEventListener("resize", refreshWindowMetrics);
+    browserDoc?.removeEventListener("fullscreenchange", refreshWindowMetrics);
+    if (unlistenResize) {
+      const fn = unlistenResize;
+      unlistenResize = undefined;
+      try {
+        fn();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  }
+
+  async function enableCustomTitlebar(): Promise<boolean> {
+    if (handshakeStatus === "ready") return true;
+    if (handshakeStatus === "failed") return false;
+    if (handshakePromise) return handshakePromise;
+
+    handshakeStatus = "pending";
+    handshakePromise = (async () => {
+      try {
+        const invoke = resolveTauriInvoke(host);
+        if (typeof invoke !== "function") {
+          handshakeStatus = "failed";
+          return false;
+        }
+        const accepted = await invoke("enable_custom_titlebar");
+        if (accepted === false) {
+          handshakeStatus = "failed";
+          return false;
+        }
+        handshakeStatus = "ready";
+        currentState = {
+          ...currentState,
+          platform: detectedPlatform,
+          isDesktop: true,
+        };
+        notifyListeners({ platform: currentState.platform, isDesktop: true });
+        attachSharedWindowListeners();
+        return true;
+      } catch {
+        handshakeStatus = "failed";
+        currentState = {
+          platform: "web",
+          isDesktop: false,
+          isMaximized: false,
+          isFullscreen: false,
+        };
+        notifyListeners({ ...currentState });
+        return false;
+      } finally {
+        handshakePromise = null;
+      }
+    })();
+
+    return handshakePromise;
+  }
+
+  function subscribeWindowState(listener: (patch: DesktopWindowStatePatch) => void): () => void {
+    if (detectedPlatform === "web") return () => {};
+    stateListeners.add(listener);
+
+    if (currentState.isDesktop) {
+      if (listening) {
+        if (initialQueried) {
+          listener({ ...currentState });
+        }
+      } else {
+        attachSharedWindowListeners();
+      }
+    } else if (needsHandshake && handshakeStatus === "idle") {
+      void enableCustomTitlebar();
+    }
 
     return () => {
-      active = false;
-      browserWin?.removeEventListener("resize", refresh);
-      browserDoc?.removeEventListener("fullscreenchange", refresh);
-      if (unlistenResize) {
-        try {
-          unlistenResize();
-        } catch {
-          // Ignore teardown errors.
-        }
+      stateListeners.delete(listener);
+      if (stateListeners.size === 0) {
+        detachSharedWindowListeners();
       }
     };
   }
 
   function subscribeMenuAction(listener: (action: DesktopMenuAction) => void): () => void {
-    if (!isDesktop) return () => {};
+    if (!currentState.isDesktop) return () => {};
     let active = true;
     let unlistenMenu: TauriUnlisten | undefined;
 
@@ -294,8 +427,16 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
   }
 
   return {
-    platform,
-    isDesktop,
+    get platform() {
+      return currentState.platform;
+    },
+    get isDesktop() {
+      return currentState.isDesktop;
+    },
+    getSnapshot() {
+      return { ...currentState };
+    },
+    enableCustomTitlebar,
     minimize,
     toggleMaximize,
     close,
@@ -317,44 +458,69 @@ export interface DesktopWindowHookState extends DesktopWindowState {
 
 export function useDesktopWindowState(
   providedController?: DesktopWindowController,
+  options?: { enabled?: boolean },
 ): DesktopWindowHookState {
+  const enabled = options?.enabled ?? true;
   const controller = useMemo(
     () => providedController ?? createDesktopWindowController(),
     [providedController],
   );
-  const [isMaximized, setIsMaximized] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [state, setState] = useState<DesktopWindowState>(() =>
+    controller.getSnapshot
+      ? controller.getSnapshot()
+      : {
+          platform: controller.platform,
+          isDesktop: controller.isDesktop,
+          isMaximized: false,
+          isFullscreen: false,
+        },
+  );
   const stateEpochRef = useRef(0);
 
   useEffect(() => {
+    if (!enabled) return;
     const epoch = ++stateEpochRef.current;
-    setIsMaximized(false);
-    setIsFullscreen(false);
-    if (!controller.isDesktop) return;
+    const snap: DesktopWindowState = controller.getSnapshot
+      ? controller.getSnapshot()
+      : {
+          platform: controller.platform,
+          isDesktop: controller.isDesktop,
+          isMaximized: false,
+          isFullscreen: false,
+        };
+    setState(snap);
+
     let active = true;
     const unsubscribe = controller.subscribeWindowState(patch => {
       if (!active) return;
       stateEpochRef.current += 1;
-      if (patch.isMaximized !== undefined) setIsMaximized(patch.isMaximized);
-      if (patch.isFullscreen !== undefined) setIsFullscreen(patch.isFullscreen);
+      setState(prev => ({
+        platform: patch.platform ?? prev.platform,
+        isDesktop: patch.isDesktop ?? prev.isDesktop,
+        isMaximized: patch.isMaximized ?? prev.isMaximized,
+        isFullscreen: patch.isFullscreen ?? prev.isFullscreen,
+      }));
     });
-    void Promise.all([controller.isMaximized(), controller.isFullscreen()]).then(([max, full]) => {
-      if (!active || stateEpochRef.current !== epoch) return;
-      setIsMaximized(max);
-      setIsFullscreen(full);
-    });
+
+    if (!controller.getSnapshot && snap.isDesktop) {
+      void Promise.all([controller.isMaximized(), controller.isFullscreen()]).then(([max, full]) => {
+        if (!active || stateEpochRef.current !== epoch) return;
+        setState(prev => ({ ...prev, isMaximized: max, isFullscreen: full }));
+      });
+    }
+
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [controller]);
+  }, [controller, enabled]);
 
   const minimize = useCallback(() => controller.minimize(), [controller]);
   const toggleMaximize = useCallback(async () => {
     const myEpoch = ++stateEpochRef.current;
     const next = await controller.toggleMaximize();
     if (stateEpochRef.current <= myEpoch) {
-      setIsMaximized(next);
+      setState(prev => ({ ...prev, isMaximized: next }));
     }
     return next;
   }, [controller]);
@@ -362,10 +528,10 @@ export function useDesktopWindowState(
   const startDragging = useCallback(() => controller.startDragging(), [controller]);
 
   return {
-    platform: controller.platform,
-    isDesktop: controller.isDesktop,
-    isMaximized,
-    isFullscreen,
+    platform: state.platform,
+    isDesktop: state.isDesktop,
+    isMaximized: state.isMaximized,
+    isFullscreen: state.isFullscreen,
     controller,
     minimize,
     toggleMaximize,

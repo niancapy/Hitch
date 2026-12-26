@@ -36,6 +36,7 @@ fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
         serde_json::json!([
             "allow-notify-inbox",
             "allow-get-daemon-status",
+            "allow-enable-custom-titlebar",
             "core:window:allow-minimize",
             "core:window:allow-toggle-maximize",
             "core:window:allow-internal-toggle-maximize",
@@ -43,19 +44,29 @@ fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
             "core:window:allow-start-dragging",
             "core:window:allow-is-maximized",
             "core:window:allow-is-fullscreen",
-            "core:event:default"
+            "core:event:allow-listen",
+            "core:event:allow-unlisten"
         ])
+    );
+    let perms = acl["permissions"].as_array().expect("permissions array");
+    assert!(
+        !perms.contains(&serde_json::json!("core:event:default")),
+        "core:event:default must stay narrowed to allow-listen/allow-unlisten"
     );
     Ok(())
 }
 
 #[test]
-fn platform_window_chrome_uses_borderless_on_win_linux_and_overlay_on_macos() -> Result<()> {
+fn platform_window_chrome_keeps_initial_decorations_on_win_linux_and_overlay_on_macos() -> Result<()>
+{
     let context = desktop_context("127.0.0.1:9797".parse()?)?;
     let mut win_cfg = context.config().app.windows[0].clone();
 
     apply_platform_window_chrome(&mut win_cfg, false);
-    assert!(!win_cfg.decorations);
+    assert!(
+        win_cfg.decorations,
+        "Windows/Linux must keep native decorations until new frontend completes handshake"
+    );
 
     apply_platform_window_chrome(&mut win_cfg, true);
     assert!(win_cfg.decorations);
@@ -67,6 +78,27 @@ fn platform_window_chrome_uses_borderless_on_win_linux_and_overlay_on_macos() ->
         .expect("macOS traffic light position");
     assert_eq!((pos.x, pos.y), (MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y));
     Ok(())
+}
+
+#[test]
+fn desktop_chrome_capability_script_and_handshake_policy_are_strict() {
+    assert_eq!(desktop_chrome_platform("windows"), "windows");
+    assert_eq!(desktop_chrome_platform("macos"), "macos");
+    assert_eq!(desktop_chrome_platform("linux"), "linux");
+    assert_eq!(desktop_chrome_platform("freebsd"), "linux");
+
+    let win_script = desktop_chrome_init_script("windows");
+    assert!(win_script.contains("window.__HITCH_DESKTOP_CHROME__"));
+    assert!(win_script.contains("version: 1"));
+    assert!(win_script.contains("platform: \"windows\""));
+
+    let mac_script = desktop_chrome_init_script("macos");
+    assert!(mac_script.contains("platform: \"macos\""));
+
+    assert_eq!(custom_titlebar_handshake_action("main", false), Ok(true));
+    assert_eq!(custom_titlebar_handshake_action("main", true), Ok(false));
+    assert!(custom_titlebar_handshake_action("other", false).is_err());
+    assert!(custom_titlebar_handshake_action("other", true).is_err());
 }
 
 #[test]

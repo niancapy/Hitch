@@ -27,22 +27,45 @@ use tauri_plugin_notification::NotificationExt;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const WAKE: &str = "CmdOrCtrl+Shift+H";
+const DESKTOP_CHROME_VERSION: u32 = 1;
 const MACOS_TRAFFIC_LIGHT_X: f64 = 14.0;
 const MACOS_TRAFFIC_LIGHT_Y: f64 = 22.0;
 #[cfg(any(target_os = "macos", test))]
 const MENU_ACTION_EVENT: &str = "hitch://menu-action";
 
+fn desktop_chrome_platform(target_os: &str) -> &'static str {
+    match target_os {
+        "macos" => "macos",
+        "windows" => "windows",
+        _ => "linux",
+    }
+}
+
+fn desktop_chrome_init_script(platform: &str) -> String {
+    format!(
+        "window.__HITCH_DESKTOP_CHROME__ = Object.freeze({{ version: {DESKTOP_CHROME_VERSION}, platform: \"{platform}\" }});"
+    )
+}
+
+fn custom_titlebar_handshake_action(
+    window_label: &str,
+    is_macos: bool,
+) -> std::result::Result<bool, String> {
+    if window_label != "main" {
+        return Err("custom titlebar is restricted to the main window".into());
+    }
+    Ok(!is_macos)
+}
+
 fn apply_platform_window_chrome(window: &mut WindowConfig, is_macos: bool) {
+    window.decorations = true;
     if is_macos {
-        window.decorations = true;
         window.title_bar_style = TitleBarStyle::Overlay;
         window.hidden_title = true;
         window.traffic_light_position = Some(ConfigLogicalPosition {
             x: MACOS_TRAFFIC_LIGHT_X,
             y: MACOS_TRAFFIC_LIGHT_Y,
         });
-    } else {
-        window.decorations = false;
     }
 }
 
@@ -138,6 +161,18 @@ async fn get_daemon_status(app: AppHandle) -> DaemonStatusSnapshot {
     app.state::<Daemon>().status().await
 }
 
+#[tauri::command]
+fn enable_custom_titlebar(window: WebviewWindow) -> std::result::Result<bool, String> {
+    let strip_decorations =
+        custom_titlebar_handshake_action(window.label(), cfg!(target_os = "macos"))?;
+    if strip_decorations {
+        window
+            .set_decorations(false)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(true)
+}
+
 fn show(window: &WebviewWindow) -> tauri::Result<()> {
     window.unminimize()?;
     window.show()?;
@@ -213,7 +248,9 @@ fn setup(app: &mut tauri::App) -> Result<()> {
     let url = app.config().build.dev_url.as_ref().expect("daemon URL");
     let origin = url.origin();
     let first_load = AtomicBool::new(true);
-    let builder = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
+    let init_script = desktop_chrome_init_script(desktop_chrome_platform(std::env::consts::OS));
+    let builder = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .initialization_script(&init_script);
     #[cfg(target_os = "macos")]
     let builder = builder
         .decorations(true)
@@ -224,7 +261,7 @@ fn setup(app: &mut tauri::App) -> Result<()> {
             MACOS_TRAFFIC_LIGHT_Y,
         ));
     #[cfg(not(target_os = "macos"))]
-    let builder = builder.decorations(false);
+    let builder = builder.decorations(true);
     let window = builder
         .on_navigation(move |target| target.origin() == origin)
         .on_page_load(move |window, page| {
@@ -267,7 +304,11 @@ pub fn run() -> Result<()> {
         .manage(daemon)
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![notify_inbox, get_daemon_status])
+        .invoke_handler(tauri::generate_handler![
+            notify_inbox,
+            get_daemon_status,
+            enable_custom_titlebar
+        ])
         .setup(setup)
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {

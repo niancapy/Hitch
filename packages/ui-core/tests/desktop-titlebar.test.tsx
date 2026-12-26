@@ -74,28 +74,28 @@ function createMockController(
 }
 
 describe("desktopWindow runtime detection & bridge", () => {
-  it("safely detects web, windows, macos, and linux platforms without crashing in browsers", () => {
+  it("safely detects web, windows, macos, and linux platforms via __HITCH_DESKTOP_CHROME__ without crashing in browsers", () => {
     expect(isTauriRuntime({})).toBe(false);
     expect(detectDesktopPlatform({ globalObj: {}, navigatorObj: { platform: "Win32", userAgent: "Windows" } })).toBe("web");
 
-    const tauriGlobal = { __TAURI__: { core: { invoke: vi.fn() } } };
-    expect(isTauriRuntime(tauriGlobal)).toBe(true);
+    const tauriBase = { __TAURI__: { core: { invoke: vi.fn() } } };
+    expect(isTauriRuntime(tauriBase)).toBe(true);
+    // Without __HITCH_DESKTOP_CHROME__, even Tauri hosts degrade to web
+    expect(detectDesktopPlatform({ globalObj: tauriBase })).toBe("web");
+
     expect(
       detectDesktopPlatform({
-        globalObj: tauriGlobal,
-        navigatorObj: { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+        globalObj: { ...tauriBase, __HITCH_DESKTOP_CHROME__: { version: 1, platform: "windows" } },
       }),
     ).toBe("windows");
     expect(
       detectDesktopPlatform({
-        globalObj: tauriGlobal,
-        navigatorObj: { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5)" },
+        globalObj: { ...tauriBase, __HITCH_DESKTOP_CHROME__: { version: 1, platform: "macos" } },
       }),
     ).toBe("macos");
     expect(
       detectDesktopPlatform({
-        globalObj: tauriGlobal,
-        navigatorObj: { platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
+        globalObj: { ...tauriBase, __HITCH_DESKTOP_CHROME__: { version: 1, platform: "linux" } },
       }),
     ).toBe("linux");
   });
@@ -151,6 +151,7 @@ describe("desktopWindow runtime detection & bridge", () => {
       }),
     };
     const mockTauri = {
+      __HITCH_DESKTOP_CHROME__: { version: 1, platform: "macos" },
       __TAURI__: {
         window: { getCurrentWindow: () => mockWindow },
         event: {
@@ -386,5 +387,152 @@ describe("DesktopTitleBar platform rendering & interactions", () => {
     expect(container.querySelectorAll("header").length).toBe(1);
     expect(container.querySelector("header.topbar")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
+  });
+
+  it("P1-1: degrades to plain Web topbar on old Tauri hosts lacking __HITCH_DESKTOP_CHROME__ capability", () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const invoke = vi.fn(async () => true);
+    const oldHostGlobal = {
+      __TAURI_INTERNALS__: { invoke },
+      __TAURI__: { core: { invoke } },
+    };
+    expect(isTauriRuntime(oldHostGlobal)).toBe(true);
+    expect(
+      detectDesktopPlatform({
+        globalObj: oldHostGlobal,
+        navigatorObj: { platform: "Win32", userAgent: "Windows" },
+      }),
+    ).toBe("web");
+
+    const incompatibleVersionGlobal = {
+      ...oldHostGlobal,
+      __HITCH_DESKTOP_CHROME__: { version: 99, platform: "windows" },
+    };
+    expect(detectDesktopPlatform({ globalObj: incompatibleVersionGlobal })).toBe("web");
+
+    const controller = createDesktopWindowController({ globalObj: oldHostGlobal });
+    const { container } = render(
+      <Workbench
+        desktopController={controller}
+        title="旧宿主降级"
+        rail={<div>rail</div>}
+        sidebar={<div>sidebar</div>}
+        topbar={<button type="button">新建 Worker</button>}
+        inspector={<div>inspector</div>}
+        inspectorOpen={false}
+        onInspectorChange={vi.fn()}
+      >
+        <div>content</div>
+      </Workbench>,
+    );
+    expect(container.querySelector("header.topbar")).toBeTruthy();
+    expect(container.querySelector("header.desktop-titlebar")).toBeNull();
+    expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("P1-1: falls back to Web topbar when Windows/Linux enable_custom_titlebar handshake fails", async () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "enable_custom_titlebar") throw new Error("ACL denied");
+      return false;
+    });
+    const mockWin = {
+      minimize: vi.fn(async () => {}),
+      toggleMaximize: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      startDragging: vi.fn(async () => {}),
+      isMaximized: vi.fn(async () => false),
+      isFullscreen: vi.fn(async () => false),
+      onResized: vi.fn(async () => () => {}),
+    };
+    const hostGlobal = {
+      __HITCH_DESKTOP_CHROME__: { version: 1, platform: "windows" as const },
+      __TAURI__: {
+        core: { invoke },
+        window: { getCurrentWindow: () => mockWin },
+      },
+    };
+    const controller = createDesktopWindowController({ globalObj: hostGlobal });
+    const { container } = render(
+      <Workbench
+        desktopController={controller}
+        title="握手失败回退"
+        rail={<div>rail</div>}
+        sidebar={<div>sidebar</div>}
+        topbar={<button type="button">新建 Worker</button>}
+        inspector={<div>inspector</div>}
+        inspectorOpen={false}
+        onInspectorChange={vi.fn()}
+      >
+        <div>content</div>
+      </Workbench>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(invoke).toHaveBeenCalledWith("enable_custom_titlebar");
+    expect(container.querySelector("header.topbar")).toBeTruthy();
+    expect(container.querySelector("header.desktop-titlebar")).toBeNull();
+    expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
+    expect(mockWin.onResized).not.toHaveBeenCalled();
+  });
+
+  it("shares a single resize listener and single initial state query across Workbench and DesktopTitleBar", async () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const unlistenResize = vi.fn();
+    const mockWin = {
+      minimize: vi.fn(async () => {}),
+      toggleMaximize: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      startDragging: vi.fn(async () => {}),
+      isMaximized: vi.fn(async () => false),
+      isFullscreen: vi.fn(async () => false),
+      onResized: vi.fn(async () => unlistenResize),
+    };
+    const hostGlobal = {
+      __HITCH_DESKTOP_CHROME__: { version: 1, platform: "macos" as const },
+      __TAURI__: {
+        window: { getCurrentWindow: () => mockWin },
+        event: { listen: vi.fn(async () => () => {}) },
+      },
+    };
+    const controller = createDesktopWindowController({ globalObj: hostGlobal });
+    const { unmount } = render(
+      <Workbench
+        desktopController={controller}
+        title="共享订阅"
+        rail={<div>rail</div>}
+        sidebar={<div>sidebar</div>}
+        topbar={<button type="button">新建 Worker</button>}
+        inspector={<div>inspector</div>}
+        inspectorOpen={false}
+        onInspectorChange={vi.fn()}
+      >
+        <div>content</div>
+      </Workbench>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockWin.onResized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isMaximized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isFullscreen).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(unlistenResize).toHaveBeenCalledTimes(1);
   });
 });

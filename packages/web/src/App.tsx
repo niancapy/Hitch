@@ -229,7 +229,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [savedProvider, setSavedProvider] = useState("");
   const [drawer, setDrawer] = useState("");
   const [collapsed, setCollapsed] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => window.matchMedia("(max-width: 1000px)").matches,
+  );
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const composerRef = useRef<HTMLTextAreaElement>(null);

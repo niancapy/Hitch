@@ -31,7 +31,7 @@
 
 [Tauri v2 宿主](../../../packages/desktop/src-tauri/src/lib.rs) 使用独立 Cargo workspace 和锁文件。[守护进程探测](../../../packages/desktop/src-tauri/src/daemon.rs) 要求 `GET /health` 返回 HTTP 200，JSON 中 `status` 为 `ok`、`service` 为 `hitchd`、`protocol` 为 `hitch-rpc-v2`，且 `node_id` 和 `daemon_version` 均为去除首尾空白后非空的字符串。`display_name` 仅用于展示。
 
-Windows 在用户交互会话内复用通过探测的服务。仅在连接失败且未超时时用共享的 `ManagedChild` 隐藏启动，并按相同条件等待就绪。端口已占用但身份校验失败时直接报错。关闭窗口隐藏到托盘，托盘或 `CmdOrCtrl+Shift+H` 唤醒，退出仅回收自行启动的进程树。本机主窗口仅获守护状态和原生通知两项 IPC 权限。
+Windows 在用户交互会话内复用通过探测的服务。仅在连接失败且未超时时用共享的 `ManagedChild` 隐藏启动，并按相同条件等待就绪。端口已占用但身份校验失败时直接报错。关闭窗口隐藏到托盘，托盘或 `CmdOrCtrl+Shift+H` 唤醒，退出仅回收自行启动的进程树。本机主窗口（`main`，`local: true`）通过 `initialization_script` 注入 `__HITCH_DESKTOP_CHROME__` 能力标记：Windows/Linux 初始保留原生边框，待新版前端挂载并成功握手 `enable_custom_titlebar` 后由宿主关闭原生装饰，握手失败或旧宿主无标记时安全降级为普通 Web 顶栏；macOS 创建期即启用 `TitleBarStyle::Overlay` 与原生菜单栏。主窗口最小 ACL 权限仅包含 `allow-notify-inbox`、`allow-get-daemon-status`、`allow-enable-custom-titlebar`、窗口控制集（`core:window:allow-minimize`、`allow-toggle-maximize`、`allow-internal-toggle-maximize`、`allow-close`、`allow-start-dragging`、`allow-is-maximized`、`allow-is-fullscreen`）以及事件只读监听（`core:event:allow-listen`、`core:event:allow-unlisten`）。
 
 ## 验证入口
 

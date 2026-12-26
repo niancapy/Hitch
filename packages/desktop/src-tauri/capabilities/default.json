@@ -6,6 +6,7 @@
   "permissions": [
     "allow-notify-inbox",
     "allow-get-daemon-status",
+    "allow-enable-custom-titlebar",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-internal-toggle-maximize",
@@ -13,6 +14,7 @@
     "core:window:allow-start-dragging",
     "core:window:allow-is-maximized",
     "core:window:allow-is-fullscreen",
-    "core:event:default"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }
