@@ -55,6 +55,66 @@ function normalizeQueueItems(items: QueuedMessage[]) {
     .toSorted((a, b) => a.position - b.position || a.created_at_ms - b.created_at_ms);
 }
 
+const SILENT_WAIT_CLEAR_EVENTS = new Set<ThreadEvent["event_kind"]>([
+  "assistant_delta",
+  "thought_delta",
+  "tool_call",
+  "tool_result",
+  "turn_completed",
+  "turn_cancelled",
+  "turn_failed",
+  "rolled_back",
+]);
+
+function extractPayloadStartedAtMs(payload: ThreadEvent["payload"]): number | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const candidate = payload.started_at_ms;
+  return typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0 ? candidate : null;
+}
+
+function resolveFallbackTurnStartMs(candidateMs?: number | null, explicitStartedAtMs?: number | null): number {
+  const now = Date.now();
+  if (typeof explicitStartedAtMs === "number" && Number.isFinite(explicitStartedAtMs) && explicitStartedAtMs > 0) {
+    return Math.min(explicitStartedAtMs, now);
+  }
+  if (typeof candidateMs === "number" && Number.isFinite(candidateMs) && candidateMs > 0) {
+    const age = now - candidateMs;
+    if (age >= -5_000 && age < 86_400_000) {
+      return Math.min(candidateMs, now);
+    }
+  }
+  return now;
+}
+
+function threadEventsAlreadySettledOrStreaming(
+  history: readonly ThreadEvent[] | undefined,
+  summaryUpdatedAtMs?: number,
+): boolean {
+  if (!history || history.length === 0) return false;
+  const last = history.at(-1)!;
+  if (
+    last.event_kind === "assistant_delta" ||
+    last.event_kind === "thought_delta" ||
+    last.event_kind === "tool_call" ||
+    last.event_kind === "tool_result"
+  ) {
+    return true;
+  }
+  if (SILENT_WAIT_CLEAR_EVENTS.has(last.event_kind)) {
+    if (typeof summaryUpdatedAtMs === "number" && summaryUpdatedAtMs > last.created_at_ms) {
+      return false;
+    }
+    return true;
+  }
+  const latestTurnId = last.turn_id;
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const item = history[i]!;
+    if (item.turn_id !== latestTurnId) break;
+    if (SILENT_WAIT_CLEAR_EVENTS.has(item.event_kind)) return true;
+  }
+  return false;
+}
+
 type IssueOverlay =
   | { deleted: true }
   | { deleted: false; issue: BoardIssue };
@@ -99,6 +159,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [prefs, setPrefs] = useState<UiSurfacePreferences>();
   const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
+  const eventsRef = useRef<Record<string, ThreadEvent[]>>({});
+  const [turnStartedAtMsByThread, setTurnStartedAtMsByThread] = useState<Record<string, number>>({});
   const [queueByThread, setQueueByThread] = useState<Record<string, QueuedMessage[]>>({});
   const queueVersion = useRef(new Map<string, number>());
   const loadedQueueThreads = useRef(new Set<string>());
@@ -324,8 +386,28 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       setEvents(current => {
         const history = [...(current[id] ?? []), event];
         // The client already orders replay and live events by sequence.
-        return { ...current, [id]: isRollback(event) ? projectVisibleEvents(history) : history };
+        const projected = isRollback(event) ? projectVisibleEvents(history) : history;
+        const next = { ...current, [id]: projected };
+        eventsRef.current = next;
+        return next;
       });
+      if (SILENT_WAIT_CLEAR_EVENTS.has(event.event_kind)) {
+        setTurnStartedAtMsByThread(current => {
+          if (!(id in current)) return current;
+          const next = { ...current };
+          delete next[id];
+          return next;
+        });
+      } else if (event.event_kind === "turn_started" || event.event_kind === "user_message") {
+        const fallbackStart = resolveFallbackTurnStartMs(
+          event.created_at_ms,
+          extractPayloadStartedAtMs(event.payload),
+        );
+        setTurnStartedAtMsByThread(current => {
+          if (current[id] !== undefined) return current;
+          return { ...current, [id]: fallbackStart };
+        });
+      }
     },
   }));
 
@@ -672,6 +754,31 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     activeQueueThread.current = thread_id;
   }
 
+  function clearTurnStarted(thread_id: string) {
+    setTurnStartedAtMsByThread(current => {
+      if (!(thread_id in current)) return current;
+      const next = { ...current };
+      delete next[thread_id];
+      return next;
+    });
+  }
+
+  async function sendPrompt(params: { thread_id: string; text: string }) {
+    const startedAt = Date.now();
+    setTurnStartedAtMsByThread(current => ({ ...current, [params.thread_id]: startedAt }));
+    try {
+      return await client.threadPrompt(params);
+    } catch (err) {
+      setTurnStartedAtMsByThread(current => {
+        if (current[params.thread_id] !== startedAt) return current;
+        const next = { ...current };
+        delete next[params.thread_id];
+        return next;
+      });
+      throw err;
+    }
+  }
+
   async function loadThreadQueue(thread_id: string, signal?: AbortSignal) {
     if (client.state !== "connected") return;
     loadedQueueThreads.current.add(thread_id);
@@ -925,7 +1032,24 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           settingsId && settingsId !== target.current && selectSettings(settingsId),
           refreshHosts(),
           client.profileList().then(setProfiles),
-          client.threadList().then(setThreads),
+          client.threadList().then(rows => {
+            setThreads(rows);
+            setTurnStartedAtMsByThread(current => {
+              let changed = false;
+              const next = { ...current };
+              for (const row of rows) {
+                if (
+                  row.status === "running" &&
+                  next[row.thread_id] === undefined &&
+                  !threadEventsAlreadySettledOrStreaming(eventsRef.current[row.thread_id], row.updated_at_ms)
+                ) {
+                  next[row.thread_id] = resolveFallbackTurnStartMs(row.updated_at_ms);
+                  changed = true;
+                }
+              }
+              return changed ? next : current;
+            });
+          }),
           client.prefsUiSurfaceGet().then(setPrefs),
           refreshInbox(),
           ...Array.from(queueThreadIds, tid => loadThreadQueue(tid, controller.signal)),
@@ -1070,7 +1194,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
     bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
     getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
-    threads, setThreads, events, queueByThread, loadThreadQueue, setActiveQueueThread, reconnectEpoch,
+    threads, setThreads, events, turnStartedAtMsByThread, sendPrompt, clearTurnStarted,
+    queueByThread, loadThreadQueue, setActiveQueueThread, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox,

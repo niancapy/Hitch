@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  ClientOptions, DiffFile, HitchRpcClient, PermissionRequest, PtySessionKind, PtySessionSummary,
+  ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionRequest, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
@@ -9,12 +9,13 @@ import {
   IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconSun, IconTerminal, Inbox, type Message, type ReviewDraft,
   ArenaPanel, ComparisonDiff, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
-  type SettingsSection, type SidebarThreadItem, TraceWaterfallPanel, WelcomeEmptyState, WorkerProfilesPanel,
+  type SettingsSection, type SidebarThreadItem, ThreadApprovalBar, TraceWaterfallPanel, WelcomeEmptyState, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
 import { useGateway } from "./useGateway";
 import { useTheme } from "./theme";
+import { giveBackUnsentDraft } from "./unsentDraft";
 
 const TerminalSession = lazy(() => import("./TerminalSession"));
 const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
@@ -30,8 +31,8 @@ function turnActive(last?: ThreadEvent) {
     !["turn_cancelled", "turn_failed", "turn_completed", "rolled_back", "model_changed"].includes(last.event_kind));
 }
 
-function BackgroundChat({ client, id, events, onError, onSelect }: {
-  client: HitchRpcClient; id: string; events: ThreadEvent[]; onError: (message: string) => void; onSelect: () => void;
+function BackgroundChat({ client, id, events, turnStartedAtMs, onError, onSelect }: {
+  client: HitchRpcClient; id: string; events: ThreadEvent[]; turnStartedAtMs?: number; onError: (message: string) => void; onSelect: () => void;
 }) {
   useEffect(() => {
     const sub = client.threadSubscribe({ thread_id: id, after_seq: 0 });
@@ -39,7 +40,7 @@ function BackgroundChat({ client, id, events, onError, onSelect }: {
     return () => { sub.unsubscribe().catch(error => onError(error.message)); };
   }, [client, id, onError]);
   return <>
-    <div className="history"><Timeline events={events} busy onRollback={onSelect} /></div>
+    <div className="history"><Timeline events={events} turnStartedAtMs={turnStartedAtMs} busy onRollback={onSelect} /></div>
     <Button onClick={onSelect}>切换到此对话</Button>
   </>;
 }
@@ -227,8 +228,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     else sessionStorage.removeItem(key);
   }, [id, terminal, terminals, local, remoteId]);
 
-  async function selectThread(next: ThreadSummary, keepMessage = false) {
-    if (!keepMessage) void gateway.loadThreadQueue(next.thread_id);
+  async function selectThread(next: ThreadSummary, skipQueueLoad = false) {
+    if (!skipQueueLoad) void gateway.loadThreadQueue(next.thread_id);
     const subscription = client.threadSubscribe({ thread_id: next.thread_id, after_seq: 0 });
     try {
       await subscription;
@@ -237,7 +238,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       await subscription.unsubscribe();
       throw error;
     }
-    if (keepMessage) setMessages(current => ({ ...current, [id]: "", [next.thread_id]: message }));
     activate(next.thread_id, subscription.unsubscribe);
   }
 
@@ -383,12 +383,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
-  function send({ adapter, text, model, effort, permission_mode }: Message) {
-    return run(async () => {
-      pinned.current = true;
-      if (active) {
-        await client.threadSteer({ thread_id: id, text });
-        return;
+  async function send({ adapter, text, model, effort, permission_mode }: Message): Promise<boolean> {
+    const sourceThreadId = id;
+    let targetThreadId = sourceThreadId;
+    pinned.current = true;
+    setError("");
+    setMessages(prev => (prev[sourceThreadId] ? { ...prev, [sourceThreadId]: "" } : prev));
+    try {
+      if (active && sourceThreadId) {
+        await client.threadSteer({ thread_id: sourceThreadId, text });
+        return true;
       }
       let current = thread;
       if (!current || adapterKey(current.adapter) !== adapterKey(adapter)) {
@@ -400,16 +404,48 @@ export function App({ socketFactory, onBackgroundPermission }: {
         const created = current;
         gateway.setThreads(rows => [created, ...rows]);
         await selectThread(created, true);
+        targetThreadId = created.thread_id;
+        if (sourceThreadId !== targetThreadId) {
+          setMessages(prev => {
+            const typedDuringCreate = prev[sourceThreadId];
+            if (!typedDuringCreate) return prev;
+            const nextExisting = prev[targetThreadId] ?? "";
+            return {
+              ...prev,
+              [sourceThreadId]: "",
+              [targetThreadId]: nextExisting ? `${typedDuringCreate}\n\n${nextExisting}` : typedDuringCreate,
+            };
+          });
+        }
       }
       const thread_id = current.thread_id;
+      targetThreadId = thread_id;
       if (model) await client.threadSetModel({ thread_id, adapter, model, effort });
-      await client.threadPrompt({ thread_id, text });
-      setMessages(previous => ({ ...previous, [thread_id]: "" }));
+      await gateway.sendPrompt({ thread_id, text });
+      return true;
+    } catch (err) {
+      const reason = (err as Error)?.message || String(err);
+      setMessages(prev => giveBackUnsentDraft(prev, targetThreadId, text));
+      setError("消息发送失败，已退回草稿 · " + reason);
+      return false;
+    }
+  }
+
+  function resolvePermission(params: InboxResolvePermissionParams) {
+    return run(async () => {
+      await client.inboxResolvePermission(params);
+      setDrafts(previous => {
+        const next = { ...previous };
+        delete next[params.request_id];
+        return next;
+      });
+      await gateway.refreshInbox();
     });
   }
 
   function cancel(params: ThreadTurnParams) {
     void run(async () => {
+      gateway.clearTurnStarted(params.thread_id);
       await client.threadCancel(params);
       await gateway.refreshInbox();
     });
@@ -417,6 +453,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function rollback(turn_id: string) {
     void run(async () => {
+      gateway.clearTurnStarted(id);
       await client.threadRollback({ thread_id: id, turn_id });
       await gateway.refreshInbox();
     });
@@ -558,6 +595,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
   </>;
 
   const pendingThreadIds = useMemo(() => new Set(requests.map(r => r.thread_id)), [requests]);
+  const activeThreadRequests = useMemo(
+    () => (thread ? requests.filter(r => r.thread_id === thread.thread_id) : []),
+    [requests, thread],
+  );
 
   const sidebarThreadItems: SidebarThreadItem[] = threads.map(t => {
     const lastEvent = gateway.events[t.thread_id]?.at(-1);
@@ -759,6 +800,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             events={events}
             onRollback={rollback}
             busy={busy || !!active}
+            turnStartedAtMs={gateway.turnStartedAtMsByThread[thread.thread_id]}
             continuation={gateway.continuationsByThread[thread.thread_id]}
             continuationBusy={busy}
             onCancelContinuation={() => { void gateway.cancelTurnContinuation(thread.thread_id); }}
@@ -824,6 +866,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
         busy={busy}
         threadRunning={Boolean(active)}
         disabled={busy}
+        approvalBar={activeThreadRequests.length > 0 ? (
+          <ThreadApprovalBar
+            requests={activeThreadRequests}
+            drafts={drafts}
+            onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
+            onResolve={resolvePermission}
+            busy={busy}
+          />
+        ) : undefined}
         queueItems={thread ? (gateway.queueByThread[thread.thread_id] ?? []) : undefined}
         onEnqueue={thread ? (queuedText, frozen_config) =>
           gateway.enqueueThreadMessage({
@@ -983,16 +1034,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
       alerts={gateway.inboxAlerts} projects={gateway.projects} nodes={nodes} onJumpToIssue={jumpToIssue}
-      drafts={drafts} onDraft={(key, value) => setDrafts({ ...drafts, [key]: value })}
-      onCancel={cancel} onResolve={params => run(async () => {
-        await client.inboxResolvePermission(params);
-        setDrafts(previous => {
-          const next = { ...previous };
-          delete next[params.request_id];
-          return next;
-        });
-        await gateway.refreshInbox();
-      })} />}
+      drafts={drafts} onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
+      onCancel={cancel} onResolve={resolvePermission} />}
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}
       bootstrap={gateway.bootstrap} connect={gateway.connect}
       refresh={gateway.refreshHosts} onManage={manage}
@@ -1082,6 +1125,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
               onClick={() => select(item.id)}>{item.label}</Button>}
             {item.pty ? terminalPane(item.pty) : selected ? chatPane :
               <BackgroundChat client={client} id={item.id} events={gateway.events[item.id] ?? []}
+                turnStartedAtMs={gateway.turnStartedAtMsByThread[item.id]}
                 onError={gateway.setError} onSelect={() => select(item.id)} />}
           </section>;
         })}

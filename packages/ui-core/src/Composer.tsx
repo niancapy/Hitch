@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type {
   AdapterKind,
   NodeSettingsSnapshot,
@@ -161,6 +161,7 @@ type ComposerProps = {
   onCancel?: () => void;
   onOpenTerminal?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  approvalBar?: ReactNode;
   queueItems?: QueuedMessage[];
   onEnqueue?: (text: string, frozenConfig: QueuedMessageConfig) => Promise<boolean>;
   onSaveQueueEdit?: (
@@ -188,6 +189,7 @@ export function Composer({
   onCancel,
   onOpenTerminal,
   textareaRef,
+  approvalBar,
   queueItems,
   onEnqueue,
   onSaveQueueEdit,
@@ -195,6 +197,15 @@ export function Composer({
 }: ComposerProps) {
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const resolvedTextareaRef = textareaRef ?? internalTextareaRef;
+  const latestTextRef = useRef(text);
+  latestTextRef.current = text;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [choice, setChoice] = useState(adapter && adapterKey(adapter));
   const [modelRequired, setModelRequired] = useState(false);
@@ -308,6 +319,7 @@ export function Composer({
 
   return (
     <div className="composer-dock">
+      {approvalBar}
       {queueItems !== undefined && (
         <MessageQueueTray
           items={queueItems}
@@ -360,27 +372,33 @@ export function Composer({
           if (!slot) return;
 
           if (isRunning && onEnqueue) {
+            const submittedText = text;
             setSubmittingQueue(true);
             try {
               const enqueued = await onEnqueue(trimmed, buildFrozenConfig());
-              if (enqueued) onTextChange("");
+              if (enqueued && mountedRef.current && latestTextRef.current === submittedText) {
+                onTextChange("");
+              }
             } finally {
               setSubmittingQueue(false);
             }
             return;
           }
 
+          const submittedText = text;
           const model = modelValue.trim();
           const effort = effortValue.trim();
           const changed = model !== initialModel || effort !== initialEffort;
           if (
-            await onSend({
+            (await onSend({
               text: trimmed,
               adapter: slot.adapter,
               model: changed ? model : "",
               effort: effort || null,
               permission_mode: permMode,
-            })
+            })) &&
+            mountedRef.current &&
+            latestTextRef.current === submittedText
           ) {
             onTextChange("");
           }

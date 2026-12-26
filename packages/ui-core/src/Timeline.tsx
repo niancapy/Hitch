@@ -221,6 +221,80 @@ function isTurnLive(events: readonly ThreadEvent[]): boolean {
   return !["turn_completed", "turn_failed", "turn_cancelled", "rolled_back"].includes(last.event_kind);
 }
 
+export const SILENT_THINKING_THRESHOLD_SEC = 10;
+
+export function formatSilentDuration(elapsedSec: number): string {
+  const safe = Math.max(0, Math.floor(elapsedSec));
+  if (safe < 60) return `${safe}s`;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+export function formatApproxTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `~${(Math.round((tokens / 1_000_000) * 10) / 10).toFixed(1)}M tokens`;
+  if (tokens >= 1_000) return `~${(Math.round((tokens / 1_000) * 10) / 10).toFixed(1)}K tokens`;
+  return `~${Math.round(tokens)} tokens`;
+}
+
+function positiveFinite(value: JsonValue | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function readUsageTokens(obj: Record<string, JsonValue | undefined>): number | null {
+  const direct =
+    positiveFinite(obj.context_tokens) ??
+    positiveFinite(obj.estimated_tokens) ??
+    positiveFinite(obj.total_tokens) ??
+    positiveFinite(obj.totalTokens) ??
+    positiveFinite(obj.total);
+  if (direct !== null) return direct;
+  const input =
+    positiveFinite(obj.input_tokens) ??
+    positiveFinite(obj.inputTokens) ??
+    positiveFinite(obj.input) ??
+    0;
+  const output =
+    positiveFinite(obj.output_tokens) ??
+    positiveFinite(obj.outputTokens) ??
+    positiveFinite(obj.output) ??
+    0;
+  const sum = input + output;
+  return sum > 0 ? sum : null;
+}
+
+export function extractLatestTokenCount(
+  events: readonly ThreadEvent[],
+  explicitTokens?: number | null,
+): number | null {
+  if (typeof explicitTokens === "number" && Number.isFinite(explicitTokens) && explicitTokens > 0) {
+    return explicitTokens;
+  }
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const payload = events[i]!.payload;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) continue;
+    const usage = payload.usage;
+    if (usage && typeof usage === "object" && !Array.isArray(usage)) {
+      const fromUsage = readUsageTokens(usage);
+      if (fromUsage !== null) return fromUsage;
+    }
+    const fromTop = readUsageTokens(payload);
+    if (fromTop !== null) return fromTop;
+  }
+  return null;
+}
+
+const FIRST_OUTPUT_EVENT_KINDS = new Set<ThreadEvent["event_kind"]>([
+  "assistant_delta",
+  "thought_delta",
+  "tool_call",
+  "tool_result",
+]);
+
+function hasTurnStartedOutput(events: readonly ThreadEvent[]): boolean {
+  return events.some(event => FIRST_OUTPUT_EVENT_KINDS.has(event.event_kind));
+}
+
 export type TurnContinuationBannerProps = {
   record?: TurnContinuationRecord;
   busy?: boolean;
@@ -276,6 +350,8 @@ export type TimelineProps = {
   continuation?: TurnContinuationRecord;
   onCancelContinuation?: () => void;
   continuationBusy?: boolean;
+  turnStartedAtMs?: number | null;
+  estimatedContextTokens?: number | null;
 };
 
 export function Timeline({
@@ -288,12 +364,15 @@ export function Timeline({
   continuation,
   onCancelContinuation,
   continuationBusy = false,
+  turnStartedAtMs,
+  estimatedContextTokens,
 }: TimelineProps) {
   const [selected, setSelected] = useState<string>();
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [copiedTurnId, setCopiedTurnId] = useState<string>("");
   const [activeTurnId, setActiveTurnId] = useState<string>("");
   const [hoveredTurnId, setHoveredTurnId] = useState<string>("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const turnRefs = useRef(new Map<string, HTMLElement>());
 
   const visible = useMemo(() => projectVisibleEvents(events), [events]);
@@ -310,6 +389,35 @@ export function Timeline({
   }, [visible]);
 
   const turnIdSet = useMemo(() => new Set(turns.map(([id]) => id)), [turns]);
+
+  const isSilentWaiting = useMemo(() => {
+    if (typeof turnStartedAtMs !== "number" || !Number.isFinite(turnStartedAtMs)) return false;
+    const lastTurnEvents = turns.at(-1)?.[1];
+    if (!lastTurnEvents || lastTurnEvents.length === 0) return true;
+    if (isTurnLive(lastTurnEvents)) {
+      return !hasTurnStartedOutput(lastTurnEvents);
+    }
+    const terminalEvent = lastTurnEvents.at(-1)!;
+    return terminalEvent.created_at_ms < turnStartedAtMs;
+  }, [turnStartedAtMs, turns]);
+
+  useEffect(() => {
+    if (!isSilentWaiting) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isSilentWaiting, turnStartedAtMs]);
+
+  const approxTokens = useMemo(
+    () => extractLatestTokenCount(visible, estimatedContextTokens),
+    [visible, estimatedContextTokens],
+  );
+  const silentElapsedSec =
+    isSilentWaiting && typeof turnStartedAtMs === "number"
+      ? Math.max(0, Math.floor((Math.max(nowMs, Date.now()) - turnStartedAtMs) / 1000))
+      : 0;
 
   useEffect(() => {
     if (!turns.length) {
@@ -507,6 +615,19 @@ export function Timeline({
             </article>
           );
         })}
+        {isSilentWaiting && (
+          <div className="silent-thinking-row" role="status" aria-live="polite">
+            <span className="status-dot running" aria-hidden="true" />
+            <span className="silent-thinking-label">思考中…</span>
+            {silentElapsedSec >= SILENT_THINKING_THRESHOLD_SEC && (
+              <span className="silent-thinking-metrics tabular">
+                {" "}
+                <span>{formatSilentDuration(silentElapsedSec)}</span>
+                {approxTokens !== null && <span>{` · ${formatApproxTokens(approxTokens)}`}</span>}
+              </span>
+            )}
+          </div>
+        )}
         <TurnContinuationBanner
           record={continuation}
           busy={continuationBusy}
