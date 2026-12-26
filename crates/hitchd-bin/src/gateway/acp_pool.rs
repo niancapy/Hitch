@@ -1,5 +1,16 @@
-use super::GatewayState;
+use super::{
+    GatewayState,
+    rpc::{RpcResult, internal},
+    runtime::disabled,
+};
+use hitchd_acp::{AcpSessionConfig, process_cage::OsSandboxPolicy, stdio_acp::StdioAcpEndpoint};
+use hitchd_protocol::{AdapterKind, PermissionMode};
 use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tokio::task::AbortHandle;
 
 pub const ACP_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 pub const ACP_MAX_IDLE_SESSIONS: usize = 4;
@@ -23,7 +34,152 @@ impl Default for AcpIdlePoolPolicy {
     }
 }
 
+const STANDBY_TTL: Duration = Duration::from_secs(120);
+const MAX_STANDBY: usize = 2;
+
+#[derive(PartialEq, Eq)]
+struct StandbyKey {
+    adapter: AdapterKind,
+    cwd: PathBuf,
+    mode: PermissionMode,
+    sandbox: OsSandboxPolicy,
+    revision: u64,
+}
+
+impl StandbyKey {
+    fn new(config: &AcpSessionConfig, revision: u64) -> Self {
+        Self {
+            adapter: config.adapter.clone(),
+            cwd: config.workspace_root.clone(),
+            mode: config.permission_mode,
+            sandbox: config.os_sandbox.clone(),
+            revision,
+        }
+    }
+}
+
+struct Standby {
+    key: StandbyKey,
+    since: Instant,
+    ready: Option<StdioAcpEndpoint>,
+    worker: AbortHandle,
+}
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct StandbyPool(Mutex<Vec<Standby>>);
+
+impl StandbyPool {
+    fn live(&self, now: Instant, revision: u64) -> std::sync::MutexGuard<'_, Vec<Standby>> {
+        let mut pool = self.0.lock().unwrap();
+        pool.retain(|entry| {
+            entry.key.revision == revision
+                && now.saturating_duration_since(entry.since) < STANDBY_TTL
+        });
+        pool
+    }
+}
+
 impl GatewayState {
+    pub(super) fn prewarm_stdio(
+        self: &Arc<Self>,
+        adapter: &AdapterKind,
+        cwd: &Path,
+        mode: PermissionMode,
+    ) {
+        if !self.spawner.native_acp()
+            || matches!(adapter, AdapterKind::BuiltinPi | AdapterKind::SystemPi)
+        {
+            return;
+        }
+        let revision = self.registry.config().config_revision;
+        let Ok(slot) = self.registry.ensure_enabled(adapter) else {
+            return;
+        };
+        let config = self.session_config(slot.config, cwd.to_owned(), mode, None, None);
+        let key = StandbyKey::new(&config, revision);
+        let since = Instant::now();
+        let mut pool = self.workspaces.standby.live(since, revision);
+        if pool.len() >= MAX_STANDBY || pool.iter().any(|entry| entry.key == key) {
+            return;
+        }
+        let registry = self.registry.clone();
+        let state = Arc::downgrade(self);
+        let worker = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::from_std(since + STANDBY_TTL);
+            let result = tokio::time::timeout_at(
+                deadline,
+                StdioAcpEndpoint::spawn_and_initialize(&registry, config),
+            )
+            .await;
+            {
+                let Some(state) = state.upgrade() else { return };
+                let mut pool = state
+                    .workspaces
+                    .standby
+                    .live(Instant::now(), registry.config().config_revision);
+                let Some(index) = pool
+                    .iter()
+                    .position(|entry| entry.worker.id() == tokio::task::id())
+                else {
+                    return;
+                };
+                let Ok(Ok(endpoint)) = result else {
+                    pool.swap_remove(index);
+                    eprintln!("hitchd: standby ACP initialization failed");
+                    return;
+                };
+                pool[index].ready = Some(endpoint);
+            }
+            tokio::time::sleep_until(deadline).await;
+            if let Some(state) = state.upgrade() {
+                drop(
+                    state
+                        .workspaces
+                        .standby
+                        .live(Instant::now(), registry.config().config_revision),
+                );
+            }
+        });
+        pool.push(Standby {
+            key,
+            since,
+            ready: None,
+            worker: worker.abort_handle(),
+        });
+    }
+
+    pub(super) fn take_standby(
+        &self,
+        config: &AcpSessionConfig,
+    ) -> RpcResult<Option<StdioAcpEndpoint>> {
+        let revision = self.registry.config().config_revision;
+        let mut pool = self.workspaces.standby.live(Instant::now(), revision);
+        let key = StandbyKey::new(config, revision);
+        let Some(index) = pool.iter().position(|entry| entry.key == key) else {
+            return Ok(None);
+        };
+        let Some(mut endpoint) = pool[index].ready.take() else {
+            return Ok(None);
+        };
+        pool.swap_remove(index);
+        drop(pool);
+        self.registry
+            .ensure_enabled(&config.adapter)
+            .map_err(disabled)?;
+        if self.registry.config().config_revision != revision
+            || !endpoint.is_running().map_err(internal)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(endpoint))
+    }
+
     pub(super) async fn reap_idle_sessions(&self) {
         loop {
             tokio::time::sleep(ACP_REAP_INTERVAL).await;
@@ -32,6 +188,11 @@ impl GatewayState {
     }
 
     pub fn reap_idle_sessions_at(&self, now: Instant, policy: AcpIdlePoolPolicy) -> usize {
+        drop(
+            self.workspaces
+                .standby
+                .live(now, self.registry.config().config_revision),
+        );
         let mut idle = Vec::new();
         for (id, session) in self.sessions.lock().unwrap().iter() {
             if !session.turn_guard.is_in_flight()

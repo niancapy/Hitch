@@ -166,9 +166,50 @@ fn effective_token_budget(context_window: usize) -> usize {
     (((window as f64) * REPLAY_WINDOW_SHARE).floor() as usize).max(1)
 }
 
+#[cfg(test)]
+thread_local! {
+    static ESTIMATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn wave1_replay_counts_each_weight_once_and_keeps_exact_suffix() {
+    let mut history = vec![ReplayTurnMessage::user("old"); 1024];
+    history.extend([
+        ReplayTurnMessage::user("abc"),
+        ReplayTurnMessage::assistant("界界界界"),
+        ReplayTurnMessage::user("untouched"),
+    ]);
+    ESTIMATES.set(0);
+    let result = trim_replay_history(
+        &history,
+        &ReplayBudgetConfig {
+            context_window: 24,
+            max_prompt_bytes: Some(18),
+            part_char_cap: 2,
+        },
+    );
+    assert_eq!(result.omitted_messages, 1024);
+    assert_eq!(result.clipped_parts, 2);
+    assert_eq!(
+        result.messages,
+        [
+            ReplayTurnMessage::user("ab"),
+            ReplayTurnMessage::assistant("界界"),
+            ReplayTurnMessage::user("untouched"),
+        ]
+    );
+    assert!(
+        ESTIMATES.get() <= 2 * history.len(),
+        "{} estimates",
+        ESTIMATES.get()
+    );
+}
+
 /// Conservative CJK-aware token estimate (`~1/3` token per ASCII char, `~1` token
 /// per non-ASCII/CJK scalar value).
 pub fn estimate_replay_tokens(text: &str) -> usize {
+    #[cfg(test)]
+    ESTIMATES.set(ESTIMATES.get() + 1);
     if text.is_empty() {
         return 0;
     }
@@ -249,24 +290,16 @@ pub fn trim_replay_history(
         messages.iter().cloned().map(|msg| (msg, false)).collect();
     let last_user_idx = working.iter().rposition(|(m, _)| m.role == ReplayRole::User);
 
-    let exceeds_budget = |items: &[(ReplayTurnMessage, bool)]| -> bool {
-        let total_tokens: usize = items
-            .iter()
-            .map(|(m, _)| estimate_replay_tokens(&m.text))
-            .sum();
-        if total_tokens > token_budget {
-            return true;
-        }
-        if let Some(byte_limit) = max_bytes {
-            let total_bytes: usize = items.iter().map(|(m, _)| m.text.len()).sum();
-            if total_bytes > byte_limit {
-                return true;
-            }
-        }
-        false
+    let mut weights: Vec<_> = working
+        .iter()
+        .map(|(msg, _)| estimate_replay_tokens(&msg.text))
+        .collect();
+    let mut tokens: usize = weights.iter().sum();
+    let mut bytes: usize = working.iter().map(|(msg, _)| msg.text.len()).sum();
+    let exceeds_budget = |tokens: usize, bytes: usize| {
+        tokens > token_budget || max_bytes.is_some_and(|limit| bytes > limit)
     };
-
-    if !exceeds_budget(&working) {
+    if !exceeds_budget(tokens, bytes) {
         return ReplayTrimResult {
             messages: working.into_iter().map(|(m, _)| m).collect(),
             omitted_messages: 0,
@@ -282,6 +315,10 @@ pub fn trim_replay_history(
         }
         let (next_text, did_clip) = clip_utf8_text(&msg.text, part_char_cap);
         if did_clip {
+            let weight = estimate_replay_tokens(&next_text);
+            tokens = tokens - weights[idx] + weight;
+            weights[idx] = weight;
+            bytes = bytes - msg.text.len() + next_text.len();
             msg.text = next_text;
             *clipped = true;
         }
@@ -292,12 +329,16 @@ pub fn trim_replay_history(
     let mut start_idx = 0usize;
     let mut omitted_messages = 0usize;
 
-    while exceeds_budget(&working[start_idx..]) {
+    while exceeds_budget(tokens, bytes) {
         let slice = &working[start_idx..];
         let protected_rel = last_user_idx.map(|abs| abs - start_idx);
         let Some(drop_count) = next_omittable_turn_len(slice, protected_rel) else {
             break;
         };
+        for idx in start_idx..start_idx + drop_count {
+            tokens -= weights[idx];
+            bytes -= working[idx].0.text.len();
+        }
         start_idx += drop_count;
         omitted_messages += drop_count;
     }

@@ -299,7 +299,7 @@ pub struct StdioAcpEndpoint {
     child: ManagedChild,
     _lease: ActiveSessionLease,
     quirks: AdapterQuirkHandler,
-    permissions: Arc<dyn AcpPermissionHandler>,
+    permissions: Option<Arc<dyn AcpPermissionHandler>>,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     stderr_control: mpsc::UnboundedSender<StderrCommand>,
@@ -450,6 +450,19 @@ impl StdioAcpEndpoint {
         mut config: AcpSessionConfig,
         permissions: Arc<dyn AcpPermissionHandler>,
     ) -> Result<Self, AcpError> {
+        let model = config.model.take();
+        let effort = config.effort.take();
+        Self::spawn_and_initialize(registry, config)
+            .await?
+            .open_session(permissions, model, effort)
+            .await
+    }
+
+    /// Initialize transport only. A standby process has no session or permission handler.
+    pub async fn spawn_and_initialize(
+        registry: &NodeAgentRegistry,
+        mut config: AcpSessionConfig,
+    ) -> Result<Self, AcpError> {
         let lease = registry.acquire_session(&config.adapter)?;
         config.workspace_root = std::path::absolute(config.workspace_root)?;
         let quirks = AdapterQuirkHandler::new(config);
@@ -465,7 +478,7 @@ impl StdioAcpEndpoint {
             child,
             _lease: lease,
             quirks,
-            permissions,
+            permissions: None,
             stdin,
             stdout,
             stderr_control,
@@ -476,18 +489,11 @@ impl StdioAcpEndpoint {
             pending_permission: None,
             pending_available_commands: None,
         };
-        endpoint.handshake().await?;
-        Ok(endpoint)
-    }
-
-    async fn handshake(&mut self) -> Result<(), AcpError> {
-        self.session_id.clear();
-        self.pending_available_commands = None;
-        let init = self
+        let init = endpoint
             .request(
                 "initialize",
                 json!({
-                    "protocolVersion": 1, "clientCapabilities": self.quirks.client_capabilities(),
+                    "protocolVersion": 1, "clientCapabilities": endpoint.quirks.client_capabilities(),
                 }),
                 &mut Turn::default(),
             )
@@ -495,6 +501,20 @@ impl StdioAcpEndpoint {
         if init["protocolVersion"] != 1 {
             return Err(AcpError::Protocol("unsupported ACP version"));
         }
+        Ok(endpoint)
+    }
+
+    pub fn is_running(&mut self) -> Result<bool, AcpError> {
+        Ok(self.child.try_wait()?.is_none())
+    }
+
+    pub async fn open_session(
+        mut self,
+        permissions: Arc<dyn AcpPermissionHandler>,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<Self, AcpError> {
+        self.permissions = Some(permissions);
         let config = &self.quirks.config;
         let servers = if config.permission_mode == PermissionMode::ReadOnly {
             &[][..]
@@ -517,11 +537,9 @@ impl StdioAcpEndpoint {
             .filter(|id| !id.is_empty())
             .ok_or(AcpError::Protocol("missing sessionId"))?
             .to_owned();
-        let config = &self.quirks.config;
-        if let Some(model) = config.model.clone() {
-            self.set_model(&model, config.effort.clone().as_deref())
-                .await?;
-        } else if let Some(effort) = &config.effort {
+        if let Some(model) = model {
+            self.set_model(&model, effort.as_deref()).await?;
+        } else if let Some(effort) = effort {
             self.request(
                 "session/set_config_option",
                 json!({"sessionId":self.session_id, "configId":"effort", "value":effort}),
@@ -529,7 +547,7 @@ impl StdioAcpEndpoint {
             )
             .await?;
         }
-        Ok(())
+        Ok(self)
     }
 
     async fn write(&mut self, message: Value) -> Result<(), AcpError> {
@@ -673,6 +691,8 @@ impl StdioAcpEndpoint {
         } else {
             self.pending_permission = Some(id.clone());
             self.permissions
+                .as_ref()
+                .expect("open ACP session")
                 .resolve(AcpPermissionRequest {
                     request_id: request_id.clone(),
                     tool_name,

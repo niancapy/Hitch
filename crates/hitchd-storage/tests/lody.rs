@@ -254,7 +254,8 @@ fn thread_message_queue_preserves_order_in_place_edit_noop_timestamp_and_pop() {
     );
 
     // Pop FIFO head atomically marks Dispatched.
-    let popped1 = storage.pop_next_queued_message(&tid, 6_000).unwrap().unwrap();
+    let (popped1, remaining) = storage.claim_queued_message(&tid, 6_000).unwrap().unwrap();
+    assert_eq!(remaining, listed[1..]);
     assert_eq!(popped1.queue_id.as_str(), "q-2");
     assert_eq!(popped1.status, QueuedMessageStatus::Dispatched);
     assert_eq!(popped1.updated_at_ms, 6_000);

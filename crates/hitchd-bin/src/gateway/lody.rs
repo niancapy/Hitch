@@ -653,6 +653,18 @@ impl GatewayState {
         Ok(ThreadQueueRemoveResult { removed })
     }
 
+    pub(super) fn schedule_queue_dispatch(self: &Arc<Self>, thread_id: ThreadId) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = state.dispatch_next_queued_message(&thread_id).await {
+                eprintln!(
+                    "hitchd: failed to auto-dispatch next queued message for {}: {}",
+                    thread_id.0, err.message
+                );
+            }
+        });
+    }
+
     /// Atomically claims the idle session & workspace, pops the next queued message for
     /// `thread_id`, broadcasts `Dispatched` with the remaining queue snapshot, and starts the
     /// next turn using its `frozen_config`.
@@ -664,37 +676,27 @@ impl GatewayState {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RpcResult<Option<TurnId>>> + Send + 'a>>
     {
         Box::pin(async move {
-            let thread = self.thread(thread_id)?;
-            if self.active_turn(&thread).is_some() {
-                return Ok(None);
-            }
-            if self
+            let Some(thread) = self
                 .hub
                 .storage
-                .peek_next_queued_message(thread_id)
-                .map_err(lody_storage_error)?
-                .is_none()
-            {
-                return Ok(None);
-            }
-            let prelocked = match self.try_lock_session_and_workspace(&thread) {
-                Ok(guards) => guards,
-                Err(err) if err.code == 409 => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            let Some(item) = self
-                .hub
-                .storage
-                .pop_next_queued_message(thread_id, now_ms())
+                .thread_for_dispatch(thread_id)
                 .map_err(lody_storage_error)?
             else {
                 return Ok(None);
             };
-            let remaining = self
+            let prelocked = match self.try_lock_session_and_workspace(&thread, true) {
+                Ok(guards) => guards,
+                Err(err) if err.code == 409 => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let Some((item, remaining)) = self
                 .hub
                 .storage
-                .list_thread_queue(thread_id)
-                .map_err(lody_storage_error)?;
+                .claim_queued_message(thread_id, now_ms())
+                .map_err(lody_storage_error)?
+            else {
+                return Ok(None);
+            };
             self.lody.publish_queue_updated(
                 thread_id.clone(),
                 QueueUpdatedReason::Dispatched,
@@ -955,7 +957,7 @@ impl GatewayState {
         // Acquire exclusive session + workspace ownership BEFORE marking dispatched.
         // If a concurrent human prompt or another turn owns the session/workspace (409),
         // cancel/skip cleanly (human wins) without emitting TurnFailed or touching thread status.
-        let prelocked = match self.try_lock_session_and_workspace(&thread) {
+        let prelocked = match self.try_lock_session_and_workspace(&thread, false) {
             Ok(guards) => guards,
             Err(err) if err.code == 409 => {
                 let _ = self.cancel_pending_continuations(thread_id, "thread_busy");

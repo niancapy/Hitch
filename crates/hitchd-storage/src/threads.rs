@@ -1,4 +1,4 @@
-use crate::{Result, Storage, StorageError, adapter_slot, parse_adapter_slot};
+use crate::{Result, Storage, StorageError, StreamingRedactor, adapter_slot, parse_adapter_slot};
 use hitchd_protocol::{
     BotId, IssueId, ItemId, NodeId, ProjectId, ThreadEvent, ThreadEventKind, ThreadId,
     ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
@@ -96,6 +96,24 @@ impl Storage {
             .transpose()
     }
 
+    /// Avoid taking the workspace or decoding a queue head when the queue is empty.
+    pub fn thread_for_dispatch(&self, id: &ThreadId) -> Result<Option<ThreadSummary>> {
+        let db = self.db()?;
+        let mut query = db.prepare(&format!(
+            "SELECT t.*, EXISTS(SELECT 1 FROM thread_message_queue
+                WHERE thread_id = ?1 AND status = ?2) FROM ({THREADS} WHERE thread_id = ?1) t"
+        ))?;
+        let queued = query.column_count() - 1;
+        let mut rows = query.query(params![
+            id.0,
+            label(hitchd_protocol::QueuedMessageStatus::Queued)?
+        ])?;
+        let row = rows.next()?.ok_or(StorageError::ThreadNotFound)?;
+        row.get::<_, bool>(queued)?
+            .then(|| thread_row(row))
+            .transpose()
+    }
+
     pub fn list_threads(&self) -> Result<Vec<ThreadSummary>> {
         self.db()?
             .prepare(&format!("{THREADS} ORDER BY updated_at_ms DESC, thread_id"))?
@@ -145,6 +163,47 @@ impl Storage {
         payload_json: &Value,
         created_at_ms: i64,
     ) -> Result<ThreadEvent> {
+        self.append_prepared(
+            thread_id,
+            turn_id,
+            item_id,
+            event_kind,
+            created_at_ms,
+            || Some(self.redactor.redact_json(payload_json)),
+        )
+        .map(Option::unwrap)
+    }
+
+    /// Refresh workspace literals once, before deciding how much of a split token is safe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_stream_delta(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        kind: ThreadEventKind,
+        stream: &mut StreamingRedactor,
+        chunk: &str,
+        finish: bool,
+        created_at_ms: i64,
+    ) -> Result<Option<ThreadEvent>> {
+        self.append_prepared(thread_id, turn_id, None, kind, created_at_ms, || {
+            let mut text = stream.push(chunk, &self.redactor);
+            if finish {
+                text.push_str(&stream.flush(&self.redactor));
+            }
+            (!text.is_empty()).then(|| self.redactor.redact_json(&serde_json::json!({"text":text})))
+        })
+    }
+
+    fn append_prepared(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: Option<&ItemId>,
+        event_kind: ThreadEventKind,
+        created_at_ms: i64,
+        prepare: impl FnOnce() -> Option<Value>,
+    ) -> Result<Option<ThreadEvent>> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (seq, workspace) = tx
@@ -164,7 +223,11 @@ impl Storage {
         {
             return Err(StorageError::SensitiveIdentifier);
         }
-        let payload = self.redactor.redact_json(payload_json);
+        let Some(payload) = prepare() else {
+            // A withheld prefix must not advance last_seq.
+            tx.rollback()?;
+            return Ok(None);
+        };
         let encoded = serde_json::to_string(&payload)?;
         tx.execute(
             "INSERT INTO thread_events
@@ -181,7 +244,7 @@ impl Storage {
             ],
         )?;
         tx.commit()?;
-        Ok(ThreadEvent {
+        Ok(Some(ThreadEvent {
             thread_id: thread_id.clone(),
             seq,
             turn_id: turn_id.clone(),
@@ -189,7 +252,7 @@ impl Storage {
             event_kind,
             payload,
             created_at_ms,
-        })
+        }))
     }
 
     /// Ascending sequence order, exclusive cursor. None returns all remaining events.

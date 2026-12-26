@@ -154,9 +154,12 @@ impl Storage {
 
     /// Return only currently queued items for a thread ordered by `position ASC`.
     pub fn list_thread_queue(&self, thread_id: &ThreadId) -> Result<Vec<QueuedMessage>> {
-        self.db()?
-            .prepare(&format!(
-                "{QUEUE_SELECT} WHERE thread_id = ?1 AND status = ?2
+        Self::queued_items(&*self.db()?, thread_id)
+    }
+
+    fn queued_items(db: &rusqlite::Connection, thread_id: &ThreadId) -> Result<Vec<QueuedMessage>> {
+        db.prepare(&format!(
+            "{QUEUE_SELECT} WHERE thread_id = ?1 AND status = ?2
                  ORDER BY position ASC, queue_id ASC"
             ))?
             .query_and_then(
@@ -298,20 +301,21 @@ impl Storage {
         thread_id: &ThreadId,
         now_ms: i64,
     ) -> Result<Option<QueuedMessage>> {
+        Ok(self
+            .claim_queued_message(thread_id, now_ms)?
+            .map(|(item, _)| item))
+    }
+
+    /// The dispatched head and ordered remainder share one IMMEDIATE snapshot.
+    pub fn claim_queued_message(
+        &self,
+        thread_id: &ThreadId,
+        now_ms: i64,
+    ) -> Result<Option<(QueuedMessage, Vec<QueuedMessage>)>> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let next = tx
-            .query_row(
-                &format!(
-                    "{QUEUE_SELECT} WHERE thread_id = ?1 AND status = ?2
-                     ORDER BY position ASC, queue_id ASC LIMIT 1"
-                ),
-                params![thread_id.0, label(QueuedMessageStatus::Queued)?],
-                |row| Ok(queue_row(row)),
-            )
-            .optional()?
-            .transpose()?;
-        let Some(mut item) = next else {
+        let mut items = Self::queued_items(&tx, thread_id)?.into_iter();
+        let Some(mut item) = items.next() else {
             tx.commit()?;
             return Ok(None);
         };
@@ -330,7 +334,7 @@ impl Storage {
         tx.commit()?;
         item.status = QueuedMessageStatus::Dispatched;
         item.updated_at_ms = now_ms;
-        Ok(Some(item))
+        Ok(Some((item, items.collect())))
     }
 
     // ========================================================================
