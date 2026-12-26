@@ -1557,6 +1557,9 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       if (!current) return current;
       if (params.node_id) {
         const isSshBound = current.ssh_targets.some(target => target.bound_node_id === params.node_id);
+        const wasBlindRelay = current.servers.some(
+          server => server.node_id === params.node_id && server.active_path === "blind_relay",
+        );
         return {
           ...current,
           servers: current.servers.flatMap(server => {
@@ -1567,13 +1570,30 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
               ? { ...server, active_path: undefined, online: false, latency_ms: null }
               : server];
           }),
+          ssh_targets: wasBlindRelay
+            ? current.ssh_targets.map(target =>
+              target.bound_node_id === params.node_id && target.connection_state.status === "connected"
+                ? { ...target, connection_state: { status: "disconnected" } }
+                : target)
+            : current.ssh_targets,
         };
       }
+      const blindNodeIds = new Set(
+        current.servers
+          .filter(server => server.active_path === "blind_relay")
+          .map(server => server.node_id),
+      );
       return {
         ...current,
         servers: current.servers.map(server => server.active_path === "blind_relay"
           ? { ...server, active_path: undefined, online: false, latency_ms: null }
           : server),
+        ssh_targets: blindNodeIds.size > 0
+          ? current.ssh_targets.map(target =>
+            target.bound_node_id && blindNodeIds.has(target.bound_node_id) && target.connection_state.status === "connected"
+              ? { ...target, connection_state: { status: "disconnected" } }
+              : target)
+          : current.ssh_targets,
       };
     });
     await refreshHostsAfterWrite();

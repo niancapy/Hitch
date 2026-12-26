@@ -691,3 +691,251 @@ it("[P1-5] guards out-of-order refresh failures, clears blind_relay online state
   fireEvent.click(hostsView.getByRole("button", { name: "刷新主机列表" }));
   await waitFor(() => expect(screen.queryByText(/主机列表刷新失败.*可能已过期/)).toBeNull());
 });
+
+it("[P1-6] disconnects same-node connected SSH targets (auto and blind_relay) and removes node from derived online list when revoke succeeds but hosts.list fails", async () => {
+  const hostsState: HostsListResult = {
+    local_node_id: "local",
+    local_display_name: "Local",
+    relay_status: "registered",
+    servers: [
+      {
+        node_id: "node-ssh-auto",
+        alias: "SSH Auto Relay Box",
+        endpoint_url: "",
+        active_path: "blind_relay",
+        online: true,
+        latency_ms: 16,
+        daemon_version: "0.7.0",
+        enabled_agents: [{ slot: "codex" }],
+        reconnect_on_launch: true,
+      },
+      {
+        node_id: "node-ssh-relay",
+        alias: "SSH Blind Relay Box",
+        endpoint_url: "relay://node-ssh-relay",
+        active_path: "blind_relay",
+        online: true,
+        latency_ms: 22,
+        daemon_version: "0.7.0",
+        enabled_agents: [{ slot: "codex" }],
+        reconnect_on_launch: true,
+      },
+      {
+        node_id: "node-ssh-direct",
+        alias: "SSH Direct Box",
+        endpoint_url: "ws://10.0.0.12:9400/mesh",
+        active_path: "ssh_forward",
+        online: true,
+        latency_ms: 8,
+        daemon_version: "0.7.0",
+        enabled_agents: [{ slot: "codex" }],
+        reconnect_on_launch: true,
+      },
+    ],
+    ssh_targets: [
+      {
+        target_id: "ssh-auto-box",
+        label: "GPU Auto Box",
+        source: { kind: "ssh_config", alias: "gpu-auto" },
+        hostname: "gpu-auto.internal",
+        port: 22,
+        username: "dev",
+        identity_file: null,
+        proxy_jump: null,
+        use_multiplexing: true,
+        reconnect_on_launch: true,
+        bound_node_id: "node-ssh-auto",
+        transport_mode: "auto",
+        transport_revision: 1,
+        connection_state: { status: "connected", daemon_version: "0.7.0" },
+      },
+      {
+        target_id: "ssh-relay-box",
+        label: "GPU Relay Box",
+        source: { kind: "ssh_config", alias: "gpu-relay" },
+        hostname: "gpu-relay.internal",
+        port: 22,
+        username: "dev",
+        identity_file: null,
+        proxy_jump: null,
+        use_multiplexing: true,
+        reconnect_on_launch: true,
+        bound_node_id: "node-ssh-relay",
+        transport_mode: "blind_relay",
+        transport_revision: 2,
+        connection_state: { status: "connected", daemon_version: "0.7.0" },
+      },
+      {
+        target_id: "ssh-direct-box",
+        label: "GPU Direct Box",
+        source: { kind: "ssh_config", alias: "gpu-direct" },
+        hostname: "gpu-direct.internal",
+        port: 22,
+        username: "dev",
+        identity_file: null,
+        proxy_jump: null,
+        use_multiplexing: true,
+        reconnect_on_launch: true,
+        bound_node_id: "node-ssh-direct",
+        transport_mode: "ssh_forward",
+        transport_revision: 3,
+        connection_state: { status: "connected", daemon_version: "0.7.0" },
+      },
+    ],
+  };
+
+  let failHostsList = false;
+
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: storage.get.bind(storage),
+    setItem: vi.fn((k: string, v: string) => storage.set(k, v)),
+  });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({ node_id: "local", display_name: "Local" }),
+  }));
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), {
+    matches: false,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+  }));
+
+  const replies: Record<string, unknown> = {
+    "prefs.ui_surface_get": {
+      default_worker_surface: "chat",
+      auto_open_project_shell: false,
+      remember_last_launch_choice_per_project: true,
+      terminal_font_family: "monospace",
+      terminal_font_size: 13,
+      terminal_line_height: 1.25,
+      terminal_copy_on_select: false,
+    },
+    "pty.list": [],
+    "profile.list": [],
+    "arena.list": [],
+    "project.list": [],
+    "mount.list": [],
+    "board.issue_list": [],
+    "bot.list": [],
+    "takeover.list": [],
+    "turn.continuation_list": { continuations: [] },
+    "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({ thread_id, items: [] }),
+    "quota.status_get": ({ target_node_id }: { target_node_id: string }) => ({
+      node_id: target_node_id,
+      cooldowns: [],
+      budget: {
+        node_id: target_node_id,
+        utc_date: "2026-12-27",
+        daily_cap_usd: 10,
+        today_spent_usd: 0,
+        budget_reached: false,
+        entries: [],
+      },
+    }),
+    "hosts.list": () => (
+      failHostsList
+        ? { __rpcError: { code: 500, message: "temporary list timeout" } }
+        : hostsState
+    ),
+    "hosts.relay_revoke": () => null,
+    "node.settings_get": settings,
+    "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
+    "thread.list": [],
+    "inbox.list": [],
+    "thread.unsubscribe": { unsubscribed: true },
+  };
+
+  const socket = {
+    onmessage: null as null | ((message: { data: string }) => void),
+    onopen: null as null | (() => void),
+    onclose: null as null | (() => void),
+    close: vi.fn(),
+    send(data: string) {
+      const { id, method, params } = JSON.parse(data);
+      if (!(method in replies)) throw new Error("Unexpected call " + method);
+      const reply = replies[method];
+      const out = typeof reply === "function" ? reply(params) : reply;
+      if (out && typeof out === "object" && "__rpcError" in out) {
+        socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, error: (out as { __rpcError: unknown }).__rpcError }) });
+      } else {
+        socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result: out }) });
+      }
+    },
+  };
+
+  async function readDerivedOnlineNodeIds() {
+    fireEvent.click(screen.getByRole("button", { name: "新建 Worker" }));
+    const dialog = await screen.findByRole("dialog", { name: "新建 Worker" });
+    const select = within(dialog).getByLabelText("目标设备") as HTMLSelectElement;
+    const ids = Array.from(select.options).map(option => option.value);
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建 Worker" })).toBeNull());
+    return ids;
+  }
+
+  render(<App socketFactory={() => socket} />);
+  await act(async () => socket.onopen!());
+
+  fireEvent.click(screen.getByRole("button", { name: "网格主机" }));
+  const hostsHeading = await screen.findByRole("heading", { name: "Remote Hosts" });
+  const hostsView = within(hostsHeading.closest(".hosts") as HTMLElement);
+  await hostsView.findByText("SSH Auto Relay Box");
+  await hostsView.findByText("GPU Auto Box");
+
+  // Baseline: all three remote nodes are online and both relay-backed SSH targets show connected
+  expect(await readDerivedOnlineNodeIds()).toEqual(["local", "node-ssh-auto", "node-ssh-relay", "node-ssh-direct"]);
+
+  failHostsList = true;
+
+  // 1. Revoke blind_relay peer bound to an SSH target with transport_mode = "auto" while hosts.list fails
+  const autoServerCard = within(hostsView.getByText("SSH Auto Relay Box").closest("section")!);
+  const autoSshCard = within(hostsView.getByText("GPU Auto Box").closest("section")!);
+  expect(autoSshCard.getByText(/已连接 · hitchd 0\.7\.0/)).toBeTruthy();
+  expect(autoSshCard.getByText("自托管盲中继", { selector: "span.badge" })).toBeTruthy();
+  expect((autoSshCard.getByRole("button", { name: "远程终端" }) as HTMLButtonElement).disabled).toBe(false);
+
+  fireEvent.click(autoServerCard.getByRole("button", { name: "撤销中继访问" }));
+  fireEvent.click(autoServerCard.getByRole("button", { name: "确认撤销" }));
+
+  await waitFor(() => expect(autoServerCard.getByText("离线")).toBeTruthy());
+  expect(autoServerCard.queryByText("在线")).toBeNull();
+  expect(autoServerCard.queryByText("自托管盲中继")).toBeNull();
+  expect((autoServerCard.getByRole("button", { name: "远程终端" }) as HTMLButtonElement).disabled).toBe(true);
+
+  expect(autoSshCard.getByText("未连接")).toBeTruthy();
+  expect(autoSshCard.queryByText(/已连接/)).toBeNull();
+  expect(autoSshCard.queryByText("自托管盲中继", { selector: "span.badge" })).toBeNull();
+  expect(autoSshCard.queryByRole("button", { name: "远程终端" })).toBeNull();
+  expect(autoSshCard.getByRole("button", { name: "Connect" })).toBeTruthy();
+  expect(screen.getByText("操作已生效，列表刷新失败（请重试刷新）")).toBeTruthy();
+  expect(await readDerivedOnlineNodeIds()).toEqual(["local", "node-ssh-relay", "node-ssh-direct"]);
+
+  // 2. Revoke blind_relay peer bound to an SSH target with transport_mode = "blind_relay" while hosts.list fails
+  const relayServerCard = within(hostsView.getByText("SSH Blind Relay Box").closest("section")!);
+  const relaySshCard = within(hostsView.getByText("GPU Relay Box").closest("section")!);
+  expect(relaySshCard.getByText(/已连接 · hitchd 0\.7\.0/)).toBeTruthy();
+  expect(relaySshCard.getByText("自托管盲中继", { selector: "span.badge" })).toBeTruthy();
+  expect((relaySshCard.getByRole("button", { name: "远程终端" }) as HTMLButtonElement).disabled).toBe(false);
+
+  fireEvent.click(relayServerCard.getByRole("button", { name: "撤销中继访问" }));
+  fireEvent.click(relayServerCard.getByRole("button", { name: "确认撤销" }));
+
+  await waitFor(() => expect(relayServerCard.getByText("离线")).toBeTruthy());
+  expect(relayServerCard.queryByText("在线")).toBeNull();
+  expect(relayServerCard.queryByText("自托管盲中继")).toBeNull();
+  expect((relayServerCard.getByRole("button", { name: "远程终端" }) as HTMLButtonElement).disabled).toBe(true);
+
+  expect(relaySshCard.getByText("未连接")).toBeTruthy();
+  expect(relaySshCard.queryByText(/已连接/)).toBeNull();
+  expect(relaySshCard.queryByText("自托管盲中继", { selector: "span.badge" })).toBeNull();
+  expect(relaySshCard.queryByRole("button", { name: "远程终端" })).toBeNull();
+  expect(relaySshCard.getByRole("button", { name: "Connect" })).toBeTruthy();
+
+  // Unrelated non-blind-relay SSH target stays connected and online
+  const directSshCard = within(hostsView.getByText("GPU Direct Box").closest("section")!);
+  expect(directSshCard.getByText(/已连接 · hitchd 0\.7\.0/)).toBeTruthy();
+  expect((directSshCard.getByRole("button", { name: "远程终端" }) as HTMLButtonElement).disabled).toBe(false);
+  expect(await readDerivedOnlineNodeIds()).toEqual(["local", "node-ssh-direct"]);
+});
