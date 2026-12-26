@@ -657,7 +657,7 @@ impl GatewayState {
             ThreadKind::BotHome | ThreadKind::WorkerRun
         );
         let remote = self.remote(&target);
-        let (endpoint, workspace) = if remote {
+        let (mut endpoint, workspace) = if remote {
             match prelocked_guards {
                 Some((endpoint, workspace)) => (endpoint, workspace),
                 None => {
@@ -731,85 +731,91 @@ impl GatewayState {
         let binding = resident.then(|| (adapter.clone(), model.clone(), effort.clone()));
         let hot = !remote && replay.is_none();
         let replay = replay.filter(|_| user_message && !overrides.is_continuation);
-        let (mut endpoint, workspace, id, text, wire_text, thread) =
+        let preparing_session = session.clone();
+        let (mut endpoint, workspace, id, thread, prepared) =
             tokio::task::spawn_blocking(move || {
-                let hub = &state.hub;
-                let text = prompt.prepare(&hub.storage, &thread, &id)?;
-                if remote || resident {
-                    state
-                        .redactor
-                        .load_workspace_env_files(&workspace.root)
-                        .map_err(internal)?;
-                }
-                let prefix = match binding {
-                    Some((adapter, model, effort)) => state.freeze_bot_mind_for_thread(
-                        &thread,
-                        profile_id.as_deref(),
-                        &adapter,
-                        effective_mode,
-                        model.as_deref(),
-                        effort.as_deref(),
-                    )?,
-                    None => String::new(),
-                };
-                let outgoing = remote.then(|| state.redactor.redact_str(&text));
-                let input = outgoing.as_deref().unwrap_or(&text);
-                let wire_text = match replay {
-                    Some(budget) => Some(replay::prompt(
-                        &hub.storage,
-                        &state.redactor,
-                        &thread.thread_id,
-                        budget,
-                        &prefix,
-                        input,
-                    )?),
-                    None if !prefix.is_empty() => Some(prefix + input),
-                    None => outgoing,
-                };
-                let mut turn_started_payload = json!({});
-                if let Some(ref queue_id) = overrides.queue_id {
-                    turn_started_payload["queue_id"] = json!(queue_id);
-                }
-                if let Some(ref frozen) = overrides.frozen_config {
-                    turn_started_payload["frozen_config"] = json!(frozen);
-                }
-                if overrides.is_continuation {
-                    turn_started_payload["continuation"] = json!(true);
-                }
-                hub.append(
-                    &thread.thread_id,
-                    &id,
-                    Kind::TurnStarted,
-                    &turn_started_payload,
-                )
-                .map_err(internal)?;
-                if user_message {
-                    let mut user_payload = json!({"text": text});
-                    if !overrides.attachments.is_empty() {
-                        user_payload["attachments"] = json!(overrides.attachments);
+                let prepare = || {
+                    let hub = &state.hub;
+                    let text = prompt.prepare(&hub.storage, &thread, &id)?;
+                    if remote || resident {
+                        state
+                            .redactor
+                            .load_workspace_env_files(&workspace.root)
+                            .map_err(internal)?;
                     }
+                    let prefix = match binding {
+                        Some((adapter, model, effort)) => state.freeze_bot_mind_for_thread(
+                            &thread,
+                            profile_id.as_deref(),
+                            &adapter,
+                            effective_mode,
+                            model.as_deref(),
+                            effort.as_deref(),
+                        )?,
+                        None => String::new(),
+                    };
+                    let injected_mind = !prefix.is_empty();
+                    let outgoing = remote.then(|| state.redactor.redact_str(&text));
+                    let input = outgoing.as_deref().unwrap_or(&text);
+                    let wire_text = match replay {
+                        Some(budget) => Some(replay::prompt(
+                            &hub.storage,
+                            &state.redactor,
+                            &thread.thread_id,
+                            budget,
+                            &prefix,
+                            input,
+                        )?),
+                        None if injected_mind => Some(prefix + input),
+                        None => outgoing,
+                    };
+                    let mut turn_started_payload = json!({});
                     if let Some(ref queue_id) = overrides.queue_id {
-                        user_payload["queue_id"] = json!(queue_id);
+                        turn_started_payload["queue_id"] = json!(queue_id);
+                    }
+                    if let Some(ref frozen) = overrides.frozen_config {
+                        turn_started_payload["frozen_config"] = json!(frozen);
                     }
                     if overrides.is_continuation {
-                        user_payload["continuation"] = json!(true);
+                        turn_started_payload["continuation"] = json!(true);
                     }
-                    hub.append(&thread.thread_id, &id, Kind::UserMessage, &user_payload)
-                        .map_err(internal)?;
-                }
-                hub.storage
-                    .update_thread_status(&thread.thread_id, ThreadStatus::Running, now_ms())
+                    hub.append(
+                        &thread.thread_id,
+                        &id,
+                        Kind::TurnStarted,
+                        &turn_started_payload,
+                    )
                     .map_err(internal)?;
-                Ok::<_, JsonRpcError>((endpoint, workspace, id, text, wire_text, thread))
+                    if user_message {
+                        let mut user_payload = json!({"text": text});
+                        if !overrides.attachments.is_empty() {
+                            user_payload["attachments"] = json!(overrides.attachments);
+                        }
+                        if let Some(ref queue_id) = overrides.queue_id {
+                            user_payload["queue_id"] = json!(queue_id);
+                        }
+                        if overrides.is_continuation {
+                            user_payload["continuation"] = json!(true);
+                        }
+                        hub.append(&thread.thread_id, &id, Kind::UserMessage, &user_payload)
+                            .map_err(internal)?;
+                    }
+                    hub.storage
+                        .update_thread_status(&thread.thread_id, ThreadStatus::Running, now_ms())
+                        .map_err(internal)?;
+                    Ok::<_, JsonRpcError>((text, wire_text, injected_mind))
+                };
+                let prepared = prepare().inspect_err(|_| {
+                    // Release the frozen mind before another prompt can acquire this endpoint.
+                    if resident {
+                        state.retire_endpoint(&thread.thread_id, &preparing_session, &mut endpoint);
+                    }
+                });
+                (endpoint, workspace, id, thread, prepared)
             })
             .await
-            .map_err(internal)?
-            .inspect_err(|_| {
-                // A failed preparation must not consume the first injection on retry.
-                if resident {
-                    self.release_idle_endpoint(&thread_id);
-                }
-            })?;
+            .map_err(internal)?;
+        let (text, wire_text, injected_mind) = prepared?;
         let hub = self.hub.clone();
         let (cancel, mut rx) = oneshot::channel();
         session.turn_guard.set_end_at_reply(end_at_reply);
@@ -921,16 +927,19 @@ impl GatewayState {
                     }
                 }
             }
+            let completed = matches!(&result, Ok(r) if matches!(
+                r.stop_reason, AcpStopReason::EndTurn | AcpStopReason::MaxTokens
+            ));
             if result.is_err()
                 || endpoint.is_none()
-                || matches!(&result,Ok(r) if matches!(r.stop_reason,AcpStopReason::QuotaExhausted{..}))
+                || ((!hot || injected_mind) && !completed)
+                || matches!(&result, Ok(r) if matches!(r.stop_reason, AcpStopReason::QuotaExhausted { .. }))
             {
                 state.retire_endpoint(&thread_id, &session, &mut endpoint);
             }
             session.turn_guard.mark_prompt_settled();
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
             let outcome = terminal(result);
-            let completed = outcome.1 == ThreadStatus::Completed;
             let prewarm = hot && completed && endpoint.is_some() && !state.remote(&target);
             let id = thread_id.clone();
             let persisted = tokio::task::spawn_blocking(move || {

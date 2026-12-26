@@ -48,6 +48,11 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         const text = params.prompt[0].text;
         if (text.endsWith("wire check")) {
             fs.appendFileSync(__dirname + "/prompts.jsonl", JSON.stringify({pid:process.pid,text}) + "\n");
+            const stop = text.match(/(cancelled|error) wire check$/);
+            if (stop) {
+                send({jsonrpc:"2.0",id,result:{stopReason:stop[1]}});
+                return;
+            }
         }
         if (text.startsWith("retry ")) {
             const primary = model === "limited";
@@ -224,6 +229,85 @@ async fn wire_turn(ws: &mut Client, live: &mut Client, id: &ThreadId, text: &str
     }
 }
 
+async fn bot_home(server: &Server, ws: &mut Client, visible: &[&str]) -> (ThreadId, PathBuf) {
+    let mut params = server.create_params();
+    params["thread_kind"] = json!("bot_home");
+    params["bot_id"] = json!("resident");
+    let thread = rpc(ws, "thread.create", params).await;
+    let id: ThreadId = serde_json::from_value(thread["thread_id"].clone()).unwrap();
+    rpc(
+        ws,
+        "bot.upsert",
+        json!({
+            "bot_id":"resident","name":"Resident","host_node_id":server.node,
+            "visible_nodes":visible,"default_profile":"profile","home_thread_id":id
+        }),
+    )
+    .await;
+    (
+        id,
+        PathBuf::from(thread["workspace_path"].as_str().unwrap()),
+    )
+}
+
+#[tokio::test]
+async fn bot_mind_retries_cold_cancelled_turn() {
+    retry_cold_bot_turn("cancelled", ThreadEventKind::TurnCancelled).await;
+}
+
+#[tokio::test]
+async fn bot_mind_retries_cold_error_turn() {
+    retry_cold_bot_turn("error", ThreadEventKind::TurnFailed).await;
+}
+
+async fn retry_cold_bot_turn(reason: &str, terminal: ThreadEventKind) {
+    use ThreadEventKind::{TurnCancelled, TurnCompleted, TurnFailed};
+    let server = start(fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, _) = bot_home(&server, &mut ws, &[&server.node]).await;
+    let mind = HitchHomePaths::new(server.dir.path())
+        .mind_dir()
+        .join("bots/resident");
+    fs::create_dir_all(&mind).unwrap();
+    fs::write(mind.join("SOUL.md"), "steady soul").unwrap();
+    fs::write(mind.join("MEMORY.md"), "before failure").unwrap();
+    let mut live = server.connect().await;
+    assert!(subscribe(&mut live, &id, 0).await.is_empty());
+    wire_turn(&mut ws, &mut live, &id, "prior wire check").await;
+    server.state.reap_idle_sessions_at(
+        Instant::now() + Duration::from_secs(600),
+        Default::default(),
+    );
+
+    let text = format!("{reason} wire check");
+    let turn = rpc(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":text}),
+    )
+    .await;
+    loop {
+        let next = event(&mut live).await;
+        assert_eq!(json!(next.turn_id), turn);
+        if matches!(next.event_kind, TurnCompleted | TurnCancelled | TurnFailed) {
+            assert_eq!(next.event_kind, terminal);
+            assert_eq!(next.payload["stop_reason"], reason);
+            break;
+        }
+    }
+    fs::write(mind.join("MEMORY.md"), "after failure").unwrap();
+    wire_turn(&mut ws, &mut live, &id, "again wire check").await;
+    let log = wire_prompts(&server);
+    let first = log[1]["text"].as_str().unwrap();
+    assert!(first.contains("before failure") && first.contains("prior wire check"));
+    let retry = log[2]["text"].as_str().unwrap();
+    assert!(retry.starts_with("<bot_mind"), "{retry}");
+    assert!(retry.contains("steady soul") && retry.contains("after failure"));
+    assert!(retry.contains("</bot_mind>\n<history>") && retry.contains("prior wire check"));
+    assert!(!retry.contains(&text));
+    assert!(retry.ends_with("</history>\nagain wire check"));
+}
+
 #[tokio::test]
 async fn bot_mind_wire_prefix_freezes_until_rebind_or_rebuild_and_excludes_child() {
     use hitchd_orchestrator::{CallerScope, WorkerSpawnRequest};
@@ -236,20 +320,7 @@ async fn bot_mind_wire_prefix_freezes_until_rebind_or_rebuild_and_excludes_child
     let server = start(dir).await;
     let peer = start(fixture(false)).await;
     let mut ws = server.connect().await;
-    let mut params = server.create_params();
-    params["thread_kind"] = json!("bot_home");
-    params["bot_id"] = json!("resident");
-    let thread = rpc(&mut ws, "thread.create", params).await;
-    let id: ThreadId = serde_json::from_value(thread["thread_id"].clone()).unwrap();
-    rpc(
-        &mut ws,
-        "bot.upsert",
-        json!({
-            "bot_id":"resident","name":"Resident","host_node_id":server.node,
-            "visible_nodes":[server.node,peer.node],"default_profile":"profile","home_thread_id":id
-        }),
-    )
-    .await;
+    let (id, root) = bot_home(&server, &mut ws, &[&server.node, &peer.node]).await;
     let mind = home.mind_dir().join("bots/resident");
     let topics = mind.join("memory");
     fs::create_dir_all(&topics).unwrap();
@@ -257,8 +328,7 @@ async fn bot_mind_wire_prefix_freezes_until_rebind_or_rebuild_and_excludes_child
     fs::write(topics.join("alpha.md"), "").unwrap();
     fs::write(mind.join("SOUL.md"), "steady soul").unwrap();
     fs::write(mind.join("MEMORY.md"), "memory-v1 fixture-private-42").unwrap();
-    let root = Path::new(thread["workspace_path"].as_str().unwrap());
-    fs::create_dir_all(root).unwrap();
+    fs::create_dir_all(&root).unwrap();
     fs::write(root.join(".env"), "TOKEN=fixture-private-42\n").unwrap();
     let mut live = server.connect().await;
     assert!(subscribe(&mut live, &id, 0).await.is_empty());
