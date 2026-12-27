@@ -44,16 +44,17 @@ static TOOLS: LazyLock<Value> = LazyLock::new(|| {
             "target":{"type":"string","enum":["soul","memory","memory_search","topic","mistakes"]},
             "topic":string,"query":string,"max_bytes":{"type":"integer","minimum":1,"maximum":32768}
         }),&["target"]),
-        tool("mind_write","Remember one fact, write topic content or update soul content.",json!({
+        tool("mind_write","Remember a fact, forget by pattern_or_id with reason, record a mistake (mistake_id, symptom, root_cause, rule, optional detail), write a topic or update soul.",json!({
             "op":{"type":"string","enum":["remember","write_topic","update_soul","forget","record_mistake"]},
-            "fact":string,"topic":string,"content":string
+            "fact":string,"topic":string,"content":string,"pattern_or_id":string,"reason":string,
+            "mistake_id":string,"symptom":string,"root_cause":string,"rule":string,"detail":string
         }),&["op"]),
         tool("msg_send","Send text to user_dm.",json!({
             "targets":{"type":"array","items":{"type":"object","properties":{"channel":string,"id":string},"required":["channel"]}},
             "text":string
         }),&["targets","text"]),
-        tool("worker_dispatch","Query worker catalog or inspect a run.",json!({
-            "op":string,"run_id":string
+        tool("worker_dispatch","Query the catalog, inspect a run, or spawn with binding_id and prompt.",json!({
+            "op":string,"run_id":string,"binding_id":string,"prompt":string
         }),&["op"]),
         tool("needs_you","Request a human decision.",json!({"kind":string,"title":string}),&["kind","title"]),
         tool("capability_load","Load action contracts before hitch_action.",json!({"pack":pack}),&["pack"]),

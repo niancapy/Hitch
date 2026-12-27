@@ -254,6 +254,35 @@ impl GatewayState {
         }
     }
 
+    // Only the verified bot_dispatch path may prompt a peer's resident bot.
+    pub(super) async fn incoming_bot_prompt(
+        self: &Arc<Self>,
+        route: &Route,
+        p: ThreadPromptParams,
+    ) -> RpcResult<Value> {
+        self.local(&route.target_node_id)?;
+        let thread = self.thread(&p.thread_id)?;
+        let denied = || error(403, "Bot home prompt outside caller scope");
+        let (ThreadKind::BotHome, Some(id)) = (&thread.thread_kind, &thread.bot_id) else {
+            return Err(denied());
+        };
+        let bot = self
+            .bots
+            .get_bot(id)
+            .map_err(internal)?
+            .ok_or_else(denied)?;
+        if bot.deleted
+            || self.remote(&bot.host_node_id)
+            || self.remote(&thread.origin_node_id)
+            || bot.home_thread_id.as_ref() != Some(&p.thread_id)
+            || !bot.visible_nodes.contains(&route.origin_node_id)
+            || p.permission_mode.is_some()
+        {
+            return Err(denied());
+        }
+        self.dispatch_prompt(p, BotMindAccessMode::ReadOnly).await
+    }
+
     pub(super) async fn incoming(
         self: &Arc<Self>,
         route: Route,

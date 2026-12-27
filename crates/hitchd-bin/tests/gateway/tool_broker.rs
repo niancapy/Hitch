@@ -163,11 +163,7 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
             entry["value"].as_str().unwrap(),
         );
     }
-    let mut proxy = ManagedChild::spawn(spec).unwrap();
-    let mut mcp = Mcp {
-        stdin: proxy.take_stdin().unwrap(),
-        stdout: BufReader::new(proxy.take_stdout().unwrap()).lines(),
-    };
+    let (mut proxy, mut mcp) = Mcp::spawn(spec);
     let init = mcp
         .request("initialize", json!({"protocolVersion":"2025-06-18"}))
         .await;
@@ -246,6 +242,19 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
             .await["content"],
         "ship"
     );
+    mcp.reject(
+        "mind_read",
+        json!({"target":"topic","topic":"absent"}),
+        "topic_not_found",
+    )
+    .await;
+    let short = mcp
+        .tool(
+            "mind_read",
+            json!({"target":"topic","topic":"plan","max_bytes":2}),
+        )
+        .await;
+    assert_eq!(short, json!({"content":"sh","truncated":true}));
     mcp.tool("mind_write", json!({"op":"remember","fact":"a fact"}))
         .await;
     let found = mcp
@@ -371,12 +380,30 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
     .unwrap();
 }
 
-struct Mcp {
+pub(super) struct Mcp {
     stdin: tokio::process::ChildStdin,
     stdout: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
 }
 
 impl Mcp {
+    pub(super) fn connect(server: &Value) -> (ManagedChild, Self) {
+        let args: Vec<String> = serde_json::from_value(server["args"].clone()).unwrap();
+        let token = &server["env"][0];
+        Self::spawn(ManagedCommandSpec::new(HITCHD).args(args).env(
+            token["name"].as_str().unwrap(),
+            token["value"].as_str().unwrap(),
+        ))
+    }
+
+    fn spawn(spec: ManagedCommandSpec) -> (ManagedChild, Self) {
+        let mut proxy = ManagedChild::spawn(spec).unwrap();
+        let client = Self {
+            stdin: proxy.take_stdin().unwrap(),
+            stdout: BufReader::new(proxy.take_stdout().unwrap()).lines(),
+        };
+        (proxy, client)
+    }
+
     async fn request(&mut self, method: &str, params: Value) -> Value {
         let req = json!({"jsonrpc":"2.0","id":"test","method":method,"params":params});
         self.stdin
@@ -395,7 +422,7 @@ impl Mcp {
         reply["result"].clone()
     }
 
-    async fn tool(&mut self, name: &str, arguments: Value) -> Value {
+    pub(super) async fn tool(&mut self, name: &str, arguments: Value) -> Value {
         let result = self
             .request("tools/call", json!({"name":name,"arguments":arguments}))
             .await;
@@ -403,7 +430,7 @@ impl Mcp {
         result["structuredContent"].clone()
     }
 
-    async fn reject(&mut self, name: &str, arguments: Value, reason: &str) {
+    pub(super) async fn reject(&mut self, name: &str, arguments: Value, reason: &str) {
         let result = self
             .request("tools/call", json!({"name":name,"arguments":arguments}))
             .await;

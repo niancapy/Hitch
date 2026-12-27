@@ -186,6 +186,23 @@ impl GatewayState {
             .ok_or_else(|| error(-32001, "Workspace service not mounted"))
     }
 
+    pub(super) async fn dispatch_prompt(
+        self: &std::sync::Arc<Self>,
+        p: ThreadPromptParams,
+        mind_access_mode: BotMindAccessMode,
+    ) -> RpcResult<Value> {
+        let _ = self.cancel_pending_continuations(&p.thread_id, "user_message");
+        let overrides = super::runtime::PromptOverrides {
+            permission_mode: p.permission_mode,
+            mind_access_mode,
+            ..Default::default()
+        };
+        encode(
+            self.prompt_with_overrides(p.thread_id, Prompt::Text(p.text), overrides)
+                .await?,
+        )
+    }
+
     pub(super) async fn dispatch(self: &std::sync::Arc<Self>, call: RpcCall) -> RpcResult<Value> {
         let profiles = WorkerProfileRegistry::new(self.hub.storage.clone());
         match call {
@@ -314,17 +331,7 @@ impl GatewayState {
             RpcCall::NodeSelfUpgrade(p) => encode(self.self_upgrade(p).await?),
             RpcCall::ObservabilityTraceWaterfall(p) => encode(self.trace_waterfall(p).await?),
             RpcCall::ObservabilityMeshDashboard(p) => encode(self.mesh_dashboard(p, true).await?),
-            RpcCall::ThreadPrompt(p) => {
-                let _ = self.cancel_pending_continuations(&p.thread_id, "user_message");
-                let overrides = super::runtime::PromptOverrides {
-                    permission_mode: p.permission_mode,
-                    ..Default::default()
-                };
-                encode(
-                    self.prompt_with_overrides(p.thread_id, Prompt::Text(p.text), overrides)
-                        .await?,
-                )
-            }
+            RpcCall::ThreadPrompt(p) => self.dispatch_prompt(p, BotMindAccessMode::ReadWrite).await,
             RpcCall::ThreadSteer(p) => {
                 let _ = self.cancel_pending_continuations(&p.thread_id, "user_steer");
                 self.steer(p).await?;

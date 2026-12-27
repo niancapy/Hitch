@@ -4,7 +4,10 @@ use super::{GatewayState, RpcResult, rpc::internal};
 use async_trait::async_trait;
 use hitchd_acp::tool_broker::{BotToolBroker, BotToolHandler};
 use hitchd_orchestrator::{
-    CallerScope, board_mcp::handle_board_mcp_request, bot_host::build_caller_scope,
+    CallerScope, OrchestratorError, WorkerSpawnRequest,
+    board_mcp::handle_board_mcp_request,
+    bot_host::{BotMindProvider, build_caller_scope},
+    bot_mind::{BotMindError, MindReadTarget, Mistake},
 };
 use hitchd_protocol::*;
 use serde::Deserialize;
@@ -12,7 +15,6 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, Weak},
-    time::SystemTime,
 };
 
 type ToolResult = Result<Value, &'static str>;
@@ -42,6 +44,8 @@ enum Tool {
     WorkerDispatch {
         op: String,
         run_id: Option<WorkerRunId>,
+        binding_id: Option<BindingId>,
+        prompt: Option<String>,
     },
     NeedsYou {
         kind: String,
@@ -60,11 +64,27 @@ enum Tool {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum MindOperation {
-    Remember { fact: String },
-    UpdateSoul { content: String },
-    WriteTopic { topic: String, content: String },
-    Forget {},
-    RecordMistake {},
+    Remember {
+        fact: String,
+    },
+    UpdateSoul {
+        content: String,
+    },
+    WriteTopic {
+        topic: String,
+        content: String,
+    },
+    Forget {
+        pattern_or_id: String,
+        reason: String,
+    },
+    RecordMistake {
+        mistake_id: String,
+        symptom: String,
+        root_cause: String,
+        rule: String,
+        detail: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -84,6 +104,7 @@ impl BotToolRouter {
     pub(super) async fn start(
         state: &Arc<GatewayState>,
         thread: &ThreadSummary,
+        mind_access_mode: BotMindAccessMode,
     ) -> RpcResult<Option<BotToolBroker>> {
         let (ThreadKind::BotHome, Some(id)) = (&thread.thread_kind, &thread.bot_id) else {
             return Ok(None);
@@ -99,6 +120,7 @@ impl BotToolRouter {
         }
         let mut scope = build_caller_scope(&bot, Some(thread.thread_id.clone()));
         scope.project_id = thread.project_id.clone();
+        scope.mind_access_mode = mind_access_mode;
         let depth = scope.depth;
         let router = Self {
             gateway: Arc::downgrade(state),
@@ -120,6 +142,12 @@ impl BotToolRouter {
             .get_bot(id)
             .map_err(|_| "bot_lookup_failed")?
             .ok_or(DENIED)?;
+        if matches!(tool, Tool::MindWrite(_))
+            && (scope.mind_access_mode == BotMindAccessMode::ReadOnly
+                || state.remote(&bot.host_node_id))
+        {
+            return Err("ReadOnly");
+        }
         // Rebinding and visibility revocation invalidate even an already running proxy.
         if bot.deleted
             || state.remote(&bot.host_node_id)
@@ -139,46 +167,37 @@ impl BotToolRouter {
                 if !(1..=32768).contains(&limit) {
                     return Err(INVALID);
                 }
-                let store = state.tool_mind.lock().await.clone();
+                let store = state.tool_mind.clone();
                 let id = id.clone();
-                let mut text = tokio::task::spawn_blocking(move || match target.as_str() {
-                    "topic" => store
-                        .read_topic(&id, &topic.ok_or(INVALID)?)
-                        .map_err(|_| "topic_read_failed")?
-                        .ok_or("topic_not_found"),
-                    "mistakes" => Err(DISABLED),
-                    "soul" | "memory" | "memory_search" => {
-                        let docs = store.read_mind(&id).map_err(|_| "mind_read_failed")?;
-                        if target == "soul" {
-                            return Ok(docs.soul_md);
-                        }
-                        if target == "memory" {
-                            return Ok(docs.memory_md);
-                        }
-                        let query = query.filter(|s| !s.trim().is_empty()).ok_or(INVALID)?;
-                        Ok(docs
-                            .memory_md
-                            .lines()
-                            .filter(|line| line.contains(&query))
-                            .collect::<Vec<_>>()
-                            .join("\n"))
-                    }
-                    _ => Err(INVALID),
+                let (text, truncated) = tokio::task::spawn_blocking(move || {
+                    let target = match target.as_str() {
+                        "soul" => MindReadTarget::Soul,
+                        "memory" => MindReadTarget::Memory,
+                        "mistakes" => MindReadTarget::Mistakes,
+                        "topic" => MindReadTarget::Topic(topic.as_deref().ok_or(INVALID)?),
+                        "memory_search" => MindReadTarget::MemorySearch(
+                            query
+                                .as_deref()
+                                .filter(|q| !q.trim().is_empty())
+                                .ok_or(INVALID)?,
+                        ),
+                        _ => return Err(INVALID),
+                    };
+                    let failure = if matches!(target, MindReadTarget::Topic(_)) {
+                        "topic_read_failed"
+                    } else {
+                        "mind_read_failed"
+                    };
+                    store
+                        .read_mind_target_with_status(&id, target, limit)
+                        .map_err(|_| failure)?
+                        .ok_or("topic_not_found")
                 })
                 .await
                 .map_err(|_| "mind_read_failed")??;
-                text = state.redactor.redact_str(&text);
-                let truncated = text.len() > limit;
-                if truncated {
-                    let mut end = limit;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    text.truncate(end);
-                }
                 Ok(json!({"content":text,"truncated":truncated}))
             }
-            Tool::MindWrite(write) => write_mind(state, id, write).await,
+            Tool::MindWrite(write) => write_mind(state, scope, id, write).await,
             Tool::CapabilityLoad { pack } => {
                 let guide = self.guide(state, &pack).await?;
                 self.loaded.lock().unwrap().insert(pack);
@@ -230,19 +249,58 @@ impl BotToolRouter {
                     _ => Err(INVALID),
                 }
             }
-            Tool::WorkerDispatch { op, run_id } => {
+            Tool::WorkerDispatch {
+                op,
+                run_id,
+                binding_id,
+                prompt,
+            } => {
                 let workers = state.orchestrator();
-                match (op.as_str(), run_id) {
-                    ("catalog", None) => Ok(
+                match (op.as_str(), run_id, binding_id, prompt) {
+                    ("spawn", None, Some(binding_id), Some(prompt))
+                        if !binding_id.0.trim().is_empty() && !prompt.trim().is_empty() =>
+                    {
+                        let binding = state
+                            .hub
+                            .storage
+                            .get_bot_device_binding(&binding_id)
+                            .map_err(|_| "binding_lookup_failed")?
+                            .ok_or(DENIED)?;
+                        if binding.bot_id != *id
+                            || !bot.visible_nodes.contains(&binding.node_id)
+                            || (scope.project_id.is_some()
+                                && scope.project_id != binding.project_id)
+                        {
+                            return Err(DENIED);
+                        }
+                        let request = WorkerSpawnRequest {
+                            prompt,
+                            binding_id: Some(binding_id),
+                            profile_id: binding
+                                .preferred_adapter
+                                .is_none()
+                                .then_some(bot.default_profile),
+                            ..Default::default()
+                        };
+                        // A profile fallback may change adapters, but not the binding's node.
+                        let mut bound_scope = scope.clone();
+                        bound_scope.visible_nodes = Some(vec![binding.node_id]);
+                        let run = workers
+                            .worker_spawn(&bound_scope, request)
+                            .await
+                            .map_err(|_| "worker_unavailable")?;
+                        Ok(json!(run))
+                    }
+                    ("catalog", None, None, None) => Ok(
                         json!({"entries":workers.worker_catalog(scope).await.map_err(|_|"catalog_failed")?}),
                     ),
-                    ("inspect", Some(run)) if !run.0.trim().is_empty() => Ok(json!(
+                    ("inspect", Some(run), None, None) if !run.0.trim().is_empty() => Ok(json!(
                         workers
                             .worker_inspect(scope, &run)
                             .await
                             .map_err(|_| "worker_unavailable")?
                     )),
-                    ("spawn" | "wait" | "reply" | "release", _) => Err(DISABLED),
+                    ("wait" | "reply" | "release", _, None, None) => Err(DISABLED),
                     _ => Err(INVALID),
                 }
             }
@@ -430,74 +488,80 @@ const BOARD_ACTIONS: &[&str] = &[
     "verify_run",
 ];
 
-async fn write_mind(state: &Arc<GatewayState>, id: &BotId, write: MindOperation) -> ToolResult {
-    // Serialize concurrent read/prepend pairs, including requests on different connections.
-    let store = state.tool_mind.lock().await;
-    let access = state
-        .bot_mind_access_mode_for_local(id)
-        .map_err(|_| DENIED)?;
-    if access != BotMindAccessMode::ReadWrite {
-        return Err(DENIED);
-    }
-    let content = match &write {
-        MindOperation::Remember { fact } => fact,
-        MindOperation::UpdateSoul { content } | MindOperation::WriteTopic { content, .. } => {
-            content
-        }
-        MindOperation::Forget {} | MindOperation::RecordMistake {} => return Err(DISABLED),
-    };
-    if content.trim().is_empty() {
-        return Err(INVALID);
-    }
-    if state.redactor.redact_str(content) != *content {
-        return Err("secret_detected");
-    }
-    let mut params = BotMindUpdateParams {
-        bot_id: id.clone(),
-        soul_md: None,
-        memory_md: None,
-    };
-    match write {
-        MindOperation::Remember { fact } => {
-            if fact.contains(['\n', '\r']) {
-                return Err(INVALID);
-            }
-            let bots = state.bots.clone();
-            let id = id.clone();
-            let docs = tokio::task::spawn_blocking(move || bots.get_mind(&id))
-                .await
-                .map_err(|_| "mind_read_failed")?
-                .map_err(|_| "mind_read_failed")?;
-            let date = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
-            params.memory_md = Some(format!(
-                "- [{}] {}\n{}",
-                &date[..10],
-                fact.trim(),
-                docs.memory_md
-            ));
-        }
-        MindOperation::UpdateSoul { content } => params.soul_md = Some(content),
-        MindOperation::WriteTopic { topic, content } => {
-            if state.redactor.redact_str(&topic) != topic {
-                return Err("secret_detected");
-            }
-            let store = store.clone();
-            let id = id.clone();
-            tokio::task::spawn_blocking(move || {
-                store.write_topic_with_access(&id, &topic, &content, access)
+async fn write_mind(
+    state: &Arc<GatewayState>,
+    scope: &CallerScope,
+    id: &BotId,
+    write: MindOperation,
+) -> ToolResult {
+    let state = state.clone();
+    let scope = scope.clone();
+    let id = id.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = state.tool_mind.as_ref();
+        let access = scope.mind_access_mode;
+        state
+            .bots
+            .edit_mind_checked(&id, access, super::now_ms(), |bot| {
+                if bot.deleted
+                    || state.remote(&bot.host_node_id)
+                    || bot.home_thread_id != scope.parent_thread_id
+                    || scope.visible_nodes.as_ref() != Some(&bot.visible_nodes)
+                {
+                    return Err(BotMindError::ReadOnlyAccessDenied.into());
+                }
+                match write {
+                    MindOperation::Remember { fact } if !fact.contains(['\n', '\r']) => {
+                        store.remember(&id, &fact, false)?
+                    }
+                    MindOperation::Forget {
+                        pattern_or_id,
+                        reason,
+                    } => store.forget(&id, &pattern_or_id, &reason)?,
+                    MindOperation::RecordMistake {
+                        mistake_id,
+                        symptom,
+                        root_cause,
+                        rule,
+                        detail,
+                    } => {
+                        store.record_mistake(
+                            &id,
+                            Mistake {
+                                mistake_id: &mistake_id,
+                                symptom: &symptom,
+                                root_cause: &root_cause,
+                                rule: &rule,
+                                detail: detail.as_deref(),
+                            },
+                        )?;
+                    }
+                    MindOperation::UpdateSoul { content } if !content.trim().is_empty() => {
+                        store.update_soul(&id, &content)?;
+                    }
+                    MindOperation::WriteTopic { topic, content } if !content.trim().is_empty() => {
+                        store.write_topic_with_access(&id, &topic, &content, access)?;
+                    }
+                    _ => return Err(BotMindError::Invalid("invalid mind content").into()),
+                }
+                BotMindProvider::read_mind(store, &id)
             })
-            .await
-            .map_err(|_| "topic_write_failed")?
-            .map_err(|_| "topic_write_failed")?;
-            return Ok(json!({"written":true}));
-        }
-        MindOperation::Forget {} | MindOperation::RecordMistake {} => unreachable!(),
-    }
-    state
-        .lody_bot_mind_put_with_access(params, access)
-        .await
-        .map_err(|_| "mind_write_failed")?;
-    Ok(json!({"written":true}))
+            .map_err(|err| match err {
+                OrchestratorError::BotMind(BotMindError::SecretDetected) => "secret_detected",
+                OrchestratorError::BotMind(BotMindError::ForgottenFactBlocked { .. }) => {
+                    "forgotten_fact_blocked"
+                }
+                OrchestratorError::BotMind(BotMindError::ReadOnlyAccessDenied) => "ReadOnly",
+                OrchestratorError::BotMind(BotMindError::Invalid(_)) => INVALID,
+                _ => "mind_write_failed",
+            })?;
+        state
+            .publish_mind_update(&id)
+            .map_err(|_| "mind_write_failed")?;
+        Ok(json!({"written":true}))
+    })
+    .await
+    .map_err(|_| "mind_write_failed")?
 }
 
 #[async_trait]

@@ -95,6 +95,7 @@ type MindResult<T> = std::result::Result<T, BotMindError>;
 
 pub enum MindReadTarget<'a> {
     Soul,
+    Memory,
     MemorySearch(&'a str),
     Mistakes,
     /// Topic stem, or `mistakes/<id>` for a detailed incident report.
@@ -510,6 +511,19 @@ impl BotMindStore {
         target: MindReadTarget<'_>,
         max_bytes: usize,
     ) -> MindResult<String> {
+        Ok(self
+            .read_mind_target_with_status(bot_id, target, max_bytes)?
+            .map(|(text, _)| text)
+            .unwrap_or_default())
+    }
+
+    /// Preserve absent topics and report truncation after redaction at a UTF-8 boundary.
+    pub fn read_mind_target_with_status(
+        &self,
+        bot_id: &BotId,
+        target: MindReadTarget<'_>,
+        max_bytes: usize,
+    ) -> MindResult<Option<(String, bool)>> {
         validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
         let lock = self.lock_for_bot(bot_id)?;
         let _guard = lock
@@ -518,15 +532,21 @@ impl BotMindStore {
         let content = match target {
             MindReadTarget::Soul => self.read_document(bot_id, SOUL_FILE)?,
             MindReadTarget::Mistakes => self.read_document(bot_id, MISTAKES_FILE)?,
-            MindReadTarget::MemorySearch(_) => self.read_document(bot_id, MEMORY_FILE)?,
+            MindReadTarget::Memory | MindReadTarget::MemorySearch(_) => {
+                self.read_document(bot_id, MEMORY_FILE)?
+            }
             MindReadTarget::Topic(name) => {
                 if let Some(id) = name.strip_prefix("mistakes/") {
                     self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR])?;
                     self.read_document(bot_id, &detail_path(id)?)?
                 } else {
-                    self.read_topic(bot_id, name)
+                    let Some(topic) = self
+                        .read_topic(bot_id, name)
                         .map_err(orchestrator_err_to_mind)?
-                        .unwrap_or_default()
+                    else {
+                        return Ok(None);
+                    };
+                    topic
                 }
             }
         };
@@ -539,8 +559,9 @@ impl BotMindStore {
                 .collect::<Vec<_>>()
                 .join("\n");
         }
+        let truncated = text.len() > max_bytes;
         truncate_utf8(&mut text, max_bytes);
-        Ok(text)
+        Ok(Some((text, truncated)))
     }
 
     pub fn update_soul(&self, bot_id: &BotId, text: &str) -> MindResult<BotMindSnapshot> {
@@ -656,6 +677,7 @@ impl BotMindStore {
 
     pub fn forget(&self, bot_id: &BotId, pattern_or_id: &str, reason: &str) -> MindResult<()> {
         validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        self.reject_secrets(pattern_or_id)?;
         self.reject_secrets(reason)?;
         let pattern = pattern_or_id.trim().to_lowercase();
         if pattern.is_empty() || reason.trim().is_empty() {
@@ -1932,7 +1954,7 @@ fn mount_role_label(role: MountRole) -> &'static str {
     }
 }
 
-fn workspace_strategy_label(strategy: WorkspaceStrategyKind) -> &'static str {
+pub fn workspace_strategy_label(strategy: WorkspaceStrategyKind) -> &'static str {
     match strategy {
         WorkspaceStrategyKind::GitWorktree => "git_worktree",
         WorkspaceStrategyKind::InPlaceExclusive => "in_place_exclusive",

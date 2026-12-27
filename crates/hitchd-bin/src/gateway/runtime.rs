@@ -136,6 +136,7 @@ impl Drop for WorkspaceOwner {
 
 #[derive(Default)]
 pub(super) struct PromptOverrides {
+    pub mind_access_mode: BotMindAccessMode,
     pub permission_mode: Option<PermissionMode>,
     pub turn_id: Option<TurnId>,
     pub frozen_config: Option<QueuedMessageConfig>,
@@ -146,6 +147,7 @@ pub(super) struct PromptOverrides {
 
 #[derive(Clone, PartialEq, Eq)]
 struct SpawnedConfig {
+    mind_access_mode: BotMindAccessMode,
     adapter: AdapterKind,
     mode: PermissionMode,
     model: Option<String>,
@@ -158,7 +160,12 @@ struct SpawnedConfig {
 }
 
 impl SpawnedConfig {
-    fn new(slot: &NodeAgentSlotConfig, config: &AcpSessionConfig, mark: String) -> Self {
+    fn new(
+        slot: &NodeAgentSlotConfig,
+        config: &AcpSessionConfig,
+        mark: String,
+        mind_access_mode: BotMindAccessMode,
+    ) -> Self {
         let window_override = replay::window_override(slot);
         let window = replay::window(window_override, config.model.as_deref());
         let budget = replay::budget(slot, window);
@@ -170,6 +177,7 @@ impl SpawnedConfig {
             .filter_map(nonblank)
             .collect();
         Self {
+            mind_access_mode,
             adapter: config.adapter.clone(),
             mode: config.permission_mode,
             model: config.model.clone(),
@@ -381,7 +389,7 @@ impl GatewayState {
         effort: Option<String>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
         self.check_quota(&thread.adapter)?;
-        self.endpoint_with_config(session, thread, None, None, model, effort, None, true)
+        self.endpoint_with_config(session, thread, None, None, model, effort, None, true, None)
             .await
     }
 
@@ -416,6 +424,7 @@ impl GatewayState {
         effort: Option<String>,
         prelocked: Option<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)>,
         explicit_model: bool,
+        mind_access: Option<BotMindAccessMode>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
         let (mut endpoint, prelocked_workspace) = match prelocked {
             Some((endpoint, workspace)) => (endpoint, Some(workspace)),
@@ -431,7 +440,15 @@ impl GatewayState {
 
         let existing = session.spawned.lock().unwrap().clone();
         let same_adapter = existing.as_ref().filter(|prev| prev.adapter == adapter);
-        let compatible = same_adapter.filter(|prev| prev.mode == mode);
+        // A live proxy retains the authority granted at session/new.
+        let mind_access_mode = mind_access
+            .or_else(|| existing.as_ref().map(|prev| prev.mind_access_mode))
+            .unwrap_or_default();
+        let compatible = same_adapter.filter(|prev| {
+            prev.mode == mode
+                && (thread.thread_kind != ThreadKind::BotHome
+                    || prev.mind_access_mode == mind_access_mode)
+        });
         let root = workspace::root(thread)?;
         let workspace = match prelocked_workspace {
             Some(ws) => ws,
@@ -485,8 +502,15 @@ impl GatewayState {
         }
         self.retire_endpoint(&thread.thread_id, session, &mut endpoint);
         let config = self.session_config(slot.clone(), root.to_owned(), mode, model, effort);
-        self.spawn_session(thread, session, &mut endpoint, &slot, config)
-            .await?;
+        self.spawn_session(
+            thread,
+            session,
+            &mut endpoint,
+            &slot,
+            config,
+            mind_access_mode,
+        )
+        .await?;
         Ok((endpoint, workspace))
     }
 
@@ -497,14 +521,15 @@ impl GatewayState {
         endpoint: &mut Endpoint,
         slot: &NodeAgentSlotConfig,
         mut config: AcpSessionConfig,
+        mind_access_mode: BotMindAccessMode,
     ) -> RpcResult<()> {
         let mark = session.thread_compaction_mark.lock().unwrap().clone();
-        let spawned = SpawnedConfig::new(slot, &config, mark);
+        let spawned = SpawnedConfig::new(slot, &config, mark, mind_access_mode);
         // Worker launches use session_config directly, never this verified BotHome path.
         let broker = if config.permission_mode != PermissionMode::ReadOnly
             && config.adapter != AdapterKind::SystemPi
         {
-            BotToolRouter::start(self, thread).await?
+            BotToolRouter::start(self, thread, mind_access_mode).await?
         } else {
             None
         };
@@ -738,6 +763,7 @@ impl GatewayState {
                 .map_err(|err| self.diagnostic("Save thread permissions", err))?;
             *session.mode.lock().unwrap() = mode;
         }
+        let mind_access_mode = overrides.mind_access_mode;
         let (mut endpoint, workspace) = if remote {
             (endpoint, workspace)
         } else {
@@ -750,6 +776,7 @@ impl GatewayState {
                 effort.clone(),
                 Some((endpoint, workspace)),
                 false,
+                Some(mind_access_mode),
             )
             .await?
         };
@@ -974,7 +1001,7 @@ impl GatewayState {
                         let slot = state.registry.ensure_enabled(&adapter).map_err(disabled)?.config;
                         state.check_quota(&adapter)?;
                         let config = state.session_config(slot.clone(), workspace.root.clone(), effective_mode, model.clone(), effort.clone());
-                        state.spawn_session(&thread, &session, &mut endpoint, &slot, config).await?;
+                        state.spawn_session(&thread, &session, &mut endpoint, &slot, config, mind_access_mode).await?;
                     }
                     hub.storage.update_thread_target(&thread_id, &target, &adapter).map_err(internal)?;
                     hub.append(&thread_id, &turn, Kind::ModelChanged, &json!({

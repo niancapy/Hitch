@@ -111,7 +111,7 @@ pub struct GatewayState {
     mesh: mesh::Mesh,
     board: std::sync::OnceLock<Arc<hitchd_orchestrator::board::BoardEngine>>,
     bots: hitchd_orchestrator::bot_host::BotHostManager,
-    tool_mind: tokio::sync::Mutex<hitchd_orchestrator::bot_mind::BotMindStore>,
+    tool_mind: Arc<hitchd_orchestrator::bot_mind::BotMindStore>,
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
     bot_lifecycle: Arc<m5::GatewayBotLifecycle>,
     quota_updates: tokio::sync::broadcast::Sender<hitchd_protocol::NodeQuotaSummary>,
@@ -139,8 +139,12 @@ impl GatewayState {
             registry.clone(),
             hub.storage.clone(),
         ));
+        let tool_mind = Arc::new(hitchd_orchestrator::bot_mind::BotMindStore::new(
+            home.mind_dir(),
+            redactor.clone(),
+        ));
         let (bots, takeovers, bot_lifecycle) =
-            Self::build_bots_and_takeovers(&home, hub.storage.clone(), redactor.clone());
+            Self::build_bots_and_takeovers(hub.storage.clone(), tool_mind.clone());
         let upgrade = Arc::new(tokio::sync::Mutex::new(m6::UpgradeController::new(&home)));
         let lody = lody::LodyRuntime::new();
         let state = Self {
@@ -148,10 +152,7 @@ impl GatewayState {
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
             board: Default::default(),
             bots,
-            tool_mind: tokio::sync::Mutex::new(hitchd_orchestrator::bot_mind::BotMindStore::new(
-                home.mind_dir(),
-                redactor.clone(),
-            )),
+            tool_mind,
             takeovers,
             bot_lifecycle,
             quota_updates: tokio::sync::broadcast::channel(64).0,

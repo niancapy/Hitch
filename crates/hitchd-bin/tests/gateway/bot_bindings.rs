@@ -73,6 +73,7 @@ async fn node_with_spawner(spawner: Arc<dyn EndpointSpawner>) -> Server {
 
 #[derive(Clone)]
 struct RecordedSpawn {
+    servers: Vec<Value>,
     workspace_root: PathBuf,
     permission_mode: PermissionMode,
     is_linked_worktree: bool,
@@ -80,6 +81,7 @@ struct RecordedSpawn {
 }
 
 struct RecordingSpawner {
+    prompts: Arc<Mutex<Vec<String>>>,
     expected_repo_git_dir: Option<PathBuf>,
     lease_check_dir: Option<(PathBuf, Arc<hitchd_storage::Storage>, MountId)>,
     spawns: Arc<Mutex<Vec<RecordedSpawn>>>,
@@ -92,6 +94,7 @@ impl RecordingSpawner {
         Self {
             expected_repo_git_dir,
             lease_check_dir: None,
+            prompts: Arc::default(),
             spawns: Arc::new(Mutex::new(Vec::new())),
             count: Arc::new(AtomicUsize::new(0)),
         }
@@ -109,6 +112,8 @@ impl RecordingSpawner {
 }
 
 struct RecordingEndpoint {
+    prompts: Arc<Mutex<Vec<String>>>,
+    home: bool,
     adapter: AdapterKind,
     workspace_root: PathBuf,
     permission_mode: PermissionMode,
@@ -147,13 +152,17 @@ impl EndpointSpawner for RecordingSpawner {
                 Some(lease.is_active(now))
             })
             .unwrap_or(false);
+        let home = !config.mcp_servers.is_empty();
         self.spawns.lock().unwrap().push(RecordedSpawn {
+            servers: config.mcp_servers,
             workspace_root: config.workspace_root.clone(),
             permission_mode: config.permission_mode,
             is_linked_worktree,
             lease_held_during_turn,
         });
         Ok(Box::new(RecordingEndpoint {
+            home,
+            prompts: self.prompts.clone(),
             adapter: config.adapter,
             workspace_root: config.workspace_root,
             permission_mode: config.permission_mode,
@@ -174,6 +183,13 @@ impl AcpEndpoint for RecordingEndpoint {
         text: &str,
         _: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
     ) -> Result<AcpTurnResult, AcpError> {
+        self.prompts.lock().unwrap().push(text.to_owned());
+        if self.home {
+            return Ok(AcpTurnResult {
+                stop_reason: AcpStopReason::EndTurn,
+                final_text: "ok".into(),
+            });
+        }
         let readme = fs::read_to_string(self.workspace_root.join("README.md"))
             .map_err(|e| AcpError::Io(e))?;
         assert_eq!(readme, "initial\n");
@@ -221,6 +237,271 @@ impl AcpEndpoint for RecordingEndpoint {
     async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
         Ok(())
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_tools_bind_cold_start_mind_and_signed_worker_to_home_scope() {
+    let home = Arc::new(RecordingSpawner::new(None));
+    let worker = Arc::new(RecordingSpawner::new(None));
+    let a = node_with_spawner(home.clone()).await;
+    let b = node_with_spawner(worker.clone()).await;
+    let mut ws = a.connect().await;
+    let mut peer = b.connect().await;
+    pair(&mut ws, &b).await;
+    let repo = b.dir.path().join("ro");
+    init_git_repo(&repo);
+    let project = call(
+        &mut peer,
+        "project.upsert",
+        json!({"project_id":"p","name":"Project"}),
+    )
+    .await;
+    assert_eq!(project["result"]["project_id"], "p", "{project}");
+    let mount = call(
+        &mut peer,
+        "mount.upsert",
+        json!({
+            "mount_id":"m","project_id":"p","node_id":b.node,"role":"windows-debug",
+            "local_path":repo,"strategy_kind":"read_only"
+        }),
+    )
+    .await;
+    assert_eq!(mount["result"]["mount_id"], "m", "{mount}");
+    wait_until(|| async {
+        a.hub
+            .storage
+            .get_mount(&MountId("m".into()))
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let thread = call(
+        &mut ws,
+        "thread.create",
+        json!({
+            "target_node_id":a.node,"adapter":{"slot":"codex"},"thread_kind":"bot_home",
+            "permission_mode":"ask","bot_id":"lead"
+        }),
+    )
+    .await;
+    let id: ThreadId = serde_json::from_value(thread["result"]["thread_id"].clone()).unwrap();
+    for (client, bot, host) in [(&mut ws, "lead", &a.node), (&mut peer, "guest", &b.node)] {
+        let result = call(
+            client,
+            "bot.upsert",
+            json!({
+                "bot_id":bot,"name":bot,"host_node_id":host,"visible_nodes":[a.node,b.node],
+                "default_profile":"default","home_thread_id":(bot=="lead").then_some(&id)
+            }),
+        )
+        .await;
+        assert_eq!(result["result"]["bot_id"], bot, "{result}");
+    }
+    let binding = call(&mut ws,"bot.binding_upsert", json!({
+        "binding_id":"ro","bot_id":"lead","mount_id":"m","platform_tag":"linux",
+        "role_label":"audit","preferred_adapter":{"slot":"codex"},"workspace_strategy":"read_only"
+    })).await;
+    assert_eq!(binding["result"]["binding_id"], "ro", "{binding}");
+    let guest_binding = call(
+        &mut peer,
+        "bot.binding_upsert",
+        json!({
+            "binding_id":"guest-ro","bot_id":"guest","mount_id":"m","workspace_strategy":"read_only"
+        }),
+    )
+    .await;
+    assert_eq!(
+        guest_binding["result"]["binding_id"], "guest-ro",
+        "{guest_binding}"
+    );
+    wait_until(|| async {
+        a.hub
+            .storage
+            .get_bot_device_binding(&BindingId("guest-ro".into()))
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let turn = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"start"}),
+    )
+    .await;
+    assert!(turn.get("result").is_some(), "{turn}");
+    wait_for_turns(&mut ws, &id, 1).await;
+    let first = home.prompts.lock().unwrap()[0].clone();
+    let (_proxy, mut tools) = tool_broker::Mcp::connect(&home.spawns.lock().unwrap()[0].servers[0]);
+    assert!(
+        first.contains(&format!("ro | {} | linux | audit | read_only | ", b.node)),
+        "{first}"
+    );
+    let matrix = first
+        .split_once("## L1 Active Mount Matrix\n")
+        .unwrap()
+        .1
+        .split_once("</bot_mind>")
+        .unwrap()
+        .0;
+    assert_eq!(matrix.lines().count(), 1);
+    assert!(matrix.trim_end().len() <= 120);
+    assert!(first.strip_suffix("start").unwrap().len() <= 10_200);
+    assert!(!first.contains("guest-ro"));
+    tools
+        .reject(
+            "worker_dispatch",
+            json!({"op":"spawn","binding_id":"guest-ro","prompt":"wrong bot"}),
+            "scope_denied",
+        )
+        .await;
+    tools
+        .reject(
+            "worker_dispatch",
+            json!({"op":"spawn","binding_id":"ro","prompt":"path","workspace_path":"."}),
+            "invalid_arguments",
+        )
+        .await;
+    tools
+        .tool(
+            "mind_write",
+            json!({"op":"record_mistake","mistake_id":"m1","symptom":"failure",
+        "root_cause":"ordering","rule":"lock first","detail":"replay"}),
+        )
+        .await;
+    let mistakes = tools.tool("mind_read", json!({"target":"mistakes"})).await;
+    assert!(
+        mistakes["content"]
+            .as_str()
+            .unwrap()
+            .contains("[m1] [seen:1]")
+    );
+    assert_eq!(
+        tools
+            .tool("mind_read", json!({"target":"topic","topic":"mistakes/m1"}))
+            .await["content"],
+        "replay"
+    );
+    tools
+        .tool("mind_write", json!({"op":"remember","fact":"old setting"}))
+        .await;
+    tools
+        .tool(
+            "mind_write",
+            json!({"op":"forget","pattern_or_id":"old setting","reason":"obsolete"}),
+        )
+        .await;
+    tools
+        .reject(
+            "mind_write",
+            json!({"op":"remember","fact":"old setting"}),
+            "forgotten_fact_blocked",
+        )
+        .await;
+    tools
+        .reject(
+            "mind_write",
+            json!({"op":"record_mistake","mistake_id":"m2","symptom":"bad",
+        "root_cause":"bad","rule":"bad","detail":"sk-fixture123456"}),
+            "secret_detected",
+        )
+        .await;
+    let run = tools
+        .tool(
+            "worker_dispatch",
+            json!({"op":"spawn","binding_id":"ro","prompt":"read only audit"}),
+        )
+        .await;
+    assert_eq!(run["node_id"], b.node);
+    let finished = timeout(Duration::from_secs(10), async {
+        loop {
+            let current = tools
+                .tool(
+                    "worker_dispatch",
+                    json!({"op":"inspect","run_id":run["run_id"]}),
+                )
+                .await;
+            if !matches!(current["status"].as_str(), Some("queued" | "running")) {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(finished["status"], "completed", "{finished}");
+    assert_eq!(finished["report"]["executed_node_id"], b.node);
+    assert_eq!(
+        worker.spawns.lock().unwrap()[0]
+            .workspace_root
+            .canonicalize()
+            .unwrap(),
+        repo.canonicalize().unwrap()
+    );
+    b.state
+        .dispatch_bot_remote_request(
+            &NodeId(a.node.clone()),
+            &BotId("guest".into()),
+            None,
+            None,
+            RpcCall::ThreadPrompt(ThreadPromptParams {
+                thread_id: id.clone(),
+                text: "guest".into(),
+                permission_mode: None,
+            }),
+        )
+        .await
+        .unwrap();
+    wait_for_turns(&mut ws, &id, 2).await;
+    let (_guest_proxy, mut guest) =
+        tool_broker::Mcp::connect(&home.spawns.lock().unwrap().last().unwrap().servers[0]);
+    guest
+        .reject(
+            "mind_write",
+            json!({"op":"remember","fact":"intrusion"}),
+            "ReadOnly",
+        )
+        .await;
+    assert_eq!(
+        guest.tool("mind_read", json!({"target":"memory"})).await["content"],
+        ""
+    );
+    let local = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"local"}),
+    )
+    .await;
+    assert!(local.get("result").is_some(), "{local}");
+    wait_for_turns(&mut ws, &id, 3).await;
+    let (_local_proxy, mut local) =
+        tool_broker::Mcp::connect(&home.spawns.lock().unwrap().last().unwrap().servers[0]);
+    local
+        .tool("mind_write", json!({"op":"remember","fact":"restored"}))
+        .await;
+    let docs = call(&mut ws, "bot.mind_get", json!({"bot_id":"lead"})).await;
+    assert!(
+        docs["result"]["memory_md"]
+            .as_str()
+            .unwrap()
+            .contains("restored"),
+        "{docs}"
+    );
+}
+
+async fn wait_for_turns(ws: &mut Client, id: &ThreadId, count: usize) {
+    timeout(Duration::from_secs(6), async {
+        while subscribe(ws, id, 0)
+            .await
+            .iter()
+            .filter(|e| e.event_kind == ThreadEventKind::TurnCompleted)
+            .count()
+            < count
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -856,6 +1137,7 @@ async fn security_redline_rejects_unauthorized_or_forged_mount_id_with_403_and_z
         vec![MountId("mnt-allowed".into())]
     );
     let attack1_scope = CallerScope {
+        mind_access_mode: BotMindAccessMode::ReadOnly,
         depth: 0,
         parent_thread_id: None,
         visible_nodes: Some(vec![b_node.clone()]),
@@ -898,6 +1180,7 @@ async fn security_redline_rejects_unauthorized_or_forged_mount_id_with_403_and_z
         .allowed_mount_ids
         .push(MountId("mnt-secret".into()));
     let attack2_scope = CallerScope {
+        mind_access_mode: BotMindAccessMode::ReadOnly,
         depth: 0,
         parent_thread_id: None,
         visible_nodes: Some(vec![b_node.clone()]),
@@ -966,6 +1249,7 @@ async fn security_redline_rejects_unauthorized_or_forged_mount_id_with_403_and_z
 
     // Attack 4: Unauthenticated / tokenless worker launch carrying target_mount_id -> 403 fail-closed.
     let tokenless_scope = CallerScope {
+        mind_access_mode: BotMindAccessMode::ReadOnly,
         depth: 0,
         parent_thread_id: None,
         visible_nodes: Some(vec![b_node.clone()]),

@@ -234,9 +234,8 @@ fn board_error(err: OrchestratorError) -> JsonRpcError {
 
 impl GatewayState {
     pub(super) fn build_bots_and_takeovers(
-        home: &hitchd_acp::config::HitchHomePaths,
         storage: Arc<hitchd_storage::Storage>,
-        redactor: hitchd_storage::SecretRedactor,
+        mind_store: Arc<BotMindStore>,
     ) -> (
         BotHostManager,
         ProjectTakeoverManager,
@@ -244,8 +243,7 @@ impl GatewayState {
     ) {
         let takeovers = ProjectTakeoverManager::new(storage.clone()).with_deferred_broadcast();
         let lifecycle = Arc::new(GatewayBotLifecycle::default());
-        let mind_store = BotMindStore::new(home.mind_dir(), redactor);
-        let bots = BotHostManager::new(storage, Arc::new(mind_store), lifecycle.clone())
+        let bots = BotHostManager::new(storage, mind_store, lifecycle.clone())
             .with_takeover_updates(takeovers.update_sender())
             .with_deferred_broadcast();
         (bots, takeovers, lifecycle)
@@ -620,6 +618,9 @@ impl GatewayState {
                 )?;
                 let call: RpcCall =
                     serde_json::from_value(req["call"].clone()).map_err(|_| invalid())?;
+                if let RpcCall::ThreadPrompt(p) = call {
+                    return state.incoming_bot_prompt(&route, p).await;
+                }
                 state
                     .incoming(route, &JsonRpcId::String(request_id.clone()), call)
                     .await

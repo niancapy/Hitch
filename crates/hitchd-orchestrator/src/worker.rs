@@ -11,6 +11,7 @@ use tokio::{
 
 #[derive(Clone, Default, Debug)]
 pub struct CallerScope {
+    pub mind_access_mode: BotMindAccessMode,
     pub depth: u8,
     pub parent_thread_id: Option<ThreadId>,
     pub visible_nodes: Option<Vec<NodeId>>,
