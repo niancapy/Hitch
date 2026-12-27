@@ -114,6 +114,7 @@ impl PiRpcTransport {
             OsSandboxPolicy::Disabled,
             &[],
             None,
+            false,
         )
         .await
     }
@@ -128,6 +129,7 @@ impl PiRpcTransport {
         sandbox: OsSandboxPolicy,
         extra_args: &[String],
         tools: Option<&crate::tool_broker::BotToolBroker>,
+        models_only: bool,
     ) -> Result<Self, PiRpcError> {
         use crate::tool_broker::{HITCH_TOOL_BROKER_TOKEN, HITCH_TOOL_BROKER_URL};
         let variant = match adapter {
@@ -212,12 +214,17 @@ impl PiRpcTransport {
         let mut mirror = None;
         if let Some(dir) = &lease.slot.isolated_agent_dir {
             fs::create_dir_all(dir)?;
+            if models_only {
+                spec = spec
+                    .arg("--no-session")
+                    .env("PI_CODING_AGENT_SESSION_DIR", &root);
+            }
             spec = spec
                 .env("PI_CODING_AGENT_DIR", std::path::absolute(dir)?)
                 .args(&slot.args)
                 .args(extra_args);
         } else {
-            let session = crate::system_pi::mirror(home, &mut spec)?;
+            let session = crate::system_pi::mirror(home, &mut spec, models_only)?;
             spec = spec
                 .arg("--no-session")
                 .env("PI_CODING_AGENT_DIR", session.dir.path())
@@ -309,6 +316,10 @@ impl PiRpcTransport {
             .await
             .map_err(|_| PiRpcError::Closed)?;
         rx.await.map_err(|_| PiRpcError::Closed)?
+    }
+
+    pub(crate) async fn available_models(&self) -> Result<Value, PiRpcError> {
+        self.request("get_available_models", json!({}), None).await
     }
 
     pub(crate) async fn state(&self) -> Result<Value, PiRpcError> {

@@ -251,6 +251,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             let pid_path = home.state_sqlite().with_file_name("daemon.pid");
             let _ = std::fs::write(pid_path, format!("{}\n", std::process::id()));
             println!("hitchd listening on {}", server.local_addr()?);
+            server.state().warm_capabilities();
             server.serve().await?;
         }
         Some("probe") => {

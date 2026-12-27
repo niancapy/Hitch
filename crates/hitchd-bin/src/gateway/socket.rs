@@ -130,6 +130,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     let mut board_updates = state.board().subscribe_board();
     let mut inbox_items = state.board().subscribe_inbox();
     let mut group_updates = state.group_updates.subscribe();
+    let mut capabilities = state.lody.capability_updates.subscribe();
     let mut bot_updates = state.bots.subscribe();
     let mut takeover_updates = state.takeovers.subscribe();
     let mut queue_updates = state.lody.subscribe_queue_updates();
@@ -226,6 +227,17 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     match event {
                         Ok(item) => {
                             let message = notification(RpcEvent::InboxItem(item))?;
+                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Err(()),
+                    }
+                    continue;
+                }
+                event = capabilities.recv() => {
+                    match event {
+                        Ok(result) => {
+                            let message = notification(RpcEvent::CapabilitiesUpdated(result))?;
                             out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {}

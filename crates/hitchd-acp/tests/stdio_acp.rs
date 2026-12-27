@@ -107,6 +107,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         assert.equal(fs.realpathSync(params.cwd), fs.realpathSync('.'));
         assert.deepEqual(params.mcpServers, process.env.READ_ONLY === 'true' ? [] : [{name:'test',command:'fixture',args:[],env:[]}]);
         created = true;
+        if (fs.existsSync("config-options")) {
+            return reply({sessionId, configOptions:[{id:"engine",category:"model"}]});
+        }
         return reply({sessionId});
     }
     assert.ok(created);
@@ -120,6 +123,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
             }
             return reply({});
         case 'session/set_config_option':
+            if (params.configId === "engine") {
+                model = params.value;
+                return reply({configOptions:[{id:"depth",category:"reasoning_effort"}]});
+            }
+            if (params.configId === "depth") {
+                model += "/" + params.value;
+                return reply({});
+            }
             assert.equal(params.configId, 'effort');
             update({sessionUpdate:'available_commands_update', availableCommands:[{name:'/compact'}]});
             return reply({});
@@ -356,6 +367,18 @@ fn assert_replayed_commands(events: &[AcpTurnEvent], expected: &[&str]) {
             .iter()
             .any(|e| matches!(e, AcpTurnEvent::AvailableCommands { .. }))
     );
+}
+
+#[tokio::test]
+async fn model_switch_uses_advertised_ids_and_updated_effort_option() {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("config-options"), "").unwrap();
+    let (registry, config) = fixture(root.path(), AdapterKind::Antigravity, PermissionMode::Ask, true);
+    let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+    assert_eq!(prompt(&mut *endpoint, "first").await.0.final_text, "first initial/low");
+    endpoint.set_model("next", Some("high")).await.unwrap();
+    assert_eq!(prompt(&mut *endpoint, "second").await.0.final_text, "second next/high");
+    endpoint.shutdown().await.unwrap();
 }
 
 #[tokio::test]

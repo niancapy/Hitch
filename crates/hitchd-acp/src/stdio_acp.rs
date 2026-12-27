@@ -318,6 +318,8 @@ pub struct StdioAcpEndpoint {
     pending_prompt: Option<i64>,
     pending_permission: Option<JsonRpcId>,
     pending_available_commands: Option<Vec<String>>,
+    model_config_id: Option<String>,
+    effort_config_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -470,8 +472,17 @@ impl StdioAcpEndpoint {
     /// Initialize transport only. A standby process has no session or permission handler.
     pub async fn spawn_and_initialize(
         registry: &NodeAgentRegistry,
-        mut config: AcpSessionConfig,
+        config: AcpSessionConfig,
     ) -> Result<Self, AcpError> {
+        Self::initialize(registry, config)
+            .await
+            .map(|(endpoint, _)| endpoint)
+    }
+
+    pub(crate) async fn initialize(
+        registry: &NodeAgentRegistry,
+        mut config: AcpSessionConfig,
+    ) -> Result<(Self, Value), AcpError> {
         let lease = registry.acquire_session(&config.adapter)?;
         config.workspace_root = std::path::absolute(config.workspace_root)?;
         let quirks = AdapterQuirkHandler::new(config);
@@ -501,6 +512,8 @@ impl StdioAcpEndpoint {
             pending_prompt: None,
             pending_permission: None,
             pending_available_commands: None,
+            model_config_id: None,
+            effort_config_id: None,
         };
         let init = endpoint
             .request(
@@ -514,7 +527,8 @@ impl StdioAcpEndpoint {
         if init["protocolVersion"] != 1 {
             return Err(AcpError::Protocol("unsupported ACP version"));
         }
-        Ok(endpoint)
+        endpoint.read_config_ids(&init);
+        Ok((endpoint, init))
     }
 
     pub fn is_running(&mut self) -> Result<bool, AcpError> {
@@ -528,6 +542,48 @@ impl StdioAcpEndpoint {
         effort: Option<String>,
     ) -> Result<Self, AcpError> {
         self.permissions = Some(permissions);
+        self.new_session().await?;
+        if let Some(model) = model {
+            self.set_model(&model, effort.as_deref()).await?;
+        } else if let Some(effort) = effort {
+            self.set_option(
+                self.effort_config_id
+                    .as_deref()
+                    .unwrap_or("effort")
+                    .to_owned(),
+                &effort,
+            )
+            .await?;
+        }
+        Ok(self)
+    }
+
+    fn read_config_ids(&mut self, result: &Value) {
+        for option in crate::model_catalog::config_options(result) {
+            let Some(id) = option["id"].as_str() else {
+                continue;
+            };
+            match crate::model_catalog::category(option) {
+                "model" => self.model_config_id = Some(id.to_owned()),
+                "effort" => self.effort_config_id = Some(id.to_owned()),
+                _ => {}
+            }
+        }
+    }
+
+    async fn set_option(&mut self, id: String, value: &str) -> Result<(), AcpError> {
+        let result = self
+            .request(
+                "session/set_config_option",
+                json!({"sessionId":self.session_id, "configId":id, "value":value}),
+                &mut Turn::default(),
+            )
+            .await?;
+        self.read_config_ids(&result);
+        Ok(())
+    }
+
+    pub(crate) async fn new_session(&mut self) -> Result<Value, AcpError> {
         let config = &self.quirks.config;
         let servers = if config.permission_mode == PermissionMode::ReadOnly {
             &[][..]
@@ -551,17 +607,8 @@ impl StdioAcpEndpoint {
             .filter(|id| !id.is_empty())
             .ok_or(AcpError::Protocol("missing sessionId"))?
             .to_owned();
-        if let Some(model) = model {
-            self.set_model(&model, effort.as_deref()).await?;
-        } else if let Some(effort) = effort {
-            self.request(
-                "session/set_config_option",
-                json!({"sessionId":self.session_id, "configId":"effort", "value":effort}),
-                &mut Turn::default(),
-            )
-            .await?;
-        }
-        Ok(self)
+        self.read_config_ids(&session);
+        Ok(session)
     }
 
     async fn write(&mut self, message: Value) -> Result<(), AcpError> {
@@ -870,12 +917,23 @@ impl AcpEndpoint for StdioAcpEndpoint {
     }
 
     async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<(), AcpError> {
-        let mut params = json!({"sessionId":self.session_id, "modelId":model});
-        if let Some(value) = effort {
-            params["effort"] = json!(value);
+        if let Some(id) = self.model_config_id.clone() {
+            self.set_option(id, model).await?;
+        } else {
+            let mut params = json!({"sessionId":self.session_id, "modelId":model});
+            if let Some(value) = effort
+                && self.effort_config_id.is_none()
+            {
+                params["effort"] = json!(value);
+            }
+            self.request("session/set_model", params, &mut Turn::default())
+                .await?;
         }
-        self.request("session/set_model", params, &mut Turn::default())
-            .await?;
+        if let Some(value) = effort
+            && let Some(id) = self.effort_config_id.clone()
+        {
+            self.set_option(id, value).await?;
+        }
         Ok(())
     }
 

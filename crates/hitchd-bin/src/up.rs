@@ -164,6 +164,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
         Ok::<_, Box<dyn Error>>(())
     };
     if let Some(server) = server {
+        server.state().warm_capabilities();
         let result: Result<()> = tokio::select! {
             result = server.serve() => result.map_err(Into::into),
             result = async {

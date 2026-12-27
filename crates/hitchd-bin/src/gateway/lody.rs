@@ -7,6 +7,7 @@
 //!    backed directly by `hitchd_orchestrator::{BotMindStore, BotHostManager}`.
 
 use super::{
+    capabilities::{cached_entry, retain_models},
     GatewayState, RpcResult, now_ms,
     rpc::{encode, error, internal, invalid},
     runtime::{PromptOverrides, Session},
@@ -279,7 +280,9 @@ pub(super) struct LodyRuntime {
     /// Deduplicates in-flight delayed continuation dispatchers in this process.
     scheduled_continuations: Mutex<HashSet<(ThreadId, TurnId)>>,
     continuation_dispatch_delay: Mutex<Duration>,
-    capability_probe: Mutex<Arc<dyn CapabilityProbeProvider>>,
+    capability_probe: Mutex<Option<Arc<dyn CapabilityProbeProvider>>>,
+    capability_refresh: tokio::sync::Mutex<()>,
+    pub(super) capability_updates: broadcast::Sender<AgentCapabilitiesRefreshResult>,
 }
 
 impl LodyRuntime {
@@ -290,7 +293,9 @@ impl LodyRuntime {
             capability_cache_guard: CapabilityCacheGuard::new(),
             scheduled_continuations: Mutex::default(),
             continuation_dispatch_delay: Mutex::new(DEFAULT_CONTINUATION_DISPATCH_DELAY),
-            capability_probe: Mutex::new(Arc::new(DefaultCapabilityProbeProvider::new())),
+            capability_probe: Mutex::new(None),
+            capability_refresh: tokio::sync::Mutex::new(()),
+            capability_updates: broadcast::channel(8).0,
         }
     }
 
@@ -524,7 +529,7 @@ impl GatewayState {
 
     /// Replaces the capability probe provider (deterministic tests and custom probes).
     pub fn set_capability_probe_provider(&self, provider: Arc<dyn CapabilityProbeProvider>) {
-        *self.lody.capability_probe.lock().unwrap() = provider;
+        *self.lody.capability_probe.lock().unwrap() = Some(provider);
     }
 
     /// Returns the process-local [`CapabilityCacheGuard`] backing `agent.capabilities_refresh`.
@@ -1024,7 +1029,7 @@ impl GatewayState {
     // 3. ACP Capability Refresh (Anti-Degradation + In-Memory env_fingerprint)
     // ------------------------------------------------------------------------
 
-    async fn lody_capabilities_refresh(
+    pub(super) async fn lody_capabilities_refresh(
         &self,
         params: AgentCapabilitiesRefreshParams,
     ) -> RpcResult<AgentCapabilitiesRefreshResult> {
@@ -1032,6 +1037,14 @@ impl GatewayState {
             self.local(node_id)?;
         }
 
+        // Reads during warmup can immediately use disk. Forced refreshes serialize
+        // the read/probe/commit sequence so an older probe cannot win a race.
+        let guard = if params.force {
+            Some(self.lody.capability_refresh.lock().await)
+        } else {
+            self.lody.capability_refresh.try_lock().ok()
+        };
+        let mut catalogs = self.read_catalogs();
         let config = self.registry.config();
         let all_slots = self.registry.all_slot_configs();
         let target_slots: Vec<NodeAgentSlotConfig> = match params.adapter_slot.as_deref() {
@@ -1069,7 +1082,8 @@ impl GatewayState {
         }
 
         let probe_provider = self.lody.capability_probe.lock().unwrap().clone();
-        let builtin_pi_models_revision = self.builtin_pi_models_revision();
+        let targets_builtin = target_slots.iter().any(|s| s.adapter == AdapterKind::BuiltinPi);
+        let builtin_pi_models_revision = targets_builtin.then(|| self.builtin_pi_models_revision()).flatten();
         let mut entries = Vec::with_capacity(target_slots.len());
         let mut degraded_slots = Vec::new();
         let mut pending_probes = Vec::new();
@@ -1077,6 +1091,10 @@ impl GatewayState {
 
         for slot in target_slots {
             let slot_key = canonical_adapter_slot(&slot.adapter);
+            if !slot.enabled && probe_provider.is_none() {
+                entries.push(self.catalog_entry(&slot, self.registry.local_models(&slot.adapter)));
+                continue;
+            }
             let raw_env = slot_raw_extra_env(&config, &slot.adapter);
             let models_rev = (slot.adapter == AdapterKind::BuiltinPi)
                 .then_some(builtin_pi_models_revision)
@@ -1107,7 +1125,7 @@ impl GatewayState {
                 && stale_reason.is_none()
                 && let Some(cached) = existing
             {
-                entries.push(cached.clone());
+                entries.push(cached_entry(cached.clone(), &catalogs));
                 continue;
             }
 
@@ -1125,12 +1143,25 @@ impl GatewayState {
                     .iter()
                     .map(|p| (p.slot.clone(), p.existing.clone()))
                     .collect();
-            let mut probed_map = probe_provider
-                .probe_slots(&self.registry, &batch_inputs)
-                .await;
+            let mut probed_map = if let Some(provider) = probe_provider {
+                provider
+                    .probe_slots(&self.registry, &batch_inputs)
+                    .await
+                    .into_iter()
+                    .map(|(key, row)| (key, cached_entry(row, &catalogs)))
+                    .collect()
+            } else {
+                self.probe_catalogs(&batch_inputs, guard.is_none()).await?
+            };
+            if config.config_revision != self.registry.config().config_revision
+                || (targets_builtin && builtin_pi_models_revision != self.builtin_pi_models_revision())
+            {
+                return Err(error(409, "Agent settings changed during discovery"));
+            }
+            let mut changed = false;
 
             for pending in pending_probes {
-                let candidate = probed_map.remove(&pending.slot_key).unwrap_or_else(|| {
+                let mut candidate = probed_map.remove(&pending.slot_key).unwrap_or_else(|| {
                     let mut entry = build_cached_capability(
                         pending.slot_key.clone(),
                         pending
@@ -1144,8 +1175,28 @@ impl GatewayState {
                         now_ms(),
                     );
                     entry.stale_reason = Some("probe_missing".to_owned());
-                    entry
+                    cached_entry(entry, &catalogs)
                 });
+                let reason = candidate.stale_reason.as_deref()
+                    .map(|s| self.redactor.redact_diagnostic(s));
+                candidate.cached.stale_reason.clone_from(&reason);
+                let failed = candidate.models.is_empty() || candidate.authority == CapabilityAuthority::Degraded;
+                if let Some(previous) = pending.existing.as_ref().filter(|c| !c.models.is_empty())
+                    && (failed || guard.is_none())
+                {
+                    let mut kept = cached_entry(previous.clone(), &catalogs);
+                    retain_models(&mut kept, candidate);
+                    if failed && guard.is_some() {
+                        kept.cached.stale_reason = reason.or_else(|| Some("empty-model-catalog".into()));
+                        degraded_slots.push(pending.slot_key);
+                    }
+                    entries.push(kept);
+                    continue;
+                }
+                if guard.is_none() {
+                    entries.push(candidate);
+                    continue;
+                }
                 let probe_input = LaunchProbeInput {
                     adapter_slot: pending.slot_key.clone(),
                     capability_source_version: candidate.capability_source_version.clone(),
@@ -1153,7 +1204,7 @@ impl GatewayState {
                 };
                 let merge = self.lody.capability_cache_guard.record_probe_result(
                     &probe_input,
-                    candidate,
+                    candidate.cached,
                     pending.existing.as_ref(),
                 );
 
@@ -1178,7 +1229,15 @@ impl GatewayState {
                 if is_degraded {
                     degraded_slots.push(pending.slot_key);
                 }
-                entries.push(final_entry);
+                candidate.cached = final_entry;
+                if candidate.model_info.is_some() && !candidate.models.is_empty() {
+                    catalogs.insert(candidate.adapter_slot.clone(), candidate.clone());
+                    changed = true;
+                }
+                entries.push(candidate);
+            }
+            if changed {
+                self.save_catalogs(&catalogs)?;
             }
         }
 

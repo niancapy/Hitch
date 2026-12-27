@@ -38,6 +38,7 @@ mod groups;
 mod outbound;
 mod events;
 mod inbox;
+mod capabilities;
 mod lody;
 mod m5;
 mod m6;

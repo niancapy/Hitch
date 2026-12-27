@@ -4,6 +4,7 @@ pub mod capability_cache;
 pub mod config;
 pub mod endpoint;
 pub mod env_path;
+pub mod model_catalog;
 pub mod permission_broker;
 mod pi_endpoint;
 pub mod pi_rpc;

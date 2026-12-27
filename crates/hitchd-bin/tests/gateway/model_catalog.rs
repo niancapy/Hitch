@@ -1,0 +1,388 @@
+use super::*;
+use hitchd_acp::config::{HitchHomePaths, NodeLocalConfig};
+use std::fs;
+
+fn fixture(adapter: AdapterKind) -> (TempDir, HitchHomePaths) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    let script = dir.path().join("models.cjs");
+    fs::write(&script, r#"
+const fs = require("node:fs");
+const send = v => console.log(JSON.stringify(v));
+if (process.argv.includes("--version")) {
+    console.log("logged in 1.2.3");
+    process.exit(0);
+}
+if (process.argv.includes("login")) process.exit(0);
+if (process.argv.includes("models")) {
+    console.log("fallback\tFallback");
+    process.exit(0);
+}
+if (fs.existsSync(__dirname + "/offline") && !process.argv.includes("app-server")) process.exit(1);
+require("node:readline").createInterface({input:process.stdin}).on("line", async line => {
+    const {id,method,type} = JSON.parse(line);
+    if (process.argv.includes("app-server")) {
+        if (method === "initialize") send({id,result:{}});
+        if (method === "model/list") send({id,result:{data:[
+            {id:"bundled",displayName:"Bundled",supportedReasoningEfforts:[{reasoningEffort:"high"}]},
+            {id:"private",hidden:true}
+        ]}});
+        return;
+    }
+    if (type === "get_available_models") {
+        while (fs.existsSync(__dirname + "/hold")) await new Promise(resolve => setTimeout(resolve,10));
+        fs.writeFileSync(process.env.PI_CODING_AGENT_DIR + "/probe-marker", "ok");
+        send({id,command:type,type:"response",success:true,data:{models:[
+            {provider:"lab",id:"live",reasoning:true,thinkingLevelMap:{minimal:null,xhigh:"high"}},
+            {provider:"lab",id:"quick",reasoning:false}
+        ]}});
+        return;
+    }
+    const result = method === "initialize"
+        ? {protocolVersion:1,models:{availableModels:[{modelId:"init",name:"Initial"}]}}
+        : {sessionId:"session",models:{availableModels:[{modelId:"neon",name:"Gemini Neon"}]},
+            configOptions:[
+                {category:"model",id:"model",currentValue:"neon",options:["neon",{value:"carbon",name:"Gemini Carbon"}]},
+                {category:"thought_level",id:"thought_level",currentValue:"high",options:["low",{value:"high",name:"High"}]}
+            ]};
+    send({jsonrpc:"2.0",id,result});
+});
+"#).unwrap();
+    let program = dir.path().join(if cfg!(windows) {
+        "catalog.cmd"
+    } else {
+        "catalog"
+    });
+    #[cfg(windows)]
+    fs::write(&program, "@echo off\r\nnode \"%~dp0models.cjs\" %*\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &program,
+            "#!/bin/sh\nexec node \"$(dirname \"$0\")/models.cjs\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let slot = match adapter {
+        AdapterKind::Codex => &mut config.agents.codex,
+        AdapterKind::Antigravity => &mut config.agents.antigravity,
+        AdapterKind::SystemPi => &mut config.agents.system_pi,
+        AdapterKind::Claude => &mut config.agents.claude,
+        AdapterKind::BuiltinPi => &mut config.agents.builtin_pi,
+        _ => unreachable!(),
+    };
+    slot.enabled = true;
+    slot.binary_path = Some(program.display().to_string());
+    for name in ["HOME", "USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        slot.extra_env
+            .insert(name.into(), dir.path().display().to_string());
+    }
+    config.save_atomic(&home).unwrap();
+    (dir, home)
+}
+
+#[tokio::test]
+async fn codex_without_cache_or_bridge_reads_isolated_cli_catalog() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    let slot = &mut config.agents.codex;
+    let program = slot.binary_path.take().unwrap();
+    fs::write(dir.path().join("offline"), "").unwrap();
+    for name in ["codex", "codex-acp"] {
+        let target = dir.path().join(if cfg!(windows) {
+            format!("{name}.cmd")
+        } else {
+            name.into()
+        });
+        fs::copy(&program, target).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap();
+    let paths = std::iter::once(dir.path().to_owned()).chain(std::env::split_paths(&path));
+    slot.extra_env.insert(
+        "PATH".into(),
+        std::env::join_paths(paths).unwrap().into_string().unwrap(),
+    );
+    config.save_atomic(&home).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let r = call(
+        &mut server.connect().await,
+        "agent.capabilities_refresh",
+        json!({"adapter_slot":"codex","force":true}),
+    )
+    .await;
+    let entry = &r["result"]["entries"][0];
+    assert_eq!(entry["models"], json!(["bundled"]), "{entry}");
+    assert_eq!(entry["model_info"][0]["source"], "codex_app_server");
+    assert_eq!(entry["reasoning_efforts"], json!(["high"]));
+    assert_eq!(r["result"]["degraded_slots"], json!(["codex"]));
+}
+
+#[tokio::test]
+async fn codex_cache_defaults_visibility_and_redaction() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    fs::write(dir.path().join("models_cache.json"), json!({"models":[
+        {"slug":"hidden","visibility":"hide"},
+        {"slug":"real","display_name":"Real model","description":"Hello sk-secret123456789",
+         "context_window":123456,"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],
+         "default_reasoning_level":"low"}
+    ]}).to_string()).unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "model = 'real'\nmodel_reasoning_effort = 'high'",
+    )
+    .unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let r = call(
+        &mut server.connect().await,
+        "agent.capabilities_refresh",
+        json!({"adapter_slot":"codex","force":true}),
+    )
+    .await;
+    let entry = &r["result"]["entries"][0];
+    assert_eq!(entry["default_model"], "real", "{entry}");
+    assert_eq!(entry["default_effort"], "high");
+    let info = entry["model_info"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "real")
+        .unwrap();
+    assert_eq!(info["label"], "Real model");
+    assert_eq!(info["reasoning_efforts"], json!(["low", "high"]));
+    assert_eq!(info["context_window"], 123456);
+    assert_eq!(info["default_effort"], "low");
+    assert_eq!(info["description"], "Hello [REDACTED]");
+    assert!(!r.to_string().contains("hidden"));
+    assert!(!r.to_string().contains("secret123456789"));
+    let saved = fs::read_to_string(server.dir.path().join("model-catalog.json")).unwrap();
+    assert!(!saved.contains("secret123456789"));
+    fs::write(server.dir.path().join("offline"), "").unwrap();
+    fs::remove_file(server.dir.path().join("models_cache.json")).unwrap();
+    let server = restart_dogfood_server(server).await;
+    let retry = call(
+        &mut server.connect().await,
+        "agent.capabilities_refresh",
+        json!({"adapter_slot":"codex","force":true}),
+    )
+    .await;
+    assert_eq!(
+        retry["result"]["entries"][0]["model_info"],
+        entry["model_info"]
+    );
+    assert_eq!(retry["result"]["degraded_slots"], json!(["codex"]));
+}
+
+#[tokio::test]
+async fn acp_merges_initialize_session_and_config_options() {
+    let (dir, home) = fixture(AdapterKind::Antigravity);
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    for force in [true, false] {
+        let r = call(
+            &mut ws,
+            "agent.capabilities_refresh",
+            json!({"adapter_slot":"antigravity","force":force}),
+        )
+        .await;
+        let entry = &r["result"]["entries"][0];
+        let models = entry["models"].as_array().unwrap();
+        for id in ["init", "neon", "carbon"] {
+            assert!(models.contains(&json!(id)), "{entry}");
+        }
+        assert_eq!(entry["reasoning_efforts"], json!(["low", "high"]));
+        let neon = entry["model_info"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "neon")
+            .unwrap();
+        assert_eq!(neon["label"], "Gemini Neon");
+        assert_eq!(neon["default_effort"], "high");
+        assert_eq!(neon["reasoning_efforts"], json!(["low", "high"]));
+    }
+}
+
+#[tokio::test]
+async fn failed_new_version_keeps_persisted_models() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let state = GatewayState::open(home).unwrap();
+    let old = hitchd_acp::build_cached_capability(
+        "codex",
+        "1",
+        vec!["working".into()],
+        vec![],
+        true,
+        now_ms(),
+    );
+    state.hub.storage.upsert_acp_capability_cache(&old).unwrap();
+    let mut failed =
+        hitchd_acp::build_cached_capability("codex", "2", vec![], vec![], true, now_ms());
+    failed.stale_reason = Some("timeout sk-secret123456789".into());
+    state.set_capability_probe_provider(Arc::new(MockCapabilityProbe::new(failed)));
+    let server = Server::bind(dir, state).await;
+    let r = call(
+        &mut server.connect().await,
+        "agent.capabilities_refresh",
+        json!({"adapter_slot":"codex","force":true}),
+    )
+    .await;
+    assert_eq!(r["result"]["entries"][0]["models"], json!(["working"]));
+    assert_eq!(
+        r["result"]["entries"][0]["stale_reason"],
+        "timeout [REDACTED]"
+    );
+    assert_eq!(r["result"]["degraded_slots"], json!(["codex"]));
+    assert_eq!(
+        server
+            .hub
+            .storage
+            .get_acp_capability_cache("codex")
+            .unwrap()
+            .unwrap(),
+        old
+    );
+}
+
+#[tokio::test]
+async fn daemon_warms_pi_before_manual_refresh_without_host_writes() {
+    use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (dir, _) = fixture(AdapterKind::SystemPi);
+    fs::write(dir.path().join("hold"), "").unwrap();
+    let host = dir.path().join(".pi/agent");
+    fs::create_dir_all(&host).unwrap();
+    let models = r#"{"providers":{"custom":{"apiKey":"sk-secret123456789","models":[{"id":"local","reasoning":true}]}}}"#;
+    fs::write(host.join("models.json"), models).unwrap();
+    let mut child = ManagedChild::spawn(
+        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .cwd(dir.path())
+            .env("HITCH_HOME", dir.path())
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("HITCH_DISABLE_PATH_HYDRATION", "1")
+            .args(["daemon", "--listen", "127.0.0.1:0"]),
+    )
+    .unwrap();
+    let mut stdout = BufReader::new(child.take_stdout().unwrap()).lines();
+    let line = timeout(Duration::from_secs(5), stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let addr = line
+        .strip_prefix("hitchd listening on ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        super::super::get(addr, "/health")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let early = call(
+        &mut ws,
+        "agent.capabilities_refresh",
+        json!({"adapter_slot":"system_pi","force":false}),
+    )
+    .await;
+    assert_eq!(
+        early["result"]["entries"][0]["models"],
+        json!(["custom/local"])
+    );
+    fs::remove_file(dir.path().join("hold")).unwrap();
+    let event = next(&mut ws).await;
+    assert_eq!(event["method"], "event.capabilities_updated");
+    assert!(
+        event["params"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["adapter_slot"] == "system_pi"
+                && entry["models"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("lab/live")))
+    );
+    let r = call(&mut ws, "agent.capabilities_refresh", json!({"force":true})).await;
+    let pi = r["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["adapter_slot"] == "system_pi")
+        .unwrap();
+    let info = pi["model_info"].as_array().unwrap();
+    assert!(info.iter().any(|m| m["id"] == "custom/local"));
+    assert!(info.iter().any(|m| m["id"] == "lab/live"
+        && m["reasoning_efforts"] == json!(["off", "low", "medium", "high", "xhigh"])));
+    assert!(
+        info.iter()
+            .any(|m| m["id"] == "lab/quick" && m["reasoning_efforts"] == json!([]))
+    );
+    assert!(!r.to_string().contains("secret123456789"));
+    assert_eq!(
+        fs::read_to_string(host.join("models.json")).unwrap(),
+        models
+    );
+    assert_eq!(host.read_dir().unwrap().count(), 1);
+    child.terminate().await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_allowlist_and_agy_cli_survive_acp_failure() {
+    for (adapter, key) in [
+        (AdapterKind::Claude, "claude"),
+        (AdapterKind::Antigravity, "antigravity"),
+    ] {
+        let (dir, home) = fixture(adapter);
+        fs::write(dir.path().join("offline"), "").unwrap();
+        fs::write(dir.path().join("settings.json"),r#"{"model":"opus","availableModels":["opus"],"env":{"ANTHROPIC_API_KEY":"private-fixture"}}"#).unwrap();
+        let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+        let r = call(
+            &mut server.connect().await,
+            "agent.capabilities_refresh",
+            json!({"adapter_slot":key,"force":true}),
+        )
+        .await;
+        let entry = &r["result"]["entries"][0];
+        if key == "claude" {
+            assert_eq!(entry["models"], json!(["opus"]));
+            assert_eq!(
+                entry["reasoning_efforts"],
+                json!(["low", "medium", "high", "max"])
+            );
+            assert!(!r.to_string().contains("private-fixture"));
+        } else {
+            assert_eq!(entry["models"], json!(["fallback"]));
+            assert_eq!(entry["model_info"][0]["source"], "agy_models");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hitch_agent_uses_managed_provider_directory() {
+    let (dir, home) = fixture(AdapterKind::BuiltinPi);
+    let agent = home.builtin_pi_agent_dir();
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        agent.join("models.json"),
+        r#"{"providers":{"custom":{"models":[{"id":"org/model","reasoning":true}]}}}"#,
+    )
+    .unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let r = call(
+        &mut server.connect().await,
+        "agent.capabilities_refresh",
+        json!({"adapter_slot":"builtin_pi","force":true}),
+    )
+    .await;
+    let models = r["result"]["entries"][0]["models"].as_array().unwrap();
+    assert!(models.contains(&json!("custom/org/model")));
+    assert!(models.contains(&json!("lab/live")));
+    assert!(agent.join("probe-marker").exists());
+}

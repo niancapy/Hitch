@@ -79,6 +79,8 @@ pub struct JsonRpcNotification {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "method", content = "params")]
 pub enum RpcEvent {
+    #[serde(rename = "event.capabilities_updated")]
+    CapabilitiesUpdated(AgentCapabilitiesRefreshResult),
     #[serde(rename = "event.pty_exited")]
     PtyExited(PtyExitedNotification),
     #[serde(rename = "event.thread_event")]

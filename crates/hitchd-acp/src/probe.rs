@@ -356,7 +356,7 @@ pub(crate) fn empty_status(adapter: AdapterKind, enabled: bool) -> NodeAgentProb
     }
 }
 
-fn resolve_binary(
+pub(crate) fn resolve_binary(
     home: &HitchHomePaths,
     slot: &NodeAgentSlotConfig,
     hydrated_path: &str,
@@ -552,7 +552,7 @@ async fn check_cli(
     Ok(Some(output.exit_code))
 }
 
-fn parse_version_from_output(output: &ProbeCommandOutput) -> Option<String> {
+pub(crate) fn parse_version_from_output(output: &ProbeCommandOutput) -> Option<String> {
     static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$").unwrap()
     });
