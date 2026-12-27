@@ -1,6 +1,7 @@
 //! The client listener also provides a loopback bridge for SSH. Both /mesh
 //! routes hand the untouched socket to the same authenticated transport.
 mod blind;
+mod inspect;
 mod links;
 pub(super) mod transfer;
 use super::{

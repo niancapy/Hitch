@@ -10,6 +10,7 @@
 
 pub mod checkpoint;
 pub mod diff;
+pub mod inspect;
 pub mod lease;
 pub mod verify;
 pub mod worktree;

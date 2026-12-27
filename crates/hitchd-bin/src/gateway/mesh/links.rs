@@ -177,6 +177,16 @@ impl Mesh {
                             state.receive_bot_dispatch(route, value);
                             continue;
                         }
+                        if value.get("inspect_req").is_some() {
+                            let Some(state) = owner.upgrade() else { break };
+                            state.receive_workspace_inspect(route, value);
+                            continue;
+                        }
+                        if value.get("takeover_mount_req").is_some() {
+                            let Some(state) = owner.upgrade() else { break };
+                            state.receive_takeover_mount(route, value);
+                            continue;
+                        }
                         if route.hop_count != 1 || route.via.is_some() { continue; }
                         let Ok(message) = serde_json::from_value::<Sync>(value) else { continue };
                         let Some(state) = owner.upgrade() else { break };
