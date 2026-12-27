@@ -92,6 +92,7 @@ fn m5_safe_integers_checked_on_send_and_receive() {
         issuer_node_id: NodeId("n".into()),
         visible_nodes: vec![NodeId("n".into())],
         allowed_profiles: vec![ProfileId("p".into())],
+        allowed_mount_ids: vec![MountId("m1".into())],
         issued_at_ms: min_i64,
         expires_at_ms: max_i64,
         signature_hex: "ab".repeat(64),
@@ -101,6 +102,14 @@ fn m5_safe_integers_checked_on_send_and_receive() {
         from_value::<BotCapabilityToken>(wire.clone()).unwrap(),
         token
     );
+    // Legacy token JSON without allowed_mount_ids defaults to empty Vec.
+    let mut legacy_token_wire = wire.clone();
+    legacy_token_wire
+        .as_object_mut()
+        .unwrap()
+        .remove("allowed_mount_ids");
+    let decoded_legacy: BotCapabilityToken = from_value(legacy_token_wire).unwrap();
+    assert!(decoded_legacy.allowed_mount_ids.is_empty());
     token.issued_at_ms = i64::MIN;
     assert!(to_value(&token).is_err());
     wire["expires_at_ms"] = json!(max_i64 + 1);
@@ -213,6 +222,25 @@ fn m5_rpc_requests_and_events_round_trip() {
         ),
         ("bot.wake", json!({"bot_id":"b"})),
         ("bot.sleep", json!({"bot_id":"b"})),
+        ("bot.binding_list", json!({"bot_id":"b"})),
+        (
+            "bot.binding_upsert",
+            json!({
+                "binding_id":"bind-1",
+                "bot_id":"b",
+                "project_id":"p",
+                "mount_id":"m",
+                "node_id":"n",
+                "local_path":"/repo",
+                "platform_tag":"linux-x64",
+                "role_label":"core-dev",
+                "preferred_adapter":{"slot":"codex"},
+                "workspace_strategy":"git_worktree",
+                "is_primary":true
+            }),
+        ),
+        ("bot.binding_upsert", json!({"bot_id":"b","mount_id":"m"})),
+        ("bot.binding_delete", json!({"binding_id":"bind-1"})),
         ("takeover.list", json!({})),
         ("takeover.list", json!({"project_id":"p","bot_id":"b"})),
         (
@@ -270,4 +298,26 @@ fn m5_rpc_requests_and_events_round_trip() {
         let notification: JsonRpcNotification = from_value(wire.clone()).unwrap();
         assert_eq!(to_value(&notification).unwrap(), wire);
     }
+
+    // BotKind and BotDeviceBinding defaults for backward compatibility.
+    assert_eq!(BotKind::default(), BotKind::ProjectOwner);
+    assert_eq!(to_value(BotKind::ProjectOwner).unwrap(), json!("project_owner"));
+    assert_eq!(to_value(BotKind::Assistant).unwrap(), json!("assistant"));
+    let legacy_binding: BotDeviceBinding = from_value(json!({
+        "binding_id": "bind-legacy",
+        "bot_id": "b",
+        "mount_id": "m",
+        "node_id": "n",
+        "local_path": "/repo"
+    }))
+    .unwrap();
+    assert_eq!(legacy_binding.role_label, "dev");
+    assert_eq!(
+        legacy_binding.workspace_strategy,
+        WorkspaceStrategyKind::GitWorktree
+    );
+    assert!(!legacy_binding.is_primary);
+    assert!(!legacy_binding.deleted);
+    assert_eq!(legacy_binding.project_id, None);
+    assert_eq!(legacy_binding.preferred_adapter, None);
 }

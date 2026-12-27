@@ -363,6 +363,8 @@ pub struct BotCapabilityToken {
     pub issuer_node_id: NodeId,
     pub visible_nodes: Vec<NodeId>,
     pub allowed_profiles: Vec<ProfileId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_mount_ids: Vec<MountId>,
     #[serde(with = "crate::safe_int")]
     #[ts(type = "number")]
     pub issued_at_ms: i64,

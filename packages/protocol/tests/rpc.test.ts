@@ -44,10 +44,31 @@ const _token: BotCapabilityToken = {
   expires_at_ms: 2,
   signature_hex: "ab",
 };
+const _scopedToken: BotCapabilityToken = {
+  ..._token,
+  allowed_mount_ids: ["m-1"],
+};
+const _botKind: import("../src").BotKind = "project_owner";
+const _bindingList: Promise<import("../src").BotDeviceBinding[]> = client.call("bot.binding_list", {
+  bot_id: "b",
+});
+const _bindingUpsert: Promise<import("../src").BotDeviceBinding> = client.call("bot.binding_upsert", {
+  bot_id: "b",
+  mount_id: "m-1",
+  workspace_strategy: "read_only",
+});
+const _bindingDelete: Promise<import("../src").BotBindingDeleteResult> = client.call("bot.binding_delete", {
+  binding_id: "bind-1",
+});
 void strategy;
 void mode;
 void moved;
 void _token;
+void _scopedToken;
+void _botKind;
+void _bindingList;
+void _bindingUpsert;
+void _bindingDelete;
 
 // @ts-expect-error A write requires the revision observed by the caller.
 client.call("node.settings_patch", { target_node_id: "remote", patch: {} });

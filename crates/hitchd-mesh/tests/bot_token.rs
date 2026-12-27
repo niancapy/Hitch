@@ -3,12 +3,13 @@ use hitchd_mesh::{
     bot_token::{
         BOT_CAPABILITY_TOKEN_DOMAIN, BotTokenError, MAX_CLOCK_SKEW_MS, MAX_TOKEN_TTL_MS,
         SignedBotCapabilityToken, canonical_signing_bytes, filter_visible_nodes,
-        issue_bot_capability_token, verify_bot_capability_token,
+        issue_bot_capability_token, issue_bot_capability_token_with_mounts,
+        verify_bot_capability_token, verify_bot_capability_token_with_mount,
     },
     identity::NodeIdentity,
     peer_store::{PeerSource, PeerTrustStore, TrustedPeer},
 };
-use hitchd_protocol::{BotId, MAX_SAFE_INTEGER, NodeId};
+use hitchd_protocol::{BotId, MAX_SAFE_INTEGER, MountId, NodeId};
 use hitchd_storage::{SecretRedactor, Storage};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -606,6 +607,7 @@ fn canonical_signing_bytes_is_domain_separated_and_injective() {
         issuer_node_id: NodeId("node-1".to_owned()),
         visible_nodes: vec![NodeId("node-1".to_owned())],
         allowed_profiles: vec!["p1".to_owned()],
+        allowed_mount_ids: vec![],
         issued_at_ms: BASE_NOW_MS,
         expires_at_ms: BASE_NOW_MS + 1_000,
         signature_hex: String::new(),
@@ -618,4 +620,125 @@ fn canonical_signing_bytes_is_domain_separated_and_injective() {
     let bytes_b = canonical_signing_bytes(&token_b);
     assert!(bytes_a.starts_with(BOT_CAPABILITY_TOKEN_DOMAIN));
     assert_ne!(bytes_a, bytes_b);
+}
+
+#[test]
+fn enforces_allowed_mount_ids_signature_and_fail_closed_fence() {
+    let mac = TestNode::new("node-mac");
+    let win = TestNode::new("node-win");
+    win.trust_peer(&mac);
+
+    let bot_id = BotId("bot-mounted".to_owned());
+    let mnt_a = MountId("mnt-a".to_owned());
+    let mnt_b = MountId("mnt-b".to_owned());
+    let mnt_forbidden = MountId("mnt-forbidden".to_owned());
+
+    let token = issue_bot_capability_token_with_mounts(
+        &mac.identity,
+        bot_id.clone(),
+        vec![mac.id(), win.id()],
+        vec!["coder".to_owned()],
+        vec![mnt_b.clone(), mnt_a.clone(), mnt_b.clone()],
+        BASE_NOW_MS,
+        ONE_HOUR_MS,
+    )
+    .expect("issue token with mounts");
+    assert_eq!(token.allowed_mount_ids, vec![mnt_a.clone(), mnt_b.clone()]);
+
+    // Authorized mount passes.
+    verify_bot_capability_token_with_mount(
+        &token,
+        &win.trust,
+        &win.identity,
+        &win.id(),
+        Some("coder"),
+        Some(&mnt_b),
+        BASE_NOW_MS + 100,
+    )
+    .expect("allowed mount verifies");
+
+    // Unauthorized mount is strictly rejected.
+    let err = verify_bot_capability_token_with_mount(
+        &token,
+        &win.trust,
+        &win.identity,
+        &win.id(),
+        Some("coder"),
+        Some(&mnt_forbidden),
+        BASE_NOW_MS + 100,
+    )
+    .expect_err("forbidden mount must fail");
+    assert!(matches!(
+        err,
+        BotTokenError::MountNotAllowed {
+            bot_id: ref err_bot,
+            target_mount_id: ref err_mount,
+        } if err_bot == &bot_id && err_mount == &mnt_forbidden
+    ));
+
+    // Tampering allowed_mount_ids (append, clear, reorder) breaks Ed25519 signature.
+    let mut appended = token.clone();
+    appended.allowed_mount_ids.push(mnt_forbidden.clone());
+    let mut cleared = token.clone();
+    cleared.allowed_mount_ids.clear();
+    let mut reordered = token.clone();
+    reordered.allowed_mount_ids.reverse();
+    for (label, tampered) in [
+        ("append mount", appended),
+        ("clear mounts", cleared),
+        ("reorder mounts", reordered),
+    ] {
+        let res = verify_bot_capability_token_with_mount(
+            &tampered,
+            &win.trust,
+            &win.identity,
+            &win.id(),
+            Some("coder"),
+            Some(&mnt_a),
+            BASE_NOW_MS + 100,
+        );
+        assert!(
+            matches!(res, Err(BotTokenError::InvalidSignature)),
+            "expected InvalidSignature for {label}, got {res:?}"
+        );
+    }
+
+    // Legacy token without allowed_mount_ids verifies when mount is None,
+    // and FAILS CLOSED when a specific mount is requested.
+    let legacy = issue_bot_capability_token(
+        &mac.identity,
+        bot_id.clone(),
+        vec![win.id()],
+        vec![],
+        BASE_NOW_MS,
+        ONE_HOUR_MS,
+    )
+    .expect("issue legacy token");
+    let mut raw = serde_json::to_value(&legacy).unwrap();
+    raw.as_object_mut().unwrap().remove("allowed_mount_ids");
+    let decoded_legacy: SignedBotCapabilityToken = serde_json::from_value(raw).unwrap();
+    assert!(decoded_legacy.allowed_mount_ids.is_empty());
+
+    verify_bot_capability_token_with_mount(
+        &decoded_legacy,
+        &win.trust,
+        &win.identity,
+        &win.id(),
+        None,
+        None,
+        BASE_NOW_MS + 100,
+    )
+    .expect("legacy token verifies without mount");
+
+    let denied = verify_bot_capability_token_with_mount(
+        &decoded_legacy,
+        &win.trust,
+        &win.identity,
+        &win.id(),
+        None,
+        Some(&mnt_a),
+        BASE_NOW_MS + 100,
+    )
+    .expect_err("empty allowed_mount_ids must fail closed when mount is requested");
+    assert!(matches!(denied, BotTokenError::MountNotAllowed { .. }));
 }

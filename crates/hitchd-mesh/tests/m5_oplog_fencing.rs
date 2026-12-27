@@ -1112,3 +1112,208 @@ fn p0_2_sqlite_immediate_fencing_validator_uses_live_clock_and_requires_lease_on
     );
     assert!(!dst.path().join("added.rs").exists());
 }
+
+#[test]
+fn bot_binding_oplog_replication_redaction_lww_and_unknown_op_forward_compat() {
+    use hitchd_mesh::{hlc::HlcTimestamp, oplog::MeshOpRecord};
+    use hitchd_protocol::{BindingId, BotDeviceBinding};
+    use uuid::Uuid;
+
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let dir_c = tempdir().unwrap();
+    let storage_a = Storage::open(dir_a.path(), SecretRedactor::default()).unwrap();
+    let storage_b = Storage::open(dir_b.path(), SecretRedactor::default()).unwrap();
+    let storage_c = Storage::open(dir_c.path(), SecretRedactor::default()).unwrap();
+    let mut node_a = MeshOplogStore::open(
+        dir_a.path(),
+        &storage_a,
+        NodeId("node-a".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+    let mut node_b = MeshOplogStore::open(
+        dir_b.path(),
+        &storage_b,
+        NodeId("node-b".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+    let mut node_c = MeshOplogStore::open(
+        dir_c.path(),
+        &storage_c,
+        NodeId("node-c".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+
+    node_a
+        .record_local_op("project", "proj-bind", "upsert", json!({"name": "Hitch"}))
+        .unwrap();
+    let proj_ops = node_a
+        .export_ops_since(&VersionVector::new(), 10)
+        .unwrap();
+    assert_eq!(node_b.apply_remote_ops(&proj_ops).unwrap().applied, 1);
+
+    // Node B authoritatively owns and registers its own local mount, then replicates to A.
+    node_b
+        .record_local_op(
+            "mount",
+            "mnt-b",
+            "upsert",
+            json!({
+                "project_id": "proj-bind",
+                "node_id": "node-b",
+                "role": "windows-debug",
+                "local_path": "E:/repos/hitch",
+                "strategy_kind": "git_worktree"
+            }),
+        )
+        .unwrap();
+    let mount_ops = node_b
+        .export_ops_since(&node_a.version_vector().unwrap(), 10)
+        .unwrap();
+    assert_eq!(node_a.apply_remote_ops(&mount_ops).unwrap().applied, 1);
+
+    node_a
+        .record_local_op(
+            "bot",
+            "bot-owner",
+            "upsert",
+            json!({
+                "name": "Hitch Owner",
+                "host_node_id": "node-a",
+                "visible_nodes": ["node-a", "node-b"],
+                "default_profile": "prof-rust"
+            }),
+        )
+        .unwrap();
+
+    let binding_op = node_a
+        .record_local_op(
+            "bot_binding",
+            "bind-1",
+            "upsert",
+            json!({
+                "bot_id": "bot-owner",
+                "project_id": "proj-bind",
+                "mount_id": "mnt-b",
+                "node_id": "node-b",
+                "local_path": "E:/repos/hitch",
+                "platform_tag": "windows-x64",
+                "role_label": "win-dev sk-secret12345678",
+                "preferred_adapter": {"slot": "codex"},
+                "workspace_strategy": "git_worktree",
+                "is_primary": true,
+                "api_key": "must-never-leak"
+            }),
+        )
+        .unwrap();
+
+    let ops = node_a
+        .export_ops_since(&node_b.version_vector().unwrap(), 20)
+        .unwrap();
+    assert_eq!(node_b.apply_remote_ops(&ops).unwrap().applied, 2);
+
+    let replicated: BotDeviceBinding = storage_b
+        .get_bot_device_binding(&BindingId("bind-1".into()))
+        .unwrap()
+        .expect("replicated bot_binding");
+    assert_eq!(replicated.bot_id, BotId("bot-owner".into()));
+    assert_eq!(replicated.mount_id, MountId("mnt-b".into()));
+    assert_eq!(replicated.preferred_adapter, Some(AdapterKind::Codex));
+    assert_eq!(replicated.workspace_strategy, WorkspaceStrategyKind::GitWorktree);
+    assert!(replicated.is_primary);
+    assert_eq!(replicated.role_label, "win-dev [REDACTED]");
+    assert_eq!(replicated.last_hlc_key, binding_op.hlc.canonical_key());
+
+    // Ensure mesh_oplog never stored raw secrets.
+    let db_b = Connection::open(dir_b.path().join("state.sqlite")).unwrap();
+    let raw_payload: String = db_b
+        .query_row(
+            "SELECT payload_json FROM mesh_oplog WHERE entity_kind = 'bot_binding' AND entity_id = 'bind-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!raw_payload.contains("sk-secret12345678"));
+    assert!(!raw_payload.contains("must-never-leak"));
+
+    // Concurrent creation of a different binding_id for the same (bot_id, mount_id) converges via LWW.
+    let competing = node_b
+        .record_local_op(
+            "bot_binding",
+            "bind-2",
+            "upsert",
+            json!({
+                "bot_id": "bot-owner",
+                "project_id": "proj-bind",
+                "mount_id": "mnt-b",
+                "node_id": "node-b",
+                "local_path": "E:/repos/hitch",
+                "platform_tag": "windows-x64",
+                "role_label": "replacement",
+                "workspace_strategy": "in_place_exclusive",
+                "is_primary": false
+            }),
+        )
+        .unwrap();
+    let from_b = node_b
+        .export_ops_since(&node_a.version_vector().unwrap(), 10)
+        .unwrap();
+    assert_eq!(node_a.apply_remote_ops(&from_b).unwrap().applied, 1);
+    let active_a = storage_a
+        .list_bot_device_bindings(&BotId("bot-owner".into()))
+        .unwrap();
+    let active_b = storage_b
+        .list_bot_device_bindings(&BotId("bot-owner".into()))
+        .unwrap();
+    assert_eq!(active_a, active_b);
+    assert_eq!(active_a.len(), 1);
+    assert_eq!(active_a[0].binding_id, BindingId("bind-2".into()));
+    assert_eq!(active_a[0].last_hlc_key, competing.hlc.canonical_key());
+
+    // Delete op replicates cleanly.
+    node_a
+        .record_local_op("bot_binding", "bind-2", "delete", json!(null))
+        .unwrap();
+    let del_ops = node_a
+        .export_ops_since(&node_b.version_vector().unwrap(), 10)
+        .unwrap();
+    assert_eq!(node_b.apply_remote_ops(&del_ops).unwrap().applied, 1);
+    assert!(
+        storage_b
+            .list_bot_device_bindings(&BotId("bot-owner".into()))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Forward-compat: an unknown future entity_kind from a remote peer must not fail replication.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let future_op = MeshOpRecord {
+        op_id: Uuid::now_v7().to_string(),
+        hlc: HlcTimestamp {
+            physical_ms: now_ms,
+            logical: 0,
+            actor_node_id: NodeId("node-future".into()),
+        },
+        previous_hlc: (0, 0),
+        entity_kind: "future_bot_group".into(),
+        entity_id: "grp-1".into(),
+        op_action: "upsert".into(),
+        payload_json: json!({"name": "OSS Group", "secret": "drop-me"}),
+        created_at_ms: now_ms,
+    };
+    let future_report = node_b.apply_remote_ops(&[future_op]).unwrap();
+    assert_eq!(future_report.applied, 0);
+    assert_eq!(future_report.stale, 1);
+    // Re-exporting from node_b to node_c preserves the unknown op in mesh_oplog without crashing.
+    let to_c = node_b
+        .export_ops_since(&node_c.version_vector().unwrap(), 20)
+        .unwrap();
+    assert!(to_c.iter().any(|op| op.entity_kind == "future_bot_group"));
+    node_c.apply_remote_ops(&to_c).unwrap();
+}
