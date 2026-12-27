@@ -458,6 +458,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [atBottom, setAtBottom] = useState(true);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [file, setFile] = useState<{ path: string; request: number }>();
+  const idRef = useRef(id);
+  idRef.current = id;
+  const openIdsRef = useRef(openIds);
+  openIdsRef.current = openIds;
+  const drawerRef = useRef(drawer);
+  drawerRef.current = drawer;
+  const terminalsRef = useRef(terminals);
+  terminalsRef.current = terminals;
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
   const snapshotRef = useRef(snapshot);
@@ -879,27 +887,40 @@ export function App({ socketFactory, onBackgroundPermission }: {
     preparedNode: Awaited<ReturnType<typeof gateway.prepareNodeLoad>> | null,
     signal: AbortSignal,
     isStillOwner: () => boolean,
-  ): Promise<boolean> {
+  ): Promise<NodeSettingsSnapshot | null> {
     if (preparedNode) {
       if (preparedNode.commit() && preparedNode.node.node_id === targetNodeId) {
-        return true;
+        snapshotRef.current = preparedNode.node;
+        return preparedNode.node;
       }
     }
-    if (gateway.getCommittedNodeId() === targetNodeId || snapshotRef.current?.node_id === targetNodeId) {
-      return true;
+    if (snapshotRef.current?.node_id === targetNodeId) {
+      return snapshotRef.current;
+    }
+    if (gateway.getCommittedNodeId() === targetNodeId && preparedNode?.node.node_id === targetNodeId) {
+      snapshotRef.current = preparedNode.node;
+      return preparedNode.node;
     }
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (signal.aborted || !isStillOwner()) return false;
+      if (signal.aborted || !isStillOwner()) return null;
       const retried = await gateway.prepareNodeLoad(targetNodeId, signal);
-      if (signal.aborted || !isStillOwner()) return false;
+      if (signal.aborted || !isStillOwner()) return null;
       if (retried.commit() && retried.node.node_id === targetNodeId) {
-        return true;
+        snapshotRef.current = retried.node;
+        return retried.node;
       }
-      if (gateway.getCommittedNodeId() === targetNodeId || snapshotRef.current?.node_id === targetNodeId) {
-        return true;
+      if (snapshotRef.current?.node_id === targetNodeId) {
+        return snapshotRef.current;
+      }
+      if (gateway.getCommittedNodeId() === targetNodeId && retried.node.node_id === targetNodeId) {
+        snapshotRef.current = retried.node;
+        return retried.node;
       }
     }
-    return gateway.getCommittedNodeId() === targetNodeId || snapshotRef.current?.node_id === targetNodeId;
+    if (snapshotRef.current?.node_id === targetNodeId) {
+      return snapshotRef.current;
+    }
+    return null;
   }
 
   useEffect(() => {
@@ -1223,7 +1244,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function activate(key: string, subHandle?: ActiveSubHandle, activeController?: AbortController) {
-    if (id) gateway.flushPendingThreadEvents(id);
+    if (idRef.current) gateway.flushPendingThreadEvents(idRef.current);
     const previous = activeSubRef.current;
     if (previous && previous.token !== subHandle?.token) {
       clearHandleTailSync(previous);
@@ -1244,7 +1265,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     gateway.setActiveQueueThread(key && !key.startsWith("pty/") ? key : "", chatNavEpochRef.current);
     if (key) {
       if (key.startsWith("pty/")) {
-        const pty = terminals.find(t => terminalKey(t) === key);
+        const pty = terminalsRef.current.find(t => terminalKey(t) === key);
         if (pty) gateway.setDesiredNode(pty.origin_node_id);
       } else {
         const activeThread = threadsRef.current.find(t => t.thread_id === key);
@@ -1253,11 +1274,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
     pinned.current = true;
     setAtBottom(true);
-    if (key) setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
-    if (drawer === key) setDrawer("");
+    if (key) {
+      if (!openIdsRef.current.includes(key)) {
+        openIdsRef.current = [...openIdsRef.current, key];
+      }
+      setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
+    }
+    if (drawerRef.current === key) {
+      drawerRef.current = "";
+      setDrawer(cur => (cur === key ? "" : cur));
+    }
     setFile(undefined);
     pageRef.current = "studio";
     setPage("studio");
+    idRef.current = key;
     setId(key);
     if (key.startsWith("pty/")) setTab("diff");
   }
@@ -1292,8 +1322,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
     skipQueueLoad = false,
     shouldActivate?: () => boolean,
     forceColdSync = false,
+    onNodeSnapshot?: (node: NodeSettingsSnapshot) => void,
   ): Promise<boolean> {
-    if (id) gateway.flushPendingThreadEvents(id);
+    if (idRef.current) gateway.flushPendingThreadEvents(idRef.current);
     const capturedNavEpoch = chatNavEpochRef.current;
     const capturedReconnectEpoch = reconnectEpochRef.current;
     const isStillCurrent = () =>
@@ -1354,6 +1385,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
               gateway.setError("目标设备状态同步失败，请点击会话重试");
               return;
             }
+            onNodeSnapshot?.(committed);
             if (activeSubControllerRef.current === controller) {
               activeSubControllerRef.current = null;
             }
@@ -1451,6 +1483,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         await releaseSubscription();
         throw new Error("目标设备状态同步失败，请重试");
       }
+      onNodeSnapshot?.(committed);
       coldController.signal.removeEventListener("abort", onColdAbort);
       gateway.setDesiredNode(next.origin_node_id);
       const handle: ActiveSubHandle = {
@@ -1496,7 +1529,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setPendingHandoff(undefined);
     const currentSnapshot = snapshotRef.current;
     const isAlreadyReady =
-      targetThread.thread_id === id &&
+      targetThread.thread_id === idRef.current &&
       Boolean(currentSnapshot && currentSnapshot.node_id === targetThread.origin_node_id) &&
       (!activeSubRef.current || (activeSubRef.current.threadId === targetThread.thread_id && activeSubRef.current.status !== "error"));
 
@@ -1514,7 +1547,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
       status: "loading",
     });
     bumpChatNavEpoch();
-    void selectThread(targetThread, false, undefined, true).then(
+    let resolvedSnapshot: NodeSettingsSnapshot | undefined;
+    void selectThread(targetThread, false, undefined, true, node => {
+      resolvedSnapshot = node;
+    }).then(
       ok => {
         if (handoffReqTokenRef.current !== token) return;
         if (!ok) {
@@ -1523,8 +1559,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
           setHandoffTarget({ threadId: targetThread.thread_id, status: "error", error: msg });
           return;
         }
-        const latestSnapshot = snapshotRef.current;
-        if (!latestSnapshot || latestSnapshot.node_id !== targetThread.origin_node_id) {
+        const latestSnapshot =
+          (resolvedSnapshot?.node_id === targetThread.origin_node_id ? resolvedSnapshot : undefined) ??
+          (snapshotRef.current?.node_id === targetThread.origin_node_id ? snapshotRef.current : undefined);
+        if (!latestSnapshot) {
           const msg = "目标会话所属设备状态未就绪，无法执行移交";
           setError(msg);
           setHandoffTarget({ threadId: targetThread.thread_id, status: "error", error: msg });
@@ -1595,16 +1633,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (removedPtys.length === 0) return;
     const removedIdSet = new Set(removedPtys.map(p => p.pty_id));
     const removedKeySet = new Set(removedPtys.map(terminalKey));
-    const removedIdx = removedPtys.length === 1 ? terminals.findIndex(t => t.pty_id === removedPtys[0]!.pty_id) : -1;
-    const remainingTerminals = terminals.filter(t => !removedIdSet.has(t.pty_id));
-    const remainingOpen = openIds.filter(other => !removedKeySet.has(other));
-    const nextDrawer = removedKeySet.has(drawer) ? "" : drawer;
+    const latestTerminals = terminalsRef.current;
+    const latestOpenIds = openIdsRef.current;
+    const latestDrawer = drawerRef.current;
+    const latestId = idRef.current;
+    const latestThreads = threadsRef.current;
+    const removedIdx = removedPtys.length === 1 ? latestTerminals.findIndex(t => t.pty_id === removedPtys[0]!.pty_id) : -1;
+    const remainingTerminals = latestTerminals.filter(t => !removedIdSet.has(t.pty_id));
+    const remainingOpen = latestOpenIds.filter(other => !removedKeySet.has(other));
+    const nextDrawer = removedKeySet.has(latestDrawer) ? "" : latestDrawer;
 
+    terminalsRef.current = remainingTerminals;
+    openIdsRef.current = remainingOpen;
     gateway.setTerminals(rows => rows.filter(t => !removedIdSet.has(t.pty_id)));
     setOpenIds(ids => ids.filter(other => !removedKeySet.has(other)));
-    if (removedKeySet.has(drawer)) setDrawer("");
+    if (removedKeySet.has(latestDrawer)) {
+      drawerRef.current = "";
+      setDrawer("");
+    }
 
-    if (removedKeySet.has(id)) {
+    if (removedKeySet.has(latestId)) {
       if (preferredKeepKey && remainingTerminals.some(t => terminalKey(t) === preferredKeepKey)) {
         bumpChatNavEpoch();
         activate(preferredKeepKey);
@@ -1621,11 +1669,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
       const fallbackOpenKey = remainingOpen
         .filter(other => other !== nextDrawer)
-        .findLast(other => threadsRef.current.some(t => t.thread_id === other));
+        .findLast(other => latestThreads.some(t => t.thread_id === other));
       bumpChatNavEpoch();
       activate("");
       if (fallbackOpenKey) {
-        const fallbackThread = threadsRef.current.find(t => t.thread_id === fallbackOpenKey);
+        const fallbackThread = latestThreads.find(t => t.thread_id === fallbackOpenKey);
         if (fallbackThread) openThreadFromUi(fallbackThread);
       }
     }
@@ -3065,18 +3113,36 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
     bumpChatNavEpoch();
     const capturedEpoch = chatNavEpochRef.current;
+    const controller = new AbortController();
+    coldSwitchControllerRef.current = controller;
     void run(async () => {
-      gateway.setDesiredNode(targetNodeId);
-      const committed = await gateway.loadNode(targetNodeId);
-      if (chatNavEpochRef.current !== capturedEpoch) return;
-      if (!committed && gateway.getCommittedNodeId() !== targetNodeId) {
-        throw new Error("目标节点状态加载失败，无法在该远端项目新建对话");
+      try {
+        const prepared = await gateway.prepareNodeLoad(targetNodeId, controller.signal);
+        if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) {
+          controller.abort();
+          return;
+        }
+        const committed = prepared.commit();
+        if (committed && prepared.node.node_id === targetNodeId) {
+          snapshotRef.current = prepared.node;
+        }
+        if (!committed && gateway.getCommittedNodeId() !== targetNodeId) {
+          throw new Error("目标节点状态加载失败，无法在该远端项目新建对话");
+        }
+        gateway.setDesiredNode(targetNodeId);
+        setDraftWorkspaceForNode(targetNodeId, targetPath, {
+          projectId: targetProjectId,
+          mountId: matchedMount?.mount_id ?? null,
+        });
+        activate("");
+      } catch (err) {
+        if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) return;
+        throw err;
+      } finally {
+        if (coldSwitchControllerRef.current === controller) {
+          coldSwitchControllerRef.current = null;
+        }
       }
-      setDraftWorkspaceForNode(targetNodeId, targetPath, {
-        projectId: targetProjectId,
-        mountId: matchedMount?.mount_id ?? null,
-      });
-      activate("");
     });
   }
 

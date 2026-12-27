@@ -831,4 +831,301 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     });
     expect(onBackgroundPermission).toHaveBeenCalledTimes(1);
   });
+
+  it("Final race 1: cross-node A->B right-click handoff uses newly committed B snapshot instead of stale snapshotRef", async () => {
+    const remoteSettings = makeSettings({
+      node_id: "remote-1",
+      display_name: "Dev-Remote",
+      worktree_root: "/srv/worktrees",
+    });
+    const threadA: ThreadSummary = {
+      thread_id: "t-loc-a",
+      origin_node_id: "local",
+      trace_id: "tr-a",
+      thread_kind: "direct",
+      project_id: null,
+      issue_id: null,
+      bot_id: null,
+      adapter: { slot: "codex" },
+      workspace_path: "/repo-a",
+      last_seq: 1,
+      status: "idle",
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+    };
+    const threadB: ThreadSummary = {
+      ...threadA,
+      thread_id: "t-rem-b",
+      origin_node_id: "remote-1",
+      trace_id: "tr-b",
+      workspace_path: "/srv/repo-b",
+    };
+
+    const { calls } = await mountApp({
+      threads: [threadA, threadB],
+      replies: {
+        "hosts.list": {
+          local_node_id: "local",
+          local_display_name: "MacBook-Pro",
+          servers: [
+            {
+              node_id: "remote-1",
+              alias: "Dev-Remote",
+              endpoint_url: "http://remote-1:9400",
+              online: true,
+              latency_ms: 12,
+              daemon_version: "2.0.0",
+            },
+          ],
+          ssh_targets: [],
+        },
+        "node.settings_get": (params?: { target_node_id?: string }) =>
+          params?.target_node_id === "remote-1" ? remoteSettings : makeSettings(),
+        "thread.subscribe": [],
+        "thread.list": [threadA, threadB, { ...threadB, thread_id: "t-new-h" }],
+        "thread.handoff": {
+          from_thread_id: "t-rem-b",
+          to_thread_id: "t-new-h",
+          to_node_id: "remote-1",
+          to_adapter: { slot: "codex" },
+          handoff_context: {
+            from_thread_id: "t-rem-b",
+            from_node_id: "remote-1",
+            from_adapter: { slot: "codex" },
+            goal_summary: "handoff remote B",
+            completed_steps: [],
+            touched_files: [],
+            diff_excerpt: null,
+            next_instruction: null,
+          },
+        },
+      },
+    });
+
+    // 1. Select local thread A first so snapshotRef is locked to "local"
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Codex · t-loc-a" }));
+    });
+
+    // 2. Right-click remote thread B and open Handoff dialog
+    const rowB = screen.getByRole("button", { name: "Codex · t-rem-b" }).closest(".orca-session-row")!;
+    fireEvent.contextMenu(rowB, { clientX: 80, clientY: 220 });
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "交给 Bot / 移交" }));
+    });
+
+    // 3. Must NOT report stale "设备状态未就绪" error and submit button MUST be enabled
+    expect(screen.queryByText(/目标会话所属设备状态未就绪/)).toBeNull();
+    const dialog = screen.getByRole("dialog");
+    const submitBtn = within(dialog).getByRole("button", { name: "开始接力" }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(false);
+
+    // 4. Submitting handoff targets thread B
+    await act(async () => {
+      fireEvent.click(submitBtn);
+    });
+    const handoffCall = calls.find(c => c.method === "thread.handoff");
+    expect(handoffCall).toBeTruthy();
+    expect((handoffCall!.params as { thread_id: string }).thread_id).toBe("t-rem-b");
+  });
+
+  it("Final race 2: late remote project '+' prepareNodeLoad does not overwrite snapshot when user returns to an open local tab", async () => {
+    const remoteSettings = makeSettings({
+      node_id: "remote-1",
+      display_name: "Dev-Remote",
+      worktree_root: "/srv/worktrees",
+    });
+    const localThread: ThreadSummary = {
+      thread_id: "t-local-open",
+      origin_node_id: "local",
+      trace_id: "tr-local",
+      thread_kind: "direct",
+      project_id: null,
+      issue_id: null,
+      bot_id: null,
+      adapter: { slot: "codex" },
+      workspace_path: "/Users/dev/local-repo",
+      last_seq: 1,
+      status: "idle",
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+    };
+    const remoteProject: ProjectSummary = {
+      project_id: "proj-remote-slow",
+      name: "remote-slow-repo",
+      conventions_path: null,
+      max_auto_cycles: 3,
+      verify_commands: [],
+      mount_count: 1,
+      active_issue_count: 0,
+      last_hlc_key: "1",
+    };
+    const remoteMount: ProjectMount = {
+      mount_id: "m-remote-slow",
+      project_id: "proj-remote-slow",
+      node_id: "remote-1",
+      local_path: "/srv/repos/remote-slow-repo",
+      role: "primary-dev",
+      strategy_kind: "git_worktree",
+      worktree_include: [],
+      setup_commands: [],
+      verify_commands: [],
+      deleted: false,
+      last_hlc_key: "1",
+    };
+
+    let resolveRemoteSettings!: (value: NodeSettingsSnapshot) => void;
+    const remoteSettingsPromise = new Promise<NodeSettingsSnapshot>(resolve => {
+      resolveRemoteSettings = resolve;
+    });
+
+    const { calls } = await mountApp({
+      threads: [localThread],
+      projects: [remoteProject],
+      mounts: [remoteMount],
+      replies: {
+        "hosts.list": {
+          local_node_id: "local",
+          local_display_name: "MacBook-Pro",
+          servers: [
+            {
+              node_id: "remote-1",
+              alias: "Dev-Remote",
+              endpoint_url: "http://remote-1:9400",
+              online: true,
+              latency_ms: 15,
+              daemon_version: "2.0.0",
+            },
+          ],
+          ssh_targets: [],
+        },
+        "node.settings_get": (params?: { target_node_id?: string }) =>
+          params?.target_node_id === "remote-1" ? remoteSettingsPromise : makeSettings(),
+        "thread.subscribe": [
+          {
+            thread_id: "t-local-open",
+            turn_id: "turn-0",
+            item_id: null,
+            seq: 1,
+            event_kind: "turn_completed",
+            payload: { final_text: "local ready" },
+            created_at_ms: 1_700_000_000_000,
+          },
+        ],
+        "thread.prompt": "turn-local-2",
+      },
+    });
+
+    // 1. Open local thread tab
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Codex · t-local-" }));
+    });
+    const tabsNav = screen.getByRole("navigation", { name: "会话标签" });
+    const localTabBtn = within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t-local-/ });
+    expect(localTabBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // 2. Click '+' on remote project -> remote prepareNodeLoad starts and stays in-flight
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "在 remote-slow-repo 新建对话" }));
+    });
+
+    // 3. While remote load is pending, user clicks back on the already-open local tab
+    await act(async () => {
+      fireEvent.click(localTabBtn);
+    });
+
+    // 4. Late remote snapshot resolves after user already returned to local tab
+    await act(async () => {
+      resolveRemoteSettings(remoteSettings);
+      await Promise.resolve();
+    });
+
+    // 5. Local tab must remain active and sending on local thread must NOT be disabled
+    expect(within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t-local-/ }).getAttribute("aria-pressed")).toBe("true");
+    const composerInput = screen.getByRole("textbox", { name: "消息" });
+    fireEvent.change(composerInput, { target: { value: "continue on local" } });
+    const sendBtn = screen.getByRole("button", { name: "发送" }) as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(sendBtn);
+    });
+    const promptCall = calls.find(c => c.method === "thread.prompt");
+    expect(promptCall).toBeTruthy();
+    expect((promptCall!.params as { thread_id: string }).thread_id).toBe("t-local-open");
+    expect(calls.filter(c => c.method === "thread.create")).toHaveLength(0);
+  });
+
+  it("Final race 3: switching to a terminal while its background pty.kill is in flight still falls back to a valid visible pane", async () => {
+    const ptyZsh: PtySessionSummary = {
+      pty_id: "pty-zsh",
+      title: "zsh",
+      origin_node_id: "local",
+      cwd: "/Users/dev/app",
+      project_id: null,
+      mount_id: null,
+      running: true,
+      exit_code: null,
+      cols: 100,
+      rows: 30,
+      current_byte_offset: 0,
+      session_kind: { kind: "plain_shell", shell_override: null },
+    };
+    const ptyBash: PtySessionSummary = {
+      ...ptyZsh,
+      pty_id: "pty-bash",
+      title: "bash",
+    };
+
+    let resolveKillZsh!: (value: null) => void;
+    const killZshPromise = new Promise<null>(resolve => {
+      resolveKillZsh = resolve;
+    });
+
+    await mountApp({
+      terminals: [ptyZsh, ptyBash],
+      replies: {
+        "pty.attach": ({ pty_id }: { pty_id: string }) => ({
+          ...(pty_id === "pty-zsh" ? ptyZsh : ptyBash),
+          snapshot_base64: "",
+        }),
+        "pty.kill": ({ pty_id }: { pty_id: string }) => (pty_id === "pty-zsh" ? killZshPromise : null),
+      },
+    });
+
+    // 1. Open both zsh and bash tabs, then leave bash active
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^zsh\s*运行中$/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^bash\s*运行中$/ }));
+    });
+    const tabsNav = screen.getByRole("navigation", { name: "会话标签" });
+    expect(within(tabsNav).getByRole("button", { name: /^Shell · bash/ }).getAttribute("aria-pressed")).toBe("true");
+
+    // 2. Close zsh in the background while bash is active -> pty.kill(pty-zsh) is in flight
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "关闭终端 zsh" }));
+    });
+
+    // 3. Before pty.kill resolves, user switches active tab from bash to zsh
+    await act(async () => {
+      fireEvent.click(within(tabsNav).getByRole("button", { name: /^Shell · zsh/ }));
+    });
+    expect(within(tabsNav).getByRole("button", { name: /^Shell · zsh/ }).getAttribute("aria-pressed")).toBe("true");
+
+    // 4. pty.kill(pty-zsh) finishes -> MUST read latest selected id/terminals and fall back to bash (never 0 visible panes)
+    await act(async () => {
+      resolveKillZsh(null);
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("button", { name: /^zsh\s*运行中$/ })).toBeNull();
+    const visiblePanes = Array.from(document.querySelectorAll(".session-pane")).filter(
+      el => !(el as HTMLElement).hidden,
+    );
+    expect(visiblePanes.length).toBeGreaterThan(0);
+    expect(visiblePanes[0]!.getAttribute("aria-label")).toContain("bash");
+    expect(within(tabsNav).getByRole("button", { name: /^Shell · bash/ }).getAttribute("aria-pressed")).toBe("true");
+  });
 });
