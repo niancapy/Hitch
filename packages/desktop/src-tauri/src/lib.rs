@@ -18,7 +18,7 @@ use tauri::Emitter;
 use tauri::menu::MenuBuilder;
 #[cfg(target_os = "macos")]
 use tauri::menu::{AboutMetadataBuilder, Menu, MenuItemBuilder, SubmenuBuilder};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::utils::config::{FrontendDist, LogicalPosition as ConfigLogicalPosition, WindowConfig};
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, TitleBarStyle, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -28,10 +28,40 @@ use tauri_plugin_notification::NotificationExt;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const WAKE: &str = "CmdOrCtrl+Shift+H";
 const DESKTOP_CHROME_VERSION: u32 = 1;
+const DESKTOP_TITLEBAR_HEIGHT: f64 = 40.0;
+// tao 0.35.3 / wry 0.55.1 `inset_traffic_lights` resizes NSTitlebarContainerView to
+// `close_rect.size.height + y` and AppKit vertically centers the buttons inside it
+// (`center_y = (close_rect.size.height + y) / 2`). For a 40px titlebar with ~14pt
+// standard button frame height, `y = 26.0` centers the traffic lights at y = 20pt.
+const MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT: f64 = 14.0;
 const MACOS_TRAFFIC_LIGHT_X: f64 = 14.0;
-const MACOS_TRAFFIC_LIGHT_Y: f64 = 22.0;
+const MACOS_TRAFFIC_LIGHT_Y: f64 = DESKTOP_TITLEBAR_HEIGHT - MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT;
 #[cfg(any(target_os = "macos", test))]
 const MENU_ACTION_EVENT: &str = "hitch://menu-action";
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainWindowRestoreAction {
+    Noop,
+    ShowExisting,
+    RebuildAndShow,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_reopen_action(
+    has_visible_windows: bool,
+    main_window_exists: bool,
+    main_window_visible: bool,
+    main_window_minimized: bool,
+) -> MainWindowRestoreAction {
+    if !main_window_exists {
+        return MainWindowRestoreAction::RebuildAndShow;
+    }
+    if !has_visible_windows || !main_window_visible || main_window_minimized {
+        return MainWindowRestoreAction::ShowExisting;
+    }
+    MainWindowRestoreAction::Noop
+}
 
 fn desktop_chrome_platform(target_os: &str) -> &'static str {
     match target_os {
@@ -199,75 +229,10 @@ fn show(window: &WebviewWindow) -> tauri::Result<()> {
     window.set_focus()
 }
 
-fn log_failure(action: &str, result: std::result::Result<(), impl std::fmt::Display>) {
-    if let Err(error) = result {
-        eprintln!("{action}: {error}");
-    }
-}
-
-fn tray(app: &tauri::App, window: WebviewWindow) -> tauri::Result<()> {
-    let menu = MenuBuilder::new(app)
-        .text("toggle", "显示 / 隐藏主窗口")
-        .text("status", "查看守护状态")
-        .separator()
-        .text("quit", "退出 Hitch")
-        .build()?;
-    TrayIconBuilder::new()
-        .icon(app.default_window_icon().expect("Hitch icon").clone())
-        .tooltip("Hitch")
-        .menu(&menu)
-        .on_menu_event(move |app, event| match event.id.as_ref() {
-            "toggle" => {
-                let result = window.is_visible().and_then(|visible| {
-                    if visible && !window.is_minimized()? {
-                        window.hide()
-                    } else {
-                        show(&window)
-                    }
-                });
-                log_failure("toggle Hitch", result);
-            }
-            "status" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let daemon = app.state::<Daemon>();
-                    let health = if daemon.status().await.healthy {
-                        "正常"
-                    } else {
-                        "异常"
-                    };
-                    let body = format!("{} · {health}", daemon.address);
-                    log_failure(
-                        "daemon status",
-                        notify_inbox(app, "Hitch 守护状态".into(), body),
-                    );
-                });
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .build(app)?;
-    Ok(())
-}
-
-fn setup(app: &mut tauri::App) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        app.set_menu(build_macos_menu(app)?)?;
-        app.on_menu_event(|app, event| {
-            let Some(action) = menu_action_for_id(event.id().as_ref()) else {
-                return;
-            };
-            if let Some(window) = app.get_webview_window("main") {
-                log_failure("show Hitch", show(&window));
-                log_failure("emit menu action", window.emit(MENU_ACTION_EVENT, action));
-            }
-        });
-    }
-
+fn build_main_window(app: &AppHandle, show_immediately: bool) -> Result<WebviewWindow> {
     let url = app.config().build.dev_url.as_ref().expect("daemon URL");
     let origin = url.origin();
-    let first_load = AtomicBool::new(true);
+    let first_load = AtomicBool::new(!show_immediately);
     let init_script = desktop_chrome_init_script(desktop_chrome_platform(std::env::consts::OS));
     let builder = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
         .initialization_script(&init_script);
@@ -301,10 +266,133 @@ fn setup(app: &mut tauri::App) -> Result<()> {
             }
         })
         .build()?;
-    tray(app, window.clone())?;
+    if show_immediately {
+        show(&window)?;
+    }
+    Ok(window)
+}
+
+fn show_main_window(app: &AppHandle) -> Result<()> {
+    if let Some(window) = app.get_webview_window("main") {
+        show(&window)?;
+        return Ok(());
+    }
+    let _ = build_main_window(app, true)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn handle_macos_reopen(app: &AppHandle, has_visible_windows: bool) {
+    let (exists, visible, minimized) = match app.get_webview_window("main") {
+        Some(window) => (
+            true,
+            window.is_visible().unwrap_or(false),
+            window.is_minimized().unwrap_or(false),
+        ),
+        None => (false, false, false),
+    };
+    match macos_reopen_action(has_visible_windows, exists, visible, minimized) {
+        MainWindowRestoreAction::Noop => {}
+        MainWindowRestoreAction::ShowExisting | MainWindowRestoreAction::RebuildAndShow => {
+            log_failure("reopen Hitch", show_main_window(app));
+        }
+    }
+}
+
+fn log_failure(action: &str, result: std::result::Result<(), impl std::fmt::Display>) {
+    if let Err(error) = result {
+        eprintln!("{action}: {error}");
+    }
+}
+
+fn should_restore_on_tray_event(event: &TrayIconEvent) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+    )
+}
+
+fn tray(app: &tauri::App) -> tauri::Result<()> {
+    let menu = MenuBuilder::new(app)
+        .text("toggle", "显示 / 隐藏主窗口")
+        .text("status", "查看守护状态")
+        .separator()
+        .text("quit", "退出 Hitch")
+        .build()?;
+    TrayIconBuilder::new()
+        .icon(app.default_window_icon().expect("Hitch icon").clone())
+        .tooltip("Hitch")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if should_restore_on_tray_event(&event) {
+                log_failure("show Hitch", show_main_window(tray.app_handle()));
+            }
+        })
+        .on_menu_event(move |app, event| match event.id.as_ref() {
+            "toggle" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let hide = window
+                        .is_visible()
+                        .and_then(|visible| Ok(visible && !window.is_minimized()?))
+                        .unwrap_or(false);
+                    if hide {
+                        log_failure("hide Hitch", window.hide());
+                    } else {
+                        log_failure("show Hitch", show_main_window(app));
+                    }
+                } else {
+                    log_failure("show Hitch", show_main_window(app));
+                }
+            }
+            "status" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let daemon = app.state::<Daemon>();
+                    let health = if daemon.status().await.healthy {
+                        "正常"
+                    } else {
+                        "异常"
+                    };
+                    let body = format!("{} · {health}", daemon.address);
+                    log_failure(
+                        "daemon status",
+                        notify_inbox(app, "Hitch 守护状态".into(), body),
+                    );
+                });
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn setup(app: &mut tauri::App) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        app.set_menu(build_macos_menu(app)?)?;
+        app.on_menu_event(|app, event| {
+            let Some(action) = menu_action_for_id(event.id().as_ref()) else {
+                return;
+            };
+            log_failure("show Hitch", show_main_window(app));
+            if let Some(window) = app.get_webview_window("main") {
+                log_failure("emit menu action", window.emit(MENU_ACTION_EVENT, action));
+            }
+        });
+    }
+
+    let _window = build_main_window(app.handle(), false)?;
+    tray(app)?;
+    let app_handle = app.handle().clone();
     let shortcut = app.global_shortcut().on_shortcut(WAKE, move |_, _, event| {
         if event.state == ShortcutState::Pressed {
-            log_failure("show Hitch", show(&window));
+            log_failure("show Hitch", show_main_window(&app_handle));
         }
     });
     log_failure(WAKE, shortcut);
@@ -341,13 +429,24 @@ pub fn run() -> Result<()> {
         ])
         .setup(setup)
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            if let ("main", WindowEvent::CloseRequested { api, .. }) = (window.label(), event) {
                 api.prevent_close();
                 log_failure("hide Hitch", window.hide());
             }
         })
         .build(context)?;
-    let exit_code = app.run_return(|_, _| {});
+    let exit_code = app.run_return(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } = event
+        {
+            handle_macos_reopen(app_handle, has_visible_windows);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
+    });
     if let Some(child) = &mut child {
         tauri::async_runtime::block_on(child.terminate())?;
     }

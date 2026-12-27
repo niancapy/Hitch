@@ -49,9 +49,12 @@
 
 ## 多设备接管与人工审批
 
-- Tier-0 只暴露七个工具。Bot 先调用 `capability_load("takeover")`，再通过 `hitch_action` 调用 `inspect_candidate` 或 `propose_takeover`。本地客户端用 `workspace.inspect_candidate` 提交 `path` 和可选的 `target_node_id`。网关通过已认证的 Mesh 读取有界、脱敏的摘要。
+- Tier-0 只暴露七个工具。Bot 先调用 `capability_load("takeover")`，再通过 `hitch_action` 调用 `inspect_candidate` 或 `propose_takeover`。本地客户端用 `workspace.inspect_candidate` 提交 `path` 和可选的 `target_node_id`。网关通过已认证的 Mesh 读取有界、脱敏的摘要。扫描同时过滤原名和链接落点的 `.env*`、私钥与密钥库文件，并检查 `.git` 的真实路径，涵盖 NTFS 目录联接。
 - 提案的 `mounts` 只指定 `node_id` 与 `local_path`。宿主核对当前 Bot 身份和可见节点，逐一扫描，同一提案中的多个目录须有相同的规范化 Git 来源。宿主计算工程、策略和验证命令，将预览以 `takeover_confirm` 写入待审批队列。在当前会话或 Inbox 内确认时重新扫描并比对预览，Mesh 入站的提案查询和审批均返回 403。
-- 目标节点负责登记自身挂载。本机在同一 SQLite 事务内写入接管投影、OpLog、提案 CAS、结果缓存与会话回执，提交后广播。心智写入沿用遗忘拦截，两个文档一并提交，事务失败时恢复原内容。失败提案保持 pending，已处理提案重放缓存。远端挂载登记与本机事务之间依靠稳定 ID 重试。
+- 宿主将接管草案快照保留在本机提案 JSON 内。审批先持写锁核对 Bot、计划和心智输入，检查遗忘墓碑与凭据后释放锁，再向对端复查。旧跨机提案缺少快照时返回 409，需重新发起。最终写入仍在锁内复核，两个心智文档一并提交，事务失败时恢复原内容。
+- 目标机按本机节点和真实目录匹配有效挂载。命中时只返回 `existing_mount` 与挂载、工程 ID。未命中时只读扫描并在目标机 Inbox 创建 `mount:` 前缀的 `takeover_confirm`，以来源节点标识请求方。策略和验证命令取自本地扫描。重复请求复用同一待审批项。发起端收到 `pending_remote_approval` 与目标提案 ID，保留原提案，待对端确认同步后重试。
+- 目标机批准时复查目录并原子提交本机挂载、必要的工程、OpLog 和审批结果。跨机接管按挂载保存门禁，禁止将各机命令合并为可继承的工程默认值。宿主通过已同步的挂载绑定设备，在同一 SQLite 事务内提交接管投影、OpLog、提案 CAS、结果缓存与会话回执，提交后广播。
+- 已处理提案重放缓存，过期且无缓存时返回 409 `proposal_expired`。Bot 工厂在提案和审批时检查活跃 owner，另有事务内校验。卡片缺失核心字段时禁用确认。批准后刷新会话、工程、挂载与 Bot 快照，按 Bot ID 刷新当前绑定并隔离移除操作。
 - [跨节点集成测试](../../../crates/hitchd-bin/tests/gateway/wave2_e2e.rs) 从 Bot 工具代理到人工批准验证双机接管、重复确认与 Bot 工厂审批边界。
 
 ## 验证入口

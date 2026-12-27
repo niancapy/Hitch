@@ -659,6 +659,50 @@ impl BotMindStore {
         Ok(message)
     }
 
+    fn takeover_memory(
+        &self,
+        bot_id: &BotId,
+        facts: &[String],
+        mut content: String,
+    ) -> Result<(String, Vec<String>)> {
+        let mut known = extract_memory_fact_set(&content);
+        let mut added = Vec::new();
+        for fact in facts {
+            if !known.insert(fact.clone()) {
+                continue;
+            }
+            self.reject_secrets(fact)?;
+            let key = normalize(fact);
+            if key.is_empty() || fact.contains(['\r', '\n']) {
+                return Err(BotMindError::Invalid("expected a single nonempty fact").into());
+            }
+            self.remember_message(bot_id, &key, false)?;
+            content.insert_str(0, &format!("- [{}] {fact}\n", crate::utc_date()));
+            added.push(fact.clone());
+        }
+        if !added.is_empty() {
+            self.reject_secrets(&content)?;
+        }
+        Ok((content, added))
+    }
+
+    /// Check the exact proposed facts without creating a mind directory or Git repository.
+    pub fn preflight_takeover(
+        &self,
+        bot_id: &BotId,
+        facts: &[String],
+        overview: &str,
+    ) -> Result<()> {
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        let lock = self.lock_for_bot(bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        self.takeover_memory(bot_id, facts, self.read_document(bot_id, MEMORY_FILE)?)?;
+        self.reject_secrets(overview)?;
+        Ok(())
+    }
+
     /// Commit both takeover documents under one mind lock. Restore only the touched
     /// files if the owner's projection and receipt transaction fails.
     pub fn commit_takeover<T>(
@@ -675,26 +719,11 @@ impl BotMindStore {
             .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
         let (dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
         let memory = read_optional_file(&dir.join(MEMORY_FILE))?;
-        let mut content = memory.clone().unwrap_or_default();
-        let mut known = extract_memory_fact_set(&content);
-        let mut added = Vec::new();
-        for fact in facts {
-            if !known.insert(fact.clone()) {
-                continue;
-            }
-            self.reject_secrets(fact)?;
-            let key = normalize(fact);
-            if key.is_empty() || fact.contains(['\r', '\n']) {
-                return Err(BotMindError::Invalid("expected a single nonempty fact").into());
-            }
-            self.remember_message(bot_id, &key, false)?;
-            content.insert_str(0, &format!("- [{}] {fact}\n", crate::utc_date()));
-            added.push(fact.clone());
-        }
+        let (content, added) =
+            self.takeover_memory(bot_id, facts, memory.clone().unwrap_or_default())?;
         let mut changes = BTreeMap::new();
         let mut original = BTreeMap::new();
         if !added.is_empty() {
-            self.reject_secrets(&content)?;
             changes.insert(MEMORY_FILE.to_owned(), Some(content.into_bytes()));
             original.insert(MEMORY_FILE.to_owned(), memory.map(String::into_bytes));
         }

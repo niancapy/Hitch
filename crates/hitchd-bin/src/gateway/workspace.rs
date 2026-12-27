@@ -52,6 +52,23 @@ pub(super) fn root(thread: &ThreadSummary) -> RpcResult<&Path> {
         .ok_or_else(|| error(409, "Workspace missing"))
 }
 
+fn compute_workspace_diff(gateway: &GatewayState, path: &Path) -> RpcResult<Vec<DiffFile>> {
+    if path.as_os_str().is_empty() {
+        return Ok(Vec::new());
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(gateway.diagnostic("Workspace diff", err)),
+    }
+    match workspace_diff(path, None) {
+        Ok(files) => Ok(files),
+        Err(hitchd_workspace::WorkspaceError::NotAGitRepository { .. }) => Ok(Vec::new()),
+        Err(err) => Err(gateway.diagnostic("Workspace diff", err)),
+    }
+}
+
 pub(super) enum Prompt {
     Text(String),
     Handoff(ThreadEvent, Vec<hitchd_orchestrator::ResolvedCandidate>, Box<HandoffContext>),
@@ -74,8 +91,7 @@ impl Prompt {
                 .ok_or_else(super::rpc::invalid)?
                 .to_owned(),
             Self::Review(batch) => {
-                let files = workspace_diff(path, None)
-                    .map_err(|err| state.diagnostic("Workspace diff", err))?;
+                let files = compute_workspace_diff(state, path)?;
                 format_review_batch_prompt(&batch, &files)
             }
         };
@@ -148,24 +164,37 @@ impl WorkspaceService for GitWorkspace {
     async fn diff(&self, params: ThreadTurnParams) -> RpcResult<Vec<DiffFile>> {
         let gateway = self.gateway()?;
         let storage = gateway.hub.storage.clone();
-        let thread = storage.get_thread(&params.thread_id).map_err(internal)?;
+        let thread = storage
+            .get_thread(&params.thread_id)
+            .map_err(|err| gateway.diagnostic("Workspace diff", err))?;
         let pty = self.pty.clone();
+        let gateway_for_join = gateway.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(thread) = thread {
-                return workspace_diff(root(&thread)?, None).map_err(internal);
+                let Some(path) = thread
+                    .workspace_path
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                else {
+                    return Ok(Vec::new());
+                };
+                return compute_workspace_diff(&gateway, Path::new(path));
             }
             let id = PtySessionId(params.thread_id.0);
-            if !pty.is_session_accessible_for_diff(&id).map_err(internal)? {
+            if !pty
+                .is_session_accessible_for_diff(&id)
+                .map_err(|err| gateway.diagnostic("Workspace diff", err))?
+            {
                 return Err(error(404, "Unknown PTY session"));
             }
             let session = storage
                 .get_pty_session(&id)
-                .map_err(internal)?
+                .map_err(|err| gateway.diagnostic("Workspace diff", err))?
                 .ok_or_else(|| error(404, "Unknown PTY session"))?;
-            workspace_diff(Path::new(&session.cwd), None).map_err(internal)
+            compute_workspace_diff(&gateway, Path::new(&session.cwd))
         })
         .await
-        .map_err(internal)?
+        .map_err(|err| gateway_for_join.diagnostic("Workspace diff", err))?
     }
 
     async fn submit_review_batch(&self, params: ReviewBatchSubmission) -> RpcResult<TurnId> {

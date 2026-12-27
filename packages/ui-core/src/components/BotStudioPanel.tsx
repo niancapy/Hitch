@@ -18,8 +18,10 @@ export type BotStudioPanelProps = {
   projects: ProjectSummary[];
   takeovers: ProjectTakeover[];
   busy: boolean;
+  bindingRevisions?: Record<string, number>;
   onBindingList?: (botId: string) => Promise<BotDeviceBinding[]>;
   onBindingDelete?: (bindingId: string) => Promise<void>;
+  initialBotId?: string;
   onBotUpsert: (params: BotUpsertParams) => Promise<BotRecord | undefined>;
   onBotDelete: (botId: string) => Promise<boolean>;
   onBotWake: (botId: string) => Promise<boolean>;
@@ -174,19 +176,26 @@ function BotForm({ initial, nodes, profiles, busy, onSave, onCancel }: {
 type MindDraft = { soul_md: string; memory_md: string; dirty: boolean };
 
 export function BotStudioPanel({
-  bots, nodes, profiles, projects, takeovers, busy,
+  bots, nodes, profiles, projects, takeovers, busy, initialBotId,
   onBotUpsert, onBotDelete, onBotWake, onBotSleep, onMindGet, onMindPut,
-  onMindHistory, onMindRollback, onTakeoverBind, onTakeoverUnbind, onBindingList, onBindingDelete,
+  onMindHistory, onMindRollback, onTakeoverBind, onTakeoverUnbind, onBindingList, onBindingDelete, bindingRevisions,
 }: BotStudioPanelProps) {
   const activeBots = useMemo(() => bots.filter(b => !b.deleted), [bots]);
-  const [selectedBotId, setSelectedBotId] = useState("");
+  const [selectedBotId, setSelectedBotId] = useState(initialBotId ?? "");
   const [detailTab, setDetailTab] = useState<BotDetailTab>("all");
   const [editing, setEditing] = useState<"new" | BotRecord | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmDeleteBotId, setConfirmDeleteBotId] = useState<string | null>(null);
+  useEffect(() => {
+    if (initialBotId) {
+      setSelectedBotId(initialBotId);
+      setEditing(null);
+      setConfirmDeleteBotId(null);
+    }
+  }, [initialBotId]);
 
   const [bindings, setBindings] = useState<BotDeviceBinding[]>([]);
   const [bindingError, setBindingError] = useState("");
-  const [removingBinding, setRemovingBinding] = useState(false);
+  const [removingByBot, setRemovingByBot] = useState<Record<string, boolean>>({});
   const [mindByBot, setMindByBot] = useState<Record<string, BotMindDocuments>>({});
   const [mindDrafts, setMindDrafts] = useState<Record<string, MindDraft>>({});
   const [mindStatus, setMindStatus] = useState("");
@@ -226,21 +235,21 @@ export function BotStudioPanel({
       if (current) setBindingError(cause instanceof Error ? cause.message : String(cause));
     });
     return () => { current = false; };
-  }, [activeBotId]);
+  }, [activeBotId, bindingRevisions?.[activeBotId]]);
 
   async function removeBinding(id: string) {
-    if (!onBindingDelete || removingBinding) return;
-    setRemovingBinding(true);
+    if (!onBindingDelete || removingByBot[activeBotId]) return;
+    setRemovingByBot(current => ({ ...current, [activeBotId]: true }));
     setBindingError("");
     try {
       await onBindingDelete(id);
-      setBindings(rows => rows.filter(row => row.binding_id !== id));
+      setBindings(rows => rows.filter(row => row.bot_id !== activeBotId || row.binding_id !== id));
     } catch (cause) {
       if (selectedBotIdRef.current === activeBotId) {
         setBindingError(cause instanceof Error ? cause.message : String(cause));
       }
     } finally {
-      setRemovingBinding(false);
+      setRemovingByBot(current => ({ ...current, [activeBotId]: false }));
     }
   }
 
@@ -264,6 +273,8 @@ export function BotStudioPanel({
     setRollingBackOid("");
     setMindLoading(false);
     setHistoryLoading(false);
+    setConfirmDeleteBotId(null);
+    setEditing(current => (current && current !== "new" && current.bot_id !== activeBotId ? null : current));
 
     if (!activeBotId) return;
 
@@ -465,7 +476,7 @@ export function BotStudioPanel({
         <h1>Bot Studio · 常驻智能体舰队</h1>
         <Badge>{activeBots.length} Bot</Badge>
       </div>
-      <Button className="primary" disabled={busy} onClick={() => { setEditing("new"); setConfirmDelete(false); }}>
+      <Button className="primary" disabled={busy} onClick={() => { setEditing("new"); setConfirmDeleteBotId(null); }}>
         <IconPlus size={14} />新建 Bot
       </Button>
     </header>
@@ -484,7 +495,7 @@ export function BotStudioPanel({
               return <button key={bot.bot_id} type="button"
                 className="btn bot-item"
                 aria-pressed={bot.bot_id === activeBotId}
-                onClick={() => { setSelectedBotId(bot.bot_id); setEditing(null); setConfirmDelete(false); }}>
+                onClick={() => { setSelectedBotId(bot.bot_id); setEditing(null); setConfirmDeleteBotId(null); }}>
                 <div className="row">
                   <span className={"status-dot " + (awake ? "success" : "")} aria-hidden="true" />
                   <strong className="grow truncate">{bot.name}</strong>
@@ -502,7 +513,7 @@ export function BotStudioPanel({
       </aside>
 
       <section className="stack bot-detail-pane">
-        {editing && <BotForm
+        {editing && (editing === "new" || editing.bot_id === activeBotId) && <BotForm
           key={editing === "new" ? "new-bot" : editing.bot_id}
           initial={editing === "new" ? undefined : editing}
           nodes={nodes}
@@ -544,16 +555,18 @@ export function BotStudioPanel({
                   onClick={() => onBotSleep(selectedBot.bot_id)}>
                   <IconMoon size={14} />休眠 (Sleep)
                 </Button>
-                <Button className="subtle-outline" disabled={busy} onClick={() => setEditing(selectedBot)}>编辑 Bot</Button>
-                {confirmDelete ? <>
-                  <Button disabled={busy} onClick={() => setConfirmDelete(false)}>取消</Button>
+                <Button className="subtle-outline" disabled={busy} onClick={() => { setConfirmDeleteBotId(null); setEditing(selectedBot); }}>编辑 Bot</Button>
+                {confirmDeleteBotId === selectedBot.bot_id ? <>
+                  <Button disabled={busy} onClick={() => setConfirmDeleteBotId(null)}>取消</Button>
                   <Button className="danger danger-outline" disabled={busy} onClick={async () => {
-                    if (await onBotDelete(selectedBot.bot_id)) {
-                      setConfirmDelete(false);
+                    const targetId = selectedBot.bot_id;
+                    if (confirmDeleteBotId !== targetId) return;
+                    if (await onBotDelete(targetId)) {
+                      setConfirmDeleteBotId(null);
                       setSelectedBotId("");
                     }
                   }}>确认删除</Button>
-                </> : <Button disabled={busy} onClick={() => setConfirmDelete(true)}><IconTrash size={14} />删除</Button>}
+                </> : <Button disabled={busy} onClick={() => setConfirmDeleteBotId(selectedBot.bot_id)}><IconTrash size={14} />删除</Button>}
               </div>
             </div>
 
@@ -584,7 +597,7 @@ export function BotStudioPanel({
                   <Badge>{row.role_label}</Badge>
                   <Badge>{row.workspace_strategy}</Badge>
                   <Button className="subtle-outline" aria-label={"移除绑定 " + row.local_path}
-                    disabled={busy || removingBinding || !onBindingDelete} onClick={() => removeBinding(row.binding_id)}>
+                    disabled={busy || removingByBot[activeBotId] || !onBindingDelete} onClick={() => removeBinding(row.binding_id)}>
                     <IconUnlink size={14} />移除绑定
                   </Button>
                 </div>)}

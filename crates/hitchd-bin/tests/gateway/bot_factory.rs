@@ -203,7 +203,7 @@ async fn bot_factory_approval_is_atomic_and_idempotent() {
             .unwrap();
         assert_eq!(actual, count, "{kind}");
     }
-    args["payload"]["project_id"] = json!(project);
+    args["payload"]["project_name"] = json!("Fresh project");
     let proposal = tools.tool("hitch_action", args).await;
     let rejected = call(
         &mut ws,
@@ -212,6 +212,19 @@ async fn bot_factory_approval_is_atomic_and_idempotent() {
     )
     .await;
     assert_eq!(rejected["result"]["status"], "rejected");
+    sql.execute(
+        "UPDATE needs_you_proposals SET status='expired',result_json=NULL WHERE proposal_id=?",
+        [proposal["proposal_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    let expired = call(
+        &mut ws,
+        "inbox.resolve_proposal",
+        json!({"proposal_id":proposal["proposal_id"],"action":"approve"}),
+    )
+    .await;
+    assert_eq!(expired["error"]["code"], 409);
+    assert_eq!(expired["error"]["message"], "proposal_expired");
     assert_eq!(db.list_bots().unwrap().len(), 2);
 }
 
@@ -289,7 +302,7 @@ async fn bot_factory_rolls_back_mind_and_projections_then_retries_existing_proje
             "bindings": [{"node_id": a.node, "local_path": "/work/repo"}], "soul_md": "Maintain"
         }
     });
-    let pending = tools.tool("hitch_action", args).await;
+    let pending = tools.tool("hitch_action", args.clone()).await;
     let params = json!({"proposal_id":pending["proposal_id"],"action":"approve"});
     let home = HitchHomePaths::new(a.dir.path());
     let sql = rusqlite::Connection::open(home.state_sqlite()).unwrap();
@@ -336,4 +349,10 @@ async fn bot_factory_rolls_back_mind_and_projections_then_retries_existing_proje
         WorkspaceStrategyKind::ReadOnly
     );
     assert_eq!(storage.list_mounts(None).unwrap().len(), 1);
+    let mut second = args;
+    second["payload"]["suggested_bot_id"] = json!("other-owner");
+    tools
+        .reject("hitch_action", second, "project_already_owned")
+        .await;
+    assert!(storage.pending_proposals().unwrap().is_empty());
 }

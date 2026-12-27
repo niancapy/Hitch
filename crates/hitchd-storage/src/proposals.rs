@@ -14,7 +14,19 @@ impl Storage {
     }
 
     pub fn insert_proposal(&self, item: &InboxItem) -> Result<()> {
-        let payload = serde_json::to_value(item)?;
+        self.insert_proposal_with_draft(item, None)
+    }
+
+    pub fn insert_proposal_with_draft(
+        &self,
+        item: &InboxItem,
+        draft: Option<&TakeoverPlanDraft>,
+    ) -> Result<()> {
+        let mut payload = serde_json::to_value(item)?;
+        // Keep the preflight snapshot local. InboxItem projects only the reviewed preview.
+        if let Some(draft) = draft {
+            payload["takeover_draft"] = serde_json::to_value(draft)?;
+        }
         if self.redactor.redact_json(&payload) != payload {
             return Err(StorageError::SensitiveIdentifier);
         }
@@ -40,6 +52,14 @@ impl Storage {
                 payload["thread_id"].as_str(), project.map(|id| &id.0), payload.to_string(), payload["created_at_ms"].as_i64()],
         )?;
         Ok(())
+    }
+
+    pub fn takeover_draft(&self, id: &ProposalId) -> Result<Option<TakeoverPlanDraft>> {
+        let draft: Option<String> = self.db()?.query_row(
+            "SELECT json_extract(payload_json, '$.takeover_draft') FROM needs_you_proposals WHERE proposal_id=?",
+            [&id.0], |r| r.get(0),
+        )?;
+        Ok(draft.map(|raw| serde_json::from_str(&raw)).transpose()?)
     }
 
     pub fn pending_proposals(&self) -> Result<Vec<InboxItem>> {
@@ -89,11 +109,12 @@ impl Storage {
                 )
                 .optional()?;
             let Some(payload) = payload else {
-                let cached: String = tx.query_row(
-                    "SELECT result_json FROM needs_you_proposals WHERE proposal_id=?",
+                let (status, cached): (String, Option<String>) = tx.query_row(
+                    "SELECT status, result_json FROM needs_you_proposals WHERE proposal_id=?",
                     [&proposal_id.0],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?,row.get(1)?)),
                 )?;
+                let cached = cached.ok_or(StorageError::ProposalUnavailable(status))?;
                 let mut reply: InboxResolveProposalResult = serde_json::from_str(&cached)?;
                 reply.already_resolved = true;
                 return Ok(reply);

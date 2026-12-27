@@ -158,7 +158,11 @@ type TakeoverOverlay =
   | { kind: "upsert"; takeover: ProjectTakeover }
   | { kind: "unbound" };
 
-export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBackgroundPermission = notifyDesktop) {
+export function useGateway(
+  socketFactory?: ClientOptions["socketFactory"],
+  onBackgroundPermission = notifyDesktop,
+  isNotificationMuted?: (request: PermissionRequest) => boolean,
+) {
   const [state, setState] = useState<ConnectionState>("disconnected");
   const stateRef = useRef<ConnectionState>("disconnected");
   const [error, setError] = useState("");
@@ -184,6 +188,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [bots, setBots] = useState<BotRecord[]>([]);
   const [takeovers, setTakeovers] = useState<ProjectTakeover[]>([]);
   const [inboxAlerts, setInboxAlerts] = useState<InboxAlertItem[]>([]);
+  const refreshProposalLists = useRef<(() => void) | null>(null);
+  const [bindingRevisions, setBindingRevisions] = useState<Record<string, number>>({});
   const proposalOverlay = useRef<Set<string> | null>(null);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, NodeSelfUpgradeResult>>({});
   const [upgradeErrors, setUpgradeErrors] = useState<Record<string, string>>({});
@@ -236,6 +242,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [settings, setSettings] = useState<NodeSettingsSnapshot>();
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
   const [capabilitiesByNode, setCapabilitiesByNode] = useState<Record<string, CachedAgentCapability[]>>({});
+  const [degradedCapabilitiesByNode, setDegradedCapabilitiesByNode] = useState<Record<string, string[]>>({});
   const capabilitiesVersion = useRef(new Map<string, number>());
   const capabilitiesAppliedVersion = useRef(new Map<string, number>());
   const capabilitiesAttemptedRef = useRef(new Set<string>());
@@ -253,6 +260,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const pendingIds = useRef(new Set<string>());
   const notify = useRef(onBackgroundPermission);
   useEffect(() => { notify.current = onBackgroundPermission; }, [onBackgroundPermission]);
+  const mutedCheckRef = useRef(isNotificationMuted);
+  useEffect(() => { mutedCheckRef.current = isNotificationMuted; }, [isNotificationMuted]);
   const target = useRef("");
   const desiredNodeRef = useRef("");
   const committedNodeIdRef = useRef("");
@@ -272,6 +281,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function notifyNew(request: PermissionRequest) {
     if (pendingIds.current.has(request.request_id)) return;
     pendingIds.current.add(request.request_id);
+    if (mutedCheckRef.current?.(request)) return;
     if (document.hidden || !document.hasFocus()) notify.current(request);
   }
 
@@ -752,6 +762,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   async function resolveProposal(params: InboxResolveProposalParams) {
     const reply = await client.inboxResolveProposal(params);
     removeProposal(reply.proposal_id);
+    const result = reply.result;
+    if (reply.status === "approved" && result && (result.home_thread_id || result.project_id
+      || result.bot_id || "mount_id" in result || "mounts" in result)) {
+      refreshProposalLists.current?.();
+      const bot = result.bot_id;
+      if (bot) setBindingRevisions(rows => ({ ...rows, [bot]: (rows[bot] ?? 0) + 1 }));
+    }
     return reply;
   }
 
@@ -1491,9 +1508,16 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           }
           return { ...current, [nodeId]: merged };
         });
-        if (degradedSlots.length > 0) {
-          setError(`模型能力刷新部分降级（${degradedSlots.map(slot => adapterSlotDisplayName(slot)).join(", ")}），已保留原有模型候选`);
-        }
+        setDegradedCapabilitiesByNode(current => {
+          const prev = current[nodeId] ?? [];
+          if (
+            prev.length === degradedSlots.length &&
+            prev.every((slot, idx) => slot === degradedSlots[idx])
+          ) {
+            return current;
+          }
+          return { ...current, [nodeId]: degradedSlots };
+        });
       }
     } catch (err) {
       // Preserve previously succeeded model candidates for this node on refresh failure.
@@ -1779,18 +1803,26 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     inFlightDeletedBots.current = deletedBots;
     inFlightContinuationOverlay.current = continuationOverlay;
 
+    let refreshingLists = false;
+    let reconnectingLists = true;
+    function releaseListOverlays() {
+      if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
+      if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
+      if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
+      if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
+      if (reconnectingLists && !controller.signal.aborted) return;
+      if (inFlightDeletedProjects.current === deletedProjects) inFlightDeletedProjects.current = null;
+      if (inFlightDeletedBots.current === deletedBots) inFlightDeletedBots.current = null;
+    }
+
     function releaseOverlays() {
+      reconnectingLists = false;
+      if (controller.signal.aborted || !refreshingLists) releaseListOverlays();
       if (proposalOverlay.current === changedProposals) proposalOverlay.current = null;
       if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
       if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
-      if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
-      if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
       if (inFlightProfileOverlay.current === profileOverlay) inFlightProfileOverlay.current = null;
-      if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
-      if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
       if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
-      if (inFlightDeletedProjects.current === deletedProjects) inFlightDeletedProjects.current = null;
-      if (inFlightDeletedBots.current === deletedBots) inFlightDeletedBots.current = null;
       if (inFlightContinuationOverlay.current === continuationOverlay) inFlightContinuationOverlay.current = null;
     }
 
@@ -1801,6 +1833,93 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           if (!controller.signal.aborted) report(err as Error);
         },
       );
+    }
+
+    let listVersion = 0;
+    function loadProposalLists() {
+      const version = ++listVersion;
+      return [
+        safeBackground(client.projectList().then(list => {
+          if (controller.signal.aborted || version !== listVersion) return;
+          const map = new Map(
+            list.filter(p => !deletedProjects.has(p.project_id)).map(p => [p.project_id, p]),
+          );
+          for (const [id, entry] of projectOverlay) {
+            if (entry.deleted) {
+              map.delete(id);
+            } else if (!deletedProjects.has(id)) {
+              const snap = map.get(id);
+              if (!snap || entry.project.last_hlc_key >= snap.last_hlc_key) {
+                map.set(
+                  id,
+                  snap
+                    ? {
+                        ...entry.project,
+                        mount_count: Math.max(entry.project.mount_count, snap.mount_count),
+                        active_issue_count: Math.max(entry.project.active_issue_count, snap.active_issue_count),
+                      }
+                    : entry.project,
+                );
+              }
+            }
+          }
+          if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
+          setProjects(Array.from(map.values()));
+        })),
+        safeBackground(client.mountList().then(list => {
+          if (controller.signal.aborted || version !== listVersion) return;
+          const map = new Map(
+            list.filter(m => !m.deleted && !deletedProjects.has(m.project_id)).map(m => [m.mount_id, m]),
+          );
+          for (const [id, entry] of mountOverlay) {
+            if (entry.deleted) {
+              map.delete(id);
+            } else if (!deletedProjects.has(entry.mount.project_id)) {
+              const snap = map.get(id);
+              if (!snap || entry.mount.last_hlc_key >= snap.last_hlc_key) {
+                map.set(id, entry.mount);
+              }
+            }
+          }
+          if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
+          const merged = Array.from(map.values());
+          setMounts(merged);
+          if (mountOverlay.size > 0) {
+            const countsByProject = new Map<string, number>();
+            for (const m of merged) {
+              if (!m.deleted) {
+                countsByProject.set(m.project_id, (countsByProject.get(m.project_id) ?? 0) + 1);
+              }
+            }
+            setProjects(ps =>
+              ps.map(p => ({ ...p, mount_count: countsByProject.get(p.project_id) ?? p.mount_count })),
+            );
+          }
+        })),
+        safeBackground(client.botList().then(list => {
+          if (controller.signal.aborted || version !== listVersion) return;
+          const map = new Map(
+            list.filter(b => !b.deleted && !deletedBots.has(b.bot_id)).map(b => [b.bot_id, b]),
+          );
+          for (const [id, entry] of botOverlay) {
+            if (entry.deleted) {
+              map.delete(id);
+            } else {
+              const snap = map.get(id);
+              if (!snap || entry.bot.last_hlc_key >= snap.last_hlc_key) {
+                map.set(id, entry.bot);
+              }
+            }
+          }
+          for (const [id, hashes] of botMind) {
+            const existing = map.get(id);
+            if (existing) map.set(id, { ...existing, ...hashes });
+          }
+          if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
+          if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
+          setBots(Array.from(map.values()));
+        })),
+      ];
     }
 
     let backgroundStarted = false;
@@ -1882,63 +2001,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
             }
             setContinuationsByThread(Object.fromEntries(map.entries()));
           })),
-          safeBackground(client.projectList().then(list => {
-            if (controller.signal.aborted) return;
-            const map = new Map(
-              list.filter(p => !deletedProjects.has(p.project_id)).map(p => [p.project_id, p]),
-            );
-            for (const [id, entry] of projectOverlay) {
-              if (entry.deleted) {
-                map.delete(id);
-              } else if (!deletedProjects.has(id)) {
-                const snap = map.get(id);
-                if (!snap || entry.project.last_hlc_key >= snap.last_hlc_key) {
-                  map.set(
-                    id,
-                    snap
-                      ? {
-                          ...entry.project,
-                          mount_count: Math.max(entry.project.mount_count, snap.mount_count),
-                          active_issue_count: Math.max(entry.project.active_issue_count, snap.active_issue_count),
-                        }
-                      : entry.project,
-                  );
-                }
-              }
-            }
-            if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
-            setProjects(Array.from(map.values()));
-          })),
-          safeBackground(client.mountList().then(list => {
-            if (controller.signal.aborted) return;
-            const map = new Map(
-              list.filter(m => !m.deleted && !deletedProjects.has(m.project_id)).map(m => [m.mount_id, m]),
-            );
-            for (const [id, entry] of mountOverlay) {
-              if (entry.deleted) {
-                map.delete(id);
-              } else if (!deletedProjects.has(entry.mount.project_id)) {
-                const snap = map.get(id);
-                if (!snap || entry.mount.last_hlc_key >= snap.last_hlc_key) {
-                  map.set(id, entry.mount);
-                }
-              }
-            }
-            if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
-            const merged = Array.from(map.values());
-            setMounts(merged);
-            if (mountOverlay.size > 0) {
-              const countsByProject = new Map<string, number>();
-              for (const m of merged) {
-                if (!m.deleted) {
-                  countsByProject.set(m.project_id, (countsByProject.get(m.project_id) ?? 0) + 1);
-                }
-              }
-              setProjects(ps =>
-                ps.map(p => ({ ...p, mount_count: countsByProject.get(p.project_id) ?? p.mount_count })),
-              );
-            }
-          })),
+          ...loadProposalLists(),
           safeBackground(client.boardIssueList().then(list => {
             if (controller.signal.aborted) return;
             const map = new Map(
@@ -1963,29 +2026,6 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
             const merged = Array.from(map.values());
             setIssues(merged);
             reconcileAlertsWithIssues(merged);
-          })),
-          safeBackground(client.botList().then(list => {
-            if (controller.signal.aborted) return;
-            const map = new Map(
-              list.filter(b => !b.deleted && !deletedBots.has(b.bot_id)).map(b => [b.bot_id, b]),
-            );
-            for (const [id, entry] of botOverlay) {
-              if (entry.deleted) {
-                map.delete(id);
-              } else {
-                const snap = map.get(id);
-                if (!snap || entry.bot.last_hlc_key >= snap.last_hlc_key) {
-                  map.set(id, entry.bot);
-                }
-              }
-            }
-            for (const [id, hashes] of botMind) {
-              const existing = map.get(id);
-              if (existing) map.set(id, { ...existing, ...hashes });
-            }
-            if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
-            if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
-            setBots(Array.from(map.values()));
           })),
           safeBackground(client.takeoverList().then(list => {
             if (controller.signal.aborted) return;
@@ -2018,9 +2058,11 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           if (desiredNodeRef.current && desiredNodeRef.current !== requestedNodeId) return;
           prepared.commit();
         };
+        const threadVersion = listVersion;
         const threadListTask = client.threadList().then(
           rows => {
             if (controller.signal.aborted) return;
+            if (threadVersion !== listVersion) return;
             setThreads(rows);
             settleThreadList(rows);
             updateTurnClock(current => {
@@ -2064,6 +2106,44 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           },
         );
         threadListStarted = true;
+        refreshProposalLists.current = () => {
+          refreshingLists = true;
+          if (!inFlightProjectOverlay.current) projectOverlay.clear();
+          if (!inFlightMountOverlay.current) mountOverlay.clear();
+          if (!inFlightBotOverlay.current) botOverlay.clear();
+          if (!inFlightBotMind.current) botMind.clear();
+          if (!inFlightDeletedProjects.current) deletedProjects.clear();
+          if (!inFlightDeletedBots.current) deletedBots.clear();
+          inFlightProjectOverlay.current = projectOverlay;
+          inFlightMountOverlay.current = mountOverlay;
+          inFlightBotOverlay.current = botOverlay;
+          inFlightBotMind.current = botMind;
+          inFlightDeletedProjects.current = deletedProjects;
+          inFlightDeletedBots.current = deletedBots;
+          const tasks = loadProposalLists();
+          const version = listVersion;
+          const before = new Map(threadsRef.current.map(row => [row.thread_id, row]));
+          void safeBackground(client.threadList().then(rows => {
+            if (controller.signal.aborted || version !== listVersion) return;
+            // Preserve local thread creation, edits and deletion during the snapshot.
+            const merged = new Map(rows.map(row => [row.thread_id, row]));
+            for (const row of threadsRef.current) {
+              if (before.get(row.thread_id) !== row) merged.set(row.thread_id, row);
+              before.delete(row.thread_id);
+            }
+            for (const id of before.keys()) merged.delete(id);
+            setThreads([...merged.values()]);
+            settleThreadList(threadsRef.current);
+          }, err => {
+            if (version === listVersion) settleThreadList(undefined);
+            throw err;
+          }));
+          void Promise.all(tasks).finally(() => {
+            if (version !== listVersion) return;
+            refreshingLists = false;
+            releaseListOverlays();
+          });
+        };
         await Promise.all([
           loadReconnectNode(),
           refreshHosts(),
@@ -2079,6 +2159,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     });
     return () => {
       controller.abort();
+      refreshProposalLists.current = null;
       releaseOverlays();
       settleThreadList(undefined);
     };
@@ -2122,6 +2203,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return out;
   }, [turnClockByThread]);
 
+  function clearDegradedCapabilities(nodeId: string) {
+    setDegradedCapabilitiesByNode(current => {
+      if (!(nodeId in current) || current[nodeId]?.length === 0) return current;
+      return { ...current, [nodeId]: [] };
+    });
+  }
+
   return {
     client, state, error, setError, busy: busy || state !== "connected", run,
     profiles, saveProfile, deleteProfile, quotaByNode, readQuota,
@@ -2130,7 +2218,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     createIssue, updateIssue, moveIssue, deleteIssue,
     loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
     bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
-    listBotBindings, deleteBotBinding, getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
+    listBotBindings, bindingRevisions, deleteBotBinding, getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
     threads, setThreads, getThreadsSnapshot: () => threadsRef.current,
     getThreadListEpoch: () => threadListEpochRef.current, waitForThreadList,
     events, flushPendingThreadEvents,
@@ -2146,7 +2234,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, updateProviders, selectSettings, updateSettings, applyAgentProbes,
-    capabilitiesByNode, loadNodeCapabilities, getCapabilitiesConfigSig,
+    capabilitiesByNode, degradedCapabilitiesByNode, clearDegradedCapabilities, loadNodeCapabilities, getCapabilitiesConfigSig,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
     meshDashboard, meshDashboardError, meshDashboardLoading, loadMeshDashboard,
     traceWaterfall, traceWaterfallError, traceWaterfallLoading, loadTraceWaterfall,

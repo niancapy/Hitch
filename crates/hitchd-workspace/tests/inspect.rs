@@ -25,10 +25,7 @@ fn create_symlink_dir(target: &Path, link: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
-            return true;
-        }
-        // On Windows without Developer Mode, create an NTFS directory junction via mklink /J.
+        // Exercise NTFS junctions even when Developer Mode allows symlinks.
         let mut cmd = std::process::Command::new("cmd");
         cmd.args(["/C", "mklink", "/J"])
             .arg(link)
@@ -111,12 +108,62 @@ fn normalize_git_remote_handles_ssh_https_credentials_case_and_suffix() {
 }
 
 #[test]
+fn inspect_filters_env_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(".envrc"), "ENV_ALIAS_MARKER").unwrap();
+    assert!(create_symlink_file(
+        &root.join(".envrc"),
+        &root.join("README.md")
+    ));
+    let summary =
+        inspect_candidate(&NodeId("local".into()), root, &SecretRedactor::default()).unwrap();
+    let json = summary.to_json_string().unwrap();
+    for leak in [".envrc", "README.md", "ENV_ALIAS_MARKER"] {
+        assert!(!json.contains(leak), "{leak}");
+    }
+}
+
+#[test]
+fn inspect_rejects_external_dot_git_directory_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path().join("other")).unwrap();
+    repo.remote("origin", "https://github.com/other/project")
+        .unwrap();
+    commit_file(&repo, "file", "external", "external history");
+    let root = dir.path().join("checkout");
+    fs::create_dir(&root).unwrap();
+    assert!(create_symlink_dir(
+        &dir.path().join("other").join(".git"),
+        &root.join(".git")
+    ));
+    let summary =
+        inspect_candidate(&NodeId("local".into()), &root, &SecretRedactor::default()).unwrap();
+    assert!(summary.git_remote_normalized.is_none());
+    assert!(summary.git_branch.is_none());
+    assert!(
+        !summary
+            .to_json_string()
+            .unwrap()
+            .contains("external history")
+    );
+}
+
+#[test]
 fn sensitive_filename_blacklist_is_case_insensitive_and_strict() {
     for blocked in [
         ".env",
         ".ENV",
         ".env.local",
         ".env.production",
+        ".envrc",
+        ".env-local",
+        ".ENV_prod",
+        "id_ecdsa",
+        "id_dsa",
+        "putty.ppk",
+        "signing.jks",
+        "app.keystore",
         "server.pem",
         "TLS.KEY",
         "cert.p12",

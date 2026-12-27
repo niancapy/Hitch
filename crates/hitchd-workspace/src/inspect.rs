@@ -47,19 +47,23 @@ pub fn is_sensitive_filename(filename: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower == ".env" || lower.starts_with(".env.") {
+    if lower.starts_with(".env") {
         return true;
     }
     if lower.ends_with(".pem")
         || lower.ends_with(".key")
         || lower.ends_with(".p12")
         || lower.ends_with(".pfx")
+        || lower.ends_with(".ppk")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".keystore")
     {
         return true;
     }
     if lower.starts_with("id_rsa")
         || lower.starts_with("id_ed25519")
-        || lower.starts_with("credentials")
+        || lower.starts_with("id_ecdsa")
+        || lower.starts_with("id_dsa")
         || lower.contains("credentials")
         || lower.contains("secret")
         || lower.contains("token")
@@ -420,10 +424,9 @@ fn inspect_git_metadata(
     canonical_root: &Path,
     redactor: &SecretRedactor,
 ) -> (Option<String>, Option<String>, Vec<WorkspaceCommitSummary>) {
-    // Reject if `.git` is a symlink escaping `canonical_root`.
+    // NTFS junctions can redirect .git without reporting a symlink.
     let dot_git = canonical_root.join(".git");
-    if let Ok(meta) = dot_git.symlink_metadata()
-        && meta.file_type().is_symlink()
+    if dot_git.symlink_metadata().is_ok()
         && resolve_contained_path(canonical_root, &dot_git).is_none()
     {
         return (None, None, Vec::new());

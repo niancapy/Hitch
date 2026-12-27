@@ -1,11 +1,7 @@
 //! Authenticated Mesh request/response framing for read-only workspace inspection
-//! and authoritative remote mount registration during human-approved takeover.
+//! and target-owned mount approvals during cross-device takeover.
 use super::*;
 use hitchd_mesh::{relay::Route, transport::MeshFrame};
-use hitchd_protocol::{
-    MountUpsertParams, ProjectMount, ProjectUpsertParams, WORKSPACE_INSPECTION_MAX_JSON_BYTES,
-    WorkspaceInspectionSummary,
-};
 use serde_json::json;
 use std::sync::Arc;
 use tokio::time::timeout;
@@ -36,7 +32,8 @@ impl GatewayState {
             loop {
                 match frames.recv().await {
                     Ok((route, MeshFrame::Event(value)))
-                        if route.origin_node_id == expected_peer =>
+                        if route.origin_node_id == expected_peer
+                            && (route.is_direct() || route.is_origin_verified()) =>
                     {
                         let Some(reply) = value.get("inspect_resp") else {
                             continue;
@@ -115,21 +112,19 @@ impl GatewayState {
         });
     }
 
-    /// Requests the owning peer node to authoritatively register a local directory mount for a
-    /// human-approved cross-device takeover (preserving per-node mount ownership fencing).
     pub(in crate::gateway) async fn remote_ensure_takeover_mount(
         &self,
         target_node_id: &NodeId,
-        project: &ProjectUpsertParams,
-        mount: &MountUpsertParams,
+        project_id: &ProjectId,
+        path: &str,
     ) -> RpcResult<ProjectMount> {
         let request_id = Uuid::new_v4().to_string();
         let mut frames = self.mesh.router.subscribe();
         let frame = MeshFrame::Event(json!({
             "takeover_mount_req": {
                 "request_id": request_id,
-                "project": project,
-                "mount": mount,
+                "project": {"project_id": project_id},
+                "mount": {"project_id": project_id,"node_id":target_node_id,"local_path":path},
             }
         }));
         self.mesh
@@ -137,12 +132,12 @@ impl GatewayState {
             .route_binary_stream(target_node_id, frame)
             .map_err(mesh_error)?;
         let expected_peer = target_node_id.clone();
-        let expected_mount_id = mount.mount_id.clone();
         timeout(REMOTE_INSPECT_TIMEOUT, async move {
             loop {
                 match frames.recv().await {
                     Ok((route, MeshFrame::Event(value)))
-                        if route.origin_node_id == expected_peer =>
+                        if route.origin_node_id == expected_peer
+                            && (route.is_direct() || route.is_origin_verified()) =>
                     {
                         let Some(reply) = value.get("takeover_mount_resp") else {
                             continue;
@@ -150,13 +145,33 @@ impl GatewayState {
                         if reply["request_id"].as_str() != Some(request_id.as_str()) {
                             continue;
                         }
-                        if reply["ok"] == true {
-                            let saved: ProjectMount =
-                                serde_json::from_value(reply["mount"].clone())
-                                    .map_err(internal)?;
-                            if saved.node_id != expected_peer
-                                || saved.mount_id != expected_mount_id
-                            {
+                        if reply["status"] == "pending_remote_approval" {
+                            let mut pending = error(409, "pending_remote_approval");
+                            pending.data = Some(json!({
+                                "remote_proposal_id": reply["remote_proposal_id"],
+                                "node_id": expected_peer,
+                            }));
+                            return Err(pending);
+                        }
+                        if reply["status"] == "existing_mount" {
+                            let id: MountId = serde_json::from_value(reply["mount_id"].clone())
+                                .map_err(|_| error(502, "Invalid peer mount ID"))?;
+                            if reply["project_id"] != project_id.0 {
+                                return Err(error(
+                                    409,
+                                    "Peer mount belongs to a different project",
+                                ));
+                            }
+                            // Only the peer's fenced OpLog may supply mount attributes.
+                            let saved = self
+                                .hub
+                                .storage
+                                .get_mount(&id)
+                                .map_err(internal)?
+                                .ok_or_else(|| {
+                                    error(409, "Peer mount is awaiting sync. Retry approval.")
+                                })?;
+                            if saved.node_id != expected_peer || &saved.project_id != project_id {
                                 return Err(error(502, "Mismatched remote takeover mount"));
                             }
                             return Ok(saved);
@@ -179,11 +194,7 @@ impl GatewayState {
         .map_err(|_| error(408, "Remote takeover mount registration timed out"))?
     }
 
-    pub(in crate::gateway) fn receive_takeover_mount(
-        self: &Arc<Self>,
-        route: Route,
-        value: Value,
-    ) {
+    pub(in crate::gateway) fn receive_takeover_mount(self: &Arc<Self>, route: Route, value: Value) {
         if !(route.is_direct() || route.is_origin_verified()) {
             return;
         }
@@ -197,89 +208,30 @@ impl GatewayState {
         let state = self.clone();
         let req = req.clone();
         tokio::spawn(async move {
-            let outcome: RpcResult<ProjectMount> = async {
-                let project: ProjectUpsertParams =
-                    serde_json::from_value(req["project"].clone()).map_err(|_| invalid())?;
-                let mount: MountUpsertParams =
-                    serde_json::from_value(req["mount"].clone()).map_err(|_| invalid())?;
-                if mount.node_id != *state.mesh.identity.node_id()
-                    || mount.project_id != project.project_id
-                    || mount.mount_id.0.trim().is_empty()
-                    || project.project_id.0.trim().is_empty()
-                    || project.name.trim().is_empty()
-                    || mount.local_path.trim().is_empty()
-                    || mount.local_path.contains('\0')
+            let outcome: RpcResult<Value> = async {
+                let mount = &req["mount"];
+                let project: ProjectId =
+                    serde_json::from_value(req["project"]["project_id"].clone())
+                        .map_err(|_| invalid())?;
+                let path = mount["local_path"].as_str().ok_or_else(invalid)?;
+                if mount["node_id"] != state.mesh.identity.node_id().0
+                    || mount["project_id"] != project.0
+                    || project.0.trim().is_empty()
+                    || project.0.chars().any(char::is_control)
+                    || path.trim().is_empty()
+                    || path.chars().any(char::is_control)
                 {
                     return Err(invalid());
                 }
-                // Verify target directory exists on this node before accepting the mount.
-                let path_check = mount.local_path.clone();
-                let is_valid_dir = tokio::task::spawn_blocking(move || {
-                    std::fs::canonicalize(&path_check)
-                        .and_then(std::fs::metadata)
-                        .is_ok_and(|m| m.is_dir())
-                })
-                .await
-                .map_err(internal)?;
-                if !is_valid_dir {
-                    return Err(error(404, "Target mount directory does not exist on peer"));
-                }
-
-                if state
-                    .hub
-                    .storage
-                    .get_project(&project.project_id)
-                    .map_err(internal)?
-                    .is_none()
-                {
-                    let max_auto_cycles = if project.max_auto_cycles == 0 {
-                        3
-                    } else {
-                        project.max_auto_cycles
-                    };
-                    state.record_and_broadcast_op(
-                        "project",
-                        &project.project_id.0,
-                        "upsert",
-                        json!({
-                            "name": project.name,
-                            "conventions_path": project.conventions_path,
-                            "max_auto_cycles": max_auto_cycles,
-                            "verify_commands": project.verify_commands,
-                        }),
-                    )?;
-                }
-                state.record_and_broadcast_op(
-                    "mount",
-                    &mount.mount_id.0,
-                    "upsert",
-                    json!({
-                        "project_id": mount.project_id,
-                        "node_id": mount.node_id,
-                        "role": mount.role,
-                        "local_path": mount.local_path,
-                        "strategy_kind": mount.strategy_kind,
-                        "worktree_include": mount.worktree_include,
-                        "setup_commands": mount.setup_commands,
-                        "verify_commands": mount.verify_commands,
-                    }),
-                )?;
-                state
-                    .hub
-                    .storage
-                    .get_mount(&mount.mount_id)
-                    .map_err(internal)?
-                    .ok_or_else(|| error(500, "Failed to load persisted peer mount"))
+                state.request_local_mount(&peer, project, path).await
             }
             .await;
             let reply = match outcome {
-                Ok(saved) => json!({
-                    "takeover_mount_resp": {
-                        "request_id": request_id,
-                        "ok": true,
-                        "mount": saved,
-                    }
-                }),
+                Ok(mut response) => {
+                    response["request_id"] = json!(request_id);
+                    response["ok"] = json!(true);
+                    json!({"takeover_mount_resp": response})
+                }
                 Err(err) => json!({
                     "takeover_mount_resp": {
                         "request_id": request_id,

@@ -307,7 +307,7 @@ impl BotToolRouter {
                             )
                             .map_err(|_| DENIED)?;
                         }
-                        let (_, plan) = state
+                        let (draft, plan) = state
                             .scan_takeover(
                                 id,
                                 request
@@ -329,13 +329,16 @@ impl BotToolRouter {
                         {
                             return Err("project_mismatch");
                         }
-                        state.propose(InboxItem::TakeoverConfirm {
-                            proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
-                            bot_id: id.clone(),
-                            thread_id: thread_id.clone(),
-                            plan,
-                            created_at_ms: super::now_ms(),
-                        })
+                        state.propose_with_draft(
+                            InboxItem::TakeoverConfirm {
+                                proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
+                                bot_id: id.clone(),
+                                thread_id: thread_id.clone(),
+                                plan,
+                                created_at_ms: super::now_ms(),
+                            },
+                            Some(&draft),
+                        )
                     }
                     ("group_admin", "group_list" | "group_members" | "group_history") => {
                         Err(DISABLED)

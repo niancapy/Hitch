@@ -126,7 +126,7 @@ impl ManagedChild {
         Ok(())
     }
 
-    pub(super) fn close_tree(&mut self) -> Result<(), ProcessCageError> {
+    pub(crate) fn close_tree(&mut self) -> Result<(), ProcessCageError> {
         // OwnedHandle closes the job here or on Drop, including cancellation.
         self.job.take();
         Ok(())

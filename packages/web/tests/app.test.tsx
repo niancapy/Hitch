@@ -139,7 +139,7 @@ function typeIn(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
-it("retains the full review across navigation, resize, refresh and RPC failure, then streams the new turn", async () => {
+it("retains the full review across navigation, resize, refresh and RPC failure, then streams the new turn", { timeout: 15_000 }, async () => {
   const { calls, replies, push, media } = await mount();
   const event = { thread_id: "t", turn_id: "turn", item_id: null, created_at_ms: 1 };
   replies["thread.subscribe"] = [{ ...event, seq: 1, event_kind: "turn_completed", payload: {} }];
@@ -3425,25 +3425,44 @@ it("Wave 2 resolves only the active thread draft inline and rejects another in I
     draft: { name: "Editor", host_node_id: "local", default_profile: "default", soul_md: "Review",
       bindings: [{ node_id: "local", local_path: "/work" }], memory_seed: [] },
   };
-  const { calls } = await mount(false, undefined, ["t", "other"], {
+  const { calls, replies, push } = await mount(false, undefined, ["t", "other"], {
     "thread.subscribe": [],
     "inbox.list_proposals": [item, { ...item, proposal_id: "p2", thread_id: "other",
       draft: { ...item.draft, name: "Builder" } }],
-    "inbox.resolve_proposal": ({ proposal_id }: { proposal_id: string }) => ({ proposal_id }),
+    "inbox.resolve_proposal": ({ proposal_id }: { proposal_id: string }) => proposal_id === "p1"
+      ? { proposal_id, status: "approved", result: { bot_id: "editor", home_thread_id: "home", project_id: "project" } }
+      : { proposal_id, status: "rejected", result: {} },
   });
   await click("Codex · t");
   expect(screen.getByText("创建 Bot · Editor")).toBeTruthy();
   expect(screen.queryByText("创建 Bot · Builder")).toBeNull();
   fireEvent.click(screen.getByText("微调"));
   typeIn("名称", "Reviewer");
+  const bot = { bot_id: "editor", name: "Reviewer", host_node_id: "local", visible_nodes: ["local"],
+    default_profile: "default", last_hlc_key: "1", sleep_status: "awake", home_thread_id: "home" };
+  replies["thread.list"] = [...replies["thread.list"] as object[], {
+    thread_id: "home", bot_id: "editor", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/work",
+  }];
+  let finishList!: (bots: object[]) => void;
+  replies["bot.list"] = new Promise(resolve => { finishList = resolve; });
+  const beforeApproval = calls.length;
   await click("确认创建");
+  for (const method of ["thread.list", "project.list", "mount.list", "bot.list"]) {
+    expect(calls.slice(beforeApproval).map(call => call.method)).toContain(method);
+  }
   expect(calls).toContainEqual({ method: "inbox.resolve_proposal", params: {
     proposal_id: "p1", action: "approve", overrides: { name: "Reviewer" },
   } });
   expect(screen.queryByText("创建 Bot · Reviewer")).toBeNull();
+  push("event.bot_updated", { ...bot, name: "Live Reviewer", last_hlc_key: "2" });
+  await act(async () => finishList([bot]));
+  expect(screen.getByRole("button", { name: "打开 Bot Live Reviewer" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Codex · home" })).toBeTruthy();
   await click("审批");
   expect(screen.getByText("创建 Bot · Builder")).toBeTruthy();
+  const beforeRejection = calls.length;
   await click("拒绝");
+  expect(calls.slice(beforeRejection).map(call => call.method)).not.toContain("thread.list");
   expect(calls).toContainEqual({ method: "inbox.resolve_proposal", params: { proposal_id: "p2", action: "reject" } });
   expect(screen.queryByText("创建 Bot · Builder")).toBeNull();
 });

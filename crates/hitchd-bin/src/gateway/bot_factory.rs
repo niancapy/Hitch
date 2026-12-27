@@ -56,6 +56,14 @@ impl GatewayState {
             {
                 return Err("unknown_project");
             }
+            if storage
+                .list_project_takeovers(Some(id), None)
+                .map_err(|_| "project_lookup_failed")?
+                .iter()
+                .any(|t| t.active && t.role == "owner")
+            {
+                return Err("project_already_owned");
+            }
             storage
                 .list_mounts(Some(id))
                 .map_err(|_| "mount_lookup_failed")?

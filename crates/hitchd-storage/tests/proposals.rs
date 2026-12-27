@@ -62,5 +62,14 @@ fn v10_reopen_and_compare_and_set() {
     assert!(retry.already_resolved);
     assert_eq!(retry.status, ProposalStatus::Rejected);
     assert_eq!(retry.result, first.result);
+    sql.execute(
+        "UPDATE needs_you_proposals SET status='expired', result_json=NULL WHERE proposal_id='p'",
+        [],
+    )
+    .unwrap();
+    let err = db
+        .resolve_proposal(&params, 4, |_, _| panic!("expired side effect"))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "proposal_expired");
     assert!(db.pending_proposals().unwrap().is_empty());
 }

@@ -1,16 +1,72 @@
 use std::fmt::Write;
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use git2::{Delta, DiffFindOptions, DiffOptions, ErrorCode, Oid, Patch, Repository};
 use hitchd_protocol::{
     DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffSide, ReviewBatchSubmission,
 };
 
-use crate::{Result, WorkspaceError};
+use crate::{Result, WorkspaceError, checked_path};
+
+fn open_workspace_repo(workspace_path: &Path) -> Result<(Repository, PathBuf)> {
+    let canonical = fs::canonicalize(workspace_path)?;
+    let mut git_root = None;
+    for ancestor in canonical.ancestors() {
+        if ancestor.join(".git").try_exists()? {
+            git_root = Some(ancestor.to_path_buf());
+            break;
+        }
+    }
+    let Some(root_dir) = git_root else {
+        return Err(WorkspaceError::NotAGitRepository {
+            path: workspace_path.to_path_buf(),
+            source: git2::Error::from_str("not a git repository"),
+        });
+    };
+    let repo = Repository::open(&root_dir)?;
+    if repo.is_bare() {
+        return Err(WorkspaceError::NotAGitRepository {
+            path: workspace_path.to_path_buf(),
+            source: git2::Error::from_str("bare repository has no working tree"),
+        });
+    }
+    let workdir = repo.workdir().ok_or(WorkspaceError::UnsafePath)?;
+    let canonical_workdir = fs::canonicalize(workdir)?;
+    let prefix = canonical
+        .strip_prefix(&canonical_workdir)
+        .map_err(|_| WorkspaceError::UnsafePath)?
+        .to_owned();
+    if !prefix.as_os_str().is_empty() {
+        checked_path(workdir, &prefix, false)?;
+    }
+    Ok((repo, prefix))
+}
+
+fn git_relative_prefix(prefix: &Path) -> Result<Option<String>> {
+    let mut parts = Vec::new();
+    for component in prefix.components() {
+        match component {
+            Component::Normal(part) => {
+                parts.push(part.to_str().ok_or(WorkspaceError::UnsafePath)?);
+            }
+            Component::CurDir => {}
+            _ => return Err(WorkspaceError::UnsafePath),
+        }
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("/")))
+    }
+}
 
 /// A missing old/new path denotes addition/deletion. Different paths denote a rename.
+/// When `repo_path` is a subdirectory of a Git repository, the diff is strictly scoped
+/// to that literal subdirectory prefix before rename detection runs.
 pub fn workspace_diff(repo_path: &Path, base_tree_oid: Option<&str>) -> Result<Vec<DiffFile>> {
-    let repo = Repository::open(repo_path)?;
+    let (repo, prefix) = open_workspace_repo(repo_path)?;
+    let prefix_spec = git_relative_prefix(&prefix)?;
     let base = match base_tree_oid {
         Some(oid) => Some(repo.find_tree(Oid::from_str(oid)?)?),
         None => match repo.head() {
@@ -24,12 +80,32 @@ pub fn workspace_diff(repo_path: &Path, base_tree_oid: Option<&str>) -> Result<V
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .show_untracked_content(true);
+    if let Some(ref literal_prefix) = prefix_spec {
+        options.disable_pathspec_match(true).pathspec(literal_prefix);
+    }
     let mut diff = repo.diff_tree_to_workdir(base.as_ref(), Some(&mut options))?;
     diff.find_similar(Some(
         DiffFindOptions::new().renames(true).for_untracked(true),
     ))?;
     let mut files = Vec::new();
     for (i, delta) in diff.deltas().enumerate() {
+        let in_scope = |file: git2::DiffFile<'_>| -> Result<bool> {
+            let Some(file_path) = file.path() else {
+                return Err(WorkspaceError::UnsafePath);
+            };
+            Ok(prefix.as_os_str().is_empty() || file_path.starts_with(&prefix))
+        };
+        let old_in_scope = match delta.status() {
+            Delta::Added | Delta::Untracked => true,
+            _ => in_scope(delta.old_file())?,
+        };
+        let new_in_scope = match delta.status() {
+            Delta::Deleted => true,
+            _ => in_scope(delta.new_file())?,
+        };
+        if !old_in_scope || !new_in_scope {
+            continue;
+        }
         let patch = Patch::from_diff(&diff, i)?;
         let path = |file: git2::DiffFile<'_>| {
             file.path()

@@ -144,7 +144,11 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         config.agents.builtin_pi.binary_path = Some(program.display().to_string());
         config.budget_and_safety.daily_api_cap_usd = 1.5;
         fs::create_dir_all(home.builtin_pi_agent_dir()).unwrap();
-        fs::write(home.builtin_pi_agent_dir().join("auth.json"), "{}").unwrap();
+        fs::write(
+            home.builtin_pi_agent_dir().join("auth.json"),
+            r#"{"openai":{"type":"api_key","key":"fixture"}}"#,
+        )
+        .unwrap();
     }
     config.save_atomic(&home).unwrap();
     dir

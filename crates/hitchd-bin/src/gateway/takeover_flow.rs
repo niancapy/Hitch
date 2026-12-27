@@ -10,11 +10,12 @@ use super::{
 use hitchd_mesh::{hlc::HlcClock, oplog::MeshOplogStore};
 use hitchd_orchestrator::{OrchestratorError, bot_mind::BotMindError};
 use hitchd_protocol::{
-    AutonomyMode, BindingId, BotId, BotMindAccessMode, BotSleepStatus, InboxResolveProposalParams,
-    InboxResolveProposalResult, MountId, MountRole, MountUpsertParams, NodeId, Project, ProjectId,
-    ProjectMount, ProjectTakeoverPlan, ProjectUpsertParams, ProposalOutcome,
-    TakeoverCandidateTarget, TakeoverExecutionReceipt, TakeoverId, TakeoverMountSpec,
-    TakeoverPlanDraft, ThreadId, WorkspaceInspectionSummary, WorkspaceStrategyKind,
+    AutonomyMode, BindingId, BotId, BotMindAccessMode, BotSleepStatus, InboxItem,
+    InboxResolveProposalParams, InboxResolveProposalResult, MountId, MountRole, MountUpsertParams,
+    NodeId, Project, ProjectId, ProjectTakeoverPlan, ProposalId, ProposalOutcome,
+    ProposalResolutionAction, TakeoverCandidateTarget, TakeoverExecutionReceipt, TakeoverId,
+    TakeoverMountSpec, TakeoverPlanDraft, ThreadId, WorkspaceInspectionSummary,
+    WorkspaceStrategyKind,
 };
 use hitchd_storage::SecretRedactor;
 use hitchd_workspace::{WorkspaceError, inspect::inspect_candidate};
@@ -33,11 +34,144 @@ pub(super) struct PreparedTakeover {
     project_changed: bool,
     mounts: Vec<MountUpsertParams>,
     local_changes: HashSet<MountId>,
-    remote_mounts: Vec<ProjectMount>,
     facts: Vec<String>,
 }
 
 impl GatewayState {
+    async fn local_mount_at(&self, path: &str) -> RpcResult<Option<hitchd_protocol::ProjectMount>> {
+        let mounts = self.hub.storage.list_mounts(None).map_err(internal)?;
+        let node = self.mesh.identity.node_id().clone();
+        let path = PathBuf::from(path);
+        tokio::task::spawn_blocking(move || {
+            let canonical = path
+                .canonicalize()
+                .map_err(|_| error(404, "Target mount directory not found"))?;
+            if !canonical.is_dir() {
+                return Err(invalid());
+            }
+            Ok(mounts.into_iter().find(|mount| {
+                mount.node_id == node
+                    && Path::new(&mount.local_path)
+                        .canonicalize()
+                        .is_ok_and(|p| p == canonical)
+            }))
+        })
+        .await
+        .map_err(internal)?
+    }
+
+    async fn local_mount_plan(
+        &self,
+        project_id: ProjectId,
+        path: &str,
+    ) -> RpcResult<ProjectTakeoverPlan> {
+        let summary = self.inspect_candidate_local(path).await?;
+        let strategy_kind =
+            if summary.git_remote_normalized.is_some() || summary.git_branch.is_some() {
+                WorkspaceStrategyKind::GitWorktree
+            } else {
+                WorkspaceStrategyKind::InPlaceExclusive
+            };
+        Ok(ProjectTakeoverPlan {
+            project_id,
+            git_remote_normalized: summary.git_remote_normalized,
+            mounts: vec![TakeoverMountSpec {
+                node_id: summary.node_id,
+                local_path: summary.canonical_path,
+                strategy_kind,
+                verify_commands: summary.suggested_verify_commands,
+            }],
+        })
+    }
+
+    pub(super) async fn request_local_mount(
+        &self,
+        peer: &NodeId,
+        project: ProjectId,
+        path: &str,
+    ) -> RpcResult<serde_json::Value> {
+        if let Some(mount) = self.local_mount_at(path).await? {
+            return Ok(
+                json!({"status":"existing_mount","mount_id":mount.mount_id,"project_id":mount.project_id}),
+            );
+        }
+        let plan = self.local_mount_plan(project, path).await?;
+        let proposal_id = ProposalId(format!("mount:{}", uuid::Uuid::now_v7()));
+        let pending = self
+            .propose(InboxItem::TakeoverConfirm {
+                proposal_id,
+                bot_id: BotId(peer.0.clone()),
+                thread_id: ThreadId(format!("mesh:{}", peer.0)),
+                plan,
+                created_at_ms: now_ms(),
+            })
+            .map_err(|code| error(400, code))?;
+        Ok(json!({"status":"pending_remote_approval","remote_proposal_id":pending["proposal_id"]}))
+    }
+
+    pub(super) async fn resolve_local_mount(
+        &self,
+        params: &InboxResolveProposalParams,
+        plan: &ProjectTakeoverPlan,
+    ) -> RpcResult<InboxResolveProposalResult> {
+        if params.overrides.is_some() || params.option.is_some() {
+            return Err(invalid());
+        }
+        let approve = params.action == ProposalResolutionAction::Approve;
+        let [mount] = plan.mounts.as_slice() else {
+            return Err(invalid());
+        };
+        if approve
+            && (self
+                .local_mount_plan(plan.project_id.clone(), &mount.local_path)
+                .await?
+                != *plan
+                || self.local_mount_at(&mount.local_path).await?.is_some())
+        {
+            return Err(error(409, "Local mount changed since inspection"));
+        }
+        let mut ops = Vec::new();
+        let mut clock = HlcClock::new(self.mesh.identity.node_id().clone(), 300_000);
+        let reply = self.hub.storage.resolve_proposal(params, now_ms(), |tx, _| {
+            if !approve {
+                return Ok(ProposalOutcome::default());
+            }
+            let project = &plan.project_id;
+            let id = deterministic_mount_id(project, &mount.node_id, &mount.local_path);
+            if tx.prepare(
+                "SELECT 1 FROM project_mounts WHERE deleted=0
+                 AND (mount_id=? OR (node_id=? AND local_path=?))",
+            )?.exists([&id.0, &mount.node_id.0, &mount.local_path])? {
+                return Err(hitchd_storage::StorageError::ProposalUnavailable("mount_conflict".into()));
+            }
+            let mut record = |kind, id: &str, payload| -> hitchd_storage::Result<()> {
+                ops.push(MeshOplogStore::record_local_op_in(
+                    tx, &mut clock, &self.redactor, kind, id, "upsert", payload,
+                ).map_err(std::io::Error::other)?);
+                Ok(())
+            };
+            if !tx.prepare("SELECT 1 FROM projects WHERE project_id=? AND deleted=0")?
+                .exists([&project.0])? {
+                record("project", &project.0, json!({
+                    "name": project, "max_auto_cycles": 3, "verify_commands": [],
+                }))?;
+            }
+            record("mount", &id.0, json!({
+                "project_id": project, "node_id": mount.node_id, "local_path": mount.local_path,
+                "role": MountRole::PrimaryDev, "strategy_kind": mount.strategy_kind,
+                "setup_commands": [], "verify_commands": mount.verify_commands,
+            }))?;
+            Ok(ProposalOutcome {
+                project_id: Some(project.clone()),
+                ..Default::default()
+            })
+        }).map_err(super::inbox::proposal_error)?;
+        if !ops.is_empty() {
+            self.mesh.broadcast_oplog_ops(ops);
+        }
+        Ok(reply)
+    }
+
     pub(super) async fn inspect_candidate_local(
         &self,
         path: &str,
@@ -384,10 +518,8 @@ impl GatewayState {
         .map_err(internal)?
     }
 
-    pub(super) async fn prepare_takeover_plan(
-        &self,
-        plan: &TakeoverPlanDraft,
-    ) -> RpcResult<PreparedTakeover> {
+    pub(super) fn preflight_takeover(&self, plan: &TakeoverPlanDraft) -> RpcResult<Vec<String>> {
+        let _writes = self.bots.lock_writes().map_err(internal)?;
         validate_takeover_plan(plan)?;
 
         let access_mode = self.bot_mind_access_mode_for_local(&plan.bot_id)?;
@@ -430,6 +562,27 @@ impl GatewayState {
         {
             return Err(invalid());
         }
+        self.tool_mind
+            .preflight_takeover(&plan.bot_id, &clean_facts, plan.repo_overview_md.trim())
+            .map_err(map_takeover_mind_error)?;
+        Ok(clean_facts)
+    }
+
+    pub(super) async fn prepare_takeover_plan(
+        &self,
+        plan: &TakeoverPlanDraft,
+    ) -> RpcResult<PreparedTakeover> {
+        let clean_facts = self.preflight_takeover(plan)?;
+        // Project defaults are inherited by mounts with no commands. Keep cross-node gates per mount.
+        let project_commands = if plan
+            .targets
+            .iter()
+            .any(|target| self.remote(&target.node_id))
+        {
+            Vec::new()
+        } else {
+            plan.verify_commands.clone()
+        };
         let project_id = plan
             .existing_project_id
             .clone()
@@ -443,7 +596,7 @@ impl GatewayState {
         let desired_project = match existing_project {
             Some(ref prev) => {
                 let mut merged_cmds = prev.verify_commands.clone();
-                for cmd in &plan.verify_commands {
+                for cmd in &project_commands {
                     if !merged_cmds.contains(cmd) {
                         merged_cmds.push(cmd.clone());
                     }
@@ -470,7 +623,7 @@ impl GatewayState {
                 name: plan.project_name.trim().to_owned(),
                 conventions_path: plan.conventions_path.clone(),
                 max_auto_cycles: 3,
-                verify_commands: plan.verify_commands.clone(),
+                verify_commands: project_commands,
                 last_hlc_key: String::new(),
                 deleted: false,
             },
@@ -481,14 +634,6 @@ impl GatewayState {
                 || prev.max_auto_cycles != desired_project.max_auto_cycles
                 || prev.verify_commands != desired_project.verify_commands
         });
-        // Register each remote mount on its owning peer before local writes.
-        let project_params = ProjectUpsertParams {
-            project_id: project_id.clone(),
-            name: desired_project.name.clone(),
-            conventions_path: desired_project.conventions_path.clone(),
-            max_auto_cycles: desired_project.max_auto_cycles,
-            verify_commands: desired_project.verify_commands.clone(),
-        };
         let existing_mounts = self
             .hub
             .storage
@@ -496,8 +641,28 @@ impl GatewayState {
             .map_err(internal)?;
         let mut mounts = Vec::new();
         let mut local_changes = HashSet::new();
-        let mut remote_mounts = Vec::new();
         for target in &plan.targets {
+            if self.remote(&target.node_id) {
+                let saved = self
+                    .remote_ensure_takeover_mount(
+                        &target.node_id,
+                        &project_id,
+                        &target.canonical_path,
+                    )
+                    .await?;
+                mounts.push(MountUpsertParams {
+                    mount_id: saved.mount_id,
+                    project_id: saved.project_id,
+                    node_id: saved.node_id,
+                    role: saved.role,
+                    local_path: saved.local_path,
+                    strategy_kind: saved.strategy_kind,
+                    worktree_include: saved.worktree_include,
+                    setup_commands: saved.setup_commands,
+                    verify_commands: saved.verify_commands,
+                });
+                continue;
+            }
             let prev_mount = existing_mounts
                 .iter()
                 .find(|m| m.node_id == target.node_id && m.local_path == target.canonical_path);
@@ -527,25 +692,7 @@ impl GatewayState {
                 verify_commands: mount_verify_cmds,
             };
             if mount_changed {
-                if self.remote(&target.node_id) {
-                    let saved = self
-                        .remote_ensure_takeover_mount(
-                            &target.node_id,
-                            &project_params,
-                            &mount_params,
-                        )
-                        .await?;
-                    if saved.project_id != project_id
-                        || saved.local_path != target.canonical_path
-                        || saved.strategy_kind != target.workspace_strategy
-                        || saved.deleted
-                    {
-                        return Err(error(502, "Mismatched remote takeover mount"));
-                    }
-                    remote_mounts.push(saved);
-                } else {
-                    local_changes.insert(mount_id);
-                }
+                local_changes.insert(mount_id);
             }
             mounts.push(mount_params);
         }
@@ -554,7 +701,6 @@ impl GatewayState {
             project_changed,
             mounts,
             local_changes,
-            remote_mounts,
             facts: clean_facts,
         })
     }
@@ -680,12 +826,13 @@ pub(super) fn execute_takeover_plan(
         {
             return Err(hitchd_storage::StorageError::ProjectNotFound);
         }
-        for remote in &prepared.remote_mounts {
-            storage.upsert_mount_in(tx, remote)?;
-        }
         for (mount, target) in prepared.mounts.iter().zip(&plan.targets) {
             if prepared.local_changes.contains(&mount.mount_id) {
                 record("mount", &mount.mount_id.0, "upsert", json!(mount))?;
+            }
+            if !tx.prepare("SELECT 1 FROM project_mounts WHERE mount_id=? AND node_id=? AND project_id=? AND local_path=? AND deleted=0")?
+                .exists([&mount.mount_id.0, &mount.node_id.0, &project.0, &mount.local_path])? {
+                return Err(hitchd_storage::StorageError::ProjectNotFound);
             }
             let prev = bindings.iter().find(|b| b.mount_id == mount.mount_id);
             let id = prev
@@ -698,11 +845,11 @@ pub(super) fn execute_takeover_plan(
             if prev.is_none_or(|b| {
                 b.project_id.as_ref() != Some(project)
                     || b.node_id != target.node_id
-                    || b.local_path != target.canonical_path
+                    || b.local_path != mount.local_path
                     || b.platform_tag != target.platform_tag
                     || b.role_label != role
                     || b.preferred_adapter != target.preferred_adapter
-                    || b.workspace_strategy != target.workspace_strategy
+                    || b.workspace_strategy != mount.strategy_kind
                     || b.is_primary != target.is_primary
             }) {
                 record(
@@ -711,10 +858,10 @@ pub(super) fn execute_takeover_plan(
                     "upsert",
                     json!({
                         "bot_id": plan.bot_id, "project_id": project, "mount_id": mount.mount_id,
-                        "node_id": target.node_id, "local_path": target.canonical_path,
+                        "node_id": target.node_id, "local_path": mount.local_path,
                         "platform_tag": target.platform_tag, "role_label": role,
                         "preferred_adapter": target.preferred_adapter,
-                        "workspace_strategy": target.workspace_strategy, "is_primary": target.is_primary
+                        "workspace_strategy": mount.strategy_kind, "is_primary": target.is_primary
                     }),
                 )?;
             }
@@ -877,7 +1024,7 @@ fn map_takeover_mind_error(err: OrchestratorError) -> hitchd_protocol::JsonRpcEr
 }
 
 fn target_commands(target: &TakeoverCandidateTarget, plan: &TakeoverPlanDraft) -> Vec<String> {
-    if target.suggested_verify_commands.is_empty() {
+    if target.suggested_verify_commands.is_empty() && plan.targets.len() == 1 {
         plan.verify_commands.clone()
     } else {
         target.suggested_verify_commands.clone()

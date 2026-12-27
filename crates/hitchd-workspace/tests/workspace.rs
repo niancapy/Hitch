@@ -637,3 +637,100 @@ fn diff_reports_paths_binary_ranges_and_side_specific_review_context() {
     assert!(prompt.contains("sub/add (new lines 2-2)\nadjust\n    2 | last"));
     assert!(!prompt.contains("2 | new"));
 }
+
+#[test]
+fn subdir_workspace_diff_isolates_siblings_and_cross_boundary_renames() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let app = root.join("packages/app");
+    let app2 = root.join("packages/app2");
+    let secret = root.join("packages/secret");
+    let glob_dir = root.join("packages/[app]");
+    for folder in [&app, &app2, &secret, &glob_dir] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    init(
+        root,
+        &[
+            ("packages/app/main.rs", b"fn main() {}\n"),
+            ("packages/app/inside_old.txt", b"rename inside subdir\n"),
+            ("packages/app/moved_out.txt", b"leaving app boundary\n"),
+            ("packages/app2/other.rs", b"sibling prefix collision\n"),
+            ("packages/secret/token.txt", b"SECRET_SHOULD_NEVER_LEAK\n"),
+            (
+                "packages/secret/moved_in.txt",
+                b"cross boundary secret payload\n",
+            ),
+            ("packages/[app]/glob.txt", b"literal bracket before\n"),
+        ],
+    );
+
+    // Modify inside packages/app + add untracked file + in-subdir rename.
+    fs::write(app.join("main.rs"), b"fn main() { println!(\"ok\"); }\n").unwrap();
+    fs::create_dir_all(app.join("nested")).unwrap();
+    fs::write(app.join("nested/added.rs"), b"pub fn added() {}\n").unwrap();
+    fs::rename(app.join("inside_old.txt"), app.join("inside_new.txt")).unwrap();
+
+    // Modify sibling directories that must NEVER appear in packages/app diff.
+    fs::write(app2.join("other.rs"), b"modified app2 sibling\n").unwrap();
+    fs::write(app2.join("untracked.rs"), b"untracked app2\n").unwrap();
+    fs::write(secret.join("token.txt"), b"SECRET_UPDATED_VALUE\n").unwrap();
+    fs::write(secret.join("new_secret.txt"), b"BRAND_NEW_SECRET\n").unwrap();
+
+    // Cross-boundary renames:
+    // 1. OUT -> IN: packages/secret/moved_in.txt -> packages/app/imported.txt
+    //    Must appear ONLY as an addition of packages/app/imported.txt (old_path = None), never leaking packages/secret!
+    fs::rename(secret.join("moved_in.txt"), app.join("imported.txt")).unwrap();
+    // 2. IN -> OUT: packages/app/moved_out.txt -> packages/secret/hidden.txt
+    //    Must appear ONLY as a deletion of packages/app/moved_out.txt (new_path = None), never leaking packages/secret!
+    fs::rename(app.join("moved_out.txt"), secret.join("hidden.txt")).unwrap();
+
+    let files = workspace_diff(&app, None).unwrap();
+    let serialized = format!("{files:?}");
+    assert!(
+        !serialized.contains("packages/secret"),
+        "sibling secret path leaked into subdir diff: {serialized}"
+    );
+    assert!(
+        !serialized.contains("packages/app2"),
+        "prefix-colliding sibling app2 leaked into subdir diff: {serialized}"
+    );
+    assert!(
+        !serialized.contains("SECRET_UPDATED_VALUE") && !serialized.contains("BRAND_NEW_SECRET"),
+        "sibling file content leaked into subdir diff: {serialized}"
+    );
+
+    let find = |old: Option<&str>, new: Option<&str>| {
+        files
+            .iter()
+            .find(|f| f.old_path.as_deref() == old && f.new_path.as_deref() == new)
+    };
+    assert!(find(Some("packages/app/main.rs"), Some("packages/app/main.rs")).is_some(), "{files:?}");
+    assert!(find(None, Some("packages/app/nested/added.rs")).is_some(), "{files:?}");
+    assert!(
+        find(
+            Some("packages/app/inside_old.txt"),
+            Some("packages/app/inside_new.txt")
+        )
+        .is_some(),
+        "in-subdir rename should be preserved: {files:?}"
+    );
+    assert!(
+        find(None, Some("packages/app/imported.txt")).is_some(),
+        "cross-boundary OUT->IN rename must become pure addition without old_path: {files:?}"
+    );
+    assert!(
+        find(Some("packages/app/moved_out.txt"), None).is_some(),
+        "cross-boundary IN->OUT rename must become pure deletion without new_path: {files:?}"
+    );
+    assert_eq!(files.len(), 5, "unexpected extra entries in subdir diff: {files:?}");
+
+    // Literal pathspec with glob characters (`[app]`) must match literally via disable_pathspec_match(true).
+    fs::write(glob_dir.join("glob.txt"), b"literal bracket after\n").unwrap();
+    let glob_files = workspace_diff(&glob_dir, None).unwrap();
+    assert_eq!(glob_files.len(), 1, "{glob_files:?}");
+    assert_eq!(
+        glob_files[0].new_path.as_deref(),
+        Some("packages/[app]/glob.txt")
+    );
+}

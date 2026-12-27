@@ -16,6 +16,13 @@ use std::{
 };
 use tokio::sync::{broadcast, oneshot, watch};
 
+pub(super) fn proposal_error(err: hitchd_storage::StorageError) -> JsonRpcError {
+    match err {
+        hitchd_storage::StorageError::ProposalUnavailable(_) => error(409, &err.to_string()),
+        other => internal(other),
+    }
+}
+
 struct Pending {
     request: PermissionRequest,
     decision: oneshot::Sender<Resolution>,
@@ -66,6 +73,14 @@ impl Inbox {
 
 impl GatewayState {
     pub(super) fn propose(&self, item: InboxItem) -> Result<Value, &'static str> {
+        self.propose_with_draft(item, None)
+    }
+
+    pub(super) fn propose_with_draft(
+        &self,
+        item: InboxItem,
+        draft: Option<&TakeoverPlanDraft>,
+    ) -> Result<Value, &'static str> {
         let id = match &item {
             InboxItem::BotDraftConfirm { proposal_id, .. }
             | InboxItem::DecisionGate { proposal_id, .. }
@@ -76,9 +91,34 @@ impl GatewayState {
             .bots
             .lock_writes()
             .map_err(|_| "proposal_write_failed")?;
+        if let InboxItem::TakeoverConfirm { bot_id, plan, .. } = &item
+            && id.0.starts_with("mount:")
+        {
+            for row in self
+                .hub
+                .storage
+                .pending_proposals()
+                .map_err(|_| "proposal_lookup_failed")?
+            {
+                if let InboxItem::TakeoverConfirm {
+                    proposal_id,
+                    bot_id: peer,
+                    plan: pending,
+                    ..
+                } = row
+                    && proposal_id.0.starts_with("mount:")
+                    && &peer == bot_id
+                    && &pending == plan
+                {
+                    return Ok(
+                        json!({"status":"pending_owner_decision","proposal_id":proposal_id}),
+                    );
+                }
+            }
+        }
         self.hub
             .storage
-            .insert_proposal(&item)
+            .insert_proposal_with_draft(&item, draft)
             .map_err(|_| "proposal_write_failed")?;
         let _ = self.inbox.proposals.send(NeedsYouProposal {
             item,
@@ -142,6 +182,15 @@ impl GatewayState {
             guard = Some(self.inbox.takeover.clone().lock_owned().await);
             let mut current = load()?;
             if current.status == ProposalStatus::Pending
+                && params.proposal_id.0.starts_with("mount:")
+                && let InboxItem::TakeoverConfirm { plan, .. } = &current.item
+            {
+                let reply = self.resolve_local_mount(&params, plan).await?;
+                current.status = reply.status;
+                let _ = self.inbox.proposals.send(current);
+                return Ok(reply);
+            }
+            if current.status == ProposalStatus::Pending
                 && params.action == ProposalResolutionAction::Approve
                 && let InboxItem::TakeoverConfirm {
                     bot_id,
@@ -164,6 +213,20 @@ impl GatewayState {
                 }
                 if self.redactor.redact_json(&json!(plan)) != json!(plan) {
                     return Err(error(400, "SecretDetected"));
+                }
+                if let Some(draft) = storage
+                    .takeover_draft(&params.proposal_id)
+                    .map_err(internal)?
+                {
+                    if &draft.bot_id != bot_id {
+                        return Err(invalid());
+                    }
+                    self.preflight_takeover(&draft)?;
+                } else if plan.mounts.iter().any(|mount| self.remote(&mount.node_id)) {
+                    return Err(error(
+                        409,
+                        "Missing takeover snapshot. Request a new proposal.",
+                    ));
                 }
                 let (draft, preview) = self
                     .scan_takeover(
@@ -220,7 +283,7 @@ impl GatewayState {
         if proposal.status != ProposalStatus::Pending {
             return storage
                 .resolve_proposal(&params, now, |_, _| unreachable!())
-                .map_err(internal);
+                .map_err(proposal_error);
         }
         let approve = params.action == ProposalResolutionAction::Approve;
         if params.overrides.is_some()

@@ -590,7 +590,11 @@ async fn first_start_persists_only_usable_slots_once() {
     )
     .unwrap();
     fs::create_dir_all(home.builtin_pi_agent_dir()).unwrap();
-    fs::write(home.builtin_pi_agent_dir().join("auth.json"), "{}").unwrap();
+    fs::write(
+        home.builtin_pi_agent_dir().join("auth.json"),
+        r#"{"openai":{"type":"api_key","key":"fixture"}}"#,
+    )
+    .unwrap();
     let probes = NodeLocalConfig::initialize(&home, &Installed)
         .await
         .unwrap()
@@ -806,6 +810,7 @@ async fn default_runner_executes_local_fixture_without_a_shell() {
     let program = ProbeProgram {
         path: &path,
         isolated_agent_dir: None,
+        path_env: None,
     };
     let result = DefaultProbeRunner
         .run(program, &["--list"], Duration::from_secs(5))
@@ -819,6 +824,7 @@ async fn default_runner_executes_local_fixture_without_a_shell() {
     let isolated = ProbeProgram {
         path: &node,
         isolated_agent_dir: Some(temp.path()),
+        path_env: None,
     };
     let env = DefaultProbeRunner
         .run(

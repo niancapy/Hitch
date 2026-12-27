@@ -1,4 +1,4 @@
-import { HitchTerminalPane } from "@hitch/ui-terminal";
+import { HitchTerminalPane, type TerminalCanvasContextMenuEvent } from "@hitch/ui-terminal";
 import type { HitchRpcClient, PtySessionSummary, UiSurfacePreferences } from "@hitch/protocol";
 
 type Props = {
@@ -10,6 +10,7 @@ type Props = {
   onOpenFilePath: (path: string) => void;
   onRestart: () => void;
   onClose: () => void;
+  onCanvasContextMenu?: (event: TerminalCanvasContextMenuEvent) => void;
 };
 
 export default function TerminalSession({ client, session, prefs, dark, onError, ...actions }: Props) {

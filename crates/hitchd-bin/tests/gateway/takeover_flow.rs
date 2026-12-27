@@ -150,6 +150,40 @@ async fn dual_node_mesh_inspect_auto_merge_takeover_and_idempotency() {
     assert_eq!(bot_before.visible_nodes, vec![node_a_id.clone()]);
     assert!(a.hub.storage.list_projects().unwrap().is_empty());
 
+    // The owner of B must approve the mount before A can commit either binding.
+    let pending = a.state.execute_takeover_plan(&plan).await.unwrap_err();
+    assert_eq!(pending.code, 409);
+    assert_eq!(pending.message, "pending_remote_approval");
+    assert!(a.hub.storage.list_projects().unwrap().is_empty());
+    assert!(b.hub.storage.list_mounts(None).unwrap().is_empty());
+    let proposals = b.hub.storage.pending_proposals().unwrap();
+    assert_eq!(proposals.len(), 1);
+    let proposal = json!(proposals[0]);
+    assert_eq!(proposal["kind"], "takeover_confirm");
+    assert_eq!(
+        proposal["proposal_id"],
+        pending.data.unwrap()["remote_proposal_id"]
+    );
+    let mut target = b.connect().await;
+    let params = json!({"proposal_id":proposal["proposal_id"],"action":"approve"});
+    let approved = call(&mut target, "inbox.resolve_proposal", params.clone()).await;
+    assert_eq!(approved["result"]["status"], "approved", "{approved}");
+    let replay = call(&mut target, "inbox.resolve_proposal", params).await;
+    assert_eq!(replay["result"]["already_resolved"], true);
+    let peer_mounts = b.hub.storage.list_mounts(None).unwrap();
+    assert_eq!(peer_mounts.len(), 1);
+    assert!(peer_mounts[0].setup_commands.is_empty());
+    assert_eq!(
+        peer_mounts[0].verify_commands,
+        summary_b.suggested_verify_commands
+    );
+    assert!(
+        b.hub.storage.list_projects().unwrap()[0]
+            .verify_commands
+            .is_empty()
+    );
+    wait_until(|| async { a.hub.storage.list_mounts(None).unwrap() == peer_mounts }).await;
+
     // 3. Execute takeover plan atomically.
     let receipt1 = a.state.execute_takeover_plan(&plan).await.unwrap();
     assert_eq!(receipt1.mounts.len(), 2);

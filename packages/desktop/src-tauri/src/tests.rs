@@ -77,7 +77,49 @@ fn platform_window_chrome_keeps_initial_decorations_on_win_linux_and_overlay_on_
         .as_ref()
         .expect("macOS traffic light position");
     assert_eq!((pos.x, pos.y), (MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y));
+    assert_eq!((pos.x, pos.y), (14.0, 26.0));
+    assert_eq!(
+        MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT + MACOS_TRAFFIC_LIGHT_Y,
+        DESKTOP_TITLEBAR_HEIGHT
+    );
     Ok(())
+}
+
+#[test]
+fn macos_reopen_restores_hidden_minimized_or_destroyed_main_window() {
+    // Hidden after close button (no visible windows) -> show existing window.
+    assert_eq!(
+        macos_reopen_action(false, true, false, false),
+        MainWindowRestoreAction::ShowExisting
+    );
+    // Minimized -> unminimize + show + focus existing window.
+    assert_eq!(
+        macos_reopen_action(false, true, true, true),
+        MainWindowRestoreAction::ShowExisting
+    );
+    assert_eq!(
+        macos_reopen_action(true, true, true, true),
+        MainWindowRestoreAction::ShowExisting
+    );
+    // Main window hidden even if another flag reports visible -> show existing.
+    assert_eq!(
+        macos_reopen_action(true, true, false, false),
+        MainWindowRestoreAction::ShowExisting
+    );
+    // Main window destroyed -> rebuild and show.
+    assert_eq!(
+        macos_reopen_action(false, false, false, false),
+        MainWindowRestoreAction::RebuildAndShow
+    );
+    assert_eq!(
+        macos_reopen_action(true, false, false, false),
+        MainWindowRestoreAction::RebuildAndShow
+    );
+    // Already visible and unminimized -> no-op.
+    assert_eq!(
+        macos_reopen_action(true, true, true, false),
+        MainWindowRestoreAction::Noop
+    );
 }
 
 #[test]
@@ -206,4 +248,52 @@ fn occupied_wake_shortcut_is_nonfatal() {
     );
     let conflict = tauri_plugin_global_shortcut::Error::GlobalHotkey("already registered".into());
     log_failure(WAKE, Err(conflict));
+}
+
+#[test]
+fn tray_left_click_up_restores_main_window() {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent, TrayIconId};
+    use tauri::{PhysicalPosition, PhysicalSize, Position, Rect, Size};
+
+    let position = PhysicalPosition::new(10.0, 20.0);
+    let rect = Rect {
+        position: Position::Physical(PhysicalPosition::new(0, 0)),
+        size: Size::Physical(PhysicalSize::new(16, 16)),
+    };
+    let id = TrayIconId::new("main-tray");
+
+    let left_up = TrayIconEvent::Click {
+        id: id.clone(),
+        position,
+        rect,
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Up,
+    };
+    assert!(should_restore_on_tray_event(&left_up));
+
+    let left_down = TrayIconEvent::Click {
+        id: id.clone(),
+        position,
+        rect,
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Down,
+    };
+    assert!(!should_restore_on_tray_event(&left_down));
+
+    let right_up = TrayIconEvent::Click {
+        id: id.clone(),
+        position,
+        rect,
+        button: MouseButton::Right,
+        button_state: MouseButtonState::Up,
+    };
+    assert!(!should_restore_on_tray_event(&right_up));
+
+    let double_click = TrayIconEvent::DoubleClick {
+        id,
+        position,
+        rect,
+        button: MouseButton::Left,
+    };
+    assert!(!should_restore_on_tray_event(&double_click));
 }

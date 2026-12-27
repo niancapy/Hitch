@@ -12,6 +12,29 @@ const proposal: ProposalItem = {
   },
 };
 
+it.each([
+  [{ kind: "bot_draft_confirm" }, "确认创建"],
+  [{ ...proposal, draft: { ...proposal.draft, bindings: {}, memory_seed: null } }, "确认创建"],
+  [{ ...proposal, draft: { ...proposal.draft, bindings: [null], name: {} } }, "确认创建"],
+  [{ ...proposal, draft: { ...proposal.draft, memory_seed: ["abc", {}] } }, "确认创建"],
+  [{ kind: "takeover_confirm", plan: { project_id: "proj", mounts: [
+    { node_id: "local", local_path: "/work", strategy_kind: "read_only", verify_commands: {} },
+  ] } }, "确认接管"],
+  [{ kind: "takeover_confirm" }, "确认接管"],
+  [{ kind: "takeover_confirm", plan: { mounts: {} } }, "确认接管"],
+  [{ kind: "takeover_confirm", plan: { mounts: [null, { verify_commands: {} }] } }, "确认接管"],
+  [{ kind: "decision_gate", options: {} }, "确认"],
+  [{ kind: "decision_gate", options: [null, {}] }, "确认"],
+] as const)("disables incomplete proposals %#", (data, label) => {
+  const resolve = vi.fn();
+  render(<ProposalCard item={{ ...base, ...data } as unknown as ProposalItem} onResolve={resolve} />);
+  expect(screen.getByRole("alert").textContent).toContain("提案信息不完整");
+  const button = screen.getByRole("button", { name: label });
+  expect(button.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(button);
+  expect(resolve).not.toHaveBeenCalled();
+});
+
 it("renders the inline draft and submits only edited fields once", async () => {
   let finish!: () => void;
   const pending = new Promise<void>(resolve => { finish = resolve; });

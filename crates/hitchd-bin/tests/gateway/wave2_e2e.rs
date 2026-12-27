@@ -1,6 +1,120 @@
 use super::*;
+use hitchd_mesh::{
+    identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter, transport::MeshFrame,
+};
 use std::fs;
 use takeover_flow::{init_repo_with_remote, wait_until};
+
+async fn paired_router(a: &Server, ws: &mut Client) -> (TempDir, Arc<MeshRouter>, NodeId) {
+    let invite = call(
+        ws,
+        "hosts.advertise_link_create",
+        json!({"bind_addr":a.addr.to_string()}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+    let storage = Arc::new(hitchd_storage::Storage::open(dir.path(), Default::default()).unwrap());
+    let peers = Arc::new(PeerTrustStore::open(&home, storage).unwrap());
+    let router = MeshRouter::new(identity, peers, |_, _| async { panic!("unexpected RPC") });
+    let node = router
+        .pair(invite["result"]["access_link"].as_str().unwrap())
+        .await
+        .unwrap();
+    (dir, router, node)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_mount_requires_target_approval() {
+    check_mount_authority(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_mount_is_read_only_to_peer() {
+    check_mount_authority(true).await;
+}
+
+async fn check_mount_authority(existing: bool) {
+    let target = mesh::node().await;
+    let mut ws = target.connect().await;
+    let dir = target.dir.path().join("checkout");
+    init_repo_with_remote(&dir, Some("https://github.com/team/hitch"), &[]);
+    let mut mount = json!({"mount_id":"chosen","project_id":"project","node_id":target.node,
+        "role":"primary-dev","local_path":dir,"strategy_kind":"git_worktree",
+        "setup_commands":["echo local"], "verify_commands":["echo local"]});
+    if existing {
+        call(
+            &mut ws,
+            "project.upsert",
+            json!({"project_id":"project","name":"Original"}),
+        )
+        .await;
+        let saved = call(&mut ws, "mount.upsert", mount.clone()).await;
+        assert_eq!(saved["result"]["mount_id"], "chosen", "{saved}");
+    }
+    let db = &target.hub.storage;
+    let before = db.list_mounts(None).unwrap();
+    let projects = db.list_projects().unwrap();
+    let (_dir, router, node) = paired_router(&target, &mut ws).await;
+    let commands = json!(["echo test-disallowed"]);
+    mount["setup_commands"] = commands.clone();
+    mount["verify_commands"] = commands.clone();
+    mount["local_path"] = json!(dir.join("."));
+    let request = json!({"takeover_mount_req":{"request_id":"request",
+        "project":{"project_id":"project","name":"Other","verify_commands":commands},"mount":mount}});
+    let mut frames = router.subscribe();
+    let mut replies = Vec::new();
+    for (frame, key) in [
+        (request, "takeover_mount_resp"),
+        (
+            json!({"board_verify":{
+        "request_id":"check","mount_id":"chosen","commands":commands}}),
+            "board_verify_reply",
+        ),
+    ] {
+        router
+            .route_binary_stream(&node, MeshFrame::Event(frame))
+            .unwrap();
+        let reply = timeout(Duration::from_secs(5), async {
+            loop {
+                if let (_, MeshFrame::Event(value)) = frames.recv().await.unwrap()
+                    && let Some(reply) = value.get(key)
+                {
+                    break reply.clone();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        replies.push(reply);
+    }
+    assert_eq!(db.list_mounts(None).unwrap(), before);
+    assert_eq!(db.list_projects().unwrap(), projects);
+    assert_eq!(
+        replies[1]["error"]["code"],
+        if existing { 403 } else { 404 }
+    );
+    let pending = db.pending_proposals().unwrap();
+    if existing {
+        assert_eq!(replies[0]["status"], "existing_mount");
+        assert_eq!(replies[0]["mount_id"], "chosen");
+        assert_eq!(replies[0]["project_id"], "project");
+        assert!(pending.is_empty());
+    } else {
+        assert_eq!(replies[0]["status"], "pending_remote_approval");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            json!(pending[0])["proposal_id"],
+            replies[0]["remote_proposal_id"]
+        );
+        assert!(!json!(pending).to_string().contains("test-disallowed"));
+        let params = json!({"proposal_id":replies[0]["remote_proposal_id"],"action":"reject"});
+        let rejected = call(&mut ws, "inbox.resolve_proposal", params).await;
+        assert_eq!(rejected["result"]["status"], "rejected", "{rejected}");
+        assert!(db.list_mounts(None).unwrap().is_empty());
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broker_takeover_approval_and_replay() {
@@ -95,6 +209,26 @@ async fn broker_takeover_approval_and_replay() {
     assert_eq!(history(), before);
     repo.remote_set_url("origin", "https://github.com/team/hitch")
         .unwrap();
+    let mut peer_ws = b.connect().await;
+    let pid = &pending["result"][0]["plan"]["project_id"];
+    call(
+        &mut peer_ws,
+        "project.upsert",
+        json!({"project_id":pid,"name":"hitch"}),
+    )
+    .await;
+    let original = call(
+        &mut peer_ws,
+        "mount.upsert",
+        json!({
+            "mount_id":"peer-owned","project_id":pid,"node_id":b.node,
+            "local_path":remote,"role":"readonly-spec","strategy_kind":"read_only",
+            "verify_commands":["echo allowed"],"setup_commands":["echo local"]
+        }),
+    )
+    .await;
+    assert_eq!(original["result"]["mount_id"], "peer-owned", "{original}");
+    wait_until(|| async { db.list_mounts(None).unwrap().len() == 1 }).await;
     // The human confirmation must also grant the reviewed peer if no longer visible.
     let changed = call(
         &mut ws,
@@ -120,6 +254,20 @@ async fn broker_takeover_approval_and_replay() {
     let project = &projects[0].project_id;
     assert_eq!(one["result"]["result"]["project_id"], json!(project));
     assert_eq!(db.list_mounts(Some(project)).unwrap().len(), 2);
+    let mount = b
+        .hub
+        .storage
+        .get_mount(&MountId("peer-owned".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(json!(mount), original["result"]);
+    assert!(
+        db.list_bot_device_bindings(&bot)
+            .unwrap()
+            .iter()
+            .any(|binding| binding.mount_id == mount.mount_id
+                && binding.workspace_strategy == WorkspaceStrategyKind::ReadOnly)
+    );
     assert_eq!(db.list_bot_device_bindings(&bot).unwrap().len(), 2);
     let owners = db
         .list_project_takeovers(Some(project), Some(&bot))
@@ -177,8 +325,54 @@ async fn broker_takeover_approval_and_replay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_checks_mind_before_remote_rescan() {
+    let b = mesh::node().await;
+    let (a, mut ws, _, _proxy, mut tools) = bot_factory::setup(Some(&b)).await;
+    let remote = b.dir.path().join("checkout");
+    init_repo_with_remote(&remote, Some("https://github.com/team/hitch"), &[]);
+    tools
+        .tool("capability_load", json!({"pack":"takeover"}))
+        .await;
+    let pending = tools
+        .tool(
+            "hitch_action",
+            json!({"pack":"takeover","action":"propose_takeover",
+        "payload":{"mounts":[{"node_id":b.node,"local_path":remote}]}}),
+        )
+        .await;
+    let approve = json!({"proposal_id":pending["proposal_id"],"action":"approve"});
+    // A rescan would fail with 404 before either local check.
+    fs::rename(&remote, b.dir.path().join("moved")).unwrap();
+    let mind = HitchHomePaths::new(a.dir.path())
+        .mind_dir()
+        .join("bots/lead");
+    fs::create_dir_all(&mind).unwrap();
+    fs::write(
+        mind.join(".tombstones.jsonl"),
+        json!({"id":"tb","normalized_key":"hitch",
+        "tokens":["hitch"],"reason":"removed","forgotten_at_ms":1})
+        .to_string(),
+    )
+    .unwrap();
+    let blocked = call(&mut ws, "inbox.resolve_proposal", approve.clone()).await;
+    assert_eq!(blocked["error"]["code"], 409, "{blocked}");
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("forgotten_fact_blocked")
+    );
+    fs::remove_file(mind.join(".tombstones.jsonl")).unwrap();
+    fs::write(mind.join("MEMORY.md"), "sk-fixture1234567890").unwrap();
+    let secret = call(&mut ws, "inbox.resolve_proposal", approve).await;
+    assert_eq!(secret["error"]["code"], 400, "{secret}");
+    assert!(b.hub.storage.pending_proposals().unwrap().is_empty());
+    assert!(b.hub.storage.list_mounts(None).unwrap().is_empty());
+    assert_eq!(a.hub.storage.pending_proposals().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn factory_only_local_owner_may_approve() {
-    use hitchd_mesh::{identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter};
     let (a, mut ws, _, _proxy, mut tools) = bot_factory::setup(None).await;
     tools
         .tool("capability_load", json!({"pack":"bot_factory"}))
@@ -193,22 +387,7 @@ async fn factory_only_local_owner_may_approve() {
         )
         .await;
     let params = json!({"proposal_id":pending["proposal_id"],"action":"approve"});
-    let invite = call(
-        &mut ws,
-        "hosts.advertise_link_create",
-        json!({"bind_addr":a.addr.to_string()}),
-    )
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let home = HitchHomePaths::new(dir.path());
-    let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
-    let storage = Arc::new(hitchd_storage::Storage::open(dir.path(), Default::default()).unwrap());
-    let peers = Arc::new(PeerTrustStore::open(&home, storage).unwrap());
-    let router = MeshRouter::new(identity, peers, |_, _| async { panic!("unexpected RPC") });
-    let node = router
-        .pair(invite["result"]["access_link"].as_str().unwrap())
-        .await
-        .unwrap();
+    let (_dir, router, node) = paired_router(&a, &mut ws).await;
     let req = serde_json::from_value(
         json!({"jsonrpc":"2.0","id":"approval","method":"inbox.resolve_proposal","params":params}),
     )

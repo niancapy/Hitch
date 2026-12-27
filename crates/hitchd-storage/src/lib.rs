@@ -54,6 +54,8 @@ pub enum StorageError {
     ProjectNotFound,
     #[error("bot does not exist or was deleted")]
     BotNotFound,
+    #[error("proposal_{0}")]
+    ProposalUnavailable(String),
     #[error("PTY session does not exist")]
     PtySessionNotFound,
     #[error("invalid PTY session metadata")]
