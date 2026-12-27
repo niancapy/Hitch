@@ -24,6 +24,7 @@ struct Pending {
 pub(super) struct Inbox {
     pending: Mutex<BTreeMap<String, Pending>>,
     pub updates: watch::Sender<Vec<PermissionRequest>>,
+    takeover: Arc<tokio::sync::Mutex<()>>,
     pub proposals: broadcast::Sender<NeedsYouProposal>,
 }
 
@@ -32,6 +33,7 @@ impl Default for Inbox {
         Self {
             pending: Mutex::default(),
             updates: watch::channel(Vec::new()).0,
+            takeover: Default::default(),
             proposals: broadcast::channel(128).0,
         }
     }
@@ -62,16 +64,6 @@ impl Inbox {
     }
 }
 
-/// The takeover track must participate in the same CAS and receipt transaction.
-pub(super) trait TakeoverExecutionHandler {
-    fn execute_takeover(
-        &self,
-        tx: &rusqlite::Transaction<'_>,
-        bot: &BotId,
-        plan: &ProjectTakeoverPlan,
-    ) -> hitchd_storage::Result<ProposalOutcome>;
-}
-
 impl GatewayState {
     pub(super) fn propose(&self, item: InboxItem) -> Result<Value, &'static str> {
         let id = match &item {
@@ -95,17 +87,128 @@ impl GatewayState {
         Ok(json!({"status":"pending_owner_decision","proposal_id":id}))
     }
 
-    pub(super) fn resolve_proposal(
+    pub(super) fn commit_resolution(
         &self,
-        params: InboxResolveProposalParams,
-    ) -> RpcResult<InboxResolveProposalResult> {
-        self.resolve_with_takeover(params, None)
+        thread: &ThreadId,
+        params: &InboxResolveProposalParams,
+        now: i64,
+        apply: impl FnOnce(
+            &rusqlite::Transaction<'_>,
+            &InboxItem,
+        ) -> hitchd_storage::Result<(ProposalOutcome, String)>,
+    ) -> hitchd_orchestrator::Result<InboxResolveProposalResult> {
+        let storage = &self.hub.storage;
+        let mut reply = None;
+        self.hub.commit(thread, || {
+            let mut receipt = None;
+            reply = Some(storage.resolve_proposal(params, now, |tx, item| {
+                let (outcome, text) = apply(tx, item)?;
+                let payload = json!({
+                    "source": "system", "tool_name": "needs_you", "text": text,
+                    "proposal_id": params.proposal_id, "action": params.action,
+                    "option": params.option, "result": outcome,
+                });
+                receipt = Some(storage.append_proposal_receipt(
+                    tx,
+                    thread,
+                    &params.proposal_id,
+                    payload,
+                    now,
+                )?);
+                Ok(outcome)
+            })?);
+            Ok(receipt)
+        })?;
+        Ok(reply.unwrap())
     }
 
-    fn resolve_with_takeover(
+    pub(super) async fn resolve_proposal(
+        self: &Arc<Self>,
+        params: InboxResolveProposalParams,
+    ) -> RpcResult<InboxResolveProposalResult> {
+        let state = self.clone();
+        let storage = &self.hub.storage;
+        let load = || {
+            storage
+                .proposal(&params.proposal_id)
+                .map_err(internal)?
+                .ok_or_else(|| error(404, "Unknown proposal"))
+        };
+        let proposal = load()?;
+        let mut guard = None;
+        if matches!(proposal.item, InboxItem::TakeoverConfirm { .. }) {
+            // Serialize approval and rejection across remote preparation. Keep the
+            // guard through the blocking commit even if the socket disconnects.
+            guard = Some(self.inbox.takeover.clone().lock_owned().await);
+            let mut current = load()?;
+            if current.status == ProposalStatus::Pending
+                && params.action == ProposalResolutionAction::Approve
+                && let InboxItem::TakeoverConfirm {
+                    bot_id,
+                    plan,
+                    thread_id,
+                    ..
+                } = &current.item
+            {
+                if params.overrides.is_some() || params.option.is_some() {
+                    return Err(invalid());
+                }
+                let bot = self
+                    .bots
+                    .get_bot(bot_id)
+                    .map_err(internal)?
+                    .ok_or_else(|| error(404, "Unknown bot"))?;
+                if self.remote(&bot.host_node_id) || bot.home_thread_id.as_ref() != Some(thread_id)
+                {
+                    return Err(error(403, "Bot host or home thread changed"));
+                }
+                if self.redactor.redact_json(&json!(plan)) != json!(plan) {
+                    return Err(error(400, "SecretDetected"));
+                }
+                let (draft, preview) = self
+                    .scan_takeover(
+                        bot_id,
+                        plan.mounts
+                            .iter()
+                            .map(|m| (&m.node_id, m.local_path.as_str())),
+                    )
+                    .await?;
+                if &preview != plan {
+                    return Err(error(
+                        409,
+                        "Takeover changed since inspection. Request a new proposal.",
+                    ));
+                }
+                let prepared = self.prepare_takeover_plan(&draft).await?;
+                let thread = thread_id.clone();
+                return tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    let (_, reply) = super::takeover_flow::execute_takeover_plan(
+                        &state,
+                        &draft,
+                        prepared,
+                        Some((&params, &thread)),
+                    )?;
+                    let reply = reply.unwrap();
+                    current.status = reply.status;
+                    let _ = state.inbox.proposals.send(current);
+                    Ok(reply)
+                })
+                .await
+                .map_err(internal)?;
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            state.resolve_local_proposal(params)
+        })
+        .await
+        .map_err(internal)?
+    }
+
+    fn resolve_local_proposal(
         &self,
         mut params: InboxResolveProposalParams,
-        handler: Option<&dyn TakeoverExecutionHandler>,
     ) -> RpcResult<InboxResolveProposalResult> {
         let _writes = self.bots.lock_writes().map_err(internal)?;
         let storage = &self.hub.storage;
@@ -162,60 +265,31 @@ impl GatewayState {
                 params.option = Some(expected.clone());
                 thread_id.clone()
             }
-            InboxItem::TakeoverConfirm { thread_id, .. } => {
-                if approve && handler.is_none() {
-                    return Err(error(501, "TakeoverExecutionHandler is not connected"));
-                }
-                thread_id.clone()
-            }
+            InboxItem::TakeoverConfirm { thread_id, .. } if !approve => thread_id.clone(),
             _ => return Err(invalid()),
         };
         let mut ops = Vec::new();
         let mut persist = |creation: Option<(&BotCreationDraft, &BotMindSnapshot)>| {
-            // Publish only the committed sequence, in order with concurrent turn events.
-            let mut reply = None;
-            self.hub.commit(&thread, || {
-                let mut receipt = None;
-                let apply = |tx: &rusqlite::Transaction<'_>, item: &InboxItem| {
-                    let mut outcome = ProposalOutcome::default();
-                    let text = match item {
-                        InboxItem::DecisionGate { title, .. } => {
-                            outcome.option.clone_from(&params.option);
-                            format!("{} · {}", title, params.option.as_deref().unwrap())
-                        }
-                        InboxItem::BotDraftConfirm { .. } if approve => {
-                            let (draft, mind) = creation.unwrap();
-                            outcome = self.create_draft_bot(tx, draft, mind, now, &mut ops)?;
-                            format!(
-                                "已创建负责人 Bot {}，绑定 {} 个工作区",
-                                draft.name,
-                                draft.bindings.len()
-                            )
-                        }
-                        InboxItem::TakeoverConfirm { bot_id, plan, .. } if approve => {
-                            outcome = handler.unwrap().execute_takeover(tx, bot_id, plan)?;
-                            "已批准接管".into()
-                        }
-                        _ => "已拒绝提案".into(),
-                    };
-                    let payload = json!({
-                        "source": "system", "tool_name": "needs_you", "text": text,
-                        "proposal_id": params.proposal_id, "action": params.action,
-                        "option": params.option, "result": outcome,
-                    });
-                    receipt = Some(storage.append_proposal_receipt(
-                        tx,
-                        &thread,
-                        &params.proposal_id,
-                        payload,
-                        now,
-                    )?);
-                    Ok(outcome)
+            self.commit_resolution(&thread, &params, now, |tx, item| {
+                let mut outcome = ProposalOutcome::default();
+                let text = match item {
+                    InboxItem::DecisionGate { title, .. } => {
+                        outcome.option.clone_from(&params.option);
+                        format!("{} · {}", title, params.option.as_deref().unwrap())
+                    }
+                    InboxItem::BotDraftConfirm { .. } if approve => {
+                        let (draft, mind) = creation.unwrap();
+                        outcome = self.create_draft_bot(tx, draft, mind, now, &mut ops)?;
+                        format!(
+                            "已创建负责人 Bot {}，绑定 {} 个工作区",
+                            draft.name,
+                            draft.bindings.len()
+                        )
+                    }
+                    _ => "已拒绝提案".into(),
                 };
-                reply = Some(storage.resolve_proposal(&params, now, apply)?);
-                Ok(receipt)
-            })?;
-            Ok(reply.unwrap())
+                Ok((outcome, text))
+            })
         };
         let reply = if let Some((bot, draft)) = &bootstrap {
             self.tool_mind.bootstrap_bot(

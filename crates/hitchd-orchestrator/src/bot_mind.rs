@@ -119,6 +119,19 @@ struct Tombstone {
     forgotten_at_ms: i64,
 }
 
+fn extract_memory_fact_set(memory_md: &str) -> HashSet<String> {
+    let mut facts = HashSet::new();
+    for line in memory_md.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- [")
+            && let Some((_, body)) = rest.split_once("] ")
+        {
+            facts.insert(body.trim().to_owned());
+        }
+    }
+    facts
+}
+
 fn normalize(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -621,6 +634,97 @@ impl BotMindStore {
     }
 
     /// The per-bot lock spans matching tombstones, prepending the fact and publishing Git HEAD.
+    fn remember_message(
+        &self,
+        bot_id: &BotId,
+        key: &str,
+        override_forgotten: bool,
+    ) -> MindResult<String> {
+        let words = tokens(key);
+        let tombstones = self.read_document(bot_id, TOMBSTONES_FILE)?;
+        let mut message = "mind: remember".to_owned();
+        for line in tombstones.lines().rev() {
+            let tombstone: Tombstone = serde_json::from_str(line)?;
+            if tombstone.blocks(key, &words) {
+                if !override_forgotten {
+                    return Err(BotMindError::ForgottenFactBlocked {
+                        reason: tombstone.reason,
+                        forgotten_at_ms: tombstone.forgotten_at_ms,
+                    });
+                }
+                message.push_str(" (override forgotten)");
+                break;
+            }
+        }
+        Ok(message)
+    }
+
+    /// Commit both takeover documents under one mind lock. Restore only the touched
+    /// files if the owner's projection and receipt transaction fails.
+    pub fn commit_takeover<T>(
+        &self,
+        bot_id: &BotId,
+        facts: &[String],
+        overview: &str,
+        persist: impl FnOnce(&BotMindSnapshot, bool) -> Result<T>,
+    ) -> Result<(T, Vec<String>, bool)> {
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        let lock = self.lock_for_bot(bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        let (dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
+        let memory = read_optional_file(&dir.join(MEMORY_FILE))?;
+        let mut content = memory.clone().unwrap_or_default();
+        let mut known = extract_memory_fact_set(&content);
+        let mut added = Vec::new();
+        for fact in facts {
+            if !known.insert(fact.clone()) {
+                continue;
+            }
+            self.reject_secrets(fact)?;
+            let key = normalize(fact);
+            if key.is_empty() || fact.contains(['\r', '\n']) {
+                return Err(BotMindError::Invalid("expected a single nonempty fact").into());
+            }
+            self.remember_message(bot_id, &key, false)?;
+            content.insert_str(0, &format!("- [{}] {fact}\n", crate::utc_date()));
+            added.push(fact.clone());
+        }
+        let mut changes = BTreeMap::new();
+        let mut original = BTreeMap::new();
+        if !added.is_empty() {
+            self.reject_secrets(&content)?;
+            changes.insert(MEMORY_FILE.to_owned(), Some(content.into_bytes()));
+            original.insert(MEMORY_FILE.to_owned(), memory.map(String::into_bytes));
+        }
+        let old = self.read_topic(bot_id, "repo-overview")?;
+        let written = !overview.is_empty() && old.as_deref() != Some(overview);
+        if written {
+            self.reject_secrets(overview)?;
+            let path = format!("{TOPICS_DIR}/repo-overview.md");
+            changes.insert(path.clone(), Some(overview.as_bytes().to_vec()));
+            original.insert(path, old.map(String::into_bytes));
+        }
+        let changed = !changes.is_empty();
+        if changed {
+            commit_documents(&repo, &dir, changes, "mind: project takeover", false)?;
+        }
+        let result = self
+            .read_mind_unlocked(bot_id)
+            .and_then(|snapshot| persist(&snapshot, changed));
+        if result.is_err() && changed {
+            commit_documents(
+                &repo,
+                &dir,
+                original,
+                "mind: restore failed takeover",
+                false,
+            )?;
+        }
+        Ok((result?, added, written))
+    }
+
     pub fn remember(&self, bot_id: &BotId, fact: &str, override_forgotten: bool) -> MindResult<()> {
         validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
         self.reject_secrets(fact)?;
@@ -633,22 +737,7 @@ impl BotMindStore {
         let _guard = lock
             .lock()
             .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
-        let words = tokens(&key);
-        let tombstones = self.read_document(bot_id, TOMBSTONES_FILE)?;
-        let mut message = "mind: remember".to_owned();
-        for line in tombstones.lines().rev() {
-            let tombstone: Tombstone = serde_json::from_str(line)?;
-            if tombstone.blocks(&key, &words) {
-                if !override_forgotten {
-                    return Err(BotMindError::ForgottenFactBlocked {
-                        reason: tombstone.reason,
-                        forgotten_at_ms: tombstone.forgotten_at_ms,
-                    });
-                }
-                message.push_str(" (override forgotten)");
-                break;
-            }
-        }
+        let message = self.remember_message(bot_id, &key, override_forgotten)?;
         let previous = self.read_document(bot_id, MEMORY_FILE)?;
         self.reject_secrets(&previous)?;
         let content = format!("- [{}] {fact}\n{previous}", crate::utc_date());

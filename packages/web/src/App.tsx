@@ -7,7 +7,7 @@ import {
   adapterDisplayName, adapterKey, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
   Composer, type ComposerDirectoryOption, eventText, formatShortcut, HitchLogo, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
   IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
-  IconSidebarToggle, IconSun, IconTerminal, Inbox, isTerminalTurnEvent, type Message, type ReviewDraft,
+  IconSidebarToggle, IconSun, IconTerminal, Inbox, ProposalCard, isTerminalTurnEvent, type Message, type ReviewDraft,
   HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
   type SettingsSection, type SidebarThreadItem, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
@@ -1056,7 +1056,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       scroll.current.scrollTop = scroll.current.scrollHeight;
       setAtBottom(true);
     }
-  }, [last, page, activeOptimistic.length]);
+  }, [last, page, activeOptimistic.length, gateway.inboxAlerts]);
 
   function scrollToBottom() {
     pinned.current = true;
@@ -2481,6 +2481,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
               void gateway.loadTraceWaterfall({ trace_id: thread.trace_id, include_remote_nodes: true });
             } : undefined}
           />
+          {gateway.inboxAlerts.map(item => "proposal_id" in item && item.thread_id === thread.thread_id &&
+            <ProposalCard key={item.proposal_id} item={item} busy={busy} onResolve={gateway.resolveProposal} />)}
         </div>
         {!atBottom && <Button className="scroll-bottom-btn" onClick={scrollToBottom}>
           <IconArrowDown size={13.5} /> 回到底部
@@ -2724,6 +2726,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       bots={gateway.bots} nodes={nodes} profiles={gateway.profiles}
       projects={gateway.projects} takeovers={gateway.takeovers}
       busy={busy}
+      onBindingList={gateway.listBotBindings} onBindingDelete={gateway.deleteBotBinding}
       onBotUpsert={gateway.upsertBot} onBotDelete={gateway.deleteBot}
       onBotWake={gateway.wakeBot} onBotSleep={gateway.sleepBot}
       onMindGet={gateway.getBotMind} onMindPut={gateway.putBotMind}
@@ -2733,6 +2736,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
       pendingRequestIds={gateway.pendingApprovalIds}
+      onResolveProposal={gateway.resolveProposal}
       alerts={gateway.inboxAlerts} projects={gateway.projects} nodes={nodes} onJumpToIssue={jumpToIssue}
       drafts={drafts} onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
       onCancel={cancel} onResolve={resolvePermission} />}

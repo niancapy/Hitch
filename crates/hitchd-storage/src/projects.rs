@@ -161,6 +161,10 @@ impl Storage {
     }
 
     pub fn upsert_mount(&self, mount: &ProjectMount) -> Result<()> {
+        self.upsert_mount_in(&*self.db()?, mount)
+    }
+
+    pub fn upsert_mount_in(&self, db: &rusqlite::Connection, mount: &ProjectMount) -> Result<()> {
         let strategy = MountStrategyConfig {
             worktree_include: mount.worktree_include.clone(),
             setup_commands: mount
@@ -174,7 +178,7 @@ impl Storage {
                 .map(|cmd| self.redactor.redact_str(cmd))
                 .collect(),
         };
-        self.db()?.execute(
+        db.execute(
             "INSERT INTO project_mounts
              (mount_id, project_id, node_id, role, local_path, strategy_kind, strategy_json,
               last_hlc_key, deleted)

@@ -5,6 +5,14 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
 impl Storage {
+    pub fn transaction<T>(&self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = apply(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     pub fn insert_proposal(&self, item: &InboxItem) -> Result<()> {
         let payload = serde_json::to_value(item)?;
         if self.redactor.redact_json(&payload) != payload {
@@ -66,48 +74,47 @@ impl Storage {
         now: i64,
         apply: impl FnOnce(&Transaction<'_>, &InboxItem) -> Result<ProposalOutcome>,
     ) -> Result<InboxResolveProposalResult> {
-        let mut db = self.db()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let proposal_id = request.proposal_id.clone();
-        let status = match request.action {
-            ProposalResolutionAction::Approve => ProposalStatus::Approved,
-            ProposalResolutionAction::Reject => ProposalStatus::Rejected,
-        };
-        let payload: Option<String> = tx
-            .query_row(
-                "UPDATE needs_you_proposals SET status=?2, resolved_at_ms=?3
-             WHERE proposal_id=?1 AND status='pending' RETURNING payload_json",
-                params![proposal_id.0, label(status)?, now],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(payload) = payload else {
-            let cached: String = tx.query_row(
-                "SELECT result_json FROM needs_you_proposals WHERE proposal_id=?",
-                [&proposal_id.0],
-                |row| row.get(0),
+        self.transaction(|tx| {
+            let proposal_id = request.proposal_id.clone();
+            let status = match request.action {
+                ProposalResolutionAction::Approve => ProposalStatus::Approved,
+                ProposalResolutionAction::Reject => ProposalStatus::Rejected,
+            };
+            let payload: Option<String> = tx
+                .query_row(
+                    "UPDATE needs_you_proposals SET status=?2, resolved_at_ms=?3
+                 WHERE proposal_id=?1 AND status='pending' RETURNING payload_json",
+                    params![proposal_id.0, label(status)?, now],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(payload) = payload else {
+                let cached: String = tx.query_row(
+                    "SELECT result_json FROM needs_you_proposals WHERE proposal_id=?",
+                    [&proposal_id.0],
+                    |row| row.get(0),
+                )?;
+                let mut reply: InboxResolveProposalResult = serde_json::from_str(&cached)?;
+                reply.already_resolved = true;
+                return Ok(reply);
+            };
+            let resolution = serde_json::to_value(request)?;
+            if self.redactor.redact_json(&resolution) != resolution {
+                return Err(StorageError::SensitiveIdentifier);
+            }
+            let result = apply(tx, &serde_json::from_str(&payload)?)?;
+            let reply = InboxResolveProposalResult {
+                proposal_id,
+                status,
+                already_resolved: false,
+                result,
+            };
+            tx.execute(
+                "UPDATE needs_you_proposals SET resolution_json=?2, result_json=?3 WHERE proposal_id=?1",
+                params![reply.proposal_id.0, resolution.to_string(), serde_json::to_string(&reply)?],
             )?;
-            let mut reply: InboxResolveProposalResult = serde_json::from_str(&cached)?;
-            reply.already_resolved = true;
-            return Ok(reply);
-        };
-        let resolution = serde_json::to_value(request)?;
-        if self.redactor.redact_json(&resolution) != resolution {
-            return Err(StorageError::SensitiveIdentifier);
-        }
-        let result = apply(&tx, &serde_json::from_str(&payload)?)?;
-        let reply = InboxResolveProposalResult {
-            proposal_id,
-            status,
-            already_resolved: false,
-            result,
-        };
-        tx.execute(
-            "UPDATE needs_you_proposals SET resolution_json=?2, result_json=?3 WHERE proposal_id=?1",
-            params![reply.proposal_id.0, resolution.to_string(), serde_json::to_string(&reply)?],
-        )?;
-        tx.commit()?;
-        Ok(reply)
+            Ok(reply)
+        })
     }
 
     pub fn append_proposal_receipt(

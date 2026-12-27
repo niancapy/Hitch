@@ -65,6 +65,7 @@ export function ProposalCard({ item, onResolve, busy }: Props) {
       </>}
       {item.kind === "takeover_confirm" && <>
         <h2>{item.bot_id} 接管 {item.plan.project_id}</h2>
+        {item.plan.git_remote_normalized && <p className="meta">{item.plan.git_remote_normalized}</p>}
         {item.plan.mounts.map(mount => <div key={JSON.stringify([mount.node_id, mount.local_path])}>
           <p>{mount.node_id} · {mount.local_path} · {mount.strategy_kind}</p>
           {mount.verify_commands.map(command => <code key={command}>{command}</code>)}

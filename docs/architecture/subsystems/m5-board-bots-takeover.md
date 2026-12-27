@@ -47,6 +47,13 @@
 - 控制与自治面（`hitchd-acp`、`hitchd-orchestrator`）继续保持零 `hitchd-pty` 依赖；前端 [App](../../../packages/web/src/App.tsx) 保持 `TerminalSession` 独立 `React.lazy` 懒加载 chunk。
 - 四大薄工作台仅负责状态投影与交互采集：[BoardWorkbench](../../../packages/ui-core/src/components/BoardWorkbench.tsx)（工程与多挂载点矩阵、六列看板、门禁回执、Steer 评论与产物；本地移动反馈与门禁回执按卡片 `(column_state, last_hlc_key)` 邮戳及基线回执引用追踪，服务端状态推进后自动失效以防陈旧展示）、[BotStudioPanel](../../../packages/ui-core/src/components/BotStudioPanel.tsx)（Bot 舰队、可见设备围栏、Wake/Sleep、SOUL/MEMORY 编辑与接管换帅）、[Inbox](../../../packages/ui-core/src/Inbox.tsx)（统一聚合 `permission`、`loop_halted`、`review_ready` 并支持一键深链跳转）。[useGateway](../../../packages/web/src/useGateway.ts) 消费 `event.board_updated`、`event.bot_updated`、`event.takeover_updated`、`event.inbox_item`，断线重连拉取快照期间维护在途墓碑覆盖表（`deleted` 墓碑、`deletedProjects` 与回执覆盖）与告警核对，防并发快照复活已删实体或覆写更新 HLC 状态，且绝不覆写活跃聊天线程事件账本；[HitchRpcClient](../../../packages/protocol/src/client.ts) 为 `board.verify_run` 与 `board.issue_move` 匹配 330 秒长超时以容纳真实构建测试门禁。
 
+## 多设备接管与人工审批
+
+- Tier-0 只暴露七个工具。Bot 先调用 `capability_load("takeover")`，再通过 `hitch_action` 调用 `inspect_candidate` 或 `propose_takeover`。本地客户端用 `workspace.inspect_candidate` 提交 `path` 和可选的 `target_node_id`。网关通过已认证的 Mesh 读取有界、脱敏的摘要。
+- 提案的 `mounts` 只指定 `node_id` 与 `local_path`。宿主核对当前 Bot 身份和可见节点，逐一扫描，同一提案中的多个目录须有相同的规范化 Git 来源。宿主计算工程、策略和验证命令，将预览以 `takeover_confirm` 写入待审批队列。在当前会话或 Inbox 内确认时重新扫描并比对预览，Mesh 入站的提案查询和审批均返回 403。
+- 目标节点负责登记自身挂载。本机在同一 SQLite 事务内写入接管投影、OpLog、提案 CAS、结果缓存与会话回执，提交后广播。心智写入沿用遗忘拦截，两个文档一并提交，事务失败时恢复原内容。失败提案保持 pending，已处理提案重放缓存。远端挂载登记与本机事务之间依靠稳定 ID 重试。
+- [跨节点集成测试](../../../crates/hitchd-bin/tests/gateway/wave2_e2e.rs) 从 Bot 工具代理到人工批准验证双机接管、重复确认与 Bot 工厂审批边界。
+
 ## 验证入口
 
 - 协议与客户端：[M5 协议契约](../../../crates/hitchd-protocol/tests/m5.rs)、[Wire 回归](../../../crates/hitchd-protocol/tests/wire.rs)、[TS 客户端测试](../../../packages/protocol/tests/client.test.ts)

@@ -47,6 +47,7 @@ mod rpc;
 mod runtime;
 mod settings;
 mod socket;
+pub(crate) mod takeover_flow;
 mod tool_router;
 mod workspace;
 

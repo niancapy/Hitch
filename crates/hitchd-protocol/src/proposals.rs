@@ -70,6 +70,9 @@ pub struct TakeoverMountSpec {
 #[serde(deny_unknown_fields)]
 pub struct ProjectTakeoverPlan {
     pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub git_remote_normalized: Option<String>,
     pub mounts: Vec<TakeoverMountSpec>,
 }
 

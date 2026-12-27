@@ -96,6 +96,21 @@ struct Target {
     id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TakeoverRequest {
+    bot_id: Option<BotId>,
+    project_id: Option<ProjectId>,
+    mounts: Vec<CandidateMount>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateMount {
+    node_id: NodeId,
+    local_path: String,
+}
+
 pub(super) struct BotToolRouter {
     gateway: Weak<GatewayState>,
     scope: Mutex<CallerScope>,
@@ -261,8 +276,68 @@ impl BotToolRouter {
                             created_at_ms: super::now_ms(),
                         })
                     }
-                    ("takeover", "inspect_candidate" | "propose_takeover")
-                    | ("group_admin", "group_list" | "group_members" | "group_history") => {
+                    ("takeover", "inspect_candidate") => {
+                        let p: WorkspaceInspectCandidateParams =
+                            serde_json::from_value(payload).map_err(|_| INVALID)?;
+                        let node = p
+                            .target_node_id
+                            .as_ref()
+                            .unwrap_or(state.mesh.identity.node_id());
+                        hitchd_orchestrator::bot_host::assert_node_visible(&bot, node)
+                            .map_err(|_| DENIED)?;
+                        let summary = state
+                            .inspect_candidate_on_node(Some(node), &p.path)
+                            .await
+                            .map_err(|_| "inspection_failed")?;
+                        Ok(json!(summary))
+                    }
+                    ("takeover", "propose_takeover") => {
+                        if state.redactor.redact_json(&payload) != payload {
+                            return Err("SecretDetected");
+                        }
+                        let request: TakeoverRequest =
+                            serde_json::from_value(payload).map_err(|_| INVALID)?;
+                        if request.bot_id.as_ref().is_some_and(|target| target != id) {
+                            return Err(DENIED);
+                        }
+                        for mount in &request.mounts {
+                            hitchd_orchestrator::bot_host::assert_node_visible(
+                                &bot,
+                                &mount.node_id,
+                            )
+                            .map_err(|_| DENIED)?;
+                        }
+                        let (_, plan) = state
+                            .scan_takeover(
+                                id,
+                                request
+                                    .mounts
+                                    .iter()
+                                    .map(|m| (&m.node_id, m.local_path.as_str())),
+                            )
+                            .await
+                            .map_err(|err| match err.code {
+                                400 => "SecretDetected",
+                                409 => "git_remote_mismatch",
+                                -32602 => INVALID,
+                                _ => "inspection_failed",
+                            })?;
+                        if request
+                            .project_id
+                            .as_ref()
+                            .is_some_and(|pid| pid != &plan.project_id)
+                        {
+                            return Err("project_mismatch");
+                        }
+                        state.propose(InboxItem::TakeoverConfirm {
+                            proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
+                            bot_id: id.clone(),
+                            thread_id: thread_id.clone(),
+                            plan,
+                            created_at_ms: super::now_ms(),
+                        })
+                    }
+                    ("group_admin", "group_list" | "group_members" | "group_history") => {
                         Err(DISABLED)
                     }
                     _ => Err(INVALID),
@@ -435,19 +510,20 @@ impl BotToolRouter {
                 "Query hosts_summary with {}. Propose a bot on this host with paired device paths. Supply project_id or a new project_name. Wait for owner confirmation."
             }
             "takeover" => {
-                pending["inspect_candidate"] = object(
-                    json!({
-                        "target_node_id": string, "path": string
-                    }),
-                    &["target_node_id", "path"],
+                actions["inspect_candidate"] =
+                    object(json!({"target_node_id":string,"path":string}), &["path"]);
+                let mount = object(
+                    json!({"node_id":string,"local_path":string}),
+                    &["node_id", "local_path"],
                 );
-                pending["propose_takeover"] = object(
+                actions["propose_takeover"] = object(
                     json!({
-                        "project_id": string, "mount_ids": {"type":"array","items":string}
+                        "bot_id":string, "project_id":string,
+                        "mounts":{"type":"array","items":mount,"minItems":1}
                     }),
-                    &["project_id", "mount_ids"],
+                    &["mounts"],
                 );
-                "Workspace inspection and takeover proposals are reserved for Wave 2."
+                "Inspect visible nodes first. Propose paths for this bot only, grouped by Git origin. Optional project_id must match the scan. Wait for owner approval."
             }
             "group_admin" => {
                 pending["group_list"] = empty;

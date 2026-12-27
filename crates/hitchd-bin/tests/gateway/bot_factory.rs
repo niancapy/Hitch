@@ -16,7 +16,7 @@ impl EndpointSpawner for Capture {
     }
 }
 
-async fn setup() -> (
+pub(super) async fn setup(peer: Option<&Server>) -> (
     Server,
     Client,
     ThreadId,
@@ -34,6 +34,11 @@ async fn setup() -> (
     state.spawner = Arc::new(Capture(tx));
     let a = Server::bind(dir, state).await;
     let mut ws = a.connect().await;
+    let mut visible = vec![a.node.clone()];
+    if let Some(b) = peer {
+        mesh::pair(&mut ws, b).await;
+        visible.push(b.node.clone());
+    }
     let thread = call(
         &mut ws,
         "thread.create",
@@ -46,7 +51,7 @@ async fn setup() -> (
         &mut ws,
         "bot.upsert",
         json!({"bot_id":"lead","name":"Lead","host_node_id":a.node,
-        "visible_nodes":[a.node],"default_profile":"default","home_thread_id":id}),
+        "visible_nodes":visible,"default_profile":"default","home_thread_id":id}),
     )
     .await;
     assert_eq!(bot["result"]["bot_id"], "lead", "{bot}");
@@ -68,7 +73,7 @@ async fn setup() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_factory_approval_is_atomic_and_idempotent() {
-    let (a, mut ws, _, _proxy, mut tools) = setup().await;
+    let (a, mut ws, _, _proxy, mut tools) = setup(None).await;
     let peer = mesh::node().await;
     mesh::pair(&mut ws, &peer).await;
     let guide = tools
@@ -212,7 +217,7 @@ async fn bot_factory_approval_is_atomic_and_idempotent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_factory_decision_returns_once_to_original_thread() {
-    let (a, mut ws, id, _proxy, mut tools) = setup().await;
+    let (a, mut ws, id, _proxy, mut tools) = setup(None).await;
     let mut live = a.connect().await;
     let pending = tools
         .tool("needs_you", json!({"kind":"decision","title":"Release?"}))
@@ -254,7 +259,7 @@ async fn bot_factory_decision_returns_once_to_original_thread() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_factory_rolls_back_mind_and_projections_then_retries_existing_project() {
-    let (a, mut ws, _, _proxy, mut tools) = setup().await;
+    let (a, mut ws, _, _proxy, mut tools) = setup(None).await;
     let project = call(
         &mut ws,
         "project.upsert",

@@ -182,6 +182,7 @@ methods! {
     InboxListProposals: "inbox.list_proposals" (EmptyParams) -> Vec<InboxItem>,
     InboxResolveProposal: "inbox.resolve_proposal" (InboxResolveProposalParams) -> InboxResolveProposalResult,
     InboxResolvePermission: "inbox.resolve_permission" (InboxResolvePermissionParams) -> (),
+    WorkspaceInspectCandidate: "workspace.inspect_candidate" (WorkspaceInspectCandidateParams) -> WorkspaceInspectionSummary,
     WorkspaceDiff: "workspace.diff" (ThreadTurnParams) -> Vec<DiffFile>,
     WorkspaceSubmitReviewBatch: "workspace.submit_review_batch" (ReviewBatchSubmission) -> TurnId,
     ProjectList: "project.list" (EmptyParams) -> Vec<ProjectSummary>,

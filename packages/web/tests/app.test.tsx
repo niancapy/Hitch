@@ -58,6 +58,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     "board.comment_list": [],
     "mesh.list_artifacts": [],
     "bot.list": [],
+    "bot.binding_list": [],
     "bot.mind_history": ({ bot_id }: { bot_id: string }) => ({ bot_id, session_frozen: false, commits: [] }),
     "takeover.list": [],
     "turn.continuation_list": { continuations: [] },
@@ -3416,4 +3417,58 @@ it("R3-P1: holds source blank lock until selectThread settles so concurrent subm
     method: "thread.prompt",
     params: { thread_id: "new-ok", text: "Prompt D" },
   });
+});
+
+it("Wave 2 resolves only the active thread draft inline and rejects another in Inbox", async () => {
+  const item = {
+    kind: "bot_draft_confirm", proposal_id: "p1", thread_id: "t", created_at_ms: 1,
+    draft: { name: "Editor", host_node_id: "local", default_profile: "default", soul_md: "Review",
+      bindings: [{ node_id: "local", local_path: "/work" }], memory_seed: [] },
+  };
+  const { calls } = await mount(false, undefined, ["t", "other"], {
+    "thread.subscribe": [],
+    "inbox.list_proposals": [item, { ...item, proposal_id: "p2", thread_id: "other",
+      draft: { ...item.draft, name: "Builder" } }],
+    "inbox.resolve_proposal": ({ proposal_id }: { proposal_id: string }) => ({ proposal_id }),
+  });
+  await click("Codex · t");
+  expect(screen.getByText("创建 Bot · Editor")).toBeTruthy();
+  expect(screen.queryByText("创建 Bot · Builder")).toBeNull();
+  fireEvent.click(screen.getByText("微调"));
+  typeIn("名称", "Reviewer");
+  await click("确认创建");
+  expect(calls).toContainEqual({ method: "inbox.resolve_proposal", params: {
+    proposal_id: "p1", action: "approve", overrides: { name: "Reviewer" },
+  } });
+  expect(screen.queryByText("创建 Bot · Reviewer")).toBeNull();
+  await click("审批");
+  expect(screen.getByText("创建 Bot · Builder")).toBeTruthy();
+  await click("拒绝");
+  expect(calls).toContainEqual({ method: "inbox.resolve_proposal", params: { proposal_id: "p2", action: "reject" } });
+  expect(screen.queryByText("创建 Bot · Builder")).toBeNull();
+});
+
+it("Wave 2 lists and removes the selected Bot Studio device binding", async () => {
+  const { calls } = await mount(false, undefined, ["t"], {
+    "bot.list": [{ bot_id: "lead", name: "Lead", host_node_id: "local", visible_nodes: ["local", "peer"],
+      default_profile: "default", soul_sha256: "", memory_sha256: "", sleep_status: "awake" }],
+    "bot.mind_get": { bot_id: "lead", soul_md: "", memory_md: "" },
+    "bot.binding_list": [
+      { binding_id: "one", bot_id: "lead", node_id: "local", local_path: "/work/a", role_label: "primary",
+        workspace_strategy: "git_worktree", is_primary: true },
+      { binding_id: "two", bot_id: "lead", node_id: "peer", local_path: "/work/b", role_label: "remote-dev",
+        workspace_strategy: "read_only", is_primary: false },
+    ],
+    "bot.binding_delete": { deleted: true },
+  });
+  await click("Bots");
+  const panel = within(screen.getByRole("region", { name: "设备绑定" }));
+  expect(calls).toContainEqual({ method: "bot.binding_list", params: { bot_id: "lead" } });
+  for (const text of ["主设备", "peer", "/work/a", "/work/b", "remote-dev", "read_only"]) {
+    expect(panel.getByText(text)).toBeTruthy();
+  }
+  await click("移除绑定 /work/b");
+  expect(calls).toContainEqual({ method: "bot.binding_delete", params: { binding_id: "two" } });
+  expect(panel.queryByText("/work/b")).toBeNull();
+  expect(panel.getByText("/work/a")).toBeTruthy();
 });

@@ -2,4 +2,4 @@
 import type { ProjectId } from "./ProjectId";
 import type { TakeoverMountSpec } from "./TakeoverMountSpec";
 
-export type ProjectTakeoverPlan = { project_id: ProjectId, mounts: Array<TakeoverMountSpec>, };
+export type ProjectTakeoverPlan = { project_id: ProjectId, git_remote_normalized?: string, mounts: Array<TakeoverMountSpec>, };

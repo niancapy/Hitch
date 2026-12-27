@@ -304,15 +304,15 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
         .await;
     assert_eq!(pending["status"], "pending_owner_decision");
     assert!(pending["proposal_id"].is_string());
-    for (pack, action) in [
-        ("takeover", "inspect_candidate"),
-        ("group_admin", "group_list"),
+    for (pack, action, reason) in [
+        ("takeover", "inspect_candidate", "invalid_arguments"),
+        ("group_admin", "group_list", "not_enabled_yet"),
     ] {
         mcp.tool("capability_load", json!({"pack":pack})).await;
         mcp.reject(
             "hitch_action",
             json!({"pack":pack,"action":action,"payload":{}}),
-            "not_enabled_yet",
+            reason,
         )
         .await;
     }

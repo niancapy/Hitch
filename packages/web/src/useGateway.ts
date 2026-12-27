@@ -1088,6 +1088,15 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     });
   }
 
+  function listBotBindings(bot_id: string) {
+    return client.botBindingList({ bot_id });
+  }
+
+  async function deleteBotBinding(binding_id: string) {
+    const { deleted } = await client.botBindingDelete({ binding_id });
+    if (!deleted) throw new Error("设备绑定移除失败，请刷新后重试。");
+  }
+
   async function getBotMind(bot_id: string): Promise<BotMindDocuments | undefined> {
     if (client.state !== "connected") return undefined;
     return client.botMindGet({ bot_id });
@@ -2121,7 +2130,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     createIssue, updateIssue, moveIssue, deleteIssue,
     loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
     bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
-    getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
+    listBotBindings, deleteBotBinding, getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
     threads, setThreads, getThreadsSnapshot: () => threadsRef.current,
     getThreadListEpoch: () => threadListEpochRef.current, waitForThreadList,
     events, flushPendingThreadEvents,

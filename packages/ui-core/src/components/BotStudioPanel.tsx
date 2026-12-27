@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
-  AutonomyMode, BotMindDocuments, BotMindHistoryResult, BotMindRollbackParams, BotMindRollbackResult,
+  AutonomyMode, BotDeviceBinding, BotMindDocuments, BotMindHistoryResult, BotMindRollbackParams, BotMindRollbackResult,
   BotMindUpdateParams, BotRecord, BotUpsertParams, ProjectSummary, ProjectTakeover, TakeoverBindParams,
   WorkerProfile,
 } from "@hitch/protocol";
@@ -18,6 +18,8 @@ export type BotStudioPanelProps = {
   projects: ProjectSummary[];
   takeovers: ProjectTakeover[];
   busy: boolean;
+  onBindingList?: (botId: string) => Promise<BotDeviceBinding[]>;
+  onBindingDelete?: (bindingId: string) => Promise<void>;
   onBotUpsert: (params: BotUpsertParams) => Promise<BotRecord | undefined>;
   onBotDelete: (botId: string) => Promise<boolean>;
   onBotWake: (botId: string) => Promise<boolean>;
@@ -174,7 +176,7 @@ type MindDraft = { soul_md: string; memory_md: string; dirty: boolean };
 export function BotStudioPanel({
   bots, nodes, profiles, projects, takeovers, busy,
   onBotUpsert, onBotDelete, onBotWake, onBotSleep, onMindGet, onMindPut,
-  onMindHistory, onMindRollback, onTakeoverBind, onTakeoverUnbind,
+  onMindHistory, onMindRollback, onTakeoverBind, onTakeoverUnbind, onBindingList, onBindingDelete,
 }: BotStudioPanelProps) {
   const activeBots = useMemo(() => bots.filter(b => !b.deleted), [bots]);
   const [selectedBotId, setSelectedBotId] = useState("");
@@ -182,6 +184,9 @@ export function BotStudioPanel({
   const [editing, setEditing] = useState<"new" | BotRecord | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  const [bindings, setBindings] = useState<BotDeviceBinding[]>([]);
+  const [bindingError, setBindingError] = useState("");
+  const [removingBinding, setRemovingBinding] = useState(false);
   const [mindByBot, setMindByBot] = useState<Record<string, BotMindDocuments>>({});
   const [mindDrafts, setMindDrafts] = useState<Record<string, MindDraft>>({});
   const [mindStatus, setMindStatus] = useState("");
@@ -209,6 +214,35 @@ export function BotStudioPanel({
 
   const effectiveBindProjectId = projects.some(p => p.project_id === bindProjectId)
     ? bindProjectId : (projects[0]?.project_id ?? "");
+
+  useEffect(() => {
+    setBindings([]);
+    setBindingError("");
+    if (!activeBotId || !onBindingList) return;
+    let current = true;
+    void onBindingList(activeBotId).then(rows => {
+      if (current) setBindings(rows);
+    }, cause => {
+      if (current) setBindingError(cause instanceof Error ? cause.message : String(cause));
+    });
+    return () => { current = false; };
+  }, [activeBotId]);
+
+  async function removeBinding(id: string) {
+    if (!onBindingDelete || removingBinding) return;
+    setRemovingBinding(true);
+    setBindingError("");
+    try {
+      await onBindingDelete(id);
+      setBindings(rows => rows.filter(row => row.binding_id !== id));
+    } catch (cause) {
+      if (selectedBotIdRef.current === activeBotId) {
+        setBindingError(cause instanceof Error ? cause.message : String(cause));
+      }
+    } finally {
+      setRemovingBinding(false);
+    }
+  }
 
   const takeoversByBot = useMemo(() => {
     const counts = new Map<string, number>();
@@ -536,6 +570,25 @@ export function BotStudioPanel({
                 </Button>
               ))}
             </nav>
+
+            {showOverview && onBindingList && <section className="wb-subsection stack" aria-label="设备绑定">
+              <h3>设备绑定</h3>
+              {bindingError && <p role="alert">{bindingError}</p>}
+              {bindings.filter(row => row.bot_id === activeBotId && !row.deleted).map(row =>
+                <div key={row.binding_id} className="row flex-wrap">
+                  <div className="grow" style={{ overflowWrap: "anywhere" }}>
+                    <strong>{nodeName(row.node_id)}</strong>
+                    <div className="meta">{row.local_path}</div>
+                  </div>
+                  {row.is_primary && <Badge>主设备</Badge>}
+                  <Badge>{row.role_label}</Badge>
+                  <Badge>{row.workspace_strategy}</Badge>
+                  <Button className="subtle-outline" aria-label={"移除绑定 " + row.local_path}
+                    disabled={busy || removingBinding || !onBindingDelete} onClick={() => removeBinding(row.binding_id)}>
+                    <IconUnlink size={14} />移除绑定
+                  </Button>
+                </div>)}
+            </section>}
 
             {showPermissions && (
               <section className="wb-subsection stack" aria-label="可见节点与 Profile 权限">

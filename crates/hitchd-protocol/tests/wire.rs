@@ -278,6 +278,7 @@ fn mesh_calls_preserve_routes_filters_and_legacy_local_requests() {
         json!({"method":"mesh.sync_workspace","params":{"target_node_id":"n","source_mount_id":"s","target_mount_id":"d","lease_epoch":2,"hashes":{}}}),
         json!({"method":"mesh.list_artifacts","params":{}}),
         json!({"method":"mesh.list_artifacts","params":{"target_node_id":"n","thread_id":"t","issue_id":"i"}}),
+        json!({"method":"workspace.inspect_candidate","params":{"path":"/repo","target_node_id":"n"}}),
         json!({"method":"workspace.diff","params":{"thread_id":"t","turn_id":"u"}}),
         json!({"method":"workspace.diff","params":{"thread_id":"t","turn_id":"u","target_node_id":"n"}}),
         json!({"method":"pty.write_input","params":{"pty_id":"p","data":"x","target_node_id":"n"}}),

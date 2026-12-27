@@ -797,6 +797,10 @@ export class HitchRpcClient implements RpcClient {
     return this.call("inbox.resolve_permission", params);
   }
 
+  workspaceInspectCandidate(params: Params<"workspace.inspect_candidate">) {
+    return this.call("workspace.inspect_candidate", params);
+  }
+
   workspaceDiff(params: Params<"workspace.diff">) {
     return this.call("workspace.diff", params);
   }

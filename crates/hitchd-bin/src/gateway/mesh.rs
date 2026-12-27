@@ -1,6 +1,7 @@
 //! The client listener also provides a loopback bridge for SSH. Both /mesh
 //! routes hand the untouched socket to the same authenticated transport.
 mod blind;
+mod inspect;
 mod links;
 pub(super) mod transfer;
 use super::{
@@ -290,6 +291,9 @@ impl GatewayState {
         call: RpcCall,
     ) -> RpcResult<Value> {
         self.local(&route.target_node_id)?;
+        if matches!(call, RpcCall::InboxListProposals(_) | RpcCall::InboxResolveProposal(_)) {
+            return Err(error(403, "Local owner decisions only"));
+        }
         if let Some(target) = rpc::target(&call)? {
             self.local(target)?;
         }
@@ -299,9 +303,6 @@ impl GatewayState {
             | RpcCall::HostsRelayInvite(_)
             | RpcCall::HostsRelayPair(_)
             | RpcCall::HostsRelayRevoke(_) => Err(error(403, "Local transport settings only")),
-            RpcCall::InboxListProposals(_) | RpcCall::InboxResolveProposal(_) => {
-                Err(error(403, "Local owner decisions only"))
-            }
             RpcCall::ProfileList(_)
             | RpcCall::ProfileUpsert(_)
             | RpcCall::ProfileDelete(_)

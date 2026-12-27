@@ -36,6 +36,10 @@ mod mesh;
 mod pty;
 #[path = "gateway/pty_shell.rs"]
 mod pty_shell;
+#[path = "gateway/takeover_flow.rs"]
+mod takeover_flow;
+#[path = "gateway/wave2_e2e.rs"]
+mod wave2_e2e;
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
