@@ -162,6 +162,7 @@ export type ModelPickerPopoverProps = {
   modelValue: string;
   effortValue: string;
   disabled?: boolean;
+  visible?: boolean;
   refreshing?: boolean;
   onRefreshCapabilities?: () => void | Promise<void>;
   onSelectEngine: (slotKey: string) => void;
@@ -178,23 +179,26 @@ type FlattenedSearchRow = {
 function computePopoverRect(triggerRect: DOMRect, popoverWidth: number, popoverHeight: number) {
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-  const pad = 12;
-  const w = Math.min(popoverWidth > 0 ? popoverWidth : 380, vw - pad * 2);
-  const h = popoverHeight > 0 ? popoverHeight : 340;
+  const margin = 8;
+  const maxHeight = Math.max(160, Math.min(440, vh - margin * 2));
+  const w = Math.max(0, Math.min(popoverWidth > 0 ? popoverWidth : 380, vw - margin * 2));
+  const effectiveHeight = Math.min(popoverHeight > 0 ? popoverHeight : 340, maxHeight);
 
-  // Prefer right-aligned above the trigger (Orca style)
+  // Prefer right-aligned above the trigger (Orca style), clamped strictly within [8, vw - w - 8]
   let left = triggerRect.right - w;
-  if (left < pad) left = triggerRect.left;
-  if (left + w > vw - pad) left = Math.max(pad, vw - w - pad);
+  if (left < margin) left = triggerRect.left;
+  const maxLeft = Math.max(margin, vw - w - margin);
+  left = Math.max(margin, Math.min(left, maxLeft));
 
-  const spaceAbove = triggerRect.top - pad;
-  const spaceBelow = vh - triggerRect.bottom - pad;
-  let top = triggerRect.top - h - 8;
-  if (spaceAbove < h + 8 && spaceBelow > spaceAbove) {
-    top = triggerRect.bottom + 8;
+  const spaceAbove = triggerRect.top - margin;
+  const spaceBelow = vh - triggerRect.bottom - margin;
+  let top = triggerRect.top - effectiveHeight - margin;
+  if (spaceAbove < effectiveHeight + margin && spaceBelow > spaceAbove) {
+    top = triggerRect.bottom + margin;
   }
-  top = Math.max(pad, Math.min(top, vh - h - pad));
-  return { left, top, width: w };
+  const maxTop = Math.max(margin, vh - effectiveHeight - margin);
+  top = Math.max(margin, Math.min(top, maxTop));
+  return { left, top, width: w, maxHeight };
 }
 
 export function ModelPickerPopover({
@@ -205,6 +209,7 @@ export function ModelPickerPopover({
   modelValue,
   effortValue,
   disabled,
+  visible = true,
   refreshing,
   onRefreshCapabilities,
   onSelectEngine,
@@ -223,11 +228,20 @@ export function ModelPickerPopover({
   const popoverRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const sliderTrackRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number; width: number }>({
+  const [pos, setPos] = useState<{ left: number; top: number; width: number; maxHeight: number }>({
     left: 24,
     top: 24,
     width: 380,
+    maxHeight: 440,
   });
+
+  const isOpen = open && visible;
+
+  useEffect(() => {
+    if (!visible && open) {
+      setOpen(false);
+    }
+  }, [visible, open]);
 
   const engineOptions = useMemo<EngineOption[]>(() => {
     const capBySlot = new Map((capabilities ?? []).map(c => [c.adapter_slot, c]));
@@ -275,17 +289,17 @@ export function ModelPickerPopover({
   const viewedEngine = engineOptions.find(e => e.slotKey === browsingSlot) ?? activeEngine;
 
   useEffect(() => {
-    if (open) {
+    if (isOpen) {
       setBrowsingSlot(activeSlotKey ?? engineOptions[0]?.slotKey ?? "");
       setSearch("");
       setHighlightIdx(0);
       setManualOpen(false);
       setManualDraft(modelValue);
     }
-  }, [open, activeSlotKey]);
+  }, [isOpen, activeSlotKey]);
 
   useLayoutEffect(() => {
-    if (!open || !triggerRef.current) return;
+    if (!isOpen || !triggerRef.current) return;
     const updatePosition = () => {
       if (!triggerRef.current) return;
       const tRect = triggerRef.current.getBoundingClientRect();
@@ -299,10 +313,10 @@ export function ModelPickerPopover({
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
-  }, [open, search, browsingSlot, manualOpen, engineOptions.length]);
+  }, [isOpen, search, browsingSlot, manualOpen, engineOptions.length]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!isOpen) return;
     searchInputRef.current?.focus({ preventScroll: true });
 
     const onPointerDown = (event: PointerEvent) => {
@@ -325,7 +339,7 @@ export function ModelPickerPopover({
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open]);
+  }, [isOpen]);
 
   const query = search.trim().toLowerCase();
   const visibleRows = useMemo<FlattenedSearchRow[]>(() => {
@@ -363,7 +377,18 @@ export function ModelPickerPopover({
   const activeModelId = modelValue.trim();
   const activeModelMeta = activeEngine?.models.find(m => m.id === activeModelId);
   const triggerModelLabel = activeModelMeta?.displayName || activeModelId || (activeEngine ? `${activeEngine.label} 默认` : "未启用引擎");
-  const effectiveEffort = effortValue.trim() || activeModelMeta?.defaultEffort || activeEngine?.defaultEffort || "";
+  const activeSupportedEfforts =
+    activeModelMeta?.reasoningEfforts !== undefined
+      ? activeModelMeta.reasoningEfforts
+      : (activeEngine?.reasoningEfforts ?? []);
+  const rawEffectiveEffort =
+    effortValue.trim() || activeModelMeta?.defaultEffort || activeEngine?.defaultEffort || "";
+  const effectiveEffort =
+    activeSupportedEfforts.length === 0
+      ? ""
+      : activeSupportedEfforts.includes(rawEffectiveEffort)
+        ? rawEffectiveEffort
+        : effortValue.trim() || "";
   const triggerEffortLabel = formatReasoningEffortLabel(effectiveEffort);
 
   // Determine supported reasoning efforts for the currently viewed / active model
@@ -491,14 +516,19 @@ export function ModelPickerPopover({
   }, [query, visibleRows]);
 
   const popoverNode =
-    open && typeof document !== "undefined"
+    isOpen && typeof document !== "undefined"
       ? createPortal(
           <div
             ref={popoverRef}
             role="dialog"
             aria-label="选择模型与智能体"
             className="orca-mp-popover"
-            style={{ left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px` }}
+            style={{
+              left: `${pos.left}px`,
+              top: `${pos.top}px`,
+              width: `${pos.width}px`,
+              maxHeight: `${pos.maxHeight}px`,
+            }}
           >
             {/* Header: search input + refresh button */}
             <div className="orca-mp-header">
@@ -801,10 +831,10 @@ export function ModelPickerPopover({
       <button
         ref={triggerRef}
         type="button"
-        className={`orca-model-trigger${open ? " is-open" : ""}`}
+        className={`orca-model-trigger${isOpen ? " is-open" : ""}`}
         aria-label={`选择模型与智能体：${triggerModelLabel}${triggerEffortLabel ? ` ${triggerEffortLabel}` : ""}`}
         aria-haspopup="dialog"
-        aria-expanded={open}
+        aria-expanded={isOpen}
         disabled={disabled || engineOptions.length === 0}
         onClick={() => setOpen(cur => !cur)}
       >

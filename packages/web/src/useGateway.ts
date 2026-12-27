@@ -69,6 +69,27 @@ function mergeComments(existing: BoardComment[], incoming: BoardComment[]) {
   return Array.from(byId.values()).sort((a, b) => a.created_at_ms - b.created_at_ms);
 }
 
+function normalizeBotGroupRecord(raw: unknown): BotGroupRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const group = raw as BotGroupRecord;
+  if (typeof group.group_id !== "string" || !group.group_id) return null;
+  const rawMembers = Array.isArray(group.members) ? group.members : [];
+  const safeMembers = rawMembers.filter(
+    (m): m is BotGroupRecord["members"][number] =>
+      Boolean(m) &&
+      typeof m === "object" &&
+      !Array.isArray(m) &&
+      typeof m.member_id === "string" &&
+      typeof m.member_kind === "string",
+  );
+  return {
+    ...group,
+    name: typeof group.name === "string" ? group.name : "",
+    description: typeof group.description === "string" ? group.description : "",
+    members: safeMembers,
+  };
+}
+
 function normalizeQueueItems(items: QueuedMessage[]) {
   return items
     .filter(item => item.status === "queued")
@@ -693,11 +714,13 @@ export function useGateway(
   }
 
   function updateGroup(group: BotGroupRecord) {
-    groupOverlay.current?.set(group.group_id, group);
+    const normalized = normalizeBotGroupRecord(group);
+    if (!normalized) return;
+    groupOverlay.current?.set(normalized.group_id, normalized);
     setGroups(rows => {
       const byId = new Map(rows.map(row => [row.group_id, row]));
-      if (group.deleted) byId.delete(group.group_id);
-      else byId.set(group.group_id, group);
+      if (normalized.deleted) byId.delete(normalized.group_id);
+      else byId.set(normalized.group_id, normalized);
       return Array.from(byId.values());
     });
   }
@@ -2030,8 +2053,17 @@ export function useGateway(
         const backgroundTasks: Promise<void>[] = [
           safeBackground(client.call("group.list", {}).then(list => {
             if (controller.signal.aborted) return;
-            const byId = new Map(list.map(group => [group.group_id, group]));
-            for (const [id, group] of changedGroups) byId.set(id, group);
+            const byId = new Map<string, BotGroupRecord>();
+            if (Array.isArray(list)) {
+              for (const rawGroup of list) {
+                const normalized = normalizeBotGroupRecord(rawGroup);
+                if (normalized) byId.set(normalized.group_id, normalized);
+              }
+            }
+            for (const [id, group] of changedGroups) {
+              const normalized = normalizeBotGroupRecord(group);
+              if (normalized) byId.set(id, normalized);
+            }
             setGroups(Array.from(byId.values()).filter(group => !group.deleted));
           }).finally(() => {
             if (groupOverlay.current === changedGroups) groupOverlay.current = null;

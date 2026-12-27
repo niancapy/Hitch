@@ -248,6 +248,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [page, setPage] = useState("studio");
   const pageRef = useRef(page);
   pageRef.current = page;
+  const lastWorkspacePageRef = useRef<"studio" | "groups">("studio");
+  const [sidebarSearchQuery, setSidebarSearchQuery] = useState("");
   const chatNavEpochRef = useRef(0);
   const [chatNavEpoch, setChatNavEpoch] = useState(0);
   const coldSwitchControllerRef = useRef<AbortController | null>(null);
@@ -328,8 +330,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function navigatePage(nextPage: string) {
     setContextMenu(null);
     bumpChatNavEpoch();
+    if (nextPage === "studio" || nextPage === "groups") {
+      lastWorkspacePageRef.current = nextPage;
+    }
     pageRef.current = nextPage;
     setPage(nextPage);
+  }
+  function navigateToWorkspace() {
+    if (pageRef.current === "studio" || pageRef.current === "groups") {
+      setContextMenu(null);
+      setTab("thread");
+      return;
+    }
+    navigatePage(lastWorkspacePageRef.current);
+    setTab("thread");
   }
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("all");
   const [probingNodes, setProbingNodes] = useState<Record<string, boolean>>({});
@@ -1293,6 +1307,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       setDrawer(cur => (cur === key ? "" : cur));
     }
     setFile(undefined);
+    lastWorkspacePageRef.current = "studio";
     pageRef.current = "studio";
     setPage("studio");
     idRef.current = key;
@@ -1605,6 +1620,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function select(key: string) {
     if (id === key) {
+      lastWorkspacePageRef.current = "studio";
       pageRef.current = "studio";
       setPage("studio");
       if (pendingSwitchRef.current || coldSwitchControllerRef.current) {
@@ -1764,6 +1780,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
     setDrawer(key);
     setCollapsed(false);
+    lastWorkspacePageRef.current = "studio";
     pageRef.current = "studio";
     setPage("studio");
   }
@@ -2496,11 +2513,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {navigation.map(([key, label, Icon]) => <Button key={key} aria-label={label} title={label}
       aria-pressed={(key === "studio" ? isWorkspaceView : page === key) || (key === "diff" && inspector && tab === "diff")}
       onClick={() => {
-        if (key === "diff" && (thread || terminal)) {
+        if (key === "diff") {
           showDiff();
-        } else if (key === "diff") {
-          setInspector(true);
-          setTab("diff");
+        } else if (key === "studio") {
+          navigateToWorkspace();
         } else {
           navigatePage(key);
           setTab("thread");
@@ -2622,8 +2638,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       shortcut: key === "settings" ? cmdCommaShortcut : undefined,
       icon: <Icon size={15} />,
       onSelect: () => {
-        if (key === "diff" && (thread || terminal)) showDiff();
-        else if (key === "diff") { setInspector(true); setTab("diff"); }
+        if (key === "diff") showDiff();
+        else if (key === "studio") navigateToWorkspace();
         else { navigatePage(key); setTab("thread"); }
       },
     })),
@@ -2748,15 +2764,24 @@ export function App({ socketFactory, onBackgroundPermission }: {
       byParent.set(parent, list);
     }
     const out: { folder: SidebarBotFolder; depth: number }[] = [];
-    const walk = (parent: string | null, depth: number, visited = new Set<string>()) => {
-      for (const f of byParent.get(parent) ?? []) {
-        if (visited.has(f.id)) continue;
-        visited.add(f.id);
-        out.push({ folder: f, depth });
-        walk(f.id, depth + 1, visited);
+    const visited = new Set<string>();
+    const stack: { folder: SidebarBotFolder; depth: number }[] = [];
+    const roots = byParent.get(null) ?? [];
+    for (let i = roots.length - 1; i >= 0; i -= 1) {
+      stack.push({ folder: roots[i]!, depth: 0 });
+    }
+    while (stack.length > 0) {
+      const { folder, depth } = stack.pop()!;
+      if (visited.has(folder.id)) continue;
+      visited.add(folder.id);
+      out.push({ folder, depth });
+      const children = byParent.get(folder.id) ?? [];
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        if (!visited.has(children[i]!.id)) {
+          stack.push({ folder: children[i]!, depth: depth + 1 });
+        }
       }
-    };
-    walk(null, 0);
+    }
     return out;
   }
 
@@ -3408,6 +3433,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       busy={busy}
       shortcutLabel={cmdKShortcut}
       preferences={sidebarPrefs}
+      searchQuery={sidebarSearchQuery}
+      onSearchQueryChange={setSidebarSearchQuery}
       onBotsExpandedChange={expanded => updateSidebarPrefs(cur => ({ ...cur, botsExpanded: expanded }))}
       onToggleProjectCollapsed={projectId =>
         updateSidebarPrefs(cur => ({
@@ -3724,6 +3751,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         threadRunning={composerThreadRunning}
         disabled={busy || draftSwitchPending}
         submitDisabled={submitSyncBlocked}
+        visible={page === "studio"}
         approvalBar={thread && activeThreadRequests.length > 0 ? (
           <ThreadApprovalBar
             requests={activeThreadRequests}

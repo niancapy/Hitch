@@ -444,8 +444,12 @@ it("synchronizes both themes, favicon and browser chrome and opens mobile Diff",
   await click("新建对话");
   expect(screen.queryByRole("dialog")).toBeNull();
   await click("变更");
+  expect(screen.getByRole("button", { name: "变更" }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.queryByRole("button", { name: "切换侧栏" })).toBeNull();
+  expect(screen.getByText(/当前对话未绑定 Git 仓库，暂无代码变更/)).toBeTruthy();
+  await click("切换检查器");
   expect(screen.getByRole("dialog", { name: "检查器" })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: "Diff" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("tab", { name: "Diff" })).toBeTruthy();
 });
 
 it("keeps unsent text on a new thread when the gateway refuses a prompt", async () => {

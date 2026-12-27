@@ -140,8 +140,10 @@ input.orca-mp-search-input:focus {
 /* Body: left narrow engine rail + right model list */
 .orca-mp-body {
   display: flex;
-  min-height: 210px;
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 280px;
+  overflow: hidden;
 }
 
 .orca-mp-popover .orca-mp-rail[role="tablist"] {

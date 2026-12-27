@@ -239,6 +239,44 @@ function isQueueEditUnchanged(
   return origAttachments.every((att, idx) => att === nextAttachments[idx]);
 }
 
+function resolveSupportedEffortsForTarget(
+  targetSlotKey: string,
+  targetModelId: string,
+  snapshot: NodeSettingsSnapshot,
+  capabilities?: readonly CachedAgentCapability[],
+): { efforts: string[]; defaultEffort: string } {
+  const slotCfg = snapshot.agent_configs.find(s => adapterKey(s.adapter) === targetSlotKey);
+  const cap = capabilities?.find(c => c.adapter_slot === targetSlotKey);
+  const { models: richModels, slotEfforts } = extractEngineModels(targetSlotKey, snapshot, cap);
+  const trimmedModel = targetModelId.trim();
+  const modelMeta = trimmedModel ? richModels.find(m => m.id === trimmedModel) : undefined;
+  const efforts = modelMeta?.reasoningEfforts !== undefined ? modelMeta.reasoningEfforts : slotEfforts;
+  const rawDefault = (modelMeta?.defaultEffort ?? slotCfg?.default_effort ?? "").trim();
+  const defaultEffort = rawDefault && efforts.includes(rawDefault) ? rawDefault : "";
+  return { efforts, defaultEffort };
+}
+
+function reconcileEffortForTarget(
+  targetSlotKey: string,
+  targetModelId: string,
+  currentEffort: string,
+  snapshot: NodeSettingsSnapshot,
+  capabilities?: readonly CachedAgentCapability[],
+): string {
+  const { efforts, defaultEffort } = resolveSupportedEffortsForTarget(
+    targetSlotKey,
+    targetModelId,
+    snapshot,
+    capabilities,
+  );
+  if (efforts.length === 0) return "";
+  const trimmedCurrent = currentEffort.trim();
+  if (trimmedCurrent && efforts.includes(trimmedCurrent)) {
+    return trimmedCurrent;
+  }
+  return defaultEffort;
+}
+
 function pathBasename(path: string): string {
   const normalized = path.trim().replace(/[\\/]+$/, "");
   if (!normalized) return "";
@@ -348,6 +386,7 @@ type ComposerProps = {
   threadRunning?: boolean;
   disabled?: boolean;
   submitDisabled?: boolean;
+  visible?: boolean;
   permissionMode?: PermissionMode;
   onPermissionModeChange?: (mode: PermissionMode, editVersion: number) => void;
   workspacePath?: string;
@@ -386,6 +425,7 @@ export function Composer({
   threadRunning,
   disabled,
   submitDisabled,
+  visible = true,
   permissionMode: initialPermissionMode = "ask",
   onPermissionModeChange,
   workspacePath,
@@ -419,12 +459,18 @@ export function Composer({
   const [permMenuOpen, setPermMenuOpen] = useState(false);
   const [nodeMenuOpen, setNodeMenuOpen] = useState(false);
 
+  useEffect(() => {
+    if (!visible) {
+      setPlusMenuOpen(false);
+      setPermMenuOpen(false);
+      setNodeMenuOpen(false);
+      setDirPickerOpen(false);
+    }
+  }, [visible]);
+
   const enabled = snapshot.agent_configs.filter(slot => slot.enabled === true);
   const slot = enabled.find(s => adapterKey(s.adapter) === choice) ?? enabled[0];
   const key = slot && adapterKey(slot.adapter);
-  if (choice !== key) {
-    setChoice(key);
-  }
 
   const activeSlotKey = editingQueue ? (editingQueue.draftSlot ?? key) : key;
   const activeSlot = enabled.find(s => adapterKey(s.adapter) === activeSlotKey) ?? slot;
@@ -440,15 +486,51 @@ export function Composer({
     return extractEngineModels(activeSlotKey, snapshot, activeCapability).models.map(m => m.id);
   }, [activeSlotKey, snapshot, activeCapability]);
 
+  const rawModelPayload = modelEvent?.payload;
+  const rawSelected =
+    rawModelPayload && typeof rawModelPayload === "object" && !Array.isArray(rawModelPayload)
+      ? rawModelPayload
+      : undefined;
+
+  function resolveInitialForSlot(targetSlotKey?: string): { model: string; effort: string } {
+    if (!targetSlotKey) return { model: "", effort: "" };
+    const slotCfg = enabled.find(s => adapterKey(s.adapter) === targetSlotKey);
+    const matchesThreadAdapter = Boolean(adapter && adapterKey(adapter) === targetSlotKey);
+    const eventSelected = matchesThreadAdapter ? rawSelected : undefined;
+    const model =
+      typeof eventSelected?.model === "string" ? eventSelected.model : (slotCfg?.default_model ?? "");
+    const rawEffort = eventSelected ? String(eventSelected.effort ?? "") : (slotCfg?.default_effort ?? "");
+    const effort = reconcileEffortForTarget(targetSlotKey, model, rawEffort, snapshot, capabilities);
+    return { model, effort };
+  }
+
   const payload = adapter && adapterKey(adapter) === key && modelEvent?.payload;
   const selected = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : undefined;
   const initialModel = typeof selected?.model === "string" ? selected.model : slot?.default_model ?? "";
   const initialEffort = selected ? String(selected.effort ?? "") : slot?.default_effort ?? "";
 
-  const sourceKey = [key ?? "", initialModel, initialEffort].join("\0");
-  const [syncedSource, setSyncedSource] = useState(sourceKey);
-  const [modelValue, setModelValue] = useState(initialModel);
-  const [effortValue, setEffortValue] = useState(initialEffort);
+  const modelEventSyncId = modelEvent
+    ? [
+        modelEvent.thread_id,
+        String(modelEvent.seq),
+        typeof rawSelected?.model === "string" ? rawSelected.model : "",
+        rawSelected ? String(rawSelected.effort ?? "") : "",
+      ].join("\0")
+    : "";
+  const slotDefaultsSig = enabled
+    .map(s => `${adapterKey(s.adapter)}=${s.default_model ?? ""}:${s.default_effort ?? ""}`)
+    .join("|");
+  const externalSourceKey = [
+    snapshot.node_id,
+    threadId,
+    adapter ? adapterKey(adapter) : "",
+    modelEventSyncId,
+    slotDefaultsSig,
+  ].join("\0");
+
+  const [syncedExternalSource, setSyncedExternalSource] = useState(externalSourceKey);
+  const [modelValue, setModelValue] = useState(() => resolveInitialForSlot(key).model);
+  const [effortValue, setEffortValue] = useState(() => resolveInitialForSlot(key).effort);
   const [syncedThreadId, setSyncedThreadId] = useState(threadId);
   const [syncedPermMode, setSyncedPermMode] = useState<PermissionMode>(initialPermissionMode);
   const [permMode, setPermMode] = useState<PermissionMode>(initialPermissionMode);
@@ -456,10 +538,25 @@ export function Composer({
   const [committedPermEditVersion, setCommittedPermEditVersion] = useState(0);
   const permEditVersionRef = useRef(0);
 
-  if (syncedSource !== sourceKey) {
-    setSyncedSource(sourceKey);
-    setModelValue(initialModel);
-    setEffortValue(initialEffort);
+  if (syncedExternalSource !== externalSourceKey) {
+    setSyncedExternalSource(externalSourceKey);
+    const nextSlotKey =
+      syncedThreadId !== threadId && adapter
+        ? (enabled.find(s => adapterKey(s.adapter) === adapterKey(adapter))
+            ? adapterKey(adapter)
+            : key)
+        : key;
+    if (choice !== nextSlotKey) {
+      setChoice(nextSlotKey);
+    }
+    const nextInitial = resolveInitialForSlot(nextSlotKey);
+    setModelValue(nextInitial.model);
+    setEffortValue(nextInitial.effort);
+  } else if (choice !== key) {
+    setChoice(key);
+    const nextInitial = resolveInitialForSlot(key);
+    setModelValue(nextInitial.model);
+    setEffortValue(nextInitial.effort);
   }
 
   if (syncedThreadId !== threadId) {
@@ -577,36 +674,76 @@ export function Composer({
 
   function handleSelectEngine(nextSlot: string) {
     if (editingQueue) {
-      setEditingQueue(current => (current ? { ...current, draftSlot: nextSlot || undefined } : current));
-    } else {
-      setChoice(nextSlot);
+      setEditingQueue(current => {
+        if (!current) return current;
+        const nextSlotVal = nextSlot || undefined;
+        if (nextSlotVal === (current.draftSlot ?? key)) return current;
+        const nextSlotCfg = nextSlotVal
+          ? enabled.find(s => adapterKey(s.adapter) === nextSlotVal)
+          : undefined;
+        const nextModel = nextSlotCfg?.default_model ?? "";
+        const nextEffort = nextSlotVal
+          ? reconcileEffortForTarget(
+              nextSlotVal,
+              nextModel,
+              nextSlotCfg?.default_effort ?? "",
+              snapshot,
+              capabilities,
+            )
+          : "";
+        return {
+          ...current,
+          draftSlot: nextSlotVal,
+          draftModel: nextModel,
+          draftEffort: nextEffort,
+        };
+      });
+      return;
     }
+    if (nextSlot === key) return;
+    const nextInitial = resolveInitialForSlot(nextSlot);
+    setChoice(nextSlot);
+    setModelValue(nextInitial.model);
+    setEffortValue(nextInitial.effort);
   }
 
   function handleSelectModel(nextSlot: string, nextModel: string) {
     if (editingQueue) {
-      setEditingQueue(current =>
-        current
-          ? {
-              ...current,
-              draftSlot: nextSlot || current.draftSlot,
-              draftModel: nextModel,
-            }
-          : current,
-      );
+      setEditingQueue(current => {
+        if (!current) return current;
+        const prevSlot = current.draftSlot ?? key ?? "";
+        const effectiveSlot = nextSlot || prevSlot;
+        const slotChanged = Boolean(nextSlot && nextSlot !== prevSlot);
+        const nextSlotCfg = effectiveSlot
+          ? enabled.find(s => adapterKey(s.adapter) === effectiveSlot)
+          : undefined;
+        const seedEffort = slotChanged ? (nextSlotCfg?.default_effort ?? "") : current.draftEffort;
+        const nextEffort = effectiveSlot
+          ? reconcileEffortForTarget(effectiveSlot, nextModel, seedEffort, snapshot, capabilities)
+          : "";
+        return {
+          ...current,
+          draftSlot: effectiveSlot || undefined,
+          draftModel: nextModel,
+          draftEffort: nextEffort,
+        };
+      });
       return;
     }
-    if (nextSlot !== key) {
-      const nextSlotCfg = enabled.find(s => adapterKey(s.adapter) === nextSlot);
-      const nextInitialModel = nextSlotCfg?.default_model ?? "";
-      const nextInitialEffort = nextSlotCfg?.default_effort ?? "";
+    const effectiveSlot = nextSlot || key || "";
+    const slotChanged = Boolean(nextSlot && nextSlot !== key);
+    const nextSlotCfg = effectiveSlot
+      ? enabled.find(s => adapterKey(s.adapter) === effectiveSlot)
+      : undefined;
+    const seedEffort = slotChanged ? (nextSlotCfg?.default_effort ?? "") : effortValue;
+    const nextEffort = effectiveSlot
+      ? reconcileEffortForTarget(effectiveSlot, nextModel, seedEffort, snapshot, capabilities)
+      : "";
+    if (slotChanged) {
       setChoice(nextSlot);
-      setSyncedSource([nextSlot, nextInitialModel, nextInitialEffort].join("\0"));
-      setModelValue(nextModel);
-      setEffortValue(nextInitialEffort);
-    } else {
-      setModelValue(nextModel);
     }
+    setModelValue(nextModel);
+    setEffortValue(nextEffort);
   }
 
   function handleEffortChange(nextEffort: string) {
@@ -920,6 +1057,7 @@ export function Composer({
                 modelValue={activeModel}
                 effortValue={activeEffort}
                 disabled={controlsDisabled || (!activeSlot && !hasUnlistedEditSlot)}
+                visible={visible}
                 refreshing={refreshingCapabilities}
                 onRefreshCapabilities={onRefreshCapabilities}
                 onSelectEngine={handleSelectEngine}
@@ -1066,7 +1204,7 @@ export function Composer({
 
       {/* Custom Floating Popover Menus */}
       <FloatingComposerMenu
-        open={plusMenuOpen}
+        open={visible && plusMenuOpen}
         anchorRef={plusBtnRef}
         ariaLabel="更多操作"
         onClose={() => setPlusMenuOpen(false)}
@@ -1110,7 +1248,7 @@ export function Composer({
       </FloatingComposerMenu>
 
       <FloatingComposerMenu
-        open={permMenuOpen}
+        open={visible && permMenuOpen}
         anchorRef={permBtnRef}
         ariaLabel="权限模式"
         onClose={() => setPermMenuOpen(false)}
@@ -1144,7 +1282,7 @@ export function Composer({
       </FloatingComposerMenu>
 
       <FloatingComposerMenu
-        open={nodeMenuOpen}
+        open={visible && nodeMenuOpen}
         anchorRef={nodeBtnRef}
         ariaLabel="选择运行设备"
         onClose={() => setNodeMenuOpen(false)}

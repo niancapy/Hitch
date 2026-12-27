@@ -67,9 +67,23 @@ export type OrcaSidebarPreferences = {
   terminalColors?: Record<string, string>;
 };
 
+export const MAX_FOLDER_DEPTH = 12;
+
 const VALID_SWATCH_IDS = new Set(TAB_COLOR_SWATCHES.map(s => s.id));
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VALID_BOT_FOLDER_MAP_KEY = /^(bot|group):.+$/;
+
+function safeGroupMembers(group: BotGroupRecord) {
+  if (!Array.isArray(group.members)) return [];
+  return group.members.filter(
+    (m): m is BotGroupRecord["members"][number] =>
+      Boolean(m) &&
+      typeof m === "object" &&
+      !Array.isArray(m) &&
+      typeof m.member_id === "string" &&
+      typeof m.member_kind === "string",
+  );
+}
 
 function sanitizeStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -116,27 +130,52 @@ function sanitizeBotFolders(value: unknown): SidebarBotFolder[] | undefined {
     });
   }
 
-  // Validate parentFolderId existence and break any parent cycles safely
+  // Validate parentFolderId existence, break cycles, and enforce MAX_FOLDER_DEPTH in O(N) iteratively
   const byId = new Map(rawList.map(f => [f.id, f]));
   for (const folder of rawList) {
     if (!folder.parentFolderId || !byId.has(folder.parentFolderId) || folder.parentFolderId === folder.id) {
       folder.parentFolderId = null;
-      continue;
     }
-    const visited = new Set<string>([folder.id]);
-    let cur: string | null = folder.parentFolderId;
-    let cyclic = false;
-    while (cur) {
-      if (visited.has(cur)) {
-        cyclic = true;
-        break;
+  }
+
+  // 0/undefined = unvisited, 1 = visiting on current path, 2 = resolved
+  const visitState = new Map<string, 1 | 2>();
+  const depthById = new Map<string, number>();
+
+  for (const folder of rawList) {
+    if (visitState.get(folder.id) === 2) continue;
+
+    const chain: SidebarBotFolder[] = [];
+    let cur: SidebarBotFolder | undefined = folder;
+    while (cur && !visitState.has(cur.id)) {
+      visitState.set(cur.id, 1);
+      chain.push(cur);
+      cur = cur.parentFolderId ? byId.get(cur.parentFolderId) : undefined;
+    }
+
+    let parentDepth = -1;
+    if (cur) {
+      const curState = visitState.get(cur.id);
+      if (curState === 1) {
+        // Cycle detected: detach the deepest ancestor in chain from the cycle
+        chain[chain.length - 1]!.parentFolderId = null;
+        parentDepth = -1;
+      } else if (curState === 2) {
+        parentDepth = depthById.get(cur.id) ?? -1;
       }
-      visited.add(cur);
-      const nextParent: string | null = byId.get(cur)?.parentFolderId ?? null;
-      cur = nextParent && byId.has(nextParent) ? nextParent : null;
     }
-    if (cyclic) {
-      folder.parentFolderId = null;
+
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      const node = chain[i]!;
+      let nextDepth = parentDepth + 1;
+      if (nextDepth >= MAX_FOLDER_DEPTH) {
+        // Lift over-nested folder to top-level so nesting depth never exceeds MAX_FOLDER_DEPTH
+        node.parentFolderId = null;
+        nextDepth = 0;
+      }
+      depthById.set(node.id, nextDepth);
+      visitState.set(node.id, 2);
+      parentDepth = nextDepth;
     }
   }
   return rawList;
@@ -259,6 +298,8 @@ export type OrcaSidebarProps = {
   busy: boolean;
   shortcutLabel: string;
   preferences?: OrcaSidebarPreferences;
+  searchQuery?: string;
+  onSearchQueryChange?: (query: string) => void;
   nowMs?: number;
   onBotsExpandedChange?: (expanded: boolean) => void;
   onToggleProjectCollapsed?: (projectId: string) => void;
@@ -348,6 +389,8 @@ export function OrcaSidebar({
   busy,
   shortcutLabel,
   preferences,
+  searchQuery: controlledSearchQuery,
+  onSearchQueryChange,
   nowMs,
   onBotsExpandedChange,
   onToggleProjectCollapsed,
@@ -369,8 +412,13 @@ export function OrcaSidebar({
   const [internalBotsExpanded, setInternalBotsExpanded] = useState(false);
   const [internalCollapsedProjects, setInternalCollapsedProjects] = useState<Record<string, boolean>>({});
   const [internalCollapsedBotFolders, setInternalCollapsedBotFolders] = useState<Record<string, boolean>>({});
-  const [searchQuery, setSearchQuery] = useState("");
+  const [internalSearchQuery, setInternalSearchQuery] = useState("");
   const [addMenuPos, setAddMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const searchQuery = controlledSearchQuery ?? internalSearchQuery;
+  function updateSearchQuery(next: string) {
+    if (onSearchQueryChange) onSearchQueryChange(next);
+    else setInternalSearchQuery(next);
+  }
 
   const safePrefs = useMemo(() => sanitizeOrcaSidebarPreferences(preferences), [preferences]);
   const botsExpanded = safePrefs.botsExpanded ?? internalBotsExpanded;
@@ -445,7 +493,7 @@ export function OrcaSidebar({
         kind: "group",
         key: `group:${group.group_id}`,
         id: group.group_id,
-        name: group.name,
+        name: typeof group.name === "string" ? group.name : "",
         pinned: pinnedGroupSet.has(group.group_id),
         awake: false,
         group,
@@ -476,21 +524,35 @@ export function OrcaSidebar({
       }
     }
 
+    // Iterative post-order traversal to compute descendant item counts without recursion
     const countCache = new Map<string, number>();
-    const countRecursive = (folderId: string, stack = new Set<string>()): number => {
-      if (countCache.has(folderId)) return countCache.get(folderId)!;
-      if (stack.has(folderId)) return 0;
-      stack.add(folderId);
-      let total = byFolder.get(folderId)?.length ?? 0;
-      for (const child of childrenByParent.get(folderId) ?? []) {
-        total += countRecursive(child.id, stack);
-      }
-      stack.delete(folderId);
-      countCache.set(folderId, total);
-      return total;
-    };
+    const counted = new Set<string>();
+    const postOrderStack: Array<{ folderId: string; expanded: boolean }> = [];
     for (const folder of botFolders) {
-      countRecursive(folder.id);
+      if (countCache.has(folder.id)) continue;
+      postOrderStack.push({ folderId: folder.id, expanded: false });
+      while (postOrderStack.length > 0) {
+        const frame = postOrderStack.pop()!;
+        if (countCache.has(frame.folderId)) continue;
+        if (!frame.expanded) {
+          if (counted.has(frame.folderId)) continue;
+          counted.add(frame.folderId);
+          postOrderStack.push({ folderId: frame.folderId, expanded: true });
+          const children = childrenByParent.get(frame.folderId) ?? [];
+          for (let i = children.length - 1; i >= 0; i -= 1) {
+            const child = children[i]!;
+            if (!countCache.has(child.id) && !counted.has(child.id)) {
+              postOrderStack.push({ folderId: child.id, expanded: false });
+            }
+          }
+        } else {
+          let total = byFolder.get(frame.folderId)?.length ?? 0;
+          for (const child of childrenByParent.get(frame.folderId) ?? []) {
+            total += countCache.get(child.id) ?? 0;
+          }
+          countCache.set(frame.folderId, total);
+        }
+      }
     }
 
     return {
@@ -543,16 +605,17 @@ export function OrcaSidebar({
   }
 
   function groupAvatarLabels(group: BotGroupRecord): [string, string] {
-    const memberNames = group.members
+    const safeName = typeof group.name === "string" ? group.name : "";
+    const memberNames = safeGroupMembers(group)
       .map(m => (m.member_kind === "bot" ? botNameMap.get(m.member_id) : undefined))
       .filter((name): name is string => Boolean(name && name.trim()));
     if (memberNames.length >= 2) {
       return [itemInitial(memberNames[0]!, "G"), itemInitial(memberNames[1]!, "B")];
     }
     if (memberNames.length === 1) {
-      return [itemInitial(memberNames[0]!, "B"), itemInitial(group.name, "G")];
+      return [itemInitial(memberNames[0]!, "B"), itemInitial(safeName, "G")];
     }
-    const chars = Array.from(group.name.trim());
+    const chars = Array.from(safeName.trim());
     return [chars[0]?.toUpperCase() || "G", chars[1]?.toUpperCase() || "C"];
   }
 
@@ -560,6 +623,7 @@ export function OrcaSidebar({
     const [first, second] = groupAvatarLabels(group);
     const toneA = itemAvatarTone(group.group_id);
     const toneB = itemAvatarTone(group.group_id + ":b");
+    const memberCount = safeGroupMembers(group).length;
     if (size === "chip") {
       return (
         <span className="orca-group-avatar-chip-stack" aria-hidden="true">
@@ -572,7 +636,7 @@ export function OrcaSidebar({
       <span className="orca-group-avatar-stack" aria-hidden="true">
         <span className={`orca-group-avatar-layer is-back ${toneB}`}>{second}</span>
         <span className={`orca-group-avatar-layer is-front ${toneA}`}>
-          {group.members.length > 0 ? first : <IconUsers size={11} />}
+          {memberCount > 0 ? first : <IconUsers size={11} />}
         </span>
       </span>
     );
@@ -616,9 +680,10 @@ export function OrcaSidebar({
 
     const { group } = item;
     const pinned = pinnedGroupSet.has(group.group_id);
-    const memberCount = group.members.length;
-    const preview = group.description.trim()
-      ? `${memberCount} 成员 · ${group.description.trim()}`
+    const memberCount = safeGroupMembers(group).length;
+    const safeDesc = typeof group.description === "string" ? group.description.trim() : "";
+    const preview = safeDesc
+      ? `${memberCount} 成员 · ${safeDesc}`
       : `${memberCount} 位成员`;
 
     return (
@@ -643,52 +708,84 @@ export function OrcaSidebar({
     );
   }
 
-  function renderBotFolderNode(folder: SidebarBotFolder, depth: number): ReactNode {
-    const collapsed = isBotFolderCollapsed(folder);
-    const childFolders = childFoldersByParent.get(folder.id) ?? [];
-    const folderItems = itemsByFolder.get(folder.id) ?? [];
-    const totalCount = recursiveItemCountByFolder.get(folder.id) ?? 0;
-    const indentStyle = depth > 0 ? { paddingLeft: `${6 + depth * 14}px` } : undefined;
-    const isEmpty = childFolders.length === 0 && folderItems.length === 0;
+  function renderBotFolderTree(roots: readonly SidebarBotFolder[]): ReactNode[] {
+    type Frame = { folder: SidebarBotFolder; depth: number; expanded: boolean };
+    const stack: Frame[] = [];
+    const visited = new Set<string>();
+    const renderedById = new Map<string, ReactNode>();
 
-    return (
-      <div key={folder.id} className="orca-bot-folder-node" data-folder-id={folder.id}>
-        <button
-          type="button"
-          className="orca-bot-folder-row"
-          style={indentStyle}
-          aria-expanded={!collapsed}
-          aria-label={collapsed ? `展开文件夹 ${folder.name}` : `折叠文件夹 ${folder.name}`}
-          onClick={() => handleToggleBotFolder(folder)}
-          onContextMenu={e => onBotFolderContextMenu?.(folder, e)}
-        >
-          <span className="orca-bot-folder-chevron">
-            {collapsed ? <IconChevronRight size={12.5} /> : <IconChevronDown size={12.5} />}
-          </span>
-          {collapsed ? (
-            <IconFolder size={14} className="orca-bot-folder-icon" />
-          ) : (
-            <IconFolderOpen size={14} className="orca-bot-folder-icon" />
-          )}
-          <span className="orca-bot-folder-name truncate">{folder.name}</span>
-          <span className="orca-bot-folder-count tabular">{`${totalCount} 项`}</span>
-        </button>
-        {!collapsed && (
-          <div className="orca-bot-folder-children">
-            {childFolders.map(child => renderBotFolderNode(child, depth + 1))}
-            {folderItems.map(item => renderUnifiedItemRow(item, depth + 1))}
-            {isEmpty && (
-              <p
-                className="orca-bot-folder-empty"
-                style={{ paddingLeft: `${26 + depth * 14}px` }}
-              >
-                文件夹为空
-              </p>
+    for (let i = roots.length - 1; i >= 0; i -= 1) {
+      stack.push({ folder: roots[i]!, depth: 0, expanded: false });
+    }
+
+    while (stack.length > 0) {
+      const frame = stack.pop()!;
+      const { folder, depth, expanded } = frame;
+      if (!expanded) {
+        if (visited.has(folder.id)) continue;
+        visited.add(folder.id);
+        const collapsed = isBotFolderCollapsed(folder);
+        stack.push({ folder, depth, expanded: true });
+        if (!collapsed) {
+          const children = childFoldersByParent.get(folder.id) ?? [];
+          for (let i = children.length - 1; i >= 0; i -= 1) {
+            const child = children[i]!;
+            if (!visited.has(child.id)) {
+              stack.push({ folder: child, depth: depth + 1, expanded: false });
+            }
+          }
+        }
+      } else {
+        const collapsed = isBotFolderCollapsed(folder);
+        const childFolders = childFoldersByParent.get(folder.id) ?? [];
+        const folderItems = itemsByFolder.get(folder.id) ?? [];
+        const totalCount = recursiveItemCountByFolder.get(folder.id) ?? 0;
+        const indentStyle = depth > 0 ? { paddingLeft: `${6 + depth * 14}px` } : undefined;
+        const isEmpty = childFolders.length === 0 && folderItems.length === 0;
+
+        renderedById.set(
+          folder.id,
+          <div key={folder.id} className="orca-bot-folder-node" data-folder-id={folder.id}>
+            <button
+              type="button"
+              className="orca-bot-folder-row"
+              style={indentStyle}
+              aria-expanded={!collapsed}
+              aria-label={collapsed ? `展开文件夹 ${folder.name}` : `折叠文件夹 ${folder.name}`}
+              onClick={() => handleToggleBotFolder(folder)}
+              onContextMenu={e => onBotFolderContextMenu?.(folder, e)}
+            >
+              <span className="orca-bot-folder-chevron">
+                {collapsed ? <IconChevronRight size={12.5} /> : <IconChevronDown size={12.5} />}
+              </span>
+              {collapsed ? (
+                <IconFolder size={14} className="orca-bot-folder-icon" />
+              ) : (
+                <IconFolderOpen size={14} className="orca-bot-folder-icon" />
+              )}
+              <span className="orca-bot-folder-name truncate">{folder.name}</span>
+              <span className="orca-bot-folder-count tabular">{`${totalCount} 项`}</span>
+            </button>
+            {!collapsed && (
+              <div className="orca-bot-folder-children">
+                {childFolders.map(child => renderedById.get(child.id))}
+                {folderItems.map(item => renderUnifiedItemRow(item, depth + 1))}
+                {isEmpty && (
+                  <p
+                    className="orca-bot-folder-empty"
+                    style={{ paddingLeft: `${26 + depth * 14}px` }}
+                  >
+                    文件夹为空
+                  </p>
+                )}
+              </div>
             )}
-          </div>
-        )}
-      </div>
-    );
+          </div>,
+        );
+      }
+    }
+
+    return roots.map(root => renderedById.get(root.id));
   }
 
   const rootFolders = childFoldersByParent.get(null) ?? [];
@@ -814,14 +911,14 @@ export function OrcaSidebar({
             aria-label="筛选对话"
             placeholder="搜索"
             value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
+            onChange={e => updateSearchQuery(e.target.value)}
           />
           {searchQuery ? (
             <button
               type="button"
               className="orca-search-clear sidebar-filter-clear"
               aria-label="清空筛选"
-              onClick={() => setSearchQuery("")}
+              onClick={() => updateSearchQuery("")}
             >
               <IconClose size={12} />
             </button>
@@ -897,7 +994,7 @@ export function OrcaSidebar({
                       type="button"
                       className={`orca-bot-avatar-chip orca-group-avatar-chip${selectedGroupId === group.group_id ? " is-selected" : ""}`}
                       aria-label={`打开群聊 ${group.name}`}
-                      title={`${group.name} · ${group.members.length} 位成员`}
+                      title={`${group.name} · ${safeGroupMembers(group).length} 位成员`}
                       onClick={() => onOpenGroup?.(group.group_id)}
                       onContextMenu={e => onGroupContextMenu?.(group, e)}
                     >
@@ -949,7 +1046,7 @@ export function OrcaSidebar({
             ) : (
               <>
                 {topLevelItems.map(item => renderUnifiedItemRow(item, 0))}
-                {rootFolders.map(folder => renderBotFolderNode(folder, 0))}
+                {renderBotFolderTree(rootFolders)}
               </>
             )}
           </div>
