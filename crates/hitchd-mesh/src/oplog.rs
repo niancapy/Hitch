@@ -364,11 +364,58 @@ fn append(
 // enforced by the `mesh_oplog` HLC check in `append()` before `project()` runs.
 fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Result<bool> {
     let key = op.hlc.canonical_key();
+    if op.entity_kind == "bot_group_member" {
+        let obj = op.payload_json.as_object().ok_or(OplogError::InvalidOp)?;
+        let group = req_str(obj, "group_id")?;
+        let kind = req_enum_str::<hitchd_protocol::GroupMemberKind>(obj, "member_kind")?;
+        let member = req_str(obj, "member_id")?;
+        if op.entity_id != serde_json::to_string(&(group, kind, member))?
+            || member.trim().is_empty()
+        {
+            return Err(OplogError::InvalidOp);
+        }
+        if op.op_action == "delete" {
+            db.execute(
+                "UPDATE bot_group_members SET deleted=1,last_hlc_key=?4
+                 WHERE group_id=?1 AND member_kind=?2 AND member_id=?3 AND last_hlc_key < ?4",
+                params![group, kind, member, key],
+            )?;
+            // append() retains the tombstone even if the join has not arrived yet.
+            return Ok(true);
+        }
+        let host = opt_str(obj, "bot_host_node_id")?;
+        if (kind == "bot") != host.is_some() || host.is_some_and(str::is_empty) {
+            return Err(OplogError::InvalidOp);
+        }
+        let joined = group_time(obj, "joined_at_ms")?;
+        let muted = opt_bool_int(obj, "muted", 0)?;
+        return Ok(db.execute(
+            "INSERT INTO bot_group_members(group_id,member_kind,member_id,bot_host_node_id,muted,joined_at_ms,last_hlc_key)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(group_id,member_kind,member_id) DO UPDATE SET
+                bot_host_node_id=excluded.bot_host_node_id,muted=excluded.muted,joined_at_ms=excluded.joined_at_ms,
+                last_hlc_key=excluded.last_hlc_key,deleted=0 WHERE last_hlc_key < ?7",
+            params![group,kind,member,host,muted,joined,key],
+        )? == 1);
+    }
     if op.op_action == "delete" {
         return project_delete(db, op, &key, allow_unknown_entity);
     }
     let obj = op.payload_json.as_object().ok_or(OplogError::InvalidOp)?;
     match op.entity_kind.as_str() {
+        "bot_group" => {
+            let name = req_str(obj, "name")?;
+            let description = opt_str(obj, "description")?.unwrap_or_default();
+            let created = group_time(obj, "created_at_ms")?;
+            Ok(db.execute(
+                "INSERT INTO bot_groups(group_id,name,description,created_at_ms,last_hlc_key)
+                 VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(group_id) DO UPDATE SET name=excluded.name,description=excluded.description,
+                    created_at_ms=excluded.created_at_ms,last_hlc_key=excluded.last_hlc_key,deleted=0
+                 WHERE last_hlc_key < ?5",
+                params![op.entity_id,name,description,created,key],
+            )? == 1)
+        }
         "project" => {
             let name = req_str(obj, "name")?;
             let conventions_path = opt_str(obj, "conventions_path")?;
@@ -732,6 +779,7 @@ fn project_delete(
                 "project" => ("projects", "project_id", "deleted=1"),
                 "mount" => ("project_mounts", "mount_id", "deleted=1"),
                 "issue" => ("board_issues", "issue_id", "deleted=1"),
+                "bot_group" => ("bot_groups", "group_id", "deleted=1"),
                 "bot" => ("bots", "bot_id", "deleted=1"),
                 "bot_binding" => ("bot_device_bindings", "binding_id", "deleted=1"),
                 "takeover" => ("project_takeovers", "takeover_id", "active=0"),
@@ -801,6 +849,14 @@ fn opt_bool_int(obj: &Map<String, Value>, key: &str, default: i64) -> Result<i64
         },
         Some(_) => Err(OplogError::InvalidOp),
     }
+}
+
+fn group_time(obj: &Map<String, Value>, key: &str) -> Result<i64> {
+    obj.get(key)
+        .and_then(Value::as_u64)
+        .filter(|ms| *ms <= hitchd_protocol::MAX_SAFE_INTEGER)
+        .map(|ms| ms as i64)
+        .ok_or(OplogError::InvalidOp)
 }
 
 fn opt_i64(obj: &Map<String, Value>, key: &str, default: i64) -> Result<i64> {
@@ -961,6 +1017,46 @@ mod tests {
             redactor: SecretRedactor::default(),
             pending: Vec::new(),
         }
+    }
+
+    #[test]
+    fn group_metadata_is_redacted_and_removal_wins_over_late_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        let mut src = memory_store(&storage, "a");
+        let mut dst = memory_store(&storage, "b");
+        src.redactor.register_secret("test-private");
+        let create = src
+            .record_local_op(
+                "bot_group",
+                "team",
+                "upsert",
+                json!({"name":"team","description":"test-private","created_at_ms":1}),
+            )
+            .unwrap();
+        assert_eq!(create.payload_json["description"], "[REDACTED]");
+        dst.apply_remote_ops(&[create.clone()]).unwrap();
+        let key = r#"["team","bot","one"]"#;
+        let member = json!({"group_id":"team","member_kind":"bot","member_id":"one",
+                            "bot_host_node_id":"a","joined_at_ms":2});
+        let join = src
+            .record_local_op("bot_group_member", key, "upsert", member.clone())
+            .unwrap();
+        dst.apply_remote_ops(&[join.clone()]).unwrap();
+        let remove = dst
+            .record_local_op("bot_group_member", key, "delete", member)
+            .unwrap();
+        let mut late = memory_store(&storage, "c");
+        late.apply_remote_ops(&[create, remove]).unwrap();
+        assert_eq!(late.apply_remote_ops(&[join]).unwrap().stale, 1);
+        assert!(
+            !late
+                .db
+                .prepare("SELECT 1 FROM bot_group_members WHERE deleted=0")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
     }
 
     #[test]

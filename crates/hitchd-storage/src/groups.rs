@@ -1,0 +1,148 @@
+//! Oplog owns metadata writes. Only the first durable insert may trigger delivery.
+use super::{Result, Storage, StorageError, threads::label};
+use hitchd_protocol::*;
+use rusqlite::{OptionalExtension, Row, params};
+use serde_json::Value;
+
+const MESSAGES: &str = "SELECT message_id,group_id,sender_kind,sender_id,sender_name,
+    body_md,mentions_json,reply_to_id,chain_depth,origin_node_id,created_at_ms
+    FROM bot_group_messages";
+
+impl Storage {
+    pub fn group_turn_reply(&self, thread: &ThreadId, turn: &TurnId) -> Result<Option<String>> {
+        Ok(self.db()?.query_row(
+            "SELECT json_extract(payload_json,'$.final_text') FROM thread_events
+             WHERE thread_id=?1 AND turn_id=?2 AND event_kind='turn_completed' ORDER BY seq DESC LIMIT 1",
+            params![thread.0,turn.0],|r|r.get(0),
+        ).optional()?)
+    }
+
+    pub fn list_groups(&self, group: Option<&GroupId>) -> Result<Vec<BotGroupRecord>> {
+        let db = self.db()?;
+        let mut groups = db.prepare(
+            "SELECT group_id,name,description,created_at_ms,last_hlc_key FROM bot_groups
+             WHERE deleted=0 AND (?1 IS NULL OR group_id=?1) ORDER BY created_at_ms,group_id",
+        )?;
+        let mut members = db.prepare(
+            "SELECT member_kind,member_id,bot_host_node_id,muted,joined_at_ms,last_hlc_key
+             FROM bot_group_members WHERE group_id=?1 AND deleted=0 ORDER BY member_kind,member_id",
+        )?;
+        let mut rows = groups.query([group.map(|g| &g.0)])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let group_id = GroupId(row.get(0)?);
+            let members = members
+                .query_and_then([&group_id.0], |r| -> Result<_> {
+                    Ok(BotGroupMember {
+                        group_id: group_id.clone(),
+                        member_kind: serde_json::from_value(Value::String(r.get(0)?))?,
+                        member_id: r.get(1)?,
+                        bot_host_node_id: r.get::<_, Option<String>>(2)?.map(NodeId),
+                        muted: r.get(3)?,
+                        joined_at_ms: r.get(4)?,
+                        last_hlc_key: r.get(5)?,
+                        deleted: false,
+                    })
+                })?
+                .collect::<Result<_>>()?;
+            result.push(BotGroupRecord {
+                group_id,
+                name: self.redactor.redact_str(&row.get::<_, String>(1)?),
+                description: self.redactor.redact_str(&row.get::<_, String>(2)?),
+                created_at_ms: row.get(3)?,
+                last_hlc_key: row.get(4)?,
+                deleted: false,
+                members,
+            });
+        }
+        Ok(result)
+    }
+
+    fn group_message(&self, row: &Row<'_>) -> Result<BotGroupMessage> {
+        Ok(BotGroupMessage {
+            message_id: GroupMessageId(row.get(0)?),
+            group_id: GroupId(row.get(1)?),
+            sender_kind: serde_json::from_value(Value::String(row.get(2)?))?,
+            sender_id: row.get(3)?,
+            sender_name: self.redactor.redact_str(&row.get::<_, String>(4)?),
+            body_md: self.redactor.redact_str(&row.get::<_, String>(5)?),
+            mentions: serde_json::from_str(&row.get::<_, String>(6)?)?,
+            reply_to_id: row.get::<_, Option<String>>(7)?.map(GroupMessageId),
+            chain_depth: row.get(8)?,
+            origin_node_id: NodeId(row.get(9)?),
+            created_at_ms: row.get(10)?,
+        })
+    }
+
+    /// Replace a retry with the original receipt, never the uncommitted input.
+    pub fn insert_group_message(&self, msg: &mut BotGroupMessage) -> Result<bool> {
+        if msg
+            .mentions
+            .iter()
+            .chain([&msg.sender_id, &msg.origin_node_id.0])
+            .any(|v| self.redactor.sensitive_identifier(v))
+        {
+            return Err(StorageError::SensitiveIdentifier);
+        }
+        msg.body_md = self.redactor.redact_str(&msg.body_md);
+        msg.sender_name = self.redactor.redact_str(&msg.sender_name);
+        let db = self.db()?;
+        let inserted = db.execute(
+            "INSERT OR IGNORE INTO bot_group_messages(message_id,group_id,sender_kind,sender_id,sender_name,
+             body_md,mentions_json,reply_to_id,chain_depth,origin_node_id,created_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![msg.message_id.0,msg.group_id.0,label(msg.sender_kind)?,msg.sender_id,msg.sender_name,
+            msg.body_md,serde_json::to_string(&msg.mentions)?,msg.reply_to_id.as_ref().map(|id|&id.0),
+            msg.chain_depth,msg.origin_node_id.0,msg.created_at_ms],
+        )?;
+        if inserted == 0 {
+            let mut query =
+                db.prepare(&format!("{MESSAGES} WHERE group_id=?1 AND message_id=?2"))?;
+            let mut rows = query.query(params![msg.group_id.0, msg.message_id.0])?;
+            *msg = self.group_message(rows.next()?.ok_or(StorageError::InvalidGroupMessageId)?)?;
+        }
+        Ok(inserted == 1)
+    }
+
+    /// A mesh peer serves only messages it originated, so a relay cannot assert another sender.
+    pub fn group_messages_since(
+        &self,
+        group: &GroupId,
+        after: Option<&GroupMessageId>,
+        limit: u32,
+        origin: Option<&NodeId>,
+    ) -> Result<GroupSyncSinceResult> {
+        let limit = limit.clamp(1, 100) as usize;
+        let db = self.db()?;
+        let origin = origin.map(|id| &id.0);
+        let (ms, id) = if let Some(after) = after {
+            let ms = db
+                .query_row(
+                    "SELECT created_at_ms FROM bot_group_messages
+                WHERE group_id=?1 AND message_id=?2 AND (?3 IS NULL OR origin_node_id=?3)",
+                    params![group.0, after.0, origin],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => StorageError::InvalidGroupMessageId,
+                    other => other.into(),
+                })?;
+            (ms, after.0.as_str())
+        } else {
+            (i64::MIN, "")
+        };
+        let mut query = db.prepare(&format!(
+            "{MESSAGES} WHERE group_id=?1
+            AND (created_at_ms,message_id)>(?2,?3) AND (?4 IS NULL OR origin_node_id=?4)
+            ORDER BY created_at_ms ASC,message_id ASC LIMIT ?5"
+        ))?;
+        let mut messages = query
+            .query_and_then(params![group.0, ms, id, origin, limit + 1], |r| {
+                self.group_message(r)
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        let has_more = messages.len() > limit;
+        messages.truncate(limit);
+        Ok(GroupSyncSinceResult { messages, has_more })
+    }
+}

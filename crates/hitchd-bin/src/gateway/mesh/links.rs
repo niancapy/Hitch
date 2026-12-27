@@ -90,6 +90,7 @@ impl Mesh {
             return;
         }
         if let Some(state) = self.owner.get().unwrap().upgrade() {
+            state.sync_groups();
             if state.oplog_sync(&peer, None).is_err() {
                 eprintln!("Initial mesh oplog exchange failed");
             }
@@ -146,9 +147,11 @@ impl Mesh {
                         mesh.links.lock().unwrap().active.retain(|id, link| {
                             mesh.router.link_epoch(id).is_ok_and(|path| path == link.path)
                         });
+                        state.sync_groups();
                     }
                     _ = sync.tick() => {
                         let Some(state) = owner.upgrade() else { break };
+                        state.sync_groups();
                         for (peer, link) in &state.mesh.links.lock().unwrap().active {
                             if link.path.via.is_none() && state.oplog_sync(peer, None).is_err() {
                                 eprintln!("Mesh oplog exchange failed");
@@ -162,6 +165,13 @@ impl Mesh {
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => break,
                         };
+                        if let Some(msg) = value.get("group_msg") {
+                            let Some(state) = owner.upgrade() else { break };
+                            if let Err(err) = state.receive_group_message(route, msg.clone()) {
+                                eprintln!("Group message rejected or awaiting metadata ({})",err.code);
+                            }
+                            continue;
+                        }
                         if value.get("worker").is_some() {
                             let Some(state) = owner.upgrade() else { break };
                             state.receive_worker(route, value);
@@ -514,7 +524,7 @@ async fn forward(
 }
 
 impl GatewayState {
-    fn oplog_sync(&self, peer: &NodeId, message: Option<Sync>) -> RpcResult<()> {
+    fn oplog_sync(self: &Arc<Self>, peer: &NodeId, message: Option<Sync>) -> RpcResult<()> {
         if self
             .mesh
             .router
@@ -548,6 +558,26 @@ impl GatewayState {
                         return Err(invalid());
                     }
                     let report = store.apply_remote_ops(&ops).map_err(internal)?;
+                    if report.applied > 0 {
+                        let changed: std::collections::HashSet<_> = ops
+                            .iter()
+                            .filter_map(|op| match op.entity_kind.as_str() {
+                                "bot_group" => Some(GroupId(op.entity_id.clone())),
+                                "bot_group_member" => op.payload_json["group_id"]
+                                    .as_str()
+                                    .map(|id| GroupId(id.into())),
+                                _ => None,
+                            })
+                            .collect();
+                        if !changed.is_empty() {
+                            for id in changed {
+                                if let Err(err) = self.group_updated(&id) {
+                                    eprintln!("Group metadata unavailable ({})", err.code);
+                                }
+                            }
+                            self.sync_groups();
+                        }
+                    }
                     if ops.len() < PAGE_SIZE || report.duplicates == ops.len() {
                         return Ok(());
                     }

@@ -34,6 +34,7 @@
 //! Standalone terminal diffs require a live session or an exit within the configured retention.
 pub mod acp_pool;
 mod bot_factory;
+mod groups;
 mod events;
 mod inbox;
 mod lody;
@@ -116,6 +117,9 @@ pub struct GatewayState {
     tool_mind: Arc<hitchd_orchestrator::bot_mind::BotMindStore>,
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
     bot_lifecycle: Arc<m5::GatewayBotLifecycle>,
+    group_updates: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
+    group_sync: Mutex<groups::SyncCursors>,
+    group_turns: Mutex<HashMap<hitchd_protocol::TurnId, u8>>,
     quota_updates: tokio::sync::broadcast::Sender<hitchd_protocol::NodeQuotaSummary>,
     active_version: Mutex<String>,
     upgrade: Arc<tokio::sync::Mutex<m6::UpgradeController>>,
@@ -157,6 +161,9 @@ impl GatewayState {
             tool_mind,
             takeovers,
             bot_lifecycle,
+            group_updates: tokio::sync::broadcast::channel(256).0,
+            group_turns: Mutex::default(),
+            group_sync: Mutex::default(),
             quota_updates: tokio::sync::broadcast::channel(64).0,
             active_version: Mutex::new(VERSION.to_owned()),
             upgrade,

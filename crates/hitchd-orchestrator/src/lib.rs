@@ -7,6 +7,7 @@ pub mod board_mcp;
 pub mod bot_host;
 pub mod bot_mind;
 mod context_firewall;
+pub mod group_chat;
 mod handoff;
 mod profiles;
 mod quota;

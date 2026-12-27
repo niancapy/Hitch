@@ -291,6 +291,13 @@ impl GatewayState {
         call: RpcCall,
     ) -> RpcResult<Value> {
         self.local(&route.target_node_id)?;
+        // Only a read-only, origin-scoped page may cross the group RPC boundary.
+        if let RpcCall::GroupSyncSince(p) = call {
+            if !(route.is_direct() || route.is_origin_verified()) {
+                return Err(error(403, "Unverified group sync"));
+            }
+            return encode(self.group_page(p, Some(&route.origin_node_id))?);
+        }
         if matches!(call, RpcCall::InboxListProposals(_) | RpcCall::InboxResolveProposal(_)) {
             return Err(error(403, "Local owner decisions only"));
         }

@@ -1,6 +1,7 @@
 //! Shared Hitch wire types. Rust owns the JSON representation and TS bindings.
 mod board;
 mod ecosystem;
+mod groups;
 pub mod inspect;
 mod lody;
 mod node;
@@ -15,6 +16,7 @@ mod workspace;
 
 pub use board::*;
 pub use ecosystem::*;
+pub use groups::*;
 pub use inspect::*;
 pub use lody::*;
 pub use node::*;
@@ -47,6 +49,8 @@ ids!(
     IssueId,
     CommentId,
     BotId,
+    GroupId,
+    GroupMessageId,
     BindingId,
     TakeoverId,
     ThreadId,

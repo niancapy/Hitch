@@ -4,6 +4,7 @@
 
 mod board;
 mod bots;
+mod groups;
 mod lody;
 #[path = "../migrations/mod.rs"]
 mod migrations;
@@ -54,6 +55,8 @@ pub enum StorageError {
     ProjectNotFound,
     #[error("bot does not exist or was deleted")]
     BotNotFound,
+    #[error("message identifier outside this group")]
+    InvalidGroupMessageId,
     #[error("proposal_{0}")]
     ProposalUnavailable(String),
     #[error("PTY session does not exist")]

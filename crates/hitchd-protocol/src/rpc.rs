@@ -101,6 +101,10 @@ pub enum RpcEvent {
     BoardUpdated(Box<BoardUpdateEvent>),
     #[serde(rename = "event.bot_updated")]
     BotUpdated(BotRecord),
+    #[serde(rename = "event.group_updated")]
+    GroupUpdated(BotGroupRecord),
+    #[serde(rename = "event.group_message_received")]
+    GroupMessageReceived(BotGroupMessage),
     #[serde(rename = "event.takeover_updated")]
     TakeoverUpdated(ProjectTakeover),
     #[serde(rename = "event.queue_updated")]
@@ -208,6 +212,13 @@ methods! {
     BoardCommentAdd: "board.comment_add" (BoardCommentAddParams) -> BoardComment,
     BoardCommentsList: "board.comments_list" (IssueParams) -> Vec<BoardComment>,
     BoardVerifyRun: "board.verify_run" (BoardVerifyRunParams) -> VerifyGateReceipt,
+    GroupCreate: "group.create" (GroupCreateParams) -> BotGroupRecord,
+    GroupList: "group.list" (GroupListParams) -> Vec<BotGroupRecord>,
+    GroupAddMember: "group.add_member" (GroupAddMemberParams) -> BotGroupRecord,
+    GroupRemoveMember: "group.remove_member" (GroupRemoveMemberParams) -> BotGroupRecord,
+    GroupPostMessage: "group.post_message" (GroupPostMessageParams) -> BotGroupMessage,
+    GroupListMessages: "group.list_messages" (GroupListMessagesParams) -> Vec<BotGroupMessage>,
+    GroupSyncSince: "group.sync_since" (GroupSyncSinceParams) -> GroupSyncSinceResult,
     BotList: "bot.list" (EmptyParams) -> Vec<BotRecord>,
     BotGet: "bot.get" (BotGetParams) -> BotRecord,
     BotUpsert: "bot.upsert" (BotUpsertParams) -> BotRecord,

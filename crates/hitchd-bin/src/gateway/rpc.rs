@@ -206,6 +206,13 @@ impl GatewayState {
     pub(super) async fn dispatch(self: &std::sync::Arc<Self>, call: RpcCall) -> RpcResult<Value> {
         let profiles = WorkerProfileRegistry::new(self.hub.storage.clone());
         match call {
+            RpcCall::GroupCreate(_)
+            | RpcCall::GroupList(_)
+            | RpcCall::GroupAddMember(_)
+            | RpcCall::GroupRemoveMember(_)
+            | RpcCall::GroupPostMessage(_)
+            | RpcCall::GroupListMessages(_)
+            | RpcCall::GroupSyncSince(_) => self.dispatch_group(call),
             RpcCall::ProfileList(_) => encode(profiles.list().map_err(orchestration_error)?),
             RpcCall::ProfileUpsert(p) => {
                 let id = p.profile_id.clone();

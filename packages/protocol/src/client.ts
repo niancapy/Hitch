@@ -1,5 +1,5 @@
 import type {
-  BoardUpdateEvent, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
+  BoardUpdateEvent, BotGroupMessage, BotGroupRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
   NodeQuotaSummary, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
@@ -22,6 +22,8 @@ export interface ClientOptions {
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
   onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
   onBoardUpdated?: (event: BoardUpdateEvent) => void;
+  onGroupUpdated?: (group: BotGroupRecord) => void;
+  onGroupMessageReceived?: (message: BotGroupMessage) => void;
   onBotUpdated?: (bot: BotRecord) => void;
   onTakeoverUpdated?: (takeover: ProjectTakeover) => void;
   onQueueUpdated?: (event: QueueUpdatedNotification) => void;
@@ -185,6 +187,12 @@ export class HitchRpcClient implements RpcClient {
         case "event.board_updated":
           this.options.onBoardUpdated?.(frame.params);
           for (const notify of this.boardListeners) notify(frame.params);
+          return;
+        case "event.group_updated":
+          this.options.onGroupUpdated?.(frame.params);
+          return;
+        case "event.group_message_received":
+          this.options.onGroupMessageReceived?.(frame.params);
           return;
         case "event.bot_updated":
           this.options.onBotUpdated?.(frame.params);
