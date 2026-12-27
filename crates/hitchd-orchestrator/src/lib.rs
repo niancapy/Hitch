@@ -80,3 +80,5 @@ mod tests {
         assert_ne!(BoardColumnState::Blocked, BoardColumnState::InReview);
     }
 }
+
+pub mod channels;
