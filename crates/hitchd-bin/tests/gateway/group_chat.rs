@@ -154,10 +154,7 @@ async fn group_chat_three_hosts_sync_wake_redact_and_recover() {
     )
     .await;
     until(|| logs[1].0.lock().unwrap().len() == 2).await;
-    let dir = c.dir.clone();
-    let storage = Arc::downgrade(&c.hub.storage);
-    drop(c);
-    until(|| storage.strong_count() == 0).await;
+    let dir = offline(c).await;
     // Force the missed wakeup onto a second page while newer UUIDs arrive.
     let mut expected = vec![first.clone(), single.clone()];
     for i in 0..64 {
@@ -200,6 +197,167 @@ async fn group_chat_three_hosts_sync_wake_redact_and_recover() {
         [1, 2, 2]
     );
     assert!(logs[2].0.lock().unwrap()[1].contains("offline"));
+}
+
+async fn offline(server: Server) -> Arc<TempDir> {
+    let dir = server.dir.clone();
+    let storage = Arc::downgrade(&server.hub.storage);
+    drop(server);
+    until(|| storage.strong_count() == 0).await;
+    dir
+}
+
+fn messages(server: &Server, group: &GroupId) -> Vec<BotGroupMessage> {
+    server
+        .hub
+        .storage
+        .group_messages_since(group, None, 10, None)
+        .unwrap()
+        .messages
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_chat_removed_sender_does_not_block_replay() {
+    let a = node("alpha", &Recorder::default()).await;
+    let log = Recorder::default();
+    let b = node("beta", &log).await;
+    let mut ws = a.connect().await;
+    mesh::pair(&mut b.connect().await, &a).await;
+    until(|| a.hub.storage.list_bots().unwrap().len() == 2).await;
+    let id = rpc(&mut ws, "group.create", json!({"name":"Replay"})).await["group_id"].clone();
+    let group: GroupId = serde_json::from_value(id.clone()).unwrap();
+    let member = |bot: &str| json!({"group_id":id,"member_kind":"bot","member_id":bot});
+    for bot in ["alpha", "beta"] {
+        rpc(&mut ws, "group.add_member", member(bot)).await;
+    }
+    let members = || b.hub.storage.list_groups(Some(&group)).unwrap();
+    until(|| members().first().is_some_and(|g| g.members.len() == 2)).await;
+    rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":id,"body_md":"answer-me","mentions":["alpha"]}),
+    )
+    .await;
+    until(|| messages(&b, &group).len() == 2).await;
+    let first = messages(&b, &group).pop().unwrap();
+    assert_eq!(first.sender_id, "alpha");
+    rpc(&mut ws, "group.remove_member", member("alpha")).await;
+    until(|| members()[0].members.len() == 1).await;
+    let dir = offline(b).await;
+
+    // Seed missed history on the origin only, including a mismatched host.
+    let mut missed = first.clone();
+    missed.message_id = GroupMessageId(uuid::Uuid::now_v7().to_string());
+    missed.mentions = vec!["all".into()];
+    assert!(a.hub.storage.insert_group_message(&mut missed).unwrap());
+    let mut invalid = missed.clone();
+    invalid.message_id = GroupMessageId(uuid::Uuid::now_v7().to_string());
+    invalid.sender_id = "beta".into();
+    assert!(a.hub.storage.insert_group_message(&mut invalid).unwrap());
+    let second = rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":id,"body_md":"after removal","mentions":["beta"]}),
+    )
+    .await;
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    state.spawner = Arc::new(log.clone());
+    let b = Server::bind(dir, state).await;
+    until(|| {
+        messages(&b, &group)
+            .iter()
+            .any(|m| m.body_md == "after removal")
+    })
+    .await;
+    let rows = messages(&b, &group);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1], first);
+    assert_eq!(rows[2], missed);
+    assert_eq!(json!(rows[3]), second);
+    until(|| !log.0.lock().unwrap().is_empty()).await;
+    let prompts = log.0.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("after removal"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_chat_controller_receives_live_and_offline_bot_replies() {
+    let a = mesh::node().await;
+    let logs = [Recorder::default(), Recorder::default()];
+    let b = node("beta", &logs[0]).await;
+    let c = node("gamma", &logs[1]).await;
+    let mut ws = a.connect().await;
+    for host in [&b, &c] {
+        mesh::pair(&mut ws, host).await;
+    }
+    until(|| a.hub.storage.list_bots().unwrap().len() == 2).await;
+    let id = rpc(&mut ws, "group.create", json!({"name":"Remote"})).await["group_id"].clone();
+    let group: GroupId = serde_json::from_value(id.clone()).unwrap();
+    for bot in ["beta", "gamma"] {
+        rpc(
+            &mut ws,
+            "group.add_member",
+            json!({"group_id":id,"member_kind":"bot","member_id":bot}),
+        )
+        .await;
+    }
+    for host in [&b, &c] {
+        until(|| {
+            host.hub
+                .storage
+                .list_groups(Some(&group))
+                .unwrap()
+                .first()
+                .is_some_and(|g| g.members.len() == 2)
+        })
+        .await;
+    }
+    let mut events = a.connect().await;
+    let question = rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":id,"body_md":"answer-me","mentions":["all"]}),
+    )
+    .await;
+    until(|| logs.iter().all(|log| log.0.lock().unwrap().len() == 1)).await;
+    let mut senders = Vec::new();
+    for _ in 0..3 {
+        let event = next(&mut events).await;
+        assert_eq!(event["method"], "event.group_message_received");
+        let msg = &event["params"];
+        if msg != &question {
+            assert_eq!(msg["reply_to_id"], question["message_id"]);
+            assert_eq!(msg["body_md"], "answer");
+            senders.push(msg["sender_id"].as_str().unwrap().to_owned());
+        }
+    }
+    senders.sort();
+    assert_eq!(senders, ["beta", "gamma"]);
+    drop(events);
+    drop(ws);
+    let dir = offline(a).await;
+    let missed = rpc(
+        &mut b.connect().await,
+        "group.post_message",
+        json!({"group_id":id,"body_md":"answer-me offline","mentions":["beta"]}),
+    )
+    .await;
+    let question_id: GroupMessageId = serde_json::from_value(missed["message_id"].clone()).unwrap();
+    let reply = |server: &Server| {
+        messages(server, &group)
+            .into_iter()
+            .find(|m| m.reply_to_id.as_ref() == Some(&question_id))
+    };
+    until(|| reply(&b).is_some()).await;
+    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let a = Server::bind(dir, state).await;
+    until(|| reply(&a).is_some()).await;
+    assert_eq!(reply(&a), reply(&b));
+    assert_eq!(reply(&a).unwrap().sender_id, "beta");
+    assert_eq!(
+        logs.each_ref().map(|log| log.0.lock().unwrap().len()),
+        [2, 1]
+    );
 }
 
 #[tokio::test]

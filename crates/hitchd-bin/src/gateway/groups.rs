@@ -52,15 +52,14 @@ fn member_host(group: &BotGroupRecord, id: &str, host: &NodeId) -> bool {
     })
 }
 
-fn hosts(group: &BotGroupRecord) -> HashSet<&NodeId> {
-    group
-        .members
-        .iter()
-        .filter_map(|m| m.bot_host_node_id.as_ref())
-        .collect()
-}
-
 impl GatewayState {
+    fn require_group_peer(&self, node: &NodeId) -> RpcResult<()> {
+        if self.mesh.peers.get_peer(node).map_err(internal)?.is_none() {
+            return Err(error(403, "Trusted group peer required"));
+        }
+        Ok(())
+    }
+
     pub(super) fn next_bot_depth(&self, turn: &TurnId) -> RpcResult<u8> {
         let parent = self
             .group_turns
@@ -167,10 +166,10 @@ impl GatewayState {
         p: GroupSyncSinceParams,
         peer: Option<&NodeId>,
     ) -> RpcResult<GroupSyncSinceResult> {
-        let group = self.group(&p.group_id)?;
-        if peer.is_some_and(|node| !hosts(&group).contains(node)) {
-            return Err(error(403, "Group member host required"));
+        if let Some(node) = peer {
+            self.require_group_peer(node)?;
         }
+        self.group(&p.group_id)?;
         self.hub
             .storage
             .group_messages_since(
@@ -236,13 +235,14 @@ impl GatewayState {
             origin_node_id: local.clone(),
             created_at_ms: now_ms(),
         };
-        self.commit_group_message(&group, msg)
+        self.commit_group_message(&group, msg, false)
     }
 
     fn commit_group_message(
         self: &Arc<Self>,
         group: &BotGroupRecord,
         mut msg: BotGroupMessage,
+        replay: bool,
     ) -> RpcResult<BotGroupMessage> {
         let local = self.mesh.identity.node_id();
         if !valid_id(&msg.message_id)
@@ -254,18 +254,29 @@ impl GatewayState {
         {
             return Err(invalid());
         }
-        match msg.sender_kind {
-            GroupSenderKind::Human if msg.sender_id == "owner" && msg.chain_depth == 0 => {}
-            GroupSenderKind::Bot
-                if (1..=MAX_GROUP_BOT_CHAIN).contains(&msg.chain_depth)
-                    && member_host(group, &msg.sender_id, &msg.origin_node_id) => {}
+        let inactive_sender = match msg.sender_kind {
+            GroupSenderKind::Human if msg.sender_id == "owner" && msg.chain_depth == 0 => false,
+            GroupSenderKind::Bot if (1..=MAX_GROUP_BOT_CHAIN).contains(&msg.chain_depth) => {
+                !member_host(group, &msg.sender_id, &msg.origin_node_id)
+            }
             _ => return Err(error(403, "Invalid group sender")),
+        };
+        if inactive_sender
+            && (!replay
+                || !self
+                    .hub
+                    .storage
+                    .removed_group_bot_host(&msg)
+                    .map_err(internal)?)
+        {
+            return Err(error(403, "Invalid group sender"));
         }
-        let destinations = hosts(group);
-        if &msg.origin_node_id != local && !destinations.contains(local) {
-            return Err(error(403, "Not a group member host"));
-        }
-        if !self
+        let peers = if &msg.origin_node_id == local {
+            Some(self.mesh.peers.list_peers().map_err(internal)?)
+        } else {
+            None
+        };
+        let inserted = self
             .hub
             .storage
             .insert_group_message(&mut msg)
@@ -274,15 +285,21 @@ impl GatewayState {
                     invalid()
                 }
                 other => internal(other),
-            })?
-        {
+            })?;
+        if !inserted || inactive_sender {
             return Ok(msg);
         }
         let _ = self
             .group_updates
             .send(RpcEvent::GroupMessageReceived(msg.clone()));
-        if &msg.origin_node_id == local {
+        if let Some(peers) = peers {
             let payload = json!({"group_msg":msg});
+            let destinations: HashSet<_> = group
+                .members
+                .iter()
+                .filter_map(|m| m.bot_host_node_id.as_ref())
+                .chain(peers.iter().map(|p| &p.peer_node_id))
+                .collect();
             for peer in destinations.into_iter().filter(|peer| *peer != local) {
                 if self
                     .mesh
@@ -312,7 +329,8 @@ impl GatewayState {
         if msg.origin_node_id != route.origin_node_id {
             return Err(error(403, "Group origin mismatch"));
         }
-        self.commit_group_message(&self.group(&msg.group_id)?, msg)?;
+        self.require_group_peer(&route.origin_node_id)?;
+        self.commit_group_message(&self.group(&msg.group_id)?, msg, false)?;
         Ok(())
     }
 
@@ -470,9 +488,6 @@ impl GatewayState {
                 continue;
             }
             for group in &groups {
-                if !hosts(group).contains(self.mesh.identity.node_id()) {
-                    continue;
-                }
                 let key = (peer.clone(), group.group_id.clone());
                 let cursor = self
                     .group_sync
@@ -528,7 +543,19 @@ impl GatewayState {
                 {
                     return Err(invalid());
                 }
-                self.commit_group_message(&group, msg)?;
+                // Replays can predate a membership change. Only a new row needs authorization.
+                if !self
+                    .hub
+                    .storage
+                    .group_message_exists(id, &msg.message_id)
+                    .map_err(internal)?
+                    && let Err(err) = self.commit_group_message(&group, msg, true)
+                {
+                    if !matches!(err.code, 403 | -32602) {
+                        return Err(err);
+                    }
+                    eprintln!("Skipping rejected group history entry ({})", err.code);
+                }
                 *after = Some(position);
             }
             if !page.has_more {
@@ -638,5 +665,23 @@ mod tests {
                 .unwrap();
             assert_eq!(event, RpcEvent::GroupMessageReceived(expected));
         }
+
+        let route = b.mesh.router.route_to(target).unwrap();
+        let key = r#"["g","bot","removed"]"#;
+        let member = json!({
+            "group_id":"g","member_kind":"bot","member_id":"removed",
+            "bot_host_node_id":route.origin_node_id,"joined_at_ms":1
+        });
+        c.record_and_broadcast_op("bot_group_member", key, "upsert", member.clone())
+            .unwrap();
+        c.record_and_broadcast_op("bot_group_member", key, "delete", member)
+            .unwrap();
+        let live = json!({
+            "group_id":"g","message_id":Uuid::now_v7().to_string(),
+            "sender_kind":"bot","sender_id":"removed","sender_name":"Removed",
+            "origin_node_id":route.origin_node_id,"body_md":"live","mentions":["all"],
+            "chain_depth":1,"created_at_ms":now_ms()
+        });
+        assert_eq!(c.receive_group_message(route, live).unwrap_err().code, 403);
     }
 }

@@ -74,6 +74,23 @@ impl Storage {
         })
     }
 
+    pub fn group_message_exists(&self, group: &GroupId, id: &GroupMessageId) -> Result<bool> {
+        Ok(self.db()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_group_messages WHERE group_id=?1 AND message_id=?2)",
+            params![group.0, id.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn removed_group_bot_host(&self, msg: &BotGroupMessage) -> Result<bool> {
+        Ok(self.db()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_group_members WHERE group_id=?1 AND member_kind='bot'
+             AND member_id=?2 AND bot_host_node_id=?3 AND deleted=1)",
+            params![msg.group_id.0, msg.sender_id, msg.origin_node_id.0],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Replace a retry with the original receipt, never the uncommitted input.
     pub fn insert_group_message(&self, msg: &mut BotGroupMessage) -> Result<bool> {
         if msg
