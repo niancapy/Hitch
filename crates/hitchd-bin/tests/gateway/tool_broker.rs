@@ -1,0 +1,413 @@
+use super::*;
+use hitchd_acp::{
+    config::NodeLocalConfig,
+    process_cage::{ManagedChild, ManagedCommandSpec},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::TcpListener,
+};
+
+const HITCHD: &str = env!("CARGO_BIN_EXE_hitchd");
+
+#[tokio::test]
+async fn proxy_rejects_non_loopback_and_arbitrary_token_names() {
+    for (url, key) in [
+        ("http://192.0.2.1:1234", "HITCH_TOOL_BROKER_TOKEN"),
+        ("http://127.0.0.1:1234@invalid", "HITCH_TOOL_BROKER_TOKEN"),
+        ("http://127.0.0.1:1234", "OTHER"),
+    ] {
+        let mut child = ManagedChild::spawn(
+            ManagedCommandSpec::new(HITCHD)
+                .args(["tool-proxy", "--url", url, "--token-env", key])
+                .env(key, "fixture"),
+        )
+        .unwrap();
+        drop(child.take_stdin());
+        assert!(
+            !timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+// Observe session/new in memory. Neither the fixture nor the proxy writes the token to disk.
+const ACP: &str = r#"
+import readline from 'node:readline';
+import net from 'node:net';
+let turn;
+for await (const line of readline.createInterface({input:process.stdin})) {
+    const {id,method,params} = JSON.parse(line);
+    let result = {};
+    if (method === 'initialize') result = {protocolVersion:1,agentCapabilities:{mcpCapabilities:{}}};
+    if (method === 'session/new') {
+        const channel = net.connect(Number(process.argv[2]), '127.0.0.1');
+        turn = new Promise(resolve => channel.once('close', resolve));
+        channel.end(JSON.stringify(params.mcpServers));
+        result = {sessionId:'home'};
+    }
+    if (method === 'session/prompt') {
+        await turn;
+        result = {stopReason:'end_turn'};
+    }
+    if (id !== undefined) console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
+}
+"#;
+
+#[tokio::test]
+async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let script = dir.path().join("acp.mjs");
+    std::fs::write(&script, ACP).unwrap();
+    let mut cfg = NodeLocalConfig::load_or_default(&home).unwrap();
+    cfg.agents.codex.enabled = true;
+    cfg.agents.codex.binary_path = Some("node".into());
+    cfg.agents.codex.args = vec![
+        script.display().to_string(),
+        sink.local_addr().unwrap().port().to_string(),
+    ];
+    cfg.save_atomic(&home).unwrap();
+    let mut daemon = ManagedChild::spawn(
+        ManagedCommandSpec::new(HITCHD)
+            .args([
+                "daemon",
+                "--listen",
+                "127.0.0.1:0",
+                "--mesh-listen",
+                "127.0.0.1:0",
+                "--home",
+            ])
+            .arg(dir.path()),
+    )
+    .unwrap();
+    let mut lines = BufReader::new(daemon.take_stdout().unwrap()).lines();
+    let ready = timeout(Duration::from_secs(15), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let addr = ready.strip_prefix("hitchd listening on ").unwrap();
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    assert!(GatewayState::open(home.clone()).is_err());
+    let thread = call(
+        &mut ws,
+        "thread.create",
+        json!({"target_node_id":cfg.node_id,"adapter":{"slot":"codex"},
+        "thread_kind":"bot_home","permission_mode":"ask","bot_id":"owner"}),
+    )
+    .await;
+    let id = thread["result"]["thread_id"].as_str().unwrap();
+    for bot in ["owner", "other"] {
+        let r = call(
+            &mut ws,
+            "bot.upsert",
+            json!({
+                "bot_id": bot, "name": bot, "host_node_id": cfg.node_id,
+                "visible_nodes": [cfg.node_id], "default_profile": "p",
+                "home_thread_id": (bot=="owner").then_some(id)
+            }),
+        )
+        .await;
+        assert!(r["result"].is_object(), "{r}");
+    }
+    let r = call(
+        &mut ws,
+        "bot.mind_put",
+        json!({"bot_id":"other","soul_md":"private to other"}),
+    )
+    .await;
+    assert!(r["result"].is_object(), "{r}");
+    let home_thread = ThreadId(id.into());
+    subscribe(&mut ws, &home_thread, 0).await;
+    let r = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"hello"}),
+    )
+    .await;
+    assert!(r.get("result").is_some(), "{r}");
+    let (mut socket, _) = timeout(Duration::from_secs(5), sink.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut bytes = Vec::new();
+    socket.read_to_end(&mut bytes).await.unwrap();
+    let servers: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(servers.len(), 1);
+    let server = &servers[0];
+    let args: Vec<String> = serde_json::from_value(server["args"].clone()).unwrap();
+    assert_eq!(args[0], "tool-proxy");
+    assert_eq!(args[1], "--url");
+    assert_eq!(args[3..], ["--token-env", "HITCH_TOOL_BROKER_TOKEN"]);
+    let addr = args[2]
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let mut bad = TcpStream::connect(("127.0.0.1", addr)).await.unwrap();
+    bad.write_all(b"GET /internal/bot-tools HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut status = String::new();
+    bad.read_to_string(&mut status).await.unwrap();
+    assert!(status.starts_with("HTTP/1.1 401"));
+    let mut spec = ManagedCommandSpec::new(server["command"].as_str().unwrap())
+        .args(args)
+        .env("HITCH_HOME", dir.path());
+    for entry in server["env"].as_array().unwrap() {
+        spec = spec.env(
+            entry["name"].as_str().unwrap(),
+            entry["value"].as_str().unwrap(),
+        );
+    }
+    let mut proxy = ManagedChild::spawn(spec).unwrap();
+    let mut mcp = Mcp {
+        stdin: proxy.take_stdin().unwrap(),
+        stdout: BufReader::new(proxy.take_stdout().unwrap()).lines(),
+    };
+    let init = mcp
+        .request("initialize", json!({"protocolVersion":"2025-06-18"}))
+        .await;
+    assert_eq!(init["protocolVersion"], "2025-06-18");
+    mcp.stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    let first = mcp.request("tools/list", json!({})).await;
+    let names: Vec<_> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "mind_read",
+            "mind_write",
+            "msg_send",
+            "worker_dispatch",
+            "needs_you",
+            "capability_load",
+            "hitch_action"
+        ]
+    );
+
+    let list = json!({"pack":"board","action":"issue_list","payload":{}});
+    mcp.reject("hitch_action", list.clone(), "capability_load_required")
+        .await;
+    let board = mcp.tool("capability_load", json!({"pack":"board"})).await;
+    assert_eq!(board["actions"]["issue_list"]["type"], "object");
+    assert_eq!(
+        board["actions"]["verify_run"]["required"],
+        json!(["issue_id"])
+    );
+    assert_eq!(mcp.tool("hitch_action", list).await["issues"], json!([]));
+    mcp.reject(
+        "hitch_action",
+        json!({
+            "pack":"board","action":"issue_move","payload":{"bypass_gate_by_human":true}
+        }),
+        "bypass_gate_by_human_forbidden",
+    )
+    .await;
+
+    mcp.tool(
+        "mind_write",
+        json!({"op":"update_soul","content":"local soul"}),
+    )
+    .await;
+    assert_eq!(
+        mcp.tool("mind_read", json!({"target":"soul"})).await["content"],
+        "local soul"
+    );
+    mcp.reject(
+        "mind_read",
+        json!({"target":"soul","bot_id":"other"}),
+        "invalid_arguments",
+    )
+    .await;
+    mcp.reject(
+        "mind_write",
+        json!({"op":"update_soul","content":"forged","bot_id":"other"}),
+        "invalid_arguments",
+    )
+    .await;
+    mcp.tool(
+        "mind_write",
+        json!({"op":"write_topic","topic":"plan","content":"ship"}),
+    )
+    .await;
+    assert_eq!(
+        mcp.tool("mind_read", json!({"target":"topic","topic":"plan"}))
+            .await["content"],
+        "ship"
+    );
+    mcp.tool("mind_write", json!({"op":"remember","fact":"a fact"}))
+        .await;
+    let found = mcp
+        .tool(
+            "mind_read",
+            json!({"target":"memory_search","query":"fact"}),
+        )
+        .await;
+    assert!(found["content"].as_str().unwrap().contains("a fact"));
+    mcp.reject(
+        "mind_write",
+        json!({"op":"remember","fact":"sk-fixture123456"}),
+        "secret_detected",
+    )
+    .await;
+    mcp.reject(
+        "worker_dispatch",
+        json!({"op":"catalog","depth":0}),
+        "invalid_arguments",
+    )
+    .await;
+    assert!(mcp.tool("worker_dispatch", json!({"op":"catalog"})).await["entries"].is_array());
+    mcp.tool("capability_load", json!({"pack":"bot_factory"}))
+        .await;
+    let bots = mcp
+        .tool(
+            "hitch_action",
+            json!({"pack":"bot_factory","action":"bots_summary","payload":{}}),
+        )
+        .await;
+    assert!(
+        bots["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["bot_id"] == "owner")
+    );
+    let hosts = mcp
+        .tool(
+            "hitch_action",
+            json!({"pack":"bot_factory","action":"hosts_summary","payload":{}}),
+        )
+        .await;
+    assert!(hosts["hosts"].is_array());
+    mcp.reject(
+        "needs_you",
+        json!({"kind":"decision","title":"choose"}),
+        "not_enabled_yet",
+    )
+    .await;
+    for (pack, action) in [
+        ("takeover", "inspect_candidate"),
+        ("group_admin", "group_list"),
+    ] {
+        mcp.tool("capability_load", json!({"pack":pack})).await;
+        mcp.reject(
+            "hitch_action",
+            json!({"pack":pack,"action":action,"payload":{}}),
+            "not_enabled_yet",
+        )
+        .await;
+    }
+    let sent = mcp
+        .tool(
+            "msg_send",
+            json!({"targets":[{"channel":"user_dm"}],"text":"ready sk-fixture123456"}),
+        )
+        .await;
+    assert_eq!(sent["delivered"], "user_dm");
+    let events = subscribe(&mut ws, &home_thread, 0).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_kind == ThreadEventKind::AssistantDelta
+                && event.payload["text"] == "ready [REDACTED]")
+    );
+    assert_eq!(mcp.request("tools/list", json!({})).await, first);
+
+    let changed = call(
+        &mut ws,
+        "bot.upsert",
+        json!({
+            "bot_id": "owner", "name": "owner", "host_node_id": cfg.node_id,
+            "visible_nodes": [], "default_profile": "p", "home_thread_id":id
+        }),
+    )
+    .await;
+    assert!(changed.get("result").is_some(), "{changed}");
+    mcp.reject("mind_read", json!({"target":"soul"}), "scope_denied")
+        .await;
+    drop(mcp);
+    drop(socket);
+    assert!(
+        timeout(Duration::from_secs(5), proxy.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.mind_dir().join("bots/other/SOUL.md")).unwrap(),
+        "private to other"
+    );
+    timeout(Duration::from_secs(5), async {
+        while !subscribe(&mut ws, &home_thread, 0)
+            .await
+            .iter()
+            .any(|e| e.event_kind == ThreadEventKind::TurnCompleted)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let r = call(&mut ws, "bot.sleep", json!({"bot_id":"owner"})).await;
+    assert!(r.get("result").is_some(), "{r}");
+    timeout(Duration::from_secs(6), async {
+        while TcpStream::connect(("127.0.0.1", addr)).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+struct Mcp {
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Mcp {
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let req = json!({"jsonrpc":"2.0","id":"test","method":method,"params":params});
+        self.stdin
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = timeout(Duration::from_secs(5), self.stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!line.contains("private to other"));
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], "test");
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    }
+
+    async fn tool(&mut self, name: &str, arguments: Value) -> Value {
+        let result = self
+            .request("tools/call", json!({"name":name,"arguments":arguments}))
+            .await;
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        result["structuredContent"].clone()
+    }
+
+    async fn reject(&mut self, name: &str, arguments: Value, reason: &str) {
+        let result = self
+            .request("tools/call", json!({"name":name,"arguments":arguments}))
+            .await;
+        assert_eq!(result["isError"], true, "{name}: {result}");
+        assert_eq!(result["structuredContent"]["error"], reason);
+    }
+}

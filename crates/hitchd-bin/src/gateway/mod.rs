@@ -46,6 +46,7 @@ mod rpc;
 mod runtime;
 mod settings;
 mod socket;
+mod tool_router;
 mod workspace;
 
 pub use events::ThreadEventHub;
@@ -110,6 +111,7 @@ pub struct GatewayState {
     mesh: mesh::Mesh,
     board: std::sync::OnceLock<Arc<hitchd_orchestrator::board::BoardEngine>>,
     bots: hitchd_orchestrator::bot_host::BotHostManager,
+    tool_mind: tokio::sync::Mutex<hitchd_orchestrator::bot_mind::BotMindStore>,
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
     bot_lifecycle: Arc<m5::GatewayBotLifecycle>,
     quota_updates: tokio::sync::broadcast::Sender<hitchd_protocol::NodeQuotaSummary>,
@@ -146,6 +148,10 @@ impl GatewayState {
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
             board: Default::default(),
             bots,
+            tool_mind: tokio::sync::Mutex::new(hitchd_orchestrator::bot_mind::BotMindStore::new(
+                home.mind_dir(),
+                redactor.clone(),
+            )),
             takeovers,
             bot_lifecycle,
             quota_updates: tokio::sync::broadcast::channel(64).0,

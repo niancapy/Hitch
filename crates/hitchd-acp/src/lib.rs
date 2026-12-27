@@ -13,6 +13,7 @@ pub mod registry;
 pub mod scheduling;
 pub mod stdio_acp;
 mod system_pi;
+pub mod tool_broker;
 
 pub use capability_cache::{
     CapabilityCacheGuard, CapabilityProbeMergeResult, DEFAULT_CAPABILITY_TTL_MS, LaunchProbeInput,
@@ -40,9 +41,18 @@ pub async fn spawn_endpoint(
     config: AcpSessionConfig,
     permission_handler: Arc<dyn AcpPermissionHandler>,
 ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+    spawn_endpoint_with_tools(registry, config, permission_handler, None).await
+}
+
+pub async fn spawn_endpoint_with_tools(
+    registry: &NodeAgentRegistry,
+    config: AcpSessionConfig,
+    permission_handler: Arc<dyn AcpPermissionHandler>,
+    tools: Option<&tool_broker::BotToolBroker>,
+) -> Result<Box<dyn AcpEndpoint>, AcpError> {
     match config.adapter {
         AdapterKind::BuiltinPi | AdapterKind::SystemPi => Ok(Box::new(
-            pi_endpoint::PiAcpEndpoint::spawn(registry, config, permission_handler).await?,
+            pi_endpoint::PiAcpEndpoint::spawn(registry, config, permission_handler, tools).await?,
         )),
         AdapterKind::Codex
         | AdapterKind::Antigravity

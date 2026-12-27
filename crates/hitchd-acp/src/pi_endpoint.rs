@@ -111,6 +111,7 @@ impl PiAcpEndpoint {
         registry: &NodeAgentRegistry,
         config: AcpSessionConfig,
         handler: Arc<dyn AcpPermissionHandler>,
+        tools: Option<&crate::tool_broker::BotToolBroker>,
     ) -> Result<Self, AcpError> {
         let permissions = Arc::new(Permissions {
             handler,
@@ -128,6 +129,7 @@ impl PiAcpEndpoint {
             permissions.clone(),
             config.os_sandbox,
             &config.extra_args,
+            tools,
         )
         .await
         .map_err(|error| match error {
