@@ -24,6 +24,8 @@ const PATH_START_MARKER: &str = "__HITCH_PATH_START__";
 #[cfg(unix)]
 const PATH_END_MARKER: &str = "__HITCH_PATH_END__";
 
+const DISABLE_PATH_HYDRATION_ENV: &str = "HITCH_DISABLE_PATH_HYDRATION";
+
 static HYDRATED_PATH_CACHE: OnceLock<RwLock<String>> = OnceLock::new();
 
 /// Return the process-cached hydrated `PATH`, capturing login shell PATH on Unix and merging
@@ -44,30 +46,51 @@ pub fn refresh_hydrated_path() -> String {
     fresh
 }
 
+fn is_path_hydration_disabled_value(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+fn compute_hydrated_path_with(
+    current: Option<&str>,
+    disable_flag: Option<&str>,
+    hydrate: impl FnOnce(Option<&str>) -> String,
+) -> String {
+    if is_path_hydration_disabled_value(disable_flag) {
+        return current.unwrap_or_default().to_owned();
+    }
+    hydrate(current)
+}
+
 fn compute_hydrated_path() -> String {
     let current = env::var("PATH").ok();
-    #[cfg(unix)]
-    let shell_path = capture_login_shell_path(LOGIN_SHELL_TIMEOUT);
-    #[cfg(not(unix))]
-    let shell_path: Option<String> = None;
+    let disable_flag = env::var(DISABLE_PATH_HYDRATION_ENV).ok();
+    compute_hydrated_path_with(current.as_deref(), disable_flag.as_deref(), |base| {
+        #[cfg(unix)]
+        let shell_path = capture_login_shell_path(LOGIN_SHELL_TIMEOUT);
+        #[cfg(not(unix))]
+        let shell_path: Option<String> = None;
 
-    let home = env::home_dir();
-    #[cfg(windows)]
-    let appdata = env::var_os("APPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let appdata: Option<PathBuf> = None;
-    #[cfg(windows)]
-    let local_appdata = env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let local_appdata: Option<PathBuf> = None;
+        let home = env::home_dir();
+        #[cfg(windows)]
+        let appdata = env::var_os("APPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let appdata: Option<PathBuf> = None;
+        #[cfg(windows)]
+        let local_appdata = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let local_appdata: Option<PathBuf> = None;
 
-    build_hydrated_path_from(
-        current.as_deref(),
-        shell_path.as_deref(),
-        home.as_deref(),
-        appdata.as_deref(),
-        local_appdata.as_deref(),
-    )
+        build_hydrated_path_from(
+            base,
+            shell_path.as_deref(),
+            home.as_deref(),
+            appdata.as_deref(),
+            local_appdata.as_deref(),
+        )
+    })
 }
 
 /// Return whether `key` refers to the `PATH` environment variable on this platform.
@@ -715,6 +738,35 @@ mod tests {
                 !alive,
                 "process {raw_pid} must be reaped after hard deadline return"
             );
+        }
+    }
+
+    #[test]
+    fn path_hydration_opt_out_skips_shell_and_well_known_dirs() {
+        for flag in ["1", " 1 ", "true", "TRUE", "True"] {
+            let result = compute_hydrated_path_with(Some("/isolated/bin"), Some(flag), |_| {
+                panic!("hydration must not run when {DISABLE_PATH_HYDRATION_ENV}={flag:?}");
+            });
+            assert_eq!(result, "/isolated/bin");
+        }
+        assert_eq!(
+            compute_hydrated_path_with(None, Some("1"), |_| {
+                panic!("hydration must not run when opt-out is set");
+            }),
+            ""
+        );
+
+        for flag in [None, Some(""), Some("0"), Some("false"), Some("yes")] {
+            let mut called = false;
+            let result = compute_hydrated_path_with(Some("/base/bin"), flag, |base| {
+                called = true;
+                format!("{}:/hydrated/bin", base.unwrap_or_default())
+            });
+            assert!(
+                called,
+                "hydration should run for non-opt-out flag {flag:?}"
+            );
+            assert_eq!(result, "/base/bin:/hydrated/bin");
         }
     }
 }

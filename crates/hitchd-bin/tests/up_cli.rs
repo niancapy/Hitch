@@ -10,6 +10,7 @@ fn command(root: &Path, args: &[&str]) -> ManagedCommandSpec {
     ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
         .cwd(root)
         .env("PATH", root)
+        .env("HITCH_DISABLE_PATH_HYDRATION", "1")
         .env("HOME", root)
         .env("USERPROFILE", root)
         .env("PI_CODING_AGENT_DIR", root.join(".pi/agent"))
@@ -52,6 +53,11 @@ async fn first_up_selects_only_available_engines_and_respects_later_edits() {
     let host = root.join(".pi/agent");
     fs::create_dir_all(host.join("skills/demo")).unwrap();
     fs::write(host.join("skills/demo/SKILL.md"), "fixture").unwrap();
+    fs::write(
+        host.join("auth.json"),
+        r#"{"anthropic":{"type":"api_key","key":"fixture-token"}}"#,
+    )
+    .unwrap();
     fixture(root, "pi");
     let home = HitchHomePaths::new(root.join("node"));
     let addr = TcpListener::bind("127.0.0.1:0")
