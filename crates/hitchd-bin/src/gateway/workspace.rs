@@ -174,7 +174,6 @@ impl WorkspaceService for GitWorkspace {
                 let Some(path) = thread
                     .workspace_path
                     .as_deref()
-                    .map(str::trim)
                     .filter(|p| !p.is_empty())
                 else {
                     return Ok(Vec::new());

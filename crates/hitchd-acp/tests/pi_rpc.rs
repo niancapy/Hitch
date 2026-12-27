@@ -608,6 +608,7 @@ async fn system_skills_are_untouched_and_builtin_has_its_own_agent_dir() {
             ProbeProgram {
                 path: &program,
                 isolated_agent_dir: None,
+                path_env: None,
             },
             &["--version"],
             LIMIT,

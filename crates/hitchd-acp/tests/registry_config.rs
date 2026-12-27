@@ -810,6 +810,7 @@ async fn default_runner_executes_local_fixture_without_a_shell() {
     let program = ProbeProgram {
         path: &path,
         isolated_agent_dir: None,
+        path_env: None,
     };
     let result = DefaultProbeRunner
         .run(program, &["--list"], Duration::from_secs(5))
@@ -823,6 +824,7 @@ async fn default_runner_executes_local_fixture_without_a_shell() {
     let isolated = ProbeProgram {
         path: &node,
         isolated_agent_dir: Some(temp.path()),
+        path_env: None,
     };
     let env = DefaultProbeRunner
         .run(

@@ -28,6 +28,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct ProbeProgram<'a> {
     pub path: &'a Path,
     pub isolated_agent_dir: Option<&'a Path>,
+    pub path_env: Option<&'a str>,
 }
 
 pub struct ProbeCommandOutput {
@@ -89,8 +90,12 @@ impl ProbeCommandRunner for DefaultProbeRunner {
     ) -> io::Result<ProbeCommandOutput> {
         let mut spec = ManagedCommandSpec::new(program.path)
             .args(args.iter().copied())
-            .env("PATH", hydrated_path())
             .stdin(StdioMode::Null);
+        if let Some(path_env) = program.path_env {
+            spec = spec.env("PATH", path_env);
+        } else {
+            spec = spec.env("PATH", hydrated_path());
+        }
         let probe;
         if let Some(dir) = program.isolated_agent_dir {
             spec = spec
@@ -157,7 +162,7 @@ impl NodeAgentRegistry {
         discover: bool,
     ) -> Vec<NodeAgentProbeStatus> {
         join_all(
-            self.all_slot_configs()
+            self.raw_slot_configs()
                 .into_iter()
                 .map(|slot| self.probe_slot(slot, runner, ctx, discover)),
         )
@@ -243,6 +248,7 @@ impl NodeAgentRegistry {
                         let npx = ProbeProgram {
                             path: &path,
                             isolated_agent_dir: None,
+                            path_env: Some(slot_path),
                         };
                         matches!(run_probe(runner, npx, &["--version"]).await, Ok(output) if output.exit_code == 0)
                     }
@@ -265,6 +271,7 @@ impl NodeAgentRegistry {
                 let program = ProbeProgram {
                     path: &path,
                     isolated_agent_dir: isolated.as_deref(),
+                    path_env: Some(slot_path),
                 };
                 let result = check_cli(self, runner, program, ctx, &mut status).await;
                 if self.ensure_enabled(&slot.adapter).is_err() {
@@ -464,6 +471,9 @@ async fn check_cli(
                         }));
                     }
                     Err(err) => {
+                        if err.kind() == io::ErrorKind::TimedOut {
+                            return Err(err);
+                        }
                         if ctx.env_non_empty("OPENAI_API_KEY")
                             || has_codex_auth_file(ctx.user_home.as_deref())
                         {
@@ -506,6 +516,9 @@ async fn check_cli(
                         }));
                     }
                     Err(err) => {
+                        if err.kind() == io::ErrorKind::TimedOut {
+                            return Err(err);
+                        }
                         if ctx.env_non_empty("ANTHROPIC_API_KEY")
                             || has_claude_credentials_file(ctx.user_home.as_deref())
                         {
@@ -656,19 +669,19 @@ fn has_claude_credentials_file(home: Option<&Path>) -> bool {
         return false;
     };
     non_empty_str(json.get("primaryApiKey"))
+        || non_empty_str(json.get("apiKey"))
+        || non_empty_str(json.get("api_key"))
         || json.get("oauthAccount").is_some_and(|v| {
-            non_empty_str(Some(v))
-                || json_has_non_empty_credential_key(
-                    v,
-                    &[
-                        "accountUuid",
-                        "emailAddress",
-                        "organizationUuid",
-                        "accessToken",
-                        "access_token",
-                    ],
-                    0,
-                )
+            json_has_non_empty_credential_key(
+                v,
+                &[
+                    "accessToken",
+                    "access_token",
+                    "refreshToken",
+                    "refresh_token",
+                ],
+                0,
+            )
         })
 }
 
@@ -926,6 +939,90 @@ mod tests {
         assert!(
             !claude.enabled,
             "first-start discover must not enable Claude when auth status timed out: {claude:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_does_not_enable_claude_on_account_uuid_metadata_or_auth_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = HitchHomePaths::new(dir.path().join("hitch"));
+        let fake_home = dir.path().join("user-home");
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::write(
+            fake_home.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"acct-uuid-123","emailAddress":"a@b.invalid","organizationUuid":"org-1"}}"#,
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let ext = ".cmd";
+        #[cfg(not(windows))]
+        let ext = "";
+        for name in ["claude", "claude-agent-acp"] {
+            let p = bin.join(format!("{name}{ext}"));
+            fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+        config.agents.claude.enabled = true;
+        config.agents.claude.binary_path = None;
+        config.agents.codex.enabled = false;
+        config.agents.antigravity.enabled = false;
+        config.agents.builtin_pi.enabled = false;
+        config.agents.system_pi.enabled = false;
+        let registry = NodeAgentRegistry::new(home, config);
+
+        let mut env_overrides = BTreeMap::new();
+        env_overrides.insert("ANTHROPIC_API_KEY".into(), String::new());
+        let ctx = ProbeEnvContext {
+            hydrated_path: bin.to_string_lossy().into_owned(),
+            user_home: Some(fake_home.clone()),
+            host_pi_dir: None,
+            env_overrides,
+        };
+
+        let probes = registry.probe_slots(&TimeoutAuthRunner, &ctx, true).await;
+        let claude = probes
+            .iter()
+            .find(|p| p.adapter == AdapterKind::Claude)
+            .unwrap();
+        assert_ne!(
+            claude.auth_state,
+            AgentAuthState::Ready,
+            "oauthAccount.accountUuid + timed-out auth probe must never mark Claude Ready: {claude:?}"
+        );
+        assert!(
+            !claude.enabled,
+            "first-start discover must not auto-enable Claude on accountUuid metadata + timeout: {claude:?}"
+        );
+
+        // Even with real credentials present, a timed-out auth probe must not auto-enable on first start.
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        fs::write(
+            fake_home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"dummy-token"}}"#,
+        )
+        .unwrap();
+        let probes_with_creds = registry.probe_slots(&TimeoutAuthRunner, &ctx, true).await;
+        let claude_with_creds = probes_with_creds
+            .iter()
+            .find(|p| p.adapter == AdapterKind::Claude)
+            .unwrap();
+        assert_ne!(
+            claude_with_creds.auth_state,
+            AgentAuthState::Ready,
+            "timed-out auth probe must never mark Claude Ready: {claude_with_creds:?}"
+        );
+        assert!(
+            !claude_with_creds.enabled,
+            "first-start discover must not auto-enable Claude when auth probe times out: {claude_with_creds:?}"
         );
     }
 

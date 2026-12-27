@@ -695,3 +695,244 @@ async fn version_parser_rejects_credential_or_noise_suffixes() {
         "prerelease suffix containing '=' must be rejected: {agy:?}"
     );
 }
+
+#[tokio::test]
+async fn default_probe_runner_uses_unredacted_slot_extra_env_path_while_public_config_stays_redacted() {
+    use hitchd_acp::probe::DefaultProbeRunner;
+
+    let temp = tempdir().unwrap();
+    let tool_bin = temp.path().join("slot-tool-bin");
+    let helper_bin = temp.path().join("slot-helper-bin");
+    fs::create_dir_all(&tool_bin).unwrap();
+    fs::create_dir_all(&helper_bin).unwrap();
+
+    #[cfg(windows)]
+    let expected_agy = {
+        let helper = helper_bin.join("hitch-probe-helper.cmd");
+        fs::write(&helper, "@echo off\r\necho agy 9.8.7\r\nexit /b 0\r\n").unwrap();
+        let agy = tool_bin.join("agy.cmd");
+        fs::write(
+            &agy,
+            "@echo off\r\ncall hitch-probe-helper.cmd\r\nif errorlevel 1 exit /b 127\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        agy
+    };
+    #[cfg(unix)]
+    let expected_agy = {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = helper_bin.join("hitch-probe-helper");
+        fs::write(&helper, "#!/bin/sh\necho 'agy 9.8.7'\nexit 0\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        let agy = tool_bin.join("agy");
+        fs::write(&agy, "#!/bin/sh\nexec hitch-probe-helper\n").unwrap();
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+        agy
+    };
+
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let sys_path = std::env::var("PATH").unwrap_or_default();
+    let slot_custom_path = format!(
+        "{}{sep}{}{sep}{sys_path}",
+        tool_bin.display(),
+        helper_bin.display()
+    );
+
+    let home = HitchHomePaths::new(temp.path().join("hitch"));
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.antigravity.enabled = true;
+    config.agents.antigravity.binary_path = None;
+    config
+        .agents
+        .antigravity
+        .extra_env
+        .insert("PATH".into(), slot_custom_path.clone());
+    config
+        .agents
+        .antigravity
+        .extra_env
+        .insert("CUSTOM_SECRET".into(), "super-secret-value".into());
+    config.agents.codex.enabled = false;
+    config.agents.claude.enabled = false;
+    config.agents.builtin_pi.enabled = false;
+    config.agents.system_pi.enabled = false;
+
+    let registry = NodeAgentRegistry::new(home, config);
+
+    // Base hydrated_path intentionally omits both tool_bin and helper_bin.
+    let ctx = ProbeEnvContext {
+        hydrated_path: sys_path,
+        user_home: Some(temp.path().join("empty-home")),
+        host_pi_dir: None,
+        env_overrides: BTreeMap::new(),
+    };
+
+    let probes = registry
+        .probe_all_agents_with_context(&DefaultProbeRunner, &ctx)
+        .await;
+    let agy = probes
+        .iter()
+        .find(|p| p.adapter == AdapterKind::Antigravity)
+        .unwrap();
+    assert!(
+        agy.binary_found,
+        "probe must resolve binary using unredacted slot extra_env PATH: {agy:?}"
+    );
+    assert_eq!(
+        agy.resolved_path.as_deref(),
+        Some(expected_agy.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        agy.version.as_deref(),
+        Some("9.8.7"),
+        "DefaultProbeRunner must pass slot effective PATH so probe child finds helper without exit 127: {agy:?}"
+    );
+
+    // Real launch via AdapterQuirkHandler must resolve the exact same binary and PATH.
+    let lease = registry.acquire_session(&AdapterKind::Antigravity).unwrap();
+    let handler = AdapterQuirkHandler::new(hitchd_acp::AcpSessionConfig {
+        adapter: AdapterKind::Antigravity,
+        workspace_root: temp.path().to_path_buf(),
+        permission_mode: PermissionMode::Ask,
+        is_trusted_worktree: true,
+        model: None,
+        effort: None,
+        extra_args: vec![],
+        os_sandbox: hitchd_acp::process_cage::OsSandboxPolicy::Disabled,
+        mcp_servers: vec![],
+    });
+    let spec = handler.build_command_for_test(&lease).unwrap();
+    assert_eq!(PathBuf::from(&spec.program), expected_agy);
+    assert_eq!(
+        spec.env.get(std::ffi::OsStr::new("PATH")),
+        Some(&std::ffi::OsString::from(&slot_custom_path))
+    );
+
+    // Public slot configs & settings snapshot must remain redacted.
+    let public_agy = registry
+        .all_slot_configs()
+        .into_iter()
+        .find(|s| s.adapter == AdapterKind::Antigravity)
+        .unwrap();
+    assert_eq!(
+        public_agy.extra_env.get("PATH").map(String::as_str),
+        Some("[REDACTED]")
+    );
+    assert_eq!(
+        public_agy.extra_env.get("CUSTOM_SECRET").map(String::as_str),
+        Some("[REDACTED]")
+    );
+    let snapshot = registry.build_settings_snapshot("test", "2.0.0", 0.0, probes);
+    let snap_agy = snapshot
+        .agent_configs
+        .iter()
+        .find(|s| s.adapter == AdapterKind::Antigravity)
+        .unwrap();
+    assert_eq!(
+        snap_agy.extra_env.get("PATH").map(String::as_str),
+        Some("[REDACTED]")
+    );
+    assert_eq!(
+        snap_agy.extra_env.get("CUSTOM_SECRET").map(String::as_str),
+        Some("[REDACTED]")
+    );
+}
+
+#[tokio::test]
+async fn claude_account_uuid_metadata_and_auth_timeout_never_mark_ready() {
+    let temp = tempdir().unwrap();
+    let hitch_root = temp.path().join("hitch");
+    let fake_home = temp.path().join("user-home");
+    let bin_dir = fake_home.join(".local/bin");
+
+    let _claude = make_fake_executable(&bin_dir, "claude");
+    let _claude_acp = make_fake_executable(&bin_dir, "claude-agent-acp");
+
+    // Case 1: ~/.claude.json contains ONLY account metadata (accountUuid/emailAddress/organizationUuid),
+    // with no actual credential token or primaryApiKey.
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::write(
+        fake_home.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"acct-uuid-only","emailAddress":"user@example.invalid","organizationUuid":"org-uuid-only"}}"#,
+    )
+    .unwrap();
+
+    let home = HitchHomePaths::new(&hitch_root);
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.claude.enabled = true;
+    config.agents.claude.binary_path = None;
+    config.agents.codex.enabled = false;
+    config.agents.antigravity.enabled = false;
+    config.agents.builtin_pi.enabled = false;
+    config.agents.system_pi.enabled = false;
+    let registry = NodeAgentRegistry::new(home, config);
+
+    let mut runner_non_zero = SmartMockRunner::new();
+    runner_non_zero.insert("claude", "--version", 0, "claude 2.1.0", "");
+    runner_non_zero.insert("claude", "auth status", 2, "", "unsupported subcommand");
+
+    let mut env_overrides = BTreeMap::new();
+    env_overrides.insert("ANTHROPIC_API_KEY".into(), String::new());
+    let ctx_meta_only = ProbeEnvContext {
+        hydrated_path: bin_dir.to_string_lossy().into_owned(),
+        user_home: Some(fake_home.clone()),
+        host_pi_dir: None,
+        env_overrides,
+    };
+
+    let probes = registry
+        .probe_all_agents_with_context(&runner_non_zero, &ctx_meta_only)
+        .await;
+    let claude = probes
+        .iter()
+        .find(|p| p.adapter == AdapterKind::Claude)
+        .unwrap();
+    assert!(
+        matches!(claude.auth_state, AgentAuthState::MissingCredentials { .. }),
+        "pure oauthAccount.accountUuid metadata must not mark Claude Ready: {claude:?}"
+    );
+
+    // Case 2: auth probe times out -> must NEVER mark Ready even if local credentials or env key exist.
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::write(
+        fake_home.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"dummy-access-token"}}"#,
+    )
+    .unwrap();
+
+    let mut runner_timeout = SmartMockRunner::new();
+    runner_timeout.insert("claude", "--version", 0, "claude 2.1.0", "");
+    runner_timeout.responses.insert(
+        ("claude".into(), "auth status".into()),
+        Err(io::Error::from(io::ErrorKind::TimedOut)),
+    );
+
+    let mut env_with_key = BTreeMap::new();
+    env_with_key.insert("ANTHROPIC_API_KEY".into(), "sk-ant-dummy".into());
+    let ctx_with_creds = ProbeEnvContext {
+        hydrated_path: bin_dir.to_string_lossy().into_owned(),
+        user_home: Some(fake_home),
+        host_pi_dir: None,
+        env_overrides: env_with_key,
+    };
+
+    let probes_timeout = registry
+        .probe_all_agents_with_context(&runner_timeout, &ctx_with_creds)
+        .await;
+    let claude_timeout = probes_timeout
+        .iter()
+        .find(|p| p.adapter == AdapterKind::Claude)
+        .unwrap();
+    assert_ne!(
+        claude_timeout.auth_state,
+        AgentAuthState::Ready,
+        "timed-out Claude auth probe must never mark Ready: {claude_timeout:?}"
+    );
+    assert!(
+        claude_timeout
+            .detail_note
+            .as_deref()
+            .is_some_and(|n| n.contains("超时") || n.contains("timed out")),
+        "timed-out Claude auth probe must report timeout in detail_note: {claude_timeout:?}"
+    );
+}

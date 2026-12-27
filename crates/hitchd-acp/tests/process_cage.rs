@@ -135,6 +135,7 @@ async fn probe_timeout_kills_tree() {
     let program = ProbeProgram {
         path: &node,
         isolated_agent_dir: None,
+        path_env: None,
     };
     let result = DefaultProbeRunner
         .run(

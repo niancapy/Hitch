@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(unix)]
+const LOGIN_SHELL_CLEANUP_RESERVE: Duration = Duration::from_millis(250);
+#[cfg(unix)]
 const MAX_SHELL_STDOUT_BYTES: usize = 64 * 1024;
 #[cfg(unix)]
 const PATH_START_MARKER: &str = "__HITCH_PATH_START__";
@@ -380,19 +382,28 @@ fn capture_login_shell_path(timeout: Duration) -> Option<String> {
         }
     }
     for shell in shells {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if deadline.saturating_duration_since(Instant::now()) <= LOGIN_SHELL_CLEANUP_RESERVE {
             break;
         }
-        if let Some(captured) = run_login_shell_probe(&shell, remaining) {
+        if let Some(captured) = run_login_shell_probe_until(&shell, deadline) {
             return Some(captured);
         }
     }
     None
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn run_login_shell_probe(shell: &str, timeout: Duration) -> Option<String> {
+    run_login_shell_probe_until(shell, Instant::now() + timeout)
+}
+
+#[cfg(unix)]
+fn run_login_shell_probe_until(shell: &str, deadline: Instant) -> Option<String> {
+    let total_remaining = deadline.saturating_duration_since(Instant::now());
+    if total_remaining.is_zero() {
+        return None;
+    }
+    let cleanup_reserve = LOGIN_SHELL_CLEANUP_RESERVE.min(total_remaining / 3);
     let shell = shell.to_owned();
     std::thread::Builder::new()
         .name("hitch-env-path-probe".into())
@@ -401,7 +412,11 @@ fn run_login_shell_probe(shell: &str, timeout: Duration) -> Option<String> {
                 .enable_all()
                 .build()
                 .ok()?;
-            rt.block_on(run_login_shell_probe_async(&shell, timeout))
+            rt.block_on(run_login_shell_probe_async(
+                &shell,
+                deadline,
+                cleanup_reserve,
+            ))
         })
         .ok()?
         .join()
@@ -409,9 +424,18 @@ fn run_login_shell_probe(shell: &str, timeout: Duration) -> Option<String> {
 }
 
 #[cfg(unix)]
-async fn run_login_shell_probe_async(shell: &str, limit: Duration) -> Option<String> {
+async fn run_login_shell_probe_async(
+    shell: &str,
+    deadline: Instant,
+    cleanup_reserve: Duration,
+) -> Option<String> {
     use crate::process_cage::{ManagedChild, ManagedCommandSpec, StdioMode};
     use tokio::io::AsyncReadExt;
+
+    let capture_deadline = deadline.checked_sub(cleanup_reserve).unwrap_or(deadline);
+    if Instant::now() >= capture_deadline {
+        return None;
+    }
 
     let script = format!("printf -- '{PATH_START_MARKER}%s{PATH_END_MARKER}' \"$PATH\"");
     let spec = ManagedCommandSpec::new(shell)
@@ -419,7 +443,7 @@ async fn run_login_shell_probe_async(shell: &str, limit: Duration) -> Option<Str
         .stdin(StdioMode::Null)
         .stdout(StdioMode::Piped)
         .stderr(StdioMode::Piped)
-        .graceful_shutdown_timeout(Duration::from_millis(200));
+        .graceful_shutdown_timeout(cleanup_reserve.min(Duration::from_millis(200)));
 
     let mut child = ManagedChild::spawn(spec).ok()?;
     let mut stdout = child.take_stdout()?;
@@ -485,9 +509,25 @@ async fn run_login_shell_probe_async(shell: &str, limit: Duration) -> Option<Str
         None
     };
 
-    let result = tokio::time::timeout(limit, capture).await.ok().flatten();
+    let capture_limit = capture_deadline.saturating_duration_since(Instant::now());
+    let result = if capture_limit.is_zero() {
+        drop(capture);
+        None
+    } else {
+        tokio::time::timeout(capture_limit, capture)
+            .await
+            .ok()
+            .flatten()
+    };
     let _ = child.close_tree();
-    let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let wait_remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(Duration::from_millis(10));
+        if !wait_remaining.is_zero() {
+            let _ = tokio::time::timeout(wait_remaining, child.wait()).await;
+        }
+    }
     result
 }
 
@@ -622,6 +662,59 @@ mod tests {
                     "hanging descendant process {raw_pid} must be killed on timeout"
                 );
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_probe_hard_1500ms_deadline_reaps_term_ignoring_blocking_shell() {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("block.pids");
+        let fake_shell = dir.path().join("blocking-wait-shell.sh");
+        // Ignore SIGTERM/SIGINT/SIGHUP in both parent shell and child so only SIGKILL/close_tree can reap.
+        let script = format!(
+            "#!/bin/sh\ntrap '' TERM INT HUP\n(trap '' TERM INT HUP; sleep 30) &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" > \"{}\"\nwait \"$child\"\n",
+            pid_file.display()
+        );
+        fs::write(&fake_shell, script).unwrap();
+        fs::set_permissions(&fake_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let captured = run_login_shell_probe(fake_shell.to_str().unwrap(), LOGIN_SHELL_TIMEOUT);
+        let elapsed = started.elapsed();
+
+        assert_eq!(captured, None);
+        assert!(
+            elapsed <= LOGIN_SHELL_TIMEOUT,
+            "login shell probe must stay strictly within 1500ms hard deadline even when fake shell blocks wait: elapsed={elapsed:?}"
+        );
+
+        let raw = fs::read_to_string(&pid_file).expect("blocking shell pids recorded");
+        let pids: Vec<i32> = raw
+            .split_whitespace()
+            .map(|s| s.parse::<i32>().expect("valid pid"))
+            .collect();
+        assert_eq!(pids.len(), 2, "expected shell and child pids: {raw:?}");
+
+        for raw_pid in pids {
+            let pid = Pid::from_raw(raw_pid);
+            let mut alive = true;
+            for _ in 0..20 {
+                if matches!(kill(pid, None), Err(Errno::ESRCH)) {
+                    alive = false;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                !alive,
+                "process {raw_pid} must be reaped after hard deadline return"
+            );
         }
     }
 }

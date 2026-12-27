@@ -528,3 +528,86 @@ async fn workspace_diff_handles_non_git_empty_commit_subdir_and_corrupt_repo() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_diff_preserves_trailing_space_directory_without_reading_sibling() {
+    let server = Server::start(Arc::default()).await;
+    let mut ws = server.connect().await;
+    let _ = server.create(&mut ws).await;
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(repo_dir.path()).unwrap();
+    let sibling = repo_dir.path().join("app");
+    let spaced = repo_dir.path().join("app ");
+    fs::create_dir_all(&sibling).unwrap();
+    fs::create_dir_all(&spaced).unwrap();
+    fs::write(sibling.join("sibling.txt"), "sibling-before\n").unwrap();
+    fs::write(spaced.join("scoped.txt"), "scoped-before\n").unwrap();
+
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new("app/sibling.txt")).unwrap();
+    index.add_path(std::path::Path::new("app /scoped.txt")).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+
+    // Dirty only the sibling directory `app` while `app ` stays clean.
+    fs::write(sibling.join("sibling.txt"), "sibling-after\n").unwrap();
+    fs::write(sibling.join("leaked.txt"), "sibling-untracked\n").unwrap();
+
+    let mut params = server.create_params();
+    params["workspace_path"] = json!(&spaced);
+    let spaced_thread: ThreadId = serde_json::from_value(
+        call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone(),
+    )
+    .unwrap();
+
+    let clean_diff = call(
+        &mut ws,
+        "workspace.diff",
+        json!({"thread_id": spaced_thread, "turn_id": "latest"}),
+    )
+    .await;
+    assert_eq!(
+        clean_diff["result"],
+        json!([]),
+        "trailing-space workspace `app ` must not be trimmed to sibling `app`: {clean_diff}"
+    );
+
+    // Dirty `app /scoped.txt` and ensure only `app /scoped.txt` is reported.
+    fs::write(spaced.join("scoped.txt"), "scoped-after\n").unwrap();
+    let scoped_diff = call(
+        &mut ws,
+        "workspace.diff",
+        json!({"thread_id": spaced_thread, "turn_id": "latest"}),
+    )
+    .await;
+    let scoped_files: Vec<DiffFile> =
+        serde_json::from_value(scoped_diff["result"].clone()).expect("spaced dir diff");
+    assert_eq!(
+        scoped_files.len(),
+        1,
+        "trailing-space workspace diff must not include sibling changes: {scoped_diff}"
+    );
+    assert_eq!(
+        scoped_files[0].new_path.as_deref(),
+        Some("app /scoped.txt")
+    );
+
+    // Removing `app ` must return [] (NotFound), never fall back to sibling `app`.
+    fs::remove_dir_all(&spaced).unwrap();
+    let removed_diff = call(
+        &mut ws,
+        "workspace.diff",
+        json!({"thread_id": spaced_thread, "turn_id": "latest"}),
+    )
+    .await;
+    assert_eq!(
+        removed_diff["result"],
+        json!([]),
+        "removed trailing-space workspace must not leak sibling `app`: {removed_diff}"
+    );
+}

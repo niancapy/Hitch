@@ -140,6 +140,10 @@ impl NodeAgentRegistry {
         Self::public_slots(&self.current.load()).collect()
     }
 
+    pub(crate) fn raw_slot_configs(&self) -> Vec<NodeAgentSlotConfig> {
+        self.current.load().agents.slots().collect()
+    }
+
     pub fn build_settings_snapshot(
         &self,
         os_arch: impl Into<String>,
