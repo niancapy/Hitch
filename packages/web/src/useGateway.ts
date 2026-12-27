@@ -271,15 +271,23 @@ export function useGateway(
   const [settings, setSettings] = useState<NodeSettingsSnapshot>();
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
   const [capabilitiesByNode, setCapabilitiesByNode] = useState<Record<string, CachedAgentCapability[]>>({});
+  const capabilitiesByNodeRef = useRef<Record<string, CachedAgentCapability[]>>({});
   const [degradedCapabilitiesByNode, setDegradedCapabilitiesByNode] = useState<Record<string, string[]>>({});
+  const degradedCapabilitiesByNodeRef = useRef<Record<string, string[]>>({});
   const capabilitiesVersion = useRef(new Map<string, number>());
   const capabilitiesAppliedVersion = useRef(new Map<string, number>());
   const inFlightForceCapabilitiesVersion = useRef(new Map<string, number>());
   const capabilitiesAttemptedRef = useRef(new Set<string>());
   const capabilitiesConfigSigRef = useRef(new Map<string, string>());
   const capabilitiesForceRevisionRef = useRef(new Map<string, number>());
-  const pendingLocalCapabilitiesRef = useRef<AgentCapabilitiesRefreshResult | null>(null);
-  const localNodeIdRef = useRef("");
+  const knownNodeRevisionRef = useRef(new Map<string, number>());
+  const capabilitiesAppliedRevisionRef = useRef(new Map<string, number>());
+  const pendingLocalCapabilitiesRef = useRef<{
+    epoch: number;
+    results: AgentCapabilitiesRefreshResult[];
+  } | null>(null);
+  const localNodeIdRef = useRef<string | null>(null);
+  const localNodeEpochRef = useRef(0);
   const [settingsId, setSettingsId] = useState("");
   const settingsIdRef = useRef("");
   settingsIdRef.current = settingsId;
@@ -746,12 +754,20 @@ export function useGateway(
       if (nextState !== "connected") {
         flushPendingThreadEvents();
         deferredQueueErrorRef.current = null;
+        localNodeIdRef.current = null;
+        localNodeEpochRef.current = 0;
         pendingLocalCapabilitiesRef.current = null;
         inFlightForceCapabilitiesVersion.current.clear();
         capabilitiesAttemptedRef.current.clear();
         capabilitiesConfigSigRef.current.clear();
+        capabilitiesForceRevisionRef.current.clear();
+        knownNodeRevisionRef.current.clear();
+        capabilitiesAppliedRevisionRef.current.clear();
       } else if (prevState !== "connected") {
         reconnectEpochRef.current += 1;
+        localNodeIdRef.current = null;
+        localNodeEpochRef.current = 0;
+        pendingLocalCapabilitiesRef.current = null;
         setReconnectEpoch(reconnectEpochRef.current);
       }
       setState(nextState);
@@ -769,9 +785,15 @@ export function useGateway(
     onTurnContinuationUpdated: applyTurnContinuationUpdate,
     onCapabilitiesUpdated(result) {
       if (stateRef.current !== "connected") return;
+      const currentEpoch = reconnectEpochRef.current;
       const localNodeId = localNodeIdRef.current;
-      if (!localNodeId) {
-        pendingLocalCapabilitiesRef.current = result;
+      if (!localNodeId || localNodeEpochRef.current !== currentEpoch) {
+        const pending = pendingLocalCapabilitiesRef.current;
+        if (pending && pending.epoch === currentEpoch) {
+          pending.results.push(result);
+        } else {
+          pendingLocalCapabilitiesRef.current = { epoch: currentEpoch, results: [result] };
+        }
         return;
       }
       const version = (capabilitiesVersion.current.get(localNodeId) ?? 0) + 1;
@@ -1535,7 +1557,33 @@ export function useGateway(
     });
   }
 
+  function recordNodeConfigRevision(nodeId: string, revision: number | undefined) {
+    if (!nodeId || typeof revision !== "number" || !Number.isFinite(revision)) return;
+    const prev = knownNodeRevisionRef.current.get(nodeId);
+    if (prev === undefined || revision > prev) {
+      knownNodeRevisionRef.current.set(nodeId, revision);
+    }
+  }
+
+  function readCapabilitiesRevision(
+    result: AgentCapabilitiesRefreshResult | null | undefined,
+  ): number | undefined {
+    if (!result || typeof result !== "object") return undefined;
+    const payload = result as AgentCapabilitiesRefreshResult & {
+      revision?: unknown;
+      config_revision?: unknown;
+    };
+    if (typeof payload.revision === "number" && Number.isFinite(payload.revision)) {
+      return payload.revision;
+    }
+    if (typeof payload.config_revision === "number" && Number.isFinite(payload.config_revision)) {
+      return payload.config_revision;
+    }
+    return undefined;
+  }
+
   function updateSettings(node: NodeSettingsSnapshot, config?: BuiltinPiProvidersSnapshot) {
+    recordNodeConfigRevision(node.node_id, node.config_revision);
     if (settingsIdRef.current === node.node_id) {
       setSettings(node);
       if (config && config.node_id === node.node_id) setProviders(config);
@@ -1559,23 +1607,44 @@ export function useGateway(
     return capabilitiesConfigSigRef.current.get(nodeId);
   }
 
-  function mergeCapabilitiesEntries(
+  function mergeCapabilitiesState(
     existing: CachedAgentCapability[],
+    existingDegraded: string[],
     entries: CachedAgentCapability[],
     degradedSlots: string[],
-  ): CachedAgentCapability[] {
-    if (degradedSlots.length === 0 && !entries.some(e => e.models.length === 0 && e.stale_reason)) {
-      return entries;
-    }
-    const degradedSet = new Set(degradedSlots);
+    options: { enforceMonotonicProbedAt: boolean; isPush: boolean; isForce: boolean },
+  ): { entries: CachedAgentCapability[]; degradedSlots: string[] } {
+    const incomingDegradedSet = new Set(degradedSlots);
+    const prevDegradedSet = new Set(existingDegraded);
     const prevBySlot = new Map(existing.map(item => [item.adapter_slot, item]));
+    const nextDegradedSet = new Set<string>();
+    const keptStaleSlots = new Set<string>();
+
     const merged = entries.map(entry => {
       const prev = prevBySlot.get(entry.adapter_slot);
       if (
         prev &&
+        options.enforceMonotonicProbedAt &&
+        typeof entry.probed_at_ms === "number" &&
+        typeof prev.probed_at_ms === "number" &&
+        entry.probed_at_ms < prev.probed_at_ms
+      ) {
+        keptStaleSlots.add(entry.adapter_slot);
+        if (prevDegradedSet.has(entry.adapter_slot)) {
+          nextDegradedSet.add(entry.adapter_slot);
+        }
+        return prev;
+      }
+
+      if (incomingDegradedSet.has(entry.adapter_slot)) {
+        nextDegradedSet.add(entry.adapter_slot);
+      }
+
+      if (
+        prev &&
         prev.models.length > 0 &&
         entry.models.length === 0 &&
-        (degradedSet.has(entry.adapter_slot) || Boolean(entry.stale_reason))
+        (incomingDegradedSet.has(entry.adapter_slot) || Boolean(entry.stale_reason))
       ) {
         return {
           ...entry,
@@ -1590,13 +1659,39 @@ export function useGateway(
       }
       return entry;
     });
+
     const mergedSlots = new Set(merged.map(item => item.adapter_slot));
+
     for (const prev of existing) {
-      if (prev.models.length > 0 && degradedSet.has(prev.adapter_slot) && !mergedSlots.has(prev.adapter_slot)) {
+      if (mergedSlots.has(prev.adapter_slot)) continue;
+      if (
+        (options.isPush && options.enforceMonotonicProbedAt) ||
+        (!options.isForce && options.enforceMonotonicProbedAt && entries.length === 0)
+      ) {
         merged.push(prev);
+        mergedSlots.add(prev.adapter_slot);
+        if (prevDegradedSet.has(prev.adapter_slot)) {
+          nextDegradedSet.add(prev.adapter_slot);
+        }
+        continue;
+      }
+      if (prev.models.length > 0 && incomingDegradedSet.has(prev.adapter_slot)) {
+        merged.push(prev);
+        mergedSlots.add(prev.adapter_slot);
+        nextDegradedSet.add(prev.adapter_slot);
       }
     }
-    return merged;
+
+    for (const slot of incomingDegradedSet) {
+      if (!keptStaleSlots.has(slot) && !mergedSlots.has(slot)) {
+        nextDegradedSet.add(slot);
+      }
+    }
+
+    return {
+      entries: merged,
+      degradedSlots: Array.from(nextDegradedSet),
+    };
   }
 
   function applyCapabilitiesResult(
@@ -1604,10 +1699,24 @@ export function useGateway(
     result: AgentCapabilitiesRefreshResult | null | undefined,
     version: number,
     isPush = false,
+    requestRevision?: number,
+    isForce = false,
   ) {
     const entries = Array.isArray(result?.entries) ? result.entries : null;
     if (!entries) return;
     const degradedSlots = Array.isArray(result?.degraded_slots) ? result.degraded_slots : [];
+    const incomingRevision = readCapabilitiesRevision(result);
+    const knownRevision = knownNodeRevisionRef.current.get(nodeId);
+    const appliedRevision = capabilitiesAppliedRevisionRef.current.get(nodeId);
+    const currentRevision =
+      knownRevision !== undefined && appliedRevision !== undefined
+        ? Math.max(knownRevision, appliedRevision)
+        : (knownRevision ?? appliedRevision);
+
+    if (incomingRevision !== undefined && currentRevision !== undefined && incomingRevision < currentRevision) {
+      return;
+    }
+
     const lastApplied = capabilitiesAppliedVersion.current.get(nodeId) ?? 0;
     if (!isPush && version <= lastApplied) return;
     if (isPush) {
@@ -1620,20 +1729,57 @@ export function useGateway(
     } else {
       capabilitiesAppliedVersion.current.set(nodeId, version);
     }
+
+    const explicitRevision = incomingRevision ?? requestRevision;
+    const isNewerRevision =
+      explicitRevision !== undefined &&
+      appliedRevision !== undefined &&
+      explicitRevision > appliedRevision;
+    if (explicitRevision !== undefined) {
+      recordNodeConfigRevision(nodeId, explicitRevision);
+      if (appliedRevision === undefined || explicitRevision > appliedRevision) {
+        capabilitiesAppliedRevisionRef.current.set(nodeId, explicitRevision);
+      }
+    }
+
+    const existingEntries = capabilitiesByNodeRef.current[nodeId] ?? [];
+    const existingDegraded = degradedCapabilitiesByNodeRef.current[nodeId] ?? [];
+    const merged = mergeCapabilitiesState(existingEntries, existingDegraded, entries, degradedSlots, {
+      enforceMonotonicProbedAt: !isNewerRevision,
+      isPush,
+      isForce,
+    });
+
+    capabilitiesByNodeRef.current = {
+      ...capabilitiesByNodeRef.current,
+      [nodeId]: merged.entries,
+    };
     setCapabilitiesByNode(current => ({
       ...current,
-      [nodeId]: mergeCapabilitiesEntries(current[nodeId] ?? [], entries, degradedSlots),
+      [nodeId]: merged.entries,
     }));
-    setDegradedCapabilitiesByNode(current => {
-      const prev = current[nodeId] ?? [];
-      if (
-        prev.length === degradedSlots.length &&
-        prev.every((slot, idx) => slot === degradedSlots[idx])
-      ) {
-        return current;
-      }
-      return { ...current, [nodeId]: degradedSlots };
-    });
+
+    const nextDegraded = merged.degradedSlots;
+    const prevDegraded = degradedCapabilitiesByNodeRef.current[nodeId] ?? [];
+    if (
+      prevDegraded.length !== nextDegraded.length ||
+      prevDegraded.some((slot, idx) => slot !== nextDegraded[idx])
+    ) {
+      degradedCapabilitiesByNodeRef.current = {
+        ...degradedCapabilitiesByNodeRef.current,
+        [nodeId]: nextDegraded,
+      };
+      setDegradedCapabilitiesByNode(current => {
+        const prev = current[nodeId] ?? [];
+        if (
+          prev.length === nextDegraded.length &&
+          prev.every((slot, idx) => slot === nextDegraded[idx])
+        ) {
+          return current;
+        }
+        return { ...current, [nodeId]: nextDegraded };
+      });
+    }
   }
 
   async function loadNodeCapabilities(
@@ -1643,6 +1789,7 @@ export function useGateway(
     settingsRevision?: number,
   ) {
     if (client.state !== "connected" || !nodeId) return;
+    recordNodeConfigRevision(nodeId, settingsRevision);
     if (force) {
       if (settingsRevision !== undefined) {
         const lastForceRev = capabilitiesForceRevisionRef.current.get(nodeId);
@@ -1668,6 +1815,7 @@ export function useGateway(
     if (configSig !== undefined) {
       capabilitiesConfigSigRef.current.set(nodeId, configSig);
     }
+    const requestEpoch = reconnectEpochRef.current;
     const version = (capabilitiesVersion.current.get(nodeId) ?? 0) + 1;
     capabilitiesVersion.current.set(nodeId, version);
     if (force) {
@@ -1675,7 +1823,8 @@ export function useGateway(
     }
     try {
       const result = await client.agentCapabilitiesRefresh({ node_id: nodeId, force });
-      applyCapabilitiesResult(nodeId, result, version, false);
+      if (stateRef.current !== "connected" || requestEpoch !== reconnectEpochRef.current) return;
+      applyCapabilitiesResult(nodeId, result, version, false, settingsRevision, force);
     } catch (err) {
       // Preserve previously succeeded model candidates for this node on refresh failure.
       // Surface real RPC failures while ignoring missing-method (-32601) and unmocked test stubs.
@@ -1745,6 +1894,7 @@ export function useGateway(
         lastCommittedNodeVersion.current = version;
         target.current = id;
         committedNodeIdRef.current = node.node_id;
+        recordNodeConfigRevision(node.node_id, node.config_revision);
         setSnapshot(node);
         if (!settingsIdRef.current || settingsIdRef.current === id) {
           settingsIdRef.current = id;
@@ -1928,9 +2078,14 @@ export function useGateway(
 
   useEffect(() => {
     if (state !== "connected") {
+      localNodeIdRef.current = null;
+      localNodeEpochRef.current = 0;
+      pendingLocalCapabilitiesRef.current = null;
       capabilitiesAttemptedRef.current.clear();
       capabilitiesConfigSigRef.current.clear();
       capabilitiesForceRevisionRef.current.clear();
+      knownNodeRevisionRef.current.clear();
+      capabilitiesAppliedRevisionRef.current.clear();
       return;
     }
     flushPendingThreadEvents();
@@ -2101,15 +2256,20 @@ export function useGateway(
         if (!response.ok) throw new Error("设备信息读取失败 · " + response.status);
         const health = await response.json();
         if (!health.node_id) throw new Error("设备缺少 node_id");
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || currentReconnectEpoch !== reconnectEpochRef.current) return;
         localNodeIdRef.current = health.node_id;
+        localNodeEpochRef.current = currentReconnectEpoch;
         setLocal(health);
-        if (pendingLocalCapabilitiesRef.current) {
-          const pending = pendingLocalCapabilitiesRef.current;
+        const pending = pendingLocalCapabilitiesRef.current;
+        if (pending) {
           pendingLocalCapabilitiesRef.current = null;
-          const pushVersion = (capabilitiesVersion.current.get(health.node_id) ?? 0) + 1;
-          capabilitiesVersion.current.set(health.node_id, pushVersion);
-          applyCapabilitiesResult(health.node_id, pending, pushVersion, true);
+          if (pending.epoch === currentReconnectEpoch) {
+            for (const buffered of pending.results) {
+              const pushVersion = (capabilitiesVersion.current.get(health.node_id) ?? 0) + 1;
+              capabilitiesVersion.current.set(health.node_id, pushVersion);
+              applyCapabilitiesResult(health.node_id, buffered, pushVersion, true);
+            }
+          }
         }
 
         // Kick off non-critical workbench lists concurrently without blocking global `busy` / chat input.
@@ -2351,7 +2511,7 @@ export function useGateway(
       releaseOverlays();
       settleThreadList(undefined);
     };
-  }, [state, client]);
+  }, [state, client, reconnectEpoch]);
 
   const devices = useMemo(() => {
     const items = new Map<string, Device>();
@@ -2392,6 +2552,12 @@ export function useGateway(
   }, [turnClockByThread]);
 
   function clearDegradedCapabilities(nodeId: string) {
+    if (nodeId in degradedCapabilitiesByNodeRef.current && degradedCapabilitiesByNodeRef.current[nodeId]?.length) {
+      degradedCapabilitiesByNodeRef.current = {
+        ...degradedCapabilitiesByNodeRef.current,
+        [nodeId]: [],
+      };
+    }
     setDegradedCapabilitiesByNode(current => {
       if (!(nodeId in current) || current[nodeId]?.length === 0) return current;
       return { ...current, [nodeId]: [] };
