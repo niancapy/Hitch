@@ -1229,24 +1229,27 @@ impl GatewayState {
             model.unwrap_or(""),
             effort.unwrap_or(""),
         );
-        let (snapshot, fresh) = self
+        let (snapshot, mistakes) = self
             .bots
-            .freeze_verified_mind_session(&bot, &thread.thread_id.0, &binding_key)
+            .freeze_progressive_mind_session(&bot, &thread.thread_id.0, &binding_key)
             .map_err(lody_bot_error)?;
-        if !fresh
-            || (snapshot.soul_md.is_empty()
-                && snapshot.memory_md.is_empty()
-                && snapshot.topic_files.is_empty())
+        let Some(mistakes) = mistakes else {
+            return Ok(String::new());
+        };
+        if snapshot.soul_md.is_empty()
+            && snapshot.memory_md.is_empty()
+            && snapshot.topic_files.is_empty()
+            && mistakes.is_empty()
         {
             return Ok(String::new());
         }
-        // BotMindStore lists topics in lexical order. Escape delimiters inside the JSON payload.
-        let data = self
-            .redactor
-            .redact_json(&json!(snapshot))
-            .to_string()
-            .replace('<', "\\u003c");
-        Ok(format!("<bot_mind>\n{data}\n</bot_mind>\n"))
+        let data = hitchd_orchestrator::bot_mind::ProgressiveContextBuilder::render_cold_start(
+            &snapshot,
+            &mistakes,
+            &[],
+            &self.redactor,
+        );
+        Ok(format!("<bot_mind>\n{data}</bot_mind>\n"))
     }
 
     pub(super) fn release_bot_mind_for_thread(&self, thread_id: &ThreadId) {

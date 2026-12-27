@@ -6,6 +6,7 @@
 //! - `bots/<bot_id>/.git/` (auto-initialized repo with local-only bot identity)
 //! - `bots/<bot_id>/SOUL.md`
 //! - `bots/<bot_id>/MEMORY.md`
+//! - `bots/<bot_id>/MISTAKES.md`, `memory/mistakes/<id>.md` and `.tombstones.jsonl`
 //! - `bots/<bot_id>/memory/<topic>.md`
 
 use crate::context_firewall::bounded;
@@ -27,9 +28,9 @@ use thiserror::Error;
 /// Default idle threshold before an awake Bot automatically transitions to sleep (30 minutes).
 pub const DEFAULT_IDLE_SLEEP_MS: i64 = 30 * 60 * 1000;
 /// Default maximum UTF-8 byte budget for L0 context (SOUL.md + MEMORY.md + topic index).
-pub const DEFAULT_L0_MAX_BYTES: usize = 16 * 1024;
+pub const DEFAULT_L0_MAX_BYTES: usize = 8_600;
 /// Default maximum UTF-8 byte budget for L1 context (active mount matrix summary).
-pub const DEFAULT_L1_MAX_BYTES: usize = 8 * 1024;
+pub const DEFAULT_L1_MAX_BYTES: usize = 1_600;
 /// Default commit count returned by [`BotMindStore::history`].
 pub const DEFAULT_MIND_HISTORY_LIMIT: u32 = 20;
 /// Maximum commit count returned by [`BotMindStore::history`].
@@ -39,6 +40,9 @@ const MAX_SEGMENT_LEN: usize = 128;
 const BOTS_DIR: &str = "bots";
 const SOUL_FILE: &str = "SOUL.md";
 const MEMORY_FILE: &str = "MEMORY.md";
+const MISTAKES_FILE: &str = "MISTAKES.md";
+const TOMBSTONES_FILE: &str = ".tombstones.jsonl";
+const DETAILS_DIR: &str = "memory/mistakes";
 const TOPICS_DIR: &str = "memory";
 const GIT_DIR_NAME: &str = ".git";
 const GIT_BOT_USER_NAME: &str = "Hitch Bot";
@@ -47,6 +51,15 @@ const GIT_BOT_USER_EMAIL: &str = "bot@hitch.local";
 /// Errors produced by [`BotMindStore`] Git history, rollback, access control, and session cache APIs.
 #[derive(Debug, Error)]
 pub enum BotMindError {
+    #[error("secret detected in bot mind input")]
+    SecretDetected,
+    #[error("fact was forgotten at {forgotten_at_ms}: {reason}")]
+    ForgottenFactBlocked {
+        reason: String,
+        forgotten_at_ms: i64,
+    },
+    #[error("invalid bot mind tombstone: {0}")]
+    Tombstone(#[from] serde_json::Error),
     #[error("read-only access denied for bot mind mutation")]
     ReadOnlyAccessDenied,
     #[error("invalid bot mind request: {0}")]
@@ -76,6 +89,75 @@ pub(crate) fn orchestrator_err_to_mind(err: OrchestratorError) -> BotMindError {
         OrchestratorError::Io(inner) => BotMindError::Io(inner),
         other => BotMindError::Backend(other.to_string()),
     }
+}
+
+type MindResult<T> = std::result::Result<T, BotMindError>;
+
+pub enum MindReadTarget<'a> {
+    Soul,
+    MemorySearch(&'a str),
+    Mistakes,
+    /// Topic stem, or `mistakes/<id>` for a detailed incident report.
+    Topic(&'a str),
+}
+
+pub struct Mistake<'a> {
+    pub mistake_id: &'a str,
+    pub symptom: &'a str,
+    pub root_cause: &'a str,
+    pub rule: &'a str,
+    pub detail: Option<&'a str>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Tombstone {
+    id: String,
+    normalized_key: String,
+    tokens: BTreeSet<String>,
+    reason: String,
+    forgotten_at_ms: i64,
+}
+
+fn normalize(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn tokens(key: &str) -> BTreeSet<String> {
+    key.split_whitespace()
+        .filter(|word| {
+            !matches!(
+                *word,
+                "a" | "an" | "the" | "is" | "to" | "of" | "and" | "的" | "了" | "是"
+            )
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+impl Tombstone {
+    fn blocks(&self, key: &str, words: &BTreeSet<String>) -> bool {
+        if !self.normalized_key.is_empty() && key.contains(&self.normalized_key) {
+            return true;
+        }
+        let common = self.tokens.intersection(words).count();
+        common >= 3 && common * 100 >= 72 * (self.tokens.len() + words.len() - common)
+    }
+}
+
+fn parse_mistake(line: &str) -> Option<(&str, &str, u64, &str)> {
+    let (date, rest) = line.strip_prefix("- [")?.split_once("] [")?;
+    let (id, rest) = rest.split_once("] [seen:")?;
+    let (seen, body) = rest.split_once("] ")?;
+    Some((date, id, seen.parse().ok()?, body))
+}
+
+fn detail_path(id: &str) -> MindResult<String> {
+    validate_safe_segment_mind(id, "invalid mistake id")?;
+    Ok(format!("{DETAILS_DIR}/{}.md", id.to_ascii_lowercase()))
 }
 
 /// Point-in-time snapshot of a Bot's file-backed mind repository.
@@ -336,7 +418,25 @@ impl BotMindStore {
 
     /// Reads `SOUL.md`, `MEMORY.md`, their SHA-256 fingerprints, and sorted topic names.
     pub fn read_mind(&self, bot_id: &BotId) -> Result<BotMindSnapshot> {
+        let lock = self.lock_for_bot(bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
         self.read_mind_unlocked(bot_id)
+    }
+
+    pub(crate) fn read_session_documents(
+        &self,
+        bot_id: &BotId,
+    ) -> Result<(BotMindSnapshot, String)> {
+        let lock = self.lock_for_bot(bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        Ok((
+            self.read_mind_unlocked(bot_id)?,
+            self.read_document(bot_id, MISTAKES_FILE)?,
+        ))
     }
 
     /// Redacts, atomically persists, and commits `SOUL.md` and/or `MEMORY.md` under `ReadWrite`
@@ -371,28 +471,264 @@ impl BotMindStore {
             .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
 
         let (bot_dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
-        let mut modified_paths = Vec::new();
-
-        if let Some(soul) = soul_md {
-            let clean = self.redactor.redact_str(soul);
-            let soul_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, SOUL_FILE])?;
-            atomic_write_file_mind(&soul_path, clean.as_bytes())?;
-            modified_paths.push(SOUL_FILE.to_owned());
+        let mut documents = BTreeMap::new();
+        let mut names = Vec::new();
+        for (name, content) in [(SOUL_FILE, soul_md), (MEMORY_FILE, memory_md)] {
+            if let Some(content) = content {
+                let clean = redact_document(&self.redactor, content);
+                documents.insert(name.to_owned(), Some(clean.into_bytes()));
+                names.push(name);
+            }
         }
-        if let Some(memory) = memory_md {
-            let clean = self.redactor.redact_str(memory);
-            let memory_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, MEMORY_FILE])?;
-            atomic_write_file_mind(&memory_path, clean.as_bytes())?;
-            modified_paths.push(MEMORY_FILE.to_owned());
-        }
-
-        if !modified_paths.is_empty() {
-            let message = format!("mind: update {}", modified_paths.join(", "));
-            stage_and_commit_paths_unlocked(&repo, &bot_dir, &modified_paths, &message, false)?;
-        }
+        let message = format!("mind: update {}", names.join(", "));
+        commit_documents(&repo, &bot_dir, documents, &message, false)?;
 
         self.read_mind_unlocked(bot_id)
             .map_err(orchestrator_err_to_mind)
+    }
+
+    fn reject_secrets(&self, text: &str) -> MindResult<()> {
+        if self.redactor.redact_str(text) != text || contains_inline_secret(&self.redactor, text) {
+            return Err(BotMindError::SecretDetected);
+        }
+        Ok(())
+    }
+
+    fn read_document(&self, bot_id: &BotId, relative: &str) -> MindResult<String> {
+        let path = self
+            .checked_path_mind(&[BOTS_DIR, &bot_id.0])?
+            .join(relative);
+        ensure_no_symlink_or_reparse_mind(path.parent().unwrap())?;
+        read_optional_file(&path)
+            .map(Option::unwrap_or_default)
+            .map_err(orchestrator_err_to_mind)
+    }
+
+    pub fn read_mind_target(
+        &self,
+        bot_id: &BotId,
+        target: MindReadTarget<'_>,
+        max_bytes: usize,
+    ) -> MindResult<String> {
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        let lock = self.lock_for_bot(bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        let content = match target {
+            MindReadTarget::Soul => self.read_document(bot_id, SOUL_FILE)?,
+            MindReadTarget::Mistakes => self.read_document(bot_id, MISTAKES_FILE)?,
+            MindReadTarget::MemorySearch(_) => self.read_document(bot_id, MEMORY_FILE)?,
+            MindReadTarget::Topic(name) => {
+                if let Some(id) = name.strip_prefix("mistakes/") {
+                    self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR])?;
+                    self.read_document(bot_id, &detail_path(id)?)?
+                } else {
+                    self.read_topic(bot_id, name)
+                        .map_err(orchestrator_err_to_mind)?
+                        .unwrap_or_default()
+                }
+            }
+        };
+        let mut text = redact_document(&self.redactor, &content);
+        if let MindReadTarget::MemorySearch(query) = target {
+            let needle = query.to_lowercase();
+            text = text
+                .lines()
+                .filter(|line| line.to_lowercase().contains(&needle))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        truncate_utf8(&mut text, max_bytes);
+        Ok(text)
+    }
+
+    pub fn update_soul(&self, bot_id: &BotId, text: &str) -> MindResult<BotMindSnapshot> {
+        self.reject_secrets(text)?;
+        self.put_mind_with_access(bot_id, Some(text), None, BotMindAccessMode::ReadWrite)
+    }
+
+    /// The per-bot lock spans matching tombstones, prepending the fact and publishing Git HEAD.
+    pub fn remember(&self, bot_id: &BotId, fact: &str, override_forgotten: bool) -> MindResult<()> {
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        self.reject_secrets(fact)?;
+        let fact = fact.trim();
+        let key = normalize(fact);
+        if key.is_empty() || fact.contains(['\r', '\n']) {
+            return Err(BotMindError::Invalid("expected a single nonempty fact"));
+        }
+        let lock = self.lock_for_bot(bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        let words = tokens(&key);
+        let tombstones = self.read_document(bot_id, TOMBSTONES_FILE)?;
+        let mut message = "mind: remember".to_owned();
+        for line in tombstones.lines().rev() {
+            let tombstone: Tombstone = serde_json::from_str(line)?;
+            if tombstone.blocks(&key, &words) {
+                if !override_forgotten {
+                    return Err(BotMindError::ForgottenFactBlocked {
+                        reason: tombstone.reason,
+                        forgotten_at_ms: tombstone.forgotten_at_ms,
+                    });
+                }
+                message.push_str(" (override forgotten)");
+                break;
+            }
+        }
+        let previous = self.read_document(bot_id, MEMORY_FILE)?;
+        self.reject_secrets(&previous)?;
+        let content = format!("- [{}] {fact}\n{previous}", crate::utc_date());
+        let (dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
+        commit_documents(
+            &repo,
+            &dir,
+            [(MEMORY_FILE.into(), Some(content.into_bytes()))].into(),
+            &message,
+            false,
+        )?;
+        Ok(())
+    }
+
+    pub fn record_mistake(&self, bot_id: &BotId, mistake: Mistake<'_>) -> MindResult<()> {
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        let Mistake {
+            mistake_id,
+            symptom,
+            root_cause,
+            rule,
+            detail,
+        } = mistake;
+        let path = detail_path(mistake_id)?;
+        for field in [mistake_id, symptom, root_cause, rule] {
+            self.reject_secrets(field)?;
+            if field.trim().is_empty() || field.contains(['\r', '\n']) {
+                return Err(BotMindError::Invalid("expected single-line mistake fields"));
+            }
+        }
+        if let Some(detail) = detail {
+            self.reject_secrets(detail)?;
+        }
+        let lock = self.lock_for_bot(bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        let previous = self.read_document(bot_id, MISTAKES_FILE)?;
+        self.reject_secrets(&previous)?;
+        let mut seen = 0;
+        let mut rest = String::new();
+        for line in previous.lines() {
+            if let Some((_, id, count, _)) = parse_mistake(line)
+                && id.eq_ignore_ascii_case(mistake_id)
+            {
+                seen = seen.max(count);
+            } else {
+                rest.push_str(line);
+                rest.push('\n');
+            }
+        }
+        let seen = seen
+            .checked_add(1)
+            .ok_or(BotMindError::Invalid("mistake count overflow"))?;
+        let (dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
+        let details = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, "mistakes"])?;
+        let mut changes = BTreeMap::new();
+        let mut line = format!(
+            "- [{}] [{mistake_id}] [seen:{seen}] {symptom} | 根因: {root_cause} | 守则: {rule}",
+            crate::utc_date()
+        );
+        if let Some(detail) = detail {
+            fs::create_dir_all(&details)?;
+            changes.insert(path.clone(), Some(detail.as_bytes().to_vec()));
+        }
+        ensure_no_symlink_or_reparse_mind(&dir.join(&path))?;
+        if detail.is_some() || dir.join(&path).try_exists()? {
+            line.push_str(&format!(" (detail: {path})"));
+        }
+        changes.insert(
+            MISTAKES_FILE.into(),
+            Some(format!("{line}\n{rest}").into_bytes()),
+        );
+        commit_documents(&repo, &dir, changes, "mind: record mistake", false)?;
+        Ok(())
+    }
+
+    pub fn forget(&self, bot_id: &BotId, pattern_or_id: &str, reason: &str) -> MindResult<()> {
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        self.reject_secrets(reason)?;
+        let pattern = pattern_or_id.trim().to_lowercase();
+        if pattern.is_empty() || reason.trim().is_empty() {
+            return Err(BotMindError::Invalid(
+                "forget requires a pattern and reason",
+            ));
+        }
+        let lock = self.lock_for_bot(bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        let mistakes = self.read_document(bot_id, MISTAKES_FILE)?;
+        let by_id = mistakes
+            .lines()
+            .filter_map(parse_mistake)
+            .any(|(_, id, _, _)| id.eq_ignore_ascii_case(&pattern));
+        let mut changes = BTreeMap::new();
+        let mut log = self.read_document(bot_id, TOMBSTONES_FILE)?;
+        self.reject_secrets(&log)?;
+        if !log.is_empty() && !log.ends_with('\n') {
+            log.push('\n');
+        }
+        let memory = self.read_document(bot_id, MEMORY_FILE)?;
+        for (name, original) in [(MEMORY_FILE, memory), (MISTAKES_FILE, mistakes)] {
+            let mut kept = String::new();
+            for line in original.split_inclusive('\n') {
+                let item = if name == MISTAKES_FILE {
+                    parse_mistake(line)
+                } else {
+                    None
+                };
+                let matched = if by_id {
+                    item.is_some_and(|(_, id, _, _)| id.eq_ignore_ascii_case(&pattern))
+                } else {
+                    line.to_lowercase().contains(&pattern)
+                };
+                if !matched {
+                    kept.push_str(line);
+                    continue;
+                }
+                self.reject_secrets(line)?;
+                let fact = if let Some((_, id, _, body)) = item {
+                    changes.insert(detail_path(id)?, None);
+                    body.split_once(" | 根因: ")
+                        .map_or(body, |(symptom, _)| symptom)
+                } else {
+                    line.strip_prefix("- [")
+                        .and_then(|s| s.split_once("] "))
+                        .map_or(line, |(_, fact)| fact)
+                };
+                let normalized_key = normalize(fact);
+                let tombstone = Tombstone {
+                    id: format!("tb_{}", crate::id()),
+                    tokens: tokens(&normalized_key),
+                    normalized_key,
+                    reason: reason.to_owned(),
+                    forgotten_at_ms: crate::now_ms(),
+                };
+                log.push_str(&serde_json::to_string(&tombstone)?);
+                log.push('\n');
+            }
+            if kept != original {
+                self.reject_secrets(&kept)?;
+                changes.insert(name.to_owned(), Some(kept.into_bytes()));
+            }
+        }
+        if changes.is_empty() {
+            return Err(BotMindError::Invalid("no matching bot mind entry"));
+        }
+        changes.insert(TOMBSTONES_FILE.into(), Some(log.into_bytes()));
+        let (dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
+        commit_documents(&repo, &dir, changes, "mind: forget", false)?;
+        Ok(())
     }
 
     /// Reads a topic note at `<mind_root>/bots/<bot_id>/memory/<topic>.md`.
@@ -404,7 +740,7 @@ impl BotMindStore {
         read_optional_file(&topic_path)
     }
 
-    /// Redacts, atomically writes, and commits `<mind_root>/bots/<bot_id>/memory/<topic>.md`
+    /// Rejects credentials, atomically writes, and commits `<mind_root>/bots/<bot_id>/memory/<topic>.md`
     /// under `ReadWrite` access.
     pub fn write_topic(
         &self,
@@ -417,7 +753,7 @@ impl BotMindStore {
     }
 
     /// Access-controlled write of `<mind_root>/bots/<bot_id>/memory/<topic>.md` with per-bot
-    /// serialization, redaction, atomic persistence, and path-scoped Git commit.
+    /// serialization, credential rejection, atomic persistence, and path-scoped Git commit.
     pub fn write_topic_with_access(
         &self,
         bot_id: &BotId,
@@ -430,6 +766,8 @@ impl BotMindStore {
         }
         validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
         validate_safe_segment_mind(topic, "invalid topic name")?;
+        self.reject_secrets(topic)?;
+        self.reject_secrets(content)?;
 
         let bot_lock = self.lock_for_bot(bot_id)?;
         let _guard = bot_lock
@@ -437,20 +775,16 @@ impl BotMindStore {
             .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
 
         let (bot_dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
-        let file_name = format!("{topic}.md");
-        let topic_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, &file_name])?;
-        let clean = self.redactor.redact_str(content);
-        atomic_write_file_mind(&topic_path, clean.as_bytes())?;
-
-        let rel_path = format!("{TOPICS_DIR}/{file_name}");
+        let rel_path = format!("{TOPICS_DIR}/{topic}.md");
         let message = format!("mind: update {rel_path}");
-        stage_and_commit_paths_unlocked(&repo, &bot_dir, &[rel_path], &message, false)?;
+        let documents = [(rel_path, Some(content.as_bytes().to_vec()))].into();
+        commit_documents(&repo, &bot_dir, documents, &message, false)?;
 
-        let sha256 = sha256_hex(clean.as_bytes());
+        let sha256 = sha256_hex(content.as_bytes());
         Ok(BotTopicSnapshot {
             bot_id: bot_id.clone(),
             topic: topic.to_owned(),
-            content_md: clean,
+            content_md: content.to_owned(),
             sha256,
         })
     }
@@ -540,7 +874,7 @@ impl BotMindStore {
         Ok(commits)
     }
 
-    /// Safely restores `SOUL.md`, `MEMORY.md`, and `memory/*.md` from `commit_oid` and records
+    /// Restores the mind documents, tombstones, topics and mistake details from `commit_oid` and records
     /// a new forward rollback commit (`mind: rollback to <short_oid>`), preserving append-only
     /// Git history and leaving `.git` and any unrelated external files untouched.
     ///
@@ -580,79 +914,31 @@ impl BotMindStore {
         let short_oid = &resolved_target_oid[..7];
         let target_tree = target_commit.tree()?;
 
-        // Extract only controlled mind documents from the target snapshot.
-        let target_soul = read_blob_from_tree(&repo, &target_tree, SOUL_FILE)?;
-        let target_memory = read_blob_from_tree(&repo, &target_tree, MEMORY_FILE)?;
-        let target_topics = read_topics_from_tree(&repo, &target_tree)?;
-
         let topics_dir = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR])?;
-        fs::create_dir_all(&topics_dir)?;
-        ensure_no_symlink_or_reparse_mind(&topics_dir)?;
-
-        let mut sync_paths = BTreeSet::new();
-
-        // Include any controlled paths present in current HEAD so removals are synced cleanly.
-        if let Some(head_commit) = read_head_commit(&repo)? {
-            let head_tree = head_commit.tree()?;
-            if head_tree.get_name(SOUL_FILE).is_some() {
-                sync_paths.insert(SOUL_FILE.to_owned());
-            }
-            if head_tree.get_name(MEMORY_FILE).is_some() {
-                sync_paths.insert(MEMORY_FILE.to_owned());
-            }
-            for topic in list_topics_in_tree(&repo, &head_tree)? {
-                sync_paths.insert(format!("{TOPICS_DIR}/{topic}.md"));
-            }
+        let details_dir = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, "mistakes"])?;
+        let mut changes = BTreeMap::new();
+        for name in [SOUL_FILE, MEMORY_FILE, MISTAKES_FILE, TOMBSTONES_FILE] {
+            changes.insert(name.into(), read_blob_from_tree(&repo, &target_tree, name)?);
         }
-
-        // Restore or remove SOUL.md.
-        let soul_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, SOUL_FILE])?;
-        if let Some(bytes) = target_soul {
-            atomic_write_file_mind(&soul_path, &bytes)?;
-            sync_paths.insert(SOUL_FILE.to_owned());
-        } else if remove_regular_file_if_exists(&soul_path)? {
-            sync_paths.insert(SOUL_FILE.to_owned());
-        }
-
-        // Restore or remove MEMORY.md.
-        let memory_path = self.checked_path_mind(&[BOTS_DIR, &bot_id.0, MEMORY_FILE])?;
-        if let Some(bytes) = target_memory {
-            atomic_write_file_mind(&memory_path, &bytes)?;
-            sync_paths.insert(MEMORY_FILE.to_owned());
-        } else if remove_regular_file_if_exists(&memory_path)? {
-            sync_paths.insert(MEMORY_FILE.to_owned());
-        }
-
-        // Remove stale controlled memory/<topic>.md files absent from the target snapshot,
-        // without touching non-topic or external files.
-        let existing_topics = list_topic_files(&topics_dir).map_err(orchestrator_err_to_mind)?;
-        for existing in existing_topics {
-            if !target_topics.contains_key(&existing) {
-                let file_name = format!("{existing}.md");
-                let stale_path =
-                    self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, &file_name])?;
-                if remove_regular_file_if_exists(&stale_path)? {
-                    sync_paths.insert(format!("{TOPICS_DIR}/{file_name}"));
+        let head_tree = read_head_commit(&repo)?
+            .map(|commit| commit.tree())
+            .transpose()?;
+        for (relative, dir) in [(TOPICS_DIR, topics_dir), (DETAILS_DIR, details_dir)] {
+            for name in list_topic_files(&dir).map_err(orchestrator_err_to_mind)? {
+                changes.insert(format!("{relative}/{name}.md"), None);
+            }
+            if let Some(head) = &head_tree {
+                for name in read_topics_from_tree(&repo, head, relative)?.into_keys() {
+                    changes.insert(format!("{relative}/{name}.md"), None);
                 }
             }
+            for (name, bytes) in read_topics_from_tree(&repo, &target_tree, relative)? {
+                changes.insert(format!("{relative}/{name}.md"), Some(bytes));
+            }
         }
-
-        // Restore target memory/<topic>.md files.
-        for (topic, bytes) in &target_topics {
-            let file_name = format!("{topic}.md");
-            let topic_path =
-                self.checked_path_mind(&[BOTS_DIR, &bot_id.0, TOPICS_DIR, &file_name])?;
-            atomic_write_file_mind(&topic_path, bytes)?;
-            sync_paths.insert(format!("{TOPICS_DIR}/{file_name}"));
-        }
-
-        let rel_paths: Vec<String> = sync_paths.into_iter().collect();
         let message = format!("mind: rollback to {short_oid}");
-        let new_commit_oid =
-            stage_and_commit_paths_unlocked(&repo, &bot_dir, &rel_paths, &message, true)?
-                .ok_or_else(|| {
-                    BotMindError::Backend("rollback failed to create commit".into())
-                })?;
+        let new_commit_oid = commit_documents(&repo, &bot_dir, changes, &message, true)?
+            .ok_or_else(|| BotMindError::Backend("rollback failed to create commit".into()))?;
 
         Ok((resolved_target_oid, new_commit_oid))
     }
@@ -713,6 +999,7 @@ impl BotMindStore {
 
     fn checked_path(&self, segments: &[&str]) -> Result<PathBuf> {
         let mut current = self.mind_root.clone();
+        ensure_no_symlink_or_reparse(&current)?;
         for segment in segments {
             current.push(segment);
             ensure_no_symlink_or_reparse(&current)?;
@@ -856,6 +1143,58 @@ fn resolve_commit_by_hex<'repo>(
     })
 }
 
+fn replace_document(path: &Path, content: Option<&[u8]>) -> MindResult<()> {
+    if let Some(bytes) = content {
+        atomic_write_file_mind(path, bytes)?;
+    } else {
+        remove_regular_file_if_exists(path)?;
+    }
+    Ok(())
+}
+
+/// Preflight all paths before the first rename. Under the bot lock, restore original
+/// worktree bytes (including uncommitted edits) on a failed replacement or Git commit.
+fn commit_documents(
+    repo: &Repository,
+    dir: &Path,
+    changes: BTreeMap<String, Option<Vec<u8>>>,
+    message: &str,
+    allow_empty: bool,
+) -> MindResult<Option<String>> {
+    let mut previous = BTreeMap::new();
+    for path in changes.keys() {
+        let target = dir.join(path);
+        ensure_no_symlink_or_reparse_mind(target.parent().unwrap())?;
+        ensure_no_symlink_or_reparse_mind(&target)?;
+        let bytes = match fs::read(target) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        previous.insert(path.clone(), bytes);
+    }
+
+    let mut paths = Vec::new();
+    let result = (|| {
+        for (path, content) in changes {
+            if content.is_some() {
+                fs::create_dir_all(dir.join(&path).parent().unwrap())?;
+            }
+            replace_document(&dir.join(&path), content.as_deref())?;
+            paths.push(path);
+        }
+        stage_and_commit_paths_unlocked(repo, dir, &paths, message, allow_empty)
+    })();
+    if let Err(cause) = &result {
+        for path in paths.iter().rev() {
+            replace_document(&dir.join(path), previous[path].as_deref()).map_err(|err| {
+                BotMindError::Backend(format!("{cause}; failed to restore {path}: {err}"))
+            })?;
+        }
+    }
+    result
+}
+
 fn stage_and_commit_paths_unlocked(
     repo: &Repository,
     bot_dir: &Path,
@@ -957,10 +1296,13 @@ fn read_blob_from_tree(
 fn read_topics_from_tree(
     repo: &Repository,
     tree: &git2::Tree<'_>,
+    directory: &str,
 ) -> std::result::Result<BTreeMap<String, Vec<u8>>, BotMindError> {
     let mut out = BTreeMap::new();
-    let Some(entry) = tree.get_name(TOPICS_DIR) else {
-        return Ok(out);
+    let entry = match tree.get_path(Path::new(directory)) {
+        Ok(entry) => entry,
+        Err(err) if err.code() == git2::ErrorCode::NotFound => return Ok(out),
+        Err(err) => return Err(err.into()),
     };
     let object = entry.to_object(repo)?;
     let Some(subtree) = object.as_tree() else {
@@ -982,13 +1324,6 @@ fn read_topics_from_tree(
         }
     }
     Ok(out)
-}
-
-fn list_topics_in_tree(
-    repo: &Repository,
-    tree: &git2::Tree<'_>,
-) -> std::result::Result<Vec<String>, BotMindError> {
-    Ok(read_topics_from_tree(repo, tree)?.into_keys().collect())
 }
 
 fn remove_regular_file_if_exists(path: &Path) -> std::result::Result<bool, BotMindError> {
@@ -1031,6 +1366,163 @@ pub fn evaluate_wake_injection(
     }
 }
 
+fn truncate_utf8(text: &mut String, limit: usize) {
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+// Diagnostic redaction recognizes short credentials and key/value pairs, but folds
+// controls and stops at 512 characters. Overlap windows to cover split keys.
+fn contains_inline_secret(redactor: &SecretRedactor, text: &str) -> bool {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut tail = normalized.as_str();
+    while !tail.is_empty() {
+        let end = tail.char_indices().nth(512).map_or(tail.len(), |(i, _)| i);
+        if redactor.redact_diagnostic(&tail[..end]) != tail[..end] {
+            return true;
+        }
+        if end == tail.len() {
+            break;
+        }
+        tail = &tail[tail.char_indices().nth(384).unwrap().0..];
+    }
+    false
+}
+
+fn redact_document(redactor: &SecretRedactor, text: &str) -> String {
+    let clean = redactor.redact_str(text);
+    if !contains_inline_secret(redactor, &clean) {
+        return clean;
+    }
+    let lines = clean
+        .lines()
+        .map(|line| {
+            if contains_inline_secret(redactor, line) {
+                "[REDACTED]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // A credential assignment may span multiple lines in an externally edited file.
+    if contains_inline_secret(redactor, &lines) {
+        return "[REDACTED]".into();
+    }
+    lines
+}
+
+fn prompt_text(redactor: &SecretRedactor, text: &str) -> String {
+    redact_document(redactor, text).replace('<', "\\u003c")
+}
+
+fn append_lines(out: &mut String, lines: &[&str], limit: usize, total: usize) {
+    for (i, line) in lines.iter().enumerate() {
+        let remaining = total - i - 1;
+        let reserve = if remaining > 0 {
+            format!("(+{remaining} older lines; use mind_read)\n").len()
+        } else {
+            0
+        };
+        if out.len() + line.len() + 1 + reserve > limit {
+            out.push_str(&format!("(+{} older lines; use mind_read)\n", total - i));
+            return;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if total > lines.len() {
+        out.push_str(&format!(
+            "(+{} older lines; use mind_read)\n",
+            total - lines.len()
+        ));
+    }
+}
+
+fn render_l0(
+    snapshot: &BotMindSnapshot,
+    decision: &WakeInjectionDecision,
+    mistakes: &str,
+    redactor: &SecretRedactor,
+) -> String {
+    let mut out = String::new();
+    if decision.inject_soul {
+        const HINT: &str = "\nuse mind_read(target=\"soul\")\n";
+        out.push_str("## L0 SOUL.md\n");
+        out.push_str(prompt_text(redactor, &snapshot.soul_md).trim_end());
+        if out.len() >= 2500 {
+            truncate_utf8(&mut out, 2500 - HINT.len());
+            out.push_str(HINT);
+        } else {
+            out.push('\n');
+        }
+    }
+    if !decision.inject_memory {
+        return out;
+    }
+    let memory = prompt_text(redactor, &snapshot.memory_md);
+    let lines: Vec<_> = memory.lines().collect();
+    let limit = out.len() + 3500;
+    out.push_str("## L0 MEMORY.md\n");
+    append_lines(&mut out, &lines, limit, lines.len());
+
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    let cutoff = humantime::format_rfc3339_seconds(cutoff).to_string();
+    let mistakes = prompt_text(redactor, mistakes);
+    let mut ranked = Vec::new();
+    for line in mistakes.lines() {
+        if let Some((date, id, seen, body)) = parse_mistake(line)
+            && (seen >= 2 || date >= &cutoff[..10])
+        {
+            let rule = body.split_once(" | 守则: ").map_or(body, |(_, rule)| rule);
+            let rule = rule.split_once(" (detail: ").map_or(rule, |(rule, _)| rule);
+            let mut summary = format!("- [{id}] [seen:{seen}] {rule}");
+            truncate_utf8(&mut summary, 112);
+            ranked.push((seen, summary));
+        }
+    }
+    ranked.sort_by_key(|(seen, _)| std::cmp::Reverse(*seen));
+    let summaries: Vec<_> = ranked
+        .iter()
+        .take(15)
+        .map(|(_, text)| text.as_str())
+        .collect();
+    let limit = out.len() + 1800;
+    out.push_str("## L0 MISTAKES.md\n");
+    append_lines(&mut out, &summaries, limit, mistakes.lines().count());
+
+    let limit = out.len() + 800;
+    out.push_str("### Memory Topics\nPacks: board / bot_factory / takeover / group_admin\n");
+    for topic in &snapshot.topic_files {
+        let line = format!("- memory/{}.md\n", prompt_text(redactor, topic));
+        if out.len() + line.len() > limit {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+fn render_bindings(lines: &[String], redactor: &SecretRedactor) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## L1 Active Mount Matrix\n");
+    for line in lines {
+        let mut line = prompt_text(redactor, line).replace(['\r', '\n'], " ");
+        truncate_utf8(&mut line, 120);
+        if out.len() + line.len() + 1 > DEFAULT_L1_MAX_BYTES {
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
 /// L0 -> L1 -> L2 progressive context builder with secret redaction and UTF-8 byte bounds.
 #[derive(Clone)]
 pub struct ProgressiveContextBuilder {
@@ -1066,49 +1558,35 @@ impl ProgressiveContextBuilder {
         self
     }
 
-    /// L0: injects only changed `SOUL.md` / `MEMORY.md` plus the topic file index (no topic bodies).
-    pub fn build_l0(
-        &self,
+    /// Read the snapshot and mistake index under one lock. Binding lines are supplied
+    /// by the caller after applying the bot's visible_nodes filter.
+    pub fn build_cold_start(&self, bot_id: &BotId, bindings: &[String]) -> Result<String> {
+        let (snapshot, mistakes) = self.store.read_session_documents(bot_id)?;
+        Ok(Self::render_cold_start(
+            &snapshot,
+            &mistakes,
+            bindings,
+            self.store.redactor(),
+        ))
+    }
+
+    pub fn render_cold_start(
         snapshot: &BotMindSnapshot,
-        decision: &WakeInjectionDecision,
+        mistakes: &str,
+        bindings: &[String],
+        redactor: &SecretRedactor,
     ) -> String {
-        if !decision.needs_injection() {
-            return String::new();
-        }
-        let mut out = String::new();
-        if decision.inject_soul {
-            out.push_str("## L0 SOUL.md\n");
-            if snapshot.soul_md.trim().is_empty() {
-                out.push_str("(empty)\n");
-            } else {
-                out.push_str(snapshot.soul_md.trim_end());
-                out.push('\n');
-            }
-        }
-        if decision.inject_memory {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str("## L0 MEMORY.md\n");
-            if snapshot.memory_md.trim().is_empty() {
-                out.push_str("(empty)\n");
-            } else {
-                out.push_str(snapshot.memory_md.trim_end());
-                out.push('\n');
-            }
-            out.push_str("\n### Memory Topics\n");
-            if snapshot.topic_files.is_empty() {
-                out.push_str("- (none)\n");
-            } else {
-                for topic in &snapshot.topic_files {
-                    out.push_str("- memory/");
-                    out.push_str(topic);
-                    out.push_str(".md\n");
-                }
-            }
-        }
-        let mut truncated = false;
-        bounded(&out, self.l0_max_bytes, self.store.redactor(), &mut truncated)
+        let decision = evaluate_wake_injection(snapshot, None, None);
+        let mut prefix = render_l0(snapshot, &decision, mistakes, redactor);
+        prefix.push_str(&render_bindings(bindings, redactor));
+        prefix
+    }
+
+    /// L0 for incremental wake injection with the original two-document fingerprints.
+    pub fn build_l0(&self, snapshot: &BotMindSnapshot, decision: &WakeInjectionDecision) -> String {
+        let mut out = render_l0(snapshot, decision, "", self.store.redactor());
+        truncate_utf8(&mut out, self.l0_max_bytes);
+        out
     }
 
     /// L1: summarizes active project mounts restricted to `visible_nodes`.
@@ -1135,16 +1613,9 @@ impl ProgressiveContextBuilder {
                 mount.path_summary,
             ));
         }
-        if lines.is_empty() {
-            return String::new();
-        }
-        let mut out = String::from("## L1 Active Mount Matrix\n");
-        for line in lines {
-            out.push_str(&line);
-            out.push('\n');
-        }
-        let mut truncated = false;
-        bounded(&out, self.l1_max_bytes, self.store.redactor(), &mut truncated)
+        let mut out = render_bindings(&lines, self.store.redactor());
+        truncate_utf8(&mut out, self.l1_max_bytes);
+        out
     }
 
     /// L2: on-demand loader for requested `memory/<topic>.md` notes and optional local diff excerpt.

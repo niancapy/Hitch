@@ -45,6 +45,10 @@ pub trait BotMindProvider: Send + Sync {
         })
     }
 
+    fn read_session_documents(&self, bot_id: &BotId) -> Result<(BotMindSnapshot, String)> {
+        Ok((self.read_snapshot(bot_id)?, String::new()))
+    }
+
     /// Access-controlled write enforcing [`BotMindAccessMode::ReadOnly`] rejection.
     fn write_mind_with_access(
         &self,
@@ -108,6 +112,10 @@ impl BotMindProvider for BotMindStore {
 
     fn read_snapshot(&self, bot_id: &BotId) -> Result<BotMindSnapshot> {
         BotMindStore::read_mind(self, bot_id)
+    }
+
+    fn read_session_documents(&self, bot_id: &BotId) -> Result<(BotMindSnapshot, String)> {
+        BotMindStore::read_session_documents(self, bot_id)
     }
 
     fn write_mind_with_access(
@@ -373,12 +381,28 @@ impl BotHostManager {
         session_key: &str,
         binding_key: &str,
     ) -> Result<(BotMindSnapshot, bool)> {
+        self.freeze_progressive_mind_session(bot, session_key, binding_key)
+            .map(|(snapshot, index)| (snapshot, index.is_some()))
+    }
+
+    /// Only the caller installing a new session gets its matching mistake index for injection.
+    pub fn freeze_progressive_mind_session(
+        &self,
+        bot: &BotRecord,
+        session_key: &str,
+        binding_key: &str,
+    ) -> Result<(BotMindSnapshot, Option<String>)> {
+        let mut mistakes = String::new();
         self.session_cache
             .freeze_session(&bot.bot_id, session_key, binding_key, || {
-                self.mind
-                    .read_snapshot(&bot.bot_id)
-                    .map_err(orchestrator_err_to_mind)
+                let (snapshot, index) = self
+                    .mind
+                    .read_session_documents(&bot.bot_id)
+                    .map_err(orchestrator_err_to_mind)?;
+                mistakes = index;
+                Ok(snapshot)
             })
+            .map(|(snapshot, fresh)| (snapshot, fresh.then_some(mistakes)))
             .map_err(mind_err_to_orchestrator)
     }
 

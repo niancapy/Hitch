@@ -1492,6 +1492,10 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
         .get_or_freeze_mind_session(&bot_id, &home_thread_id.0, &expected_binding_key)
         .unwrap();
     assert_eq!(frozen_before_rb.soul_md, "# Soul v2\nEvolved.");
+    let first = spawner_a.prompts.lock().unwrap()[0].clone();
+    assert!(first.starts_with("<bot_mind>\n## L0 SOUL.md\n# Soul v2"));
+    assert!(first.contains("bot_factory") && !first.contains("soul_sha256"));
+    assert!(first.ends_with("</bot_mind>\nhello bot"));
 
     // 4) Roll back to v1 while the resident session is frozen -> new forward commit,
     //    session_frozen=true, disk restored to v1, frozen session snapshot STILL v2!
@@ -1521,6 +1525,16 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
         .get_or_freeze_mind_session(&bot_id, &home_thread_id.0, &expected_binding_key)
         .unwrap();
     assert_eq!(frozen_during_rb.soul_md, "# Soul v2\nEvolved.");
+    let entered = spawner_a.prompt_entered.notified();
+    let next = call(
+        &mut ws_a,
+        "thread.prompt",
+        json!({ "thread_id": home_thread_id, "text": "still here" }),
+    )
+    .await;
+    assert!(next.get("result").is_some(), "{next}");
+    timeout(Duration::from_secs(3), entered).await.unwrap();
+    assert_eq!(spawner_a.prompts.lock().unwrap()[1], "still here");
 
     // 5) Pair a second node B and verify external/cross-subject mesh requests are physically
     //    restricted to BotMindAccessMode::ReadOnly (403 on put/rollback, OK on history/get).
@@ -1693,6 +1707,9 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
         .get_or_freeze_mind_session(&bot_id, &home_thread_id.0, &expected_binding_key)
         .unwrap();
     assert_eq!(frozen_after_reopen.soul_md, "# Soul v1\nSteady.");
+    assert!(
+        spawner_a.prompts.lock().unwrap()[2].starts_with("<bot_mind>\n## L0 SOUL.md\n# Soul v1")
+    );
     assert!(server_a.state.bots().has_frozen_session(&bot_id));
 
     // 7) Rebinding bot profile via `bot.upsert` invalidates frozen mind sessions.
