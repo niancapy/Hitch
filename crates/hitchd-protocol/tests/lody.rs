@@ -201,6 +201,82 @@ fn lody_thread_queue_contracts_id_validation_and_safe_integers() {
 }
 
 #[test]
+fn agent_capability_preserves_legacy_wire_and_safe_timestamps() {
+    let mut wire = json!({
+        "adapter_slot": "system_pi", "capability_source_version": "1.2.3",
+        "models": ["lab/live"], "modes": ["ask"], "has_model_select": true,
+        "authority": "authoritative", "stale_reason": null, "probed_at_ms": 0
+    });
+    let mut capability: AgentCapability = from_value(wire.clone()).unwrap();
+    assert_eq!(capability.model_info, None);
+    assert_eq!(capability.reasoning_efforts, None);
+    assert_eq!(capability.default_model, None);
+    assert_eq!(capability.default_effort, None);
+    assert_eq!(to_value(&capability).unwrap(), wire);
+
+    let max = MAX_SAFE_INTEGER as i64;
+    for timestamp in [-max, max] {
+        capability.cached.probed_at_ms = timestamp;
+        wire["probed_at_ms"] = json!(timestamp);
+        assert_eq!(to_value(&capability).unwrap(), wire);
+        assert_eq!(
+            from_value::<AgentCapability>(wire.clone()).unwrap(),
+            capability
+        );
+    }
+    for timestamp in [-max - 1, max + 1] {
+        capability.cached.probed_at_ms = timestamp;
+        wire["probed_at_ms"] = json!(timestamp);
+        for error in [
+            to_value(&capability).unwrap_err(),
+            from_value::<AgentCapability>(wire.clone()).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("safe integer"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn minimal_model_info_omits_optional_fields() {
+    let model: ModelInfo = from_value(json!({"id": "lab/live"})).unwrap();
+    assert_eq!(model.description, None);
+    assert_eq!(model.default_effort, None);
+    assert_eq!(model.context_window, None);
+    assert_eq!(
+        to_value(model).unwrap(),
+        json!({"id": "lab/live", "label": "", "source": "", "reasoning_efforts": []})
+    );
+}
+
+#[test]
+fn capabilities_updated_round_trips_model_metadata() {
+    let wire = json!({
+        "jsonrpc": "2.0", "method": "event.capabilities_updated",
+        "params": {
+            "entries": [{
+                "adapter_slot": "system_pi", "capability_source_version": "1.2.3",
+                "models": ["lab/live"], "modes": ["ask"], "has_model_select": true,
+                "authority": "authoritative", "stale_reason": null, "probed_at_ms": 42,
+                "model_info": [{
+                    "id": "lab/live", "label": "Live", "source": "pi_rpc",
+                    "reasoning_efforts": ["low", "high"], "default_effort": "low",
+                    "description": "Lab model", "context_window": 8192
+                }],
+                "reasoning_efforts": ["low", "high"],
+                "default_model": "lab/live", "default_effort": "low"
+            }],
+            "degraded_slots": ["codex"]
+        }
+    });
+    let notification: JsonRpcNotification = from_value(wire.clone()).unwrap();
+    assert!(matches!(
+        notification.event,
+        RpcEvent::CapabilitiesUpdated(_)
+    ));
+    assert_eq!(to_value(notification).unwrap(), wire);
+}
+
+#[test]
 fn lody_capability_cache_and_bot_mind_contracts_and_safe_integers() {
     let max_i64 = MAX_SAFE_INTEGER as i64;
     let min_i64 = -(MAX_SAFE_INTEGER as i64);

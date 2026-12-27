@@ -1,4 +1,6 @@
 use super::{Client, Server, call, next};
+#[path = "model_catalog.rs"]
+mod model_catalog;
 use async_trait::async_trait;
 use hitchd_acp::{
     AcpEndpoint, AcpError, AcpPermissionHandler, AcpSessionConfig,

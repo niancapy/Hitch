@@ -17,6 +17,7 @@
 
 - 两种 Pi 共用 [JSONL 传输](../../../crates/hitchd-acp/src/pi_rpc.rs) 和 [事件适配](../../../crates/hitchd-acp/src/pi_endpoint.rs)，以 `get_state` 获取会话和当前 provider，支持 `provider/model`、沿用 provider、单独设置思考级别和 `abort`。对带 ID 的 `extension_ui_request` 弹窗（`confirm`、`select`、`input`、`editor`），即使在轮次外也自动回复取消。
 - Hitch Agent 将 `PI_CODING_AGENT_DIR` 设为 `HITCH_HOME/runtimes/pi/agent-dir`。Pi 继承宿主环境，启动时将用户 Pi 目录（默认 `~/.pi/agent`）的 `skills`、`extensions`、`prompts`、`themes`、`git`、`npm`、`models.json`、`settings.json` 和已有 `auth.json` 复制到 `HITCH_HOME/runtimes/pi/system-mirror/<会话目录>`，跳过旧会话和其他缓存。`PI_CODING_AGENT_DIR` 和 `PI_CODING_AGENT_SESSION_DIR` 指向副本及其 `sessions` 子目录，同时传 `--no-session`。迁移、认证和锁文件写入副本，结束或 Drop 时清理。
+- 系统 Pi 探测模型时只从用户目录复制已有的 `models.json` 和 `auth.json`，以读取 `/login` 凭据。临时副本在 Unix 下权限为 `0700`，探测结束即清理。模型元数据经 `SecretRedactor` 脱敏后才写入 `model-catalog.json` 或返回 RPC。
 - 每个 Pi 会话持有副本内的 `.lease.lock` 排他锁。启动时串行执行孤儿回收、建目录和取锁，再独立复制资源。仅回收 `session-*` 下未持锁的副本（含旧版无锁目录），跳过仍在运行的会话。
 - Pi 1.11 托管启动器会指定安装根目录。会话通过 `PI_PACKAGE_DIR` 指向独立的包元数据与资源副本，版本探针使用临时包元数据和空配置目录，避免启动清理改动宿主安装目录。
 - 两者都通过 `--extension` 加载[权限守卫](../../../runtime-assets/pi-extensions/hitchd-guard.ts)。自动放行只接受本地字面路径，同时校验词法范围和真实路径，目标缺失时检查最近已存在父目录及 Unicode 候选拼写（NFD、NFC、弯引号和空格变体）。候选越界或指向多个现存目标、含空字节、盘符相对路径、MSYS 盘符别名和 Windows 无盘符根相对路径均不得自动放行。`file://` 等 URL 和以 `~`、`@` 开头的路径在只读模式下被拒绝，其他模式下转交审批。只有受信任工作树可自动放行范围内写入。

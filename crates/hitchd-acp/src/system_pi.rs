@@ -83,7 +83,7 @@ impl Mirror {
         spec.program = which::which_in(&spec.program, path, cwd)
             .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?
             .into();
-        let session = mirror(home, spec)?;
+        let session = mirror(home, spec, false)?;
         let dir = session.dir.path();
         spec.env.insert("PI_CODING_AGENT_DIR".into(), dir.into());
         spec.env.insert(
@@ -163,7 +163,11 @@ fn create_mirror(base: &Path) -> io::Result<Mirror> {
     Ok(Mirror { dir, _lease: lease })
 }
 
-pub(crate) fn mirror(home: &HitchHomePaths, spec: &mut ManagedCommandSpec) -> io::Result<Mirror> {
+pub(crate) fn mirror(
+    home: &HitchHomePaths,
+    spec: &mut ManagedCommandSpec,
+    models_only: bool,
+) -> io::Result<Mirror> {
     let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let source = if let Some((_, dir)) = spec
         .env
@@ -200,6 +204,9 @@ pub(crate) fn mirror(home: &HitchHomePaths, spec: &mut ManagedCommandSpec) -> io
         "settings.json",
         "auth.json",
     ] {
+        if models_only && !matches!(name, "models.json" | "auth.json") {
+            continue;
+        }
         let asset = source.join(name);
         if asset.try_exists()? {
             copy_asset(&asset, &dir.join(name), &mut parents)?;

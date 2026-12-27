@@ -130,6 +130,7 @@ impl PiAcpEndpoint {
             config.os_sandbox,
             &config.extra_args,
             tools,
+            false,
         )
         .await
         .map_err(|error| match error {

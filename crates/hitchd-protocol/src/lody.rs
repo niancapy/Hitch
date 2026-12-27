@@ -280,6 +280,7 @@ pub enum CapabilityAuthority {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(rename = "StoredAgentCapability")]
 pub struct CachedAgentCapability {
     pub adapter_slot: String,
     pub capability_source_version: String,
@@ -309,9 +310,55 @@ pub struct AgentCapabilitiesRefreshParams {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+pub struct ModelInfo {
+    pub id: String,
+    pub label: String,
+    pub source: String,
+    pub reasoning_efforts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_window: Option<u32>,
+}
+
+/// Keep the SQLite row and the legacy string IDs compatible with older daemons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(rename = "CachedAgentCapability")]
+pub struct AgentCapability {
+    #[serde(flatten)]
+    pub cached: CachedAgentCapability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_info: Option<Vec<ModelInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning_efforts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_effort: Option<String>,
+}
+
+impl std::ops::Deref for AgentCapability {
+    type Target = CachedAgentCapability;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cached
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AgentCapabilitiesRefreshResult {
-    pub entries: Vec<CachedAgentCapability>,
+    pub entries: Vec<AgentCapability>,
     pub degraded_slots: Vec<String>,
 }
 

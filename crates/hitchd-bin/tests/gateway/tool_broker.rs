@@ -46,7 +46,7 @@ for await (const line of readline.createInterface({input:process.stdin})) {
     if (method === 'session/new') {
         const channel = net.connect(Number(process.argv[2]), '127.0.0.1');
         turn = new Promise(resolve => channel.once('close', resolve));
-        channel.end(JSON.stringify(params.mcpServers));
+        await new Promise(resolve => channel.end(JSON.stringify(params.mcpServers), resolve));
         result = {sessionId:'home'};
     }
     if (method === 'session/prompt') {
@@ -67,6 +67,7 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
     let mut cfg = NodeLocalConfig::load_or_default(&home).unwrap();
     cfg.agents.codex.enabled = true;
     cfg.agents.codex.binary_path = Some("node".into());
+    cfg.agents.codex.extra_env.insert("CODEX_HOME".into(), dir.path().display().to_string());
     cfg.agents.codex.args = vec![
         script.display().to_string(),
         sink.local_addr().unwrap().port().to_string(),
@@ -94,6 +95,12 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
     let addr = ready.strip_prefix("hitchd listening on ").unwrap();
     let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
     assert!(GatewayState::open(home.clone()).is_err());
+    // The daemon's discovery session runs before a bot owns any tool capability.
+    let (mut warmup, _) = timeout(Duration::from_secs(5), sink.accept()).await.unwrap().unwrap();
+    let mut warmup_bytes = Vec::new();
+    warmup.read_to_end(&mut warmup_bytes).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&warmup_bytes).unwrap(), json!([]));
+    drop(warmup);
     let thread = call(
         &mut ws,
         "thread.create",

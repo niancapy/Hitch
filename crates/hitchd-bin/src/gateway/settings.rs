@@ -41,7 +41,13 @@ fn endpoint(url: &str) -> &str {
 
 impl GatewayState {
     pub(super) fn builtin_pi_models_revision(&self) -> Option<u64> {
-        self.models().ok().and_then(|file| file.config_revision)
+        #[derive(Deserialize)]
+        struct Revision {
+            config_revision: Option<u64>,
+        }
+        let path = self.home.builtin_pi_agent_dir().join("models.json");
+        let file = fs::File::open(path).ok()?;
+        serde_json::from_reader::<_, Revision>(file).ok()?.config_revision
     }
 
     fn models(&self) -> io::Result<Models> {

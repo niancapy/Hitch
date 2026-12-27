@@ -109,6 +109,7 @@ export type * from "./JsonRpcVersion";
 export type * from "./ListArtifactsParams";
 export type * from "./MeshDashboardParams";
 export type * from "./MeshResourceDashboard";
+export type * from "./ModelInfo";
 export type * from "./MountDeleteParams";
 export type * from "./MountDeleteResult";
 export type * from "./MountId";
