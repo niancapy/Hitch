@@ -409,7 +409,7 @@ export function Workbench(props: WorkbenchProps) {
               const target = event.target as Element;
               if (
                 target.closest(
-                  ".sidebar-filter-clear, .orca-bots-toggle, .orca-project-toggle, .orca-project-action-btn, .sidebar-terminal-close, .orca-restore-hidden-btn",
+                  ".sidebar-filter-clear, .orca-bots-toggle, .orca-project-toggle, .orca-project-action-btn:not(.orca-project-new-chat-btn), .sidebar-terminal-close, .orca-restore-hidden-btn",
                 )
               ) {
                 return;

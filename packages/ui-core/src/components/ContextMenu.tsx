@@ -115,11 +115,13 @@ function navigableIndices(items: ContextMenuEntry[]): number[] {
 type SubmenuProps = {
   items: ContextMenuEntry[];
   anchorRect: DOMRect;
+  focusOnOpen?: boolean;
+  focusNonce?: number;
   onCloseAll: () => void;
   onCloseSubmenu: () => void;
 };
 
-function ContextSubmenu({ items, anchorRect, onCloseAll, onCloseSubmenu }: SubmenuProps) {
+function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll, onCloseSubmenu }: SubmenuProps) {
   const subRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState(() => clampSubmenuPosition(anchorRect, 196, 140));
   const [activeIndex, setActiveIndex] = useState<number>(() => navigableIndices(items)[0] ?? -1);
@@ -130,6 +132,23 @@ function ContextSubmenu({ items, anchorRect, onCloseAll, onCloseSubmenu }: Subme
     const rect = el.getBoundingClientRect();
     setPos(clampSubmenuPosition(anchorRect, rect.width, rect.height));
   }, [anchorRect, items]);
+
+  useEffect(() => {
+    if (!focusOnOpen) return;
+    const indices = navigableIndices(items);
+    const first = indices[0] ?? -1;
+    setActiveIndex(first);
+    const firstBtn = first >= 0
+      ? (subRef.current?.querySelector(`[data-submenu-idx="${first}"]`) as HTMLElement | null)
+      : null;
+    (firstBtn ?? subRef.current)?.focus({ preventScroll: true });
+  }, [focusOnOpen, focusNonce, items]);
+
+  function moveFocusTo(index: number) {
+    setActiveIndex(index);
+    const btn = subRef.current?.querySelector(`[data-submenu-idx="${index}"]`) as HTMLElement | null;
+    btn?.focus({ preventScroll: true });
+  }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
     const indices = navigableIndices(items);
@@ -150,12 +169,12 @@ function ContextSubmenu({ items, anchorRect, onCloseAll, onCloseSubmenu }: Subme
       e.preventDefault();
       e.stopPropagation();
       const posIdx = indices.indexOf(activeIndex);
-      setActiveIndex(indices[(posIdx + 1) % indices.length]!);
+      moveFocusTo(indices[(posIdx + 1) % indices.length]!);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       e.stopPropagation();
       const posIdx = indices.indexOf(activeIndex);
-      setActiveIndex(indices[(posIdx - 1 + indices.length) % indices.length]!);
+      moveFocusTo(indices[(posIdx - 1 + indices.length) % indices.length]!);
     } else if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       e.stopPropagation();
@@ -193,6 +212,7 @@ function ContextSubmenu({ items, anchorRect, onCloseAll, onCloseSubmenu }: Subme
             key={entry.id}
             type="button"
             role="menuitem"
+            data-submenu-idx={idx}
             className={className}
             disabled={entry.disabled}
             aria-disabled={entry.disabled ? "true" : undefined}
@@ -221,14 +241,36 @@ export type ContextMenuProps = {
   y: number;
   items: ContextMenuEntry[];
   ariaLabel?: string;
+  portalContainer?: HTMLElement | null;
   onClose: () => void;
 };
 
-export function ContextMenu({ open, x, y, items, ariaLabel = "上下文菜单", onClose }: ContextMenuProps) {
+function resolveDefaultPortalContainer(): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  const openDialog = document.querySelector<HTMLElement>("[role='dialog'][data-state='open']");
+  if (openDialog) return openDialog;
+  return document.body;
+}
+
+export function ContextMenu({
+  open,
+  x,
+  y,
+  items,
+  ariaLabel = "上下文菜单",
+  portalContainer,
+  onClose,
+}: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState(() => clampMenuPosition(x, y, 224, 240));
   const [activeIndex, setActiveIndex] = useState<number>(-1);
-  const [submenuState, setSubmenuState] = useState<{ index: number; rect: DOMRect } | null>(null);
+  const [submenuState, setSubmenuState] = useState<{
+    index: number;
+    rect: DOMRect;
+    focusOnOpen?: boolean;
+    focusNonce: number;
+  } | null>(null);
+  const submenuNonceRef = useRef(0);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -246,11 +288,15 @@ export function ContextMenu({ open, x, y, items, ariaLabel = "上下文菜单", 
   useEffect(() => {
     if (!open) return;
     menuRef.current?.focus({ preventScroll: true });
+    const isInsideMenu = (target: EventTarget | null) => {
+      if (!(target instanceof Node)) return false;
+      return Boolean(
+        menuRef.current?.contains(target) ||
+        (target instanceof Element && target.closest(".hitch-context-submenu")),
+      );
+    };
     const handlePointerDown = (e: MouseEvent | PointerEvent) => {
-      const target = e.target as Node | null;
-      if (target && (menuRef.current?.contains(target) || (target instanceof Element && target.closest(".hitch-context-submenu")))) {
-        return;
-      }
+      if (isInsideMenu(e.target)) return;
       onClose();
     };
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -258,12 +304,25 @@ export function ContextMenu({ open, x, y, items, ariaLabel = "上下文菜单", 
         e.preventDefault();
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (e.key === "," || lower === "k" || lower === "b") {
+          onClose();
+        }
       }
     };
     const handleDismiss = () => onClose();
+    const handleScroll = (e: Event) => {
+      if (isInsideMenu(e.target)) return;
+      onClose();
+    };
+    const handleVisibility = () => {
+      if (document.hidden) onClose();
+    };
     const handleOtherContextMenu = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (target && (menuRef.current?.contains(target) || (target instanceof Element && target.closest(".hitch-context-submenu")))) {
+      if (isInsideMenu(e.target)) {
         e.preventDefault();
         return;
       }
@@ -272,26 +331,35 @@ export function ContextMenu({ open, x, y, items, ariaLabel = "上下文菜单", 
     window.addEventListener("pointerdown", handlePointerDown, true);
     window.addEventListener("keydown", handleKeyDown, true);
     window.addEventListener("resize", handleDismiss);
-    window.addEventListener("scroll", handleDismiss, true);
+    window.addEventListener("blur", handleDismiss);
+    window.addEventListener("scroll", handleScroll, true);
     window.addEventListener("contextmenu", handleOtherContextMenu, true);
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       window.removeEventListener("pointerdown", handlePointerDown, true);
       window.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("resize", handleDismiss);
-      window.removeEventListener("scroll", handleDismiss, true);
+      window.removeEventListener("blur", handleDismiss);
+      window.removeEventListener("scroll", handleScroll, true);
       window.removeEventListener("contextmenu", handleOtherContextMenu, true);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [open, onClose]);
 
   if (!open || items.length === 0) return null;
 
-  function openSubmenuFor(idx: number, target: HTMLElement) {
+  function openSubmenuFor(idx: number, target: HTMLElement, focusOnOpen = false) {
     const entry = items[idx];
     if (!entry || entry.type !== "item" || entry.disabled || !entry.submenu?.length) {
       setSubmenuState(null);
       return;
     }
-    setSubmenuState({ index: idx, rect: target.getBoundingClientRect() });
+    setSubmenuState({
+      index: idx,
+      rect: target.getBoundingClientRect(),
+      focusOnOpen,
+      focusNonce: ++submenuNonceRef.current,
+    });
   }
 
   function handleMenuKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
@@ -314,12 +382,15 @@ export function ContextMenu({ open, x, y, items, ariaLabel = "上下文菜单", 
       if (entry && entry.type === "item" && !entry.disabled && entry.submenu?.length) {
         e.preventDefault();
         const el = menuRef.current?.querySelector(`[data-menu-idx="${activeIndex}"]`) as HTMLElement | null;
-        if (el) openSubmenuFor(activeIndex, el);
+        if (el) openSubmenuFor(activeIndex, el, true);
       }
     } else if (e.key === "ArrowLeft") {
       if (submenuState) {
         e.preventDefault();
+        const prevIdx = submenuState.index;
         setSubmenuState(null);
+        const parentBtn = menuRef.current?.querySelector(`[data-menu-idx="${prevIdx}"]`) as HTMLElement | null;
+        (parentBtn ?? menuRef.current)?.focus({ preventScroll: true });
       }
     } else if (e.key === "Enter" || e.key === " ") {
       const entry = items[activeIndex];
@@ -327,7 +398,7 @@ export function ContextMenu({ open, x, y, items, ariaLabel = "上下文菜单", 
       e.preventDefault();
       if (entry.submenu?.length) {
         const el = menuRef.current?.querySelector(`[data-menu-idx="${activeIndex}"]`) as HTMLElement | null;
-        if (el) openSubmenuFor(activeIndex, el);
+        if (el) openSubmenuFor(activeIndex, el, true);
       } else {
         entry.onSelect?.();
         onClose();
@@ -442,12 +513,20 @@ export function ContextMenu({ open, x, y, items, ariaLabel = "上下文菜单", 
         <ContextSubmenu
           items={activeSubmenuEntry.submenu}
           anchorRect={submenuState.rect}
+          focusOnOpen={submenuState.focusOnOpen}
+          focusNonce={submenuState.focusNonce}
           onCloseAll={onClose}
-          onCloseSubmenu={() => setSubmenuState(null)}
+          onCloseSubmenu={() => {
+            const prevIdx = submenuState.index;
+            setSubmenuState(null);
+            const parentBtn = menuRef.current?.querySelector(`[data-menu-idx="${prevIdx}"]`) as HTMLElement | null;
+            (parentBtn ?? menuRef.current)?.focus({ preventScroll: true });
+          }}
         />
       )}
     </>
   );
 
-  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
+  const container = portalContainer ?? resolveDefaultPortalContainer();
+  return container ? createPortal(content, container) : content;
 }

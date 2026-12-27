@@ -179,12 +179,16 @@ export function BotStudioPanel({
 }: BotStudioPanelProps) {
   const activeBots = useMemo(() => bots.filter(b => !b.deleted), [bots]);
   const [selectedBotId, setSelectedBotId] = useState(initialBotId ?? "");
-  useEffect(() => {
-    if (initialBotId) setSelectedBotId(initialBotId);
-  }, [initialBotId]);
   const [detailTab, setDetailTab] = useState<BotDetailTab>("all");
   const [editing, setEditing] = useState<"new" | BotRecord | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmDeleteBotId, setConfirmDeleteBotId] = useState<string | null>(null);
+  useEffect(() => {
+    if (initialBotId) {
+      setSelectedBotId(initialBotId);
+      setEditing(null);
+      setConfirmDeleteBotId(null);
+    }
+  }, [initialBotId]);
 
   const [mindByBot, setMindByBot] = useState<Record<string, BotMindDocuments>>({});
   const [mindDrafts, setMindDrafts] = useState<Record<string, MindDraft>>({});
@@ -234,6 +238,8 @@ export function BotStudioPanel({
     setRollingBackOid("");
     setMindLoading(false);
     setHistoryLoading(false);
+    setConfirmDeleteBotId(null);
+    setEditing(current => (current && current !== "new" && current.bot_id !== activeBotId ? null : current));
 
     if (!activeBotId) return;
 
@@ -435,7 +441,7 @@ export function BotStudioPanel({
         <h1>Bot Studio · 常驻智能体舰队</h1>
         <Badge>{activeBots.length} Bot</Badge>
       </div>
-      <Button className="primary" disabled={busy} onClick={() => { setEditing("new"); setConfirmDelete(false); }}>
+      <Button className="primary" disabled={busy} onClick={() => { setEditing("new"); setConfirmDeleteBotId(null); }}>
         <IconPlus size={14} />新建 Bot
       </Button>
     </header>
@@ -454,7 +460,7 @@ export function BotStudioPanel({
               return <button key={bot.bot_id} type="button"
                 className="btn bot-item"
                 aria-pressed={bot.bot_id === activeBotId}
-                onClick={() => { setSelectedBotId(bot.bot_id); setEditing(null); setConfirmDelete(false); }}>
+                onClick={() => { setSelectedBotId(bot.bot_id); setEditing(null); setConfirmDeleteBotId(null); }}>
                 <div className="row">
                   <span className={"status-dot " + (awake ? "success" : "")} aria-hidden="true" />
                   <strong className="grow truncate">{bot.name}</strong>
@@ -472,7 +478,7 @@ export function BotStudioPanel({
       </aside>
 
       <section className="stack bot-detail-pane">
-        {editing && <BotForm
+        {editing && (editing === "new" || editing.bot_id === activeBotId) && <BotForm
           key={editing === "new" ? "new-bot" : editing.bot_id}
           initial={editing === "new" ? undefined : editing}
           nodes={nodes}
@@ -514,16 +520,18 @@ export function BotStudioPanel({
                   onClick={() => onBotSleep(selectedBot.bot_id)}>
                   <IconMoon size={14} />休眠 (Sleep)
                 </Button>
-                <Button className="subtle-outline" disabled={busy} onClick={() => setEditing(selectedBot)}>编辑 Bot</Button>
-                {confirmDelete ? <>
-                  <Button disabled={busy} onClick={() => setConfirmDelete(false)}>取消</Button>
+                <Button className="subtle-outline" disabled={busy} onClick={() => { setConfirmDeleteBotId(null); setEditing(selectedBot); }}>编辑 Bot</Button>
+                {confirmDeleteBotId === selectedBot.bot_id ? <>
+                  <Button disabled={busy} onClick={() => setConfirmDeleteBotId(null)}>取消</Button>
                   <Button className="danger danger-outline" disabled={busy} onClick={async () => {
-                    if (await onBotDelete(selectedBot.bot_id)) {
-                      setConfirmDelete(false);
+                    const targetId = selectedBot.bot_id;
+                    if (confirmDeleteBotId !== targetId) return;
+                    if (await onBotDelete(targetId)) {
+                      setConfirmDeleteBotId(null);
                       setSelectedBotId("");
                     }
                   }}>确认删除</Button>
-                </> : <Button disabled={busy} onClick={() => setConfirmDelete(true)}><IconTrash size={14} />删除</Button>}
+                </> : <Button disabled={busy} onClick={() => setConfirmDeleteBotId(selectedBot.bot_id)}><IconTrash size={14} />删除</Button>}
               </div>
             </div>
 

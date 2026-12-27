@@ -25,7 +25,7 @@ import {
 import { Button } from "../primitives";
 import type { Device } from "../Settings";
 import type { SidebarThreadItem } from "../Workbench";
-import { resolveTabColorHex } from "./ContextMenu";
+import { resolveTabColorHex, TAB_COLOR_SWATCHES } from "./ContextMenu";
 
 export type SidebarProjectGroup = {
   id: string;
@@ -50,6 +50,56 @@ export type OrcaSidebarPreferences = {
   terminalCustomTitles?: Record<string, string>;
   terminalColors?: Record<string, string>;
 };
+
+const VALID_SWATCH_IDS = new Set(TAB_COLOR_SWATCHES.map(s => s.id));
+
+function sanitizeStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+function sanitizeStringRecord(
+  value: unknown,
+  allowValue?: (entryValue: string) => boolean,
+): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, entryValue] of Object.entries(value as Record<string, unknown>)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (typeof entryValue !== "string") continue;
+    if (allowValue && !allowValue(entryValue)) continue;
+    out[key] = entryValue;
+  }
+  return out;
+}
+
+export function sanitizeOrcaSidebarPreferences(raw: unknown): OrcaSidebarPreferences {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: OrcaSidebarPreferences = {};
+  if (typeof obj.botsExpanded === "boolean") out.botsExpanded = obj.botsExpanded;
+  const pinnedBotIds = sanitizeStringArray(obj.pinnedBotIds);
+  if (pinnedBotIds !== undefined) out.pinnedBotIds = pinnedBotIds;
+  const unreadBotIds = sanitizeStringArray(obj.unreadBotIds);
+  if (unreadBotIds !== undefined) out.unreadBotIds = unreadBotIds;
+  const mutedBotIds = sanitizeStringArray(obj.mutedBotIds);
+  if (mutedBotIds !== undefined) out.mutedBotIds = mutedBotIds;
+  const pinnedThreadIds = sanitizeStringArray(obj.pinnedThreadIds);
+  if (pinnedThreadIds !== undefined) out.pinnedThreadIds = pinnedThreadIds;
+  const unreadThreadIds = sanitizeStringArray(obj.unreadThreadIds);
+  if (unreadThreadIds !== undefined) out.unreadThreadIds = unreadThreadIds;
+  const collapsedProjectIds = sanitizeStringArray(obj.collapsedProjectIds);
+  if (collapsedProjectIds !== undefined) out.collapsedProjectIds = collapsedProjectIds;
+  const hiddenProjectIds = sanitizeStringArray(obj.hiddenProjectIds);
+  if (hiddenProjectIds !== undefined) out.hiddenProjectIds = hiddenProjectIds;
+  const pinnedTerminalIds = sanitizeStringArray(obj.pinnedTerminalIds);
+  if (pinnedTerminalIds !== undefined) out.pinnedTerminalIds = pinnedTerminalIds;
+  const terminalCustomTitles = sanitizeStringRecord(obj.terminalCustomTitles);
+  if (terminalCustomTitles !== undefined) out.terminalCustomTitles = terminalCustomTitles;
+  const terminalColors = sanitizeStringRecord(obj.terminalColors, v => VALID_SWATCH_IDS.has(v));
+  if (terminalColors !== undefined) out.terminalColors = terminalColors;
+  return out;
+}
 
 export type OrcaSidebarProps = {
   bots: BotRecord[];
@@ -154,27 +204,28 @@ export function OrcaSidebar({
   const [internalCollapsedProjects, setInternalCollapsedProjects] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState("");
 
-  const botsExpanded = preferences?.botsExpanded ?? internalBotsExpanded;
+  const safePrefs = useMemo(() => sanitizeOrcaSidebarPreferences(preferences), [preferences]);
+  const botsExpanded = safePrefs.botsExpanded ?? internalBotsExpanded;
   function toggleBotsExpanded() {
     const next = !botsExpanded;
     if (onBotsExpandedChange) onBotsExpandedChange(next);
     else setInternalBotsExpanded(next);
   }
 
-  const pinnedBotSet = useMemo(() => new Set(preferences?.pinnedBotIds ?? []), [preferences?.pinnedBotIds]);
-  const unreadBotSet = useMemo(() => new Set(preferences?.unreadBotIds ?? []), [preferences?.unreadBotIds]);
-  const mutedBotSet = useMemo(() => new Set(preferences?.mutedBotIds ?? []), [preferences?.mutedBotIds]);
-  const pinnedThreadSet = useMemo(() => new Set(preferences?.pinnedThreadIds ?? []), [preferences?.pinnedThreadIds]);
-  const unreadThreadSet = useMemo(() => new Set(preferences?.unreadThreadIds ?? []), [preferences?.unreadThreadIds]);
-  const hiddenProjectSet = useMemo(() => new Set(preferences?.hiddenProjectIds ?? []), [preferences?.hiddenProjectIds]);
-  const pinnedTerminalSet = useMemo(() => new Set(preferences?.pinnedTerminalIds ?? []), [preferences?.pinnedTerminalIds]);
+  const pinnedBotSet = useMemo(() => new Set(safePrefs.pinnedBotIds ?? []), [safePrefs.pinnedBotIds]);
+  const unreadBotSet = useMemo(() => new Set(safePrefs.unreadBotIds ?? []), [safePrefs.unreadBotIds]);
+  const mutedBotSet = useMemo(() => new Set(safePrefs.mutedBotIds ?? []), [safePrefs.mutedBotIds]);
+  const pinnedThreadSet = useMemo(() => new Set(safePrefs.pinnedThreadIds ?? []), [safePrefs.pinnedThreadIds]);
+  const unreadThreadSet = useMemo(() => new Set(safePrefs.unreadThreadIds ?? []), [safePrefs.unreadThreadIds]);
+  const hiddenProjectSet = useMemo(() => new Set(safePrefs.hiddenProjectIds ?? []), [safePrefs.hiddenProjectIds]);
+  const pinnedTerminalSet = useMemo(() => new Set(safePrefs.pinnedTerminalIds ?? []), [safePrefs.pinnedTerminalIds]);
   const collapsedProjectSet = useMemo(
-    () => new Set(preferences?.collapsedProjectIds ?? []),
-    [preferences?.collapsedProjectIds],
+    () => new Set(safePrefs.collapsedProjectIds ?? []),
+    [safePrefs.collapsedProjectIds],
   );
 
   function isProjectCollapsed(projectId: string): boolean {
-    if (preferences?.collapsedProjectIds) return collapsedProjectSet.has(projectId);
+    if (safePrefs.collapsedProjectIds) return collapsedProjectSet.has(projectId);
     return Boolean(internalCollapsedProjects[projectId]);
   }
 
@@ -533,12 +584,11 @@ export function OrcaSidebar({
                     )}
                     <button
                       type="button"
-                      className="orca-project-action-btn"
+                      className="orca-project-action-btn orca-project-new-chat-btn"
                       aria-label={`在 ${group.name} 新建对话`}
                       title="在此项目新建对话"
                       disabled={busy}
-                      onClick={e => {
-                        e.stopPropagation();
+                      onClick={() => {
                         onNewChat(group);
                       }}
                     >
@@ -645,13 +695,13 @@ export function OrcaSidebar({
               <div className="orca-terminals-list">
                 {sortedTerminals.map(pty => {
                   const key = "pty/" + pty.pty_id;
-                  const customTitle = preferences?.terminalCustomTitles?.[pty.pty_id]?.trim();
+                  const customTitle = safePrefs.terminalCustomTitles?.[pty.pty_id]?.trim();
                   const baseTitle = customTitle || pty.title;
                   const displayTitle =
                     localNodeId && pty.origin_node_id !== localNodeId
                       ? `${deviceNameMap.get(pty.origin_node_id) ?? pty.origin_node_id} · ${baseTitle}`
                       : baseTitle;
-                  const colorHex = resolveTabColorHex(preferences?.terminalColors?.[pty.pty_id]);
+                  const colorHex = resolveTabColorHex(safePrefs.terminalColors?.[pty.pty_id]);
                   const pinned = pinnedTerminalSet.has(pty.pty_id);
                   const selected = key === selectedId;
 

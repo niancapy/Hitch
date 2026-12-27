@@ -68,8 +68,10 @@ async function mountApp(options: {
   mounts?: ProjectMount[];
   terminals?: PtySessionSummary[];
   replies?: Record<string, unknown>;
+  initialStorage?: Record<string, string>;
+  onBackgroundPermission?: (request: import("@hitch/protocol").PermissionRequest) => void;
 } = {}) {
-  const storage = new Map<string, string>();
+  const storage = new Map<string, string>(Object.entries(options.initialStorage ?? {}));
   vi.stubGlobal("localStorage", {
     getItem: storage.get.bind(storage),
     setItem: storage.set.bind(storage),
@@ -126,7 +128,11 @@ async function mountApp(options: {
     }),
     "hosts.list": { local_node_id: "local", local_display_name: "MacBook-Pro", servers: [], ssh_targets: [] },
     "node.settings_get": nodeSettings,
-    "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
+    "node.builtin_pi_providers_get": (params?: { target_node_id?: string }) => ({
+      node_id: params?.target_node_id ?? "local",
+      config_revision: 1,
+      providers: [],
+    }),
     "node.agents_probe": [],
     "agent.capabilities_refresh": { entries: [], degraded_slots: [] } satisfies AgentCapabilitiesRefreshResult,
     "thread.list": options.threads ?? [],
@@ -159,10 +165,19 @@ async function mountApp(options: {
     },
   };
 
-  render(<App socketFactory={() => socket as unknown as WebSocket} />);
+  render(
+    <App
+      socketFactory={() => socket as unknown as WebSocket}
+      onBackgroundPermission={options.onBackgroundPermission}
+    />,
+  );
   await act(async () => socket.onopen!());
 
-  return { calls, replies, socket };
+  const push = (method: string, params: unknown) => {
+    socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", method, params }) });
+  };
+
+  return { calls, replies, socket, push };
 }
 
 describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & friendly Diff empty state", () => {
@@ -350,5 +365,470 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     expect(botsRegion).toBeTruthy();
     const projectRegion = screen.getByRole("region", { name: "项目 Hitch" });
     expect(within(projectRegion).getByRole("button", { name: "Codex · t-hitch-" })).toBeTruthy();
+  });
+
+  it("P0-1: starts cleanly when hitch.sidebar.prefs contains corrupted non-array/non-string fields", async () => {
+    await mountApp({
+      initialStorage: {
+        "hitch.sidebar.prefs": JSON.stringify({
+          botsExpanded: "corrupt",
+          pinnedBotIds: { broken: 1 },
+          unreadBotIds: null,
+          mutedBotIds: 99,
+          pinnedThreadIds: { bad: true },
+          terminalCustomTitles: { "pty-1": 12345 },
+          terminalColors: ["not-an-object"],
+        }),
+      },
+    });
+    expect(screen.getByRole("region", { name: "Bots 列表" })).toBeTruthy();
+  });
+
+  it("P0-2: cross-thread right-click Handoff locks target thread B and blocks submission if B fails to subscribe (never submits A)", async () => {
+    const threadA: ThreadSummary = {
+      thread_id: "t-a",
+      origin_node_id: "local",
+      trace_id: "tr-a",
+      thread_kind: "direct",
+      project_id: null,
+      issue_id: null,
+      bot_id: null,
+      adapter: { slot: "codex" },
+      workspace_path: "/repo-a",
+      last_seq: 1,
+      status: "idle",
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+    };
+    const threadB: ThreadSummary = {
+      ...threadA,
+      thread_id: "t-b",
+      trace_id: "tr-b",
+      workspace_path: "/repo-b",
+    };
+
+    const { calls } = await mountApp({
+      threads: [threadA, threadB],
+      replies: {
+        "thread.subscribe": ({ thread_id }: { thread_id: string }) => {
+          if (thread_id === "t-b") return new Error("subscribe B failed");
+          return [];
+        },
+        "thread.handoff": {
+          from_thread_id: "t-a",
+          to_thread_id: "t-new",
+          to_node_id: "local",
+          to_adapter: { slot: "codex" },
+          handoff_context: {
+            from_thread_id: "t-a",
+            from_node_id: "local",
+            from_adapter: { slot: "codex" },
+            goal_summary: "g",
+            completed_steps: [],
+            touched_files: [],
+            diff_excerpt: null,
+            next_instruction: null,
+          },
+        },
+      },
+    });
+
+    // Select Thread A first
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Codex · t-a" }));
+    });
+
+    // Right-click Thread B and choose "交给 Bot / 移交"
+    const rowB = screen.getByRole("button", { name: "Codex · t-b" }).closest(".orca-session-row")!;
+    fireEvent.contextMenu(rowB, { clientX: 80, clientY: 200 });
+    const menu = screen.getByRole("menu");
+    await act(async () => {
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "交给 Bot / 移交" }));
+    });
+
+    // Either dialog shows error with disabled submit button, or error is reported and submit is blocked
+    const dialog = screen.queryByRole("dialog");
+    if (dialog) {
+      const submitBtn = within(dialog).getByRole("button", { name: "开始接力" }) as HTMLButtonElement;
+      expect(submitBtn.disabled).toBe(true);
+      await act(async () => {
+        fireEvent.click(submitBtn);
+      });
+    }
+    expect(screen.getAllByRole("alert").some(el => el.textContent?.includes("subscribe B failed"))).toBe(true);
+    expect(calls.filter(c => c.method === "thread.handoff")).toHaveLength(0);
+
+    // Clean first mount, fix B subscription -> right-click B handoff must submit thread_id: "t-b" (not "t-a")
+    cleanup();
+    const { calls: okCalls } = await mountApp({
+      threads: [threadA, threadB],
+      replies: {
+        "thread.subscribe": [],
+        "thread.list": [threadA, threadB, { ...threadB, thread_id: "t-new" }],
+        "thread.handoff": {
+          from_thread_id: "t-b",
+          to_thread_id: "t-new",
+          to_node_id: "local",
+          to_adapter: { slot: "codex" },
+          handoff_context: {
+            from_thread_id: "t-b",
+            from_node_id: "local",
+            from_adapter: { slot: "codex" },
+            goal_summary: "g",
+            completed_steps: [],
+            touched_files: [],
+            diff_excerpt: null,
+            next_instruction: null,
+          },
+        },
+      },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Codex · t-a" }));
+    });
+    const okRowB = screen.getByRole("button", { name: "Codex · t-b" }).closest(".orca-session-row")!;
+    fireEvent.contextMenu(okRowB, { clientX: 80, clientY: 200 });
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "交给 Bot / 移交" }));
+    });
+    const okDialog = within(screen.getByRole("dialog"));
+    await act(async () => {
+      fireEvent.click(okDialog.getByRole("button", { name: "开始接力" }));
+    });
+    const handoffCall = okCalls.find(c => c.method === "thread.handoff");
+    expect(handoffCall).toBeTruthy();
+    expect((handoffCall!.params as { thread_id: string }).thread_id).toBe("t-b");
+  });
+
+  it("P1-1: clicking '+' on a remote project atomically switches target node, workspace path, and project_id for thread.create", async () => {
+    const remoteSettings = makeSettings({
+      node_id: "remote-1",
+      display_name: "Dev-Remote",
+      worktree_root: "/srv/worktrees",
+    });
+    const remoteProject: ProjectSummary = {
+      project_id: "proj-remote",
+      name: "remote-repo",
+      conventions_path: null,
+      max_auto_cycles: 3,
+      verify_commands: [],
+      mount_count: 1,
+      active_issue_count: 0,
+      last_hlc_key: "1",
+    };
+    const remoteMount: ProjectMount = {
+      mount_id: "m-remote",
+      project_id: "proj-remote",
+      node_id: "remote-1",
+      local_path: "/srv/repos/remote-repo",
+      role: "primary-dev",
+      strategy_kind: "git_worktree",
+      worktree_include: [],
+      setup_commands: [],
+      verify_commands: [],
+      deleted: false,
+      last_hlc_key: "1",
+    };
+
+    const { calls } = await mountApp({
+      projects: [remoteProject],
+      mounts: [remoteMount],
+      replies: {
+        "hosts.list": {
+          local_node_id: "local",
+          local_display_name: "MacBook-Pro",
+          servers: [{ node_id: "remote-1", display_name: "Dev-Remote", online: true, latency_ms: 12 }],
+          ssh_targets: [],
+        },
+        "node.settings_get": ({ target_node_id }: { target_node_id?: string }) =>
+          target_node_id === "remote-1" ? remoteSettings : makeSettings(),
+        "thread.create": (params: Record<string, unknown>) => ({
+          thread_id: "t-created-remote",
+          origin_node_id: params.target_node_id,
+          trace_id: "tr-new",
+          thread_kind: "direct",
+          project_id: params.project_id ?? null,
+          issue_id: null,
+          bot_id: null,
+          adapter: params.adapter,
+          workspace_path: params.workspace_path ?? null,
+          last_seq: 0,
+          status: "idle",
+          created_at_ms: 1_700_000_000_000,
+          updated_at_ms: 1_700_000_000_000,
+        }),
+        "thread.subscribe": [],
+        "thread.prompt": "turn-1",
+      },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "在 remote-repo 新建对话" }));
+    });
+
+    // Type prompt and send
+    const composerInput = screen.getByRole("textbox", { name: "消息" });
+    fireEvent.change(composerInput, { target: { value: "hello remote project" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    });
+
+    const createCall = calls.find(c => c.method === "thread.create");
+    expect(createCall).toBeTruthy();
+    expect(createCall!.params).toEqual(
+      expect.objectContaining({
+        target_node_id: "remote-1",
+        workspace_path: "/srv/repos/remote-repo",
+        project_id: "proj-remote",
+      }),
+    );
+  });
+
+  it("P1-2: keeps terminal and shows error when pty.kill fails, and safely falls back without blank screen when closing active terminal", async () => {
+    const pty1: PtySessionSummary = {
+      pty_id: "pty-fail",
+      title: "zsh",
+      origin_node_id: "local",
+      cwd: "/Users/dev/app",
+      project_id: null,
+      mount_id: null,
+      running: true,
+      exit_code: null,
+      cols: 100,
+      rows: 30,
+      current_byte_offset: 0,
+      session_kind: { kind: "plain_shell", shell_override: null },
+    };
+
+    const { replies } = await mountApp({
+      terminals: [pty1],
+      replies: {
+        "pty.attach": { ...pty1, snapshot_base64: "" },
+        "pty.kill": new Error("kill permission denied"),
+      },
+    });
+
+    // Activate pty-fail
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^zsh\s*运行中$/ }));
+    });
+
+    // Attempt close -> pty.kill fails -> entry MUST stay and error alert MUST appear
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "关闭终端 zsh" }));
+    });
+    expect(screen.getByRole("button", { name: /^zsh\s*运行中$/ })).toBeTruthy();
+    expect(screen.getAllByRole("alert").some(el => el.textContent?.includes("kill permission denied"))).toBe(true);
+
+    // Now allow pty.kill to succeed -> closes and falls back cleanly to valid draft composer (never blank)
+    replies["pty.kill"] = null;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "关闭终端 zsh" }));
+    });
+    expect(screen.queryByRole("button", { name: /^zsh\s*运行中$/ })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "消息" })).toBeTruthy();
+  });
+
+  it("P1-4: Ctrl+, closes an open context menu while navigating to Settings", async () => {
+    const threadA: ThreadSummary = {
+      thread_id: "t-ctx",
+      origin_node_id: "local",
+      trace_id: "tr-ctx",
+      thread_kind: "direct",
+      project_id: null,
+      issue_id: null,
+      bot_id: null,
+      adapter: { slot: "codex" },
+      workspace_path: null,
+      last_seq: 0,
+      status: "idle",
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+    };
+    await mountApp({ threads: [threadA] });
+    const row = screen.getByRole("button", { name: "Codex · t-ctx" }).closest(".orca-session-row")!;
+    fireEvent.contextMenu(row, { clientX: 50, clientY: 120 });
+    expect(screen.getByRole("menu")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+    });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("P1-5: surfaces real Internal error on bound repo Diff and navigates '前往绑定' to new blank draft with directory selector", async () => {
+    const boundThread: ThreadSummary = {
+      thread_id: "t-bound",
+      origin_node_id: "local",
+      trace_id: "tr-b",
+      thread_kind: "direct",
+      project_id: null,
+      issue_id: null,
+      bot_id: null,
+      adapter: { slot: "codex" },
+      workspace_path: "/Users/dev/real-git-repo",
+      last_seq: 1,
+      status: "idle",
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+    };
+    const unboundThread: ThreadSummary = {
+      ...boundThread,
+      thread_id: "t-unbound-nav",
+      workspace_path: null,
+    };
+    const ev: ThreadEvent = {
+      thread_id: "t-bound",
+      turn_id: "turn-1",
+      item_id: null,
+      seq: 1,
+      event_kind: "turn_completed",
+      payload: { final_text: "done" },
+      created_at_ms: 1_700_000_000_000,
+    };
+
+    await mountApp({
+      threads: [boundThread, unboundThread],
+      replies: {
+        "thread.subscribe": ({ thread_id }: { thread_id: string }) => [{ ...ev, thread_id }],
+        "workspace.diff": new Error("Internal error"),
+      },
+    });
+
+    // 1. Bound thread hitting Internal error -> MUST show alert with Internal error, NOT unbound Git empty state
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Codex · t-bound" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "变更" }));
+    });
+    expect(screen.getByRole("alert").textContent).toContain("Internal error");
+    expect(screen.queryByText(/当前对话未绑定 Git 仓库/)).toBeNull();
+
+    // 2. Unbound thread -> DiffEmptyState -> click bind button -> MUST switch to new blank draft with workspace selector
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Codex · t-unboun" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "变更" }));
+    });
+    const bindBtn = screen.getByRole("button", { name: /前往.*绑定/ });
+    await act(async () => {
+      fireEvent.click(bindBtn);
+    });
+    // Blank draft exposes directory selector button in Composer ("选择工作目录" / workspace selector)
+    expect(screen.getByRole("button", { name: /选择工作目录|工作目录/ })).toBeTruthy();
+  });
+
+  it("P1-6: thread menu includes 查看变更, surfaces clipboard copy error, and Bot mute suppresses background permission notifications", async () => {
+    const bot: BotRecord = {
+      bot_id: "bot-muted",
+      name: "静默助手",
+      host_node_id: "local",
+      visible_nodes: ["local"],
+      default_profile: "default",
+      home_thread_id: "t-bot-home",
+      last_active_at_ms: 1_700_000_000_000,
+      sleep_status: "awake",
+      soul_sha256: "1",
+      memory_sha256: "2",
+      deleted: false,
+      last_hlc_key: "1",
+    };
+    const botThread: ThreadSummary = {
+      thread_id: "t-bot-home",
+      origin_node_id: "local",
+      trace_id: "tr-bot",
+      thread_kind: "direct",
+      project_id: null,
+      issue_id: null,
+      bot_id: "bot-muted",
+      adapter: { slot: "codex" },
+      workspace_path: "/Users/dev/bot-repo",
+      last_seq: 1,
+      status: "idle",
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+    };
+    const onBackgroundPermission = vi.fn();
+
+    const { push } = await mountApp({
+      bots: [bot],
+      threads: [botThread],
+      onBackgroundPermission,
+      replies: {
+        "thread.subscribe": [
+          {
+            thread_id: "t-bot-home",
+            turn_id: "turn-1",
+            item_id: null,
+            seq: 1,
+            event_kind: "turn_completed",
+            payload: { final_text: "ok" },
+            created_at_ms: 1_700_000_000_000,
+          },
+        ],
+        "workspace.diff": [],
+      },
+    });
+
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    vi.stubGlobal("navigator", {
+      clipboard: {
+        writeText: vi.fn().mockRejectedValue(new Error("clipboard denied")),
+      },
+    });
+
+    // 1. Thread context menu has "查看变更" and opens Diff page
+    const threadRow = screen.getByRole("button", { name: "Codex · t-bot-ho" }).closest(".orca-session-row")!;
+    fireEvent.contextMenu(threadRow, { clientX: 60, clientY: 200 });
+    const threadMenu = screen.getByRole("menu");
+    expect(within(threadMenu).getByRole("menuitem", { name: "查看变更" })).toBeTruthy();
+
+    // 2. Clipboard copy failure surfaces alert instead of silent swallow
+    fireEvent.mouseEnter(within(threadMenu).getByRole("menuitem", { name: /复制/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "复制会话 ID" }));
+    });
+    expect(screen.getByRole("alert").textContent).toContain("clipboard denied");
+
+    // 3. Mute Bot via context menu -> suppresses background permission notifications for that Bot's thread
+    const botChip = screen.getByRole("button", { name: "打开 Bot 静默助手" });
+    fireEvent.contextMenu(botChip, { clientX: 40, clientY: 60 });
+    const botMenu = screen.getByRole("menu");
+    fireEvent.click(within(botMenu).getByRole("menuitem", { name: "静音通知" }));
+
+    await act(async () => {
+      push("event.permission_requested", {
+        request_id: "perm-1",
+        thread_id: "t-bot-home",
+        turn_id: "turn-1",
+        origin_node_id: "local",
+        tool_name: "shell",
+        tool_input: {},
+        risk_level: "high",
+        options: [{ option_id: "allow_once", label: "允许" }],
+        created_at_ms: 1_700_000_000_000,
+      });
+    });
+    expect(onBackgroundPermission).not.toHaveBeenCalled();
+
+    // Unmuting restores background permission notifications
+    fireEvent.contextMenu(botChip, { clientX: 40, clientY: 60 });
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "取消静音通知" }));
+    await act(async () => {
+      push("event.permission_requested", {
+        request_id: "perm-2",
+        thread_id: "t-bot-home",
+        turn_id: "turn-1",
+        origin_node_id: "local",
+        tool_name: "shell",
+        tool_input: {},
+        risk_level: "high",
+        options: [{ option_id: "allow_once", label: "允许" }],
+        created_at_ms: 1_700_000_000_001,
+      });
+    });
+    expect(onBackgroundPermission).toHaveBeenCalledTimes(1);
   });
 });

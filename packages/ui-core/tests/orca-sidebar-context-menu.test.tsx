@@ -1,12 +1,24 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BotRecord, ProjectMount, ProjectSummary, PtySessionSummary, ThreadSummary } from "@hitch/protocol";
+import type {
+  BotRecord,
+  NodeSettingsSnapshot,
+  ProjectMount,
+  ProjectSummary,
+  PtySessionSummary,
+  ThreadSummary,
+  UiSurfacePreferences,
+} from "@hitch/protocol";
 import {
+  BotStudioPanel,
   ContextMenu,
   OrcaSidebar,
+  Settings,
   shouldIgnoreContextMenuEvent,
   TAB_COLOR_SWATCHES,
+  Workbench,
   type ContextMenuEntry,
+  type OrcaSidebarPreferences,
 } from "../src";
 
 afterEach(() => {
@@ -222,5 +234,243 @@ describe("OrcaSidebar 3-layer hierarchy & terminal quick close", () => {
 
     fireEvent.click(within(termRow).getByRole("button", { name: "关闭终端 zsh" }));
     expect(onCloseTerminal).toHaveBeenCalledWith(runningPty);
+  });
+
+  it("P0-1: tolerates malformed OrcaSidebar preferences without crashing", () => {
+    const corruptedPrefs = {
+      botsExpanded: "yes",
+      pinnedBotIds: { bad: true },
+      unreadBotIds: null,
+      mutedBotIds: 123,
+      pinnedThreadIds: [1, null, "t-home"],
+      unreadThreadIds: {},
+      collapsedProjectIds: { a: 1 },
+      hiddenProjectIds: false,
+      pinnedTerminalIds: "pty-1",
+      terminalCustomTitles: { "pty-1": 42 },
+      terminalColors: ["blue"],
+    } as unknown as OrcaSidebarPreferences;
+
+    render(
+      <OrcaSidebar
+        bots={[sampleBot]}
+        projects={[sampleProject]}
+        mounts={[sampleMount]}
+        threads={[{ thread: homeThread, title: "My Workspace", status: "idle" }]}
+        terminals={[runningPty]}
+        onlineDevices={[{ id: "local", name: "MacBook", online: true }]}
+        localNodeId="local"
+        selectedId=""
+        busy={false}
+        shortcutLabel="⌘K"
+        preferences={corruptedPrefs}
+        onOpenCommandPalette={vi.fn()}
+        onNewChat={vi.fn()}
+        onOpenBot={vi.fn()}
+        onCreateBot={vi.fn()}
+        onSelectThread={vi.fn()}
+        onSelectTerminal={vi.fn()}
+        onCloseTerminal={vi.fn()}
+        onOpenDeviceTerminal={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("region", { name: "Bots 列表" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^zsh\s*运行中$/ })).toBeTruthy();
+  });
+});
+
+describe("Item 75-B review regressions in ui-core", () => {
+  it("P0-3: BotStudioPanel resets delete confirmation and edit state when initialBotId switches to another bot", () => {
+    const botA: BotRecord = { ...sampleBot, bot_id: "bot-a", name: "Alpha Bot" };
+    const botB: BotRecord = { ...sampleBot, bot_id: "bot-b", name: "Beta Bot" };
+    const onBotDelete = vi.fn().mockResolvedValue(true);
+
+    const baseProps = {
+      bots: [botA, botB],
+      nodes: [{ id: "local", name: "MacBook", online: true }],
+      profiles: [],
+      projects: [sampleProject],
+      takeovers: [],
+      busy: false,
+      onBotUpsert: vi.fn().mockResolvedValue(undefined),
+      onBotDelete,
+      onBotWake: vi.fn().mockResolvedValue(true),
+      onBotSleep: vi.fn().mockResolvedValue(true),
+      onMindGet: vi.fn().mockResolvedValue(undefined),
+      onMindPut: vi.fn().mockResolvedValue(undefined),
+      onTakeoverBind: vi.fn().mockResolvedValue(true),
+      onTakeoverUnbind: vi.fn().mockResolvedValue(true),
+    };
+
+    const view = render(<BotStudioPanel {...baseProps} initialBotId="bot-a" />);
+
+    // Enter delete confirmation + editing on Bot A
+    fireEvent.click(screen.getByRole("button", { name: "编辑 Bot" }));
+    expect(screen.getByText("编辑常驻 Bot")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(screen.getByRole("button", { name: "确认删除" })).toBeTruthy();
+
+    // Switch externally from sidebar to Bot B
+    view.rerender(<BotStudioPanel {...baseProps} initialBotId="bot-b" />);
+
+    expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
+    expect(screen.queryByText("编辑常驻 Bot")).toBeNull();
+    expect(screen.getByRole("button", { name: "删除" })).toBeTruthy();
+    expect(onBotDelete).not.toHaveBeenCalled();
+  });
+
+  it("P1-4: ContextMenu moves focus into submenu on ArrowRight, closes on Ctrl+comma, and stays interactive inside compact Sheet", () => {
+    const onClose = vi.fn();
+    const onSubAction = vi.fn();
+    const items: ContextMenuEntry[] = [
+      {
+        type: "item",
+        id: "copy",
+        label: "复制",
+        submenu: [
+          { type: "item", id: "copy-id", label: "复制会话 ID", onSelect: onSubAction },
+          { type: "item", id: "copy-title", label: "复制标题", onSelect: vi.fn() },
+        ],
+      },
+    ];
+
+    render(<ContextMenu open x={80} y={80} items={items} onClose={onClose} />);
+    const menu = screen.getByRole("menu", { name: "上下文菜单" });
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    fireEvent.keyDown(menu, { key: "ArrowRight" });
+
+    const subItem = screen.getByRole("menuitem", { name: "复制会话 ID" });
+    expect(document.activeElement).toBe(subItem);
+
+    // Pressing Ctrl+, closes open context menu
+    fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+    expect(onClose).toHaveBeenCalled();
+    cleanup();
+
+    // Compact Workbench Sheet: ContextMenu should portal inside open dialog (avoiding body pointer-events:none block)
+    // and clicking project '+' button must collapse the narrow-screen drawer
+    vi.stubGlobal("matchMedia", (query: string) =>
+      Object.assign(new EventTarget(), {
+        matches: query.includes("1000px"),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      }),
+    );
+
+    const onSidebarCollapsedChange = vi.fn();
+    const onNewChat = vi.fn();
+    const onMenuAction = vi.fn();
+
+    render(
+      <>
+        <Workbench
+          rail={<div />}
+          topbar={<div />}
+          inspector={<div />}
+          inspectorOpen={false}
+          onInspectorChange={vi.fn()}
+          sidebarCollapsed={false}
+          onSidebarCollapsedChange={onSidebarCollapsedChange}
+          sidebar={
+            <OrcaSidebar
+              bots={[]}
+              projects={[sampleProject]}
+              mounts={[sampleMount]}
+              threads={[]}
+              terminals={[]}
+              onlineDevices={[]}
+              localNodeId="local"
+              selectedId=""
+              busy={false}
+              shortcutLabel="Ctrl+K"
+              onOpenCommandPalette={vi.fn()}
+              onNewChat={onNewChat}
+              onOpenBot={vi.fn()}
+              onCreateBot={vi.fn()}
+              onSelectThread={vi.fn()}
+              onSelectTerminal={vi.fn()}
+              onCloseTerminal={vi.fn()}
+              onOpenDeviceTerminal={vi.fn()}
+            />
+          }
+        >
+          <div>main</div>
+        </Workbench>
+        <ContextMenu
+          open
+          x={40}
+          y={40}
+          items={[{ type: "item", id: "sheet-action", label: "抽屉内菜单项", onSelect: onMenuAction }]}
+          onClose={vi.fn()}
+        />
+      </>,
+    );
+
+    const openDialog = screen.getByRole("dialog");
+    const sheetMenu = screen.getByRole("menu", { name: "上下文菜单" });
+    expect(openDialog.contains(sheetMenu)).toBe(true);
+    fireEvent.click(within(sheetMenu).getByRole("menuitem", { name: "抽屉内菜单项" }));
+    expect(onMenuAction).toHaveBeenCalledOnce();
+
+    // Clicking project '+' button inside compact Sheet closes drawer
+    fireEvent.click(screen.getByRole("button", { name: "在 poke-friends-mmo 新建对话" }));
+    expect(onNewChat).toHaveBeenCalledOnce();
+    expect(onSidebarCollapsedChange).toHaveBeenCalledWith(true);
+
+    vi.unstubAllGlobals();
+  });
+
+  it("P1-7: Settings recommended Nerd Font preset includes CJK fallback stack", () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const snapshot: NodeSettingsSnapshot = {
+      node_id: "local",
+      display_name: "MacBook",
+      os_arch: "darwin-aarch64",
+      daemon_version: "2.0.0",
+      config_revision: 1,
+      worktree_root: "/tmp",
+      enable_os_sandbox: false,
+      auto_allow_command_prefixes: [],
+      today_api_spent_usd: 0,
+      daily_api_cap_usd: 10,
+      builtin_pi_providers: [],
+      agent_configs: [],
+      agent_probes: [],
+    };
+    const prefs: UiSurfacePreferences = {
+      default_worker_surface: "chat",
+      auto_open_project_shell: false,
+      remember_last_launch_choice_per_project: true,
+      terminal_font_family: "monospace",
+      terminal_font_size: 13,
+      terminal_line_height: 1.25,
+      terminal_copy_on_select: false,
+    };
+
+    const view = render(
+      <Settings
+        snapshot={snapshot}
+        localNodeId="local"
+        section="appearance"
+        prefs={prefs}
+        onSavePrefs={vi.fn()}
+        onPatch={vi.fn()}
+        onSave={vi.fn()}
+        onProbe={vi.fn()}
+        onRefresh={vi.fn()}
+        busy={false}
+      />,
+    );
+
+    const options = Array.from(view.container.querySelectorAll("#hitch-terminal-font-presets option"));
+    const recommended = options.find(opt => opt.textContent?.includes("推荐"));
+    expect(recommended).toBeTruthy();
+    const val = recommended!.getAttribute("value") ?? "";
+    expect(val).toContain("PingFang SC");
+    expect(val).toContain("Microsoft YaHei Mono");
+    expect(val.endsWith("monospace")).toBe(true);
+    vi.unstubAllGlobals();
   });
 });

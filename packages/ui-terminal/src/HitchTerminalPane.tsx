@@ -7,8 +7,25 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import "./terminal.css";
 
-export const DEFAULT_TERMINAL_FONT_FAMILY =
-  '"MesloLGS NF", "MesloLGM Nerd Font", "JetBrainsMono Nerd Font", "JetBrainsMono NF", "FiraCode Nerd Font", "Hack Nerd Font", "CaskaydiaCove Nerd Font", "Symbols Nerd Font Mono", "SF Mono", "Menlo", "Cascadia Mono", "Consolas", "PingFang SC", "Microsoft YaHei Mono", monospace';
+const DEFAULT_TERMINAL_FONT_TOKENS = [
+  '"MesloLGS NF"',
+  '"MesloLGM Nerd Font"',
+  '"JetBrainsMono Nerd Font"',
+  '"JetBrainsMono NF"',
+  '"FiraCode Nerd Font"',
+  '"Hack Nerd Font"',
+  '"CaskaydiaCove Nerd Font"',
+  '"Symbols Nerd Font Mono"',
+  '"SF Mono"',
+  '"Menlo"',
+  '"Cascadia Mono"',
+  '"Consolas"',
+  '"PingFang SC"',
+  '"Microsoft YaHei Mono"',
+  "monospace",
+] as const;
+
+export const DEFAULT_TERMINAL_FONT_FAMILY = DEFAULT_TERMINAL_FONT_TOKENS.join(", ");
 
 export const TERMINAL_APPEARANCE_STORAGE_KEY = "hitch.terminal.appearance";
 export const TERMINAL_APPEARANCE_EVENT = "hitch:terminal-appearance-changed";
@@ -23,22 +40,27 @@ export function readLocalTerminalAppearance(): LocalTerminalAppearance {
   try {
     const raw = localStorage.getItem(TERMINAL_APPEARANCE_STORAGE_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const record = parsed as Record<string, unknown>;
     const out: LocalTerminalAppearance = {};
-    if (typeof parsed.fontFamily === "string" && parsed.fontFamily.trim()) {
-      out.fontFamily = parsed.fontFamily.trim();
+    if (typeof record.fontFamily === "string" && record.fontFamily.trim()) {
+      out.fontFamily = record.fontFamily.trim();
     }
-    if (typeof parsed.fontSize === "number" && Number.isFinite(parsed.fontSize) && parsed.fontSize >= 6 && parsed.fontSize <= 72) {
-      out.fontSize = parsed.fontSize;
+    if (typeof record.fontSize === "number" && Number.isFinite(record.fontSize) && record.fontSize >= 6 && record.fontSize <= 72) {
+      out.fontSize = record.fontSize;
     }
-    if (typeof parsed.lineHeight === "number" && Number.isFinite(parsed.lineHeight) && parsed.lineHeight >= 1 && parsed.lineHeight <= 3) {
-      out.lineHeight = parsed.lineHeight;
+    if (typeof record.lineHeight === "number" && Number.isFinite(record.lineHeight) && record.lineHeight >= 1 && record.lineHeight <= 3) {
+      out.lineHeight = record.lineHeight;
     }
     return out;
   } catch {
     return {};
   }
+}
+
+function normalizeFontToken(token: string): string {
+  return token.trim().replace(/^['"]|['"]$/g, "").toLowerCase();
 }
 
 export function resolveTerminalFontFamily(fontFamily?: string): string {
@@ -48,16 +70,37 @@ export function resolveTerminalFontFamily(fontFamily?: string): string {
   if (lowered === "monospace" || lowered === "'jetbrains mono', 'cascadia code', monospace") {
     return DEFAULT_TERMINAL_FONT_FAMILY;
   }
-  if (lowered.includes("meslolgs nf") && lowered.includes("symbols nerd font mono")) {
-    return trimmed;
+  const userTokens = trimmed
+    .split(",")
+    .map(part => part.trim())
+    .filter(Boolean)
+    .filter(part => normalizeFontToken(part) !== "monospace");
+  if (userTokens.length === 0) return DEFAULT_TERMINAL_FONT_FAMILY;
+
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const token of [...userTokens, ...DEFAULT_TERMINAL_FONT_TOKENS]) {
+    const key = normalizeFontToken(token);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(token);
   }
-  return `${trimmed}, ${DEFAULT_TERMINAL_FONT_FAMILY}`;
+  return merged.join(", ");
+}
+
+function isExternalEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  const editable = target.closest("input, textarea, [contenteditable='true']");
+  if (!editable) return false;
+  if (editable.classList.contains("xterm-helper-textarea")) return false;
+  return true;
 }
 
 export type TerminalCanvasContextMenuEvent = {
   clientX: number;
   clientY: number;
   hasSelection: boolean;
+  exited: boolean;
   copySelection: () => Promise<void>;
   pasteClipboard: () => Promise<void>;
   clearScreen: () => void;
@@ -177,7 +220,9 @@ export function HitchTerminalPane(props: HitchTerminalPaneProps) {
     term.registerLinkProvider({
       provideLinks: (y, done) => done(fileLinks(term, y, path => current.current.onOpenFilePath(path))),
     });
-    term.onData(data => current.current.onInput(data));
+    term.onData(data => {
+      if (current.current.exitCode === undefined) current.current.onInput(data);
+    });
     term.onSelectionChange(async () => {
       if (!current.current.copyOnSelect || !term.hasSelection()) return;
       try {
@@ -245,15 +290,18 @@ export function HitchTerminalPane(props: HitchTerminalPaneProps) {
   }, [props.dark, effectiveFontFamily, effectiveFontSize, effectiveLineHeight, props.mobile, exited]);
 
   function handleCanvasContextMenu(event: React.MouseEvent<HTMLDivElement>) {
+    if (isExternalEditableTarget(event.target)) return;
     const handler = current.current.onCanvasContextMenu;
     const term = terminal.current;
     if (!handler || !term) return;
     event.preventDefault();
     event.stopPropagation();
+    const isExited = current.current.exitCode !== undefined;
     handler({
       clientX: event.clientX,
       clientY: event.clientY,
       hasSelection: term.hasSelection(),
+      exited: isExited,
       copySelection: async () => {
         if (!term.hasSelection()) return;
         try {
@@ -264,18 +312,23 @@ export function HitchTerminalPane(props: HitchTerminalPaneProps) {
         }
       },
       pasteClipboard: async () => {
+        if (current.current.exitCode !== undefined) return;
         try {
           const text = await navigator.clipboard.readText();
-          if (text) current.current.onInput(text);
+          if (text && current.current.exitCode === undefined) {
+            term.paste(text);
+          }
           setCopyError("");
         } catch (error) {
           setCopyError("粘贴失败 · " + String(error));
         }
       },
       clearScreen: () => {
+        if (current.current.exitCode !== undefined) return;
         term.clear();
       },
       fitToViewport: () => {
+        if (current.current.exitCode !== undefined) return;
         resize.current?.(true);
       },
       closeTerminal: () => {

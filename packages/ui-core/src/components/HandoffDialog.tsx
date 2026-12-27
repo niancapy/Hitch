@@ -8,12 +8,14 @@ import { field } from "./TargetFields";
 
 type Target = Pick<NodeSettingsSnapshot, "node_id" | "agent_configs">;
 
-export function HandoffDialog({ profiles, nodes, current, busy, error, onLoadNode, onClose, onSubmit, onResume }: {
+export function HandoffDialog({ profiles, nodes, current, busy, error, submitDisabled = false, statusMessage, onLoadNode, onClose, onSubmit, onResume }: {
   profiles: WorkerProfile[];
   nodes: Device[];
   current: Target;
   busy: boolean;
   error: string;
+  submitDisabled?: boolean;
+  statusMessage?: string;
   onLoadNode: (id: string) => Promise<Target | undefined>;
   onClose: () => void;
   onSubmit: (params: Omit<ThreadHandoffParams, "thread_id">) => void;
@@ -22,10 +24,11 @@ export function HandoffDialog({ profiles, nodes, current, busy, error, onLoadNod
   const [manual, setManual] = useState(!profiles.length);
   const [target, setTarget] = useState(current);
   const enabled = target.agent_configs.filter(config => config.enabled);
+  const blocked = busy || submitDisabled;
   return <Dialog open title="换引擎接力" onOpenChange={open => { if (!open && !busy) onClose(); }}>
     <form className="stack" onSubmit={event => {
       event.preventDefault();
-      if (busy) return;
+      if (blocked) return;
       if (onResume) return onResume();
       const data = new FormData(event.currentTarget);
       const extra_instruction = field(data, "instruction") || undefined;
@@ -37,7 +40,7 @@ export function HandoffDialog({ profiles, nodes, current, busy, error, onLoadNod
         onSubmit({ target_profile_id: field(data, "profile"), extra_instruction });
       }
     }}>
-      <fieldset disabled={busy || !!onResume} className="stack">
+      <fieldset disabled={blocked || !!onResume} className="stack">
         <div className="surface-choice">
           <Button aria-pressed={!manual} disabled={!profiles.length} onClick={() => setManual(false)}>使用工种</Button>
           <Button aria-pressed={manual} onClick={() => setManual(true)}>手动指定</Button>
@@ -63,8 +66,9 @@ export function HandoffDialog({ profiles, nodes, current, busy, error, onLoadNod
         </div>
         <label>交接补充指令<Textarea name="instruction" rows={3} /></label>
       </fieldset>
+      {statusMessage && <p role="status">{statusMessage}</p>}
       {error && <p role="alert">{error}</p>}
-      <Button className="primary" type="submit" disabled={busy || (!onResume && !(manual ? enabled : profiles).length)}>
+      <Button className="primary" type="submit" disabled={blocked || (!onResume && !(manual ? enabled : profiles).length)}>
         <IconHandoff size={14} />{onResume ? "打开已创建的接力会话" : "开始接力"}
       </Button>
     </form>

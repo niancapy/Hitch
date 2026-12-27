@@ -424,7 +424,10 @@ const TERMINAL_APPEARANCE_STORAGE_KEY = "hitch.terminal.appearance";
 const TERMINAL_APPEARANCE_EVENT = "hitch:terminal-appearance-changed";
 
 const TERMINAL_FONT_PRESETS = [
-  { label: "自动 Nerd Font 栈（推荐）", value: '"MesloLGS NF", "JetBrainsMono Nerd Font", "Symbols Nerd Font Mono", monospace' },
+  {
+    label: "自动 Nerd Font 栈（推荐）",
+    value: '"MesloLGS NF", "JetBrainsMono Nerd Font", "Symbols Nerd Font Mono", "PingFang SC", "Microsoft YaHei Mono", monospace',
+  },
   { label: "MesloLGS NF", value: '"MesloLGS NF"' },
   { label: "JetBrainsMono Nerd Font", value: '"JetBrainsMono Nerd Font"' },
   { label: "FiraCode Nerd Font", value: '"FiraCode Nerd Font"' },

@@ -157,7 +157,11 @@ type TakeoverOverlay =
   | { kind: "upsert"; takeover: ProjectTakeover }
   | { kind: "unbound" };
 
-export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBackgroundPermission = notifyDesktop) {
+export function useGateway(
+  socketFactory?: ClientOptions["socketFactory"],
+  onBackgroundPermission = notifyDesktop,
+  isNotificationMuted?: (request: PermissionRequest) => boolean,
+) {
   const [state, setState] = useState<ConnectionState>("disconnected");
   const stateRef = useRef<ConnectionState>("disconnected");
   const [error, setError] = useState("");
@@ -252,6 +256,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const pendingIds = useRef(new Set<string>());
   const notify = useRef(onBackgroundPermission);
   useEffect(() => { notify.current = onBackgroundPermission; }, [onBackgroundPermission]);
+  const mutedCheckRef = useRef(isNotificationMuted);
+  useEffect(() => { mutedCheckRef.current = isNotificationMuted; }, [isNotificationMuted]);
   const target = useRef("");
   const desiredNodeRef = useRef("");
   const committedNodeIdRef = useRef("");
@@ -271,6 +277,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function notifyNew(request: PermissionRequest) {
     if (pendingIds.current.has(request.request_id)) return;
     pendingIds.current.add(request.request_id);
+    if (mutedCheckRef.current?.(request)) return;
     if (document.hidden || !document.hasFocus()) notify.current(request);
   }
 

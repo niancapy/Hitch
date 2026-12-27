@@ -1,3 +1,4 @@
+export type { PtySessionId, PtySessionSummary } from "@hitch/protocol";
 export {
   DEFAULT_TERMINAL_FONT_FAMILY,
   HitchTerminalPane,
