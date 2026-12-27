@@ -31,8 +31,10 @@
 
 - **受控路径自动 Git 提交与前进式回滚**：每个 Bot 的 `HITCH_HOME/mind/bots/<bot_id>/` 在写入 `SOUL.md`、`MEMORY.md` 或 `memory/<topic>.md` 时自动初始化局部 `.git` 并按受控路径范围提交，绝不卷入无关文件或符号链接。`rollback_mind` 通过 7-40 位十六进制 OID 校验并恢复受控文件后生成新的前进提交（`mind: rollback to <short_oid>`），绝不破坏 append-only 历史。
 - **会话期 Prompt 缓存冻结与取消/重建释放**：常驻 Bot 线程在 [网关运行时](../../../crates/hitchd-bin/src/gateway/runtime.rs) 启动轮次时调用 `get_or_freeze_mind_session` 冻结当前快照，并将生效的 `permission_mode` 与 `profile` / `host` / `adapter` / `model` / `effort` 一并纳入 `binding_key`；会话存续期间磁盘编辑或回滚不会破坏进行中的 LLM Prompt Cache，且 `bot.mind_history` / `bot.mind_rollback` 如实返回 `session_frozen: true`。Bot 休眠（`on_sleep`）、空闲释放、出错退出、交接、ACP endpoint 重建（含适配器/权限模式切换与动态切模失败回退重建）以及轮次取消导致 `endpoint.is_none()` 时，均立即调用 `release_bot_mind_for_thread` / `invalidate_mind_sessions` 释放冻结快照；改配（`bot.upsert` 关键字段变更、`thread.set_model`）或工程接管换绑/解绑时同步失效。
-- BotHome 首轮冻结心智时，从当前 Bot 未删除的设备绑定中筛出可见节点，按主绑定优先写入 L1。每行依次列出绑定 ID、节点 ID、平台、角色、策略与路径，单行最多 120 字节，L1 最多 1,600 字节，含外层标签的 UTF-8 前缀最多 10,200 字节。仅有绑定时也注入矩阵。
+- BotHome 每轮准备时核对宿主和主线程，按当前 `visible_nodes` 刷新工具代理的调用范围。工具逐次复核授权，轮中可见范围变化时拒绝旧范围，下一轮采用新范围。调整可见节点或增删设备绑定保留已冻结的前缀，新矩阵在会话重建或切模等重新冻结心智时生效。
+- 首轮冻结心智时，从当前 Bot 未删除的设备绑定中筛出可见节点，按主绑定优先写入 L1。每行依次列出绑定 ID、节点 ID、平台、角色、策略与路径，单行最多 120 字节，L1 最多 1,600 字节，含外层标签的 UTF-8 前缀最多 10,200 字节。仅有绑定时也注入矩阵。
 - Studio 和工具共用同一个 `BotMindStore`，在 `BotHostManager` 写锁内完成心智变更与清醒状态的指纹更新。`mind_write` 支持 remember、forget、record_mistake、write_topic 和 update_soul，拒绝密钥和被墓碑拦截的事实。`mind_read` 可读取错题索引与 `mistakes/<id>` 详情。
+- 遗忘墓碑按规范化文本匹配。单字符仅匹配全文，多字符子串的 ASCII 字母数字端点要求相邻字符为非 ASCII 字母数字或文本边界，中文短语仍可命中句内子串。模糊匹配要求至少三个共同词项且 Jaccard 相似度 ≥ 0.72。
 - 已验签的跨主体 Bot 请求只能向接收方可见范围内的本机 BotHome 发送 `thread.prompt`，禁止覆盖权限模式。代理以只读心智权限启动，`mind_write` 返回 `ReadOnly`。本机与入站轮次切换时销毁原 ACP 会话与代理，再按当前权限启动。
 - `worker_dispatch(op="spawn", binding_id, prompt)` 校验绑定归属、可见节点和项目范围。优先使用绑定适配器，缺省使用 Bot 默认配置，候选节点限于绑定节点。跨机执行由宿主签发 `allowed_mount_ids`，目标节点验签并按挂载策略准备工作区。
 - **只读物理隔离**：外部 / 跨主体入站 Mesh 请求（[Mesh 网关](../../../crates/hitchd-bin/src/gateway/mesh.rs) `incoming` 与 `receive_bot_dispatch`）以及非宿主节点的本地控制面对 `bot.mind_put` 与 `bot.mind_rollback` 强制传入 `BotMindAccessMode::ReadOnly`，由 `BotHostManager::put_mind_checked` / `rollback_mind` 与 `BotMindStore` 在触碰磁盘前物理拒绝（返回 `403`），仅放行只读 `bot.mind_get` / `bot.mind_history`。

@@ -96,7 +96,7 @@ struct Target {
 
 pub(super) struct BotToolRouter {
     gateway: Weak<GatewayState>,
-    scope: CallerScope,
+    scope: Mutex<CallerScope>,
     loaded: Mutex<HashSet<String>>,
 }
 
@@ -105,7 +105,7 @@ impl BotToolRouter {
         state: &Arc<GatewayState>,
         thread: &ThreadSummary,
         mind_access_mode: BotMindAccessMode,
-    ) -> RpcResult<Option<BotToolBroker>> {
+    ) -> RpcResult<Option<(BotToolBroker, Arc<Self>)>> {
         let (ThreadKind::BotHome, Some(id)) = (&thread.thread_kind, &thread.bot_id) else {
             return Ok(None);
         };
@@ -122,19 +122,26 @@ impl BotToolRouter {
         scope.project_id = thread.project_id.clone();
         scope.mind_access_mode = mind_access_mode;
         let depth = scope.depth;
-        let router = Self {
+        let router = Arc::new(Self {
             gateway: Arc::downgrade(state),
-            scope,
+            scope: Mutex::new(scope),
             loaded: Mutex::default(),
-        };
-        BotToolBroker::start(depth, Arc::new(router))
+        });
+        let broker = BotToolBroker::start(depth, router.clone())
             .await
-            .map(Some)
-            .map_err(internal)
+            .map_err(internal)?;
+        Ok(Some((broker, router)))
+    }
+
+    pub(super) fn refresh_visibility(&self, bot: &BotRecord) {
+        let mut scope = self.scope.lock().unwrap();
+        if scope.bot_id.as_ref() == Some(&bot.bot_id) {
+            scope.visible_nodes = Some(bot.visible_nodes.clone());
+        }
     }
 
     async fn route(&self, state: &Arc<GatewayState>, tool: Tool) -> ToolResult {
-        let scope = &self.scope;
+        let scope = &self.scope.lock().unwrap().clone();
         let id = scope.bot_id.as_ref().unwrap();
         let thread_id = scope.parent_thread_id.as_ref().unwrap();
         let bot = state
@@ -199,7 +206,7 @@ impl BotToolRouter {
             }
             Tool::MindWrite(write) => write_mind(state, scope, id, write).await,
             Tool::CapabilityLoad { pack } => {
-                let guide = self.guide(state, &pack).await?;
+                let guide = Self::guide(scope, state, &pack).await?;
                 self.loaded.lock().unwrap().insert(pack);
                 Ok(guide)
             }
@@ -215,7 +222,7 @@ impl BotToolRouter {
                     return Err(INVALID);
                 }
                 match (pack.as_str(), action.as_str()) {
-                    ("board", _) => self.board_action(state, &action, payload).await,
+                    ("board", _) => Self::board_action(scope, state, &action, payload).await,
                     ("bot_factory", "hosts_summary") if payload == json!({}) => {
                         let entries = state
                             .orchestrator()
@@ -349,7 +356,7 @@ impl BotToolRouter {
         }
     }
 
-    async fn guide(&self, state: &Arc<GatewayState>, pack: &str) -> ToolResult {
+    async fn guide(scope: &CallerScope, state: &Arc<GatewayState>, pack: &str) -> ToolResult {
         let empty = json!({"type":"object","properties":{},"additionalProperties":false});
         let mut actions = json!({});
         let mut pending = json!({});
@@ -366,7 +373,7 @@ impl BotToolRouter {
                 let reply = handle_board_mcp_request(
                     json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
                     &board,
-                    &self.scope,
+                    scope,
                 )
                 .await
                 .unwrap();
@@ -435,7 +442,7 @@ impl BotToolRouter {
     }
 
     async fn board_action(
-        &self,
+        scope: &CallerScope,
         state: &Arc<GatewayState>,
         action: &str,
         mut payload: Value,
@@ -447,7 +454,7 @@ impl BotToolRouter {
             return Err("bypass_gate_by_human_forbidden");
         }
         let board = state.board();
-        if let Some(project) = &self.scope.project_id {
+        if let Some(project) = &scope.project_id {
             if action == "issue_list" || action == "issue_create" {
                 if payload.get("project_id").is_some_and(|p| p != &project.0) {
                     return Err(DENIED);
@@ -465,13 +472,13 @@ impl BotToolRouter {
                 return Err(DENIED);
             }
             payload["author_kind"] = json!("bot");
-            payload["author_id"] = json!(self.scope.bot_id);
+            payload["author_id"] = json!(scope.bot_id);
         }
         let reply = handle_board_mcp_request(
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":format!("board_{action}"),"arguments":payload}}),
             &board,
-            &self.scope,
+            scope,
         )
         .await
         .unwrap();

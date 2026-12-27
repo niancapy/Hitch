@@ -9,7 +9,7 @@
 use super::{
     GatewayState, RpcResult, now_ms,
     rpc::{encode, error, internal, invalid},
-    runtime::PromptOverrides,
+    runtime::{PromptOverrides, Session},
     workspace::Prompt,
 };
 use async_trait::async_trait;
@@ -1198,11 +1198,11 @@ impl GatewayState {
     pub(super) fn freeze_bot_mind_for_thread(
         &self,
         thread: &ThreadSummary,
+        session: &Session,
         profile: Option<&str>,
         adapter: &AdapterKind,
         permission_mode: PermissionMode,
-        model: Option<&str>,
-        effort: Option<&str>,
+        (model, effort): (Option<&str>, Option<&str>),
     ) -> RpcResult<String> {
         let (ThreadKind::BotHome, Some(bot_id)) = (&thread.thread_kind, &thread.bot_id) else {
             return Ok(String::new());
@@ -1221,6 +1221,10 @@ impl GatewayState {
         if self.remote(&thread.origin_node_id) {
             hitchd_orchestrator::bot_host::assert_node_visible(&bot, &thread.origin_node_id)
                 .map_err(lody_bot_error)?;
+        }
+        // Refresh at the turn boundary. The router still rejects mid-turn revocations.
+        if let Some((_, router)) = &*session.tool_broker.lock().unwrap() {
+            router.refresh_visibility(&bot);
         }
         let binding_key = format!(
             "profile={}|host={}|adapter={}|mode={}|model={}|effort={}",

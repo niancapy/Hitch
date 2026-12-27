@@ -199,7 +199,7 @@ pub(super) struct Session {
     pub(super) last_idle_since: Mutex<Option<Instant>>,
     thread_compaction_mark: Mutex<String>,
     spawned: Mutex<Option<SpawnedConfig>>,
-    tool_broker: Mutex<Option<BotToolBroker>>,
+    pub(super) tool_broker: Mutex<Option<(BotToolBroker, Arc<BotToolRouter>)>>,
     active: Mutex<Option<Active>>,
 }
 
@@ -533,7 +533,7 @@ impl GatewayState {
         } else {
             None
         };
-        if let Some(tools) = &broker
+        if let Some((tools, _)) = &broker
             && config.adapter != AdapterKind::BuiltinPi
         {
             config.mcp_servers.push(json!({
@@ -555,7 +555,7 @@ impl GatewayState {
                 ) as Box<dyn AcpEndpoint>
             } else {
                 let handler = session.handler.clone();
-                let engine = if let Some(tools) = &broker
+                let engine = if let Some((tools, _)) = &broker
                     && config.adapter == AdapterKind::BuiltinPi
                 {
                     self.spawner
@@ -844,11 +844,11 @@ impl GatewayState {
                     let prefix = match binding {
                         Some((adapter, model, effort)) => state.freeze_bot_mind_for_thread(
                             &thread,
+                            &preparing_session,
                             profile_id.as_deref(),
                             &adapter,
                             effective_mode,
-                            model.as_deref(),
-                            effort.as_deref(),
+                            (model.as_deref(), effort.as_deref()),
                         )?,
                         None => String::new(),
                     };

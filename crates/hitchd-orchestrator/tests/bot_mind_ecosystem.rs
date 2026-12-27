@@ -158,6 +158,39 @@ fn mistakes_are_promoted_and_expanded_only_on_demand() {
 }
 
 #[test]
+fn tombstones_require_ascii_word_boundaries_and_preserve_cjk_substrings() {
+    let (_dir, store, bot) = fixture();
+    for fact in ["go", "port 80", "旧域名", "x"] {
+        store.remember(&bot, fact, false).unwrap();
+        store.forget(&bot, fact, "retired").unwrap();
+    }
+    for allowed in [
+        "use cargo build",
+        "support 8080",
+        "port 8080",
+        "support 80",
+        "x build",
+    ] {
+        store.remember(&bot, allowed, false).unwrap();
+    }
+    for blocked in [
+        "use go 1.24",
+        "cargo GO!",
+        "listen on port 80",
+        "使用旧域名继续部署",
+        "x",
+    ] {
+        assert!(
+            matches!(
+                store.remember(&bot, blocked, false),
+                Err(BotMindError::ForgottenFactBlocked { .. })
+            ),
+            "{blocked}"
+        );
+    }
+}
+
+#[test]
 fn exact_substrings_block_short_keys_while_fuzzy_matching_requires_three_terms() {
     let (_dir, store, bot) = fixture();
     store.remember(&bot, "旧域名", false).unwrap();

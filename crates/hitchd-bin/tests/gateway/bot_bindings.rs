@@ -240,6 +240,78 @@ impl AcpEndpoint for RecordingEndpoint {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_broker_refreshes_visible_nodes_without_reinjecting_warm_mind() {
+    let home = Arc::new(RecordingSpawner::new(None));
+    let a = node_with_spawner(home.clone()).await;
+    let b = node_with_spawner(Arc::new(RecordingSpawner::new(None))).await;
+    let mut ws = a.connect().await;
+    pair(&mut ws, &b).await;
+    let thread = call(
+        &mut ws,
+        "thread.create",
+        json!({
+            "target_node_id":a.node,"adapter":{"slot":"codex"},"thread_kind":"bot_home",
+            "permission_mode":"ask","bot_id":"lead"
+        }),
+    )
+    .await;
+    let id: ThreadId = serde_json::from_value(thread["result"]["thread_id"].clone()).unwrap();
+    let upsert = |nodes: Value| {
+        json!({
+            "bot_id":"lead","name":"lead","host_node_id":a.node,"visible_nodes":nodes,
+            "default_profile":"default","home_thread_id":id
+        })
+    };
+    let bot = call(&mut ws, "bot.upsert", upsert(json!([a.node]))).await;
+    assert_eq!(bot["result"]["bot_id"], "lead", "{bot}");
+    let put = call(
+        &mut ws,
+        "bot.mind_put",
+        json!({"bot_id":"lead","soul_md":"steady","memory_md":"initial"}),
+    )
+    .await;
+    assert!(put.get("result").is_some(), "{put}");
+    let start = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"start"}),
+    )
+    .await;
+    assert!(start.get("result").is_some(), "{start}");
+    wait_for_turns(&mut ws, &id, 1).await;
+    assert!(home.prompts.lock().unwrap()[0].starts_with("<bot_mind>"));
+    let (_proxy, mut tools) = tool_broker::Mcp::connect(&home.spawns.lock().unwrap()[0].servers[0]);
+
+    for (turn, nodes, text) in [
+        (2, json!([a.node, b.node]), "expand"),
+        (3, json!([a.node]), "shrink"),
+    ] {
+        let changed = call(&mut ws, "bot.upsert", upsert(nodes)).await;
+        assert_eq!(changed["result"]["bot_id"], "lead", "{changed}");
+        assert!(a.state.bots().has_frozen_session(&BotId("lead".into())));
+        let reply = call(
+            &mut ws,
+            "thread.prompt",
+            json!({"thread_id":id,"text":text}),
+        )
+        .await;
+        assert!(reply.get("result").is_some(), "{reply}");
+        wait_for_turns(&mut ws, &id, turn).await;
+        assert_eq!(home.spawns.lock().unwrap().len(), 1);
+        let memory = tools.tool("mind_read", json!({"target":"memory"})).await;
+        assert_eq!(memory["content"].as_str().unwrap().trim(), "initial");
+        let catalog = tools.tool("worker_dispatch", json!({"op":"catalog"})).await;
+        let entries = catalog["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|entry| entry["node_id"] == a.node));
+        assert_eq!(
+            entries.iter().any(|entry| entry["node_id"] == b.node),
+            turn == 2
+        );
+        assert_eq!(home.prompts.lock().unwrap()[turn - 1], text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_tools_bind_cold_start_mind_and_signed_worker_to_home_scope() {
     let home = Arc::new(RecordingSpawner::new(None));
     let worker = Arc::new(RecordingSpawner::new(None));
@@ -486,6 +558,18 @@ async fn bot_tools_bind_cold_start_mind_and_signed_worker_to_home_scope() {
             .contains("restored"),
         "{docs}"
     );
+    let lead = BotId("lead".into());
+    let removed = call(&mut ws, "bot.binding_delete", json!({"binding_id":"ro"})).await;
+    assert_eq!(removed["result"]["deleted"], true, "{removed}");
+    assert!(a.state.bots().has_frozen_session(&lead));
+    let added = call(
+        &mut ws,
+        "bot.binding_upsert",
+        json!({"binding_id":"new","bot_id":"lead","mount_id":"m","workspace_strategy":"read_only"}),
+    )
+    .await;
+    assert_eq!(added["result"]["binding_id"], "new", "{added}");
+    assert!(a.state.bots().has_frozen_session(&lead));
 }
 
 async fn wait_for_turns(ws: &mut Client, id: &ThreadId, count: usize) {

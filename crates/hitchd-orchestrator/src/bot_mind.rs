@@ -141,8 +141,24 @@ fn tokens(key: &str) -> BTreeSet<String> {
 
 impl Tombstone {
     fn blocks(&self, key: &str, words: &BTreeSet<String>) -> bool {
-        if !self.normalized_key.is_empty() && key.contains(&self.normalized_key) {
+        let phrase = self.normalized_key.as_str();
+        if !phrase.is_empty() && key == phrase {
             return true;
+        }
+        if phrase.chars().nth(1).is_some() {
+            let bytes = key.as_bytes();
+            let left = phrase.as_bytes()[0].is_ascii_alphanumeric();
+            let right = phrase.as_bytes()[phrase.len() - 1].is_ascii_alphanumeric();
+            // A rejected occurrence may overlap a valid one, e.g. "go go" in "cargo go go".
+            for (start, window) in bytes.windows(phrase.len()).enumerate() {
+                let end = start + phrase.len();
+                if window == phrase.as_bytes()
+                    && (!left || start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+                    && (!right || end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+                {
+                    return true;
+                }
+            }
         }
         let common = self.tokens.intersection(words).count();
         common >= 3 && common * 100 >= 72 * (self.tokens.len() + words.len() - common)

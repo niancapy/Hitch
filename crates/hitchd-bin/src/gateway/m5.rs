@@ -1142,9 +1142,16 @@ impl GatewayState {
                 if let Some(prev) = prev
                     && (prev.default_profile != bot.default_profile
                         || prev.host_node_id != bot.host_node_id
-                        || prev.home_thread_id != bot.home_thread_id
-                        || prev.visible_nodes != bot.visible_nodes)
+                        || prev.home_thread_id != bot.home_thread_id)
                 {
+                    if let Some(thread) = &prev.home_thread_id {
+                        self.release_idle_endpoint(thread);
+                    }
+                    if prev.home_thread_id != bot.home_thread_id
+                        && let Some(thread) = &bot.home_thread_id
+                    {
+                        self.release_idle_endpoint(thread);
+                    }
                     self.bots.invalidate_mind_sessions(&bot.bot_id);
                 }
                 self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
@@ -1200,6 +1207,7 @@ impl GatewayState {
                         .map_err(internal)?
                     {
                         if let Some(ref home_thread_id) = deleted_bot.home_thread_id {
+                            self.release_idle_endpoint(home_thread_id);
                             let _ =
                                 self.cancel_pending_continuations(home_thread_id, "thread_deleted");
                         }
@@ -1341,27 +1349,25 @@ impl GatewayState {
                     .get_bot_device_binding(&binding_id)
                     .map_err(internal)?
                     .ok_or_else(invalid)?;
-                self.bots.invalidate_mind_sessions(&saved.bot_id);
                 encode(saved)
             }
             RpcCall::BotBindingDelete(p) => {
                 if p.binding_id.0.trim().is_empty() {
                     return Err(invalid());
                 }
-                let existing = self
+                let deleted = self
                     .hub
                     .storage
                     .get_bot_device_binding(&p.binding_id)
-                    .map_err(internal)?;
-                let deleted = existing.is_some();
-                if let Some(binding) = existing {
+                    .map_err(internal)?
+                    .is_some();
+                if deleted {
                     self.record_and_broadcast_op(
                         "bot_binding",
                         &p.binding_id.0,
                         "delete",
                         json!({}),
                     )?;
-                    self.bots.invalidate_mind_sessions(&binding.bot_id);
                 }
                 encode(BotBindingDeleteResult { deleted })
             }
