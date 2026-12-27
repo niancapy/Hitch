@@ -295,6 +295,7 @@ type WorkbenchProps = {
   onInspectorChange: (open: boolean) => void;
   sidebarCollapsed?: boolean;
   onSidebarCollapsedChange?: (collapsed: boolean) => void;
+  sidebarVisible?: boolean;
   scrolled?: boolean;
   desktopController?: DesktopWindowController;
   onOpenCommandPalette?: () => void;
@@ -394,7 +395,8 @@ export function Workbench(props: WorkbenchProps) {
   }
 
   const isScrolled = props.scrolled ?? autoScrolled;
-  const sidebarOpen = !collapsed;
+  const sidebarVisible = props.sidebarVisible ?? true;
+  const sidebarOpen = sidebarVisible && !collapsed;
   const toggleSidebar = () => setCollapsed(!collapsed);
 
   const bodyContent = (
@@ -402,51 +404,53 @@ export function Workbench(props: WorkbenchProps) {
       <nav className="rail" aria-label="工作台">
         {props.rail}
       </nav>
-      {compact ? (
-        <Sheet side="left" title="对话列表" open={sidebarOpen} onOpenChange={open => setCollapsed(!open)}>
-          <nav
-            onClick={event => {
-              const target = event.target as Element;
-              if (
-                target.closest(
-                  ".sidebar-filter-clear, .orca-bots-toggle, .orca-project-toggle, .orca-project-action-btn:not(.orca-project-new-chat-btn), .sidebar-terminal-close, .orca-restore-hidden-btn",
-                )
-              ) {
-                return;
-              }
-              if (target.closest("button")) setCollapsed(true);
-            }}
-          >
-            {props.sidebar}
-          </nav>
-        </Sheet>
-      ) : (
-        !collapsed && (
-          <div
-            className="sidebar-shell"
-            data-resizing={resizing ? "true" : "false"}
-            style={{ width: `${sidebarWidth}px` }}
-          >
-            <aside className="sidebar">{props.sidebar}</aside>
-            <div
-              className="sidebar-resizer"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="调整侧栏宽度"
-              aria-valuemin={SIDEBAR_MIN_WIDTH}
-              aria-valuemax={SIDEBAR_MAX_WIDTH}
-              aria-valuenow={sidebarWidth}
-              onPointerDown={startResize}
-              onDoubleClick={() => {
-                setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
-                try {
-                  localStorage.setItem(SIDEBAR_WIDTH_KEY, String(SIDEBAR_DEFAULT_WIDTH));
-                } catch {
-                  // Ignore storage errors.
+      {sidebarVisible && (
+        compact ? (
+          <Sheet side="left" title="工作区列表" open={sidebarOpen} onOpenChange={open => setCollapsed(!open)}>
+            <nav
+              onClick={event => {
+                const target = event.target as Element;
+                if (
+                  target.closest(
+                    ".sidebar-filter-clear, .orca-bots-toggle, .orca-bots-add-btn, .orca-bot-folder-row, .orca-project-toggle, .orca-project-action-btn:not(.orca-project-new-chat-btn), .sidebar-terminal-close, .orca-restore-hidden-btn",
+                  )
+                ) {
+                  return;
                 }
+                if (target.closest("button")) setCollapsed(true);
               }}
-            />
-          </div>
+            >
+              {props.sidebar}
+            </nav>
+          </Sheet>
+        ) : (
+          !collapsed && (
+            <div
+              className="sidebar-shell"
+              data-resizing={resizing ? "true" : "false"}
+              style={{ width: `${sidebarWidth}px` }}
+            >
+              <aside className="sidebar">{props.sidebar}</aside>
+              <div
+                className="sidebar-resizer"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="调整侧栏宽度"
+                aria-valuemin={SIDEBAR_MIN_WIDTH}
+                aria-valuemax={SIDEBAR_MAX_WIDTH}
+                aria-valuenow={sidebarWidth}
+                onPointerDown={startResize}
+                onDoubleClick={() => {
+                  setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+                  try {
+                    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(SIDEBAR_DEFAULT_WIDTH));
+                  } catch {
+                    // Ignore storage errors.
+                  }
+                }}
+              />
+            </div>
+          )
         )
       )}
       <main
@@ -459,14 +463,16 @@ export function Workbench(props: WorkbenchProps) {
       >
         {!desktop.isDesktop && (
           <header className="topbar" data-scrolled={isScrolled ? "true" : "false"}>
-            <Button
-              aria-label="切换侧栏"
-              title="切换侧栏 (Ctrl+B)"
-              aria-expanded={sidebarOpen}
-              onClick={toggleSidebar}
-            >
-              <IconSidebarToggle size={16} />
-            </Button>
+            {sidebarVisible && (
+              <Button
+                aria-label="切换侧栏"
+                title="切换侧栏 (Ctrl+B)"
+                aria-expanded={sidebarOpen}
+                onClick={toggleSidebar}
+              >
+                <IconSidebarToggle size={16} />
+              </Button>
+            )}
             {props.title && <h2 className="grow truncate">{props.title}</h2>}
             {props.topbar}
             <Button
@@ -507,8 +513,8 @@ export function Workbench(props: WorkbenchProps) {
           onClose={desktop.close}
           title={props.title}
           sidebarOpen={sidebarOpen}
-          sidebarColumnWidth={!compact && !collapsed ? 48 + sidebarWidth : undefined}
-          onToggleSidebar={toggleSidebar}
+          sidebarColumnWidth={sidebarVisible && !compact && !collapsed ? 48 + sidebarWidth : undefined}
+          onToggleSidebar={sidebarVisible ? toggleSidebar : undefined}
           inspectorOpen={props.inspectorOpen}
           onToggleInspector={() => props.onInspectorChange(!props.inspectorOpen)}
           onOpenCommandPalette={props.onOpenCommandPalette}

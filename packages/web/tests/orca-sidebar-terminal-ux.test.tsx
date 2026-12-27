@@ -208,10 +208,10 @@ it("opens a group, merges delayed history and live messages, and posts all and n
     }),
   } });
   expect(calls).toContainEqual({ method: "group.list", params: {} });
-  fireEvent.click(screen.getByRole("button", { name: "群聊" }));
-  expect(screen.queryByText("开源项目群")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "群聊" }));
-  fireEvent.click(screen.getByRole("button", { name: "开源项目群" }));
+  // Groups live directly inside Bots section (collapsed strip & expanded list) with zero standalone 群聊 section
+  expect(screen.queryByRole("region", { name: "群聊列表" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "展开 Bots" }));
+  fireEvent.click(screen.getByRole("button", { name: /开源项目群/ }));
   expect(calls).toContainEqual({ method: "group.list_messages", params: { group_id: "oss", limit: 100 } });
   act(() => {
     push("event.group_updated", withCli);
@@ -228,7 +228,8 @@ it("opens a group, merges delayed history and live messages, and posts all and n
     expect(calls).toContainEqual({ method: "group.post_message",
       params: { group_id: "oss", body_md: body, mentions: [id] } });
   }
-  fireEvent.click(screen.getByRole("button", { name: "打开 Bot CLI-Bot" }));
+  const botsRegion = screen.getByRole("region", { name: "Bots 列表" });
+  fireEvent.click(within(botsRegion).getByRole("button", { name: /CLI-Bot/ }));
   expect(screen.queryByLabelText("跨设备 Bot 群聊")).toBeNull();
 });
 
@@ -237,7 +238,8 @@ it("creates a group from the sidebar and adds and removes a bot", async () => {
     "group.create": group, "group.list_messages": [],
     "group.add_member": withCli, "group.remove_member": group,
   } });
-  fireEvent.click(screen.getByRole("button", { name: "新建群聊" }));
+  fireEvent.click(screen.getByRole("button", { name: "新建 Bot、群聊或文件夹" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "新建群聊" }));
   fireEvent.change(screen.getByLabelText("群名称"), { target: { value: "开源项目群" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "创建群聊" })); });
   expect(calls).toContainEqual({ method: "group.create", params: { name: "开源项目群", description: "" } });
@@ -776,7 +778,10 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     expect(screen.getByRole("alert").textContent).toContain("Internal error");
     expect(screen.queryByText(/当前对话未绑定 Git 仓库/)).toBeNull();
 
-    // 2. Unbound thread -> DiffEmptyState -> click bind button -> MUST switch to new blank draft with workspace selector
+    // 2. Unbound thread -> return to 工作区 -> DiffEmptyState -> click bind button -> MUST switch to new blank draft with workspace selector
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "工作区" }));
+    });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Codex · t-unboun" }));
     });
@@ -1110,7 +1115,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     // 4. BEFORE remote snapshot resolves, returning to local tab MUST immediately unlock input and allow sending
     expect(screen.queryByText("正在切换目标设备…")).toBeNull();
     expect(within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t-local-/ }).getAttribute("aria-pressed")).toBe("true");
-    expect((screen.getByRole("combobox", { name: "目标设备" }) as HTMLSelectElement).value).toBe("local");
+    expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("local");
     const composerInput = screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement;
     expect(composerInput.disabled).toBe(false);
     fireEvent.change(composerInput, { target: { value: "continue on local" } });
@@ -1132,7 +1137,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     });
 
     expect(within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t-local-/ }).getAttribute("aria-pressed")).toBe("true");
-    expect((screen.getByRole("combobox", { name: "目标设备" }) as HTMLSelectElement).value).toBe("local");
+    expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("local");
     expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).disabled).toBe(false);
     expect(calls.filter(c => c.method === "thread.create")).toHaveLength(0);
   });

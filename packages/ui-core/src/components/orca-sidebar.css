@@ -294,8 +294,159 @@ input.orca-search-input:focus {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 220px;
+  max-height: 268px;
   overflow-y: auto;
+}
+
+.orca-bots-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* Stacked dual-avatar for peer Group Chats inside Bots */
+.orca-group-avatar-chip {
+  background: transparent;
+  border-color: transparent;
+  width: 26px;
+  height: 24px;
+  border-radius: 7px;
+}
+
+.orca-group-avatar-chip.is-selected {
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+
+.orca-group-avatar-chip-stack {
+  position: relative;
+  display: block;
+  width: 24px;
+  height: 22px;
+}
+
+.orca-group-mini-badge {
+  position: absolute;
+  width: 15px;
+  height: 15px;
+  border-radius: 5px;
+  border: 1.5px solid var(--bg-sidebar);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 650;
+  line-height: 1;
+}
+
+.orca-group-mini-badge.is-back {
+  top: 0;
+  right: 0;
+}
+
+.orca-group-mini-badge.is-front {
+  bottom: 0;
+  left: 0;
+}
+
+.orca-group-avatar-stack {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.orca-group-avatar-layer {
+  position: absolute;
+  width: 19px;
+  height: 19px;
+  border-radius: 6px;
+  border: 1.5px solid var(--bg-sidebar);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1;
+}
+
+.orca-group-avatar-layer.is-back {
+  top: 1px;
+  right: 0;
+}
+
+.orca-group-avatar-layer.is-front {
+  bottom: 1px;
+  left: 0;
+}
+
+/* Custom nested Bot/Group folders */
+.orca-bot-folder-node {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.orca-bot-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms var(--ease-standard);
+}
+
+.orca-bot-folder-row:hover {
+  background: var(--bg-hover);
+}
+
+.orca-bot-folder-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.orca-bot-folder-icon {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.orca-bot-folder-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-primary);
+}
+
+.orca-bot-folder-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.orca-bot-folder-children {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.orca-bot-folder-empty {
+  margin: 2px 0 4px;
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .orca-bot-row {

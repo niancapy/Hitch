@@ -244,29 +244,26 @@ describe("Item 69 Package 3 (dogfood-web-ux) ui-core contracts", () => {
       />,
     );
 
-    // Compact dropdown naming: Hitch Agent & Pi (zero BuiltinPi/SystemPi)
-    const engineSelect = screen.getByLabelText("引擎") as HTMLSelectElement;
-    const optionTexts = Array.from(engineSelect.options).map(o => o.textContent);
-    expect(optionTexts).toContain("Hitch Agent");
-    expect(optionTexts).toContain("Pi");
-    expect(optionTexts).not.toContain("BuiltinPi");
-    expect(optionTexts).not.toContain("SystemPi");
+    // Open unified Orca model picker: compact naming Hitch Agent & Pi (zero BuiltinPi/SystemPi)
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    const picker = screen.getByRole("dialog", { name: "选择模型与智能体" });
+    const engineLabels = within(picker).getAllByRole("tab").map(t => t.getAttribute("aria-label"));
+    expect(engineLabels).toContain("Hitch Agent");
+    expect(engineLabels).toContain("Pi");
+    expect(engineLabels).not.toContain("BuiltinPi");
+    expect(engineLabels).not.toContain("SystemPi");
 
-    // Capability models wired into datalist for non-builtin engine (codex)
-    const modelOptions = Array.from(document.querySelectorAll("#models option")).map(o => o.getAttribute("value"));
-    expect(modelOptions).toContain("gpt-5.3-codex");
-    expect(modelOptions).toContain("o3-pro");
+    // Capability models wired into model list for non-builtin engine (codex)
+    expect(within(picker).getByRole("option", { name: /gpt-5\.3-codex/ })).toBeTruthy();
+    expect(within(picker).getByRole("option", { name: /o3-pro/ })).toBeTruthy();
 
-    // Changing effort MUST NOT force model input to be required
-    const modelInput = screen.getByLabelText("模型") as HTMLInputElement;
-    const effortInput = screen.getByLabelText("推理档位") as HTMLInputElement;
-    expect(modelInput.required).toBe(false);
-    fireEvent.change(effortInput, { target: { value: "high" } });
-    expect(modelInput.required).toBe(false);
+    // Changing effort via slider works without requiring explicit model selection
+    fireEvent.click(within(picker).getByRole("button", { name: "推理强度：高" }));
+    fireEvent.keyDown(window, { key: "Escape" });
 
     // Permission mode reflects initial prop and syncs when prop changes
-    const permSelect = screen.getByLabelText("权限模式") as HTMLSelectElement;
-    expect(permSelect.value).toBe("read_only");
+    const permBtn = screen.getByRole("button", { name: /权限模式/ });
+    expect(permBtn.getAttribute("data-permission-mode")).toBe("read_only");
     rerender(
       <Composer
         nodes={[{ id: "local", name: "Workstation" }]}
@@ -283,15 +280,16 @@ describe("Item 69 Package 3 (dogfood-web-ux) ui-core contracts", () => {
         onSend={onSend}
       />,
     );
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("ask");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("ask");
 
-    // Quick workspace directory capsule selection
-    fireEvent.click(screen.getByRole("button", { name: /工作目录/ }));
+    // Quick workspace directory selection in context footer
+    fireEvent.click(screen.getByRole("button", { name: /选择工作目录/ }));
     fireEvent.click(screen.getByRole("button", { name: /Hitch.*E:\/WorkSpace\/hitch/ }));
     expect(onWorkspacePathChange).toHaveBeenCalledWith("E:/WorkSpace/hitch");
 
-    // Switch permission mode and submit with empty model + non-empty effort
-    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "auto" } });
+    // Switch permission mode via custom popover and submit with empty model + non-empty effort
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
     expect(onSend).toHaveBeenCalledWith(
       expect.objectContaining({

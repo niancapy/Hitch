@@ -1,15 +1,15 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type {
-  BotRecord, ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
+  BotGroupRecord, BotRecord, ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
-  adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
-  Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, eventText, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconBellOff, IconBoard, IconBots, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
+  adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, canMoveBotFolderToParent, CommandPalette, type CommandItem,
+  Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, deleteBotFolderReparenting, eventText, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconBellOff, IconBoard, IconBots, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolder, IconFolderGit, IconFolderPlus,
   IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconObservability, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
-  IconSidebarToggle, IconStop, IconSun, IconTerminal, Inbox, Input, ProposalCard, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
+  IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, Inbox, Input, ProposalCard, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
   GroupChatPanel, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
-  type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
+  type SettingsSection, type SidebarBotFolder, type SidebarProjectGroup, type SidebarThreadItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
@@ -78,7 +78,7 @@ function BackgroundChat({ client, id, events, turnStartedAtMs, turnWaitState, on
 }
 
 const navigation = [
-  ["studio", "对话", IconMessages], ["board", "看板", IconBoard], ["bots", "Bots", IconBots],
+  ["studio", "工作区", IconMessages], ["board", "看板", IconBoard], ["bots", "Bots", IconBots],
   ["observability", "资源与追踪", IconObservability],
   ["inbox", "审批", IconInbox], ["diff", "变更", IconDiff],
   ["hosts", "网格主机", IconServer], ["settings", "设备设置", IconSettings],
@@ -248,6 +248,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [page, setPage] = useState("studio");
   const pageRef = useRef(page);
   pageRef.current = page;
+  const lastWorkspacePageRef = useRef<"studio" | "groups">("studio");
+  const [sidebarSearchQuery, setSidebarSearchQuery] = useState("");
   const chatNavEpochRef = useRef(0);
   const [chatNavEpoch, setChatNavEpoch] = useState(0);
   const coldSwitchControllerRef = useRef<AbortController | null>(null);
@@ -328,8 +330,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function navigatePage(nextPage: string) {
     setContextMenu(null);
     bumpChatNavEpoch();
+    if (nextPage === "studio" || nextPage === "groups") {
+      lastWorkspacePageRef.current = nextPage;
+    }
     pageRef.current = nextPage;
     setPage(nextPage);
+  }
+  function navigateToWorkspace() {
+    if (pageRef.current === "studio" || pageRef.current === "groups") {
+      setContextMenu(null);
+      setTab("thread");
+      return;
+    }
+    navigatePage(lastWorkspacePageRef.current);
+    setTab("thread");
   }
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("all");
   const [probingNodes, setProbingNodes] = useState<Record<string, boolean>>({});
@@ -454,6 +468,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
   const [selectedBotStudioId, setSelectedBotStudioId] = useState("");
   const [renamingTerminal, setRenamingTerminal] = useState<{ ptyId: string; value: string } | null>(null);
+  const [botFolderDialog, setBotFolderDialog] = useState<
+    | { mode: "create"; name: string; parentFolderId: string | null; moveItemKey?: string; openCreateGroupAfter?: boolean }
+    | { mode: "rename"; folderId: string; name: string }
+    | null
+  >(null);
+  const [pendingGroupFolderId, setPendingGroupFolderId] = useState<string | null>(null);
+  const [refreshingCapabilities, setRefreshingCapabilities] = useState(false);
   const [dismissedDegradedKey, setDismissedDegradedKey] = useState("");
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
@@ -1286,6 +1307,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       setDrawer(cur => (cur === key ? "" : cur));
     }
     setFile(undefined);
+    lastWorkspacePageRef.current = "studio";
     pageRef.current = "studio";
     setPage("studio");
     idRef.current = key;
@@ -1598,6 +1620,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function select(key: string) {
     if (id === key) {
+      lastWorkspacePageRef.current = "studio";
       pageRef.current = "studio";
       setPage("studio");
       if (pendingSwitchRef.current || coldSwitchControllerRef.current) {
@@ -1757,6 +1780,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
     setDrawer(key);
     setCollapsed(false);
+    lastWorkspacePageRef.current = "studio";
     pageRef.current = "studio";
     setPage("studio");
   }
@@ -1803,7 +1827,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         e.preventDefault();
         e.stopPropagation();
         setContextMenu(null);
-        setSidebarCollapsed(value => !value);
+        if (pageRef.current === "studio" || pageRef.current === "groups") {
+          setSidebarCollapsed(value => !value);
+        }
         return;
       }
       if (mod && !e.altKey && e.key === ",") {
@@ -2479,18 +2505,18 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }, [page, obsTab, state]);
 
+  const isWorkspaceView = page === "studio" || page === "groups";
   const rail = <>
     <div className="rail-brand" title="Hitch">
       <HitchLogo size={22} />
     </div>
     {navigation.map(([key, label, Icon]) => <Button key={key} aria-label={label} title={label}
-      aria-pressed={page === key || (key === "diff" && inspector && tab === "diff")}
+      aria-pressed={(key === "studio" ? isWorkspaceView : page === key) || (key === "diff" && inspector && tab === "diff")}
       onClick={() => {
-        if (key === "diff" && (thread || terminal)) {
+        if (key === "diff") {
           showDiff();
-        } else if (key === "diff") {
-          setInspector(true);
-          setTab("diff");
+        } else if (key === "studio") {
+          navigateToWorkspace();
         } else {
           navigatePage(key);
           setTab("thread");
@@ -2585,7 +2611,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
       navigatePage("settings");
       setTab("thread");
     },
-    onToggleSidebar: () => setSidebarCollapsed(value => !value),
+    onToggleSidebar: () => {
+      if (pageRef.current === "studio" || pageRef.current === "groups") {
+        setSidebarCollapsed(value => !value);
+      }
+    },
     onCommandPalette: () => setCmdkOpen(open => !open),
   };
 
@@ -2608,8 +2638,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       shortcut: key === "settings" ? cmdCommaShortcut : undefined,
       icon: <Icon size={15} />,
       onSelect: () => {
-        if (key === "diff" && (thread || terminal)) showDiff();
-        else if (key === "diff") { setInspector(true); setTab("diff"); }
+        if (key === "diff") showDiff();
+        else if (key === "studio") navigateToWorkspace();
         else { navigatePage(key); setTab("thread"); }
       },
     })),
@@ -2642,7 +2672,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       icon: <IconPlus size={15} />,
       onSelect: () => setLauncher(snapshot),
     }] : []),
-    {
+    ...(isWorkspaceView ? [{
       id: "action:toggle-sidebar",
       label: sidebarCollapsed ? "展开侧栏" : "折叠侧栏",
       group: "快捷操作",
@@ -2650,7 +2680,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       shortcut: cmdBShortcut,
       icon: <IconSidebarToggle size={15} />,
       onSelect: () => setSidebarCollapsed(value => !value),
-    },
+    }] : []),
     {
       id: "action:toggle-theme",
       label: dark ? "切换到浅色主题" : "切换到深色主题",
@@ -2723,6 +2753,123 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setTab("thread");
   }
 
+  function buildFlattenedBotFolders(): { folder: SidebarBotFolder; depth: number }[] {
+    const folders = sidebarPrefs.botFolders ?? [];
+    const byParent = new Map<string | null, SidebarBotFolder[]>();
+    const validIds = new Set(folders.map(f => f.id));
+    for (const f of folders) {
+      const parent = f.parentFolderId && validIds.has(f.parentFolderId) ? f.parentFolderId : null;
+      const list = byParent.get(parent) ?? [];
+      list.push(f);
+      byParent.set(parent, list);
+    }
+    const out: { folder: SidebarBotFolder; depth: number }[] = [];
+    const visited = new Set<string>();
+    const stack: { folder: SidebarBotFolder; depth: number }[] = [];
+    const roots = byParent.get(null) ?? [];
+    for (let i = roots.length - 1; i >= 0; i -= 1) {
+      stack.push({ folder: roots[i]!, depth: 0 });
+    }
+    while (stack.length > 0) {
+      const { folder, depth } = stack.pop()!;
+      if (visited.has(folder.id)) continue;
+      visited.add(folder.id);
+      out.push({ folder, depth });
+      const children = byParent.get(folder.id) ?? [];
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        if (!visited.has(children[i]!.id)) {
+          stack.push({ folder: children[i]!, depth: depth + 1 });
+        }
+      }
+    }
+    return out;
+  }
+
+  function assignBotItemToFolder(itemKey: string, folderId: string | null) {
+    updateSidebarPrefs(cur => {
+      const nextMap = { ...(cur.botFolderMap ?? {}) };
+      if (folderId) nextMap[itemKey] = folderId;
+      else delete nextMap[itemKey];
+      return { ...cur, botsExpanded: true, botFolderMap: nextMap };
+    });
+  }
+
+  function moveBotFolderToParent(folderId: string, targetParentId: string | null) {
+    updateSidebarPrefs(cur => {
+      const folders = cur.botFolders ?? [];
+      if (!canMoveBotFolderToParent(folders, folderId, targetParentId)) return cur;
+      return {
+        ...cur,
+        botFolders: folders.map(f => (f.id === folderId ? { ...f, parentFolderId: targetParentId } : f)),
+      };
+    });
+  }
+
+  function buildMoveItemToFolderSubmenu(itemKey: string): ContextMenuEntry[] {
+    const currentFolderId = sidebarPrefs.botFolderMap?.[itemKey] ?? null;
+    const flatFolders = buildFlattenedBotFolders();
+    const entries: ContextMenuEntry[] = flatFolders.map(({ folder, depth }) => ({
+      type: "item",
+      id: `move-item-${folder.id}`,
+      label: depth > 0 ? `${"  ".repeat(depth)}↳ ${folder.name}` : folder.name,
+      icon: <IconFolder size={14} />,
+      checked: currentFolderId === folder.id,
+      onSelect: () => assignBotItemToFolder(itemKey, folder.id),
+    }));
+    if (currentFolderId) {
+      if (entries.length > 0) entries.push({ type: "separator", id: "sep-remove-folder" });
+      entries.push({
+        type: "item",
+        id: "move-item-root",
+        label: "移出文件夹",
+        onSelect: () => assignBotItemToFolder(itemKey, null),
+      });
+    }
+    if (entries.length > 0) entries.push({ type: "separator", id: "sep-new-folder" });
+    entries.push({
+      type: "item",
+      id: "move-item-new-folder",
+      label: "新建文件夹…",
+      icon: <IconFolderPlus size={14} />,
+      onSelect: () => setBotFolderDialog({ mode: "create", name: "", parentFolderId: null, moveItemKey: itemKey }),
+    });
+    return entries;
+  }
+
+  function buildMoveFolderSubmenu(folder: SidebarBotFolder): ContextMenuEntry[] {
+    const folders = sidebarPrefs.botFolders ?? [];
+    const currentParent = folder.parentFolderId ?? null;
+    const flatFolders = buildFlattenedBotFolders().filter(({ folder: candidate }) =>
+      canMoveBotFolderToParent(folders, folder.id, candidate.id),
+    );
+    const entries: ContextMenuEntry[] = flatFolders.map(({ folder: candidate, depth }) => ({
+      type: "item",
+      id: `move-folder-${candidate.id}`,
+      label: depth > 0 ? `${"  ".repeat(depth)}↳ ${candidate.name}` : candidate.name,
+      icon: <IconFolder size={14} />,
+      checked: currentParent === candidate.id,
+      onSelect: () => moveBotFolderToParent(folder.id, candidate.id),
+    }));
+    if (currentParent) {
+      if (entries.length > 0) entries.push({ type: "separator", id: "sep-folder-root" });
+      entries.push({
+        type: "item",
+        id: "move-folder-root",
+        label: "移回顶层",
+        onSelect: () => moveBotFolderToParent(folder.id, null),
+      });
+    }
+    if (entries.length === 0) {
+      entries.push({
+        type: "item",
+        id: "move-folder-none",
+        label: "暂无可移入的目标文件夹",
+        disabled: true,
+      });
+    }
+    return entries;
+  }
+
   function handleBotContextMenu(bot: BotRecord, event: MouseEvent) {
     const pinned = Boolean(sidebarPrefs.pinnedBotIds?.includes(bot.bot_id));
     const unread = Boolean(sidebarPrefs.unreadBotIds?.includes(bot.bot_id));
@@ -2747,6 +2894,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
         label: pinned ? "取消置顶" : "置顶",
         icon: <IconPin size={15} />,
         onSelect: () => updateSidebarPrefs(cur => ({ ...cur, pinnedBotIds: toggleStringId(cur.pinnedBotIds, bot.bot_id) })),
+      },
+      {
+        type: "item",
+        id: "bot-move-folder",
+        label: "移至文件夹",
+        icon: <IconFolder size={15} />,
+        submenu: buildMoveItemToFolderSubmenu(`bot:${bot.bot_id}`),
       },
       {
         type: "item",
@@ -2779,6 +2933,89 @@ export function App({ socketFactory, onBackgroundPermission }: {
         onSelect: () => updateSidebarPrefs(cur => ({ ...cur, mutedBotIds: toggleStringId(cur.mutedBotIds, bot.bot_id) })),
       },
     ], `Bot ${bot.name} 菜单`);
+  }
+
+  function handleGroupContextMenu(group: BotGroupRecord, event: MouseEvent) {
+    const pinned = Boolean(sidebarPrefs.pinnedGroupIds?.includes(group.group_id));
+    openMenuAt(event, [
+      {
+        type: "item",
+        id: "group-open",
+        label: "进入群聊",
+        icon: <IconMessages size={15} />,
+        onSelect: () => openGroup(group.group_id),
+      },
+      {
+        type: "item",
+        id: "group-pin",
+        label: pinned ? "取消置顶" : "置顶",
+        icon: <IconPin size={15} />,
+        onSelect: () => updateSidebarPrefs(cur => ({
+          ...cur,
+          pinnedGroupIds: toggleStringId(cur.pinnedGroupIds, group.group_id),
+        })),
+      },
+      {
+        type: "item",
+        id: "group-move-folder",
+        label: "移至文件夹",
+        icon: <IconFolder size={15} />,
+        submenu: buildMoveItemToFolderSubmenu(`group:${group.group_id}`),
+      },
+    ], `群聊 ${group.name} 菜单`);
+  }
+
+  function handleBotFolderContextMenu(folder: SidebarBotFolder, event: MouseEvent) {
+    openMenuAt(event, [
+      {
+        type: "item",
+        id: "folder-new-bot",
+        label: "新建 Bot",
+        icon: <IconBots size={15} />,
+        onSelect: () => { navigatePage("bots"); setTab("thread"); },
+      },
+      {
+        type: "item",
+        id: "folder-new-group",
+        label: "新建群聊到此文件夹",
+        icon: <IconMessages size={15} />,
+        onSelect: () => {
+          setPendingGroupFolderId(folder.id);
+          openGroup("");
+        },
+      },
+      {
+        type: "item",
+        id: "folder-new-subfolder",
+        label: "新建子文件夹",
+        icon: <IconFolderPlus size={15} />,
+        onSelect: () => setBotFolderDialog({ mode: "create", name: "", parentFolderId: folder.id }),
+      },
+      { type: "separator" },
+      {
+        type: "item",
+        id: "folder-rename",
+        label: "重命名文件夹",
+        icon: <IconPencil size={15} />,
+        onSelect: () => setBotFolderDialog({ mode: "rename", folderId: folder.id, name: folder.name }),
+      },
+      {
+        type: "item",
+        id: "folder-move",
+        label: "移至文件夹",
+        icon: <IconFolder size={15} />,
+        submenu: buildMoveFolderSubmenu(folder),
+      },
+      { type: "separator" },
+      {
+        type: "item",
+        id: "folder-delete",
+        label: "删除文件夹",
+        icon: <IconTrash size={15} />,
+        danger: true,
+        onSelect: () => updateSidebarPrefs(cur => deleteBotFolderReparenting(cur, folder.id)),
+      },
+    ], `文件夹 ${folder.name} 菜单`);
   }
 
   function handleThreadContextMenu(item: SidebarThreadItem, event: MouseEvent) {
@@ -3169,7 +3406,23 @@ export function App({ socketFactory, onBackgroundPermission }: {
       groups={gateway.groups}
       selectedGroupId={page === "groups" ? gateway.activeGroupId : undefined}
       onOpenGroup={openGroup}
-      onCreateGroup={() => openGroup("")}
+      onCreateGroup={folderId => {
+        setPendingGroupFolderId(folderId ?? null);
+        openGroup("");
+      }}
+      onCreateBotFolder={parentFolderId =>
+        setBotFolderDialog({ mode: "create", name: "", parentFolderId: parentFolderId ?? null })
+      }
+      onToggleBotFolderCollapsed={folderId =>
+        updateSidebarPrefs(cur => ({
+          ...cur,
+          botFolders: (cur.botFolders ?? []).map(f =>
+            f.id === folderId ? { ...f, collapsed: !f.collapsed } : f,
+          ),
+        }))
+      }
+      onBotFolderContextMenu={handleBotFolderContextMenu}
+      onGroupContextMenu={handleGroupContextMenu}
       projects={gateway.projects}
       mounts={gateway.mounts}
       threads={sidebarThreadItems}
@@ -3180,6 +3433,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       busy={busy}
       shortcutLabel={cmdKShortcut}
       preferences={sidebarPrefs}
+      searchQuery={sidebarSearchQuery}
+      onSearchQueryChange={setSidebarSearchQuery}
       onBotsExpandedChange={expanded => updateSidebarPrefs(cur => ({ ...cur, botsExpanded: expanded }))}
       onToggleProjectCollapsed={projectId =>
         updateSidebarPrefs(cur => ({
@@ -3472,6 +3727,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
       {snapshot && <Composer key={[snapshot.node_id, draftKey, thread && adapterKey(thread.adapter)].join("/")}
         snapshot={snapshot} nodes={online}
         capabilities={gateway.capabilitiesByNode[snapshot.node_id]}
+        refreshingCapabilities={refreshingCapabilities}
+        onRefreshCapabilities={async () => {
+          setRefreshingCapabilities(true);
+          try {
+            await gateway.loadNodeCapabilities(snapshot.node_id, true);
+          } finally {
+            setRefreshingCapabilities(false);
+          }
+        }}
         threadId={draftKey}
         textareaRef={composerRef}
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
@@ -3487,6 +3751,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         threadRunning={composerThreadRunning}
         disabled={busy || draftSwitchPending}
         submitDisabled={submitSyncBlocked}
+        visible={page === "studio"}
         approvalBar={thread && activeThreadRequests.length > 0 ? (
           <ThreadApprovalBar
             requests={activeThreadRequests}
@@ -3551,14 +3816,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   return <Workbench rail={rail} sidebar={sidebar} inspector={details} inspectorOpen={inspector}
     onInspectorChange={setInspector}
+    sidebarVisible={isWorkspaceView}
     sidebarCollapsed={sidebarCollapsed}
     onSidebarCollapsedChange={setSidebarCollapsed}
     desktopController={desktop.controller}
     title={pageTitle}
     onOpenCommandPalette={() => setCmdkOpen(true)}
-    commandPaletteVisible={desktop.isDesktop && (sidebarCollapsed || desktop.platform === "macos")}
+    commandPaletteVisible={desktop.isDesktop && (!isWorkspaceView || sidebarCollapsed || desktop.platform === "macos")}
     topbar={<>
-      {!desktop.isDesktop && sidebarCollapsed && <Button className="topbar-command-pill" aria-label="搜索或命令" title={`打开命令面板 (${cmdKShortcut})`}
+      {!desktop.isDesktop && (!isWorkspaceView || sidebarCollapsed) && <Button className="topbar-command-pill" aria-label="搜索或命令" title={`打开命令面板 (${cmdKShortcut})`}
         onClick={() => setCmdkOpen(true)}>
         <IconSearch size={13.5} /><span>搜索或命令</span><kbd>{cmdKShortcut}</kbd>
       </Button>}
@@ -3579,6 +3845,75 @@ export function App({ socketFactory, onBackgroundPermission }: {
       ariaLabel={contextMenu?.ariaLabel}
       onClose={closeContextMenu}
     />
+    <Dialog
+      title={botFolderDialog?.mode === "rename" ? "重命名文件夹" : "新建文件夹"}
+      open={Boolean(botFolderDialog)}
+      onOpenChange={open => { if (!open) setBotFolderDialog(null); }}
+    >
+      {botFolderDialog && (
+        <form
+          className="stack"
+          onSubmit={e => {
+            e.preventDefault();
+            const trimmed = botFolderDialog.name.trim();
+            if (!trimmed) return;
+            if (botFolderDialog.mode === "create") {
+              const newFolderId = `bf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+              updateSidebarPrefs(cur => {
+                const nextFolders: SidebarBotFolder[] = [
+                  ...(cur.botFolders ?? []),
+                  {
+                    id: newFolderId,
+                    name: trimmed,
+                    collapsed: false,
+                    parentFolderId: botFolderDialog.parentFolderId,
+                  },
+                ];
+                const nextMap = { ...(cur.botFolderMap ?? {}) };
+                if (botFolderDialog.moveItemKey) {
+                  nextMap[botFolderDialog.moveItemKey] = newFolderId;
+                }
+                return {
+                  ...cur,
+                  botsExpanded: true,
+                  botFolders: nextFolders,
+                  botFolderMap: nextMap,
+                };
+              });
+              if (botFolderDialog.openCreateGroupAfter) {
+                setPendingGroupFolderId(newFolderId);
+                openGroup("");
+              }
+            } else {
+              updateSidebarPrefs(cur => ({
+                ...cur,
+                botFolders: (cur.botFolders ?? []).map(f =>
+                  f.id === botFolderDialog.folderId ? { ...f, name: trimmed } : f,
+                ),
+              }));
+            }
+            setBotFolderDialog(null);
+          }}
+        >
+          <label>
+            文件夹名称
+            <Input
+              autoFocus
+              aria-label="文件夹名称"
+              placeholder="输入文件夹名称…"
+              value={botFolderDialog.name}
+              onChange={e => setBotFolderDialog(cur => (cur ? { ...cur, name: e.target.value } : null))}
+            />
+          </label>
+          <div className="row justify-end">
+            <Button onClick={() => setBotFolderDialog(null)}>取消</Button>
+            <Button type="submit" className="primary" disabled={!botFolderDialog.name.trim()}>
+              {botFolderDialog.mode === "rename" ? "保存名称" : "创建文件夹"}
+            </Button>
+          </div>
+        </form>
+      )}
+    </Dialog>
     <Dialog
       title="更改终端标题"
       open={Boolean(renamingTerminal)}
@@ -3677,10 +4012,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
       groups={gateway.groups} activeGroupId={gateway.activeGroupId}
       availableBots={gateway.bots} messages={gateway.groupMessages}
       nodeLabels={Object.fromEntries(nodes.map(node => [node.id, node.name]))}
-      onCancelCreate={() => navigatePage("studio")}
+      onCancelCreate={() => { setPendingGroupFolderId(null); navigatePage("studio"); }}
       onCreateGroup={async payload => {
         const epoch = chatNavEpochRef.current;
+        const targetFolderId = pendingGroupFolderId;
         const groupId = await gateway.createGroup(payload);
+        if (targetFolderId) {
+          assignBotItemToFolder(`group:${groupId}`, targetFolderId);
+          setPendingGroupFolderId(null);
+        }
         if (pageRef.current === "groups" && epoch === chatNavEpochRef.current) gateway.selectGroup(groupId);
       }}
       onAddMember={gateway.addGroupMember} onRemoveMember={gateway.removeGroupMember}

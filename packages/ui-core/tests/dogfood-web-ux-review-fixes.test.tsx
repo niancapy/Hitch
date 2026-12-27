@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   CachedAgentCapability,
@@ -79,12 +79,13 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
       />,
     );
 
-    const permSelect = screen.getByLabelText("权限模式") as HTMLSelectElement;
-    expect(permSelect.value).toBe("ask");
+    const permBtn = screen.getByRole("button", { name: /权限模式/ });
+    expect(permBtn.getAttribute("data-permission-mode")).toBe("ask");
 
     // User manually picks read_only for the next draft/queued message
-    fireEvent.change(permSelect, { target: { value: "read_only" } });
-    expect(permSelect.value).toBe("read_only");
+    fireEvent.click(permBtn);
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
 
     // Stale previous auto response / reconnect thread.list updates permissionMode prop to "auto"
     rerender(
@@ -104,7 +105,7 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
     );
 
     // Must NOT overwrite user's uncommitted read_only choice with auto!
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
 
     // Submitting to queue must freeze permission_mode as "read_only", NOT "auto"
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
@@ -129,7 +130,7 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
         onSend={vi.fn().mockResolvedValue(true)}
       />,
     );
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("auto");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("auto");
   });
 
   it("[P0-3] Settings refuses to render ProviderEditor when providers.node_id mismatches snapshot.node_id", () => {
@@ -204,7 +205,9 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "high" } });
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "选择模型与智能体" })).getByRole("button", { name: "推理强度：高" }));
+    fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
 
     expect(onSendResolved).toHaveBeenCalledWith(
@@ -232,7 +235,9 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "high" } });
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "选择模型与智能体" })).getByRole("button", { name: "推理强度：高" }));
+    fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.getByRole("alert").textContent).toMatch(/模型/);
 
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
@@ -352,8 +357,12 @@ describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("模型"), { target: { value: "" } });
-    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    const dlgA = screen.getByRole("dialog", { name: "选择模型与智能体" });
+    fireEvent.click(within(dlgA).getByRole("button", { name: "重置推理强度" }));
+    fireEvent.click(within(dlgA).getByRole("button", { name: "手动输入模型 ID…" }));
+    fireEvent.change(within(dlgA).getByLabelText("自定义模型 ID"), { target: { value: "" } });
+    fireEvent.click(within(dlgA).getByRole("button", { name: "应用" }));
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
 
     expect(onSendResolved).toHaveBeenCalledWith(
@@ -385,8 +394,12 @@ describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("模型"), { target: { value: "" } });
-    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    const dlgB = screen.getByRole("dialog", { name: "选择模型与智能体" });
+    fireEvent.click(within(dlgB).getByRole("button", { name: "重置推理强度" }));
+    fireEvent.click(within(dlgB).getByRole("button", { name: "手动输入模型 ID…" }));
+    fireEvent.change(within(dlgB).getByLabelText("自定义模型 ID"), { target: { value: "" } });
+    fireEvent.click(within(dlgB).getByRole("button", { name: "应用" }));
     expect(screen.getByRole("alert").textContent).toMatch(/模型/);
 
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
@@ -418,7 +431,10 @@ describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    const dlgC = screen.getByRole("dialog", { name: "选择模型与智能体" });
+    fireEvent.click(within(dlgC).getByRole("button", { name: "重置推理强度" }));
+    fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.getByRole("alert").textContent).toMatch(/模型/);
 
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);

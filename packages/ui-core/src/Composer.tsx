@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import type {
   AdapterKind,
   CachedAgentCapability,
@@ -13,21 +14,34 @@ import {
   IconBoard,
   IconChat,
   IconCheck,
+  IconChevronDown,
   IconClose,
+  IconFolder,
   IconFolderGit,
   IconListQueue,
   IconPencil,
+  IconPlus,
   IconSend,
+  IconServer,
   IconSettings,
+  IconShield,
+  IconShieldAlert,
+  IconShieldCheck,
   IconSparkles,
   IconStop,
   IconTerminal,
 } from "./icons";
 import { adapterDisplayName, adapterKey, adapterSlotDisplayName } from "./adapter";
 import { MessageQueueTray } from "./components/MessageQueueTray";
+import {
+  extractEngineModels,
+  ModelPickerPopover,
+  resolveEffectiveReasoningEffort,
+} from "./components/ModelPickerPopover";
 import { Badge, Button, Input, Textarea } from "./primitives";
 
 export { adapterDisplayName, adapterKey, adapterSlotDisplayName } from "./adapter";
+export { resolveEffectiveReasoningEffort } from "./components/ModelPickerPopover";
 
 export type Message = {
   text: string;
@@ -181,10 +195,10 @@ type EditingQueueState = {
   draftAttachments: string[];
 };
 
-const PERMISSION_MODES: { value: PermissionMode; label: string }[] = [
-  { value: "ask", label: "询问审批" },
-  { value: "auto", label: "自动放行" },
-  { value: "read_only", label: "只读模式" },
+const PERMISSION_MODES: { value: PermissionMode; label: string; desc: string }[] = [
+  { value: "read_only", label: "只读", desc: "仅允许只读检查，拦截写入与命令" },
+  { value: "ask", label: "每次询问", desc: "修改文件或执行命令前请求确认" },
+  { value: "auto", label: "自动放行", desc: "工作区内自动执行，无需逐条审批" },
 ];
 
 function toPermissionMode(value?: string | null): PermissionMode {
@@ -196,9 +210,9 @@ function normOpt(value?: string | null): string {
   return (value ?? "").trim();
 }
 
-function buildEditFrozenConfig(edit: EditingQueueState): QueuedMessageConfig {
+function buildEditFrozenConfig(edit: EditingQueueState, resolvedEffort: string): QueuedMessageConfig {
   const trimmedModel = edit.draftModel.trim();
-  const trimmedEffort = edit.draftEffort.trim();
+  const trimmedEffort = resolvedEffort.trim();
   const slotVal = edit.draftSlot?.trim();
   const profileId = edit.originalItem.frozen_config.profile_id;
   return {
@@ -230,11 +244,132 @@ function isQueueEditUnchanged(
   return origAttachments.every((att, idx) => att === nextAttachments[idx]);
 }
 
+function resolveEffortCapabilitiesForTarget(
+  targetSlotKey: string,
+  targetModelId: string,
+  snapshot: NodeSettingsSnapshot,
+  capabilities?: readonly CachedAgentCapability[],
+): { explicitEfforts: string[] | undefined; defaultEffort: string } {
+  const slotCfg = snapshot.agent_configs.find(s => adapterKey(s.adapter) === targetSlotKey);
+  const cap = capabilities?.find(c => c.adapter_slot === targetSlotKey);
+  const { models: richModels, explicitSlotEfforts } = extractEngineModels(targetSlotKey, snapshot, cap);
+  const trimmedModel = targetModelId.trim();
+  const modelMeta = trimmedModel ? richModels.find(m => m.id === trimmedModel) : undefined;
+  const explicitEfforts =
+    modelMeta?.reasoningEfforts !== undefined ? modelMeta.reasoningEfforts : explicitSlotEfforts;
+  const rawDefault = (modelMeta?.defaultEffort ?? slotCfg?.default_effort ?? "").trim();
+  const defaultEffort =
+    explicitEfforts !== undefined
+      ? (rawDefault && explicitEfforts.includes(rawDefault) ? rawDefault : "")
+      : rawDefault;
+  return { explicitEfforts, defaultEffort };
+}
+
+function reconcileEffortForTarget(
+  targetSlotKey: string,
+  targetModelId: string,
+  currentEffort: string,
+  snapshot: NodeSettingsSnapshot,
+  capabilities?: readonly CachedAgentCapability[],
+): string {
+  const { explicitEfforts, defaultEffort } = resolveEffortCapabilitiesForTarget(
+    targetSlotKey,
+    targetModelId,
+    snapshot,
+    capabilities,
+  );
+  return resolveEffectiveReasoningEffort(currentEffort, explicitEfforts, defaultEffort);
+}
+
 function pathBasename(path: string): string {
   const normalized = path.trim().replace(/[\\/]+$/, "");
   if (!normalized) return "";
   const parts = normalized.split(/[\\/]/);
   return parts.at(-1) || normalized;
+}
+
+function FloatingComposerMenu({
+  open,
+  anchorRef,
+  ariaLabel,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  anchorRef: RefObject<HTMLElement | null>;
+  ariaLabel: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 16, top: 16 });
+
+  useLayoutEffect(() => {
+    if (!open || !anchorRef.current) return;
+    const update = () => {
+      if (!anchorRef.current) return;
+      const aRect = anchorRef.current.getBoundingClientRect();
+      const mRect = menuRef.current?.getBoundingClientRect();
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const pad = 10;
+      const w = mRect?.width || 224;
+      const h = mRect?.height || 140;
+      let left = aRect.left;
+      if (left + w > vw - pad) left = Math.max(pad, aRect.right - w);
+      let top = aRect.top - h - 6;
+      if (top < pad && vh - aRect.bottom - pad > aRect.top - pad) {
+        top = aRect.bottom + 6;
+      }
+      top = Math.max(pad, Math.min(top, vh - h - pad));
+      setPos({ left, top });
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [open, anchorRef]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (menuRef.current?.contains(target) || anchorRef.current?.contains(target)) return;
+      onClose();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open, onClose, anchorRef]);
+
+  if (!open || typeof document === "undefined") return null;
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label={ariaLabel}
+      className="composer-popover-menu"
+      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
 }
 
 export type ComposerDirectoryOption = {
@@ -246,6 +381,8 @@ type ComposerProps = {
   nodes: { id: string; name: string }[];
   snapshot: NodeSettingsSnapshot;
   capabilities?: readonly CachedAgentCapability[];
+  refreshingCapabilities?: boolean;
+  onRefreshCapabilities?: () => void | Promise<void>;
   threadId?: string;
   adapter?: AdapterKind;
   modelEvent?: ThreadEvent;
@@ -253,6 +390,7 @@ type ComposerProps = {
   threadRunning?: boolean;
   disabled?: boolean;
   submitDisabled?: boolean;
+  visible?: boolean;
   permissionMode?: PermissionMode;
   onPermissionModeChange?: (mode: PermissionMode, editVersion: number) => void;
   workspacePath?: string;
@@ -282,6 +420,8 @@ export function Composer({
   nodes,
   snapshot,
   capabilities,
+  refreshingCapabilities,
+  onRefreshCapabilities,
   threadId = "",
   adapter,
   modelEvent,
@@ -289,6 +429,7 @@ export function Composer({
   threadRunning,
   disabled,
   submitDisabled,
+  visible = true,
   permissionMode: initialPermissionMode = "ask",
   onPermissionModeChange,
   workspacePath,
@@ -310,18 +451,36 @@ export function Composer({
 }: ComposerProps) {
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const resolvedTextareaRef = textareaRef ?? internalTextareaRef;
+  const plusBtnRef = useRef<HTMLButtonElement>(null);
+  const permBtnRef = useRef<HTMLButtonElement>(null);
+  const nodeBtnRef = useRef<HTMLButtonElement>(null);
 
-  const [choice, setChoice] = useState(adapter && adapterKey(adapter));
+  const enabled = snapshot.agent_configs.filter(slot => slot.enabled === true);
+  const [choice, setChoice] = useState<string | undefined>(() => {
+    const adapterSlot = adapter ? adapterKey(adapter) : undefined;
+    if (adapterSlot && enabled.some(s => adapterKey(s.adapter) === adapterSlot)) {
+      return adapterSlot;
+    }
+    return enabled[0] ? adapterKey(enabled[0].adapter) : undefined;
+  });
   const [editingQueue, setEditingQueue] = useState<EditingQueueState | null>(null);
   const [submittingQueue, setSubmittingQueue] = useState(false);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [permMenuOpen, setPermMenuOpen] = useState(false);
+  const [nodeMenuOpen, setNodeMenuOpen] = useState(false);
 
-  const enabled = snapshot.agent_configs.filter(slot => slot.enabled === true);
+  useEffect(() => {
+    if (!visible) {
+      setPlusMenuOpen(false);
+      setPermMenuOpen(false);
+      setNodeMenuOpen(false);
+      setDirPickerOpen(false);
+    }
+  }, [visible]);
+
   const slot = enabled.find(s => adapterKey(s.adapter) === choice) ?? enabled[0];
   const key = slot && adapterKey(slot.adapter);
-  if (choice !== key) {
-    setChoice(key);
-  }
 
   const activeSlotKey = editingQueue ? (editingQueue.draftSlot ?? key) : key;
   const activeSlot = enabled.find(s => adapterKey(s.adapter) === activeSlotKey) ?? slot;
@@ -329,25 +488,63 @@ export function Composer({
     editingQueue?.draftSlot && !enabled.some(s => adapterKey(s.adapter) === editingQueue.draftSlot),
   );
 
-  const capabilityModels = activeSlotKey
-    ? (capabilities?.find(c => c.adapter_slot === activeSlotKey)?.models ?? [])
-    : [];
-  const models =
-    activeSlot?.adapter.slot === "builtin_pi"
-      ? [
-          ...snapshot.builtin_pi_providers.flatMap(p => p.models.map(model => p.name + "/" + model)),
-          ...capabilityModels,
-        ]
-      : capabilityModels;
+  const activeCapability = activeSlotKey
+    ? capabilities?.find(c => c.adapter_slot === activeSlotKey)
+    : undefined;
+  const models = useMemo(() => {
+    if (!activeSlotKey) return [];
+    return extractEngineModels(activeSlotKey, snapshot, activeCapability).models.map(m => m.id);
+  }, [activeSlotKey, snapshot, activeCapability]);
+
+  const rawModelPayload = modelEvent?.payload;
+  const rawSelected =
+    rawModelPayload && typeof rawModelPayload === "object" && !Array.isArray(rawModelPayload)
+      ? rawModelPayload
+      : undefined;
+
+  function resolveInitialForSlot(targetSlotKey?: string): { model: string; effort: string } {
+    if (!targetSlotKey) return { model: "", effort: "" };
+    const slotCfg = enabled.find(s => adapterKey(s.adapter) === targetSlotKey);
+    const matchesThreadAdapter = Boolean(adapter && adapterKey(adapter) === targetSlotKey);
+    const eventSelected = matchesThreadAdapter ? rawSelected : undefined;
+    const model =
+      typeof eventSelected?.model === "string" ? eventSelected.model : (slotCfg?.default_model ?? "");
+    const rawEffort = eventSelected ? String(eventSelected.effort ?? "") : (slotCfg?.default_effort ?? "");
+    const effort = reconcileEffortForTarget(targetSlotKey, model, rawEffort, snapshot, capabilities);
+    return { model, effort };
+  }
+
   const payload = adapter && adapterKey(adapter) === key && modelEvent?.payload;
   const selected = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : undefined;
   const initialModel = typeof selected?.model === "string" ? selected.model : slot?.default_model ?? "";
-  const initialEffort = selected ? String(selected.effort ?? "") : slot?.default_effort ?? "";
 
-  const sourceKey = [key ?? "", initialModel, initialEffort].join("\0");
-  const [syncedSource, setSyncedSource] = useState(sourceKey);
-  const [modelValue, setModelValue] = useState(initialModel);
-  const [effortValue, setEffortValue] = useState(initialEffort);
+  const threadContextKey = [
+    snapshot.node_id,
+    threadId,
+    adapter ? adapterKey(adapter) : "",
+  ].join("\0");
+
+  const modelEventSyncId = modelEvent
+    ? [
+        modelEvent.thread_id,
+        String(modelEvent.seq),
+        typeof rawSelected?.model === "string" ? rawSelected.model : "",
+        rawSelected ? String(rawSelected.effort ?? "") : "",
+      ].join("\0")
+    : "";
+
+  const activeSlotDefaultSig = slot
+    ? `${adapterKey(slot.adapter)}=${slot.default_model ?? ""}:${slot.default_effort ?? ""}`
+    : "";
+
+  const [syncedThreadContext, setSyncedThreadContext] = useState(threadContextKey);
+  const [syncedModelEventId, setSyncedModelEventId] = useState(modelEventSyncId);
+  const [syncedSlotDefaultSig, setSyncedSlotDefaultSig] = useState(activeSlotDefaultSig);
+  const [selectionEditVersion, setSelectionEditVersion] = useState(0);
+  const [committedSelectionEditVersion, setCommittedSelectionEditVersion] = useState(0);
+  const selectionEditVersionRef = useRef(0);
+  const [modelValue, setModelValue] = useState(() => resolveInitialForSlot(key).model);
+  const [effortValue, setEffortValue] = useState(() => resolveInitialForSlot(key).effort);
   const [syncedThreadId, setSyncedThreadId] = useState(threadId);
   const [syncedPermMode, setSyncedPermMode] = useState<PermissionMode>(initialPermissionMode);
   const [permMode, setPermMode] = useState<PermissionMode>(initialPermissionMode);
@@ -355,10 +552,59 @@ export function Composer({
   const [committedPermEditVersion, setCommittedPermEditVersion] = useState(0);
   const permEditVersionRef = useRef(0);
 
-  if (syncedSource !== sourceKey) {
-    setSyncedSource(sourceKey);
-    setModelValue(initialModel);
-    setEffortValue(initialEffort);
+  const hasExplicitSelection = selectionEditVersion > committedSelectionEditVersion;
+  const hasAnyExplicitSelection = selectionEditVersion > 0;
+
+  if (syncedThreadContext !== threadContextKey) {
+    setSyncedThreadContext(threadContextKey);
+    setSyncedModelEventId(modelEventSyncId);
+    const nextSlotKey =
+      adapter && enabled.some(s => adapterKey(s.adapter) === adapterKey(adapter))
+        ? adapterKey(adapter)
+        : (enabled[0] ? adapterKey(enabled[0].adapter) : undefined);
+    const nextSlotCfg = nextSlotKey
+      ? enabled.find(s => adapterKey(s.adapter) === nextSlotKey)
+      : undefined;
+    setSyncedSlotDefaultSig(
+      nextSlotCfg
+        ? `${adapterKey(nextSlotCfg.adapter)}=${nextSlotCfg.default_model ?? ""}:${nextSlotCfg.default_effort ?? ""}`
+        : "",
+    );
+    setSelectionEditVersion(0);
+    setCommittedSelectionEditVersion(0);
+    selectionEditVersionRef.current = 0;
+    if (choice !== nextSlotKey) {
+      setChoice(nextSlotKey);
+    }
+    const nextInitial = resolveInitialForSlot(nextSlotKey);
+    setModelValue(nextInitial.model);
+    setEffortValue(nextInitial.effort);
+  } else if (choice !== key) {
+    setChoice(key);
+    setSyncedSlotDefaultSig(activeSlotDefaultSig);
+    setSelectionEditVersion(0);
+    setCommittedSelectionEditVersion(0);
+    selectionEditVersionRef.current = 0;
+    const nextInitial = resolveInitialForSlot(key);
+    setModelValue(nextInitial.model);
+    setEffortValue(nextInitial.effort);
+  } else {
+    if (syncedModelEventId !== modelEventSyncId) {
+      setSyncedModelEventId(modelEventSyncId);
+      if (!hasExplicitSelection) {
+        const nextInitial = resolveInitialForSlot(key);
+        setModelValue(nextInitial.model);
+        setEffortValue(nextInitial.effort);
+      }
+    }
+    if (syncedSlotDefaultSig !== activeSlotDefaultSig) {
+      setSyncedSlotDefaultSig(activeSlotDefaultSig);
+      if (!hasAnyExplicitSelection && !selected) {
+        const nextInitial = resolveInitialForSlot(key);
+        setModelValue(nextInitial.model);
+        setEffortValue(nextInitial.effort);
+      }
+    }
   }
 
   if (syncedThreadId !== threadId) {
@@ -375,10 +621,28 @@ export function Composer({
     }
   }
 
+  const composerEffortCap = key
+    ? resolveEffortCapabilitiesForTarget(key, modelValue, snapshot, capabilities)
+    : { explicitEfforts: undefined, defaultEffort: "" };
+  const effectiveEffortValue = resolveEffectiveReasoningEffort(
+    effortValue,
+    composerEffortCap.explicitEfforts,
+    composerEffortCap.defaultEffort,
+  );
+  const initialEffortCap = key
+    ? resolveEffortCapabilitiesForTarget(key, initialModel, snapshot, capabilities)
+    : { explicitEfforts: undefined, defaultEffort: "" };
+  const trimmedInitialEffort = selected
+    ? String(selected.effort ?? "").trim()
+    : resolveEffectiveReasoningEffort(
+        slot?.default_effort ?? "",
+        initialEffortCap.explicitEfforts,
+        initialEffortCap.defaultEffort,
+      );
+
   const trimmedModelValue = modelValue.trim();
   const trimmedInitialModel = initialModel.trim();
-  const trimmedEffortValue = effortValue.trim();
-  const trimmedInitialEffort = initialEffort.trim();
+  const trimmedEffortValue = effectiveEffortValue;
   const modelChanged = trimmedModelValue !== trimmedInitialModel;
   const effortChanged = trimmedEffortValue !== trimmedInitialEffort;
   const modelOrEffortChanged = modelChanged || effortChanged;
@@ -405,8 +669,6 @@ export function Composer({
     setEditingQueue(null);
   }
 
-  // If the edited queued item disappears (dispatched/removed externally), exit edit mode safely.
-  // Parent unsent draft and normal composer config were never overwritten.
   useEffect(() => {
     if (!editingQueue) return;
     if (!queuedItems.some(item => item.queue_id === editingQueue.queueId)) {
@@ -430,9 +692,15 @@ export function Composer({
     resolvedTextareaRef.current?.focus();
   }
 
+  function markExplicitSelection() {
+    const nextVersion = selectionEditVersionRef.current + 1;
+    selectionEditVersionRef.current = nextVersion;
+    setSelectionEditVersion(nextVersion);
+  }
+
   function buildFrozenConfig(profileId?: string): QueuedMessageConfig {
     const trimmedModel = modelValue.trim();
-    const trimmedEffort = effortValue.trim();
+    const trimmedEffort = effectiveEffortValue;
     const effectiveModel = trimmedModel || (modelOrEffortChanged ? fallbackDefaultModel : "");
     return {
       ...(key ? { agent_slot: key } : {}),
@@ -443,11 +711,25 @@ export function Composer({
     };
   }
 
+  const editSlotKey = editingQueue ? (editingQueue.draftSlot ?? key ?? "") : "";
+  const editEffortCap =
+    editingQueue && editSlotKey
+      ? resolveEffortCapabilitiesForTarget(editSlotKey, editingQueue.draftModel, snapshot, capabilities)
+      : { explicitEfforts: undefined, defaultEffort: "" };
+  const effectiveEditEffort = editingQueue
+    ? resolveEffectiveReasoningEffort(
+        editingQueue.draftEffort,
+        editEffortCap.explicitEfforts,
+        editEffortCap.defaultEffort,
+      )
+    : "";
+
   const trayCurrentConfig: QueuedMessageConfig = buildFrozenConfig();
   const activeText = editingQueue ? editingQueue.draftText : text;
   const activeModel = editingQueue ? editingQueue.draftModel : modelValue;
-  const activeEffort = editingQueue ? editingQueue.draftEffort : effortValue;
+  const activeEffort = editingQueue ? effectiveEditEffort : effectiveEffortValue;
   const activePermMode = editingQueue ? editingQueue.draftPermissionMode : permMode;
+  const activePermInfo = PERMISSION_MODES.find(m => m.value === activePermMode) ?? PERMISSION_MODES[1]!;
 
   const editingPosition = editingQueue
     ? Math.max(
@@ -457,6 +739,115 @@ export function Composer({
     : 0;
 
   const controlsDisabled = inputDisabled || (!editingQueue && isRunning && !onEnqueue);
+  const currentNodeName =
+    nodes.find(n => n.id === snapshot.node_id)?.name ?? snapshot.display_name ?? snapshot.node_id;
+  const nodeSwitchDisabled = controlsDisabled || Boolean(editingQueue) || isRunning || nodes.length === 0;
+  const hasPlusActions = Boolean(!editingQueue && (onWorkspacePathChange || onOpenTerminal));
+
+  function handleSelectPermMode(nextMode: PermissionMode) {
+    if (editingQueue) {
+      setEditingQueue(current => (current ? { ...current, draftPermissionMode: nextMode } : current));
+    } else {
+      const nextVersion = permEditVersionRef.current + 1;
+      permEditVersionRef.current = nextVersion;
+      setPermEditVersion(nextVersion);
+      setPermMode(nextMode);
+      onPermissionModeChange?.(nextMode, nextVersion);
+    }
+    setPermMenuOpen(false);
+  }
+
+  function handleSelectEngine(nextSlot: string) {
+    if (editingQueue) {
+      setEditingQueue(current => {
+        if (!current) return current;
+        const nextSlotVal = nextSlot || undefined;
+        if (nextSlotVal === (current.draftSlot ?? key)) return current;
+        const nextSlotCfg = nextSlotVal
+          ? enabled.find(s => adapterKey(s.adapter) === nextSlotVal)
+          : undefined;
+        const nextModel = nextSlotCfg?.default_model ?? "";
+        const nextEffort = nextSlotVal
+          ? reconcileEffortForTarget(
+              nextSlotVal,
+              nextModel,
+              nextSlotCfg?.default_effort ?? "",
+              snapshot,
+              capabilities,
+            )
+          : "";
+        return {
+          ...current,
+          draftSlot: nextSlotVal,
+          draftModel: nextModel,
+          draftEffort: nextEffort,
+        };
+      });
+      return;
+    }
+    if (nextSlot === key) return;
+    markExplicitSelection();
+    const nextInitial = resolveInitialForSlot(nextSlot);
+    setChoice(nextSlot);
+    setModelValue(nextInitial.model);
+    setEffortValue(nextInitial.effort);
+  }
+
+  function handleSelectModel(nextSlot: string, nextModel: string) {
+    if (editingQueue) {
+      setEditingQueue(current => {
+        if (!current) return current;
+        const prevSlot = current.draftSlot ?? key ?? "";
+        const effectiveSlot = nextSlot || prevSlot;
+        const slotChanged = Boolean(nextSlot && nextSlot !== prevSlot);
+        const nextSlotCfg = effectiveSlot
+          ? enabled.find(s => adapterKey(s.adapter) === effectiveSlot)
+          : undefined;
+        const seedEffort = slotChanged ? (nextSlotCfg?.default_effort ?? "") : current.draftEffort;
+        const nextEffort = effectiveSlot
+          ? reconcileEffortForTarget(effectiveSlot, nextModel, seedEffort, snapshot, capabilities)
+          : "";
+        return {
+          ...current,
+          draftSlot: effectiveSlot || undefined,
+          draftModel: nextModel,
+          draftEffort: nextEffort,
+        };
+      });
+      return;
+    }
+    markExplicitSelection();
+    const effectiveSlot = nextSlot || key || "";
+    const slotChanged = Boolean(nextSlot && nextSlot !== key);
+    const nextSlotCfg = effectiveSlot
+      ? enabled.find(s => adapterKey(s.adapter) === effectiveSlot)
+      : undefined;
+    const seedEffort = slotChanged ? (nextSlotCfg?.default_effort ?? "") : effectiveEffortValue;
+    const nextEffort = effectiveSlot
+      ? reconcileEffortForTarget(effectiveSlot, nextModel, seedEffort, snapshot, capabilities)
+      : "";
+    if (slotChanged) {
+      setChoice(nextSlot);
+    }
+    setModelValue(nextModel);
+    setEffortValue(nextEffort);
+  }
+
+  function handleEffortChange(nextEffort: string) {
+    if (editingQueue) {
+      setEditingQueue(current => (current ? { ...current, draftEffort: nextEffort } : current));
+    } else {
+      markExplicitSelection();
+      setEffortValue(nextEffort);
+    }
+  }
+
+  const PermIcon =
+    activePermMode === "auto"
+      ? IconShieldAlert
+      : activePermMode === "read_only"
+        ? IconShield
+        : IconShieldCheck;
 
   return (
     <div className="composer-dock">
@@ -496,7 +887,7 @@ export function Composer({
           if (inputDisabled || (!editingQueue && submitDisabled) || !trimmed) return;
 
           if (editingQueue) {
-            const frozenConfig = buildEditFrozenConfig(editingQueue);
+            const frozenConfig = buildEditFrozenConfig(editingQueue, effectiveEditEffort);
             if (isQueueEditUnchanged(editingQueue, trimmed, frozenConfig)) {
               setEditingQueue(null);
               return;
@@ -533,11 +924,12 @@ export function Composer({
 
           const rawText = text;
           const model = modelValue.trim();
-          const effort = effortValue.trim();
+          const effort = effectiveEffortValue;
           const changed = modelOrEffortChanged;
           const effectiveModel = model || (changed ? fallbackDefaultModel : "");
           const trimmedWorkspace = workspacePath?.trim();
           const submitPermEditVersion = permEditVersionRef.current;
+          const submitSelectionEditVersion = selectionEditVersionRef.current;
           const sent = await onSend({
             text: trimmed,
             rawText,
@@ -549,8 +941,13 @@ export function Composer({
             permission_mode: permMode,
             ...(trimmedWorkspace ? { workspace_path: trimmedWorkspace } : {}),
           });
-          if (sent && permEditVersionRef.current === submitPermEditVersion) {
-            setCommittedPermEditVersion(v => Math.max(v, submitPermEditVersion));
+          if (sent) {
+            if (permEditVersionRef.current === submitPermEditVersion) {
+              setCommittedPermEditVersion(v => Math.max(v, submitPermEditVersion));
+            }
+            if (selectionEditVersionRef.current === submitSelectionEditVersion) {
+              setCommittedSelectionEditVersion(v => Math.max(v, submitSelectionEditVersion));
+            }
           }
         }}
       >
@@ -627,6 +1024,7 @@ export function Composer({
             }
           }}
         />
+
         {dirPickerOpen && !editingQueue && onWorkspacePathChange && (
           <div className="composer-dir-panel" role="region" aria-label="绑定工作目录">
             <div className="composer-dir-input-row">
@@ -683,137 +1081,51 @@ export function Composer({
             )}
           </div>
         )}
-        <div className="composer-footer">
-          <fieldset className="row flex-wrap grow" disabled={controlsDisabled}>
-            <select
-              aria-label="目标设备"
-              value={snapshot.node_id}
-              disabled={controlsDisabled || Boolean(editingQueue) || isRunning}
-              onChange={e => onNodeChange(e.target.value)}
-            >
-              {nodes.map(node => (
-                <option key={node.id} value={node.id}>
-                  {node.name}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="引擎"
-              value={activeSlotKey ?? ""}
-              disabled={(!activeSlot && !hasUnlistedEditSlot) || controlsDisabled}
-              onChange={e => {
-                const nextSlot = e.target.value;
-                if (editingQueue) {
-                  setEditingQueue(current => (current ? { ...current, draftSlot: nextSlot || undefined } : current));
-                } else {
-                  setChoice(nextSlot);
-                }
-              }}
-            >
-              {hasUnlistedEditSlot && editingQueue?.draftSlot && (
-                <option value={editingQueue.draftSlot}>
-                  {adapterSlotDisplayName(editingQueue.draftSlot, true)}
-                </option>
-              )}
-              {enabled.map(s => (
-                <option key={adapterKey(s.adapter)} value={adapterKey(s.adapter)}>
-                  {adapterDisplayName(s.adapter, { compact: true, fallbackLabel: s.label })}
-                </option>
-              ))}
-            </select>
-            {(activeSlot || editingQueue) && (
-              <div className="row flex-wrap">
-                <Input
-                  aria-label="模型"
-                  name="model"
-                  list="models"
-                  value={activeModel}
-                  onChange={e => {
-                    const nextModel = e.target.value;
-                    if (editingQueue) {
-                      setEditingQueue(current => (current ? { ...current, draftModel: nextModel } : current));
-                    } else {
-                      setModelValue(nextModel);
-                    }
-                  }}
-                  placeholder="默认模型"
-                />
-                <datalist id="models">
-                  {[...new Set(models)].map(m => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
-                <Input
-                  aria-label="推理档位"
-                  name="effort"
-                  list="efforts"
-                  value={activeEffort}
-                  placeholder="推理档位"
-                  onChange={e => {
-                    const next = e.target.value;
-                    if (editingQueue) {
-                      setEditingQueue(current => (current ? { ...current, draftEffort: next } : current));
-                    } else {
-                      setEffortValue(next);
-                    }
-                  }}
-                />
-                <datalist id="efforts">
-                  {["low", "medium", "high", "xhigh"].map(e => (
-                    <option key={e} value={e} />
-                  ))}
-                </datalist>
-                <select
-                  aria-label="权限模式"
-                  value={activePermMode}
-                  onChange={e => {
-                    const nextMode = toPermissionMode(e.target.value);
-                    if (editingQueue) {
-                      setEditingQueue(current => (current ? { ...current, draftPermissionMode: nextMode } : current));
-                    } else {
-                      const nextVersion = permEditVersionRef.current + 1;
-                      permEditVersionRef.current = nextVersion;
-                      setPermEditVersion(nextVersion);
-                      setPermMode(nextMode);
-                      onPermissionModeChange?.(nextMode, nextVersion);
-                    }
-                  }}
-                >
-                  {PERMISSION_MODES.map(mode => (
-                    <option key={mode.value} value={mode.value}>
-                      {mode.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-            {!editingQueue && onWorkspacePathChange && (
+
+        {/* Single-row minimalist Orca toolbar */}
+        <div className="composer-toolbar">
+          <div className="composer-toolbar-left">
+            {hasPlusActions && (
               <Button
-                className={"composer-surface-pill composer-dir-pill" + (workspacePath?.trim() ? " is-bound" : "")}
-                aria-label={workspacePath?.trim() ? `工作目录：${workspacePath.trim()}` : "选择工作目录"}
-                aria-expanded={dirPickerOpen}
-                title={workspacePath?.trim() || "选择或填写本地工作目录（支持 Git 快照与一键回滚）"}
+                ref={plusBtnRef}
+                className={`composer-icon-btn${plusMenuOpen ? " is-active" : ""}`}
+                aria-label="更多操作"
+                title="工作目录与终端模式"
+                aria-haspopup="menu"
+                aria-expanded={plusMenuOpen}
                 disabled={controlsDisabled}
-                onClick={() => setDirPickerOpen(open => !open)}
+                onClick={() => {
+                  setPermMenuOpen(false);
+                  setNodeMenuOpen(false);
+                  setPlusMenuOpen(open => !open);
+                }}
               >
-                <IconFolderGit size={13} />
-                <span className="truncate">{workspacePath?.trim() ? pathBasename(workspacePath) : "工作目录"}</span>
+                <IconPlus size={16} />
               </Button>
             )}
-            {onOpenTerminal && !editingQueue && (
+
+            {(activeSlot || editingQueue) && (
               <Button
-                className="composer-surface-pill"
-                aria-label="打开终端模式"
-                title="打开交互终端"
-                disabled={inputDisabled}
-                onClick={onOpenTerminal}
+                ref={permBtnRef}
+                className={`composer-icon-btn${permMenuOpen ? " is-active" : ""}${activePermMode === "auto" ? " is-warn" : ""}`}
+                aria-label={`权限模式：${activePermInfo.label}`}
+                title={`权限模式：${activePermInfo.label}`}
+                aria-haspopup="menu"
+                aria-expanded={permMenuOpen}
+                data-permission-mode={activePermMode}
+                disabled={controlsDisabled}
+                onClick={() => {
+                  setPlusMenuOpen(false);
+                  setNodeMenuOpen(false);
+                  setPermMenuOpen(open => !open);
+                }}
               >
-                <IconTerminal size={13} />
-                <span>终端模式</span>
+                <PermIcon size={16} />
               </Button>
             )}
-            {!slot && (
-              onOpenSettings ? (
+
+            {!slot &&
+              (onOpenSettings ? (
                 <Button
                   className="subtle-outline composer-enable-cta"
                   disabled={busy}
@@ -823,9 +1135,96 @@ export function Composer({
                   <span>前往启用引擎</span>
                 </Button>
               ) : (
-                <span role="status">请在设备设置启用引擎</span>
-              )
+                <span role="status" className="meta">
+                  请在设备设置启用引擎
+                </span>
+              ))}
+          </div>
+
+          <div className="composer-toolbar-right">
+            {(activeSlot || editingQueue) && (
+              <ModelPickerPopover
+                snapshot={snapshot}
+                capabilities={capabilities}
+                activeSlotKey={activeSlotKey}
+                unlistedSlotKey={hasUnlistedEditSlot ? editingQueue?.draftSlot : undefined}
+                modelValue={activeModel}
+                effortValue={activeEffort}
+                disabled={controlsDisabled || (!activeSlot && !hasUnlistedEditSlot)}
+                visible={visible}
+                refreshing={refreshingCapabilities}
+                onRefreshCapabilities={onRefreshCapabilities}
+                onSelectEngine={handleSelectEngine}
+                onSelectModel={handleSelectModel}
+                onEffortChange={handleEffortChange}
+              />
             )}
+
+            <div className="composer-submit-group">
+              {editingQueue ? (
+                <>
+                  <Button
+                    className="subtle-outline composer-cancel-edit"
+                    disabled={inputDisabled}
+                    onClick={cancelQueueEdit}
+                  >
+                    <IconClose size={13.5} />
+                    <span>取消</span>
+                  </Button>
+                  <Button
+                    type="submit"
+                    aria-label="保存修改"
+                    title="原位保存排队消息 (Enter)"
+                    className="primary composer-save-edit"
+                    disabled={inputDisabled || !activeText.trim()}
+                  >
+                    <IconCheck size={14} />
+                    <span>保存修改</span>
+                  </Button>
+                </>
+              ) : (
+                <>
+                  {onCancel && (
+                    <Button
+                      className="composer-stop"
+                      aria-label="中止本轮"
+                      title="中止本轮"
+                      disabled={inputDisabled}
+                      onClick={onCancel}
+                    >
+                      <IconStop size={14} />
+                    </Button>
+                  )}
+                  {isRunning && onEnqueue ? (
+                    <Button
+                      type="submit"
+                      aria-label="加入队列"
+                      title="加入待发送队列 (Enter)"
+                      className="primary composer-enqueue-btn"
+                      disabled={submitBlocked || !slot || !text.trim()}
+                    >
+                      <IconListQueue size={14} />
+                      <span>加入队列</span>
+                    </Button>
+                  ) : (
+                    <Button
+                      type="submit"
+                      aria-label="发送"
+                      title="发送 (Enter)"
+                      className="primary"
+                      disabled={submitBlocked || !slot || !text.trim()}
+                    >
+                      <IconSend size={16} />
+                    </Button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {(effortNeedsModel || (!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key)) && (
+          <div className="composer-status-hints">
             {effortNeedsModel && (
               <span role="alert" className="composer-effort-hint">
                 当前引擎未配置默认模型，调整或清空模型/推理档位需填写模型名称
@@ -834,69 +1233,177 @@ export function Composer({
             {!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key && (
               <span role="status">将用新引擎开启新对话</span>
             )}
-          </fieldset>
-          <div className="composer-submit-group">
-            {editingQueue ? (
-              <>
-                <Button
-                  className="subtle-outline composer-cancel-edit"
-                  disabled={inputDisabled}
-                  onClick={cancelQueueEdit}
-                >
-                  <IconClose size={13.5} />
-                  <span>取消</span>
-                </Button>
-                <Button
-                  type="submit"
-                  aria-label="保存修改"
-                  title="原位保存排队消息 (Enter)"
-                  className="primary composer-save-edit"
-                  disabled={inputDisabled || !activeText.trim()}
-                >
-                  <IconCheck size={14} />
-                  <span>保存修改</span>
-                </Button>
-              </>
-            ) : (
-              <>
-                {onCancel && (
-                  <Button
-                    className="composer-stop"
-                    aria-label="中止本轮"
-                    title="中止本轮"
-                    disabled={inputDisabled}
-                    onClick={onCancel}
-                  >
-                    <IconStop size={14} />
-                  </Button>
-                )}
-                {isRunning && onEnqueue ? (
-                  <Button
-                    type="submit"
-                    aria-label="加入队列"
-                    title="加入待发送队列 (Enter)"
-                    className="primary composer-enqueue-btn"
-                    disabled={submitBlocked || !slot || !text.trim()}
-                  >
-                    <IconListQueue size={14} />
-                    <span>加入队列</span>
-                  </Button>
-                ) : (
-                  <Button
-                    type="submit"
-                    aria-label="发送"
-                    title="发送 (Enter)"
-                    className="primary"
-                    disabled={submitBlocked || !slot || !text.trim()}
-                  >
-                    <IconSend size={16} />
-                  </Button>
-                )}
-              </>
+          </div>
+        )}
+      </form>
+
+      {/* Lightweight Context Bar below Composer card (Orca Reference) */}
+      {!editingQueue && (
+        <div className="composer-context-bar" aria-label="运行上下文">
+          <div className="composer-context-left">
+            <button
+              ref={nodeBtnRef}
+              type="button"
+              className="composer-context-btn"
+              aria-label={`目标设备：${currentNodeName}`}
+              title={`当前运行设备：${currentNodeName}`}
+              data-node-id={snapshot.node_id}
+              aria-haspopup="menu"
+              aria-expanded={nodeMenuOpen}
+              disabled={nodeSwitchDisabled}
+              onClick={() => {
+                setPlusMenuOpen(false);
+                setPermMenuOpen(false);
+                setNodeMenuOpen(open => !open);
+              }}
+            >
+              <IconServer size={13.5} />
+              <span className="truncate">{currentNodeName}</span>
+              {nodes.length > 1 && !nodeSwitchDisabled && <IconChevronDown size={11.5} />}
+            </button>
+
+            {onWorkspacePathChange && (
+              <button
+                type="button"
+                className={`composer-context-btn${workspacePath?.trim() ? " is-bound" : ""}`}
+                aria-label={workspacePath?.trim() ? `工作目录：${workspacePath.trim()}` : "选择工作目录"}
+                aria-expanded={dirPickerOpen}
+                title={workspacePath?.trim() || "选择或填写本地工作目录（支持 Git 快照与一键回滚）"}
+                disabled={controlsDisabled}
+                onClick={() => setDirPickerOpen(open => !open)}
+              >
+                <IconFolder size={13.5} />
+                <span className="truncate">{workspacePath?.trim() ? pathBasename(workspacePath) : "选择目录"}</span>
+              </button>
             )}
           </div>
+
+          {onOpenTerminal && (
+            <div className="composer-context-right">
+              <button
+                type="button"
+                className="composer-context-btn"
+                aria-label="打开终端模式"
+                title="打开交互终端"
+                disabled={inputDisabled}
+                onClick={onOpenTerminal}
+              >
+                <IconTerminal size={13.5} />
+                <span>终端模式</span>
+              </button>
+            </div>
+          )}
         </div>
-      </form>
+      )}
+
+      {/* Custom Floating Popover Menus */}
+      <FloatingComposerMenu
+        open={visible && plusMenuOpen}
+        anchorRef={plusBtnRef}
+        ariaLabel="更多操作"
+        onClose={() => setPlusMenuOpen(false)}
+      >
+        {onWorkspacePathChange && (
+          <button
+            type="button"
+            role="menuitem"
+            className="composer-popover-item"
+            onClick={() => {
+              setPlusMenuOpen(false);
+              setDirPickerOpen(open => !open);
+            }}
+          >
+            <IconFolderGit size={14.5} />
+            <span className="composer-popover-item-copy">
+              <span className="composer-popover-item-title">选择/绑定工作目录</span>
+              <span className="composer-popover-item-desc">
+                {workspacePath?.trim() ? pathBasename(workspacePath) : "绑定本地仓库目录"}
+              </span>
+            </span>
+          </button>
+        )}
+        {onOpenTerminal && (
+          <button
+            type="button"
+            role="menuitem"
+            className="composer-popover-item"
+            onClick={() => {
+              setPlusMenuOpen(false);
+              onOpenTerminal();
+            }}
+          >
+            <IconTerminal size={14.5} />
+            <span className="composer-popover-item-copy">
+              <span className="composer-popover-item-title">切换到终端模式</span>
+              <span className="composer-popover-item-desc">打开交互式 Shell 终端</span>
+            </span>
+          </button>
+        )}
+      </FloatingComposerMenu>
+
+      <FloatingComposerMenu
+        open={visible && permMenuOpen}
+        anchorRef={permBtnRef}
+        ariaLabel="权限模式"
+        onClose={() => setPermMenuOpen(false)}
+      >
+        {PERMISSION_MODES.map(mode => {
+          const selectedMode = activePermMode === mode.value;
+          const ModeIcon =
+            mode.value === "auto"
+              ? IconShieldAlert
+              : mode.value === "read_only"
+                ? IconShield
+                : IconShieldCheck;
+          return (
+            <button
+              key={mode.value}
+              type="button"
+              role="menuitemradio"
+              aria-checked={selectedMode}
+              className={`composer-popover-item${selectedMode ? " is-selected" : ""}`}
+              onClick={() => handleSelectPermMode(mode.value)}
+            >
+              <ModeIcon size={14.5} />
+              <span className="composer-popover-item-copy">
+                <span className="composer-popover-item-title">{mode.label}</span>
+                <span className="composer-popover-item-desc">{mode.desc}</span>
+              </span>
+              {selectedMode && <IconCheck size={13.5} />}
+            </button>
+          );
+        })}
+      </FloatingComposerMenu>
+
+      <FloatingComposerMenu
+        open={visible && nodeMenuOpen}
+        anchorRef={nodeBtnRef}
+        ariaLabel="选择运行设备"
+        onClose={() => setNodeMenuOpen(false)}
+      >
+        {nodes.map(node => {
+          const isSelected = node.id === snapshot.node_id;
+          return (
+            <button
+              key={node.id}
+              type="button"
+              role="menuitemradio"
+              aria-checked={isSelected}
+              className={`composer-popover-item${isSelected ? " is-selected" : ""}`}
+              onClick={() => {
+                setNodeMenuOpen(false);
+                if (!isSelected) onNodeChange(node.id);
+              }}
+            >
+              <IconServer size={14} />
+              <span className="composer-popover-item-copy">
+                <span className="composer-popover-item-title truncate">{node.name}</span>
+              </span>
+              {isSelected && <IconCheck size={13.5} />}
+            </button>
+          );
+        })}
+      </FloatingComposerMenu>
     </div>
   );
 }

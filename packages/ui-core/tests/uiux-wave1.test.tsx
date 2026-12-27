@@ -356,7 +356,7 @@ it("P1-4: keeps mobile sidebar drawer open and refocuses filter input when click
 
   // Open mobile sidebar drawer
   fireEvent.click(screen.getByRole("button", { name: "切换侧栏" }));
-  const drawer = screen.getByRole("dialog", { name: "对话列表" });
+  const drawer = screen.getByRole("dialog", { name: "工作区列表" });
   const filterInput = within(drawer).getByLabelText("筛选对话");
 
   // Type a query and click clear button
@@ -365,14 +365,14 @@ it("P1-4: keeps mobile sidebar drawer open and refocuses filter input when click
   fireEvent.click(clearBtn);
 
   // Drawer MUST remain open, filter MUST be cleared, and input MUST regain focus
-  expect(screen.getByRole("dialog", { name: "对话列表" })).toBeTruthy();
+  expect(screen.getByRole("dialog", { name: "工作区列表" })).toBeTruthy();
   expect((filterInput as HTMLInputElement).value).toBe("");
   expect(document.activeElement).toBe(filterInput);
 
   // Selecting an actual thread button still closes the mobile drawer
   fireEvent.click(within(drawer).getByRole("button", { name: "Mobile Thread" }));
   expect(onSelect).toHaveBeenCalledTimes(1);
-  expect(screen.queryByRole("dialog", { name: "对话列表" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "工作区列表" })).toBeNull();
 });
 
 it("P1-5: closes CommandPalette on window Escape even after input blur and restores previous focus", async () => {

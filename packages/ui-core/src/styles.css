@@ -5,6 +5,7 @@
 @import "./components/desktop-titlebar.css";
 @import "./components/context-menu.css";
 @import "./components/orca-sidebar.css";
+@import "./components/model-picker.css";
 
 /* ============================================================================
    Hitch v2.0 Design System Tokens (Operate Mode · Light / Dark Official Palette)
