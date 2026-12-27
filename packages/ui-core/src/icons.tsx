@@ -806,31 +806,69 @@ export function IconEraser(props: IconProps) {
   );
 }
 
-export function IconAdapterMark({ slot, size = 13, ...props }: IconProps & { slot: string }) {
+export function IconShield(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M12 3.5 5 6.5v5.2c0 4.2 2.9 7.8 7 8.8 4.1-1 7-4.6 7-8.8V6.5l-7-3Z" />
+    </svg>
+  );
+}
+
+export function IconFolderOpen(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M3.5 7A2 2 0 0 1 5.5 5h3.8l1.8 2H18a2 2 0 0 1 2 2v1.5H6.6a1.8 1.8 0 0 0-1.7 1.2L3.5 17V7Z" />
+      <path d="M5.1 19h13.1a1.8 1.8 0 0 0 1.7-1.3l1.4-5.2a1.2 1.2 0 0 0-1.15-1.5H6.6a1.8 1.8 0 0 0-1.7 1.2L3.5 17.4A1.4 1.4 0 0 0 5.1 19Z" />
+    </svg>
+  );
+}
+
+export function IconFolderPlus(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M3.5 6.5A2 2 0 0 1 5.5 4.5h4l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-11Z" />
+      <path d="M12 10.5v5" />
+      <path d="M9.5 13h5" />
+    </svg>
+  );
+}
+
+export function IconUsers(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="9.25" cy="8.5" r="3" />
+      <path d="M3.5 19a5.5 5.5 0 0 1 11.5 0" />
+      <circle cx="16.25" cy="9.5" r="2.25" />
+      <path d="M16.5 14.2a4.4 4.4 0 0 1 4 4.8" />
+    </svg>
+  );
+}
+
+export function IconAdapterMark({ slot, size = 14, ...props }: IconProps & { slot: string }) {
   if (slot === "antigravity") {
     return (
       <svg {...svgProps({ size, ...props })}>
-        <path d="M5.5 18.5 12 5l6.5 13.5" />
-        <path d="M8 14.5c2.5-1.5 5.5-1.5 8 0" />
+        <path d="M5.5 19 10.6 5.8a1.5 1.5 0 0 1 2.8 0L18.5 19" />
+        <path d="M8.2 14.5c2.2-1.4 5.4-1.4 7.6 0" />
       </svg>
     );
   }
   if (slot === "codex") {
     return (
       <svg {...svgProps({ size, ...props })}>
-        <circle cx="12" cy="12" r="7.5" />
-        <path d="m9.5 9.5 2.5 2.5-2.5 2.5" />
-        <path d="M13 14.5h2.5" />
+        <circle cx="12" cy="12" r="3" />
+        <path d="M12 4.2a4.1 4.1 0 0 1 3.7 2.3l2.1 3.6a4.1 4.1 0 0 1-1.5 5.6l-3.6 2.1a4.1 4.1 0 0 1-5.6-1.5L5 12.7a4.1 4.1 0 0 1 1.5-5.6l3.6-2.1A4 4 0 0 1 12 4.2Z" />
+        <path d="M12 4.5v4.5M18.5 8.2l-3.9 2.3M18.5 15.8l-3.9-2.3M12 19.5V15M5.5 15.8l3.9-2.3M5.5 8.2l3.9 2.3" />
       </svg>
     );
   }
   if (slot === "claude") {
     return (
       <svg {...svgProps({ size, ...props })}>
-        <path d="M12 4.5v15" />
-        <path d="M4.5 12h15" />
-        <path d="m6.8 6.8 10.4 10.4" />
-        <path d="m17.2 6.8-10.4 10.4" />
+        <path d="M12 4v16" />
+        <path d="M4 12h16" />
+        <path d="m6.4 6.4 11.2 11.2" />
+        <path d="m17.6 6.4-11.2 11.2" />
       </svg>
     );
   }
@@ -839,9 +877,9 @@ export function IconAdapterMark({ slot, size = 13, ...props }: IconProps & { slo
   }
   return (
     <svg {...svgProps({ size, ...props })}>
-      <path d="M6 7h12" />
-      <path d="M9.5 7v10" />
-      <path d="M14.5 7v8a2 2 0 0 0 2 2" />
+      <path d="M5.5 6.5h13" />
+      <path d="M9 6.5V18" />
+      <path d="M15 6.5v8.8a2.2 2.2 0 0 0 2.2 2.2" />
     </svg>
   );
 }

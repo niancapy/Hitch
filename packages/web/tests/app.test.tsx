@@ -162,7 +162,7 @@ it("retains the full review across navigation, resize, refresh and RPC failure, 
   await click("切换深色");
   expect(document.documentElement.dataset.theme).toBe("dark");
   expect(screen.getByText("more").closest("button")!.getAttribute("aria-pressed")).toBe("true");
-  for (const page of ["对话", "审批", "设备设置"]) {
+  for (const page of ["工作区", "审批", "设备设置"]) {
     await click(page);
     await click("变更");
     expect(screen.getByText("待发批注 · 3")).toBeTruthy();
@@ -234,6 +234,7 @@ it("keeps thread drafts isolated through the inspector, a mobile failure and a s
     media.dispatchEvent(new Event("change"));
   });
   replies["thread.subscribe"] = [{ ...event, thread_id: "other" }];
+  await click("工作区");
   await click("Codex · other");
   await click("变更");
   expect(screen.getByText("待发批注 · 0")).toBeTruthy();
@@ -246,6 +247,7 @@ it("keeps thread drafts isolated through the inspector, a mobile failure and a s
   expect(screen.queryByLabelText("行批注")).toBeNull();
   replies["thread.subscribe"] = [];
   replies["workspace.diff"] = new Error("Read failed");
+  await click("工作区");
   await click("Codex · t");
   await click("变更");
   expect(screen.getByRole("alert").textContent).toContain("Read failed");
@@ -340,8 +342,12 @@ it("sends null when clearing the program path, model and effort", async () => {
 
 it("uses only enabled engines and immediately reselects after a revisioned patch", async () => {
   const { calls, replies } = await mount();
-  expect(screen.queryByRole("option", { name: "Claude" })).toBeNull();
-  expect((screen.getByLabelText("引擎") as HTMLSelectElement).value).toBe("codex");
+  fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+  const picker1 = screen.getByRole("dialog", { name: "选择模型与智能体" });
+  expect(within(picker1).queryByRole("tab", { name: "Claude" })).toBeNull();
+  expect(within(picker1).getByRole("tab", { name: "Codex" }).getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(window, { key: "Escape" });
+
   await click("设备设置");
   replies["node.settings_patch"] = {
     ...settings, config_revision: 8, agent_configs: [{ ...codex, enabled: false }, ...settings.agent_configs.slice(1)],
@@ -350,9 +356,13 @@ it("uses only enabled engines and immediately reselects after a revisioned patch
   expect(calls).toContainEqual({ method: "node.settings_patch", params: {
     target_node_id: "local", expected_revision: 7, patch: { agent_configs: [{ adapter: codex.adapter, enabled: false }] },
   } });
-  await click("对话");
-  expect(screen.queryByRole("option", { name: "Codex" })).toBeNull();
-  expect((screen.getByLabelText("引擎") as HTMLSelectElement).value).toBe("system_pi");
+  await click("工作区");
+  fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+  const picker2 = screen.getByRole("dialog", { name: "选择模型与智能体" });
+  expect(within(picker2).queryByRole("tab", { name: "Codex" })).toBeNull();
+  expect(within(picker2).getByRole("tab", { name: "Pi" }).getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(window, { key: "Escape" });
+
   await click("设备设置");
   replies["node.settings_patch"] = new Error("Revision conflict");
   await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Pi" })); });
@@ -362,9 +372,9 @@ it("uses only enabled engines and immediately reselects after a revisioned patch
     ...settings, config_revision: 9, agent_configs: settings.agent_configs.map(slot => ({ ...slot, enabled: false })),
   };
   await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Pi" })); });
-  await click("对话");
+  await click("工作区");
   expect(screen.getByRole("button", { name: /前往启用引擎/ })).toBeTruthy();
-  expect((screen.getByLabelText("引擎") as HTMLSelectElement).options.length).toBe(0);
+  expect(screen.queryByRole("button", { name: /选择模型与智能体/ })).toBeNull();
 });
 
 it("renders the SystemPi probe and writes masked provider credentials with the provider revision", async () => {
@@ -389,9 +399,11 @@ it("renders the SystemPi probe and writes masked provider credentials with the p
   } });
   expect(screen.getByText("已配置")).toBeTruthy();
   expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
-  await click("对话");
-  fireEvent.change(screen.getByLabelText("引擎"), { target: { value: "builtin_pi" } });
-  expect(document.querySelector("#models option")?.getAttribute("value")).toBe("anthropic/one");
+  await click("工作区");
+  fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+  const picker = screen.getByRole("dialog", { name: "选择模型与智能体" });
+  fireEvent.click(within(picker).getByRole("tab", { name: "Hitch Agent" }));
+  expect(within(picker).getByRole("option", { name: /anthropic\/one/ })).toBeTruthy();
 });
 
 it("keeps drafts by request id through push reorder and navigation, then sends only the intended decision", async () => {
@@ -401,7 +413,7 @@ it("keeps drafts by request id through push reorder and navigation, then sends o
   fireEvent.change(screen.getByLabelText("拒绝理由 r1"), { target: { value: "保留文件" } });
   const second = { ...request, request_id: "r2" };
   push("event.inbox_updated", { pending: [second, request] });
-  await click("对话");
+  await click("工作区");
   await click("审批");
   expect((screen.getByLabelText("拒绝理由 r1") as HTMLTextAreaElement).value).toBe("保留文件");
   expect((screen.getByLabelText("拒绝理由 r2") as HTMLTextAreaElement).value).toBe("");
@@ -455,8 +467,12 @@ it("creates and subscribes before prompting, streams responses and removes rolle
   replies["thread.set_model"] = replies["thread.create"];
   replies["thread.rollback"] = { seq_before_turn: 0, turn_id: "turn", thread_id: "new" };
   fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Hello" } });
-  fireEvent.change(screen.getByLabelText("模型"), { target: { value: "chosen" } });
-  fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "high" } });
+  fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+  const dlg = screen.getByRole("dialog", { name: "选择模型与智能体" });
+  fireEvent.click(within(dlg).getByRole("button", { name: "推理强度：高" }));
+  fireEvent.click(within(dlg).getByRole("button", { name: "手动输入模型 ID…" }));
+  fireEvent.change(within(dlg).getByLabelText("自定义模型 ID"), { target: { value: "chosen" } });
+  fireEvent.click(within(dlg).getByRole("button", { name: "应用" }));
   await click("发送");
   expect(calls.slice(-4)).toEqual([
     { method: "thread.create", params: expect.objectContaining({ target_node_id: "local", adapter: { slot: "codex" }, permission_mode: "ask" }) },
@@ -492,7 +508,7 @@ it("projects a remote rollback identically on replay and keeps the next turn", a
   expect(screen.queryAllByText("old prompt")).toHaveLength(0);
   await click("变更");
   expect(screen.getByText("此对话暂无可审阅的轮次")).toBeTruthy();
-  await click("对话");
+  await click("工作区");
   live.push("event.thread_event", { event: next });
   expect(screen.getByText("new response")).toBeTruthy();
   cleanup();
@@ -1132,10 +1148,10 @@ it("retains a rejected handoff and subscribes to the new device thread with stru
   await act(async () => push("event.thread_event", { event: { thread_id: "new", turn_id: "turn", seq: 2,
     event_kind: "model_changed", payload: { ...target, model: "alternate", effort: "high" }, created_at_ms: 2 } }));
   expect(screen.getByText(/Local.*→.*Local.*Pi/)).toBeTruthy();
-  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("local");
-  expect((screen.getByLabelText("引擎") as HTMLSelectElement).value).toBe("system_pi");
-  expect(screen.getByDisplayValue("alternate")).toBeTruthy();
-  expect(screen.getByDisplayValue("high")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("local");
+  const trigger = screen.getByRole("button", { name: /选择模型与智能体/ });
+  expect(trigger.textContent).toContain("alternate");
+  expect(trigger.textContent).toContain("高");
   expect(screen.getByLabelText("中止本轮")).toBeTruthy();
 });
 
@@ -1228,7 +1244,7 @@ it("operates Projects, Multi-Mounts, Kanban Board, VerifyGate, Steer and preserv
   expect(screen.getByText(/tree: 1122334455/)).toBeTruthy();
 
   // Verify active chat thread history was NEVER overwritten
-  await click("对话");
+  await click("工作区");
   expect(screen.getByText("Active chat ledger")).toBeTruthy();
 });
 
@@ -1327,7 +1343,7 @@ it("manages Bot Studio live updates, mind persistence and takeovers, plus Global
   expect(screen.getAllByText("Chief-Bot-Synced").length).toBeGreaterThanOrEqual(2);
   // Draft edited before reconnect is still preserved!
   expect(screen.getByDisplayValue("# Soul Draft Kept")).toBeTruthy();
-  await click("对话");
+  await click("工作区");
   expect(screen.getByText("Survived reconnect")).toBeTruthy();
 });
 
@@ -1503,7 +1519,7 @@ it("opens cross-node Trace Waterfall from Board issue detail, queries by trace_i
   });
 
   // Active chat history preserved
-  await click("对话");
+  await click("工作区");
   expect(screen.getByText("Chat kept during M6")).toBeTruthy();
 });
 
@@ -1923,7 +1939,8 @@ it("supports Ctrl+K CommandPalette, Ctrl+B sidebar collapse, Ctrl+, settings and
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: /打开项目看板/ })); });
   expect(screen.getByRole("heading", { name: "看板" })).toBeTruthy();
 
-  // Ctrl+B collapses and restores the desktop sidebar
+  // Return to workspace view: Ctrl+B collapses and restores the desktop sidebar
+  await click("工作区");
   expect(screen.getByLabelText("筛选对话")).toBeTruthy();
   await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "b" }); });
   expect(screen.queryByLabelText("筛选对话")).toBeNull();
@@ -3269,9 +3286,12 @@ it("R3-P0a: switching target node from an empty thread preserves blank draft A a
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
 
   await act(async () => {
-    fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote" } });
+    fireEvent.click(screen.getByRole("button", { name: /^目标设备/ }));
   });
-  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole("menu", { name: "选择运行设备" })).getByRole("menuitemradio", { name: /DevBox/ }));
+  });
+  expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("remote");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A");
 
   await click("新建对话");
@@ -3281,7 +3301,10 @@ it("R3-P0a: switching target node from an empty thread preserves blank draft A a
   await click("Codex · t1");
   typeIn("消息", "Thread draft D");
   await act(async () => {
-    fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "local" } });
+    fireEvent.click(screen.getByRole("button", { name: /^目标设备/ }));
+  });
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole("menu", { name: "选择运行设备" })).getByRole("menuitemradio", { name: /DevBox/ }));
   });
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Blank draft A\n\nThread draft D");
   await click("Codex · t1");
@@ -3311,7 +3334,8 @@ it("R3-P0b: switching target node while pending thread.create fails keeps both r
   typeIn("消息", "Typed C");
 
   replies["node.settings_get"] = () => new Promise(resolve => { resolveLoadNode = resolve; });
-  fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote" } });
+  fireEvent.click(screen.getByRole("button", { name: /^目标设备/ }));
+  fireEvent.click(within(screen.getByRole("menu", { name: "选择运行设备" })).getByRole("menuitemradio", { name: /DevBox/ }));
 
   await act(async () => {
     rejectCreate(new Error("create failed during loadNode"));
@@ -3321,7 +3345,7 @@ it("R3-P0b: switching target node while pending thread.create fails keeps both r
   await act(async () => {
     resolveLoadNode(remote);
   });
-  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+  expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("remote");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed A\n\nTyped C");
 });
 

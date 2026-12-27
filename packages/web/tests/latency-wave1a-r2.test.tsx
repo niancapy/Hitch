@@ -451,7 +451,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
 
     // Must be cleanly on r with target device "remote" and composer unlocked!
     expect(screen.getByText("Remote R cached")).toBeTruthy();
-    expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+    expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("remote");
     expect((screen.getByLabelText("消息") as HTMLTextAreaElement).disabled).toBe(false);
 
     replies["thread.prompt"] = "turn-r-ok";
@@ -565,7 +565,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
 
     // Must end on r tab + remote node + unlocked composer!
     expect(screen.getByText("Remote R body")).toBeTruthy();
-    expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+    expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("remote");
     expect((screen.getByLabelText("消息") as HTMLTextAreaElement).disabled).toBe(false);
 
     replies["thread.prompt"] = "turn-r-reconnected";

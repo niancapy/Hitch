@@ -504,7 +504,7 @@ it("Wave1A-2: renders cached threads immediately (stale-while-revalidate) and ru
   });
 
   expect(screen.getByText("History in t2")).toBeTruthy();
-  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("local");
+  expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("local");
 
   // Cached cross-node thread renders immediately, guards composer until target node is verified, then unlocks
   let resolveRemoteSettings2!: (v: unknown) => void;
@@ -527,7 +527,7 @@ it("Wave1A-2: renders cached threads immediately (stale-while-revalidate) and ru
   await act(async () => {
     resolveRemoteSettings2(remoteSettings);
   });
-  expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+  expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("remote");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).disabled).toBe(false);
   expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(false);
 });

@@ -219,10 +219,11 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
 
     // Open ask thread -> Composer reflects "ask"
     await clickButton("Codex · t-ask");
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("ask");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("ask");
 
-    // Switch dropdown to read_only and send -> thread.prompt MUST carry permission_mode: "read_only"
-    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "read_only" } });
+    // Switch permission popover to read_only and send -> thread.prompt MUST carry permission_mode: "read_only"
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Run safely" } });
     await clickButton("发送");
 
@@ -236,14 +237,15 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
 
     // Switch to legacy thread without permission_mode -> Composer defaults to "read_only"
     await clickButton("Codex · t-legacy");
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
 
     // Switch back to t-ask -> cached summary was updated to "read_only"
     await clickButton("Codex · t-ask");
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
 
     // Upgrade back to auto and send -> thread.prompt carries permission_mode: "auto"
-    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "auto" } });
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Proceed auto" } });
     await clickButton("发送");
     expect(calls).toContainEqual({
@@ -418,17 +420,18 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
       },
     });
 
-    // Capability models wired into datalist for codex
-    const options = Array.from(document.querySelectorAll("#models option")).map(el => el.getAttribute("value"));
-    expect(options).toContain("gpt-5.3-codex");
+    // Capability models wired into Orca model picker for codex
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    const picker = screen.getByRole("dialog", { name: "选择模型与智能体" });
+    expect(within(picker).getByRole("option", { name: /gpt-5\.3-codex/ })).toBeTruthy();
+
+    // Change effort without picking explicit model -> must NOT block submission
+    fireEvent.click(within(picker).getByRole("button", { name: "推理强度：高" }));
+    fireEvent.keyDown(window, { key: "Escape" });
 
     // Select workspace directory from known project mount
-    await clickButton(/工作目录/);
+    await clickButton(/选择工作目录/);
     await clickButton(/Hitch.*E:\/WorkSpace\/Hitch/);
-
-    // Change effort without filling model -> must NOT block submission
-    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "high" } });
-    expect((screen.getByLabelText("模型") as HTMLInputElement).required).toBe(false);
 
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Inspect repo" } });
     await clickButton("发送");

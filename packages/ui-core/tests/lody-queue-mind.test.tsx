@@ -275,23 +275,29 @@ it("Composer supports enqueueing while busy, in-place queue editing with lossles
   const { container } = render(<Harness />);
 
   // Customize current composer config before entering queue edit
-  fireEvent.change(screen.getByLabelText("模型"), { target: { value: "o3-mini" } });
-  fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "xhigh" } });
-  fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "auto" } });
+  fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+  const customDlg = screen.getByRole("dialog", { name: "选择模型与智能体" });
+  fireEvent.click(within(customDlg).getByRole("button", { name: "推理强度：超高" }));
+  fireEvent.click(within(customDlg).getByRole("button", { name: "手动输入模型 ID…" }));
+  fireEvent.change(within(customDlg).getByLabelText("自定义模型 ID"), { target: { value: "o3-mini" } });
+  fireEvent.click(within(customDlg).getByRole("button", { name: "应用" }));
+  fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+  fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
 
   // 1. Click Edit on item #1 -> stashes draft & config, loads item #1 into Composer with cobalt edit banner
   fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
   expect(screen.getByText(/正在编辑第.*1.*条排队消息 · 原位保存，不改变发送顺序/)).toBeTruthy();
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("First queued prompt");
-  expect((screen.getByLabelText("引擎") as HTMLSelectElement).value).toBe("claude");
-  expect((screen.getByLabelText("模型") as HTMLInputElement).value).toBe("sonnet-4");
-  expect((screen.getByLabelText("推理档位") as HTMLInputElement).value).toBe("low");
-  expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+  expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("sonnet-4");
+  expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("低");
+  expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
   assertCleanSvgIconsAndNoEmoji(container);
 
   // Edit text and frozen config, then click Save -> calls onSaveQueueEdit (NOT onSend) and restores stashed draft!
   fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Edited first prompt" } });
-  fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "medium" } });
+  fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "选择模型与智能体" })).getByRole("button", { name: "推理强度：中" }));
+  fireEvent.keyDown(window, { key: "Escape" });
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
   });
@@ -305,10 +311,9 @@ it("Composer supports enqueueing while busy, in-place queue editing with lossles
   // Stashed draft & config restored losslessly!
   expect(screen.queryByText(/正在编辑第/)).toBeNull();
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("My unsent draft text");
-  expect((screen.getByLabelText("引擎") as HTMLSelectElement).value).toBe("codex");
-  expect((screen.getByLabelText("模型") as HTMLInputElement).value).toBe("o3-mini");
-  expect((screen.getByLabelText("推理档位") as HTMLInputElement).value).toBe("xhigh");
-  expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("auto");
+  expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("o3-mini");
+  expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("超高");
+  expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("auto");
 
   // 2. Click Edit on item #2 -> press Escape -> cancels edit and restores original draft without saving
   fireEvent.click(screen.getByRole("button", { name: "编辑第 2 条排队消息" }));
@@ -318,7 +323,7 @@ it("Composer supports enqueueing while busy, in-place queue editing with lossles
   expect(screen.queryByText(/正在编辑第/)).toBeNull();
   expect(onSaveQueueEdit).toHaveBeenCalledTimes(1);
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("My unsent draft text");
-  expect((screen.getByLabelText("模型") as HTMLInputElement).value).toBe("o3-mini");
+  expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("o3-mini");
 
   // 3. Submit while busy -> calls onEnqueue with frozen config instead of onSend
   await act(async () => {

@@ -1,7 +1,7 @@
-import { useMemo, useState, type MouseEvent } from "react";
+import { useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import type {
-  BotRecord,
   BotGroupRecord,
+  BotRecord,
   ProjectMount,
   ProjectSummary,
   PtySessionSummary,
@@ -11,23 +11,27 @@ import { adapterDisplayName, adapterKey } from "../adapter";
 import {
   IconAdapterMark,
   IconBellOff,
+  IconBots,
   IconChevronDown,
   IconChevronRight,
   IconClose,
   IconEye,
   IconFolder,
+  IconFolderOpen,
+  IconFolderPlus,
   IconHome,
-  IconMoreHorizontal,
   IconMessages,
+  IconMoreHorizontal,
   IconPin,
   IconPlus,
   IconSearch,
   IconTerminal,
+  IconUsers,
 } from "../icons";
 import { Button } from "../primitives";
 import type { Device } from "../Settings";
 import type { SidebarThreadItem } from "../Workbench";
-import { resolveTabColorHex, TAB_COLOR_SWATCHES } from "./ContextMenu";
+import { ContextMenu, resolveTabColorHex, TAB_COLOR_SWATCHES, type ContextMenuEntry } from "./ContextMenu";
 
 export type SidebarProjectGroup = {
   id: string;
@@ -39,11 +43,21 @@ export type SidebarProjectGroup = {
   items: SidebarThreadItem[];
 };
 
+export type SidebarBotFolder = {
+  id: string;
+  name: string;
+  collapsed?: boolean;
+  parentFolderId?: string | null;
+};
+
 export type OrcaSidebarPreferences = {
   botsExpanded?: boolean;
   pinnedBotIds?: string[];
+  pinnedGroupIds?: string[];
   unreadBotIds?: string[];
   mutedBotIds?: string[];
+  botFolders?: SidebarBotFolder[];
+  botFolderMap?: Record<string, string>;
   pinnedThreadIds?: string[];
   unreadThreadIds?: string[];
   collapsedProjectIds?: string[];
@@ -54,6 +68,8 @@ export type OrcaSidebarPreferences = {
 };
 
 const VALID_SWATCH_IDS = new Set(TAB_COLOR_SWATCHES.map(s => s.id));
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_BOT_FOLDER_MAP_KEY = /^(bot|group):.+$/;
 
 function sanitizeStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -63,16 +79,125 @@ function sanitizeStringArray(value: unknown): string[] | undefined {
 function sanitizeStringRecord(
   value: unknown,
   allowValue?: (entryValue: string) => boolean,
+  allowKey?: (entryKey: string) => boolean,
 ): Record<string, string> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const out: Record<string, string> = {};
   for (const [key, entryValue] of Object.entries(value as Record<string, unknown>)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    if (allowKey && !allowKey(key)) continue;
     if (typeof entryValue !== "string") continue;
     if (allowValue && !allowValue(entryValue)) continue;
     out[key] = entryValue;
   }
   return out;
+}
+
+function sanitizeBotFolders(value: unknown): SidebarBotFolder[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const rawList: SidebarBotFolder[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const rawId = typeof rec.id === "string" ? rec.id.trim() : "";
+    const rawName = typeof rec.name === "string" ? rec.name.trim() : "";
+    if (!rawId || !rawName || FORBIDDEN_KEYS.has(rawId) || seen.has(rawId)) continue;
+    seen.add(rawId);
+    const parentRaw =
+      typeof rec.parentFolderId === "string" && rec.parentFolderId.trim() && !FORBIDDEN_KEYS.has(rec.parentFolderId.trim())
+        ? rec.parentFolderId.trim()
+        : null;
+    rawList.push({
+      id: rawId,
+      name: rawName,
+      collapsed: typeof rec.collapsed === "boolean" ? rec.collapsed : false,
+      parentFolderId: parentRaw,
+    });
+  }
+
+  // Validate parentFolderId existence and break any parent cycles safely
+  const byId = new Map(rawList.map(f => [f.id, f]));
+  for (const folder of rawList) {
+    if (!folder.parentFolderId || !byId.has(folder.parentFolderId) || folder.parentFolderId === folder.id) {
+      folder.parentFolderId = null;
+      continue;
+    }
+    const visited = new Set<string>([folder.id]);
+    let cur: string | null = folder.parentFolderId;
+    let cyclic = false;
+    while (cur) {
+      if (visited.has(cur)) {
+        cyclic = true;
+        break;
+      }
+      visited.add(cur);
+      const nextParent: string | null = byId.get(cur)?.parentFolderId ?? null;
+      cur = nextParent && byId.has(nextParent) ? nextParent : null;
+    }
+    if (cyclic) {
+      folder.parentFolderId = null;
+    }
+  }
+  return rawList;
+}
+
+export function isDescendantBotFolder(
+  folders: readonly SidebarBotFolder[],
+  candidateId: string,
+  ancestorId: string,
+): boolean {
+  if (candidateId === ancestorId) return true;
+  const byId = new Map(folders.map(f => [f.id, f]));
+  const visited = new Set<string>();
+  let cur: string | null | undefined = candidateId;
+  while (cur) {
+    if (cur === ancestorId) return true;
+    if (visited.has(cur)) return false;
+    visited.add(cur);
+    cur = byId.get(cur)?.parentFolderId ?? null;
+  }
+  return false;
+}
+
+export function canMoveBotFolderToParent(
+  folders: readonly SidebarBotFolder[],
+  folderId: string,
+  targetParentId: string | null,
+): boolean {
+  if (!targetParentId) return true;
+  if (folderId === targetParentId) return false;
+  return !isDescendantBotFolder(folders, targetParentId, folderId);
+}
+
+export function deleteBotFolderReparenting(
+  prefs: OrcaSidebarPreferences,
+  folderId: string,
+): OrcaSidebarPreferences {
+  const safe = sanitizeOrcaSidebarPreferences(prefs);
+  const folders = safe.botFolders ?? [];
+  const target = folders.find(f => f.id === folderId);
+  if (!target) return safe;
+  const fallbackParent = target.parentFolderId ?? null;
+
+  const nextFolders = folders
+    .filter(f => f.id !== folderId)
+    .map(f => (f.parentFolderId === folderId ? { ...f, parentFolderId: fallbackParent } : f));
+
+  const nextMap: Record<string, string> = {};
+  for (const [key, mappedFolderId] of Object.entries(safe.botFolderMap ?? {})) {
+    if (mappedFolderId === folderId) {
+      if (fallbackParent) nextMap[key] = fallbackParent;
+    } else {
+      nextMap[key] = mappedFolderId;
+    }
+  }
+
+  return sanitizeOrcaSidebarPreferences({
+    ...safe,
+    botFolders: nextFolders,
+    botFolderMap: nextMap,
+  });
 }
 
 export function sanitizeOrcaSidebarPreferences(raw: unknown): OrcaSidebarPreferences {
@@ -82,10 +207,21 @@ export function sanitizeOrcaSidebarPreferences(raw: unknown): OrcaSidebarPrefere
   if (typeof obj.botsExpanded === "boolean") out.botsExpanded = obj.botsExpanded;
   const pinnedBotIds = sanitizeStringArray(obj.pinnedBotIds);
   if (pinnedBotIds !== undefined) out.pinnedBotIds = pinnedBotIds;
+  const pinnedGroupIds = sanitizeStringArray(obj.pinnedGroupIds);
+  if (pinnedGroupIds !== undefined) out.pinnedGroupIds = pinnedGroupIds;
   const unreadBotIds = sanitizeStringArray(obj.unreadBotIds);
   if (unreadBotIds !== undefined) out.unreadBotIds = unreadBotIds;
   const mutedBotIds = sanitizeStringArray(obj.mutedBotIds);
   if (mutedBotIds !== undefined) out.mutedBotIds = mutedBotIds;
+  const botFolders = sanitizeBotFolders(obj.botFolders);
+  if (botFolders !== undefined) out.botFolders = botFolders;
+  const validFolderIds = new Set((botFolders ?? []).map(f => f.id));
+  const botFolderMap = sanitizeStringRecord(
+    obj.botFolderMap,
+    folderId => validFolderIds.has(folderId),
+    key => VALID_BOT_FOLDER_MAP_KEY.test(key),
+  );
+  if (botFolderMap !== undefined) out.botFolderMap = botFolderMap;
   const pinnedThreadIds = sanitizeStringArray(obj.pinnedThreadIds);
   if (pinnedThreadIds !== undefined) out.pinnedThreadIds = pinnedThreadIds;
   const unreadThreadIds = sanitizeStringArray(obj.unreadThreadIds);
@@ -108,7 +244,11 @@ export type OrcaSidebarProps = {
   groups?: BotGroupRecord[];
   selectedGroupId?: string;
   onOpenGroup?: (id: string) => void;
-  onCreateGroup?: () => void;
+  onCreateGroup?: (folderId?: string | null) => void;
+  onCreateBotFolder?: (parentFolderId?: string | null) => void;
+  onToggleBotFolderCollapsed?: (folderId: string) => void;
+  onBotFolderContextMenu?: (folder: SidebarBotFolder, event: MouseEvent) => void;
+  onGroupContextMenu?: (group: BotGroupRecord, event: MouseEvent) => void;
   projects: ProjectSummary[];
   mounts: ProjectMount[];
   threads: SidebarThreadItem[];
@@ -146,17 +286,17 @@ const AVATAR_TONES = [
   "avatar-tone-slate",
 ] as const;
 
-function botAvatarTone(botId: string): string {
+function itemAvatarTone(id: string): string {
   let hash = 0;
-  for (let i = 0; i < botId.length; i += 1) {
-    hash = (hash * 31 + botId.charCodeAt(i)) >>> 0;
+  for (let i = 0; i < id.length; i += 1) {
+    hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
   }
   return AVATAR_TONES[hash % AVATAR_TONES.length]!;
 }
 
-function botInitial(name: string): string {
+function itemInitial(name: string, fallback = "B"): string {
   const trimmed = name.trim();
-  if (!trimmed) return "B";
+  if (!trimmed) return fallback;
   return Array.from(trimmed)[0]!.toUpperCase();
 }
 
@@ -176,12 +316,28 @@ export function formatCompactRelativeTime(timestampMs?: number, nowMs: number = 
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
+type UnifiedBotItem =
+  | { kind: "bot"; key: string; id: string; name: string; pinned: boolean; awake: boolean; bot: BotRecord }
+  | { kind: "group"; key: string; id: string; name: string; pinned: boolean; awake: boolean; group: BotGroupRecord };
+
+function sortUnifiedItems(list: UnifiedBotItem[]): UnifiedBotItem[] {
+  return list.toSorted((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.awake !== b.awake) return a.awake ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
 export function OrcaSidebar({
   bots,
   groups,
   selectedGroupId,
   onOpenGroup,
   onCreateGroup,
+  onCreateBotFolder,
+  onToggleBotFolderCollapsed,
+  onBotFolderContextMenu,
+  onGroupContextMenu,
   projects,
   mounts,
   threads,
@@ -211,9 +367,10 @@ export function OrcaSidebar({
   onTerminalContextMenu,
 }: OrcaSidebarProps) {
   const [internalBotsExpanded, setInternalBotsExpanded] = useState(false);
-  const [groupsExpanded, setGroupsExpanded] = useState(true);
   const [internalCollapsedProjects, setInternalCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [internalCollapsedBotFolders, setInternalCollapsedBotFolders] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState("");
+  const [addMenuPos, setAddMenuPos] = useState<{ x: number; y: number } | null>(null);
 
   const safePrefs = useMemo(() => sanitizeOrcaSidebarPreferences(preferences), [preferences]);
   const botsExpanded = safePrefs.botsExpanded ?? internalBotsExpanded;
@@ -224,6 +381,7 @@ export function OrcaSidebar({
   }
 
   const pinnedBotSet = useMemo(() => new Set(safePrefs.pinnedBotIds ?? []), [safePrefs.pinnedBotIds]);
+  const pinnedGroupSet = useMemo(() => new Set(safePrefs.pinnedGroupIds ?? []), [safePrefs.pinnedGroupIds]);
   const unreadBotSet = useMemo(() => new Set(safePrefs.unreadBotIds ?? []), [safePrefs.unreadBotIds]);
   const mutedBotSet = useMemo(() => new Set(safePrefs.mutedBotIds ?? []), [safePrefs.mutedBotIds]);
   const pinnedThreadSet = useMemo(() => new Set(safePrefs.pinnedThreadIds ?? []), [safePrefs.pinnedThreadIds]);
@@ -234,6 +392,8 @@ export function OrcaSidebar({
     () => new Set(safePrefs.collapsedProjectIds ?? []),
     [safePrefs.collapsedProjectIds],
   );
+  const botFolders = safePrefs.botFolders ?? [];
+  const botFolderMap = safePrefs.botFolderMap ?? {};
 
   function isProjectCollapsed(projectId: string): boolean {
     if (safePrefs.collapsedProjectIds) return collapsedProjectSet.has(projectId);
@@ -245,25 +405,293 @@ export function OrcaSidebar({
     else setInternalCollapsedProjects(cur => ({ ...cur, [projectId]: !cur[projectId] }));
   }
 
+  function isBotFolderCollapsed(folder: SidebarBotFolder): boolean {
+    if (onToggleBotFolderCollapsed) return Boolean(folder.collapsed);
+    return internalCollapsedBotFolders[folder.id] ?? Boolean(folder.collapsed);
+  }
+
+  function handleToggleBotFolder(folder: SidebarBotFolder) {
+    if (onToggleBotFolderCollapsed) onToggleBotFolderCollapsed(folder.id);
+    else setInternalCollapsedBotFolders(cur => ({ ...cur, [folder.id]: !isBotFolderCollapsed(folder) }));
+  }
+
   const deviceNameMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const d of onlineDevices) map.set(d.id, d.name);
     return map;
   }, [onlineDevices]);
 
-  const activeBots = useMemo(() => {
-    return bots
+  const botNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of bots) map.set(b.bot_id, b.name);
+    return map;
+  }, [bots]);
+
+  const unifiedBotItems = useMemo<UnifiedBotItem[]>(() => {
+    const botItems: UnifiedBotItem[] = bots
       .filter(b => !b.deleted)
-      .toSorted((a, b) => {
-        const aPin = pinnedBotSet.has(a.bot_id) ? 1 : 0;
-        const bPin = pinnedBotSet.has(b.bot_id) ? 1 : 0;
-        if (aPin !== bPin) return bPin - aPin;
-        const aAwake = a.sleep_status === "awake" ? 1 : 0;
-        const bAwake = b.sleep_status === "awake" ? 1 : 0;
-        if (aAwake !== bAwake) return bAwake - aAwake;
-        return a.name.localeCompare(b.name);
+      .map(bot => ({
+        kind: "bot",
+        key: `bot:${bot.bot_id}`,
+        id: bot.bot_id,
+        name: bot.name,
+        pinned: pinnedBotSet.has(bot.bot_id),
+        awake: bot.sleep_status === "awake",
+        bot,
+      }));
+    const groupItems: UnifiedBotItem[] = (groups ?? [])
+      .filter(g => !g.deleted)
+      .map(group => ({
+        kind: "group",
+        key: `group:${group.group_id}`,
+        id: group.group_id,
+        name: group.name,
+        pinned: pinnedGroupSet.has(group.group_id),
+        awake: false,
+        group,
+      }));
+    return sortUnifiedItems([...botItems, ...groupItems]);
+  }, [bots, groups, pinnedBotSet, pinnedGroupSet]);
+
+  const { topLevelItems, itemsByFolder, childFoldersByParent, recursiveItemCountByFolder } = useMemo(() => {
+    const validFolderIds = new Set(botFolders.map(f => f.id));
+    const topItems: UnifiedBotItem[] = [];
+    const byFolder = new Map<string, UnifiedBotItem[]>();
+    const childrenByParent = new Map<string | null, SidebarBotFolder[]>();
+
+    for (const folder of botFolders) {
+      byFolder.set(folder.id, []);
+      const parentKey = folder.parentFolderId && validFolderIds.has(folder.parentFolderId) ? folder.parentFolderId : null;
+      const siblings = childrenByParent.get(parentKey) ?? [];
+      siblings.push(folder);
+      childrenByParent.set(parentKey, siblings);
+    }
+
+    for (const item of unifiedBotItems) {
+      const assigned = botFolderMap[item.key];
+      if (assigned && validFolderIds.has(assigned)) {
+        byFolder.get(assigned)!.push(item);
+      } else {
+        topItems.push(item);
+      }
+    }
+
+    const countCache = new Map<string, number>();
+    const countRecursive = (folderId: string, stack = new Set<string>()): number => {
+      if (countCache.has(folderId)) return countCache.get(folderId)!;
+      if (stack.has(folderId)) return 0;
+      stack.add(folderId);
+      let total = byFolder.get(folderId)?.length ?? 0;
+      for (const child of childrenByParent.get(folderId) ?? []) {
+        total += countRecursive(child.id, stack);
+      }
+      stack.delete(folderId);
+      countCache.set(folderId, total);
+      return total;
+    };
+    for (const folder of botFolders) {
+      countRecursive(folder.id);
+    }
+
+    return {
+      topLevelItems: topItems,
+      itemsByFolder: byFolder,
+      childFoldersByParent: childrenByParent,
+      recursiveItemCountByFolder: countCache,
+    };
+  }, [botFolders, botFolderMap, unifiedBotItems]);
+
+  const botsAddMenuItems = useMemo<ContextMenuEntry[]>(() => {
+    const entries: ContextMenuEntry[] = [
+      {
+        type: "item",
+        id: "bots-add-bot",
+        label: "新建 Bot",
+        icon: <IconBots size={14} />,
+        onSelect: () => onCreateBot(),
+      },
+    ];
+    if (onCreateGroup) {
+      entries.push({
+        type: "item",
+        id: "bots-add-group",
+        label: "新建群聊",
+        icon: <IconMessages size={14} />,
+        onSelect: () => onCreateGroup(null),
       });
-  }, [bots, pinnedBotSet]);
+    }
+    if (onCreateBotFolder) {
+      entries.push({
+        type: "item",
+        id: "bots-add-folder",
+        label: "新建文件夹",
+        icon: <IconFolderPlus size={14} />,
+        onSelect: () => onCreateBotFolder(null),
+      });
+    }
+    return entries;
+  }, [onCreateBot, onCreateGroup, onCreateBotFolder]);
+
+  function openBotsAddMenu(event: MouseEvent<HTMLButtonElement>) {
+    event.stopPropagation();
+    if (botsAddMenuItems.length === 1) {
+      onCreateBot();
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    setAddMenuPos({ x: rect.left, y: rect.bottom + 4 });
+  }
+
+  function groupAvatarLabels(group: BotGroupRecord): [string, string] {
+    const memberNames = group.members
+      .map(m => (m.member_kind === "bot" ? botNameMap.get(m.member_id) : undefined))
+      .filter((name): name is string => Boolean(name && name.trim()));
+    if (memberNames.length >= 2) {
+      return [itemInitial(memberNames[0]!, "G"), itemInitial(memberNames[1]!, "B")];
+    }
+    if (memberNames.length === 1) {
+      return [itemInitial(memberNames[0]!, "B"), itemInitial(group.name, "G")];
+    }
+    const chars = Array.from(group.name.trim());
+    return [chars[0]?.toUpperCase() || "G", chars[1]?.toUpperCase() || "C"];
+  }
+
+  function renderGroupAvatar(group: BotGroupRecord, size: "chip" | "row") {
+    const [first, second] = groupAvatarLabels(group);
+    const toneA = itemAvatarTone(group.group_id);
+    const toneB = itemAvatarTone(group.group_id + ":b");
+    if (size === "chip") {
+      return (
+        <span className="orca-group-avatar-chip-stack" aria-hidden="true">
+          <span className={`orca-group-mini-badge is-back ${toneB}`}>{second}</span>
+          <span className={`orca-group-mini-badge is-front ${toneA}`}>{first}</span>
+        </span>
+      );
+    }
+    return (
+      <span className="orca-group-avatar-stack" aria-hidden="true">
+        <span className={`orca-group-avatar-layer is-back ${toneB}`}>{second}</span>
+        <span className={`orca-group-avatar-layer is-front ${toneA}`}>
+          {group.members.length > 0 ? first : <IconUsers size={11} />}
+        </span>
+      </span>
+    );
+  }
+
+  function renderUnifiedItemRow(item: UnifiedBotItem, depth: number): ReactNode {
+    const indentStyle = depth > 0 ? { paddingLeft: `${8 + depth * 14}px` } : undefined;
+    if (item.kind === "bot") {
+      const { bot } = item;
+      const awake = bot.sleep_status === "awake";
+      const pinned = pinnedBotSet.has(bot.bot_id);
+      const unread = unreadBotSet.has(bot.bot_id);
+      const muted = mutedBotSet.has(bot.bot_id);
+      return (
+        <button
+          key={item.key}
+          type="button"
+          className="orca-bot-row"
+          style={indentStyle}
+          onClick={() => onOpenBot(bot)}
+          onContextMenu={e => onBotContextMenu?.(bot, e)}
+        >
+          <span className={`orca-bot-avatar-lg ${itemAvatarTone(bot.bot_id)}${awake ? " is-awake" : ""}`}>
+            {itemInitial(bot.name)}
+            {awake && <i className="orca-bot-ring-dot" aria-hidden="true" />}
+          </span>
+          <span className="orca-bot-row-body">
+            <span className="orca-bot-row-top">
+              <span className="orca-bot-name truncate">{bot.name}</span>
+              {pinned && <IconPin size={11.5} className="orca-pin-icon" />}
+              {muted && <IconBellOff size={11.5} className="orca-muted-icon" />}
+              {unread && <span className="orca-unread-inline" aria-label="未读" />}
+            </span>
+            <span className="orca-bot-status truncate">
+              {awake ? "工作中" : "空闲"}
+            </span>
+          </span>
+        </button>
+      );
+    }
+
+    const { group } = item;
+    const pinned = pinnedGroupSet.has(group.group_id);
+    const memberCount = group.members.length;
+    const preview = group.description.trim()
+      ? `${memberCount} 成员 · ${group.description.trim()}`
+      : `${memberCount} 位成员`;
+
+    return (
+      <button
+        key={item.key}
+        type="button"
+        className="orca-bot-row orca-group-row"
+        style={indentStyle}
+        aria-current={selectedGroupId === group.group_id ? "page" : undefined}
+        onClick={() => onOpenGroup?.(group.group_id)}
+        onContextMenu={e => onGroupContextMenu?.(group, e)}
+      >
+        {renderGroupAvatar(group, "row")}
+        <span className="orca-bot-row-body">
+          <span className="orca-bot-row-top">
+            <span className="orca-bot-name truncate">{group.name}</span>
+            {pinned && <IconPin size={11.5} className="orca-pin-icon" />}
+          </span>
+          <span className="orca-bot-status truncate">{preview}</span>
+        </span>
+      </button>
+    );
+  }
+
+  function renderBotFolderNode(folder: SidebarBotFolder, depth: number): ReactNode {
+    const collapsed = isBotFolderCollapsed(folder);
+    const childFolders = childFoldersByParent.get(folder.id) ?? [];
+    const folderItems = itemsByFolder.get(folder.id) ?? [];
+    const totalCount = recursiveItemCountByFolder.get(folder.id) ?? 0;
+    const indentStyle = depth > 0 ? { paddingLeft: `${6 + depth * 14}px` } : undefined;
+    const isEmpty = childFolders.length === 0 && folderItems.length === 0;
+
+    return (
+      <div key={folder.id} className="orca-bot-folder-node" data-folder-id={folder.id}>
+        <button
+          type="button"
+          className="orca-bot-folder-row"
+          style={indentStyle}
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? `展开文件夹 ${folder.name}` : `折叠文件夹 ${folder.name}`}
+          onClick={() => handleToggleBotFolder(folder)}
+          onContextMenu={e => onBotFolderContextMenu?.(folder, e)}
+        >
+          <span className="orca-bot-folder-chevron">
+            {collapsed ? <IconChevronRight size={12.5} /> : <IconChevronDown size={12.5} />}
+          </span>
+          {collapsed ? (
+            <IconFolder size={14} className="orca-bot-folder-icon" />
+          ) : (
+            <IconFolderOpen size={14} className="orca-bot-folder-icon" />
+          )}
+          <span className="orca-bot-folder-name truncate">{folder.name}</span>
+          <span className="orca-bot-folder-count tabular">{`${totalCount} 项`}</span>
+        </button>
+        {!collapsed && (
+          <div className="orca-bot-folder-children">
+            {childFolders.map(child => renderBotFolderNode(child, depth + 1))}
+            {folderItems.map(item => renderUnifiedItemRow(item, depth + 1))}
+            {isEmpty && (
+              <p
+                className="orca-bot-folder-empty"
+                style={{ paddingLeft: `${26 + depth * 14}px` }}
+              >
+                文件夹为空
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const rootFolders = childFoldersByParent.get(null) ?? [];
 
   const { visibleGroups, hiddenCount } = useMemo(() => {
     const activeMounts = mounts.filter(m => !m.deleted);
@@ -420,7 +848,7 @@ export function OrcaSidebar({
         </Button>
       </div>
 
-      {/* Layer 1: Collapsible dual-mode Bots section */}
+      {/* Layer 1: Unified Bots section (Bots + peer Group Chats + nested custom Folders) */}
       <section
         className="orca-bots-section"
         aria-label="Bots 列表"
@@ -438,25 +866,42 @@ export function OrcaSidebar({
             {botsExpanded ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
           </button>
 
-          {!botsExpanded ? (
+          {!botsExpanded && (
             <div className="orca-bots-avatar-strip">
-              {activeBots.length > 0 ? (
-                activeBots.slice(0, 7).map(bot => {
-                  const awake = bot.sleep_status === "awake";
-                  const unread = unreadBotSet.has(bot.bot_id);
+              {unifiedBotItems.length > 0 ? (
+                unifiedBotItems.slice(0, 7).map(item => {
+                  if (item.kind === "bot") {
+                    const { bot } = item;
+                    const awake = bot.sleep_status === "awake";
+                    const unread = unreadBotSet.has(bot.bot_id);
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        className={`orca-bot-avatar-chip ${itemAvatarTone(bot.bot_id)}${awake ? " is-awake" : ""}`}
+                        aria-label={`打开 Bot ${bot.name}`}
+                        title={`${bot.name} · ${awake ? "工作中" : "空闲"}`}
+                        onClick={() => onOpenBot(bot)}
+                        onContextMenu={e => onBotContextMenu?.(bot, e)}
+                      >
+                        <span>{itemInitial(bot.name)}</span>
+                        {awake && <i className="orca-bot-ring-dot" aria-hidden="true" />}
+                        {unread && <i className="orca-unread-dot" aria-hidden="true" />}
+                      </button>
+                    );
+                  }
+                  const { group } = item;
                   return (
                     <button
-                      key={bot.bot_id}
+                      key={item.key}
                       type="button"
-                      className={`orca-bot-avatar-chip ${botAvatarTone(bot.bot_id)}${awake ? " is-awake" : ""}`}
-                      aria-label={`打开 Bot ${bot.name}`}
-                      title={`${bot.name} · ${awake ? "工作中" : "空闲"}`}
-                      onClick={() => onOpenBot(bot)}
-                      onContextMenu={e => onBotContextMenu?.(bot, e)}
+                      className={`orca-bot-avatar-chip orca-group-avatar-chip${selectedGroupId === group.group_id ? " is-selected" : ""}`}
+                      aria-label={`打开群聊 ${group.name}`}
+                      title={`${group.name} · ${group.members.length} 位成员`}
+                      onClick={() => onOpenGroup?.(group.group_id)}
+                      onContextMenu={e => onGroupContextMenu?.(group, e)}
                     >
-                      <span>{botInitial(bot.name)}</span>
-                      {awake && <i className="orca-bot-ring-dot" aria-hidden="true" />}
-                      {unread && <i className="orca-unread-dot" aria-hidden="true" />}
+                      {renderGroupAvatar(group, "chip")}
                     </button>
                   );
                 })
@@ -472,83 +917,46 @@ export function OrcaSidebar({
                 </button>
               )}
             </div>
-          ) : (
-            <div className="orca-bots-header-actions">
-              <Button
-                className="orca-icon-action"
-                aria-label="新建 Bot"
-                title="新建 Bot"
-                onClick={onCreateBot}
-              >
-                <IconPlus size={14} />
-              </Button>
-            </div>
           )}
+
+          <div className="orca-bots-header-actions">
+            <Button
+              className="orca-icon-action orca-bots-add-btn"
+              aria-label={botsAddMenuItems.length > 1 ? "新建 Bot、群聊或文件夹" : "新建 Bot"}
+              title={botsAddMenuItems.length > 1 ? "新建 Bot、群聊或文件夹" : "新建 Bot"}
+              aria-haspopup={botsAddMenuItems.length > 1 ? "menu" : undefined}
+              aria-expanded={addMenuPos ? true : undefined}
+              onClick={openBotsAddMenu}
+            >
+              <IconPlus size={14} />
+            </Button>
+          </div>
         </div>
+
+        <ContextMenu
+          open={Boolean(addMenuPos)}
+          x={addMenuPos?.x ?? 0}
+          y={addMenuPos?.y ?? 0}
+          items={botsAddMenuItems}
+          ariaLabel="Bots 新建菜单"
+          onClose={() => setAddMenuPos(null)}
+        />
 
         {botsExpanded && (
           <div className="orca-bots-list">
-            {activeBots.length === 0 ? (
-              <p className="orca-empty-hint">暂无常驻 Bot</p>
+            {topLevelItems.length === 0 && rootFolders.length === 0 ? (
+              <p className="orca-empty-hint">暂无常驻 Bot 或群聊</p>
             ) : (
-              activeBots.map(bot => {
-                const awake = bot.sleep_status === "awake";
-                const pinned = pinnedBotSet.has(bot.bot_id);
-                const unread = unreadBotSet.has(bot.bot_id);
-                const muted = mutedBotSet.has(bot.bot_id);
-                return (
-                  <button
-                    key={bot.bot_id}
-                    type="button"
-                    className="orca-bot-row"
-                    onClick={() => onOpenBot(bot)}
-                    onContextMenu={e => onBotContextMenu?.(bot, e)}
-                  >
-                    <span className={`orca-bot-avatar-lg ${botAvatarTone(bot.bot_id)}${awake ? " is-awake" : ""}`}>
-                      {botInitial(bot.name)}
-                      {awake && <i className="orca-bot-ring-dot" aria-hidden="true" />}
-                    </span>
-                    <span className="orca-bot-row-body">
-                      <span className="orca-bot-row-top">
-                        <span className="orca-bot-name truncate">{bot.name}</span>
-                        {pinned && <IconPin size={11.5} className="orca-pin-icon" />}
-                        {muted && <IconBellOff size={11.5} className="orca-muted-icon" />}
-                        {unread && <span className="orca-unread-inline" aria-label="未读" />}
-                      </span>
-                      <span className="orca-bot-status truncate">
-                        {awake ? "工作中" : "空闲"}
-                      </span>
-                    </span>
-                  </button>
-                );
-              })
+              <>
+                {topLevelItems.map(item => renderUnifiedItemRow(item, 0))}
+                {rootFolders.map(folder => renderBotFolderNode(folder, 0))}
+              </>
             )}
           </div>
         )}
       </section>
 
       <div className="orca-sidebar-divider" />
-
-      {groups && <section className="orca-bots-section" aria-label="群聊列表">
-        <div className="orca-bots-header">
-          <button type="button" className="orca-bots-toggle" aria-expanded={groupsExpanded}
-            onClick={() => setGroupsExpanded(value => !value)}>
-            群聊 {groupsExpanded ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
-          </button>
-          <Button className="orca-icon-action" aria-label="新建群聊" title="新建群聊"
-            onClick={() => { setGroupsExpanded(true); onCreateGroup?.(); }}>
-            <IconPlus size={14} />
-          </Button>
-        </div>
-        {groupsExpanded && groups.length > 0 && <div className="orca-bots-list">
-          {groups.map(group => <button type="button" key={group.group_id}
-            className="orca-bot-row" aria-current={selectedGroupId === group.group_id ? "page" : undefined}
-            onClick={() => onOpenGroup?.(group.group_id)}>
-            <IconMessages size={14} />
-            <span className="orca-bot-name truncate">{group.name}</span>
-          </button>)}
-        </div>}
-      </section>}
 
       {/* Layer 2 & 3: Projects header + Project groups with nested Sessions */}
       <div className="orca-projects-scroll">

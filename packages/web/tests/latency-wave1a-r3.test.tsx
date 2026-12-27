@@ -433,7 +433,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
     expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "c" } });
 
     // r must remain cleanly usable on remote node
-    expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("remote");
+    expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("remote");
     replies["thread.prompt"] = "turn-r-after-cancel";
     typeIn("消息", "Stay on r");
     await click("发送");

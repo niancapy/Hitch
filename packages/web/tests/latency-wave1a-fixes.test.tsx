@@ -386,7 +386,7 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
 
     // History still shows t1, device MUST remain "local" (not half-switched to "remote"), and composer MUST NOT be locked!
     expect(screen.getByText("Local T1 history")).toBeTruthy();
-    expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("local");
+    expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("local");
     expect((screen.getByLabelText("消息") as HTMLTextAreaElement).disabled).toBe(false);
     expect(screen.getByRole("alert").textContent).toContain("Remote subscribe denied");
 

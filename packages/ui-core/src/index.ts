@@ -16,6 +16,7 @@ export * from "./Timeline";
 export * from "./components/CommandPalette";
 export * from "./components/ContextMenu";
 export * from "./components/OrcaSidebar";
+export * from "./components/ModelPickerPopover";
 export * from "./components/GroupChatPanel";
 export * from "./components/MessageQueueTray";
 export * from "./components/ThreadApprovalBar";

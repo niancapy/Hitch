@@ -370,28 +370,28 @@ describe("App desktop titlebar integration", () => {
     const toggleBtn = screen.getByRole("button", { name: "切换侧栏" });
     // Initially closed in narrow 980px drawer mode
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByRole("dialog", { name: "对话列表" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "工作区列表" })).toBeNull();
 
     // 1. macOS menu toggle-sidebar opens drawer and flips aria-expanded to true
     act(() => {
       menuListener?.({ payload: "toggle-sidebar" });
     });
-    expect(screen.getByRole("dialog", { name: "对话列表" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "工作区列表" })).toBeTruthy();
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
 
     // 2. Cmd+B closes drawer and flips aria-expanded to false
     fireEvent.keyDown(window, { key: "b", metaKey: true });
-    expect(screen.queryByRole("dialog", { name: "对话列表" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "工作区列表" })).toBeNull();
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
 
     // 3. Ctrl+B opens drawer again and flips aria-expanded to true
     fireEvent.keyDown(window, { key: "b", ctrlKey: true });
-    expect(screen.getByRole("dialog", { name: "对话列表" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "工作区列表" })).toBeTruthy();
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
 
     // 4. Button click closes drawer and flips aria-expanded to false
     fireEvent.click(toggleBtn);
-    expect(screen.queryByRole("dialog", { name: "对话列表" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "工作区列表" })).toBeNull();
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
 
     // Optimization check: single shared resize listener and single initial state query in App

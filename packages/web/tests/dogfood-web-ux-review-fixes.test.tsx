@@ -247,16 +247,18 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
     });
 
     await clickButton("Codex · t-perm");
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("ask");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("ask");
 
     // 1. User selects auto and sends msg 1 (remains in flight)
-    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "auto" } });
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "First auto task" } });
     await clickButton("发送");
 
-    // 2. While msg 1 is in flight, user switches dropdown to read_only for next queued msg
-    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "read_only" } });
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+    // 2. While msg 1 is in flight, user switches permission popover to read_only for next queued msg
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
 
     // 3. Msg 1's auto prompt resolves -> updates thread summary permission_mode to "auto"
     await act(async () => {
@@ -266,8 +268,8 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
       event: makeEvent("t-perm", 3, "turn_started", { has_checkpoint: true }, "turn-2"),
     });
 
-    // Dropdown MUST still be read_only (NOT silently overwritten to auto!)
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+    // Permission MUST still be read_only (NOT silently overwritten to auto!)
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
 
     // 4. Enqueue second message -> frozen_config.permission_mode MUST be read_only!
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Second read_only task" } });
@@ -292,7 +294,7 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
       socket.onopen!();
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
   });
 
   it("[P0-2] existing thread always explicitly sends chosen permission_mode even after ask -> auto(fail) -> ask retry", async () => {
@@ -315,16 +317,18 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
     });
 
     await clickButton("Codex · t-retry");
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("ask");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("ask");
 
     // 1. Switch to auto and fail (simulating backend persisting auto before endpoint failure)
-    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "auto" } });
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Risky run" } });
     await clickButton("发送");
     expect(screen.getByRole("alert").textContent).toContain("endpoint failed");
 
     // 2. Switch back to ask and retry -> MUST explicitly carry permission_mode: "ask"
-    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "ask" } });
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /每次询问/ }));
     await clickButton("发送");
 
     const promptCalls = calls.filter(c => c.method === "thread.prompt");
@@ -425,7 +429,10 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
 
     // Switch Studio Composer target node from Node A -> Node B (empty engines)
     await act(async () => {
-      fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote-b" } });
+      fireEvent.click(screen.getByRole("button", { name: /^目标设备/ }));
+    });
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("menu", { name: "选择运行设备" })).getByRole("menuitemradio", { name: /Node B/ }));
     });
 
     // 1. Clicking Composer empty-engine CTA MUST open Node B settings (NOT Node A!)
@@ -439,7 +446,7 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
       fireEvent.click(within(screen.getByRole("navigation", { name: "设置设备" })).getByRole("button", { name: /Node A/ }));
     });
     expect(within(settingsPage).getByRole("heading", { name: "Node A" })).toBeTruthy();
-    await clickButton("对话");
+    await clickButton("工作区");
 
     // 2. Click Welcome one-click enable on Node B while settingsId is still Node A
     const enableDetected = await screen.findByRole("button", { name: /一键启用检测到的引擎/ });
@@ -490,12 +497,12 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
     expect(screen.getAllByText(/正在探测本机引擎状态/).length).toBeGreaterThan(0);
 
     // Switch away to Studio and back to Settings while probe #1 is STILL in flight -> MUST share same request!
-    await clickButton("对话");
+    await clickButton("工作区");
     await clickButton("设备设置");
     expect(calls.filter(c => c.method === "node.agents_probe")).toHaveLength(1);
 
     // Switch away BEFORE probe #1 rejects
-    await clickButton("对话");
+    await clickButton("工作区");
     await act(async () => {
       resolveProbe1(new Error("probe daemon timeout"));
     });
@@ -585,10 +592,10 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
     // Must trigger a fresh agent.capabilities_refresh after enabling!
     expect(calls.filter(c => c.method === "agent.capabilities_refresh").length).toBeGreaterThanOrEqual(2);
 
-    // Go back to Studio -> Composer #models datalist immediately has gpt-5.3-codex!
-    await clickButton("对话");
-    const modelOptions = Array.from(document.querySelectorAll("#models option")).map(el => el.getAttribute("value"));
-    expect(modelOptions).toContain("gpt-5.3-codex");
+    // Go back to Studio -> Composer model picker immediately has gpt-5.3-codex!
+    await clickButton("工作区");
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    expect(within(screen.getByRole("dialog", { name: "选择模型与智能体" })).getByRole("option", { name: /gpt-5\.3-codex/ })).toBeTruthy();
   });
 
   it("[P1-3] clears new-draft workspace_path by draft version after thread.create succeeds without wiping newer edits", async () => {
@@ -657,7 +664,9 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
       },
     });
 
-    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "high" } });
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "选择模型与智能体" })).getByRole("button", { name: "推理强度：高" }));
+    fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Think deeply" } });
     await clickButton("发送");
 
@@ -761,7 +770,8 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
     });
 
     // 1. Blank draft: pick auto and send msg 1 (thread.create stays pending)
-    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "auto" } });
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "First auto message" } });
     await clickButton("发送");
 
@@ -771,7 +781,8 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
     });
 
     // 2. While thread.create is still in flight, switch permission to read_only and type next draft
-    fireEvent.change(screen.getByLabelText("权限模式"), { target: { value: "read_only" } });
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Second read_only draft" } });
 
     // 3. thread.create resolves with permission_mode: "auto" and activates the new thread
@@ -781,7 +792,7 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
 
     // Draft text AND read_only permission choice must BOTH migrate to t-new-perm
     expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Second read_only draft");
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
 
     // 4. Enqueue second draft while first prompt is still running -> must carry read_only (NOT auto!)
     await clickButton(/加入队列/);
@@ -804,7 +815,7 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
     push("event.thread_event", {
       event: makeEvent("t-new-perm", 2, "turn_completed", { final_text: "Done" }, "turn-1"),
     });
-    expect((screen.getByLabelText("权限模式") as HTMLSelectElement).value).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
 
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Third read_only prompt" } });
     await clickButton("发送");
@@ -938,10 +949,11 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
     });
     expect(calls.filter(c => c.method === "agent.capabilities_refresh")).toHaveLength(4);
 
-    await clickButton("对话");
-    const modelOptions = Array.from(document.querySelectorAll("#models option")).map(el => el.getAttribute("value"));
-    expect(modelOptions).toContain("gpt-5.3-codex");
-    expect(modelOptions).toContain("o4-mini");
+    await clickButton("工作区");
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    const picker = screen.getByRole("dialog", { name: "选择模型与智能体" });
+    expect(within(picker).getByRole("option", { name: /gpt-5\.3-codex/ })).toBeTruthy();
+    expect(within(picker).getByRole("option", { name: /o4-mini/ })).toBeTruthy();
   });
 
   it("[P1-4] clearing both existing model and non-empty effort resolves effective default model instead of silently skipping thread.set_model", async () => {
@@ -966,12 +978,17 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
     });
 
     await clickButton("Codex · t-clear-");
-    expect((screen.getByLabelText("模型") as HTMLInputElement).value).toBe("o4-mini");
-    expect((screen.getByLabelText("推理档位") as HTMLInputElement).value).toBe("high");
+    const trigger = screen.getByRole("button", { name: /选择模型与智能体/ });
+    expect(trigger.textContent).toContain("o4-mini");
+    expect(trigger.textContent).toContain("高");
 
-    // Clear BOTH model and effort back to empty
-    fireEvent.change(screen.getByLabelText("模型"), { target: { value: "" } });
-    fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "" } });
+    // Clear BOTH model and effort back to empty via ModelPickerPopover
+    fireEvent.click(trigger);
+    const dlg = screen.getByRole("dialog", { name: "选择模型与智能体" });
+    fireEvent.click(within(dlg).getByRole("button", { name: "重置推理强度" }));
+    fireEvent.click(within(dlg).getByRole("button", { name: "手动输入模型 ID…" }));
+    fireEvent.change(within(dlg).getByLabelText("自定义模型 ID"), { target: { value: "" } });
+    fireEvent.click(within(dlg).getByRole("button", { name: "应用" }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Reset to default model and effort" } });
     await clickButton("发送");
 
