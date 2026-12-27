@@ -29,9 +29,35 @@ export type EngineOption = {
   defaultEffort: string;
   models: RichModelCandidate[];
   reasoningEfforts: string[];
+  explicitReasoningEfforts?: string[];
   staleReason?: string | null;
   ready: boolean;
 };
+
+export function resolveEffectiveReasoningEffort(
+  currentEffort: string | null | undefined,
+  explicitSupportedEfforts: readonly string[] | undefined,
+  fallbackEffort?: string | null,
+): string {
+  const trimmedCurrent = (currentEffort ?? "").trim();
+  if (explicitSupportedEfforts === undefined) {
+    return trimmedCurrent;
+  }
+  if (explicitSupportedEfforts.length === 0) {
+    return "";
+  }
+  if (!trimmedCurrent) {
+    return "";
+  }
+  if (explicitSupportedEfforts.includes(trimmedCurrent)) {
+    return trimmedCurrent;
+  }
+  const trimmedFallback = (fallbackEffort ?? "").trim();
+  if (trimmedFallback && explicitSupportedEfforts.includes(trimmedFallback)) {
+    return trimmedFallback;
+  }
+  return "";
+}
 
 const DEFAULT_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"] as const;
 
@@ -107,7 +133,7 @@ export function extractEngineModels(
   slotKey: string,
   snapshot: NodeSettingsSnapshot,
   capability?: CachedAgentCapability,
-): { models: RichModelCandidate[]; slotEfforts: string[] } {
+): { models: RichModelCandidate[]; slotEfforts: string[]; explicitSlotEfforts: string[] | undefined } {
   const byId = new Map<string, RichModelCandidate>();
 
   const addCandidate = (candidate: RichModelCandidate | null) => {
@@ -149,9 +175,9 @@ export function extractEngineModels(
     }
   }
 
-  const slotCapEfforts = capAny ? parseEffortList(capAny.reasoning_efforts) : undefined;
-  const slotEfforts = slotCapEfforts !== undefined ? slotCapEfforts : [...DEFAULT_EFFORT_LEVELS];
-  return { models: Array.from(byId.values()), slotEfforts };
+  const explicitSlotEfforts = capAny ? parseEffortList(capAny.reasoning_efforts) : undefined;
+  const slotEfforts = explicitSlotEfforts !== undefined ? explicitSlotEfforts : [...DEFAULT_EFFORT_LEVELS];
+  return { models: Array.from(byId.values()), slotEfforts, explicitSlotEfforts };
 }
 
 export type ModelPickerPopoverProps = {
@@ -250,7 +276,7 @@ export function ModelPickerPopover({
 
     if (unlistedSlotKey) {
       const cap = capBySlot.get(unlistedSlotKey);
-      const { models, slotEfforts } = extractEngineModels(unlistedSlotKey, snapshot, cap);
+      const { models, slotEfforts, explicitSlotEfforts } = extractEngineModels(unlistedSlotKey, snapshot, cap);
       list.push({
         slotKey: unlistedSlotKey,
         label: adapterSlotDisplayName(unlistedSlotKey, true),
@@ -258,6 +284,7 @@ export function ModelPickerPopover({
         defaultEffort: "",
         models,
         reasoningEfforts: slotEfforts,
+        explicitReasoningEfforts: explicitSlotEfforts,
         staleReason: cap?.stale_reason ?? null,
         ready: true,
       });
@@ -269,7 +296,7 @@ export function ModelPickerPopover({
       if (list.some(item => item.slotKey === slotKey)) continue;
       const cap = capBySlot.get(slotKey);
       const probe = probeBySlot.get(slotKey);
-      const { models, slotEfforts } = extractEngineModels(slotKey, snapshot, cap);
+      const { models, slotEfforts, explicitSlotEfforts } = extractEngineModels(slotKey, snapshot, cap);
       list.push({
         slotKey,
         adapter: cfg.adapter,
@@ -278,6 +305,7 @@ export function ModelPickerPopover({
         defaultEffort: cfg.default_effort ?? "",
         models,
         reasoningEfforts: slotEfforts,
+        explicitReasoningEfforts: explicitSlotEfforts,
         staleReason: cap?.stale_reason ?? null,
         ready: probe ? Boolean(probe.binary_found) : true,
       });
@@ -297,23 +325,6 @@ export function ModelPickerPopover({
       setManualDraft(modelValue);
     }
   }, [isOpen, activeSlotKey]);
-
-  useLayoutEffect(() => {
-    if (!isOpen || !triggerRef.current) return;
-    const updatePosition = () => {
-      if (!triggerRef.current) return;
-      const tRect = triggerRef.current.getBoundingClientRect();
-      const pRect = popoverRef.current?.getBoundingClientRect();
-      setPos(computePopoverRect(tRect, pRect?.width || 380, pRect?.height || 340));
-    };
-    updatePosition();
-    window.addEventListener("resize", updatePosition);
-    window.addEventListener("scroll", updatePosition, true);
-    return () => {
-      window.removeEventListener("resize", updatePosition);
-      window.removeEventListener("scroll", updatePosition, true);
-    };
-  }, [isOpen, search, browsingSlot, manualOpen, engineOptions.length]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -377,18 +388,15 @@ export function ModelPickerPopover({
   const activeModelId = modelValue.trim();
   const activeModelMeta = activeEngine?.models.find(m => m.id === activeModelId);
   const triggerModelLabel = activeModelMeta?.displayName || activeModelId || (activeEngine ? `${activeEngine.label} 默认` : "未启用引擎");
-  const activeSupportedEfforts =
+  const activeExplicitEfforts =
     activeModelMeta?.reasoningEfforts !== undefined
       ? activeModelMeta.reasoningEfforts
-      : (activeEngine?.reasoningEfforts ?? []);
-  const rawEffectiveEffort =
-    effortValue.trim() || activeModelMeta?.defaultEffort || activeEngine?.defaultEffort || "";
-  const effectiveEffort =
-    activeSupportedEfforts.length === 0
-      ? ""
-      : activeSupportedEfforts.includes(rawEffectiveEffort)
-        ? rawEffectiveEffort
-        : effortValue.trim() || "";
+      : activeEngine?.explicitReasoningEfforts;
+  const effectiveEffort = resolveEffectiveReasoningEffort(
+    effortValue,
+    activeExplicitEfforts,
+    activeModelMeta?.defaultEffort ?? activeEngine?.defaultEffort,
+  );
   const triggerEffortLabel = formatReasoningEffortLabel(effectiveEffort);
 
   // Determine supported reasoning efforts for the currently viewed / active model
@@ -397,24 +405,88 @@ export function ModelPickerPopover({
     sliderEngine?.slotKey === activeEngine?.slotKey
       ? sliderEngine?.models.find(m => m.id === activeModelId)
       : sliderEngine?.models[0];
+  const sliderExplicitEfforts =
+    sliderModelMeta?.reasoningEfforts !== undefined
+      ? sliderModelMeta.reasoningEfforts
+      : sliderEngine?.explicitReasoningEfforts;
+  const sliderEffectiveEffort = resolveEffectiveReasoningEffort(
+    effortValue,
+    sliderExplicitEfforts,
+    sliderModelMeta?.defaultEffort ?? sliderEngine?.defaultEffort,
+  );
   const effortOptions = useMemo(() => {
     const base = sliderModelMeta?.reasoningEfforts ?? sliderEngine?.reasoningEfforts ?? [];
     if (base.length === 0) return [];
-    const cur = effortValue.trim();
-    if (cur && !base.includes(cur)) {
-      return [...base, cur];
+    if (sliderEffectiveEffort && !base.includes(sliderEffectiveEffort)) {
+      return [...base, sliderEffectiveEffort];
     }
     return base;
-  }, [sliderModelMeta, sliderEngine, effortValue]);
+  }, [sliderModelMeta, sliderEngine, sliderEffectiveEffort]);
 
   const activeEffortIdx = useMemo(() => {
     if (effortOptions.length === 0) return -1;
-    const cur = effortValue.trim() || sliderModelMeta?.defaultEffort || sliderEngine?.defaultEffort || "";
+    const cur = sliderEffectiveEffort || sliderModelMeta?.defaultEffort || sliderEngine?.defaultEffort || "";
     const exact = effortOptions.indexOf(cur);
     if (exact >= 0) return exact;
     const medIdx = effortOptions.indexOf("medium");
     return medIdx >= 0 ? medIdx : 0;
-  }, [effortOptions, effortValue, sliderModelMeta, sliderEngine]);
+  }, [effortOptions, sliderEffectiveEffort, sliderModelMeta, sliderEngine]);
+
+  const isSpinning = Boolean(refreshing || localRefreshing);
+  const viewedModelsCount = viewedEngine?.models.length ?? 0;
+  const totalModelsCount = useMemo(
+    () => engineOptions.reduce((sum, engine) => sum + engine.models.length, 0),
+    [engineOptions],
+  );
+
+  useLayoutEffect(() => {
+    if (!isOpen || !triggerRef.current) return;
+    const updatePosition = (observedWidth = 0, observedHeight = 0) => {
+      if (!triggerRef.current) return;
+      const tRect = triggerRef.current.getBoundingClientRect();
+      const pRect = popoverRef.current?.getBoundingClientRect();
+      const width = pRect && pRect.width > 0 ? pRect.width : observedWidth > 0 ? observedWidth : 380;
+      const height = pRect && pRect.height > 0 ? pRect.height : observedHeight > 0 ? observedHeight : 340;
+      const next = computePopoverRect(tRect, width, height);
+      setPos(prev =>
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.width === next.width &&
+        prev.maxHeight === next.maxHeight
+          ? prev
+          : next,
+      );
+    };
+    updatePosition();
+    let resizeObserver: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined" && popoverRef.current) {
+      resizeObserver = new ResizeObserver(entries => {
+        const latest = entries[entries.length - 1];
+        const rect = latest?.contentRect;
+        updatePosition(rect?.width ?? 0, rect?.height ?? 0);
+      });
+      resizeObserver.observe(popoverRef.current);
+    }
+    const onViewportChange = () => updatePosition();
+    window.addEventListener("resize", onViewportChange);
+    window.addEventListener("scroll", onViewportChange, true);
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", onViewportChange);
+      window.removeEventListener("scroll", onViewportChange, true);
+    };
+  }, [
+    isOpen,
+    search,
+    browsingSlot,
+    manualOpen,
+    engineOptions.length,
+    visibleRows.length,
+    viewedModelsCount,
+    totalModelsCount,
+    effortOptions.length,
+    isSpinning,
+  ]);
 
   const effortFraction =
     effortOptions.length > 1 && activeEffortIdx >= 0 ? activeEffortIdx / (effortOptions.length - 1) : 1;
@@ -495,8 +567,6 @@ export function ModelPickerPopover({
       setLocalRefreshing(false);
     }
   }
-
-  const isSpinning = Boolean(refreshing || localRefreshing);
 
   // Group search results by engine when searching
   const searchGroups = useMemo(() => {
@@ -808,7 +878,7 @@ export function ModelPickerPopover({
                     />
                   </div>
                 </div>
-                {effortValue.trim() && (
+                {sliderEffectiveEffort && (
                   <button
                     type="button"
                     className="orca-mp-effort-clear"

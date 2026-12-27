@@ -33,10 +33,15 @@ import {
 } from "./icons";
 import { adapterDisplayName, adapterKey, adapterSlotDisplayName } from "./adapter";
 import { MessageQueueTray } from "./components/MessageQueueTray";
-import { extractEngineModels, ModelPickerPopover } from "./components/ModelPickerPopover";
+import {
+  extractEngineModels,
+  ModelPickerPopover,
+  resolveEffectiveReasoningEffort,
+} from "./components/ModelPickerPopover";
 import { Badge, Button, Input, Textarea } from "./primitives";
 
 export { adapterDisplayName, adapterKey, adapterSlotDisplayName } from "./adapter";
+export { resolveEffectiveReasoningEffort } from "./components/ModelPickerPopover";
 
 export type Message = {
   text: string;
@@ -205,9 +210,9 @@ function normOpt(value?: string | null): string {
   return (value ?? "").trim();
 }
 
-function buildEditFrozenConfig(edit: EditingQueueState): QueuedMessageConfig {
+function buildEditFrozenConfig(edit: EditingQueueState, resolvedEffort: string): QueuedMessageConfig {
   const trimmedModel = edit.draftModel.trim();
-  const trimmedEffort = edit.draftEffort.trim();
+  const trimmedEffort = resolvedEffort.trim();
   const slotVal = edit.draftSlot?.trim();
   const profileId = edit.originalItem.frozen_config.profile_id;
   return {
@@ -239,21 +244,25 @@ function isQueueEditUnchanged(
   return origAttachments.every((att, idx) => att === nextAttachments[idx]);
 }
 
-function resolveSupportedEffortsForTarget(
+function resolveEffortCapabilitiesForTarget(
   targetSlotKey: string,
   targetModelId: string,
   snapshot: NodeSettingsSnapshot,
   capabilities?: readonly CachedAgentCapability[],
-): { efforts: string[]; defaultEffort: string } {
+): { explicitEfforts: string[] | undefined; defaultEffort: string } {
   const slotCfg = snapshot.agent_configs.find(s => adapterKey(s.adapter) === targetSlotKey);
   const cap = capabilities?.find(c => c.adapter_slot === targetSlotKey);
-  const { models: richModels, slotEfforts } = extractEngineModels(targetSlotKey, snapshot, cap);
+  const { models: richModels, explicitSlotEfforts } = extractEngineModels(targetSlotKey, snapshot, cap);
   const trimmedModel = targetModelId.trim();
   const modelMeta = trimmedModel ? richModels.find(m => m.id === trimmedModel) : undefined;
-  const efforts = modelMeta?.reasoningEfforts !== undefined ? modelMeta.reasoningEfforts : slotEfforts;
+  const explicitEfforts =
+    modelMeta?.reasoningEfforts !== undefined ? modelMeta.reasoningEfforts : explicitSlotEfforts;
   const rawDefault = (modelMeta?.defaultEffort ?? slotCfg?.default_effort ?? "").trim();
-  const defaultEffort = rawDefault && efforts.includes(rawDefault) ? rawDefault : "";
-  return { efforts, defaultEffort };
+  const defaultEffort =
+    explicitEfforts !== undefined
+      ? (rawDefault && explicitEfforts.includes(rawDefault) ? rawDefault : "")
+      : rawDefault;
+  return { explicitEfforts, defaultEffort };
 }
 
 function reconcileEffortForTarget(
@@ -263,18 +272,13 @@ function reconcileEffortForTarget(
   snapshot: NodeSettingsSnapshot,
   capabilities?: readonly CachedAgentCapability[],
 ): string {
-  const { efforts, defaultEffort } = resolveSupportedEffortsForTarget(
+  const { explicitEfforts, defaultEffort } = resolveEffortCapabilitiesForTarget(
     targetSlotKey,
     targetModelId,
     snapshot,
     capabilities,
   );
-  if (efforts.length === 0) return "";
-  const trimmedCurrent = currentEffort.trim();
-  if (trimmedCurrent && efforts.includes(trimmedCurrent)) {
-    return trimmedCurrent;
-  }
-  return defaultEffort;
+  return resolveEffectiveReasoningEffort(currentEffort, explicitEfforts, defaultEffort);
 }
 
 function pathBasename(path: string): string {
@@ -451,7 +455,14 @@ export function Composer({
   const permBtnRef = useRef<HTMLButtonElement>(null);
   const nodeBtnRef = useRef<HTMLButtonElement>(null);
 
-  const [choice, setChoice] = useState(adapter && adapterKey(adapter));
+  const enabled = snapshot.agent_configs.filter(slot => slot.enabled === true);
+  const [choice, setChoice] = useState<string | undefined>(() => {
+    const adapterSlot = adapter ? adapterKey(adapter) : undefined;
+    if (adapterSlot && enabled.some(s => adapterKey(s.adapter) === adapterSlot)) {
+      return adapterSlot;
+    }
+    return enabled[0] ? adapterKey(enabled[0].adapter) : undefined;
+  });
   const [editingQueue, setEditingQueue] = useState<EditingQueueState | null>(null);
   const [submittingQueue, setSubmittingQueue] = useState(false);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
@@ -468,7 +479,6 @@ export function Composer({
     }
   }, [visible]);
 
-  const enabled = snapshot.agent_configs.filter(slot => slot.enabled === true);
   const slot = enabled.find(s => adapterKey(s.adapter) === choice) ?? enabled[0];
   const key = slot && adapterKey(slot.adapter);
 
@@ -507,7 +517,12 @@ export function Composer({
   const payload = adapter && adapterKey(adapter) === key && modelEvent?.payload;
   const selected = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : undefined;
   const initialModel = typeof selected?.model === "string" ? selected.model : slot?.default_model ?? "";
-  const initialEffort = selected ? String(selected.effort ?? "") : slot?.default_effort ?? "";
+
+  const threadContextKey = [
+    snapshot.node_id,
+    threadId,
+    adapter ? adapterKey(adapter) : "",
+  ].join("\0");
 
   const modelEventSyncId = modelEvent
     ? [
@@ -517,18 +532,17 @@ export function Composer({
         rawSelected ? String(rawSelected.effort ?? "") : "",
       ].join("\0")
     : "";
-  const slotDefaultsSig = enabled
-    .map(s => `${adapterKey(s.adapter)}=${s.default_model ?? ""}:${s.default_effort ?? ""}`)
-    .join("|");
-  const externalSourceKey = [
-    snapshot.node_id,
-    threadId,
-    adapter ? adapterKey(adapter) : "",
-    modelEventSyncId,
-    slotDefaultsSig,
-  ].join("\0");
 
-  const [syncedExternalSource, setSyncedExternalSource] = useState(externalSourceKey);
+  const activeSlotDefaultSig = slot
+    ? `${adapterKey(slot.adapter)}=${slot.default_model ?? ""}:${slot.default_effort ?? ""}`
+    : "";
+
+  const [syncedThreadContext, setSyncedThreadContext] = useState(threadContextKey);
+  const [syncedModelEventId, setSyncedModelEventId] = useState(modelEventSyncId);
+  const [syncedSlotDefaultSig, setSyncedSlotDefaultSig] = useState(activeSlotDefaultSig);
+  const [selectionEditVersion, setSelectionEditVersion] = useState(0);
+  const [committedSelectionEditVersion, setCommittedSelectionEditVersion] = useState(0);
+  const selectionEditVersionRef = useRef(0);
   const [modelValue, setModelValue] = useState(() => resolveInitialForSlot(key).model);
   const [effortValue, setEffortValue] = useState(() => resolveInitialForSlot(key).effort);
   const [syncedThreadId, setSyncedThreadId] = useState(threadId);
@@ -538,14 +552,27 @@ export function Composer({
   const [committedPermEditVersion, setCommittedPermEditVersion] = useState(0);
   const permEditVersionRef = useRef(0);
 
-  if (syncedExternalSource !== externalSourceKey) {
-    setSyncedExternalSource(externalSourceKey);
+  const hasExplicitSelection = selectionEditVersion > committedSelectionEditVersion;
+  const hasAnyExplicitSelection = selectionEditVersion > 0;
+
+  if (syncedThreadContext !== threadContextKey) {
+    setSyncedThreadContext(threadContextKey);
+    setSyncedModelEventId(modelEventSyncId);
     const nextSlotKey =
-      syncedThreadId !== threadId && adapter
-        ? (enabled.find(s => adapterKey(s.adapter) === adapterKey(adapter))
-            ? adapterKey(adapter)
-            : key)
-        : key;
+      adapter && enabled.some(s => adapterKey(s.adapter) === adapterKey(adapter))
+        ? adapterKey(adapter)
+        : (enabled[0] ? adapterKey(enabled[0].adapter) : undefined);
+    const nextSlotCfg = nextSlotKey
+      ? enabled.find(s => adapterKey(s.adapter) === nextSlotKey)
+      : undefined;
+    setSyncedSlotDefaultSig(
+      nextSlotCfg
+        ? `${adapterKey(nextSlotCfg.adapter)}=${nextSlotCfg.default_model ?? ""}:${nextSlotCfg.default_effort ?? ""}`
+        : "",
+    );
+    setSelectionEditVersion(0);
+    setCommittedSelectionEditVersion(0);
+    selectionEditVersionRef.current = 0;
     if (choice !== nextSlotKey) {
       setChoice(nextSlotKey);
     }
@@ -554,9 +581,30 @@ export function Composer({
     setEffortValue(nextInitial.effort);
   } else if (choice !== key) {
     setChoice(key);
+    setSyncedSlotDefaultSig(activeSlotDefaultSig);
+    setSelectionEditVersion(0);
+    setCommittedSelectionEditVersion(0);
+    selectionEditVersionRef.current = 0;
     const nextInitial = resolveInitialForSlot(key);
     setModelValue(nextInitial.model);
     setEffortValue(nextInitial.effort);
+  } else {
+    if (syncedModelEventId !== modelEventSyncId) {
+      setSyncedModelEventId(modelEventSyncId);
+      if (!hasExplicitSelection) {
+        const nextInitial = resolveInitialForSlot(key);
+        setModelValue(nextInitial.model);
+        setEffortValue(nextInitial.effort);
+      }
+    }
+    if (syncedSlotDefaultSig !== activeSlotDefaultSig) {
+      setSyncedSlotDefaultSig(activeSlotDefaultSig);
+      if (!hasAnyExplicitSelection && !selected) {
+        const nextInitial = resolveInitialForSlot(key);
+        setModelValue(nextInitial.model);
+        setEffortValue(nextInitial.effort);
+      }
+    }
   }
 
   if (syncedThreadId !== threadId) {
@@ -573,10 +621,28 @@ export function Composer({
     }
   }
 
+  const composerEffortCap = key
+    ? resolveEffortCapabilitiesForTarget(key, modelValue, snapshot, capabilities)
+    : { explicitEfforts: undefined, defaultEffort: "" };
+  const effectiveEffortValue = resolveEffectiveReasoningEffort(
+    effortValue,
+    composerEffortCap.explicitEfforts,
+    composerEffortCap.defaultEffort,
+  );
+  const initialEffortCap = key
+    ? resolveEffortCapabilitiesForTarget(key, initialModel, snapshot, capabilities)
+    : { explicitEfforts: undefined, defaultEffort: "" };
+  const trimmedInitialEffort = selected
+    ? String(selected.effort ?? "").trim()
+    : resolveEffectiveReasoningEffort(
+        slot?.default_effort ?? "",
+        initialEffortCap.explicitEfforts,
+        initialEffortCap.defaultEffort,
+      );
+
   const trimmedModelValue = modelValue.trim();
   const trimmedInitialModel = initialModel.trim();
-  const trimmedEffortValue = effortValue.trim();
-  const trimmedInitialEffort = initialEffort.trim();
+  const trimmedEffortValue = effectiveEffortValue;
   const modelChanged = trimmedModelValue !== trimmedInitialModel;
   const effortChanged = trimmedEffortValue !== trimmedInitialEffort;
   const modelOrEffortChanged = modelChanged || effortChanged;
@@ -626,9 +692,15 @@ export function Composer({
     resolvedTextareaRef.current?.focus();
   }
 
+  function markExplicitSelection() {
+    const nextVersion = selectionEditVersionRef.current + 1;
+    selectionEditVersionRef.current = nextVersion;
+    setSelectionEditVersion(nextVersion);
+  }
+
   function buildFrozenConfig(profileId?: string): QueuedMessageConfig {
     const trimmedModel = modelValue.trim();
-    const trimmedEffort = effortValue.trim();
+    const trimmedEffort = effectiveEffortValue;
     const effectiveModel = trimmedModel || (modelOrEffortChanged ? fallbackDefaultModel : "");
     return {
       ...(key ? { agent_slot: key } : {}),
@@ -639,10 +711,23 @@ export function Composer({
     };
   }
 
+  const editSlotKey = editingQueue ? (editingQueue.draftSlot ?? key ?? "") : "";
+  const editEffortCap =
+    editingQueue && editSlotKey
+      ? resolveEffortCapabilitiesForTarget(editSlotKey, editingQueue.draftModel, snapshot, capabilities)
+      : { explicitEfforts: undefined, defaultEffort: "" };
+  const effectiveEditEffort = editingQueue
+    ? resolveEffectiveReasoningEffort(
+        editingQueue.draftEffort,
+        editEffortCap.explicitEfforts,
+        editEffortCap.defaultEffort,
+      )
+    : "";
+
   const trayCurrentConfig: QueuedMessageConfig = buildFrozenConfig();
   const activeText = editingQueue ? editingQueue.draftText : text;
   const activeModel = editingQueue ? editingQueue.draftModel : modelValue;
-  const activeEffort = editingQueue ? editingQueue.draftEffort : effortValue;
+  const activeEffort = editingQueue ? effectiveEditEffort : effectiveEffortValue;
   const activePermMode = editingQueue ? editingQueue.draftPermissionMode : permMode;
   const activePermInfo = PERMISSION_MODES.find(m => m.value === activePermMode) ?? PERMISSION_MODES[1]!;
 
@@ -701,6 +786,7 @@ export function Composer({
       return;
     }
     if (nextSlot === key) return;
+    markExplicitSelection();
     const nextInitial = resolveInitialForSlot(nextSlot);
     setChoice(nextSlot);
     setModelValue(nextInitial.model);
@@ -730,12 +816,13 @@ export function Composer({
       });
       return;
     }
+    markExplicitSelection();
     const effectiveSlot = nextSlot || key || "";
     const slotChanged = Boolean(nextSlot && nextSlot !== key);
     const nextSlotCfg = effectiveSlot
       ? enabled.find(s => adapterKey(s.adapter) === effectiveSlot)
       : undefined;
-    const seedEffort = slotChanged ? (nextSlotCfg?.default_effort ?? "") : effortValue;
+    const seedEffort = slotChanged ? (nextSlotCfg?.default_effort ?? "") : effectiveEffortValue;
     const nextEffort = effectiveSlot
       ? reconcileEffortForTarget(effectiveSlot, nextModel, seedEffort, snapshot, capabilities)
       : "";
@@ -750,6 +837,7 @@ export function Composer({
     if (editingQueue) {
       setEditingQueue(current => (current ? { ...current, draftEffort: nextEffort } : current));
     } else {
+      markExplicitSelection();
       setEffortValue(nextEffort);
     }
   }
@@ -799,7 +887,7 @@ export function Composer({
           if (inputDisabled || (!editingQueue && submitDisabled) || !trimmed) return;
 
           if (editingQueue) {
-            const frozenConfig = buildEditFrozenConfig(editingQueue);
+            const frozenConfig = buildEditFrozenConfig(editingQueue, effectiveEditEffort);
             if (isQueueEditUnchanged(editingQueue, trimmed, frozenConfig)) {
               setEditingQueue(null);
               return;
@@ -836,11 +924,12 @@ export function Composer({
 
           const rawText = text;
           const model = modelValue.trim();
-          const effort = effortValue.trim();
+          const effort = effectiveEffortValue;
           const changed = modelOrEffortChanged;
           const effectiveModel = model || (changed ? fallbackDefaultModel : "");
           const trimmedWorkspace = workspacePath?.trim();
           const submitPermEditVersion = permEditVersionRef.current;
+          const submitSelectionEditVersion = selectionEditVersionRef.current;
           const sent = await onSend({
             text: trimmed,
             rawText,
@@ -852,8 +941,13 @@ export function Composer({
             permission_mode: permMode,
             ...(trimmedWorkspace ? { workspace_path: trimmedWorkspace } : {}),
           });
-          if (sent && permEditVersionRef.current === submitPermEditVersion) {
-            setCommittedPermEditVersion(v => Math.max(v, submitPermEditVersion));
+          if (sent) {
+            if (permEditVersionRef.current === submitPermEditVersion) {
+              setCommittedPermEditVersion(v => Math.max(v, submitPermEditVersion));
+            }
+            if (selectionEditVersionRef.current === submitSelectionEditVersion) {
+              setCommittedSelectionEditVersion(v => Math.max(v, submitSelectionEditVersion));
+            }
           }
         }}
       >

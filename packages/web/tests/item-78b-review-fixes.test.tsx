@@ -423,4 +423,152 @@ describe("Item 78-B Review Fixes (web App)", () => {
     fireEvent.keyDown(window, { key: ",", ctrlKey: true });
     expect(screen.queryByRole("menu", { name: "选择运行设备" })).toBeNull();
   });
+
+  it("R2 P1-2 (end-to-end): preserves minimal effort without calling thread.set_model when capabilities omit reasoning_efforts", async () => {
+    const thread: ThreadSummary = {
+      thread_id: "t-unk",
+      origin_node_id: "local",
+      adapter: { slot: "codex" },
+      thread_kind: "direct",
+      status: "idle",
+      permission_mode: "ask",
+      workspace_path: "/repos/hitch",
+      project_id: null,
+      issue_id: null,
+      bot_id: null,
+      trace_id: "trace-unk",
+      created_at_ms: 1000,
+      updated_at_ms: 1000,
+      last_seq: 2,
+    };
+    const modelEvent: ThreadEvent = {
+      thread_id: "t-unk",
+      turn_id: "turn-1",
+      seq: 2,
+      item_id: null,
+      event_kind: "model_changed",
+      created_at_ms: 1000,
+      payload: { model: "gpt-5.4", effort: "minimal" },
+    };
+
+    const { calls } = await mountApp({
+      threads: [thread],
+      replies: {
+        "thread.subscribe": [modelEvent],
+        "agent.capabilities_refresh": {
+          entries: [
+            {
+              adapter_slot: "codex",
+              capability_source_version: "1",
+              models: ["gpt-5.4"],
+              modes: [],
+              has_model_select: true,
+              authority: "authoritative",
+              stale_reason: null,
+              probed_at_ms: 1,
+            },
+          ],
+          degraded_slots: [],
+        },
+      },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Codex · t-unk" }));
+    });
+
+    fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "保持原档位发送" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    });
+
+    expect(calls.filter(c => c.method === "thread.set_model")).toHaveLength(0);
+    expect(calls.some(c => c.method === "thread.prompt")).toBe(true);
+  });
+
+  it("R2 P1-1 (end-to-end): preserves cross-engine Codex Tiny selection and sends thread.set_model even after saving Claude defaults", async () => {
+    const thread: ThreadSummary = {
+      thread_id: "t-r2-e2e",
+      origin_node_id: "local",
+      adapter: { slot: "codex" },
+      thread_kind: "direct",
+      status: "idle",
+      permission_mode: "ask",
+      workspace_path: "/repos/hitch",
+      project_id: null,
+      issue_id: null,
+      bot_id: null,
+      trace_id: "trace-r2-e2e",
+      created_at_ms: 1000,
+      updated_at_ms: 1000,
+      last_seq: 2,
+    };
+    const modelEvent: ThreadEvent = {
+      thread_id: "t-r2-e2e",
+      turn_id: "turn-1",
+      seq: 2,
+      item_id: null,
+      event_kind: "model_changed",
+      created_at_ms: 1000,
+      payload: { model: "gpt-5.4-prev", effort: "low" },
+    };
+
+    let currentSettings = makeSettings();
+    const { calls } = await mountApp({
+      threads: [thread],
+      replies: {
+        "thread.subscribe": [modelEvent],
+        "node.settings_get": () => currentSettings,
+        "node.settings_patch": () => {
+          currentSettings = {
+            ...currentSettings,
+            config_revision: currentSettings.config_revision + 1,
+            agent_configs: currentSettings.agent_configs.map(cfg =>
+              cfg.adapter.slot === "claude"
+                ? { ...cfg, default_model: "claude-opus-4", default_effort: "high" }
+                : cfg,
+            ),
+          };
+          return currentSettings;
+        },
+      },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Codex · t-r2-e2e" }));
+    });
+
+    // Pick Codex Tiny via cross-engine search
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    const dialog = screen.getByRole("dialog", { name: "选择模型与智能体" });
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Claude" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "搜索所有模型和智能体" }), {
+      target: { value: "Codex Tiny" },
+    });
+    fireEvent.click(within(dialog).getByRole("option", { name: /Codex Tiny/ }));
+    expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("Codex Tiny");
+
+    // Go to Settings, save Claude defaults, return to 工作区
+    fireEvent.click(screen.getByRole("button", { name: "设备设置" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存 Claude" }));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "工作区" }));
+
+    // Selection must still be Codex Tiny, and sending must invoke thread.set_model with codex-tiny
+    expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("Codex Tiny");
+    fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "发送新模型" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    });
+
+    const setModelCall = calls.find(c => c.method === "thread.set_model");
+    expect(setModelCall?.params).toEqual({
+      thread_id: "t-r2-e2e",
+      adapter: { slot: "codex" },
+      model: "codex-tiny",
+      effort: null,
+    });
+    expect(calls.some(c => c.method === "thread.prompt")).toBe(true);
+  });
 });
