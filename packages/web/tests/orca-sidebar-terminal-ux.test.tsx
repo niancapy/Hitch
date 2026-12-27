@@ -1028,21 +1028,20 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "在 remote-slow-repo 新建对话" }));
     });
+    expect(screen.getByText("正在切换目标设备…")).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).disabled).toBe(true);
 
     // 3. While remote load is pending, user clicks back on the already-open local tab
     await act(async () => {
       fireEvent.click(localTabBtn);
     });
 
-    // 4. Late remote snapshot resolves after user already returned to local tab
-    await act(async () => {
-      resolveRemoteSettings(remoteSettings);
-      await Promise.resolve();
-    });
-
-    // 5. Local tab must remain active and sending on local thread must NOT be disabled
+    // 4. BEFORE remote snapshot resolves, returning to local tab MUST immediately unlock input and allow sending
+    expect(screen.queryByText("正在切换目标设备…")).toBeNull();
     expect(within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t-local-/ }).getAttribute("aria-pressed")).toBe("true");
-    const composerInput = screen.getByRole("textbox", { name: "消息" });
+    expect((screen.getByRole("combobox", { name: "目标设备" }) as HTMLSelectElement).value).toBe("local");
+    const composerInput = screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement;
+    expect(composerInput.disabled).toBe(false);
     fireEvent.change(composerInput, { target: { value: "continue on local" } });
     const sendBtn = screen.getByRole("button", { name: "发送" }) as HTMLButtonElement;
     expect(sendBtn.disabled).toBe(false);
@@ -1054,6 +1053,87 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     expect(promptCall).toBeTruthy();
     expect((promptCall!.params as { thread_id: string }).thread_id).toBe("t-local-open");
     expect(calls.filter(c => c.method === "thread.create")).toHaveLength(0);
+
+    // 5. Late remote snapshot resolves after user already returned and sent on local tab -> MUST NOT overwrite local state
+    await act(async () => {
+      resolveRemoteSettings(remoteSettings);
+      await Promise.resolve();
+    });
+
+    expect(within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t-local-/ }).getAttribute("aria-pressed")).toBe("true");
+    expect((screen.getByRole("combobox", { name: "目标设备" }) as HTMLSelectElement).value).toBe("local");
+    expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).disabled).toBe(false);
+    expect(calls.filter(c => c.method === "thread.create")).toHaveLength(0);
+  });
+
+  it("Final race 2b: uncancelled remote project '+' prepareNodeLoad shows loading and surfaces errors while unlocking composer", async () => {
+    const remoteProject: ProjectSummary = {
+      project_id: "proj-remote-err",
+      name: "remote-err-repo",
+      conventions_path: null,
+      max_auto_cycles: 3,
+      verify_commands: [],
+      mount_count: 1,
+      active_issue_count: 0,
+      last_hlc_key: "1",
+    };
+    const remoteMount: ProjectMount = {
+      mount_id: "m-remote-err",
+      project_id: "proj-remote-err",
+      node_id: "remote-1",
+      local_path: "/srv/repos/remote-err-repo",
+      role: "primary-dev",
+      strategy_kind: "git_worktree",
+      worktree_include: [],
+      setup_commands: [],
+      verify_commands: [],
+      deleted: false,
+      last_hlc_key: "1",
+    };
+
+    let resolveRemoteSettings!: (value: NodeSettingsSnapshot | Error) => void;
+    const remoteSettingsPromise = new Promise<NodeSettingsSnapshot | Error>(resolve => {
+      resolveRemoteSettings = resolve;
+    });
+
+    await mountApp({
+      projects: [remoteProject],
+      mounts: [remoteMount],
+      replies: {
+        "hosts.list": {
+          local_node_id: "local",
+          local_display_name: "MacBook-Pro",
+          servers: [
+            {
+              node_id: "remote-1",
+              alias: "Dev-Remote",
+              endpoint_url: "http://remote-1:9400",
+              online: true,
+              latency_ms: 15,
+              daemon_version: "2.0.0",
+            },
+          ],
+          ssh_targets: [],
+        },
+        "node.settings_get": (params?: { target_node_id?: string }) =>
+          params?.target_node_id === "remote-1" ? remoteSettingsPromise : makeSettings(),
+      },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "在 remote-err-repo 新建对话" }));
+    });
+    expect(screen.getByText("正在切换目标设备…")).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).disabled).toBe(true);
+
+    await act(async () => {
+      resolveRemoteSettings(new Error("remote node unreachable"));
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("正在切换目标设备…")).toBeNull();
+    expect(screen.getAllByRole("alert").some(el => el.textContent?.includes("remote node unreachable"))).toBe(true);
+    expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).disabled).toBe(false);
   });
 
   it("Final race 3: switching to a terminal while its background pty.kill is in flight still falls back to a valid visible pane", async () => {

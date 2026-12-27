@@ -273,6 +273,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     token: number;
     epoch: number;
     targetId: string;
+    lockComposer?: boolean;
   };
   const nextSubTokenRef = useRef(0);
   const nextColdSwitchTokenRef = useRef(0);
@@ -3111,11 +3112,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return;
     }
 
+    setError("");
     bumpChatNavEpoch();
     const capturedEpoch = chatNavEpochRef.current;
     const controller = new AbortController();
+    const switchToken = ++nextColdSwitchTokenRef.current;
     coldSwitchControllerRef.current = controller;
-    void run(async () => {
+    setPendingSwitchState({
+      token: switchToken,
+      epoch: capturedEpoch,
+      targetId: "",
+      lockComposer: true,
+    });
+    void (async () => {
       try {
         const prepared = await gateway.prepareNodeLoad(targetNodeId, controller.signal);
         if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) {
@@ -3137,13 +3146,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
         activate("");
       } catch (err) {
         if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) return;
-        throw err;
+        gateway.setError((err as Error)?.message || String(err));
       } finally {
         if (coldSwitchControllerRef.current === controller) {
           coldSwitchControllerRef.current = null;
         }
+        if (pendingSwitchRef.current?.token === switchToken) {
+          setPendingSwitchState(null);
+        }
       }
-    });
+    })();
   }
 
   const sidebar = (
@@ -3278,6 +3290,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     active,
   );
   const coldSwitchPending = Boolean(pendingSwitch && pendingSwitch.epoch === chatNavEpoch);
+  const draftSwitchPending = Boolean(coldSwitchPending && pendingSwitch?.lockComposer);
   const submitSyncBlocked = nodeSyncPending || threadSyncPending || coldSwitchPending || staleRunningQueueBlocked;
 
   const enabledSnapshotSlots = useMemo(
@@ -3444,6 +3457,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           },
         ]}
       />}
+      {draftSwitchPending && <div className="row" role="status">正在切换目标设备…</div>}
       {snapshot && <Composer key={[snapshot.node_id, draftKey, thread && adapterKey(thread.adapter)].join("/")}
         snapshot={snapshot} nodes={online}
         capabilities={gateway.capabilitiesByNode[snapshot.node_id]}
@@ -3458,9 +3472,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         onWorkspacePathChange={!thread ? (cwd => setDraftWorkspaceForNode(snapshot.node_id, cwd)) : undefined}
         onOpenSettings={openModelsSettings}
         text={message} onTextChange={setMessage}
-        busy={busy}
+        busy={busy || draftSwitchPending}
         threadRunning={composerThreadRunning}
-        disabled={busy}
+        disabled={busy || draftSwitchPending}
         submitDisabled={submitSyncBlocked}
         approvalBar={thread && activeThreadRequests.length > 0 ? (
           <ThreadApprovalBar
