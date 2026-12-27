@@ -1737,9 +1737,10 @@ export function useGateway(
       explicitRevision > appliedRevision;
     if (explicitRevision !== undefined) {
       recordNodeConfigRevision(nodeId, explicitRevision);
-      if (appliedRevision === undefined || explicitRevision > appliedRevision) {
-        capabilitiesAppliedRevisionRef.current.set(nodeId, explicitRevision);
-      }
+      capabilitiesAppliedRevisionRef.current.set(
+        nodeId,
+        appliedRevision !== undefined ? Math.max(appliedRevision, explicitRevision) : explicitRevision,
+      );
     }
 
     const existingEntries = capabilitiesByNodeRef.current[nodeId] ?? [];
@@ -1816,6 +1817,8 @@ export function useGateway(
       capabilitiesConfigSigRef.current.set(nodeId, configSig);
     }
     const requestEpoch = reconnectEpochRef.current;
+    const capturedRevision =
+      settingsRevision ?? (force ? knownNodeRevisionRef.current.get(nodeId) : undefined);
     const version = (capabilitiesVersion.current.get(nodeId) ?? 0) + 1;
     capabilitiesVersion.current.set(nodeId, version);
     if (force) {
@@ -1824,7 +1827,7 @@ export function useGateway(
     try {
       const result = await client.agentCapabilitiesRefresh({ node_id: nodeId, force });
       if (stateRef.current !== "connected" || requestEpoch !== reconnectEpochRef.current) return;
-      applyCapabilitiesResult(nodeId, result, version, false, settingsRevision, force);
+      applyCapabilitiesResult(nodeId, result, version, false, capturedRevision, force);
     } catch (err) {
       // Preserve previously succeeded model candidates for this node on refresh failure.
       // Surface real RPC failures while ignoring missing-method (-32601) and unmocked test stubs.

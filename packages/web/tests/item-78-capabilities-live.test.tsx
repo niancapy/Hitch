@@ -927,4 +927,261 @@ describe("Item 78 end-to-end: event.capabilities_updated + 78-A model_info wirin
     expect(within(dialog).getByRole("option", { name: /Claude Fresh Push/ })).toBeTruthy();
     expect(within(dialog).queryByRole("option", { name: /Claude Old Rev/ })).toBeNull();
   });
+
+  it("P1-3: manual force refresh captures known config revision to advance appliedRevision without deduping same-revision manual refreshes", async () => {
+    type MockSocket = {
+      onmessage: null | ((message: { data: string }) => void);
+      onopen: null | (() => void);
+      onclose: null | (() => void);
+      close: ReturnType<typeof vi.fn>;
+      send: (data: string | Uint8Array) => void;
+    };
+
+    let forceCount = 0;
+    const replies: Record<string, unknown> = {
+      "prefs.ui_surface_get": {
+        default_worker_surface: "chat",
+        auto_open_project_shell: false,
+        remember_last_launch_choice_per_project: true,
+        terminal_font_family: "monospace",
+        terminal_font_size: 13,
+        terminal_line_height: 1.25,
+        terminal_copy_on_select: false,
+      },
+      "pty.list": [],
+      "profile.list": [],
+      "project.list": [],
+      "mount.list": [],
+      "board.issue_list": [],
+      "board.comment_list": [],
+      "mesh.list_artifacts": [],
+      "group.list": [],
+      "group.list_messages": [],
+      "bot.list": [],
+      "takeover.list": [],
+      "turn.continuation_list": { continuations: [] },
+      "quota.status_get": ({ target_node_id }: { target_node_id: string }) => ({
+        node_id: target_node_id,
+        cooldowns: [],
+        budget: {
+          node_id: target_node_id,
+          utc_date: "2026-12-27",
+          today_spent_usd: 0,
+          daily_cap_usd: 15,
+          budget_reached: false,
+          entries: [],
+        },
+      }),
+      "hosts.list": {
+        local_node_id: "local",
+        local_display_name: "MacBook-Pro",
+        servers: [],
+        ssh_targets: [],
+      },
+      "node.settings_get": () => makeNodeSettings("local", "MacBook-Pro"),
+      "node.builtin_pi_providers_get": () => ({
+        node_id: "local",
+        config_revision: 1,
+        providers: [],
+      }),
+      "agent.capabilities_refresh": ({ force }: { node_id?: string; force?: boolean }): AgentCapabilitiesRefreshResult => {
+        if (force) {
+          forceCount += 1;
+          if (forceCount === 1) {
+            return {
+              entries: [
+                {
+                  adapter_slot: "codex",
+                  capability_source_version: "0.105.0",
+                  models: ["gpt-5.4-manual-300"],
+                  modes: ["read_only", "ask", "auto"],
+                  has_model_select: true,
+                  authority: "authoritative",
+                  stale_reason: null,
+                  probed_at_ms: 300,
+                },
+              ],
+              degraded_slots: [],
+            };
+          }
+          return {
+            entries: [
+              {
+                adapter_slot: "codex",
+                capability_source_version: "0.106.0",
+                models: ["gpt-5.4-manual-500"],
+                modes: ["read_only", "ask", "auto"],
+                has_model_select: true,
+                authority: "authoritative",
+                stale_reason: null,
+                probed_at_ms: 500,
+              },
+            ],
+            degraded_slots: [],
+          };
+        }
+        return {
+          entries: [
+            {
+              adapter_slot: "codex",
+              capability_source_version: "0.103.0",
+              models: ["gpt-5.4-init"],
+              modes: ["read_only", "ask", "auto"],
+              has_model_select: true,
+              authority: "authoritative",
+              stale_reason: null,
+              probed_at_ms: 100,
+            },
+          ],
+          degraded_slots: [],
+        };
+      },
+      "thread.list": [],
+      "inbox.list": [],
+      "inbox.list_proposals": [],
+    };
+
+    let sock: MockSocket | null = null;
+    const socketFactory = () => {
+      sock = {
+        onmessage: null,
+        onopen: null,
+        onclose: null,
+        close: vi.fn(),
+        send(data: string | Uint8Array) {
+          if (typeof data !== "string") return;
+          const { id, method, params } = JSON.parse(data);
+          const reply = replies[method];
+          const result = typeof reply === "function" ? reply(params) : reply;
+          sock!.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, result }) });
+        },
+      };
+      return sock as unknown as WebSocket;
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ node_id: "local", display_name: "MacBook-Pro" }),
+      }),
+    );
+
+    const { result } = renderHook(() => useGateway(socketFactory));
+    await act(async () => {
+      sock!.onopen!();
+    });
+
+    // 1. Apply rev 1 explicitly so appliedRevision = 1
+    act(() => {
+      sock!.onmessage!({
+        data: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "event.capabilities_updated",
+          params: {
+            revision: 1,
+            entries: [
+              {
+                adapter_slot: "codex",
+                capability_source_version: "0.103.0",
+                models: ["gpt-5.4-rev1"],
+                modes: ["read_only", "ask", "auto"],
+                has_model_select: true,
+                authority: "authoritative",
+                stale_reason: null,
+                probed_at_ms: 150,
+              },
+            ],
+            degraded_slots: [],
+          },
+        }),
+      });
+    });
+    expect(result.current.capabilitiesByNode["local"]?.[0]?.models).toEqual(["gpt-5.4-rev1"]);
+
+    // 2. Node config advances to rev 2 with identical slot signature (no auto capability refresh)
+    act(() => {
+      result.current.updateSettings({
+        ...makeNodeSettings("local", "MacBook-Pro"),
+        config_revision: 2,
+        daily_api_cap_usd: 30,
+      });
+    });
+
+    // 3. User clicks manual force refresh (no settingsRevision argument, same as App.tsx:3735)
+    //    returns probed_at_ms = 300 without revision field
+    await act(async () => {
+      await result.current.loadNodeCapabilities("local", true);
+    });
+    expect(forceCount).toBe(1);
+    expect(result.current.capabilitiesByNode["local"]?.[0]?.models).toEqual(["gpt-5.4-manual-300"]);
+    expect(result.current.capabilitiesByNode["local"]?.[0]?.probed_at_ms).toBe(300);
+    expect(result.current.degradedCapabilitiesByNode["local"] ?? []).toEqual([]);
+
+    // 4. Late push with explicit revision = 2 but older probed_at_ms = 200 and degraded_slots: ["codex"]
+    //    must NOT be misclassified as a revision upgrade (2 > 1); must keep 300 and stay non-degraded
+    act(() => {
+      sock!.onmessage!({
+        data: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "event.capabilities_updated",
+          params: {
+            revision: 2,
+            entries: [
+              {
+                adapter_slot: "codex",
+                capability_source_version: "0.104.0",
+                models: ["gpt-5.4-stale-rev2-200"],
+                modes: ["read_only", "ask", "auto"],
+                has_model_select: true,
+                authority: "degraded",
+                stale_reason: "probe_timeout",
+                probed_at_ms: 200,
+              },
+            ],
+            degraded_slots: ["codex"],
+          },
+        }),
+      });
+    });
+    expect(result.current.capabilitiesByNode["local"]?.[0]?.models).toEqual(["gpt-5.4-manual-300"]);
+    expect(result.current.capabilitiesByNode["local"]?.[0]?.probed_at_ms).toBe(300);
+    expect(result.current.degradedCapabilitiesByNode["local"] ?? []).toEqual([]);
+
+    // 5. Newer push at revision = 2 with probed_at_ms = 400 must still be accepted
+    act(() => {
+      sock!.onmessage!({
+        data: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "event.capabilities_updated",
+          params: {
+            revision: 2,
+            entries: [
+              {
+                adapter_slot: "codex",
+                capability_source_version: "0.105.5",
+                models: ["gpt-5.4-fresh-rev2-400"],
+                modes: ["read_only", "ask", "auto"],
+                has_model_select: true,
+                authority: "authoritative",
+                stale_reason: null,
+                probed_at_ms: 400,
+              },
+            ],
+            degraded_slots: [],
+          },
+        }),
+      });
+    });
+    expect(result.current.capabilitiesByNode["local"]?.[0]?.models).toEqual(["gpt-5.4-fresh-rev2-400"]);
+    expect(result.current.capabilitiesByNode["local"]?.[0]?.probed_at_ms).toBe(400);
+
+    // 6. Second manual force refresh at the same revision = 2 must bypass same-revision dedup
+    await act(async () => {
+      await result.current.loadNodeCapabilities("local", true);
+    });
+    expect(forceCount).toBe(2);
+    expect(result.current.capabilitiesByNode["local"]?.[0]?.models).toEqual(["gpt-5.4-manual-500"]);
+    expect(result.current.capabilitiesByNode["local"]?.[0]?.probed_at_ms).toBe(500);
+  });
 });
