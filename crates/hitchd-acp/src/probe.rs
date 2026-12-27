@@ -1,6 +1,7 @@
 //! Read-only CLI health checks. Never return raw command output or provider secrets.
 use crate::{
     config::HitchHomePaths,
+    env_path::{hydrated_path, resolve_executable},
     process_cage::{ManagedCommandSpec, ProcessCageError, StdioMode, spawn_and_capture},
     registry::NodeAgentRegistry,
 };
@@ -33,6 +34,37 @@ pub struct ProbeCommandOutput {
     pub stderr: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProbeEnvContext {
+    pub hydrated_path: String,
+    pub user_home: Option<PathBuf>,
+    pub host_pi_dir: Option<PathBuf>,
+    pub env_overrides: BTreeMap<String, String>,
+}
+
+impl ProbeEnvContext {
+    pub fn from_host(host_pi_dir: Option<&Path>) -> Self {
+        let user_home = env::home_dir();
+        let host = host_pi_dir
+            .map(Path::to_owned)
+            .or_else(|| env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from))
+            .or_else(|| user_home.as_ref().map(|dir| dir.join(".pi/agent")));
+        Self {
+            hydrated_path: hydrated_path(),
+            user_home,
+            host_pi_dir: host,
+            env_overrides: BTreeMap::new(),
+        }
+    }
+
+    fn env_non_empty(&self, key: &str) -> bool {
+        if let Some(value) = self.env_overrides.get(key) {
+            return !value.trim().is_empty();
+        }
+        env::var(key).is_ok_and(|value| !value.trim().is_empty())
+    }
+}
+
 #[async_trait]
 pub trait ProbeCommandRunner: Send + Sync {
     async fn run(
@@ -55,6 +87,7 @@ impl ProbeCommandRunner for DefaultProbeRunner {
     ) -> io::Result<ProbeCommandOutput> {
         let mut spec = ManagedCommandSpec::new(program.path)
             .args(args.iter().copied())
+            .env("PATH", hydrated_path())
             .stdin(StdioMode::Null);
         let probe;
         if let Some(dir) = program.isolated_agent_dir {
@@ -95,30 +128,36 @@ impl NodeAgentRegistry {
         runner: &dyn ProbeCommandRunner,
         host_pi_dir: Option<&Path>,
     ) -> Vec<NodeAgentProbeStatus> {
-        self.probe_slots(runner, host_pi_dir, false).await
+        let ctx = ProbeEnvContext::from_host(host_pi_dir);
+        self.probe_slots(runner, &ctx, false).await
+    }
+
+    pub async fn probe_all_agents_with_context(
+        &self,
+        runner: &dyn ProbeCommandRunner,
+        ctx: &ProbeEnvContext,
+    ) -> Vec<NodeAgentProbeStatus> {
+        self.probe_slots(runner, ctx, false).await
     }
 
     pub(crate) async fn discover(
         &self,
         runner: &dyn ProbeCommandRunner,
     ) -> Vec<NodeAgentProbeStatus> {
-        self.probe_slots(runner, None, true).await
+        let ctx = ProbeEnvContext::from_host(None);
+        self.probe_slots(runner, &ctx, true).await
     }
 
     async fn probe_slots(
         &self,
         runner: &dyn ProbeCommandRunner,
-        host_pi_dir: Option<&Path>,
+        ctx: &ProbeEnvContext,
         discover: bool,
     ) -> Vec<NodeAgentProbeStatus> {
-        let host = host_pi_dir
-            .map(Path::to_owned)
-            .or_else(|| env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from))
-            .or_else(|| env::home_dir().map(|dir| dir.join(".pi/agent")));
         join_all(
             self.all_slot_configs()
                 .into_iter()
-                .map(|slot| self.probe_slot(slot, runner, host.as_deref(), discover)),
+                .map(|slot| self.probe_slot(slot, runner, ctx, discover)),
         )
         .await
     }
@@ -127,7 +166,7 @@ impl NodeAgentRegistry {
         &self,
         slot: NodeAgentSlotConfig,
         runner: &dyn ProbeCommandRunner,
-        host: Option<&Path>,
+        ctx: &ProbeEnvContext,
         discover: bool,
     ) -> NodeAgentProbeStatus {
         let mut status = empty_status(slot.adapter.clone(), slot.enabled);
@@ -145,12 +184,12 @@ impl NodeAgentRegistry {
                             missing_credentials(&slot.adapter)
                         };
                     }
-                    Err(_) => notes.push("Cannot read Hitch Agent models.json".into()),
+                    Err(_) => notes.push("无法读取 Hitch Agent 的 models.json".into()),
                 }
                 Some(dir)
             }
             AdapterKind::SystemPi => {
-                if let Some(root) = host {
+                if let Some(root) = ctx.host_pi_dir.as_deref() {
                     let skills = if root.ends_with("skills") {
                         root.to_owned()
                     } else {
@@ -160,9 +199,9 @@ impl NodeAgentRegistry {
                         Ok(count) => notes.push(format!(
                             "Detected {count} local skills in ~/.pi/agent/skills"
                         )),
-                        Err(_) => notes.push("Cannot read local Pi skills".into()),
+                        Err(_) => notes.push("无法读取本地 Pi skills 目录".into()),
                     }
-                    if root.join("auth.json").is_file() {
+                    if has_pi_credentials(root) {
                         status.auth_state = AgentAuthState::Ready;
                     }
                 }
@@ -172,24 +211,29 @@ impl NodeAgentRegistry {
         };
         let mut usable = false;
         let mut bridge_ready = true;
-        let binary = resolve_binary(&self.home, &slot);
+        let binary = resolve_binary(&self.home, &slot, &ctx.hydrated_path);
+
         if matches!(slot.adapter, AdapterKind::Codex | AdapterKind::Claude) {
-            if let Some(binary) = slot.binary_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                let (name, bridge) = if slot.adapter == AdapterKind::Codex {
-                    ("codex", "codex-acp")
-                } else {
-                    ("claude", "claude-agent-acp")
-                };
-                if Path::new(binary)
+            let (name, bridge) = if slot.adapter == AdapterKind::Codex {
+                ("codex", "codex-acp")
+            } else {
+                ("claude", "claude-agent-acp")
+            };
+            if let Some(explicit) = slot.binary_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                if Path::new(explicit)
                     .file_stem()
                     .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
                 {
-                    notes.push(format!("binary_path requires {bridge}, not {name}. Clear it to use the npx ACP bridge"));
+                    notes.push(format!(
+                        "binary_path 需要指向 {bridge} 而非 {name}，请清空以自动使用 ACP 桥接 (binary_path requires {bridge}, not {name}. Clear it to use the npx ACP bridge)"
+                    ));
                 }
+            } else if resolve_executable(&[bridge], &ctx.hydrated_path).is_some() {
+                bridge_ready = true;
             } else {
-                bridge_ready = match crate::quirks::npx() {
+                bridge_ready = match crate::quirks::npx_in(&ctx.hydrated_path) {
                     Ok(path)
-                        if binary.is_ok()
+                        if binary.is_some()
                             && slot.enabled
                             && self.ensure_enabled(&slot.adapter).is_ok() =>
                     {
@@ -203,46 +247,46 @@ impl NodeAgentRegistry {
                     Err(_) => false,
                 };
                 if !bridge_ready {
-                    notes.push("Install Node.js with working npx for the ACP bridge".into());
+                    notes.push(format!(
+                        "未检测到全局 {bridge} 或可用 npx，请安装 Node.js 或全局安装 {bridge}"
+                    ));
                 }
             }
         }
-        match binary {
-            Ok(path) => {
-                status.resolved_path = Some(path.to_string_lossy().into_owned());
-                status.binary_found = true;
-                // A disabled slot can report file presence but must never launch a process.
-                if slot.enabled {
-                    let program = ProbeProgram {
-                        path: &path,
-                        isolated_agent_dir: isolated.as_deref(),
-                    };
-                    let result = check_cli(self, runner, program, &mut status).await;
-                    if self.ensure_enabled(&slot.adapter).is_err() {
-                        return empty_status(slot.adapter, false);
+
+        if let Some(path) = binary {
+            status.resolved_path = Some(path.to_string_lossy().into_owned());
+            status.binary_found = true;
+            // A disabled slot can report file presence but must never launch a process.
+            if slot.enabled {
+                let program = ProbeProgram {
+                    path: &path,
+                    isolated_agent_dir: isolated.as_deref(),
+                };
+                let result = check_cli(self, runner, program, ctx, &mut status).await;
+                if self.ensure_enabled(&slot.adapter).is_err() {
+                    return empty_status(slot.adapter, false);
+                }
+                match result {
+                    Ok(None) => return empty_status(slot.adapter, false),
+                    Ok(Some(0)) => {
+                        usable = bridge_ready
+                            && (slot.adapter != AdapterKind::BuiltinPi
+                                || status.auth_state == AgentAuthState::Ready)
+                            && !matches!(
+                                status.auth_state,
+                                AgentAuthState::MissingCredentials { .. }
+                            )
                     }
-                    match result {
-                        Ok(None) => return empty_status(slot.adapter, false),
-                        Ok(Some(0)) => {
-                            usable = bridge_ready
-                                && (slot.adapter != AdapterKind::BuiltinPi
-                                    || status.auth_state == AgentAuthState::Ready)
-                                && !matches!(
-                                    status.auth_state,
-                                    AgentAuthState::MissingCredentials { .. }
-                                )
-                        }
-                        Ok(Some(code)) => notes.push(format!("CLI probe exited with code {code}")),
-                        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                            notes.push("CLI probe timed out".into())
-                        }
-                        Err(error) => notes.push(format!("CLI probe failed: {}", error.kind())),
+                    Ok(Some(code)) => notes.push(format!("CLI 探测返回退出码 {code}")),
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                        notes.push("CLI 探测超时 (CLI probe timed out)".into())
                     }
+                    Err(error) => notes.push(format!("CLI 探测失败: {}", error.kind())),
                 }
             }
-            Err(which::Error::CannotFindBinaryPath) => {}
-            Err(error) => notes.push(error.to_string()),
         }
+
         if discover {
             status.enabled = usable;
         }
@@ -250,27 +294,40 @@ impl NodeAgentRegistry {
             notes.push(
                 match slot.adapter {
                     AdapterKind::Codex => {
-                        "Install Codex CLI (npm i -g @openai/codex), then run codex login"
+                        "未检测到可用 Codex CLI，请安装 npm i -g @openai/codex 并运行 codex login"
                     }
-                    AdapterKind::Claude => "Install Claude Code, then run claude auth login",
-                    AdapterKind::Antigravity => "Install Antigravity CLI, then run agy to sign in",
+                    AdapterKind::Claude => {
+                        "未检测到可用 Claude Code，请安装后运行 claude auth login"
+                    }
+                    AdapterKind::Antigravity => {
+                        "未检测到可用 Antigravity CLI (agy/antigravity)，请安装并登录"
+                    }
                     AdapterKind::BuiltinPi => {
-                        "Install Hitch Agent and configure its provider in Settings"
+                        "请安装内置 Hitch Agent 运行时并在设置中配置模型供应商与密钥"
                     }
                     AdapterKind::SystemPi => {
-                        "Install Pi CLI on PATH and run pi to configure a provider"
+                        "未检测到可用 Pi CLI，请确认 pi 在 PATH 中并运行 pi 配置模型供应商"
                     }
-                    AdapterKind::CustomAcp { .. } => "Check the custom ACP command in Settings",
+                    AdapterKind::CustomAcp { .. } => "请检查设置中的自定义 ACP 命令路径与参数",
                 }
                 .into(),
             );
         } else if slot.adapter == AdapterKind::Antigravity
+            && slot.enabled
             && status.auth_state == AgentAuthState::Unknown
         {
-            notes.push("Sign-in not verified. Run agy to check your account".into());
+            let ver = status
+                .version
+                .as_deref()
+                .map(|v| format!(" (v{v})"))
+                .unwrap_or_default();
+            notes.push(format!(
+                "已检测到 Antigravity CLI{ver}，尚未发现本地登录凭据，请运行 agy 确认账号状态"
+            ));
         }
-        if !notes.is_empty() {
-            status.detail_note = Some(notes.join(". "));
+
+        if !notes.is_empty() && (slot.enabled || !status.binary_found) {
+            status.detail_note = Some(notes.join("；"));
         }
         status
     }
@@ -289,21 +346,29 @@ pub(crate) fn empty_status(adapter: AdapterKind, enabled: bool) -> NodeAgentProb
     }
 }
 
-fn resolve_binary(home: &HitchHomePaths, slot: &NodeAgentSlotConfig) -> which::Result<PathBuf> {
+fn resolve_binary(
+    home: &HitchHomePaths,
+    slot: &NodeAgentSlotConfig,
+    hydrated_path: &str,
+) -> Option<PathBuf> {
     if let Some(name) = slot
         .binary_path
         .as_deref()
         .filter(|path| !path.trim().is_empty())
     {
-        return which::which(name);
+        return resolve_executable(&[name], hydrated_path);
     }
     match slot.adapter {
-        AdapterKind::Codex => which::which("codex"),
-        AdapterKind::Antigravity => which::which("agy"),
-        AdapterKind::Claude => which::which("claude"),
-        AdapterKind::BuiltinPi => which::which(home.root.join("runtimes/pi/node_modules/.bin/pi")),
-        AdapterKind::SystemPi => which::which("pi"),
-        AdapterKind::CustomAcp { .. } => Err(which::Error::CannotFindBinaryPath),
+        AdapterKind::Codex => resolve_executable(&["codex"], hydrated_path),
+        AdapterKind::Antigravity => resolve_executable(&["agy", "antigravity"], hydrated_path),
+        AdapterKind::Claude => resolve_executable(&["claude", "claude-code"], hydrated_path),
+        AdapterKind::BuiltinPi => {
+            let managed = home.root.join("runtimes/pi/node_modules/.bin/pi");
+            let managed_str = managed.to_string_lossy();
+            resolve_executable(&[managed_str.as_ref()], hydrated_path)
+        }
+        AdapterKind::SystemPi => resolve_executable(&["pi"], hydrated_path),
+        AdapterKind::CustomAcp { .. } => None,
     }
 }
 
@@ -326,12 +391,12 @@ fn skill_count(skills: &Path) -> io::Result<usize> {
 fn missing_credentials(adapter: &AdapterKind) -> AgentAuthState {
     AgentAuthState::MissingCredentials {
         hint: match adapter {
-            AdapterKind::Codex => "Run codex login",
-            AdapterKind::Claude => "Run claude auth login",
-            AdapterKind::Antigravity => "Run agy to sign in",
-            AdapterKind::BuiltinPi => "Configure the Hitch Agent provider in Settings",
-            AdapterKind::SystemPi => "Run pi to configure a provider",
-            AdapterKind::CustomAcp { .. } => "Configure credentials on the target node",
+            AdapterKind::Codex => "请运行 codex login 或配置 OPENAI_API_KEY",
+            AdapterKind::Claude => "请运行 claude auth login 或配置 ANTHROPIC_API_KEY",
+            AdapterKind::Antigravity => "请运行 agy 登录账号",
+            AdapterKind::BuiltinPi => "请在设置中为 Hitch Agent 配置模型供应商与密钥",
+            AdapterKind::SystemPi => "请运行 pi 配置本地模型供应商与凭据",
+            AdapterKind::CustomAcp { .. } => "请在目标节点配置对应引擎凭据",
         }
         .into(),
     }
@@ -349,6 +414,7 @@ async fn check_cli(
     registry: &NodeAgentRegistry,
     runner: &dyn ProbeCommandRunner,
     program: ProbeProgram<'_>,
+    ctx: &ProbeEnvContext,
     status: &mut NodeAgentProbeStatus,
 ) -> io::Result<Option<i32>> {
     if registry.ensure_enabled(&status.adapter).is_err() {
@@ -356,34 +422,229 @@ async fn check_cli(
     }
     let output = run_probe(runner, program, &["--version"]).await?;
     if output.exit_code == 0 {
-        status.version = output
-            .stdout
-            .split_whitespace()
-            .chain(output.stderr.split_whitespace())
-            .map(|word| word.trim_start_matches('v'))
-            .find(|word| {
-                word.contains('.') && word.split('.').all(|part| part.parse::<u32>().is_ok())
-            })
-            .map(str::to_owned);
+        status.version = parse_version_from_output(&output);
     }
     apply_health(status, &output);
-    if output.exit_code == 0 && status.auth_state == AgentAuthState::Unknown {
-        let args = match status.adapter {
-            AdapterKind::Codex => ["login", "status"],
-            AdapterKind::Claude => ["auth", "status"],
-            _ => return Ok(Some(output.exit_code)),
-        };
-        if registry.ensure_enabled(&status.adapter).is_err() {
-            return Ok(None);
-        }
-        let auth = run_probe(runner, program, &args).await?;
-        apply_health(status, &auth);
-        if auth.exit_code == 0 && status.auth_state == AgentAuthState::Unknown {
-            status.auth_state = AgentAuthState::Ready;
-        }
-        return Ok(Some(auth.exit_code));
+    if output.exit_code != 0 {
+        return Ok(Some(output.exit_code));
     }
+
+    match status.adapter {
+        AdapterKind::Codex => {
+            if status.auth_state == AgentAuthState::Unknown {
+                if registry.ensure_enabled(&status.adapter).is_err() {
+                    return Ok(None);
+                }
+                match run_probe(runner, program, &["login", "status"]).await {
+                    Ok(auth) => {
+                        apply_health(status, &auth);
+                        if auth.exit_code == 0 && status.auth_state == AgentAuthState::Unknown {
+                            status.auth_state = AgentAuthState::Ready;
+                        }
+                        if ctx.env_non_empty("OPENAI_API_KEY") {
+                            status.auth_state = AgentAuthState::Ready;
+                            return Ok(Some(0));
+                        }
+                        if status.auth_state == AgentAuthState::Unknown {
+                            if has_codex_auth_file(ctx.user_home.as_deref()) {
+                                status.auth_state = AgentAuthState::Ready;
+                                return Ok(Some(0));
+                            }
+                            if auth.exit_code != 0 {
+                                status.auth_state = missing_credentials(&status.adapter);
+                            }
+                        }
+                        return Ok(Some(if status.auth_state == AgentAuthState::Ready {
+                            0
+                        } else {
+                            auth.exit_code
+                        }));
+                    }
+                    Err(_) => {
+                        if ctx.env_non_empty("OPENAI_API_KEY")
+                            || has_codex_auth_file(ctx.user_home.as_deref())
+                        {
+                            status.auth_state = AgentAuthState::Ready;
+                            return Ok(Some(0));
+                        }
+                    }
+                }
+            }
+        }
+        AdapterKind::Claude => {
+            if status.auth_state == AgentAuthState::Unknown {
+                if registry.ensure_enabled(&status.adapter).is_err() {
+                    return Ok(None);
+                }
+                match run_probe(runner, program, &["auth", "status"]).await {
+                    Ok(auth) => {
+                        apply_health(status, &auth);
+                        if auth.exit_code == 0 && status.auth_state == AgentAuthState::Unknown {
+                            status.auth_state = AgentAuthState::Ready;
+                        }
+                        if ctx.env_non_empty("ANTHROPIC_API_KEY") {
+                            status.auth_state = AgentAuthState::Ready;
+                            return Ok(Some(0));
+                        }
+                        if status.auth_state == AgentAuthState::Unknown {
+                            if has_claude_credentials_file(ctx.user_home.as_deref()) {
+                                status.auth_state = AgentAuthState::Ready;
+                                return Ok(Some(0));
+                            }
+                            if auth.exit_code != 0 {
+                                status.auth_state = missing_credentials(&status.adapter);
+                            }
+                        }
+                        return Ok(Some(if status.auth_state == AgentAuthState::Ready {
+                            0
+                        } else {
+                            auth.exit_code
+                        }));
+                    }
+                    Err(_) => {
+                        if ctx.env_non_empty("ANTHROPIC_API_KEY")
+                            || has_claude_credentials_file(ctx.user_home.as_deref())
+                        {
+                            status.auth_state = AgentAuthState::Ready;
+                            return Ok(Some(0));
+                        }
+                    }
+                }
+            }
+        }
+        AdapterKind::Antigravity => {
+            if status.auth_state == AgentAuthState::Unknown
+                && has_antigravity_auth_trace(ctx)
+            {
+                status.auth_state = AgentAuthState::Ready;
+            }
+        }
+        AdapterKind::SystemPi => {
+            if status.auth_state == AgentAuthState::Unknown {
+                if ctx.host_pi_dir.as_deref().is_some_and(has_pi_credentials) {
+                    status.auth_state = AgentAuthState::Ready;
+                } else {
+                    status.auth_state = missing_credentials(&status.adapter);
+                }
+            }
+        }
+        AdapterKind::BuiltinPi | AdapterKind::CustomAcp { .. } => {}
+    }
+
     Ok(Some(output.exit_code))
+}
+
+fn parse_version_from_output(output: &ProbeCommandOutput) -> Option<String> {
+    output
+        .stdout
+        .split_whitespace()
+        .chain(output.stderr.split_whitespace())
+        .map(|word| word.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')')))
+        .map(|word| word.trim_start_matches('v'))
+        .find(|word| {
+            let core = word.split(['-', '+']).next().unwrap_or_default();
+            core.contains('.')
+                && core.split('.').count() >= 2
+                && core.split('.').all(|part| !part.is_empty() && part.parse::<u32>().is_ok())
+        })
+        .map(str::to_owned)
+}
+
+fn has_non_empty_json_file(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Object(map)) => !map.is_empty(),
+        Ok(serde_json::Value::Array(arr)) => !arr.is_empty(),
+        Ok(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn has_codex_auth_file(home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    has_non_empty_json_file(&home.join(".codex").join("auth.json"))
+}
+
+fn has_claude_credentials_file(home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    if has_non_empty_json_file(&home.join(".claude").join(".credentials.json")) {
+        return true;
+    }
+    let claude_json = home.join(".claude.json");
+    let Ok(text) = fs::read_to_string(claude_json) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    json.get("oauthAccount").is_some_and(|v| !v.is_null())
+        || json
+            .get("primaryApiKey")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn has_antigravity_auth_trace(ctx: &ProbeEnvContext) -> bool {
+    if ctx.env_non_empty("GEMINI_API_KEY")
+        || ctx.env_non_empty("GOOGLE_API_KEY")
+        || ctx.env_non_empty("ANTIGRAVITY_API_KEY")
+    {
+        return true;
+    }
+    let Some(home) = ctx.user_home.as_deref() else {
+        return false;
+    };
+    let candidates = [
+        home.join(".gemini").join("oauth_creds.json"),
+        home.join(".gemini").join("google_accounts.json"),
+        home.join(".config").join("antigravity").join("auth.json"),
+        home.join(".config")
+            .join("antigravity")
+            .join("credentials.json"),
+        home.join(".config")
+            .join("antigravity")
+            .join("session.json"),
+        home.join("Library")
+            .join("Application Support")
+            .join("Antigravity")
+            .join("auth.json"),
+        home.join("Library")
+            .join("Application Support")
+            .join("Antigravity")
+            .join("credentials.json"),
+        home.join("AppData")
+            .join("Roaming")
+            .join("Antigravity")
+            .join("auth.json"),
+    ];
+    candidates.iter().any(|path| has_non_empty_json_file(path))
+}
+
+fn has_pi_credentials(root: &Path) -> bool {
+    if root.join("auth.json").is_file() {
+        return true;
+    }
+    let Ok(file) = fs::File::open(root.join("models.json")) else {
+        return false;
+    };
+    let Ok(models) = serde_json::from_reader::<_, Models>(file) else {
+        return false;
+    };
+    models
+        .providers
+        .values()
+        .any(|provider| provider.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()))
 }
 
 fn apply_health(status: &mut NodeAgentProbeStatus, output: &ProbeCommandOutput) {
@@ -394,7 +655,9 @@ fn apply_health(status: &mut NodeAgentProbeStatus, output: &ProbeCommandOutput) 
             || lower.contains("unauthorized")
         {
             status.auth_state = missing_credentials(&status.adapter);
-        } else if lower.contains("logged in") && status.auth_state == AgentAuthState::Unknown {
+        } else if (lower.contains("logged in") || lower.contains("api key configured"))
+            && status.auth_state == AgentAuthState::Unknown
+        {
             status.auth_state = AgentAuthState::Ready;
         }
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {

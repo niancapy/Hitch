@@ -77,7 +77,49 @@ fn platform_window_chrome_keeps_initial_decorations_on_win_linux_and_overlay_on_
         .as_ref()
         .expect("macOS traffic light position");
     assert_eq!((pos.x, pos.y), (MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y));
+    assert_eq!((pos.x, pos.y), (14.0, 26.0));
+    assert_eq!(
+        MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT + MACOS_TRAFFIC_LIGHT_Y,
+        DESKTOP_TITLEBAR_HEIGHT
+    );
     Ok(())
+}
+
+#[test]
+fn macos_reopen_restores_hidden_minimized_or_destroyed_main_window() {
+    // Hidden after close button (no visible windows) -> show existing window.
+    assert_eq!(
+        macos_reopen_action(false, true, false, false),
+        MainWindowRestoreAction::ShowExisting
+    );
+    // Minimized -> unminimize + show + focus existing window.
+    assert_eq!(
+        macos_reopen_action(false, true, true, true),
+        MainWindowRestoreAction::ShowExisting
+    );
+    assert_eq!(
+        macos_reopen_action(true, true, true, true),
+        MainWindowRestoreAction::ShowExisting
+    );
+    // Main window hidden even if another flag reports visible -> show existing.
+    assert_eq!(
+        macos_reopen_action(true, true, false, false),
+        MainWindowRestoreAction::ShowExisting
+    );
+    // Main window destroyed -> rebuild and show.
+    assert_eq!(
+        macos_reopen_action(false, false, false, false),
+        MainWindowRestoreAction::RebuildAndShow
+    );
+    assert_eq!(
+        macos_reopen_action(true, false, false, false),
+        MainWindowRestoreAction::RebuildAndShow
+    );
+    // Already visible and unminimized -> no-op.
+    assert_eq!(
+        macos_reopen_action(true, true, true, false),
+        MainWindowRestoreAction::Noop
+    );
 }
 
 #[test]

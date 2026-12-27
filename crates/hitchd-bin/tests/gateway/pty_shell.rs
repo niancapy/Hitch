@@ -314,3 +314,111 @@ async fn shell_reconnect_diff_and_tree_shutdown() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[tokio::test]
+async fn workspace_diff_handles_non_git_empty_commit_subdir_and_corrupt_repo() {
+    let server = Server::start(Arc::default()).await;
+    let mut ws = server.connect().await;
+    let _ = server.create(&mut ws).await;
+
+    // 1. Non-Git plain directory -> returns empty diff list instead of -32603 Internal error.
+    let plain_dir = tempfile::tempdir().unwrap();
+    fs::write(plain_dir.path().join("notes.txt"), "not a git repo\n").unwrap();
+    let mut params = server.create_params();
+    params["workspace_path"] = json!(plain_dir.path());
+    let plain_thread: ThreadId = serde_json::from_value(
+        call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone(),
+    )
+    .unwrap();
+    let plain_diff = call(
+        &mut ws,
+        "workspace.diff",
+        json!({"thread_id": plain_thread, "turn_id": "latest"}),
+    )
+    .await;
+    assert_eq!(
+        plain_diff["result"],
+        json!([]),
+        "non-Git directory must return empty diff list, not error: {plain_diff}"
+    );
+
+    // 2. 0-commit (unborn HEAD) Git repository -> returns untracked file diff without error.
+    let unborn_dir = tempfile::tempdir().unwrap();
+    git2::Repository::init(unborn_dir.path()).unwrap();
+    fs::write(unborn_dir.path().join("first.txt"), "hello unborn\n").unwrap();
+    let mut params = server.create_params();
+    params["workspace_path"] = json!(unborn_dir.path());
+    let unborn_thread: ThreadId = serde_json::from_value(
+        call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone(),
+    )
+    .unwrap();
+    let unborn_diff = call(
+        &mut ws,
+        "workspace.diff",
+        json!({"thread_id": unborn_thread, "turn_id": "latest"}),
+    )
+    .await;
+    let unborn_files: Vec<DiffFile> =
+        serde_json::from_value(unborn_diff["result"].clone()).expect("0-commit repo diff");
+    assert_eq!(unborn_files.len(), 1, "{unborn_diff}");
+    assert_eq!(unborn_files[0].new_path.as_deref(), Some("first.txt"));
+
+    // 3. Git subdirectory workspace -> discovers parent repository and returns changes.
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(repo_dir.path()).unwrap();
+    let subdir = repo_dir.path().join("packages/app");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::write(subdir.join("main.rs"), "fn main() {}\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new("packages/app/main.rs")).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+    fs::write(subdir.join("main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+
+    let mut params = server.create_params();
+    params["workspace_path"] = json!(&subdir);
+    let subdir_thread: ThreadId = serde_json::from_value(
+        call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone(),
+    )
+    .unwrap();
+    let subdir_diff = call(
+        &mut ws,
+        "workspace.diff",
+        json!({"thread_id": subdir_thread, "turn_id": "latest"}),
+    )
+    .await;
+    let subdir_files: Vec<DiffFile> =
+        serde_json::from_value(subdir_diff["result"].clone()).expect("subdir diff");
+    assert_eq!(subdir_files.len(), 1, "{subdir_diff}");
+    assert_eq!(
+        subdir_files[0].new_path.as_deref(),
+        Some("packages/app/main.rs")
+    );
+
+    // 4. Corrupted .git metadata -> returns redacted diagnostic message, never opaque "Internal error".
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    fs::write(corrupt_dir.path().join(".git"), "gitdir: /nonexistent/corrupt\n").unwrap();
+    let mut params = server.create_params();
+    params["workspace_path"] = json!(corrupt_dir.path());
+    let corrupt_thread: ThreadId = serde_json::from_value(
+        call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone(),
+    )
+    .unwrap();
+    let corrupt_diff = call(
+        &mut ws,
+        "workspace.diff",
+        json!({"thread_id": corrupt_thread, "turn_id": "latest"}),
+    )
+    .await;
+    let msg = corrupt_diff["error"]["message"]
+        .as_str()
+        .expect("corrupt repo should report diagnostic error");
+    assert_ne!(msg, "Internal error", "{corrupt_diff}");
+    assert!(
+        msg.contains("Workspace diff"),
+        "diagnostic error must include readable context: {corrupt_diff}"
+    );
+}
