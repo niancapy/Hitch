@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import type { ThreadSummary } from "@hitch/protocol";
 import { DesktopTitleBar } from "./components/DesktopTitleBar";
+import { resolveTabColorHex } from "./components/ContextMenu";
 import { useDesktopWindowState, type DesktopWindowController } from "./desktopWindow";
 import {
   IconChat,
@@ -9,6 +10,7 @@ import {
   IconLayoutSingle,
   IconLayoutSplitDown,
   IconLayoutSplitRight,
+  IconPin,
   IconSearch,
   IconSidebarToggle,
   IconTerminal,
@@ -16,7 +18,14 @@ import {
 import { Badge, Button, Sheet } from "./primitives";
 
 export type Layout = "single" | "right" | "down";
-export type SessionTab = { id: string; label: string; status: string; kind?: "chat" | "terminal" };
+export type SessionTab = {
+  id: string;
+  label: string;
+  status: string;
+  kind?: "chat" | "terminal";
+  color?: string | null;
+  pinned?: boolean;
+};
 
 export const SIDEBAR_WIDTH_KEY = "hitch.sidebar.width";
 export const SIDEBAR_MIN_WIDTH = 220;
@@ -191,6 +200,7 @@ export function SessionTabs({
   onLayout,
   onSelect,
   onClose,
+  onTabContextMenu,
 }: {
   tabs: SessionTab[];
   selected: string;
@@ -198,6 +208,7 @@ export function SessionTabs({
   onLayout: (layout: Layout) => void;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
+  onTabContextMenu?: (id: string, event: MouseEvent) => void;
 }) {
   const active = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -209,18 +220,34 @@ export function SessionTabs({
   return (
     <div className="row session-tabs">
       <nav className="row grow" aria-label="会话标签">
-        {tabs.map(({ id, label, status, kind }) => (
-          <div className="row session-tab" key={id} ref={selected === id ? active : null}>
-            <Button title={label} aria-pressed={selected === id} onClick={() => onSelect(id)}>
-              {kind === "terminal" ? <IconTerminal size={13} /> : kind === "chat" ? <IconChat size={13} /> : null}
-              <span className="truncate">{label}</span>
-              <Badge>{status}</Badge>
-            </Button>
-            <Button aria-label={"关闭 " + label} onClick={() => onClose(id)}>
-              <IconClose size={13} />
-            </Button>
-          </div>
-        ))}
+        {tabs.map(({ id, label, status, kind, color, pinned }) => {
+          const colorHex = resolveTabColorHex(color);
+          return (
+            <div
+              className="row session-tab"
+              key={id}
+              ref={selected === id ? active : null}
+              onContextMenu={event => onTabContextMenu?.(id, event)}
+            >
+              <Button title={label} aria-pressed={selected === id} onClick={() => onSelect(id)}>
+                {colorHex && (
+                  <span
+                    className="session-tab-color-dot"
+                    style={{ backgroundColor: colorHex }}
+                    aria-hidden="true"
+                  />
+                )}
+                {pinned && <IconPin size={11.5} className="orca-pin-icon" />}
+                {kind === "terminal" ? <IconTerminal size={13} /> : kind === "chat" ? <IconChat size={13} /> : null}
+                <span className="truncate">{label}</span>
+                <Badge>{status}</Badge>
+              </Button>
+              <Button aria-label={"关闭 " + label} onClick={() => onClose(id)}>
+                <IconClose size={13} />
+              </Button>
+            </div>
+          );
+        })}
       </nav>
       {(
         [
@@ -380,7 +407,13 @@ export function Workbench(props: WorkbenchProps) {
           <nav
             onClick={event => {
               const target = event.target as Element;
-              if (target.closest(".sidebar-filter-clear")) return;
+              if (
+                target.closest(
+                  ".sidebar-filter-clear, .orca-bots-toggle, .orca-project-toggle, .orca-project-action-btn, .sidebar-terminal-close, .orca-restore-hidden-btn",
+                )
+              ) {
+                return;
+              }
               if (target.closest("button")) setCollapsed(true);
             }}
           >

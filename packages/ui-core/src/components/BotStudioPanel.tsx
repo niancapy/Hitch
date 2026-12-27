@@ -18,6 +18,7 @@ export type BotStudioPanelProps = {
   projects: ProjectSummary[];
   takeovers: ProjectTakeover[];
   busy: boolean;
+  initialBotId?: string;
   onBotUpsert: (params: BotUpsertParams) => Promise<BotRecord | undefined>;
   onBotDelete: (botId: string) => Promise<boolean>;
   onBotWake: (botId: string) => Promise<boolean>;
@@ -172,12 +173,15 @@ function BotForm({ initial, nodes, profiles, busy, onSave, onCancel }: {
 type MindDraft = { soul_md: string; memory_md: string; dirty: boolean };
 
 export function BotStudioPanel({
-  bots, nodes, profiles, projects, takeovers, busy,
+  bots, nodes, profiles, projects, takeovers, busy, initialBotId,
   onBotUpsert, onBotDelete, onBotWake, onBotSleep, onMindGet, onMindPut,
   onMindHistory, onMindRollback, onTakeoverBind, onTakeoverUnbind,
 }: BotStudioPanelProps) {
   const activeBots = useMemo(() => bots.filter(b => !b.deleted), [bots]);
-  const [selectedBotId, setSelectedBotId] = useState("");
+  const [selectedBotId, setSelectedBotId] = useState(initialBotId ?? "");
+  useEffect(() => {
+    if (initialBotId) setSelectedBotId(initialBotId);
+  }, [initialBotId]);
   const [detailTab, setDetailTab] = useState<BotDetailTab>("all");
   const [editing, setEditing] = useState<"new" | BotRecord | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);

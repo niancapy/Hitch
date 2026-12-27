@@ -420,25 +420,79 @@ function SelfUpgradeSection({
   </Card>;
 }
 
+const TERMINAL_APPEARANCE_STORAGE_KEY = "hitch.terminal.appearance";
+const TERMINAL_APPEARANCE_EVENT = "hitch:terminal-appearance-changed";
+
+const TERMINAL_FONT_PRESETS = [
+  { label: "自动 Nerd Font 栈（推荐）", value: '"MesloLGS NF", "JetBrainsMono Nerd Font", "Symbols Nerd Font Mono", monospace' },
+  { label: "MesloLGS NF", value: '"MesloLGS NF"' },
+  { label: "JetBrainsMono Nerd Font", value: '"JetBrainsMono Nerd Font"' },
+  { label: "FiraCode Nerd Font", value: '"FiraCode Nerd Font"' },
+  { label: "CaskaydiaCove Nerd Font", value: '"CaskaydiaCove Nerd Font"' },
+];
+
+function writeLocalTerminalAppearance(next: { fontFamily?: string; fontSize?: number; lineHeight?: number }) {
+  try {
+    const payload: Record<string, string | number> = {};
+    if (next.fontFamily?.trim()) payload.fontFamily = next.fontFamily.trim();
+    if (typeof next.fontSize === "number" && Number.isFinite(next.fontSize) && next.fontSize >= 6 && next.fontSize <= 72) {
+      payload.fontSize = next.fontSize;
+    }
+    if (typeof next.lineHeight === "number" && Number.isFinite(next.lineHeight) && next.lineHeight >= 1 && next.lineHeight <= 3) {
+      payload.lineHeight = next.lineHeight;
+    }
+    localStorage.setItem(TERMINAL_APPEARANCE_STORAGE_KEY, JSON.stringify(payload));
+    window.dispatchEvent(new CustomEvent(TERMINAL_APPEARANCE_EVENT));
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
 function WorkbenchSettings({ prefs, onSavePrefs, busy, dark, onToggleTheme }: Pick<SettingsProps, "prefs" | "onSavePrefs" | "busy" | "dark" | "onToggleTheme">) {
   const [draft, setDraft] = useState(prefs);
+
+  function updateTerminalField(patch: Partial<UiSurfacePreferences>) {
+    setDraft(current => {
+      const next = { ...current, ...patch };
+      writeLocalTerminalAppearance({
+        fontFamily: next.terminal_font_family,
+        fontSize: next.terminal_font_size,
+        lineHeight: next.terminal_line_height,
+      });
+      return next;
+    });
+  }
+
   return <>
     <Card>
       <h2>工作台与终端 · Workbench &amp; Terminal</h2>
-      <form className="stack" onSubmit={event => { event.preventDefault(); onSavePrefs(draft); }}>
+      <form className="stack" onSubmit={event => {
+        event.preventDefault();
+        writeLocalTerminalAppearance({
+          fontFamily: draft.terminal_font_family,
+          fontSize: draft.terminal_font_size,
+          lineHeight: draft.terminal_line_height,
+        });
+        onSavePrefs(draft);
+      }}>
         <fieldset className="fields" disabled={busy}>
           <label>默认 Worker 打开方式<select value={draft.default_worker_surface}
             onChange={e => setDraft({ ...draft, default_worker_surface: e.target.value as UiSurfacePreferences["default_worker_surface"] })}>
             <option value="chat">聊天 · Chat</option>
             <option value="terminal">终端 · Terminal</option>
           </select></label>
-          <label>终端字体<Input required maxLength={256} value={draft.terminal_font_family}
-            onChange={e => setDraft({ ...draft, terminal_font_family: e.target.value })} /></label>
+          <label>终端字体<Input required maxLength={256} list="hitch-terminal-font-presets" value={draft.terminal_font_family}
+            placeholder="MesloLGS NF / JetBrainsMono Nerd Font"
+            onChange={e => updateTerminalField({ terminal_font_family: e.target.value })} /></label>
+          <datalist id="hitch-terminal-font-presets">
+            {TERMINAL_FONT_PRESETS.map(item => <option key={item.label} value={item.value}>{item.label}</option>)}
+          </datalist>
           <label>字号<Input required type="number" min="6" max="72" value={draft.terminal_font_size || ""}
-            onChange={e => setDraft({ ...draft, terminal_font_size: Number(e.target.value) })} /></label>
+            onChange={e => updateTerminalField({ terminal_font_size: Number(e.target.value) })} /></label>
           <label>行高<Input required type="number" min="1" max="3" step="any" value={draft.terminal_line_height || ""}
-            onChange={e => setDraft({ ...draft, terminal_line_height: Number(e.target.value) })} /></label>
+            onChange={e => updateTerminalField({ terminal_line_height: Number(e.target.value) })} /></label>
         </fieldset>
+        <p className="meta">支持 Nerd Font / Powerline 符号自动回退（MesloLGS NF、JetBrainsMono Nerd Font、Symbols Nerd Font Mono 等），修改字体与字号即时生效于已打开终端。</p>
         {([
           ["auto_open_project_shell", "进入工作区自动打开 Shell 抽屉"],
           ["remember_last_launch_choice_per_project", "记住每个工作区的手选偏好"],

@@ -1,6 +1,11 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { HitchTerminalPane } from "../src";
+import { Terminal } from "@xterm/xterm";
+import {
+  DEFAULT_TERMINAL_FONT_FAMILY,
+  HitchTerminalPane,
+  resolveTerminalFontFamily,
+} from "../src";
 
 vi.hoisted(() => vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null));
 
@@ -14,6 +19,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 it("keeps a passive mobile viewport until requested, sends ANSI and preserves the screen on restyle and exit", () => {
@@ -42,4 +48,54 @@ it("keeps a passive mobile viewport until requested, sends ANSI and preserves th
   expect(props.onClose).toHaveBeenCalledOnce();
   view.unmount();
   expect(unsubscribe).toHaveBeenCalledOnce();
+});
+
+it("enables customGlyphs, allowProposedApi, and full Nerd Font fallback chain and exposes canvas context menu actions", () => {
+  const captured: Terminal[] = [];
+  const openSpy = vi.spyOn(Terminal.prototype, "open").mockImplementation(function (this: Terminal, el: HTMLElement) {
+    captured.push(this);
+    const fake = document.createElement("div");
+    fake.className = "xterm";
+    el.appendChild(fake);
+  });
+  const onCanvasContextMenu = vi.fn();
+
+  expect(DEFAULT_TERMINAL_FONT_FAMILY).toContain('"MesloLGS NF"');
+  expect(DEFAULT_TERMINAL_FONT_FAMILY).toContain('"JetBrainsMono Nerd Font"');
+  expect(DEFAULT_TERMINAL_FONT_FAMILY).toContain('"Symbols Nerd Font Mono"');
+  expect(DEFAULT_TERMINAL_FONT_FAMILY).toContain('"PingFang SC"');
+  expect(resolveTerminalFontFamily("monospace")).toBe(DEFAULT_TERMINAL_FONT_FAMILY);
+  expect(resolveTerminalFontFamily("Test Mono")).toContain("Test Mono");
+  expect(resolveTerminalFontFamily("Test Mono")).toContain('"MesloLGS NF"');
+
+  const view = render(
+    <HitchTerminalPane
+      cols={100}
+      rows={30}
+      fontFamily="monospace"
+      subscribe={() => () => {}}
+      onInput={vi.fn()}
+      onResize={vi.fn()}
+      onRestart={vi.fn()}
+      onClose={vi.fn()}
+      onOpenFilePath={vi.fn()}
+      onCanvasContextMenu={onCanvasContextMenu}
+    />,
+  );
+
+  expect(openSpy).toHaveBeenCalledOnce();
+  const term = captured[0]!;
+  expect(term.options.customGlyphs).toBe(true);
+  expect(term.options.allowProposedApi).toBe(true);
+  expect(term.options.fontFamily).toBe(DEFAULT_TERMINAL_FONT_FAMILY);
+
+  const screenEl = view.container.querySelector(".terminal-screen") as HTMLElement;
+  fireEvent.contextMenu(screenEl, { clientX: 120, clientY: 160 });
+  expect(onCanvasContextMenu).toHaveBeenCalledWith(
+    expect.objectContaining({
+      clientX: 120,
+      clientY: 160,
+      hasSelection: false,
+    }),
+  );
 });
