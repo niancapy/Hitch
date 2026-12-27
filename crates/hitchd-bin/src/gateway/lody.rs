@@ -9,7 +9,7 @@
 use super::{
     GatewayState, RpcResult, now_ms,
     rpc::{encode, error, internal, invalid},
-    runtime::PromptOverrides,
+    runtime::{PromptOverrides, Session},
     workspace::Prompt,
 };
 use async_trait::async_trait;
@@ -704,6 +704,7 @@ impl GatewayState {
             );
 
             let overrides = PromptOverrides {
+                mind_access_mode: BotMindAccessMode::ReadWrite,
                 permission_mode: None,
                 turn_id: None,
                 frozen_config: Some(item.frozen_config),
@@ -982,6 +983,7 @@ impl GatewayState {
             .publish_continuation_updated(dispatched, "dispatched");
 
         let overrides = PromptOverrides {
+            mind_access_mode: BotMindAccessMode::ReadOnly,
             permission_mode: None,
             turn_id: Some(continuation_turn_id.clone()),
             frozen_config: None,
@@ -1196,11 +1198,11 @@ impl GatewayState {
     pub(super) fn freeze_bot_mind_for_thread(
         &self,
         thread: &ThreadSummary,
+        session: &Session,
         profile: Option<&str>,
         adapter: &AdapterKind,
         permission_mode: PermissionMode,
-        model: Option<&str>,
-        effort: Option<&str>,
+        (model, effort): (Option<&str>, Option<&str>),
     ) -> RpcResult<String> {
         let (ThreadKind::BotHome, Some(bot_id)) = (&thread.thread_kind, &thread.bot_id) else {
             return Ok(String::new());
@@ -1220,6 +1222,10 @@ impl GatewayState {
             hitchd_orchestrator::bot_host::assert_node_visible(&bot, &thread.origin_node_id)
                 .map_err(lody_bot_error)?;
         }
+        // Refresh at the turn boundary. The router still rejects mid-turn revocations.
+        if let Some((_, router)) = &*session.tool_broker.lock().unwrap() {
+            router.refresh_visibility(&bot);
+        }
         let binding_key = format!(
             "profile={}|host={}|adapter={}|mode={}|model={}|effort={}",
             profile.unwrap_or(&bot.default_profile.0),
@@ -1229,24 +1235,58 @@ impl GatewayState {
             model.unwrap_or(""),
             effort.unwrap_or(""),
         );
-        let (snapshot, fresh) = self
+        let (snapshot, mistakes) = self
             .bots
-            .freeze_verified_mind_session(&bot, &thread.thread_id.0, &binding_key)
+            .freeze_progressive_mind_session(&bot, &thread.thread_id.0, &binding_key)
             .map_err(lody_bot_error)?;
-        if !fresh
-            || (snapshot.soul_md.is_empty()
-                && snapshot.memory_md.is_empty()
-                && snapshot.topic_files.is_empty())
+        let Some(mistakes) = mistakes else {
+            return Ok(String::new());
+        };
+        let bindings: Vec<_> = self
+            .hub
+            .storage
+            .list_bot_device_bindings(bot_id)
+            .map_err(internal)?
+            .into_iter()
+            .filter(|binding| bot.visible_nodes.contains(&binding.node_id))
+            .map(|binding| {
+                format!(
+                    "{} | {} | {} | {} | {} | {}",
+                    binding.binding_id.0,
+                    binding.node_id.0,
+                    binding.platform_tag,
+                    binding.role_label,
+                    hitchd_orchestrator::bot_mind::workspace_strategy_label(
+                        binding.workspace_strategy
+                    ),
+                    binding.local_path
+                )
+            })
+            .collect();
+        if bindings.is_empty()
+            && snapshot.soul_md.is_empty()
+            && snapshot.memory_md.is_empty()
+            && snapshot.topic_files.is_empty()
+            && mistakes.is_empty()
         {
             return Ok(String::new());
         }
-        // BotMindStore lists topics in lexical order. Escape delimiters inside the JSON payload.
-        let data = self
-            .redactor
-            .redact_json(&json!(snapshot))
-            .to_string()
-            .replace('<', "\\u003c");
-        Ok(format!("<bot_mind>\n{data}\n</bot_mind>\n"))
+        use hitchd_orchestrator::bot_mind::{
+            DEFAULT_L0_MAX_BYTES, DEFAULT_L1_MAX_BYTES, ProgressiveContextBuilder,
+        };
+        let mut data = ProgressiveContextBuilder::render_cold_start(
+            &snapshot,
+            &mistakes,
+            &bindings,
+            &self.redactor,
+        );
+        const OPEN: &str = "<bot_mind>\n";
+        const CLOSE: &str = "</bot_mind>\n";
+        let budget = DEFAULT_L0_MAX_BYTES + DEFAULT_L1_MAX_BYTES - OPEN.len() - CLOSE.len();
+        while data.len() > budget {
+            data.pop();
+        }
+        Ok(format!("{OPEN}{data}{CLOSE}"))
     }
 
     pub(super) fn release_bot_mind_for_thread(&self, thread_id: &ThreadId) {
@@ -1286,15 +1326,20 @@ impl GatewayState {
         .await
         .map_err(internal)?
         .map_err(lody_bot_error)?;
-        if let Some(bot) = self.hub.storage.get_bot(&bot_id).map_err(internal)?
+        self.publish_mind_update(&bot_id)?;
+        Ok(docs)
+    }
+
+    pub(super) fn publish_mind_update(&self, bot_id: &BotId) -> RpcResult<()> {
+        if let Some(bot) = self.hub.storage.get_bot(bot_id).map_err(internal)?
             && bot.sleep_status == BotSleepStatus::Awake
         {
             self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
-            if let Some(saved) = self.hub.storage.get_bot(&bot_id).map_err(internal)? {
+            if let Some(saved) = self.hub.storage.get_bot(bot_id).map_err(internal)? {
                 self.bots.publish_update(saved);
             }
         }
-        Ok(docs)
+        Ok(())
     }
 
     pub(super) async fn lody_bot_mind_history(
@@ -1333,14 +1378,7 @@ impl GatewayState {
         .await
         .map_err(internal)?
         .map_err(lody_bot_error)?;
-        if let Some(bot) = self.hub.storage.get_bot(&params.bot_id).map_err(internal)?
-            && bot.sleep_status == BotSleepStatus::Awake
-        {
-            self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
-            if let Some(saved) = self.hub.storage.get_bot(&params.bot_id).map_err(internal)? {
-                self.bots.publish_update(saved);
-            }
-        }
+        self.publish_mind_update(&params.bot_id)?;
         Ok(result)
     }
 }

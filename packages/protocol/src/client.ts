@@ -703,6 +703,18 @@ export class HitchRpcClient implements RpcClient {
     return this.call("bot.sleep", params);
   }
 
+  botBindingList(params: Params<"bot.binding_list">) {
+    return this.call("bot.binding_list", params);
+  }
+
+  botBindingUpsert(params: Params<"bot.binding_upsert">) {
+    return this.call("bot.binding_upsert", params);
+  }
+
+  botBindingDelete(params: Params<"bot.binding_delete">) {
+    return this.call("bot.binding_delete", params);
+  }
+
   takeoverList(params: Params<"takeover.list"> = {}) {
     return this.call("takeover.list", params);
   }

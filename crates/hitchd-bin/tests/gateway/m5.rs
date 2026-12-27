@@ -1863,6 +1863,7 @@ async fn p0_4_real_cross_node_worker_spawn_enforces_bot_capability_token_end_to_
         .issue_bot_token(&BotId("bot-beta".into()), None, 60_000)
         .unwrap();
     let mismatched_bot_scope = CallerScope {
+        mind_access_mode: BotMindAccessMode::ReadOnly,
         depth: 0,
         parent_thread_id: None,
         visible_nodes: Some(vec![b_node.clone()]),
@@ -1909,6 +1910,7 @@ async fn p0_4_real_cross_node_worker_spawn_enforces_bot_capability_token_end_to_
         )
         .unwrap();
     let disallowed_profile_scope = CallerScope {
+        mind_access_mode: BotMindAccessMode::ReadOnly,
         depth: 0,
         parent_thread_id: None,
         visible_nodes: Some(vec![b_node.clone()]),

@@ -45,6 +45,10 @@ pub trait BotMindProvider: Send + Sync {
         })
     }
 
+    fn read_session_documents(&self, bot_id: &BotId) -> Result<(BotMindSnapshot, String)> {
+        Ok((self.read_snapshot(bot_id)?, String::new()))
+    }
+
     /// Access-controlled write enforcing [`BotMindAccessMode::ReadOnly`] rejection.
     fn write_mind_with_access(
         &self,
@@ -108,6 +112,10 @@ impl BotMindProvider for BotMindStore {
 
     fn read_snapshot(&self, bot_id: &BotId) -> Result<BotMindSnapshot> {
         BotMindStore::read_mind(self, bot_id)
+    }
+
+    fn read_session_documents(&self, bot_id: &BotId) -> Result<(BotMindSnapshot, String)> {
+        BotMindStore::read_session_documents(self, bot_id)
     }
 
     fn write_mind_with_access(
@@ -373,12 +381,28 @@ impl BotHostManager {
         session_key: &str,
         binding_key: &str,
     ) -> Result<(BotMindSnapshot, bool)> {
+        self.freeze_progressive_mind_session(bot, session_key, binding_key)
+            .map(|(snapshot, index)| (snapshot, index.is_some()))
+    }
+
+    /// Only the caller installing a new session gets its matching mistake index for injection.
+    pub fn freeze_progressive_mind_session(
+        &self,
+        bot: &BotRecord,
+        session_key: &str,
+        binding_key: &str,
+    ) -> Result<(BotMindSnapshot, Option<String>)> {
+        let mut mistakes = String::new();
         self.session_cache
             .freeze_session(&bot.bot_id, session_key, binding_key, || {
-                self.mind
-                    .read_snapshot(&bot.bot_id)
-                    .map_err(orchestrator_err_to_mind)
+                let (snapshot, index) = self
+                    .mind
+                    .read_session_documents(&bot.bot_id)
+                    .map_err(orchestrator_err_to_mind)?;
+                mistakes = index;
+                Ok(snapshot)
             })
+            .map(|(snapshot, fresh)| (snapshot, fresh.then_some(mistakes)))
             .map_err(mind_err_to_orchestrator)
     }
 
@@ -545,24 +569,35 @@ impl BotHostManager {
         access_mode: BotMindAccessMode,
         now_ms: i64,
     ) -> Result<BotMindDocuments> {
+        self.edit_mind_checked(&params.bot_id, access_mode, now_ms, |_| {
+            self.mind.write_mind_with_access(
+                &params.bot_id,
+                params.soul_md.as_deref(),
+                params.memory_md.as_deref(),
+                access_mode,
+            )
+        })
+    }
+
+    /// Serialize Studio and tool mutations through publication of the new fingerprints.
+    pub fn edit_mind_checked(
+        &self,
+        bot_id: &BotId,
+        access_mode: BotMindAccessMode,
+        now_ms: i64,
+        edit: impl FnOnce(&BotRecord) -> Result<BotMindDocuments>,
+    ) -> Result<BotMindDocuments> {
         if access_mode == BotMindAccessMode::ReadOnly {
-            return Err(OrchestratorError::BotMind(
-                BotMindError::ReadOnlyAccessDenied,
-            ));
+            return Err(BotMindError::ReadOnlyAccessDenied.into());
         }
-        validate_bot_id(&params.bot_id)?;
+        validate_bot_id(bot_id)?;
         validate_timestamp(now_ms)?;
         let _guard = self.lock_writes()?;
         let mut bot = self
             .storage
-            .get_bot(&params.bot_id)?
+            .get_bot(bot_id)?
             .ok_or(OrchestratorError::Invalid("unknown bot"))?;
-        let docs = self.mind.write_mind_with_access(
-            &params.bot_id,
-            params.soul_md.as_deref(),
-            params.memory_md.as_deref(),
-            access_mode,
-        )?;
+        let docs = edit(&bot)?;
         // While sleeping, persist the updated mind documents on disk but keep the last-injected
         // SHA-256 baseline in SQLite until wake_bot actually compares and re-injects them.
         if bot.sleep_status == BotSleepStatus::Awake {
@@ -572,7 +607,7 @@ impl BotHostManager {
             self.storage.upsert_bot(&bot)?;
             let saved = self
                 .storage
-                .get_bot(&params.bot_id)?
+                .get_bot(bot_id)?
                 .ok_or(OrchestratorError::Invalid("failed to load updated bot"))?;
             if self.auto_broadcast {
                 let _ = self.updates.send(saved);
@@ -795,6 +830,7 @@ pub fn filter_catalog_for_bot(
 /// Constructs a root (`depth = 0`) caller scope bounded strictly to `bot.visible_nodes`.
 pub fn build_caller_scope(bot: &BotRecord, home_thread_id: Option<ThreadId>) -> CallerScope {
     CallerScope {
+        mind_access_mode: BotMindAccessMode::ReadOnly,
         depth: 0,
         parent_thread_id: home_thread_id.or_else(|| bot.home_thread_id.clone()),
         visible_nodes: Some(bot.visible_nodes.clone()),

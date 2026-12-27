@@ -4,6 +4,7 @@ use super::{
     lody::{parse_adapter_slot_str, parse_permission_mode_str},
     now_ms, replay,
     rpc::{RpcResult, error, internal, invalid},
+    tool_router::BotToolRouter,
     workspace::{self, Prompt},
 };
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use hitchd_acp::{
         AcpCompactGuard, AcpReplayBudget, AcpTurnGuardState, CompactDecision,
         ToolResultSideChannel, settle_dangling_tool_calls, strip_dup_suffix,
     },
+    tool_broker::{BotToolBroker, HITCH_TOOL_BROKER_TOKEN},
 };
 use hitchd_orchestrator::WorkerProfileRegistry;
 use hitchd_protocol::{ThreadEventKind as Kind, *};
@@ -43,6 +45,16 @@ pub trait EndpointSpawner: Send + Sync {
         config: AcpSessionConfig,
         handler: Arc<dyn AcpPermissionHandler>,
     ) -> Result<Box<dyn AcpEndpoint>, AcpError>;
+
+    async fn spawn_builtin_bot(
+        &self,
+        registry: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        handler: Arc<dyn AcpPermissionHandler>,
+        _tools: &BotToolBroker,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        self.spawn(registry, config, handler).await
+    }
 }
 
 pub(super) struct DefaultSpawner;
@@ -60,6 +72,16 @@ impl EndpointSpawner for DefaultSpawner {
         handler: Arc<dyn AcpPermissionHandler>,
     ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
         hitchd_acp::spawn_endpoint(registry, config, handler).await
+    }
+
+    async fn spawn_builtin_bot(
+        &self,
+        registry: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        handler: Arc<dyn AcpPermissionHandler>,
+        tools: &BotToolBroker,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        hitchd_acp::spawn_endpoint_with_tools(registry, config, handler, Some(tools)).await
     }
 }
 
@@ -114,6 +136,7 @@ impl Drop for WorkspaceOwner {
 
 #[derive(Default)]
 pub(super) struct PromptOverrides {
+    pub mind_access_mode: BotMindAccessMode,
     pub permission_mode: Option<PermissionMode>,
     pub turn_id: Option<TurnId>,
     pub frozen_config: Option<QueuedMessageConfig>,
@@ -124,6 +147,7 @@ pub(super) struct PromptOverrides {
 
 #[derive(Clone, PartialEq, Eq)]
 struct SpawnedConfig {
+    mind_access_mode: BotMindAccessMode,
     adapter: AdapterKind,
     mode: PermissionMode,
     model: Option<String>,
@@ -136,7 +160,12 @@ struct SpawnedConfig {
 }
 
 impl SpawnedConfig {
-    fn new(slot: &NodeAgentSlotConfig, config: &AcpSessionConfig, mark: String) -> Self {
+    fn new(
+        slot: &NodeAgentSlotConfig,
+        config: &AcpSessionConfig,
+        mark: String,
+        mind_access_mode: BotMindAccessMode,
+    ) -> Self {
         let window_override = replay::window_override(slot);
         let window = replay::window(window_override, config.model.as_deref());
         let budget = replay::budget(slot, window);
@@ -148,6 +177,7 @@ impl SpawnedConfig {
             .filter_map(nonblank)
             .collect();
         Self {
+            mind_access_mode,
             adapter: config.adapter.clone(),
             mode: config.permission_mode,
             model: config.model.clone(),
@@ -169,6 +199,7 @@ pub(super) struct Session {
     pub(super) last_idle_since: Mutex<Option<Instant>>,
     thread_compaction_mark: Mutex<String>,
     spawned: Mutex<Option<SpawnedConfig>>,
+    pub(super) tool_broker: Mutex<Option<(BotToolBroker, Arc<BotToolRouter>)>>,
     active: Mutex<Option<Active>>,
 }
 
@@ -284,6 +315,7 @@ impl GatewayState {
                     last_idle_since: Mutex::default(),
                     thread_compaction_mark: Mutex::default(),
                     spawned: Mutex::default(),
+                    tool_broker: Mutex::default(),
                     active: Mutex::default(),
                 })
             })
@@ -350,14 +382,14 @@ impl GatewayState {
     }
 
     async fn endpoint(
-        &self,
+        self: &Arc<Self>,
         session: &Session,
         thread: &ThreadSummary,
         model: Option<String>,
         effort: Option<String>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
         self.check_quota(&thread.adapter)?;
-        self.endpoint_with_config(session, thread, None, None, model, effort, None, true)
+        self.endpoint_with_config(session, thread, None, None, model, effort, None, true, None)
             .await
     }
 
@@ -383,7 +415,7 @@ impl GatewayState {
 
     #[allow(clippy::too_many_arguments)]
     async fn endpoint_with_config(
-        &self,
+        self: &Arc<Self>,
         session: &Session,
         thread: &ThreadSummary,
         adapter_override: Option<AdapterKind>,
@@ -392,6 +424,7 @@ impl GatewayState {
         effort: Option<String>,
         prelocked: Option<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)>,
         explicit_model: bool,
+        mind_access: Option<BotMindAccessMode>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
         let (mut endpoint, prelocked_workspace) = match prelocked {
             Some((endpoint, workspace)) => (endpoint, Some(workspace)),
@@ -407,7 +440,15 @@ impl GatewayState {
 
         let existing = session.spawned.lock().unwrap().clone();
         let same_adapter = existing.as_ref().filter(|prev| prev.adapter == adapter);
-        let compatible = same_adapter.filter(|prev| prev.mode == mode);
+        // A live proxy retains the authority granted at session/new.
+        let mind_access_mode = mind_access
+            .or_else(|| existing.as_ref().map(|prev| prev.mind_access_mode))
+            .unwrap_or_default();
+        let compatible = same_adapter.filter(|prev| {
+            prev.mode == mode
+                && (thread.thread_kind != ThreadKind::BotHome
+                    || prev.mind_access_mode == mind_access_mode)
+        });
         let root = workspace::root(thread)?;
         let workspace = match prelocked_workspace {
             Some(ws) => ws,
@@ -461,38 +502,77 @@ impl GatewayState {
         }
         self.retire_endpoint(&thread.thread_id, session, &mut endpoint);
         let config = self.session_config(slot.clone(), root.to_owned(), mode, model, effort);
-        self.spawn_session(session, &mut endpoint, &slot, config)
-            .await?;
+        self.spawn_session(
+            thread,
+            session,
+            &mut endpoint,
+            &slot,
+            config,
+            mind_access_mode,
+        )
+        .await?;
         Ok((endpoint, workspace))
     }
 
     async fn spawn_session(
-        &self,
+        self: &Arc<Self>,
+        thread: &ThreadSummary,
         session: &Session,
         endpoint: &mut Endpoint,
         slot: &NodeAgentSlotConfig,
-        config: AcpSessionConfig,
+        mut config: AcpSessionConfig,
+        mind_access_mode: BotMindAccessMode,
     ) -> RpcResult<()> {
         let mark = session.thread_compaction_mark.lock().unwrap().clone();
-        let spawned = SpawnedConfig::new(slot, &config, mark);
-        *endpoint = Some(if let Some(standby) = self.take_standby(&config)? {
-            Box::new(
-                standby
-                    .open_session(session.handler.clone(), config.model, config.effort)
-                    .await
-                    .map_err(|err| self.diagnostic("ACP session handshake", err))?,
-            ) as Box<dyn AcpEndpoint>
+        let spawned = SpawnedConfig::new(slot, &config, mark, mind_access_mode);
+        // Worker launches use session_config directly, never this verified BotHome path.
+        let broker = if config.permission_mode != PermissionMode::ReadOnly
+            && config.adapter != AdapterKind::SystemPi
+        {
+            BotToolRouter::start(self, thread, mind_access_mode).await?
         } else {
-            self.spawner
-                .spawn(&self.registry, config, session.handler.clone())
-                .await
-                .map_err(|err| {
+            None
+        };
+        if let Some((tools, _)) = &broker
+            && config.adapter != AdapterKind::BuiltinPi
+        {
+            config.mcp_servers.push(json!({
+                "name":"hitch","command":std::env::current_exe().map_err(internal)?.to_str().ok_or_else(invalid)?,
+                "args":["tool-proxy","--url",tools.url(),"--token-env",HITCH_TOOL_BROKER_TOKEN],
+                "env":[{"name":HITCH_TOOL_BROKER_TOKEN,"value":tools.token()}]
+            }));
+        }
+        // A standby has already captured an empty MCP configuration.
+        *endpoint = Some(
+            if broker.is_none()
+                && let Some(standby) = self.take_standby(&config)?
+            {
+                Box::new(
+                    standby
+                        .open_session(session.handler.clone(), config.model, config.effort)
+                        .await
+                        .map_err(|err| self.diagnostic("ACP session handshake", err))?,
+                ) as Box<dyn AcpEndpoint>
+            } else {
+                let handler = session.handler.clone();
+                let engine = if let Some((tools, _)) = &broker
+                    && config.adapter == AdapterKind::BuiltinPi
+                {
+                    self.spawner
+                        .spawn_builtin_bot(&self.registry, config, handler, tools)
+                        .await
+                } else {
+                    self.spawner.spawn(&self.registry, config, handler).await
+                };
+                engine.map_err(|err| {
                     self.diagnostic(
                         "ACP CLI startup or handshake (check installation and login)",
                         err,
                     )
                 })?
-        });
+            },
+        );
+        *session.tool_broker.lock().unwrap() = broker;
         *session.spawned.lock().unwrap() = Some(spawned);
         if !session.turn_guard.is_in_flight() {
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
@@ -524,6 +604,7 @@ impl GatewayState {
         endpoint: &mut Endpoint,
     ) {
         // Dropping the endpoint synchronously closes the ManagedChild process tree.
+        *session.tool_broker.lock().unwrap() = None;
         *endpoint = None;
         *session.spawned.lock().unwrap() = None;
         *session.last_idle_since.lock().unwrap() = None;
@@ -682,6 +763,7 @@ impl GatewayState {
                 .map_err(|err| self.diagnostic("Save thread permissions", err))?;
             *session.mode.lock().unwrap() = mode;
         }
+        let mind_access_mode = overrides.mind_access_mode;
         let (mut endpoint, workspace) = if remote {
             (endpoint, workspace)
         } else {
@@ -694,6 +776,7 @@ impl GatewayState {
                 effort.clone(),
                 Some((endpoint, workspace)),
                 false,
+                Some(mind_access_mode),
             )
             .await?
         };
@@ -761,11 +844,11 @@ impl GatewayState {
                     let prefix = match binding {
                         Some((adapter, model, effort)) => state.freeze_bot_mind_for_thread(
                             &thread,
+                            &preparing_session,
                             profile_id.as_deref(),
                             &adapter,
                             effective_mode,
-                            model.as_deref(),
-                            effort.as_deref(),
+                            (model.as_deref(), effort.as_deref()),
                         )?,
                         None => String::new(),
                     };
@@ -918,7 +1001,7 @@ impl GatewayState {
                         let slot = state.registry.ensure_enabled(&adapter).map_err(disabled)?.config;
                         state.check_quota(&adapter)?;
                         let config = state.session_config(slot.clone(), workspace.root.clone(), effective_mode, model.clone(), effort.clone());
-                        state.spawn_session(&session, &mut endpoint, &slot, config).await?;
+                        state.spawn_session(&thread, &session, &mut endpoint, &slot, config, mind_access_mode).await?;
                     }
                     hub.storage.update_thread_target(&thread_id, &target, &adapter).map_err(internal)?;
                     hub.append(&thread_id, &turn, Kind::ModelChanged, &json!({
@@ -952,7 +1035,11 @@ impl GatewayState {
             session.turn_guard.mark_prompt_settled();
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
             let outcome = terminal(&state, result);
-            let prewarm = hot && completed && endpoint.is_some() && !state.remote(&target);
+            let prewarm = hot
+                && completed
+                && endpoint.is_some()
+                && !state.remote(&target)
+                && session.tool_broker.lock().unwrap().is_none();
             let id = thread_id.clone();
             let persisted = tokio::task::spawn_blocking(move || {
                 let mut workspace = workspace;
@@ -988,7 +1075,7 @@ impl GatewayState {
         }
     }
 
-    pub(super) async fn steer(&self, params: ThreadMessageParams) -> RpcResult<()> {
+    pub(super) async fn steer(self: &Arc<Self>, params: ThreadMessageParams) -> RpcResult<()> {
         let thread = self.thread(&params.thread_id)?;
         self.local(&thread.origin_node_id)?;
         let session = self.session(&thread);
@@ -1009,7 +1096,7 @@ impl GatewayState {
     }
 
     pub(super) async fn set_model(
-        &self,
+        self: &Arc<Self>,
         mut params: ThreadSetModelParams,
     ) -> RpcResult<ThreadSummary> {
         let thread = self.thread(&params.thread_id)?;

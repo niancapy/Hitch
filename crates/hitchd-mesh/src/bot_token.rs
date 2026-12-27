@@ -3,7 +3,7 @@ use crate::{
     identity::{MeshError, NodeIdentity},
     peer_store::PeerTrustStore,
 };
-use hitchd_protocol::{BotCapabilityToken, BotId, MAX_SAFE_INTEGER, NodeId, ProfileId};
+use hitchd_protocol::{BotCapabilityToken, BotId, MAX_SAFE_INTEGER, MountId, NodeId, ProfileId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use thiserror::Error;
@@ -29,6 +29,8 @@ pub struct SignedBotCapabilityToken {
     pub issuer_node_id: NodeId,
     pub visible_nodes: Vec<NodeId>,
     pub allowed_profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_mount_ids: Vec<MountId>,
     pub issued_at_ms: i64,
     pub expires_at_ms: i64,
     pub signature_hex: String,
@@ -83,6 +85,16 @@ pub enum BotTokenError {
         requested_profile: String,
     },
 
+    #[error(
+        "mount {} is not allowed for bot {}",
+        target_mount_id.0,
+        bot_id.0
+    )]
+    MountNotAllowed {
+        bot_id: BotId,
+        target_mount_id: MountId,
+    },
+
     #[error("peer trust store lookup failed: {0}")]
     TrustStore(#[source] MeshError),
 }
@@ -128,6 +140,13 @@ pub fn canonical_signing_bytes(token: &SignedBotCapabilityToken) -> Vec<u8> {
     );
     bytes.extend_from_slice(&token.issued_at_ms.to_be_bytes());
     bytes.extend_from_slice(&token.expires_at_ms.to_be_bytes());
+    if !token.allowed_mount_ids.is_empty() {
+        bytes.extend_from_slice(b"\x01mounts\0");
+        push_str_list(
+            &mut bytes,
+            token.allowed_mount_ids.iter().map(|mount| mount.0.as_str()),
+        );
+    }
     bytes
 }
 
@@ -137,8 +156,33 @@ pub fn canonical_signing_bytes(token: &SignedBotCapabilityToken) -> Vec<u8> {
 pub fn issue_bot_capability_token(
     identity: &NodeIdentity,
     bot_id: BotId,
+    visible_nodes: Vec<NodeId>,
+    allowed_profiles: Vec<String>,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> Result<SignedBotCapabilityToken, BotTokenError> {
+    issue_bot_capability_token_with_mounts(
+        identity,
+        bot_id,
+        visible_nodes,
+        allowed_profiles,
+        Vec::new(),
+        now_ms,
+        ttl_ms,
+    )
+}
+
+/// Issues a new Ed25519-signed [`SignedBotCapabilityToken`] with an explicit signed
+/// `allowed_mount_ids` allowlist.
+///
+/// `visible_nodes`, `allowed_profiles`, and `allowed_mount_ids` are sorted and deduplicated
+/// before signing.
+pub fn issue_bot_capability_token_with_mounts(
+    identity: &NodeIdentity,
+    bot_id: BotId,
     mut visible_nodes: Vec<NodeId>,
     mut allowed_profiles: Vec<String>,
+    mut allowed_mount_ids: Vec<MountId>,
     now_ms: i64,
     ttl_ms: i64,
 ) -> Result<SignedBotCapabilityToken, BotTokenError> {
@@ -171,11 +215,19 @@ pub fn issue_bot_capability_token(
             "allowed_profiles must not contain invalid profiles",
         )?;
     }
+    for mount in &allowed_mount_ids {
+        validate_claim_text(
+            &mount.0,
+            "allowed_mount_ids must not contain invalid mount ids",
+        )?;
+    }
 
     visible_nodes.sort();
     visible_nodes.dedup();
     allowed_profiles.sort();
     allowed_profiles.dedup();
+    allowed_mount_ids.sort();
+    allowed_mount_ids.dedup();
 
     let mut token = SignedBotCapabilityToken {
         token_id: format!("bcap_{}", Uuid::new_v4().simple()),
@@ -183,6 +235,7 @@ pub fn issue_bot_capability_token(
         issuer_node_id: identity.node_id().clone(),
         visible_nodes,
         allowed_profiles,
+        allowed_mount_ids,
         issued_at_ms: now_ms,
         expires_at_ms,
         signature_hex: String::new(),
@@ -200,6 +253,29 @@ pub fn verify_bot_capability_token(
     local_identity: &NodeIdentity,
     target_node_id: &NodeId,
     requested_profile: Option<&str>,
+    now_ms: i64,
+) -> Result<(), BotTokenError> {
+    verify_bot_capability_token_with_mount(
+        token,
+        trust_store,
+        local_identity,
+        target_node_id,
+        requested_profile,
+        None,
+        now_ms,
+    )
+}
+
+/// Verifies a [`SignedBotCapabilityToken`]'s time window, issuer trust, Ed25519 signature,
+/// target node visibility fence, optional profile allowlist fence, and fail-closed
+/// `allowed_mount_ids` fence when `requested_mount_id` is `Some`.
+pub fn verify_bot_capability_token_with_mount(
+    token: &SignedBotCapabilityToken,
+    trust_store: &PeerTrustStore,
+    local_identity: &NodeIdentity,
+    target_node_id: &NodeId,
+    requested_profile: Option<&str>,
+    requested_mount_id: Option<&MountId>,
     now_ms: i64,
 ) -> Result<(), BotTokenError> {
     if token.issued_at_ms > token.expires_at_ms {
@@ -274,6 +350,18 @@ pub fn verify_bot_capability_token(
         }
     }
 
+    if let Some(mount_id) = requested_mount_id
+        && !token
+            .allowed_mount_ids
+            .iter()
+            .any(|allowed| allowed == mount_id)
+    {
+        return Err(BotTokenError::MountNotAllowed {
+            bot_id: token.bot_id.clone(),
+            target_mount_id: mount_id.clone(),
+        });
+    }
+
     Ok(())
 }
 
@@ -291,6 +379,7 @@ impl From<SignedBotCapabilityToken> for BotCapabilityToken {
             issuer_node_id: token.issuer_node_id,
             visible_nodes: token.visible_nodes,
             allowed_profiles: token.allowed_profiles.into_iter().map(ProfileId).collect(),
+            allowed_mount_ids: token.allowed_mount_ids,
             issued_at_ms: token.issued_at_ms,
             expires_at_ms: token.expires_at_ms,
             signature_hex: token.signature_hex,
@@ -306,6 +395,7 @@ impl From<BotCapabilityToken> for SignedBotCapabilityToken {
             issuer_node_id: token.issuer_node_id,
             visible_nodes: token.visible_nodes,
             allowed_profiles: token.allowed_profiles.into_iter().map(|p| p.0).collect(),
+            allowed_mount_ids: token.allowed_mount_ids,
             issued_at_ms: token.issued_at_ms,
             expires_at_ms: token.expires_at_ms,
             signature_hex: token.signature_hex,

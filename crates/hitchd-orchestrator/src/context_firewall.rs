@@ -5,19 +5,42 @@ use std::collections::{BTreeMap, HashSet};
 pub fn strip_orchestration_env(env: &mut BTreeMap<String, String>) {
     env.retain(|key, _| {
         let key = key.to_ascii_uppercase();
-        !["HITCH_WORKER_MCP", "HITCH_BOARD_MCP", "HITCH_ORCHESTRATOR"]
-            .iter()
-            .any(|name| key.starts_with(name))
+        ![
+            "HITCH_WORKER_MCP",
+            "HITCH_BOARD_MCP",
+            "HITCH_ORCHESTRATOR",
+            "HITCH_TOOL_BROKER_",
+        ]
+        .iter()
+        .any(|name| key.starts_with(name))
     });
 }
 
 pub fn strip_orchestration_args(args: &mut Vec<String>) {
-    let mut kept = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
     let mut iter = std::mem::take(args).into_iter().peekable();
     while let Some(arg) = iter.next() {
         let lower = arg.to_ascii_lowercase().replace('_', "-");
+        if lower == "tool-proxy" {
+            if kept.last().is_some_and(|s| {
+                let binary = s.rsplit(['/', '\\']).next().unwrap();
+                binary.eq_ignore_ascii_case("hitchd") || binary.eq_ignore_ascii_case("hitchd.exe")
+            }) {
+                kept.pop();
+            }
+            while iter
+                .peek()
+                .is_some_and(|s| matches!(s.as_str(), "--url" | "--token-env"))
+            {
+                iter.next();
+                iter.next_if(|s| !s.starts_with('-'));
+            }
+        }
         if [
             "coordinator-bridge.ts",
+            "hitchd-agent-tools.ts",
+            "tool-proxy",
+            "hitch-tool-broker-",
             "worker-mcp",
             "board-mcp",
             "hitch-orchestrator",
@@ -36,6 +59,7 @@ pub fn strip_orchestration_args(args: &mut Vec<String>) {
                         | "-c"
                         | "--config"
                         | "--mcp-servers"
+                        | "--token-env"
                 )
             }) {
                 kept.pop();
@@ -100,4 +124,35 @@ pub fn sanitize_task_report(
         report.truncated = true;
     }
     report
+}
+
+#[test]
+fn tool_broker_child_has_no_credentials_or_launch_arguments() {
+    let mut env = BTreeMap::from([
+        ("hitch_TOOL_BROKER_TOKEN".into(), "secret".into()),
+        ("HITCH_TOOL_BROKER_URL".into(), "url".into()),
+        ("PATH".into(), "keep".into()),
+    ]);
+    strip_orchestration_env(&mut env);
+    assert_eq!(env, BTreeMap::from([("PATH".into(), "keep".into())]));
+    let mut args = [
+        "--extension",
+        "hitchd-guard.ts",
+        "-e",
+        "/ext/Hitchd-Agent-Tools.ts",
+        "--mcp-config",
+        r#"{"args":["tool-proxy"]}"#,
+        "--mcp-server",
+        "hitchd",
+        "tool-proxy",
+        "--url",
+        "http://127.0.0.1:1234",
+        "--token-env",
+        "HITCH_TOOL_BROKER_TOKEN",
+        "--keep",
+    ]
+    .map(String::from)
+    .to_vec();
+    strip_orchestration_args(&mut args);
+    assert_eq!(args, ["--extension", "hitchd-guard.ts", "--keep"]);
 }

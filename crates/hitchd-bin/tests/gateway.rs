@@ -20,6 +20,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 
 #[path = "gateway/alma_scheduling.rs"]
 mod alma_scheduling;
+#[path = "gateway/bot_bindings.rs"]
+mod bot_bindings;
 #[path = "gateway/lody.rs"]
 mod lody;
 #[path = "gateway/m4.rs"]
@@ -1761,3 +1763,5 @@ async fn provider_secrets_revision_and_rpc_errors() {
         assert_eq!(next(&mut ws).await["error"]["code"], code);
     }
 }
+#[path = "gateway/tool_broker.rs"]
+mod tool_broker;

@@ -428,9 +428,41 @@ impl WorkerExecutor for GatewayWorker<'_> {
             } else {
                 None
             };
+            let workspace_target =
+                req.target_mount_id
+                    .map(|target_mount_id| remote::RemoteWorkspaceTarget {
+                        target_mount_id,
+                        workspace_strategy: req.workspace_strategy,
+                    });
             state
-                .remote_turn(&req.node_id, launch, bot_auth, None)
+                .remote_turn_with_workspace(&req.node_id, launch, workspace_target, bot_auth, None)
                 .await
+        } else if let Some(target_mount_id) = req.target_mount_id {
+            let mut prepared = remote::PreparedMountWorkspace::prepare(
+                &state,
+                &target_mount_id,
+                req.workspace_strategy,
+                &req.run_id.0,
+                state.mesh.identity.node_id(),
+            )
+            .await
+            .map_err(backend_error)?;
+            let mut launch = launch;
+            if prepared.is_read_only() {
+                launch.permission_mode = Some(PermissionMode::ReadOnly);
+            }
+            let turn_res = state
+                .local_turn(
+                    launch,
+                    prepared.path(),
+                    req.strip_orchestration_mcp || req.depth >= 1,
+                    Arc::new(WorkerPermission(Some(mailbox))),
+                    &mut self.workspace,
+                    None,
+                )
+                .await;
+            prepared.cleanup().await;
+            turn_res
         } else {
             state
                 .local_turn(

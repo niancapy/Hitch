@@ -319,10 +319,13 @@ pub struct AgentCapabilitiesRefreshResult {
 // 4. Bot Mind Git History & Read-Only Isolation
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum BotMindAccessMode {
     ReadWrite,
+    #[default]
     ReadOnly,
 }
 

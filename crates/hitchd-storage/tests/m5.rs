@@ -37,7 +37,7 @@ fn migration_0005_upgrades_v4_idempotently_and_preserves_legacy_bots() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
     let idx_count: i64 = db
         .query_row(
@@ -487,4 +487,131 @@ fn bind_takeover_atomic_deactivating_competitor_preserves_competitor_hlc_key() {
     assert_eq!(active_leads.len(), 1);
     assert_eq!(active_leads[0].takeover_id, TakeoverId("tk-1".into()));
     assert_eq!(active_leads[0].last_hlc_key, "hlc_1");
+}
+
+#[test]
+fn v8_to_v9_idempotent_upgrade_and_bot_device_bindings_crud() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("state.sqlite");
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        for sql in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_ext_pty_and_surface_mode.sql"),
+            include_str!("../migrations/0003_m4_orchestrator_arena.sql"),
+            include_str!("../migrations/0004_api_cost_micros.sql"),
+            include_str!("../migrations/0005_m5_board_bots_takeovers.sql"),
+            include_str!("../migrations/0006_lody_resilience_and_queue.sql"),
+            include_str!("../migrations/0007_thread_permission_mode.sql"),
+            include_str!("../migrations/0008_drop_arena.sql"),
+        ] {
+            db.execute_batch(sql).unwrap();
+        }
+        db.execute_batch(
+            "PRAGMA user_version = 8;
+             INSERT INTO projects (project_id, name, board_cfg_json, last_hlc_key)
+             VALUES ('proj-v8', 'Legacy Project', '{}', 'hlc-p');
+             INSERT INTO project_mounts (mount_id, project_id, node_id, role, local_path, strategy_kind, strategy_json, last_hlc_key)
+             VALUES ('mnt-a', 'proj-v8', 'node-a', 'primary-dev', '/repo-a', 'git_worktree', '{}', 'hlc-ma'),
+                    ('mnt-b', 'proj-v8', 'node-b', 'windows-debug', 'E:/repo-b', 'in_place_exclusive', '{}', 'hlc-mb');
+             INSERT INTO bots (bot_id, name, host_node_id, visible_nodes, default_profile, sleep_status, last_active_at_ms, last_hlc_key)
+             VALUES ('bot-v8', 'Owner Bot', 'node-a', '[\"node-a\",\"node-b\"]', 'prof-1', 'awake', 100, 'hlc-b');",
+        )
+        .unwrap();
+    }
+
+    // Open twice to prove v8 -> v9 migration and reopen are 100% idempotent.
+    for _ in 0..2 {
+        let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        let legacy_bot = storage.get_bot(&BotId("bot-v8".into())).unwrap().unwrap();
+        assert_eq!(legacy_bot.name, "Owner Bot");
+        assert_eq!(legacy_bot.visible_nodes, [NodeId("node-a".into()), NodeId("node-b".into())]);
+    }
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        9
+    );
+    let (primary_project_id, bot_kind): (Option<String>, String) = db
+        .query_row(
+            "SELECT primary_project_id, bot_kind FROM bots WHERE bot_id = 'bot-v8'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(primary_project_id, None);
+    assert_eq!(bot_kind, "project_owner");
+    drop(db);
+
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let mut b1 = hitchd_protocol::BotDeviceBinding {
+        binding_id: hitchd_protocol::BindingId("bind-1".into()),
+        bot_id: BotId("bot-v8".into()),
+        project_id: Some(ProjectId("proj-v8".into())),
+        mount_id: MountId("mnt-a".into()),
+        node_id: NodeId("node-a".into()),
+        local_path: "/repo-a".into(),
+        platform_tag: "linux-x64".into(),
+        role_label: "core-dev".into(),
+        preferred_adapter: Some(AdapterKind::Codex),
+        workspace_strategy: WorkspaceStrategyKind::GitWorktree,
+        is_primary: true,
+        last_hlc_key: "hlc-bind-1".into(),
+        deleted: false,
+    };
+    let b2 = hitchd_protocol::BotDeviceBinding {
+        binding_id: hitchd_protocol::BindingId("bind-2".into()),
+        bot_id: BotId("bot-v8".into()),
+        project_id: Some(ProjectId("proj-v8".into())),
+        mount_id: MountId("mnt-b".into()),
+        node_id: NodeId("node-b".into()),
+        local_path: "E:/repo-b".into(),
+        platform_tag: "windows-x64".into(),
+        role_label: "win-pkg".into(),
+        preferred_adapter: None,
+        workspace_strategy: WorkspaceStrategyKind::InPlaceExclusive,
+        is_primary: false,
+        last_hlc_key: "hlc-bind-2".into(),
+        deleted: false,
+    };
+    storage.upsert_bot_device_binding(&b1).unwrap();
+    storage.upsert_bot_device_binding(&b2).unwrap();
+
+    assert_eq!(
+        storage.get_bot_device_binding(&b1.binding_id).unwrap(),
+        Some(b1.clone())
+    );
+    assert_eq!(
+        storage.list_bot_device_bindings(&BotId("bot-v8".into())).unwrap(),
+        vec![b1.clone(), b2.clone()]
+    );
+
+    // Partial unique index rejects a second active binding on the same (bot_id, mount_id).
+    let dup = hitchd_protocol::BotDeviceBinding {
+        binding_id: hitchd_protocol::BindingId("bind-dup".into()),
+        ..b1.clone()
+    };
+    assert!(storage.upsert_bot_device_binding(&dup).is_err());
+
+    // Updating the same binding_id succeeds.
+    b1.role_label = "lead-dev".into();
+    b1.workspace_strategy = WorkspaceStrategyKind::ReadOnly;
+    storage.upsert_bot_device_binding(&b1).unwrap();
+    assert_eq!(
+        storage.get_bot_device_binding(&b1.binding_id).unwrap().unwrap().role_label,
+        "lead-dev"
+    );
+
+    // Soft delete returns true once, false on repeat, hides from get/list, and frees (bot_id, mount_id).
+    assert!(storage.delete_bot_device_binding(&b1.binding_id).unwrap());
+    assert!(!storage.delete_bot_device_binding(&b1.binding_id).unwrap());
+    assert!(storage.get_bot_device_binding(&b1.binding_id).unwrap().is_none());
+    assert_eq!(
+        storage.list_bot_device_bindings(&BotId("bot-v8".into())).unwrap(),
+        vec![b2]
+    );
+    storage.upsert_bot_device_binding(&dup).unwrap();
+    assert!(storage.get_bot_device_binding(&dup.binding_id).unwrap().is_some());
 }

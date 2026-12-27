@@ -11,6 +11,7 @@ use tokio::{
 
 #[derive(Clone, Default, Debug)]
 pub struct CallerScope {
+    pub mind_access_mode: BotMindAccessMode,
     pub depth: u8,
     pub parent_thread_id: Option<ThreadId>,
     pub visible_nodes: Option<Vec<NodeId>>,
@@ -37,6 +38,12 @@ pub struct WorkerSpawnRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub binding_id: Option<BindingId>,
+    #[serde(default)]
+    pub target_mount_id: Option<MountId>,
+    #[serde(default)]
+    pub workspace_strategy: Option<WorkspaceStrategyKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +63,8 @@ pub struct WorkerLaunchRequest {
     pub system_prompt_prefix: Option<String>,
     pub max_turn_budget_usd: Option<f64>,
     pub workspace_path: Option<String>,
+    pub target_mount_id: Option<MountId>,
+    pub workspace_strategy: Option<WorkspaceStrategyKind>,
     pub depth: u8,
     pub strip_orchestration_mcp: bool,
 }
@@ -308,13 +317,55 @@ impl WorkerOrchestrator {
     pub async fn worker_spawn(
         &self,
         scope: &CallerScope,
-        request: WorkerSpawnRequest,
+        mut request: WorkerSpawnRequest,
     ) -> Result<WorkerRunSummary> {
         if scope.depth != 0 {
             return Err(OrchestratorError::MaxDepthExceeded);
         }
         if request.prompt.trim().is_empty() {
             return Err(OrchestratorError::Invalid("empty prompt"));
+        }
+        if let Some(binding_id) = request.binding_id.clone() {
+            let binding = self
+                .storage
+                .get_bot_device_binding(&binding_id)?
+                .ok_or(OrchestratorError::Invalid("unknown bot device binding"))?;
+            if scope.bot_id.as_ref() != Some(&binding.bot_id) {
+                return Err(OrchestratorError::Invalid(
+                    "binding does not belong to caller bot",
+                ));
+            }
+            if !scope.visible(&binding.node_id) {
+                return Err(OrchestratorError::Invalid(
+                    "binding node outside caller scope",
+                ));
+            }
+            if let Some(node_id) = &request.node_id
+                && *node_id != binding.node_id
+            {
+                return Err(OrchestratorError::Invalid("binding node mismatch"));
+            }
+            if let Some(mount_id) = &request.target_mount_id
+                && *mount_id != binding.mount_id
+            {
+                return Err(OrchestratorError::Invalid("binding mount mismatch"));
+            }
+            request.node_id = Some(binding.node_id);
+            request.target_mount_id = Some(binding.mount_id);
+            request.workspace_strategy = request
+                .workspace_strategy
+                .or(Some(binding.workspace_strategy));
+            if request.profile_id.is_none() && request.adapter.is_none() {
+                request.adapter = binding.preferred_adapter;
+            }
+        } else if let Some(mount_id) = &request.target_mount_id
+            && request.node_id.is_none()
+            && let Some(mount) = self.storage.get_mount(mount_id)?
+        {
+            request.node_id = Some(mount.node_id);
+            request.workspace_strategy = request
+                .workspace_strategy
+                .or(Some(mount.strategy_kind));
         }
         let plan = self.plan(scope, request).await?;
         self.start(scope, plan, WorkerRunId(id()), ThreadId(id()))
@@ -449,6 +500,8 @@ impl WorkerOrchestrator {
                     .and_then(|p| p.system_prompt_prefix.clone()),
                 max_turn_budget_usd: budget.remaining_usd(),
                 workspace_path: run.workspace_path.clone(),
+                target_mount_id: request.target_mount_id.clone(),
+                workspace_strategy: request.workspace_strategy,
                 depth: 1,
                 strip_orchestration_mcp: true,
             };

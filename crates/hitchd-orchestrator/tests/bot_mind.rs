@@ -155,7 +155,20 @@ fn writes_redact_credentials_before_persisting_to_disk() {
     let snap = store
         .write_mind(&bot_id, Some(raw_soul), Some(raw_memory))
         .unwrap();
-    let topic = store.write_topic(&bot_id, "secrets", raw_topic).unwrap();
+    let before = store.history(&bot_id, 20).unwrap();
+    let root = store.ensure_bot_dir(&bot_id).unwrap();
+    assert!(matches!(
+        store.write_topic(&bot_id, "secrets", raw_topic),
+        Err(OrchestratorError::BotMind(BotMindError::SecretDetected))
+    ));
+    assert!(!root.join("memory/secrets.md").exists());
+    assert_eq!(store.history(&bot_id, 20).unwrap(), before);
+    let repo = git2::Repository::open(&root).unwrap();
+    let blob = git2::Oid::hash_object(git2::ObjectType::Blob, raw_topic.as_bytes()).unwrap();
+    assert!(!repo.odb().unwrap().exists(blob));
+    let topic = store
+        .write_topic(&bot_id, "secrets", "AWS: [REDACTED]\nCustom: [REDACTED]")
+        .unwrap();
 
     // Check both in-memory snapshot and actual raw files on disk.
     let bot_dir = dir.path().join("mind").join("bots").join("bot_sec");

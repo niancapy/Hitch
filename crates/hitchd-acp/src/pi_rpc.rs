@@ -81,18 +81,17 @@ pub struct PiRpcTransport {
     _lease: ActiveSessionLease,
 }
 
-fn install_guard(home: &HitchHomePaths) -> io::Result<PathBuf> {
-    const GUARD: &str = include_str!("../../../runtime-assets/pi-extensions/hitchd-guard.ts");
+fn install_extension(home: &HitchHomePaths, name: &str, source: &str) -> io::Result<PathBuf> {
     let dir = std::path::absolute(home.extensions_dir())?;
-    let path = dir.join("hitchd-guard.ts");
+    let path = dir.join(name);
     match fs::read(&path) {
-        Ok(bytes) if bytes == GUARD.as_bytes() => return Ok(path),
+        Ok(bytes) if bytes == source.as_bytes() => return Ok(path),
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&dir)?,
         Err(error) => return Err(error),
     }
     let mut file = NamedTempFile::new_in(dir)?;
-    file.write_all(GUARD.as_bytes())?;
+    file.write_all(source.as_bytes())?;
     file.as_file().sync_all()?;
     file.persist(&path).map_err(|e| e.error)?;
     Ok(path)
@@ -114,10 +113,12 @@ impl PiRpcTransport {
             decider,
             OsSandboxPolicy::Disabled,
             &[],
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_with_options(
         registry: &NodeAgentRegistry,
         adapter: AdapterKind,
@@ -126,7 +127,9 @@ impl PiRpcTransport {
         decider: Arc<dyn PiPermissionDecider>,
         sandbox: OsSandboxPolicy,
         extra_args: &[String],
+        tools: Option<&crate::tool_broker::BotToolBroker>,
     ) -> Result<Self, PiRpcError> {
+        use crate::tool_broker::{HITCH_TOOL_BROKER_TOKEN, HITCH_TOOL_BROKER_URL};
         let variant = match adapter {
             AdapterKind::BuiltinPi => "builtin_pi",
             AdapterKind::SystemPi => "system_pi",
@@ -154,13 +157,41 @@ impl PiRpcTransport {
                 ))
             })?;
         let root = std::path::absolute(workspace)?;
-        let guard = install_guard(home)?;
+        let guard = install_extension(
+            home,
+            "hitchd-guard.ts",
+            include_str!("../../../runtime-assets/pi-extensions/hitchd-guard.ts"),
+        )?;
         let mut spec = ManagedCommandSpec::new(program)
             .args(["--mode", "rpc", "--extension"])
             .arg(guard)
             .env("PATH", path_env)
             .os_sandbox(sandbox)
             .cwd(&root);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("HITCH_TOOL_BROKER_")
+            {
+                spec = spec.env_remove(key);
+            }
+        }
+        if adapter == AdapterKind::BuiltinPi
+            && mode != PermissionMode::ReadOnly
+            && let Some(tools) = tools
+        {
+            let extension = install_extension(
+                home,
+                "hitchd-agent-tools.ts",
+                include_str!("../../../runtime-assets/pi-extensions/hitchd-agent-tools.ts"),
+            )?;
+            spec = spec
+                .arg("--extension")
+                .arg(extension)
+                .env(HITCH_TOOL_BROKER_URL, tools.url())
+                .env(HITCH_TOOL_BROKER_TOKEN, tools.token());
+        }
         for (key, value) in &slot.extra_env {
             if crate::env_path::is_path_env_key(key) {
                 continue;

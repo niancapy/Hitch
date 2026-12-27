@@ -77,7 +77,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 8),
+        ("user_version", 9),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -100,13 +100,13 @@ fn migration_and_thread_roundtrip() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        25
+        26
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=9").unwrap();
+    conn.execute_batch("PRAGMA user_version=10").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(9))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(10))));
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            8
+            9
         );
         let mode: String = db
             .query_row(
@@ -182,12 +182,12 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
             if sql.contains("CREATE TABLE bots") {
                 let added: i64 = db
                     .query_row(
-                        "SELECT count(*) FROM pragma_table_info('bots') WHERE name IN ('sleep_status','last_active_at_ms')",
+                        "SELECT count(*) FROM pragma_table_info('bots') WHERE name IN ('sleep_status','last_active_at_ms','primary_project_id','bot_kind')",
                         [],
                         |r| r.get(0),
                     )
                     .unwrap();
-                assert_eq!(added, 2);
+                assert_eq!(added, 4);
                 continue;
             }
             assert!(

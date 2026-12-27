@@ -1,7 +1,8 @@
 use hitchd_protocol::{
-    BotCapabilityToken, BotDefinition, BotMindAccessMode, JsonRpcFailure, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, JsonRpcSuccess, MountStrategyConfig, RpcCall, RpcContract,
-    RpcEvent, RpcMethod, RunId, TurnStartedPayload, WorkerCatalogEntry, WorkerRunSummary,
+    BotCapabilityToken, BotDefinition, BotKind, BotMindAccessMode, JsonRpcFailure,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccess, MountStrategyConfig,
+    RpcCall, RpcContract, RpcEvent, RpcMethod, RunId, TurnStartedPayload, WorkerCatalogEntry,
+    WorkerRunSummary,
 };
 use std::{
     collections::BTreeMap,
@@ -43,6 +44,7 @@ fn export_bindings() -> Result<(), Box<dyn Error>> {
     WorkerCatalogEntry::export_all(&cfg)?;
     WorkerRunSummary::export_all(&cfg)?;
     BotDefinition::export_all(&cfg)?;
+    BotKind::export_all(&cfg)?;
     BotCapabilityToken::export_all(&cfg)?;
     BotMindAccessMode::export_all(&cfg)?;
     MountStrategyConfig::export_all(&cfg)?;
