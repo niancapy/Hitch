@@ -38,6 +38,7 @@ Common commands
        hitchd self-test
 
 Internal / Plumbing commands
+       hitchd tool-proxy --url <loopback-url> --token-env HITCH_TOOL_BROKER_TOKEN
        hitchd worker-mcp [--depth <u8>] [--parent-thread <id>] [--visible-nodes <id1,id2>]
        hitchd board-mcp [--depth <u8>] [--bot-id <id>] [--visible-nodes <id1,id2>] [--home <dir>]
        hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback|--confirm]] [--expected-key <hex>] [--home <dir>]
@@ -66,6 +67,33 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             println!("{USAGE}\nDefault port: {}", hitchd_protocol::DEFAULT_PORT)
         }
         Some("self-test" | "--self-test") if args.next().is_none() => self_test::run()?,
+        Some("tool-proxy") => {
+            use hitchd_acp::tool_broker::HITCH_TOOL_BROKER_TOKEN;
+            let args = args.collect::<Vec<_>>();
+            let [flag, url, key, name] = args.as_slice() else {
+                return Ok(usage());
+            };
+            if flag != "--url" || key != "--token-env" || name != HITCH_TOOL_BROKER_TOKEN {
+                return Ok(usage());
+            }
+            let addr: std::net::SocketAddrV4 = url
+                .to_str()
+                .and_then(|s| s.strip_prefix("http://"))
+                .ok_or("invalid tool broker URL")?
+                .parse()?;
+            if !addr.ip().is_loopback() || addr.port() == 0 {
+                return Err("expected a loopback tool broker".into());
+            }
+            let token = env::var(HITCH_TOOL_BROKER_TOKEN)?;
+            if token.is_empty()
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err("invalid tool broker token".into());
+            }
+            tool_proxy(addr, &token).await?;
+        }
         Some("worker-mcp") => {
             use hitchd_orchestrator::{CallerScope, serve_stdio};
             use hitchd_protocol::{BotId, NodeId, ProjectId, ThreadId};
@@ -349,6 +377,122 @@ async fn run_relay(
         tokio::net::TcpListener::bind(listen.to_string_lossy().parse::<SocketAddr>()?).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+// Only the broker's two fixed routes are reachable. HTTP/1.0 closes after one full JSON body.
+async fn broker_request(
+    addr: std::net::SocketAddrV4,
+    token: &str,
+    call: Option<&serde_json::Value>,
+) -> std::io::Result<serde_json::Value> {
+    use hitchd_acp::tool_broker::MAX_TOOL_BYTES;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (route, body) = match call {
+        Some(params) => ("POST /internal/bot-tool", params.to_string()),
+        None => ("GET /internal/bot-tools", String::new()),
+    };
+    let mut socket = tokio::net::TcpStream::connect(addr).await?;
+    let request = format!(
+        "{route} HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(request.as_bytes()).await?;
+    let mut response = String::new();
+    socket
+        .take((MAX_TOOL_BYTES + 4096) as u64)
+        .read_to_string(&mut response)
+        .await?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| std::io::Error::other("missing broker response"))?;
+    if headers.split_ascii_whitespace().nth(1) != Some("200") || body.len() > MAX_TOOL_BYTES {
+        return Err(std::io::Error::other("tool broker rejected request"));
+    }
+    Ok(serde_json::from_str(body)?)
+}
+
+async fn tool_proxy(addr: std::net::SocketAddrV4, token: &str) -> std::io::Result<()> {
+    use hitchd_acp::tool_broker::MAX_TOOL_BYTES;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = (&mut input)
+            .take(MAX_TOOL_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if n > MAX_TOOL_BYTES {
+            return Err(std::io::Error::other("MCP request too large"));
+        }
+        let request = serde_json::from_slice::<Value>(&line);
+        let error = |id: &Value, code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+        let response = match request {
+            Err(_) => error(&Value::Null, -32700, "Parse error"),
+            Ok(r)
+                if r["jsonrpc"] != "2.0"
+                    || !r["method"].is_string()
+                    || !(r["id"].is_null() || r["id"].is_number() || r["id"].is_string()) =>
+            {
+                error(&Value::Null, -32600, "Invalid Request")
+            }
+            Ok(r) if r.get("id").is_none() => continue,
+            Ok(r) => {
+                let id = &r["id"];
+                let params = &r["params"];
+                let ok = |result: Value| json!({"jsonrpc":"2.0","id":id,"result":result});
+                match r["method"].as_str().unwrap() {
+                    "initialize" => {
+                        let version = params["protocolVersion"]
+                            .as_str()
+                            .filter(|v| matches!(*v, "2025-06-18" | "2025-03-26" | "2024-11-05"))
+                            .unwrap_or("2025-11-25");
+                        ok(
+                            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"hitch","version":env!("CARGO_PKG_VERSION")}}),
+                        )
+                    }
+                    "ping" => ok(json!({})),
+                    "tools/call"
+                        if !params["name"].is_string()
+                            || params.get("arguments").is_some_and(|a| !a.is_object()) =>
+                    {
+                        error(id, -32602, "Invalid tool arguments")
+                    }
+                    method @ ("tools/list" | "tools/call") => {
+                        let call = (method == "tools/call").then(|| {
+                            json!({
+                                "name": params["name"],
+                                "arguments": params.get("arguments").cloned().unwrap_or_else(|| json!({}))
+                            })
+                        });
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(300),
+                            broker_request(addr, token, call.as_ref()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(value)) if call.is_none() => ok(value),
+                            Ok(Ok(value)) => ok(json!({
+                                "content": [{"type":"text","text":value.to_string()}],
+                                "structuredContent": value,
+                                "isError": value.get("error").is_some()
+                            })),
+                            Ok(Err(err)) => error(id, -32603, &err.to_string()),
+                            Err(_) => error(id, -32603, "Tool broker timeout"),
+                        }
+                    }
+                    _ => error(id, -32601, "Method not found"),
+                }
+            }
+        };
+        output.write_all(format!("{response}\n").as_bytes()).await?;
+        output.flush().await?;
+    }
 }
 
 fn usage() -> ExitCode {

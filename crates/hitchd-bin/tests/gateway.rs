@@ -1761,3 +1761,5 @@ async fn provider_secrets_revision_and_rpc_errors() {
         assert_eq!(next(&mut ws).await["error"]["code"], code);
     }
 }
+#[path = "gateway/tool_broker.rs"]
+mod tool_broker;

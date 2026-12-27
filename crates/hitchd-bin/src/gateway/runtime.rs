@@ -4,6 +4,7 @@ use super::{
     lody::{parse_adapter_slot_str, parse_permission_mode_str},
     now_ms, replay,
     rpc::{RpcResult, error, internal, invalid},
+    tool_router::BotToolRouter,
     workspace::{self, Prompt},
 };
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use hitchd_acp::{
         AcpCompactGuard, AcpReplayBudget, AcpTurnGuardState, CompactDecision,
         ToolResultSideChannel, settle_dangling_tool_calls, strip_dup_suffix,
     },
+    tool_broker::{BotToolBroker, HITCH_TOOL_BROKER_TOKEN},
 };
 use hitchd_orchestrator::WorkerProfileRegistry;
 use hitchd_protocol::{ThreadEventKind as Kind, *};
@@ -43,6 +45,16 @@ pub trait EndpointSpawner: Send + Sync {
         config: AcpSessionConfig,
         handler: Arc<dyn AcpPermissionHandler>,
     ) -> Result<Box<dyn AcpEndpoint>, AcpError>;
+
+    async fn spawn_builtin_bot(
+        &self,
+        registry: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        handler: Arc<dyn AcpPermissionHandler>,
+        _tools: &BotToolBroker,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        self.spawn(registry, config, handler).await
+    }
 }
 
 pub(super) struct DefaultSpawner;
@@ -60,6 +72,16 @@ impl EndpointSpawner for DefaultSpawner {
         handler: Arc<dyn AcpPermissionHandler>,
     ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
         hitchd_acp::spawn_endpoint(registry, config, handler).await
+    }
+
+    async fn spawn_builtin_bot(
+        &self,
+        registry: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        handler: Arc<dyn AcpPermissionHandler>,
+        tools: &BotToolBroker,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        hitchd_acp::spawn_endpoint_with_tools(registry, config, handler, Some(tools)).await
     }
 }
 
@@ -169,6 +191,7 @@ pub(super) struct Session {
     pub(super) last_idle_since: Mutex<Option<Instant>>,
     thread_compaction_mark: Mutex<String>,
     spawned: Mutex<Option<SpawnedConfig>>,
+    tool_broker: Mutex<Option<BotToolBroker>>,
     active: Mutex<Option<Active>>,
 }
 
@@ -284,6 +307,7 @@ impl GatewayState {
                     last_idle_since: Mutex::default(),
                     thread_compaction_mark: Mutex::default(),
                     spawned: Mutex::default(),
+                    tool_broker: Mutex::default(),
                     active: Mutex::default(),
                 })
             })
@@ -350,7 +374,7 @@ impl GatewayState {
     }
 
     async fn endpoint(
-        &self,
+        self: &Arc<Self>,
         session: &Session,
         thread: &ThreadSummary,
         model: Option<String>,
@@ -383,7 +407,7 @@ impl GatewayState {
 
     #[allow(clippy::too_many_arguments)]
     async fn endpoint_with_config(
-        &self,
+        self: &Arc<Self>,
         session: &Session,
         thread: &ThreadSummary,
         adapter_override: Option<AdapterKind>,
@@ -461,38 +485,69 @@ impl GatewayState {
         }
         self.retire_endpoint(&thread.thread_id, session, &mut endpoint);
         let config = self.session_config(slot.clone(), root.to_owned(), mode, model, effort);
-        self.spawn_session(session, &mut endpoint, &slot, config)
+        self.spawn_session(thread, session, &mut endpoint, &slot, config)
             .await?;
         Ok((endpoint, workspace))
     }
 
     async fn spawn_session(
-        &self,
+        self: &Arc<Self>,
+        thread: &ThreadSummary,
         session: &Session,
         endpoint: &mut Endpoint,
         slot: &NodeAgentSlotConfig,
-        config: AcpSessionConfig,
+        mut config: AcpSessionConfig,
     ) -> RpcResult<()> {
         let mark = session.thread_compaction_mark.lock().unwrap().clone();
         let spawned = SpawnedConfig::new(slot, &config, mark);
-        *endpoint = Some(if let Some(standby) = self.take_standby(&config)? {
-            Box::new(
-                standby
-                    .open_session(session.handler.clone(), config.model, config.effort)
-                    .await
-                    .map_err(|err| self.diagnostic("ACP session handshake", err))?,
-            ) as Box<dyn AcpEndpoint>
+        // Worker launches use session_config directly, never this verified BotHome path.
+        let broker = if config.permission_mode != PermissionMode::ReadOnly
+            && config.adapter != AdapterKind::SystemPi
+        {
+            BotToolRouter::start(self, thread).await?
         } else {
-            self.spawner
-                .spawn(&self.registry, config, session.handler.clone())
-                .await
-                .map_err(|err| {
+            None
+        };
+        if let Some(tools) = &broker
+            && config.adapter != AdapterKind::BuiltinPi
+        {
+            config.mcp_servers.push(json!({
+                "name":"hitch","command":std::env::current_exe().map_err(internal)?.to_str().ok_or_else(invalid)?,
+                "args":["tool-proxy","--url",tools.url(),"--token-env",HITCH_TOOL_BROKER_TOKEN],
+                "env":[{"name":HITCH_TOOL_BROKER_TOKEN,"value":tools.token()}]
+            }));
+        }
+        // A standby has already captured an empty MCP configuration.
+        *endpoint = Some(
+            if broker.is_none()
+                && let Some(standby) = self.take_standby(&config)?
+            {
+                Box::new(
+                    standby
+                        .open_session(session.handler.clone(), config.model, config.effort)
+                        .await
+                        .map_err(|err| self.diagnostic("ACP session handshake", err))?,
+                ) as Box<dyn AcpEndpoint>
+            } else {
+                let handler = session.handler.clone();
+                let engine = if let Some(tools) = &broker
+                    && config.adapter == AdapterKind::BuiltinPi
+                {
+                    self.spawner
+                        .spawn_builtin_bot(&self.registry, config, handler, tools)
+                        .await
+                } else {
+                    self.spawner.spawn(&self.registry, config, handler).await
+                };
+                engine.map_err(|err| {
                     self.diagnostic(
                         "ACP CLI startup or handshake (check installation and login)",
                         err,
                     )
                 })?
-        });
+            },
+        );
+        *session.tool_broker.lock().unwrap() = broker;
         *session.spawned.lock().unwrap() = Some(spawned);
         if !session.turn_guard.is_in_flight() {
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
@@ -524,6 +579,7 @@ impl GatewayState {
         endpoint: &mut Endpoint,
     ) {
         // Dropping the endpoint synchronously closes the ManagedChild process tree.
+        *session.tool_broker.lock().unwrap() = None;
         *endpoint = None;
         *session.spawned.lock().unwrap() = None;
         *session.last_idle_since.lock().unwrap() = None;
@@ -918,7 +974,7 @@ impl GatewayState {
                         let slot = state.registry.ensure_enabled(&adapter).map_err(disabled)?.config;
                         state.check_quota(&adapter)?;
                         let config = state.session_config(slot.clone(), workspace.root.clone(), effective_mode, model.clone(), effort.clone());
-                        state.spawn_session(&session, &mut endpoint, &slot, config).await?;
+                        state.spawn_session(&thread, &session, &mut endpoint, &slot, config).await?;
                     }
                     hub.storage.update_thread_target(&thread_id, &target, &adapter).map_err(internal)?;
                     hub.append(&thread_id, &turn, Kind::ModelChanged, &json!({
@@ -952,7 +1008,11 @@ impl GatewayState {
             session.turn_guard.mark_prompt_settled();
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
             let outcome = terminal(&state, result);
-            let prewarm = hot && completed && endpoint.is_some() && !state.remote(&target);
+            let prewarm = hot
+                && completed
+                && endpoint.is_some()
+                && !state.remote(&target)
+                && session.tool_broker.lock().unwrap().is_none();
             let id = thread_id.clone();
             let persisted = tokio::task::spawn_blocking(move || {
                 let mut workspace = workspace;
@@ -988,7 +1048,7 @@ impl GatewayState {
         }
     }
 
-    pub(super) async fn steer(&self, params: ThreadMessageParams) -> RpcResult<()> {
+    pub(super) async fn steer(self: &Arc<Self>, params: ThreadMessageParams) -> RpcResult<()> {
         let thread = self.thread(&params.thread_id)?;
         self.local(&thread.origin_node_id)?;
         let session = self.session(&thread);
@@ -1009,7 +1069,7 @@ impl GatewayState {
     }
 
     pub(super) async fn set_model(
-        &self,
+        self: &Arc<Self>,
         mut params: ThreadSetModelParams,
     ) -> RpcResult<ThreadSummary> {
         let thread = self.thread(&params.thread_id)?;
