@@ -124,6 +124,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
         bulk_tx,
     };
     let mut updates = state.inbox.updates.subscribe();
+    let mut proposals = state.inbox.proposals.subscribe();
     let mut progress = state.mesh.progress.subscribe();
     let mut quotas = state.quota_updates.subscribe();
     let mut board_updates = state.board().subscribe_board();
@@ -212,6 +213,12 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => return Err(()),
                     }
+                    continue;
+                }
+                event = proposals.recv() => {
+                    // Reconnect on lag so the client reloads the durable pending list.
+                    let message = notification(RpcEvent::ProposalUpdated(Box::new(event.map_err(|_| ())?)))?;
+                    out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
                     continue;
                 }
                 event = inbox_items.recv() => {

@@ -9,10 +9,11 @@ import {
 } from "./icons";
 import type { Device } from "./Settings";
 import { Badge, Button, Card, Textarea } from "./primitives";
+import { ProposalCard, type ProposalItem, type ResolveProposal } from "./components/ProposalCard";
 
 export type InboxAlertItem = Exclude<InboxItem, { kind: "permission" }>;
 
-type InboxFilter = "all" | "permission" | "loop_halted" | "review_ready";
+type InboxFilter = "all" | "permission" | "loop_halted" | "review_ready" | "proposal";
 
 type InboxProps = {
   requests: PermissionRequest[];
@@ -24,6 +25,7 @@ type InboxProps = {
   busy: boolean;
   pendingRequestIds?: ReadonlySet<string>;
   alerts?: InboxAlertItem[];
+  onResolveProposal?: ResolveProposal;
   projects?: ProjectSummary[];
   nodes?: Device[];
   onJumpToIssue?: (projectId: string, issueId: string) => void;
@@ -31,7 +33,7 @@ type InboxProps = {
 
 export function Inbox({
   requests, drafts, threads, onDraft, onResolve, onCancel, busy, pendingRequestIds,
-  alerts = [], projects = [], nodes = [], onJumpToIssue,
+  alerts = [], projects = [], nodes = [], onJumpToIssue, onResolveProposal,
 }: InboxProps) {
   const [filter, setFilter] = useState<InboxFilter>("all");
   const haltedAlerts = alerts.filter(
@@ -41,13 +43,16 @@ export function Inbox({
     (item): item is Extract<InboxAlertItem, { kind: "review_ready" }> => item.kind === "review_ready",
   );
   const totalCount = requests.length + alerts.length;
+  const proposals = alerts.filter((item): item is ProposalItem => "proposal_id" in item);
   const projectName = (id: string) => projects.find(p => p.project_id === id)?.name ?? id;
   const nodeName = (id: string) => nodes.find(n => n.id === id)?.name ?? id;
 
   const visibleRequests = filter === "all" || filter === "permission" ? requests : [];
   const visibleHalted = filter === "all" || filter === "loop_halted" ? haltedAlerts : [];
   const visibleReview = filter === "all" || filter === "review_ready" ? reviewAlerts : [];
-  const visibleCount = visibleRequests.length + visibleHalted.length + visibleReview.length;
+  const showProposals = filter === "all" || filter === "proposal";
+  const visibleCount = visibleRequests.length + visibleHalted.length + visibleReview.length
+    + (showProposals ? proposals.length : 0);
 
   return <div className="page inbox-page">
     <header className="wb-header row flex-wrap">
@@ -64,6 +69,10 @@ export function Inbox({
         >
           全部 {totalCount}
         </Button>
+        {(proposals.length > 0 || filter === "proposal") && <Button className="inbox-filter-pill"
+          aria-pressed={filter === "proposal"} onClick={() => setFilter("proposal")}>
+          提案 {proposals.length}
+        </Button>}
         <Button
           className="inbox-filter-pill"
           aria-pressed={filter === "permission"}
@@ -100,6 +109,10 @@ export function Inbox({
       <IconInbox size={22} />
       <p className="meta">当前筛选分类下暂无待办项。</p>
     </div>}
+
+    {proposals.map(item => <div key={item.proposal_id} hidden={!showProposals}>
+      <ProposalCard item={item} onResolve={onResolveProposal} busy={busy} />
+    </div>)}
 
     {visibleRequests.map(request => {
       const { request_id, thread_id, node_id, turn_id, options } = request;

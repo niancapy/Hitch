@@ -9,6 +9,7 @@ mod lody;
 mod migrations;
 mod profiles;
 mod projects;
+pub mod proposals;
 mod pty;
 mod quota;
 mod redaction;

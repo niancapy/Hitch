@@ -185,6 +185,7 @@ it("wires SSH transport mode switching and all blind relay RPCs through App and 
     "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
     "thread.list": [],
     "inbox.list": [],
+    "inbox.list_proposals": [],
     "thread.unsubscribe": { unsubscribed: true },
   };
 
@@ -405,6 +406,7 @@ it("[P1-5] preserves write success with independent refresh notice when hosts.li
     "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
     "thread.list": [],
     "inbox.list": [],
+    "inbox.list_proposals": [],
     "thread.unsubscribe": { unsubscribed: true },
   };
 
@@ -586,6 +588,7 @@ it("[P1-5] guards out-of-order refresh failures, clears blind_relay online state
     "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
     "thread.list": [],
     "inbox.list": [],
+    "inbox.list_proposals": [],
     "thread.unsubscribe": { unsubscribed: true },
   };
 
@@ -840,6 +843,7 @@ it("[P1-6] disconnects same-node connected SSH targets (auto and blind_relay) an
     "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
     "thread.list": [],
     "inbox.list": [],
+    "inbox.list_proposals": [],
     "thread.unsubscribe": { unsubscribed: true },
   };
 

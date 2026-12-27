@@ -95,6 +95,7 @@ async function mountApp() {
     "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
     "thread.list": [],
     "inbox.list": [],
+    "inbox.list_proposals": [],
   };
 
   const socket = {
@@ -345,6 +346,7 @@ describe("App desktop titlebar integration", () => {
       "node.builtin_pi_providers_get": { node_id: "local", config_revision: 1, providers: [] },
       "thread.list": [],
       "inbox.list": [],
+      "inbox.list_proposals": [],
     };
     const socket = {
       onmessage: null as null | ((message: { data: string }) => void),

@@ -69,6 +69,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     "node.builtin_pi_providers_get": { node_id: "local", config_revision: 5, providers: [] },
     "thread.list": ids.map(thread_id => ({ thread_id, adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" })),
     "inbox.list": [request],
+    "inbox.list_proposals": [],
     "inbox.resolve_permission": null,
     "thread.cancel": null,
     "thread.unsubscribe": { unsubscribed: true },

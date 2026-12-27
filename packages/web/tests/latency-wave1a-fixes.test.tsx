@@ -164,6 +164,7 @@ async function mountApp(
       workspace_path: "/example",
     })),
     "inbox.list": [],
+    "inbox.list_proposals": [],
     "thread.subscribe": [],
     "thread.unsubscribe": { unsubscribed: true },
     ...initial,

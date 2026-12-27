@@ -299,12 +299,11 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
         )
         .await;
     assert!(hosts["hosts"].is_array());
-    mcp.reject(
-        "needs_you",
-        json!({"kind":"decision","title":"choose"}),
-        "not_enabled_yet",
-    )
-    .await;
+    let pending = mcp
+        .tool("needs_you", json!({"kind":"decision","title":"choose"}))
+        .await;
+    assert_eq!(pending["status"], "pending_owner_decision");
+    assert!(pending["proposal_id"].is_string());
     for (pack, action) in [
         ("takeover", "inspect_candidate"),
         ("group_admin", "group_list"),

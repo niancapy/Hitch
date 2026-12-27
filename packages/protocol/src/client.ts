@@ -1,5 +1,5 @@
 import type {
-  BoardUpdateEvent, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse,
+  BoardUpdateEvent, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
   NodeQuotaSummary, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
@@ -17,6 +17,7 @@ export interface ClientOptions {
   onThreadEvent?: (event: ThreadEvent) => void;
   onInboxUpdated?: (pending: PermissionRequest[]) => void;
   onInboxItem?: (item: InboxItem) => void;
+  onProposalUpdated?: (proposal: NeedsYouProposal) => void;
   onPermissionRequested?: (request: PermissionRequest) => void;
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
   onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
@@ -170,6 +171,7 @@ export class HitchRpcClient implements RpcClient {
         case "event.thread_event": return this.deliver(frame.params.event);
         case "event.thread": return this.deliver(frame.params);
         case "event.inbox_updated": return this.options.onInboxUpdated?.(frame.params.pending);
+        case "event.proposal_updated": return this.options.onProposalUpdated?.(frame.params);
         case "event.inbox_item":
           this.options.onInboxItem?.(frame.params);
           for (const notify of this.inboxItemListeners) notify(frame.params);
@@ -781,6 +783,14 @@ export class HitchRpcClient implements RpcClient {
 
   inboxList(params: Params<"inbox.list"> = {}) {
     return this.call("inbox.list", params);
+  }
+
+  inboxListProposals(params: Params<"inbox.list_proposals"> = {}) {
+    return this.call("inbox.list_proposals", params);
+  }
+
+  inboxResolveProposal(params: Params<"inbox.resolve_proposal">) {
+    return this.call("inbox.resolve_proposal", params);
   }
 
   inboxResolvePermission(params: Params<"inbox.resolve_permission">) {

@@ -33,6 +33,7 @@
 //! Disconnect releases the socket's views. Only an explicit kill stops a terminal.
 //! Standalone terminal diffs require a live session or an exit within the configured retention.
 pub mod acp_pool;
+mod bot_factory;
 mod events;
 mod inbox;
 mod lody;

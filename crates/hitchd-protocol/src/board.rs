@@ -479,6 +479,36 @@ pub struct TakeoverListParams {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InboxItem {
     Permission(PermissionRequest),
+    BotDraftConfirm {
+        proposal_id: crate::ProposalId,
+        proposer_bot_id: Option<BotId>,
+        thread_id: ThreadId,
+        draft: crate::BotCreationDraft,
+        #[serde(with = "crate::safe_int")]
+        #[ts(type = "number")]
+        created_at_ms: i64,
+    },
+    TakeoverConfirm {
+        proposal_id: crate::ProposalId,
+        bot_id: BotId,
+        thread_id: ThreadId,
+        plan: crate::ProjectTakeoverPlan,
+        #[serde(with = "crate::safe_int")]
+        #[ts(type = "number")]
+        created_at_ms: i64,
+    },
+    DecisionGate {
+        proposal_id: crate::ProposalId,
+        bot_id: BotId,
+        project_id: Option<ProjectId>,
+        thread_id: ThreadId,
+        title: String,
+        summary_md: String,
+        options: Vec<String>,
+        #[serde(with = "crate::safe_int")]
+        #[ts(type = "number")]
+        created_at_ms: i64,
+    },
     LoopHalted {
         issue_id: IssueId,
         project_id: ProjectId,

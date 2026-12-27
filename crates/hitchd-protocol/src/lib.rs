@@ -5,6 +5,7 @@ mod lody;
 mod node;
 mod observability;
 mod orchestration;
+mod proposals;
 mod pty_and_surface;
 mod rpc;
 mod safe_int;
@@ -17,6 +18,7 @@ pub use lody::*;
 pub use node::*;
 pub use observability::*;
 pub use orchestration::*;
+pub use proposals::*;
 pub use pty_and_surface::*;
 pub use rpc::*;
 pub use safe_int::MAX_SAFE_INTEGER;
@@ -38,6 +40,7 @@ macro_rules! ids {
 ids!(
     NodeId,
     ProjectId,
+    ProposalId,
     MountId,
     IssueId,
     CommentId,

@@ -15,7 +15,7 @@ import {
   type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ProjectSummary, type ProjectMount, type BoardIssue, type BoardComment, type RunArtifact,
-  type BotRecord, type ProjectTakeover, type InboxItem, type BoardUpdateEvent,
+  type BotRecord, type ProjectTakeover, type InboxItem, type BoardUpdateEvent, type InboxResolveProposalParams,
   type ProjectUpsertParams, type MountUpsertParams, type BoardIssueCreateParams, type BoardIssueUpdateParams,
   type BoardIssueMoveParams, type BoardIssueMoveResult, type BoardCommentAddParams, type VerifyGateReceipt,
   type BotUpsertParams, type BotMindDocuments, type BotMindUpdateParams, type BotMindHistoryResult,
@@ -56,6 +56,7 @@ function notifyDesktop({ request_id, thread_id, tool_name }: PermissionRequest) 
 }
 
 function alertKey(item: InboxAlertItem) {
+  if ("proposal_id" in item) return item.proposal_id;
   return `${item.kind}:${item.issue_id}`;
 }
 
@@ -183,6 +184,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [bots, setBots] = useState<BotRecord[]>([]);
   const [takeovers, setTakeovers] = useState<ProjectTakeover[]>([]);
   const [inboxAlerts, setInboxAlerts] = useState<InboxAlertItem[]>([]);
+  const proposalOverlay = useRef<Set<string> | null>(null);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, NodeSelfUpgradeResult>>({});
   const [upgradeErrors, setUpgradeErrors] = useState<Record<string, string>>({});
   const [upgradingNodeId, setUpgradingNodeId] = useState("");
@@ -306,7 +308,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
 
   function reconcileIssueAlerts(issue: BoardIssue) {
     setInboxAlerts(current => current.filter(item => {
-      if (item.issue_id !== issue.issue_id) return true;
+      if (!("issue_id" in item) || item.issue_id !== issue.issue_id) return true;
       if (issue.deleted) return false;
       if (item.kind === "loop_halted" && issue.column_state !== "blocked") return false;
       if (item.kind === "review_ready" && issue.column_state !== "in_review") return false;
@@ -317,6 +319,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function reconcileAlertsWithIssues(activeIssues: BoardIssue[]) {
     const byId = new Map(activeIssues.map(i => [i.issue_id, i]));
     setInboxAlerts(current => current.filter(item => {
+      if (!("issue_id" in item)) return true;
       const issue = byId.get(item.issue_id);
       if (!issue || issue.deleted) return false;
       if (item.kind === "loop_halted" && issue.column_state !== "blocked") return false;
@@ -697,6 +700,15 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     onQueueUpdated: applyQueueUpdate,
     onTurnContinuationUpdated: applyTurnContinuationUpdate,
     onInboxItem: applyInboxItem,
+    onProposalUpdated({ item, status }) {
+      if (!("proposal_id" in item)) return;
+      if (status === "pending") {
+        proposalOverlay.current?.add(item.proposal_id);
+        applyInboxItem(item);
+      } else {
+        removeProposal(item.proposal_id);
+      }
+    },
     onSshBootstrapProgress({ target_id, stage, detail }) {
       setBootstrap(current => current[target_id]?.inFlight
         ? { ...current, [target_id]: { inFlight: true, stage, detail } } : current);
@@ -730,6 +742,17 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     } finally {
       endBusy();
     }
+  }
+
+  function removeProposal(id: string) {
+    proposalOverlay.current?.add(id);
+    setInboxAlerts(rows => rows.filter(item => !("proposal_id" in item) || item.proposal_id !== id));
+  }
+
+  async function resolveProposal(params: InboxResolveProposalParams) {
+    const reply = await client.inboxResolveProposal(params);
+    removeProposal(reply.proposal_id);
+    return reply;
   }
 
   async function resolvePermission(params: InboxResolvePermissionParams): Promise<boolean> {
@@ -892,7 +915,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       setMounts(rows => rows.filter(m => m.project_id !== project_id));
       setIssues(rows => rows.filter(i => i.project_id !== project_id));
       setTakeovers(rows => rows.filter(t => t.project_id !== project_id));
-      setInboxAlerts(rows => rows.filter(a => a.project_id !== project_id));
+      setInboxAlerts(rows => rows.filter(a => !("issue_id" in a) || a.project_id !== project_id));
     });
   }
 
@@ -977,7 +1000,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
       inFlightIssueOverlay.current?.set(issue_id, { deleted: true });
       inFlightIssueReceipts.current?.delete(issue_id);
       setIssues(rows => rows.filter(i => i.issue_id !== issue_id));
-      setInboxAlerts(rows => rows.filter(a => a.issue_id !== issue_id));
+      setInboxAlerts(rows => rows.filter(a => !("issue_id" in a) || a.issue_id !== issue_id));
     });
   }
 
@@ -1725,6 +1748,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     const issueOverlay = new Map<string, IssueOverlay>();
     const issueReceipts = new Map<string, VerifyGateReceipt>();
     const projectOverlay = new Map<string, ProjectOverlay>();
+    const changedProposals = new Set<string>();
+    proposalOverlay.current = changedProposals;
     const mountOverlay = new Map<string, MountOverlay>();
     const profileOverlay = new Map<string, ProfileOverlay>();
     const botOverlay = new Map<string, BotOverlay>();
@@ -1746,6 +1771,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     inFlightContinuationOverlay.current = continuationOverlay;
 
     function releaseOverlays() {
+      if (proposalOverlay.current === changedProposals) proposalOverlay.current = null;
       if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
       if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
       if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
@@ -1814,6 +1840,16 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
             if (!controller.signal.aborted) setPrefs(p);
           })),
           safeBackground(refreshInbox()),
+          safeBackground(client.inboxListProposals().then(items => {
+            if (controller.signal.aborted) return;
+            const pending = items.filter((item): item is Extract<InboxItem, { proposal_id: string }> =>
+              "proposal_id" in item && !changedProposals.has(item.proposal_id));
+            setInboxAlerts(rows => [
+              ...rows.filter(item => !("proposal_id" in item) || changedProposals.has(item.proposal_id)),
+              ...pending,
+            ]);
+            if (proposalOverlay.current === changedProposals) proposalOverlay.current = null;
+          })),
           ...inactiveQueueThreadIds.map(tid =>
             safeBackground(loadThreadQueue(tid, controller.signal, { silentIfInactive: true })),
           ),
@@ -2095,7 +2131,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     queueByThread, loadThreadQueue, setActiveQueueThread, clearDeferredQueueError, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
-    requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
+    requests, inboxAlerts, refreshInbox, resolvePermission, resolveProposal, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
     setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,

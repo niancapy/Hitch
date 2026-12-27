@@ -798,7 +798,7 @@ impl BotHostManager {
         build_caller_scope(bot, home_thread_id)
     }
 
-    fn lock_writes(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+    pub fn lock_writes(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
         self.write_lock
             .lock()
             .map_err(|_| OrchestratorError::Backend("bot host write lock poisoned".into()))
@@ -840,7 +840,7 @@ pub fn build_caller_scope(bot: &BotRecord, home_thread_id: Option<ThreadId>) -> 
     }
 }
 
-pub(crate) fn validate_bot_id(bot_id: &BotId) -> Result<()> {
+pub fn validate_bot_id(bot_id: &BotId) -> Result<()> {
     let raw = bot_id.0.as_str();
     if raw.is_empty()
         || raw.trim() != raw

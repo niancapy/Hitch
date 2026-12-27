@@ -299,6 +299,9 @@ impl GatewayState {
             | RpcCall::HostsRelayInvite(_)
             | RpcCall::HostsRelayPair(_)
             | RpcCall::HostsRelayRevoke(_) => Err(error(403, "Local transport settings only")),
+            RpcCall::InboxListProposals(_) | RpcCall::InboxResolveProposal(_) => {
+                Err(error(403, "Local owner decisions only"))
+            }
             RpcCall::ProfileList(_)
             | RpcCall::ProfileUpsert(_)
             | RpcCall::ProfileDelete(_)

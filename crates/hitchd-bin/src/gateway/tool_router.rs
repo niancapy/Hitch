@@ -55,8 +55,10 @@ enum Tool {
         pack: String,
     },
     HitchAction {
+        #[serde(alias = "capability")]
         pack: String,
         action: String,
+        #[serde(alias = "args")]
         payload: Value,
     },
 }
@@ -238,7 +240,7 @@ impl BotToolRouter {
                                 })
                             })
                             .collect::<Vec<_>>();
-                        Ok(json!({"hosts":hosts}))
+                        Ok(json!({"local_node_id": state.mesh.identity.node_id(), "hosts":hosts}))
                     }
                     ("bot_factory", "bots_summary") if payload == json!({}) => {
                         let bots = state.bots.list_bots().map_err(|_| "bot_lookup_failed")?.into_iter()
@@ -248,8 +250,18 @@ impl BotToolRouter {
                             }).collect::<Vec<_>>();
                         Ok(json!({"bots":bots}))
                     }
-                    ("bot_factory", "propose_bot_draft")
-                    | ("takeover", "inspect_candidate" | "propose_takeover")
+                    ("bot_factory", "propose_bot_draft") => {
+                        let mut draft: BotProposeDraftParams = serde_json::from_value(payload).map_err(|_| INVALID)?;
+                        state.validate_draft(&mut draft)?;
+                        state.propose(InboxItem::BotDraftConfirm {
+                            proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
+                            proposer_bot_id: Some(id.clone()),
+                            thread_id: thread_id.clone(),
+                            draft,
+                            created_at_ms: super::now_ms(),
+                        })
+                    }
+                    ("takeover", "inspect_candidate" | "propose_takeover")
                     | ("group_admin", "group_list" | "group_members" | "group_history") => {
                         Err(DISABLED)
                     }
@@ -320,7 +332,16 @@ impl BotToolRouter {
                 {
                     return Err(INVALID);
                 }
-                Err(DISABLED)
+                state.propose(InboxItem::DecisionGate {
+                    proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
+                    bot_id: id.clone(),
+                    project_id: scope.project_id.clone(),
+                    thread_id: thread_id.clone(),
+                    title: state.redactor.redact_str(&title),
+                    summary_md: String::new(),
+                    options: vec!["批准".into(), "拒绝".into()],
+                    created_at_ms: super::now_ms(),
+                })
             }
             Tool::MsgSend { targets, text } => {
                 if text.trim().is_empty() || text.len() > 16384 || targets.is_empty() {
@@ -397,14 +418,21 @@ impl BotToolRouter {
             }
             "bot_factory" => {
                 actions = json!({"hosts_summary":empty,"bots_summary":empty});
-                pending["propose_bot_draft"] = object(
+                let binding = object(json!({
+                    "node_id":string, "local_path":string,
+                    "workspace_strategy":{"enum":["git_worktree","read_only","in_place_exclusive"]}
+                }), &["node_id", "local_path"]);
+                actions["propose_bot_draft"] = object(
                     json!({
                         "name": string, "host_node_id": string, "default_profile": string,
+                        "suggested_bot_id":string, "project_id":string, "project_name":string,
+                        "default_adapter":{"type":"object","properties":{"slot":string,"slot_id":string},"required":["slot"]},
+                        "bindings":{"type":"array","items":binding,"minItems":1},
                         "soul_md": string, "memory_seed": {"type":"array","items":string}
                     }),
-                    &["name", "host_node_id", "default_profile"],
+                    &["name", "host_node_id", "default_profile", "bindings", "soul_md"],
                 );
-                "Use {} to query visible hosts or bots. Creating a bot requires human confirmation."
+                "Query hosts_summary with {}. Propose a bot on this host with paired device paths. Supply project_id or a new project_name. Wait for owner confirmation."
             }
             "takeover" => {
                 pending["inspect_candidate"] = object(

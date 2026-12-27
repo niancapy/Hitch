@@ -9,6 +9,7 @@ export * from "./Composer";
 export * from "./Settings";
 export * from "./RemoteHosts";
 export * from "./Inbox";
+export * from "./components/ProposalCard";
 export * from "./MarkdownContent";
 export * from "./markdownSyntax";
 export * from "./Timeline";

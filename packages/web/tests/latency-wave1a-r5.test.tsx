@@ -144,6 +144,7 @@ async function mountApp(
       ...(t.status !== undefined ? { status: t.status } : {}),
     })),
     "inbox.list": [],
+    "inbox.list_proposals": [],
     "thread.subscribe": [],
     "thread.unsubscribe": { unsubscribed: true },
     ...initial,

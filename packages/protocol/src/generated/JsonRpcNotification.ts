@@ -4,6 +4,7 @@ import type { BotRecord } from "./BotRecord";
 import type { InboxItem } from "./InboxItem";
 import type { InboxUpdatedNotification } from "./InboxUpdatedNotification";
 import type { JsonRpcVersion } from "./JsonRpcVersion";
+import type { NeedsYouProposal } from "./NeedsYouProposal";
 import type { NodeQuotaSummary } from "./NodeQuotaSummary";
 import type { PermissionRequest } from "./PermissionRequest";
 import type { ProjectTakeover } from "./ProjectTakeover";
@@ -14,4 +15,4 @@ import type { ThreadEvent } from "./ThreadEvent";
 import type { ThreadEventNotification } from "./ThreadEventNotification";
 import type { TurnContinuationUpdatedNotification } from "./TurnContinuationUpdatedNotification";
 
-export type JsonRpcNotification = { jsonrpc: JsonRpcVersion, } & ({ "method": "event.pty_exited", "params": PtyExitedNotification } | { "method": "event.thread_event", "params": ThreadEventNotification } | { "method": "event.inbox_updated", "params": InboxUpdatedNotification } | { "method": "event.inbox_item", "params": InboxItem } | { "method": "event.thread", "params": ThreadEvent } | { "method": "event.ssh_bootstrap_progress", "params": SshBootstrapProgressEvent } | { "method": "event.permission_requested", "params": PermissionRequest } | { "method": "event.quota_updated", "params": NodeQuotaSummary } | { "method": "event.board_updated", "params": BoardUpdateEvent } | { "method": "event.bot_updated", "params": BotRecord } | { "method": "event.takeover_updated", "params": ProjectTakeover } | { "method": "event.queue_updated", "params": QueueUpdatedNotification } | { "method": "event.turn_continuation_updated", "params": TurnContinuationUpdatedNotification });
+export type JsonRpcNotification = { jsonrpc: JsonRpcVersion, } & ({ "method": "event.pty_exited", "params": PtyExitedNotification } | { "method": "event.thread_event", "params": ThreadEventNotification } | { "method": "event.inbox_updated", "params": InboxUpdatedNotification } | { "method": "event.inbox_item", "params": InboxItem } | { "method": "event.proposal_updated", "params": NeedsYouProposal } | { "method": "event.thread", "params": ThreadEvent } | { "method": "event.ssh_bootstrap_progress", "params": SshBootstrapProgressEvent } | { "method": "event.permission_requested", "params": PermissionRequest } | { "method": "event.quota_updated", "params": NodeQuotaSummary } | { "method": "event.board_updated", "params": BoardUpdateEvent } | { "method": "event.bot_updated", "params": BotRecord } | { "method": "event.takeover_updated", "params": ProjectTakeover } | { "method": "event.queue_updated", "params": QueueUpdatedNotification } | { "method": "event.turn_continuation_updated", "params": TurnContinuationUpdatedNotification });

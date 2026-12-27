@@ -348,6 +348,17 @@ impl GatewayState {
                 }
             }
             RpcCall::InboxList(_) => encode(&*self.inbox.updates.borrow()),
+            RpcCall::InboxListProposals(_) => {
+                encode(self.hub.storage.pending_proposals().map_err(internal)?)
+            }
+            RpcCall::InboxResolveProposal(params) => {
+                let state = self.clone();
+                encode(
+                    tokio::task::spawn_blocking(move || state.resolve_proposal(params))
+                        .await
+                        .map_err(internal)??,
+                )
+            }
             RpcCall::ThreadRollback(p) => {
                 let _ = self.cancel_pending_continuations(&p.thread_id, "user_rollback");
                 encode(self.workspace()?.rollback(p).await?)

@@ -87,6 +87,8 @@ pub enum RpcEvent {
     InboxUpdated(InboxUpdatedNotification),
     #[serde(rename = "event.inbox_item")]
     InboxItem(InboxItem),
+    #[serde(rename = "event.proposal_updated")]
+    ProposalUpdated(Box<NeedsYouProposal>),
     #[serde(rename = "event.thread")]
     Thread(ThreadEvent),
     #[serde(rename = "event.ssh_bootstrap_progress")]
@@ -177,6 +179,8 @@ methods! {
     ThreadCancel: "thread.cancel" (ThreadTurnParams) -> (),
     ThreadRollback: "thread.rollback" (ThreadTurnParams) -> TurnCheckpoint,
     InboxList: "inbox.list" (EmptyParams) -> Vec<PermissionRequest>,
+    InboxListProposals: "inbox.list_proposals" (EmptyParams) -> Vec<InboxItem>,
+    InboxResolveProposal: "inbox.resolve_proposal" (InboxResolveProposalParams) -> InboxResolveProposalResult,
     InboxResolvePermission: "inbox.resolve_permission" (InboxResolvePermissionParams) -> (),
     WorkspaceDiff: "workspace.diff" (ThreadTurnParams) -> Vec<DiffFile>,
     WorkspaceSubmitReviewBatch: "workspace.submit_review_batch" (ReviewBatchSubmission) -> TurnId,

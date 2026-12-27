@@ -504,7 +504,42 @@ impl BotMindStore {
             .map_err(orchestrator_err_to_mind)
     }
 
-    fn reject_secrets(&self, text: &str) -> MindResult<()> {
+    /// Keep the new repository private to this writer until the caller commits SQLite.
+    pub fn bootstrap_bot<T>(
+        &self,
+        bot_id: &BotId,
+        soul: &str,
+        memory: &str,
+        persist: impl FnOnce(&BotMindSnapshot) -> Result<T>,
+    ) -> Result<T> {
+        validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
+        self.reject_secrets(soul)?;
+        self.reject_secrets(memory)?;
+        let lock = self.lock_for_bot(bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        let bots = self.checked_path(&[BOTS_DIR])?;
+        fs::create_dir_all(&bots)?;
+        let dir = self.checked_path(&[BOTS_DIR, &bot_id.0])?;
+        // Exclusive creation ensures compensation can never remove a pre-existing mind.
+        fs::create_dir(&dir)?;
+        let outcome = (|| {
+            let (_, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
+            let documents = BTreeMap::from([
+                (SOUL_FILE.to_owned(), Some(soul.as_bytes().to_vec())),
+                (MEMORY_FILE.to_owned(), Some(memory.as_bytes().to_vec())),
+            ]);
+            commit_documents(&repo, &dir, documents, "mind: bootstrap bot", false)?;
+            persist(&self.read_mind_unlocked(bot_id)?)
+        })();
+        if outcome.is_err() {
+            fs::remove_dir_all(dir)?;
+        }
+        outcome
+    }
+
+    pub fn reject_secrets(&self, text: &str) -> MindResult<()> {
         if self.redactor.redact_str(text) != text || contains_inline_secret(&self.redactor, text) {
             return Err(BotMindError::SecretDetected);
         }

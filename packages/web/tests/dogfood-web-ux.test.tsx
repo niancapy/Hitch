@@ -154,6 +154,7 @@ async function mountApp(options: {
     "agent.capabilities_refresh": { entries: [], degraded_slots: [] } satisfies AgentCapabilitiesRefreshResult,
     "thread.list": options.threads ?? [],
     "inbox.list": [],
+    "inbox.list_proposals": [],
     "inbox.resolve_permission": null,
     "thread.cancel": null,
     "thread.unsubscribe": { unsubscribed: true },

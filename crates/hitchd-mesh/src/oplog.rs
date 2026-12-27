@@ -98,11 +98,30 @@ impl<'a> MeshOplogStore<'a> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut clock = restored_clock(&tx, &self.clock)?;
+        let mut clock = self.clock.clone();
+        let op = Self::record_local_op_in(
+            &tx, &mut clock, &self.redactor, entity_kind, entity_id, op_action, payload_json,
+        )?;
+        tx.commit()?;
+        self.clock = clock;
+        Ok(op)
+    }
+
+    /// Publish the returned operation only after the enclosing transaction commits.
+    pub fn record_local_op_in(
+        tx: &rusqlite::Transaction<'_>,
+        clock: &mut HlcClock,
+        redactor: &SecretRedactor,
+        entity_kind: &str,
+        entity_id: &str,
+        op_action: &str,
+        payload_json: Value,
+    ) -> Result<MeshOpRecord> {
+        *clock = restored_clock(tx, clock)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         let mut op = MeshOpRecord {
             op_id: Uuid::now_v7().to_string(),
-            previous_hlc: actor_head(&tx, clock.actor())?,
+            previous_hlc: actor_head(tx, clock.actor())?,
             hlc: clock.tick(now)?,
             entity_kind: entity_kind.into(),
             entity_id: entity_id.into(),
@@ -110,9 +129,7 @@ impl<'a> MeshOplogStore<'a> {
             payload_json,
             created_at_ms: now,
         };
-        append(&tx, &mut op, &self.redactor, None)?;
-        tx.commit()?;
-        self.clock = clock;
+        append(tx, &mut op, redactor, None)?;
         Ok(op)
     }
 
@@ -317,6 +334,19 @@ fn append(
                 .exists(params![op.entity_id, local.0])?
         {
             db.execute("UPDATE mount_exclusive_leases SET expires_at_ms=0, lease_epoch=lease_epoch+1 WHERE mount_id=?1", [&op.entity_id])?;
+            return Ok(false);
+        }
+    }
+    // The mount fence above may have retained only the log entry. Its binding must
+    // not materialize a remote path or roll back the rest of the replication page.
+    if op.entity_kind == "bot_binding" && op.op_action == "upsert"
+        && let Some(local) = receiving_node
+        && op.payload_json["node_id"] == local.0
+    {
+        let obj = op.payload_json.as_object().ok_or(OplogError::InvalidOp)?;
+        if !db.prepare_cached(
+            "SELECT 1 FROM project_mounts WHERE mount_id=?1 AND node_id=?2 AND local_path=?3 AND deleted=0",
+        )?.exists(params![req_str(obj, "mount_id")?, local.0, req_str(obj, "local_path")?])? {
             return Ok(false);
         }
     }
