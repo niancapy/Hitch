@@ -8,25 +8,29 @@ use std::{collections::BTreeMap, fs, io, sync::Arc};
 pub(super) type Catalogs = BTreeMap<String, AgentCapability>;
 
 impl GatewayState {
+    /// Queue startup discovery for the serving gateway, including before serve is polled.
     pub fn warm_capabilities(self: &Arc<Self>) {
-        if self.registry.enabled_adapters().is_empty() {
-            return;
+        if !self.registry.enabled_adapters().is_empty() {
+            self.capability_warmup.notify_one();
         }
-        let state = self.clone();
-        tokio::spawn(async move {
-            match state
+    }
+
+    pub(super) async fn run_capability_warmups(&self) {
+        loop {
+            self.capability_warmup.notified().await;
+            match self
                 .lody_capabilities_refresh(AgentCapabilitiesRefreshParams::default())
                 .await
             {
                 Ok(result) => {
-                    let _ = state.lody.capability_updates.send(result);
+                    let _ = self.lody.capability_updates.send(result);
                 }
                 Err(error) => eprintln!(
                     "capability warmup failed: {}",
-                    state.redactor.redact_diagnostic(&error.message)
+                    self.redactor.redact_diagnostic(&error.message)
                 ),
             }
-        });
+        }
     }
 
     pub(super) fn read_catalogs(&self) -> Catalogs {

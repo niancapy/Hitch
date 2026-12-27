@@ -510,15 +510,7 @@ async fn profiles_survive_daemon_restart() {
     let edited = rpc(&mut ws, "profile.upsert", p).await;
     assert_eq!(edited["name"], "Edited");
     drop(ws);
-    let storage = Arc::downgrade(&server.hub.storage);
-    drop(server);
-    timeout(Duration::from_secs(5), async {
-        while storage.strong_count() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    server.shutdown().await;
     let server = start(dir).await;
     let mut ws = server.connect().await;
     assert_eq!(

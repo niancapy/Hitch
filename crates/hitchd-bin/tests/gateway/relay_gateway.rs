@@ -467,18 +467,9 @@ async fn signed_registration_persists_only_nonsecret_metadata() {
         assert_eq!(reply.get("result").is_some(), allowed, "{reply}");
         assert!(!reply.to_string().contains(&signed));
     }
-    let dir = a.dir.clone();
-    let storage = Arc::downgrade(&a.hub.storage);
     ws.close(None).await.unwrap();
     drop(ws);
-    drop(a);
-    timeout(Duration::from_secs(5), async {
-        while storage.strong_count() > 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let dir = a.shutdown().await;
     let home = HitchHomePaths::new(dir.path());
     let db = std::fs::read(home.state_sqlite()).unwrap();
     for value in [&signed, &token] {

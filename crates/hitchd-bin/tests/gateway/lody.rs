@@ -749,17 +749,8 @@ async fn lody_interrupted_turn_recovery_once_exhausted_and_window() {
     .await;
     assert!(stale_list["result"]["continuations"].as_array().unwrap().is_empty());
 
-    // Drop server1 so state.sqlite.lock is released before restarting server2.
-    let weak_state = Arc::downgrade(&server1.state);
     drop(ws1);
-    drop(server1);
-    timeout(Duration::from_secs(3), async {
-        while weak_state.upgrade().is_some() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("previous GatewayState should drop and release state.sqlite.lock");
+    server1.shutdown().await;
 
     // Second restart: interrupted continuation turn MUST be marked Exhausted and never loop.
     let spawner2 = Arc::new(ScriptedSpawner::default());
@@ -1001,16 +992,8 @@ async fn lody_capabilities_refresh_anti_degradation_and_restart_first_probe() {
     assert_eq!(bad["error"]["code"], 404);
 
     // Simulate daemon restart: pure in-memory env_fingerprint map resets -> forces first probe!
-    let weak_state1 = Arc::downgrade(&server1.state);
     drop(ws1);
-    drop(server1);
-    timeout(Duration::from_secs(3), async {
-        while weak_state1.upgrade().is_some() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("previous GatewayState should drop and release state.sqlite.lock");
+    server1.shutdown().await;
 
     let probe2 = Arc::new(MockCapabilityProbe::new(CachedAgentCapability {
         adapter_slot: "codex".into(),
@@ -2588,32 +2571,9 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
 }
 
 async fn restart_dogfood_server(first: Server) -> Server {
-    use hitchd_storage::StorageError;
-
-    let dir = first.dir.clone();
-    let storage = Arc::downgrade(&first.hub.storage);
-    drop(first);
-    let reopened = timeout(Duration::from_secs(5), async {
-        while storage.strong_count() != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        // The last Arc can still be closing SQLite and releasing the OS lock.
-        loop {
-            let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
-            match GatewayState::open(home) {
-                Ok(state) => return state,
-                Err(err) => match err.downcast_ref::<StorageError>() {
-                    Some(StorageError::InstanceAlreadyLocked { .. }) => {
-                        tokio::time::sleep(Duration::from_millis(15)).await;
-                    }
-                    _ => panic!("reopen gateway: {err}"),
-                },
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for the previous gateway to release storage");
-    Server::bind(dir, reopened).await
+    let dir = first.shutdown().await;
+    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    Server::bind(dir, GatewayState::open(home).unwrap()).await
 }
 
 #[tokio::test]

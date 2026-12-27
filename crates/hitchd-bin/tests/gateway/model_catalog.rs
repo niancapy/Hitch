@@ -32,6 +32,11 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
         return;
     }
     if (type === "get_available_models") {
+        if (fs.existsSync(__dirname + "/probe-port")) {
+            const port = Number(fs.readFileSync(__dirname + "/probe-port", "utf8"));
+            require("node:net").connect(port, "127.0.0.1");
+            return;
+        }
         while (fs.existsSync(__dirname + "/hold")) await new Promise(resolve => setTimeout(resolve,10));
         const agent = process.env.PI_CODING_AGENT_DIR;
         fs.writeFileSync(agent + "/probe-marker", "ok");
@@ -283,6 +288,44 @@ async fn system_pi_catalog_uses_isolated_auth_and_redacts_credentials() {
     assert_eq!(host.read_dir().unwrap().count(), 1);
     let mirrors = server.dir.path().join("runtimes/pi/system-mirror");
     assert_eq!(mirrors.read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn shutdown_during_warmup_releases_probe_and_allows_immediate_restart() {
+    use hitchd_bin::gateway::GatewayServer;
+    use tokio::io::AsyncReadExt;
+
+    let (dir, home) = fixture(AdapterKind::SystemPi);
+    let probes = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fs::write(
+        dir.path().join("probe-port"),
+        probes.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let mut state = GatewayState::open(home.clone()).unwrap();
+    for _ in 0..10 {
+        let server = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state)
+            .await
+            .unwrap();
+        server.state().warm_capabilities();
+        let task = tokio::spawn(server.serve());
+        // The Pi fixture connects only after receiving the request and never replies.
+        let (mut probe, _) = timeout(Duration::from_secs(5), probes.accept())
+            .await
+            .expect("warmup did not reach Pi")
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        state = GatewayState::open(home.clone()).unwrap();
+        let closed = timeout(Duration::from_secs(2), probe.read(&mut [0]))
+            .await
+            .expect("Pi survived gateway shutdown");
+        match closed {
+            Ok(0) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected probe socket to close, got {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

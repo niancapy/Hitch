@@ -154,7 +154,7 @@ async fn group_chat_three_hosts_sync_wake_redact_and_recover() {
     )
     .await;
     until(|| logs[1].0.lock().unwrap().len() == 2).await;
-    let dir = offline(c).await;
+    let dir = c.shutdown().await;
     // Force the missed wakeup onto a second page while newer UUIDs arrive.
     let mut expected = vec![first.clone(), single.clone()];
     for i in 0..64 {
@@ -199,14 +199,6 @@ async fn group_chat_three_hosts_sync_wake_redact_and_recover() {
     assert!(logs[2].0.lock().unwrap()[1].contains("offline"));
 }
 
-async fn offline(server: Server) -> Arc<TempDir> {
-    let dir = server.dir.clone();
-    let storage = Arc::downgrade(&server.hub.storage);
-    drop(server);
-    until(|| storage.strong_count() == 0).await;
-    dir
-}
-
 fn messages(server: &Server, group: &GroupId) -> Vec<BotGroupMessage> {
     server
         .hub
@@ -243,7 +235,7 @@ async fn group_chat_removed_sender_does_not_block_replay() {
     assert_eq!(first.sender_id, "alpha");
     rpc(&mut ws, "group.remove_member", member("alpha")).await;
     until(|| members()[0].members.len() == 1).await;
-    let dir = offline(b).await;
+    let dir = b.shutdown().await;
 
     // Seed missed history on the origin only, including a mismatched host.
     let mut missed = first.clone();
@@ -335,7 +327,7 @@ async fn group_chat_controller_receives_live_and_offline_bot_replies() {
     assert_eq!(senders, ["beta", "gamma"]);
     drop(events);
     drop(ws);
-    let dir = offline(a).await;
+    let dir = a.shutdown().await;
     let missed = rpc(
         &mut b.connect().await,
         "group.post_message",

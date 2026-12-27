@@ -504,16 +504,8 @@ async fn preferences_validate_and_survive_gateway_restart() {
             -32602
         );
     }
-    let dir = server.dir.clone();
-    let hub = Arc::downgrade(&server.hub);
-    drop((ws, server));
-    timeout(Duration::from_secs(5), async {
-        while hub.strong_count() > 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    drop(ws);
+    let dir = server.shutdown().await;
     let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
     state.pty = None;
     let restarted = Server::bind(dir, state).await;

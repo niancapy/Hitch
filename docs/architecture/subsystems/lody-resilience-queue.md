@@ -19,6 +19,8 @@
 
 ## 3. ACP 能力缓存反降级与进程内启动环境归属
 
+守护进程在启动时通过 `warm_capabilities` 通知网关预热。探测与监听器同属 `GatewayServer::serve`，取消服务会一并丢弃在途探测，由 `ManagedChild` 回收进程树。原地重启时须等旧连接释放存储引用并完成 `Storage` 析构，强引用计数归零时 `state.sqlite.lock` 仍可能处于释放过程中。
+
 [能力缓存守卫](../../../crates/hitchd-acp/src/capability_cache.rs) 与 [Stdio ACP 适配器](../../../crates/hitchd-acp/src/stdio_acp.rs) 收口 `agent.capabilities_refresh`（含 `DEFAULT_CAPABILITY_TTL_MS = 30 min`）及 `stderr` 竞态修复：
 
 - **反降级不变量与单次批量探测**：`degraded_catalog_reason` 在 `has_model_select && models.is_empty()` 或 `models.is_empty() && modes.is_empty()` 时强制判定为 `CapabilityAuthority::Degraded`。`CapabilityCacheGuard::record_probe_result` 与 [SQLite 缓存层](../../../crates/hitchd-storage/src/lody.rs) 双重保证：`Degraded` 探针绝不覆写同一 `(adapter_slot, capability_source_version)` 的 `Authoritative` 缓存条目，并在结果 `degraded_slots` 中显式报告本次探测降级。`CapabilityProbeProvider::probe_slots` / `DefaultCapabilityProbeProvider` 将单次刷新中所有待重探槽位合并为一次 `probe_all_agents` 调用（$O(N)$ 替代 $O(N^2)$）。

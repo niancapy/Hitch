@@ -102,6 +102,24 @@ impl Server {
         }
     }
 
+    async fn shutdown(mut self) -> Arc<TempDir> {
+        let dir = self.dir.clone();
+        let mut storage = self.hub.storage.clone();
+        self.task.abort();
+        timeout(Duration::from_secs(5), async {
+            assert!((&mut self.task).await.unwrap_err().is_cancelled());
+            drop(self);
+            // Drop Storage here: Weak::strong_count reaches zero before the OS lock closes.
+            while let Err(shared) = Arc::try_unwrap(storage) {
+                storage = shared;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out shutting down gateway and releasing storage");
+        dir
+    }
+
     async fn connect(&self) -> Client {
         connect_async(format!("ws://{}/ws", self.addr))
             .await
@@ -1399,16 +1417,8 @@ async fn split_provider_key_is_redacted_live_and_after_restart() {
 
     let stored = server.hub.storage.query_events_after(&id, 0, None).unwrap();
     assert_eq!(live, stored);
-    let dir = server.dir.clone();
-    let hub = Arc::downgrade(&server.hub);
-    drop((ws, subscriber, server));
-    timeout(Duration::from_secs(5), async {
-        while hub.strong_count() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    drop((ws, subscriber));
+    let dir = server.shutdown().await;
     let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
     let restarted = Server::bind(dir, state).await;
     let replay = subscribe(&mut restarted.connect().await, &id, 0).await;

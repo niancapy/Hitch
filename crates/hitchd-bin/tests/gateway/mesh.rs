@@ -209,16 +209,7 @@ async fn check_offline_sync(ssh: bool) {
             .unwrap();
         scanner.bind_remote_node("ssh", &node, "2.0.0", 1).unwrap();
     }
-    let dir = a.dir.clone();
-    let storage = Arc::downgrade(&a.hub.storage);
-    drop(a);
-    timeout(Duration::from_secs(5), async {
-        while storage.strong_count() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let dir = a.shutdown().await;
     let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
     if ssh {
         use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};

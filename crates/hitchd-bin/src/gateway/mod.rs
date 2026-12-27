@@ -110,6 +110,7 @@ pub struct GatewayState {
     home: HitchHomePaths,
     redactor: SecretRedactor,
     probes: Mutex<Vec<NodeAgentProbeStatus>>,
+    capability_warmup: tokio::sync::Notify,
     inbox: Arc<inbox::Inbox>,
     sessions: Mutex<HashMap<ThreadId, Arc<runtime::Session>>>,
     workspaces: runtime::ActiveWorkspaces,
@@ -170,6 +171,7 @@ impl GatewayState {
             active_version: Mutex::new(VERSION.to_owned()),
             upgrade,
             lody,
+            capability_warmup: Default::default(),
             registry,
             hub,
             spawner: Arc::new(runtime::DefaultSpawner),
@@ -280,6 +282,7 @@ impl GatewayServer {
         tokio::select! {
             result = self.serve_listeners() => result,
             () = state.reap_idle_sessions() => unreachable!(),
+            () = state.run_capability_warmups() => unreachable!(),
         }
     }
 

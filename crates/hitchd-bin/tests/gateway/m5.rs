@@ -1119,28 +1119,9 @@ async fn cold_restart_recovers_all_m5_persisted_entities() {
     // Shut down server and wait for SQLite lock release.
     ws.close(None).await.unwrap();
     drop(ws);
-    let storage_weak = Arc::downgrade(&srv.hub.storage);
-    drop(srv);
-    timeout(Duration::from_secs(5), async {
-        while storage_weak.strong_count() != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    // Cold restart on the same HITCH_HOME (wait for background Storage::drop to close OS lock).
-    let reopened = timeout(Duration::from_secs(5), async {
-        loop {
-            match GatewayState::open(HitchHomePaths::new(dir.path())) {
-                Ok(state) => return state,
-                Err(_) => tokio::time::sleep(Duration::from_millis(15)).await,
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let restarted = Server::bind(dir.clone(), reopened).await;
+    srv.shutdown().await;
+    let reopened = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let restarted = Server::bind(dir, reopened).await;
     let mut ws2 = restarted.connect().await;
 
     let proj = call(&mut ws2, "project.get", json!({"project_id": "proj-persist"})).await;
