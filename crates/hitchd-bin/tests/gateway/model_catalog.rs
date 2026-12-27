@@ -17,6 +17,7 @@ if (process.argv.includes("--version")) {
 if (process.argv.includes("login")) process.exit(0);
 if (process.argv.includes("models")) {
     console.log("fallback\tFallback");
+    console.log("unlabelled\t   ");
     process.exit(0);
 }
 if (fs.existsSync(__dirname + "/offline") && !process.argv.includes("app-server")) process.exit(1);
@@ -32,7 +33,17 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
     }
     if (type === "get_available_models") {
         while (fs.existsSync(__dirname + "/hold")) await new Promise(resolve => setTimeout(resolve,10));
-        fs.writeFileSync(process.env.PI_CODING_AGENT_DIR + "/probe-marker", "ok");
+        const agent = process.env.PI_CODING_AGENT_DIR;
+        fs.writeFileSync(agent + "/probe-marker", "ok");
+        if (fs.existsSync(__dirname + "/require-auth")) {
+            if (process.platform !== "win32" && (fs.statSync(agent).mode & 0o777) !== 0o700) process.exit(1);
+            const auth = agent + "/auth.json";
+            const key = fs.existsSync(auth) && JSON.parse(fs.readFileSync(auth, "utf8")).lab.key;
+            const models = key === "sk-fixtureAuth12345" ? [{provider:"lab",id:"private",name:key}] : [];
+            fs.writeFileSync(auth, "{}");
+            send({id,command:type,type:"response",success:true,data:{models}});
+            return;
+        }
         send({id,command:type,type:"response",success:true,data:{models:[
             {provider:"lab",id:"live",reasoning:true,thinkingLevelMap:{minimal:null,xhigh:"high"}},
             {provider:"lab",id:"quick",reasoning:false}
@@ -247,6 +258,34 @@ async fn failed_new_version_keeps_persisted_models() {
 }
 
 #[tokio::test]
+async fn system_pi_catalog_uses_isolated_auth_and_redacts_credentials() {
+    let (dir, home) = fixture(AdapterKind::SystemPi);
+    fs::write(dir.path().join("require-auth"), "").unwrap();
+    let host = dir.path().join(".pi/agent");
+    fs::create_dir_all(&host).unwrap();
+    let auth = r#"{"lab":{"type":"api_key","key":"sk-fixtureAuth12345"}}"#;
+    fs::write(host.join("auth.json"), auth).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let response = call(
+        &mut server.connect().await,
+        "agent.capabilities_refresh",
+        json!({"adapter_slot":"system_pi","force":true}),
+    )
+    .await;
+    let entry = &response["result"]["entries"][0];
+    assert_eq!(entry["models"], json!(["lab/private"]));
+    assert_eq!(entry["model_info"][0]["label"], "[REDACTED]");
+    assert!(!response.to_string().contains("fixtureAuth12345"));
+    let saved = fs::read_to_string(server.dir.path().join("model-catalog.json")).unwrap();
+    assert!(saved.contains("lab/private"));
+    assert!(!saved.contains("fixtureAuth12345"));
+    assert_eq!(fs::read_to_string(host.join("auth.json")).unwrap(), auth);
+    assert_eq!(host.read_dir().unwrap().count(), 1);
+    let mirrors = server.dir.path().join("runtimes/pi/system-mirror");
+    assert_eq!(mirrors.read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
 async fn daemon_warms_pi_before_manual_refresh_without_host_writes() {
     use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -358,8 +397,10 @@ async fn claude_allowlist_and_agy_cli_survive_acp_failure() {
             );
             assert!(!r.to_string().contains("private-fixture"));
         } else {
-            assert_eq!(entry["models"], json!(["fallback"]));
+            assert_eq!(entry["models"], json!(["fallback", "unlabelled"]));
             assert_eq!(entry["model_info"][0]["source"], "agy_models");
+            assert_eq!(entry["model_info"][0]["label"], "Fallback");
+            assert_eq!(entry["model_info"][1]["label"], "unlabelled");
         }
     }
 }

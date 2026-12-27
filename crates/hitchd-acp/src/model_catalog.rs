@@ -1,7 +1,7 @@
 //! Discovery never prompts an agent. Only model fields cross the configuration boundary.
 use crate::{
     AcpEndpoint, AcpSessionConfig, AdapterKind,
-    env_path::{effective_path, hydrated_path},
+    env_path::{effective_path, hydrated_path, is_path_env_key},
     permission_broker::{PiPermissionDecider, PiPermissionDecision, PiPermissionRequest},
     pi_rpc::PiRpcTransport,
     probe::{
@@ -555,7 +555,9 @@ impl NodeAgentRegistry {
                     .env("PATH", path)
                     .stdin(StdioMode::Null);
                 for (key, value) in &slot.extra_env {
-                    spec = spec.env(key, value);
+                    if !is_path_env_key(key) {
+                        spec = spec.env(key, value);
+                    }
                 }
                 spec.env_remove.extend_from_slice(&self.env_remove);
                 if let Ok(output) = spawn_and_capture(spec, Duration::from_secs(2)).await
@@ -566,9 +568,10 @@ impl NodeAgentRegistry {
                             && !id.is_empty()
                             && !id.contains(char::is_whitespace)
                         {
+                            let label = label.trim();
                             remote.add(ModelInfo {
                                 id: id.into(),
-                                label: label.trim().into(),
+                                label: if label.is_empty() { id } else { label }.into(),
                                 source: "agy_models".into(),
                                 ..Default::default()
                             });

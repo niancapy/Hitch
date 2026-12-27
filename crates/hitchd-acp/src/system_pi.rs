@@ -204,7 +204,7 @@ pub(crate) fn mirror(
         "settings.json",
         "auth.json",
     ] {
-        if models_only && name != "models.json" {
+        if models_only && !matches!(name, "models.json" | "auth.json") {
             continue;
         }
         let asset = source.join(name);
