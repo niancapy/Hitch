@@ -1,18 +1,19 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type {
-  ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
+  BotRecord, ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
-  adapterDisplayName, adapterKey, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
-  Composer, type ComposerDirectoryOption, eventText, formatShortcut, HitchLogo, IconArrowDown, IconBoard, IconBots, IconChat, IconClose, IconDiff,
-  IconHandoff, IconInbox, IconMessages, IconMoon, IconObservability, IconPlus, IconSearch, IconServer, IconSettings,
-  IconSidebarToggle, IconSun, IconTerminal, Inbox, isTerminalTurnEvent, type Message, type ReviewDraft,
-  HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, SidebarThreadList,
-  type SettingsSection, type SidebarThreadItem, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
+  adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, CommandPalette, type CommandItem,
+  Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, eventText, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconBellOff, IconBoard, IconBots, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
+  IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconObservability, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
+  IconSidebarToggle, IconStop, IconSun, IconTerminal, Inbox, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
+  HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
+  type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
+import type { TerminalCanvasContextMenuEvent } from "@hitch/ui-terminal";
 import { useGateway } from "./useGateway";
 import { useTheme } from "./theme";
 import { giveBackUnsentDraft } from "./unsentDraft";
@@ -84,6 +85,49 @@ const navigation = [
 ] as const;
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
 
+const SIDEBAR_PREFS_KEY = "hitch.sidebar.prefs";
+
+function readSidebarPrefs(): OrcaSidebarPreferences {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_PREFS_KEY);
+    if (!raw) return {};
+    return sanitizeOrcaSidebarPreferences(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+function writeSidebarPrefs(prefs: OrcaSidebarPreferences) {
+  try {
+    localStorage.setItem(SIDEBAR_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+function toggleStringId(list: readonly string[] | undefined, value: string): string[] {
+  const current = Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : [];
+  return current.includes(value) ? current.filter(item => item !== value) : [...current, value];
+}
+
+function isUnboundGitDiffError(message: string): boolean {
+  return /not a git repository|no repository|not a git repo|no workspace|unbound|未绑定.*git|非\s*git\s*仓库/i.test(
+    message,
+  );
+}
+
+function copyTextToClipboard(text: string, onError: (message: string) => void) {
+  if (!text) return;
+  if (!navigator.clipboard?.writeText) {
+    onError("复制失败 · 当前环境不支持剪贴板写入");
+    return;
+  }
+  void navigator.clipboard.writeText(text).catch(error => {
+    const detail = error instanceof Error ? error.message : String(error);
+    onError("复制失败 · " + detail);
+  });
+}
+
 type ReviewProps = ThreadTurnParams & {
   client: HitchRpcClient;
   live: boolean;
@@ -94,9 +138,46 @@ type ReviewProps = ThreadTurnParams & {
   submitLabel?: string;
   onDraft: (draft: ReviewDraft) => void;
   onSubmitReviewBatch: (batch: ReviewBatchSubmission) => void;
+  onBindWorkspace?: () => void;
 };
 
-function WorkspaceReview({ client, thread_id, turn_id, target_node_id, live, ...props }: ReviewProps) {
+function DiffEmptyState({
+  title,
+  description,
+  onBindWorkspace,
+  onRefresh,
+}: {
+  title: string;
+  description: string;
+  onBindWorkspace?: () => void;
+  onRefresh?: () => void;
+}) {
+  return (
+    <div className="diff-empty-state" role="status">
+      <span className="diff-empty-icon">
+        <IconFolderGit size={22} />
+      </span>
+      <h2 className="diff-empty-title">{title}</h2>
+      <p className="diff-empty-desc">{description}</p>
+      {(onBindWorkspace || onRefresh) && (
+        <div className="diff-empty-actions">
+          {onBindWorkspace && (
+            <Button className="primary" onClick={onBindWorkspace}>
+              前往对话绑定工作区
+            </Button>
+          )}
+          {onRefresh && (
+            <Button className="subtle-outline" onClick={onRefresh}>
+              刷新变更
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function WorkspaceReview({ client, thread_id, turn_id, target_node_id, live, onBindWorkspace, ...props }: ReviewProps) {
   const [files, setFiles] = useState<DiffFile[]>();
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -118,7 +199,19 @@ function WorkspaceReview({ client, thread_id, turn_id, target_node_id, live, ...
     return () => { current = false; clearTimeout(timer); };
   }, [client, connected, thread_id, turn_id, target_node_id, refresh, live]);
   const reload = () => setRefresh(value => value + 1);
-  if (error) return <div role="alert">{error}<Button onClick={reload}>刷新变更</Button></div>;
+  if (error) {
+    if (isUnboundGitDiffError(error)) {
+      return (
+        <DiffEmptyState
+          title="当前对话未绑定 Git 仓库，暂无代码变更"
+          description="当前工作目录尚未绑定有效的 Git 仓库。可在对话输入框左下角选择或挂载 Git 仓库目录后，再回到此页查看与批注变更。"
+          onBindWorkspace={onBindWorkspace}
+          onRefresh={reload}
+        />
+      );
+    }
+    return <div role="alert">{error}<Button onClick={reload}>刷新变更</Button></div>;
+  }
   if (!files) return <div className="page" role="status">正在读取变更…</div>;
   // workspace.diff compares with HEAD and exposes no checkpoint OID.
   return <AnnotateDiffView {...props} files={files} onRefresh={reload} target={{ thread_id, turn_id, git_tree_oid: "HEAD" }} />;
@@ -128,9 +221,24 @@ export function App({ socketFactory, onBackgroundPermission }: {
   socketFactory?: ClientOptions["socketFactory"];
   onBackgroundPermission?: (request: PermissionRequest) => void;
 }) {
-  const gateway = useGateway(socketFactory, onBackgroundPermission);
+  const [sidebarPrefs, setSidebarPrefs] = useState<OrcaSidebarPreferences>(() => readSidebarPrefs());
+  const sidebarPrefsRef = useRef<OrcaSidebarPreferences>(sidebarPrefs);
+  sidebarPrefsRef.current = sidebarPrefs;
+  const threadsLookupRef = useRef<ThreadSummary[]>([]);
+  const botsLookupRef = useRef<BotRecord[]>([]);
+  const isNotificationMuted = useCallback((request: PermissionRequest) => {
+    const mutedIds = sidebarPrefsRef.current.mutedBotIds;
+    if (!mutedIds || mutedIds.length === 0) return false;
+    const mutedSet = new Set(mutedIds);
+    const matchedThread = threadsLookupRef.current.find(t => t.thread_id === request.thread_id);
+    if (matchedThread?.bot_id && mutedSet.has(matchedThread.bot_id)) return true;
+    return botsLookupRef.current.some(bot => mutedSet.has(bot.bot_id) && bot.home_thread_id === request.thread_id);
+  }, []);
+  const gateway = useGateway(socketFactory, onBackgroundPermission, isNotificationMuted);
   const { client, run, snapshot, settings, settingsId, providers, requests, threads, busy, state,
     nodes, online, local, hosts, prefs, terminals, setError } = gateway;
+  threadsLookupRef.current = threads;
+  botsLookupRef.current = gateway.bots;
   const stateRef = useRef(state);
   stateRef.current = state;
   const reconnectEpochRef = useRef(gateway.reconnectEpoch);
@@ -165,6 +273,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     token: number;
     epoch: number;
     targetId: string;
+    lockComposer?: boolean;
   };
   const nextSubTokenRef = useRef(0);
   const nextColdSwitchTokenRef = useRef(0);
@@ -217,6 +326,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     coldSwitchControllerRef.current = null;
   }
   function navigatePage(nextPage: string) {
+    setContextMenu(null);
     bumpChatNavEpoch();
     pageRef.current = nextPage;
     setPage(nextPage);
@@ -227,7 +337,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const completedAutoProbeKeysRef = useRef<Set<string>>(new Set());
   const failedAutoProbeKeysRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
-  type WorkspaceDraftEntry = { path: string; version: number };
+  type WorkspaceDraftEntry = { path: string; projectId?: string | null; mountId?: string | null; version: number };
   const [draftWorkspaceByNode, setDraftWorkspaceByNode] = useState<Record<string, WorkspaceDraftEntry>>({});
   const draftWorkspaceByNodeRef = useRef<Record<string, WorkspaceDraftEntry>>({});
   type PermissionDraftEntry = { mode: PermissionMode; editVersion: number };
@@ -235,10 +345,22 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const permissionDraftByThreadRef = useRef<Record<string, PermissionDraftEntry>>({});
   const nextPermDraftVersionRef = useRef(0);
   const promptPermCommitSeqRef = useRef<Map<string, number>>(new Map());
-  function setDraftWorkspaceForNode(targetNodeId: string, path: string) {
+  function setDraftWorkspaceForNode(
+    targetNodeId: string,
+    path: string,
+    meta?: { projectId?: string | null; mountId?: string | null },
+  ) {
     setDraftWorkspaceByNode(cur => {
       const prev = cur[targetNodeId];
-      const next = { ...cur, [targetNodeId]: { path, version: (prev?.version ?? 0) + 1 } };
+      const next = {
+        ...cur,
+        [targetNodeId]: {
+          path,
+          projectId: meta ? (meta.projectId ?? null) : null,
+          mountId: meta ? (meta.mountId ?? null) : null,
+          version: (prev?.version ?? 0) + 1,
+        },
+      };
       draftWorkspaceByNodeRef.current = next;
       return next;
     });
@@ -246,8 +368,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function clearDraftWorkspaceIfVersionMatches(targetNodeId: string, expectedVersion: number) {
     setDraftWorkspaceByNode(cur => {
       const current = cur[targetNodeId];
-      if (!current || current.version !== expectedVersion || current.path === "") return cur;
-      const next = { ...cur, [targetNodeId]: { path: "", version: current.version } };
+      if (!current || current.version !== expectedVersion || (current.path === "" && !current.projectId && !current.mountId)) {
+        return cur;
+      }
+      const next = {
+        ...cur,
+        [targetNodeId]: { path: "", projectId: null, mountId: null, version: current.version },
+      };
       draftWorkspaceByNodeRef.current = next;
       return next;
     });
@@ -295,7 +422,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [openIds, setOpenIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<Layout>("single");
   const [launcher, setLauncher] = useState<NodeSettingsSnapshot>();
-  const [handoffOpen, setHandoffOpen] = useState(false);
+  type HandoffTargetState = {
+    threadId: string;
+    status: "loading" | "ready" | "error";
+    error?: string;
+    nodeSnapshot?: NodeSettingsSnapshot;
+  };
+  const [handoffTarget, setHandoffTarget] = useState<HandoffTargetState | null>(null);
+  const handoffReqTokenRef = useRef(0);
   const [handoffs, setHandoffs] = useState<Record<string, ThreadHandoffResult>>({});
   const [pendingHandoff, setPendingHandoff] = useState<ThreadHandoffResult>();
   const [shellMenu, setShellMenu] = useState(false);
@@ -305,10 +439,34 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => window.matchMedia("(max-width: 1000px)").matches,
   );
+  const updateSidebarPrefs = useCallback(
+    (updater: (current: OrcaSidebarPreferences) => OrcaSidebarPreferences) => {
+      setSidebarPrefs(current => {
+        const next = sanitizeOrcaSidebarPreferences(updater(current));
+        sidebarPrefsRef.current = next;
+        writeSidebarPrefs(next);
+        return next;
+      });
+    },
+    [],
+  );
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+  const [selectedBotStudioId, setSelectedBotStudioId] = useState("");
+  const [renamingTerminal, setRenamingTerminal] = useState<{ ptyId: string; value: string } | null>(null);
+  const [dismissedDegradedKey, setDismissedDegradedKey] = useState("");
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [file, setFile] = useState<{ path: string; request: number }>();
+  const idRef = useRef(id);
+  idRef.current = id;
+  const openIdsRef = useRef(openIds);
+  openIdsRef.current = openIds;
+  const drawerRef = useRef(drawer);
+  drawerRef.current = drawer;
+  const terminalsRef = useRef(terminals);
+  terminalsRef.current = terminals;
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
   const snapshotRef = useRef(snapshot);
@@ -730,27 +888,40 @@ export function App({ socketFactory, onBackgroundPermission }: {
     preparedNode: Awaited<ReturnType<typeof gateway.prepareNodeLoad>> | null,
     signal: AbortSignal,
     isStillOwner: () => boolean,
-  ): Promise<boolean> {
+  ): Promise<NodeSettingsSnapshot | null> {
     if (preparedNode) {
       if (preparedNode.commit() && preparedNode.node.node_id === targetNodeId) {
-        return true;
+        snapshotRef.current = preparedNode.node;
+        return preparedNode.node;
       }
     }
-    if (gateway.getCommittedNodeId() === targetNodeId || snapshotRef.current?.node_id === targetNodeId) {
-      return true;
+    if (snapshotRef.current?.node_id === targetNodeId) {
+      return snapshotRef.current;
+    }
+    if (gateway.getCommittedNodeId() === targetNodeId && preparedNode?.node.node_id === targetNodeId) {
+      snapshotRef.current = preparedNode.node;
+      return preparedNode.node;
     }
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (signal.aborted || !isStillOwner()) return false;
+      if (signal.aborted || !isStillOwner()) return null;
       const retried = await gateway.prepareNodeLoad(targetNodeId, signal);
-      if (signal.aborted || !isStillOwner()) return false;
+      if (signal.aborted || !isStillOwner()) return null;
       if (retried.commit() && retried.node.node_id === targetNodeId) {
-        return true;
+        snapshotRef.current = retried.node;
+        return retried.node;
       }
-      if (gateway.getCommittedNodeId() === targetNodeId || snapshotRef.current?.node_id === targetNodeId) {
-        return true;
+      if (snapshotRef.current?.node_id === targetNodeId) {
+        return snapshotRef.current;
+      }
+      if (gateway.getCommittedNodeId() === targetNodeId && retried.node.node_id === targetNodeId) {
+        snapshotRef.current = retried.node;
+        return retried.node;
       }
     }
-    return gateway.getCommittedNodeId() === targetNodeId || snapshotRef.current?.node_id === targetNodeId;
+    if (snapshotRef.current?.node_id === targetNodeId) {
+      return snapshotRef.current;
+    }
+    return null;
   }
 
   useEffect(() => {
@@ -1074,7 +1245,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function activate(key: string, subHandle?: ActiveSubHandle, activeController?: AbortController) {
-    if (id) gateway.flushPendingThreadEvents(id);
+    if (idRef.current) gateway.flushPendingThreadEvents(idRef.current);
     const previous = activeSubRef.current;
     if (previous && previous.token !== subHandle?.token) {
       clearHandleTailSync(previous);
@@ -1095,7 +1266,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     gateway.setActiveQueueThread(key && !key.startsWith("pty/") ? key : "", chatNavEpochRef.current);
     if (key) {
       if (key.startsWith("pty/")) {
-        const pty = terminals.find(t => terminalKey(t) === key);
+        const pty = terminalsRef.current.find(t => terminalKey(t) === key);
         if (pty) gateway.setDesiredNode(pty.origin_node_id);
       } else {
         const activeThread = threadsRef.current.find(t => t.thread_id === key);
@@ -1104,11 +1275,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
     pinned.current = true;
     setAtBottom(true);
-    if (key) setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
-    if (drawer === key) setDrawer("");
+    if (key) {
+      if (!openIdsRef.current.includes(key)) {
+        openIdsRef.current = [...openIdsRef.current, key];
+      }
+      setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
+    }
+    if (drawerRef.current === key) {
+      drawerRef.current = "";
+      setDrawer(cur => (cur === key ? "" : cur));
+    }
     setFile(undefined);
     pageRef.current = "studio";
     setPage("studio");
+    idRef.current = key;
     setId(key);
     if (key.startsWith("pty/")) setTab("diff");
   }
@@ -1138,14 +1318,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
     activate("");
   }
 
-  async function selectThread(next: ThreadSummary, skipQueueLoad = false, shouldActivate?: () => boolean): Promise<boolean> {
-    if (id) gateway.flushPendingThreadEvents(id);
+  async function selectThread(
+    next: ThreadSummary,
+    skipQueueLoad = false,
+    shouldActivate?: () => boolean,
+    forceColdSync = false,
+    onNodeSnapshot?: (node: NodeSettingsSnapshot) => void,
+  ): Promise<boolean> {
+    if (idRef.current) gateway.flushPendingThreadEvents(idRef.current);
     const capturedNavEpoch = chatNavEpochRef.current;
     const capturedReconnectEpoch = reconnectEpochRef.current;
     const isStillCurrent = () =>
       chatNavEpochRef.current === capturedNavEpoch && (!shouldActivate || shouldActivate());
 
-    const hasCachedHistory = !shouldActivate && gateway.getThreadEventsSnapshot(next.thread_id).length > 0;
+    const hasCachedHistory = !forceColdSync && !shouldActivate && gateway.getThreadEventsSnapshot(next.thread_id).length > 0;
     const needsNodeLoad =
       next.origin_node_id !== snapshotRef.current?.node_id ||
       (gateway.getCommittedNodeId() !== "" && gateway.getCommittedNodeId() !== next.origin_node_id);
@@ -1200,6 +1386,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
               gateway.setError("目标设备状态同步失败，请点击会话重试");
               return;
             }
+            onNodeSnapshot?.(committed);
             if (activeSubControllerRef.current === controller) {
               activeSubControllerRef.current = null;
             }
@@ -1297,6 +1484,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         await releaseSubscription();
         throw new Error("目标设备状态同步失败，请重试");
       }
+      onNodeSnapshot?.(committed);
       coldController.signal.removeEventListener("abort", onColdAbort);
       gateway.setDesiredNode(next.origin_node_id);
       const handle: ActiveSubHandle = {
@@ -1336,6 +1524,67 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
+  function openHandoffForThread(targetThread: ThreadSummary) {
+    const token = ++handoffReqTokenRef.current;
+    setError("");
+    setPendingHandoff(undefined);
+    const currentSnapshot = snapshotRef.current;
+    const isAlreadyReady =
+      targetThread.thread_id === idRef.current &&
+      Boolean(currentSnapshot && currentSnapshot.node_id === targetThread.origin_node_id) &&
+      (!activeSubRef.current || (activeSubRef.current.threadId === targetThread.thread_id && activeSubRef.current.status !== "error"));
+
+    if (isAlreadyReady && currentSnapshot) {
+      setHandoffTarget({
+        threadId: targetThread.thread_id,
+        status: "ready",
+        nodeSnapshot: currentSnapshot,
+      });
+      return;
+    }
+
+    setHandoffTarget({
+      threadId: targetThread.thread_id,
+      status: "loading",
+    });
+    bumpChatNavEpoch();
+    let resolvedSnapshot: NodeSettingsSnapshot | undefined;
+    void selectThread(targetThread, false, undefined, true, node => {
+      resolvedSnapshot = node;
+    }).then(
+      ok => {
+        if (handoffReqTokenRef.current !== token) return;
+        if (!ok) {
+          const msg = "目标会话切换已取消，无法执行移交";
+          setError(msg);
+          setHandoffTarget({ threadId: targetThread.thread_id, status: "error", error: msg });
+          return;
+        }
+        const latestSnapshot =
+          (resolvedSnapshot?.node_id === targetThread.origin_node_id ? resolvedSnapshot : undefined) ??
+          (snapshotRef.current?.node_id === targetThread.origin_node_id ? snapshotRef.current : undefined);
+        if (!latestSnapshot) {
+          const msg = "目标会话所属设备状态未就绪，无法执行移交";
+          setError(msg);
+          setHandoffTarget({ threadId: targetThread.thread_id, status: "error", error: msg });
+          return;
+        }
+        setHandoffTarget({
+          threadId: targetThread.thread_id,
+          status: "ready",
+          nodeSnapshot: latestSnapshot,
+        });
+      },
+      cause => {
+        if (handoffReqTokenRef.current !== token) return;
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        const msg = "目标会话加载失败，无法移交 · " + detail;
+        setError(msg);
+        setHandoffTarget({ threadId: targetThread.thread_id, status: "error", error: msg });
+      },
+    );
+  }
+
   async function openHandoff(result: ThreadHandoffResult) {
     bumpChatNavEpoch();
     const rows = await client.threadList();
@@ -1344,7 +1593,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     await selectThread(next);
     gateway.setThreads(current => [next, ...current.filter(t => t.thread_id !== next.thread_id)]);
     setPendingHandoff(undefined);
-    setHandoffOpen(false);
+    setHandoffTarget(null);
   }
 
   function select(key: string) {
@@ -1379,6 +1628,114 @@ export function App({ socketFactory, onBackgroundPermission }: {
     } else if (pendingSwitchRef.current?.targetId === key) {
       bumpChatNavEpoch();
     }
+  }
+
+  function removeTerminalsAndFallback(removedPtys: PtySessionSummary[], preferredKeepKey?: string) {
+    if (removedPtys.length === 0) return;
+    const removedIdSet = new Set(removedPtys.map(p => p.pty_id));
+    const removedKeySet = new Set(removedPtys.map(terminalKey));
+    const latestTerminals = terminalsRef.current;
+    const latestOpenIds = openIdsRef.current;
+    const latestDrawer = drawerRef.current;
+    const latestId = idRef.current;
+    const latestThreads = threadsRef.current;
+    const removedIdx = removedPtys.length === 1 ? latestTerminals.findIndex(t => t.pty_id === removedPtys[0]!.pty_id) : -1;
+    const remainingTerminals = latestTerminals.filter(t => !removedIdSet.has(t.pty_id));
+    const remainingOpen = latestOpenIds.filter(other => !removedKeySet.has(other));
+    const nextDrawer = removedKeySet.has(latestDrawer) ? "" : latestDrawer;
+
+    terminalsRef.current = remainingTerminals;
+    openIdsRef.current = remainingOpen;
+    gateway.setTerminals(rows => rows.filter(t => !removedIdSet.has(t.pty_id)));
+    setOpenIds(ids => ids.filter(other => !removedKeySet.has(other)));
+    if (removedKeySet.has(latestDrawer)) {
+      drawerRef.current = "";
+      setDrawer("");
+    }
+
+    if (removedKeySet.has(latestId)) {
+      if (preferredKeepKey && remainingTerminals.some(t => terminalKey(t) === preferredKeepKey)) {
+        bumpChatNavEpoch();
+        activate(preferredKeepKey);
+        return;
+      }
+      const adjacentTerminal =
+        removedIdx >= 0 && remainingTerminals.length > 0
+          ? (remainingTerminals[Math.min(removedIdx, remainingTerminals.length - 1)] ?? remainingTerminals[0])
+          : remainingTerminals[0];
+      if (adjacentTerminal) {
+        bumpChatNavEpoch();
+        activate(terminalKey(adjacentTerminal));
+        return;
+      }
+      const fallbackOpenKey = remainingOpen
+        .filter(other => other !== nextDrawer)
+        .findLast(other => latestThreads.some(t => t.thread_id === other));
+      bumpChatNavEpoch();
+      activate("");
+      if (fallbackOpenKey) {
+        const fallbackThread = latestThreads.find(t => t.thread_id === fallbackOpenKey);
+        if (fallbackThread) openThreadFromUi(fallbackThread);
+      }
+    }
+  }
+
+  function closeTerminal(pty: PtySessionSummary) {
+    if (!pty.running) {
+      removeTerminalsAndFallback([pty]);
+      return;
+    }
+    if (client.state !== "connected") {
+      gateway.setError("连接已断开，无法关闭运行中的终端");
+      return;
+    }
+    void run(async () => {
+      await client.ptyKill({ target_node_id: pty.origin_node_id, pty_id: pty.pty_id });
+      removeTerminalsAndFallback([pty]);
+    });
+  }
+
+  function closeOtherTerminals(keepPtyId: string) {
+    const others = terminals.filter(t => t.pty_id !== keepPtyId);
+    if (!others.length) return;
+    const exitedOthers = others.filter(t => !t.running);
+    const runningOthers = others.filter(t => t.running);
+    if (runningOthers.length === 0) {
+      removeTerminalsAndFallback(exitedOthers, "pty/" + keepPtyId);
+      return;
+    }
+    if (client.state !== "connected") {
+      if (exitedOthers.length > 0) removeTerminalsAndFallback(exitedOthers, "pty/" + keepPtyId);
+      gateway.setError("连接已断开，无法关闭其他运行中的终端");
+      return;
+    }
+    void run(async () => {
+      const results = await Promise.allSettled(
+        runningOthers.map(other =>
+          client.ptyKill({ target_node_id: other.origin_node_id, pty_id: other.pty_id }).then(() => other),
+        ),
+      );
+      const succeeded: PtySessionSummary[] = [...exitedOthers];
+      const errors: string[] = [];
+      for (const res of results) {
+        if (res.status === "fulfilled") succeeded.push(res.value);
+        else errors.push(res.reason instanceof Error ? res.reason.message : String(res.reason));
+      }
+      if (succeeded.length > 0) {
+        removeTerminalsAndFallback(succeeded, "pty/" + keepPtyId);
+      }
+      if (errors.length > 0) {
+        throw new Error("部分终端关闭失败 · " + errors.join("；"));
+      }
+    });
+  }
+
+  function closeOtherTabs(keepKey: string) {
+    const others = openIds.filter(other => other !== keepKey);
+    if (!others.length) return;
+    setOpenIds(ids => ids.filter(other => other === keepKey));
+    if (drawer && drawer !== keepKey) setDrawer("");
+    if (id !== keepKey) select(keepKey);
   }
 
   const directories = new Map<string, WorkerDirectory>();
@@ -1438,12 +1795,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (mod && !e.altKey && key === "k") {
         e.preventDefault();
         e.stopPropagation();
+        setContextMenu(null);
         setCmdkOpen(open => !open);
         return;
       }
       if (mod && !e.altKey && key === "b") {
         e.preventDefault();
         e.stopPropagation();
+        setContextMenu(null);
         setSidebarCollapsed(value => !value);
         return;
       }
@@ -1457,6 +1816,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (e.ctrlKey && (e.code === "Backquote" || e.key === "`")) {
         e.preventDefault();
         e.stopPropagation();
+        setContextMenu(null);
         if (drawer) { navigatePage("studio"); setCollapsed(!collapsed); }
         else openShell();
       }
@@ -1585,9 +1945,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const capturedNavEpoch = chatNavEpochRef.current;
     const capturedPermVersion = permissionDraftByThreadRef.current[sourceDraftKey]?.editVersion ?? 0;
     const capturedWorkspaceNodeId = snapshot?.node_id ?? "";
-    const capturedWorkspaceVersion = capturedWorkspaceNodeId
-      ? (draftWorkspaceByNodeRef.current[capturedWorkspaceNodeId]?.version ?? 0)
-      : 0;
+    const capturedDraftWorkspace = capturedWorkspaceNodeId
+      ? draftWorkspaceByNodeRef.current[capturedWorkspaceNodeId]
+      : undefined;
+    const capturedWorkspaceVersion = capturedDraftWorkspace?.version ?? 0;
     const lockedKeys = new Set<string>();
     let targetDraftKey = sourceDraftKey;
     let promptDispatched = false;
@@ -1638,10 +1999,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
         isNewThread = true;
         const chosenPermissionMode = permission_mode ?? "ask";
         const trimmedWorkspace = workspace_path?.trim();
+        const matchesCapturedDraft = Boolean(
+          sourceDraftKey === "" &&
+          capturedDraftWorkspace &&
+          capturedDraftWorkspace.path.trim() === (trimmedWorkspace ?? ""),
+        );
+        const draftProjectId = matchesCapturedDraft ? (capturedDraftWorkspace?.projectId ?? null) : null;
+        const draftMountId = matchesCapturedDraft ? (capturedDraftWorkspace?.mountId ?? null) : null;
         current = await client.threadCreate({
           target_node_id: snapshot!.node_id, adapter, thread_kind: "direct",
           permission_mode: chosenPermissionMode,
-          mount_id: null, project_id: null, issue_id: null, bot_id: null,
+          mount_id: draftMountId, project_id: draftProjectId, issue_id: null, bot_id: null,
           ...(trimmedWorkspace ? { workspace_path: trimmedWorkspace } : {}),
         });
         const created: ThreadSummary = {
@@ -1888,19 +2256,45 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
+  const goBindWorkspace = () => {
+    startNewDraft();
+    setTab("thread");
+    setInspector(false);
+    setTimeout(() => composerRef.current?.focus(), 0);
+  };
+
   // Standalone PTYs address their workspace by PTY id in both fields.
-  const diff = !terminal && !thread ? <p className="page meta">选择对话以查看变更</p>
-    : !terminal && !turn ? <p className="page meta">此对话暂无可审阅的轮次</p>
-    : <WorkspaceReview key={id + "/" + turn?.turn_id + "/" + file?.request} client={client}
-        target_node_id={remoteId}
-        thread_id={reviewThread?.thread_id ?? terminal!.pty_id} turn_id={turn?.turn_id ?? terminal!.pty_id}
-        live={!!terminal?.running} initialPath={file?.path}
-        submitLabel={terminal && "粘贴批注到 TUI"} busy={busy && !terminal} draft={review}
-        readOnly={!!terminal && (busy || !terminal.running || terminal.session_kind.kind === "plain_shell")}
-        onDraft={next => {
-          setSent("");
-          setReviews(current => ({ ...current, [id]: next }));
-        }} onSubmitReviewBatch={submitReview} />;
+  const diff = !terminal && !thread ? (
+    <DiffEmptyState
+      title="当前对话未绑定 Git 仓库，暂无代码变更"
+      description="选择一个已绑定代码仓库的对话或终端，或在对话输入框左下角选择本地 Git 仓库目录后查看变更。"
+      onBindWorkspace={goBindWorkspace}
+    />
+  ) : !terminal && thread && !thread.workspace_path?.trim() ? (
+    <DiffEmptyState
+      title="当前对话未绑定 Git 仓库，暂无代码变更"
+      description="该对话尚未绑定工作区目录。可新建绑定 Git 仓库的对话，或在输入框左下角选择本地代码仓目录。"
+      onBindWorkspace={goBindWorkspace}
+    />
+  ) : !terminal && !turn ? (
+    <DiffEmptyState
+      title="此对话暂无可审阅的轮次"
+      description="发送首轮编码任务并产生文件改动后，可在此逐行审阅与打回批注。"
+      onBindWorkspace={goBindWorkspace}
+    />
+  ) : (
+    <WorkspaceReview key={id + "/" + turn?.turn_id + "/" + file?.request} client={client}
+      target_node_id={remoteId}
+      thread_id={reviewThread?.thread_id ?? terminal!.pty_id} turn_id={turn?.turn_id ?? terminal!.pty_id}
+      live={!!terminal?.running} initialPath={file?.path}
+      submitLabel={terminal && "粘贴批注到 TUI"} busy={busy && !terminal} draft={review}
+      readOnly={!!terminal && (busy || !terminal.running || terminal.session_kind.kind === "plain_shell")}
+      onBindWorkspace={goBindWorkspace}
+      onDraft={next => {
+        setSent("");
+        setReviews(current => ({ ...current, [id]: next }));
+      }} onSubmitReviewBatch={submitReview} />
+  );
 
   const feedback = terminalIssue && review.annotations.length > 0
     ? <div role="alert">{terminalIssue}，批注草稿已保留</div>
@@ -1914,6 +2308,36 @@ export function App({ socketFactory, onBackgroundPermission }: {
       setTab("thread");
     }}>{terminal ? "查看终端" : "查看对话"}</Button>
   </div>;
+
+  const enabledDegradedSlots = useMemo(() => {
+    if (!snapshot) return [];
+    const rawDegraded = gateway.degradedCapabilitiesByNode[snapshot.node_id] ?? [];
+    if (rawDegraded.length === 0) return [];
+    const enabledKeys = new Set(
+      snapshot.agent_configs.filter(slot => slot.enabled === true).map(slot => adapterKey(slot.adapter)),
+    );
+    return rawDegraded.filter(slot => enabledKeys.has(slot));
+  }, [snapshot, gateway.degradedCapabilitiesByNode]);
+
+  const degradedNoticeKey = snapshot && enabledDegradedSlots.length > 0
+    ? `${snapshot.node_id}:${enabledDegradedSlots.join(",")}`
+    : "";
+
+  const degradedNotice = degradedNoticeKey && dismissedDegradedKey !== degradedNoticeKey && (
+    <div role="alert" className="row notice-banner-warn">
+      <IconAlertTriangle size={14} className="notice-banner-icon" />
+      <span className="grow">
+        模型能力刷新部分降级（{enabledDegradedSlots.map(slot => adapterSlotDisplayName(slot)).join(", ")}），已保留原有模型候选
+      </span>
+      <Button
+        aria-label="关闭提示"
+        title="关闭提示"
+        onClick={() => setDismissedDegradedKey(degradedNoticeKey)}
+      >
+        <IconClose size={13} />
+      </Button>
+    </div>
+  );
 
   const error = gateway.error && <div role="alert" className="row">
     <span className="grow">{gateway.error}</span>
@@ -2255,44 +2679,531 @@ export function App({ socketFactory, onBackgroundPermission }: {
     })),
   ];
 
-  const sidebar = <>
-    <div className="row brand">
-      <span className="row"><HitchLogo size={18} /><span>Hitch</span></span>
-    </div>
-    <div className="sidebar-actions">
-      <Button className="new" onClick={startNewDraft} disabled={busy}><IconPlus size={15} /> 新建对话</Button>
-      <Button className="command-trigger" aria-label="打开命令面板" onClick={() => setCmdkOpen(true)}>
-        <span className="command-trigger-label"><IconSearch size={13.5} />搜索或命令</span>
-        <kbd>{cmdKShortcut}</kbd>
-      </Button>
-    </div>
-    <SidebarThreadList
-      items={sidebarThreadItems}
+  const menuPlatform = desktop.platform;
+  const closeShortcut = formatMenuShortcut("W", menuPlatform);
+  const renameShortcut = formatMenuShortcut("R", menuPlatform);
+
+  function openMenuAt(event: MouseEvent, items: ContextMenuEntry[], ariaLabel: string) {
+    if (shouldIgnoreContextMenuEvent(event.target)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const hasCoords = event.clientX !== 0 || event.clientY !== 0;
+    const rect = !hasCoords && event.currentTarget instanceof Element
+      ? event.currentTarget.getBoundingClientRect()
+      : null;
+    setContextMenu({
+      x: rect ? rect.left : event.clientX,
+      y: rect ? rect.bottom + 4 : event.clientY,
+      items,
+      ariaLabel,
+    });
+  }
+
+  function openBotMainChat(bot: BotRecord) {
+    updateSidebarPrefs(cur => ({
+      ...cur,
+      unreadBotIds: (cur.unreadBotIds ?? []).filter(item => item !== bot.bot_id),
+    }));
+    const homeThread = bot.home_thread_id
+      ? threads.find(t => t.thread_id === bot.home_thread_id)
+      : undefined;
+    const existingBotThread = homeThread ?? threads.find(t => t.bot_id === bot.bot_id);
+    if (existingBotThread) {
+      select(existingBotThread.thread_id);
+      return;
+    }
+    setSelectedBotStudioId(bot.bot_id);
+    navigatePage("bots");
+    setTab("thread");
+  }
+
+  function openBotSettings(bot: BotRecord) {
+    setSelectedBotStudioId(bot.bot_id);
+    navigatePage("bots");
+    setTab("thread");
+  }
+
+  function handleBotContextMenu(bot: BotRecord, event: MouseEvent) {
+    const pinned = Boolean(sidebarPrefs.pinnedBotIds?.includes(bot.bot_id));
+    const unread = Boolean(sidebarPrefs.unreadBotIds?.includes(bot.bot_id));
+    const muted = Boolean(sidebarPrefs.mutedBotIds?.includes(bot.bot_id));
+    const botTakeover = gateway.takeovers.find(t => t.active && t.bot_id === bot.bot_id);
+    const botMount = botTakeover
+      ? gateway.mounts.find(m => !m.deleted && m.project_id === botTakeover.project_id)
+      : undefined;
+    const workspacePath = botMount?.local_path || (bot.host_node_id === snapshot?.node_id ? snapshot?.worktree_root : "");
+
+    openMenuAt(event, [
+      {
+        type: "item",
+        id: "bot-chat",
+        label: "进入主聊天",
+        icon: <IconChat size={15} />,
+        onSelect: () => openBotMainChat(bot),
+      },
+      {
+        type: "item",
+        id: "bot-pin",
+        label: pinned ? "取消置顶" : "置顶",
+        icon: <IconPin size={15} />,
+        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, pinnedBotIds: toggleStringId(cur.pinnedBotIds, bot.bot_id) })),
+      },
+      {
+        type: "item",
+        id: "bot-settings",
+        label: "Bot 设置与记忆",
+        icon: <IconSettings size={15} />,
+        onSelect: () => openBotSettings(bot),
+      },
+      { type: "separator" },
+      {
+        type: "item",
+        id: "bot-copy-path",
+        label: "复制工作区路径",
+        icon: <IconCopy size={15} />,
+        disabled: !workspacePath,
+        onSelect: () => copyTextToClipboard(workspacePath, gateway.setError),
+      },
+      {
+        type: "item",
+        id: "bot-unread",
+        label: unread ? "标记为已读" : "标记为未读",
+        icon: <IconBell size={15} />,
+        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, unreadBotIds: toggleStringId(cur.unreadBotIds, bot.bot_id) })),
+      },
+      {
+        type: "item",
+        id: "bot-mute",
+        label: muted ? "取消静音通知" : "静音通知",
+        icon: <IconBellOff size={15} />,
+        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, mutedBotIds: toggleStringId(cur.mutedBotIds, bot.bot_id) })),
+      },
+    ], `Bot ${bot.name} 菜单`);
+  }
+
+  function handleThreadContextMenu(item: SidebarThreadItem, event: MouseEvent) {
+    const t = item.thread;
+    const pinned = Boolean(sidebarPrefs.pinnedThreadIds?.includes(t.thread_id));
+    const unread = Boolean(sidebarPrefs.unreadThreadIds?.includes(t.thread_id));
+    const threadEvents = gateway.events[t.thread_id] ?? [];
+    const lastTurnId = threadEvents.at(-1)?.turn_id;
+    const canStop = item.status === "running" && Boolean(lastTurnId);
+
+    openMenuAt(event, [
+      {
+        type: "item",
+        id: "thread-open",
+        label: "打开对话",
+        icon: <IconChat size={15} />,
+        onSelect: () => {
+          updateSidebarPrefs(cur => ({
+            ...cur,
+            unreadThreadIds: (cur.unreadThreadIds ?? []).filter(x => x !== t.thread_id),
+          }));
+          select(t.thread_id);
+        },
+      },
+      {
+        type: "item",
+        id: "thread-diff",
+        label: "查看变更",
+        icon: <IconDiff size={15} />,
+        disabled: busy,
+        onSelect: () => {
+          bumpChatNavEpoch();
+          void run(async () => {
+            if (t.thread_id !== id) {
+              const ok = await selectThread(t);
+              if (!ok) return;
+            }
+            showDiff();
+          });
+        },
+      },
+      {
+        type: "item",
+        id: "thread-pin",
+        label: pinned ? "取消置顶" : "置顶",
+        icon: <IconPin size={15} />,
+        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, pinnedThreadIds: toggleStringId(cur.pinnedThreadIds, t.thread_id) })),
+      },
+      {
+        type: "item",
+        id: "thread-unread",
+        label: unread ? "标记为已读" : "标记为未读",
+        icon: <IconBell size={15} />,
+        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, unreadThreadIds: toggleStringId(cur.unreadThreadIds, t.thread_id) })),
+      },
+      { type: "separator" },
+      {
+        type: "item",
+        id: "thread-handoff",
+        label: "交给 Bot / 移交",
+        icon: <IconHandoff size={15} />,
+        disabled: busy || !snapshot,
+        onSelect: () => openHandoffForThread(t),
+      },
+      {
+        type: "item",
+        id: "thread-stop",
+        label: "停止运行",
+        icon: <IconStop size={15} />,
+        danger: true,
+        disabled: !canStop,
+        onSelect: () => {
+          if (lastTurnId) cancel({ thread_id: t.thread_id, turn_id: lastTurnId });
+        },
+      },
+      { type: "separator" },
+      {
+        type: "item",
+        id: "thread-copy",
+        label: "复制",
+        icon: <IconCopy size={15} />,
+        submenu: [
+          {
+            type: "item",
+            id: "thread-copy-title",
+            label: "复制标题",
+            onSelect: () => copyTextToClipboard(item.title, gateway.setError),
+          },
+          {
+            type: "item",
+            id: "thread-copy-path",
+            label: "复制工作区路径",
+            disabled: !t.workspace_path,
+            onSelect: () => copyTextToClipboard(t.workspace_path ?? "", gateway.setError),
+          },
+          {
+            type: "item",
+            id: "thread-copy-id",
+            label: "复制会话 ID",
+            onSelect: () => copyTextToClipboard(t.thread_id, gateway.setError),
+          },
+        ],
+      },
+    ], `会话 ${item.title} 菜单`);
+  }
+
+  function handleProjectContextMenu(group: SidebarProjectGroup, event: MouseEvent) {
+    const collapsedGroup = Boolean(sidebarPrefs.collapsedProjectIds?.includes(group.id));
+    const targetNode = group.primaryNodeId ?? nodeId ?? local?.node_id;
+    openMenuAt(event, [
+      {
+        type: "item",
+        id: "project-new-chat",
+        label: "在此项目新建对话",
+        icon: <IconMessagePlus size={15} />,
+        disabled: busy,
+        onSelect: () => startNewDraftInProject(group),
+      },
+      {
+        type: "item",
+        id: "project-open-term",
+        label: "在此项目打开终端",
+        icon: <IconTerminal size={15} />,
+        disabled: busy || !targetNode,
+        onSelect: () => {
+          if (!targetNode) return;
+          const projectMount = group.project
+            ? gateway.mounts.find(m => !m.deleted && m.project_id === group.project!.project_id && m.node_id === targetNode)
+            : undefined;
+          void run(() =>
+            spawn(
+              targetNode,
+              shell,
+              {
+                cwd: group.primaryPath ?? "",
+                project_id: group.project?.project_id ?? null,
+                mount_id: projectMount?.mount_id ?? null,
+              },
+              false,
+              false,
+            ),
+          );
+        },
+      },
+      {
+        type: "item",
+        id: "project-copy-path",
+        label: "复制项目路径",
+        icon: <IconCopy size={15} />,
+        disabled: !group.primaryPath,
+        onSelect: () => copyTextToClipboard(group.primaryPath ?? "", gateway.setError),
+      },
+      {
+        type: "item",
+        id: "project-toggle",
+        label: collapsedGroup ? "展开分组" : "折叠分组",
+        icon: collapsedGroup ? <IconChevronRight size={15} /> : <IconChevronDown size={15} />,
+        onSelect: () => updateSidebarPrefs(cur => ({
+          ...cur,
+          collapsedProjectIds: toggleStringId(cur.collapsedProjectIds, group.id),
+        })),
+      },
+      { type: "separator" },
+      {
+        type: "item",
+        id: "project-hide",
+        label: "在侧边栏中隐藏",
+        icon: <IconEyeOff size={15} />,
+        disabled: group.isHome,
+        onSelect: () => updateSidebarPrefs(cur => ({
+          ...cur,
+          hiddenProjectIds: toggleStringId(cur.hiddenProjectIds, group.id),
+        })),
+      },
+    ], `项目 ${group.name} 菜单`);
+  }
+
+  function handleTerminalContextMenu(pty: PtySessionSummary, event: MouseEvent, scope: "sidebar" | "tab" = "sidebar") {
+    const pinned = Boolean(sidebarPrefs.pinnedTerminalIds?.includes(pty.pty_id));
+    const currentTitle = sidebarPrefs.terminalCustomTitles?.[pty.pty_id]?.trim() || pty.title;
+    const currentColor = sidebarPrefs.terminalColors?.[pty.pty_id] ?? "";
+    const hasOthers = scope === "tab" ? openIds.length > 1 : terminals.length > 1;
+
+    openMenuAt(event, [
+      {
+        type: "item",
+        id: "term-pin",
+        label: pinned ? "取消固定" : "固定标签",
+        icon: <IconPin size={15} />,
+        onSelect: () => updateSidebarPrefs(cur => ({
+          ...cur,
+          pinnedTerminalIds: toggleStringId(cur.pinnedTerminalIds, pty.pty_id),
+        })),
+      },
+      {
+        type: "item",
+        id: "term-copy-id",
+        label: "复制终端 ID",
+        icon: <IconCopy size={15} />,
+        onSelect: () => copyTextToClipboard(pty.pty_id, gateway.setError),
+      },
+      { type: "separator" },
+      {
+        type: "item",
+        id: "term-close",
+        label: "关闭",
+        icon: <IconClose size={15} />,
+        shortcut: closeShortcut,
+        danger: true,
+        onSelect: () => closeTerminal(pty),
+      },
+      {
+        type: "item",
+        id: "term-close-others",
+        label: "关闭其他",
+        icon: <IconClose size={15} />,
+        disabled: !hasOthers,
+        onSelect: () => (scope === "tab" ? closeOtherTabs(terminalKey(pty)) : closeOtherTerminals(pty.pty_id)),
+      },
+      { type: "separator" },
+      {
+        type: "item",
+        id: "term-rename",
+        label: "更改标题",
+        icon: <IconPencil size={15} />,
+        shortcut: renameShortcut,
+        onSelect: () => setRenamingTerminal({ ptyId: pty.pty_id, value: currentTitle }),
+      },
+      {
+        type: "swatches",
+        id: "term-color",
+        label: "标签颜色",
+        selectedId: currentColor,
+        options: TAB_COLOR_SWATCHES,
+        onSelect: swatchId => updateSidebarPrefs(cur => ({
+          ...cur,
+          terminalColors: { ...(cur.terminalColors ?? {}), [pty.pty_id]: swatchId },
+        })),
+      },
+    ], `终端 ${currentTitle} 菜单`);
+  }
+
+  function handleTabContextMenu(tabKey: string, event: MouseEvent) {
+    const pty = terminals.find(t => terminalKey(t) === tabKey);
+    if (pty) {
+      handleTerminalContextMenu(pty, event, "tab");
+      return;
+    }
+    const item = sidebarThreadItems.find(entry => entry.thread.thread_id === tabKey);
+    if (item) {
+      handleThreadContextMenu(item, event);
+    }
+  }
+
+  function handleTerminalCanvasContextMenu(pty: PtySessionSummary, ctx: TerminalCanvasContextMenuEvent) {
+    const isExited = ctx.exited || !pty.running;
+    setContextMenu({
+      x: ctx.clientX,
+      y: ctx.clientY,
+      ariaLabel: "终端画布菜单",
+      items: [
+        {
+          type: "item",
+          id: "canvas-copy",
+          label: "复制选中文本",
+          icon: <IconCopy size={15} />,
+          disabled: !ctx.hasSelection,
+          onSelect: () => { void ctx.copySelection(); },
+        },
+        {
+          type: "item",
+          id: "canvas-paste",
+          label: "粘贴",
+          icon: <IconClipboard size={15} />,
+          disabled: isExited,
+          onSelect: () => { void ctx.pasteClipboard(); },
+        },
+        {
+          type: "item",
+          id: "canvas-clear",
+          label: "清屏",
+          icon: <IconEraser size={15} />,
+          disabled: isExited,
+          onSelect: () => ctx.clearScreen(),
+        },
+        {
+          type: "item",
+          id: "canvas-fit",
+          label: "适配本机宽度",
+          icon: <IconLayoutSingle size={15} />,
+          disabled: isExited,
+          onSelect: () => ctx.fitToViewport(),
+        },
+        { type: "separator" },
+        {
+          type: "item",
+          id: "canvas-close",
+          label: "关闭当前终端",
+          icon: <IconClose size={15} />,
+          shortcut: closeShortcut,
+          danger: true,
+          onSelect: () => closeTerminal(pty),
+        },
+      ],
+    });
+  }
+
+  function startNewDraftInProject(group?: SidebarProjectGroup) {
+    const currentNodeId = snapshotRef.current?.node_id ?? local?.node_id ?? "";
+    const targetNodeId = group?.primaryNodeId || currentNodeId;
+    const targetPath = group?.isHome ? "" : (group?.primaryPath ?? "");
+    const targetProjectId = group && !group.isHome ? (group.project?.project_id ?? null) : null;
+    const matchedMount = targetProjectId && targetNodeId
+      ? gateway.mounts.find(
+          m =>
+            !m.deleted &&
+            m.project_id === targetProjectId &&
+            m.node_id === targetNodeId &&
+            (!targetPath || m.local_path === targetPath),
+        )
+      : undefined;
+
+    if (!targetNodeId || targetNodeId === currentNodeId) {
+      if (targetNodeId) {
+        setDraftWorkspaceForNode(targetNodeId, targetPath, {
+          projectId: targetProjectId,
+          mountId: matchedMount?.mount_id ?? null,
+        });
+      }
+      startNewDraft();
+      return;
+    }
+
+    setError("");
+    bumpChatNavEpoch();
+    const capturedEpoch = chatNavEpochRef.current;
+    const controller = new AbortController();
+    const switchToken = ++nextColdSwitchTokenRef.current;
+    coldSwitchControllerRef.current = controller;
+    setPendingSwitchState({
+      token: switchToken,
+      epoch: capturedEpoch,
+      targetId: "",
+      lockComposer: true,
+    });
+    void (async () => {
+      try {
+        const prepared = await gateway.prepareNodeLoad(targetNodeId, controller.signal);
+        if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) {
+          controller.abort();
+          return;
+        }
+        const committed = prepared.commit();
+        if (committed && prepared.node.node_id === targetNodeId) {
+          snapshotRef.current = prepared.node;
+        }
+        if (!committed && gateway.getCommittedNodeId() !== targetNodeId) {
+          throw new Error("目标节点状态加载失败，无法在该远端项目新建对话");
+        }
+        gateway.setDesiredNode(targetNodeId);
+        setDraftWorkspaceForNode(targetNodeId, targetPath, {
+          projectId: targetProjectId,
+          mountId: matchedMount?.mount_id ?? null,
+        });
+        activate("");
+      } catch (err) {
+        if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) return;
+        gateway.setError((err as Error)?.message || String(err));
+      } finally {
+        if (coldSwitchControllerRef.current === controller) {
+          coldSwitchControllerRef.current = null;
+        }
+        if (pendingSwitchRef.current?.token === switchToken) {
+          setPendingSwitchState(null);
+        }
+      }
+    })();
+  }
+
+  const sidebar = (
+    <OrcaSidebar
+      bots={gateway.bots}
+      projects={gateway.projects}
+      mounts={gateway.mounts}
+      threads={sidebarThreadItems}
+      terminals={terminals}
+      onlineDevices={online}
+      localNodeId={local?.node_id}
       selectedId={id}
       busy={busy}
-      onSelect={t => select(t.thread_id)}
-      onInspectDiff={t => {
-        bumpChatNavEpoch();
-        void run(async () => {
-          if (t.thread_id !== id) await selectThread(t);
-          showDiff();
-        });
+      shortcutLabel={cmdKShortcut}
+      preferences={sidebarPrefs}
+      onBotsExpandedChange={expanded => updateSidebarPrefs(cur => ({ ...cur, botsExpanded: expanded }))}
+      onToggleProjectCollapsed={projectId =>
+        updateSidebarPrefs(cur => ({
+          ...cur,
+          collapsedProjectIds: toggleStringId(cur.collapsedProjectIds, projectId),
+        }))
+      }
+      onRestoreHiddenProjects={() => updateSidebarPrefs(cur => ({ ...cur, hiddenProjectIds: [] }))}
+      onOpenCommandPalette={() => setCmdkOpen(true)}
+      onNewChat={startNewDraftInProject}
+      onNewProject={() => { navigatePage("board"); setTab("thread"); }}
+      onOpenBot={openBotMainChat}
+      onCreateBot={() => { navigatePage("bots"); setTab("thread"); }}
+      onSelectThread={t => {
+        if (sidebarPrefs.unreadThreadIds?.includes(t.thread_id)) {
+          updateSidebarPrefs(cur => ({
+            ...cur,
+            unreadThreadIds: (cur.unreadThreadIds ?? []).filter(x => x !== t.thread_id),
+          }));
+        }
+        select(t.thread_id);
       }}
+      onSelectTerminal={t => select(terminalKey(t))}
+      onCloseTerminal={closeTerminal}
+      onOpenDeviceTerminal={targetNodeId =>
+        run(() => spawn(targetNodeId, shell, { cwd: "", project_id: null, mount_id: null }, false, true))
+      }
+      onBotContextMenu={handleBotContextMenu}
+      onProjectContextMenu={handleProjectContextMenu}
+      onThreadContextMenu={handleThreadContextMenu}
+      onTerminalContextMenu={(pty, event) => handleTerminalContextMenu(pty, event, "sidebar")}
     />
-    {!!terminals.length && <h2 className="meta">终端会话</h2>}
-    {terminals.map(t => <Button key={t.pty_id} className="thread" aria-pressed={terminalKey(t) === id}
-      title={t.cwd} disabled={busy} onClick={() => select(terminalKey(t))}>
-      <IconTerminal size={14} />
-      <span className="truncate">{t.origin_node_id !== local?.node_id && deviceName(t.origin_node_id) + " · "}{t.title}</span>
-      <Badge>{t.running ? "运行中" : "已退出"}</Badge>
-    </Button>)}
-    <h2 className="meta">设备</h2>
-    {online.map(node => <Button key={node.id} className="thread" disabled={busy}
-      onClick={() => run(() => spawn(node.id, shell, { cwd: "", project_id: null, mount_id: null }, false, true))}>
-      <IconTerminal size={14} />
-      <span className="truncate">{node.name} 主机终端</span>
-    </Button>)}
-  </>;
+  );
 
   const details = <Tabs.Root value={tab} onValueChange={setTab}>
     <Tabs.List className="row" aria-label="检查器">
@@ -2319,23 +3230,42 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const pty = terminals.find(t => terminalKey(t) === key);
     if (pty) {
       const kindLabel = pty.session_kind.kind === "plain_shell" ? "Shell" : "Terminal Worker";
-      const label = pty.origin_node_id === local?.node_id ? kindLabel + " · " + pty.title
-        : deviceName(pty.origin_node_id) + " · " + pty.title;
-      return { id: key, label, status: pty.running ? "运行中" : "已退出", kind: "terminal" as const, pty };
+      const customTitle = sidebarPrefs.terminalCustomTitles?.[pty.pty_id]?.trim() || pty.title;
+      const label = pty.origin_node_id === local?.node_id ? kindLabel + " · " + customTitle
+        : deviceName(pty.origin_node_id) + " · " + customTitle;
+      return {
+        id: key,
+        label,
+        status: pty.running ? "运行中" : "已退出",
+        kind: "terminal" as const,
+        color: sidebarPrefs.terminalColors?.[pty.pty_id] ?? null,
+        pinned: Boolean(sidebarPrefs.pinnedTerminalIds?.includes(pty.pty_id)),
+        pty,
+      };
     }
     const lastEvent = gateway.events[key]?.at(-1);
     const running = turnActive(lastEvent) ?? chat?.status === "running";
     const failed = lastEvent ? lastEvent.event_kind === "turn_failed" : chat?.status === "failed";
-    return { id: key, label: "Chat Worker · " + (chat ? title(chat) : key),
-      status: running ? "运行中" : failed ? "失败" : "空闲", kind: "chat" as const, chat };
-  }).filter(item => item.chat || item.pty);
+    return {
+      id: key,
+      label: "Chat Worker · " + (chat ? title(chat) : key),
+      status: running ? "运行中" : failed ? "失败" : "空闲",
+      kind: "chat" as const,
+      pinned: Boolean(chat && sidebarPrefs.pinnedThreadIds?.includes(chat.thread_id)),
+      chat,
+    };
+  })
+    .filter(item => item.chat || item.pty)
+    .toSorted((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
   const bottom = sessions.find(s => s.id === drawer)?.pty;
 
   function terminalPane(t: PtySessionSummary) {
     const key = terminalKey(t);
     return prefs && <Suspense fallback={<p role="status">正在载入终端…</p>}>
       <TerminalSession key={key} session={t} client={client} prefs={prefs} dark={dark} onError={gateway.setError}
-        onClose={() => close(key)} onRestart={() => run(() => spawn(t.origin_node_id, t.session_kind, t, false, key === drawer, key))}
+        onClose={() => close(key)}
+        onCanvasContextMenu={ctx => handleTerminalCanvasContextMenu(t, ctx)}
+        onRestart={() => run(() => spawn(t.origin_node_id, t.session_kind, t, false, key === drawer, key))}
         onOpenFilePath={path => {
           if (id !== key) activate(key);
           const normalized = path.replaceAll("\\", "/");
@@ -2360,6 +3290,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     active,
   );
   const coldSwitchPending = Boolean(pendingSwitch && pendingSwitch.epoch === chatNavEpoch);
+  const draftSwitchPending = Boolean(coldSwitchPending && pendingSwitch?.lockComposer);
   const submitSyncBlocked = nodeSyncPending || threadSyncPending || coldSwitchPending || staleRunningQueueBlocked;
 
   const enabledSnapshotSlots = useMemo(
@@ -2472,7 +3403,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
               if (filePath) setFile(previous => ({ path: filePath, request: (previous?.request ?? 0) + 1 }));
               showDiff();
             }}
-            onHandoff={() => { setError(""); setHandoffOpen(true); }}
+            onHandoff={() => openHandoffForThread(thread)}
             onInspectTrace={thread.trace_id ? () => {
               setTraceSeed({ trace_id: thread.trace_id });
               setObsTab("trace");
@@ -2526,6 +3457,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           },
         ]}
       />}
+      {draftSwitchPending && <div className="row" role="status">正在切换目标设备…</div>}
       {snapshot && <Composer key={[snapshot.node_id, draftKey, thread && adapterKey(thread.adapter)].join("/")}
         snapshot={snapshot} nodes={online}
         capabilities={gateway.capabilitiesByNode[snapshot.node_id]}
@@ -2540,9 +3472,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         onWorkspacePathChange={!thread ? (cwd => setDraftWorkspaceForNode(snapshot.node_id, cwd)) : undefined}
         onOpenSettings={openModelsSettings}
         text={message} onTextChange={setMessage}
-        busy={busy}
+        busy={busy || draftSwitchPending}
         threadRunning={composerThreadRunning}
-        disabled={busy}
+        disabled={busy || draftSwitchPending}
         submitDisabled={submitSyncBlocked}
         approvalBar={thread && activeThreadRequests.length > 0 ? (
           <ThreadApprovalBar
@@ -2618,7 +3550,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         <IconSearch size={13.5} /><span>搜索或命令</span><kbd>{cmdKShortcut}</kbd>
       </Button>}
       {page === "studio" && thread && <Button aria-label="换引擎接力" title="换引擎接力" disabled={busy || !snapshot}
-        onClick={() => { setError(""); setHandoffOpen(true); }}><IconHandoff size={15} /><span>接力</span></Button>}
+        onClick={() => openHandoffForThread(thread)}><IconHandoff size={15} /><span>接力</span></Button>}
       <Button aria-label="新建 Worker" title="新建 Worker" disabled={busy || !prefs || !snapshot}
         onClick={() => setLauncher(snapshot)}><IconPlus size={15} /><span>新建 Worker</span></Button>
       <Button aria-label="打开终端" disabled={busy || !nodeId || !prefs}
@@ -2626,9 +3558,65 @@ export function App({ socketFactory, onBackgroundPermission }: {
       <span className={"connection " + state}>{status[state]}</span>
     </>}>
     <CommandPalette open={cmdkOpen} onOpenChange={setCmdkOpen} items={commandItems} />
-    {handoffOpen && snapshot && thread && <HandoffDialog nodes={online} current={snapshot} profiles={gateway.profiles}
-      busy={busy} error={gateway.error}
-      onClose={() => { setHandoffOpen(false); setPendingHandoff(undefined); setError(""); }}
+    <ContextMenu
+      open={Boolean(contextMenu)}
+      x={contextMenu?.x ?? 0}
+      y={contextMenu?.y ?? 0}
+      items={contextMenu?.items ?? []}
+      ariaLabel={contextMenu?.ariaLabel}
+      onClose={closeContextMenu}
+    />
+    <Dialog
+      title="更改终端标题"
+      open={Boolean(renamingTerminal)}
+      onOpenChange={open => { if (!open) setRenamingTerminal(null); }}
+    >
+      {renamingTerminal && (
+        <form
+          className="stack"
+          onSubmit={e => {
+            e.preventDefault();
+            const trimmed = renamingTerminal.value.trim();
+            updateSidebarPrefs(cur => {
+              const nextTitles = { ...(cur.terminalCustomTitles ?? {}) };
+              if (trimmed) nextTitles[renamingTerminal.ptyId] = trimmed;
+              else delete nextTitles[renamingTerminal.ptyId];
+              return { ...cur, terminalCustomTitles: nextTitles };
+            });
+            setRenamingTerminal(null);
+          }}
+        >
+          <label>
+            显示名称
+            <Input
+              autoFocus
+              aria-label="终端标题"
+              value={renamingTerminal.value}
+              onChange={e => setRenamingTerminal(cur => (cur ? { ...cur, value: e.target.value } : null))}
+            />
+          </label>
+          <div className="row justify-end">
+            <Button onClick={() => setRenamingTerminal(null)}>取消</Button>
+            <Button type="submit" className="primary">保存标题</Button>
+          </div>
+        </form>
+      )}
+    </Dialog>
+    {handoffTarget && (handoffTarget.nodeSnapshot ?? snapshot) && <HandoffDialog
+      key={`${handoffTarget.threadId}:${(handoffTarget.nodeSnapshot ?? snapshot)!.node_id}`}
+      nodes={online}
+      current={(handoffTarget.nodeSnapshot ?? snapshot)!}
+      profiles={gateway.profiles}
+      busy={busy || handoffTarget.status === "loading"}
+      submitDisabled={handoffTarget.status !== "ready"}
+      statusMessage={handoffTarget.status === "loading" ? "正在确认目标会话状态…" : undefined}
+      error={handoffTarget.error || gateway.error}
+      onClose={() => {
+        handoffReqTokenRef.current += 1;
+        setHandoffTarget(null);
+        setPendingHandoff(undefined);
+        setError("");
+      }}
       onLoadNode={async target_node_id => {
         let next: NodeSettingsSnapshot | undefined;
         await run(async () => {
@@ -2639,12 +3627,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
         return next;
       }}
       onResume={pendingHandoff && (() => run(() => openHandoff(pendingHandoff)))}
-      onSubmit={params => run(async () => {
-        const result = await client.threadHandoff({ thread_id: id, ...params });
-        setPendingHandoff(result);
-        setHandoffs(current => ({ ...current, [result.to_thread_id]: result }));
-        await openHandoff(result);
-      })} />}
+      onSubmit={params => {
+        if (handoffTarget.status !== "ready") return;
+        const lockedThreadId = handoffTarget.threadId;
+        void run(async () => {
+          const result = await client.threadHandoff({ thread_id: lockedThreadId, ...params });
+          setPendingHandoff(result);
+          setHandoffs(current => ({ ...current, [result.to_thread_id]: result }));
+          await openHandoff(result);
+        });
+      }} />}
     <Dialog title="打开终端" open={shellMenu} onOpenChange={setShellMenu}>
       {online.map(node => <Button key={node.id} disabled={busy} onClick={() => openShell(node.id)}>
         <IconTerminal size={14} /> <span className="truncate">{node.name}</span>
@@ -2661,7 +3653,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
         })} onLaunch={launch} />}
       {launcher && error}
     </Dialog>
-    {!launcher && !shellMenu && !handoffOpen && !reviewingInInspector && error}
+    {!launcher && !shellMenu && !handoffTarget && !reviewingInInspector && (
+      <>
+        {degradedNotice}
+        {error}
+      </>
+    )}
     {page === "board" && <BoardWorkbench
       projects={gateway.projects} mounts={gateway.mounts} issues={gateway.issues}
       nodes={nodes} profiles={gateway.profiles}
@@ -2723,6 +3720,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {page === "bots" && <BotStudioPanel
       bots={gateway.bots} nodes={nodes} profiles={gateway.profiles}
       projects={gateway.projects} takeovers={gateway.takeovers}
+      initialBotId={selectedBotStudioId || undefined}
       busy={busy}
       onBotUpsert={gateway.upsertBot} onBotDelete={gateway.deleteBot}
       onBotWake={gateway.wakeBot} onBotSleep={gateway.sleepBot}
@@ -2832,7 +3830,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     </div>}
     <div className="studio" hidden={page !== "studio"}>
       {!!sessions.length && <SessionTabs tabs={sessions} selected={id} layout={layout}
-        onSelect={select} onClose={close} onLayout={setLayout} />}
+        onSelect={select} onClose={close} onLayout={setLayout} onTabContextMenu={handleTabContextMenu} />}
       <div className={"session-grid " + layout}>
         {!id && <div className="studio session-pane">{chatPane}</div>}
         {sessions.map(item => {

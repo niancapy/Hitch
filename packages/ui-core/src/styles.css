@@ -3,6 +3,8 @@
 @import "./components/workbenches.css";
 @import "./components/observability.css";
 @import "./components/desktop-titlebar.css";
+@import "./components/context-menu.css";
+@import "./components/orca-sidebar.css";
 
 /* ============================================================================
    Hitch v2.0 Design System Tokens (Operate Mode · Light / Dark Official Palette)

@@ -729,3 +729,119 @@ export function IconWindowRestore(props: IconProps) {
     </svg>
   );
 }
+
+export function IconHome(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M3.5 10.5 12 3.5l8.5 7" />
+      <path d="M5.5 9.5V19a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5V9.5" />
+      <path d="M9.5 20.5v-5.5h5v5.5" />
+    </svg>
+  );
+}
+
+export function IconFolder(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M3.5 6.5A2 2 0 0 1 5.5 4.5h4l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-11Z" />
+    </svg>
+  );
+}
+
+export function IconMoreHorizontal(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <circle cx="5.5" cy="12" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="18.5" cy="12" r="1.25" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function IconBell(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M6.5 10a5.5 5.5 0 0 1 11 0c0 4 1.5 5.5 2 6H4.5c.5-.5 2-2 2-6Z" />
+      <path d="M9.5 19a2.5 2.5 0 0 0 5 0" />
+    </svg>
+  );
+}
+
+export function IconBellOff(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M8.5 5.5a5.5 5.5 0 0 1 9 4.5c0 2 .4 3.4.9 4.4" />
+      <path d="M6.5 10c0 4-1.5 5.5-2 6h10.5" />
+      <path d="M9.5 19a2.5 2.5 0 0 0 4.5 1.1" />
+      <path d="m3.5 3.5 17 17" />
+    </svg>
+  );
+}
+
+export function IconEyeOff(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M9.8 5.2A9.7 9.7 0 0 1 12 5c6 0 9.5 7 9.5 7a16.8 16.8 0 0 1-3.1 4.1" />
+      <path d="M6.3 7.3C3.9 9 2.5 12 2.5 12S6 19 12 19c1.3 0 2.6-.3 3.7-.8" />
+      <path d="m3.5 3.5 17 17" />
+    </svg>
+  );
+}
+
+export function IconClipboard(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <rect x="8" y="3.5" width="8" height="3.5" rx="1" />
+      <path d="M8 5.5H6a1.5 1.5 0 0 0-1.5 1.5v12A1.5 1.5 0 0 0 6 20.5h12a1.5 1.5 0 0 0 1.5-1.5V7A1.5 1.5 0 0 0 18 5.5h-2" />
+    </svg>
+  );
+}
+
+export function IconEraser(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="m14.5 5.5 5 5-8.5 8.5H6l-2.5-2.5 11-11Z" />
+      <path d="M11 19h9.5" />
+    </svg>
+  );
+}
+
+export function IconAdapterMark({ slot, size = 13, ...props }: IconProps & { slot: string }) {
+  if (slot === "antigravity") {
+    return (
+      <svg {...svgProps({ size, ...props })}>
+        <path d="M5.5 18.5 12 5l6.5 13.5" />
+        <path d="M8 14.5c2.5-1.5 5.5-1.5 8 0" />
+      </svg>
+    );
+  }
+  if (slot === "codex") {
+    return (
+      <svg {...svgProps({ size, ...props })}>
+        <circle cx="12" cy="12" r="7.5" />
+        <path d="m9.5 9.5 2.5 2.5-2.5 2.5" />
+        <path d="M13 14.5h2.5" />
+      </svg>
+    );
+  }
+  if (slot === "claude") {
+    return (
+      <svg {...svgProps({ size, ...props })}>
+        <path d="M12 4.5v15" />
+        <path d="M4.5 12h15" />
+        <path d="m6.8 6.8 10.4 10.4" />
+        <path d="m17.2 6.8-10.4 10.4" />
+      </svg>
+    );
+  }
+  if (slot === "builtin_pi") {
+    return <HitchLogo size={size} />;
+  }
+  return (
+    <svg {...svgProps({ size, ...props })}>
+      <path d="M6 7h12" />
+      <path d="M9.5 7v10" />
+      <path d="M14.5 7v8a2 2 0 0 0 2 2" />
+    </svg>
+  );
+}

@@ -1,5 +1,13 @@
 .terminal-pane { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.terminal-screen { flex: 1; min-height: 0; margin: 4px; overflow: auto; }
+.terminal-screen {
+  flex: 1;
+  min-height: 0;
+  margin: 4px;
+  overflow: auto;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: geometricPrecision;
+}
 .terminal-screen .xterm { padding: 0; min-width: min-content; }
 .terminal-bar {
   display: flex;

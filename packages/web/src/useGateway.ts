@@ -157,7 +157,11 @@ type TakeoverOverlay =
   | { kind: "upsert"; takeover: ProjectTakeover }
   | { kind: "unbound" };
 
-export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBackgroundPermission = notifyDesktop) {
+export function useGateway(
+  socketFactory?: ClientOptions["socketFactory"],
+  onBackgroundPermission = notifyDesktop,
+  isNotificationMuted?: (request: PermissionRequest) => boolean,
+) {
   const [state, setState] = useState<ConnectionState>("disconnected");
   const stateRef = useRef<ConnectionState>("disconnected");
   const [error, setError] = useState("");
@@ -234,6 +238,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const [settings, setSettings] = useState<NodeSettingsSnapshot>();
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
   const [capabilitiesByNode, setCapabilitiesByNode] = useState<Record<string, CachedAgentCapability[]>>({});
+  const [degradedCapabilitiesByNode, setDegradedCapabilitiesByNode] = useState<Record<string, string[]>>({});
   const capabilitiesVersion = useRef(new Map<string, number>());
   const capabilitiesAppliedVersion = useRef(new Map<string, number>());
   const capabilitiesAttemptedRef = useRef(new Set<string>());
@@ -251,6 +256,8 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   const pendingIds = useRef(new Set<string>());
   const notify = useRef(onBackgroundPermission);
   useEffect(() => { notify.current = onBackgroundPermission; }, [onBackgroundPermission]);
+  const mutedCheckRef = useRef(isNotificationMuted);
+  useEffect(() => { mutedCheckRef.current = isNotificationMuted; }, [isNotificationMuted]);
   const target = useRef("");
   const desiredNodeRef = useRef("");
   const committedNodeIdRef = useRef("");
@@ -270,6 +277,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
   function notifyNew(request: PermissionRequest) {
     if (pendingIds.current.has(request.request_id)) return;
     pendingIds.current.add(request.request_id);
+    if (mutedCheckRef.current?.(request)) return;
     if (document.hidden || !document.hasFocus()) notify.current(request);
   }
 
@@ -1459,9 +1467,16 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
           }
           return { ...current, [nodeId]: merged };
         });
-        if (degradedSlots.length > 0) {
-          setError(`模型能力刷新部分降级（${degradedSlots.map(slot => adapterSlotDisplayName(slot)).join(", ")}），已保留原有模型候选`);
-        }
+        setDegradedCapabilitiesByNode(current => {
+          const prev = current[nodeId] ?? [];
+          if (
+            prev.length === degradedSlots.length &&
+            prev.every((slot, idx) => slot === degradedSlots[idx])
+          ) {
+            return current;
+          }
+          return { ...current, [nodeId]: degradedSlots };
+        });
       }
     } catch (err) {
       // Preserve previously succeeded model candidates for this node on refresh failure.
@@ -2077,6 +2092,13 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     return out;
   }, [turnClockByThread]);
 
+  function clearDegradedCapabilities(nodeId: string) {
+    setDegradedCapabilitiesByNode(current => {
+      if (!(nodeId in current) || current[nodeId]?.length === 0) return current;
+      return { ...current, [nodeId]: [] };
+    });
+  }
+
   return {
     client, state, error, setError, busy: busy || state !== "connected", run,
     profiles, saveProfile, deleteProfile, quotaByNode, readQuota,
@@ -2101,7 +2123,7 @@ export function useGateway(socketFactory?: ClientOptions["socketFactory"], onBac
     setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, updateProviders, selectSettings, updateSettings, applyAgentProbes,
-    capabilitiesByNode, loadNodeCapabilities, getCapabilitiesConfigSig,
+    capabilitiesByNode, degradedCapabilitiesByNode, clearDegradedCapabilities, loadNodeCapabilities, getCapabilitiesConfigSig,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
     meshDashboard, meshDashboardError, meshDashboardLoading, loadMeshDashboard,
     traceWaterfall, traceWaterfallError, traceWaterfallLoading, loadTraceWaterfall,

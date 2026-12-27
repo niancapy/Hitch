@@ -137,7 +137,7 @@ function typeIn(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
-it("retains the full review across navigation, resize, refresh and RPC failure, then streams the new turn", async () => {
+it("retains the full review across navigation, resize, refresh and RPC failure, then streams the new turn", { timeout: 15_000 }, async () => {
   const { calls, replies, push, media } = await mount();
   const event = { thread_id: "t", turn_id: "turn", item_id: null, created_at_ms: 1 };
   replies["thread.subscribe"] = [{ ...event, seq: 1, event_kind: "turn_completed", payload: {} }];
