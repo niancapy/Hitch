@@ -52,25 +52,17 @@ pub(super) fn root(thread: &ThreadSummary) -> RpcResult<&Path> {
         .ok_or_else(|| error(409, "Workspace missing"))
 }
 
-fn find_git_workdir(path: &Path) -> Option<std::path::PathBuf> {
-    let start = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    for ancestor in start.ancestors() {
-        let dot_git = ancestor.join(".git");
-        if dot_git.is_dir() || dot_git.is_file() {
-            return Some(ancestor.to_path_buf());
-        }
-    }
-    None
-}
-
 fn compute_workspace_diff(gateway: &GatewayState, path: &Path) -> RpcResult<Vec<DiffFile>> {
-    if path.as_os_str().is_empty() || !path.exists() {
+    if path.as_os_str().is_empty() {
         return Ok(Vec::new());
     }
-    let Some(workdir) = find_git_workdir(path) else {
-        return Ok(Vec::new());
-    };
-    match workspace_diff(&workdir, None) {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(gateway.diagnostic("Workspace diff", err)),
+    }
+    match workspace_diff(path, None) {
         Ok(files) => Ok(files),
         Err(hitchd_workspace::WorkspaceError::NotAGitRepository { .. }) => Ok(Vec::new()),
         Err(err) => Err(gateway.diagnostic("Workspace diff", err)),

@@ -590,7 +590,11 @@ async fn first_start_persists_only_usable_slots_once() {
     )
     .unwrap();
     fs::create_dir_all(home.builtin_pi_agent_dir()).unwrap();
-    fs::write(home.builtin_pi_agent_dir().join("auth.json"), "{}").unwrap();
+    fs::write(
+        home.builtin_pi_agent_dir().join("auth.json"),
+        r#"{"openai":{"type":"api_key","key":"fixture"}}"#,
+    )
+    .unwrap();
     let probes = NodeLocalConfig::initialize(&home, &Installed)
         .await
         .unwrap()

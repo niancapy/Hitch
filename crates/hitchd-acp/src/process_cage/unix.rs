@@ -356,7 +356,7 @@ impl ManagedChild {
         self.signal(TERMINATION_SIGNALS[1])
     }
 
-    pub(super) fn close_tree(&mut self) -> Result<(), ProcessCageError> {
+    pub(crate) fn close_tree(&mut self) -> Result<(), ProcessCageError> {
         self.force_kill()?;
         self.pgid = None;
         if let Some(watch) = self.watch.take() {

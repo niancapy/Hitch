@@ -1,7 +1,7 @@
 //! Read-only CLI health checks. Never return raw command output or provider secrets.
 use crate::{
     config::HitchHomePaths,
-    env_path::{hydrated_path, resolve_executable},
+    env_path::{effective_path, hydrated_path, resolve_executable},
     process_cage::{ManagedCommandSpec, ProcessCageError, StdioMode, spawn_and_capture},
     registry::NodeAgentRegistry,
 };
@@ -11,11 +11,13 @@ use hitchd_protocol::{
     AdapterKind, AgentAuthState, BuiltinPiProviderConfig, NodeAgentProbeStatus,
     NodeAgentSlotConfig, QuotaHealthState,
 };
+use regex::Regex;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::Duration,
 };
 use tokio::time::timeout;
@@ -177,7 +179,7 @@ impl NodeAgentRegistry {
                 match builtin_providers(&self.home) {
                     Ok(providers) => {
                         status.auth_state = if providers.iter().any(|p| p.has_api_key)
-                            || dir.join("auth.json").is_file()
+                            || has_pi_auth_file(&dir.join("auth.json"))
                         {
                             AgentAuthState::Ready
                         } else {
@@ -211,7 +213,8 @@ impl NodeAgentRegistry {
         };
         let mut usable = false;
         let mut bridge_ready = true;
-        let binary = resolve_binary(&self.home, &slot, &ctx.hydrated_path);
+        let slot_path = effective_path(&ctx.hydrated_path, &slot.extra_env);
+        let binary = resolve_binary(&self.home, &slot, slot_path);
 
         if matches!(slot.adapter, AdapterKind::Codex | AdapterKind::Claude) {
             let (name, bridge) = if slot.adapter == AdapterKind::Codex {
@@ -228,10 +231,10 @@ impl NodeAgentRegistry {
                         "binary_path 需要指向 {bridge} 而非 {name}，请清空以自动使用 ACP 桥接 (binary_path requires {bridge}, not {name}. Clear it to use the npx ACP bridge)"
                     ));
                 }
-            } else if resolve_executable(&[bridge], &ctx.hydrated_path).is_some() {
+            } else if resolve_executable(&[bridge], slot_path).is_some() {
                 bridge_ready = true;
             } else {
-                bridge_ready = match crate::quirks::npx_in(&ctx.hydrated_path) {
+                bridge_ready = match crate::quirks::npx_in(slot_path) {
                     Ok(path)
                         if binary.is_some()
                             && slot.enabled
@@ -460,13 +463,14 @@ async fn check_cli(
                             auth.exit_code
                         }));
                     }
-                    Err(_) => {
+                    Err(err) => {
                         if ctx.env_non_empty("OPENAI_API_KEY")
                             || has_codex_auth_file(ctx.user_home.as_deref())
                         {
                             status.auth_state = AgentAuthState::Ready;
                             return Ok(Some(0));
                         }
+                        return Err(err);
                     }
                 }
             }
@@ -501,13 +505,14 @@ async fn check_cli(
                             auth.exit_code
                         }));
                     }
-                    Err(_) => {
+                    Err(err) => {
                         if ctx.env_non_empty("ANTHROPIC_API_KEY")
                             || has_claude_credentials_file(ctx.user_home.as_deref())
                         {
                             status.auth_state = AgentAuthState::Ready;
                             return Ok(Some(0));
                         }
+                        return Err(err);
                     }
                 }
             }
@@ -535,22 +540,66 @@ async fn check_cli(
 }
 
 fn parse_version_from_output(output: &ProbeCommandOutput) -> Option<String> {
+    static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$").unwrap()
+    });
+    static BUILD_META_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[0-9A-Za-z.-]+$").unwrap());
+
     output
         .stdout
         .split_whitespace()
         .chain(output.stderr.split_whitespace())
         .map(|word| word.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')')))
         .map(|word| word.trim_start_matches('v'))
-        .find(|word| {
-            let core = word.split(['-', '+']).next().unwrap_or_default();
-            core.contains('.')
-                && core.split('.').count() >= 2
-                && core.split('.').all(|part| !part.is_empty() && part.parse::<u32>().is_ok())
+        .find_map(|word| {
+            if word.is_empty()
+                || word.len() > 64
+                || word
+                    .chars()
+                    .any(|c| matches!(c, '=' | '?' | '&' | '@' | ':' | '/' | '\\'))
+            {
+                return None;
+            }
+            let base = if let Some((head, meta)) = word.split_once('+') {
+                if meta.is_empty() || !BUILD_META_RE.is_match(meta) {
+                    return None;
+                }
+                head
+            } else {
+                word
+            };
+            VERSION_RE.is_match(base).then(|| base.to_owned())
         })
-        .map(str::to_owned)
 }
 
-fn has_non_empty_json_file(path: &Path) -> bool {
+fn non_empty_str(value: Option<&serde_json::Value>) -> bool {
+    value
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn json_has_non_empty_credential_key(
+    value: &serde_json::Value,
+    keys: &[&str],
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+            (keys.iter().any(|allowed| allowed == k) && non_empty_str(Some(v)))
+                || json_has_non_empty_credential_key(v, keys, depth + 1)
+        }),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| json_has_non_empty_credential_key(item, keys, depth + 1)),
+        _ => false,
+    }
+}
+
+fn json_file_has_credential_keys(path: &Path, keys: &[&str]) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
@@ -558,27 +607,45 @@ fn has_non_empty_json_file(path: &Path) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    match serde_json::from_str::<serde_json::Value>(trimmed) {
-        Ok(serde_json::Value::Object(map)) => !map.is_empty(),
-        Ok(serde_json::Value::Array(arr)) => !arr.is_empty(),
-        Ok(serde_json::Value::String(s)) => !s.trim().is_empty(),
-        Ok(_) => true,
-        Err(_) => false,
-    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    json_has_non_empty_credential_key(&json, keys, 0)
 }
 
 fn has_codex_auth_file(home: Option<&Path>) -> bool {
     let Some(home) = home else {
         return false;
     };
-    has_non_empty_json_file(&home.join(".codex").join("auth.json"))
+    json_file_has_credential_keys(
+        &home.join(".codex").join("auth.json"),
+        &[
+            "OPENAI_API_KEY",
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "api_key",
+            "apiKey",
+        ],
+    )
 }
 
 fn has_claude_credentials_file(home: Option<&Path>) -> bool {
     let Some(home) = home else {
         return false;
     };
-    if has_non_empty_json_file(&home.join(".claude").join(".credentials.json")) {
+    if json_file_has_credential_keys(
+        &home.join(".claude").join(".credentials.json"),
+        &[
+            "accessToken",
+            "access_token",
+            "refreshToken",
+            "refresh_token",
+            "apiKey",
+            "api_key",
+            "primaryApiKey",
+        ],
+    ) {
         return true;
     }
     let claude_json = home.join(".claude.json");
@@ -588,11 +655,21 @@ fn has_claude_credentials_file(home: Option<&Path>) -> bool {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
         return false;
     };
-    json.get("oauthAccount").is_some_and(|v| !v.is_null())
-        || json
-            .get("primaryApiKey")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
+    non_empty_str(json.get("primaryApiKey"))
+        || json.get("oauthAccount").is_some_and(|v| {
+            non_empty_str(Some(v))
+                || json_has_non_empty_credential_key(
+                    v,
+                    &[
+                        "accountUuid",
+                        "emailAddress",
+                        "organizationUuid",
+                        "accessToken",
+                        "access_token",
+                    ],
+                    0,
+                )
+        })
 }
 
 fn has_antigravity_auth_trace(ctx: &ProbeEnvContext) -> bool {
@@ -628,11 +705,47 @@ fn has_antigravity_auth_trace(ctx: &ProbeEnvContext) -> bool {
             .join("Antigravity")
             .join("auth.json"),
     ];
-    candidates.iter().any(|path| has_non_empty_json_file(path))
+    candidates.iter().any(|path| {
+        json_file_has_credential_keys(
+            path,
+            &[
+                "access_token",
+                "accessToken",
+                "refresh_token",
+                "refreshToken",
+                "id_token",
+                "idToken",
+                "token",
+                "api_key",
+                "apiKey",
+                "session_token",
+                "sessionToken",
+                "active",
+            ],
+        )
+    })
+}
+
+fn has_pi_auth_file(path: &Path) -> bool {
+    json_file_has_credential_keys(
+        path,
+        &[
+            "key",
+            "apiKey",
+            "api_key",
+            "access",
+            "accessToken",
+            "access_token",
+            "refresh",
+            "refreshToken",
+            "refresh_token",
+            "token",
+        ],
+    )
 }
 
 fn has_pi_credentials(root: &Path) -> bool {
-    if root.join("auth.json").is_file() {
+    if has_pi_auth_file(&root.join("auth.json")) {
         return true;
     }
     let Ok(file) = fs::File::open(root.join("models.json")) else {
@@ -718,4 +831,118 @@ pub(crate) fn builtin_providers(home: &HitchHomePaths) -> io::Result<Vec<Builtin
             has_api_key: provider.api_key.is_some_and(|key| !key.is_empty()),
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::NodeLocalConfig;
+
+    struct TimeoutAuthRunner;
+
+    #[async_trait]
+    impl ProbeCommandRunner for TimeoutAuthRunner {
+        async fn run(
+            &self,
+            _: ProbeProgram<'_>,
+            args: &[&str],
+            _: Duration,
+        ) -> io::Result<ProbeCommandOutput> {
+            match args {
+                ["--version"] => Ok(ProbeCommandOutput {
+                    exit_code: 0,
+                    stdout: "1.2.3".into(),
+                    stderr: String::new(),
+                }),
+                ["login", "status"] | ["auth", "status"] => Err(io::ErrorKind::TimedOut.into()),
+                _ => Ok(ProbeCommandOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_does_not_enable_slot_when_auth_probe_times_out_without_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = HitchHomePaths::new(dir.path().join("hitch"));
+        let fake_home = dir.path().join("user-home");
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(fake_home.join(".codex")).unwrap();
+        fs::write(fake_home.join(".codex/auth.json"), "{}").unwrap();
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        fs::write(fake_home.join(".claude/.credentials.json"), "{}").unwrap();
+
+        #[cfg(windows)]
+        let ext = ".cmd";
+        #[cfg(not(windows))]
+        let ext = "";
+        for name in ["codex", "codex-acp", "claude", "claude-agent-acp"] {
+            let p = bin.join(format!("{name}{ext}"));
+            fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+        config.agents.codex.enabled = true;
+        config.agents.codex.binary_path = None;
+        config.agents.claude.enabled = true;
+        config.agents.claude.binary_path = None;
+        config.agents.antigravity.enabled = false;
+        config.agents.builtin_pi.enabled = false;
+        config.agents.system_pi.enabled = false;
+        let registry = NodeAgentRegistry::new(home, config);
+
+        let mut env_overrides = BTreeMap::new();
+        env_overrides.insert("OPENAI_API_KEY".into(), String::new());
+        env_overrides.insert("ANTHROPIC_API_KEY".into(), String::new());
+        let ctx = ProbeEnvContext {
+            hydrated_path: bin.to_string_lossy().into_owned(),
+            user_home: Some(fake_home),
+            host_pi_dir: None,
+            env_overrides,
+        };
+
+        let probes = registry.probe_slots(&TimeoutAuthRunner, &ctx, true).await;
+        let codex = probes
+            .iter()
+            .find(|p| p.adapter == AdapterKind::Codex)
+            .unwrap();
+        assert!(
+            !codex.enabled,
+            "first-start discover must not enable Codex when login status timed out: {codex:?}"
+        );
+        let claude = probes
+            .iter()
+            .find(|p| p.adapter == AdapterKind::Claude)
+            .unwrap();
+        assert!(
+            !claude.enabled,
+            "first-start discover must not enable Claude when auth status timed out: {claude:?}"
+        );
+    }
+
+    #[test]
+    fn parse_version_sanitizes_build_metadata_and_rejects_credentials() {
+        let parse = |stdout: &str| {
+            parse_version_from_output(&ProbeCommandOutput {
+                exit_code: 0,
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        };
+        assert_eq!(parse("codex 1.2.3+token=dummy"), None);
+        assert_eq!(parse("codex 1.2.3-token=dummy"), None);
+        assert_eq!(parse("127.0.0.1"), None);
+        assert_eq!(parse("codex 1.2.3+build.42"), Some("1.2.3".into()));
+        assert_eq!(parse("v2.3.4-beta.1"), Some("2.3.4-beta.1".into()));
+        assert_eq!(parse("tool 1.2"), Some("1.2".into()));
+    }
 }

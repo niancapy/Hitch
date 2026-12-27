@@ -1,7 +1,7 @@
 //! Cross-platform login shell PATH capture, multi-path hydration cache, and executable resolution.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     sync::{OnceLock, RwLock},
@@ -11,12 +11,7 @@ use std::{
 use std::ffi::OsString;
 
 #[cfg(unix)]
-use std::{
-    io::Read,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -71,6 +66,32 @@ fn compute_hydrated_path() -> String {
         appdata.as_deref(),
         local_appdata.as_deref(),
     )
+}
+
+/// Return whether `key` refers to the `PATH` environment variable on this platform.
+pub fn is_path_env_key(key: &str) -> bool {
+    #[cfg(windows)]
+    {
+        key.eq_ignore_ascii_case("PATH")
+    }
+    #[cfg(not(windows))]
+    {
+        key == "PATH"
+    }
+}
+
+/// Return the effective `PATH` for a slot, preferring any `PATH` override in `extra_env`
+/// over `base_hydrated_path`.
+pub fn effective_path<'a>(
+    base_hydrated_path: &'a str,
+    extra_env: &'a BTreeMap<String, String>,
+) -> &'a str {
+    extra_env
+        .iter()
+        .rev()
+        .find(|(k, _)| is_path_env_key(k))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or(base_hydrated_path)
 }
 
 /// Pure path merger used by both production hydration and isolated cross-platform tests.
@@ -372,68 +393,102 @@ fn capture_login_shell_path(timeout: Duration) -> Option<String> {
 
 #[cfg(unix)]
 fn run_login_shell_probe(shell: &str, timeout: Duration) -> Option<String> {
-    use std::os::unix::process::CommandExt;
+    let shell = shell.to_owned();
+    std::thread::Builder::new()
+        .name("hitch-env-path-probe".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            rt.block_on(run_login_shell_probe_async(&shell, timeout))
+        })
+        .ok()?
+        .join()
+        .ok()?
+}
+
+#[cfg(unix)]
+async fn run_login_shell_probe_async(shell: &str, limit: Duration) -> Option<String> {
+    use crate::process_cage::{ManagedChild, ManagedCommandSpec, StdioMode};
+    use tokio::io::AsyncReadExt;
 
     let script = format!("printf -- '{PATH_START_MARKER}%s{PATH_END_MARKER}' \"$PATH\"");
-    let mut cmd = Command::new(shell);
-    cmd.args(["-lc", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Put the shell in its own process group so timeout cleanup reaps any profile subcommands.
-    unsafe {
-        cmd.pre_exec(|| {
-            nix::unistd::setpgid(nix::unistd::Pid::from_raw(0), nix::unistd::Pid::from_raw(0))
-                .map_err(|err| std::io::Error::from_raw_os_error(err as i32))?;
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().ok()?;
-    let pid = child.id() as i32;
-    let stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut limited = stdout.take(MAX_SHELL_STDOUT_BYTES as u64);
-        let _ = limited.read_to_end(&mut buf);
-        buf
-    });
+    let spec = ManagedCommandSpec::new(shell)
+        .args(["-lc", &script])
+        .stdin(StdioMode::Null)
+        .stdout(StdioMode::Piped)
+        .stderr(StdioMode::Piped)
+        .graceful_shutdown_timeout(Duration::from_millis(200));
 
-    let deadline = Instant::now() + timeout;
-    let exited_ok = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = nix::sys::signal::killpg(
-                        nix::unistd::Pid::from_raw(pid),
-                        nix::sys::signal::Signal::SIGKILL,
-                    );
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
+    let mut child = ManagedChild::spawn(spec).ok()?;
+    let mut stdout = child.take_stdout()?;
+    let mut stderr = child.take_stderr()?;
+
+    let drain_stderr = async move {
+        let mut sink = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut sink).await {
+            if n == 0 {
+                break;
             }
         }
     };
 
-    let bytes = reader.join().ok()?;
-    if !exited_ok {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    extract_marked_path(&text).map(str::to_owned)
+    let capture = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut stdout_done = false;
+        let mut exit_status: Option<std::process::ExitStatus> = None;
+
+        tokio::pin!(drain_stderr);
+        let mut stderr_done = false;
+
+        loop {
+            if let Some(captured) = extract_marked_path(&String::from_utf8_lossy(&buf)) {
+                return Some(captured.to_owned());
+            }
+            if stdout_done {
+                break;
+            }
+            tokio::select! {
+                read_res = stdout.read(&mut chunk) => {
+                    match read_res {
+                        Ok(0) | Err(_) => {
+                            stdout_done = true;
+                        }
+                        Ok(n) => {
+                            let remaining = MAX_SHELL_STDOUT_BYTES.saturating_sub(buf.len());
+                            if remaining > 0 {
+                                buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                            if buf.len() >= MAX_SHELL_STDOUT_BYTES {
+                                stdout_done = true;
+                            }
+                        }
+                    }
+                }
+                _ = &mut drain_stderr, if !stderr_done => {
+                    stderr_done = true;
+                }
+                status_res = child.wait(), if exit_status.is_none() => {
+                    // ManagedChild::wait already invokes close_tree(), reaping descendants holding pipes.
+                    exit_status = status_res.ok();
+                }
+            }
+        }
+
+        if let Some(captured) = extract_marked_path(&String::from_utf8_lossy(&buf)) {
+            if exit_status.is_none_or(|s| s.success()) {
+                return Some(captured.to_owned());
+            }
+        }
+        None
+    };
+
+    let result = tokio::time::timeout(limit, capture).await.ok().flatten();
+    let _ = child.close_tree();
+    let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    result
 }
 
 #[cfg(any(unix, test))]
@@ -466,5 +521,107 @@ mod tests {
     fn semver_key_sorts_numeric_versions_correctly() {
         assert!(parse_semver_key("v22.14.0") > parse_semver_key("v9.9.9"));
         assert!(parse_semver_key("v20.18.1") > parse_semver_key("v20.2.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_probe_reaps_background_sleep_holding_stdout_within_timeout() {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("bg.pid");
+        let fake_shell = dir.path().join("fake-shell.sh");
+        let script = format!(
+            "#!/bin/sh\nsleep 6 &\necho $! > \"{}\"\nprintf -- '{PATH_START_MARKER}/fake/shell/bin{PATH_END_MARKER}'\nexit 0\n",
+            pid_file.display()
+        );
+        fs::write(&fake_shell, script).unwrap();
+        fs::set_permissions(&fake_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let captured = run_login_shell_probe(
+            fake_shell.to_str().unwrap(),
+            Duration::from_millis(1500),
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(captured.as_deref(), Some("/fake/shell/bin"));
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "background sleep holding stdout must not stall probe: elapsed={elapsed:?}"
+        );
+
+        let raw_pid: i32 = fs::read_to_string(&pid_file)
+            .expect("background pid recorded")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let pid = Pid::from_raw(raw_pid);
+        // Wait briefly for kernel process-group SIGKILL reap to settle.
+        let mut alive = true;
+        for _ in 0..20 {
+            if matches!(kill(pid, None), Err(Errno::ESRCH)) {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !alive,
+            "background descendant process {raw_pid} must be reaped after probe returns"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_probe_timeout_kills_hanging_shell_tree() {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("hang.pid");
+        let fake_shell = dir.path().join("hanging-shell.sh");
+        let script = format!(
+            "#!/bin/sh\nsleep 15 &\necho $! > \"{}\"\nsleep 15\n",
+            pid_file.display()
+        );
+        fs::write(&fake_shell, script).unwrap();
+        fs::set_permissions(&fake_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let captured = run_login_shell_probe(
+            fake_shell.to_str().unwrap(),
+            Duration::from_millis(350),
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(captured, None);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "hanging login shell must abort at timeout: elapsed={elapsed:?}"
+        );
+
+        if let Ok(text) = fs::read_to_string(&pid_file) {
+            if let Ok(raw_pid) = text.trim().parse::<i32>() {
+                let pid = Pid::from_raw(raw_pid);
+                let mut alive = true;
+                for _ in 0..20 {
+                    if matches!(kill(pid, None), Err(Errno::ESRCH)) {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(
+                    !alive,
+                    "hanging descendant process {raw_pid} must be killed on timeout"
+                );
+            }
+        }
     }
 }

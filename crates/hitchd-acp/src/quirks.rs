@@ -42,25 +42,26 @@ impl AdapterQuirkHandler {
         lease: &ActiveSessionLease,
     ) -> Result<ManagedCommandSpec, AcpError> {
         let slot = &lease.slot.config;
-        let path_env = crate::env_path::hydrated_path();
+        let hydrated = crate::env_path::hydrated_path();
+        let path_env = crate::env_path::effective_path(&hydrated, &slot.extra_env);
         let binary = slot.binary_path.as_deref().filter(|s| !s.trim().is_empty());
         let mut spec = match (&slot.adapter, binary) {
             (AdapterKind::BuiltinPi | AdapterKind::SystemPi, _) => {
                 return Err(AcpError::Protocol("Pi requires RPC mode"));
             }
             (AdapterKind::Antigravity, Some(path)) => {
-                let resolved = crate::env_path::resolve_executable(&[path], &path_env)
+                let resolved = crate::env_path::resolve_executable(&[path], path_env)
                     .unwrap_or_else(|| std::path::PathBuf::from(path));
                 ManagedCommandSpec::new(resolved).arg("acp")
             }
             (AdapterKind::Antigravity, None) => {
                 let resolved =
-                    crate::env_path::resolve_executable(&["agy", "antigravity"], &path_env)
+                    crate::env_path::resolve_executable(&["agy", "antigravity"], path_env)
                         .unwrap_or_else(|| std::path::PathBuf::from("agy"));
                 ManagedCommandSpec::new(resolved).arg("acp")
             }
             (_, Some(path)) => {
-                let resolved = crate::env_path::resolve_executable(&[path], &path_env)
+                let resolved = crate::env_path::resolve_executable(&[path], path_env)
                     .unwrap_or_else(|| std::path::PathBuf::from(path));
                 ManagedCommandSpec::new(resolved)
             }
@@ -74,20 +75,22 @@ impl AdapterQuirkHandler {
                     ("claude-agent-acp", "@agentclientprotocol/claude-agent-acp")
                 };
                 if let Some(resolved_bridge) =
-                    crate::env_path::resolve_executable(&[bridge_bin], &path_env)
+                    crate::env_path::resolve_executable(&[bridge_bin], path_env)
                 {
                     ManagedCommandSpec::new(resolved_bridge)
                 } else {
-                    let launcher = npx_in(&path_env).map_err(|_| {
+                    let launcher = npx_in(path_env).map_err(|_| {
                         AcpError::Protocol("install Node.js with npx for the ACP bridge")
                     })?;
                     ManagedCommandSpec::new(launcher).args(["-y", package])
                 }
             }
         };
-        spec = spec.env("PATH", &path_env);
+        spec = spec.env("PATH", path_env);
         for (key, value) in &slot.extra_env {
-            spec = spec.env(key, value);
+            if !crate::env_path::is_path_env_key(key) {
+                spec = spec.env(key, value);
+            }
         }
         Ok(spec
             .args(&slot.args)

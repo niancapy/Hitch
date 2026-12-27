@@ -360,3 +360,338 @@ fn quirks_command_injects_hydrated_path_into_spawn_env() {
         "quirks command must inject hydrated PATH into child environment"
     );
 }
+
+#[test]
+fn quirks_command_resolves_binary_against_slot_extra_env_path() {
+    let temp = tempdir().unwrap();
+    let custom_bin = temp.path().join("custom-bin");
+    let expected_agy = make_fake_executable(&custom_bin, "agy");
+    let expected_bridge = make_fake_executable(&custom_bin, "codex-acp");
+
+    let home = HitchHomePaths::new(temp.path().join("hitch"));
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.antigravity.enabled = true;
+    config.agents.antigravity.binary_path = None;
+    config
+        .agents
+        .antigravity
+        .extra_env
+        .insert("PATH".into(), custom_bin.to_string_lossy().into_owned());
+    config.agents.codex.enabled = true;
+    config.agents.codex.binary_path = None;
+    config
+        .agents
+        .codex
+        .extra_env
+        .insert("PATH".into(), custom_bin.to_string_lossy().into_owned());
+
+    let registry = NodeAgentRegistry::new(home, config);
+
+    let agy_lease = registry.acquire_session(&AdapterKind::Antigravity).unwrap();
+    let agy_handler = AdapterQuirkHandler::new(hitchd_acp::AcpSessionConfig {
+        adapter: AdapterKind::Antigravity,
+        workspace_root: temp.path().to_path_buf(),
+        permission_mode: PermissionMode::Ask,
+        is_trusted_worktree: true,
+        model: None,
+        effort: None,
+        extra_args: vec![],
+        os_sandbox: hitchd_acp::process_cage::OsSandboxPolicy::Disabled,
+        mcp_servers: vec![],
+    });
+    let agy_spec = agy_handler.build_command_for_test(&agy_lease).unwrap();
+    assert_eq!(
+        PathBuf::from(&agy_spec.program),
+        expected_agy,
+        "quirks must resolve agy using slot extra_env PATH, not before applying extra_env"
+    );
+
+    let codex_lease = registry.acquire_session(&AdapterKind::Codex).unwrap();
+    let codex_handler = AdapterQuirkHandler::new(hitchd_acp::AcpSessionConfig {
+        adapter: AdapterKind::Codex,
+        workspace_root: temp.path().to_path_buf(),
+        permission_mode: PermissionMode::Ask,
+        is_trusted_worktree: true,
+        model: None,
+        effort: None,
+        extra_args: vec![],
+        os_sandbox: hitchd_acp::process_cage::OsSandboxPolicy::Disabled,
+        mcp_servers: vec![],
+    });
+    let codex_spec = codex_handler.build_command_for_test(&codex_lease).unwrap();
+    assert_eq!(
+        PathBuf::from(&codex_spec.program),
+        expected_bridge,
+        "quirks must resolve codex-acp using slot extra_env PATH"
+    );
+}
+
+#[tokio::test]
+async fn pi_rpc_resolves_system_pi_from_effective_path_not_bare_which() {
+    use hitchd_acp::permission_broker::{
+        PiPermissionDecider, PiPermissionDecision, PiPermissionRequest,
+    };
+    use hitchd_acp::pi_rpc::PiRpcTransport;
+    use std::sync::Arc;
+
+    struct DenyAll;
+    #[async_trait]
+    impl PiPermissionDecider for DenyAll {
+        async fn decide(&self, _: PiPermissionRequest) -> PiPermissionDecision {
+            PiPermissionDecision {
+                approved: false,
+                reason: Some("test".into()),
+            }
+        }
+    }
+
+    let temp = tempdir().unwrap();
+    let isolated_bin = temp.path().join("isolated-pi-bin");
+    fs::create_dir_all(&isolated_bin).unwrap();
+    // Create a minimal fake `pi` executable ONLY in `isolated_bin` (never on process PATH).
+    let marker_file = temp.path().join("pi-spawned-from-effective-path.txt");
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "@echo off\r\necho spawned>\"{}\"\r\nexit /b 0\r\n",
+            marker_file.display()
+        );
+        fs::write(isolated_bin.join("pi.cmd"), script).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            "#!/bin/sh\necho spawned > \"{}\"\nexit 0\n",
+            marker_file.display()
+        );
+        let pi_path = isolated_bin.join("pi");
+        fs::write(&pi_path, script).unwrap();
+        fs::set_permissions(&pi_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let home = HitchHomePaths::new(temp.path().join("hitch"));
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.system_pi.enabled = true;
+    config.agents.system_pi.binary_path = None;
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    config.agents.system_pi.extra_env.insert(
+        "PATH".into(),
+        format!("{}{sep}{base_path}", isolated_bin.display()),
+    );
+    for key in ["HOME", "USERPROFILE"] {
+        config
+            .agents
+            .system_pi
+            .extra_env
+            .insert(key.into(), temp.path().to_string_lossy().into_owned());
+    }
+
+    let registry = NodeAgentRegistry::new(home, config);
+    let transport = PiRpcTransport::spawn(
+        &registry,
+        AdapterKind::SystemPi,
+        temp.path(),
+        PermissionMode::Ask,
+        Arc::new(DenyAll),
+    )
+    .await
+    .expect("PiRpcTransport must resolve `pi` from effective hydrated/extra_env PATH");
+    // Wait briefly for the fake pi script to write its marker file, then shut down cleanly.
+    for _ in 0..40 {
+        if marker_file.is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = transport.shutdown().await;
+    assert!(
+        marker_file.is_file(),
+        "fake pi from isolated effective PATH should have been launched"
+    );
+}
+
+#[tokio::test]
+async fn auth_probe_timeout_is_never_swallowed_and_empty_credential_files_are_rejected() {
+    let temp = tempdir().unwrap();
+    let hitch_root = temp.path().join("hitch");
+    let fake_home = temp.path().join("user-home");
+    let bin_dir = fake_home.join(".local/bin");
+
+    let _codex = make_fake_executable(&bin_dir, "codex");
+    let _codex_acp = make_fake_executable(&bin_dir, "codex-acp");
+    let _claude = make_fake_executable(&bin_dir, "claude");
+    let _claude_acp = make_fake_executable(&bin_dir, "claude-agent-acp");
+    let _pi = make_fake_executable(&bin_dir, "pi");
+
+    // Seed empty / credential-less JSON files: NONE of these may be treated as Ready!
+    fs::create_dir_all(fake_home.join(".codex")).unwrap();
+    fs::write(fake_home.join(".codex/auth.json"), r#"{"tokens":{}}"#).unwrap();
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::write(
+        fake_home.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":""}}"#,
+    )
+    .unwrap();
+    fs::write(fake_home.join(".claude.json"), r#"{"oauthAccount":{}}"#).unwrap();
+    let host_pi = fake_home.join(".pi/agent");
+    fs::create_dir_all(&host_pi).unwrap();
+    fs::write(host_pi.join("auth.json"), "{}").unwrap();
+
+    let home = HitchHomePaths::new(&hitch_root);
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.agents.codex.binary_path = None;
+    config.agents.claude.enabled = true;
+    config.agents.claude.binary_path = None;
+    config.agents.system_pi.enabled = true;
+    config.agents.system_pi.binary_path = None;
+    config.agents.antigravity.enabled = false;
+    config.agents.builtin_pi.enabled = false;
+
+    let registry = NodeAgentRegistry::new(home, config);
+
+    let mut runner = SmartMockRunner::new();
+    runner.insert("codex", "--version", 0, "codex-cli 0.42.1", "");
+    runner.responses.insert(
+        ("codex".into(), "login status".into()),
+        Err(io::Error::from(io::ErrorKind::TimedOut)),
+    );
+    runner.insert("claude", "--version", 0, "claude 2.1.0", "");
+    runner.responses.insert(
+        ("claude".into(), "auth status".into()),
+        Err(io::Error::from(io::ErrorKind::TimedOut)),
+    );
+    runner.insert("pi", "--version", 0, "pi 3.4.5", "");
+
+    // Explicitly override OPENAI_API_KEY / ANTHROPIC_API_KEY to empty so host env cannot mask test.
+    let mut env_overrides = BTreeMap::new();
+    env_overrides.insert("OPENAI_API_KEY".into(), String::new());
+    env_overrides.insert("ANTHROPIC_API_KEY".into(), String::new());
+    let ctx = ProbeEnvContext {
+        hydrated_path: bin_dir.to_string_lossy().into_owned(),
+        user_home: Some(fake_home.clone()),
+        host_pi_dir: Some(host_pi.clone()),
+        env_overrides,
+    };
+
+    let probes = registry.probe_all_agents_with_context(&runner, &ctx).await;
+
+    let codex = probes
+        .iter()
+        .find(|p| p.adapter == AdapterKind::Codex)
+        .unwrap();
+    assert_ne!(
+        codex.auth_state,
+        AgentAuthState::Ready,
+        "empty tokens object + timed-out login status must not mark Codex Ready: {codex:?}"
+    );
+    assert!(
+        codex
+            .detail_note
+            .as_deref()
+            .is_some_and(|n| n.contains("超时") || n.contains("timed out")),
+        "timed-out login status must be surfaced in detail_note, not swallowed: {codex:?}"
+    );
+
+    let claude = probes
+        .iter()
+        .find(|p| p.adapter == AdapterKind::Claude)
+        .unwrap();
+    assert_ne!(
+        claude.auth_state,
+        AgentAuthState::Ready,
+        "empty accessToken + timed-out auth status must not mark Claude Ready: {claude:?}"
+    );
+    assert!(
+        claude
+            .detail_note
+            .as_deref()
+            .is_some_and(|n| n.contains("超时") || n.contains("timed out")),
+        "timed-out auth status must be surfaced in detail_note, not swallowed: {claude:?}"
+    );
+
+    let pi = probes
+        .iter()
+        .find(|p| p.adapter == AdapterKind::SystemPi)
+        .unwrap();
+    assert!(
+        matches!(pi.auth_state, AgentAuthState::MissingCredentials { .. }),
+        "empty {{}} in ~/.pi/agent/auth.json must not mark SystemPi Ready: {pi:?}"
+    );
+}
+
+#[tokio::test]
+async fn version_parser_rejects_credential_or_noise_suffixes() {
+    let temp = tempdir().unwrap();
+    let hitch_root = temp.path().join("hitch");
+    let fake_home = temp.path().join("user-home");
+    let bin_dir = fake_home.join(".local/bin");
+
+    let _codex = make_fake_executable(&bin_dir, "codex");
+    let _codex_acp = make_fake_executable(&bin_dir, "codex-acp");
+    let _claude = make_fake_executable(&bin_dir, "claude");
+    let _claude_acp = make_fake_executable(&bin_dir, "claude-agent-acp");
+    let _agy = make_fake_executable(&bin_dir, "agy");
+
+    let home = HitchHomePaths::new(&hitch_root);
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.agents.codex.binary_path = None;
+    config.agents.claude.enabled = true;
+    config.agents.claude.binary_path = None;
+    config.agents.antigravity.enabled = true;
+    config.agents.antigravity.binary_path = None;
+    config.agents.builtin_pi.enabled = false;
+    config.agents.system_pi.enabled = false;
+
+    let registry = NodeAgentRegistry::new(home, config);
+
+    let mut runner = SmartMockRunner::new();
+    runner.insert("codex", "--version", 0, "codex 1.2.3+token=dummy", "");
+    runner.insert("codex", "login status", 0, "Logged in", "");
+    runner.insert("claude", "--version", 0, "claude 2.3.4-alpha.1", "");
+    runner.insert("claude", "auth status", 0, "Logged in", "");
+    runner.insert("agy", "--version", 0, "agy 1.2.3-token=secret", "");
+
+    let ctx = ProbeEnvContext {
+        hydrated_path: bin_dir.to_string_lossy().into_owned(),
+        user_home: Some(fake_home),
+        host_pi_dir: None,
+        env_overrides: BTreeMap::new(),
+    };
+    let probes = registry.probe_all_agents_with_context(&runner, &ctx).await;
+
+    let codex = probes
+        .iter()
+        .find(|p| p.adapter == AdapterKind::Codex)
+        .unwrap();
+    assert_ne!(
+        codex.version.as_deref(),
+        Some("1.2.3+token=dummy"),
+        "dirty +token=dummy suffix must never leak into version: {codex:?}"
+    );
+    assert!(
+        codex
+            .version
+            .as_deref()
+            .is_none_or(|v| !v.contains("token") && !v.contains('=')),
+        "version must be sanitized: {codex:?}"
+    );
+
+    let claude = probes
+        .iter()
+        .find(|p| p.adapter == AdapterKind::Claude)
+        .unwrap();
+    assert_eq!(claude.version.as_deref(), Some("2.3.4-alpha.1"));
+
+    let agy = probes
+        .iter()
+        .find(|p| p.adapter == AdapterKind::Antigravity)
+        .unwrap();
+    assert_eq!(
+        agy.version, None,
+        "prerelease suffix containing '=' must be rejected: {agy:?}"
+    );
+}

@@ -363,20 +363,30 @@ async fn workspace_diff_handles_non_git_empty_commit_subdir_and_corrupt_repo() {
     assert_eq!(unborn_files.len(), 1, "{unborn_diff}");
     assert_eq!(unborn_files[0].new_path.as_deref(), Some("first.txt"));
 
-    // 3. Git subdirectory workspace -> discovers parent repository and returns changes.
+    // 3. Git subdirectory workspace -> discovers parent repository and returns ONLY changes inside subdir.
     let repo_dir = tempfile::tempdir().unwrap();
     let repo = git2::Repository::init(repo_dir.path()).unwrap();
     let subdir = repo_dir.path().join("packages/app");
+    let sibling_secret = repo_dir.path().join("packages/secret");
     fs::create_dir_all(&subdir).unwrap();
+    fs::create_dir_all(&sibling_secret).unwrap();
     fs::write(subdir.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(sibling_secret.join("vault.txt"), "top-secret-before\n").unwrap();
     let mut index = repo.index().unwrap();
-    index.add_path(std::path::Path::new("packages/app/main.rs")).unwrap();
+    index
+        .add_path(std::path::Path::new("packages/app/main.rs"))
+        .unwrap();
+    index
+        .add_path(std::path::Path::new("packages/secret/vault.txt"))
+        .unwrap();
     index.write().unwrap();
     let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
     let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
     repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
         .unwrap();
     fs::write(subdir.join("main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+    fs::write(sibling_secret.join("vault.txt"), "top-secret-after\n").unwrap();
+    fs::write(sibling_secret.join("leaked.txt"), "sibling-untracked\n").unwrap();
 
     let mut params = server.create_params();
     params["workspace_path"] = json!(&subdir);
@@ -392,13 +402,38 @@ async fn workspace_diff_handles_non_git_empty_commit_subdir_and_corrupt_repo() {
     .await;
     let subdir_files: Vec<DiffFile> =
         serde_json::from_value(subdir_diff["result"].clone()).expect("subdir diff");
-    assert_eq!(subdir_files.len(), 1, "{subdir_diff}");
+    assert_eq!(
+        subdir_files.len(),
+        1,
+        "subdir diff must not leak sibling packages/secret changes: {subdir_diff}"
+    );
     assert_eq!(
         subdir_files[0].new_path.as_deref(),
         Some("packages/app/main.rs")
     );
 
-    // 4. Corrupted .git metadata -> returns redacted diagnostic message, never opaque "Internal error".
+    // 4. Empty 0-commit (unborn HEAD) Git repository -> returns empty diff list without error.
+    let empty_unborn_dir = tempfile::tempdir().unwrap();
+    git2::Repository::init(empty_unborn_dir.path()).unwrap();
+    let mut params = server.create_params();
+    params["workspace_path"] = json!(empty_unborn_dir.path());
+    let empty_unborn_thread: ThreadId = serde_json::from_value(
+        call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone(),
+    )
+    .unwrap();
+    let empty_unborn_diff = call(
+        &mut ws,
+        "workspace.diff",
+        json!({"thread_id": empty_unborn_thread, "turn_id": "latest"}),
+    )
+    .await;
+    assert_eq!(
+        empty_unborn_diff["result"],
+        json!([]),
+        "empty 0-commit repo must return empty diff list: {empty_unborn_diff}"
+    );
+
+    // 5. Corrupted .git metadata -> returns redacted diagnostic message, never opaque "Internal error".
     let corrupt_dir = tempfile::tempdir().unwrap();
     fs::write(corrupt_dir.path().join(".git"), "gitdir: /nonexistent/corrupt\n").unwrap();
     let mut params = server.create_params();
@@ -421,4 +456,75 @@ async fn workspace_diff_handles_non_git_empty_commit_subdir_and_corrupt_repo() {
         msg.contains("Workspace diff"),
         "diagnostic error must include readable context: {corrupt_diff}"
     );
+
+    // 6. Real filesystem IO errors (NotADirectory & PermissionDenied) -> must surface diagnostic error, never swallow as empty [].
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Always exercised even when running as root: create thread while directory exists,
+        // then replace parent with a regular file so workspace.diff hits ENOTDIR (not NotFound).
+        let file_dir = tempfile::tempdir().unwrap();
+        let switch_path = file_dir.path().join("switch");
+        let impossible_child = switch_path.join("child");
+        fs::create_dir_all(&impossible_child).unwrap();
+        let mut params = server.create_params();
+        params["workspace_path"] = json!(&impossible_child);
+        let enotdir_thread: ThreadId = serde_json::from_value(
+            call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone(),
+        )
+        .unwrap();
+        fs::remove_dir_all(&switch_path).unwrap();
+        fs::write(&switch_path, "file").unwrap();
+        let enotdir_diff = call(
+            &mut ws,
+            "workspace.diff",
+            json!({"thread_id": enotdir_thread, "turn_id": "latest"}),
+        )
+        .await;
+        let enotdir_msg = enotdir_diff["error"]["message"]
+            .as_str()
+            .expect("ENOTDIR must return diagnostic error, not empty []");
+        assert!(
+            enotdir_msg.contains("Workspace diff"),
+            "ENOTDIR must include readable diagnostic context: {enotdir_diff}"
+        );
+
+        let locked_parent = tempfile::tempdir().unwrap();
+        let blocked_workspace = locked_parent.path().join("blocked");
+        fs::create_dir_all(&blocked_workspace).unwrap();
+        let mut params = server.create_params();
+        params["workspace_path"] = json!(&blocked_workspace);
+        let blocked_thread: ThreadId = serde_json::from_value(
+            call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone(),
+        )
+        .unwrap();
+        fs::set_permissions(locked_parent.path(), fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Only assert when the OS enforces DAC permissions (e.g. non-root user; root bypasses chmod 000).
+        let enforced = matches!(
+            fs::metadata(&blocked_workspace),
+            Err(ref err) if err.kind() == std::io::ErrorKind::PermissionDenied
+        );
+        if enforced {
+            let blocked_diff = call(
+                &mut ws,
+                "workspace.diff",
+                json!({"thread_id": blocked_thread, "turn_id": "latest"}),
+            )
+            .await;
+
+            let _ = fs::set_permissions(locked_parent.path(), fs::Permissions::from_mode(0o755));
+
+            let blocked_msg = blocked_diff["error"]["message"]
+                .as_str()
+                .expect("PermissionDenied must return diagnostic error, not empty []");
+            assert!(
+                blocked_msg.contains("Workspace diff"),
+                "permission error must include readable diagnostic context: {blocked_diff}"
+            );
+        } else {
+            let _ = fs::set_permissions(locked_parent.path(), fs::Permissions::from_mode(0o755));
+        }
+    }
 }

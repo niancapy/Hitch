@@ -135,7 +135,9 @@ impl PiRpcTransport {
         let lease = registry.acquire_session(&adapter)?;
         let slot = &lease.slot.config;
         let home = &registry.home;
-        let binary = match slot.binary_path.as_deref().filter(|s| !s.is_empty()) {
+        let hydrated = crate::env_path::hydrated_path();
+        let path_env = crate::env_path::effective_path(&hydrated, &slot.extra_env);
+        let binary = match slot.binary_path.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(path) => PathBuf::from(path),
             None if adapter == AdapterKind::BuiltinPi => {
                 home.root.join("runtimes/pi/node_modules/.bin/pi")
@@ -143,16 +145,26 @@ impl PiRpcTransport {
             None => PathBuf::from("pi"),
         };
         let name = command_name(&binary);
-        let program = which::which(binary)
-            .map_err(|e| PiRpcError::Startup(format!("{adapter} ({name}): {e}")))?;
+        let binary_str = binary.to_string_lossy();
+        let program = crate::env_path::resolve_executable(&[binary_str.as_ref()], path_env)
+            .ok_or_else(|| {
+                PiRpcError::Startup(format!(
+                    "{adapter} ({name}): {}",
+                    which::Error::CannotFindBinaryPath
+                ))
+            })?;
         let root = std::path::absolute(workspace)?;
         let guard = install_guard(home)?;
         let mut spec = ManagedCommandSpec::new(program)
             .args(["--mode", "rpc", "--extension"])
             .arg(guard)
+            .env("PATH", path_env)
             .os_sandbox(sandbox)
             .cwd(&root);
         for (key, value) in &slot.extra_env {
+            if crate::env_path::is_path_env_key(key) {
+                continue;
+            }
             // Windows environment names are case-insensitive.
             let name = key.to_ascii_uppercase();
             let reserved = name.starts_with("HITCH_")

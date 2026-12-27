@@ -18,7 +18,7 @@ use tauri::Emitter;
 use tauri::menu::MenuBuilder;
 #[cfg(target_os = "macos")]
 use tauri::menu::{AboutMetadataBuilder, Menu, MenuItemBuilder, SubmenuBuilder};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::utils::config::{FrontendDist, LogicalPosition as ConfigLogicalPosition, WindowConfig};
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, TitleBarStyle, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -305,6 +305,17 @@ fn log_failure(action: &str, result: std::result::Result<(), impl std::fmt::Disp
     }
 }
 
+fn should_restore_on_tray_event(event: &TrayIconEvent) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+    )
+}
+
 fn tray(app: &tauri::App) -> tauri::Result<()> {
     let menu = MenuBuilder::new(app)
         .text("toggle", "显示 / 隐藏主窗口")
@@ -316,6 +327,12 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
         .icon(app.default_window_icon().expect("Hitch icon").clone())
         .tooltip("Hitch")
         .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if should_restore_on_tray_event(&event) {
+                log_failure("show Hitch", show_main_window(tray.app_handle()));
+            }
+        })
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "toggle" => {
                 if let Some(window) = app.get_webview_window("main") {
@@ -412,9 +429,7 @@ pub fn run() -> Result<()> {
         ])
         .setup(setup)
         .on_window_event(|window, event| {
-            if window.label() == "main"
-                && let WindowEvent::CloseRequested { api, .. } = event
-            {
+            if let ("main", WindowEvent::CloseRequested { api, .. }) = (window.label(), event) {
                 api.prevent_close();
                 log_failure("hide Hitch", window.hide());
             }

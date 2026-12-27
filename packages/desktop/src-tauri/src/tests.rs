@@ -249,3 +249,51 @@ fn occupied_wake_shortcut_is_nonfatal() {
     let conflict = tauri_plugin_global_shortcut::Error::GlobalHotkey("already registered".into());
     log_failure(WAKE, Err(conflict));
 }
+
+#[test]
+fn tray_left_click_up_restores_main_window() {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent, TrayIconId};
+    use tauri::{PhysicalPosition, PhysicalSize, Position, Rect, Size};
+
+    let position = PhysicalPosition::new(10.0, 20.0);
+    let rect = Rect {
+        position: Position::Physical(PhysicalPosition::new(0, 0)),
+        size: Size::Physical(PhysicalSize::new(16, 16)),
+    };
+    let id = TrayIconId::new("main-tray");
+
+    let left_up = TrayIconEvent::Click {
+        id: id.clone(),
+        position,
+        rect,
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Up,
+    };
+    assert!(should_restore_on_tray_event(&left_up));
+
+    let left_down = TrayIconEvent::Click {
+        id: id.clone(),
+        position,
+        rect,
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Down,
+    };
+    assert!(!should_restore_on_tray_event(&left_down));
+
+    let right_up = TrayIconEvent::Click {
+        id: id.clone(),
+        position,
+        rect,
+        button: MouseButton::Right,
+        button_state: MouseButtonState::Up,
+    };
+    assert!(!should_restore_on_tray_event(&right_up));
+
+    let double_click = TrayIconEvent::DoubleClick {
+        id,
+        position,
+        rect,
+        button: MouseButton::Left,
+    };
+    assert!(!should_restore_on_tray_event(&double_click));
+}
