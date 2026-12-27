@@ -1,6 +1,7 @@
 use crate::{Result, Storage, StorageError, threads::label};
 use hitchd_protocol::{
-    BotId, BotRecord, NodeId, ProfileId, ProjectId, ProjectTakeover, TakeoverId, ThreadId,
+    AdapterKind, BindingId, BotDeviceBinding, BotId, BotRecord, MountId, NodeId, ProfileId,
+    ProjectId, ProjectTakeover, TakeoverId, ThreadId, WorkspaceStrategyKind,
 };
 use rusqlite::{Row, TransactionBehavior, params};
 use serde_json::Value;
@@ -13,6 +14,11 @@ const BOTS: &str = "SELECT bot_id, name, host_node_id, visible_nodes, default_pr
 const TAKEOVERS: &str = "SELECT takeover_id, project_id, bot_id, role, autonomy_mode,
     allowed_profiles, active, last_hlc_key
     FROM project_takeovers";
+
+const BINDINGS: &str = "SELECT binding_id, bot_id, project_id, mount_id, node_id, local_path,
+    platform_tag, role_label, preferred_adapter, workspace_strategy, is_primary,
+    last_hlc_key, deleted
+    FROM bot_device_bindings WHERE deleted = 0";
 
 fn bot_row(row: &Row<'_>) -> Result<BotRecord> {
     Ok(BotRecord {
@@ -41,6 +47,30 @@ fn takeover_row(row: &Row<'_>) -> Result<ProjectTakeover> {
         allowed_profiles: serde_json::from_str(&row.get::<_, String>(5)?)?,
         active: row.get::<_, i64>(6)? != 0,
         last_hlc_key: row.get(7)?,
+    })
+}
+
+fn binding_row(row: &Row<'_>) -> Result<BotDeviceBinding> {
+    let preferred_adapter = row
+        .get::<_, Option<String>>(8)?
+        .map(|raw| serde_json::from_str::<AdapterKind>(&raw))
+        .transpose()?;
+    let workspace_strategy: WorkspaceStrategyKind =
+        serde_json::from_value(Value::String(row.get(9)?))?;
+    Ok(BotDeviceBinding {
+        binding_id: BindingId(row.get(0)?),
+        bot_id: BotId(row.get(1)?),
+        project_id: row.get::<_, Option<String>>(2)?.map(ProjectId),
+        mount_id: MountId(row.get(3)?),
+        node_id: NodeId(row.get(4)?),
+        local_path: row.get(5)?,
+        platform_tag: row.get(6)?,
+        role_label: row.get(7)?,
+        preferred_adapter,
+        workspace_strategy,
+        is_primary: row.get::<_, i64>(10)? != 0,
+        last_hlc_key: row.get(11)?,
+        deleted: row.get::<_, i64>(12)? != 0,
     })
 }
 
@@ -299,6 +329,77 @@ impl Storage {
                  last_hlc_key = CASE WHEN ?2 != '' THEN ?2 ELSE last_hlc_key END
              WHERE takeover_id = ?1 AND active = 1",
             params![takeover_id, last_hlc_key],
+        )? != 0)
+    }
+
+    pub fn upsert_bot_device_binding(&self, binding: &BotDeviceBinding) -> Result<()> {
+        let preferred_adapter = binding
+            .preferred_adapter
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let strategy = label(binding.workspace_strategy)?;
+        self.db()?.execute(
+            "INSERT INTO bot_device_bindings
+             (binding_id, bot_id, project_id, mount_id, node_id, local_path,
+              platform_tag, role_label, preferred_adapter, workspace_strategy,
+              is_primary, last_hlc_key, deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)
+             ON CONFLICT (binding_id) DO UPDATE SET
+                bot_id = excluded.bot_id,
+                project_id = excluded.project_id,
+                mount_id = excluded.mount_id,
+                node_id = excluded.node_id,
+                local_path = excluded.local_path,
+                platform_tag = excluded.platform_tag,
+                role_label = excluded.role_label,
+                preferred_adapter = excluded.preferred_adapter,
+                workspace_strategy = excluded.workspace_strategy,
+                is_primary = excluded.is_primary,
+                last_hlc_key = CASE WHEN excluded.last_hlc_key != '' THEN excluded.last_hlc_key ELSE bot_device_bindings.last_hlc_key END,
+                deleted = 0",
+            params![
+                binding.binding_id.0,
+                binding.bot_id.0,
+                binding.project_id.as_ref().map(|id| &id.0),
+                binding.mount_id.0,
+                binding.node_id.0,
+                binding.local_path,
+                self.redactor.redact_str(&binding.platform_tag),
+                self.redactor.redact_str(&binding.role_label),
+                preferred_adapter,
+                strategy,
+                i64::from(binding.is_primary),
+                binding.last_hlc_key,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_bot_device_binding(
+        &self,
+        binding_id: &BindingId,
+    ) -> Result<Option<BotDeviceBinding>> {
+        self.db()?
+            .prepare(&format!("{BINDINGS} AND binding_id = ?1"))?
+            .query_and_then([&binding_id.0], binding_row)?
+            .next()
+            .transpose()
+    }
+
+    pub fn list_bot_device_bindings(&self, bot_id: &BotId) -> Result<Vec<BotDeviceBinding>> {
+        self.db()?
+            .prepare(&format!(
+                "{BINDINGS} AND bot_id = ?1 ORDER BY is_primary DESC, binding_id ASC"
+            ))?
+            .query_and_then([&bot_id.0], binding_row)?
+            .collect()
+    }
+
+    pub fn delete_bot_device_binding(&self, binding_id: &BindingId) -> Result<bool> {
+        Ok(self.db()?.execute(
+            "UPDATE bot_device_bindings SET deleted = 1 WHERE binding_id = ?1 AND deleted = 0",
+            [&binding_id.0],
         )? != 0)
     }
 }

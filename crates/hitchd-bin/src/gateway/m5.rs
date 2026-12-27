@@ -12,7 +12,8 @@ use super::{
 use async_trait::async_trait;
 use hitchd_mesh::{
     bot_token::{
-        SignedBotCapabilityToken, issue_bot_capability_token, verify_bot_capability_token,
+        SignedBotCapabilityToken, issue_bot_capability_token_with_mounts,
+        verify_bot_capability_token_with_mount,
     },
     oplog::MeshOplogStore,
     relay::Route,
@@ -192,7 +193,7 @@ fn proto_lease(lease: hitchd_workspace::MountLease) -> MountLease {
     }
 }
 
-fn workspace_lease_error(err: WorkspaceError) -> JsonRpcError {
+pub(super) fn workspace_lease_error(err: WorkspaceError) -> JsonRpcError {
     match err {
         WorkspaceError::MountLocked {
             holder_run_id,
@@ -390,11 +391,24 @@ impl GatewayState {
         } else {
             Vec::new()
         };
-        let signed = issue_bot_capability_token(
+        let allowed_mount_ids: Vec<MountId> = self
+            .hub
+            .storage
+            .list_bot_device_bindings(bot_id)
+            .map_err(internal)?
+            .into_iter()
+            .filter(|binding| {
+                bot.visible_nodes.contains(&binding.node_id)
+                    && project_id.is_none_or(|pid| binding.project_id.as_ref() == Some(pid))
+            })
+            .map(|binding| binding.mount_id)
+            .collect();
+        let signed = issue_bot_capability_token_with_mounts(
             &self.mesh.identity,
             bot.bot_id,
             bot.visible_nodes,
             allowed_profiles,
+            allowed_mount_ids,
             now_ms(),
             ttl_ms,
         )
@@ -407,13 +421,23 @@ impl GatewayState {
         token: &BotCapabilityToken,
         requested_profile: Option<&str>,
     ) -> RpcResult<()> {
+        self.verify_incoming_bot_token_with_mount(token, requested_profile, None)
+    }
+
+    pub fn verify_incoming_bot_token_with_mount(
+        &self,
+        token: &BotCapabilityToken,
+        requested_profile: Option<&str>,
+        requested_mount_id: Option<&MountId>,
+    ) -> RpcResult<()> {
         let signed: SignedBotCapabilityToken = token.clone().into();
-        verify_bot_capability_token(
+        verify_bot_capability_token_with_mount(
             &signed,
             &self.mesh.peers,
             &self.mesh.identity,
             self.mesh.identity.node_id(),
             requested_profile,
+            requested_mount_id,
             now_ms(),
         )
         .map_err(|err| error(403, &err.to_string()))
@@ -426,6 +450,23 @@ impl GatewayState {
         token: &BotCapabilityToken,
         requested_profile: Option<&str>,
     ) -> RpcResult<()> {
+        self.verify_incoming_bot_token_for_mount(
+            expected_issuer,
+            expected_bot_id,
+            token,
+            requested_profile,
+            None,
+        )
+    }
+
+    pub fn verify_incoming_bot_token_for_mount(
+        &self,
+        expected_issuer: &NodeId,
+        expected_bot_id: Option<&BotId>,
+        token: &BotCapabilityToken,
+        requested_profile: Option<&str>,
+        requested_mount_id: Option<&MountId>,
+    ) -> RpcResult<()> {
         if token.issuer_node_id != *expected_issuer {
             return Err(error(
                 403,
@@ -437,7 +478,7 @@ impl GatewayState {
         {
             return Err(error(403, "Bot capability token bot_id mismatch"));
         }
-        self.verify_incoming_bot_token(token, requested_profile)
+        self.verify_incoming_bot_token_with_mount(token, requested_profile, requested_mount_id)
     }
 
     /// Host-side first fence + signed token issuance + target-side second fence dispatch.
@@ -1116,11 +1157,24 @@ impl GatewayState {
                 encode(saved)
             }
             RpcCall::BotDelete(p) => {
+                let active_bindings = self
+                    .hub
+                    .storage
+                    .list_bot_device_bindings(&p.bot_id)
+                    .map_err(internal)?;
                 let (deleted, deactivated) = self
                     .bots
                     .delete_bot_with_deactivated(&p.bot_id)
                     .map_err(board_error)?;
                 if deleted {
+                    for binding in active_bindings {
+                        self.record_and_broadcast_op(
+                            "bot_binding",
+                            &binding.binding_id.0,
+                            "delete",
+                            json!({}),
+                        )?;
+                    }
                     for takeover in deactivated {
                         self.record_and_broadcast_op(
                             "takeover",
@@ -1186,6 +1240,129 @@ impl GatewayState {
                     .unwrap_or(bot);
                 self.bots.publish_update(saved.clone());
                 encode(saved)
+            }
+            RpcCall::BotBindingList(p) => {
+                if p.bot_id.0.trim().is_empty() {
+                    return Err(invalid());
+                }
+                encode(
+                    self.hub
+                        .storage
+                        .list_bot_device_bindings(&p.bot_id)
+                        .map_err(internal)?,
+                )
+            }
+            RpcCall::BotBindingUpsert(p) => {
+                if p.bot_id.0.trim().is_empty() || p.mount_id.0.trim().is_empty() {
+                    return Err(invalid());
+                }
+                let _bot = self
+                    .hub
+                    .storage
+                    .get_bot(&p.bot_id)
+                    .map_err(internal)?
+                    .ok_or_else(|| error(404, "Unknown bot"))?;
+                let mount = self
+                    .hub
+                    .storage
+                    .get_mount(&p.mount_id)
+                    .map_err(internal)?
+                    .ok_or_else(|| error(404, "Unknown mount"))?;
+                if let Some(ref node_id) = p.node_id
+                    && *node_id != mount.node_id
+                {
+                    return Err(invalid());
+                }
+                if let Some(ref project_id) = p.project_id
+                    && *project_id != mount.project_id
+                {
+                    return Err(invalid());
+                }
+                if let Some(ref local_path) = p.local_path
+                    && !local_path.trim().is_empty()
+                    && *local_path != mount.local_path
+                {
+                    return Err(invalid());
+                }
+                let existing_for_mount = self
+                    .hub
+                    .storage
+                    .list_bot_device_bindings(&p.bot_id)
+                    .map_err(internal)?
+                    .into_iter()
+                    .find(|b| b.mount_id == p.mount_id);
+                let binding_id = match p.binding_id {
+                    Some(id) => {
+                        if id.0.trim().is_empty() {
+                            return Err(invalid());
+                        }
+                        if let Some(existing) = existing_for_mount
+                            && existing.binding_id != id
+                        {
+                            return Err(error(
+                                409,
+                                "Bot already has an active binding for this mount",
+                            ));
+                        }
+                        id
+                    }
+                    None => existing_for_mount
+                        .map(|b| b.binding_id)
+                        .unwrap_or_else(|| BindingId(format!("bind_{}", Uuid::now_v7()))),
+                };
+                let platform_tag = p.platform_tag.unwrap_or_default();
+                let role_label = p
+                    .role_label
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "dev".to_owned());
+                let workspace_strategy = p.workspace_strategy.unwrap_or(mount.strategy_kind);
+                let is_primary = p.is_primary.unwrap_or(false);
+                self.record_and_broadcast_op(
+                    "bot_binding",
+                    &binding_id.0,
+                    "upsert",
+                    json!({
+                        "bot_id": p.bot_id,
+                        "project_id": mount.project_id,
+                        "mount_id": mount.mount_id,
+                        "node_id": mount.node_id,
+                        "local_path": mount.local_path,
+                        "platform_tag": platform_tag,
+                        "role_label": role_label,
+                        "preferred_adapter": p.preferred_adapter,
+                        "workspace_strategy": workspace_strategy,
+                        "is_primary": is_primary,
+                    }),
+                )?;
+                let saved = self
+                    .hub
+                    .storage
+                    .get_bot_device_binding(&binding_id)
+                    .map_err(internal)?
+                    .ok_or_else(invalid)?;
+                self.bots.invalidate_mind_sessions(&saved.bot_id);
+                encode(saved)
+            }
+            RpcCall::BotBindingDelete(p) => {
+                if p.binding_id.0.trim().is_empty() {
+                    return Err(invalid());
+                }
+                let existing = self
+                    .hub
+                    .storage
+                    .get_bot_device_binding(&p.binding_id)
+                    .map_err(internal)?;
+                let deleted = existing.is_some();
+                if let Some(binding) = existing {
+                    self.record_and_broadcast_op(
+                        "bot_binding",
+                        &p.binding_id.0,
+                        "delete",
+                        json!({}),
+                    )?;
+                    self.bots.invalidate_mind_sessions(&binding.bot_id);
+                }
+                encode(BotBindingDeleteResult { deleted })
             }
             RpcCall::TakeoverList(p) => encode(self.takeovers.list(p).map_err(board_error)?),
             RpcCall::TakeoverBind(p) => encode(self.bind_takeover_and_replicate(p)?),

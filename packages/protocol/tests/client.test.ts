@@ -930,3 +930,55 @@ it("routes queue_updated and turn_continuation_updated notifications and release
   expect(onContOpt).toHaveBeenCalledTimes(2);
   client.disconnect();
 });
+
+it("sends bot.binding_list, bot.binding_upsert and bot.binding_delete with typed results", async () => {
+  const { client, first } = setup();
+  const binding = {
+    binding_id: "bind-1",
+    bot_id: "bot-1",
+    project_id: "proj-1",
+    mount_id: "mnt-1",
+    node_id: "node-b",
+    local_path: "/srv/repo",
+    platform_tag: "linux-x64",
+    role_label: "core-dev",
+    preferred_adapter: { slot: "codex" },
+    workspace_strategy: "git_worktree",
+    is_primary: true,
+    last_hlc_key: "0000000000000001:00000000:node-a",
+    deleted: false,
+  } satisfies import("../src").BotDeviceBinding;
+
+  const upsertParams = {
+    binding_id: "bind-1",
+    bot_id: "bot-1",
+    project_id: "proj-1",
+    mount_id: "mnt-1",
+    node_id: "node-b",
+    local_path: "/srv/repo",
+    platform_tag: "linux-x64",
+    role_label: "core-dev",
+    preferred_adapter: { slot: "codex" },
+    workspace_strategy: "git_worktree",
+    is_primary: true,
+  } satisfies import("../src").BotBindingUpsertParams;
+
+  const calls = [
+    client.botBindingUpsert(upsertParams),
+    client.botBindingList({ bot_id: "bot-1" }),
+    client.botBindingDelete({ binding_id: "bind-1" }),
+  ];
+
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["bot.binding_upsert", upsertParams],
+    ["bot.binding_list", { bot_id: "bot-1" }],
+    ["bot.binding_delete", { binding_id: "bind-1" }],
+  ]);
+
+  const results = [binding, [binding], { deleted: true }];
+  for (const [i, { id }] of Array.from(first.sent.entries()).reverse()) {
+    first.receive({ id, result: results[i] });
+  }
+  await expect(Promise.all(calls)).resolves.toEqual(results);
+  client.disconnect();
+});

@@ -275,7 +275,13 @@ fn append(
     let actor = &op.hlc.actor_node_id.0;
     if !matches!(op.op_action.as_str(), "upsert" | "delete")
         || !matches!(Uuid::parse_str(&op.op_id), Ok(id) if id.get_version_num() == 7 && id.to_string() == op.op_id)
-        || [actor.as_str(), op.entity_id.as_str()]
+        || op.entity_kind.is_empty()
+        || op.entity_kind.len() > 64
+        || !op
+            .entity_kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || [actor.as_str(), op.entity_id.as_str(), op.entity_kind.as_str()]
             .into_iter()
             .any(|id| id.is_empty() || redactor.redact_str(id) != id)
     {
@@ -320,16 +326,16 @@ fn append(
     )?.exists(params![op.hlc.physical_ms, op.hlc.logical, actor, op.entity_kind, op.entity_id])? {
         return Ok(false);
     }
-    project(db, op)
+    project(db, op, receiving_node.is_some())
 }
 
 // SQL identifiers and JSON mappings are fixed here. Peer values are bound parameters.
 // Comments and worker profiles carry no `last_hlc_key` column; LWW ordering for them is
 // enforced by the `mesh_oplog` HLC check in `append()` before `project()` runs.
-fn project(db: &Connection, op: &MeshOpRecord) -> Result<bool> {
+fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Result<bool> {
     let key = op.hlc.canonical_key();
     if op.op_action == "delete" {
-        return project_delete(db, op, &key);
+        return project_delete(db, op, &key, allow_unknown_entity);
     }
     let obj = op.payload_json.as_object().ok_or(OplogError::InvalidOp)?;
     match op.entity_kind.as_str() {
@@ -594,11 +600,88 @@ fn project(db: &Connection, op: &MeshOpRecord) -> Result<bool> {
             )?;
             Ok(count == 1)
         }
+        "bot_binding" => {
+            let bot_id = req_str(obj, "bot_id")?;
+            let project_id = opt_str(obj, "project_id")?;
+            let mount_id = req_str(obj, "mount_id")?;
+            let node_id = req_str(obj, "node_id")?;
+            let local_path = req_str(obj, "local_path")?;
+            let platform_tag = opt_str(obj, "platform_tag")?.unwrap_or("");
+            let role_label = opt_str(obj, "role_label")?.unwrap_or("dev");
+            let preferred_adapter = opt_typed_json_object::<AdapterKind>(obj, "preferred_adapter")?;
+            let workspace_strategy = opt_enum_str::<WorkspaceStrategyKind>(
+                obj,
+                "workspace_strategy",
+                "git_worktree",
+            )?;
+            let is_primary = opt_bool_int(obj, "is_primary", 0)?;
+            // Resolve concurrent active (bot_id, mount_id) bindings via HLC LWW before upsert
+            // so the partial unique index idx_bot_bindings_bot_mount never aborts replication.
+            if let Some((conflict_id, conflict_hlc)) = db
+                .prepare_cached(
+                    "SELECT binding_id, last_hlc_key FROM bot_device_bindings
+                     WHERE bot_id = ?1 AND mount_id = ?2 AND deleted = 0 AND binding_id != ?3",
+                )?
+                .query_row(params![bot_id, mount_id, op.entity_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?
+            {
+                if conflict_hlc >= key {
+                    return Ok(false);
+                }
+                db.execute(
+                    "UPDATE bot_device_bindings SET deleted = 1, last_hlc_key = ?2
+                     WHERE binding_id = ?1",
+                    params![conflict_id, key],
+                )?;
+            }
+            let count = db.execute(
+                "INSERT INTO bot_device_bindings
+                 (binding_id,bot_id,project_id,mount_id,node_id,local_path,platform_tag,role_label,preferred_adapter,workspace_strategy,is_primary,last_hlc_key,deleted)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0)
+                 ON CONFLICT(binding_id) DO UPDATE SET
+                    bot_id=excluded.bot_id,
+                    project_id=excluded.project_id,
+                    mount_id=excluded.mount_id,
+                    node_id=excluded.node_id,
+                    local_path=excluded.local_path,
+                    platform_tag=excluded.platform_tag,
+                    role_label=excluded.role_label,
+                    preferred_adapter=excluded.preferred_adapter,
+                    workspace_strategy=excluded.workspace_strategy,
+                    is_primary=excluded.is_primary,
+                    last_hlc_key=excluded.last_hlc_key,
+                    deleted=0
+                 WHERE last_hlc_key < ?12",
+                params![
+                    op.entity_id,
+                    bot_id,
+                    project_id,
+                    mount_id,
+                    node_id,
+                    local_path,
+                    platform_tag,
+                    role_label,
+                    preferred_adapter,
+                    workspace_strategy,
+                    is_primary,
+                    key
+                ],
+            )?;
+            Ok(count == 1)
+        }
+        _ if allow_unknown_entity => Ok(false),
         _ => Err(OplogError::InvalidOp),
     }
 }
 
-fn project_delete(db: &Connection, op: &MeshOpRecord, key: &str) -> Result<bool> {
+fn project_delete(
+    db: &Connection,
+    op: &MeshOpRecord,
+    key: &str,
+    allow_unknown_entity: bool,
+) -> Result<bool> {
     match op.entity_kind.as_str() {
         "comment" => {
             db.execute(
@@ -620,7 +703,9 @@ fn project_delete(db: &Connection, op: &MeshOpRecord, key: &str) -> Result<bool>
                 "mount" => ("project_mounts", "mount_id", "deleted=1"),
                 "issue" => ("board_issues", "issue_id", "deleted=1"),
                 "bot" => ("bots", "bot_id", "deleted=1"),
+                "bot_binding" => ("bot_device_bindings", "binding_id", "deleted=1"),
                 "takeover" => ("project_takeovers", "takeover_id", "active=0"),
+                _ if allow_unknown_entity => return Ok(false),
                 _ => return Err(OplogError::InvalidOp),
             };
             let changed = db.execute(

@@ -133,8 +133,16 @@ impl Storage {
             return Err(StorageError::UnsupportedVersion(version));
         }
         if version < latest {
-            for sql in &migrations::MIGRATIONS[version as usize..] {
-                tx.execute_batch(sql)?;
+            for (idx, sql) in migrations::MIGRATIONS
+                .iter()
+                .enumerate()
+                .skip(version as usize)
+            {
+                if idx == 8 {
+                    apply_v9_migration_idempotent(&tx, sql)?;
+                } else {
+                    tx.execute_batch(sql)?;
+                }
             }
             tx.pragma_update(None, "user_version", latest)?;
         }
@@ -178,6 +186,40 @@ fn parse_adapter_slot(slot: String) -> Result<AdapterKind> {
     } else {
         Ok(serde_json::from_value(serde_json::json!({ "slot": slot }))?)
     }
+}
+
+fn has_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str) -> Result<bool> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        rusqlite::params![table, column],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn apply_v9_migration_idempotent(tx: &rusqlite::Transaction<'_>, sql: &str) -> Result<()> {
+    let has_primary = has_column(tx, "bots", "primary_project_id")?;
+    let has_kind = has_column(tx, "bots", "bot_kind")?;
+    if !has_primary && !has_kind {
+        tx.execute_batch(sql)?;
+        return Ok(());
+    }
+    if !has_primary {
+        tx.execute_batch("ALTER TABLE bots ADD COLUMN primary_project_id TEXT;")?;
+    }
+    if !has_kind {
+        tx.execute_batch(
+            "ALTER TABLE bots ADD COLUMN bot_kind TEXT NOT NULL DEFAULT 'project_owner';",
+        )?;
+    }
+    let table_ddl = sql
+        .find("CREATE TABLE")
+        .map(|offset| &sql[offset..])
+        .unwrap_or("");
+    if !table_ddl.is_empty() {
+        tx.execute_batch(table_ddl)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
