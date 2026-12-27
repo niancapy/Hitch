@@ -1,5 +1,5 @@
 import type {
-  BoardUpdateEvent, BotGroupMessage, BotGroupRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
+  AgentCapabilitiesRefreshResult, BoardUpdateEvent, BotGroupMessage, BotGroupRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
   NodeQuotaSummary, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
@@ -28,6 +28,7 @@ export interface ClientOptions {
   onTakeoverUpdated?: (takeover: ProjectTakeover) => void;
   onQueueUpdated?: (event: QueueUpdatedNotification) => void;
   onTurnContinuationUpdated?: (event: TurnContinuationUpdatedNotification) => void;
+  onCapabilitiesUpdated?: (event: AgentCapabilitiesRefreshResult) => void;
   onError?: (error: Error) => void;
 }
 
@@ -67,6 +68,7 @@ export class HitchRpcClient implements RpcClient {
   private takeoverListeners = new Set<(takeover: ProjectTakeover) => void>();
   private queueListeners = new Set<(event: QueueUpdatedNotification) => void>();
   private turnContinuationListeners = new Set<(event: TurnContinuationUpdatedNotification) => void>();
+  private capabilitiesListeners = new Set<(event: AgentCapabilitiesRefreshResult) => void>();
   private inputErrorListeners = new Set<(ptyId: string, error: Error) => void>();
   private status: ConnectionState = "disconnected";
 
@@ -153,6 +155,7 @@ export class HitchRpcClient implements RpcClient {
     this.takeoverListeners.clear();
     this.queueListeners.clear();
     this.turnContinuationListeners.clear();
+    this.capabilitiesListeners.clear();
     this.inputErrorListeners.clear();
     socket?.close();
     this.setState("disconnected");
@@ -209,6 +212,10 @@ export class HitchRpcClient implements RpcClient {
         case "event.turn_continuation_updated":
           this.options.onTurnContinuationUpdated?.(frame.params);
           for (const notify of this.turnContinuationListeners) notify(frame.params);
+          return;
+        case "event.capabilities_updated":
+          this.options.onCapabilitiesUpdated?.(frame.params);
+          for (const notify of this.capabilitiesListeners) notify(frame.params);
           return;
       }
       return;
@@ -599,6 +606,11 @@ export class HitchRpcClient implements RpcClient {
   onTurnContinuationUpdated(listener: (event: TurnContinuationUpdatedNotification) => void) {
     this.turnContinuationListeners.add(listener);
     return () => { this.turnContinuationListeners.delete(listener); };
+  }
+
+  onCapabilitiesUpdated(listener: (event: AgentCapabilitiesRefreshResult) => void) {
+    this.capabilitiesListeners.add(listener);
+    return () => { this.capabilitiesListeners.delete(listener); };
   }
 
   projectList(params: Params<"project.list"> = {}) {

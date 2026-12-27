@@ -253,11 +253,11 @@ function resolveEffortCapabilitiesForTarget(
   const slotCfg = snapshot.agent_configs.find(s => adapterKey(s.adapter) === targetSlotKey);
   const cap = capabilities?.find(c => c.adapter_slot === targetSlotKey);
   const { models: richModels, explicitSlotEfforts } = extractEngineModels(targetSlotKey, snapshot, cap);
-  const trimmedModel = targetModelId.trim();
+  const trimmedModel = targetModelId.trim() || (cap?.default_model ?? "").trim();
   const modelMeta = trimmedModel ? richModels.find(m => m.id === trimmedModel) : undefined;
   const explicitEfforts =
     modelMeta?.reasoningEfforts !== undefined ? modelMeta.reasoningEfforts : explicitSlotEfforts;
-  const rawDefault = (modelMeta?.defaultEffort ?? slotCfg?.default_effort ?? "").trim();
+  const rawDefault = (modelMeta?.defaultEffort ?? slotCfg?.default_effort ?? cap?.default_effort ?? "").trim();
   const defaultEffort =
     explicitEfforts !== undefined
       ? (rawDefault && explicitEfforts.includes(rawDefault) ? rawDefault : "")
@@ -646,7 +646,7 @@ export function Composer({
   const modelChanged = trimmedModelValue !== trimmedInitialModel;
   const effortChanged = trimmedEffortValue !== trimmedInitialEffort;
   const modelOrEffortChanged = modelChanged || effortChanged;
-  const fallbackDefaultModel = (slot?.default_model || models[0] || "").trim();
+  const fallbackDefaultModel = (slot?.default_model || activeCapability?.default_model || models[0] || "").trim();
   const effortNeedsModel = Boolean(
     !editingQueue && !trimmedModelValue && modelOrEffortChanged && !fallbackDefaultModel,
   );

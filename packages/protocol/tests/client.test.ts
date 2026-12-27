@@ -80,6 +80,50 @@ it("routes quota updates and releases listeners", () => {
   expect(quota.mock.calls).toEqual([[{ node_id: "n" }]]);
 });
 
+it("routes event.capabilities_updated to option and listener callbacks and releases listeners", () => {
+  vi.useFakeTimers();
+  const socket = new Socket();
+  const fromOption = vi.fn();
+  const client = new HitchRpcClient("ws://test/ws", {
+    socketFactory: () => socket,
+    onCapabilitiesUpdated: fromOption,
+    timeoutMs: 1000,
+  });
+  client.connect();
+  socket.onopen!();
+  const fromListener = vi.fn();
+  const off = client.onCapabilitiesUpdated(fromListener);
+  const payload = {
+    entries: [{
+      adapter_slot: "codex",
+      capability_source_version: "0.104.0",
+      models: ["gpt-5.4"],
+      model_info: [{
+        id: "gpt-5.4",
+        label: "GPT-5.4",
+        source: "codex_cache",
+        reasoning_efforts: ["low", "medium", "high"],
+        default_effort: "high",
+        context_window: 1_000_000,
+      }],
+      reasoning_efforts: ["low", "medium", "high"],
+      default_model: "gpt-5.4",
+      default_effort: "high",
+      modes: ["read_only", "ask", "auto"],
+      has_model_select: true,
+      authority: "authoritative",
+      stale_reason: null,
+      probed_at_ms: 100,
+    }],
+    degraded_slots: [],
+  };
+  socket.receive({ method: "event.capabilities_updated", params: payload });
+  off();
+  socket.receive({ method: "event.capabilities_updated", params: { entries: [], degraded_slots: [] } });
+  expect(fromOption.mock.calls).toEqual([[payload], [{ entries: [], degraded_slots: [] }]]);
+  expect(fromListener.mock.calls).toEqual([[payload]]);
+});
+
 it("sends all M5 project, mount, lease, board, bot and takeover methods", async () => {
   const { client, first } = setup();
   const project = {

@@ -2113,6 +2113,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             (adapter.slot === "builtin_pi"
               ? snapshot?.builtin_pi_providers.flatMap(p => p.models.map(m => `${p.name}/${m}`))[0]?.trim()
               : "") ||
+            gateway.capabilitiesByNode[snapshot?.node_id ?? ""]?.find(c => c.adapter_slot === adapterKey(adapter))?.default_model?.trim() ||
             gateway.capabilitiesByNode[snapshot?.node_id ?? ""]?.find(c => c.adapter_slot === adapterKey(adapter))?.models[0]?.trim() ||
             ""
           : "");

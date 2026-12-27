@@ -13,7 +13,7 @@ import {
 } from "@hitch/ui-core";
 import { appendThreadEventsBatch, isBatchableDeltaEvent } from "./threadEventBatch";
 import {
-  HitchRpcClient, type BuiltinPiProvidersSnapshot, type CachedAgentCapability, type HostsListResult, type ClientOptions, type ConnectionState,
+  HitchRpcClient, type AgentCapabilitiesRefreshResult, type BuiltinPiProvidersSnapshot, type CachedAgentCapability, type HostsListResult, type ClientOptions, type ConnectionState,
   type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ProjectSummary, type ProjectMount, type BoardIssue, type BoardComment, type RunArtifact,
@@ -274,9 +274,12 @@ export function useGateway(
   const [degradedCapabilitiesByNode, setDegradedCapabilitiesByNode] = useState<Record<string, string[]>>({});
   const capabilitiesVersion = useRef(new Map<string, number>());
   const capabilitiesAppliedVersion = useRef(new Map<string, number>());
+  const inFlightForceCapabilitiesVersion = useRef(new Map<string, number>());
   const capabilitiesAttemptedRef = useRef(new Set<string>());
   const capabilitiesConfigSigRef = useRef(new Map<string, string>());
   const capabilitiesForceRevisionRef = useRef(new Map<string, number>());
+  const pendingLocalCapabilitiesRef = useRef<AgentCapabilitiesRefreshResult | null>(null);
+  const localNodeIdRef = useRef("");
   const [settingsId, setSettingsId] = useState("");
   const settingsIdRef = useRef("");
   settingsIdRef.current = settingsId;
@@ -743,6 +746,8 @@ export function useGateway(
       if (nextState !== "connected") {
         flushPendingThreadEvents();
         deferredQueueErrorRef.current = null;
+        pendingLocalCapabilitiesRef.current = null;
+        inFlightForceCapabilitiesVersion.current.clear();
         capabilitiesAttemptedRef.current.clear();
         capabilitiesConfigSigRef.current.clear();
       } else if (prevState !== "connected") {
@@ -762,6 +767,17 @@ export function useGateway(
     onTakeoverUpdated: upsertTakeoverState,
     onQueueUpdated: applyQueueUpdate,
     onTurnContinuationUpdated: applyTurnContinuationUpdate,
+    onCapabilitiesUpdated(result) {
+      if (stateRef.current !== "connected") return;
+      const localNodeId = localNodeIdRef.current;
+      if (!localNodeId) {
+        pendingLocalCapabilitiesRef.current = result;
+        return;
+      }
+      const version = (capabilitiesVersion.current.get(localNodeId) ?? 0) + 1;
+      capabilitiesVersion.current.set(localNodeId, version);
+      applyCapabilitiesResult(localNodeId, result, version, true);
+    },
     onInboxItem: applyInboxItem,
     onProposalUpdated({ item, status }) {
       if (!("proposal_id" in item)) return;
@@ -1543,6 +1559,83 @@ export function useGateway(
     return capabilitiesConfigSigRef.current.get(nodeId);
   }
 
+  function mergeCapabilitiesEntries(
+    existing: CachedAgentCapability[],
+    entries: CachedAgentCapability[],
+    degradedSlots: string[],
+  ): CachedAgentCapability[] {
+    if (degradedSlots.length === 0 && !entries.some(e => e.models.length === 0 && e.stale_reason)) {
+      return entries;
+    }
+    const degradedSet = new Set(degradedSlots);
+    const prevBySlot = new Map(existing.map(item => [item.adapter_slot, item]));
+    const merged = entries.map(entry => {
+      const prev = prevBySlot.get(entry.adapter_slot);
+      if (
+        prev &&
+        prev.models.length > 0 &&
+        entry.models.length === 0 &&
+        (degradedSet.has(entry.adapter_slot) || Boolean(entry.stale_reason))
+      ) {
+        return {
+          ...entry,
+          models: prev.models,
+          ...(prev.model_info && prev.model_info.length > 0 ? { model_info: prev.model_info } : {}),
+          ...(prev.reasoning_efforts && prev.reasoning_efforts.length > 0
+            ? { reasoning_efforts: prev.reasoning_efforts }
+            : {}),
+          ...(prev.default_model ? { default_model: prev.default_model } : {}),
+          ...(prev.default_effort ? { default_effort: prev.default_effort } : {}),
+        };
+      }
+      return entry;
+    });
+    const mergedSlots = new Set(merged.map(item => item.adapter_slot));
+    for (const prev of existing) {
+      if (prev.models.length > 0 && degradedSet.has(prev.adapter_slot) && !mergedSlots.has(prev.adapter_slot)) {
+        merged.push(prev);
+      }
+    }
+    return merged;
+  }
+
+  function applyCapabilitiesResult(
+    nodeId: string,
+    result: AgentCapabilitiesRefreshResult | null | undefined,
+    version: number,
+    isPush = false,
+  ) {
+    const entries = Array.isArray(result?.entries) ? result.entries : null;
+    if (!entries) return;
+    const degradedSlots = Array.isArray(result?.degraded_slots) ? result.degraded_slots : [];
+    const lastApplied = capabilitiesAppliedVersion.current.get(nodeId) ?? 0;
+    if (!isPush && version <= lastApplied) return;
+    if (isPush) {
+      const inFlightForceVer = inFlightForceCapabilitiesVersion.current.get(nodeId);
+      if (inFlightForceVer !== undefined) {
+        capabilitiesAppliedVersion.current.set(nodeId, Math.max(lastApplied, inFlightForceVer - 1));
+      } else {
+        capabilitiesAppliedVersion.current.set(nodeId, Math.max(lastApplied, version));
+      }
+    } else {
+      capabilitiesAppliedVersion.current.set(nodeId, version);
+    }
+    setCapabilitiesByNode(current => ({
+      ...current,
+      [nodeId]: mergeCapabilitiesEntries(current[nodeId] ?? [], entries, degradedSlots),
+    }));
+    setDegradedCapabilitiesByNode(current => {
+      const prev = current[nodeId] ?? [];
+      if (
+        prev.length === degradedSlots.length &&
+        prev.every((slot, idx) => slot === degradedSlots[idx])
+      ) {
+        return current;
+      }
+      return { ...current, [nodeId]: degradedSlots };
+    });
+  }
+
   async function loadNodeCapabilities(
     nodeId: string,
     force = false,
@@ -1577,57 +1670,22 @@ export function useGateway(
     }
     const version = (capabilitiesVersion.current.get(nodeId) ?? 0) + 1;
     capabilitiesVersion.current.set(nodeId, version);
+    if (force) {
+      inFlightForceCapabilitiesVersion.current.set(nodeId, version);
+    }
     try {
       const result = await client.agentCapabilitiesRefresh({ node_id: nodeId, force });
-      const entries = Array.isArray(result?.entries) ? result.entries : null;
-      const degradedSlots = Array.isArray(result?.degraded_slots) ? result.degraded_slots : [];
-      const lastApplied = capabilitiesAppliedVersion.current.get(nodeId) ?? 0;
-      if (entries && version > lastApplied) {
-        capabilitiesAppliedVersion.current.set(nodeId, version);
-        setCapabilitiesByNode(current => {
-          const existing = current[nodeId] ?? [];
-          if (degradedSlots.length === 0 && !entries.some(e => e.models.length === 0 && e.stale_reason)) {
-            return { ...current, [nodeId]: entries };
-          }
-          const degradedSet = new Set(degradedSlots);
-          const prevBySlot = new Map(existing.map(item => [item.adapter_slot, item]));
-          const merged = entries.map(entry => {
-            const prev = prevBySlot.get(entry.adapter_slot);
-            if (
-              prev &&
-              prev.models.length > 0 &&
-              entry.models.length === 0 &&
-              (degradedSet.has(entry.adapter_slot) || Boolean(entry.stale_reason))
-            ) {
-              return { ...entry, models: prev.models };
-            }
-            return entry;
-          });
-          const mergedSlots = new Set(merged.map(item => item.adapter_slot));
-          for (const prev of existing) {
-            if (prev.models.length > 0 && degradedSet.has(prev.adapter_slot) && !mergedSlots.has(prev.adapter_slot)) {
-              merged.push(prev);
-            }
-          }
-          return { ...current, [nodeId]: merged };
-        });
-        setDegradedCapabilitiesByNode(current => {
-          const prev = current[nodeId] ?? [];
-          if (
-            prev.length === degradedSlots.length &&
-            prev.every((slot, idx) => slot === degradedSlots[idx])
-          ) {
-            return current;
-          }
-          return { ...current, [nodeId]: degradedSlots };
-        });
-      }
+      applyCapabilitiesResult(nodeId, result, version, false);
     } catch (err) {
       // Preserve previously succeeded model candidates for this node on refresh failure.
       // Surface real RPC failures while ignoring missing-method (-32601) and unmocked test stubs.
       const code = (err as { code?: unknown } | null)?.code;
       if (typeof code === "number" && code !== -32601) {
         setError("模型能力刷新失败，已保留原有模型候选 · " + ((err as Error)?.message || String(err)));
+      }
+    } finally {
+      if (force && inFlightForceCapabilitiesVersion.current.get(nodeId) === version) {
+        inFlightForceCapabilitiesVersion.current.delete(nodeId);
       }
     }
   }
@@ -2044,7 +2102,15 @@ export function useGateway(
         const health = await response.json();
         if (!health.node_id) throw new Error("设备缺少 node_id");
         if (controller.signal.aborted) return;
+        localNodeIdRef.current = health.node_id;
         setLocal(health);
+        if (pendingLocalCapabilitiesRef.current) {
+          const pending = pendingLocalCapabilitiesRef.current;
+          pendingLocalCapabilitiesRef.current = null;
+          const pushVersion = (capabilitiesVersion.current.get(health.node_id) ?? 0) + 1;
+          capabilitiesVersion.current.set(health.node_id, pushVersion);
+          applyCapabilitiesResult(health.node_id, pending, pushVersion, true);
+        }
 
         // Kick off non-critical workbench lists concurrently without blocking global `busy` / chat input.
         backgroundStarted = true;

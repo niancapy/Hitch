@@ -16,6 +16,7 @@ import { Button, Input } from "../primitives";
 export type RichModelCandidate = {
   id: string;
   displayName: string;
+  description?: string;
   contextWindow?: number;
   reasoningEfforts?: string[];
   defaultEffort?: string | null;
@@ -110,19 +111,23 @@ function parseRichModelEntry(raw: unknown): RichModelCandidate | null {
   const id = idRaw.trim();
   if (!id) return null;
   const displayNameRaw =
-    (typeof rec.display_name === "string" && rec.display_name.trim()) ||
     (typeof rec.label === "string" && rec.label.trim()) ||
+    (typeof rec.display_name === "string" && rec.display_name.trim()) ||
     (typeof rec.name === "string" && rec.name.trim()) ||
     id;
+  const description =
+    typeof rec.description === "string" && rec.description.trim() ? rec.description.trim() : undefined;
   const contextWindow =
     typeof rec.context_window === "number" && Number.isFinite(rec.context_window) && rec.context_window > 0
       ? rec.context_window
       : undefined;
   const reasoningEfforts = parseEffortList(rec.reasoning_efforts);
-  const defaultEffort = typeof rec.default_effort === "string" ? rec.default_effort.trim() : null;
+  const defaultEffort =
+    typeof rec.default_effort === "string" && rec.default_effort.trim() ? rec.default_effort.trim() : null;
   return {
     id,
     displayName: displayNameRaw,
+    description,
     contextWindow,
     reasoningEfforts,
     defaultEffort,
@@ -146,6 +151,7 @@ export function extractEngineModels(
     byId.set(candidate.id, {
       id: candidate.id,
       displayName: candidate.displayName !== candidate.id ? candidate.displayName : prev.displayName,
+      description: candidate.description ?? prev.description,
       contextWindow: candidate.contextWindow ?? prev.contextWindow,
       reasoningEfforts: candidate.reasoningEfforts ?? prev.reasoningEfforts,
       defaultEffort: candidate.defaultEffort ?? prev.defaultEffort,
@@ -163,7 +169,10 @@ export function extractEngineModels(
 
   const capAny = capability as (CachedAgentCapability & Record<string, unknown>) | undefined;
   if (capAny) {
-    // Support future 76-A structured model metadata arrays (model_entries / model_details / catalog)
+    // 78-A canonical structured metadata (`model_info`), plus legacy fallback keys
+    if (Array.isArray(capAny.model_info)) {
+      for (const item of capAny.model_info) addCandidate(parseRichModelEntry(item));
+    }
     for (const field of ["model_entries", "model_details", "catalog", "rich_models"] as const) {
       const list = capAny[field];
       if (Array.isArray(list)) {
@@ -280,8 +289,8 @@ export function ModelPickerPopover({
       list.push({
         slotKey: unlistedSlotKey,
         label: adapterSlotDisplayName(unlistedSlotKey, true),
-        defaultModel: "",
-        defaultEffort: "",
+        defaultModel: cap?.default_model ?? "",
+        defaultEffort: cap?.default_effort ?? "",
         models,
         reasoningEfforts: slotEfforts,
         explicitReasoningEfforts: explicitSlotEfforts,
@@ -301,8 +310,8 @@ export function ModelPickerPopover({
         slotKey,
         adapter: cfg.adapter,
         label: adapterDisplayName(cfg.adapter, { compact: true, fallbackLabel: cfg.label }),
-        defaultModel: cfg.default_model ?? "",
-        defaultEffort: cfg.default_effort ?? "",
+        defaultModel: cfg.default_model ?? cap?.default_model ?? "",
+        defaultEffort: cfg.default_effort ?? cap?.default_effort ?? "",
         models,
         reasoningEfforts: slotEfforts,
         explicitReasoningEfforts: explicitSlotEfforts,
@@ -362,7 +371,8 @@ export function ModelPickerPopover({
           if (
             engineMatches ||
             model.displayName.toLowerCase().includes(query) ||
-            model.id.toLowerCase().includes(query)
+            model.id.toLowerCase().includes(query) ||
+            (model.description?.toLowerCase().includes(query) ?? false)
           ) {
             matched.push({ slotKey: engine.slotKey, engineLabel: engine.label, model });
           }
@@ -386,8 +396,13 @@ export function ModelPickerPopover({
 
   // Resolve active model candidate for trigger label & reasoning efforts
   const activeModelId = modelValue.trim();
-  const activeModelMeta = activeEngine?.models.find(m => m.id === activeModelId);
-  const triggerModelLabel = activeModelMeta?.displayName || activeModelId || (activeEngine ? `${activeEngine.label} 默认` : "未启用引擎");
+  const resolvedActiveModelId = activeModelId || activeEngine?.defaultModel || "";
+  const activeModelMeta = activeEngine?.models.find(m => m.id === resolvedActiveModelId);
+  const triggerModelLabel =
+    activeModelMeta?.displayName ||
+    activeModelId ||
+    activeEngine?.defaultModel ||
+    (activeEngine ? `${activeEngine.label} 默认` : "未启用引擎");
   const activeExplicitEfforts =
     activeModelMeta?.reasoningEfforts !== undefined
       ? activeModelMeta.reasoningEfforts
@@ -403,8 +418,8 @@ export function ModelPickerPopover({
   const sliderEngine = viewedEngine ?? activeEngine;
   const sliderModelMeta =
     sliderEngine?.slotKey === activeEngine?.slotKey
-      ? sliderEngine?.models.find(m => m.id === activeModelId)
-      : sliderEngine?.models[0];
+      ? sliderEngine?.models.find(m => m.id === resolvedActiveModelId)
+      : sliderEngine?.models.find(m => m.id === sliderEngine.defaultModel) ?? sliderEngine?.models[0];
   const sliderExplicitEfforts =
     sliderModelMeta?.reasoningEfforts !== undefined
       ? sliderModelMeta.reasoningEfforts
@@ -682,6 +697,7 @@ export function ModelPickerPopover({
                                 type="button"
                                 role="option"
                                 aria-selected={selected}
+                                title={row.model.description || undefined}
                                 className={`orca-mp-option${selected ? " is-selected" : ""}${flatIdx === highlightIdx ? " is-highlighted" : ""}`}
                                 onMouseEnter={() => setHighlightIdx(flatIdx)}
                                 onClick={() => {
@@ -722,6 +738,7 @@ export function ModelPickerPopover({
                           type="button"
                           role="option"
                           aria-selected={selected}
+                          title={row.model.description || undefined}
                           className={`orca-mp-option${selected ? " is-selected" : ""}${idx === highlightIdx ? " is-highlighted" : ""}`}
                           onMouseEnter={() => setHighlightIdx(idx)}
                           onClick={() => {
