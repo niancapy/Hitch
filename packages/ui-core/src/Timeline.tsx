@@ -45,9 +45,17 @@ export function projectVisibleEvents(events: readonly ThreadEvent[]) {
   return visible;
 }
 
-export function eventText({ payload }: ThreadEvent) {
+// Bot DMs are persisted before wakeup. Only a subsequent turn_started starts a wait.
+export function isBotDirectMessage({ event_kind, payload }: ThreadEvent): boolean {
+  return event_kind === "user_message" && !!payload && typeof payload === "object"
+    && !Array.isArray(payload) && payload.channel === "bot_dm";
+}
+
+export function eventText(event: ThreadEvent) {
+  const { payload } = event;
   if (typeof payload === "string") return payload;
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    if (isBotDirectMessage(event)) return `Bot · ${payload.sender_id}\n${payload.text}`;
     const text = payload.text ?? payload.delta ?? payload.message ?? payload.error;
     if (typeof text === "string") return text;
   }
@@ -253,7 +261,7 @@ function turnPromptPreview(events: readonly ThreadEvent[], index: number): strin
 
 function isTurnLive(events: readonly ThreadEvent[]): boolean {
   const last = events.at(-1);
-  if (!last) return false;
+  if (!last || isBotDirectMessage(last)) return false;
   return !["turn_completed", "turn_failed", "turn_cancelled", "rolled_back"].includes(last.event_kind);
 }
 

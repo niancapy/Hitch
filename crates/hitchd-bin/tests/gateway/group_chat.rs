@@ -53,7 +53,7 @@ impl AcpEndpoint for Recorder {
     }
 }
 
-async fn rpc(ws: &mut Client, method: &str, params: Value) -> Value {
+pub(super) async fn rpc(ws: &mut Client, method: &str, params: Value) -> Value {
     let reply = call(ws, method, params).await;
     assert!(reply.get("result").is_some(), "{method} {reply}");
     reply["result"].clone()
@@ -85,7 +85,7 @@ async fn node(id: &str, recorder: &Recorder) -> Server {
     server
 }
 
-async fn until(mut condition: impl FnMut() -> bool) {
+pub(super) async fn until(mut condition: impl FnMut() -> bool) {
     timeout(Duration::from_secs(10), async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(20)).await;

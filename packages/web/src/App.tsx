@@ -8,7 +8,7 @@ import {
   Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, eventText, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconBellOff, IconBoard, IconBots, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
   IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconObservability, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconStop, IconSun, IconTerminal, Inbox, Input, ProposalCard, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
-  HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
+  GroupChatPanel, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
   type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
@@ -3158,16 +3158,25 @@ export function App({ socketFactory, onBackgroundPermission }: {
     })();
   }
 
+  function openGroup(groupId: string) {
+    navigatePage("groups");
+    gateway.selectGroup(groupId);
+  }
+
   const sidebar = (
     <OrcaSidebar
       bots={gateway.bots}
+      groups={gateway.groups}
+      selectedGroupId={page === "groups" ? gateway.activeGroupId : undefined}
+      onOpenGroup={openGroup}
+      onCreateGroup={() => openGroup("")}
       projects={gateway.projects}
       mounts={gateway.mounts}
       threads={sidebarThreadItems}
       terminals={terminals}
       onlineDevices={online}
       localNodeId={local?.node_id}
-      selectedId={id}
+      selectedId={page === "groups" ? "" : id}
       busy={busy}
       shortcutLabel={cmdKShortcut}
       preferences={sidebarPrefs}
@@ -3535,7 +3544,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         })} onSend={send} onCancel={active && last ? () => cancel({ thread_id: id, turn_id: last.turn_id }) : undefined} />}
   </>;
 
-  const pageTitle = page === "studio" && terminal ? terminal.title
+  const pageTitle = page === "groups"
+    ? gateway.groups.find(group => group.group_id === gateway.activeGroupId)?.name ?? "新建群聊"
+    : page === "studio" && terminal ? terminal.title
     : page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1];
 
   return <Workbench rail={rail} sidebar={sidebar} inspector={details} inspectorOpen={inspector}
@@ -3661,6 +3672,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
         {error}
       </>
     )}
+    {page === "groups" && <GroupChatPanel
+      key={gateway.activeGroupId} embedded busy={busy}
+      groups={gateway.groups} activeGroupId={gateway.activeGroupId}
+      availableBots={gateway.bots} messages={gateway.groupMessages}
+      nodeLabels={Object.fromEntries(nodes.map(node => [node.id, node.name]))}
+      onCancelCreate={() => navigatePage("studio")}
+      onCreateGroup={async payload => {
+        const epoch = chatNavEpochRef.current;
+        const groupId = await gateway.createGroup(payload);
+        if (pageRef.current === "groups" && epoch === chatNavEpochRef.current) gateway.selectGroup(groupId);
+      }}
+      onAddMember={gateway.addGroupMember} onRemoveMember={gateway.removeGroupMember}
+      onSendMessage={gateway.postGroupMessage}
+    />}
     {page === "board" && <BoardWorkbench
       projects={gateway.projects} mounts={gateway.mounts} issues={gateway.issues}
       nodes={nodes} profiles={gateway.profiles}

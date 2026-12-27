@@ -25,6 +25,14 @@ it("projects rollback boundaries in sequence order and retains each current mark
   expect(projectVisibleEvents([...replay, reset])).toEqual([reset]);
 });
 
+it("shows a delivered bot DM without inventing a running turn", () => {
+  render(<Timeline busy={false} onRollback={vi.fn()} turnStartedAtMs={1000} events={[
+    event(1, "user_message", { channel: "bot_dm", sender_id: "miya", text: "已处理", chain_depth: 4 }),
+  ]} />);
+  expect(screen.getByText("Bot · miya 已处理")).toBeTruthy();
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
 it("groups streamed content and shows tools, thoughts and quota failures", () => {
   render(<Timeline busy={false} onRollback={vi.fn()} events={[
     event(1, "thought_delta", { text: "分析" }),

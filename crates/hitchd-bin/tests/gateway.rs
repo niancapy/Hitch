@@ -20,6 +20,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 
 #[path = "gateway/alma_scheduling.rs"]
 mod alma_scheduling;
+#[path = "gateway/bot_ecosystem_e2e.rs"]
+mod bot_ecosystem_e2e;
 #[path = "gateway/group_chat.rs"] mod group_chat;
 #[path = "gateway/bot_bindings.rs"]
 mod bot_bindings;

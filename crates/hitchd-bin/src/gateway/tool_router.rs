@@ -8,6 +8,7 @@ use hitchd_orchestrator::{
     board_mcp::handle_board_mcp_request,
     bot_host::{BotMindProvider, build_caller_scope},
     bot_mind::{BotMindError, MindReadTarget, Mistake},
+    channels::OutboundChannelKind,
 };
 use hitchd_protocol::*;
 use serde::Deserialize;
@@ -40,6 +41,8 @@ enum Tool {
     MsgSend {
         targets: Vec<Target>,
         text: String,
+        #[serde(default)]
+        mentions: Vec<String>,
     },
     WorkerDispatch {
         op: String,
@@ -91,9 +94,12 @@ enum MindOperation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Target {
-    channel: String,
-    id: Option<String>,
+pub(super) struct Target {
+    pub channel: OutboundChannelKind,
+    pub id: Option<String>,
+    pub text: Option<String>,
+    pub mentions: Option<Vec<String>>,
+    pub reply_to: Option<GroupMessageId>,
 }
 
 #[derive(Deserialize)]
@@ -158,7 +164,7 @@ impl BotToolRouter {
     }
 
     async fn route(&self, state: &Arc<GatewayState>, tool: Tool) -> ToolResult {
-        let scope = &self.scope.lock().unwrap().clone();
+        let scope = &mut self.scope.lock().unwrap().clone();
         let id = scope.bot_id.as_ref().unwrap();
         let thread_id = scope.parent_thread_id.as_ref().unwrap();
         let bot = state
@@ -166,6 +172,25 @@ impl BotToolRouter {
             .get_bot(id)
             .map_err(|_| "bot_lookup_failed")?
             .ok_or(DENIED)?;
+        // Only the host owner's decision for this exact group turn can authorize a mistake.
+        if matches!(tool, Tool::MindWrite(MindOperation::RecordMistake { .. }))
+            && scope.mind_access_mode == BotMindAccessMode::ReadOnly
+            && let Some(turn) = state.active_turn(&state.thread(thread_id).map_err(|_| DENIED)?)
+            && let Some(proposal) = state
+                .group_turns
+                .lock()
+                .unwrap()
+                .get(&turn)
+                .and_then(|t| t.decision.clone())
+            && state
+                .hub
+                .storage
+                .proposal(&proposal)
+                .map_err(|_| "proposal_lookup_failed")?
+                .is_some_and(|p| p.status == ProposalStatus::Approved)
+        {
+            scope.mind_access_mode = BotMindAccessMode::ReadWrite;
+        }
         if matches!(tool, Tool::MindWrite(_))
             && (scope.mind_access_mode == BotMindAccessMode::ReadOnly
                 || state.remote(&bot.host_node_id))
@@ -410,47 +435,49 @@ impl BotToolRouter {
                 {
                     return Err(INVALID);
                 }
-                state.propose(InboxItem::DecisionGate {
-                    proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
+                let proposal_id = ProposalId(uuid::Uuid::now_v7().to_string());
+                let group_turn = state
+                    .active_turn(&state.thread(thread_id).map_err(|_| DENIED)?)
+                    .filter(|turn| {
+                        scope.mind_access_mode == BotMindAccessMode::ReadOnly
+                            && state
+                                .group_turns
+                                .lock()
+                                .unwrap()
+                                .get(turn)
+                                .is_some_and(|chain| chain.is_group)
+                    });
+                let result = state.propose(InboxItem::DecisionGate {
+                    proposal_id: proposal_id.clone(),
                     bot_id: id.clone(),
                     project_id: scope.project_id.clone(),
                     thread_id: thread_id.clone(),
                     title: state.redactor.redact_str(&title),
-                    summary_md: String::new(),
+                    summary_md: if group_turn.is_some() {
+                        "批准后，允许此 Bot 在当前群聊轮次中记录错题。".into()
+                    } else {
+                        String::new()
+                    },
                     options: vec!["批准".into(), "拒绝".into()],
                     created_at_ms: super::now_ms(),
-                })
+                })?;
+                if let Some(turn) = group_turn
+                    && let Some(chain) = state.group_turns.lock().unwrap().get_mut(&turn)
+                {
+                    chain.decision = Some(proposal_id);
+                }
+                Ok(result)
             }
-            Tool::MsgSend { targets, text } => {
-                if text.trim().is_empty() || text.len() > 16384 || targets.is_empty() {
-                    return Err(INVALID);
-                }
-                for t in &targets {
-                    match t.channel.as_str() {
-                        "user_dm" if t.id.is_none() => {}
-                        "group" | "bot_dm" | "external"
-                            if t.id.as_ref().is_some_and(|s| !s.trim().is_empty()) =>
-                        {
-                            return Err(DISABLED);
-                        }
-                        _ => return Err(INVALID),
-                    }
-                }
-                if targets.len() != 1 {
-                    return Err(INVALID);
-                }
+            Tool::MsgSend {
+                targets,
+                text,
+                mentions,
+            } => {
                 let thread = state.thread(thread_id).map_err(|_| DENIED)?;
                 let turn = state.active_turn(&thread).ok_or("no_active_turn")?;
-                let event = state
-                    .hub
-                    .append(
-                        thread_id,
-                        &turn,
-                        ThreadEventKind::AssistantDelta,
-                        &json!({"text":state.redactor.redact_str(&text)}),
-                    )
-                    .map_err(|_| "delivery_failed")?;
-                Ok(json!({"delivered":"user_dm","seq":event.seq}))
+                state
+                    .send_messages(&bot, thread_id, turn, targets, text, mentions)
+                    .await
             }
         }
     }

@@ -782,6 +782,7 @@ impl GatewayState {
         };
         let effective_mode = mode_override.unwrap_or_else(|| *session.mode.lock().unwrap());
         let user_message = handoff.is_none();
+        let append_user_message = user_message && !matches!(prompt, Prompt::StoredBotDm(_));
         let resident =
             user_message && thread.thread_kind == ThreadKind::BotHome && thread.bot_id.is_some();
         let state = self.clone();
@@ -880,7 +881,7 @@ impl GatewayState {
                         &turn_started_payload,
                     )
                     .map_err(|err| state.diagnostic("Record turn start", err))?;
-                    if user_message {
+                    if append_user_message {
                         let mut user_payload = json!({"text": text});
                         if !overrides.attachments.is_empty() {
                             user_payload["attachments"] = json!(overrides.attachments);

@@ -313,6 +313,11 @@ input.orca-search-input:focus {
   transition: background-color 120ms var(--ease-standard);
 }
 
+.orca-bot-row[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .orca-bot-row:hover {
   background: var(--bg-hover);
 }

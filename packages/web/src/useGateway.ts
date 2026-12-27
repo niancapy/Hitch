@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
 import {
   adapterSlotDisplayName,
+  isBotDirectMessage,
   isMeaningfulTurnOutputEvent,
   isTerminalTurnEvent,
+  type CreateGroupPayload, type GroupChatSendPayload,
   type Device,
   type InboxAlertItem,
   type SshBootstrapByTarget,
@@ -15,6 +17,7 @@ import {
   type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ProjectSummary, type ProjectMount, type BoardIssue, type BoardComment, type RunArtifact,
+  type BotGroupRecord, type BotGroupMessage,
   type BotRecord, type ProjectTakeover, type InboxItem, type BoardUpdateEvent, type InboxResolveProposalParams,
   type ProjectUpsertParams, type MountUpsertParams, type BoardIssueCreateParams, type BoardIssueUpdateParams,
   type BoardIssueMoveParams, type BoardIssueMoveResult, type BoardCommentAddParams, type VerifyGateReceipt,
@@ -119,7 +122,7 @@ function inspectHistoryForRunningThread(
     if (isMeaningfulTurnOutputEvent(item) || isTerminalTurnEvent(item)) {
       return { kind: "streaming" };
     }
-    if (item.event_kind === "turn_started" || item.event_kind === "user_message") {
+    if (item.event_kind === "turn_started" || (item.event_kind === "user_message" && !isBotDirectMessage(item))) {
       const startMs = resolveFallbackTurnStartMs(
         item.created_at_ms,
         extractPayloadStartedAtMs(item.payload),
@@ -186,6 +189,11 @@ export function useGateway(
   const [commentsByIssue, setCommentsByIssue] = useState<Record<string, BoardComment[]>>({});
   const [artifactsByIssue, setArtifactsByIssue] = useState<Record<string, RunArtifact[]>>({});
   const [bots, setBots] = useState<BotRecord[]>([]);
+  const [groups, setGroups] = useState<BotGroupRecord[]>([]);
+  const groupOverlay = useRef<Map<string, BotGroupRecord> | null>(null);
+  const [activeGroupId, setActiveGroupId] = useState("");
+  const [groupMessages, setGroupMessages] = useState<BotGroupMessage[]>([]);
+  const selectedGroup = useRef("");
   const [takeovers, setTakeovers] = useState<ProjectTakeover[]>([]);
   const [inboxAlerts, setInboxAlerts] = useState<InboxAlertItem[]>([]);
   const refreshProposalLists = useRef<(() => void) | null>(null);
@@ -460,7 +468,7 @@ export function useGateway(
       delete next[id];
       return next;
     }
-    if (event.event_kind === "turn_started" || event.event_kind === "user_message") {
+    if (event.event_kind === "turn_started" || (event.event_kind === "user_message" && !isBotDirectMessage(event))) {
       const fallbackStart = resolveFallbackTurnStartMs(
         event.created_at_ms,
         extractPayloadStartedAtMs(event.payload),
@@ -684,6 +692,26 @@ export function useGateway(
     setInboxAlerts(rows => [item, ...rows.filter(existing => alertKey(existing) !== key)]);
   }
 
+  function updateGroup(group: BotGroupRecord) {
+    groupOverlay.current?.set(group.group_id, group);
+    setGroups(rows => {
+      const byId = new Map(rows.map(row => [row.group_id, row]));
+      if (group.deleted) byId.delete(group.group_id);
+      else byId.set(group.group_id, group);
+      return Array.from(byId.values());
+    });
+  }
+
+  function mergeGroupMessages(rows: BotGroupMessage[]) {
+    if (!rows.length || rows[0]!.group_id !== selectedGroup.current) return;
+    setGroupMessages(current => {
+      const byId = new Map(current.map(row => [row.message_id, row]));
+      for (const row of rows) byId.set(row.message_id, row);
+      return Array.from(byId.values()).sort((a, b) =>
+        a.created_at_ms - b.created_at_ms || a.message_id.localeCompare(b.message_id));
+    });
+  }
+
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
     socketFactory,
     onStateChange(nextState) {
@@ -706,6 +734,8 @@ export function useGateway(
     },
     onBoardUpdated: applyBoardUpdate,
     onBotUpdated: upsertBotState,
+    onGroupUpdated: updateGroup,
+    onGroupMessageReceived: message => mergeGroupMessages([message]),
     onTakeoverUpdated: upsertTakeoverState,
     onQueueUpdated: applyQueueUpdate,
     onTurnContinuationUpdated: applyTurnContinuationUpdate,
@@ -1068,6 +1098,56 @@ export function useGateway(
     } catch (err) {
       report(err as Error);
     }
+  }
+
+  function selectGroup(id: string) {
+    if (selectedGroup.current === id) return;
+    selectedGroup.current = id;
+    setGroupMessages([]);
+    setActiveGroupId(id);
+  }
+
+  useEffect(() => {
+    if (!activeGroupId || state !== "connected") return;
+    let cancelled = false;
+    async function loadHistory() {
+      let after_message_id: string | undefined;
+      while (!cancelled) {
+        const page = await client.call("group.list_messages", {
+          group_id: activeGroupId, after_message_id, limit: 100,
+        });
+        if (cancelled) return;
+        mergeGroupMessages(page);
+        if (page.length < 100) return;
+        after_message_id = page[page.length - 1]!.message_id;
+      }
+    }
+    void loadHistory().catch(error => { if (!cancelled) report(error); });
+    return () => { cancelled = true; };
+  }, [activeGroupId, client, state, reconnectEpoch]);
+
+  async function addGroupMember(group_id: string, member_id: string) {
+    updateGroup(await client.call("group.add_member", { group_id, member_id, member_kind: "bot" }));
+  }
+
+  async function removeGroupMember(group_id: string, member_id: string) {
+    updateGroup(await client.call("group.remove_member", { group_id, member_id, member_kind: "bot" }));
+  }
+
+  async function createGroup({ name, description, bot_ids }: CreateGroupPayload) {
+    const group = await client.call("group.create", { name, description });
+    updateGroup(group);
+    // The group already exists if a later member addition fails. Open it for retry.
+    try {
+      for (const id of bot_ids) await addGroupMember(group.group_id, id);
+    } catch (error) {
+      setError(`群聊已创建，添加成员失败 · ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return group.group_id;
+  }
+
+  async function postGroupMessage(params: GroupChatSendPayload) {
+    mergeGroupMessages([await client.call("group.post_message", params)]);
   }
 
   async function upsertBot(params: BotUpsertParams) {
@@ -1945,7 +2025,17 @@ export function useGateway(
 
         // Kick off non-critical workbench lists concurrently without blocking global `busy` / chat input.
         backgroundStarted = true;
+        const changedGroups = new Map<string, BotGroupRecord>();
+        groupOverlay.current = changedGroups;
         const backgroundTasks: Promise<void>[] = [
+          safeBackground(client.call("group.list", {}).then(list => {
+            if (controller.signal.aborted) return;
+            const byId = new Map(list.map(group => [group.group_id, group]));
+            for (const [id, group] of changedGroups) byId.set(id, group);
+            setGroups(Array.from(byId.values()).filter(group => !group.deleted));
+          }).finally(() => {
+            if (groupOverlay.current === changedGroups) groupOverlay.current = null;
+          })),
           ...(settingsId && settingsId !== target.current ? [safeBackground(selectSettings(settingsId))] : []),
           loadNodeCapabilities(health.node_id, false),
           safeBackground(client.profileList().then(list => {
@@ -2217,6 +2307,7 @@ export function useGateway(
     upsertProject, deleteProject, upsertMount, deleteMount,
     createIssue, updateIssue, moveIssue, deleteIssue,
     loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
+    groups, activeGroupId, groupMessages, selectGroup, createGroup, postGroupMessage, addGroupMember, removeGroupMember,
     bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
     listBotBindings, bindingRevisions, deleteBotBinding, getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
     threads, setThreads, getThreadsSnapshot: () => threadsRef.current,

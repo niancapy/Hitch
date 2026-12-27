@@ -35,6 +35,7 @@
 pub mod acp_pool;
 mod bot_factory;
 mod groups;
+mod outbound;
 mod events;
 mod inbox;
 mod lody;
@@ -119,7 +120,7 @@ pub struct GatewayState {
     bot_lifecycle: Arc<m5::GatewayBotLifecycle>,
     group_updates: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
     group_sync: Mutex<groups::SyncCursors>,
-    group_turns: Mutex<HashMap<hitchd_protocol::TurnId, u8>>,
+    group_turns: Mutex<HashMap<hitchd_protocol::TurnId, groups::BotChain>>,
     quota_updates: tokio::sync::broadcast::Sender<hitchd_protocol::NodeQuotaSummary>,
     active_version: Mutex<String>,
     upgrade: Arc<tokio::sync::Mutex<m6::UpgradeController>>,

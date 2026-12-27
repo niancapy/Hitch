@@ -538,17 +538,21 @@ impl GatewayState {
         requested_profile: Option<&str>,
         call: RpcCall,
     ) -> RpcResult<Value> {
+        self.dispatch_bot_frame(target_node_id, json!({
+            "bot_id": claimed_bot_id,
+            "token": token,
+            "requested_profile": requested_profile,
+            "call": call,
+        })).await
+    }
+
+    pub(super) async fn dispatch_bot_frame(
+        &self, target_node_id: &NodeId, mut request: Value,
+    ) -> RpcResult<Value> {
         let request_id = Uuid::new_v4().to_string();
+        request["request_id"] = json!(request_id);
         let mut frames = self.mesh.router.subscribe();
-        let frame = MeshFrame::Event(json!({
-            "bot_dispatch": {
-                "request_id": request_id,
-                "bot_id": claimed_bot_id,
-                "token": token,
-                "requested_profile": requested_profile,
-                "call": call,
-            }
-        }));
+        let frame = MeshFrame::Event(json!({"bot_dispatch": request}));
         self.mesh
             .router
             .route_binary_stream(target_node_id, frame)
@@ -558,7 +562,7 @@ impl GatewayState {
             loop {
                 match frames.recv().await {
                     Ok((route, MeshFrame::Event(value)))
-                        if route.origin_node_id == expected_peer =>
+                        if route.origin_node_id == expected_peer && (route.is_direct() || route.is_origin_verified()) =>
                     {
                         let Some(reply) = value.get("bot_dispatch_reply") else {
                             continue;
@@ -616,6 +620,10 @@ impl GatewayState {
                     &token,
                     requested_profile.as_deref(),
                 )?;
+                if let Some(dm) = req.get("bot_dm") {
+                    return state.receive_bot_dm(&route.origin_node_id, &token.bot_id,
+                        serde_json::from_value(dm.clone()).map_err(|_| invalid())?);
+                }
                 let call: RpcCall =
                     serde_json::from_value(req["call"].clone()).map_err(|_| invalid())?;
                 if let RpcCall::ThreadPrompt(p) = call {

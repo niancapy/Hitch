@@ -110,6 +110,7 @@ async function mountApp(options: {
     "board.issue_list": [],
     "board.comment_list": [],
     "mesh.list_artifacts": [],
+    "group.list": [],
     "bot.list": options.bots ?? [],
     "takeover.list": [],
     "turn.continuation_list": { continuations: [] },
@@ -181,6 +182,74 @@ async function mountApp(options: {
 
   return { calls, replies, socket, push };
 }
+
+const group = {
+  group_id: "oss", name: "开源项目群", description: "", members: [],
+  last_hlc_key: "1", created_at_ms: 1, deleted: false,
+};
+const cli = {
+  bot_id: "cli", name: "CLI-Bot", home_thread_id: null, host_node_id: "local",
+  visible_nodes: ["local"], default_profile: "default", sleep_status: "awake",
+  last_active_at_ms: 1, soul_sha256: "", memory_sha256: "", deleted: false, last_hlc_key: "1",
+} satisfies BotRecord;
+const withCli = { ...group, members: [{ member_id: "cli", member_kind: "bot", bot_host_node_id: "local" }] };
+
+it("opens a group, merges delayed history and live messages, and posts all and named mentions", async () => {
+  let resolveHistory!: (rows: unknown[]) => void;
+  const message = {
+    group_id: "oss", message_id: "2", body_md: "收到更新", created_at_ms: 2,
+    sender_id: "cli", sender_name: "CLI-Bot", sender_kind: "bot", mentions: [], chain_depth: 1,
+  };
+  const { calls, push } = await mountApp({ bots: [cli], replies: {
+    "group.list": [group],
+    "group.list_messages": new Promise(resolve => { resolveHistory = resolve; }),
+    "group.post_message": (params: { body_md: string }) => ({
+      ...message, ...params, sender_kind: "human", sender_id: "owner", message_id: params.body_md,
+    }),
+  } });
+  expect(calls).toContainEqual({ method: "group.list", params: {} });
+  fireEvent.click(screen.getByRole("button", { name: "群聊" }));
+  expect(screen.queryByText("开源项目群")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "群聊" }));
+  fireEvent.click(screen.getByRole("button", { name: "开源项目群" }));
+  expect(calls).toContainEqual({ method: "group.list_messages", params: { group_id: "oss", limit: 100 } });
+  act(() => {
+    push("event.group_updated", withCli);
+    push("event.group_message_received", message);
+  });
+  expect(screen.getByText("收到更新")).toBeTruthy();
+  await act(async () => resolveHistory([{ ...message, message_id: "1", body_md: "历史通知" }, message]));
+  expect(screen.getByText("历史通知")).toBeTruthy();
+  expect(screen.getAllByText("收到更新")).toHaveLength(1);
+  const panel = within(screen.getByLabelText("跨设备 Bot 群聊"));
+  for (const [body, id] of [["@all 更新", "all"], ["@CLI-Bot 报告", "cli"]]) {
+    fireEvent.change(panel.getByLabelText("群聊消息输入"), { target: { value: body } });
+    await act(async () => { fireEvent.click(panel.getByRole("button", { name: "发送" })); });
+    expect(calls).toContainEqual({ method: "group.post_message",
+      params: { group_id: "oss", body_md: body, mentions: [id] } });
+  }
+  fireEvent.click(screen.getByRole("button", { name: "打开 Bot CLI-Bot" }));
+  expect(screen.queryByLabelText("跨设备 Bot 群聊")).toBeNull();
+});
+
+it("creates a group from the sidebar and adds and removes a bot", async () => {
+  const { calls } = await mountApp({ bots: [cli], replies: {
+    "group.create": group, "group.list_messages": [],
+    "group.add_member": withCli, "group.remove_member": group,
+  } });
+  fireEvent.click(screen.getByRole("button", { name: "新建群聊" }));
+  fireEvent.change(screen.getByLabelText("群名称"), { target: { value: "开源项目群" } });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "创建群聊" })); });
+  expect(calls).toContainEqual({ method: "group.create", params: { name: "开源项目群", description: "" } });
+  const panel = within(screen.getByLabelText("跨设备 Bot 群聊"));
+  fireEvent.click(panel.getByRole("button", { name: /添加成员/ }));
+  await act(async () => { fireEvent.click(panel.getByRole("button", { name: /CLI-Bot/ })); });
+  await act(async () => { fireEvent.click(panel.getByRole("button", { name: "移除 CLI-Bot" })); });
+  for (const method of ["group.add_member", "group.remove_member"]) {
+    expect(calls).toContainEqual({ method, params: { group_id: "oss", member_kind: "bot", member_id: "cli" } });
+  }
+  expect(panel.queryByLabelText("移除 CLI-Bot")).toBeNull();
+});
 
 describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & friendly Diff empty state", () => {
   it("suppresses capability degraded banner for disabled slots and shows a dismissible notice only for enabled degraded slots", async () => {

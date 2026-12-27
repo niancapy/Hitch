@@ -1,0 +1,525 @@
+//! Only the model is scripted. Each prompt drives the real scoped MCP proxy.
+use super::*;
+use group_chat::{rpc, until};
+use tokio::sync::oneshot;
+use tool_broker::Mcp;
+
+struct Turn {
+    prompt: String,
+    server: Value,
+    finish: oneshot::Sender<()>,
+}
+
+impl Turn {
+    fn tools(&self) -> (hitchd_acp::process_cage::ManagedChild, Mcp) {
+        Mcp::connect(&self.server)
+    }
+}
+
+struct Model(mpsc::UnboundedSender<Turn>, Value);
+
+#[async_trait]
+impl EndpointSpawner for Model {
+    async fn spawn(
+        &self,
+        _: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        _: Arc<dyn AcpPermissionHandler>,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        Ok(Box::new(Self(
+            self.0.clone(),
+            config.mcp_servers[0].clone(),
+        )))
+    }
+}
+
+#[async_trait]
+impl AcpEndpoint for Model {
+    fn adapter(&self) -> &AdapterKind {
+        &AdapterKind::Codex
+    }
+    fn session_id(&self) -> &str {
+        "ecosystem"
+    }
+    async fn prompt(
+        &mut self,
+        text: &str,
+        _: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
+    ) -> Result<AcpTurnResult, AcpError> {
+        let (finish, done) = oneshot::channel();
+        self.0
+            .send(Turn {
+                prompt: text.into(),
+                server: self.1.clone(),
+                finish,
+            })
+            .unwrap();
+        let _ = done.await;
+        Ok(AcpTurnResult {
+            stop_reason: AcpStopReason::EndTurn,
+            final_text: "NO_REPLY".into(),
+        })
+    }
+    async fn steer(&mut self, _: &str) -> Result<(), AcpError> {
+        Ok(())
+    }
+    async fn set_model(&mut self, _: &str, _: Option<&str>) -> Result<(), AcpError> {
+        Ok(())
+    }
+    async fn cancel(&mut self) -> Result<(), AcpError> {
+        Ok(())
+    }
+    async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
+        Ok(())
+    }
+}
+
+struct Host {
+    server: Server,
+    turns: mpsc::UnboundedReceiver<Turn>,
+    thread: ThreadId,
+}
+
+impl Host {
+    async fn new(label: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = HitchHomePaths::new(dir.path());
+        let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+        config.display_name = label.into();
+        config.agents.codex.enabled = true;
+        config.save_atomic(&home).unwrap();
+        let mut state = GatewayState::open(home).unwrap();
+        let (tx, turns) = mpsc::unbounded_channel();
+        state.spawner = Arc::new(Model(tx, Value::Null));
+        Self {
+            server: Server::bind(dir, state).await,
+            turns,
+            thread: ThreadId(String::new()),
+        }
+    }
+
+    async fn bot(&self, id: &str, name: &str, visible: &[&str]) -> ThreadId {
+        let mut ws = self.server.connect().await;
+        let thread = rpc(&mut ws,"thread.create",json!({"target_node_id":self.server.node,
+            "adapter":{"slot":"codex"},"thread_kind":"bot_home","bot_id":id,"permission_mode":"ask"})).await;
+        rpc(&mut ws,"bot.upsert",json!({"bot_id":id,"name":name,"host_node_id":self.server.node,
+            "visible_nodes":visible,"default_profile":"profile","home_thread_id":thread["thread_id"]})).await;
+        serde_json::from_value(thread["thread_id"].clone()).unwrap()
+    }
+
+    async fn turn(&mut self, body: &str) -> Turn {
+        let turn = timeout(Duration::from_secs(12), self.turns.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(turn.prompt.contains(body), "{}", turn.prompt);
+        turn
+    }
+
+    fn events(&self) -> Vec<ThreadEvent> {
+        self.server
+            .hub
+            .storage
+            .query_events_after(&self.thread, 0, None)
+            .unwrap()
+    }
+
+    async fn completed(&self, count: usize) {
+        until(|| {
+            self.events()
+                .iter()
+                .filter(|e| e.event_kind == ThreadEventKind::TurnCompleted)
+                .count()
+                >= count
+        })
+        .await;
+        assert_eq!(
+            self.events()
+                .iter()
+                .filter(|e| e.event_kind == ThreadEventKind::TurnStarted)
+                .count(),
+            count
+        );
+        assert!(self.turns.is_empty());
+    }
+
+    async fn messages(&self, group: &Value, count: usize) -> Vec<BotGroupMessage> {
+        let id: GroupId = serde_json::from_value(group.clone()).unwrap();
+        let read = || {
+            self.server
+                .hub
+                .storage
+                .group_messages_since(&id, None, 64, None)
+                .unwrap()
+                .messages
+        };
+        until(|| read().len() >= count).await;
+        let rows = read();
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().all(|m| m.body_md != "NO_REPLY"));
+        rows
+    }
+
+    async fn start(&mut self) -> Turn {
+        rpc(
+            &mut self.server.connect().await,
+            "thread.prompt",
+            json!({"thread_id":self.thread,"text":"start"}),
+        )
+        .await;
+        self.turn("start").await
+    }
+}
+
+async fn team(name: &str, bots: [(&str, &str); 3]) -> ([Host; 3], Value) {
+    let mut hosts = [
+        Host::new("win-node").await,
+        Host::new("mac-node").await,
+        Host::new("linux-node").await,
+    ];
+    let [a, b, c] = &hosts;
+    mesh::pair(&mut b.server.connect().await, &a.server).await;
+    mesh::pair(&mut c.server.connect().await, &a.server).await;
+    mesh::pair(&mut c.server.connect().await, &b.server).await;
+    let nodes = hosts.each_ref().map(|h| h.server.node.clone());
+    let visible = nodes.each_ref().map(String::as_str);
+    for (host, (id, name)) in hosts.iter_mut().zip(bots) {
+        host.thread = host.bot(id, name, &visible).await;
+    }
+    until(|| {
+        hosts
+            .iter()
+            .all(|h| h.server.hub.storage.list_bots().unwrap().len() == 3)
+    })
+    .await;
+    let mut ws = hosts[0].server.connect().await;
+    let group = rpc(&mut ws, "group.create", json!({"name":name})).await["group_id"].clone();
+    for (id, _) in bots {
+        rpc(
+            &mut ws,
+            "group.add_member",
+            json!({"group_id":group,"member_kind":"bot","member_id":id}),
+        )
+        .await;
+    }
+    until(|| {
+        hosts.iter().all(|h| {
+            h.server
+                .hub
+                .storage
+                .list_groups(None)
+                .unwrap()
+                .first()
+                .is_some_and(|g| g.members.len() == 3)
+        })
+    })
+    .await;
+    (hosts, group)
+}
+
+async fn gate(tools: &mut Mcp, host: &Host) {
+    let pending = tools
+        .tool("needs_you", json!({"kind":"decision","title":"批准发版？"}))
+        .await;
+    assert_eq!(pending["status"], "pending_owner_decision");
+    let mut ws = host.server.connect().await;
+    let gates = rpc(&mut ws, "inbox.list_proposals", json!({})).await;
+    assert_eq!(gates[0]["kind"], "decision_gate");
+    assert_eq!(gates[0]["proposal_id"], pending["proposal_id"]);
+    let reply = rpc(
+        &mut ws,
+        "inbox.resolve_proposal",
+        json!({"proposal_id":pending["proposal_id"],"action":"approve"}),
+    )
+    .await;
+    assert_eq!(reply["status"], "approved");
+}
+
+fn mistake() -> Value {
+    json!({"op":"record_mistake","mistake_id":"compat","symptom":"升级失败","root_cause":"版本不兼容","rule":"升级前检查协议"})
+}
+
+async fn record(tools: &mut Mcp, host: &Host, id: &str) {
+    assert_eq!(tools.tool("mind_write", mistake()).await["written"], true);
+    let path = host
+        .server
+        .dir
+        .path()
+        .join("mind/bots")
+        .join(id)
+        .join("MISTAKES.md");
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("升级前检查协议")
+    );
+}
+
+async fn post(tools: &mut Mcp, group: &Value, text: &str, mentions: &[&str]) {
+    let result = tools
+        .tool(
+            "msg_send",
+            json!({"targets":[{"channel":"group","id":group,"mentions":mentions}],"text":text}),
+        )
+        .await;
+    assert_eq!(result["all_ok"], true, "{result}");
+    assert!(result["receipts"][0]["message_id"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oss_broadcast_targeted_private_log_and_removed_member() {
+    let ([mut hitch, mut docs, mut cli], group) = team(
+        "grp_oss",
+        [
+            ("hitch", "Hitch-Bot"),
+            ("docs", "Docs-Bot"),
+            ("cli", "CLI-Bot"),
+        ],
+    )
+    .await;
+    let mut owner = hitch.server.connect().await;
+    rpc(
+        &mut owner,
+        "group.post_message",
+        json!({"group_id":group,"body_md":"@all 换协议","mentions":["all"]}),
+    )
+    .await;
+    let a = hitch.turn("换协议").await;
+    let b = docs.turn("换协议").await;
+    let c = cli.turn("换协议").await;
+    let (_proxy, mut tools) = a.tools();
+    gate(&mut tools, &hitch).await;
+    let dual = tools
+        .tool(
+            "msg_send",
+            json!({
+                "text":"正在迁移",
+                "targets":[{"channel":"user_dm"},{"channel":"group","id":group}]
+            }),
+        )
+        .await;
+    assert_eq!(dual["all_ok"], true);
+    assert_eq!(dual["receipts"].as_array().unwrap().len(), 2);
+    for t in [a, b, c] {
+        t.finish.send(()).unwrap();
+    }
+    for h in [&hitch, &docs, &cli] {
+        h.completed(1).await;
+        assert_eq!(h.messages(&group, 2).await[1].chain_depth, 1);
+    }
+    rpc(
+        &mut cli.server.connect().await,
+        "group.post_message",
+        json!({"group_id":group,
+        "body_md":"@CLI-Bot 详细日志私聊发我，群里报一句话结论","mentions":["cli"]}),
+    )
+    .await;
+    let t = cli.turn("详细日志").await;
+    let mut live = cli.server.connect().await;
+    subscribe(&mut live, &cli.thread, 0).await;
+    let (_proxy, mut tools) = t.tools();
+    let report = tools
+        .tool(
+            "msg_send",
+            json!({"text":"迁移通过","targets":[
+        {"channel":"user_dm","text":"详细日志 sk-fixture123456"},
+        {"channel":"external","id":"feishu:oc_test"},{"channel":"group","id":group}]}),
+        )
+        .await;
+    assert_eq!(report["all_ok"], false);
+    let receipts = report["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[0]["ok"], true);
+    assert_eq!(receipts[1]["error"], "channel_not_configured: external");
+    assert_eq!(receipts[2]["ok"], true);
+    // The socket multiplexes the group and thread broadcasts independently.
+    let frames = [next(&mut live).await, next(&mut live).await];
+    let delivered = frames
+        .iter()
+        .find(|frame| frame["method"] == "event.thread_event")
+        .unwrap();
+    assert_eq!(delivered["params"]["event"]["thread_id"], json!(cli.thread));
+    assert_eq!(
+        delivered["params"]["event"]["event_kind"],
+        "assistant_delta"
+    );
+    assert_eq!(
+        delivered["params"]["event"]["payload"]["text"],
+        "详细日志 [REDACTED]"
+    );
+    let published = frames
+        .iter()
+        .find(|frame| frame["method"] == "event.group_message_received")
+        .unwrap();
+    assert_eq!(published["params"]["message_id"], receipts[2]["message_id"]);
+    assert_eq!(published["params"]["body_md"], "迁移通过");
+    assert!(
+        cli.events()
+            .iter()
+            .any(|e| e.event_kind == ThreadEventKind::AssistantDelta
+                && e.payload["text"] == "详细日志 [REDACTED]")
+    );
+    record(&mut tools, &cli, "cli").await;
+    rpc(
+        &mut owner,
+        "group.remove_member",
+        json!({"group_id":group,"member_kind":"bot","member_id":"cli"}),
+    )
+    .await;
+    until(|| {
+        cli.server.hub.storage.list_groups(None).unwrap()[0]
+            .members
+            .len()
+            == 2
+    })
+    .await;
+    let denied = tools
+        .tool(
+            "msg_send",
+            json!({"targets":[{"channel":"group","id":group}],"text":"forbidden"}),
+        )
+        .await;
+    assert_eq!(denied["receipts"][0]["ok"], false);
+    assert_eq!(denied["receipts"][0]["error"], "scope_denied");
+    t.finish.send(()).unwrap();
+    for (h, count) in [(&hitch, 1), (&docs, 1), (&cli, 2)] {
+        h.completed(count).await;
+        let rows = h.messages(&group, 4).await;
+        assert_eq!(rows[3].body_md, "迁移通过");
+        assert_eq!(rows[3].sender_id, "cli");
+        assert_eq!(rows[3].chain_depth, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scaffold_owner_approval_upgrade_silence_and_cutoff() {
+    let ([mut miya, mut a, mut b], group) = team(
+        "grp_scaffold",
+        [
+            ("miya", "Miya"),
+            ("app-a", "AppA-Bot"),
+            ("app-b", "AppB-Bot"),
+        ],
+    )
+    .await;
+    let t = a.start().await;
+    let (_proxy, mut tools) = t.tools();
+    post(&mut tools, &group, "脚手架不兼容", &["miya"]).await;
+    t.finish.send(()).unwrap();
+    let t = miya.turn("脚手架不兼容").await;
+    let (_proxy, mut tools) = t.tools();
+    tools.reject("mind_write", mistake(), "ReadOnly").await;
+    gate(&mut tools, &miya).await;
+    tools
+        .reject(
+            "mind_write",
+            json!({"op":"remember","fact":"cross node"}),
+            "ReadOnly",
+        )
+        .await;
+    record(&mut tools, &miya, "miya").await;
+    post(&mut tools, &group, "升级通知", &["all"]).await;
+    t.finish.send(()).unwrap();
+    let ta = a.turn("升级通知").await;
+    let tb = b.turn("升级通知").await;
+    tb.finish.send(()).unwrap();
+    b.completed(1).await;
+    let (_proxy, mut tools) = ta.tools();
+    post(&mut tools, &group, "升级验证通过", &["miya"]).await;
+    ta.finish.send(()).unwrap();
+    let t = miya.turn("升级验证通过").await;
+    let (_proxy, mut tools) = t.tools();
+    tools.reject("mind_write", mistake(), "ReadOnly").await;
+    post(&mut tools, &group, "已关闭", &["all"]).await;
+    t.finish.send(()).unwrap();
+    for (host, count) in [(&miya, 2), (&a, 2), (&b, 1)] {
+        let rows = host.messages(&group, 4).await;
+        assert_eq!(
+            rows.iter()
+                .map(|m| (m.sender_id.as_str(), m.chain_depth))
+                .collect::<Vec<_>>(),
+            [("app-a", 1), ("miya", 2), ("app-a", 3), ("miya", 4)]
+        );
+        host.completed(count).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_dm_remote_and_local_share_depth_and_reject_self() {
+    let ([mut a, mut b, _c], _) = team(
+        "dm",
+        [("alpha", "Alpha"), ("beta", "Beta"), ("gamma", "Gamma")],
+    )
+    .await;
+    let local = a.bot("local", "Local", &[&a.server.node]).await;
+    let t = a.start().await;
+    let (_proxy, mut tools) = t.tools();
+    let report = tools
+        .tool(
+            "msg_send",
+            json!({"text":"private sk-fixture123456","targets":[
+        {"channel":"bot_dm","id":"alpha"},{"channel":"bot_dm","id":"missing"},
+        {"channel":"bot_dm","id":"beta"},{"channel":"bot_dm","id":"local"}]}),
+        )
+        .await;
+    assert_eq!(
+        report["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["ok"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        [false, false, true, true]
+    );
+    t.finish.send(()).unwrap();
+    let local_turn = a.turn("private [REDACTED]").await;
+    assert!(
+        a.server
+            .hub
+            .storage
+            .query_events_after(&local, 0, None)
+            .unwrap()
+            .iter()
+            .any(|e| e.payload["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("private [REDACTED]")))
+    );
+    local_turn.finish.send(()).unwrap();
+    for (host, target, body) in [
+        (&mut b, "alpha", "private [REDACTED]"),
+        (&mut a, "beta", "reply-2"),
+    ] {
+        let t = host.turn(body).await;
+        let (_proxy, mut tools) = t.tools();
+        let text = if target == "alpha" {
+            "reply-2"
+        } else {
+            "reply-3"
+        };
+        let r = tools
+            .tool(
+                "msg_send",
+                json!({"text":text,"targets":[{"channel":"bot_dm","id":target}]}),
+            )
+            .await;
+        assert_eq!(r["all_ok"], true, "{r}");
+        t.finish.send(()).unwrap();
+    }
+    let t = b.turn("reply-3").await;
+    let (_proxy, mut tools) = t.tools();
+    let r = tools
+        .tool(
+            "msg_send",
+            json!({"text":"last","targets":[{"channel":"bot_dm","id":"alpha"}]}),
+        )
+        .await;
+    assert_eq!(r["all_ok"], true);
+    t.finish.send(()).unwrap();
+    assert!(
+        a.events()
+            .iter()
+            .any(|e| e.payload["chain_depth"] == 4 && e.payload["text"] == "last")
+    );
+    a.completed(2).await;
+    b.completed(2).await;
+}

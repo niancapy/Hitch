@@ -129,6 +129,7 @@ async function mountApp(
     "board.issue_list": [],
     "board.comment_list": [],
     "mesh.list_artifacts": [],
+    "group.list": [],
     "bot.list": [],
     "takeover.list": [],
     "turn.continuation_list": { continuations: [] },

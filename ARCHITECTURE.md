@@ -13,6 +13,8 @@ Hitch 在每台设备运行一个 `hitchd`。Web 和桌面端通过 JSON-RPC 2.0
 - **节点与个人数据**分别保存在设备运行目录和 `mind/`。跨机关联通过配对、公钥信任和授权路由完成。控制面同步工程、看板与 Bot 变更，单机密钥和路径留在所属设备。
 - **编排**限制 Bot 的可见节点和子 Worker 能力，按 `WorkerProfile` 选择引擎和降级链。配额冷却、每日成本上限、验收失败计数由内核裁决。
 
+- **Bot 群聊**由网关按 OpLog 同步群与成员，消息由来源节点扇出并补拉。侧栏按需加载消息，按消息 ID 合并历史、发送回执与实时事件。BotHome 的七个常驻工具通过 `msg_send` 共用脱敏、去重和逐目标回执，支持主人私聊、群聊和 Bot 私聊，外部渠道按适配器启用。
+
 ## M3 对等网络契约
 
 - `hosts.list` 接收空对象，一次返回 `local_node_id`、`local_display_name`、`servers` 和 `ssh_targets`。SSH 自举通过 `event.ssh_bootstrap_progress` 推送阶段。服务启动前，自举回调用 `RemotePeer::trust` 向共享的 `PeerTrustStore` 登记密钥，遇到已有节点的公钥冲突即中止。

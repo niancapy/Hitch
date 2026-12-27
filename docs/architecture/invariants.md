@@ -25,6 +25,9 @@
 - Rust 方法表同时生成请求、方法名及调用方参数和结果映射。JSON-RPC 响应必须且只能包含 `result` 和 `error` 之一。协议变更随提交更新生成目录。
 - JSON 的数字 ID、序号、版本、毫秒时间和字节数投影为 TS `number`。所有 64 位整数字段通过 `hitchd-protocol/src/safe_int.rs` 在序列化和反序列化时校验，绝对值超过 `9_007_199_254_740_991` 即报错。
 
+- BotHome 冷启 L0 + L1 最多 10,200 UTF-8 字节，Tier-0 固定七工具。`msg_send` 的 `targets` 按渠道和 ID 去重，目标可覆盖正文，群提及用 Bot ID 或 `all`。主人私聊只写调用方主线程，未配置渠道返回独立失败回执。
+- 群消息先核对有效成员和宿主，持久化去重后才唤醒。Bot 私聊禁止自发，跨机须验来源、能力令牌和双向可见性。两者共享宿主轮次深度，深度 4 只投递，整条 `NO_REPLY` 不写群消息。远端唤醒默认只读，只有本机主人批准当前群聊轮次的 DecisionGate 后才允许该轮 `record_mistake`。
+
 ## 高风险边界
 
 - Hitch 托管的进程都用 `ManagedChild`，Windows 交互会话与后台窗口控制分开。默认 CLI 探针通过 `spawn_and_capture` 执行，超时或取消时回收整棵进程树，超时返回 `io::ErrorKind::TimedOut`。

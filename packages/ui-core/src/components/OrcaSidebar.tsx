@@ -1,6 +1,7 @@
 import { useMemo, useState, type MouseEvent } from "react";
 import type {
   BotRecord,
+  BotGroupRecord,
   ProjectMount,
   ProjectSummary,
   PtySessionSummary,
@@ -17,6 +18,7 @@ import {
   IconFolder,
   IconHome,
   IconMoreHorizontal,
+  IconMessages,
   IconPin,
   IconPlus,
   IconSearch,
@@ -103,6 +105,10 @@ export function sanitizeOrcaSidebarPreferences(raw: unknown): OrcaSidebarPrefere
 
 export type OrcaSidebarProps = {
   bots: BotRecord[];
+  groups?: BotGroupRecord[];
+  selectedGroupId?: string;
+  onOpenGroup?: (id: string) => void;
+  onCreateGroup?: () => void;
   projects: ProjectSummary[];
   mounts: ProjectMount[];
   threads: SidebarThreadItem[];
@@ -172,6 +178,10 @@ export function formatCompactRelativeTime(timestampMs?: number, nowMs: number = 
 
 export function OrcaSidebar({
   bots,
+  groups,
+  selectedGroupId,
+  onOpenGroup,
+  onCreateGroup,
   projects,
   mounts,
   threads,
@@ -201,6 +211,7 @@ export function OrcaSidebar({
   onTerminalContextMenu,
 }: OrcaSidebarProps) {
   const [internalBotsExpanded, setInternalBotsExpanded] = useState(false);
+  const [groupsExpanded, setGroupsExpanded] = useState(true);
   const [internalCollapsedProjects, setInternalCollapsedProjects] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -517,6 +528,27 @@ export function OrcaSidebar({
       </section>
 
       <div className="orca-sidebar-divider" />
+
+      {groups && <section className="orca-bots-section" aria-label="群聊列表">
+        <div className="orca-bots-header">
+          <button type="button" className="orca-bots-toggle" aria-expanded={groupsExpanded}
+            onClick={() => setGroupsExpanded(value => !value)}>
+            群聊 {groupsExpanded ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+          </button>
+          <Button className="orca-icon-action" aria-label="新建群聊" title="新建群聊"
+            onClick={() => { setGroupsExpanded(true); onCreateGroup?.(); }}>
+            <IconPlus size={14} />
+          </Button>
+        </div>
+        {groupsExpanded && groups.length > 0 && <div className="orca-bots-list">
+          {groups.map(group => <button type="button" key={group.group_id}
+            className="orca-bot-row" aria-current={selectedGroupId === group.group_id ? "page" : undefined}
+            onClick={() => onOpenGroup?.(group.group_id)}>
+            <IconMessages size={14} />
+            <span className="orca-bot-name truncate">{group.name}</span>
+          </button>)}
+        </div>}
+      </section>}
 
       {/* Layer 2 & 3: Projects header + Project groups with nested Sessions */}
       <div className="orca-projects-scroll">

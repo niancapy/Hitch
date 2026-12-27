@@ -71,6 +71,7 @@ fn compute_workspace_diff(gateway: &GatewayState, path: &Path) -> RpcResult<Vec<
 
 pub(super) enum Prompt {
     Text(String),
+    StoredBotDm(String),
     Handoff(ThreadEvent, Vec<hitchd_orchestrator::ResolvedCandidate>, Box<HandoffContext>),
     Review(ReviewBatchSubmission),
 }
@@ -85,7 +86,7 @@ impl Prompt {
         let storage = &state.hub.storage;
         let path = root(thread)?;
         let text = match self {
-            Self::Text(text) => text,
+            Self::Text(text) | Self::StoredBotDm(text) => text,
             Self::Handoff(event, ..) => event.payload["text"]
                 .as_str()
                 .ok_or_else(super::rpc::invalid)?

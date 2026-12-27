@@ -19,6 +19,17 @@ use std::{collections::HashSet, sync::Arc};
 use uuid::Uuid;
 
 const PAGE: u32 = 64;
+
+pub(super) struct BotChain {
+    pub depth: u8,
+    pub is_group: bool,
+    pub decision: Option<ProposalId>,
+}
+
+pub(super) enum BotWake {
+    Group(BotGroupMessage),
+    Direct(ThreadEvent, u8),
+}
 pub(super) type SyncCursors = std::collections::HashMap<
     (NodeId, GroupId),
     Arc<tokio::sync::Mutex<Option<(i64, GroupMessageId)>>>,
@@ -32,6 +43,15 @@ fn valid_id(id: &GroupMessageId) -> bool {
     })
 }
 
+fn member_host(group: &BotGroupRecord, id: &str, host: &NodeId) -> bool {
+    group.members.iter().any(|m| {
+        !m.deleted
+            && m.member_kind == GroupMemberKind::Bot
+            && m.member_id == id
+            && m.bot_host_node_id.as_ref() == Some(host)
+    })
+}
+
 fn hosts(group: &BotGroupRecord) -> HashSet<&NodeId> {
     group
         .members
@@ -41,6 +61,19 @@ fn hosts(group: &BotGroupRecord) -> HashSet<&NodeId> {
 }
 
 impl GatewayState {
+    pub(super) fn next_bot_depth(&self, turn: &TurnId) -> RpcResult<u8> {
+        let parent = self
+            .group_turns
+            .lock()
+            .unwrap()
+            .get(turn)
+            .map_or(0, |t| t.depth);
+        if parent >= MAX_GROUP_BOT_CHAIN {
+            return Err(error(409, "Group chain exhausted"));
+        }
+        Ok(parent + 1)
+    }
+
     fn group(&self, id: &GroupId) -> RpcResult<BotGroupRecord> {
         self.hub
             .storage
@@ -177,17 +210,15 @@ impl GatewayState {
                 if &bot.host_node_id != local {
                     return Err(error(403, "Bot host changed"));
                 }
-                let parent = self
-                    .group_turns
-                    .lock()
-                    .unwrap()
-                    .get(turn)
-                    .copied()
-                    .unwrap_or(0);
-                if parent >= MAX_GROUP_BOT_CHAIN {
-                    return Err(error(409, "Group chain exhausted"));
+                if !member_host(&group, &id.0, local) {
+                    return Err(error(403, "Group membership required"));
                 }
-                (GroupSenderKind::Bot, id.0.clone(), bot.name, parent + 1)
+                (
+                    GroupSenderKind::Bot,
+                    id.0.clone(),
+                    bot.name,
+                    self.next_bot_depth(turn)?,
+                )
             }
         };
         let msg = BotGroupMessage {
@@ -226,12 +257,8 @@ impl GatewayState {
         match msg.sender_kind {
             GroupSenderKind::Human if msg.sender_id == "owner" && msg.chain_depth == 0 => {}
             GroupSenderKind::Bot
-                if msg.chain_depth > 0
-                    && group.members.iter().any(|m| {
-                        m.member_kind == GroupMemberKind::Bot
-                            && m.member_id == msg.sender_id
-                            && m.bot_host_node_id.as_ref() == Some(&msg.origin_node_id)
-                    }) => {}
+                if (1..=MAX_GROUP_BOT_CHAIN).contains(&msg.chain_depth)
+                    && member_host(group, &msg.sender_id, &msg.origin_node_id) => {}
             _ => return Err(error(403, "Invalid group sender")),
         }
         let destinations = hosts(group);
@@ -268,13 +295,7 @@ impl GatewayState {
             }
         }
         for bot in decide_local_group_wakeups(local, &group.members, &msg) {
-            let state = self.clone();
-            let message = msg.clone();
-            tokio::spawn(async move {
-                if let Err(e) = state.wake_group_bot(bot, message).await {
-                    eprintln!("Group BotHome turn failed ({})", e.code);
-                }
-            });
+            self.schedule_bot_wake(bot, BotWake::Group(msg.clone()));
         }
         Ok(msg)
     }
@@ -295,7 +316,16 @@ impl GatewayState {
         Ok(())
     }
 
-    async fn wake_group_bot(self: &Arc<Self>, id: BotId, msg: BotGroupMessage) -> RpcResult<()> {
+    pub(super) fn schedule_bot_wake(self: &Arc<Self>, id: BotId, wake: BotWake) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = state.wake_message_bot(id, wake).await {
+                eprintln!("BotHome delivery turn failed ({})", e.code);
+            }
+        });
+    }
+
+    async fn wake_message_bot(self: &Arc<Self>, id: BotId, wake: BotWake) -> RpcResult<()> {
         let bot = self
             .hub
             .storage
@@ -338,8 +368,13 @@ impl GatewayState {
             .ok_or_else(invalid)?;
         if current.host_node_id != *local
             || current.home_thread_id.as_ref() != Some(&thread_id)
-            || !decide_local_group_wakeups(local, &self.group(&msg.group_id)?.members, &msg)
-                .contains(&id)
+            || match &wake {
+                BotWake::Group(msg) => {
+                    !decide_local_group_wakeups(local, &self.group(&msg.group_id)?.members, msg)
+                        .contains(&id)
+                }
+                BotWake::Direct(event, _) => event.thread_id != thread_id,
+            }
         {
             return Ok(());
         }
@@ -349,33 +384,48 @@ impl GatewayState {
             self.bots.publish_update(awake);
         }
         let session = locked.0.clone();
-        let turn = TurnId(Uuid::new_v4().to_string());
+        let (turn, depth, prompt, mind_access_mode) = match &wake {
+            BotWake::Group(msg) => (
+                TurnId(Uuid::new_v4().to_string()),
+                msg.chain_depth,
+                Prompt::Text(group_prompt(msg)),
+                if &msg.origin_node_id == local {
+                    BotMindAccessMode::ReadWrite
+                } else {
+                    BotMindAccessMode::ReadOnly
+                },
+            ),
+            BotWake::Direct(event, depth) => (
+                event.turn_id.clone(),
+                *depth,
+                Prompt::StoredBotDm(format!("Bot direct message: {}", event.payload)),
+                BotMindAccessMode::ReadOnly,
+            ),
+        };
         let overrides = PromptOverrides {
             turn_id: Some(turn.clone()),
-            mind_access_mode: if &msg.origin_node_id == local {
-                BotMindAccessMode::ReadWrite
-            } else {
-                BotMindAccessMode::ReadOnly
-            },
+            mind_access_mode,
             ..Default::default()
         };
-        self.group_turns
-            .lock()
-            .unwrap()
-            .insert(turn.clone(), msg.chain_depth);
+        self.group_turns.lock().unwrap().insert(
+            turn.clone(),
+            BotChain {
+                depth,
+                is_group: matches!(wake, BotWake::Group(_)),
+                decision: None,
+            },
+        );
         let started = self
-            .prompt_with_locked_overrides(
-                thread_id.clone(),
-                Prompt::Text(group_prompt(&msg)),
-                overrides,
-                Some(locked),
-            )
+            .prompt_with_locked_overrides(thread_id.clone(), prompt, overrides, Some(locked))
             .await;
         if started.is_ok() {
             // The runtime releases this guard only after persisting the terminal event.
             drop(session.endpoint.lock().await);
         }
         let result = started.and_then(|_| {
+            let BotWake::Group(msg) = wake else {
+                return Ok(());
+            };
             let Some(text) = self
                 .hub
                 .storage

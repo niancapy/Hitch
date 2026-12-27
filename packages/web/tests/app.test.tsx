@@ -57,6 +57,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     "board.issue_list": [],
     "board.comment_list": [],
     "mesh.list_artifacts": [],
+    "group.list": [],
     "bot.list": [],
     "bot.binding_list": [],
     "bot.mind_history": ({ bot_id }: { bot_id: string }) => ({ bot_id, session_frozen: false, commits: [] }),
