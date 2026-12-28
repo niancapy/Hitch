@@ -68,9 +68,14 @@ struct Terminal {
     master: Mutex<Option<platform::Master>>,
 }
 
+#[cfg(target_os = "macos")]
+type Reader = std::fs::File;
+#[cfg(not(target_os = "macos"))]
+type Reader = Box<dyn Read + Send>;
+
 pub(super) struct Process {
     pub tree: platform::ProcessTree,
-    pub reader: Box<dyn Read + Send>,
+    pub reader: Reader,
     pub writer: Box<dyn Write + Send>,
 }
 
@@ -124,7 +129,7 @@ fn write_input(
 
 fn read_output(
     terminal: &Terminal,
-    mut reader: Box<dyn Read + Send>,
+    mut reader: Reader,
     #[cfg(unix)] stopped: &AtomicBool,
 ) -> io::Result<()> {
     let mut buffer = [0; FRAME_BYTES];
@@ -150,9 +155,15 @@ fn read_output(
                 if drain_deadline.is_some() {
                     return Ok(());
                 }
+                #[cfg(target_os = "macos")]
+                platform::wait_readable(&reader, FRAME)?;
+                #[cfg(not(target_os = "macos"))]
                 thread::sleep(FRAME);
                 continue;
             }
+            // Match portable-pty's EOF handling when reading the raw master.
+            #[cfg(target_os = "macos")]
+            Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
             Err(e) => return Err(e),
         };

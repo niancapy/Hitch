@@ -980,3 +980,25 @@ fn checkpoints_and_daily_cost() {
         [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
     assert_eq!(totals, (14, 4, 750_000));
 }
+
+#[cfg(unix)]
+#[test]
+fn inherited_descriptor_does_not_delay_restart() {
+    let dir = tempdir().unwrap();
+    let open = || Storage::open(dir.path(), SecretRedactor::default());
+    let storage = open().unwrap();
+    // dup shares the same open file description as a descriptor inherited by fork.
+    let inherited = storage._lock.0.try_clone().unwrap();
+    assert!(matches!(
+        open(),
+        Err(StorageError::InstanceAlreadyLocked { .. })
+    ));
+    drop(storage);
+    let restarted = open().unwrap();
+    drop(inherited);
+    assert!(matches!(
+        open(),
+        Err(StorageError::InstanceAlreadyLocked { .. })
+    ));
+    drop(restarted);
+}

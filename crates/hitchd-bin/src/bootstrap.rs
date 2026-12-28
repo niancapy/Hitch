@@ -521,8 +521,13 @@ async fn start_service_with(
     let dir = std::path::absolute(home.state_sqlite().parent().unwrap())?;
     #[cfg(target_os = "macos")]
     let spec = {
-        let mut s = ManagedCommandSpec::new("launchctl")
-            .args(["submit", "-l", "org.hitch.hitchd", "--"])
+        // submit retains exited jobs. Give each launch its own label and remove it
+        // after the daemon exits, even if the promoting CLI has already gone away.
+        let label = format!("org.hitch.hitchd.{}", uuid::Uuid::new_v4());
+        let mut s = ManagedCommandSpec::new("/bin/launchctl")
+            .args(["submit", "-l", &label, "--", "/bin/sh", "-c"])
+            .arg(r#""$@"; exec /bin/launchctl remove "$0""#)
+            .arg(label)
             .arg(exe)
             .arg("daemon");
         if let Some(addr) = listen {

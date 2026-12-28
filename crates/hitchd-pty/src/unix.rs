@@ -32,6 +32,13 @@ pub(super) fn open(command: CommandBuilder, size: PtySize) -> io::Result<(Master
         let flags = Errno::result(libc::fcntl(fd, libc::F_GETFL))?;
         Errno::result(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK))?;
     }
+    #[cfg(target_os = "macos")]
+    let reader = {
+        use std::os::fd::BorrowedFd;
+        let master = unsafe { BorrowedFd::borrow_raw(fd) };
+        std::fs::File::from(master.try_clone_to_owned()?)
+    };
+    #[cfg(not(target_os = "macos"))]
     let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
     let writer = pair.master.take_writer().map_err(io::Error::other)?;
     let mut child = pair
@@ -56,6 +63,24 @@ pub(super) fn open(command: CommandBuilder, size: PtySize) -> io::Result<(Master
             writer,
         },
     ))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn wait_readable(reader: &std::fs::File, timeout: Duration) -> io::Result<()> {
+    // Darwin's small PTY queue can empty many times per frame.
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&raw mut fd, 1, timeout.as_millis() as i32) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -142,10 +167,16 @@ impl ProcessTree {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "../../macos_process_group.rs"]
+mod macos_process_group;
+
 fn signal(group: Pid, signal: Option<Signal>) -> io::Result<bool> {
     match killpg(group, signal) {
         Ok(()) => Ok(true),
         Err(Errno::ESRCH) => Ok(false),
+        #[cfg(target_os = "macos")]
+        Err(Errno::EPERM) if macos_process_group::exited(group) => Ok(false),
         Err(error) => Err(error.into()),
     }
 }

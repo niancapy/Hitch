@@ -89,11 +89,20 @@ pub enum StorageError {
 
 pub type Result<T> = std::result::Result<T, StorageError>;
 
+struct InstanceLock(File);
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive past close.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 pub struct Storage {
     connection: Mutex<Connection>,
     redactor: SecretRedactor,
     // Fields drop in order. Keep the OS lock until SQLite has closed.
-    _lock: File,
+    _lock: InstanceLock,
 }
 
 impl Storage {
@@ -102,7 +111,7 @@ impl Storage {
         let dir = data_dir.as_ref();
         fs::create_dir_all(dir)?;
         let lock_path = dir.join("state.sqlite.lock");
-        let mut lock = File::options()
+        let lock = File::options()
             .read(true)
             .write(true)
             .create(true)
@@ -121,9 +130,10 @@ impl Storage {
                 holder_pid,
             });
         }
-        lock.set_len(0)?;
-        writeln!(lock, "{}", std::process::id())?;
-        lock.sync_all()?;
+        let mut lock = InstanceLock(lock);
+        lock.0.set_len(0)?;
+        writeln!(lock.0, "{}", std::process::id())?;
+        lock.0.sync_all()?;
 
         let mut db = Connection::open(dir.join("state.sqlite"))?;
         db.execute_batch("PRAGMA busy_timeout = 5000;")?;
