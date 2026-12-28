@@ -359,18 +359,30 @@ jobs:
           done
 
       - name: Generate Tauri release config overlay
-        run: >-
-          node scripts/package-release.mjs
-          --kind tauri-config
-          --platform "${{ matrix.platform }}"
-          --version "${{ needs.preflight.outputs.version }}"
-          --sidecar
-          --output "${{ runner.temp }}/tauri-release-overlay.json"
+        shell: bash
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
+            EXTRA_ARGS+=(--updater-pubkey "$TAURI_UPDATER_PUBKEY")
+          fi
+          node scripts/package-release.mjs \
+            --kind tauri-config \
+            --platform "${{ matrix.platform }}" \
+            --version "${{ needs.preflight.outputs.version }}" \
+            --sidecar \
+            "${EXTRA_ARGS[@]}" \
+            --output "${{ runner.temp }}/tauri-release-overlay.json"
 
       - name: Build Tauri v2 desktop installers
         if: matrix.platform != 'macos'
         working-directory: packages/desktop
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: >-
           pnpm dlx @tauri-apps/cli@2 build
           --target "${{ matrix.target }}"
@@ -403,6 +415,9 @@ jobs:
       - name: Build and collect Tauri v2 desktop installers (macOS arm64 + x64)
         if: matrix.platform == 'macos'
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           for entry in "arm64:aarch64-apple-darwin" "x64:x86_64-apple-darwin"; do
@@ -469,6 +484,21 @@ jobs:
         with:
           path: dist-release
           merge-multiple: true
+
+      - name: Generate Tauri updater manifest (latest.json) when signatures exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          if compgen -G "dist-release/*.sig" > /dev/null; then
+            node scripts/package-release.mjs \
+              --kind updater-manifest \
+              --dir dist-release \
+              --version "${{ needs.preflight.outputs.version }}" \
+              --repo "${{ github.repository }}" \
+              --tag "v${{ needs.preflight.outputs.version }}"
+          else
+            echo "No .sig updater artifacts present; skipping latest.json generation."
+          fi
 
       - name: Validate artifact names and generate unified SHA256SUMS.txt
         run: >-

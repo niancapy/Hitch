@@ -7,10 +7,12 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   DEFAULT_ROOT,
+  DEFAULT_UPDATER_ENDPOINT,
   buildTauriConfigOverlay,
   checkVersions,
   collectDesktopBundles,
   formatArtifactName,
+  generateUpdaterManifest,
   main,
   normalizeArch,
   normalizePlatform,
@@ -702,6 +704,90 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     );
     assert.match(releaseYaml, /^\s+bundles:\s*nsis\s*$/m, "release.yml Windows job must bundle nsis only");
     assert.doesNotMatch(releaseYaml, /bundles:\s*nsis,msi/, "release.yml must not bundle msi");
+  });
+
+  it("generates Tauri updater overlay, collects companion .sig files, and builds latest.json", () => {
+    const signedOverlay = buildTauriConfigOverlay({
+      platform: "windows",
+      version: "2.0.0-alpha.1",
+      sidecar: true,
+      updaterPubkey: "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk=",
+    });
+    assert.deepEqual(signedOverlay, {
+      bundle: {
+        externalBin: ["binaries/hitchd"],
+        createUpdaterArtifacts: true,
+      },
+      plugins: {
+        updater: {
+          pubkey: "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk=",
+          endpoints: [DEFAULT_UPDATER_ENDPOINT],
+          windows: {
+            installMode: "passive",
+          },
+        },
+      },
+    });
+
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      const bundleDir = path.join(root, "bundle");
+      const outDir = path.join(root, "release");
+      fs.mkdirSync(path.join(bundleDir, "nsis"), { recursive: true });
+      fs.writeFileSync(
+        path.join(bundleDir, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe"),
+        "signed-nsis-bytes",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(bundleDir, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe.sig"),
+        "FAKE_SIGNATURE_PAYLOAD\n",
+        "utf8"
+      );
+
+      const collected = collectDesktopBundles({
+        rootDir: root,
+        bundleDir,
+        platform: "windows",
+        arch: "x64",
+        outDir,
+        expectedBundles: "nsis",
+      });
+      assert.equal(collected.artifacts.length, 1);
+      assert.equal(
+        collected.artifacts[0].sigPath,
+        path.join(outDir, "hitch-2.0.0-alpha.1-windows-x64.exe.sig")
+      );
+      assert.ok(fs.existsSync(collected.artifacts[0].sigPath));
+
+      const { manifestPath, manifest } = generateUpdaterManifest({
+        dir: outDir,
+        version: "2.0.0-alpha.1",
+        repo: "niancapy/Hitch",
+        tag: "v2.0.0-alpha.1",
+        notes: "Release 2.0.0-alpha.1",
+        pubDate: "2026-12-28T10:00:00Z",
+      });
+      assert.equal(manifestPath, path.join(outDir, "latest.json"));
+      assert.deepEqual(manifest, {
+        version: "2.0.0-alpha.1",
+        notes: "Release 2.0.0-alpha.1",
+        pub_date: "2026-12-28T10:00:00Z",
+        platforms: {
+          "windows-x86_64": {
+            signature: "FAKE_SIGNATURE_PAYLOAD",
+            url: "https://github.com/niancapy/Hitch/releases/download/v2.0.0-alpha.1/hitch-2.0.0-alpha.1-windows-x64.exe",
+          },
+        },
+      });
+
+      // writeChecksums must allow valid companion .sig and latest.json while hashing binaries.
+      const sums = writeChecksums({ dir: outDir, expectedVersion: "2.0.0-alpha.1" });
+      assert.deepEqual(
+        sums.entries.map((e) => e.fileName),
+        ["hitch-2.0.0-alpha.1-windows-x64.exe"]
+      );
+    });
   });
 });
 
