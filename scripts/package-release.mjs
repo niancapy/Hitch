@@ -12,13 +12,13 @@ export const DEFAULT_ROOT = path.resolve(SCRIPT_DIR, "..");
 
 export const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 export const ARTIFACT_NAME_RE =
-  /^(hitch|hitchd)-\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?-(windows|macos|linux)-(x64|arm64)\.(exe|msi|dmg|AppImage|deb|zip|tar\.gz)$/;
+  /^(hitch|hitchd)-\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?-(windows|macos|linux)-(x64|arm64)\.(exe|dmg|AppImage|deb|zip|tar\.gz)$/;
 export const ARTIFACT_PARSE_RE =
-  /^(hitch|hitchd)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-(windows|macos|linux)-(x64|arm64)\.(exe|msi|dmg|AppImage|deb|zip|tar\.gz)$/;
+  /^(hitch|hitchd)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-(windows|macos|linux)-(x64|arm64)\.(exe|dmg|AppImage|deb|zip|tar\.gz)$/;
 
 const ALLOWED_EXTENSIONS = {
   hitch: {
-    windows: ["exe", "msi"],
+    windows: ["exe"],
     macos: ["dmg"],
     linux: ["AppImage", "deb"],
   },
@@ -30,10 +30,7 @@ const ALLOWED_EXTENSIONS = {
 };
 
 const DESKTOP_BUNDLE_SUBDIRS = {
-  windows: [
-    { bundle: "nsis", subdir: "nsis", ext: "exe" },
-    { bundle: "msi", subdir: "msi", ext: "msi" },
-  ],
+  windows: [{ bundle: "nsis", subdir: "nsis", ext: "exe" }],
   macos: [{ bundle: "dmg", subdir: "dmg", ext: "dmg" }],
   linux: [
     { bundle: "appimage", subdir: "appimage", ext: "AppImage" },
@@ -43,7 +40,6 @@ const DESKTOP_BUNDLE_SUBDIRS = {
 
 const EXT_CANONICAL = new Map([
   ["exe", "exe"],
-  ["msi", "msi"],
   ["dmg", "dmg"],
   ["appimage", "AppImage"],
   ["deb", "deb"],
@@ -609,7 +605,7 @@ export function buildTauriConfigOverlay({
   sidecarPath = "binaries/hitchd",
 } = {}) {
   const resolvedRoot = path.resolve(rootDir);
-  const normPlatform = normalizePlatform(platform);
+  normalizePlatform(platform);
   const resolvedVersion = version ?? checkVersions({ rootDir: resolvedRoot }).version;
   if (typeof resolvedVersion !== "string" || !SEMVER_RE.test(resolvedVersion)) {
     throw new Error(`Invalid semantic version: ${String(resolvedVersion)}`);
@@ -621,13 +617,6 @@ export function buildTauriConfigOverlay({
       throw new Error(`Invalid sidecar path: ${String(sidecarPath)}`);
     }
     bundle.externalBin = [sidecarPath.trim()];
-  }
-  if (normPlatform === "windows") {
-    bundle.windows = {
-      wix: {
-        version: toWindowsWixVersion(resolvedVersion),
-      },
-    };
   }
   return { bundle };
 }

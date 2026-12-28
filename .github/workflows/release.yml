@@ -220,7 +220,7 @@ jobs:
             arch: x64
             target: x86_64-pc-windows-msvc
             rust_targets: x86_64-pc-windows-msvc
-            bundles: nsis,msi
+            bundles: nsis
           # Consolidate macOS arm64 + x64 desktop installers onto a single macos-15 runner
           # so build-desktop requests only 1 hosted macOS runner instead of 2,
           # while uploading the exact same desktop-macos-{arm64,x64} artifacts.

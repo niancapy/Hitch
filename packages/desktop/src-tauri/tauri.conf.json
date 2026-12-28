@@ -23,12 +23,32 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi", "dmg", "appimage", "deb"],
+    "targets": ["nsis", "dmg", "appimage", "deb"],
     "license": "LicenseRef-MITNC-1.1",
     "licenseFile": "../../../LICENSE",
     "copyright": "Copyright (c) 2026 Nian",
     "category": "DeveloperTool",
     "shortDescription": "Hitch cross-device Agent workbench",
-    "icon": ["../icons/Hitch.ico", "icons/icon.png", "icons/32x32.png"]
+    "icon": ["../icons/Hitch.ico", "icons/icon.png", "icons/32x32.png"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "installerIcon": "../icons/Hitch.ico",
+        "headerImage": "./windows/header.bmp",
+        "sidebarImage": "./windows/sidebar.bmp",
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "dmg": {
+        "windowSize": { "width": 660, "height": 400 },
+        "appPosition": { "x": 180, "y": 190 },
+        "applicationFolderPosition": { "x": 480, "y": 190 }
+      }
+    }
   }
 }
