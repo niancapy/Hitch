@@ -645,7 +645,7 @@ impl GatewayState {
             adapter: slot.adapter,
             workspace_root: root,
             permission_mode: mode,
-            is_trusted_worktree: false,
+            is_trusted_worktree: mode == PermissionMode::Auto,
             model,
             effort: effort.or_else(|| slot.default_effort.as_deref().and_then(nonblank)),
             extra_args: Vec::new(),

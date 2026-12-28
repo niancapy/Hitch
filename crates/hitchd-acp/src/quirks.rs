@@ -108,7 +108,6 @@ impl AdapterQuirkHandler {
         }
     }
 
-    /// Trusted Antigravity Ask and Auto share only the in-tree, one-shot file grant.
     pub(crate) fn automatic_decision(
         &self,
         tool: &Value,
@@ -122,20 +121,20 @@ impl AdapterQuirkHandler {
                 },
             );
         }
-        if self.config.adapter == AdapterKind::Antigravity
-            && matches!(
-                self.config.permission_mode,
-                PermissionMode::Auto | PermissionMode::Ask
-            )
-            && self.config.is_trusted_worktree
-            && matches!(kind, "read" | "edit")
-            && options.iter().any(|o| o.kind == "allow_once")
-            && file_targets(tool)
-                .is_some_and(|targets| in_workspace(&targets, &self.config.workspace_root))
-        {
-            return Some(AcpPermissionResolution::AllowOnce);
+        if !self.config.is_trusted_worktree || !options.iter().any(|o| o.kind == "allow_once") {
+            return None;
         }
-        None
+        let root = &self.config.workspace_root;
+        let allowed = if self.config.permission_mode == PermissionMode::Auto {
+            auto_tool(tool, root).is_some()
+        } else {
+            self.config.adapter == AdapterKind::Antigravity
+                && matches!(kind, "read" | "edit")
+                && file_targets(tool).is_some_and(|paths| {
+                    !paths.is_empty() && paths.iter().all(|p| in_workspace(p, root, false))
+                })
+        };
+        allowed.then_some(AcpPermissionResolution::AllowOnce)
     }
 
     pub fn permission_outcome(
@@ -200,49 +199,486 @@ fn file_targets(tool: &Value) -> Option<Vec<&str>> {
             }
         }
     }
-    if let Some(locations) = tool.get("locations") {
-        for location in locations.as_array()? {
-            targets.push(location["path"].as_str()?);
-        }
-    }
-    if let Some(content) = tool.get("content") {
-        for item in content.as_array()? {
-            if item["type"] == "diff" {
-                targets.push(item["path"].as_str()?);
-            }
-        }
-    }
+    collect_reported_paths(tool, &mut targets)?;
     Some(targets)
 }
 
-fn in_workspace(targets: &[&str], workspace: &Path) -> bool {
+fn collect_reported_paths<'a>(tool: &'a Value, targets: &mut Vec<&'a str>) -> Option<()> {
+    for key in ["locations", "content"] {
+        if let Some(items) = tool.get(key) {
+            for item in items.as_array()? {
+                if key == "locations" || item["type"] == "diff" || item.get("path").is_some() {
+                    targets.push(item["path"].as_str()?);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn auto_tool(tool: &Value, root: &Path) -> Option<()> {
+    let mut targets = Vec::new();
+    collect_reported_paths(tool, &mut targets)?;
+    let kind = match tool.get("kind") {
+        None => "",
+        Some(k) => k.as_str()?,
+    };
+    match kind {
+        "execute" => {
+            safe_execution(&tool["rawInput"], root)?;
+        }
+        "read" | "search" | "edit" | "move" | "delete" | "" => {
+            if !tool["rawInput"].is_null() {
+                let strict = kind.is_empty() && targets.is_empty();
+                if strict
+                    && tool.get("name").is_some_and(|name| {
+                        !matches!(
+                            name.as_str().map(str::to_ascii_lowercase).as_deref(),
+                            Some(
+                                "read"
+                                    | "write"
+                                    | "edit"
+                                    | "delete"
+                                    | "move"
+                                    | "search"
+                                    | "read_file"
+                                    | "write_file"
+                                    | "edit_file"
+                            )
+                        )
+                    })
+                {
+                    return None;
+                }
+                collect_files(&tool["rawInput"], &mut targets, strict)?;
+            }
+            if kind != "search" && targets.is_empty() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    targets
+        .iter()
+        .all(|p| in_workspace(p, root, matches!(kind, "read" | "search" | "execute")))
+        .then_some(())
+}
+
+// Use the same spelling and privilege rules at every nesting level.
+fn checked_key(key: &str, value: &Value) -> Option<String> {
+    let key = key.to_ascii_lowercase().replace(['_', '-'], "");
+    let safe = match key.as_str() {
+        "sandboxpermissions" => value == "use_default",
+        "sandbox" => value == true,
+        "dangerouslydisablesandbox"
+        | "disablesandbox"
+        | "bypasssandbox"
+        | "skipsandbox"
+        | "nosandbox"
+        | "withescalatedpermissions"
+        | "privileged"
+        | "unsafe" => value == false,
+        _ => !["sandbox", "escalat", "privileg", "danger", "unsafe"]
+            .iter()
+            .any(|part| key.contains(part)),
+    };
+    safe.then_some(key)
+}
+
+fn collect_files<'a>(input: &'a Value, targets: &mut Vec<&'a str>, strict: bool) -> Option<()> {
+    for (key, value) in input.as_object()? {
+        let key = checked_key(key, value)?;
+        match key.as_str() {
+            "command" | "cmd" | "shell" | "script" | "env" | "environment" => return None,
+            "from" | "to" | "cwd" | "workdir" | "workingdirectory" if strict => return None,
+            "path" | "filepath" | "targetfile" | "absolutepath" | "targetpath" | "destination"
+            | "dest" | "dst" | "from" | "to" | "oldpath" | "newpath" | "directory" | "dir"
+            | "directorypath" | "searchpath" | "searchdirectory" | "targetdir" | "basepath"
+            | "root" | "source" | "src" | "file" | "target" | "cwd" | "workdir"
+            | "workingdirectory" => targets.push(value.as_str()?),
+            "edits" | "files" | "paths" => {
+                for item in value.as_array()? {
+                    if let Some(path) = item.as_str() {
+                        targets.push(path);
+                    } else if key != "paths" {
+                        collect_files(item, targets, strict)?;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            "glob" => {
+                let glob = value.as_str()?;
+                if glob.starts_with(['/', '~', '@'])
+                    || glob.contains("..")
+                    || glob.contains([':', '\\'])
+                {
+                    return None;
+                }
+            }
+            "description" | "content" | "oldstring" | "newstring" | "oldtext" | "newtext"
+            | "codecontent" | "targetcontent" | "replacementcontent" | "instruction"
+            | "encoding" | "query" | "pattern" | "filetype" | "outputmode"
+                if value.is_string() => {}
+            "offset" | "limit" | "startline" | "endline" | "headlimit" if value.is_u64() => {}
+            "replaceall" | "overwrite" | "emptyfile" | "allowmultiple" | "multiline"
+            | "caseinsensitive" | "createifmissing"
+                if value.is_boolean() => {}
+            _ if strict
+                || [
+                    "path", "dir", "file", "root", "target", "dest", "dst", "src", "source", "cwd",
+                    "url", "uri", "host", "endpoint", "patch", "diff",
+                ]
+                .iter()
+                .any(|part| key.contains(part)) =>
+            {
+                return None;
+            }
+            _ => collect_metadata(value, targets)?,
+        }
+    }
+    Some(())
+}
+
+fn collect_metadata<'a>(value: &'a Value, targets: &mut Vec<&'a str>) -> Option<()> {
+    match value {
+        Value::Object(_) => collect_files(value, targets, false)?,
+        Value::Array(items) => {
+            for item in items {
+                collect_metadata(item, targets)?;
+            }
+        }
+        Value::String(s)
+            if s.starts_with(['/', '~', '\\'])
+                || s.contains("://")
+                || s.as_bytes().get(1) == Some(&b':')
+                || s.split(['/', '\\']).any(|part| part == "..") =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+pub(crate) fn safe_execution(input: &Value, root: &Path) -> Option<()> {
+    let (mut cwd, mut command, mut args) = (None, None, None);
+    for (key, value) in input.as_object()? {
+        match checked_key(key, value)?.as_str() {
+            "cwd" | "workdir" | "workingdirectory" | "dir" | "directory" if cwd.is_none() => {
+                let path = value.as_str()?;
+                if !in_workspace(path, root, true) {
+                    return None;
+                }
+                cwd = Some(root.join(path));
+            }
+            "command" | "cmd" if command.is_none() => command = Some(value),
+            "args" if args.is_none() => args = Some(value),
+            "description" | "justification" if value.is_string() => {}
+            "timeout" | "timeoutms" if value.is_u64() => {}
+            "runinbackground" if value.is_boolean() => {}
+            "sandboxpermissions"
+            | "sandbox"
+            | "dangerouslydisablesandbox"
+            | "disablesandbox"
+            | "bypasssandbox"
+            | "skipsandbox"
+            | "nosandbox"
+            | "withescalatedpermissions"
+            | "privileged"
+            | "unsafe" => {}
+            _ => return None,
+        }
+    }
+    let mut words = Vec::new();
+    for field in [command, args].into_iter().flatten() {
+        match field {
+            Value::String(s) => words.extend(shell_words(s)?),
+            Value::Array(args) => {
+                for arg in args {
+                    words.push(arg.as_str()?.to_owned());
+                }
+            }
+            _ => return None,
+        }
+    }
+    check_commands(&words, root, cwd.as_deref().unwrap_or(root), true)
+}
+
+// Parse only literal shell words. Expansions and unsupported operators need review.
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' | '`' | '\\' | '\n' | '\r' | '\0' => return None,
+            _ if quote == Some(c) => quote = None,
+            _ if quote.is_some() => word.push(c),
+            '"' | '\'' => quote = Some(c),
+            ' ' | '\t' | '&' | '|' => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                if c == '&' {
+                    if chars.next() != Some('&') {
+                        return None;
+                    }
+                    words.push("&&".into());
+                } else if c == '|' {
+                    words.push("|".into());
+                }
+            }
+            '>' => {
+                // Accept only a complete null sink or stderr duplication, never a filename prefix.
+                let tail = chars.as_str();
+                let rest = if word == "2" && tail.starts_with("&1") {
+                    &tail[2..]
+                } else {
+                    tail.trim_start_matches([' ', '\t'])
+                        .strip_prefix("/dev/null")?
+                };
+                if !rest.is_empty() && !rest.starts_with([' ', '\t', '&', '|']) {
+                    return None;
+                }
+                if word == "2" {
+                    word.clear();
+                }
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                chars = rest.chars();
+            }
+            ';' | '<' | '(' | ')' | '{' | '}' => return None,
+            _ => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    quote.is_none().then_some(words)
+}
+
+fn normalize_program(name: &str) -> String {
+    let mut name = name.to_ascii_lowercase();
+    if name.ends_with(".exe") || name.ends_with(".cmd") || name.ends_with(".bat") {
+        name.truncate(name.len() - 4);
+    }
+    name
+}
+
+fn executable(word: &str, root: &Path, dir: &Path) -> Option<String> {
+    if word.starts_with('-')
+        || word.contains("..")
+        || word.contains(['~', '=', '\0', '$', '`', '\n', '\r'])
+    {
+        return None;
+    }
+    let path = Path::new(word);
+    if !path.is_absolute() && !in_workspace(dir.join(path).to_str()?, root, false) {
+        return None;
+    }
+    Some(normalize_program(path.file_name()?.to_str()?))
+}
+
+fn blocked_program(name: &str) -> bool {
+    matches!(
+        name,
+        "sudo"
+            | "su"
+            | "doas"
+            | "mkfs"
+            | "fdisk"
+            | "diskutil"
+            | "dd"
+            | "shutdown"
+            | "reboot"
+            | "halt"
+            | "poweroff"
+            | "launchctl"
+            | "systemctl"
+            | "eval"
+            | "exec"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "ash"
+            | "pwsh"
+            | "powershell"
+            | "cmd"
+            | "osascript"
+    ) || name.starts_with("mkfs.")
+}
+
+fn check_commands(words: &[String], root: &Path, cwd: &Path, allow_shell: bool) -> Option<()> {
+    let mut dir = cwd.to_owned();
+    for pair in words.windows(2) {
+        if pair[0] == "|"
+            && !matches!(
+                pair[1].as_str(),
+                "head" | "tail" | "grep" | "rg" | "sort" | "uniq" | "wc" | "cut"
+            )
+        {
+            return None;
+        }
+    }
+    for segment in words.split(|s| s == "&&" || s == "|") {
+        let (first, mut args) = segment.split_first()?;
+        let mut program = executable(first, root, &dir)?;
+        if program == "env" {
+            let (next, rest) = args.split_first()?;
+            program = executable(next, root, &dir)?;
+            args = rest;
+        }
+        if matches!(program.as_str(), "sh" | "bash" | "zsh") {
+            if !allow_shell || args.len() != 2 || !matches!(args[0].as_str(), "-c" | "-lc") {
+                return None;
+            }
+            check_commands(&shell_words(&args[1])?, root, &dir, false)?;
+            continue;
+        }
+        if blocked_program(&program) {
+            return None;
+        }
+        check_arguments(&program, args, root, &dir)?;
+        if program == "cd" {
+            if args.len() != 1 || args[0] == "-" {
+                return None;
+            }
+            dir = dir.join(&args[0]);
+        }
+    }
+    Some(())
+}
+
+fn check_arguments(program: &str, args: &[String], root: &Path, dir: &Path) -> Option<()> {
+    let git = program == "git";
+    let push = git && args.iter().any(|a| a == "push");
+    let subcommand = args.first().map(String::as_str);
+    let destructive = matches!(program, "rm" | "chmod" | "chown");
+    let interpreter = program.starts_with("python")
+        || matches!(
+            program,
+            "node" | "bun" | "deno" | "perl" | "ruby" | "php" | "lua" | "awk"
+        );
+    let mut message = false;
+    for word in args {
+        if word.contains(['$', '`', '\n', '\r', '\0']) {
+            return None;
+        }
+        if message {
+            message = false;
+            continue;
+        }
+        let option = word.starts_with('-');
+        let (flag, argument) = word.split_once('=').unwrap_or((word, word));
+        if option && (flag.contains(['/', '\\', '~', '@']) || flag.contains("..")) {
+            return None;
+        }
+        if interpreter
+            && ["-c", "-e", "--eval", "-E"]
+                .iter()
+                .any(|p| word.starts_with(p))
+        {
+            return None;
+        }
+        if git {
+            if subcommand == Some("commit") && matches!(word.as_str(), "-m" | "--message") {
+                message = true;
+                continue;
+            }
+            if matches!(word.as_str(), "--ext-diff" | "--textconv" | "--paginate")
+                || ["-c", "-C", "--output", "-o", "--config", "--exec"]
+                    .iter()
+                    .any(|p| word.starts_with(p))
+                || (push
+                    && (word.starts_with("--force")
+                        || word.starts_with('+')
+                        || (option && !word.starts_with("--") && word.contains('f'))))
+            {
+                return None;
+            }
+        }
+        let value = if option { argument } else { word.as_str() };
+        if !option && git && matches!(subcommand, Some("show" | "diff")) {
+            if let Some((rev, path)) = word.split_once(':') {
+                if rev.contains("..")
+                    || rev.starts_with(['/', '~'])
+                    || path.starts_with(['/', '\\', '~', '@'])
+                    || !in_workspace(path, root, true)
+                {
+                    return None;
+                }
+                continue;
+            }
+        }
+        if blocked_program(&normalize_program(value.rsplit(['/', '\\']).next()?)) {
+            return None;
+        }
+        if value == "/dev/null" && !destructive {
+            continue;
+        }
+        if value.contains("=/")
+            || value.contains("=~")
+            || value.contains("=../")
+            || value.starts_with('~')
+            || value.split(['/', '\\']).any(|part| part == "..")
+            || (value.starts_with('@') && !value.contains('/'))
+            || (destructive && matches!(value, "." | "*"))
+        {
+            return None;
+        }
+        let path = dir.join(value);
+        if (value.contains(['/', '\\']) || path.symlink_metadata().is_ok())
+            && !in_workspace(path.to_str()?, root, !destructive)
+        {
+            return None;
+        }
+    }
+    (!message).then_some(())
+}
+
+fn in_workspace(path: &str, workspace: &Path, allow_root: bool) -> bool {
+    if path.trim().is_empty()
+        || path.starts_with(['~', '@'])
+        || (path.contains(':')
+            && !(cfg!(windows)
+                && Path::new(path).is_absolute()
+                && path.as_bytes().get(1) == Some(&b':')
+                && !path[2..].contains(':')))
+        || (!cfg!(windows) && path.contains('\\'))
+        || Path::new(path)
+            .components()
+            .any(|c| c == Component::ParentDir)
+    {
+        return false;
+    }
     let Ok(root) = workspace.canonicalize() else {
         return false;
     };
-    !targets.is_empty()
-        && targets.iter().all(|path| {
-            if path.is_empty()
-                || Path::new(path)
-                    .components()
-                    .any(|c| c == Component::ParentDir)
-            {
-                return false;
+    let target = workspace.join(path);
+    if !target.starts_with(workspace) && !target.starts_with(&root) {
+        return false;
+    }
+    // A missing descendant may hide a dangling link. Inspect each ancestor before climbing.
+    for ancestor in target.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                return ancestor.canonicalize().is_ok_and(|p| {
+                    p.starts_with(&root) && (allow_root || ancestor != target || p != root)
+                });
             }
-            let target = workspace.join(path);
-            if !target.starts_with(workspace) && !target.starts_with(&root) {
-                return false;
-            }
-            // A new file may be absent. Never treat a dangling symlink as a new file.
-            match target.symlink_metadata() {
-                Ok(_) => target
-                    .canonicalize()
-                    .is_ok_and(|p| p != root && p.starts_with(&root)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => target
-                    .parent()
-                    .is_some_and(|dir| dir.canonicalize().is_ok_and(|p| p.starts_with(&root))),
-                Err(_) => false,
-            }
-        })
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 static QUOTA: LazyLock<Regex> = LazyLock::new(|| {

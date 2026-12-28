@@ -11,7 +11,15 @@
 - [ManagedChild](../../../crates/hitchd-acp/src/process_cage/mod.rs) 托管探针和引擎。Unix 为独立进程组启动[监护进程](../../../crates/hitchd-acp/src/process_cage/unix.rs)。Linux、BSD 等用 `pipe2(O_CLOEXEC)` 创建控制管道。macOS 等用进程级读写锁隔离管道创建及 `FD_CLOEXEC` 设置（写锁）与派生引擎（读锁）。若父进程被 `SIGKILL` 等异常终止，监护进程从控制管道读到 EOF，向进程组发送 `SIGTERM`，宽限期后再发 `SIGKILL`。Windows 默认隐藏窗口，挂起创建、绑定 JobObject 后再恢复主线程。
 - [NodeAgentRegistry](../../../crates/hitchd-acp/src/registry.rs) 在目标节点核对版本，同目录临时文件同步并原子替换成功后才发布新配置。新会话通过 `acquire_session` 检查开关，已有租约保留原启动配置。
 - [spawn_endpoint](../../../crates/hitchd-acp/src/lib.rs) 返回 `Box<dyn AcpEndpoint>`。Codex、Antigravity、Claude、CustomAcp 使用 [stdio ACP](../../../crates/hitchd-acp/src/stdio_acp.rs) 的 JSON-RPC。审批按 `kind` 精确匹配 `allow_once`、`allow_always` 或 `reject_once`，返回 `selected` 和对应的 `optionId`。缺少匹配项时终止会话并报错，只有取消整轮才返回 `cancelled`。
-- [Antigravity](../../../crates/hitchd-acp/src/quirks.rs) 在 Ask 和 Auto 下仅对受信任工作树内的 `read`、`edit` 自动选择 `allow_once`，前提是对端提供该选项。仅当 `end_turn` 无工具调用且回复符合服务端配额或限流错误格式时，才判定配额耗尽。HTTP 429 识别服务端错误、重试指令和等待时长，忽略末尾的文档指引。请求头语法、教程、问答和代码示例按正常结束处理。
+- [Antigravity](../../../crates/hitchd-acp/src/quirks.rs) 在 Ask 下仅对受信任工作树内的 `read`、`edit` 自动选择 `allow_once`，前提是对端提供该选项。仅当 `end_turn` 无工具调用且回复符合服务端配额或限流错误格式时，才判定配额耗尽。HTTP 429 识别服务端错误、重试指令和等待时长，忽略末尾的文档指引。请求头语法、教程、问答和代码示例按正常结束处理。
+
+网关仅将 Auto 会话标记为受信任，预热进程按信任状态隔离。四种 Stdio ACP 引擎在受信任 Auto 下仅选择对端提供的 `allow_once`。文件请求递归检查输入、locations 和 diff 路径，字段名忽略大小写、连字符和下划线。搜索可默认使用工作目录，其他文件操作必须提供目标。省略 kind 时需要明确的 locations 或 diff 路径，或符合文件工具字段白名单且有明确文件目标。未知路径、网络或补丁字段、混入命令、路径穿越、URL、展开前缀、悬空链接及真实路径越界均转人工审批。新文件检查最近存在的父目录。
+
+Stdio execute 和 Pi bash 共用 Auto 命令检查。只接受明确的命令、参数、工作目录和已知元数据。环境覆盖、未知字段、重复命令或工作目录别名均转审。文件和命令请求的沙箱与提权字段只接受已知安全值，例如 `sandbox_permissions: "use_default"`、`sandbox: true` 或明确关闭绕过选项。
+
+- 可执行文件可用绝对路径，按文件名识别程序时忽略 ASCII 大小写和 `.exe`、`.cmd`、`.bat` 后缀，统一检查 Git、解释器及 sh、bash、zsh 的 `-c` / `-lc` 包装。相对脚本和路径参数须在工作区内。逐段检查 `&&` 和常用过滤管道，允许 `2>&1` 及输出到 `/dev/null`，其他重定向转审。
+- Git 提交消息按文本处理，show 和 diff 的 `<rev>:<relpath>` 检查相对路径。选项名与参数值分别检查，含 `=` 的选项也不能在等号前粘连路径。粘连路径的短参数、强推、危险 Git 配置、提权、系统破坏、其他受限 Shell 和解释器内联执行参数转审。
+- Auto 不读取 Ask 的前缀配置。命令检查不约束可执行文件及项目脚本内部行为，仅在信任项目和工具链时启用 Auto。
 
 ## Pi 会话与审批
 
@@ -21,7 +29,7 @@
 - 每个 Pi 会话持有副本内的 `.lease.lock` 排他锁。启动时串行执行孤儿回收、建目录和取锁，再独立复制资源。仅回收 `session-*` 下未持锁的副本（含旧版无锁目录），跳过仍在运行的会话。
 - Pi 1.11 托管启动器会指定安装根目录。会话通过 `PI_PACKAGE_DIR` 指向独立的包元数据与资源副本，版本探针使用临时包元数据和空配置目录，避免启动清理改动宿主安装目录。
 - 两者都通过 `--extension` 加载[权限守卫](../../../runtime-assets/pi-extensions/hitchd-guard.ts)。自动放行只接受本地字面路径，同时校验词法范围和真实路径，目标缺失时检查最近已存在父目录及 Unicode 候选拼写（NFD、NFC、弯引号和空格变体）。候选越界或指向多个现存目标、含空字节、盘符相对路径、MSYS 盘符别名和 Windows 无盘符根相对路径均不得自动放行。`file://` 等 URL 和以 `~`、`@` 开头的路径在只读模式下被拒绝，其他模式下转交审批。只有受信任工作树可自动放行范围内写入。
-- [PermissionBroker](../../../crates/hitchd-acp/src/permission_broker.rs) 在 `127.0.0.1` 校验会话令牌，仅在活动轮次内受理审批。Bash 自动放行须同时匹配配置的命令前缀和安全参数白名单。跨轮请求失效，`CancelTurn` 关闭审批入口并触发 `abort`，轮次以 `Cancelled` 结束。
+- [PermissionBroker](../../../crates/hitchd-acp/src/permission_broker.rs) 在 `127.0.0.1` 校验会话令牌，仅在活动轮次内受理审批。不受信任的 Auto 降为 Ask。Ask 下 Bash 自动放行须同时匹配配置的命令前缀和安全参数白名单。跨轮请求失效，`CancelTurn` 关闭审批入口并触发 `abort`，轮次以 `Cancelled` 结束。
 
 ## CLI 验收
 

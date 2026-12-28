@@ -42,6 +42,7 @@ struct StandbyKey {
     adapter: AdapterKind,
     cwd: PathBuf,
     mode: PermissionMode,
+    is_trusted_worktree: bool,
     sandbox: OsSandboxPolicy,
     revision: u64,
 }
@@ -52,6 +53,7 @@ impl StandbyKey {
             adapter: config.adapter.clone(),
             cwd: config.workspace_root.clone(),
             mode: config.permission_mode,
+            is_trusted_worktree: config.is_trusted_worktree,
             sandbox: config.os_sandbox.clone(),
             revision,
         }

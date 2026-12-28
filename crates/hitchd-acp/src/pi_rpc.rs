@@ -234,7 +234,7 @@ impl PiRpcTransport {
                 );
             mirror = Some(session);
         }
-        let mode = match mode {
+        let mode_env = match mode {
             PermissionMode::ReadOnly => "read_only",
             PermissionMode::Auto => "auto_in_worktree",
             PermissionMode::Ask => "supervised_ask",
@@ -244,11 +244,11 @@ impl PiRpcTransport {
             .budget_and_safety
             .auto_allow_command_prefixes
             .clone();
-        let broker = PermissionBroker::start(prefixes, decider).await?;
+        let broker = PermissionBroker::start_session(prefixes, decider, mode, root.clone()).await?;
         spec.env_remove.extend_from_slice(&registry.env_remove);
         let mut child = ManagedChild::spawn(
             spec.env("HITCH_WORKSPACE_ROOT", root)
-                .env("HITCH_PERM_MODE", mode)
+                .env("HITCH_PERM_MODE", mode_env)
                 .env("HITCH_PI_VARIANT", variant)
                 .env("HITCH_BROKER_HTTP_URL", broker.url())
                 .env("HITCH_BROKER_TOKEN", broker.token()),
