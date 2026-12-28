@@ -379,4 +379,199 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     expect(legacyPermBtn.getAttribute("data-permission-mode")).toBe("read_only");
     expect(legacyPermBtn.textContent).toContain("只读");
   });
+
+  it("P1-1: tracks active queued turn frozen_config.permission_mode in both directions (ask->auto and auto->ask) for Composer hint and ThreadApprovalBar", async () => {
+    const tAsk = makeThread({ thread_id: "t-q-ask", permission_mode: "ask", last_seq: 2, status: "running" });
+    const tAuto = makeThread({ thread_id: "t-q-auto", permission_mode: "auto", last_seq: 2, status: "running" });
+    const expectedBoundaryNote = "当前为工作区自动放行；该操作超出工作区范围或属于需人工确认的敏感/高危操作";
+
+    const reqForQueuedAuto: PermissionRequest = {
+      request_id: "perm-q-auto",
+      node_id: "local",
+      thread_id: "t-q-ask",
+      turn_id: "turn-2",
+      tool_name: "bash",
+      summary: JSON.stringify({ command: "cat /etc/hosts" }),
+      options: ["allow_once", "reject_once"],
+      created_at_ms: 1_700_000_001_000,
+    };
+    const reqForQueuedAsk: PermissionRequest = {
+      request_id: "perm-q-ask",
+      node_id: "local",
+      thread_id: "t-q-auto",
+      turn_id: "turn-2",
+      tool_name: "write_file",
+      summary: JSON.stringify({ file_path: "src/app.ts" }),
+      options: ["allow_once", "allow_always", "reject_once"],
+      created_at_ms: 1_700_000_001_100,
+    };
+
+    const { replies, push } = await mountApp({
+      threads: [tAsk, tAuto],
+      replies: {
+        "inbox.list": [],
+        "thread.subscribe": ({ thread_id }: { thread_id: string }) => {
+          if (thread_id === "t-q-ask") {
+            return [
+              makeEvent("t-q-ask", 1, "turn_started", { has_checkpoint: true }, "turn-1"),
+              makeEvent("t-q-ask", 2, "user_message", { text: "Turn 1 ask" }, "turn-1"),
+            ];
+          }
+          return [
+            makeEvent("t-q-auto", 1, "turn_started", { has_checkpoint: true }, "turn-1"),
+            makeEvent("t-q-auto", 2, "turn_completed", { final_text: "Turn 1 auto done" }, "turn-1"),
+            makeEvent(
+              "t-q-auto",
+              3,
+              "turn_started",
+              { has_checkpoint: true, queue_id: "q-ask", frozen_config: { agent_slot: "codex", permission_mode: "ask" } },
+              "turn-2",
+            ),
+            makeEvent("t-q-auto", 4, "user_message", { text: "Queued ask turn" }, "turn-2"),
+          ];
+        },
+        "thread.queue_enqueue": ({
+          thread_id,
+          text,
+          frozen_config,
+        }: {
+          thread_id: string;
+          text: string;
+          frozen_config: Record<string, unknown>;
+        }) => ({
+          item: {
+            queue_id: "q-auto",
+            thread_id,
+            position: 0,
+            text,
+            frozen_config,
+            attachments: [],
+            status: "queued",
+            created_at_ms: 1_700_000_000_500,
+            updated_at_ms: 1_700_000_000_500,
+          },
+        }),
+      },
+    });
+
+    // Direction 1: persisted "ask" thread runs turn 1, user switches to "auto" and queues turn 2
+    await clickButton("Codex · t-q-ask");
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
+    expect(screen.getByText("权限已切换为「自动放行」，将在下一轮生效")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Queued auto run" } });
+    await clickButton(/加入队列/);
+
+    // Turn 1 ends and queued Turn 2 starts with frozen_config.permission_mode = "auto" (DB thread.permission_mode stays "ask")
+    replies["inbox.list"] = [reqForQueuedAuto];
+    push("event.thread_event", {
+      event: makeEvent("t-q-ask", 3, "turn_completed", { final_text: "Turn 1 done" }, "turn-1"),
+    });
+    push("event.thread_event", {
+      event: makeEvent(
+        "t-q-ask",
+        4,
+        "turn_started",
+        { has_checkpoint: true, queue_id: "q-auto", frozen_config: { agent_slot: "codex", permission_mode: "auto" } },
+        "turn-2",
+      ),
+    });
+    push("event.thread_event", {
+      event: makeEvent("t-q-ask", 5, "permission_requested", { request_id: "perm-q-auto", tool_name: "bash" }, "turn-2"),
+    });
+    push("event.inbox_item", { kind: "permission", ...reqForQueuedAuto });
+
+    // Turn 2 is ALREADY running in auto -> no stale "将在下一轮生效" hint, and approval bar shows auto boundary note
+    expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
+    const askThreadApproval = screen.getByRole("region", { name: "当前会话待审批" });
+    expect(within(askThreadApproval).getByRole("note").textContent).toBe(expectedBoundaryNote);
+
+    // Switching to "ask" while Turn 2 (frozen auto) is running DOES show next-turn hint
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：自动放行" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /每次询问/ }));
+    expect(screen.getByText("权限已切换为「每次询问」，将在下一轮生效")).toBeTruthy();
+
+    // Direction 2: persisted "auto" thread running queued Turn 2 with frozen_config.permission_mode = "ask"
+    replies["inbox.list"] = [reqForQueuedAsk];
+    push("event.inbox_item", { kind: "permission", ...reqForQueuedAsk });
+    await clickButton("Codex · t-q-auto");
+
+    // Current turn is frozen "ask", while thread persisted/Composer mode is "auto" ->
+    // approval bar MUST NOT falsely claim auto-approve boundary, and Composer accurately indicates auto applies next turn
+    const autoThreadApproval = screen.getByRole("region", { name: "当前会话待审批" });
+    expect(within(autoThreadApproval).queryByRole("note")).toBeNull();
+    expect(within(autoThreadApproval).queryByText(expectedBoundaryNote)).toBeNull();
+    expect(screen.getByText("权限已切换为「自动放行」，将在下一轮生效")).toBeTruthy();
+
+    // Switching Composer to "ask" matches running frozen "ask" -> hint clears
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：自动放行" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /每次询问/ }));
+    expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
+  });
+
+  it("P1-2: WorkerLauncher only inherits blank-draft auto permission on blank page, and defaults to ask without clearing blank draft when launched from an existing thread", async () => {
+    const existing = makeThread({ thread_id: "t-exist", permission_mode: "ask", last_seq: 2 });
+    let createdCount = 0;
+
+    const { calls } = await mountApp({
+      threads: [existing],
+      replies: {
+        "thread.create": ({ permission_mode }: { permission_mode?: PermissionMode }) => {
+          createdCount += 1;
+          return makeThread({ thread_id: `t-lnch-${createdCount}`, permission_mode });
+        },
+        "thread.subscribe": ({ thread_id }: { thread_id: string }) =>
+          thread_id === "t-exist"
+            ? [
+                makeEvent("t-exist", 1, "turn_started", { has_checkpoint: false }),
+                makeEvent("t-exist", 2, "turn_completed", { final_text: "Ready" }),
+              ]
+            : [],
+      },
+    });
+
+    // 1. On blank draft page, select auto without sending
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
+    expect(screen.getByRole("button", { name: "权限模式：自动放行" }).getAttribute("data-permission-mode")).toBe("auto");
+
+    // 2. Navigate to existing thread t-exist (shows ask)
+    await clickButton("Codex · t-exist");
+    expect(screen.getByRole("button", { name: "权限模式：每次询问" }).getAttribute("data-permission-mode")).toBe("ask");
+
+    // 3. Launch new Chat Worker from existing thread -> MUST default to "ask", NOT silently inherit hidden blank-draft "auto"
+    await clickButton("新建 Worker");
+    await clickButton("启动 Worker");
+
+    const createCallsAfterExisting = calls.filter(c => c.method === "thread.create");
+    expect(createCallsAfterExisting).toHaveLength(1);
+    expect(createCallsAfterExisting[0]!.params).toEqual(
+      expect.objectContaining({
+        target_node_id: "local",
+        thread_kind: "direct",
+        permission_mode: "ask",
+      }),
+    );
+    expect(screen.getByRole("button", { name: "权限模式：每次询问" }).getAttribute("data-permission-mode")).toBe("ask");
+
+    // 4. Return to blank draft -> blank draft's auto selection MUST NOT have been cleared by the existing-thread launch
+    await clickButton("新建对话");
+    expect(screen.getByRole("button", { name: "权限模式：自动放行" }).getAttribute("data-permission-mode")).toBe("auto");
+
+    // 5. Launch from blank draft page -> inherits auto and clears blank draft afterwards
+    await clickButton("新建 Worker");
+    await clickButton("启动 Worker");
+
+    const createCallsAfterBlank = calls.filter(c => c.method === "thread.create");
+    expect(createCallsAfterBlank).toHaveLength(2);
+    expect(createCallsAfterBlank[1]!.params).toEqual(
+      expect.objectContaining({
+        target_node_id: "local",
+        thread_kind: "direct",
+        permission_mode: "auto",
+      }),
+    );
+    expect(screen.getByRole("button", { name: "权限模式：自动放行" }).getAttribute("data-permission-mode")).toBe("auto");
+  });
 });
