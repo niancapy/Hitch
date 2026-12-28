@@ -3,6 +3,7 @@ import type {
   AdapterKind,
   InboxResolvePermissionParams,
   PermissionDecision,
+  PermissionMode,
   PermissionRequest,
 } from "@hitch/protocol";
 import {
@@ -26,6 +27,7 @@ export type ApprovalSwitchGuard = {
 export type ThreadApprovalBarProps = {
   requests: PermissionRequest[];
   adapter?: AdapterKind;
+  permissionMode?: PermissionMode;
   drafts: Record<string, string>;
   onDraft: (requestId: string, reason: string) => void;
   onResolve: (params: InboxResolvePermissionParams) => void | Promise<unknown>;
@@ -96,6 +98,7 @@ function resolveRejectDecision(options: readonly PermissionDecision[]): Permissi
 export function ThreadApprovalBar({
   requests,
   adapter,
+  permissionMode,
   drafts,
   onDraft,
   onResolve,
@@ -307,6 +310,12 @@ export function ThreadApprovalBar({
           )}
         </div>
       </div>
+
+      {permissionMode === "auto" && (
+        <p className="approval-bar-auto-note" role="note">
+          当前为工作区自动放行；该操作超出工作区范围或属于需人工确认的敏感/高危操作
+        </p>
+      )}
 
       {structuredSummary ? (
         <div key={`summary:${request_id}`} className="approval-bar-structured">

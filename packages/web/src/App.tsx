@@ -63,6 +63,19 @@ function turnActive(last?: ThreadEvent) {
     !["turn_cancelled", "turn_failed", "turn_completed", "rolled_back", "model_changed"].includes(last.event_kind));
 }
 
+function parsePermissionMode(value: unknown): PermissionMode | undefined {
+  return value === "read_only" || value === "ask" || value === "auto" ? value : undefined;
+}
+
+function readTurnStartedPermissionMode(event?: ThreadEvent): PermissionMode | undefined {
+  if (!event || event.event_kind !== "turn_started") return undefined;
+  const payload = event.payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const frozenConfig = (payload as { frozen_config?: unknown }).frozen_config;
+  if (!frozenConfig || typeof frozenConfig !== "object" || Array.isArray(frozenConfig)) return undefined;
+  return parsePermissionMode((frozenConfig as { permission_mode?: unknown }).permission_mode);
+}
+
 function BackgroundChat({ client, id, events, turnStartedAtMs, turnWaitState, onError, onSelect }: {
   client: HitchRpcClient; id: string; events: ThreadEvent[]; turnStartedAtMs?: number; turnWaitState?: TurnWaitState; onError: (message: string) => void; onSelect: () => void;
 }) {
@@ -1872,12 +1885,23 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return run(async () => {
       const target_node_id = launcher!.node_id;
       if (mode === "chat") {
-        const created = await client.threadCreate({
-          target_node_id, adapter: slot.adapter, thread_kind: "direct", permission_mode: "ask",
+        const isBlankDraft = !id && pageRef.current === "studio";
+        const capturedPermDraft = isBlankDraft ? permissionDraftByThreadRef.current[""] : undefined;
+        const chosenPermissionMode = capturedPermDraft?.mode ?? "ask";
+        const capturedPermVersion = capturedPermDraft?.editVersion ?? 0;
+        const createdRaw = await client.threadCreate({
+          target_node_id, adapter: slot.adapter, thread_kind: "direct", permission_mode: chosenPermissionMode,
           mount_id: null, project_id: directory.project_id, issue_id: null, bot_id: null,
           workspace_path: directory.cwd || undefined,
         });
-        gateway.setThreads(rows => [created, ...rows]);
+        const created: ThreadSummary = {
+          ...createdRaw,
+          permission_mode: createdRaw.permission_mode ?? chosenPermissionMode,
+        };
+        if (isBlankDraft && capturedPermVersion > 0) {
+          clearPermissionDraftIfVersionMatches("", capturedPermVersion);
+        }
+        gateway.setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
         await selectThread(created);
       } else {
         await spawn(target_node_id, { kind: "agent_tui_worker", adapter: slot.adapter,
@@ -2583,6 +2607,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   const hasPendingLocalTurn = Boolean(thread && gateway.turnClockByThread[thread.thread_id]?.pendingLocal);
   const composerThreadRunning = Boolean(active) || (Boolean(thread) && (promptInFlight || hasPendingLocalTurn));
+  const activeTurnId = active && last ? last.turn_id : activeThreadRequests[0]?.turn_id;
+  const activeTurnStartedEvent = activeTurnId
+    ? events.findLast(ev => ev.event_kind === "turn_started" && ev.turn_id === activeTurnId)
+    : undefined;
+  const activeTurnFrozenPermissionMode = readTurnStartedPermissionMode(activeTurnStartedEvent);
+  const persistedThreadPermissionMode: PermissionMode | undefined = thread
+    ? (thread.permission_mode ?? "read_only")
+    : undefined;
+  const activeEffectivePermissionMode: PermissionMode | undefined = thread
+    ? ((composerThreadRunning || activeThreadRequests.length > 0) && activeTurnFrozenPermissionMode
+        ? activeTurnFrozenPermissionMode
+        : persistedThreadPermissionMode)
+    : undefined;
 
   const sidebarThreadItems: SidebarThreadItem[] = threads.map(t => {
     const lastEvent = gateway.events[t.thread_id]?.at(-1);
@@ -3742,6 +3779,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
         adapter={thread?.adapter}
         permissionMode={permissionDraftByThread[draftKey]?.mode ?? (thread ? (thread.permission_mode ?? "read_only") : "ask")}
+        persistedPermissionMode={activeEffectivePermissionMode}
         onPermissionModeChange={mode => setPermissionDraft(draftKey, mode)}
         workspacePath={!thread ? (draftWorkspaceByNode[snapshot.node_id]?.path ?? "") : undefined}
         workspaceDirectories={!thread ? composerDirectories : undefined}
@@ -3757,6 +3795,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           <ThreadApprovalBar
             requests={activeThreadRequests}
             adapter={thread.adapter}
+            permissionMode={activeEffectivePermissionMode}
             drafts={drafts}
             onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
             onResolve={resolvePermission}

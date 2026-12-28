@@ -196,9 +196,9 @@ type EditingQueueState = {
 };
 
 const PERMISSION_MODES: { value: PermissionMode; label: string; desc: string }[] = [
-  { value: "read_only", label: "只读", desc: "仅允许只读检查，拦截写入与命令" },
+  { value: "read_only", label: "只读", desc: "仅允许工作区内只读检查，拦截写入与命令" },
   { value: "ask", label: "每次询问", desc: "修改文件或执行命令前请求确认" },
-  { value: "auto", label: "自动放行", desc: "工作区内自动执行，无需逐条审批" },
+  { value: "auto", label: "自动放行", desc: "工作区内读写与常规命令自动放行，越界或高危操作仍需审批" },
 ];
 
 function toPermissionMode(value?: string | null): PermissionMode {
@@ -392,6 +392,7 @@ type ComposerProps = {
   submitDisabled?: boolean;
   visible?: boolean;
   permissionMode?: PermissionMode;
+  persistedPermissionMode?: PermissionMode;
   onPermissionModeChange?: (mode: PermissionMode, editVersion: number) => void;
   workspacePath?: string;
   workspaceDirectories?: readonly ComposerDirectoryOption[];
@@ -431,6 +432,7 @@ export function Composer({
   submitDisabled,
   visible = true,
   permissionMode: initialPermissionMode = "ask",
+  persistedPermissionMode,
   onPermissionModeChange,
   workspacePath,
   workspaceDirectories,
@@ -730,6 +732,9 @@ export function Composer({
   const activeEffort = editingQueue ? effectiveEditEffort : effectiveEffortValue;
   const activePermMode = editingQueue ? editingQueue.draftPermissionMode : permMode;
   const activePermInfo = PERMISSION_MODES.find(m => m.value === activePermMode) ?? PERMISSION_MODES[1]!;
+  const hasPendingPermissionSwitch = Boolean(
+    !editingQueue && threadRunning && persistedPermissionMode && permMode !== persistedPermissionMode,
+  );
 
   const editingPosition = editingQueue
     ? Math.max(
@@ -1107,7 +1112,7 @@ export function Composer({
             {(activeSlot || editingQueue) && (
               <Button
                 ref={permBtnRef}
-                className={`composer-icon-btn${permMenuOpen ? " is-active" : ""}${activePermMode === "auto" ? " is-warn" : ""}`}
+                className={`composer-perm-btn${permMenuOpen ? " is-active" : ""}${activePermMode === "auto" ? " is-warn" : ""}`}
                 aria-label={`权限模式：${activePermInfo.label}`}
                 title={`权限模式：${activePermInfo.label}`}
                 aria-haspopup="menu"
@@ -1120,7 +1125,8 @@ export function Composer({
                   setPermMenuOpen(open => !open);
                 }}
               >
-                <PermIcon size={16} />
+                <PermIcon size={14.5} />
+                <span className="composer-perm-label">{activePermInfo.label}</span>
               </Button>
             )}
 
@@ -1223,11 +1229,18 @@ export function Composer({
           </div>
         </div>
 
-        {(effortNeedsModel || (!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key)) && (
+        {(effortNeedsModel ||
+          hasPendingPermissionSwitch ||
+          (!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key)) && (
           <div className="composer-status-hints">
             {effortNeedsModel && (
               <span role="alert" className="composer-effort-hint">
                 当前引擎未配置默认模型，调整或清空模型/推理档位需填写模型名称
+              </span>
+            )}
+            {hasPendingPermissionSwitch && (
+              <span role="status" className="composer-perm-pending-hint">
+                {`权限已切换为「${activePermInfo.label}」，将在下一轮生效`}
               </span>
             )}
             {!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key && (
