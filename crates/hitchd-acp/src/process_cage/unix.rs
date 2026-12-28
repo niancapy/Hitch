@@ -314,6 +314,31 @@ async fn watcher_is_already_detached_in_own_session_when_start_returns() {
     watch.stop().unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[path = "../../../macos_process_group.rs"]
+mod macos_process_group;
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn unreaped_child_group_can_be_closed() {
+    let mut child = ManagedChild::spawn(ManagedCommandSpec::new("/usr/bin/true")).unwrap();
+    let pid = child.pid().unwrap();
+    let mut info = std::mem::MaybeUninit::uninit();
+    // Observe the exit without reaping the group leader.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(result, 0);
+    assert!(macos_process_group::exited(Pid::from_raw(pid as i32)));
+    child.force_kill().unwrap();
+    assert!(child.wait().await.unwrap().success());
+}
+
 impl ManagedChild {
     pub(super) fn launch(
         mut command: Command,
@@ -346,6 +371,8 @@ impl ManagedChild {
         if let Some(group) = self.pgid {
             match killpg(group, signal) {
                 Ok(()) | Err(Errno::ESRCH) => {}
+                #[cfg(target_os = "macos")]
+                Err(Errno::EPERM) if macos_process_group::exited(group) => {}
                 Err(error) => return Err(io::Error::from(error).into()),
             }
         }

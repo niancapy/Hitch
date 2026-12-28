@@ -497,6 +497,38 @@ async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
     assert_eq!(health.status, "ok");
     assert_eq!(health.daemon_version, env!("CARGO_PKG_VERSION"));
 
+    #[cfg(target_os = "macos")]
+    async fn launch_jobs() -> String {
+        let out = spawn_and_capture(
+            ManagedCommandSpec::new("/bin/launchctl").arg("list"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    let label = {
+        let parent = spawn_and_capture(
+            ManagedCommandSpec::new("/bin/ps").args(["-o", "ppid=", "-p", &live_pid.to_string()]),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(parent.status.success());
+        let pid = std::str::from_utf8(&parent.stdout).unwrap().trim();
+        launch_jobs()
+            .await
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(pid))
+            .and_then(|line| line.split_whitespace().last())
+            .filter(|label| label.starts_with("org.hitch.hitchd."))
+            .expect("promoted daemon must have its own launchd job")
+            .to_owned()
+    };
+
     // Clean up detached daemon before TempDir drops.
     drop(_cleanup);
     for _ in 0..40 {
@@ -505,4 +537,16 @@ async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    #[cfg(target_os = "macos")]
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while launch_jobs()
+            .await
+            .split_whitespace()
+            .any(|word| word == label)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("launchd job survived daemon exit");
 }

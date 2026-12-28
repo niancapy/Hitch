@@ -40,11 +40,15 @@ fn shared() -> Config {
 }
 
 async fn connect(addr: SocketAddr, path: &str) -> Result<Ws, u16> {
+    upgrade(TcpStream::connect(addr).await.unwrap(), addr, path).await
+}
+
+async fn upgrade(socket: TcpStream, addr: SocketAddr, path: &str) -> Result<Ws, u16> {
     let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
     request
         .headers_mut()
         .insert("Sec-WebSocket-Protocol", "hitch-relay.v1".parse().unwrap());
-    match connect_async(request).await {
+    match tokio_tungstenite::client_async(request, MaybeTlsStream::Plain(socket)).await {
         Ok((ws, _)) => Ok(ws),
         Err(Error::Http(response)) => Err(response.status().as_u16()),
         Err(e) => panic!("{e}"),
@@ -325,7 +329,14 @@ async fn concurrent_client_churn_keeps_the_agent_and_rejects_excess_upgrades() {
     let (mut agent, _) = register(addr, KEY, Value::Null).await;
     let path = path();
     for _ in 0..2 {
-        let results = join_all((0..LIMIT + 8).map(|_| connect(addr, &path))).await;
+        // Keep all upgrades concurrent without overflowing the OS listen backlog
+        // before the single-threaded runtime can poll the server.
+        let mut upgrades = Vec::new();
+        for _ in 0..LIMIT + 8 {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            upgrades.push(upgrade(socket, addr, &path));
+        }
+        let results = join_all(upgrades).await;
         let mut clients = Vec::new();
         for result in results {
             match result {
