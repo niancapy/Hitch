@@ -12,13 +12,13 @@ export const DEFAULT_ROOT = path.resolve(SCRIPT_DIR, "..");
 
 export const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 export const ARTIFACT_NAME_RE =
-  /^(hitch|hitchd)-\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?-(windows|macos|linux)-(x64|arm64)\.(exe|msi|dmg|AppImage|deb|zip|tar\.gz)$/;
+  /^(hitch|hitchd)-\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?-(windows|macos|linux)-(x64|arm64)\.(exe|dmg|AppImage|deb|zip|tar\.gz)$/;
 export const ARTIFACT_PARSE_RE =
-  /^(hitch|hitchd)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-(windows|macos|linux)-(x64|arm64)\.(exe|msi|dmg|AppImage|deb|zip|tar\.gz)$/;
+  /^(hitch|hitchd)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-(windows|macos|linux)-(x64|arm64)\.(exe|dmg|AppImage|deb|zip|tar\.gz)$/;
 
 const ALLOWED_EXTENSIONS = {
   hitch: {
-    windows: ["exe", "msi"],
+    windows: ["exe"],
     macos: ["dmg"],
     linux: ["AppImage", "deb"],
   },
@@ -30,10 +30,7 @@ const ALLOWED_EXTENSIONS = {
 };
 
 const DESKTOP_BUNDLE_SUBDIRS = {
-  windows: [
-    { bundle: "nsis", subdir: "nsis", ext: "exe" },
-    { bundle: "msi", subdir: "msi", ext: "msi" },
-  ],
+  windows: [{ bundle: "nsis", subdir: "nsis", ext: "exe" }],
   macos: [{ bundle: "dmg", subdir: "dmg", ext: "dmg" }],
   linux: [
     { bundle: "appimage", subdir: "appimage", ext: "AppImage" },
@@ -43,7 +40,6 @@ const DESKTOP_BUNDLE_SUBDIRS = {
 
 const EXT_CANONICAL = new Map([
   ["exe", "exe"],
-  ["msi", "msi"],
   ["dmg", "dmg"],
   ["appimage", "AppImage"],
   ["deb", "deb"],
@@ -331,6 +327,18 @@ export function writeChecksums({ dir, outputPath = null, expectedVersion = null 
       invalidEntries.push(`${entry.name} (not a regular file)`);
       continue;
     }
+    // Allow Tauri updater manifest and valid companion .sig files alongside release binaries.
+    if (entry.name === "latest.json") {
+      continue;
+    }
+    if (entry.name.endsWith(".sig")) {
+      const baseParsed = parseArtifactName(entry.name.slice(0, -4));
+      if (baseParsed && (!expectedVersion || baseParsed.version === expectedVersion)) {
+        continue;
+      }
+      invalidEntries.push(entry.name);
+      continue;
+    }
     const parsed = parseArtifactName(entry.name);
     if (!parsed) {
       invalidEntries.push(entry.name);
@@ -601,15 +609,20 @@ export function toWindowsWixVersion(semverVersion) {
   return `${major}.${minor}.${patch}.${build}`;
 }
 
+export const DEFAULT_UPDATER_ENDPOINT =
+  "https://github.com/niancapy/Hitch/releases/latest/download/latest.json";
+
 export function buildTauriConfigOverlay({
   rootDir = DEFAULT_ROOT,
   platform = process.platform,
   version = null,
   sidecar = false,
   sidecarPath = "binaries/hitchd",
+  updaterPubkey = null,
+  updaterEndpoints = null,
 } = {}) {
   const resolvedRoot = path.resolve(rootDir);
-  const normPlatform = normalizePlatform(platform);
+  normalizePlatform(platform);
   const resolvedVersion = version ?? checkVersions({ rootDir: resolvedRoot }).version;
   if (typeof resolvedVersion !== "string" || !SEMVER_RE.test(resolvedVersion)) {
     throw new Error(`Invalid semantic version: ${String(resolvedVersion)}`);
@@ -622,14 +635,33 @@ export function buildTauriConfigOverlay({
     }
     bundle.externalBin = [sidecarPath.trim()];
   }
-  if (normPlatform === "windows") {
-    bundle.windows = {
-      wix: {
-        version: toWindowsWixVersion(resolvedVersion),
+
+  const overlay = { bundle };
+  const trimmedPubkey = typeof updaterPubkey === "string" ? updaterPubkey.trim() : "";
+  if (trimmedPubkey) {
+    const endpoints = Array.isArray(updaterEndpoints)
+      ? updaterEndpoints.map((e) => String(e).trim()).filter(Boolean)
+      : typeof updaterEndpoints === "string" && updaterEndpoints.trim()
+        ? updaterEndpoints
+            .split(",")
+            .map((e) => e.trim())
+            .filter(Boolean)
+        : [DEFAULT_UPDATER_ENDPOINT];
+    if (endpoints.length === 0) {
+      throw new Error("At least one updater endpoint is required when updaterPubkey is set");
+    }
+    bundle.createUpdaterArtifacts = true;
+    overlay.plugins = {
+      updater: {
+        pubkey: trimmedPubkey,
+        endpoints,
+        windows: {
+          installMode: "passive",
+        },
       },
     };
   }
-  return { bundle };
+  return overlay;
 }
 
 function parseExpectedBundles(expectedBundles, normPlatform) {
@@ -773,8 +805,17 @@ export function collectDesktopBundles({
     });
     const destPath = path.join(resolvedOutDir, fileName);
     fs.copyFileSync(sourcePath, destPath);
+
+    // Copy companion Tauri updater signature (.sig) if produced by a signed build.
+    const sourceSigPath = `${sourcePath}.sig`;
+    let sigPath = null;
+    if (fs.existsSync(sourceSigPath) && fs.statSync(sourceSigPath).isFile()) {
+      sigPath = `${destPath}.sig`;
+      fs.copyFileSync(sourceSigPath, sigPath);
+    }
+
     const sha256 = sha256File(destPath);
-    artifacts.push({ sourcePath, destPath, fileName, sha256 });
+    artifacts.push({ sourcePath, destPath, sigPath, fileName, sha256 });
     checksumEntries.push({ fileName, sha256 });
   }
 
@@ -782,6 +823,82 @@ export function collectDesktopBundles({
   updateChecksumsFile(manifestPath, checksumEntries);
 
   return { artifacts, manifestPath };
+}
+
+const UPDATER_PLATFORM_KEY = {
+  windows: { x64: "windows-x86_64", arm64: "windows-aarch64" },
+  macos: { arm64: "darwin-aarch64", x64: "darwin-x86_64" },
+  linux: { x64: "linux-x86_64", arm64: "linux-aarch64" },
+};
+
+const UPDATER_PREFERRED_EXT = {
+  windows: "exe",
+  macos: "dmg",
+  linux: "AppImage",
+};
+
+export function generateUpdaterManifest({
+  dir,
+  version,
+  repo = "niancapy/Hitch",
+  tag = null,
+  notes = "",
+  pubDate = null,
+  outputPath = null,
+} = {}) {
+  if (!dir) throw new Error("--dir is required for --kind updater-manifest");
+  if (typeof version !== "string" || !SEMVER_RE.test(version)) {
+    throw new Error(`Invalid semantic version: ${String(version)}`);
+  }
+
+  const resolvedDir = path.resolve(dir);
+  if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+    throw new Error(`Artifact directory does not exist: ${resolvedDir}`);
+  }
+
+  const resolvedTag = tag ? String(tag).trim().replace(/^refs\/tags\//, "") : `v${version}`;
+  const resolvedPubDate = pubDate ?? new Date().toISOString();
+  const platforms = {};
+
+  for (const entry of fs.readdirSync(resolvedDir, { withFileTypes: true }).sort((a, b) => asciiSort(a.name, b.name))) {
+    if (!entry.isFile() || !entry.name.endsWith(".sig")) continue;
+    const artifactName = entry.name.slice(0, -4);
+    const parsed = parseArtifactName(artifactName);
+    if (!parsed || parsed.name !== "hitch" || parsed.version !== version) continue;
+    if (parsed.ext !== UPDATER_PREFERRED_EXT[parsed.platform]) continue;
+
+    const artifactPath = path.join(resolvedDir, artifactName);
+    if (!fs.existsSync(artifactPath)) {
+      throw new Error(`Signature ${entry.name} is missing its companion artifact ${artifactName}`);
+    }
+    const signature = fs.readFileSync(path.join(resolvedDir, entry.name), "utf8").trim();
+    if (!signature) {
+      throw new Error(`Empty updater signature file: ${entry.name}`);
+    }
+
+    const platformKey = UPDATER_PLATFORM_KEY[parsed.platform]?.[parsed.arch];
+    if (!platformKey) continue;
+    platforms[platformKey] = {
+      signature,
+      url: `https://github.com/${repo}/releases/download/${resolvedTag}/${artifactName}`,
+    };
+  }
+
+  if (Object.keys(platforms).length === 0) {
+    throw new Error(`No signed Hitch desktop updater artifacts (*.sig) found in ${resolvedDir}`);
+  }
+
+  const manifest = {
+    version,
+    notes: String(notes ?? ""),
+    pub_date: resolvedPubDate,
+    platforms,
+  };
+
+  const destPath = outputPath ? path.resolve(outputPath) : path.join(resolvedDir, "latest.json");
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  fs.writeFileSync(destPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  return { manifestPath: destPath, manifest };
 }
 
 function parseArgs(argv) {
@@ -802,6 +919,11 @@ function parseArgs(argv) {
     license: null,
     guard: null,
     sidecar: false,
+    updaterPubkey: null,
+    updaterEndpoint: null,
+    repo: "niancapy/Hitch",
+    notes: "",
+    pubDate: null,
     help: false,
   };
 
@@ -864,6 +986,21 @@ function parseArgs(argv) {
       case "--sidecar":
         opts.sidecar = true;
         break;
+      case "--updater-pubkey":
+        opts.updaterPubkey = next();
+        break;
+      case "--updater-endpoint":
+        opts.updaterEndpoint = next();
+        break;
+      case "--repo":
+        opts.repo = next();
+        break;
+      case "--notes":
+        opts.notes = next();
+        break;
+      case "--pub-date":
+        opts.pubDate = next();
+        break;
       default:
         throw new Error(`Unknown argument: ${arg}`);
     }
@@ -875,8 +1012,9 @@ const USAGE = `Usage:
   node scripts/package-release.mjs --check-version [--tag v<ver>] [--root <dir>]
   node scripts/package-release.mjs --kind hitchd --binary <path> --out-dir <dir> [--platform <os>] [--arch <arch>] [--version <ver>]
   node scripts/package-release.mjs --kind desktop --bundle-dir <dir> --out-dir <dir> [--platform <os>] [--arch <arch>] [--version <ver>] [--expected-bundles <csv>]
-  node scripts/package-release.mjs --kind tauri-config [--platform <os>] [--version <ver>] [--sidecar] [--output <file>]
-  node scripts/package-release.mjs --kind checksums --dir <dir> [--output <file>] [--version <ver>]`;
+  node scripts/package-release.mjs --kind tauri-config [--platform <os>] [--version <ver>] [--sidecar] [--updater-pubkey <key>] [--updater-endpoint <url>] [--output <file>]
+  node scripts/package-release.mjs --kind checksums --dir <dir> [--output <file>] [--version <ver>]
+  node scripts/package-release.mjs --kind updater-manifest --dir <dir> --version <ver> [--repo <owner/repo>] [--tag v<ver>] [--notes <text>] [--output <file>]`;
 
 export function main(argv = process.argv.slice(2)) {
   const opts = parseArgs(argv);
@@ -931,6 +1069,8 @@ export function main(argv = process.argv.slice(2)) {
       platform: opts.platform,
       version: opts.version,
       sidecar: opts.sidecar,
+      updaterPubkey: opts.updaterPubkey,
+      updaterEndpoints: opts.updaterEndpoint,
     });
     const json = `${JSON.stringify(overlay, null, 2)}\n`;
     if (opts.output) {
@@ -941,6 +1081,24 @@ export function main(argv = process.argv.slice(2)) {
     } else {
       process.stdout.write(json);
     }
+    return 0;
+  }
+
+  if (opts.kind === "updater-manifest") {
+    const targetDir = opts.dir ?? opts.outDir;
+    if (!targetDir) throw new Error("--dir is required for --kind updater-manifest");
+    const res = generateUpdaterManifest({
+      dir: targetDir,
+      version: opts.version ?? checkVersions({ rootDir: opts.root }).version,
+      repo: opts.repo,
+      tag: opts.tag,
+      notes: opts.notes,
+      pubDate: opts.pubDate,
+      outputPath: opts.output,
+    });
+    console.log(
+      `Wrote ${res.manifestPath} (${Object.keys(res.manifest.platforms).length} updater platform(s))`
+    );
     return 0;
   }
 

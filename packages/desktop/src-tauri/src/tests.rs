@@ -37,6 +37,8 @@ fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
             "allow-notify-inbox",
             "allow-get-daemon-status",
             "allow-enable-custom-titlebar",
+            "allow-check-for-update",
+            "allow-install-update",
             "core:window:allow-minimize",
             "core:window:allow-toggle-maximize",
             "core:window:allow-internal-toggle-maximize",

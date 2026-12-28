@@ -2,6 +2,7 @@
 node_modules/
 .pnpm-store/
 dist/
+dist-desktop/
 *.tsbuildinfo
 /packages/desktop/src-tauri/target/
 /packages/desktop/src-tauri/gen/

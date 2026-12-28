@@ -7,10 +7,12 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   DEFAULT_ROOT,
+  DEFAULT_UPDATER_ENDPOINT,
   buildTauriConfigOverlay,
   checkVersions,
   collectDesktopBundles,
   formatArtifactName,
+  generateUpdaterManifest,
   main,
   normalizeArch,
   normalizePlatform,
@@ -117,8 +119,8 @@ describe("artifact naming formatter and validator", () => {
       "hitch-2.0.0-alpha.1-windows-x64.exe"
     );
     assert.equal(
-      formatArtifactName({ name: "hitch", version: "2.0.0", platform: "windows", arch: "aarch64", ext: "msi" }),
-      "hitch-2.0.0-windows-arm64.msi"
+      formatArtifactName({ name: "hitch", version: "2.0.0", platform: "windows", arch: "aarch64", ext: "exe" }),
+      "hitch-2.0.0-windows-arm64.exe"
     );
     assert.equal(
       formatArtifactName({ name: "hitch", version: "2.0.0", platform: "darwin", arch: "arm64", ext: "dmg" }),
@@ -149,7 +151,6 @@ describe("artifact naming formatter and validator", () => {
   it("accepts valid names and rejects wrong order, wrong platform/arch labels, or mismatched extensions", () => {
     const valid = [
       "hitch-2.0.0-alpha.1-windows-x64.exe",
-      "hitch-2.0.0-alpha.1-windows-x64.msi",
       "hitch-2.0.0-windows-arm64.exe",
       "hitch-2.0.0-macos-arm64.dmg",
       "hitch-2.0.0-macos-x64.dmg",
@@ -177,6 +178,7 @@ describe("artifact naming formatter and validator", () => {
       "hitch-2.0.0-linux-x86_64.AppImage",
       "hitch-2.0.0-linux-x64.appimage",
       "hitch-2.0.0-windows-x64.dmg",
+      "hitch-2.0.0-windows-x64.msi",
       "hitchd-2.0.0-windows-x64.tar.gz",
       "hitchd-2.0.0-linux-x64.zip",
       "hitch-v2.0.0-windows-x64.exe",
@@ -271,11 +273,9 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
       const bundleDir = path.join(root, "bundle");
       const outDir = path.join(root, "release");
       fs.mkdirSync(path.join(bundleDir, "nsis"), { recursive: true });
-      fs.mkdirSync(path.join(bundleDir, "msi"), { recursive: true });
 
       fs.writeFileSync(path.join(bundleDir, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe"), "nsis-bytes", "utf8");
       fs.writeFileSync(path.join(bundleDir, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe.sig"), "ignored-sig", "utf8");
-      fs.writeFileSync(path.join(bundleDir, "msi", "Hitch_2.0.0-alpha.1_x64_en-US.msi"), "msi-bytes", "utf8");
 
       const collected = collectDesktopBundles({
         rootDir: root,
@@ -286,20 +286,16 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
       });
       assert.deepEqual(
         collected.artifacts.map((a) => a.fileName),
-        [
-          "hitch-2.0.0-alpha.1-windows-x64.exe",
-          "hitch-2.0.0-alpha.1-windows-x64.msi",
-        ]
+        ["hitch-2.0.0-alpha.1-windows-x64.exe"]
       );
 
       // Recompute checksums cleanly
       const agg = writeChecksums({ dir: outDir, expectedVersion: "2.0.0-alpha.1" });
-      assert.equal(agg.entries.length, 2);
+      assert.equal(agg.entries.length, 1);
       const manifestText = fs.readFileSync(agg.manifestPath, "utf8");
       assert.equal(
         manifestText,
-        `${sha256File(path.join(outDir, "hitch-2.0.0-alpha.1-windows-x64.exe"))}  hitch-2.0.0-alpha.1-windows-x64.exe\n` +
-          `${sha256File(path.join(outDir, "hitch-2.0.0-alpha.1-windows-x64.msi"))}  hitch-2.0.0-alpha.1-windows-x64.msi\n`
+        `${sha256File(path.join(outDir, "hitch-2.0.0-alpha.1-windows-x64.exe"))}  hitch-2.0.0-alpha.1-windows-x64.exe\n`
       );
       assert.equal(verifyChecksums(agg.manifestPath).ok, true);
 
@@ -436,10 +432,18 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
       const winBundle = path.join(root, "win-bundle");
       const winOut = path.join(root, "win-out");
       fs.mkdirSync(path.join(winBundle, "nsis"), { recursive: true });
-      fs.writeFileSync(
-        path.join(winBundle, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe"),
-        "nsis-only",
-        "utf8"
+
+      assert.throws(
+        () =>
+          collectDesktopBundles({
+            rootDir: root,
+            bundleDir: winBundle,
+            platform: "windows",
+            arch: "x64",
+            outDir: winOut,
+            expectedBundles: "nsis",
+          }),
+        /Missing expected desktop bundle/
       );
 
       assert.throws(
@@ -450,9 +454,9 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
             platform: "windows",
             arch: "x64",
             outDir: winOut,
-            expectedBundles: "nsis,msi",
+            expectedBundles: "msi",
           }),
-        /Missing expected desktop bundle/
+        /Unsupported expected bundle/
       );
 
       assert.throws(
@@ -468,11 +472,10 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
         /Unsupported expected bundle/
       );
 
-      // Once the missing .msi is present, nsis,msi succeeds.
-      fs.mkdirSync(path.join(winBundle, "msi"), { recursive: true });
+      // Once the .exe is present, nsis succeeds.
       fs.writeFileSync(
-        path.join(winBundle, "msi", "Hitch_2.0.0-alpha.1_x64_en-US.msi"),
-        "msi-bytes",
+        path.join(winBundle, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe"),
+        "nsis-only",
         "utf8"
       );
       const ok = collectDesktopBundles({
@@ -481,14 +484,11 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
         platform: "windows",
         arch: "x64",
         outDir: winOut,
-        expectedBundles: "nsis,msi",
+        expectedBundles: "nsis",
       });
       assert.deepEqual(
         ok.artifacts.map((a) => a.fileName),
-        [
-          "hitch-2.0.0-alpha.1-windows-x64.exe",
-          "hitch-2.0.0-alpha.1-windows-x64.msi",
-        ]
+        ["hitch-2.0.0-alpha.1-windows-x64.exe"]
       );
     });
   });
@@ -601,7 +601,7 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     }
   });
 
-  it("generates dynamic Tauri config overlay JSON with sidecar and valid Windows WiX version for prerelease and stable", () => {
+  it("generates dynamic Tauri config overlay JSON with sidecar for Windows and Linux", () => {
     const winPrereleaseOverlay = buildTauriConfigOverlay({
       platform: "windows",
       version: "2.0.0-alpha.1",
@@ -610,11 +610,6 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     assert.deepEqual(winPrereleaseOverlay, {
       bundle: {
         externalBin: ["binaries/hitchd"],
-        windows: {
-          wix: {
-            version: "2.0.0.10001",
-          },
-        },
       },
     });
 
@@ -626,11 +621,6 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     assert.deepEqual(winStableOverlay, {
       bundle: {
         externalBin: ["binaries/hitchd"],
-        windows: {
-          wix: {
-            version: "2.0.0.65535",
-          },
-        },
       },
     });
 
@@ -675,6 +665,128 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
       ]);
       assert.equal(stableCode, 0);
       assert.deepEqual(JSON.parse(fs.readFileSync(stablePath, "utf8")), winStableOverlay);
+    });
+  });
+
+  it("configures Alma-style single Windows NSIS installer with brand bitmaps and overwrite upgrade hooks", () => {
+    const tauriDir = path.join(DEFAULT_ROOT, "packages", "desktop", "src-tauri");
+    const conf = JSON.parse(fs.readFileSync(path.join(tauriDir, "tauri.conf.json"), "utf8"));
+    assert.ok(conf.bundle.targets.includes("nsis"), "tauri.conf.json must target nsis");
+    assert.ok(!conf.bundle.targets.includes("msi"), "tauri.conf.json must not include redundant msi");
+
+    const nsis = conf.bundle.windows?.nsis;
+    assert.ok(nsis, "bundle.windows.nsis must be configured");
+    assert.equal(nsis.installMode, "currentUser");
+    assert.equal(nsis.compression, "lzma");
+    assert.equal(nsis.displayLanguageSelector, false);
+    assert.deepEqual(nsis.languages, ["SimpChinese", "English"]);
+
+    for (const key of ["installerIcon", "headerImage", "sidebarImage", "installerHooks"]) {
+      assert.ok(typeof nsis[key] === "string" && nsis[key].length > 0, `nsis.${key} must be set`);
+      const resolved = path.resolve(tauriDir, nsis[key]);
+      assert.ok(fs.existsSync(resolved), `nsis.${key} file must exist at ${resolved}`);
+    }
+
+    const hooksText = fs.readFileSync(path.resolve(tauriDir, nsis.installerHooks), "utf8");
+    assert.match(hooksText, /!macro NSIS_HOOK_PREINSTALL/);
+    assert.match(hooksText, /!macro NSIS_HOOK_PREUNINSTALL/);
+    assert.match(hooksText, /CheckIfAppIsRunning "\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe"/);
+    assert.match(hooksText, /CheckIfAppIsRunning "\$INSTDIR\\hitchd\.exe"/);
+    assert.ok(
+      hooksText.indexOf('CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe"') <
+        hooksText.indexOf('CheckIfAppIsRunning "$INSTDIR\\hitchd.exe"'),
+      "NSIS hooks must stop the desktop host before checking standalone hitchd.exe"
+    );
+
+    const releaseYaml = fs.readFileSync(
+      path.join(DEFAULT_ROOT, ".github/workflows/release.yml"),
+      "utf8"
+    );
+    assert.match(releaseYaml, /^\s+bundles:\s*nsis\s*$/m, "release.yml Windows job must bundle nsis only");
+    assert.doesNotMatch(releaseYaml, /bundles:\s*nsis,msi/, "release.yml must not bundle msi");
+  });
+
+  it("generates Tauri updater overlay, collects companion .sig files, and builds latest.json", () => {
+    const signedOverlay = buildTauriConfigOverlay({
+      platform: "windows",
+      version: "2.0.0-alpha.1",
+      sidecar: true,
+      updaterPubkey: "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk=",
+    });
+    assert.deepEqual(signedOverlay, {
+      bundle: {
+        externalBin: ["binaries/hitchd"],
+        createUpdaterArtifacts: true,
+      },
+      plugins: {
+        updater: {
+          pubkey: "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk=",
+          endpoints: [DEFAULT_UPDATER_ENDPOINT],
+          windows: {
+            installMode: "passive",
+          },
+        },
+      },
+    });
+
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      const bundleDir = path.join(root, "bundle");
+      const outDir = path.join(root, "release");
+      fs.mkdirSync(path.join(bundleDir, "nsis"), { recursive: true });
+      fs.writeFileSync(
+        path.join(bundleDir, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe"),
+        "signed-nsis-bytes",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(bundleDir, "nsis", "Hitch_2.0.0-alpha.1_x64-setup.exe.sig"),
+        "FAKE_SIGNATURE_PAYLOAD\n",
+        "utf8"
+      );
+
+      const collected = collectDesktopBundles({
+        rootDir: root,
+        bundleDir,
+        platform: "windows",
+        arch: "x64",
+        outDir,
+        expectedBundles: "nsis",
+      });
+      assert.equal(collected.artifacts.length, 1);
+      assert.equal(
+        collected.artifacts[0].sigPath,
+        path.join(outDir, "hitch-2.0.0-alpha.1-windows-x64.exe.sig")
+      );
+      assert.ok(fs.existsSync(collected.artifacts[0].sigPath));
+
+      const { manifestPath, manifest } = generateUpdaterManifest({
+        dir: outDir,
+        version: "2.0.0-alpha.1",
+        repo: "niancapy/Hitch",
+        tag: "v2.0.0-alpha.1",
+        notes: "Release 2.0.0-alpha.1",
+        pubDate: "2026-12-28T10:00:00Z",
+      });
+      assert.equal(manifestPath, path.join(outDir, "latest.json"));
+      assert.deepEqual(manifest, {
+        version: "2.0.0-alpha.1",
+        notes: "Release 2.0.0-alpha.1",
+        pub_date: "2026-12-28T10:00:00Z",
+        platforms: {
+          "windows-x86_64": {
+            signature: "FAKE_SIGNATURE_PAYLOAD",
+            url: "https://github.com/niancapy/Hitch/releases/download/v2.0.0-alpha.1/hitch-2.0.0-alpha.1-windows-x64.exe",
+          },
+        },
+      });
+
+      // writeChecksums must allow valid companion .sig and latest.json while hashing binaries.
+      const sums = writeChecksums({ dir: outDir, expectedVersion: "2.0.0-alpha.1" });
+      assert.deepEqual(
+        sums.entries.map((e) => e.fileName),
+        ["hitch-2.0.0-alpha.1-windows-x64.exe"]
+      );
     });
   });
 });

@@ -7,6 +7,8 @@
     "allow-notify-inbox",
     "allow-get-daemon-status",
     "allow-enable-custom-titlebar",
+    "allow-check-for-update",
+    "allow-install-update",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-internal-toggle-maximize",

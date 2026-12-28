@@ -49,6 +49,10 @@ impl Daemon {
     }
 
     fn new(address: SocketAddr) -> Result<Self> {
+        // tauri-plugin-updater enables reqwest's rustls-no-provider feature with ring, so
+        // ensure the process-wide CryptoProvider is installed before building any Client.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Client::builder()
             .no_proxy()
             .redirect(redirect::Policy::none())

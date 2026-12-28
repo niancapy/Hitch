@@ -1,4 +1,5 @@
 mod daemon;
+mod updater;
 
 // Share only ManagedChild's implementation, keeping the ACP engine out of the desktop build.
 #[path = "../../../../crates/hitchd-acp/src/process_cage/mod.rs"]
@@ -320,6 +321,7 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
     let menu = MenuBuilder::new(app)
         .text("toggle", "显示 / 隐藏主窗口")
         .text("status", "查看守护状态")
+        .text("check_update", "检查更新")
         .separator()
         .text("quit", "退出 Hitch")
         .build()?;
@@ -362,6 +364,29 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
                     log_failure(
                         "daemon status",
                         notify_inbox(app, "Hitch 守护状态".into(), body),
+                    );
+                });
+            }
+            "check_update" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let body = match updater::check_for_update(app.clone()).await {
+                        Ok(snap) if !snap.configured => {
+                            format!("当前版本 v{}（本地未启用自动更新通道）", snap.current_version)
+                        }
+                        Ok(snap) if snap.available => {
+                            format!(
+                                "发现新版本 v{}（当前 v{}），可覆盖升级",
+                                snap.version.as_deref().unwrap_or("unknown"),
+                                snap.current_version
+                            )
+                        }
+                        Ok(snap) => format!("当前已是最新版本 v{}", snap.current_version),
+                        Err(error) => format!("检查更新失败：{error}"),
+                    };
+                    log_failure(
+                        "check update",
+                        notify_inbox(app, "Hitch 更新检查".into(), body),
                     );
                 });
             }
@@ -422,10 +447,13 @@ pub fn run() -> Result<()> {
         .manage(daemon)
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             notify_inbox,
             get_daemon_status,
-            enable_custom_titlebar
+            enable_custom_titlebar,
+            updater::check_for_update,
+            updater::install_update
         ])
         .setup(setup)
         .on_window_event(|window, event| {
