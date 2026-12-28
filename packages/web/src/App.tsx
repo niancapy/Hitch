@@ -1872,12 +1872,22 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return run(async () => {
       const target_node_id = launcher!.node_id;
       if (mode === "chat") {
-        const created = await client.threadCreate({
-          target_node_id, adapter: slot.adapter, thread_kind: "direct", permission_mode: "ask",
+        const capturedPermDraft = permissionDraftByThreadRef.current[""];
+        const chosenPermissionMode = capturedPermDraft?.mode ?? "ask";
+        const capturedPermVersion = capturedPermDraft?.editVersion ?? 0;
+        const createdRaw = await client.threadCreate({
+          target_node_id, adapter: slot.adapter, thread_kind: "direct", permission_mode: chosenPermissionMode,
           mount_id: null, project_id: directory.project_id, issue_id: null, bot_id: null,
           workspace_path: directory.cwd || undefined,
         });
-        gateway.setThreads(rows => [created, ...rows]);
+        const created: ThreadSummary = {
+          ...createdRaw,
+          permission_mode: createdRaw.permission_mode ?? chosenPermissionMode,
+        };
+        if (capturedPermVersion > 0) {
+          clearPermissionDraftIfVersionMatches("", capturedPermVersion);
+        }
+        gateway.setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
         await selectThread(created);
       } else {
         await spawn(target_node_id, { kind: "agent_tui_worker", adapter: slot.adapter,
@@ -3742,6 +3752,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
         adapter={thread?.adapter}
         permissionMode={permissionDraftByThread[draftKey]?.mode ?? (thread ? (thread.permission_mode ?? "read_only") : "ask")}
+        persistedPermissionMode={thread ? (thread.permission_mode ?? "read_only") : undefined}
         onPermissionModeChange={mode => setPermissionDraft(draftKey, mode)}
         workspacePath={!thread ? (draftWorkspaceByNode[snapshot.node_id]?.path ?? "") : undefined}
         workspaceDirectories={!thread ? composerDirectories : undefined}
@@ -3757,6 +3768,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           <ThreadApprovalBar
             requests={activeThreadRequests}
             adapter={thread.adapter}
+            permissionMode={thread.permission_mode}
             drafts={drafts}
             onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
             onResolve={resolvePermission}

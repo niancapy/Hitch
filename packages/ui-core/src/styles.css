@@ -2548,6 +2548,17 @@ pre {
   color: var(--text-primary);
 }
 
+.approval-bar-auto-note {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 26%, var(--border-subtle));
+  background: color-mix(in srgb, var(--status-warn) 8%, var(--bg-elevated));
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
 .approval-bar-structured {
   display: flex;
   flex-direction: column;
