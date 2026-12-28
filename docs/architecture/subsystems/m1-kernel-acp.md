@@ -13,9 +13,13 @@
 - [spawn_endpoint](../../../crates/hitchd-acp/src/lib.rs) 返回 `Box<dyn AcpEndpoint>`。Codex、Antigravity、Claude、CustomAcp 使用 [stdio ACP](../../../crates/hitchd-acp/src/stdio_acp.rs) 的 JSON-RPC。审批按 `kind` 精确匹配 `allow_once`、`allow_always` 或 `reject_once`，返回 `selected` 和对应的 `optionId`。缺少匹配项时终止会话并报错，只有取消整轮才返回 `cancelled`。
 - [Antigravity](../../../crates/hitchd-acp/src/quirks.rs) 在 Ask 下仅对受信任工作树内的 `read`、`edit` 自动选择 `allow_once`，前提是对端提供该选项。仅当 `end_turn` 无工具调用且回复符合服务端配额或限流错误格式时，才判定配额耗尽。HTTP 429 识别服务端错误、重试指令和等待时长，忽略末尾的文档指引。请求头语法、教程、问答和代码示例按正常结束处理。
 
-网关仅将 Auto 会话标记为受信任，预热进程按信任状态隔离。四种 Stdio ACP 引擎在受信任 Auto 下仅选择对端提供的 `allow_once`。读、搜索、编辑、删除、移动及省略 kind 的文件请求逐一检查输入、嵌套文件、locations 和 diff 路径。搜索可默认使用工作目录，其他文件操作必须提供目标。拒绝自动批准路径穿越、URL、展开前缀、悬空链接或真实路径越界。新文件检查最近存在的父目录。允许编辑及查询元数据，递归检查其中的路径和命令字段。混入命令或路径类型无效时转人工审批。
+网关仅将 Auto 会话标记为受信任，预热进程按信任状态隔离。四种 Stdio ACP 引擎在受信任 Auto 下仅选择对端提供的 `allow_once`。文件请求递归检查输入、locations 和 diff 路径，字段名忽略大小写、连字符和下划线。搜索可默认使用工作目录，其他文件操作必须提供目标。省略 kind 时需要明确的 locations 或 diff 路径，或符合文件工具字段白名单且有明确文件目标。未知路径、网络或补丁字段、混入命令、路径穿越、URL、展开前缀、悬空链接及真实路径越界均转人工审批。新文件检查最近存在的父目录。
 
-Stdio execute 和 Pi bash 共用 Auto 命令检查。工作区内的常规命令默认放行，支持引号、参数数组、常见 shell 的 `-c` / `-lc` 包装、逐段检查的 `&&` 和常用过滤管道。核对工作目录及路径参数，允许工作区内绝对路径和 `/dev/null`。提权、系统破坏、强推、显式绕过沙箱、下载后交给 shell 执行、路径穿越和家目录访问均转人工审批。无法可靠解析的展开、重定向及其他复杂 shell 语法也转审。命令检查无法限制项目脚本内部行为，仅对可信项目启用 Auto。
+Stdio execute 和 Pi bash 共用 Auto 命令检查。只接受明确的命令、参数、工作目录和已知元数据。环境覆盖、未知字段、重复命令或工作目录别名均转审。文件和命令请求的沙箱与提权字段只接受已知安全值，例如 `sandbox_permissions: "use_default"`、`sandbox: true` 或明确关闭绕过选项。
+
+- 可执行文件可用绝对路径，按文件名识别 Git、解释器及 sh、bash、zsh 的 `-c` / `-lc` 包装。相对脚本和路径参数须在工作区内。逐段检查 `&&` 和常用过滤管道，允许 `2>&1` 及输出到 `/dev/null`，其他重定向转审。
+- Git 提交消息按文本处理，show 和 diff 的 `<rev>:<relpath>` 检查相对路径。粘连路径的短参数、强推、危险 Git 配置、提权、系统破坏、其他受限 Shell 和解释器内联执行参数转审。
+- Auto 不读取 Ask 的前缀配置。命令检查不约束可执行文件及项目脚本内部行为，仅在信任项目和工具链时启用 Auto。
 
 ## Pi 会话与审批
 

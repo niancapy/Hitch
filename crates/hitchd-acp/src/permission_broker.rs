@@ -165,18 +165,7 @@ async fn handle(
         && match mode {
             PermissionMode::Auto => {
                 request.workspace_root == root
-                    && request.input["command"].as_str().is_some_and(|command| {
-                        // A longer command name must not impersonate a configured prefix.
-                        !prefixes
-                            .iter()
-                            .map(|p| p.trim())
-                            .filter(|p| !p.is_empty())
-                            .any(|prefix| {
-                                command.strip_prefix(prefix).is_some_and(|rest| {
-                                    !rest.is_empty() && !rest.starts_with(char::is_whitespace)
-                                })
-                            })
-                    })
+                    && request.input["command"].is_string()
                     && crate::quirks::safe_execution(&request.input, root).is_some()
             }
             PermissionMode::Ask => request.input["command"]

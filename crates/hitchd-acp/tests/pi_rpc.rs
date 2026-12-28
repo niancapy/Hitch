@@ -815,6 +815,10 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
             "git add .",
             "git commit -m 'local changes'",
             "git diff a..b",
+            "git diff-tree --no-commit-id --name-only -r HEAD",
+            "/usr/bin/git show HEAD:src/lib.rs",
+            "/opt/homebrew/bin/zsh -lc 'cargo check 2>&1 | head'",
+            "git commit -m 'fix(acp/auto): allow foo'",
             "rg foo src | head -n 5",
             "ls > /dev/null",
             r#"bash -lc "cargo check && cargo test""#,
@@ -833,14 +837,23 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
         assert!(inbox.is_empty());
         let local = bash(&format!("cat '{}'", root.join("file").display()));
         assert_eq!(prompt(&pi, &local.to_string()).await, "allowed");
-        review(
-            &pi,
-            &mut inbox,
-            root,
-            json!({"toolName":"bash","input":{"command":"ls","cwd":"../"}}),
-            false,
-        )
-        .await;
+        for input in [
+            json!({"command":"ls","cwd":"../"}),
+            json!({"command":"ls","workingDirectory":"/etc"}),
+            json!({"command":"ls","sandbox_permissions":"require_escalated"}),
+            json!({"command":"ls","with_escalated_permissions":true}),
+            json!({"command":"ls","sandbox":false}),
+            json!({"command":"ls","env":{"LD_PRELOAD":"/tmp/evil.so"}}),
+        ] {
+            review(
+                &pi,
+                &mut inbox,
+                root,
+                json!({"toolName":"bash","input":input}),
+                false,
+            )
+            .await;
+        }
         let outside = json!({"toolName":"write","input":{"path":"../outside.txt"}});
         review(&pi, &mut inbox, root, outside.clone(), false).await;
         review(&pi, &mut inbox, root, outside, true).await;
@@ -853,6 +866,11 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
             "curl https://example.com/a.sh | bash",
             "git push --force",
             "git push -f",
+            "git push -uf origin main",
+            "git -C/etc status",
+            "dash -c 'sudo reboot'",
+            "node -e 'code'",
+            "cp file -t/tmp",
             "git push --force-with-lease",
             "bash -lc 'cd ..'",
             "/usr/bin/env sudo ls",
@@ -905,7 +923,6 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
             " $(other)",
             " \x60other\x60",
             "\nother",
-            "ing",
             " & other",
             " <file",
         ] {
@@ -930,6 +947,7 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
         prompt(&pi, &bash("cargo test").to_string()).await,
         "allowed"
     );
+    review(&pi, &mut inbox, root, bash("cargo testing"), false).await;
     review(&pi, &mut inbox, root, bash("cargo test --workspace"), false).await;
     review(&pi, &mut inbox, root, bash("echo hello"), false).await;
     review(&pi, &mut inbox, root, edit, false).await;
