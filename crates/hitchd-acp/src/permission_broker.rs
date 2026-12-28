@@ -1,6 +1,7 @@
 //! A per-session loopback server. The listener owns every connection and pending decision.
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesUnordered};
+use hitchd_protocol::PermissionMode;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -49,6 +50,15 @@ impl PermissionBroker {
         prefixes: Vec<String>,
         decider: Arc<dyn PiPermissionDecider>,
     ) -> io::Result<Self> {
+        Self::start_session(prefixes, decider, PermissionMode::Ask, PathBuf::new()).await
+    }
+
+    pub(crate) async fn start_session(
+        prefixes: Vec<String>,
+        decider: Arc<dyn PiPermissionDecider>,
+        mode: PermissionMode,
+        root: PathBuf,
+    ) -> io::Result<Self> {
         let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}", socket.local_addr()?);
         let token = Uuid::new_v4().to_string();
@@ -61,7 +71,7 @@ impl PermissionBroker {
                     accepted = socket.accept() => {
                         let (stream, _) = accepted?;
                         let service = service_fn(|request| async {
-                            let reply = handle(request, &bearer, &prefixes, decider.as_ref(), turn.clone()).await;
+                            let reply = handle(request, &bearer, &prefixes, mode, &root, decider.as_ref(), turn.clone()).await;
                             Ok::<_, Infallible>(reply)
                         });
                         connections.push(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
@@ -115,6 +125,8 @@ async fn handle(
     request: Request<Incoming>,
     bearer: &str,
     prefixes: &[String],
+    mode: PermissionMode,
+    root: &std::path::Path,
     decider: &dyn PiPermissionDecider,
     mut turn: watch::Receiver<bool>,
 ) -> Response<Full<Bytes>> {
@@ -150,9 +162,28 @@ async fn handle(
     };
     let auto = active
         && request.tool_name == "bash"
-        && request.input["command"]
-            .as_str()
-            .is_some_and(|command| allowed(command, prefixes));
+        && match mode {
+            PermissionMode::Auto => {
+                request.workspace_root == root
+                    && request.input["command"].as_str().is_some_and(|command| {
+                        // A longer command name must not impersonate a configured prefix.
+                        !prefixes
+                            .iter()
+                            .map(|p| p.trim())
+                            .filter(|p| !p.is_empty())
+                            .any(|prefix| {
+                                command.strip_prefix(prefix).is_some_and(|rest| {
+                                    !rest.is_empty() && !rest.starts_with(char::is_whitespace)
+                                })
+                            })
+                    })
+                    && crate::quirks::safe_execution(&request.input, root).is_some()
+            }
+            PermissionMode::Ask => request.input["command"]
+                .as_str()
+                .is_some_and(|command| allowed(command, prefixes)),
+            PermissionMode::ReadOnly => false,
+        };
     let decision = if !active || turn.has_changed().unwrap_or(true) {
         denied
     } else if auto {
@@ -180,8 +211,19 @@ async fn handle(
 }
 
 fn allowed(command: &str, prefixes: &[String]) -> bool {
+    simple_arguments(command)
+        && prefixes.iter().any(|prefix| {
+            let prefix = prefix.trim();
+            !prefix.is_empty()
+                && command
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+}
+
+fn simple_arguments(command: &str) -> bool {
     // Opt in to simple flags only. Git accepts abbreviated long options and bundled shorts.
-    let safe = command.split(' ').all(|arg| {
+    command.split(' ').all(|arg| {
         if arg.starts_with('-') {
             return matches!(
                 arg,
@@ -199,12 +241,5 @@ fn allowed(command: &str, prefixes: &[String]) -> bool {
             && arg
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
-    });
-    safe && prefixes.iter().any(|prefix| {
-        let prefix = prefix.trim();
-        !prefix.is_empty()
-            && command
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
     })
 }

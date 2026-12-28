@@ -76,10 +76,10 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
             fs.writeFileSync("added.txt", "new\n");
             fs.unlinkSync("deleted.txt");
         }
-        if (text === "ask") {
+        if (text === "ask" || text.endsWith("local check") || text.endsWith("outside check")) {
             pending = id;
             send({jsonrpc:"2.0",method:"session/request_permission",id:"permission",params:{
-                sessionId:"s",toolCall:{toolCallId:"write",name:"write"},
+                sessionId:"s",toolCall:{toolCallId:"write",name:"write",kind:"edit",rawInput:{path:text.endsWith("outside check")?"../outside":"file"}},
                 options:[{optionId:"yes",name:"Allow",kind:"allow_once"}]
             }});
             return;
@@ -1188,5 +1188,56 @@ async fn handoff_replays_one_redacted_context_and_continues_here_and_on_peer() {
             subscribe(&mut server.connect().await, &id, 0).await,
             history
         );
+    }
+}
+
+#[tokio::test]
+async fn auto_approves_only_in_tree_and_prompt_replaces_policy() {
+    let server = start(fixture(false)).await;
+    let mut ws = server.connect().await;
+    let mut params = server.create_params();
+    params["permission_mode"] = json!("auto");
+    params.as_object_mut().unwrap().remove("project_id");
+    let thread = rpc(&mut ws, "thread.create", params).await;
+    let id: ThreadId = serde_json::from_value(thread["thread_id"].clone()).unwrap();
+    let mut live = server.connect().await;
+    subscribe(&mut live, &id, 0).await;
+    for (text, mode, ask) in [
+        ("local check", None, false),
+        ("outside check", None, true),
+        ("local check", Some("ask"), true),
+        ("local check", Some("auto"), false),
+    ] {
+        rpc(
+            &mut ws,
+            "thread.prompt",
+            json!({"thread_id":id,"text":text,"permission_mode":mode}),
+        )
+        .await;
+        let mut requested = false;
+        let mut reviewed = false;
+        loop {
+            let msg = next(&mut live).await;
+            if msg["method"] == "event.inbox_updated" && msg["params"]["pending"][0].is_object() {
+                assert!(ask && !reviewed);
+                let requests = rpc(&mut ws, "inbox.list", json!({})).await;
+                assert_eq!(requests.as_array().unwrap().len(), 1);
+                rpc(&mut ws,"inbox.resolve_permission",json!({"request_id":requests[0]["request_id"],"target_node_id":server.node,"decision":"allow_once"})).await;
+                reviewed = true;
+            }
+            if msg["method"] != "event.thread_event" {
+                continue;
+            }
+            let e: ThreadEvent = serde_json::from_value(msg["params"]["event"].clone()).unwrap();
+            match e.event_kind {
+                ThreadEventKind::PermissionRequested => requested = true,
+                ThreadEventKind::TurnCompleted => break,
+                ThreadEventKind::TurnFailed => panic!("{e:?}"),
+                _ => {}
+            }
+        }
+        assert!(requested, "{text} {mode:?}");
+        assert_eq!(reviewed, ask, "{text} {mode:?}");
+        assert_eq!(rpc(&mut ws, "inbox.list", json!({})).await, json!([]));
     }
 }
