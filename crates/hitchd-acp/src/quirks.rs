@@ -460,7 +460,15 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
     quote.is_none().then_some(words)
 }
 
-fn executable<'a>(word: &'a str, root: &Path, dir: &Path) -> Option<&'a str> {
+fn normalize_program(name: &str) -> String {
+    let mut name = name.to_ascii_lowercase();
+    if name.ends_with(".exe") || name.ends_with(".cmd") || name.ends_with(".bat") {
+        name.truncate(name.len() - 4);
+    }
+    name
+}
+
+fn executable(word: &str, root: &Path, dir: &Path) -> Option<String> {
     if word.starts_with('-')
         || word.contains("..")
         || word.contains(['~', '=', '\0', '$', '`', '\n', '\r'])
@@ -471,7 +479,7 @@ fn executable<'a>(word: &'a str, root: &Path, dir: &Path) -> Option<&'a str> {
     if !path.is_absolute() && !in_workspace(dir.join(path).to_str()?, root, false) {
         return None;
     }
-    path.file_name()?.to_str()
+    Some(normalize_program(path.file_name()?.to_str()?))
 }
 
 fn blocked_program(name: &str) -> bool {
@@ -504,7 +512,6 @@ fn blocked_program(name: &str) -> bool {
             | "pwsh"
             | "powershell"
             | "cmd"
-            | "cmd.exe"
             | "osascript"
     ) || name.starts_with("mkfs.")
 }
@@ -529,17 +536,17 @@ fn check_commands(words: &[String], root: &Path, cwd: &Path, allow_shell: bool) 
             program = executable(next, root, &dir)?;
             args = rest;
         }
-        if matches!(program, "sh" | "bash" | "zsh") {
+        if matches!(program.as_str(), "sh" | "bash" | "zsh") {
             if !allow_shell || args.len() != 2 || !matches!(args[0].as_str(), "-c" | "-lc") {
                 return None;
             }
             check_commands(&shell_words(&args[1])?, root, &dir, false)?;
             continue;
         }
-        if blocked_program(program) {
+        if blocked_program(&program) {
             return None;
         }
-        check_arguments(program, args, root, &dir)?;
+        check_arguments(&program, args, root, &dir)?;
         if program == "cd" {
             if args.len() != 1 || args[0] == "-" {
                 return None;
@@ -570,10 +577,8 @@ fn check_arguments(program: &str, args: &[String], root: &Path, dir: &Path) -> O
             continue;
         }
         let option = word.starts_with('-');
-        if option
-            && !word.contains('=')
-            && (word.contains(['/', '\\', '~', '@']) || word.contains(".."))
-        {
+        let (flag, argument) = word.split_once('=').unwrap_or((word, word));
+        if option && (flag.contains(['/', '\\', '~', '@']) || flag.contains("..")) {
             return None;
         }
         if interpreter
@@ -600,12 +605,8 @@ fn check_arguments(program: &str, args: &[String], root: &Path, dir: &Path) -> O
                 return None;
             }
         }
-        let mut value = word.as_str();
-        if option {
-            if let Some((_, arg)) = word.split_once('=') {
-                value = arg;
-            }
-        } else if git && matches!(subcommand, Some("show" | "diff")) {
+        let value = if option { argument } else { word.as_str() };
+        if !option && git && matches!(subcommand, Some("show" | "diff")) {
             if let Some((rev, path)) = word.split_once(':') {
                 if rev.contains("..")
                     || rev.starts_with(['/', '~'])
@@ -617,7 +618,7 @@ fn check_arguments(program: &str, args: &[String], root: &Path, dir: &Path) -> O
                 continue;
             }
         }
-        if blocked_program(value.rsplit('/').next()?) {
+        if blocked_program(&normalize_program(value.rsplit(['/', '\\']).next()?)) {
             return None;
         }
         if value == "/dev/null" && !destructive {
