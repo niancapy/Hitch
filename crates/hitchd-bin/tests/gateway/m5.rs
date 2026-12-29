@@ -52,6 +52,650 @@ where
     .expect("timed out waiting for expected gateway notification")
 }
 
+async fn mount_remote_chat(
+    caller: &Server,
+    ws: &mut Client,
+    peer: &Server,
+) -> (ThreadSummary, Value) {
+    let mut remote = peer.connect().await;
+    pair(ws, peer).await;
+    let root = peer.dir.path().join("remote");
+    init_git_repo(&root);
+    let project = call(
+        &mut remote,
+        "project.upsert",
+        json!({
+            "project_id":"project","name":"App","max_auto_cycles":3,"verify_commands":[]
+        }),
+    )
+    .await;
+    assert_eq!(project["result"]["project_id"], "project", "{project}");
+    let mount = call(&mut remote, "mount.upsert", json!({
+        "mount_id":"remote-dev","label":"Remote development","project_id":"project",
+        "node_id":peer.node,"role":"primary-dev","local_path":root,"strategy_kind":"git_worktree"
+    })).await;
+    assert_eq!(mount["result"]["label"], "Remote development", "{mount}");
+    let mut params = peer.create_params();
+    params["mount_id"] = json!("remote-dev");
+    params["workspace_path"] = json!(caller.dir.path());
+    let created = call(ws, "thread.create", params.clone()).await;
+    assert_eq!(created["result"]["mount_id"], "remote-dev", "{created}");
+    (
+        serde_json::from_value(created["result"].clone()).unwrap(),
+        params,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_mount_chat_runs_and_replays_on_its_owner() {
+    let caller = node().await;
+    let mock = Arc::new(Mock {
+        edit_workspace: true,
+        ..Default::default()
+    });
+    let peer = Server::start(mock.clone()).await;
+    let mut remote = peer.connect().await;
+    let private = peer.create(&mut remote).await;
+    let mut ws = caller.connect().await;
+    let (thread, mut params) = mount_remote_chat(&caller, &mut ws, &peer).await;
+    let root = peer.dir.path().join("remote");
+    let id = thread.thread_id.clone();
+    assert_eq!(thread.origin_node_id.0, peer.node);
+    assert_eq!(thread.project_id, Some(ProjectId("project".into())));
+    assert_eq!(
+        thread.workspace_path.as_deref(),
+        root.canonicalize().unwrap().to_str()
+    );
+    assert_eq!(peer.hub.storage.get_thread(&id).unwrap(), Some(thread));
+    assert!(caller.hub.storage.get_thread(&id).unwrap().is_none());
+    params["project_id"] = json!("wrong");
+    let rejected = call(&mut ws, "thread.create", params.clone()).await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    params["project_id"] = json!("project");
+    let mut bot = params.clone();
+    bot["thread_kind"] = json!("bot_home");
+    let rejected = call(&mut ws, "thread.create", bot).await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    let unrelated = call(
+        &mut ws,
+        "thread.list",
+        json!({"mount_id":"remote-dev","project_id":"other"}),
+    )
+    .await;
+    assert_eq!(unrelated["result"], json!([]), "{unrelated}");
+    let mut live = caller.connect().await;
+    assert!(subscribe(&mut live, &id, 0).await.is_empty());
+    let model = call(
+        &mut ws,
+        "thread.set_model",
+        json!({
+            "thread_id":id,"adapter":{"slot":"codex"},"model":"test"
+        }),
+    )
+    .await;
+    assert_eq!(model["result"]["thread_id"], json!(id), "{model}");
+    let reply = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"change sample"}),
+    )
+    .await;
+    assert!(reply["result"].is_string(), "{reply}");
+    let mut events = Vec::new();
+    loop {
+        let e = event(&mut live).await;
+        assert_eq!(e.thread_id, id);
+        assert_eq!(e.seq, events.len() as u64 + 1);
+        let done = e.event_kind == ThreadEventKind::TurnCompleted;
+        events.push(e);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(json!(events.last().unwrap().turn_id), reply["result"]);
+    assert_eq!(
+        fs::read(root.join("sample.txt")).unwrap(),
+        b"first\nchanged\n"
+    );
+    assert!(!caller.dir.path().join("sample.txt").exists());
+    assert_eq!(
+        subscribe(&mut caller.connect().await, &id, 1).await,
+        events[1..]
+    );
+    for filter in [
+        json!({}),
+        json!({"project_id":"project","mount_id":"remote-dev"}),
+    ] {
+        let listed = call(&mut ws, "thread.list", filter).await;
+        assert_eq!(listed["result"].as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(listed["result"][0]["thread_id"], json!(id));
+        assert_eq!(listed["result"][0]["mount_id"], "remote-dev");
+        assert_eq!(listed["result"][0]["last_seq"], events.len());
+    }
+    let mut approver = caller.connect().await;
+    let turn = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"edit before approval"}),
+    )
+    .await;
+    assert!(turn["result"].is_string(), "{turn}");
+    let requests = pending(&mut approver).await;
+    assert_eq!(requests[0]["thread_id"], json!(id));
+    assert_eq!(requests[0]["node_id"], peer.node);
+    assert_eq!(requests[0]["turn_id"], turn["result"]);
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        requests
+    );
+    let decision = call(&mut ws, "inbox.resolve_permission", json!({
+        "target_node_id":peer.node,"request_id":requests[0]["request_id"],"decision":"reject_once"
+    })).await;
+    assert_eq!(decision.get("result"), Some(&Value::Null), "{decision}");
+    assert_eq!(pending(&mut approver).await, json!([]));
+    recv_event_matching(&mut live, |msg| {
+        msg["params"]["event"]["event_kind"] == "turn_completed"
+    })
+    .await;
+    assert!(
+        mock.observed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("RejectOnce"))
+    );
+
+    // A paired controller cannot resolve an unrelated owner-local permission.
+    let mut local_inbox = peer.connect().await;
+    let turn = call(
+        &mut remote,
+        "thread.prompt",
+        json!({"thread_id":private,"text":"edit before approval"}),
+    )
+    .await;
+    assert!(turn["result"].is_string(), "{turn}");
+    let local = pending(&mut local_inbox).await;
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        json!([])
+    );
+    let resolve = json!({"target_node_id":peer.node,"request_id":local[0]["request_id"],"decision":"reject_once"});
+    let denied = call(&mut ws, "inbox.resolve_permission", resolve.clone()).await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    let resolved = call(&mut remote, "inbox.resolve_permission", resolve).await;
+    assert_eq!(resolved.get("result"), Some(&Value::Null), "{resolved}");
+
+    let restricted = call(
+        &mut remote,
+        "mount.upsert",
+        json!({
+            "mount_id":"remote-dev","project_id":"project","node_id":peer.node,
+            "role":"primary-dev","local_path":root,"strategy_kind":"read_only"
+        }),
+    )
+    .await;
+    assert_eq!(
+        restricted["result"]["strategy_kind"], "read_only",
+        "{restricted}"
+    );
+    let mut wrong = params.clone();
+    wrong["project_id"] = json!("other");
+    let invalid = call(&mut ws, "thread.create", wrong).await;
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    let denied = call(&mut ws, "thread.create", params.clone()).await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    let denied = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"blocked"}),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+
+    drop(local_inbox);
+    drop(remote);
+    drop(live);
+    let _dir = peer.shutdown().await;
+    wait_until(|| async {
+        let offline = call(&mut caller.connect().await, "hosts.list", json!({})).await;
+        offline["result"]["servers"][0]["online"] == false
+    })
+    .await;
+    let offline = call(&mut ws, "thread.create", params).await;
+    assert_eq!(offline["error"]["code"], 404, "{offline}");
+    assert_eq!(
+        offline["error"]["message"],
+        "Unknown or offline target node"
+    );
+    let offline = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"offline"}),
+    )
+    .await;
+    assert_eq!(
+        offline["error"]["message"],
+        "Unknown or offline target node"
+    );
+    assert!(caller.hub.storage.list_threads().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn remote_mount_chat_rechecks_authority_before_grant_and_cancel() {
+    let caller = node().await;
+    let mock = Arc::new(Mock::default());
+    let peer = Server::start(mock.clone()).await;
+    let mut remote = peer.connect().await;
+    peer.create(&mut remote).await;
+    let mut ws = caller.connect().await;
+    let (thread, _) = mount_remote_chat(&caller, &mut ws, &peer).await;
+    let id = thread.thread_id;
+    let other = node().await;
+    let mut stranger = other.connect().await;
+    pair(&mut stranger, &peer).await;
+    let mut live = caller.connect().await;
+    assert!(subscribe(&mut live, &id, 0).await.is_empty());
+    let mut inbox = caller.connect().await;
+    let prompt = json!({"thread_id":id,"text":"edit before approval"});
+    let turn = call(&mut ws, "thread.prompt", prompt.clone()).await;
+    assert!(turn["result"].is_string(), "{turn}");
+    let request = pending(&mut inbox).await;
+    assert_eq!(request[0]["turn_id"], turn["result"]);
+    let cancel = json!({"thread_id":id,"turn_id":turn["result"]});
+    let denied = call(&mut stranger, "thread.cancel", cancel.clone()).await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    let mut wrong_target = cancel.clone();
+    wrong_target["target_node_id"] = json!(other.node);
+    let denied = call(&mut ws, "thread.cancel", wrong_target).await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    let stopped = call(&mut ws, "thread.cancel", cancel).await;
+    assert_eq!(stopped.get("result"), Some(&Value::Null), "{stopped}");
+    recv_event_matching(&mut live, |msg| {
+        msg["params"]["event"]["event_kind"] == "turn_cancelled"
+            && msg["params"]["event"]["turn_id"] == turn["result"]
+    })
+    .await;
+    assert!(mock.observed.lock().unwrap().iter().any(|s| s == "cancel"));
+    assert_eq!(pending(&mut inbox).await, json!([]));
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        json!([])
+    );
+
+    let turn = call(&mut ws, "thread.prompt", prompt).await;
+    assert!(turn["result"].is_string(), "{turn}");
+    let request = pending(&mut inbox).await;
+    assert_eq!(request[0]["turn_id"], turn["result"]);
+    let resolve = |decision: &str| {
+        json!({
+            "target_node_id":peer.node,"request_id":request[0]["request_id"],"decision":decision
+        })
+    };
+    for decision in ["allow_once", "reject_once", "cancel_turn"] {
+        let denied = call(&mut stranger, "inbox.resolve_permission", resolve(decision)).await;
+        assert_eq!(denied["error"]["code"], 403, "{denied}");
+    }
+    // A second store commits the revocation without first tearing down the live link.
+    let trust = hitchd_mesh::peer_store::PeerTrustStore::open(
+        &HitchHomePaths::new(peer.dir.path()),
+        peer.hub.storage.clone(),
+    )
+    .unwrap();
+    let controller = NodeId(caller.node.clone());
+    let pin = trust.get_peer(&controller).unwrap().unwrap();
+    trust.remove_peer(&controller).unwrap();
+    let denied = call(&mut ws, "inbox.resolve_permission", resolve("allow_once")).await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    trust.trust_upsert(&pin).unwrap();
+    let restricted = call(&mut remote, "mount.upsert", json!({
+        "mount_id":"remote-dev","project_id":"project","node_id":peer.node,
+        "role":"primary-dev","local_path":peer.dir.path().join("remote"),"strategy_kind":"read_only"
+    })).await;
+    assert_eq!(
+        restricted["result"]["strategy_kind"], "read_only",
+        "{restricted}"
+    );
+    for deleted in [false, true] {
+        if deleted {
+            let removed = call(
+                &mut remote,
+                "mount.delete",
+                json!({"mount_id":"remote-dev"}),
+            )
+            .await;
+            assert_eq!(removed["result"]["deleted"], true, "{removed}");
+        }
+        for decision in ["allow_once", "allow_always"] {
+            let denied = call(&mut ws, "inbox.resolve_permission", resolve(decision)).await;
+            assert_eq!(denied["error"]["code"], 403, "{denied}");
+        }
+        assert_eq!(
+            call(&mut remote, "inbox.list", json!({})).await["result"],
+            request
+        );
+    }
+    let denied = call(
+        &mut ws,
+        "thread.cancel",
+        json!({
+            "thread_id":id,"turn_id":turn["result"],"target_node_id":peer.node
+        }),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    let rejected = call(&mut ws, "inbox.resolve_permission", resolve("reject_once")).await;
+    assert_eq!(rejected.get("result"), Some(&Value::Null), "{rejected}");
+    assert_eq!(pending(&mut inbox).await, json!([]));
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn remote_mount_chat_retries_a_lost_empty_approval_snapshot() {
+    use hitchd_mesh::{
+        identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter, transport::MeshFrame,
+    };
+
+    // Terminate each test link separately so we can drop one snapshot without disconnecting.
+    async fn endpoint(local: &Server, remote: &Server) -> Arc<MeshRouter> {
+        let home = HitchHomePaths::new(local.dir.path());
+        let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+        let peers = Arc::new(PeerTrustStore::open(&home, local.hub.storage.clone()).unwrap());
+        let router = MeshRouter::new(identity, peers, |_, _| async { unreachable!() });
+        let ticket = call(
+            &mut remote.connect().await,
+            "hosts.advertise_link_create",
+            json!({"bind_addr":remote.addr.to_string()}),
+        )
+        .await;
+        router
+            .pair(ticket["result"]["access_link"].as_str().unwrap())
+            .await
+            .unwrap();
+        router
+    }
+
+    let caller = node().await;
+    let peer = Server::start(Arc::new(Mock::default())).await;
+    let mut remote = peer.connect().await;
+    let local = peer.create(&mut remote).await;
+    let mut thread = peer.hub.storage.get_thread(&local).unwrap().unwrap();
+    thread.thread_id = ThreadId(format!("chat_{}_{}_retry", caller.node, peer.node));
+    peer.hub.storage.create_thread(&thread).unwrap();
+    let from_peer = endpoint(&caller, &peer).await;
+    let to_caller = endpoint(&peer, &caller).await;
+    let mut frames = from_peer.subscribe();
+    let mut snapshot = async || {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let (_, MeshFrame::Event(value)) = frames.recv().await.unwrap()
+                    && value.get("chat_approvals").is_some()
+                {
+                    return value;
+                }
+            }
+        })
+        .await
+        .expect("missing remote approval snapshot")
+    };
+    let forward = |value| {
+        to_caller
+            .route_binary_stream(from_peer.node_id(), MeshFrame::Event(value))
+            .unwrap();
+    };
+    let mut inbox = caller.connect().await;
+    let mut ws = caller.connect().await;
+    let turn = call(
+        &mut remote,
+        "thread.prompt",
+        json!({
+            "thread_id":thread.thread_id,"text":"edit before approval"
+        }),
+    )
+    .await;
+    assert!(turn["result"].is_string(), "{turn}");
+    forward(snapshot().await);
+    let requests = pending(&mut inbox).await;
+    assert_eq!(requests[0]["turn_id"], turn["result"]);
+
+    let decision = call(&mut remote, "inbox.resolve_permission", json!({
+        "target_node_id":peer.node,"request_id":requests[0]["request_id"],"decision":"reject_once"
+    })).await;
+    assert_eq!(decision.get("result"), Some(&Value::Null), "{decision}");
+    assert_eq!(snapshot().await["chat_approvals"], json!([])); // Drop the first empty page.
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        requests
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    let retry = snapshot().await;
+    assert_eq!(retry["chat_approvals"], json!([]));
+    forward(retry);
+    assert_eq!(pending(&mut inbox).await, json!([]));
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn remote_mount_chat_lag_recovers_and_offline_preserves_local_chat_and_pty() {
+    use pty_shell::{input, output_until};
+    let caller = node().await;
+    let peer = node().await;
+    let mut ws = caller.connect().await;
+    let (thread, _) = mount_remote_chat(&caller, &mut ws, &peer).await;
+    let local = call(&mut ws, "thread.create", caller.create_params()).await;
+    let local: ThreadId = serde_json::from_value(local["result"]["thread_id"].clone()).unwrap();
+    assert!(subscribe(&mut ws, &local, 0).await.is_empty());
+    assert!(subscribe(&mut ws, &thread.thread_id, 0).await.is_empty());
+
+    // With no yield on this runtime the 256-slot channel loses only the quiet thread's hint.
+    let mut noisy = thread.clone();
+    noisy.thread_id = ThreadId(format!("chat_offline_{}_busy", peer.node));
+    peer.hub.storage.create_thread(&noisy).unwrap();
+    let append = |server: &Server, id: &ThreadId| {
+        server
+            .hub
+            .append(
+                id,
+                &TurnId("turn".into()),
+                ThreadEventKind::AssistantDelta,
+                &json!({"text":"live"}),
+            )
+            .unwrap()
+    };
+    let quiet = append(&peer, &thread.thread_id);
+    for _ in 0..256 {
+        append(&peer, &noisy.thread_id);
+    }
+    assert_eq!(event(&mut ws).await, quiet);
+
+    let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+    let spawned = call(&mut ws, "pty.spawn", json!({
+        "target_node_id":caller.node,"cwd":caller.dir.path(),"create_new_worktree":false,
+        "session_kind":{"kind":"plain_shell","shell_override":shell},"initial_cols":120,"initial_rows":30
+    })).await;
+    assert_eq!(spawned["result"]["running"], true, "{spawned}");
+    let id = spawned["result"]["pty_id"].as_str().unwrap();
+    let attached = call(
+        &mut ws,
+        "pty.attach",
+        json!({
+            "target_node_id":caller.node,"pty_id":id,"last_byte_offset":0
+        }),
+    )
+    .await;
+    assert_eq!(attached["result"]["running"], true, "{attached}");
+    let mut cursor = 0;
+    input(&mut ws, id, "echo READY").await;
+    output_until(&mut ws, id, &mut cursor, "READY").await;
+    let _dir = peer.shutdown().await;
+    wait_until(|| async {
+        let hosts = call(&mut caller.connect().await, "hosts.list", json!({})).await;
+        hosts["result"]["servers"][0]["online"] == false
+    })
+    .await;
+    // Force the established subscription's recovery poll through the offline route.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    let offline = call(
+        &mut caller.connect().await,
+        "thread.subscribe",
+        json!({"thread_id":thread.thread_id,"after_seq":1}),
+    )
+    .await;
+    assert_eq!(offline["error"]["code"], 404, "{offline}");
+    input(&mut ws, id, "echo STILL_ALIVE").await;
+    output_until(&mut ws, id, &mut cursor, "STILL_ALIVE").await;
+    let live = append(&caller, &local);
+    loop {
+        let frame = receive(&mut ws).await;
+        if frame.is_binary() || frame.is_ping() {
+            continue;
+        }
+        let msg: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(msg["params"]["event"], json!(live));
+        break;
+    }
+    let killed = call(
+        &mut caller.connect().await,
+        "pty.kill",
+        json!({"target_node_id":caller.node,"pty_id":id}),
+    )
+    .await;
+    assert_eq!(killed["result"]["pty_id"], id, "{killed}");
+}
+
+#[tokio::test]
+async fn remote_mount_chat_timeout_and_bad_list_are_isolated() {
+    use hitchd_mesh::{
+        identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter, transport::MeshFrame,
+    };
+    let caller = node().await;
+    let healthy = node().await;
+    let mut ws = caller.connect().await;
+    let (thread, _) = mount_remote_chat(&caller, &mut ws, &healthy).await;
+    let local = call(&mut ws, "thread.create", caller.create_params()).await;
+    let local: ThreadId = serde_json::from_value(local["result"]["thread_id"].clone()).unwrap();
+    let invite = call(
+        &mut ws,
+        "hosts.advertise_link_create",
+        json!({"bind_addr":caller.addr.to_string()}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+    let storage = Arc::new(hitchd_storage::Storage::open(dir.path(), Default::default()).unwrap());
+    let peers = Arc::new(PeerTrustStore::open(&home, storage).unwrap());
+    let bad = ThreadId(format!(
+        "chat_{}_{}_test",
+        caller.node,
+        identity.node_id().0
+    ));
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let router = MeshRouter::new(identity, peers, move |_, req| {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        tx.send((req.call, reply)).unwrap();
+        async move {
+            JsonRpcResponse::Success(JsonRpcSuccess {
+                jsonrpc: JsonRpcVersion::V2,
+                id: req.id,
+                result: rx.await.unwrap(),
+            })
+        }
+    });
+    let target = router
+        .pair(invite["result"]["access_link"].as_str().unwrap())
+        .await
+        .unwrap();
+    let mut next_request = async || {
+        timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut forged = thread.clone();
+    forged.thread_id = bad.clone();
+    forged.origin_node_id = router.node_id().clone();
+    for page in [json!({"invalid":true}), json!([forged, thread])] {
+        send(&mut ws, "thread.list", json!({})).await;
+        let (request, reply) = next_request().await;
+        assert!(matches!(request, RpcCall::ThreadList(_)));
+        reply.send(page).unwrap();
+        let list = next(&mut ws).await;
+        let rows = list["result"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{list}");
+        for id in [&thread.thread_id, &local] {
+            assert!(
+                rows.iter().any(|row| row["thread_id"] == json!(id)),
+                "{list}"
+            );
+        }
+    }
+
+    assert!(subscribe(&mut ws, &thread.thread_id, 0).await.is_empty());
+    send(
+        &mut ws,
+        "thread.subscribe",
+        json!({"thread_id":bad,"after_seq":0}),
+    )
+    .await;
+    let (request, reply) = next_request().await;
+    assert!(matches!(request, RpcCall::ThreadSubscribe(_)));
+    reply.send(json!([])).unwrap();
+    assert_eq!(next(&mut ws).await["result"], json!([]));
+    let hint = || {
+        router
+            .route_binary_stream(
+                &target,
+                MeshFrame::Event(json!({"chat_changed":bad,"seq":1})),
+            )
+            .unwrap()
+    };
+    hint();
+    let (request, stalled) = next_request().await;
+    assert!(matches!(request, RpcCall::ThreadSubscribe(_)));
+    send(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":bad,"text":"timeout"}),
+    )
+    .await;
+    let (request, prompt) = next_request().await;
+    assert!(matches!(request, RpcCall::ThreadPrompt(_)));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let timed_out = next(&mut ws).await;
+    assert_eq!(timed_out["error"]["code"], 408, "{timed_out}");
+    stalled.send(json!([])).unwrap();
+    prompt.send(json!("late")).unwrap();
+    let live = healthy
+        .hub
+        .append(
+            &thread.thread_id,
+            &TurnId("turn".into()),
+            ThreadEventKind::AssistantDelta,
+            &json!({"text":"still online"}),
+        )
+        .unwrap();
+    assert_eq!(event(&mut ws).await, live);
+    hint();
+    let (request, reply) = next_request().await;
+    assert!(
+        matches!(request, RpcCall::ThreadSubscribe(p) if p.thread_id == bad && p.after_seq == 0)
+    );
+    reply.send(json!([])).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn labeled_mount_owns_threads_and_filters_within_project() {
     let server = node().await;

@@ -1,5 +1,7 @@
 use super::{
-    GatewayState, pty,
+    GatewayState,
+    mesh::ChatChange,
+    pty,
     rpc::{self, RpcResult},
 };
 use axum::extract::ws::{Message, WebSocket};
@@ -124,6 +126,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
         bulk_tx,
     };
     let mut updates = state.inbox.updates.subscribe();
+    let mut remote_updates = state.mesh.chat_approvals.subscribe();
     let mut proposals = state.inbox.proposals.subscribe();
     let mut progress = state.mesh.progress.subscribe();
     let mut quotas = state.quota_updates.subscribe();
@@ -275,9 +278,12 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
                     continue;
                 }
-                Ok(()) = updates.changed() => {
+                Ok(()) = async { tokio::select! {
+                    changed = updates.changed() => changed,
+                    changed = remote_updates.changed() => changed,
+                }} => {
                     let msg = notification(RpcEvent::InboxUpdated(InboxUpdatedNotification {
-                        pending: updates.borrow_and_update().clone(),
+                        pending: state.chat_inbox(),
                     }))?;
                     out.high_priority_tx.send(Some(msg)).await.map_err(|_| ())?;
                     continue;
@@ -391,7 +397,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                             state.route(&target, id.clone(), call).await
                         }
                         Ok(rpc::Call::Create(params, path)) => {
-                            state.create(params, path).and_then(rpc::encode)
+                            state.create(params, path, None).and_then(rpc::encode)
                         }
                         Ok(rpc::Call::Unsubscribe(_)) => unreachable!(),
                         Err(e) => Err(e),
@@ -412,7 +418,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     client.close(&state).await;
 }
 
-async fn history(
+pub(super) async fn history(
     state: &GatewayState,
     thread: &ThreadId,
     cursor: u64,
@@ -425,6 +431,33 @@ async fn history(
         .map_err(rpc::internal)
 }
 
+async fn page(
+    state: &GatewayState,
+    thread: &ThreadId,
+    owner: Option<&NodeId>,
+    cursor: u64,
+) -> RpcResult<(Vec<ThreadEvent>, bool)> {
+    let Some(owner) = owner else {
+        let events = history(state, thread, cursor).await?;
+        let more = events.len() == PAGE_SIZE;
+        return Ok((events, more));
+    };
+    let call = RpcCall::ThreadSubscribe(ThreadSubscribeParams {
+        thread_id: thread.clone(),
+        after_seq: cursor,
+    });
+    let value = state.mesh.request(owner, JsonRpcId::Null, call).await?;
+    let events: Vec<ThreadEvent> = serde_json::from_value(value).map_err(rpc::internal)?;
+    for (i, event) in events.iter().enumerate() {
+        if &event.thread_id != thread || event.seq != cursor + i as u64 + 1 {
+            return Err(rpc::invalid());
+        }
+    }
+    // Remote pages are also bounded by serialized size.
+    let more = !events.is_empty();
+    Ok((events, more))
+}
+
 async fn subscribe(
     state: Arc<GatewayState>,
     out: Out,
@@ -433,12 +466,16 @@ async fn subscribe(
 ) -> Result<(), ()> {
     let thread = params.thread_id;
     let mut cursor = params.after_seq;
+    let owner = state.chat_owner(&thread);
+    let mut changes = state.mesh.chat_changes.subscribe();
     let mut live = state.hub.subscribe(&thread);
-    if let Err(e) = state.thread(&thread) {
+    if owner.is_none()
+        && let Err(e) = state.thread(&thread)
+    {
         return out.reply(id, Err(e)).await;
     }
-    let mut replay = match history(&state, &thread, cursor).await {
-        Ok(events) => events,
+    let (mut replay, mut more) = match page(&state, &thread, owner.as_ref(), cursor).await {
+        Ok(page) => page,
         Err(e) => return out.reply(id, Err(e)).await,
     };
     // Keep the subscribe response a Vec<ThreadEvent>. Stream oversized replay as
@@ -454,7 +491,6 @@ async fn subscribe(
         cursor = event.seq;
         initial.push(value);
     }
-    let mut more = replay.len() == PAGE_SIZE;
     replay.drain(..initial.len());
     out.reply(id, Ok(Value::Array(initial))).await?;
     loop {
@@ -472,8 +508,29 @@ async fn subscribe(
             cursor = seq;
         }
         if more {
-            replay = history(&state, &thread, cursor).await.map_err(|_| ())?;
-            more = replay.len() == PAGE_SIZE;
+            match page(&state, &thread, owner.as_ref(), cursor).await {
+                Ok(next) => (replay, more) = next,
+                // The initial RPC has already replied. Retry from the same cursor on
+                // the next hint or poll without closing unrelated subscriptions.
+                Err(e) if owner.is_some() => {
+                    eprintln!("Remote chat replay unavailable ({})", e.code);
+                    more = false;
+                }
+                Err(_) => return Err(()),
+            }
+            continue;
+        }
+        if let Some(owner) = &owner {
+            // Recover the last page even when a hint was lost to Mesh backpressure.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while !more {
+                more = match tokio::time::timeout_at(deadline, changes.recv()).await {
+                    Ok(Ok(ChatChange::Thread(id, seq))) => id == thread && seq > cursor,
+                    Ok(Ok(ChatChange::Resync(node))) => &node == owner,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => return Ok(()),
+                    _ => true,
+                };
+            }
             continue;
         }
         match live.recv().await {

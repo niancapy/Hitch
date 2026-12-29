@@ -52,10 +52,16 @@ impl Inbox {
             .send_replace(pending.values().map(|p| p.request.clone()).collect());
     }
 
-    pub fn resolve(&self, id: &str, decision: Resolution) -> RpcResult<()> {
+    fn resolve(
+        &self,
+        id: &str,
+        decision: Resolution,
+        authorize: impl FnOnce(&ThreadId) -> RpcResult<()>,
+    ) -> RpcResult<()> {
         let mut pending = self.pending.lock().unwrap();
         let expired = || error(-32602, "Unknown or expired permission request");
         let entry = pending.get(id).ok_or_else(expired)?;
+        authorize(&entry.request.thread_id)?;
         let choice = match &decision {
             Resolution::AllowOnce => Some(PermissionDecision::AllowOnce),
             Resolution::AllowAlways => Some(PermissionDecision::AllowAlways),
@@ -72,6 +78,34 @@ impl Inbox {
 }
 
 impl GatewayState {
+    pub(super) fn resolve_permission(
+        &self,
+        params: InboxResolvePermissionParams,
+        scope: Option<&str>,
+    ) -> RpcResult<Value> {
+        self.local(&params.target_node_id)?;
+        let decision = match params.decision {
+            PermissionDecision::AllowOnce => Resolution::AllowOnce,
+            PermissionDecision::AllowAlways => Resolution::AllowAlways,
+            PermissionDecision::RejectOnce => Resolution::RejectOnce {
+                reason: params.reason,
+            },
+            PermissionDecision::CancelTurn => Resolution::CancelTurn,
+            PermissionDecision::RejectAlways => return Err(invalid()),
+        };
+        let grant = !matches!(
+            decision,
+            Resolution::RejectOnce { .. } | Resolution::CancelTurn
+        );
+        self.inbox.resolve(&params.request_id, decision, |thread| {
+            if let Some(scope) = scope {
+                self.authorize_chat(thread, scope, grant)?;
+            }
+            Ok(())
+        })?;
+        Ok(Value::Null)
+    }
+
     pub(super) fn propose(&self, item: InboxItem) -> Result<Value, &'static str> {
         self.propose_with_draft(item, None)
     }

@@ -10,6 +10,7 @@ use tokio::sync::broadcast;
 
 pub struct ThreadEventHub {
     pub storage: Arc<Storage>,
+    pub(super) remote_changes: broadcast::Sender<(ThreadId, u64)>,
     publication: RwLock<()>,
     writers: Mutex<HashMap<ThreadId, Weak<Mutex<()>>>>,
     streams: Mutex<HashMap<ThreadId, broadcast::Sender<ThreadEvent>>>,
@@ -19,6 +20,7 @@ impl ThreadEventHub {
     pub fn new(storage: Storage) -> Self {
         Self {
             storage: Arc::new(storage),
+            remote_changes: broadcast::channel(256).0,
             publication: RwLock::default(),
             writers: Mutex::default(),
             streams: Mutex::default(),
@@ -110,6 +112,9 @@ impl ThreadEventHub {
         let _publication = self.publication.read().unwrap();
         let event = append()?;
         if let Some(event) = &event {
+            if thread.0.starts_with("chat_") {
+                let _ = self.remote_changes.send((thread.clone(), event.seq));
+            }
             let tx = self.streams.lock().unwrap().get(thread).cloned();
             if let Some(tx) = tx {
                 let _ = tx.send(event.clone());
