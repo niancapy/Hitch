@@ -1,5 +1,7 @@
 use super::{
-    GatewayState, pty,
+    GatewayState,
+    mesh::ChatChange,
+    pty,
     rpc::{self, RpcResult},
 };
 use axum::extract::ws::{Message, WebSocket};
@@ -506,19 +508,29 @@ async fn subscribe(
             cursor = seq;
         }
         if more {
-            (replay, more) = page(&state, &thread, owner.as_ref(), cursor)
-                .await
-                .map_err(|_| ())?;
+            match page(&state, &thread, owner.as_ref(), cursor).await {
+                Ok(next) => (replay, more) = next,
+                // The initial RPC has already replied. Retry from the same cursor on
+                // the next hint or poll without closing unrelated subscriptions.
+                Err(e) if owner.is_some() => {
+                    eprintln!("Remote chat replay unavailable ({})", e.code);
+                    more = false;
+                }
+                Err(_) => return Err(()),
+            }
             continue;
         }
-        if owner.is_some() {
+        if let Some(owner) = &owner {
             // Recover the last page even when a hint was lost to Mesh backpressure.
-            let hint = timeout(Duration::from_secs(15), changes.recv()).await;
-            more = match hint {
-                Ok(Ok((id, seq))) => id == thread && seq > cursor,
-                Ok(Err(broadcast::error::RecvError::Closed)) => return Ok(()),
-                _ => true,
-            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while !more {
+                more = match tokio::time::timeout_at(deadline, changes.recv()).await {
+                    Ok(Ok(ChatChange::Thread(id, seq))) => id == thread && seq > cursor,
+                    Ok(Ok(ChatChange::Resync(node))) => &node == owner,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => return Ok(()),
+                    _ => true,
+                };
+            }
             continue;
         }
         match live.recv().await {

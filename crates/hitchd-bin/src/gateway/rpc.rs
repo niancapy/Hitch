@@ -149,7 +149,7 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
         value["params"]["turn_id"] = json!("latest");
     }
     let call: RpcCall = serde_json::from_value(value).map_err(|_| invalid())?;
-    if let Some(target) = state.chat_target(&call) {
+    if let Some(target) = state.chat_target(&call)? {
         return Ok(Call::Remote(target, call));
     }
     match &call {

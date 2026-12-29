@@ -35,6 +35,12 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+#[derive(Clone)]
+pub(super) enum ChatChange {
+    Thread(ThreadId, u64),
+    Resync(NodeId),
+}
+
 pub(super) struct Mesh {
     pub identity: Arc<NodeIdentity>,
     pub peers: Arc<PeerTrustStore>,
@@ -42,7 +48,7 @@ pub(super) struct Mesh {
     pub listen: SocketAddr,
     pub loopback_port: tokio::sync::OnceCell<u16>,
     pub progress: broadcast::Sender<SshBootstrapProgressEvent>,
-    pub chat_changes: broadcast::Sender<(ThreadId, u64)>,
+    pub chat_changes: broadcast::Sender<ChatChange>,
     pub chat_approvals: tokio::sync::watch::Sender<HashMap<NodeId, Vec<PermissionRequest>>>,
     pub views: Mutex<pty::RemoteViews>,
     agent: Mutex<Option<blind::Running>>,

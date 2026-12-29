@@ -52,13 +52,16 @@ impl Inbox {
             .send_replace(pending.values().map(|p| p.request.clone()).collect());
     }
 
-    fn resolve(&self, id: &str, decision: Resolution, scope: Option<&str>) -> RpcResult<()> {
+    fn resolve(
+        &self,
+        id: &str,
+        decision: Resolution,
+        authorize: impl FnOnce(&ThreadId) -> RpcResult<()>,
+    ) -> RpcResult<()> {
         let mut pending = self.pending.lock().unwrap();
         let expired = || error(-32602, "Unknown or expired permission request");
         let entry = pending.get(id).ok_or_else(expired)?;
-        if scope.is_some_and(|prefix| !entry.request.thread_id.0.starts_with(prefix)) {
-            return Err(error(403, "Permission outside caller scope"));
-        }
+        authorize(&entry.request.thread_id)?;
         let choice = match &decision {
             Resolution::AllowOnce => Some(PermissionDecision::AllowOnce),
             Resolution::AllowAlways => Some(PermissionDecision::AllowAlways),
@@ -90,7 +93,16 @@ impl GatewayState {
             PermissionDecision::CancelTurn => Resolution::CancelTurn,
             PermissionDecision::RejectAlways => return Err(invalid()),
         };
-        self.inbox.resolve(&params.request_id, decision, scope)?;
+        let grant = !matches!(
+            decision,
+            Resolution::RejectOnce { .. } | Resolution::CancelTurn
+        );
+        self.inbox.resolve(&params.request_id, decision, |thread| {
+            if let Some(scope) = scope {
+                self.authorize_chat(thread, scope, grant)?;
+            }
+            Ok(())
+        })?;
         Ok(Value::Null)
     }
 

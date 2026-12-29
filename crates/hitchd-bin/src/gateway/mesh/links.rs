@@ -146,11 +146,26 @@ impl Mesh {
                 tokio::select! {
                     _ = shutdown.changed() => break,
                     // A hint only wakes a reader. The durable log supplies the events.
-                    Ok((thread, seq)) = chats.recv() => {
+                    change = chats.recv() => {
                         let Some(state) = owner.upgrade() else { break };
-                        if let Some(peer) = chat::controller(&thread) {
-                            let hint = serde_json::json!({"chat_changed":thread,"seq":seq});
-                            let _ = state.mesh.router.route_binary_stream(&peer, MeshFrame::Event(hint));
+                        match change {
+                            Ok((thread, seq)) => {
+                                let Some(peer) = chat::controller(&thread) else { continue };
+                                let hint = serde_json::json!({"chat_changed":thread,"seq":seq});
+                                let _ = state.mesh.router.route_binary_stream(&peer, MeshFrame::Event(hint));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                // Wake every active reader without flooding the link with history.
+                                let Ok(peers) = state.mesh.peers.list_peers() else {
+                                    eprintln!("Remote chat resync failed");
+                                    continue;
+                                };
+                                for peer in peers {
+                                    let hint = MeshFrame::Event(serde_json::json!({"chat_resync":true}));
+                                    let _ = state.mesh.router.route_binary_stream(&peer.peer_node_id, hint);
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
                     Ok(()) = approvals.changed() => {
@@ -204,7 +219,14 @@ impl Mesh {
                             if (route.is_direct() || route.is_origin_verified())
                                 && state.chat_owner(&thread).as_ref() == Some(&route.origin_node_id)
                                 && let Some(seq) = value["seq"].as_u64() {
-                                let _ = state.mesh.chat_changes.send((thread, seq));
+                                let _ = state.mesh.chat_changes.send(ChatChange::Thread(thread, seq));
+                            }
+                            continue;
+                        }
+                        if value.get("chat_resync").and_then(Value::as_bool) == Some(true) {
+                            let Some(state) = owner.upgrade() else { break };
+                            if route.is_direct() || route.is_origin_verified() {
+                                let _ = state.mesh.chat_changes.send(ChatChange::Resync(route.origin_node_id));
                             }
                             continue;
                         }
