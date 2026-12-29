@@ -184,7 +184,7 @@ impl Storage {
               last_hlc_key, deleted, label)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULLIF(?9, ''))
              ON CONFLICT (mount_id) DO UPDATE SET
-                label = CASE WHEN ?9 IS NULL THEN label ELSE excluded.label END,
+                label = CASE WHEN ?9 IS NULL AND deleted = 0 THEN label ELSE excluded.label END,
                 project_id = excluded.project_id,
                 node_id = excluded.node_id,
                 role = excluded.role,

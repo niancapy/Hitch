@@ -158,6 +158,17 @@ fn v12_workspace_upgrade_preserves_legacy_rows_and_mount_filter_across_reopen() 
     let mut mount = storage.get_mount(&id).unwrap().unwrap();
     assert_eq!(mount.label.as_deref(), Some("App"));
     assert_eq!(storage.list_mounts(None).unwrap(), [mount.clone()]);
+    mount.label = None;
+    storage.upsert_mount(&mount).unwrap();
+    assert_eq!(
+        storage.get_mount(&id).unwrap().unwrap().label.as_deref(),
+        Some("App")
+    );
+    assert!(storage.delete_mount(&id).unwrap());
+    storage.upsert_mount(&mount).unwrap();
+    assert_eq!(storage.get_mount(&id).unwrap().unwrap().label, None);
+    mount.label = Some("App".into());
+    storage.upsert_mount(&mount).unwrap();
     mount.label = Some(" \t ".into());
     storage.upsert_mount(&mount).unwrap();
     assert_eq!(storage.get_mount(&id).unwrap().unwrap().label, None);

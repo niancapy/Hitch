@@ -75,8 +75,12 @@ async fn labeled_mount_owns_threads_and_filters_within_project() {
     assert_eq!(legacy["result"]["label"], "Development", "{legacy}");
 
     let mut params = server.create_params();
-    params.as_object_mut().unwrap().remove("project_id");
     params["mount_id"] = json!("dev");
+    params["project_id"] = json!("other");
+    let rejected = call(&mut ws, "thread.create", params.clone()).await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert!(server.hub.storage.list_threads().unwrap().is_empty());
+    params.as_object_mut().unwrap().remove("project_id");
     let created = call(&mut ws, "thread.create", params).await;
     assert_eq!(created["result"]["mount_id"], "dev", "{created}");
     assert_eq!(created["result"]["project_id"], "project", "{created}");
@@ -85,12 +89,15 @@ async fn labeled_mount_owns_threads_and_filters_within_project() {
     fs::create_dir(&path).unwrap();
     second["mount_id"] = json!("second");
     second["local_path"] = json!(path);
-    let saved = call(&mut ws, "mount.upsert", second).await;
+    second["label"] = json!("Second");
+    let saved = call(&mut ws, "mount.upsert", second.clone()).await;
     assert_eq!(saved["result"]["mount_id"], "second", "{saved}");
+    assert_eq!(saved["result"]["label"], "Second");
     let mut params = server.create_params();
     params["mount_id"] = json!("second");
     let other = call(&mut ws, "thread.create", params).await;
     assert_eq!(other["result"]["mount_id"], "second", "{other}");
+    assert_eq!(other["result"]["project_id"], "project", "{other}");
     let all = call(&mut ws, "thread.list", json!({"project_id":"project"})).await;
     assert_eq!(all["result"].as_array().unwrap().len(), 2);
     let list = call(&mut ws, "thread.list", json!({"mount_id":"dev"})).await;
@@ -106,6 +113,32 @@ async fn labeled_mount_owns_threads_and_filters_within_project() {
     let cleared = call(&mut ws, "mount.upsert", mount).await;
     assert_eq!(cleared["result"]["mount_id"], "dev", "{cleared}");
     assert!(cleared["result"].get("label").is_none());
+
+    let deleted = call(&mut ws, "mount.delete", json!({"mount_id":"second"})).await;
+    assert_eq!(deleted["result"]["deleted"], true, "{deleted}");
+    second.as_object_mut().unwrap().remove("label");
+    let rebuilt = call(&mut ws, "mount.upsert", second).await;
+    assert_eq!(rebuilt["result"]["mount_id"], "second", "{rebuilt}");
+    assert!(rebuilt["result"].get("label").is_none());
+
+    let ops = hitchd_mesh::oplog::MeshOplogStore::open(
+        server.dir.path(),
+        &server.hub.storage,
+        NodeId(server.node.clone()),
+        hitchd_storage::SecretRedactor::default(),
+    )
+    .unwrap()
+    .export_ops_since(&Default::default(), 10)
+    .unwrap();
+    let labels: Vec<_> = ops
+        .iter()
+        .filter(|op| op.entity_kind == "mount" && op.op_action == "upsert")
+        .map(|op| op.payload_json.get("label").unwrap())
+        .collect();
+    assert_eq!(
+        json!(labels),
+        json!(["Development", "Development", "Second", null, null])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

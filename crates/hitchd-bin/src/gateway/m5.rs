@@ -12,6 +12,7 @@ use hitchd_mesh::{
         SignedBotCapabilityToken, issue_bot_capability_token_with_mounts,
         verify_bot_capability_token_with_mount,
     },
+    hlc::HlcClock,
     oplog::MeshOplogStore,
     relay::Route,
     transport::MeshFrame,
@@ -24,6 +25,7 @@ use hitchd_orchestrator::{
 };
 use hitchd_protocol::*;
 use hitchd_workspace::{LeaseStore, WorkspaceError};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -530,22 +532,35 @@ impl GatewayState {
                 {
                     return Err(error(404, "Unknown project"));
                 }
-                self.record_and_broadcast_op(
-                    "mount",
-                    &p.mount_id.0,
-                    "upsert",
-                    json!({
-                        "project_id": p.project_id,
-                        "label": p.label,
-                        "node_id": p.node_id,
-                        "role": p.role,
-                        "local_path": p.local_path,
-                        "strategy_kind": p.strategy_kind,
-                        "worktree_include": p.worktree_include,
-                        "setup_commands": p.setup_commands,
-                        "verify_commands": p.verify_commands,
-                    }),
-                )?;
+                // Resolve omissions under the writer lock so a delete cannot race inheritance.
+                let op = self.hub.storage.transaction(|tx| {
+                    let resolved_label: Option<String> = match p.label.as_deref().map(str::trim) {
+                        Some("") => None,
+                        Some(label) => Some(label.to_owned()),
+                        None => tx.query_row(
+                            "SELECT label FROM project_mounts WHERE mount_id = ?1 AND deleted = 0",
+                            [&p.mount_id.0],
+                            |row| row.get(0),
+                        ).optional()?.flatten(),
+                    };
+                    let mut clock = HlcClock::new(self.mesh.identity.node_id().clone(), 300_000);
+                    let op = MeshOplogStore::record_local_op_in(
+                        tx, &mut clock, &self.redactor, "mount", &p.mount_id.0, "upsert",
+                        json!({
+                            "project_id": p.project_id,
+                            "label": resolved_label,
+                            "node_id": p.node_id,
+                            "role": p.role,
+                            "local_path": p.local_path,
+                            "strategy_kind": p.strategy_kind,
+                            "worktree_include": p.worktree_include,
+                            "setup_commands": p.setup_commands,
+                            "verify_commands": p.verify_commands,
+                        }),
+                    ).map_err(std::io::Error::other)?;
+                    Ok(op)
+                }).map_err(internal)?;
+                self.mesh.broadcast_oplog_ops(vec![op]);
                 encode(
                     self.hub
                         .storage

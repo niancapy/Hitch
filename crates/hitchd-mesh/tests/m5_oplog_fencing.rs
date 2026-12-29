@@ -847,6 +847,66 @@ fn m5_bidirectional_lww_convergence_tombstones_and_legacy_bot_compat() {
 }
 
 #[test]
+fn mount_label_lww_converges_and_legacy_omission_only_inherits_live_labels() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let storage_a = Storage::open(dir_a.path(), SecretRedactor::default()).unwrap();
+    let storage_b = Storage::open(dir_b.path(), SecretRedactor::default()).unwrap();
+    let mut a = MeshOplogStore::open(
+        dir_a.path(),
+        &storage_a,
+        NodeId("a".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+    let mut b = MeshOplogStore::open(
+        dir_b.path(),
+        &storage_b,
+        NodeId("b".into()),
+        SecretRedactor::default(),
+    )
+    .unwrap();
+    let project = a
+        .record_local_op("project", "p", "upsert", json!({"name":"App"}))
+        .unwrap();
+    b.apply_remote_ops(&[project]).unwrap();
+    // Both replicas can project this mount without crossing the local ownership fence.
+    let id = MountId("m".into());
+    let legacy = json!({
+        "project_id":"p", "node_id":"owner", "role":"primary-dev",
+        "local_path":"workspace", "strategy_kind":"git_worktree"
+    });
+    let mut named = legacy.clone();
+    named["label"] = json!("App");
+    let mut cleared = legacy.clone();
+    cleared["label"] = json!(null);
+    let edit = a
+        .record_local_op("mount", &id.0, "upsert", named.clone())
+        .unwrap();
+    let clear = b
+        .record_local_op("mount", &id.0, "upsert", cleared)
+        .unwrap();
+    assert!(clear.hlc > edit.hlc);
+    a.apply_remote_ops(&[clear]).unwrap();
+    b.apply_remote_ops(&[edit]).unwrap();
+    for storage in [&storage_a, &storage_b] {
+        assert_eq!(storage.get_mount(&id).unwrap().unwrap().label, None);
+    }
+
+    a.record_local_op("mount", &id.0, "upsert", named).unwrap();
+    a.record_local_op("mount", &id.0, "upsert", legacy.clone())
+        .unwrap();
+    assert_eq!(
+        storage_a.get_mount(&id).unwrap().unwrap().label.as_deref(),
+        Some("App")
+    );
+    a.record_local_op("mount", &id.0, "delete", json!({}))
+        .unwrap();
+    a.record_local_op("mount", &id.0, "upsert", legacy).unwrap();
+    assert_eq!(storage_a.get_mount(&id).unwrap().unwrap().label, None);
+}
+
+#[test]
 fn remote_mount_attack_preserves_local_path_and_fences_stale_workspace_sync() {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();

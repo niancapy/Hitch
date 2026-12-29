@@ -254,6 +254,12 @@ impl GatewayState {
             if mount.node_id != *self.mesh.identity.node_id() {
                 return Err(error(-32602, "Mount does not belong to target node"));
             }
+            if project_id
+                .as_ref()
+                .is_some_and(|id| id != &mount.project_id)
+            {
+                return Err(error(-32602, "mount_id does not belong to project_id"));
+            }
             project_id.get_or_insert(mount.project_id);
             Some(PathBuf::from(mount.local_path))
         } else {
