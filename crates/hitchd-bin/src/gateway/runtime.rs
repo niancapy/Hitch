@@ -239,6 +239,7 @@ impl GatewayState {
         &self,
         params: ThreadCreateParams,
         path: Option<PathBuf>,
+        controller: Option<&NodeId>,
     ) -> RpcResult<ThreadSummary> {
         if params.thread_kind == ThreadKind::BotHome || params.bot_id.is_some() {
             self.require_bots()?;
@@ -260,6 +261,9 @@ impl GatewayState {
             {
                 return Err(error(-32602, "mount_id does not belong to project_id"));
             }
+            if controller.is_some() && mount.strategy_kind == WorkspaceStrategyKind::ReadOnly {
+                return Err(error(403, "Read-only mount"));
+            }
             project_id.get_or_insert(mount.project_id);
             Some(PathBuf::from(mount.local_path))
         } else {
@@ -268,7 +272,14 @@ impl GatewayState {
         self.registry
             .ensure_enabled(&params.adapter)
             .map_err(disabled)?;
-        let id = Uuid::new_v4().to_string();
+        let mut id = Uuid::new_v4().to_string();
+        if let Some(peer) = controller {
+            id = format!(
+                "{}{}",
+                super::mesh::chat::prefix(peer, &params.target_node_id),
+                id
+            );
+        }
         let root = match path.or(mount_path) {
             Some(path) => {
                 let root = path.canonicalize().map_err(|err| {

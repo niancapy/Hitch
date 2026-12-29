@@ -102,6 +102,9 @@ impl Mesh {
     pub(super) fn start_links(&self, state: &GatewayState) -> std::io::Result<()> {
         let mut frames = self.router.subscribe();
         let mut changes = self.router.link_changes();
+        let mut chats = state.hub.remote_changes.subscribe();
+        let mut approvals = state.inbox.updates.subscribe();
+        let mut previous = std::collections::HashSet::new();
         let peers = self.peers.list_peers().map_err(std::io::Error::other)?;
         let targets = SshConfigScanner::open(&state.data_dir(), &state.hub.storage)
             .and_then(|scanner| scanner.list_ssh_targets())
@@ -142,10 +145,28 @@ impl Mesh {
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
+                    // A hint only wakes a reader. The durable log supplies the events.
+                    Ok((thread, seq)) = chats.recv() => {
+                        let Some(state) = owner.upgrade() else { break };
+                        if let Some(peer) = chat::controller(&thread) {
+                            let hint = serde_json::json!({"chat_changed":thread,"seq":seq});
+                            let _ = state.mesh.router.route_binary_stream(&peer, MeshFrame::Event(hint));
+                        }
+                    }
+                    Ok(()) = approvals.changed() => {
+                        let Some(state) = owner.upgrade() else { break };
+                        state.mesh.publish_approvals(&approvals.borrow_and_update(), &mut previous);
+                    }
                     changed = changes.changed() => {
                         if changed.is_err() { break; }
                         let Some(state) = owner.upgrade() else { break };
                         let mesh = &state.mesh;
+                        mesh.chat_approvals.send_if_modified(|pending| {
+                            let before = pending.len();
+                            pending.retain(|node, _| mesh.router.link_epoch(node).is_ok());
+                            pending.len() != before
+                        });
+                        mesh.publish_approvals(&approvals.borrow_and_update(), &mut previous);
                         mesh.links.lock().unwrap().active.retain(|id, link| {
                             mesh.router.link_epoch(id).is_ok_and(|path| path == link.path)
                         });
@@ -154,6 +175,9 @@ impl Mesh {
                     _ = sync.tick() => {
                         let Some(state) = owner.upgrade() else { break };
                         if state.bots_enabled { state.sync_groups(); }
+                        if !previous.is_empty() {
+                            state.mesh.publish_approvals(&approvals.borrow_and_update(), &mut previous);
+                        }
                         for (peer, link) in &state.mesh.links.lock().unwrap().active {
                             if link.path.via.is_none() && state.oplog_sync(peer, None).is_err() {
                                 eprintln!("Mesh oplog exchange failed");
@@ -171,6 +195,23 @@ impl Mesh {
                             let Some(state) = owner.upgrade() else { break };
                             if let Err(err) = state.receive_group_message(route, msg.clone()) {
                                 eprintln!("Group message rejected or awaiting metadata ({})",err.code);
+                            }
+                            continue;
+                        }
+                        if let Some(id) = value.get("chat_changed").and_then(Value::as_str) {
+                            let Some(state) = owner.upgrade() else { break };
+                            let thread = ThreadId(id.to_owned());
+                            if (route.is_direct() || route.is_origin_verified())
+                                && state.chat_owner(&thread).as_ref() == Some(&route.origin_node_id)
+                                && let Some(seq) = value["seq"].as_u64() {
+                                let _ = state.mesh.chat_changes.send((thread, seq));
+                            }
+                            continue;
+                        }
+                        if let Some(snapshot) = value.get("chat_approvals") {
+                            let Some(state) = owner.upgrade() else { break };
+                            if let Err(e) = state.receive_chat_approvals(route, snapshot.clone()) {
+                                eprintln!("Rejected remote approvals ({})", e.code);
                             }
                             continue;
                         }

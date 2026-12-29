@@ -52,10 +52,13 @@ impl Inbox {
             .send_replace(pending.values().map(|p| p.request.clone()).collect());
     }
 
-    pub fn resolve(&self, id: &str, decision: Resolution) -> RpcResult<()> {
+    fn resolve(&self, id: &str, decision: Resolution, scope: Option<&str>) -> RpcResult<()> {
         let mut pending = self.pending.lock().unwrap();
         let expired = || error(-32602, "Unknown or expired permission request");
         let entry = pending.get(id).ok_or_else(expired)?;
+        if scope.is_some_and(|prefix| !entry.request.thread_id.0.starts_with(prefix)) {
+            return Err(error(403, "Permission outside caller scope"));
+        }
         let choice = match &decision {
             Resolution::AllowOnce => Some(PermissionDecision::AllowOnce),
             Resolution::AllowAlways => Some(PermissionDecision::AllowAlways),
@@ -72,6 +75,25 @@ impl Inbox {
 }
 
 impl GatewayState {
+    pub(super) fn resolve_permission(
+        &self,
+        params: InboxResolvePermissionParams,
+        scope: Option<&str>,
+    ) -> RpcResult<Value> {
+        self.local(&params.target_node_id)?;
+        let decision = match params.decision {
+            PermissionDecision::AllowOnce => Resolution::AllowOnce,
+            PermissionDecision::AllowAlways => Resolution::AllowAlways,
+            PermissionDecision::RejectOnce => Resolution::RejectOnce {
+                reason: params.reason,
+            },
+            PermissionDecision::CancelTurn => Resolution::CancelTurn,
+            PermissionDecision::RejectAlways => return Err(invalid()),
+        };
+        self.inbox.resolve(&params.request_id, decision, scope)?;
+        Ok(Value::Null)
+    }
+
     pub(super) fn propose(&self, item: InboxItem) -> Result<Value, &'static str> {
         self.propose_with_draft(item, None)
     }

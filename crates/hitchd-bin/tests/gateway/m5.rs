@@ -53,6 +53,221 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_mount_chat_runs_and_replays_on_its_owner() {
+    let caller = node().await;
+    let mock = Arc::new(Mock {
+        edit_workspace: true,
+        ..Default::default()
+    });
+    let peer = Server::start(mock.clone()).await;
+    let mut remote = peer.connect().await;
+    let private = peer.create(&mut remote).await;
+    let mut ws = caller.connect().await;
+    pair(&mut ws, &peer).await;
+    let root = peer.dir.path().join("remote");
+    init_git_repo(&root);
+    let project = call(
+        &mut remote,
+        "project.upsert",
+        json!({
+            "project_id":"project","name":"App","max_auto_cycles":3,"verify_commands":[]
+        }),
+    )
+    .await;
+    assert_eq!(project["result"]["project_id"], "project", "{project}");
+    let mount = call(&mut remote, "mount.upsert", json!({
+        "mount_id":"remote-dev","label":"Remote development","project_id":"project",
+        "node_id":peer.node,"role":"primary-dev","local_path":root,"strategy_kind":"git_worktree"
+    })).await;
+    assert_eq!(mount["result"]["label"], "Remote development", "{mount}");
+    let mut params = peer.create_params();
+    params["mount_id"] = json!("remote-dev");
+    params["workspace_path"] = json!(caller.dir.path());
+    let created = call(&mut ws, "thread.create", params.clone()).await;
+    assert_eq!(created["result"]["mount_id"], "remote-dev", "{created}");
+    let thread: ThreadSummary = serde_json::from_value(created["result"].clone()).unwrap();
+    let id = thread.thread_id.clone();
+    assert_eq!(thread.origin_node_id.0, peer.node);
+    assert_eq!(thread.project_id, Some(ProjectId("project".into())));
+    assert_eq!(
+        thread.workspace_path.as_deref(),
+        root.canonicalize().unwrap().to_str()
+    );
+    assert_eq!(peer.hub.storage.get_thread(&id).unwrap(), Some(thread));
+    assert!(caller.hub.storage.get_thread(&id).unwrap().is_none());
+    params["project_id"] = json!("wrong");
+    let rejected = call(&mut ws, "thread.create", params.clone()).await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    params["project_id"] = json!("project");
+    let mut bot = params.clone();
+    bot["thread_kind"] = json!("bot_home");
+    let rejected = call(&mut ws, "thread.create", bot).await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    let unrelated = call(
+        &mut ws,
+        "thread.list",
+        json!({"mount_id":"remote-dev","project_id":"other"}),
+    )
+    .await;
+    assert_eq!(unrelated["result"], json!([]), "{unrelated}");
+    let mut live = caller.connect().await;
+    assert!(subscribe(&mut live, &id, 0).await.is_empty());
+    let model = call(
+        &mut ws,
+        "thread.set_model",
+        json!({
+            "thread_id":id,"adapter":{"slot":"codex"},"model":"test"
+        }),
+    )
+    .await;
+    assert_eq!(model["result"]["thread_id"], json!(id), "{model}");
+    let reply = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"change sample"}),
+    )
+    .await;
+    assert!(reply["result"].is_string(), "{reply}");
+    let mut events = Vec::new();
+    loop {
+        let e = event(&mut live).await;
+        assert_eq!(e.thread_id, id);
+        assert_eq!(e.seq, events.len() as u64 + 1);
+        let done = e.event_kind == ThreadEventKind::TurnCompleted;
+        events.push(e);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(json!(events.last().unwrap().turn_id), reply["result"]);
+    assert_eq!(
+        fs::read(root.join("sample.txt")).unwrap(),
+        b"first\nchanged\n"
+    );
+    assert!(!caller.dir.path().join("sample.txt").exists());
+    assert_eq!(
+        subscribe(&mut caller.connect().await, &id, 1).await,
+        events[1..]
+    );
+    for filter in [
+        json!({}),
+        json!({"project_id":"project","mount_id":"remote-dev"}),
+    ] {
+        let listed = call(&mut ws, "thread.list", filter).await;
+        assert_eq!(listed["result"].as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(listed["result"][0]["thread_id"], json!(id));
+        assert_eq!(listed["result"][0]["mount_id"], "remote-dev");
+        assert_eq!(listed["result"][0]["last_seq"], events.len());
+    }
+    let mut approver = caller.connect().await;
+    let turn = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"edit before approval"}),
+    )
+    .await;
+    assert!(turn["result"].is_string(), "{turn}");
+    let requests = pending(&mut approver).await;
+    assert_eq!(requests[0]["thread_id"], json!(id));
+    assert_eq!(requests[0]["node_id"], peer.node);
+    assert_eq!(requests[0]["turn_id"], turn["result"]);
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        requests
+    );
+    let decision = call(&mut ws, "inbox.resolve_permission", json!({
+        "target_node_id":peer.node,"request_id":requests[0]["request_id"],"decision":"reject_once"
+    })).await;
+    assert_eq!(decision.get("result"), Some(&Value::Null), "{decision}");
+    assert_eq!(pending(&mut approver).await, json!([]));
+    recv_event_matching(&mut live, |msg| {
+        msg["params"]["event"]["event_kind"] == "turn_completed"
+    })
+    .await;
+    assert!(
+        mock.observed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("RejectOnce"))
+    );
+
+    // A paired controller cannot resolve an unrelated owner-local permission.
+    let mut local_inbox = peer.connect().await;
+    let turn = call(
+        &mut remote,
+        "thread.prompt",
+        json!({"thread_id":private,"text":"edit before approval"}),
+    )
+    .await;
+    assert!(turn["result"].is_string(), "{turn}");
+    let local = pending(&mut local_inbox).await;
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        json!([])
+    );
+    let resolve = json!({"target_node_id":peer.node,"request_id":local[0]["request_id"],"decision":"reject_once"});
+    let denied = call(&mut ws, "inbox.resolve_permission", resolve.clone()).await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    let resolved = call(&mut remote, "inbox.resolve_permission", resolve).await;
+    assert_eq!(resolved.get("result"), Some(&Value::Null), "{resolved}");
+
+    let restricted = call(
+        &mut remote,
+        "mount.upsert",
+        json!({
+            "mount_id":"remote-dev","project_id":"project","node_id":peer.node,
+            "role":"primary-dev","local_path":root,"strategy_kind":"read_only"
+        }),
+    )
+    .await;
+    assert_eq!(
+        restricted["result"]["strategy_kind"], "read_only",
+        "{restricted}"
+    );
+    let mut wrong = params.clone();
+    wrong["project_id"] = json!("other");
+    let invalid = call(&mut ws, "thread.create", wrong).await;
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    let denied = call(&mut ws, "thread.create", params.clone()).await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    let denied = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"blocked"}),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+
+    drop(local_inbox);
+    drop(remote);
+    drop(live);
+    let _dir = peer.shutdown().await;
+    wait_until(|| async {
+        let offline = call(&mut caller.connect().await, "hosts.list", json!({})).await;
+        offline["result"]["servers"][0]["online"] == false
+    })
+    .await;
+    let offline = call(&mut ws, "thread.create", params).await;
+    assert_eq!(offline["error"]["code"], 404, "{offline}");
+    assert_eq!(
+        offline["error"]["message"],
+        "Unknown or offline target node"
+    );
+    let offline = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"offline"}),
+    )
+    .await;
+    assert_eq!(
+        offline["error"]["message"],
+        "Unknown or offline target node"
+    );
+    assert!(caller.hub.storage.list_threads().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn labeled_mount_owns_threads_and_filters_within_project() {
     let server = node().await;
     let mut ws = server.connect().await;

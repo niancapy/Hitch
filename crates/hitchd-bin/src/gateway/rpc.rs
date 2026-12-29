@@ -1,6 +1,5 @@
 use super::orchestration::orchestration_error;
 use super::{GatewayState, WorkspaceService, now_ms, workspace::Prompt};
-use hitchd_acp::endpoint::AcpPermissionResolution;
 use hitchd_orchestrator::WorkerProfileRegistry;
 use hitchd_protocol::*;
 use serde::Serialize;
@@ -127,6 +126,13 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
         }
         let params: ThreadCreateParams =
             serde_json::from_value(value["params"].take()).map_err(|_| invalid())?;
+        if state.remote(&params.target_node_id) && params.mount_id.is_some() {
+            // workspace_path is a local socket extension. Only the owner resolves a remote mount.
+            return Ok(Call::Remote(
+                params.target_node_id.clone(),
+                RpcCall::ThreadCreate(params),
+            ));
+        }
         state.local(&params.target_node_id)?;
         return Ok(Call::Create(params, path));
     }
@@ -143,6 +149,9 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
         value["params"]["turn_id"] = json!("latest");
     }
     let call: RpcCall = serde_json::from_value(value).map_err(|_| invalid())?;
+    if let Some(target) = state.chat_target(&call) {
+        return Ok(Call::Remote(target, call));
+    }
     match &call {
         RpcCall::ThreadCancel(p) | RpcCall::ThreadRollback(p) => {
             if let Some(id) = &p.target_node_id {
@@ -333,31 +342,8 @@ impl GatewayState {
                     .map_err(internal)?;
                 encode(prefs)
             }
-            RpcCall::ThreadList(params) => {
-                let mut threads = self
-                    .hub
-                    .storage
-                    .list_threads_by_mount(params.mount_id.as_ref())
-                    .map_err(internal)?;
-                if let Some(project) = params.project_id {
-                    threads.retain(|thread| thread.project_id.as_ref() == Some(&project));
-                }
-                encode(threads)
-            }
-            RpcCall::InboxResolvePermission(params) => {
-                self.local(&params.target_node_id)?;
-                let decision = match params.decision {
-                    PermissionDecision::AllowOnce => AcpPermissionResolution::AllowOnce,
-                    PermissionDecision::AllowAlways => AcpPermissionResolution::AllowAlways,
-                    PermissionDecision::RejectOnce => AcpPermissionResolution::RejectOnce {
-                        reason: params.reason,
-                    },
-                    PermissionDecision::CancelTurn => AcpPermissionResolution::CancelTurn,
-                    PermissionDecision::RejectAlways => return Err(invalid()),
-                };
-                self.inbox.resolve(&params.request_id, decision)?;
-                Ok(Value::Null)
-            }
+            RpcCall::ThreadList(params) => encode(self.list_chats(params).await?),
+            RpcCall::InboxResolvePermission(params) => self.resolve_permission(params, None),
             RpcCall::NodeSettingsGet(p) => {
                 self.local(&p.target_node_id)?;
                 encode(self.settings(None)?)
@@ -402,7 +388,7 @@ impl GatewayState {
                     Err(err) => Err(err),
                 }
             }
-            RpcCall::InboxList(_) => encode(&*self.inbox.updates.borrow()),
+            RpcCall::InboxList(_) => encode(self.chat_inbox()),
             RpcCall::InboxListProposals(_) => {
                 encode(self.hub.storage.pending_proposals().map_err(internal)?)
             }

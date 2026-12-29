@@ -126,7 +126,7 @@ async fn stream_pair(
         "thread_kind":"direct","permission_mode":"ask","project_id":"project"}),
     )
     .unwrap();
-    let id = local.create(params, None).unwrap().thread_id;
+    let id = local.create(params, None, None).unwrap().thread_id;
     (root, local, peer, id)
 }
 

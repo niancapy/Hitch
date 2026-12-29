@@ -1,6 +1,7 @@
 //! The client listener also provides a loopback bridge for SSH. Both /mesh
 //! routes hand the untouched socket to the same authenticated transport.
 mod blind;
+pub(super) mod chat;
 mod inspect;
 mod links;
 pub(super) mod transfer;
@@ -41,6 +42,8 @@ pub(super) struct Mesh {
     pub listen: SocketAddr,
     pub loopback_port: tokio::sync::OnceCell<u16>,
     pub progress: broadcast::Sender<SshBootstrapProgressEvent>,
+    pub chat_changes: broadcast::Sender<(ThreadId, u64)>,
+    pub chat_approvals: tokio::sync::watch::Sender<HashMap<NodeId, Vec<PermissionRequest>>>,
     pub views: Mutex<pty::RemoteViews>,
     agent: Mutex<Option<blind::Running>>,
     links: Mutex<links::Links>,
@@ -74,6 +77,9 @@ impl Mesh {
             let state = bound.get().and_then(Weak::upgrade);
             async move {
                 let result = match state {
+                    Some(state) if chat::handles(&req.call) => {
+                        state.incoming_chat(route, req.call).await
+                    }
                     Some(state) => state.incoming(route, &req.id, req.call).await,
                     None => Err(error(503, "Gateway closed")),
                 };
@@ -88,6 +94,8 @@ impl Mesh {
             loopback_port: Default::default(),
             listen: ([127, 0, 0, 1], 0).into(),
             progress: broadcast::channel(64).0,
+            chat_changes: broadcast::channel(256).0,
+            chat_approvals: tokio::sync::watch::channel(HashMap::new()).0,
             views: Mutex::default(),
             agent: Default::default(),
             links: Mutex::default(),
@@ -225,6 +233,20 @@ impl GatewayState {
         call: RpcCall,
     ) -> RpcResult<Value> {
         match call {
+            RpcCall::ThreadCreate(params) => {
+                let call = RpcCall::ThreadCreate(params.clone());
+                let reply = self.mesh.request(target, id, call).await?;
+                let thread: ThreadSummary = serde_json::from_value(reply).map_err(internal)?;
+                let scope = chat::prefix(self.mesh.identity.node_id(), target);
+                if !chat::owned_by(&thread, &scope, target)
+                    || thread.mount_id != params.mount_id
+                    || params.project_id.is_some() && thread.project_id != params.project_id
+                    || thread.adapter != params.adapter
+                {
+                    return Err(invalid());
+                }
+                encode(thread)
+            }
             RpcCall::MeshPushArtifact(_) | RpcCall::MeshSyncWorkspace(_) => {
                 self.transfer(target, call).await
             }
