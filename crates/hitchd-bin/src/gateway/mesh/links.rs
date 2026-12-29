@@ -203,7 +203,18 @@ impl Mesh {
                         let (route, value) = match frame {
                             Ok((route, MeshFrame::Event(value))) => (route, value),
                             Ok(_) => continue,
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                // PTY traffic can evict hints from any owner, including relayed peers.
+                                let Some(state) = owner.upgrade() else { break };
+                                let Ok(peers) = state.mesh.peers.list_peers() else {
+                                    eprintln!("Remote chat resync failed");
+                                    continue;
+                                };
+                                for peer in peers {
+                                    let _ = state.mesh.chat_changes.send(ChatChange::Resync(peer.peer_node_id));
+                                }
+                                continue;
+                            }
                             Err(broadcast::error::RecvError::Closed) => break,
                         };
                         if let Some(msg) = value.get("group_msg") {
@@ -650,4 +661,47 @@ impl GatewayState {
             .route_binary_stream(peer, MeshFrame::Event(encode(response)?))
             .map_err(mesh_error)
     }
+}
+
+#[tokio::test]
+async fn remote_mount_chat_resyncs_when_pty_overruns_router_frames() {
+    use hitchd_mesh::transport::StreamDir;
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name| GatewayState::open(HitchHomePaths::new(dir.path().join(name))).unwrap();
+    let caller = Arc::new(open("caller"));
+    caller.mesh.bind(&caller).unwrap();
+    let peer = open("peer");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (link, _) = create_access_link(&peer.mesh.identity, "peer", &addr, &[]).unwrap();
+    let router = &caller.mesh.router;
+    let (paired, accepted) = tokio::join!(router.pair(&link), async {
+        peer.mesh
+            .router
+            .accept_ws(listener.accept().await.unwrap().0)
+            .await
+    });
+    accepted.unwrap();
+    let owner = paired.unwrap();
+    let mut changes = caller.mesh.chat_changes.subscribe();
+    // No yield: the shared 64-slot receiver must report lag before reading any PTY frame.
+    for _ in 0..65 {
+        router
+            .route_binary_stream(
+                router.node_id(),
+                MeshFrame::PtyBinary {
+                    pty_id: PtySessionId("busy".into()),
+                    stream_dir: StreamDir::Output,
+                    payload: vec![0; 16],
+                },
+            )
+            .unwrap();
+    }
+    let change = tokio::time::timeout(Duration::from_secs(2), changes.recv())
+        .await
+        .expect("router lag must wake remote readers before the periodic poll")
+        .unwrap();
+    assert!(matches!(change, ChatChange::Resync(node) if node == owner));
 }

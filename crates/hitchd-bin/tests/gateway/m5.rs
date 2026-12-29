@@ -393,6 +393,97 @@ async fn remote_mount_chat_rechecks_authority_before_grant_and_cancel() {
 }
 
 #[tokio::test]
+async fn remote_mount_chat_retries_a_lost_empty_approval_snapshot() {
+    use hitchd_mesh::{
+        identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter, transport::MeshFrame,
+    };
+
+    // Terminate each test link separately so we can drop one snapshot without disconnecting.
+    async fn endpoint(local: &Server, remote: &Server) -> Arc<MeshRouter> {
+        let home = HitchHomePaths::new(local.dir.path());
+        let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+        let peers = Arc::new(PeerTrustStore::open(&home, local.hub.storage.clone()).unwrap());
+        let router = MeshRouter::new(identity, peers, |_, _| async { unreachable!() });
+        let ticket = call(
+            &mut remote.connect().await,
+            "hosts.advertise_link_create",
+            json!({"bind_addr":remote.addr.to_string()}),
+        )
+        .await;
+        router
+            .pair(ticket["result"]["access_link"].as_str().unwrap())
+            .await
+            .unwrap();
+        router
+    }
+
+    let caller = node().await;
+    let peer = Server::start(Arc::new(Mock::default())).await;
+    let mut remote = peer.connect().await;
+    let local = peer.create(&mut remote).await;
+    let mut thread = peer.hub.storage.get_thread(&local).unwrap().unwrap();
+    thread.thread_id = ThreadId(format!("chat_{}_{}_retry", caller.node, peer.node));
+    peer.hub.storage.create_thread(&thread).unwrap();
+    let from_peer = endpoint(&caller, &peer).await;
+    let to_caller = endpoint(&peer, &caller).await;
+    let mut frames = from_peer.subscribe();
+    let mut snapshot = async || {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let (_, MeshFrame::Event(value)) = frames.recv().await.unwrap()
+                    && value.get("chat_approvals").is_some()
+                {
+                    return value;
+                }
+            }
+        })
+        .await
+        .expect("missing remote approval snapshot")
+    };
+    let forward = |value| {
+        to_caller
+            .route_binary_stream(from_peer.node_id(), MeshFrame::Event(value))
+            .unwrap();
+    };
+    let mut inbox = caller.connect().await;
+    let mut ws = caller.connect().await;
+    let turn = call(
+        &mut remote,
+        "thread.prompt",
+        json!({
+            "thread_id":thread.thread_id,"text":"edit before approval"
+        }),
+    )
+    .await;
+    assert!(turn["result"].is_string(), "{turn}");
+    forward(snapshot().await);
+    let requests = pending(&mut inbox).await;
+    assert_eq!(requests[0]["turn_id"], turn["result"]);
+
+    let decision = call(&mut remote, "inbox.resolve_permission", json!({
+        "target_node_id":peer.node,"request_id":requests[0]["request_id"],"decision":"reject_once"
+    })).await;
+    assert_eq!(decision.get("result"), Some(&Value::Null), "{decision}");
+    assert_eq!(snapshot().await["chat_approvals"], json!([])); // Drop the first empty page.
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        requests
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    let retry = snapshot().await;
+    assert_eq!(retry["chat_approvals"], json!([]));
+    forward(retry);
+    assert_eq!(pending(&mut inbox).await, json!([]));
+    assert_eq!(
+        call(&mut ws, "inbox.list", json!({})).await["result"],
+        json!([])
+    );
+}
+
+#[tokio::test]
 async fn remote_mount_chat_lag_recovers_and_offline_preserves_local_chat_and_pty() {
     use pty_shell::{input, output_until};
     let caller = node().await;
