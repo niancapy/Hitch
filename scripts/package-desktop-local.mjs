@@ -146,6 +146,11 @@ export function buildLocalDesktop({
       expectedBundles: selectedBundles,
     });
 
+    if (platform === "macos") {
+      // Spotlight also indexes Tauri's intermediate app after the DMG is installed.
+      fs.rmSync(path.join(bundleDir, "macos", "Hitch.app"), { recursive: true, force: true });
+    }
+
     console.log("\nDesktop installer(s) ready:");
     for (const art of collected.artifacts) {
       console.log(`  - ${art.destPath}`);

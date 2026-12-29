@@ -2,6 +2,12 @@
   "productName": "Hitch",
   "version": "2.0.0-alpha.1",
   "identifier": "com.hitch.desktop",
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": []
+    }
+  },
   "app": {
     "withGlobalTauri": true,
     "windows": [

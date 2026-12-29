@@ -38,6 +38,8 @@
 
 Windows 在用户交互会话内复用通过探测的服务。仅在连接失败且未超时时用共享的 `ManagedChild` 隐藏启动，并按相同条件等待就绪。端口已占用但身份校验失败时直接报错。关闭窗口隐藏到托盘，托盘或 `CmdOrCtrl+Shift+H` 唤醒，退出仅回收自行启动的进程树。本机主窗口（`main`，`local: true`）通过 `initialization_script` 注入 `__HITCH_DESKTOP_CHROME__` 能力标记。Windows 和 Linux 在创建主窗口时就关闭原生装饰，`enable_custom_titlebar` 仅在检测到原生装饰仍开启时关闭它。macOS 保留原生装饰，创建时启用 `TitleBarStyle::Overlay` 与原生菜单栏。主窗口最小 ACL 权限仅包含 `allow-notify-inbox`、`allow-get-daemon-status`、`allow-enable-custom-titlebar`、窗口控制集（`core:window:allow-minimize`、`allow-toggle-maximize`、`allow-internal-toggle-maximize`、`allow-close`、`allow-start-dragging`、`allow-is-maximized`、`allow-is-fullscreen`）以及事件只读监听（`core:event:allow-listen`、`core:event:allow-unlisten`）。
 
+[自动更新](../../../packages/desktop/src-tauri/src/updater.rs) 在注册插件、检查与安装时共用配置判断。仅当 Tauri 更新插件能解析配置、签名公钥非空且至少有一个更新地址时才注册。未配置时检查返回当前版本及 `configured: false`、`available: false`。正式构建由 [发布脚本](../../../scripts/package-release.mjs) 注入更新配置。[本地打包脚本](../../../scripts/package-desktop-local.mjs) 收集 macOS DMG 后删除构建目录中的中间产物 `macos/Hitch.app`，避免 Spotlight 重复索引。
+
 ## 验证入口
 
 先执行 `pnpm --filter @hitch/web build`，再执行 `pnpm verify`，使网关测试核对实际嵌入的 HTML 和脚本。另跑 `pnpm test` 和 `cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml` 覆盖前端交互与独立桌面宿主。

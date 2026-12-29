@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn local_build_has_no_updater_and_reports_its_current_version() -> Result<()> {
+    let config: tauri::Config = serde_json::from_str(include_str!("../tauri.conf.json"))?;
+    let defaults: tauri_plugin_updater::Config =
+        serde_json::from_value(config.plugins.0["updater"].clone())?;
+    assert!(defaults.pubkey.is_empty() && defaults.endpoints.is_empty());
+    assert!(!updater::is_updater_configured(&config));
+    let snapshot = updater::unconfigured_snapshot(config.version.as_deref().unwrap());
+    assert!(!snapshot.configured && !snapshot.available);
+    assert_eq!(snapshot.current_version, env!("CARGO_PKG_VERSION"));
+    Ok(())
+}
+
+#[test]
+fn updater_registration_requires_a_complete_release_overlay() -> Result<()> {
+    use serde_json::json;
+
+    let mut config: tauri::Config = serde_json::from_str(include_str!("../tauri.conf.json"))?;
+    config.plugins.0.remove("updater");
+    assert!(!updater::is_updater_configured(&config));
+    for value in [
+        json!(null),
+        json!({}),
+        json!({"pubkey": "key"}),
+        json!({"endpoints": ["https://example.org"]}),
+        json!({"pubkey": "key", "endpoints": []}),
+        json!({"pubkey": "key", "endpoints": ["https://example.org", ""]}),
+        json!({"pubkey": " ", "endpoints": ["https://example.org"]}),
+    ] {
+        config.plugins.0.insert("updater".into(), value);
+        assert!(!updater::is_updater_configured(&config));
+    }
+    config.plugins.0.insert(
+        "updater".into(),
+        json!({
+            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgMDAwMDAwMDAwMDAwMDAwMQpSV1FCQUFBQUFBQUFBTEZpOE5NeW9EY3U0WmIzZU9LK1lLUVo0QklxZ2M5YmRwQ1hKeEZKQ1V1cwo=",
+            "endpoints": ["https://example.org/latest.json"],
+            "windows": {"installMode": "passive"}
+        }),
+    );
+    assert!(updater::is_updater_configured(&config));
+    Ok(())
+}
+
+#[test]
 fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
     assert!(desktop_context("10.0.0.1:9797".parse()?).is_err());
     let context = desktop_context("127.0.0.1:9797".parse()?)?;

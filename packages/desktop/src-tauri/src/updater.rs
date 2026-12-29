@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use tauri::AppHandle;
 use tauri_plugin_updater::UpdaterExt;
 
@@ -11,26 +12,21 @@ pub struct UpdateCheckSnapshot {
     pub pub_date: Option<String>,
 }
 
-pub(crate) fn is_updater_configured_value(plugin_config: Option<&serde_json::Value>) -> bool {
-    let Some(cfg) = plugin_config.and_then(|v| v.as_object()) else {
+fn is_updater_configured_value(plugin_config: Option<&serde_json::Value>) -> bool {
+    let Some(value) = plugin_config.filter(|value| !value.is_null()) else {
         return false;
     };
-    let has_pubkey = cfg
-        .get("pubkey")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_endpoints = cfg
-        .get("endpoints")
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
-        });
-    has_pubkey && has_endpoints
+    match tauri_plugin_updater::Config::deserialize(value) {
+        Ok(cfg) => !cfg.pubkey.trim().is_empty() && !cfg.endpoints.is_empty(),
+        Err(_) => {
+            eprintln!("invalid plugins.updater configuration, updates disabled");
+            false
+        }
+    }
 }
 
-pub(crate) fn is_updater_configured(app: &AppHandle) -> bool {
-    is_updater_configured_value(app.config().plugins.0.get("updater"))
+pub(crate) fn is_updater_configured(config: &tauri::Config) -> bool {
+    is_updater_configured_value(config.plugins.0.get("updater"))
 }
 
 pub(crate) fn unconfigured_snapshot(current_version: &str) -> UpdateCheckSnapshot {
@@ -47,7 +43,7 @@ pub(crate) fn unconfigured_snapshot(current_version: &str) -> UpdateCheckSnapsho
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle) -> std::result::Result<UpdateCheckSnapshot, String> {
     let current_version = app.package_info().version.to_string();
-    if !is_updater_configured(&app) {
+    if !is_updater_configured(app.config()) {
         return Ok(unconfigured_snapshot(&current_version));
     }
 
@@ -74,7 +70,7 @@ pub async fn check_for_update(app: AppHandle) -> std::result::Result<UpdateCheck
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> std::result::Result<bool, String> {
-    if !is_updater_configured(&app) {
+    if !is_updater_configured(app.config()) {
         return Err("updater is not configured in this build".into());
     }
 

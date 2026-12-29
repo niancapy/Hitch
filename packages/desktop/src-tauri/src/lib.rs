@@ -339,7 +339,7 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
                 tauri::async_runtime::spawn(async move {
                     let body = match updater::check_for_update(app.clone()).await {
                         Ok(snap) if !snap.configured => {
-                            format!("当前版本 v{}（本地未启用自动更新通道）", snap.current_version)
+                            format!("当前本地构建未配置自动更新（v{}）", snap.current_version)
                         }
                         Ok(snap) if snap.available => {
                             format!(
@@ -410,11 +410,15 @@ pub fn run() -> Result<()> {
     let daemon = Daemon::configured()?;
     let mut child = tauri::async_runtime::block_on(daemon.ensure())?;
     let context = desktop_context(daemon.address)?;
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // Tauri deserializes missing plugin settings as null before setup runs.
+    if updater::is_updater_configured(context.config()) {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    let app = builder
         .manage(daemon)
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             notify_inbox,
             get_daemon_status,
