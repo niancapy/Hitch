@@ -161,11 +161,11 @@ describe("Orca ContextMenu component", () => {
   });
 });
 
-describe("OrcaSidebar 2-layer hierarchy & terminal quick close", () => {
-  it("renders Projects groups -> nested Sessions -> running Terminals with inline close and context menu, with zero Bots/groups/folders", () => {
-    const onCloseTerminal = vi.fn();
-    const onTerminalContextMenu = vi.fn();
-    const onSelectThread = vi.fn();
+describe("OrcaSidebar 2-layer hierarchy (Projects -> Workspaces)", () => {
+  it("renders Home entry, Projects groups -> Workspaces with remote node badge, active counts, and context menus, with zero flat thread/terminal clutter", () => {
+    const onSelectWorkspace = vi.fn();
+    const onCreateWorkspace = vi.fn();
+    const onWorkspaceContextMenu = vi.fn();
 
     render(
       <OrcaSidebar
@@ -178,37 +178,42 @@ describe("OrcaSidebar 2-layer hierarchy & terminal quick close", () => {
         terminals={[runningPty]}
         onlineDevices={[{ id: "local", name: "MacBook", online: true }, { id: "remote-1", name: "aly-dev", online: true }]}
         localNodeId="local"
-        selectedId="t-proj"
+        activeWorkspaceId="m-1"
         busy={false}
         shortcutLabel="⌘K"
         onOpenCommandPalette={vi.fn()}
-        onNewChat={vi.fn()}
-        onSelectThread={onSelectThread}
-        onSelectTerminal={vi.fn()}
-        onCloseTerminal={onCloseTerminal}
-        onOpenDeviceTerminal={vi.fn()}
-        onTerminalContextMenu={onTerminalContextMenu}
+        onNewProject={vi.fn()}
+        onCreateWorkspace={onCreateWorkspace}
+        onSelectWorkspace={onSelectWorkspace}
+        onWorkspaceContextMenu={onWorkspaceContextMenu}
       />,
     );
 
-    // No Bots / Group Chat / Bot Folder UI remains in slimmed sidebar
+    // No Bots / Group Chat / bottom terminal clutter
     expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
     expect(screen.queryByRole("region", { name: "群聊列表" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "终端会话" })).toBeNull();
 
-    // Projects (Home + poke-friends-mmo) with nested sessions & remote node badge
-    const homeGroup = screen.getByRole("region", { name: "项目 Home" });
-    expect(within(homeGroup).getByRole("button", { name: "My Workspace" })).toBeTruthy();
+    // Home entry + Project -> Workspace hierarchy
+    expect(screen.getByRole("button", { name: /Home/ })).toBeTruthy();
     const mmoGroup = screen.getByRole("region", { name: "项目 poke-friends-mmo" });
-    expect(within(mmoGroup).getByRole("button", { name: "main" })).toBeTruthy();
+    const wsBtn = within(mmoGroup).getByRole("button", { name: "工作区 poke-friends-mmo" });
+    expect(wsBtn.getAttribute("aria-pressed")).toBe("true");
     expect(within(mmoGroup).getByText("aly-dev")).toBeTruthy();
+    expect(within(mmoGroup).getByText("1 Agent · 1 终端")).toBeTruthy();
 
-    // Bottom running terminals: inline close button & context menu
-    const termRow = screen.getByRole("button", { name: /^zsh\s*运行中$/ }).closest(".sidebar-terminal-row") as HTMLElement;
-    fireEvent.contextMenu(termRow, { clientX: 80, clientY: 400 });
-    expect(onTerminalContextMenu).toHaveBeenCalledWith(runningPty, expect.anything());
+    fireEvent.click(wsBtn);
+    expect(onSelectWorkspace).toHaveBeenCalledWith("m-1");
 
-    fireEvent.click(within(termRow).getByRole("button", { name: "关闭终端 zsh" }));
-    expect(onCloseTerminal).toHaveBeenCalledWith(runningPty);
+    const wsRow = wsBtn.closest(".orca-workspace-row") as HTMLElement;
+    fireEvent.contextMenu(wsRow, { clientX: 80, clientY: 200 });
+    expect(onWorkspaceContextMenu).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "m-1", name: "poke-friends-mmo" }),
+      expect.anything(),
+    );
+
+    fireEvent.click(within(mmoGroup).getByRole("button", { name: "在 poke-friends-mmo 新建工作区" }));
+    expect(onCreateWorkspace).toHaveBeenCalledWith(sampleProject);
   });
 
   it("P0-1: tolerates malformed OrcaSidebar preferences without crashing", () => {
@@ -230,21 +235,17 @@ describe("OrcaSidebar 2-layer hierarchy & terminal quick close", () => {
         terminals={[runningPty]}
         onlineDevices={[{ id: "local", name: "MacBook", online: true }]}
         localNodeId="local"
-        selectedId=""
+        activeWorkspaceId="__home__"
         busy={false}
         shortcutLabel="⌘K"
         preferences={corruptedPrefs}
         onOpenCommandPalette={vi.fn()}
-        onNewChat={vi.fn()}
-        onSelectThread={vi.fn()}
-        onSelectTerminal={vi.fn()}
-        onCloseTerminal={vi.fn()}
-        onOpenDeviceTerminal={vi.fn()}
+        onSelectWorkspace={vi.fn()}
       />,
     );
 
-    expect(screen.getByRole("region", { name: "项目 Home" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /^zsh\s*运行中$/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Home/ })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "项目 poke-friends-mmo" })).toBeTruthy();
   });
 });
 
@@ -289,7 +290,7 @@ describe("Item 75-B review regressions in ui-core", () => {
     );
 
     const onSidebarCollapsedChange = vi.fn();
-    const onNewChat = vi.fn();
+    const onCreateWorkspace = vi.fn();
     const onMenuAction = vi.fn();
 
     render(
@@ -310,15 +311,12 @@ describe("Item 75-B review regressions in ui-core", () => {
               terminals={[]}
               onlineDevices={[]}
               localNodeId="local"
-              selectedId=""
+              activeWorkspaceId="__home__"
               busy={false}
               shortcutLabel="Ctrl+K"
               onOpenCommandPalette={vi.fn()}
-              onNewChat={onNewChat}
-              onSelectThread={vi.fn()}
-              onSelectTerminal={vi.fn()}
-              onCloseTerminal={vi.fn()}
-              onOpenDeviceTerminal={vi.fn()}
+              onCreateWorkspace={onCreateWorkspace}
+              onSelectWorkspace={vi.fn()}
             />
           }
         >
@@ -341,8 +339,8 @@ describe("Item 75-B review regressions in ui-core", () => {
     expect(onMenuAction).toHaveBeenCalledOnce();
 
     // Clicking project '+' button inside compact Sheet closes drawer
-    fireEvent.click(screen.getByRole("button", { name: "在 poke-friends-mmo 新建对话" }));
-    expect(onNewChat).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "在 poke-friends-mmo 新建工作区" }));
+    expect(onCreateWorkspace).toHaveBeenCalledOnce();
     expect(onSidebarCollapsedChange).toHaveBeenCalledWith(true);
 
     vi.unstubAllGlobals();

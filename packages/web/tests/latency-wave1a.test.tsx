@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest";
 import type { NodeAgentSlotConfig, NodeSettingsSnapshot, ThreadEvent } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
 import { appendThreadEventsBatch } from "../src/threadEventBatch";
 
 const codex: NodeAgentSlotConfig = {
@@ -183,12 +184,20 @@ async function mountApp(
 }
 
 async function click(label: string) {
+  if (label.startsWith("Codex · ")) {
+    openThreadInWorkspace(label);
+    await act(async () => {});
+    return;
+  }
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: label }));
   });
 }
 
 function typeIn(label: string, value: string) {
+  if (label === "消息" && !screen.queryByLabelText("消息")) {
+    openNewChatDraft();
+  }
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
@@ -288,7 +297,7 @@ it("Wave1A-1a: shows 0ms optimistic user bubble on blank & existing threads, rec
   // Closing t1 tab while t2 is open never leaks t1 optimistic bubble into t2
   await click("Codex · t1");
   expect(timelineUserBubbles("Only in t1")).toHaveLength(1);
-  await click("关闭 Chat Worker · Codex · t1");
+  await click("关闭 Codex · t1");
   expect(timelineUserBubbles("Only in t1")).toHaveLength(0);
 
   await click("Codex · t1");
@@ -685,6 +694,7 @@ it("Wave1A-3b: decouples global busy so slow workbench lists never block initial
   });
 
   // Core chat path (/health + node + hosts + threads) is ready -> composer MUST be usable immediately!
+  openNewChatDraft();
   const textarea = screen.getByLabelText("消息") as HTMLTextAreaElement;
   expect(textarea.disabled).toBe(false);
 

@@ -385,6 +385,7 @@ type ComposerProps = {
   onRefreshCapabilities?: () => void | Promise<void>;
   threadId?: string;
   adapter?: AdapterKind;
+  preferredAdapter?: string;
   modelEvent?: ThreadEvent;
   busy: boolean;
   threadRunning?: boolean;
@@ -394,6 +395,8 @@ type ComposerProps = {
   permissionMode?: PermissionMode;
   persistedPermissionMode?: PermissionMode;
   onPermissionModeChange?: (mode: PermissionMode, editVersion: number) => void;
+  workspaceLocked?: boolean;
+  workspaceLabel?: string;
   workspacePath?: string;
   workspaceDirectories?: readonly ComposerDirectoryOption[];
   onWorkspacePathChange?: (cwd: string) => void;
@@ -426,6 +429,7 @@ export function Composer({
   onRefreshCapabilities,
   threadId = "",
   adapter,
+  preferredAdapter,
   modelEvent,
   busy,
   threadRunning,
@@ -435,6 +439,8 @@ export function Composer({
   permissionMode: rawInitialPermissionMode = "ask",
   persistedPermissionMode,
   onPermissionModeChange,
+  workspaceLocked = false,
+  workspaceLabel,
   workspacePath,
   workspaceDirectories,
   onWorkspacePathChange,
@@ -465,7 +471,7 @@ export function Composer({
 
   const enabled = snapshot.agent_configs.filter(slot => slot.enabled === true);
   const [choice, setChoice] = useState<string | undefined>(() => {
-    const adapterSlot = adapter ? adapterKey(adapter) : undefined;
+    const adapterSlot = adapter ? adapterKey(adapter) : preferredAdapter;
     if (adapterSlot && enabled.some(s => adapterKey(s.adapter) === adapterSlot)) {
       return adapterSlot;
     }
@@ -529,7 +535,7 @@ export function Composer({
   const threadContextKey = [
     snapshot.node_id,
     threadId,
-    adapter ? adapterKey(adapter) : "",
+    adapter ? adapterKey(adapter) : (preferredAdapter ?? ""),
   ].join("\0");
 
   const modelEventSyncId = modelEvent
@@ -566,9 +572,10 @@ export function Composer({
   if (syncedThreadContext !== threadContextKey) {
     setSyncedThreadContext(threadContextKey);
     setSyncedModelEventId(modelEventSyncId);
+    const requestedSlot = adapter ? adapterKey(adapter) : preferredAdapter;
     const nextSlotKey =
-      adapter && enabled.some(s => adapterKey(s.adapter) === adapterKey(adapter))
-        ? adapterKey(adapter)
+      requestedSlot && enabled.some(s => adapterKey(s.adapter) === requestedSlot)
+        ? requestedSlot
         : (enabled[0] ? adapterKey(enabled[0].adapter) : undefined);
     const nextSlotCfg = nextSlotKey
       ? enabled.find(s => adapterKey(s.adapter) === nextSlotKey)
@@ -755,8 +762,9 @@ export function Composer({
   const controlsDisabled = inputDisabled || (!editingQueue && isRunning && !onEnqueue);
   const currentNodeName =
     nodes.find(n => n.id === snapshot.node_id)?.name ?? snapshot.display_name ?? snapshot.node_id;
-  const nodeSwitchDisabled = controlsDisabled || Boolean(editingQueue) || isRunning || nodes.length === 0;
-  const hasPlusActions = Boolean(!editingQueue && (onWorkspacePathChange || onOpenTerminal));
+  const nodeSwitchDisabled = workspaceLocked || controlsDisabled || Boolean(editingQueue) || isRunning || nodes.length === 0;
+  const allowDirPicker = Boolean(!workspaceLocked && onWorkspacePathChange);
+  const hasPlusActions = Boolean(!editingQueue && (allowDirPicker || onOpenTerminal));
 
   function handleSelectPermMode(nextMode: PermissionMode) {
     if (editingQueue) {
@@ -1039,7 +1047,7 @@ export function Composer({
           }}
         />
 
-        {dirPickerOpen && !editingQueue && onWorkspacePathChange && (
+        {dirPickerOpen && !editingQueue && allowDirPicker && onWorkspacePathChange && (
           <div className="composer-dir-panel" role="region" aria-label="绑定工作目录">
             <div className="composer-dir-input-row">
               <IconFolderGit size={14} />
@@ -1269,44 +1277,65 @@ export function Composer({
         )}
       </form>
 
-      {/* Lightweight Context Bar below Composer card (Orca Reference) */}
+      {/* Lightweight Context Bar below Composer card (Alma + Orca Reference) */}
       {!editingQueue && (
         <div className="composer-context-bar" aria-label="运行上下文">
           <div className="composer-context-left">
-            <button
-              ref={nodeBtnRef}
-              type="button"
-              className="composer-context-btn"
-              aria-label={`目标设备：${currentNodeName}`}
-              title={`当前运行设备：${currentNodeName}`}
-              data-node-id={snapshot.node_id}
-              aria-haspopup="menu"
-              aria-expanded={nodeMenuOpen}
-              disabled={nodeSwitchDisabled}
-              onClick={() => {
-                setPlusMenuOpen(false);
-                setPermMenuOpen(false);
-                setNodeMenuOpen(open => !open);
-              }}
-            >
-              <IconServer size={13.5} />
-              <span className="truncate">{currentNodeName}</span>
-              {nodes.length > 1 && !nodeSwitchDisabled && <IconChevronDown size={11.5} />}
-            </button>
-
-            {onWorkspacePathChange && (
-              <button
-                type="button"
-                className={`composer-context-btn${workspacePath?.trim() ? " is-bound" : ""}`}
-                aria-label={workspacePath?.trim() ? `工作目录：${workspacePath.trim()}` : "选择工作目录"}
-                aria-expanded={dirPickerOpen}
-                title={workspacePath?.trim() || "选择或填写本地工作目录（支持 Git 快照与一键回滚）"}
-                disabled={controlsDisabled}
-                onClick={() => setDirPickerOpen(open => !open)}
+            {workspaceLocked ? (
+              <div
+                className="composer-context-readonly"
+                title={workspacePath ? `${currentNodeName} · ${workspacePath}` : currentNodeName}
               >
-                <IconFolder size={13.5} />
-                <span className="truncate">{workspacePath?.trim() ? pathBasename(workspacePath) : "选择目录"}</span>
-              </button>
+                <IconServer size={13} />
+                <span className="truncate">{currentNodeName}</span>
+                {(workspaceLabel || workspacePath?.trim()) && (
+                  <>
+                    <span className="composer-context-sep" aria-hidden="true">·</span>
+                    <IconFolder size={13} />
+                    <span className="truncate">
+                      {workspaceLabel || workspacePath?.trim()}
+                    </span>
+                  </>
+                )}
+              </div>
+            ) : (
+              <>
+                <button
+                  ref={nodeBtnRef}
+                  type="button"
+                  className="composer-context-btn"
+                  aria-label={`目标设备：${currentNodeName}`}
+                  title={`当前运行设备：${currentNodeName}`}
+                  data-node-id={snapshot.node_id}
+                  aria-haspopup="menu"
+                  aria-expanded={nodeMenuOpen}
+                  disabled={nodeSwitchDisabled}
+                  onClick={() => {
+                    setPlusMenuOpen(false);
+                    setPermMenuOpen(false);
+                    setNodeMenuOpen(open => !open);
+                  }}
+                >
+                  <IconServer size={13.5} />
+                  <span className="truncate">{currentNodeName}</span>
+                  {nodes.length > 1 && !nodeSwitchDisabled && <IconChevronDown size={11.5} />}
+                </button>
+
+                {onWorkspacePathChange && (
+                  <button
+                    type="button"
+                    className={`composer-context-btn${workspacePath?.trim() ? " is-bound" : ""}`}
+                    aria-label={workspacePath?.trim() ? `工作目录：${workspacePath.trim()}` : "选择工作目录"}
+                    aria-expanded={dirPickerOpen}
+                    title={workspacePath?.trim() || "选择或填写本地工作目录（支持 Git 快照与一键回滚）"}
+                    disabled={controlsDisabled}
+                    onClick={() => setDirPickerOpen(open => !open)}
+                  >
+                    <IconFolder size={13.5} />
+                    <span className="truncate">{workspacePath?.trim() ? pathBasename(workspacePath) : "选择目录"}</span>
+                  </button>
+                )}
+              </>
             )}
           </div>
 
@@ -1335,7 +1364,7 @@ export function Composer({
         ariaLabel="更多操作"
         onClose={() => setPlusMenuOpen(false)}
       >
-        {onWorkspacePathChange && (
+        {allowDirPicker && onWorkspacePathChange && (
           <button
             type="button"
             role="menuitem"

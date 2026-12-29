@@ -6,6 +6,7 @@ import type {
   ThreadEvent,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openThreadInWorkspace } from "./testHelpers";
 import {
   reconcileOptimisticWithEvents,
   type OptimisticUserMessage,
@@ -210,6 +211,11 @@ async function mountApp(
 }
 
 async function click(label: string) {
+  if (label.startsWith("Codex · ")) {
+    openThreadInWorkspace(label);
+    await act(async () => {});
+    return;
+  }
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: label }));
   });
@@ -376,7 +382,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
 
     // Click the top session tab for current t1!
     const tabsNav = screen.getByRole("navigation", { name: "会话标签" });
-    const t1Tab = within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t1/ });
+    const t1Tab = within(tabsNav).getByRole("button", { name: /^Codex · t1/ });
     await act(async () => {
       fireEvent.click(t1Tab);
     });

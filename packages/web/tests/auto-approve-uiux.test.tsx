@@ -10,6 +10,7 @@ import type {
   ThreadSummary,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
 
 afterEach(() => {
   cleanup();
@@ -187,10 +188,24 @@ async function mountApp(options: {
     act(() => socket.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", method, params }) }));
   }
 
+  openNewChatDraft();
+  await act(async () => {
+    await Promise.resolve();
+  });
   return { calls, replies, push, socket };
 }
 
 async function clickButton(name: string | RegExp) {
+  if (name === "新建对话") {
+    openNewChatDraft(true);
+    await act(async () => {});
+    return;
+  }
+  if (typeof name === "string" && name.startsWith("Codex · ")) {
+    openThreadInWorkspace(name);
+    await act(async () => {});
+    return;
+  }
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name }));
   });
@@ -577,8 +592,8 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     );
     expect(screen.getByRole("button", { name: "权限模式：请求批准" }).getAttribute("data-permission-mode")).toBe("ask");
 
-    // 4. Return to blank draft -> blank draft's auto selection MUST NOT have been cleared by the existing-thread launch
-    await clickButton("新建对话");
+    // 4. Return to blank draft tab -> blank draft's auto selection MUST NOT have been cleared by the existing-thread launch
+    await clickButton("新对话");
     expect(screen.getByRole("button", { name: "权限模式：帮我批准" }).getAttribute("data-permission-mode")).toBe("auto");
 
     // 5. Launch from blank draft page -> inherits auto and clears blank draft afterwards

@@ -6,6 +6,7 @@ import type {
   ThreadEvent,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openThreadInWorkspace } from "./testHelpers";
 
 const codex: NodeAgentSlotConfig = {
   adapter: { slot: "codex" },
@@ -206,6 +207,11 @@ async function mountApp(
 }
 
 async function click(label: string) {
+  if (label.startsWith("Codex · ")) {
+    openThreadInWorkspace(label);
+    await act(async () => {});
+    return;
+  }
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: label }));
   });
@@ -415,7 +421,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
 
     // 5. Click current top tab for r -> must cancel c's pending cold switch during retry phase!
     const tabsNav = screen.getByRole("navigation", { name: "会话标签" });
-    const rTab = within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · r/ });
+    const rTab = within(tabsNav).getByRole("button", { name: /^Codex · r/ });
     await act(async () => {
       fireEvent.click(rTab);
     });

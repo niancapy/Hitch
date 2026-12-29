@@ -728,7 +728,11 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
           const isOpen = Boolean(expandedGroups[block.groupId]);
           const groupLive = live && blockIdx === lastActivityIdx;
           return (
-            <details key={block.groupId} className="activity-group" open={isOpen}>
+            <details
+              key={block.groupId}
+              className={"activity-group" + (groupLive ? " is-live" : "")}
+              open={isOpen}
+            >
               <summary
                 className="activity-summary"
                 onClick={e => {

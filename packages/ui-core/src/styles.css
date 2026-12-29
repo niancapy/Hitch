@@ -5,6 +5,7 @@
 @import "./components/desktop-titlebar.css";
 @import "./components/context-menu.css";
 @import "./components/orca-sidebar.css";
+@import "./components/workspace-tab-bar.css";
 @import "./components/model-picker.css";
 
 /* ============================================================================
@@ -1205,22 +1206,27 @@ main, .studio {
   grid-auto-columns: minmax(0, 1fr);
   background: var(--border-subtle);
   gap: 1px;
-  overflow: auto;
+  overflow: hidden;
 }
 
 .session-grid.right {
   grid-auto-flow: column;
   grid-auto-columns: minmax(270px, 1fr);
+  overflow-x: auto;
 }
 
 .session-grid.down {
   grid-auto-rows: minmax(260px, 1fr);
+  overflow-y: auto;
 }
 
 .session-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
   background: var(--bg-canvas);
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden;
   position: relative;
 }
 
@@ -1294,11 +1300,11 @@ pre {
   min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 24px;
 }
 
 .turn {
-  padding: 20px 0 22px;
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 2px 0 4px;
   overflow-wrap: anywhere;
   min-width: 0;
   max-width: 100%;
@@ -1307,10 +1313,6 @@ pre {
 
 .turn:first-child {
   padding-top: 4px;
-}
-
-.turn:last-child {
-  border-bottom: 0;
 }
 
 .turn > * + * {
@@ -1322,8 +1324,9 @@ pre {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-muted);
+  opacity: 0.72;
 }
 
 .message {
@@ -1334,13 +1337,17 @@ pre {
 }
 
 .message.user {
-  background: var(--bg-sidebar);
-  border: 1px solid var(--border-subtle);
-  padding: 10px 14px;
-  border-radius: 12px;
+  background: #efece4;
+  border: 0;
+  padding: 10px 15px;
+  border-radius: 16px;
   width: fit-content;
   margin-left: auto;
-  max-width: min(86%, 60ch);
+  max-width: min(82%, 56ch);
+}
+
+[data-theme="dark"] .message.user {
+  background: #27272a;
 }
 
 /* ============================================================================
@@ -1678,13 +1685,18 @@ pre {
   background: var(--syntax-diff-del-bg);
 }
 
-/* Lody Default-Collapsed Activity Group */
+/* Alma / Lody Default-Collapsed Process Capsule */
 .activity-group {
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-radius: 12px;
   background: var(--bg-elevated);
   overflow: hidden;
-  transition: border-color var(--duration-fast) var(--ease-out-expo);
+  transition: border-color var(--duration-fast) var(--ease-out-expo), background-color var(--duration-fast) var(--ease-out-expo);
+}
+
+.activity-group.is-live {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-elevated));
 }
 
 .activity-group[open] {
@@ -2162,24 +2174,52 @@ pre {
 }
 
 .composer-dock {
+  position: relative;
   width: min(74ch, 100% - 32px);
-  margin: 10px auto 18px;
+  margin: 0 auto 16px;
+  padding-top: 10px;
   display: flex;
   flex-direction: column;
   min-width: 0;
+  flex-shrink: 0;
+}
+
+.composer-dock::before {
+  content: "";
+  position: absolute;
+  left: -16px;
+  right: -16px;
+  top: -22px;
+  height: 24px;
+  background: linear-gradient(to bottom, transparent, var(--bg-canvas));
+  pointer-events: none;
 }
 
 .composer {
   width: min(74ch, 100% - 32px);
   margin: 10px auto 18px;
-  padding: 10px 12px;
+  padding: 11px 13px;
   background: var(--surface);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
+  border-radius: 16px;
   box-shadow: var(--shadow-md);
   transition:
     border-color var(--duration-fast) var(--ease-out-expo),
     box-shadow var(--duration-fast) var(--ease-out-expo);
+}
+
+.composer-context-readonly {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 2px 4px;
+}
+
+.composer-context-sep {
+  opacity: 0.55;
 }
 
 .composer-dock > .composer {

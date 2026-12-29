@@ -176,6 +176,9 @@ export function useGateway(
   const traceVersion = useRef(0);
   const [prefs, setPrefs] = useState<UiSurfacePreferences>();
   const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
+  const [threadsHydrated, setThreadsHydrated] = useState(false);
+  const [mountsHydrated, setMountsHydrated] = useState(false);
+  const [terminalsHydrated, setTerminalsHydrated] = useState(false);
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
   const eventsRef = useRef<Record<string, ThreadEvent[]>>({});
   const deltaBufferByThreadRef = useRef(new Map<string, ThreadEvent[]>());
@@ -1753,6 +1756,7 @@ export function useGateway(
           if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
           const merged = Array.from(map.values());
           setMounts(merged);
+          setMountsHydrated(true);
           if (mountOverlay.size > 0) {
             const countsByProject = new Map<string, number>();
             for (const m of merged) {
@@ -1869,6 +1873,7 @@ export function useGateway(
             if (threadVersion !== listVersion) return;
             const workspaceRows = rows.filter(isWorkspaceThread);
             setThreads(workspaceRows);
+            setThreadsHydrated(true);
             settleThreadList(workspaceRows);
             updateTurnClock(current => {
               let changed = false;
@@ -1948,15 +1953,32 @@ export function useGateway(
   const nodes = devices.map(node => ({ ...node, ...metadata.get(node.id) }));
   const online = nodes.filter(node => node.online);
   useEffect(() => {
-    if (state !== "connected") return;
+    if (state !== "connected") {
+      setThreadsHydrated(false);
+      setMountsHydrated(false);
+      setTerminalsHydrated(false);
+      return;
+    }
     let active = true;
-    for (const { id, online } of devices) {
-      if (!online) continue;
-      client.ptyList({ target_node_id: id }).then(sessions => {
-        if (!active) return;
-        setTerminals(current => [...current.filter(t => t.origin_node_id !== id ||
-          !sessions.some(s => s.pty_id === t.pty_id)), ...sessions]);
-      }, error => { if (active) report(error); });
+    const onlineIds = devices.filter(d => d.online).map(d => d.id);
+    if (onlineIds.length === 0) return;
+    let remaining = onlineIds.length;
+    for (const id of onlineIds) {
+      client.ptyList({ target_node_id: id }).then(
+        sessions => {
+          if (!active) return;
+          setTerminals(current => [...current.filter(t => t.origin_node_id !== id ||
+            !sessions.some(s => s.pty_id === t.pty_id)), ...sessions]);
+          remaining -= 1;
+          if (remaining === 0) setTerminalsHydrated(true);
+        },
+        error => {
+          if (!active) return;
+          report(error);
+          remaining -= 1;
+          if (remaining === 0) setTerminalsHydrated(true);
+        },
+      );
     }
     return () => { active = false; };
   }, [client, state, devices]);
@@ -1998,6 +2020,7 @@ export function useGateway(
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
+    threadsHydrated, mountsHydrated, terminalsHydrated,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, getLatestHosts: () => latestHostsRef.current, refreshHosts,
     setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,
     bootstrap, connect,

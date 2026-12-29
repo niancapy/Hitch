@@ -11,6 +11,7 @@ import type {
   WorkerProfile,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
 
 afterEach(() => {
   cleanup();
@@ -209,10 +210,24 @@ async function mountApp(options: {
     act(() => socket.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", method, params }) }));
   }
 
+  openNewChatDraft();
+  await act(async () => {
+    await Promise.resolve();
+  });
   return { calls, replies, push, socket };
 }
 
 async function clickButton(name: string | RegExp) {
+  if (name === "新建对话") {
+    openNewChatDraft(true);
+    await act(async () => {});
+    return;
+  }
+  if (typeof name === "string" && (name.startsWith("Codex · ") || name.startsWith("Hitch Agent · "))) {
+    openThreadInWorkspace(name);
+    await act(async () => {});
+    return;
+  }
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name }));
   });
@@ -721,12 +736,15 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
       },
     });
 
-    expect(screen.getByRole("button", { name: "Hitch Agent · b1111111" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Pi · s2222222" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+    const recentMenu = screen.getByRole("menu", { name: "新建标签页菜单" });
+    expect(within(recentMenu).getByRole("menuitem", { name: "Hitch Agent · b1111111" })).toBeTruthy();
+    expect(within(recentMenu).getByRole("menuitem", { name: "Pi · s2222222" })).toBeTruthy();
     expect(document.body.textContent).not.toContain("builtin_pi");
     expect(document.body.textContent).not.toContain("system_pi");
 
-    await clickButton("Hitch Agent · b1111111");
+    fireEvent.click(within(recentMenu).getByRole("menuitem", { name: "Hitch Agent · b1111111" }));
+    await act(async () => {});
     await clickButton("换引擎接力");
     const dialog = screen.getByRole("dialog");
     expect(dialog.textContent).toContain("Coder · Hitch Agent");
