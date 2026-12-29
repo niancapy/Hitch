@@ -168,18 +168,30 @@ async function mountApp(options: {
           });
           return;
         }
-        try {
-          const reply = replies[method];
-          const result = typeof reply === "function" ? reply(params) : reply;
-          socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result }) });
-        } catch (err) {
-          socket.onmessage!({
+        const deliverError = (err: unknown) => {
+          socket.onmessage?.({
             data: JSON.stringify({
               jsonrpc: "2.0",
               id,
               error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
             }),
           });
+        };
+        try {
+          const reply = replies[method];
+          const result = typeof reply === "function" ? reply(params) : reply;
+          if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+            void Promise.resolve(result).then(
+              resolved => {
+                socket.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, result: resolved }) });
+              },
+              deliverError,
+            );
+          } else {
+            socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result }) });
+          }
+        } catch (err) {
+          deliverError(err);
         }
       },
     };
@@ -373,5 +385,225 @@ describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bo
       local_path: "/valid/path",
     });
     expect(screen.getAllByRole("region", { name: "项目 Retry Project" })).toHaveLength(1);
+  });
+
+  it("W3-R1-R3 #1: aborts mount.upsert and keeps draft when remote-1 goes offline via background hosts.list during delayed project.upsert", async () => {
+    let hostsCallCount = 0;
+    let resolveBackgroundHosts: ((value: unknown) => void) | undefined;
+    let resolveDelayedProject: ((value: unknown) => void) | undefined;
+    let capturedProjectParams: { project_id: string; name: string; conventions_path: string | null; max_auto_cycles: number; verify_commands: string[] } | undefined;
+
+    const { calls } = await mountApp({
+      replies: {
+        "hosts.list": () => {
+          hostsCallCount += 1;
+          if (hostsCallCount === 1) {
+            return {
+              local_node_id: "local",
+              local_display_name: "MacBook-Pro",
+              servers: [{ node_id: "remote-1", alias: "GPU-Box", online: true, latency_ms: 12 }],
+              ssh_targets: [],
+            };
+          }
+          return new Promise(resolve => {
+            resolveBackgroundHosts = resolve;
+          });
+        },
+        "project.upsert": (params: { project_id: string; name: string; conventions_path: string | null; max_auto_cycles: number; verify_commands: string[] }) => {
+          capturedProjectParams = params;
+          return new Promise(resolve => {
+            resolveDelayedProject = resolve;
+          });
+        },
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    expect(resolveBackgroundHosts).toBeTruthy();
+
+    const nodeSelect = screen.getByLabelText("目标设备") as HTMLSelectElement;
+    fireEvent.change(nodeSelect, { target: { value: "remote-1" } });
+    expect(nodeSelect.value).toBe("remote-1");
+
+    fireEvent.change(screen.getByLabelText("项目名称"), { target: { value: "Async Node Race" } });
+    fireEvent.change(screen.getByLabelText("工作目录"), { target: { value: "/workspace/race" } });
+
+    // Submit starts delayed project.upsert
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+    expect(resolveDelayedProject).toBeTruthy();
+    expect(capturedProjectParams).toBeTruthy();
+
+    // While project.upsert is in flight, background hosts.list marks remote-1 offline
+    await act(async () => {
+      resolveBackgroundHosts!({
+        local_node_id: "local",
+        local_display_name: "MacBook-Pro",
+        servers: [{ node_id: "remote-1", alias: "GPU-Box", online: false, latency_ms: null }],
+        ssh_targets: [],
+      });
+    });
+    expect((screen.getByLabelText("目标设备") as HTMLSelectElement).value).toBe("local");
+
+    // Now delayed project.upsert resolves -> MUST abort mount.upsert (never mount to offline remote-1)
+    await act(async () => {
+      resolveDelayedProject!({
+        ...capturedProjectParams!,
+        last_hlc_key: "hlc-1",
+      });
+    });
+
+    expect(calls.filter(c => c.method === "mount.upsert")).toHaveLength(0);
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+    expect(screen.getByText(/目标节点已离线/)).toBeTruthy();
+
+    // User confirms online local node and retries -> skips project.upsert, mounts to local reusing project_id
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+
+    expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull();
+    expect(calls.filter(c => c.method === "project.upsert")).toHaveLength(1);
+    const mountCalls = calls.filter(c => c.method === "mount.upsert");
+    expect(mountCalls).toHaveLength(1);
+    expect(mountCalls[0]!.params).toMatchObject({
+      project_id: capturedProjectParams!.project_id,
+      node_id: "local",
+      local_path: "/workspace/race",
+    });
+    expect(screen.getAllByRole("region", { name: "项目 Async Node Race" })).toHaveLength(1);
+  });
+
+  it("W3-R1-R3 #2: reuses the exact same project_id on retry after initial project.upsert timeout failure", async () => {
+    let projectAttempts = 0;
+    let rejectFirstProject: ((err: Error) => void) | undefined;
+
+    const { calls } = await mountApp({
+      replies: {
+        "project.upsert": (params: { project_id: string; name: string; conventions_path: string | null; max_auto_cycles: number; verify_commands: string[] }) => {
+          projectAttempts += 1;
+          if (projectAttempts === 1) {
+            return new Promise((_, reject) => {
+              rejectFirstProject = reject;
+            });
+          }
+          return {
+            ...params,
+            last_hlc_key: "hlc-2",
+          };
+        },
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    fireEvent.change(screen.getByLabelText("项目名称"), { target: { value: "Timeout Idempotent" } });
+    fireEvent.change(screen.getByLabelText("工作目录"), { target: { value: "/workspace/idempotent" } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+    expect(rejectFirstProject).toBeTruthy();
+
+    // Simulate timeout failure on first project.upsert
+    await act(async () => {
+      rejectFirstProject!(new Error("project.upsert timeout"));
+    });
+
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+    expect(screen.getByText(/project\.upsert timeout/)).toBeTruthy();
+    expect(calls.filter(c => c.method === "mount.upsert")).toHaveLength(0);
+
+    // Direct retry -> MUST send exact same project_id
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+
+    expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull();
+    const projectCalls = calls.filter(c => c.method === "project.upsert");
+    expect(projectCalls).toHaveLength(2);
+    const firstId = (projectCalls[0]!.params as { project_id: string }).project_id;
+    const secondId = (projectCalls[1]!.params as { project_id: string }).project_id;
+    expect(firstId).toBeTruthy();
+    expect(secondId).toBe(firstId);
+
+    const mountCalls = calls.filter(c => c.method === "mount.upsert");
+    expect(mountCalls).toHaveLength(1);
+    expect((mountCalls[0]!.params as { project_id: string }).project_id).toBe(firstId);
+    expect(screen.getAllByRole("region", { name: "项目 Timeout Idempotent" })).toHaveLength(1);
+  });
+
+  it("W3-R1-R3 #3: guards close/cancel while mount.upsert is in flight and allows safe retry after failure without duplicate projects", async () => {
+    let mountAttempts = 0;
+    let rejectFirstMount: ((err: Error) => void) | undefined;
+
+    const { calls } = await mountApp({
+      replies: {
+        "mount.upsert": (params: {
+          mount_id: string;
+          project_id: string;
+          node_id: string;
+          role: string;
+          local_path: string;
+          strategy_kind: string;
+          worktree_include: string[];
+          setup_commands: string[];
+          verify_commands: string[];
+        }) => {
+          mountAttempts += 1;
+          if (mountAttempts === 1) {
+            return new Promise((_, reject) => {
+              rejectFirstMount = reject;
+            });
+          }
+          return {
+            ...params,
+            deleted: false,
+            last_hlc_key: "hlc-3",
+          };
+        },
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    fireEvent.change(screen.getByLabelText("项目名称"), { target: { value: "InFlight Guard" } });
+    fireEvent.change(screen.getByLabelText("工作目录"), { target: { value: "/workspace/inflight" } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+    expect(rejectFirstMount).toBeTruthy();
+
+    // While mount.upsert is in flight, cancel is disabled and close/Escape cannot dismiss dialog or drop draft
+    const cancelBtn = screen.getByRole("button", { name: "取消" }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(true);
+    fireEvent.click(cancelBtn);
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "新建项目" }), { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+
+    // First mount.upsert fails -> dialog remains open, cancel re-enabled, error visible
+    await act(async () => {
+      rejectFirstMount!(new Error("mount failed"));
+    });
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+    expect(screen.getByText(/mount failed/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "取消" }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Retry succeeds without calling project.upsert again and reuses original project_id & mount_id
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+    expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull();
+
+    const projectCalls = calls.filter(c => c.method === "project.upsert");
+    const mountCalls = calls.filter(c => c.method === "mount.upsert");
+    expect(projectCalls).toHaveLength(1);
+    expect(mountCalls).toHaveLength(2);
+    expect(mountCalls[1]!.params).toMatchObject({
+      project_id: (projectCalls[0]!.params as { project_id: string }).project_id,
+      mount_id: (mountCalls[0]!.params as { mount_id: string }).mount_id,
+    });
+    expect(screen.getAllByRole("region", { name: "项目 InFlight Guard" })).toHaveLength(1);
   });
 });

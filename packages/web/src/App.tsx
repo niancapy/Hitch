@@ -443,6 +443,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [layout, setLayout] = useState<Layout>("single");
   const [launcher, setLauncher] = useState<NodeSettingsSnapshot>();
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [newProjectBusy, setNewProjectBusy] = useState(false);
+  const newProjectBusyRef = useRef(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectPath, setNewProjectPath] = useState("");
   const [newProjectNodeId, setNewProjectNodeId] = useState("");
@@ -450,7 +452,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     projectId: string | null;
     projectName: string;
     mountId: string | null;
-  }>({ projectId: null, projectName: "", mountId: null });
+    projectUpsertConfirmed: boolean;
+  }>({ projectId: null, projectName: "", mountId: null, projectUpsertConfirmed: false });
+  const onlineNodeIdsRef = useRef<Set<string>>(new Set());
+  onlineNodeIdsRef.current = new Set(online.map(node => node.id));
   const effectiveNewProjectNodeId = useMemo(() => {
     if (online.length === 0) return "";
     if (newProjectNodeId && online.some(node => node.id === newProjectNodeId)) {
@@ -459,6 +464,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const localOnline = local?.node_id ? online.find(node => node.id === local.node_id) : undefined;
     return localOnline?.id ?? online[0]?.id ?? "";
   }, [online, newProjectNodeId, local?.node_id]);
+  const effectiveNewProjectNodeIdRef = useRef(effectiveNewProjectNodeId);
+  effectiveNewProjectNodeIdRef.current = effectiveNewProjectNodeId;
   type HandoffTargetState = {
     threadId: string;
     status: "loading" | "ready" | "error";
@@ -3137,10 +3144,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
     })();
   }
 
+  function createNewProjectDraft() {
+    const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    return {
+      projectId: `proj-${suffix}`,
+      projectName: "",
+      mountId: `mnt-${suffix}`,
+      projectUpsertConfirmed: false,
+    };
+  }
+
   function handleNewProjectOpenChange(open: boolean) {
+    if (!open && newProjectBusyRef.current) return;
     setNewProjectOpen(open);
     if (!open) {
-      newProjectDraftRef.current = { projectId: null, projectName: "", mountId: null };
+      newProjectDraftRef.current = {
+        projectId: null,
+        projectName: "",
+        mountId: null,
+        projectUpsertConfirmed: false,
+      };
     }
   }
 
@@ -3152,59 +3175,77 @@ export function App({ socketFactory, onBackgroundPermission }: {
       localOnline?.id ??
       online[0]?.id ??
       "";
-    newProjectDraftRef.current = { projectId: null, projectName: "", mountId: null };
+    newProjectDraftRef.current = createNewProjectDraft();
     setNewProjectName("");
     setNewProjectPath("");
     setNewProjectNodeId(defaultNodeId);
     setNewProjectOpen(true);
+    void gateway.refreshHosts().catch(() => {});
   }
 
   async function handleCreateProject(event: FormEvent) {
     event.preventDefault();
     const trimmedName = newProjectName.trim();
     const targetNodeId = effectiveNewProjectNodeId;
-    if (!trimmedName || !targetNodeId || busy) return;
+    if (!trimmedName || !targetNodeId || busy || newProjectBusyRef.current) return;
     const trimmedPath = newProjectPath.trim();
     const draft = newProjectDraftRef.current;
-    const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    let project_id = draft.projectId;
-    if (!project_id || draft.projectName !== trimmedName) {
-      const candidateProjectId = project_id ?? `proj-${suffix}`;
-      const okProject = await gateway.upsertProject({
-        project_id: candidateProjectId,
-        name: trimmedName,
-        conventions_path: null,
-        max_auto_cycles: 3,
-        verify_commands: [],
-      });
-      if (!okProject) return;
-      project_id = candidateProjectId;
-      draft.projectId = project_id;
-      draft.projectName = trimmedName;
+    if (!draft.projectId || !draft.mountId) {
+      const fresh = createNewProjectDraft();
+      draft.projectId = draft.projectId ?? fresh.projectId;
+      draft.mountId = draft.mountId ?? fresh.mountId;
     }
-    let createdMountId: string | null = null;
-    if (trimmedPath) {
-      createdMountId = draft.mountId ?? `mnt-${suffix}`;
-      draft.mountId = createdMountId;
-      const okMount = await gateway.upsertMount({
-        mount_id: createdMountId,
-        project_id,
-        node_id: targetNodeId,
-        role: "primary-dev",
-        local_path: trimmedPath,
-        strategy_kind: "in_place_exclusive",
-        worktree_include: [],
-        setup_commands: [],
-        verify_commands: [],
-      });
-      if (!okMount) return;
-    }
-    handleNewProjectOpenChange(false);
-    if (trimmedPath) {
-      setDraftWorkspaceForNode(targetNodeId, trimmedPath, {
-        projectId: project_id,
-        mountId: createdMountId,
-      });
+    const project_id = draft.projectId;
+    gateway.setError("");
+    newProjectBusyRef.current = true;
+    setNewProjectBusy(true);
+    try {
+      if (!draft.projectUpsertConfirmed || draft.projectName !== trimmedName) {
+        const okProject = await gateway.upsertProject({
+          project_id,
+          name: trimmedName,
+          conventions_path: null,
+          max_auto_cycles: 3,
+          verify_commands: [],
+        });
+        if (!okProject) return;
+        draft.projectUpsertConfirmed = true;
+        draft.projectName = trimmedName;
+      }
+      let createdMountId: string | null = null;
+      if (trimmedPath) {
+        if (!onlineNodeIdsRef.current.has(targetNodeId) || effectiveNewProjectNodeIdRef.current !== targetNodeId) {
+          gateway.setError("目标节点已离线，已保留项目草稿，请确认当前在线节点后点击重试挂载");
+          return;
+        }
+        createdMountId = draft.mountId;
+        const okMount = await gateway.upsertMount({
+          mount_id: createdMountId,
+          project_id,
+          node_id: targetNodeId,
+          role: "primary-dev",
+          local_path: trimmedPath,
+          strategy_kind: "in_place_exclusive",
+          worktree_include: [],
+          setup_commands: [],
+          verify_commands: [],
+        });
+        if (!okMount) return;
+      }
+      newProjectBusyRef.current = false;
+      setNewProjectBusy(false);
+      handleNewProjectOpenChange(false);
+      if (trimmedPath) {
+        setDraftWorkspaceForNode(targetNodeId, trimmedPath, {
+          projectId: project_id,
+          mountId: createdMountId,
+        });
+      }
+    } finally {
+      if (newProjectBusyRef.current) {
+        newProjectBusyRef.current = false;
+        setNewProjectBusy(false);
+      }
     }
   }
 
@@ -3710,7 +3751,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             required
             autoFocus
             value={newProjectName}
-            disabled={busy}
+            disabled={busy || newProjectBusy}
             onChange={e => setNewProjectName(e.target.value)}
             placeholder="例如：Hitch"
           />
@@ -3721,7 +3762,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             aria-label="工作目录"
             list="hitch-new-project-dirs"
             value={newProjectPath}
-            disabled={busy}
+            disabled={busy || newProjectBusy}
             onChange={e => setNewProjectPath(e.target.value)}
             placeholder="例如：/workspace/my-project（可选）"
           />
@@ -3739,7 +3780,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             <select
               aria-label="目标设备"
               value={effectiveNewProjectNodeId}
-              disabled={busy}
+              disabled={busy || newProjectBusy}
               onChange={e => setNewProjectNodeId(e.target.value)}
             >
               {online.map(node => (
@@ -3751,8 +3792,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
           <div role="alert" className="muted">当前没有在线设备，暂时无法创建项目</div>
         )}
         <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-          <Button type="button" onClick={() => handleNewProjectOpenChange(false)}>取消</Button>
-          <Button type="submit" className="primary" disabled={busy || !newProjectName.trim() || !effectiveNewProjectNodeId}>创建项目</Button>
+          <Button type="button" disabled={newProjectBusy} onClick={() => handleNewProjectOpenChange(false)}>取消</Button>
+          <Button type="submit" className="primary" disabled={busy || newProjectBusy || !newProjectName.trim() || !effectiveNewProjectNodeId}>创建项目</Button>
         </div>
       </form>
       {newProjectOpen && error}
