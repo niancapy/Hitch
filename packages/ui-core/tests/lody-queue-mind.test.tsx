@@ -13,6 +13,7 @@ import {
   Timeline,
   TurnContinuationBanner,
 } from "../src";
+import { computeQueueConfigDiffs } from "../src/components/MessageQueueTray";
 
 const EMOJI_OR_SYMBOL_ICON_RE = /[\u{2300}-\u{23FF}\u{25A0}-\u{27BF}\u{2B00}-\u{2BFF}\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{FE0F}]/u;
 
@@ -541,4 +542,66 @@ it("P1-1: Composer skips onSaveQueueEdit on no-op save and preserves or removes 
     { agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" },
     ["src/main.rs"],
   );
+});
+
+it("normalizes legacy read_only to ask when computing MessageQueueTray permission diffs (P1-6)", () => {
+  // read_only vs ask -> equivalent, must NOT report a permission diff
+  expect(
+    computeQueueConfigDiffs(
+      { agent_slot: "codex", permission_mode: "read_only" as QueuedMessageConfig["permission_mode"] },
+      { agent_slot: "codex", permission_mode: "ask" },
+    ),
+  ).toEqual([]);
+  expect(
+    computeQueueConfigDiffs(
+      { agent_slot: "codex", permission_mode: "ask" },
+      { agent_slot: "codex", permission_mode: "read_only" as QueuedMessageConfig["permission_mode"] },
+    ),
+  ).toEqual([]);
+
+  // ask vs auto / full_access -> MUST report normalized permission diff tag
+  expect(
+    computeQueueConfigDiffs(
+      { agent_slot: "codex", permission_mode: "ask" },
+      { agent_slot: "codex", permission_mode: "auto" },
+    ),
+  ).toEqual([{ key: "permission_mode", label: "权限: 请求批准", value: "ask" }]);
+  expect(
+    computeQueueConfigDiffs(
+      { agent_slot: "codex", permission_mode: "read_only" as QueuedMessageConfig["permission_mode"] },
+      { agent_slot: "codex", permission_mode: "full_access" },
+    ),
+  ).toEqual([{ key: "permission_mode", label: "权限: 请求批准", value: "ask" }]);
+
+  // Rendered tray does not show false diff badge for read_only vs ask, but shows it for ask vs full_access
+  const item = makeQueued({
+    queue_id: "q-legacy-ro",
+    position: 0,
+    text: "Legacy read_only item",
+    frozen_config: {
+      agent_slot: "codex",
+      model: "o3",
+      effort: "high",
+      permission_mode: "read_only" as QueuedMessageConfig["permission_mode"],
+    },
+  });
+  const { rerender } = render(
+    <MessageQueueTray
+      items={[item]}
+      currentConfig={{ agent_slot: "codex", model: "o3", effort: "high", permission_mode: "ask" }}
+      onEdit={vi.fn()}
+      onRemove={vi.fn()}
+    />,
+  );
+  expect(screen.queryByLabelText("冻结配置差异")).toBeNull();
+
+  rerender(
+    <MessageQueueTray
+      items={[item]}
+      currentConfig={{ agent_slot: "codex", model: "o3", effort: "high", permission_mode: "full_access" }}
+      onEdit={vi.fn()}
+      onRemove={vi.fn()}
+    />,
+  );
+  expect(screen.getByText("权限: 请求批准")).toBeTruthy();
 });

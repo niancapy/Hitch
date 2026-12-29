@@ -98,7 +98,7 @@ function orderSpans(spans: TraceSpan[]): OrderedSpan[] {
 
 export function TraceWaterfallPanel({
   waterfall, nodes, issues = [], initialTraceId = "", initialIssueId = "",
-  loading, busy = false, error, onQuery, onJumpToIssue,
+  loading, busy = false, error, onQuery,
 }: TraceWaterfallPanelProps) {
   const [traceIdInput, setTraceIdInput] = useState(initialTraceId);
   const [issueIdInput, setIssueIdInput] = useState(initialIssueId);
@@ -186,10 +186,10 @@ export function TraceWaterfallPanel({
           if (!issue_id || disabled) return;
           void onQuery({ issue_id, include_remote_nodes: includeRemote });
         }}>
-          <label>按看板卡片 ID 查询
-            <Input aria-label="卡片 ID" list="hitch-trace-issues" value={issueIdInput} disabled={disabled}
+          <label>按历史 Issue ID 查询
+            <Input aria-label="Issue ID" list="hitch-trace-issues" value={issueIdInput} disabled={disabled}
               onChange={e => setIssueIdInput(e.target.value)}
-              placeholder="输入 issue_id，例如 iss-..." />
+              placeholder="输入历史 issue_id，例如 iss-..." />
             {!!issues.length && <datalist id="hitch-trace-issues">
               {issues.filter(i => !i.deleted).map(issue => (
                 <option key={issue.issue_id} value={issue.issue_id}>{issue.title}</option>
@@ -197,7 +197,7 @@ export function TraceWaterfallPanel({
             </datalist>}
           </label>
           <Button type="submit" className="subtle-outline" disabled={disabled || !issueIdInput.trim()}>
-            <IconGitBranch size={14} />按卡片查询
+            <IconGitBranch size={14} />按 Issue ID 查询
           </Button>
         </form>
       </div>
@@ -209,7 +209,7 @@ export function TraceWaterfallPanel({
     {!loading && !waterfall && !error && <div className="wb-empty">
       <IconTrace size={24} />
       <p className="meta">
-        请输入 <code>trace_id</code> 或 <code>issue_id</code> 查询，或在看板卡片详情中点击「展开执行追踪瀑布流（Trace）」一键定位跨节点执行链路。
+        请输入 <code>trace_id</code> 或历史 <code>issue_id</code> 查询，定位跨节点执行链路。
       </p>
     </div>}
 
@@ -250,11 +250,7 @@ export function TraceWaterfallPanel({
               {nodeHint(nodeId)} · {nodeId} ({count})
             </Button>;
           })}
-          {waterfall.issue_id && (onJumpToIssue ? (
-            <Button className="subtle-outline" style={{ marginLeft: "auto" }} onClick={() => onJumpToIssue(waterfall.issue_id!)}>
-              <IconGitBranch size={14} />关联卡片：{waterfall.issue_id}
-            </Button>
-          ) : <Badge>卡片：{waterfall.issue_id}</Badge>)}
+          {waterfall.issue_id && <Badge>关联 Issue：{waterfall.issue_id}</Badge>}
         </div>
       </div>
 

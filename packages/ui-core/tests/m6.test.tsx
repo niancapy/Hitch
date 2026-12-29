@@ -272,9 +272,22 @@ it("renders multi-node TraceWaterfallPanel with percentage bars, span detail exp
   fireEvent.click(screen.getByRole("button", { name: /查询 Trace/ }));
   expect(onQuery).toHaveBeenCalledWith({ trace_id: "tr-direct-77", include_remote_nodes: true });
 
-  // Jump back to issue
-  fireEvent.click(screen.getByRole("button", { name: /关联卡片：iss-42/ }));
-  expect(onJumpToIssue).toHaveBeenCalledWith("iss-42");
+  // Historical issue_id query stays intact without board copy or dead board jump buttons
+  fireEvent.change(screen.getByLabelText("Issue ID"), { target: { value: "iss-42" } });
+  fireEvent.click(screen.getByRole("button", { name: /按 Issue ID 查询/ }));
+  expect(onQuery).toHaveBeenCalledWith({ issue_id: "iss-42", include_remote_nodes: true });
+  expect(screen.getByText("关联 Issue：iss-42")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /关联卡片：iss-42/ })).toBeNull();
+  expect(screen.queryByText(/看板/)).toBeNull();
+  expect(onJumpToIssue).not.toHaveBeenCalled();
+
+  // Empty state also has no board copy
+  rerender(<TraceWaterfallPanel
+    nodes={nodes}
+    loading={false}
+    onQuery={onQuery}
+  />);
+  expect(screen.queryByText(/看板/)).toBeNull();
 
   // Error display is never swallowed
   rerender(<TraceWaterfallPanel

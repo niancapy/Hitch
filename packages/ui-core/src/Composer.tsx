@@ -92,7 +92,7 @@ export function WelcomeEmptyState({
         <HitchLogo size={28} />
       </div>
       <h1>Hitch</h1>
-      <p className="welcome-subtitle">跨设备 AI 工程工作台 · 在本地与远端节点间自由切换对话、终端与看板交付。</p>
+      <p className="welcome-subtitle">跨设备 AI 工程工作台 · 在本地与远端节点间自由切换对话与终端。</p>
       {deviceName && <Badge>{deviceName}</Badge>}
       {onboarding && (
         <div className="welcome-onboarding" role="region" aria-label="引擎就绪引导">
@@ -407,6 +407,7 @@ type ComposerProps = {
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   approvalBar?: ReactNode;
   queueItems?: QueuedMessage[];
+  queuedMessageCount?: number;
   onEnqueue?: (text: string, frozenConfig: QueuedMessageConfig, rawText?: string) => Promise<boolean>;
   onSaveQueueEdit?: (
     queueId: string,
@@ -447,6 +448,7 @@ export function Composer({
   textareaRef,
   approvalBar,
   queueItems,
+  queuedMessageCount,
   onEnqueue,
   onSaveQueueEdit,
   onRemoveQueueItem,
@@ -736,6 +738,7 @@ export function Composer({
   const activeEffort = editingQueue ? effectiveEditEffort : effectiveEffortValue;
   const activePermMode = editingQueue ? editingQueue.draftPermissionMode : permMode;
   const activePermInfo = PERMISSION_MODES.find(m => m.value === activePermMode) ?? PERMISSION_MODES[0]!;
+  const effectiveQueuedCount = queuedMessageCount ?? queuedItems.length;
   const hasPendingPermissionSwitch = Boolean(
     !editingQueue &&
       threadRunning &&
@@ -1253,7 +1256,9 @@ export function Composer({
             )}
             {hasPendingPermissionSwitch && (
               <span role="status" className="composer-perm-pending-hint">
-                {`权限已切换为「${activePermInfo.label}」，将在下一轮生效`}
+                {effectiveQueuedCount > 0
+                  ? `权限已切换为「${activePermInfo.label}」，仅对之后新发送的消息生效；队列中已排队的 ${effectiveQueuedCount} 条消息保留各自冻结权限`
+                  : `权限已切换为「${activePermInfo.label}」，将在下一轮生效`}
               </span>
             )}
             {!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key && (

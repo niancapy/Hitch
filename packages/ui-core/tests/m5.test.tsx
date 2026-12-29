@@ -50,17 +50,14 @@ it("renders unified Global Inbox with Permission, LoopHalted and ReviewReady ite
   />);
 
   expect(screen.getByText("权限审批 1")).toBeTruthy();
-  expect(screen.getByText("返工熔断 1")).toBeTruthy();
-  expect(screen.getByText("门禁待放行 1")).toBeTruthy();
-  expect(screen.getByText("cargo test timed out 3x")).toBeTruthy();
-  expect(screen.getByText(/tree: abcdef1234/)).toBeTruthy();
-
-  fireEvent.click(screen.getByRole("button", { name: /跳转到该看板卡片/ }));
-  expect(onJump).toHaveBeenCalledWith("proj-1", "iss-halted");
-
-  fireEvent.click(screen.getByRole("button", { name: /前往看板 Ship & Done/ }));
-  expect(onJump).toHaveBeenCalledWith("proj-1", "iss-parent");
+  expect(screen.getByText("全部 1")).toBeTruthy();
+  expect(screen.queryByText(/返工熔断/)).toBeNull();
+  expect(screen.queryByText(/门禁待放行/)).toBeNull();
+  expect(screen.queryByText("cargo test timed out 3x")).toBeNull();
+  expect(screen.queryByRole("button", { name: /跳转到该看板卡片/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /前往看板 Ship & Done/ })).toBeNull();
 
   fireEvent.click(screen.getByRole("button", { name: "允许本次" }));
   expect(onResolve).toHaveBeenCalledWith({ target_node_id: "linux-dev", request_id: "req-1", decision: "allow_once" });
+  expect(onJump).not.toHaveBeenCalled();
 });

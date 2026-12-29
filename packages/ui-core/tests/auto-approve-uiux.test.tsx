@@ -138,25 +138,54 @@ describe("Three-tier permission UI/UX regressions (ui-core)", () => {
     expect(permBtn.classList.contains("is-danger")).toBe(false);
   });
 
-  it("shows next-turn permission hint only while running with mode different from persistedPermissionMode, and hides on revert, idle, draft, or queue edit", () => {
+  it("shows accurate permission-switch hint when idle queue vs non-empty queue with frozen permissions, and hides on revert, idle, draft, or queue edit", () => {
     const queueItem: QueuedMessage = {
       queue_id: "q-1",
       thread_id: "t-run",
       position: 0,
       text: "Follow up",
-      frozen_config: { agent_slot: "codex", permission_mode: "ask" },
+      frozen_config: { agent_slot: "codex", permission_mode: "full_access" },
       attachments: [],
       status: "queued",
       created_at_ms: 1_700_000_000_100,
       updated_at_ms: 1_700_000_000_100,
     };
 
+    // 1. Running with NO queued messages -> promises next-turn effect
     const { rerender } = render(
       <Composer
         nodes={[{ id: "local", name: "Workstation" }]}
         snapshot={sampleSnapshot}
         threadId="t-run"
         permissionMode="ask"
+        persistedPermissionMode="ask"
+        threadRunning
+        busy={false}
+        text=""
+        queueItems={[]}
+        onEnqueue={vi.fn().mockResolvedValue(true)}
+        onSaveQueueEdit={vi.fn().mockResolvedValue(true)}
+        onTextChange={vi.fn()}
+        onNodeChange={vi.fn()}
+        onSend={vi.fn().mockResolvedValue(true)}
+      />,
+    );
+
+    // Initially same as persisted -> no hint
+    expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
+
+    // Switch to auto while running (queue empty) -> status hint promises next turn
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
+    expect(screen.getByRole("status").textContent).toBe("权限已切换为「帮我批准」，将在下一轮生效");
+
+    // 2. When queued messages exist (e.g. head frozen at full_access), hint MUST NOT falsely promise next-turn effect
+    rerender(
+      <Composer
+        nodes={[{ id: "local", name: "Workstation" }]}
+        snapshot={sampleSnapshot}
+        threadId="t-run"
+        permissionMode="auto"
         persistedPermissionMode="ask"
         threadRunning
         busy={false}
@@ -169,31 +198,31 @@ describe("Three-tier permission UI/UX regressions (ui-core)", () => {
         onSend={vi.fn().mockResolvedValue(true)}
       />,
     );
-
-    // Initially same as persisted -> no hint
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
-
-    // Switch to auto while running -> status hint appears
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
-    const statusHint = screen.getByRole("status");
-    expect(statusHint.textContent).toBe("权限已切换为「帮我批准」，将在下一轮生效");
+    expect(screen.getByRole("status").textContent).toBe(
+      "权限已切换为「帮我批准」，仅对之后新发送的消息生效；队列中已排队的 1 条消息保留各自冻结权限",
+    );
 
     // Entering queue edit mode hides the running-switch hint
     fireEvent.click(screen.getByRole("button", { name: /编辑/ }));
-    expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
+    expect(screen.queryByText(/保留各自冻结权限/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(screen.getByText("权限已切换为「帮我批准」，将在下一轮生效")).toBeTruthy();
+    expect(
+      screen.getByText("权限已切换为「帮我批准」，仅对之后新发送的消息生效；队列中已排队的 1 条消息保留各自冻结权限"),
+    ).toBeTruthy();
 
     // Switching back to persisted mode ("ask") removes the hint
     fireEvent.click(screen.getByRole("button", { name: "权限模式：帮我批准" }));
     fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /请求批准/ }));
+    expect(screen.queryByText(/保留各自冻结权限/)).toBeNull();
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
 
-    // Switch to full_access while running -> hint appears with 完全访问
+    // Switch to full_access while running with queue -> hint reflects queued messages
     fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
     fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /完全访问/ }));
-    expect(screen.getByText("权限已切换为「完全访问」，将在下一轮生效")).toBeTruthy();
+    expect(
+      screen.getByText("权限已切换为「完全访问」，仅对之后新发送的消息生效；队列中已排队的 1 条消息保留各自冻结权限"),
+    ).toBeTruthy();
 
     // Once turn finishes (threadRunning = false) -> hint automatically disappears
     rerender(
@@ -215,6 +244,7 @@ describe("Three-tier permission UI/UX regressions (ui-core)", () => {
       />,
     );
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
+    expect(screen.queryByText(/保留各自冻结权限/)).toBeNull();
 
     // Draft session (persistedPermissionMode undefined) -> never shows hint
     rerender(

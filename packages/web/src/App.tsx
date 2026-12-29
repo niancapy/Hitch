@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import type {
   ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
@@ -7,14 +7,14 @@ import {
   adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
   Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, eventText, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
   IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconObservability, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
-  IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, Inbox, Input, ProposalCard, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
+  IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, Inbox, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
   HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
   type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
 import type { TerminalCanvasContextMenuEvent } from "@hitch/ui-terminal";
-import { useGateway } from "./useGateway";
+import { isWorkspaceThread, useGateway } from "./useGateway";
 import { useTheme } from "./theme";
 import { giveBackUnsentDraft } from "./unsentDraft";
 import {
@@ -442,6 +442,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [openIds, setOpenIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<Layout>("single");
   const [launcher, setLauncher] = useState<NodeSettingsSnapshot>();
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [newProjectName, setNewProjectName] = useState("");
+  const [newProjectPath, setNewProjectPath] = useState("");
+  const [newProjectNodeId, setNewProjectNodeId] = useState("");
   type HandoffTargetState = {
     threadId: string;
     status: "loading" | "ready" | "error";
@@ -1346,6 +1350,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     forceColdSync = false,
     onNodeSnapshot?: (node: NodeSettingsSnapshot) => void,
   ): Promise<boolean> {
+    if (!isWorkspaceThread(next)) {
+      startNewDraft();
+      return false;
+    }
     if (idRef.current) gateway.flushPendingThreadEvents(idRef.current);
     const capturedNavEpoch = chatNavEpochRef.current;
     const capturedReconnectEpoch = reconnectEpochRef.current;
@@ -2389,7 +2397,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     void gateway.selectSettings(id);
   }
 
-  const inboxUnreadCount = requests.length + gateway.inboxAlerts.length;
+  const inboxUnreadCount = requests.length;
 
   function syncProbingNodes() {
     if (!mountedRef.current) return;
@@ -2795,7 +2803,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       {
         type: "item",
         id: "thread-handoff",
-        label: "交给 Bot / 移交",
+        label: "移交对话",
         icon: <IconHandoff size={15} />,
         disabled: busy || !snapshot,
         onSelect: () => openHandoffForThread(t),
@@ -3115,6 +3123,55 @@ export function App({ socketFactory, onBackgroundPermission }: {
     })();
   }
 
+  function openNewProjectDialog() {
+    const defaultNodeId = snapshotRef.current?.node_id ?? local?.node_id ?? online[0]?.id ?? "";
+    setNewProjectName("");
+    setNewProjectPath("");
+    setNewProjectNodeId(defaultNodeId);
+    setNewProjectOpen(true);
+  }
+
+  async function handleCreateProject(event: FormEvent) {
+    event.preventDefault();
+    const trimmedName = newProjectName.trim();
+    if (!trimmedName || busy) return;
+    const trimmedPath = newProjectPath.trim();
+    const targetNodeId = newProjectNodeId || snapshotRef.current?.node_id || local?.node_id || "";
+    const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const project_id = `proj-${suffix}`;
+    const okProject = await gateway.upsertProject({
+      project_id,
+      name: trimmedName,
+      conventions_path: null,
+      max_auto_cycles: 3,
+      verify_commands: [],
+    });
+    if (!okProject) return;
+    let createdMountId: string | null = null;
+    if (trimmedPath && targetNodeId) {
+      createdMountId = `mnt-${suffix}`;
+      const okMount = await gateway.upsertMount({
+        mount_id: createdMountId,
+        project_id,
+        node_id: targetNodeId,
+        role: "primary-dev",
+        local_path: trimmedPath,
+        strategy_kind: "in_place_exclusive",
+        worktree_include: [],
+        setup_commands: [],
+        verify_commands: [],
+      });
+      if (!okMount) return;
+    }
+    setNewProjectOpen(false);
+    if (targetNodeId && trimmedPath) {
+      setDraftWorkspaceForNode(targetNodeId, trimmedPath, {
+        projectId: project_id,
+        mountId: createdMountId,
+      });
+    }
+  }
+
   const sidebar = (
     <OrcaSidebar
       projects={gateway.projects}
@@ -3138,13 +3195,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onRestoreHiddenProjects={() => updateSidebarPrefs(cur => ({ ...cur, hiddenProjectIds: [] }))}
       onOpenCommandPalette={() => setCmdkOpen(true)}
       onNewChat={startNewDraftInProject}
-      onNewProject={() => {
-        if (snapshot) {
-          setLauncher(snapshot);
-        } else {
-          startNewDraftInProject();
-        }
-      }}
+      onNewProject={openNewProjectDialog}
       onSelectThread={t => {
         if (sidebarPrefs.unreadThreadIds?.includes(t.thread_id)) {
           updateSidebarPrefs(cur => ({
@@ -3372,8 +3423,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
               void gateway.loadTraceWaterfall({ trace_id: thread.trace_id, include_remote_nodes: true });
             } : undefined}
           />
-          {gateway.inboxAlerts.map(item => "proposal_id" in item && item.thread_id === thread.thread_id &&
-            <ProposalCard key={item.proposal_id} item={item} busy={busy} onResolve={gateway.resolveProposal} />)}
         </div>
         {!atBottom && <Button className="scroll-bottom-btn" onClick={scrollToBottom}>
           <IconArrowDown size={13.5} /> 回到底部
@@ -3611,6 +3660,60 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </Button>)}
       {shellMenu && error}
     </Dialog>
+    <Dialog title="新建项目" open={newProjectOpen} onOpenChange={setNewProjectOpen}>
+      <form className="stack" onSubmit={e => { void handleCreateProject(e); }}>
+        <label className="stack">
+          <span>项目名称</span>
+          <Input
+            aria-label="项目名称"
+            required
+            autoFocus
+            value={newProjectName}
+            disabled={busy}
+            onChange={e => setNewProjectName(e.target.value)}
+            placeholder="例如：Hitch"
+          />
+        </label>
+        <label className="stack">
+          <span>工作目录</span>
+          <Input
+            aria-label="工作目录"
+            list="hitch-new-project-dirs"
+            value={newProjectPath}
+            disabled={busy}
+            onChange={e => setNewProjectPath(e.target.value)}
+            placeholder="例如：/workspace/my-project（可选）"
+          />
+          {directories.size > 0 && (
+            <datalist id="hitch-new-project-dirs">
+              {Array.from(directories.values()).map(dir => (
+                <option key={dir.cwd} value={dir.cwd}>{dir.cwd}</option>
+              ))}
+            </datalist>
+          )}
+        </label>
+        {online.length > 0 && (
+          <label className="stack">
+            <span>目标设备</span>
+            <select
+              aria-label="目标设备"
+              value={newProjectNodeId}
+              disabled={busy}
+              onChange={e => setNewProjectNodeId(e.target.value)}
+            >
+              {online.map(node => (
+                <option key={node.id} value={node.id}>{node.name}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+          <Button type="button" onClick={() => setNewProjectOpen(false)}>取消</Button>
+          <Button type="submit" className="primary" disabled={busy || !newProjectName.trim()}>创建项目</Button>
+        </div>
+      </form>
+      {newProjectOpen && error}
+    </Dialog>
     <Dialog title="新建 Worker" open={!!launcher} onOpenChange={() => setLauncher(undefined)}>
       {launcher && prefs && <WorkerLauncher key={launcher.node_id} snapshot={launcher} prefs={prefs}
         initialCwd={launcher.node_id === nodeId ? workspace ?? undefined : undefined}
@@ -3621,7 +3724,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         })} onLaunch={launch} />}
       {launcher && error}
     </Dialog>
-    {!launcher && !shellMenu && !handoffTarget && !reviewingInInspector && (
+    {!launcher && !newProjectOpen && !shellMenu && !handoffTarget && !reviewingInInspector && (
       <>
         {degradedNotice}
         {error}
@@ -3667,7 +3770,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
       pendingRequestIds={gateway.pendingApprovalIds}
-      onResolveProposal={gateway.resolveProposal}
       alerts={gateway.inboxAlerts} projects={gateway.projects} nodes={nodes}
       drafts={drafts} onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
       onCancel={cancel} onResolve={resolvePermission} />}

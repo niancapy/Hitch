@@ -2863,44 +2863,82 @@ it("R3-P1: holds source blank lock until selectThread settles so concurrent subm
   });
 });
 
-it("Wave 2 resolves only the active thread draft inline and rejects another in Inbox", async () => {
-  const item = {
-    kind: "bot_draft_confirm", proposal_id: "p1", thread_id: "t", created_at_ms: 1,
-    draft: { name: "Editor", host_node_id: "local", default_profile: "default", soul_md: "Review",
-      bindings: [{ node_id: "local", local_path: "/work" }], memory_seed: [] },
-  };
-  const { calls, replies } = await mount(false, undefined, ["t", "other"], {
+it("never calls retired bot/group/takeover/proposal RPCs, filters legacy bot_home threads, and ignores board/proposal inbox alerts", async () => {
+  const { calls, push } = await mount(false, undefined, [], {
+    "thread.list": [
+      {
+        thread_id: "t-work",
+        thread_kind: "direct",
+        bot_id: null,
+        adapter: { slot: "codex" },
+        origin_node_id: "local",
+        workspace_path: "/example",
+      },
+      {
+        thread_id: "t-bot",
+        thread_kind: "bot_home",
+        bot_id: "editor",
+        adapter: { slot: "codex" },
+        origin_node_id: "local",
+        workspace_path: "/work",
+      },
+    ],
+    "inbox.list": [],
     "thread.subscribe": [],
-    "inbox.list_proposals": [item, { ...item, proposal_id: "p2", thread_id: "other",
-      draft: { ...item.draft, name: "Builder" } }],
-    "inbox.resolve_proposal": ({ proposal_id }: { proposal_id: string }) => proposal_id === "p1"
-      ? { proposal_id, status: "approved", result: { bot_id: "editor", home_thread_id: "home", project_id: "project" } }
-      : { proposal_id, status: "rejected", result: {} },
   });
-  await click("Codex · t");
-  expect(screen.getByText("创建 Bot · Editor")).toBeTruthy();
-  expect(screen.queryByText("创建 Bot · Builder")).toBeNull();
-  fireEvent.click(screen.getByText("微调"));
-  typeIn("名称", "Reviewer");
-  replies["thread.list"] = [...replies["thread.list"] as object[], {
-    thread_id: "home", bot_id: "editor", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/work",
-  }];
-  const beforeApproval = calls.length;
-  await click("确认创建");
-  for (const method of ["thread.list", "project.list", "mount.list"]) {
-    expect(calls.slice(beforeApproval).map(call => call.method)).toContain(method);
+
+  // No retired Bot / Group / Takeover / Proposal RPCs are ever invoked on startup
+  const methods = calls.map(c => c.method);
+  for (const method of methods) {
+    expect(method).not.toMatch(/^(bot|group|takeover|board)\./);
+    expect(method).not.toMatch(/^inbox\..*proposal/);
   }
-  expect(calls.slice(beforeApproval).map(call => call.method)).not.toContain("bot.list");
-  expect(calls).toContainEqual({ method: "inbox.resolve_proposal", params: {
-    proposal_id: "p1", action: "approve", overrides: { name: "Reviewer" },
-  } });
-  expect(screen.queryByText("创建 Bot · Reviewer")).toBeNull();
-  expect(screen.getByRole("button", { name: "Codex · home" })).toBeTruthy();
+
+  // Only normal workspace thread is rendered; legacy bot_home thread is filtered out
+  expect(screen.getByRole("button", { name: "Codex · t-work" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Codex · t-bot" })).toBeNull();
+
+  // Pushed legacy board alerts and bot proposals do NOT inflate Inbox unread count or render board cards
+  await act(async () => {
+    push("event.inbox_item", {
+      kind: "loop_halted",
+      issue_id: "iss-legacy-1",
+      project_id: "proj-1",
+      title: "Legacy Halted Issue",
+      auto_retry_count: 3,
+      reason: "old loop",
+      created_at_ms: 1,
+    });
+    push("event.inbox_item", {
+      kind: "review_ready",
+      issue_id: "iss-legacy-2",
+      project_id: "proj-1",
+      title: "Legacy Review Issue",
+      verify_receipt: null,
+      created_at_ms: 2,
+    });
+    push("event.inbox_item", {
+      kind: "bot_draft_confirm",
+      proposal_id: "p-legacy",
+      proposer_bot_id: null,
+      thread_id: "t-workspace",
+      created_at_ms: 3,
+      draft: {
+        name: "Editor",
+        host_node_id: "local",
+        default_profile: "default",
+        soul_md: "Review",
+        bindings: [{ node_id: "local", local_path: "/work" }],
+        memory_seed: [],
+      },
+    });
+  });
+
+  const inboxBtn = screen.getByRole("button", { name: "审批" });
+  expect(inboxBtn.textContent).not.toMatch(/\d/);
   await click("审批");
-  expect(screen.getByText("创建 Bot · Builder")).toBeTruthy();
-  const beforeRejection = calls.length;
-  await click("拒绝");
-  expect(calls.slice(beforeRejection).map(call => call.method)).not.toContain("thread.list");
-  expect(calls).toContainEqual({ method: "inbox.resolve_proposal", params: { proposal_id: "p2", action: "reject" } });
-  expect(screen.queryByText("创建 Bot · Builder")).toBeNull();
+  expect(screen.queryByText("Legacy Halted Issue")).toBeNull();
+  expect(screen.queryByText("Legacy Review Issue")).toBeNull();
+  expect(screen.queryByText("创建 Bot · Editor")).toBeNull();
+  expect(screen.getByText("当前没有待处理的权限请求")).toBeTruthy();
 });

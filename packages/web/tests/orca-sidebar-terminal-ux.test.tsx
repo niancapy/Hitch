@@ -435,12 +435,12 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       fireEvent.click(screen.getByRole("button", { name: "Codex · t-a" }));
     });
 
-    // Right-click Thread B and choose "交给 Bot / 移交"
+    // Right-click Thread B and choose "移交对话"
     const rowB = screen.getByRole("button", { name: "Codex · t-b" }).closest(".orca-session-row")!;
     fireEvent.contextMenu(rowB, { clientX: 80, clientY: 200 });
     const menu = screen.getByRole("menu");
     await act(async () => {
-      fireEvent.click(within(menu).getByRole("menuitem", { name: "交给 Bot / 移交" }));
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "移交对话" }));
     });
 
     // Either dialog shows error with disabled submit button, or error is reported and submit is blocked
@@ -486,7 +486,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     const okRowB = screen.getByRole("button", { name: "Codex · t-b" }).closest(".orca-session-row")!;
     fireEvent.contextMenu(okRowB, { clientX: 80, clientY: 200 });
     await act(async () => {
-      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "交给 Bot / 移交" }));
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移交对话" }));
     });
     const okDialog = within(screen.getByRole("dialog"));
     await act(async () => {
@@ -855,7 +855,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     const rowB = screen.getByRole("button", { name: "Codex · t-rem-b" }).closest(".orca-session-row")!;
     fireEvent.contextMenu(rowB, { clientX: 80, clientY: 220 });
     await act(async () => {
-      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "交给 Bot / 移交" }));
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移交对话" }));
     });
 
     // 3. Must NOT report stale "设备状态未就绪" error and submit button MUST be enabled

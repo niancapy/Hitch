@@ -190,20 +190,19 @@ it("Inbox supports interactive type filtering with unread counts and clean SVG i
     />,
   );
 
-  // Filter to only loop_halted
-  fireEvent.click(screen.getByRole("button", { name: /返工熔断 1/ }));
-  expect(screen.getByText("Halted Task")).toBeTruthy();
-  expect(screen.queryByText("WriteFile")).toBeNull();
+  // Legacy board alerts (loop_halted / review_ready) are excluded from filters and counts
+  expect(screen.queryByRole("button", { name: /返工熔断/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /门禁待放行/ })).toBeNull();
+  expect(screen.queryByText("Halted Task")).toBeNull();
   expect(screen.queryByText("Ready Task")).toBeNull();
 
   // Filter to only permissions
   fireEvent.click(screen.getByRole("button", { name: /权限审批 1/ }));
   expect(screen.getByText("WriteFile")).toBeTruthy();
-  expect(screen.queryByText("Halted Task")).toBeNull();
 
-  // Back to all
-  fireEvent.click(screen.getByRole("button", { name: /全部 3/ }));
-  expect(screen.getByText("Ready Task")).toBeTruthy();
+  // Back to all (count only reflects active permissions)
+  fireEvent.click(screen.getByRole("button", { name: /全部 1/ }));
+  expect(screen.getByText("WriteFile")).toBeTruthy();
   assertCleanIconsAndNoEmoji(container);
 });
 

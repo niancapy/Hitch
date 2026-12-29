@@ -21,6 +21,12 @@ function norm(value?: string | null): string {
   return (value ?? "").trim();
 }
 
+function normalizePermissionModeValue(value?: string | null): string {
+  const trimmed = norm(value);
+  if (trimmed === "read_only") return "ask";
+  return trimmed;
+}
+
 export function computeQueueConfigDiffs(
   frozen: QueuedMessageConfig,
   current?: QueuedMessageConfig,
@@ -29,18 +35,25 @@ export function computeQueueConfigDiffs(
   const fields: {
     key: QueueConfigDiffTag["key"];
     prefix: string;
+    normalize?: (val?: string | null) => string;
     format?: (val: string) => string;
   }[] = [
     { key: "agent_slot", prefix: "引擎", format: adapterSlotDisplayName },
     { key: "model", prefix: "模型" },
     { key: "effort", prefix: "档位" },
-    { key: "permission_mode", prefix: "权限", format: v => PERMISSION_LABELS[v] ?? v },
+    {
+      key: "permission_mode",
+      prefix: "权限",
+      normalize: normalizePermissionModeValue,
+      format: v => PERMISSION_LABELS[v] ?? v,
+    },
   ];
 
   for (const field of fields) {
-    const frozenVal = norm(frozen[field.key]);
+    const normalize = field.normalize ?? norm;
+    const frozenVal = normalize(frozen[field.key]);
     if (!frozenVal) continue;
-    const currentVal = norm(current?.[field.key]);
+    const currentVal = normalize(current?.[field.key]);
     if (frozenVal !== currentVal) {
       const display = field.format ? field.format(frozenVal) : frozenVal;
       diffs.push({

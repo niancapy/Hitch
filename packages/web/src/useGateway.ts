@@ -16,7 +16,7 @@ import {
   type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ProjectSummary, type ProjectMount,
-  type InboxItem, type InboxResolveProposalParams,
+  type InboxItem,
   type ProjectUpsertParams, type MountUpsertParams,
   type NodeSelfUpgradeParams, type NodeSelfUpgradeResult, type TraceWaterfall, type TraceWaterfallParams,
   type MeshResourceDashboard, type QueuedMessage, type QueueUpdatedNotification,
@@ -53,9 +53,8 @@ function notifyDesktop({ request_id, thread_id, tool_name }: PermissionRequest) 
   }
 }
 
-function alertKey(item: InboxAlertItem) {
-  if ("proposal_id" in item) return item.proposal_id;
-  return `${item.kind}:${item.issue_id}`;
+export function isWorkspaceThread(thread: ThreadSummary): boolean {
+  return thread.thread_kind !== "bot_home" && !thread.bot_id;
 }
 
 function normalizeQueueItems(items: QueuedMessage[]) {
@@ -151,7 +150,8 @@ export function useGateway(
   const [threads, setThreadsState] = useState<ThreadSummary[]>([]);
   const threadsRef = useRef<ThreadSummary[]>([]);
   function setThreads(updater: ThreadSummary[] | ((current: ThreadSummary[]) => ThreadSummary[])) {
-    const next = typeof updater === "function" ? updater(threadsRef.current) : updater;
+    const raw = typeof updater === "function" ? updater(threadsRef.current) : updater;
+    const next = raw.filter(isWorkspaceThread);
     threadsRef.current = next;
     setThreadsState(next);
   }
@@ -163,8 +163,6 @@ export function useGateway(
   projectsRef.current = projects;
   const [mounts, setMounts] = useState<ProjectMount[]>([]);
   const [inboxAlerts, setInboxAlerts] = useState<InboxAlertItem[]>([]);
-  const refreshProposalLists = useRef<(() => void) | null>(null);
-  const proposalOverlay = useRef<Set<string> | null>(null);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, NodeSelfUpgradeResult>>({});
   const [upgradeErrors, setUpgradeErrors] = useState<Record<string, string>>({});
   const [upgradingNodeId, setUpgradingNodeId] = useState("");
@@ -564,8 +562,7 @@ export function useGateway(
       notifyNew(request);
       return;
     }
-    const key = alertKey(item);
-    setInboxAlerts(rows => [item, ...rows.filter(existing => alertKey(existing) !== key)]);
+    // Retired Bot proposals and legacy Board alerts are ignored so they never inflate Inbox badges.
   }
 
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
@@ -618,15 +615,6 @@ export function useGateway(
       applyCapabilitiesResult(localNodeId, result, version, true);
     },
     onInboxItem: applyInboxItem,
-    onProposalUpdated({ item, status }) {
-      if (!("proposal_id" in item)) return;
-      if (status === "pending") {
-        proposalOverlay.current?.add(item.proposal_id);
-        applyInboxItem(item);
-      } else {
-        removeProposal(item.proposal_id);
-      }
-    },
     onSshBootstrapProgress({ target_id, stage, detail }) {
       setBootstrap(current => current[target_id]?.inFlight
         ? { ...current, [target_id]: { inFlight: true, stage, detail } } : current);
@@ -660,22 +648,6 @@ export function useGateway(
     } finally {
       endBusy();
     }
-  }
-
-  function removeProposal(id: string) {
-    proposalOverlay.current?.add(id);
-    setInboxAlerts(rows => rows.filter(item => !("proposal_id" in item) || item.proposal_id !== id));
-  }
-
-  async function resolveProposal(params: InboxResolveProposalParams) {
-    const reply = await client.inboxResolveProposal(params);
-    removeProposal(reply.proposal_id);
-    const result = reply.result;
-    if (reply.status === "approved" && result && (result.home_thread_id || result.project_id
-      || "mount_id" in result || "mounts" in result)) {
-      refreshProposalLists.current?.();
-    }
-    return reply;
   }
 
   async function resolvePermission(params: InboxResolvePermissionParams): Promise<boolean> {
@@ -1672,8 +1644,6 @@ export function useGateway(
     const inactiveQueueThreadIds = Array.from(loadedQueueThreads.current).filter(tid => tid !== activeThreadId);
     // Rebuild lists on reconnect without ever overwriting the live chat thread event ledger.
     const projectOverlay = new Map<string, ProjectOverlay>();
-    const changedProposals = new Set<string>();
-    proposalOverlay.current = changedProposals;
     const mountOverlay = new Map<string, MountOverlay>();
     const profileOverlay = new Map<string, ProfileOverlay>();
     const deletedProjects = new Set<string>();
@@ -1684,7 +1654,6 @@ export function useGateway(
     inFlightDeletedProjects.current = deletedProjects;
     inFlightContinuationOverlay.current = continuationOverlay;
 
-    let refreshingLists = false;
     let reconnectingLists = true;
     function releaseListOverlays() {
       if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
@@ -1695,8 +1664,7 @@ export function useGateway(
 
     function releaseOverlays() {
       reconnectingLists = false;
-      if (controller.signal.aborted || !refreshingLists) releaseListOverlays();
-      if (proposalOverlay.current === changedProposals) proposalOverlay.current = null;
+      releaseListOverlays();
       if (inFlightProfileOverlay.current === profileOverlay) inFlightProfileOverlay.current = null;
       if (inFlightContinuationOverlay.current === continuationOverlay) inFlightContinuationOverlay.current = null;
     }
@@ -1711,7 +1679,7 @@ export function useGateway(
     }
 
     let listVersion = 0;
-    function loadProposalLists() {
+    function loadWorkspaceLists() {
       const version = ++listVersion;
       return [
         safeBackground(client.projectList().then(list => {
@@ -1833,16 +1801,6 @@ export function useGateway(
             if (!controller.signal.aborted) setPrefs(p);
           })),
           safeBackground(refreshInbox()),
-          safeBackground(client.inboxListProposals().then(items => {
-            if (controller.signal.aborted) return;
-            const pending = items.filter((item): item is Extract<InboxItem, { proposal_id: string }> =>
-              "proposal_id" in item && !changedProposals.has(item.proposal_id));
-            setInboxAlerts(rows => [
-              ...rows.filter(item => !("proposal_id" in item) || changedProposals.has(item.proposal_id)),
-              ...pending,
-            ]);
-            if (proposalOverlay.current === changedProposals) proposalOverlay.current = null;
-          })),
           ...inactiveQueueThreadIds.map(tid =>
             safeBackground(loadThreadQueue(tid, controller.signal, { silentIfInactive: true })),
           ),
@@ -1866,7 +1824,7 @@ export function useGateway(
             }
             setContinuationsByThread(Object.fromEntries(map.entries()));
           })),
-          ...loadProposalLists(),
+          ...loadWorkspaceLists(),
         ];
         void Promise.allSettled(backgroundTasks).finally(releaseOverlays);
 
@@ -1883,12 +1841,13 @@ export function useGateway(
           rows => {
             if (controller.signal.aborted) return;
             if (threadVersion !== listVersion) return;
-            setThreads(rows);
-            settleThreadList(rows);
+            const workspaceRows = rows.filter(isWorkspaceThread);
+            setThreads(workspaceRows);
+            settleThreadList(workspaceRows);
             updateTurnClock(current => {
               let changed = false;
               const next = { ...current };
-              for (const row of rows) {
+              for (const row of workspaceRows) {
                 if (row.status === "running") {
                   if (next[row.thread_id] !== undefined) continue;
                   const inspected = inspectHistoryForRunningThread(eventsRef.current[row.thread_id]);
@@ -1926,38 +1885,6 @@ export function useGateway(
           },
         );
         threadListStarted = true;
-        refreshProposalLists.current = () => {
-          refreshingLists = true;
-          if (!inFlightProjectOverlay.current) projectOverlay.clear();
-          if (!inFlightMountOverlay.current) mountOverlay.clear();
-          if (!inFlightDeletedProjects.current) deletedProjects.clear();
-          inFlightProjectOverlay.current = projectOverlay;
-          inFlightMountOverlay.current = mountOverlay;
-          inFlightDeletedProjects.current = deletedProjects;
-          const tasks = loadProposalLists();
-          const version = listVersion;
-          const before = new Map(threadsRef.current.map(row => [row.thread_id, row]));
-          void safeBackground(client.threadList().then(rows => {
-            if (controller.signal.aborted || version !== listVersion) return;
-            // Preserve local thread creation, edits and deletion during the snapshot.
-            const merged = new Map(rows.map(row => [row.thread_id, row]));
-            for (const row of threadsRef.current) {
-              if (before.get(row.thread_id) !== row) merged.set(row.thread_id, row);
-              before.delete(row.thread_id);
-            }
-            for (const id of before.keys()) merged.delete(id);
-            setThreads([...merged.values()]);
-            settleThreadList(threadsRef.current);
-          }, err => {
-            if (version === listVersion) settleThreadList(undefined);
-            throw err;
-          }));
-          void Promise.all(tasks).finally(() => {
-            if (version !== listVersion) return;
-            refreshingLists = false;
-            releaseListOverlays();
-          });
-        };
         await Promise.all([
           loadReconnectNode(),
           refreshHosts(),
@@ -1973,7 +1900,6 @@ export function useGateway(
     });
     return () => {
       controller.abort();
-      refreshProposalLists.current = null;
       releaseOverlays();
       settleThreadList(undefined);
     };
@@ -2044,7 +1970,7 @@ export function useGateway(
     queueByThread, loadThreadQueue, setActiveQueueThread, clearDeferredQueueError, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
-    requests, inboxAlerts, refreshInbox, resolvePermission, resolveProposal, pendingApprovalIds,
+    requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
     setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,

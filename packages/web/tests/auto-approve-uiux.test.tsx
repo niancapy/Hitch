@@ -479,8 +479,14 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Queued auto run" } });
     await clickButton(/加入队列/);
 
-    // Turn 1 ends and queued Turn 2 starts with frozen_config.permission_mode = "auto" (DB thread.permission_mode stays "ask")
+    // While q-auto is queued and Turn 1 is still running, Composer explicitly warns queued items keep frozen permissions
+    expect(
+      screen.getByText("权限已切换为「帮我批准」，仅对之后新发送的消息生效；队列中已排队的 1 条消息保留各自冻结权限"),
+    ).toBeTruthy();
+
+    // Turn 1 ends, q-auto dequeues, and queued Turn 2 starts with frozen_config.permission_mode = "auto" (DB thread.permission_mode stays "ask")
     replies["inbox.list"] = [reqForQueuedAuto];
+    push("event.queue_updated", { thread_id: "t-q-ask", items: [] });
     push("event.thread_event", {
       event: makeEvent("t-q-ask", 3, "turn_completed", { final_text: "Turn 1 done" }, "turn-1"),
     });

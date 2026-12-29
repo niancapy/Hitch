@@ -354,14 +354,17 @@ export function OrcaSidebar({
       <div className="orca-projects-scroll">
         <div className="orca-section-bar">
           <span className="orca-section-title">项目</span>
-          <Button
-            className="orca-icon-action"
-            aria-label="新建项目"
-            title="新建或管理项目"
-            onClick={() => (onNewProject ? onNewProject() : onNewChat())}
-          >
-            <IconPlus size={14} />
-          </Button>
+          {onNewProject && (
+            <Button
+              className="orca-icon-action"
+              aria-label="新建项目"
+              title="新建项目"
+              disabled={busy}
+              onClick={onNewProject}
+            >
+              <IconPlus size={14} />
+            </Button>
+          )}
         </div>
 
         <div className="orca-projects-list">

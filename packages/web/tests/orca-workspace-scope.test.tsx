@@ -52,6 +52,7 @@ function makeSettings(): NodeSettingsSnapshot {
 
 async function mountApp(options: {
   initialStorage?: Record<string, string>;
+  replies?: Record<string, unknown>;
 } = {}) {
   const storage = new Map<string, string>(Object.entries(options.initialStorage ?? {}));
   vi.stubGlobal("localStorage", {
@@ -120,7 +121,26 @@ async function mountApp(options: {
     } satisfies AgentCapabilitiesRefreshResult,
     "thread.list": [],
     "inbox.list": [],
-    "inbox.list_proposals": [],
+    "project.upsert": (params: { project_id: string; name: string; conventions_path: string | null; max_auto_cycles: number; verify_commands: string[] }) => ({
+      ...params,
+      last_hlc_key: "hlc-1",
+    }),
+    "mount.upsert": (params: {
+      mount_id: string;
+      project_id: string;
+      node_id: string;
+      role: string;
+      local_path: string;
+      strategy_kind: string;
+      worktree_include: string[];
+      setup_commands: string[];
+      verify_commands: string[];
+    }) => ({
+      ...params,
+      deleted: false,
+      last_hlc_key: "hlc-2",
+    }),
+    ...(options.replies ?? {}),
   };
 
   const calls: { method: string; params: unknown }[] = [];
@@ -133,6 +153,12 @@ async function mountApp(options: {
       if (typeof data !== "string") return;
       const { id, method, params } = JSON.parse(data);
       calls.push({ method, params });
+      if (/^(bot|group|takeover|board)\./.test(method) || /^inbox\..*proposal/.test(method)) {
+        socket.onmessage!({
+          data: JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32004, message: "disabled" } }),
+        });
+        return;
+      }
       const reply = replies[method];
       const result = typeof reply === "function" ? reply(params) : reply;
       socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, result }) });
@@ -172,11 +198,38 @@ describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bo
     expect(screen.getByRole("textbox", { name: "筛选对话" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "切换侧栏" })).toBeTruthy();
 
-    // Verify no retired board/bot/group/takeover RPCs were called during init
+    // Verify no retired board/bot/group/takeover/proposal RPCs were called during init or navigation
     const methods = calls.map(c => c.method);
-    expect(methods).not.toContain("board.issue_list");
-    expect(methods).not.toContain("bot.list");
-    expect(methods).not.toContain("group.list");
-    expect(methods).not.toContain("takeover.list");
+    for (const method of methods) {
+      expect(method).not.toMatch(/^(board|bot|group|takeover)\./);
+      expect(method).not.toMatch(/^inbox\..*proposal/);
+    }
+  });
+
+  it("opens real 新建项目 dialog from OrcaSidebar and creates project + mount via project.upsert / mount.upsert (P1-4)", async () => {
+    const { calls } = await mountApp();
+
+    // Clicking 新建项目 opens the 新建项目 dialog (NOT 新建 Worker)
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "新建 Worker" })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("项目名称"), { target: { value: "Hitch Core" } });
+    fireEvent.change(screen.getByLabelText("工作目录"), { target: { value: "/Users/dev/hitch-core" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+
+    const projectCall = calls.find(c => c.method === "project.upsert");
+    const mountCall = calls.find(c => c.method === "mount.upsert");
+    expect(projectCall).toBeTruthy();
+    expect((projectCall!.params as { name: string }).name).toBe("Hitch Core");
+    expect(mountCall).toBeTruthy();
+    expect((mountCall!.params as { local_path: string; node_id: string }).local_path).toBe("/Users/dev/hitch-core");
+    expect((mountCall!.params as { local_path: string; node_id: string }).node_id).toBe("local");
+
+    // Dialog closes and created project appears in OrcaSidebar
+    expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull();
+    expect(screen.getByRole("region", { name: "项目 Hitch Core" })).toBeTruthy();
   });
 });
