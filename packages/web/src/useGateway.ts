@@ -1484,30 +1484,32 @@ export function useGateway(
     return prepared.commit();
   }
 
-  async function runHostsRefresh(failureNotice?: string): Promise<void> {
+  async function runHostsRefresh(failureNotice?: string): Promise<HostsListResult | null> {
     const version = ++hostVersion.current;
     try {
       const result = await client.hostsList();
       if (version === hostVersion.current) {
         setHosts(result);
         setError(current => (isHostsRefreshNotice(current) ? "" : current));
+        return result;
       }
+      return null;
     } catch (cause) {
-      if (version !== hostVersion.current) return;
+      if (version !== hostVersion.current) return null;
       if (failureNotice) {
         setError(failureNotice);
-        return;
+        return null;
       }
       throw cause;
     }
   }
 
-  async function refreshHosts(): Promise<void> {
-    await runHostsRefresh();
+  async function refreshHosts(): Promise<HostsListResult | null> {
+    return runHostsRefresh();
   }
 
-  async function refreshHostsAfterWrite(notice = HOSTS_REFRESH_FAILED_NOTICE) {
-    await runHostsRefresh(notice);
+  async function refreshHostsAfterWrite(notice = HOSTS_REFRESH_FAILED_NOTICE): Promise<HostsListResult | null> {
+    return runHostsRefresh(notice);
   }
 
   async function setSshTransport(params: SshTransportSetParams) {

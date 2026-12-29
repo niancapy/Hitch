@@ -641,7 +641,7 @@ describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bo
           return {
             local_node_id: "local",
             local_display_name: "MacBook-Pro",
-            servers: [{ node_id: "remote-1", alias: "GPU-Box", online: false, latency_ms: null }],
+            servers: [{ node_id: "remote-1", alias: "GPU-Box", online: true, latency_ms: 12 }],
             ssh_targets: [],
           };
         },
@@ -749,5 +749,101 @@ describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bo
       local_path: "/workspace/refresh-reject",
     });
     expect(screen.getAllByRole("region", { name: "项目 Hosts Refresh Reject" })).toHaveLength(1);
+  });
+
+  it("W3-R1-R5: aborts mount.upsert and keeps draft when pre-mount refresh A is superseded by concurrent refresh B (A rejects and is skipped by version), then retries reusing same project_id after B resolves", async () => {
+    let hostsCallCount = 0;
+    let rejectRefreshA: ((reason?: unknown) => void) | undefined;
+    let resolveRefreshB: ((value: unknown) => void) | undefined;
+
+    const { calls } = await mountApp({
+      replies: {
+        "hosts.list": () => {
+          hostsCallCount += 1;
+          if (hostsCallCount <= 2) {
+            return {
+              local_node_id: "local",
+              local_display_name: "MacBook-Pro",
+              servers: [{ node_id: "remote-1", alias: "GPU-Box", endpoint_url: "http://remote-1:9400", enabled_agents: [], online: true, latency_ms: 12 }],
+              ssh_targets: [],
+            };
+          }
+          if (hostsCallCount === 3) {
+            // Pre-mount refresh A
+            return new Promise((_resolve, reject) => {
+              rejectRefreshA = reject;
+            });
+          }
+          if (hostsCallCount === 4) {
+            // Concurrent refresh B triggered while A is still in flight
+            return new Promise(resolve => {
+              resolveRefreshB = resolve;
+            });
+          }
+          return {
+            local_node_id: "local",
+            local_display_name: "MacBook-Pro",
+            servers: [{ node_id: "remote-1", alias: "GPU-Box", endpoint_url: "http://remote-1:9400", enabled_agents: [], online: false, latency_ms: null }],
+            ssh_targets: [],
+          };
+        },
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote-1" } });
+    fireEvent.change(screen.getByLabelText("项目名称"), { target: { value: "Concurrent Hosts Refresh" } });
+    fireEvent.change(screen.getByLabelText("工作目录"), { target: { value: "/workspace/concurrent-refresh" } });
+
+    // Submit starts project.upsert (resolves immediately) and then pre-mount refresh A (in flight)
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+    expect(rejectRefreshA).toBeTruthy();
+
+    // Trigger concurrent refresh B from the Remote Hosts page while refresh A is still pending
+    fireEvent.click(screen.getByRole("button", { name: "网格主机", hidden: true }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "刷新主机列表", hidden: true }));
+    });
+    expect(resolveRefreshB).toBeTruthy();
+
+    // Refresh A rejects after being superseded by refresh B -> version check skips throw, returns null
+    await act(async () => {
+      rejectRefreshA!(new Error("stale refresh A failed"));
+    });
+
+    const projectCallsAfterFirst = calls.filter(c => c.method === "project.upsert");
+    expect(projectCallsAfterFirst).toHaveLength(1);
+    const createdProjectId = (projectCallsAfterFirst[0]!.params as { project_id: string }).project_id;
+    expect(calls.filter(c => c.method === "mount.upsert")).toHaveLength(0);
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+    expect(screen.getByText(/并发刷新/)).toBeTruthy();
+
+    // Concurrent refresh B finishes reporting remote-1 offline -> return to workspace and retry on online local node
+    await act(async () => {
+      resolveRefreshB!({
+        local_node_id: "local",
+        local_display_name: "MacBook-Pro",
+        servers: [{ node_id: "remote-1", alias: "GPU-Box", endpoint_url: "http://remote-1:9400", enabled_agents: [], online: false, latency_ms: null }],
+        ssh_targets: [],
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "工作区", hidden: true }));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+
+    expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull();
+    expect(calls.filter(c => c.method === "project.upsert")).toHaveLength(1);
+    const mountCalls = calls.filter(c => c.method === "mount.upsert");
+    expect(mountCalls).toHaveLength(1);
+    expect(mountCalls[0]!.params).toMatchObject({
+      project_id: createdProjectId,
+      node_id: "local",
+      local_path: "/workspace/concurrent-refresh",
+    });
+    expect(screen.getAllByRole("region", { name: "项目 Concurrent Hosts Refresh" })).toHaveLength(1);
   });
 });

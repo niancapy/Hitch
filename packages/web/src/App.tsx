@@ -3253,14 +3253,22 @@ export function App({ socketFactory, onBackgroundPermission }: {
           gateway.setError("目标节点已离线，已保留项目草稿，请确认当前在线节点后点击重试挂载");
           return;
         }
+        let confirmedHosts: HostsListResult | null;
         try {
-          await gateway.refreshHosts();
+          confirmedHosts = await gateway.refreshHosts();
         } catch {
           gateway.setError("刷新主机状态失败，未能确认目标节点在线状态，已保留项目草稿，请重试");
           return;
         }
+        if (confirmedHosts === null) {
+          gateway.setError("主机状态正在并发刷新，未能确认目标节点在线状态，已保留项目草稿，请重试");
+          return;
+        }
         const refreshedHosts = gateway.getLatestHosts();
-        if (!isNodeOnlineInHostsSnapshot(refreshedHosts, local?.node_id, targetNodeId)) {
+        if (
+          !isNodeOnlineInHostsSnapshot(confirmedHosts, local?.node_id, targetNodeId) ||
+          !isNodeOnlineInHostsSnapshot(refreshedHosts, local?.node_id, targetNodeId)
+        ) {
           gateway.setError("目标节点已离线，已保留项目草稿，请确认当前在线节点后点击重试挂载");
           return;
         }
@@ -3905,7 +3913,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onCancel={cancel} onResolve={resolvePermission} />}
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}
       bootstrap={gateway.bootstrap} connect={gateway.connect}
-      refresh={gateway.refreshHosts} onManage={manage}
+      refresh={async () => { await gateway.refreshHosts(); }} onManage={manage}
       onSetSshTransport={gateway.setSshTransport}
       onConfigureRelay={gateway.configureRelay}
       onInviteRelay={gateway.inviteRelay}
