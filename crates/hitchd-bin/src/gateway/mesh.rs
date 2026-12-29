@@ -291,6 +291,7 @@ impl GatewayState {
         call: RpcCall,
     ) -> RpcResult<Value> {
         self.local(&route.target_node_id)?;
+        self.check_bot_call(&call)?;
         // Only a read-only, origin-scoped page may cross the group RPC boundary.
         if let RpcCall::GroupSyncSince(p) = call {
             if !(route.is_direct() || route.is_origin_verified()) {

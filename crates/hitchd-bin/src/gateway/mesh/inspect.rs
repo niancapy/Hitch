@@ -72,7 +72,7 @@ impl GatewayState {
         route: Route,
         value: Value,
     ) {
-        if !(route.is_direct() || route.is_origin_verified()) {
+        if !self.bots_enabled || !(route.is_direct() || route.is_origin_verified()) {
             return;
         }
         let Some(req) = value.get("inspect_req") else {
@@ -195,7 +195,7 @@ impl GatewayState {
     }
 
     pub(in crate::gateway) fn receive_takeover_mount(self: &Arc<Self>, route: Route, value: Value) {
-        if !(route.is_direct() || route.is_origin_verified()) {
+        if !self.bots_enabled || !(route.is_direct() || route.is_origin_verified()) {
             return;
         }
         let Some(req) = value.get("takeover_mount_req") else {

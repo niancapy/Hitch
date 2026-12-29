@@ -1686,7 +1686,7 @@ fn render_l0(
     append_lines(&mut out, &summaries, limit, mistakes.lines().count());
 
     let limit = out.len() + 800;
-    out.push_str("### Memory Topics\nPacks: board / bot_factory / takeover / group_admin\n");
+    out.push_str("### Memory Topics\nPacks: bot_factory / takeover / group_admin\n");
     out.push_str("msg_send(text, targets): user_dm (owner), group/bot_dm/external (id required). Each target may override text; group mentions use bot IDs or all. After explicit group delivery return NO_REPLY.\n");
     for topic in &snapshot.topic_files {
         let line = format!("- memory/{}.md\n", prompt_text(redactor, topic));

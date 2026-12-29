@@ -41,7 +41,6 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::MountLeaseRenew(p) => p.target_node_id.as_ref(),
         RpcCall::MountLeaseRelease(p) => p.target_node_id.as_ref(),
         RpcCall::MountLeaseVerify(p) => p.target_node_id.as_ref(),
-        RpcCall::BoardVerifyRun(_) => None,
         RpcCall::PtySpawn(p) => Some(&p.target_node_id),
         RpcCall::PtyList(p) => Some(&p.target_node_id),
         RpcCall::PtyAttach(p) => Some(&p.target_node_id),
@@ -121,6 +120,11 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
     if method == RpcMethod::ThreadCreate {
         let path = serde_json::from_value(value["params"]["workspace_path"].clone())
             .map_err(|_| invalid())?;
+        if let Some(params) = value["params"].as_object_mut() {
+            params
+                .entry("permission_mode")
+                .or_insert(json!(PermissionMode::Ask));
+        }
         let params: ThreadCreateParams =
             serde_json::from_value(value["params"].take()).map_err(|_| invalid())?;
         state.local(&params.target_node_id)?;
@@ -169,6 +173,48 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
 }
 
 impl GatewayState {
+    pub(super) fn require_bots(&self) -> RpcResult<()> {
+        if self.bots_enabled {
+            Ok(())
+        } else {
+            Err(error(-32004, "Bot subsystem is disabled"))
+        }
+    }
+
+    pub(super) fn check_bot_call(&self, call: &RpcCall) -> RpcResult<()> {
+        match call {
+            RpcCall::InboxListProposals(_)
+            | RpcCall::InboxResolveProposal(_)
+            | RpcCall::GroupCreate(_)
+            | RpcCall::GroupList(_)
+            | RpcCall::GroupAddMember(_)
+            | RpcCall::GroupRemoveMember(_)
+            | RpcCall::GroupPostMessage(_)
+            | RpcCall::GroupListMessages(_)
+            | RpcCall::GroupSyncSince(_)
+            | RpcCall::BotList(_)
+            | RpcCall::BotGet(_)
+            | RpcCall::BotUpsert(_)
+            | RpcCall::BotDelete(_)
+            | RpcCall::BotMindGet(_)
+            | RpcCall::BotMindPut(_)
+            | RpcCall::BotWake(_)
+            | RpcCall::BotSleep(_)
+            | RpcCall::BotBindingList(_)
+            | RpcCall::BotBindingUpsert(_)
+            | RpcCall::BotBindingDelete(_)
+            | RpcCall::BotTakeover(_)
+            | RpcCall::BotRelease(_)
+            | RpcCall::BotProfileUpsert(_)
+            | RpcCall::TakeoverList(_)
+            | RpcCall::TakeoverBind(_)
+            | RpcCall::TakeoverUnbind(_)
+            | RpcCall::BotMindHistory(_)
+            | RpcCall::BotMindRollback(_) => self.require_bots(),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn remote(&self, target: &NodeId) -> bool {
         !target.0.is_empty() && target != self.mesh.identity.node_id()
     }
@@ -204,6 +250,7 @@ impl GatewayState {
     }
 
     pub(super) async fn dispatch(self: &std::sync::Arc<Self>, call: RpcCall) -> RpcResult<Value> {
+        self.check_bot_call(&call)?;
         let profiles = WorkerProfileRegistry::new(self.hub.storage.clone());
         match call {
             RpcCall::GroupCreate(_)
@@ -240,10 +287,7 @@ impl GatewayState {
                     .map_err(internal)?;
                 encode(self.publish_quota()?)
             }
-            RpcCall::ThreadHandoff(p) => {
-                let _ = self.cancel_pending_continuations(&p.thread_id, "user_handoff");
-                encode(self.handoff(p).await?)
-            }
+            RpcCall::ThreadHandoff(p) => encode(self.handoff(p).await?),
             RpcCall::MeshListArtifacts(p) => encode(
                 self.artifacts()?
                     .list_artifacts(p.issue_id.as_ref(), p.thread_id.as_ref())
@@ -391,18 +435,6 @@ impl GatewayState {
             | RpcCall::MountLeaseRenew(_)
             | RpcCall::MountLeaseRelease(_)
             | RpcCall::MountLeaseVerify(_)
-            | RpcCall::BoardList(_)
-            | RpcCall::BoardIssueList(_)
-            | RpcCall::BoardIssueGet(_)
-            | RpcCall::BoardIssueCreate(_)
-            | RpcCall::BoardIssueUpdate(_)
-            | RpcCall::BoardIssueUpsert(_)
-            | RpcCall::BoardIssueMove(_)
-            | RpcCall::BoardIssueDelete(_)
-            | RpcCall::BoardCommentList(_)
-            | RpcCall::BoardCommentsList(_)
-            | RpcCall::BoardCommentAdd(_)
-            | RpcCall::BoardVerifyRun(_)
             | RpcCall::BotList(_)
             | RpcCall::BotGet(_)
             | RpcCall::BotUpsert(_)

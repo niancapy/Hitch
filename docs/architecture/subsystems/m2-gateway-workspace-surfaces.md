@@ -12,6 +12,10 @@
 - ACP 失败诊断、Worker 结果回传和 Git 回滚前重读执行工作区的 `.env*`。诊断先掩码已登记的密值、内联凭据和词首 `sk-` 令牌，再截断至 512 个字符，避免 stderr、错误响应和事件暴露密值片段。
 - [构建脚本](../../../crates/hitchd-bin/build.rs) 以 `packages/web/dist/index.html` 为入口，存在时用 `rust-embed` 嵌入 Web 构建产物，缺失时嵌入占位页。静态路由拒绝路径穿越，前端路由回退到首页。
 
+- [线程权限](../../../crates/hitchd-bin/src/gateway/runtime.rs) 默认为 `ask`，旧值 `read_only` 按 `ask` 处理。`thread.prompt` 指定的权限写入 SQLite，后续轮次沿用。队列中冻结的权限仅覆盖当轮，`turn_started.frozen_config.permission_mode` 记录实际档位。切换档位时重建 ACP 会话，预热池也按档位隔离。`auto` 沿用节点沙箱设置，`full_access` 信任工作区并关闭操作系统沙箱。只读挂载的写入限制仍由挂载层执行。
+- 默认网关停用 Bot。Bot、群聊、接管及相关提案 RPC 返回 `-32004`（`Bot subsystem is disabled`）。保留 Bot 数据和底层模块，移除空闲扫描，不补拉群消息、不自动唤醒或续跑 Bot 主线程，也不注入 Bot 工具和心智。普通线程的权限审批和中断恢复继续运行。
+- 已移除看板 RPC、事件、工具和 `board-mcp`。项目、挂载、独占租约和 Mesh 同步继续运行。[追踪瀑布图](../../../crates/hitchd-bin/src/observability.rs) 仍可按 `trace_id` 或 `issue_id` 聚合线程、Worker 运行和产物，无本地线程时可由产物关联远端追踪。资源仪表盘的 `open_issues` 固定为 0，配额与费用统计保持原口径。
+
 ## Git 工作区
 
 - [Worktree 制备](../../../crates/hitchd-workspace/src/worktree.rs) 仅复制匹配 `.worktreeinclude` 或自定义模式的已忽略文件。先校验源和目标路径，在公共 Git 目录的 `info/exclude` 加锁追加字面路径，确认目标仍被忽略后再复制。
@@ -32,7 +36,7 @@
 
 [Tauri v2 宿主](../../../packages/desktop/src-tauri/src/lib.rs) 使用独立 Cargo workspace 和锁文件。[守护进程探测](../../../packages/desktop/src-tauri/src/daemon.rs) 要求 `GET /health` 返回 HTTP 200，JSON 中 `status` 为 `ok`、`service` 为 `hitchd`、`protocol` 为 `hitch-rpc-v2`，且 `node_id` 和 `daemon_version` 均为去除首尾空白后非空的字符串。`display_name` 仅用于展示。
 
-Windows 在用户交互会话内复用通过探测的服务。仅在连接失败且未超时时用共享的 `ManagedChild` 隐藏启动，并按相同条件等待就绪。端口已占用但身份校验失败时直接报错。关闭窗口隐藏到托盘，托盘或 `CmdOrCtrl+Shift+H` 唤醒，退出仅回收自行启动的进程树。本机主窗口（`main`，`local: true`）通过 `initialization_script` 注入 `__HITCH_DESKTOP_CHROME__` 能力标记：Windows/Linux 初始保留原生边框，待新版前端挂载并成功握手 `enable_custom_titlebar` 后由宿主关闭原生装饰，握手失败或旧宿主无标记时安全降级为普通 Web 顶栏；macOS 创建期即启用 `TitleBarStyle::Overlay` 与原生菜单栏。主窗口最小 ACL 权限仅包含 `allow-notify-inbox`、`allow-get-daemon-status`、`allow-enable-custom-titlebar`、窗口控制集（`core:window:allow-minimize`、`allow-toggle-maximize`、`allow-internal-toggle-maximize`、`allow-close`、`allow-start-dragging`、`allow-is-maximized`、`allow-is-fullscreen`）以及事件只读监听（`core:event:allow-listen`、`core:event:allow-unlisten`）。
+Windows 在用户交互会话内复用通过探测的服务。仅在连接失败且未超时时用共享的 `ManagedChild` 隐藏启动，并按相同条件等待就绪。端口已占用但身份校验失败时直接报错。关闭窗口隐藏到托盘，托盘或 `CmdOrCtrl+Shift+H` 唤醒，退出仅回收自行启动的进程树。本机主窗口（`main`，`local: true`）通过 `initialization_script` 注入 `__HITCH_DESKTOP_CHROME__` 能力标记。Windows 和 Linux 在创建主窗口时就关闭原生装饰，`enable_custom_titlebar` 仅在检测到原生装饰仍开启时关闭它。macOS 保留原生装饰，创建时启用 `TitleBarStyle::Overlay` 与原生菜单栏。主窗口最小 ACL 权限仅包含 `allow-notify-inbox`、`allow-get-daemon-status`、`allow-enable-custom-titlebar`、窗口控制集（`core:window:allow-minimize`、`allow-toggle-maximize`、`allow-internal-toggle-maximize`、`allow-close`、`allow-start-dragging`、`allow-is-maximized`、`allow-is-fullscreen`）以及事件只读监听（`core:event:allow-listen`、`core:event:allow-unlisten`）。
 
 ## 验证入口
 

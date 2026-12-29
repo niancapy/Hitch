@@ -115,11 +115,10 @@ pub struct GatewayState {
     sessions: Mutex<HashMap<ThreadId, Arc<runtime::Session>>>,
     workspaces: runtime::ActiveWorkspaces,
     mesh: mesh::Mesh,
-    board: std::sync::OnceLock<Arc<hitchd_orchestrator::board::BoardEngine>>,
+    bots_enabled: bool,
     bots: hitchd_orchestrator::bot_host::BotHostManager,
     tool_mind: Arc<hitchd_orchestrator::bot_mind::BotMindStore>,
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
-    bot_lifecycle: Arc<m5::GatewayBotLifecycle>,
     group_updates: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
     group_sync: Mutex<groups::SyncCursors>,
     group_turns: Mutex<HashMap<hitchd_protocol::TurnId, groups::BotChain>>,
@@ -138,6 +137,12 @@ impl GatewayState {
         *self.active_version.lock().unwrap() = version;
     }
 
+    #[doc(hidden)]
+    pub fn with_bots_enabled_for_test(mut self) -> Self {
+        self.bots_enabled = true;
+        self
+    }
+
     pub fn open(home: HitchHomePaths) -> Result<Self, Box<dyn std::error::Error>> {
         let redactor = SecretRedactor::default();
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
@@ -152,18 +157,17 @@ impl GatewayState {
             home.mind_dir(),
             redactor.clone(),
         ));
-        let (bots, takeovers, bot_lifecycle) =
+        let (bots, takeovers) =
             Self::build_bots_and_takeovers(hub.storage.clone(), tool_mind.clone());
         let upgrade = Arc::new(tokio::sync::Mutex::new(m6::UpgradeController::new(&home)));
         let lody = lody::LodyRuntime::new();
         let state = Self {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
-            board: Default::default(),
+            bots_enabled: false,
             bots,
             tool_mind,
             takeovers,
-            bot_lifecycle,
             group_updates: tokio::sync::broadcast::channel(256).0,
             group_turns: Mutex::default(),
             group_sync: Mutex::default(),
@@ -234,9 +238,6 @@ impl GatewayServer {
         }
         let state = Arc::new(state);
         state.mesh.bind(&state)?;
-        state.bot_lifecycle.bind(&state);
-        let _ = state.board();
-        state.start_bot_idle_sweeper();
         if let Some(workspace) = &state.workspace {
             workspace.bind(Arc::downgrade(&state))?;
         }

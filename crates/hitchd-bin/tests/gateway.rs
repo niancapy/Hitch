@@ -165,7 +165,11 @@ async fn receive(ws: &mut Client) -> Message {
 }
 
 async fn next(ws: &mut Client) -> Value {
-    let frame = receive(ws).await;
+    let mut frame = receive(ws).await;
+    while frame.is_ping() {
+        ws.flush().await.unwrap();
+        frame = receive(ws).await;
+    }
     let msg: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert_eq!(msg["jsonrpc"], "2.0");
     msg

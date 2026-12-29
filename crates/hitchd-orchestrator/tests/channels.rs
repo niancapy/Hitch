@@ -378,12 +378,9 @@ async fn missing_or_blank_target_id_fails_without_calling_adapter() {
 
     assert!(!report.all_ok);
     assert_eq!(report.receipts.len(), 4);
-    for idx in 0..3 {
-        assert!(!report.receipts[idx].ok);
-        assert_eq!(
-            report.receipts[idx].error.as_deref(),
-            Some("invalid_target_id")
-        );
+    for receipt in &report.receipts[..3] {
+        assert!(!receipt.ok);
+        assert_eq!(receipt.error.as_deref(), Some("invalid_target_id"));
     }
     assert!(report.receipts[3].ok);
     assert_eq!(calls.lock().unwrap().len(), 1);

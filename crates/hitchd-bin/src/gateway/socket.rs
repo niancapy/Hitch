@@ -127,8 +127,6 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     let mut proposals = state.inbox.proposals.subscribe();
     let mut progress = state.mesh.progress.subscribe();
     let mut quotas = state.quota_updates.subscribe();
-    let mut board_updates = state.board().subscribe_board();
-    let mut inbox_items = state.board().subscribe_inbox();
     let mut group_updates = state.group_updates.subscribe();
     let mut capabilities = state.lody.capability_updates.subscribe();
     let mut bot_updates = state.bots.subscribe();
@@ -203,35 +201,10 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
                     continue;
                 }
-                event = board_updates.recv() => {
-                    match event {
-                        Ok(ev) => {
-                            if ev.latest_comment.as_ref().is_some_and(super::m5::silent_comment) {
-                                continue;
-                            }
-                            let message = notification(RpcEvent::BoardUpdated(Box::new(ev)))?;
-                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => return Err(()),
-                    }
-                    continue;
-                }
                 event = proposals.recv() => {
                     // Reconnect on lag so the client reloads the durable pending list.
                     let message = notification(RpcEvent::ProposalUpdated(Box::new(event.map_err(|_| ())?)))?;
                     out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
-                    continue;
-                }
-                event = inbox_items.recv() => {
-                    match event {
-                        Ok(item) => {
-                            let message = notification(RpcEvent::InboxItem(item))?;
-                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => return Err(()),
-                    }
                     continue;
                 }
                 event = capabilities.recv() => {

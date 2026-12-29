@@ -90,7 +90,9 @@ impl Mesh {
             return;
         }
         if let Some(state) = self.owner.get().unwrap().upgrade() {
-            state.sync_groups();
+            if state.bots_enabled {
+                state.sync_groups();
+            }
             if state.oplog_sync(&peer, None).is_err() {
                 eprintln!("Initial mesh oplog exchange failed");
             }
@@ -147,11 +149,11 @@ impl Mesh {
                         mesh.links.lock().unwrap().active.retain(|id, link| {
                             mesh.router.link_epoch(id).is_ok_and(|path| path == link.path)
                         });
-                        state.sync_groups();
+                        if state.bots_enabled { state.sync_groups(); }
                     }
                     _ = sync.tick() => {
                         let Some(state) = owner.upgrade() else { break };
-                        state.sync_groups();
+                        if state.bots_enabled { state.sync_groups(); }
                         for (peer, link) in &state.mesh.links.lock().unwrap().active {
                             if link.path.via.is_none() && state.oplog_sync(peer, None).is_err() {
                                 eprintln!("Mesh oplog exchange failed");
@@ -175,11 +177,6 @@ impl Mesh {
                         if value.get("worker").is_some() {
                             let Some(state) = owner.upgrade() else { break };
                             state.receive_worker(route, value);
-                            continue;
-                        }
-                        if value.get("board_verify").is_some() {
-                            let Some(state) = owner.upgrade() else { break };
-                            state.receive_board_verify(route, value);
                             continue;
                         }
                         if value.get("bot_dispatch").is_some() {
@@ -558,7 +555,7 @@ impl GatewayState {
                         return Err(invalid());
                     }
                     let report = store.apply_remote_ops(&ops).map_err(internal)?;
-                    if report.applied > 0 {
+                    if self.bots_enabled && report.applied > 0 {
                         let changed: std::collections::HashSet<_> = ops
                             .iter()
                             .filter_map(|op| match op.entity_kind.as_str() {

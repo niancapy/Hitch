@@ -73,27 +73,15 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
         sink.local_addr().unwrap().port().to_string(),
     ];
     cfg.save_atomic(&home).unwrap();
-    let mut daemon = ManagedChild::spawn(
-        ManagedCommandSpec::new(HITCHD)
-            .args([
-                "daemon",
-                "--listen",
-                "127.0.0.1:0",
-                "--mesh-listen",
-                "127.0.0.1:0",
-                "--home",
-            ])
-            .arg(dir.path()),
+    let gateway = Server::bind(
+        dir,
+        GatewayState::open(home.clone())
+            .unwrap()
+            .with_bots_enabled_for_test(),
     )
-    .unwrap();
-    let mut lines = BufReader::new(daemon.take_stdout().unwrap()).lines();
-    let ready = timeout(Duration::from_secs(15), lines.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let addr = ready.strip_prefix("hitchd listening on ").unwrap();
-    let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    .await;
+    gateway.state.warm_capabilities();
+    let mut ws = gateway.connect().await;
     assert!(GatewayState::open(home.clone()).is_err());
     // The daemon's discovery session runs before a bot owns any tool capability.
     let (mut warmup, _) = timeout(Duration::from_secs(5), sink.accept()).await.unwrap().unwrap();
@@ -161,16 +149,8 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
     let mut status = String::new();
     bad.read_to_string(&mut status).await.unwrap();
     assert!(status.starts_with("HTTP/1.1 401"));
-    let mut spec = ManagedCommandSpec::new(server["command"].as_str().unwrap())
-        .args(args)
-        .env("HITCH_HOME", dir.path());
-    for entry in server["env"].as_array().unwrap() {
-        spec = spec.env(
-            entry["name"].as_str().unwrap(),
-            entry["value"].as_str().unwrap(),
-        );
-    }
-    let (mut proxy, mut mcp) = Mcp::spawn(spec);
+    assert_eq!(server["command"], json!(std::env::current_exe().unwrap()));
+    let (mut proxy, mut mcp) = Mcp::connect(server);
     let init = mcp
         .request("initialize", json!({"protocolVersion":"2025-06-18"}))
         .await;
@@ -199,22 +179,13 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
         ]
     );
 
-    let list = json!({"pack":"board","action":"issue_list","payload":{}});
-    mcp.reject("hitch_action", list.clone(), "capability_load_required")
+    let list = json!({"pack":"bot_factory","action":"bots_summary","payload":{}});
+    mcp.reject("hitch_action", list, "capability_load_required")
         .await;
-    let board = mcp.tool("capability_load", json!({"pack":"board"})).await;
-    assert_eq!(board["actions"]["issue_list"]["type"], "object");
-    assert_eq!(
-        board["actions"]["verify_run"]["required"],
-        json!(["issue_id"])
-    );
-    assert_eq!(mcp.tool("hitch_action", list).await["issues"], json!([]));
     mcp.reject(
-        "hitch_action",
-        json!({
-            "pack":"board","action":"issue_move","payload":{"bypass_gate_by_human":true}
-        }),
-        "bypass_gate_by_human_forbidden",
+        "capability_load",
+        json!({"pack":"board"}),
+        "invalid_arguments",
     )
     .await;
 

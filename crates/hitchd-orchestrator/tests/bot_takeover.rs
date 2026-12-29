@@ -2,9 +2,8 @@ use async_trait::async_trait;
 use hitchd_orchestrator::{
     OrchestratorBackend, OrchestratorError, Result, WorkerExecutor, WorkerOrchestrator,
     bot_host::{
-        BotHostManager, BotMindProvider, BotRuntimeLifecycle, DEFAULT_BOT_IDLE_THRESHOLD_MS,
-        FsBotMindProvider, InMemoryBotMindProvider, assert_node_visible, build_caller_scope,
-        filter_catalog_for_bot, sha256_hex,
+        BotHostManager, BotMindProvider, BotRuntimeLifecycle, FsBotMindProvider,
+        assert_node_visible, build_caller_scope, filter_catalog_for_bot, sha256_hex,
     },
     bot_mind::{BotMindError, BotMindStore},
     takeover::ProjectTakeoverManager,
@@ -222,62 +221,6 @@ fn bot_crud_validation_and_delete_deactivates_active_takeovers() {
 }
 
 #[test]
-fn idle_sweep_sleeps_bots_after_30_minutes_and_invokes_on_sleep() {
-    let (_dir, storage) = open_storage();
-    let lifecycle = Arc::new(RecordingLifecycle::default());
-    let bots = BotHostManager::new(
-        storage,
-        Arc::new(InMemoryBotMindProvider::new()),
-        lifecycle.clone(),
-    );
-    let mut rx = bots.subscribe();
-
-    let t0 = 1_000_000_i64;
-    bots.upsert_bot(bot_params("bot-idle", "Idle Bot", &["node-mac"]), t0)
-        .unwrap();
-    bots.upsert_bot(
-        bot_params("bot-busy", "Busy Bot", &["node-mac"]),
-        t0 + 10 * 60 * 1000,
-    )
-    .unwrap();
-    let _ = rx.try_recv().unwrap();
-    let _ = rx.try_recv().unwrap();
-
-    // 1 ms before 30 minutes: nobody sleeps.
-    let early = bots
-        .sweep_idle_bots(
-            t0 + DEFAULT_BOT_IDLE_THRESHOLD_MS - 1,
-            DEFAULT_BOT_IDLE_THRESHOLD_MS,
-        )
-        .unwrap();
-    assert!(early.is_empty());
-    assert!(lifecycle.sleeps().is_empty());
-
-    // Exactly at 30 minutes for bot-idle: only bot-idle sleeps and triggers on_sleep.
-    let swept = bots
-        .sweep_idle_bots_default(t0 + DEFAULT_BOT_IDLE_THRESHOLD_MS)
-        .unwrap();
-    assert_eq!(swept, vec![BotId("bot-idle".into())]);
-    assert_eq!(lifecycle.sleeps(), vec![BotId("bot-idle".into())]);
-
-    let idle_record = bots.get_bot(&BotId("bot-idle".into())).unwrap().unwrap();
-    let busy_record = bots.get_bot(&BotId("bot-busy".into())).unwrap().unwrap();
-    assert_eq!(idle_record.sleep_status, BotSleepStatus::Sleeping);
-    assert_eq!(busy_record.sleep_status, BotSleepStatus::Awake);
-
-    let sleep_ev = rx.try_recv().unwrap();
-    assert_eq!(sleep_ev.bot_id, BotId("bot-idle".into()));
-    assert_eq!(sleep_ev.sleep_status, BotSleepStatus::Sleeping);
-
-    // Sweeping again at the same time must NOT double-trigger on_sleep for already sleeping bot.
-    let repeat = bots
-        .sweep_idle_bots_default(t0 + DEFAULT_BOT_IDLE_THRESHOLD_MS + 1_000)
-        .unwrap();
-    assert!(repeat.is_empty());
-    assert_eq!(lifecycle.sleeps(), vec![BotId("bot-idle".into())]);
-}
-
-#[test]
 fn wake_uses_sha256_fingerprints_for_zero_duplicate_injection() {
     let (dir, storage) = open_storage();
     let mind = Arc::new(FsBotMindProvider::new(dir.path().join("mind")));
@@ -307,6 +250,7 @@ fn wake_uses_sha256_fingerprints_for_zero_duplicate_injection() {
     // Put bot to sleep and wake with zero changes -> no duplicate context injection.
     let sleeping = bots.sleep_bot(&bot_id, 3_000).unwrap();
     assert_eq!(sleeping.sleep_status, BotSleepStatus::Sleeping);
+    assert_eq!(lifecycle.sleeps(), vec![bot_id.clone()]);
 
     let wake_unchanged = bots.wake_bot(&bot_id, 4_000).unwrap();
     assert_eq!(wake_unchanged.bot.sleep_status, BotSleepStatus::Awake);

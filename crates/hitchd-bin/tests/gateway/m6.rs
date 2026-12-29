@@ -306,7 +306,7 @@ async fn cross_node_trace_waterfall_by_issue_id_aggregates_orders_and_redacts_wi
     let node_a_id = NodeId(a.node.clone());
     let node_b_id = NodeId(b.node.clone());
 
-    // 1. Create project + board issue on Node A.
+    // 1. Create project on Node A.
     let proj_reply = call(
         &mut ws_a,
         "project.upsert",
@@ -320,30 +320,7 @@ async fn cross_node_trace_waterfall_by_issue_id_aggregates_orders_and_redacts_wi
     .await;
     assert_eq!(proj_reply["result"]["project_id"], project_id.0);
 
-    let issue_reply = call(
-        &mut ws_a,
-        "board.issue_create",
-        json!({
-            "project_id": project_id.0,
-            "title": "Diagnose cross-node regression",
-            "description_md": "Verify cross-node trace waterfall"
-        }),
-    )
-    .await;
-    let issue: BoardIssue = serde_json::from_value(issue_reply["result"].clone()).unwrap();
-    let issue_id = issue.issue_id.clone();
-
-    // Wait for issue oplog replication to Node B.
-    timeout(Duration::from_secs(6), async {
-        loop {
-            if b.hub.storage.get_board_issue(&issue_id).unwrap().is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("issue replicated to node B");
+    let issue_id = IssueId("issue-m6-trace".into());
 
     // 2. Seed main thread + events (with secrets) on Node A.
     let main_thread = ThreadId("th-m6-a-main".into());
@@ -392,7 +369,7 @@ async fn cross_node_trace_waterfall_by_issue_id_aggregates_orders_and_redacts_wi
         )
         .unwrap();
 
-    // 3. Seed remote debug thread + handoff + verify_receipt + artifact on Node B with the same trace_id.
+    // 3. Seed remote debug thread + handoff + artifact on Node B with the same trace_id.
     let remote_thread = ThreadId("th-m6-b-debug".into());
     b.hub
         .storage
@@ -439,20 +416,6 @@ async fn cross_node_trace_waterfall_by_issue_id_aggregates_orders_and_redacts_wi
         )
         .unwrap();
 
-    let mut b_issue = b.hub.storage.get_board_issue(&issue_id).unwrap().unwrap();
-    b_issue.verify_receipt = Some(VerifyGateReceipt {
-        mount_id: MountId("mnt-b".into()),
-        executed_on_node: node_b_id.clone(),
-        git_tree_oid: "1111111111111111111111111111111111111111".into(),
-        commands_run: vec!["cargo test".into()],
-        exit_code: 0,
-        duration_ms: 400,
-        stderr_tail: Some("Bearer nodeB_verify_secret_777".into()),
-    });
-    // HLC physical timestamp = 0x3e80 = 16_000 ms
-    b_issue.last_hlc_key = format!("0000000000003e80:00000001:{}", b.node);
-    b.hub.storage.upsert_board_issue(&b_issue).unwrap();
-
     let mut b_artifacts = ArtifactStore::open(b.dir.path(), &b.hub.storage).unwrap();
     let stored_artifact = b_artifacts
         .store_artifact(
@@ -485,7 +448,7 @@ async fn cross_node_trace_waterfall_by_issue_id_aggregates_orders_and_redacts_wi
     assert!(waterfall.nodes_involved.contains(&node_b_id));
     assert_eq!(waterfall.nodes_involved.len(), 2);
 
-    // Spans from both nodes are present (A: thread + turn; B: handoff + thread + turn + verify_gate + artifact).
+    // Spans from both nodes are present (A: thread + turn; B: handoff + thread + turn + artifact).
     assert!(
         waterfall
             .spans
@@ -514,12 +477,6 @@ async fn cross_node_trace_waterfall_by_issue_id_aggregates_orders_and_redacts_wi
         waterfall
             .spans
             .iter()
-            .any(|s| s.node_id == node_b_id && s.kind == TraceSpanKind::VerifyGate)
-    );
-    assert!(
-        waterfall
-            .spans
-            .iter()
             .any(|s| s.span_id == format!("artifact:{}", stored_artifact.artifact_id.0))
     );
 
@@ -538,7 +495,6 @@ async fn cross_node_trace_waterfall_by_issue_id_aggregates_orders_and_redacts_wi
     assert!(!raw_json.contains("sk-live-nodeAsecret999999"));
     assert!(!raw_json.contains("nodeA_token_secret_12345"));
     assert!(!raw_json.contains("sk-live-nodeBsecret888888"));
-    assert!(!raw_json.contains("nodeB_verify_secret_777"));
     assert!(raw_json.contains("[REDACTED]"));
 
     // 5. Verify include_remote_nodes: false stays strictly local to Node A.
@@ -667,36 +623,6 @@ async fn cross_node_mesh_dashboard_sums_microdollars_alerts_workload_and_handles
             updated_at_ms: now - 1_000,
         })
         .unwrap();
-    a.hub
-        .storage
-        .upsert_project(&Project {
-            project_id: ProjectId("proj-dash".into()),
-            name: "Dash Project".into(),
-            conventions_path: None,
-            max_auto_cycles: 3,
-            verify_commands: vec![],
-            last_hlc_key: String::new(),
-            deleted: false,
-        })
-        .unwrap();
-    a.hub
-        .storage
-        .upsert_board_issue(&BoardIssue {
-            issue_id: IssueId("iss-dash-open".into()),
-            project_id: ProjectId("proj-dash".into()),
-            parent_issue_id: None,
-            title: "Open board card".into(),
-            description_md: String::new(),
-            column_state: BoardColumnState::InProgress,
-            target_mount_id: None,
-            blocked_by: vec![],
-            assigned_profile: None,
-            auto_retry_count: 0,
-            verify_receipt: None,
-            last_hlc_key: String::new(),
-            deleted: false,
-        })
-        .unwrap();
 
     // Node B costs: 7 x $0.10 = $0.70 (700_000 micros), exceeds $0.50 cap -> DailyBudgetReached!
     for _ in 0..7 {
@@ -780,7 +706,7 @@ async fn cross_node_mesh_dashboard_sums_microdollars_alerts_workload_and_handles
     assert_eq!(snap_a.cooldowns.len(), 1);
     assert_eq!(snap_a.workload.active_threads, 1);
     assert_eq!(snap_a.workload.running_workers, 1);
-    assert_eq!(snap_a.workload.open_issues, 1);
+    assert_eq!(snap_a.workload.open_issues, 0);
 
     let snap_b = dashboard
         .nodes
@@ -1036,44 +962,20 @@ async fn cross_node_issue_waterfall_normalizes_synthetic_local_trace_id_without_
     )
     .await;
 
-    let issue_reply = call(
-        &mut ws_a,
-        "board.issue_create",
-        json!({
-            "project_id": project_id.0,
-            "title": "Remote-only thread issue",
-            "description_md": "Node A only has verify_receipt; Node B owns the thread"
-        }),
-    )
-    .await;
-    let issue: BoardIssue = serde_json::from_value(issue_reply["result"].clone()).unwrap();
-    let issue_id = issue.issue_id.clone();
-
-    // Wait for issue replication to Node B.
-    timeout(Duration::from_secs(6), async {
-        loop {
-            if b.hub.storage.get_board_issue(&issue_id).unwrap().is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("issue replicated to node B");
-
-    // Node A has NO local thread for issue_id, ONLY a board_issue with verify_receipt!
-    let mut a_issue = a.hub.storage.get_board_issue(&issue_id).unwrap().unwrap();
-    a_issue.verify_receipt = Some(VerifyGateReceipt {
-        mount_id: MountId("mnt-a".into()),
-        executed_on_node: node_a_id.clone(),
-        git_tree_oid: "2222222222222222222222222222222222222222".into(),
-        commands_run: vec!["cargo test".into()],
-        exit_code: 0,
-        duration_ms: 250,
-        stderr_tail: None,
-    });
-    a_issue.last_hlc_key = format!("0000000000004000:00000001:{}", a.node);
-    a.hub.storage.upsert_board_issue(&a_issue).unwrap();
+    // An artifact without a local thread yields a synthetic trace ID.
+    let issue_id = IssueId("issue-m6-artifact".into());
+    ArtifactStore::open(a.dir.path(), &a.hub.storage)
+        .unwrap()
+        .store_artifact(
+            node_a_id.clone(),
+            Some(issue_id.clone()),
+            None,
+            "local.log",
+            "text/plain",
+            b"local",
+            16_000,
+        )
+        .unwrap();
 
     // Node B holds the real execution thread (trace_id = "tr-real-1") and its turn events.
     let remote_thread = ThreadId("th-m6-p1-2-b".into());
@@ -1127,8 +1029,8 @@ async fn cross_node_issue_waterfall_normalizes_synthetic_local_trace_id_without_
         waterfall
             .spans
             .iter()
-            .any(|s| s.node_id == node_a_id && s.kind == TraceSpanKind::VerifyGate),
-        "must preserve Node A verify_gate span, got {:?}",
+            .any(|s| s.node_id == node_a_id && s.kind == TraceSpanKind::Artifact),
+        "must preserve Node A artifact span, got {:?}",
         waterfall.spans
     );
     assert!(

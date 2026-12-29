@@ -88,7 +88,9 @@ impl Host {
         config.display_name = label.into();
         config.agents.codex.enabled = true;
         config.save_atomic(&home).unwrap();
-        let mut state = GatewayState::open(home).unwrap();
+        let mut state = GatewayState::open(home)
+            .unwrap()
+            .with_bots_enabled_for_test();
         let (tx, turns) = mpsc::unbounded_channel();
         state.spawner = Arc::new(Model(tx, Value::Null));
         Self {

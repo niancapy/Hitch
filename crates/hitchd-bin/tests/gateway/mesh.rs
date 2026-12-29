@@ -106,6 +106,16 @@ async fn remote_stream_case(prompt: &str, terminal: ThreadEventKind) {
 }
 
 pub(super) async fn node() -> Server {
+    let (dir, state) = node_state();
+    Server::bind(dir, state).await
+}
+
+pub(super) async fn bot_node() -> Server {
+    let (dir, state) = node_state();
+    Server::bind(dir, state.with_bots_enabled_for_test()).await
+}
+
+fn node_state() -> (TempDir, GatewayState) {
     let dir = tempfile::tempdir().unwrap();
     let home = HitchHomePaths::new(dir.path());
     let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
@@ -115,7 +125,7 @@ pub(super) async fn node() -> Server {
         config.terminal_and_surface.default_shell_args = vec!["/d".into(), "/q".into()];
     }
     config.save_atomic(&home).unwrap();
-    Server::bind(dir, GatewayState::open(home).unwrap()).await
+    (dir, GatewayState::open(home).unwrap())
 }
 
 pub(super) async fn pair(a: &mut Client, b: &Server) {

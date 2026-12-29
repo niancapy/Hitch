@@ -84,7 +84,7 @@ fn offline_writers_converge_and_resume_by_actor_after_restart() {
     let page = left
         .export_ops_since(&right.version_vector().unwrap(), 1)
         .unwrap();
-    assert_eq!(page, [first.clone()]);
+    assert_eq!(page, std::slice::from_ref(&first));
     let to_left = right
         .export_ops_since(&left.version_vector().unwrap(), 10)
         .unwrap();
@@ -150,7 +150,7 @@ fn offline_writers_converge_and_resume_by_actor_after_restart() {
     assert_eq!(
         left.export_ops_since(&right.version_vector().unwrap(), 5)
             .unwrap(),
-        [delete.clone()]
+        std::slice::from_ref(&delete)
     );
     right.apply_remote_ops(&[delete]).unwrap();
     let db = Connection::open(b.path().join("state.sqlite")).unwrap();
@@ -176,21 +176,11 @@ fn replays_related_entities_in_causal_order_and_redacts_remote_values() {
         MeshOplogStore::open(a.path(), &sa, NodeId("a".into()), SecretRedactor::default()).unwrap();
     let mut dst = MeshOplogStore::open(b.path(), &sb, NodeId("b".into()), secrets).unwrap();
     for (kind, id, payload) in [
-        ("project", "p", json!({"name":"app"})),
+        ("project", "p", json!({"name":"remote-only-secret"})),
         (
             "mount",
             "m",
             json!({"project_id":"p", "node_id":"a","role":"primary-dev","local_path":"work","strategy_kind":"git_worktree"}),
-        ),
-        (
-            "issue",
-            "i",
-            json!({"project_id":"p","title":"test","description_md":"check","column_state":"todo","target_mount_id":"m","blocked_by":["x"]}),
-        ),
-        (
-            "comment",
-            "c",
-            json!({"issue_id":"i","author_kind":"bot","author_id":"b","body_md":"remote-only-secret","created_at_ms":1}),
         ),
         (
             "bot",
@@ -207,21 +197,20 @@ fn replays_related_entities_in_causal_order_and_redacts_remote_values() {
     }
     let mut ops = src.export_ops_since(&VersionVector::new(), 10).unwrap();
     ops.reverse();
-    assert_eq!(dst.apply_remote_ops(&ops).unwrap().applied, 6);
+    assert_eq!(dst.apply_remote_ops(&ops).unwrap().applied, 4);
     let db = Connection::open(b.path().join("state.sqlite")).unwrap();
     let row: (String, String, i64) = db
         .query_row(
-            "SELECT c.body_md,i.blocked_by_json,t.active FROM board_comments c
-         JOIN board_issues i USING(issue_id) JOIN project_mounts m ON i.target_mount_id=m.mount_id
+            "SELECT p.name,m.local_path,t.active FROM projects p JOIN project_mounts m USING(project_id)
          JOIN project_takeovers t ON m.project_id=t.project_id JOIN bots b ON b.bot_id=t.bot_id",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(row, ("[REDACTED]".into(), r#"["x"]"#.into(), 1));
+    assert_eq!(row, ("[REDACTED]".into(), "work".into(), 1));
     let persisted: String = db
         .query_row(
-            "SELECT payload_json FROM mesh_oplog WHERE entity_kind='comment'",
+            "SELECT payload_json FROM mesh_oplog WHERE entity_kind='project'",
             [],
             |r| r.get(0),
         )
@@ -741,7 +730,7 @@ fn artifact_round_trip_is_idempotent_and_rejects_corruption() {
     assert!(dst.receive_remote_artifact(&conflict, png).is_err());
     assert_eq!(
         dst.list_artifacts(Some(&issue), Some(&thread)).unwrap(),
-        [meta.clone()]
+        std::slice::from_ref(&meta)
     );
     assert!(
         dst.list_artifacts(Some(&IssueId("other".into())), None)

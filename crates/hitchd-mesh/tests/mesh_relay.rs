@@ -244,7 +244,7 @@ async fn signed_pairing_consumes_ticket_and_rejects_impersonation() {
     );
     let paired = b.trust.get_peer(a.id()).unwrap().unwrap();
     assert_eq!(paired.alias, "主机 & A");
-    assert_eq!(paired.endpoints, [endpoint.clone()]);
+    assert_eq!(paired.endpoints, std::slice::from_ref(&endpoint));
     assert_eq!(paired.public_key_hex, a.identity.public_key_hex());
     let stranger = Node::new("C");
     let (replay, server) = tokio::join!(stranger.router.pair(&raw), a.accept(&listener));

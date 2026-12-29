@@ -196,6 +196,10 @@ impl GatewayState {
         params: ThreadHandoffParams,
     ) -> RpcResult<ThreadHandoffResult> {
         let source = self.thread(&params.thread_id)?;
+        if source.thread_kind == ThreadKind::BotHome {
+            self.require_bots()?;
+        }
+        let _ = self.cancel_pending_continuations(&params.thread_id, "user_handoff");
         let active = self.active_turn(&source);
         let root = workspace::root(&source)?.to_owned();
         let diff = if root.join(".git").try_exists().map_err(internal)? {
@@ -370,6 +374,9 @@ impl WorkerExecutor for GatewayWorker<'_> {
         mailbox: WorkerMailboxHandle,
     ) -> hitchd_orchestrator::Result<WorkerRawOutcome> {
         let state = self.backend.state()?;
+        if req.bot_id.is_some() || req.bot_capability_token.is_some() {
+            state.require_bots().map_err(backend_error)?;
+        }
         let text = match req.system_prompt_prefix {
             Some(prefix) => format!("{prefix}\n{}", req.prompt),
             None => req.prompt,
@@ -449,7 +456,7 @@ impl WorkerExecutor for GatewayWorker<'_> {
             .map_err(backend_error)?;
             let mut launch = launch;
             if prepared.is_read_only() {
-                launch.permission_mode = Some(PermissionMode::ReadOnly);
+                launch.permission_mode = Some(PermissionMode::Ask);
             }
             let turn_res = state
                 .local_turn(

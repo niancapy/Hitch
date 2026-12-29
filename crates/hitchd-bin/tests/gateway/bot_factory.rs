@@ -29,7 +29,9 @@ pub(super) async fn setup(peer: Option<&Server>) -> (
     config.agents.codex.enabled = true;
     config.agents.codex.binary_path = Some("node".into());
     config.save_atomic(&home).unwrap();
-    let mut state = GatewayState::open(home).unwrap();
+    let mut state = GatewayState::open(home)
+        .unwrap()
+        .with_bots_enabled_for_test();
     let (tx, mut rx) = mpsc::channel(1);
     state.spawner = Arc::new(Capture(tx));
     let a = Server::bind(dir, state).await;
@@ -74,7 +76,7 @@ pub(super) async fn setup(peer: Option<&Server>) -> (
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_factory_approval_is_atomic_and_idempotent() {
     let (a, mut ws, _, _proxy, mut tools) = setup(None).await;
-    let peer = mesh::node().await;
+    let peer = mesh::bot_node().await;
     mesh::pair(&mut ws, &peer).await;
     let guide = tools
         .tool("capability_load", json!({"pack":"bot_factory"}))

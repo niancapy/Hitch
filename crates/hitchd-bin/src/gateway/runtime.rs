@@ -240,6 +240,9 @@ impl GatewayState {
         params: ThreadCreateParams,
         path: Option<PathBuf>,
     ) -> RpcResult<ThreadSummary> {
+        if params.thread_kind == ThreadKind::BotHome || params.bot_id.is_some() {
+            self.require_bots()?;
+        }
         let mount_path = if let Some(ref mount_id) = params.mount_id {
             let mount = self
                 .hub
@@ -426,6 +429,9 @@ impl GatewayState {
         explicit_model: bool,
         mind_access: Option<BotMindAccessMode>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
+        if thread.thread_kind == ThreadKind::BotHome {
+            self.require_bots()?;
+        }
         let (mut endpoint, prelocked_workspace) = match prelocked {
             Some((endpoint, workspace)) => (endpoint, Some(workspace)),
             None => (session.try_lock()?, None),
@@ -526,9 +532,7 @@ impl GatewayState {
         let mark = session.thread_compaction_mark.lock().unwrap().clone();
         let spawned = SpawnedConfig::new(slot, &config, mark, mind_access_mode);
         // Worker launches use session_config directly, never this verified BotHome path.
-        let broker = if config.permission_mode != PermissionMode::ReadOnly
-            && config.adapter != AdapterKind::SystemPi
-        {
+        let broker = if self.bots_enabled && config.adapter != AdapterKind::SystemPi {
             BotToolRouter::start(self, thread, mind_access_mode).await?
         } else {
             None
@@ -623,7 +627,9 @@ impl GatewayState {
         model: Option<String>,
         effort: Option<String>,
     ) -> AcpSessionConfig {
-        let os_sandbox = if self.registry.config().budget_and_safety.enable_os_sandbox {
+        let os_sandbox = if mode != PermissionMode::FullAccess
+            && self.registry.config().budget_and_safety.enable_os_sandbox
+        {
             OsSandboxPolicy::LinuxBubblewrap {
                 workspace_root: root.clone(),
                 extra_ro_binds: Vec::new(),
@@ -645,7 +651,7 @@ impl GatewayState {
             adapter: slot.adapter,
             workspace_root: root,
             permission_mode: mode,
-            is_trusted_worktree: mode == PermissionMode::Auto,
+            is_trusted_worktree: mode != PermissionMode::Ask,
             model,
             effort: effort.or_else(|| slot.default_effort.as_deref().and_then(nonblank)),
             extra_args: Vec::new(),
@@ -689,6 +695,9 @@ impl GatewayState {
         prelocked: Option<LockedSession>,
     ) -> RpcResult<TurnId> {
         let thread = self.thread(&thread_id)?;
+        if thread.thread_kind == ThreadKind::BotHome {
+            self.require_bots()?;
+        }
         let (mut id, mut model, mut effort, mut max_turn_budget_usd, fallbacks) = match &mut prompt
         {
             Prompt::Handoff(event, fallbacks, _) => (
@@ -783,8 +792,10 @@ impl GatewayState {
         let effective_mode = mode_override.unwrap_or_else(|| *session.mode.lock().unwrap());
         let user_message = handoff.is_none();
         let append_user_message = user_message && !matches!(prompt, Prompt::StoredBotDm(_));
-        let resident =
-            user_message && thread.thread_kind == ThreadKind::BotHome && thread.bot_id.is_some();
+        let resident = self.bots_enabled
+            && user_message
+            && thread.thread_kind == ThreadKind::BotHome
+            && thread.bot_id.is_some();
         let state = self.clone();
         // Remote interactive launches open a new ACP session on every turn.
         let replay = if remote {
@@ -868,10 +879,13 @@ impl GatewayState {
                         None if injected_mind => Some(prefix + input),
                         None => outgoing,
                     };
+                    let mut frozen = overrides.frozen_config.clone().unwrap_or_default();
+                    frozen.permission_mode =
+                        Some(super::lody::canonical_permission_mode(effective_mode).into());
                     let turn_started_payload = json!(TurnStartedPayload {
                         has_checkpoint: Some(has_checkpoint),
                         queue_id: overrides.queue_id.clone(),
-                        frozen_config: overrides.frozen_config.clone(),
+                        frozen_config: Some(frozen),
                         continuation: overrides.is_continuation.then_some(true),
                     });
                     hub.append(
@@ -1163,17 +1177,6 @@ impl GatewayState {
             .unwrap()
             .as_ref()
             .map(|turn| turn.id.clone())
-    }
-
-    /// Enqueues a steer message on an actively running local thread, returning its active turn ID.
-    pub(super) fn enqueue_active_steer(&self, thread_id: &ThreadId, text: &str) -> Option<TurnId> {
-        let session = self.sessions.lock().unwrap().get(thread_id).cloned()?;
-        let mut active = session.active.lock().unwrap();
-        let turn = active.as_mut()?;
-        if turn.steering.len() < 16 {
-            turn.steering.push(text.to_owned());
-        }
-        Some(turn.id.clone())
     }
 
     /// Releases an idle ACP endpoint handle for `thread_id` without interrupting any active turn.

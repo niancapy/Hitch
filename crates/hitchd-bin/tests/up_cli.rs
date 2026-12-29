@@ -163,7 +163,7 @@ async fn help_places_common_commands_before_plumbing() {
     for name in ["up", "status", "probe", "daemon", "service", "pair"] {
         assert!(common.contains(&format!("hitchd {name}")), "{help}");
     }
-    for name in ["worker-mcp", "board-mcp", "stdio-bridge", "promote"] {
+    for name in ["worker-mcp", "stdio-bridge", "promote"] {
         assert!(internal.contains(name) && !common.contains(name), "{help}");
     }
 }

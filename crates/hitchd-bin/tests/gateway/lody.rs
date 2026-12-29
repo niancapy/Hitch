@@ -84,6 +84,8 @@ async fn enable_slots(server: &Server, ws: &mut Client, slots: &[AdapterKind]) {
 struct SpawnRecord {
     adapter: AdapterKind,
     permission_mode: PermissionMode,
+    trusted: bool,
+    sandbox_disabled: bool,
     model: Option<String>,
     effort: Option<String>,
 }
@@ -156,6 +158,11 @@ impl EndpointSpawner for ScriptedSpawner {
         self.spawns.lock().unwrap().push(SpawnRecord {
             adapter: config.adapter.clone(),
             permission_mode: config.permission_mode,
+            trusted: config.is_trusted_worktree,
+            sandbox_disabled: matches!(
+                config.os_sandbox,
+                hitchd_acp::process_cage::OsSandboxPolicy::Disabled
+            ),
             model: config.model.clone(),
             effort: config.effort.clone(),
         });
@@ -267,7 +274,9 @@ async fn start_scripted_with_delay(
     continuation_delay: Duration,
 ) -> Server {
     let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
-    let mut state = GatewayState::open(home).unwrap();
+    let mut state = GatewayState::open(home)
+        .unwrap()
+        .with_bots_enabled_for_test();
     state.spawner = spawner;
     state.set_continuation_dispatch_delay(continuation_delay);
     Server::bind(dir, state).await
@@ -921,7 +930,7 @@ async fn lody_capabilities_refresh_anti_degradation_and_restart_first_probe() {
         adapter_slot: "codex".into(),
         capability_source_version: "1.0.0".into(),
         models: vec!["gpt-5.2".into(), "o3".into()],
-        modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+        modes: vec!["ask".into(), "auto".into(), "full_access".into()],
         has_model_select: true,
         authority: CapabilityAuthority::Authoritative,
         stale_reason: None,
@@ -999,7 +1008,7 @@ async fn lody_capabilities_refresh_anti_degradation_and_restart_first_probe() {
         adapter_slot: "codex".into(),
         capability_source_version: "1.1.0".into(),
         models: vec!["gpt-5.3".into()],
-        modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+        modes: vec!["ask".into(), "auto".into(), "full_access".into()],
         has_model_select: true,
         authority: CapabilityAuthority::Authoritative,
         stale_reason: None,
@@ -1224,7 +1233,7 @@ async fn lody_capability_cache_guard_real_wiring_env_change_and_zero_leak() {
         adapter_slot: "codex".into(),
         capability_source_version: "2.1.0".into(),
         models: vec!["gpt-5.4".into(), "o4-mini".into()],
-        modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+        modes: vec!["ask".into(), "auto".into(), "full_access".into()],
         has_model_select: true,
         authority: CapabilityAuthority::Authoritative,
         stale_reason: None,
@@ -1325,7 +1334,7 @@ async fn lody_capability_cache_guard_real_wiring_env_change_and_zero_leak() {
         adapter_slot: "codex".into(),
         capability_source_version: "2.2.0".into(),
         models: vec!["gpt-5.5".into()],
-        modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+        modes: vec!["ask".into(), "auto".into(), "full_access".into()],
         has_model_select: true,
         authority: CapabilityAuthority::Authoritative,
         stale_reason: None,
@@ -2053,7 +2062,7 @@ impl CapabilityProbeProvider for BuiltinPiSnapshotProbe {
             adapter_slot: "builtin_pi".into(),
             capability_source_version: "1.0.0".into(),
             models,
-            modes: vec!["read_only".into(), "ask".into(), "auto".into()],
+            modes: vec!["ask".into(), "auto".into(), "full_access".into()],
             has_model_select: true,
             authority: CapabilityAuthority::Authoritative,
             stale_reason: None,
@@ -2577,6 +2586,88 @@ async fn restart_dogfood_server(first: Server) -> Server {
 }
 
 #[tokio::test]
+async fn queued_full_access_is_isolated_from_the_persisted_thread_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = hitchd_acp::config::HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.budget_and_safety.enable_os_sandbox = true;
+    config.save_atomic(&home).unwrap();
+    let mut state = GatewayState::open(home).unwrap();
+    let spawner = Arc::new(ScriptedSpawner::default());
+    state.spawner = spawner.clone();
+    let server = Server::bind(dir, state).await;
+    let mut ws = server.connect().await;
+    let mut params = server.create_params();
+    params.as_object_mut().unwrap().remove("permission_mode");
+    let created = call(&mut ws, "thread.create", params).await;
+    assert_eq!(created["result"]["permission_mode"], "ask");
+    let id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+    let mut live = server.connect().await;
+    super::subscribe(&mut live, &id, 0).await;
+    for (mode, expected) in [
+        ("auto", "auto"),
+        ("full_access", "full_access"),
+        ("read_only", "ask"),
+    ] {
+        let queued = call(
+            &mut ws,
+            "thread.queue_enqueue",
+            json!({
+                "thread_id":id, "text":"run", "frozen_config":{"permission_mode":mode}
+            }),
+        )
+        .await;
+        assert_eq!(
+            queued["result"]["item"]["frozen_config"]["permission_mode"], expected,
+            "{queued}"
+        );
+        server
+            .state
+            .dispatch_next_queued_message(&id)
+            .await
+            .unwrap();
+        let started = next_notification(&mut live, "event.thread_event").await;
+        let started = &started["params"]["event"];
+        assert_eq!(started["event_kind"], "turn_started");
+        assert_eq!(
+            started["payload"]["frozen_config"]["permission_mode"],
+            expected
+        );
+        loop {
+            let msg = next_notification(&mut live, "event.thread_event").await;
+            let event = &msg["params"]["event"];
+            assert_ne!(event["event_kind"], "turn_failed", "{event}");
+            if event["event_kind"] == "turn_completed" {
+                break;
+            }
+        }
+        assert_eq!(
+            server
+                .hub
+                .storage
+                .get_thread(&id)
+                .unwrap()
+                .unwrap()
+                .permission_mode,
+            PermissionMode::Ask
+        );
+    }
+    let spawns = spawner.spawns.lock().unwrap();
+    assert_eq!(
+        spawns
+            .iter()
+            .map(|s| (s.permission_mode, s.trusted, s.sandbox_disabled))
+            .collect::<Vec<_>>(),
+        [
+            (PermissionMode::Auto, true, false),
+            (PermissionMode::FullAccess, true, true),
+            (PermissionMode::Ask, false, false),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn dogfood_ask_survives_restart_and_prompt_replaces_live_policy() {
     let first = dogfood_server(false).await;
     let mut ws = first.connect().await;
@@ -2588,11 +2679,13 @@ async fn dogfood_ask_survives_restart_and_prompt_replaces_live_policy() {
     let mut observer = server.connect().await;
     let mut live = server.connect().await;
     super::subscribe(&mut live, &id, 0).await;
-    for (mode, ask) in [
-        (None, true),
-        (Some("read_only"), false),
-        (None, false),
-        (Some("ask"), true),
+    for (mode, expected) in [
+        (None, "ask"),
+        (Some("full_access"), "full_access"),
+        (None, "full_access"),
+        (Some("read_only"), "ask"),
+        (Some("auto"), "auto"),
+        (Some("ask"), "ask"),
     ] {
         let mut params = json!({"thread_id":id,"text":"edit"});
         if let Some(mode) = mode {
@@ -2600,7 +2693,7 @@ async fn dogfood_ask_survives_restart_and_prompt_replaces_live_policy() {
         }
         let response = call(&mut ws, "thread.prompt", params).await;
         assert!(response["result"].is_string(), "{response}");
-        if ask {
+        if expected != "full_access" {
             let pending = super::pending(&mut observer).await;
             let resolved = call(&mut ws, "inbox.resolve_permission", json!({
                 "request_id":pending[0]["request_id"],"target_node_id":server.node,"decision":"allow_once"
@@ -2615,19 +2708,19 @@ async fn dogfood_ask_survives_restart_and_prompt_replaces_live_policy() {
             }
             let event = &msg["params"]["event"];
             assert_ne!(event["event_kind"], "turn_failed", "{event}");
-            if event["event_kind"] == "turn_completed" {
+            if event["event_kind"] == "turn_started" {
                 assert_eq!(
-                    event["payload"]["final_text"],
-                    if ask { "yes" } else { "no" }
+                    event["payload"]["frozen_config"]["permission_mode"],
+                    expected
                 );
+            }
+            if event["event_kind"] == "turn_completed" {
+                assert_eq!(event["payload"]["final_text"], "yes");
                 break;
             }
         }
         let persisted = server.hub.storage.get_thread(&id).unwrap().unwrap();
-        assert_eq!(
-            json!(persisted)["permission_mode"],
-            if ask { "ask" } else { "read_only" }
-        );
+        assert_eq!(json!(persisted)["permission_mode"], expected);
     }
     assert_eq!(created["result"]["permission_mode"], "ask");
 }

@@ -7,7 +7,7 @@ pub use hitchd_protocol::{
     QuotaAlertSlot, TraceSpan, TraceSpanKind, TraceWaterfall,
 };
 use hitchd_protocol::{
-    AdapterKind, BoardColumnState, BoardIssue, DailyApiCostEntry, IssueId, NodeId,
+    AdapterKind, DailyApiCostEntry, IssueId, NodeId,
     QuotaCooldownRecord, ThreadEvent, ThreadEventKind, ThreadId, ThreadKind, ThreadStatus,
     ThreadSummary, TraceId, TurnId, WorkerRunStatus, WorkerRunSummary,
 };
@@ -130,7 +130,7 @@ pub fn build_local_trace_waterfall(
 }
 
 /// Reverse-lookup `trace_id` from `issue_id` and build the local `TraceWaterfall`.
-/// Returns `Ok(None)` if neither local threads, `board_issues`, nor artifacts reference `issue_id`.
+/// Returns `Ok(None)` if neither local threads nor artifacts reference `issue_id`.
 pub fn build_local_issue_waterfall(
     storage: &Storage,
     artifacts: Option<&ArtifactStore<'_>>,
@@ -150,12 +150,11 @@ pub fn build_local_issue_waterfall(
         return Ok(Some(waterfall));
     }
 
-    let has_issue = storage.get_board_issue(issue_id)?.is_some();
     let has_artifacts = match artifacts {
         Some(store) => !store.list_artifacts(Some(issue_id), None)?.is_empty(),
         None => false,
     };
-    if !has_issue && !has_artifacts {
+    if !has_artifacts {
         return Ok(None);
     }
 
@@ -267,8 +266,7 @@ pub fn build_local_resource_snapshot(
 
     let threads = storage.list_threads()?;
     let worker_runs = storage.list_worker_runs()?;
-    let issues = storage.list_board_issues(None, None)?;
-    let workload = summarize_workload(&threads, &worker_runs, &issues);
+    let workload = summarize_workload(&threads, &worker_runs);
 
     let budget_reached = cap_micros > 0 && spent_micros >= cap_micros;
 
@@ -472,7 +470,6 @@ fn build_local_waterfall_inner(
     }
 
     let mut spans: BTreeMap<String, TraceSpan> = BTreeMap::new();
-    let mut thread_end_by_node: BTreeMap<NodeId, (i64, ThreadId)> = BTreeMap::new();
     let mut root_thread_id: Option<ThreadId> = None;
 
     let mut ordered_threads = matched_threads.clone();
@@ -538,16 +535,6 @@ fn build_local_waterfall_inner(
             .unwrap_or(thread.updated_at_ms)
             .max(thread_start);
 
-        match thread_end_by_node.get(&thread.origin_node_id) {
-            Some((prev_end, _)) if *prev_end > thread_end => {}
-            _ => {
-                thread_end_by_node.insert(
-                    thread.origin_node_id.clone(),
-                    (thread_end, thread.thread_id.clone()),
-                );
-            }
-        }
-
         let parent_span_id = if let Some(run_id) = run_for_child_thread.get(&thread.thread_id) {
             Some(format!("worker_run:{run_id}"))
         } else {
@@ -594,19 +581,6 @@ fn build_local_waterfall_inner(
     for run in matched_runs.values() {
         let span = build_worker_run_span(run, redactor);
         insert_or_prefer_span(&mut spans, span);
-    }
-
-    for issue_id in &matched_issue_ids {
-        if let Some(issue) = storage.get_board_issue(issue_id)? {
-            if let Some(span) = build_verify_gate_span(
-                &issue,
-                &thread_end_by_node,
-                root_thread_id.as_ref(),
-                redactor,
-            ) {
-                insert_or_prefer_span(&mut spans, span);
-            }
-        }
     }
 
     if let Some(store) = artifacts {
@@ -864,74 +838,6 @@ fn build_worker_run_span(run: &WorkerRunSummary, redactor: &SecretRedactor) -> T
     )
 }
 
-fn build_verify_gate_span(
-    issue: &BoardIssue,
-    thread_end_by_node: &BTreeMap<NodeId, (i64, ThreadId)>,
-    root_thread_id: Option<&ThreadId>,
-    redactor: &SecretRedactor,
-) -> Option<TraceSpan> {
-    let receipt = issue.verify_receipt.as_ref()?;
-    let duration_i64 = i64::try_from(receipt.duration_ms).unwrap_or(i64::MAX);
-    let (started_at_ms, ended_at_ms) = if let Some(hlc_ms) = parse_hlc_physical_ms(&issue.last_hlc_key) {
-        let ended = hlc_ms;
-        let started = ended.saturating_sub(duration_i64);
-        (started, ended)
-    } else if let Some((node_thread_end, _)) = thread_end_by_node.get(&receipt.executed_on_node) {
-        (*node_thread_end, node_thread_end.saturating_add(duration_i64))
-    } else if let Some(any_end) = thread_end_by_node.values().map(|(ts, _)| *ts).max() {
-        (any_end, any_end.saturating_add(duration_i64))
-    } else {
-        (0, duration_i64)
-    };
-
-    let parent_span_id = thread_end_by_node
-        .get(&receipt.executed_on_node)
-        .map(|(_, tid)| format!("thread:{}", tid.0))
-        .or_else(|| root_thread_id.map(|tid| format!("thread:{}", tid.0)));
-    let status = if receipt.exit_code == 0 {
-        "passed"
-    } else {
-        "failed"
-    };
-
-    Some(make_redacted_span(
-        TraceSpan {
-            span_id: format!(
-                "verify_gate:{}:{}:{}",
-                issue.issue_id.0, receipt.executed_on_node.0, receipt.git_tree_oid
-            ),
-            parent_span_id,
-            node_id: receipt.executed_on_node.clone(),
-            kind: TraceSpanKind::VerifyGate,
-            label: format!(
-                "verify_gate {} (exit {})",
-                issue.issue_id.0, receipt.exit_code
-            ),
-            adapter: None,
-            status: status.to_owned(),
-            started_at_ms,
-            ended_at_ms,
-            duration_ms: receipt.duration_ms,
-            detail: None,
-        },
-        &json!({
-            "issue_id": issue.issue_id.0,
-            "project_id": issue.project_id.0,
-            "issue_title": issue.title,
-            "column_state": board_column_label(issue.column_state),
-            "auto_retry_count": issue.auto_retry_count,
-            "mount_id": receipt.mount_id.0,
-            "executed_on_node": receipt.executed_on_node.0,
-            "git_tree_oid": receipt.git_tree_oid,
-            "commands_run": receipt.commands_run,
-            "exit_code": receipt.exit_code,
-            "duration_ms": receipt.duration_ms,
-            "stderr_tail": receipt.stderr_tail,
-        }),
-        redactor,
-    ))
-}
-
 fn build_artifact_span(
     artifact: &RunArtifact,
     root_thread_id: Option<&ThreadId>,
@@ -988,22 +894,6 @@ fn detect_handoff_source(event: &ThreadEvent) -> Option<&str> {
             .filter(|s| !s.is_empty());
     }
     None
-}
-
-fn parse_hlc_physical_ms(hlc_key: &str) -> Option<i64> {
-    let mut parts = hlc_key.splitn(3, ':');
-    let physical_hex = parts.next()?;
-    let logical_hex = parts.next()?;
-    let _actor = parts.next()?;
-    if physical_hex.len() != 16 || logical_hex.len() != 8 {
-        return None;
-    }
-    let physical_ms = u64::from_str_radix(physical_hex, 16).ok()?;
-    let _logical = u32::from_str_radix(logical_hex, 16).ok()?;
-    if physical_ms == 0 {
-        return None;
-    }
-    i64::try_from(physical_ms).ok()
 }
 
 fn insert_or_prefer_span(map: &mut BTreeMap<String, TraceSpan>, candidate: TraceSpan) {
@@ -1086,7 +976,6 @@ fn load_workspace_env_best_effort(workspace: Option<&str>, redactor: &SecretReda
 fn summarize_workload(
     threads: &[ThreadSummary],
     worker_runs: &[WorkerRunSummary],
-    issues: &[BoardIssue],
 ) -> NodeWorkloadSummary {
     let mut summary = NodeWorkloadSummary::default();
 
@@ -1105,12 +994,6 @@ fn summarize_workload(
             WorkerRunStatus::Queued | WorkerRunStatus::Running | WorkerRunStatus::WaitingReply
         ) {
             summary.running_workers = summary.running_workers.saturating_add(1);
-        }
-    }
-
-    for issue in issues {
-        if !issue.deleted && issue.column_state != BoardColumnState::Done {
-            summary.open_issues = summary.open_issues.saturating_add(1);
         }
     }
 
@@ -1171,16 +1054,5 @@ fn worker_status_label(status: WorkerRunStatus) -> &'static str {
         WorkerRunStatus::Completed => "completed",
         WorkerRunStatus::Failed => "failed",
         WorkerRunStatus::Cancelled => "cancelled",
-    }
-}
-
-fn board_column_label(column: BoardColumnState) -> &'static str {
-    match column {
-        BoardColumnState::Backlog => "backlog",
-        BoardColumnState::Todo => "todo",
-        BoardColumnState::InProgress => "in_progress",
-        BoardColumnState::Blocked => "blocked",
-        BoardColumnState::InReview => "in_review",
-        BoardColumnState::Done => "done",
     }
 }

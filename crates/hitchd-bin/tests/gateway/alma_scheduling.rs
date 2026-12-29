@@ -131,7 +131,9 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
     slot.extra_env
         .insert("HITCH_ACP_ADVERTISED_COMMANDS".into(), commands.into());
     config.save_atomic(&home).unwrap();
-    let mut state = GatewayState::open(home).unwrap();
+    let mut state = GatewayState::open(home)
+        .unwrap()
+        .with_bots_enabled_for_test();
     state.reply_end_grace = Duration::from_millis(40);
     Server::bind(dir, state).await
 }
@@ -699,42 +701,4 @@ async fn dangling_calls_settle_before_failure_without_reusing_old_output() {
             &json!({"call_id":"wire_dup_2","output":NO_TOOL_RESULT_RECORDED,"is_error":true}),
         ]
     );
-}
-
-#[tokio::test]
-async fn board_only_silences_whole_background_sentinels() {
-    let server = fixture("1k", "").await;
-    let mut ws = server.connect().await;
-    let project = call(
-        &mut ws,
-        "project.upsert",
-        json!({"project_id":"p","name":"Project","max_auto_cycles":3}),
-    )
-    .await;
-    assert!(project.get("result").is_some(), "{project}");
-    let issue = call(
-        &mut ws,
-        "board.issue_create",
-        json!({"project_id":"p","issue_id":"i","title":"Issue"}),
-    )
-    .await;
-    assert!(issue.get("result").is_some(), "{issue}");
-    let mut observer = server.connect().await;
-    for (author, body) in [
-        ("bot", "(no output)"),
-        ("worker", "（无输出）"),
-        ("bot", "nothing to report"),
-        ("bot", "(no output)\nfixed"),
-        ("human", "（无输出）"),
-    ] {
-        let result = call(&mut ws,"board.comment_add",json!({
-            "issue_id":"i","author_kind":author,"author_id":"author","is_steer":false,"body_md":body
-        })).await;
-        assert!(result.get("result").is_some(), "{result}");
-    }
-    for expected in ["(no output)\nfixed", "（无输出）"] {
-        let msg = next(&mut observer).await;
-        assert_eq!(msg["method"], "event.board_updated");
-        assert_eq!(msg["params"]["latest_comment"]["body_md"], expected);
-    }
 }

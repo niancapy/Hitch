@@ -19,9 +19,6 @@ use std::{
 };
 use tokio::sync::broadcast;
 
-/// Default idle timeout before an awake bot is put to sleep (30 minutes).
-pub const DEFAULT_BOT_IDLE_THRESHOLD_MS: i64 = 30 * 60 * 1000;
-
 /// Pluggable storage for per-bot `SOUL.md` and `MEMORY.md` documents.
 pub trait BotMindProvider: Send + Sync {
     fn read_mind(&self, bot_id: &BotId) -> Result<BotMindDocuments>;
@@ -742,45 +739,6 @@ impl BotHostManager {
             self.lifecycle.on_sleep(bot_id);
         }
         Ok(saved)
-    }
-
-    pub fn sweep_idle_bots(&self, now_ms: i64, idle_threshold_ms: i64) -> Result<Vec<BotId>> {
-        validate_timestamp(now_ms)?;
-        if idle_threshold_ms < 0 {
-            return Err(OrchestratorError::Invalid(
-                "idle_threshold_ms must be non-negative",
-            ));
-        }
-        let slept = {
-            let _guard = self.lock_writes()?;
-            let bots = self.storage.list_bots()?;
-            let mut slept = Vec::new();
-            for mut bot in bots {
-                if bot.sleep_status == BotSleepStatus::Awake
-                    && now_ms.saturating_sub(bot.last_active_at_ms) >= idle_threshold_ms
-                {
-                    bot.sleep_status = BotSleepStatus::Sleeping;
-                    self.storage.upsert_bot(&bot)?;
-                    let saved = self
-                        .storage
-                        .get_bot(&bot.bot_id)?
-                        .ok_or(OrchestratorError::Invalid("failed to load swept bot"))?;
-                    if self.auto_broadcast {
-                        let _ = self.updates.send(saved);
-                    }
-                    slept.push(bot.bot_id);
-                }
-            }
-            slept
-        };
-        for bot_id in &slept {
-            self.lifecycle.on_sleep(bot_id);
-        }
-        Ok(slept)
-    }
-
-    pub fn sweep_idle_bots_default(&self, now_ms: i64) -> Result<Vec<BotId>> {
-        self.sweep_idle_bots(now_ms, DEFAULT_BOT_IDLE_THRESHOLD_MS)
     }
 
     pub fn assert_node_visible(bot: &BotRecord, target_node_id: &NodeId) -> Result<()> {

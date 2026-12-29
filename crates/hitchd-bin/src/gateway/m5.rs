@@ -1,6 +1,4 @@
-//! Milestone 5 gateway wiring: projects, mounts, fencing leases, board DAG &
-//! deterministic verify gates, resident bots, mind files, takeovers, oplog
-//! replication, and cross-node `BotCapabilityToken` enforcement.
+//! Projects, mounts, fencing leases and opt-in Bot operations.
 
 use super::{
     GatewayState, RpcResult,
@@ -9,7 +7,6 @@ use super::{
     orchestration::orchestration_error,
     rpc::{encode, error, internal, invalid},
 };
-use async_trait::async_trait;
 use hitchd_mesh::{
     bot_token::{
         SignedBotCapabilityToken, issue_bot_capability_token_with_mounts,
@@ -21,167 +18,19 @@ use hitchd_mesh::{
 };
 use hitchd_orchestrator::{
     OrchestratorError,
-    board::{BoardEngine, BoardSteerSink, BoardVerifyExecutor},
-    bot_host::{BotHostManager, BotRuntimeLifecycle, assert_node_visible},
+    bot_host::{BotHostManager, NoopBotRuntimeLifecycle, assert_node_visible},
     bot_mind::{BotMindError, BotMindStore},
     takeover::ProjectTakeoverManager,
 };
 use hitchd_protocol::*;
-use hitchd_workspace::{
-    LeaseStore, WorkspaceError,
-    verify::{VerifyCommandSpec, run_verify_commands},
-};
+use hitchd_workspace::{LeaseStore, WorkspaceError};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, Weak},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
 
 pub const DEFAULT_BOT_TOKEN_TTL_MS: i64 = 5 * 60 * 1000;
-const REMOTE_VERIFY_TIMEOUT: Duration = Duration::from_secs(330);
 const REMOTE_BOT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Tracks resident bot wake injection decisions and sleep transitions in the gateway,
-/// releasing idle ACP endpoints and frozen mind snapshots for sleeping bots.
-#[derive(Default)]
-pub struct GatewayBotLifecycle {
-    state: OnceLock<Weak<GatewayState>>,
-    last_wake: Mutex<HashMap<BotId, (bool, bool)>>,
-    sleep_counts: Mutex<HashMap<BotId, u64>>,
-}
-
-impl GatewayBotLifecycle {
-    pub(super) fn bind(&self, state: &Arc<GatewayState>) {
-        let _ = self.state.set(Arc::downgrade(state));
-    }
-
-    pub fn last_wake_injection(&self, bot_id: &BotId) -> Option<(bool, bool)> {
-        self.last_wake.lock().unwrap().get(bot_id).copied()
-    }
-
-    pub fn sleep_count(&self, bot_id: &BotId) -> u64 {
-        self.sleep_counts
-            .lock()
-            .unwrap()
-            .get(bot_id)
-            .copied()
-            .unwrap_or(0)
-    }
-}
-
-impl BotRuntimeLifecycle for GatewayBotLifecycle {
-    fn on_sleep(&self, bot_id: &BotId) {
-        {
-            let mut counts = self.sleep_counts.lock().unwrap();
-            *counts.entry(bot_id.clone()).or_insert(0) += 1;
-        }
-        if let Some(state) = self.state.get().and_then(Weak::upgrade) {
-            state.bots.invalidate_mind_sessions(bot_id);
-            if let Ok(Some(bot)) = state.hub.storage.get_bot(bot_id)
-                && let Some(home_thread_id) = bot.home_thread_id
-            {
-                let _ = state.release_idle_endpoint(&home_thread_id);
-            }
-        }
-    }
-
-    fn on_wake(&self, bot_id: &BotId, inject_soul: bool, inject_memory: bool) {
-        self.last_wake
-            .lock()
-            .unwrap()
-            .insert(bot_id.clone(), (inject_soul, inject_memory));
-    }
-}
-
-struct GatewayBoardVerifyExecutor(Weak<GatewayState>);
-
-impl GatewayBoardVerifyExecutor {
-    fn state(&self) -> hitchd_orchestrator::Result<Arc<GatewayState>> {
-        self.0
-            .upgrade()
-            .ok_or_else(|| OrchestratorError::Backend("Gateway closed".into()))
-    }
-}
-
-#[async_trait]
-impl BoardVerifyExecutor for GatewayBoardVerifyExecutor {
-    async fn run_verify(
-        &self,
-        _project: &Project,
-        mount: &ProjectMount,
-        _issue: &BoardIssue,
-        commands: &[String],
-    ) -> hitchd_orchestrator::Result<VerifyGateReceipt> {
-        let state = self.state()?;
-        if state.remote(&mount.node_id) {
-            state
-                .remote_verify_mount(&mount.node_id, &mount.mount_id, commands, None)
-                .await
-                .map_err(|err| OrchestratorError::Backend(err.message))
-        } else {
-            let spec = VerifyCommandSpec::new(
-                mount.mount_id.0.clone(),
-                state.mesh.identity.node_id().clone(),
-                &mount.local_path,
-                commands.to_vec(),
-            );
-            let outcome = run_verify_commands(&spec, &state.redactor).await?;
-            Ok(outcome.into_receipt())
-        }
-    }
-}
-
-pub(super) fn silent_comment(comment: &BoardComment) -> bool {
-    matches!(comment.author_kind, BoardCommentAuthorKind::Bot | BoardCommentAuthorKind::Worker)
-        && comment.artifact_ids.is_empty()
-        && hitchd_acp::scheduling::is_whole_no_output_sentinel(&comment.body_md)
-}
-
-struct GatewayBoardSteerSink(Weak<GatewayState>);
-
-#[async_trait]
-impl BoardSteerSink for GatewayBoardSteerSink {
-    async fn inject_steer(
-        &self,
-        issue: &BoardIssue,
-        comment: &BoardComment,
-    ) -> hitchd_orchestrator::Result<()> {
-        if silent_comment(comment) {
-            return Ok(());
-        }
-        let Some(state) = self.0.upgrade() else {
-            return Ok(());
-        };
-        let threads = match state.hub.storage.list_threads() {
-            Ok(threads) => threads,
-            Err(_) => return Ok(()),
-        };
-        for thread in threads {
-            if thread.issue_id.as_ref() != Some(&issue.issue_id)
-                || state.remote(&thread.origin_node_id)
-            {
-                continue;
-            }
-            if let Some(turn_id) = state.enqueue_active_steer(&thread.thread_id, &comment.body_md) {
-                let _ = state.hub.append(
-                    &thread.thread_id,
-                    &turn_id,
-                    ThreadEventKind::UserMessage,
-                    &json!({
-                        "text": comment.body_md,
-                        "steer": true,
-                        "issue_id": issue.issue_id,
-                        "comment_id": comment.comment_id,
-                    }),
-                );
-            }
-        }
-        Ok(())
-    }
-}
 
 fn proto_lease(lease: hitchd_workspace::MountLease) -> MountLease {
     MountLease {
@@ -216,7 +65,7 @@ pub(super) fn workspace_lease_error(err: WorkspaceError) -> JsonRpcError {
     }
 }
 
-fn board_error(err: OrchestratorError) -> JsonRpcError {
+fn bot_error(err: OrchestratorError) -> JsonRpcError {
     match err {
         OrchestratorError::BotMind(BotMindError::ReadOnlyAccessDenied) => {
             error(403, "Read-only access denied for bot mind mutation")
@@ -236,30 +85,12 @@ impl GatewayState {
     pub(super) fn build_bots_and_takeovers(
         storage: Arc<hitchd_storage::Storage>,
         mind_store: Arc<BotMindStore>,
-    ) -> (
-        BotHostManager,
-        ProjectTakeoverManager,
-        Arc<GatewayBotLifecycle>,
-    ) {
+    ) -> (BotHostManager, ProjectTakeoverManager) {
         let takeovers = ProjectTakeoverManager::new(storage.clone()).with_deferred_broadcast();
-        let lifecycle = Arc::new(GatewayBotLifecycle::default());
-        let bots = BotHostManager::new(storage, mind_store, lifecycle.clone())
+        let bots = BotHostManager::new(storage, mind_store, Arc::new(NoopBotRuntimeLifecycle))
             .with_takeover_updates(takeovers.update_sender())
             .with_deferred_broadcast();
-        (bots, takeovers, lifecycle)
-    }
-
-    pub fn board(self: &Arc<Self>) -> Arc<BoardEngine> {
-        self.board
-            .get_or_init(|| {
-                Arc::new(BoardEngine::new(
-                    self.hub.storage.clone(),
-                    Arc::new(GatewayBoardVerifyExecutor(Arc::downgrade(self))),
-                    Arc::new(GatewayBoardSteerSink(Arc::downgrade(self))),
-                    self.redactor.clone(),
-                ))
-            })
-            .clone()
+        (bots, takeovers)
     }
 
     pub fn bots(&self) -> &BotHostManager {
@@ -268,48 +99,6 @@ impl GatewayState {
 
     pub fn takeovers(&self) -> &ProjectTakeoverManager {
         &self.takeovers
-    }
-
-    pub fn last_bot_wake_injection(&self, bot_id: &BotId) -> Option<(bool, bool)> {
-        self.bot_lifecycle.last_wake_injection(bot_id)
-    }
-
-    pub fn bot_sleep_count(&self, bot_id: &BotId) -> u64 {
-        self.bot_lifecycle.sleep_count(bot_id)
-    }
-
-    pub fn sweep_idle_bots(&self, at_ms: i64) -> RpcResult<Vec<BotId>> {
-        let slept = self
-            .bots
-            .sweep_idle_bots_default(at_ms)
-            .map_err(board_error)?;
-        for bot_id in &slept {
-            if let Some(bot) = self.hub.storage.get_bot(bot_id).map_err(internal)? {
-                self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
-                if let Some(saved) = self.hub.storage.get_bot(bot_id).map_err(internal)? {
-                    self.bots.publish_update(saved);
-                }
-            }
-        }
-        Ok(slept)
-    }
-
-    pub(super) fn start_bot_idle_sweeper(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        let mut shutdown = self.mesh.subscribe_shutdown();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    _ = ticker.tick() => {
-                        let Some(state) = weak.upgrade() else { break };
-                        let _ = state.sweep_idle_bots(now_ms());
-                    }
-                }
-            }
-        });
     }
 
     pub(super) fn record_and_broadcast_op(
@@ -362,7 +151,7 @@ impl GatewayState {
         let bot = self
             .bots
             .get_bot(bot_id)
-            .map_err(board_error)?
+            .map_err(bot_error)?
             .ok_or_else(|| error(404, "Unknown bot"))?;
         let allowed_profiles = if let Some(project_id) = project_id {
             let active: Vec<ProjectTakeover> = self
@@ -371,7 +160,7 @@ impl GatewayState {
                     project_id: Some(project_id.clone()),
                     bot_id: Some(bot_id.clone()),
                 })
-                .map_err(board_error)?
+                .map_err(bot_error)?
                 .into_iter()
                 .filter(|t| t.active)
                 .collect();
@@ -491,7 +280,7 @@ impl GatewayState {
         let bot = self
             .bots
             .get_bot(bot_id)
-            .map_err(board_error)?
+            .map_err(bot_error)?
             .ok_or_else(|| error(404, "Unknown bot"))?;
         assert_node_visible(&bot, target_node_id)
             .map_err(|err| error(403, &err.to_string()))?;
@@ -590,6 +379,9 @@ impl GatewayState {
     }
 
     pub(super) fn receive_bot_dispatch(self: &Arc<Self>, route: Route, value: Value) {
+        if !self.bots_enabled {
+            return;
+        }
         if !(route.is_direct() || route.is_origin_verified()) {
             return;
         }
@@ -644,195 +436,6 @@ impl GatewayState {
                 }),
                 Err(err) => json!({
                     "bot_dispatch_reply": {
-                        "request_id": request_id,
-                        "ok": false,
-                        "error": err,
-                    }
-                }),
-            };
-            let _ = state
-                .mesh
-                .router
-                .route_binary_stream(&peer, MeshFrame::Event(reply));
-        });
-    }
-
-    pub async fn remote_verify_mount(
-        &self,
-        target_node_id: &NodeId,
-        mount_id: &MountId,
-        commands: &[String],
-        bot_token: Option<BotCapabilityToken>,
-    ) -> RpcResult<VerifyGateReceipt> {
-        let request_id = Uuid::new_v4().to_string();
-        let mut frames = self.mesh.router.subscribe();
-        let frame = MeshFrame::Event(json!({
-            "board_verify": {
-                "request_id": request_id,
-                "mount_id": mount_id,
-                "commands": commands,
-                "bot_token": bot_token,
-            }
-        }));
-        self.mesh
-            .router
-            .route_binary_stream(target_node_id, frame)
-            .map_err(mesh_error)?;
-        let expected_peer = target_node_id.clone();
-        let expected_mount = mount_id.clone();
-        timeout(REMOTE_VERIFY_TIMEOUT, async move {
-            loop {
-                match frames.recv().await {
-                    Ok((route, MeshFrame::Event(value)))
-                        if route.origin_node_id == expected_peer =>
-                    {
-                        let Some(reply) = value.get("board_verify_reply") else {
-                            continue;
-                        };
-                        if reply["request_id"].as_str() != Some(request_id.as_str()) {
-                            continue;
-                        }
-                        if reply["ok"] == true {
-                            let receipt: VerifyGateReceipt =
-                                serde_json::from_value(reply["receipt"].clone())
-                                    .map_err(internal)?;
-                            if receipt.executed_on_node != expected_peer
-                                || receipt.mount_id != expected_mount
-                            {
-                                return Err(error(502, "Mismatched remote verify receipt"));
-                            }
-                            return Ok(receipt);
-                        }
-                        let err: JsonRpcError = serde_json::from_value(reply["error"].clone())
-                            .unwrap_or_else(|_| error(502, "Remote verify execution failed"));
-                        return Err(err);
-                    }
-                    Ok(_) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Err(error(502, "Mesh router closed"));
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|_| error(408, "Remote verify timed out"))?
-    }
-
-    pub(super) fn receive_board_verify(self: &Arc<Self>, route: Route, value: Value) {
-        if !(route.is_direct() || route.is_origin_verified()) {
-            return;
-        }
-        let Some(req) = value.get("board_verify") else {
-            return;
-        };
-        let Some(request_id) = req["request_id"].as_str().map(str::to_owned) else {
-            return;
-        };
-        let peer = route.origin_node_id;
-        let state = self.clone();
-        let req = req.clone();
-        tokio::spawn(async move {
-            let outcome: RpcResult<VerifyGateReceipt> = async {
-                let has_bot_token = !req["bot_token"].is_null();
-                let has_bot_id = !req["bot_id"].is_null();
-                if has_bot_token || has_bot_id {
-                    let token: BotCapabilityToken =
-                        serde_json::from_value(req["bot_token"].clone())
-                            .map_err(|_| error(403, "Invalid bot capability token"))?;
-                    let expected_bot_id = if has_bot_id {
-                        Some(
-                            serde_json::from_value::<BotId>(req["bot_id"].clone())
-                                .map_err(|_| error(403, "Invalid bot_id in board verify"))?,
-                        )
-                    } else {
-                        None
-                    };
-                    let requested_profile = req["requested_profile"].as_str();
-                    state.verify_incoming_bot_token_from(
-                        &peer,
-                        expected_bot_id.as_ref(),
-                        &token,
-                        requested_profile,
-                    )?;
-                }
-                let mount_id: MountId =
-                    serde_json::from_value(req["mount_id"].clone()).map_err(|_| invalid())?;
-                let requested_commands: Vec<String> =
-                    serde_json::from_value(req["commands"].clone()).map_err(|_| invalid())?;
-                let mount = state
-                    .hub
-                    .storage
-                    .get_mount(&mount_id)
-                    .map_err(internal)?
-                    .ok_or_else(|| error(404, "Unknown mount on target node"))?;
-                if mount.node_id != *state.mesh.identity.node_id() {
-                    return Err(error(404, "Mount does not belong to target node"));
-                }
-                if mount.strategy_kind == WorkspaceStrategyKind::ReadOnly {
-                    return Err(error(403, "Read-only mount rejects remote verify execution"));
-                }
-                // Strictly resolve verify_commands from local target Storage only:
-                // prefer mount.verify_commands, else fall back to project.verify_commands.
-                // Never execute arbitrary commands supplied solely by the remote frame.
-                let mount_cmds: Vec<String> = mount
-                    .verify_commands
-                    .iter()
-                    .filter(|c| !c.trim().is_empty())
-                    .cloned()
-                    .collect();
-                let local_cmds = if !mount_cmds.is_empty() {
-                    mount_cmds
-                } else {
-                    let project = state
-                        .hub
-                        .storage
-                        .get_project(&mount.project_id)
-                        .map_err(internal)?
-                        .ok_or_else(|| error(404, "Unknown project for mount on target node"))?;
-                    project
-                        .verify_commands
-                        .iter()
-                        .filter(|c| !c.trim().is_empty())
-                        .cloned()
-                        .collect()
-                };
-                if local_cmds.is_empty() {
-                    return Err(error(
-                        403,
-                        "Target mount and project have no verify_commands configured",
-                    ));
-                }
-                if requested_commands.iter().any(|c| c.trim().is_empty())
-                    || requested_commands != local_cmds
-                {
-                    return Err(error(
-                        403,
-                        "Requested verify commands do not match target node configuration",
-                    ));
-                }
-                let spec = VerifyCommandSpec::new(
-                    mount.mount_id.0,
-                    state.mesh.identity.node_id().clone(),
-                    &mount.local_path,
-                    local_cmds,
-                );
-                let result = run_verify_commands(&spec, &state.redactor)
-                    .await
-                    .map_err(|err| error(400, &err.to_string()))?;
-                Ok(result.into_receipt())
-            }
-            .await;
-            let reply = match outcome {
-                Ok(receipt) => json!({
-                    "board_verify_reply": {
-                        "request_id": request_id,
-                        "ok": true,
-                        "receipt": receipt,
-                    }
-                }),
-                Err(err) => json!({
-                    "board_verify_reply": {
                         "request_id": request_id,
                         "ok": false,
                         "error": err,
@@ -996,157 +599,16 @@ impl GatewayState {
                 })
             }
 
-            // === Board DAG, Comments & Verify Gate ===
-            RpcCall::BoardList(p) => encode(
-                self.board()
-                    .list_issues(BoardIssueListParams {
-                        project_id: Some(p.project_id),
-                        column_state: None,
-                    })
-                    .map_err(board_error)?,
-            ),
-            RpcCall::BoardIssueList(p) => encode(self.board().list_issues(p).map_err(board_error)?),
-            RpcCall::BoardIssueGet(p) => {
-                encode(self.board().get_issue(&p.issue_id).map_err(board_error)?)
-            }
-            RpcCall::BoardIssueCreate(p) => {
-                let issue = self.board().create_issue(p).await.map_err(board_error)?;
-                self.record_and_broadcast_op("issue", &issue.issue_id.0, "upsert", json!(issue))?;
-                encode(issue)
-            }
-            RpcCall::BoardIssueUpdate(p) => {
-                let issue = self.board().update_issue(p).await.map_err(board_error)?;
-                self.record_and_broadcast_op("issue", &issue.issue_id.0, "upsert", json!(issue))?;
-                encode(issue)
-            }
-            RpcCall::BoardIssueUpsert(p) => {
-                let exists = match &p.issue_id {
-                    Some(id) => self.hub.storage.get_board_issue(id).map_err(internal)?.is_some(),
-                    None => false,
-                };
-                let issue = if exists {
-                    self.board()
-                        .update_issue(BoardIssueUpdateParams {
-                            issue_id: p.issue_id.unwrap(),
-                            parent_issue_id: Some(p.parent_issue_id),
-                            title: Some(p.title),
-                            description_md: Some(p.description_md),
-                            target_mount_id: Some(p.target_mount_id),
-                            blocked_by: Some(p.blocked_by),
-                            assigned_profile: Some(p.assigned_profile),
-                        })
-                        .await
-                        .map_err(board_error)?
-                } else {
-                    self.board()
-                        .create_issue(BoardIssueCreateParams {
-                            project_id: p.project_id,
-                            issue_id: p.issue_id,
-                            parent_issue_id: p.parent_issue_id,
-                            title: p.title,
-                            description_md: p.description_md,
-                            column_state: None,
-                            target_mount_id: p.target_mount_id,
-                            blocked_by: p.blocked_by,
-                            assigned_profile: p.assigned_profile,
-                        })
-                        .await
-                        .map_err(board_error)?
-                };
-                self.record_and_broadcast_op("issue", &issue.issue_id.0, "upsert", json!(issue))?;
-                encode(issue)
-            }
-            RpcCall::BoardIssueMove(p) => {
-                let comments_before = self
-                    .hub
-                    .storage
-                    .list_board_comments(&p.issue_id)
-                    .map_err(internal)?
-                    .len();
-                let (result, unlocked) = self
-                    .board()
-                    .move_issue_with_unlocks(p)
-                    .await
-                    .map_err(board_error)?;
-                let mut store = self.oplog_store()?;
-                for issue in std::iter::once(&result.issue).chain(&unlocked) {
-                    self.record_with_store(
-                        &mut store,
-                        "issue",
-                        &issue.issue_id.0,
-                        "upsert",
-                        json!(issue),
-                    )?;
-                }
-                let comments_after = self
-                    .hub
-                    .storage
-                    .list_board_comments(&result.issue.issue_id)
-                    .map_err(internal)?;
-                for comment in comments_after.into_iter().skip(comments_before) {
-                    if silent_comment(&comment) {
-                        continue;
-                    }
-                    self.record_with_store(
-                        &mut store,
-                        "comment",
-                        &comment.comment_id.0,
-                        "upsert",
-                        json!(comment),
-                    )?;
-                }
-                encode(result)
-            }
-            RpcCall::BoardIssueDelete(p) => {
-                let result = self
-                    .board()
-                    .delete_issue(&p.issue_id)
-                    .await
-                    .map_err(board_error)?;
-                if result.deleted {
-                    self.record_and_broadcast_op("issue", &p.issue_id.0, "delete", json!({}))?;
-                }
-                encode(result)
-            }
-            RpcCall::BoardCommentList(p) => {
-                encode(self.board().list_comments(&p.issue_id).map_err(board_error)?)
-            }
-            RpcCall::BoardCommentsList(p) => {
-                encode(self.board().list_comments(&p.issue_id).map_err(board_error)?)
-            }
-            RpcCall::BoardCommentAdd(p) => {
-                let comment = self.board().add_comment(p).await.map_err(board_error)?;
-                if silent_comment(&comment) {
-                    return encode(comment);
-                }
-                self.record_and_broadcast_op(
-                    "comment",
-                    &comment.comment_id.0,
-                    "upsert",
-                    json!(comment),
-                )?;
-                encode(comment)
-            }
-            RpcCall::BoardVerifyRun(p) => {
-                let issue_id = p.issue_id.clone();
-                let receipt = self.board().run_verify(p).await.map_err(board_error)?;
-                if let Ok(Some(issue)) = self.hub.storage.get_board_issue(&issue_id) {
-                    self.record_and_broadcast_op("issue", &issue.issue_id.0, "upsert", json!(issue))?;
-                }
-                encode(receipt)
-            }
-
-            // === Resident Bots, Mind Files & Project Takeovers ===
-            RpcCall::BotList(_) => encode(self.bots.list_bots().map_err(board_error)?),
+            RpcCall::BotList(_) => encode(self.bots.list_bots().map_err(bot_error)?),
             RpcCall::BotGet(p) => encode(
                 self.bots
                     .get_bot(&p.bot_id)
-                    .map_err(board_error)?
+                    .map_err(bot_error)?
                     .ok_or_else(|| error(404, "Unknown bot"))?,
             ),
             RpcCall::BotUpsert(p) => {
                 let prev = self.hub.storage.get_bot(&p.bot_id).map_err(internal)?;
-                let bot = self.bots.upsert_bot(p, now_ms()).map_err(board_error)?;
+                let bot = self.bots.upsert_bot(p, now_ms()).map_err(bot_error)?;
                 if let Some(prev) = prev
                     && (prev.default_profile != bot.default_profile
                         || prev.host_node_id != bot.host_node_id
@@ -1181,7 +643,7 @@ impl GatewayState {
                 let (deleted, deactivated) = self
                     .bots
                     .delete_bot_with_deactivated(&p.bot_id)
-                    .map_err(board_error)?;
+                    .map_err(bot_error)?;
                 if deleted {
                     for binding in active_bindings {
                         self.record_and_broadcast_op(
@@ -1224,13 +686,13 @@ impl GatewayState {
                 }
                 encode(BotDeleteResult { deleted })
             }
-            RpcCall::BotMindGet(p) => encode(self.bots.get_mind(&p.bot_id).map_err(board_error)?),
+            RpcCall::BotMindGet(p) => encode(self.bots.get_mind(&p.bot_id).map_err(bot_error)?),
             RpcCall::BotMindPut(p) => {
                 let access_mode = self.bot_mind_access_mode_for_local(&p.bot_id)?;
                 encode(self.lody_bot_mind_put_with_access(p, access_mode).await?)
             }
             RpcCall::BotWake(p) => {
-                let outcome = self.bots.wake_bot(&p.bot_id, now_ms()).map_err(board_error)?;
+                let outcome = self.bots.wake_bot(&p.bot_id, now_ms()).map_err(bot_error)?;
                 self.record_and_broadcast_op(
                     "bot",
                     &outcome.bot.bot_id.0,
@@ -1247,7 +709,13 @@ impl GatewayState {
                 encode(saved)
             }
             RpcCall::BotSleep(p) => {
-                let bot = self.bots.sleep_bot(&p.bot_id, now_ms()).map_err(board_error)?;
+                let bot = self
+                    .bots
+                    .sleep_bot(&p.bot_id, now_ms())
+                    .map_err(bot_error)?;
+                if let Some(id) = &bot.home_thread_id {
+                    self.release_idle_endpoint(id);
+                }
                 self.record_and_broadcast_op("bot", &bot.bot_id.0, "upsert", json!(bot))?;
                 let saved = self
                     .hub
@@ -1379,11 +847,11 @@ impl GatewayState {
                 }
                 encode(BotBindingDeleteResult { deleted })
             }
-            RpcCall::TakeoverList(p) => encode(self.takeovers.list(p).map_err(board_error)?),
+            RpcCall::TakeoverList(p) => encode(self.takeovers.list(p).map_err(bot_error)?),
             RpcCall::TakeoverBind(p) => encode(self.bind_takeover_and_replicate(p)?),
             RpcCall::TakeoverUnbind(p) => {
                 let tid = p.takeover_id.clone();
-                let unbound = self.takeovers.unbind(p, now_ms()).map_err(board_error)?;
+                let unbound = self.takeovers.unbind(p, now_ms()).map_err(bot_error)?;
                 if unbound {
                     self.record_and_broadcast_op("takeover", &tid.0, "delete", json!({}))?;
                     if let Some(updated) = self
@@ -1414,7 +882,7 @@ impl GatewayState {
                 let unbound = self
                     .takeovers
                     .unbind(TakeoverUnbindParams { takeover_id: p.takeover_id }, now_ms())
-                    .map_err(board_error)?;
+                    .map_err(bot_error)?;
                 if unbound {
                     self.record_and_broadcast_op("takeover", &tid.0, "delete", json!({}))?;
                     if let Some(updated) = self
@@ -1437,7 +905,7 @@ impl GatewayState {
         let (takeover, deactivated) = self
             .takeovers
             .bind_with_deactivated(p, now_ms())
-            .map_err(board_error)?;
+            .map_err(bot_error)?;
         for old in deactivated {
             self.bots.invalidate_mind_sessions(&old.bot_id);
             self.record_and_broadcast_op("takeover", &old.takeover_id.0, "delete", json!({}))?;

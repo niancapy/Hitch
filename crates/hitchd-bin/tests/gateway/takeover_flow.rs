@@ -1,5 +1,5 @@
 use super::*;
-use mesh::{node, pair};
+use mesh::{bot_node, pair};
 use std::{fs, path::Path};
 
 pub(super) fn init_repo_with_remote(root: &Path, remote_url: Option<&str>, extra_files: &[(&str, &str)]) {
@@ -53,8 +53,8 @@ where
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_node_mesh_inspect_auto_merge_takeover_and_idempotency() {
-    let a = node().await;
-    let b = node().await;
+    let a = bot_node().await;
+    let b = bot_node().await;
     let mut ws = a.connect().await;
     pair(&mut ws, &b).await;
 
@@ -280,7 +280,7 @@ async fn dual_node_mesh_inspect_auto_merge_takeover_and_idempotency() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn different_or_missing_remotes_avoid_accidental_merge_and_secrets_block_execution() {
-    let a = node().await;
+    let a = bot_node().await;
     let mut ws = a.connect().await;
 
     let bot_id = BotId("bot-guard-test".into());

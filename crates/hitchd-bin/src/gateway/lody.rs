@@ -78,6 +78,8 @@ pub trait CapabilityProbeProvider: Send + Sync {
     }
 }
 
+pub(super) const DEFAULT_MODES: [&str; 3] = ["ask", "auto", "full_access"];
+
 fn build_capability_from_probe(
     slot: &NodeAgentSlotConfig,
     probe: Option<&NodeAgentProbeStatus>,
@@ -169,11 +171,7 @@ fn build_capability_from_probe(
         slot_key,
         version,
         models,
-        vec![
-            "read_only".to_owned(),
-            "ask".to_owned(),
-            "auto".to_owned(),
-        ],
+        DEFAULT_MODES.map(String::from).to_vec(),
         has_model_select,
         probed_at_ms,
     )
@@ -380,7 +378,7 @@ pub(super) fn parse_adapter_slot_str(raw: &str) -> RpcResult<AdapterKind> {
 
 pub(super) fn canonical_permission_mode(mode: PermissionMode) -> &'static str {
     match mode {
-        PermissionMode::ReadOnly => "read_only",
+        PermissionMode::FullAccess => "full_access",
         PermissionMode::Ask => "ask",
         PermissionMode::Auto => "auto",
     }
@@ -388,8 +386,8 @@ pub(super) fn canonical_permission_mode(mode: PermissionMode) -> &'static str {
 
 pub(super) fn parse_permission_mode_str(raw: &str) -> RpcResult<PermissionMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "read_only" => Ok(PermissionMode::ReadOnly),
-        "ask" => Ok(PermissionMode::Ask),
+        "ask" | "read_only" => Ok(PermissionMode::Ask),
+        "full_access" => Ok(PermissionMode::FullAccess),
         "auto" => Ok(PermissionMode::Auto),
         _ => Err(invalid()),
     }
@@ -580,9 +578,10 @@ impl GatewayState {
             return Err(invalid());
         }
         validate_frozen_config(&params.frozen_config)?;
-        self.thread(&params.thread_id)?;
-        let queue_id =
-            QueuedMessageId::new(format!("q-{}", Uuid::new_v4())).map_err(internal)?;
+        if self.thread(&params.thread_id)?.thread_kind == ThreadKind::BotHome {
+            self.require_bots()?;
+        }
+        let queue_id = QueuedMessageId::new(format!("q-{}", Uuid::new_v4())).map_err(internal)?;
         let item = self
             .hub
             .storage
@@ -689,6 +688,9 @@ impl GatewayState {
             else {
                 return Ok(None);
             };
+            if !self.bots_enabled && thread.thread_kind == ThreadKind::BotHome {
+                return Ok(None);
+            }
             let prelocked = match self.try_lock_session_and_workspace(&thread, true) {
                 Ok(guards) => guards,
                 Err(err) if err.code == 409 => return Ok(None),
@@ -817,7 +819,9 @@ impl GatewayState {
         let mut records = Vec::new();
 
         for thread in threads {
-            if self.remote(&thread.origin_node_id) {
+            if (!self.bots_enabled && thread.thread_kind == ThreadKind::BotHome)
+                || self.remote(&thread.origin_node_id)
+            {
                 continue;
             }
             // Active in-memory session cannot be an interrupted leftover from a prior process.
@@ -894,6 +898,7 @@ impl GatewayState {
                 continue;
             }
             if let Ok(Some(thread)) = self.hub.storage.get_thread(&pending.thread_id)
+                && (self.bots_enabled || thread.thread_kind != ThreadKind::BotHome)
                 && !self.remote(&thread.origin_node_id)
             {
                 self.spawn_delayed_continuation(pending);

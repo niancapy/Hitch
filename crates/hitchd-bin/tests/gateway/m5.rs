@@ -1,6 +1,5 @@
 use super::*;
-use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};
-use mesh::{node, pair};
+use mesh::{bot_node, node, pair};
 use std::{fs, path::Path};
 
 pub(super) fn init_git_repo(root: &Path) {
@@ -316,263 +315,8 @@ async fn cross_node_mounts_fencing_lease_and_stale_epoch_rejection() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cross_node_deterministic_verify_gate_loop_halt_and_dag_unlock() {
-    let (a, b) = (node().await, node().await);
-    let mut ws_a = a.connect().await;
-    let mut ws_b = b.connect().await;
-    let mut events_a = a.connect().await;
-    pair(&mut ws_a, &b).await;
-
-    let repo_b = b.dir.path().join("remote_git_repo");
-    init_git_repo(&repo_b);
-    let check_script = b.dir.path().join("check_gate.cjs");
-    fs::write(
-        &check_script,
-        "const fs = require('node:fs');\nif (!fs.existsSync('gate.ok')) {\n  console.error('gate fail sk-leak12345678');\n  process.exit(1);\n}\n",
-    )
-    .unwrap();
-    let verify_cmd = "node ../check_gate.cjs".to_owned();
-
-    let proj = call(
-        &mut ws_a,
-        "project.upsert",
-        json!({
-            "project_id": "proj-board",
-            "name": "Board Project",
-            "max_auto_cycles": 3,
-            "verify_commands": []
-        }),
-    )
-    .await;
-    assert_eq!(proj["result"]["project_id"], "proj-board", "{proj}");
-
-    wait_until(|| async {
-        b.hub
-            .storage
-            .get_project(&ProjectId("proj-board".into()))
-            .unwrap()
-            .is_some()
-    })
-    .await;
-
-    let mount_b = call(
-        &mut ws_b,
-        "mount.upsert",
-        json!({
-            "mount_id": "mnt-remote-b",
-            "project_id": "proj-board",
-            "node_id": b.node,
-            "role": "windows-debug",
-            "local_path": repo_b.to_str().unwrap(),
-            "strategy_kind": "in_place_exclusive",
-            "verify_commands": [verify_cmd]
-        }),
-    )
-    .await;
-    assert_eq!(mount_b["result"]["mount_id"], "mnt-remote-b", "{mount_b}");
-
-    wait_until(|| async {
-        a.hub
-            .storage
-            .get_mount(&MountId("mnt-remote-b".into()))
-            .unwrap()
-            .is_some()
-    })
-    .await;
-
-    // Create upstream issue-1 targeting node B's mount, and downstream issue-2 blocked by issue-1.
-    let issue1 = call(
-        &mut ws_a,
-        "board.issue_create",
-        json!({
-            "project_id": "proj-board",
-            "issue_id": "issue-1",
-            "title": "Fix Windows driver",
-            "description_md": "Must pass verify gate on node B",
-            "target_mount_id": "mnt-remote-b"
-        }),
-    )
-    .await;
-    assert_eq!(issue1["result"]["column_state"], "todo", "{issue1}");
-
-    let issue2 = call(
-        &mut ws_a,
-        "board.issue_create",
-        json!({
-            "project_id": "proj-board",
-            "issue_id": "issue-2",
-            "title": "Package release",
-            "blocked_by": ["issue-1"]
-        }),
-    )
-    .await;
-    assert_eq!(issue2["result"]["column_state"], "blocked", "{issue2}");
-    let issue3 = call(
-        &mut ws_a,
-        "board.issue_create",
-        json!({"project_id":"proj-board", "issue_id":"issue-3", "title":"Publish", "blocked_by":["issue-1"]}),
-    ).await;
-    assert_eq!(issue3["result"]["column_state"], "blocked", "{issue3}");
-
-    // Move issue-1 into in_progress.
-    let moved = call(
-        &mut ws_a,
-        "board.issue_move",
-        json!({"issue_id": "issue-1", "target_column": "in_progress"}),
-    )
-    .await;
-    assert_eq!(moved["result"]["issue"]["column_state"], "in_progress");
-
-    // 3 consecutive failed attempts to enter in_review -> remote execution on B -> LoopHalted on 3rd.
-    for attempt in 1..=3u32 {
-        let res = call(
-            &mut ws_a,
-            "board.issue_move",
-            json!({"issue_id": "issue-1", "target_column": "in_review"}),
-        )
-        .await;
-        assert_eq!(res["result"]["gate_passed"], false, "attempt {attempt}: {res}");
-        assert_eq!(res["result"]["issue"]["auto_retry_count"], attempt);
-        let receipt = &res["result"]["receipt"];
-        assert_eq!(receipt["executed_on_node"], b.node);
-        assert_eq!(receipt["mount_id"], "mnt-remote-b");
-        assert_eq!(receipt["exit_code"], 1);
-        assert_eq!(receipt["git_tree_oid"].as_str().unwrap().len(), 40);
-        let stderr = receipt["stderr_tail"].as_str().unwrap();
-        assert!(!stderr.contains("sk-leak12345678"), "secret leaked: {stderr}");
-        if attempt < 3 {
-            assert_eq!(res["result"]["loop_halted"], false);
-            assert_eq!(res["result"]["issue"]["column_state"], "in_progress");
-        } else {
-            assert_eq!(res["result"]["loop_halted"], true);
-            assert_eq!(res["result"]["issue"]["column_state"], "blocked");
-        }
-    }
-
-    // Real-time WebSocket subscriber receives InboxItem::LoopHalted.
-    let halted_event = recv_event_matching(&mut events_a, |msg| {
-        msg["method"] == "event.inbox_item" && msg["params"]["kind"] == "loop_halted"
-    })
-    .await;
-    assert_eq!(halted_event["params"]["issue_id"], "issue-1");
-    assert_eq!(halted_event["params"]["auto_retry_count"], 3);
-
-    // Non-human move while loop-halted must fail.
-    let blocked_retry = call(
-        &mut ws_a,
-        "board.issue_move",
-        json!({"issue_id": "issue-1", "target_column": "in_progress"}),
-    )
-    .await;
-    assert!(blocked_retry.get("error").is_some(), "{blocked_retry}");
-
-    // Human resumes card + appends steer comment (safe even without active running thread).
-    let resumed = call(
-        &mut ws_a,
-        "board.issue_move",
-        json!({
-            "issue_id": "issue-1",
-            "target_column": "in_progress",
-            "bypass_gate_by_human": true
-        }),
-    )
-    .await;
-    assert_eq!(resumed["result"]["issue"]["column_state"], "in_progress");
-    assert_eq!(resumed["result"]["issue"]["auto_retry_count"], 0);
-
-    let steer = call(
-        &mut ws_a,
-        "board.comment_add",
-        json!({
-            "issue_id": "issue-1",
-            "author_kind": "human",
-            "author_id": "alice",
-            "is_steer": true,
-            "body_md": "Create gate.ok to pass remote verify"
-        }),
-    )
-    .await;
-    assert_eq!(steer["result"]["is_steer"], true, "{steer}");
-
-    // Fix the workspace on node B so verify_commands exits 0.
-    fs::write(repo_b.join("gate.ok"), "ready\n").unwrap();
-    let expected_tree_oid = hitchd_workspace::verify::run_verify_commands(
-        &hitchd_workspace::verify::VerifyCommandSpec::new(
-            "mnt-remote-b",
-            NodeId(b.node.clone()),
-            &repo_b,
-            vec!["exit 0".into()],
-        ),
-        &hitchd_storage::SecretRedactor::default(),
-    )
-    .await
-    .unwrap()
-    .git_tree_oid;
-
-    let passed = call(
-        &mut ws_a,
-        "board.issue_move",
-        json!({"issue_id": "issue-1", "target_column": "in_review"}),
-    )
-    .await;
-    assert_eq!(passed["result"]["gate_passed"], true, "{passed}");
-    assert_eq!(passed["result"]["issue"]["column_state"], "in_review");
-    assert_eq!(passed["result"]["receipt"]["executed_on_node"], b.node);
-    assert_eq!(passed["result"]["receipt"]["exit_code"], 0);
-    assert_eq!(
-        passed["result"]["receipt"]["git_tree_oid"],
-        expected_tree_oid
-    );
-
-    let review_event = recv_event_matching(&mut events_a, |msg| {
-        msg["method"] == "event.inbox_item" && msg["params"]["kind"] == "review_ready"
-    })
-    .await;
-    assert_eq!(review_event["params"]["issue_id"], "issue-1");
-    assert_eq!(
-        review_event["params"]["verify_receipt"]["git_tree_oid"],
-        expected_tree_oid
-    );
-
-    // The move and each unlock must replicate in HLC order.
-    let shipped = call(
-        &mut ws_a,
-        "board.issue_move",
-        json!({"issue_id": "issue-1", "target_column": "done"}),
-    )
-    .await;
-    assert_eq!(shipped["result"]["issue"]["column_state"], "done");
-    assert_eq!(
-        shipped["result"]["unlocked_issue_ids"],
-        json!(["issue-2", "issue-3"])
-    );
-    wait_until(|| async {
-        ["issue-2", "issue-3"].iter().all(|id| {
-            b.hub
-                .storage
-                .get_board_issue(&IssueId((*id).into()))
-                .unwrap()
-                .is_some_and(|issue| issue.column_state == BoardColumnState::Todo)
-        })
-    })
-    .await;
-    let keys = ["issue-1", "issue-2", "issue-3"].map(|id| {
-        b.hub
-            .storage
-            .get_board_issue(&IssueId(id.into()))
-            .unwrap()
-            .unwrap()
-            .last_hlc_key
-    });
-    assert!(keys[0] < keys[1] && keys[1] < keys[2], "{keys:?}");
-
-    let issue2_after = call(&mut ws_a, "board.issue_get", json!({"issue_id": "issue-2"})).await;
-    assert_eq!(issue2_after["result"]["column_state"], "todo");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resident_bot_dual_fence_capability_token_wake_dedup_and_takeover_handoff() {
-    let (a, b) = (node().await, node().await);
+async fn bot_dual_fence_capability_token_wake_and_takeover_handoff() {
+    let (a, b) = (bot_node().await, bot_node().await);
     let mut ws_a = a.connect().await;
     let mut events_a = a.connect().await;
     pair(&mut ws_a, &b).await;
@@ -644,41 +388,25 @@ async fn resident_bot_dual_fence_capability_token_wake_dedup_and_takeover_handof
     let slept = call(&mut ws_a, "bot.sleep", json!({"bot_id": "bot-restricted"})).await;
     assert_eq!(slept["result"]["sleep_status"], "sleeping");
 
-    // Wake without changing SOUL.md or MEMORY.md -> zero re-injection.
+    // An unchanged wake keeps both document hashes.
     let woke1 = call(&mut ws_a, "bot.wake", json!({"bot_id": "bot-restricted"})).await;
     assert_eq!(woke1["result"]["sleep_status"], "awake");
     assert_eq!(
-        a.state
-            .last_bot_wake_injection(&BotId("bot-restricted".into())),
-        Some((false, false))
+        woke1["result"]["soul_sha256"],
+        slept["result"]["soul_sha256"]
     );
-
-    // Sleep, mutate SOUL.md on disk, wake -> only SOUL.md re-injected.
+    assert_eq!(
+        woke1["result"]["memory_sha256"],
+        slept["result"]["memory_sha256"]
+    );
     call(&mut ws_a, "bot.sleep", json!({"bot_id": "bot-restricted"})).await;
     fs::write(&soul_path, "# Soul v2\nUpdated instructions.").unwrap();
-    call(&mut ws_a, "bot.wake", json!({"bot_id": "bot-restricted"})).await;
-    assert_eq!(
-        a.state
-            .last_bot_wake_injection(&BotId("bot-restricted".into())),
-        Some((true, false))
+    let woke = call(&mut ws_a, "bot.wake", json!({"bot_id": "bot-restricted"})).await;
+    assert_eq!(woke["result"]["sleep_status"], "awake");
+    assert_ne!(
+        woke["result"]["soul_sha256"],
+        woke1["result"]["soul_sha256"]
     );
-
-    // Idle sweep puts bots inactive >= 30 minutes to sleep automatically.
-    let last_active = a
-        .state
-        .bots()
-        .get_bot(&BotId("bot-restricted".into()))
-        .unwrap()
-        .unwrap()
-        .last_active_at_ms;
-    let swept = a
-        .state
-        .sweep_idle_bots(last_active + 31 * 60 * 1000)
-        .unwrap();
-    assert!(swept.contains(&BotId("bot-restricted".into())));
-    let after_sweep = call(&mut ws_a, "bot.get", json!({"bot_id": "bot-restricted"})).await;
-    assert_eq!(after_sweep["result"]["sleep_status"], "sleeping");
-
     // 3. ProjectTakeover handoff: binding a new lead automatically deactivates the old lead.
     let t1 = call(
         &mut ws_a,
@@ -824,196 +552,8 @@ async fn resident_bot_dual_fence_capability_token_wake_dedup_and_takeover_handof
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn board_mcp_real_subprocess_stdio_and_no_gate_bypass() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo_dir = dir.path().join("repo");
-    init_git_repo(&repo_dir);
-    fs::write(dir.path().join("fail_gate.cjs"), "process.exit(1);\n").unwrap();
-
-    // Seed project and failing verify mount in SQLite before launching `hitchd board-mcp`.
-    let node_id = {
-        let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
-        let node = NodeId(state.registry.config().node_id.clone());
-        state
-            .hub
-            .storage
-            .upsert_project(&Project {
-                project_id: ProjectId("proj-mcp".into()),
-                name: "MCP Project".into(),
-                conventions_path: None,
-                max_auto_cycles: 3,
-                verify_commands: vec![],
-                last_hlc_key: String::new(),
-                deleted: false,
-            })
-            .unwrap();
-        state
-            .hub
-            .storage
-            .upsert_mount(&ProjectMount {
-                mount_id: MountId("mnt-mcp".into()),
-                project_id: ProjectId("proj-mcp".into()),
-                node_id: node.clone(),
-                role: MountRole::PrimaryDev,
-                local_path: repo_dir.to_str().unwrap().to_owned(),
-                strategy_kind: WorkspaceStrategyKind::GitWorktree,
-                worktree_include: vec![],
-                setup_commands: vec![],
-                verify_commands: vec!["node ../fail_gate.cjs".into()],
-                last_hlc_key: String::new(),
-                deleted: false,
-            })
-            .unwrap();
-        node.0
-    };
-
-    let mut child = ManagedChild::spawn(
-        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
-            .cwd(dir.path())
-            .env("HITCH_HOME", dir.path())
-            .args(["board-mcp", "--depth", "0", "--visible-nodes", &node_id]),
-    )
-    .unwrap();
-
-    let mut stdin = child.take_stdin().unwrap();
-    let requests = [
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
-        json!({
-            "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{
-                "name":"board_issue_create",
-                "arguments":{
-                    "project_id":"proj-mcp",
-                    "issue_id":"mcp-issue-1",
-                    "title":"MCP Created Issue",
-                    "target_mount_id":"mnt-mcp"
-                }
-            }
-        }),
-        // Attempt to bypass verify gate via MCP -> must be stripped & enforced!
-        json!({
-            "jsonrpc":"2.0","id":4,"method":"tools/call",
-            "params":{
-                "name":"board_issue_move",
-                "arguments":{
-                    "issue_id":"mcp-issue-1",
-                    "target_column":"in_review",
-                    "bypass_gate_by_human":true
-                }
-            }
-        }),
-        json!({
-            "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{
-                "name":"board_comment_add",
-                "arguments":{
-                    "issue_id":"mcp-issue-1",
-                    "author_kind":"bot",
-                    "author_id":"lead-bot",
-                    "is_steer":false,
-                    "body_md":"Gate failed as expected"
-                }
-            }
-        }),
-    ];
-    for req in &requests {
-        stdin
-            .write_all(format!("{req}\n").as_bytes())
-            .await
-            .unwrap();
-    }
-    drop(stdin);
-
-    let output = child
-        .wait_with_output_timeout(Duration::from_secs(15))
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let replies: Vec<Value> = std::str::from_utf8(&output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(replies.len(), 5);
-    let by_id = |id: i64| -> &Value {
-        replies
-            .iter()
-            .find(|r| r["id"] == id)
-            .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
-    };
-    assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "board-mcp");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 8);
-    assert_eq!(by_id(3)["result"]["isError"], false);
-    assert_eq!(
-        by_id(3)["result"]["structuredContent"]["issue_id"],
-        "mcp-issue-1"
-    );
-    // Gate bypass attempt MUST fail the verify gate and bounce back to in_progress.
-    assert_eq!(by_id(4)["result"]["isError"], false, "{}", by_id(4));
-    assert_eq!(
-        by_id(4)["result"]["structuredContent"]["gate_passed"],
-        false
-    );
-    assert_eq!(
-        by_id(4)["result"]["structuredContent"]["issue"]["column_state"],
-        "in_progress"
-    );
-    assert_eq!(
-        by_id(4)["result"]["structuredContent"]["issue"]["auto_retry_count"],
-        1
-    );
-    assert_eq!(by_id(5)["result"]["isError"], false);
-    assert_eq!(
-        by_id(5)["result"]["structuredContent"]["body_md"],
-        "Gate failed as expected"
-    );
-
-    // Depth >= 1 sub-worker must be denied board-mcp tools with MaxDepthExceeded.
-    let mut sub = ManagedChild::spawn(
-        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
-            .cwd(dir.path())
-            .env("HITCH_HOME", dir.path())
-            .args(["board-mcp", "--depth", "1"]),
-    )
-    .unwrap();
-    let mut sub_in = sub.take_stdin().unwrap();
-    sub_in
-        .write_all(
-            format!(
-                "{}\n",
-                json!({
-                    "jsonrpc":"2.0","id":1,"method":"tools/call",
-                    "params":{"name":"board_project_list","arguments":{}}
-                })
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    drop(sub_in);
-    let sub_out = sub
-        .wait_with_output_timeout(Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert!(sub_out.status.success());
-    let sub_reply: Value = serde_json::from_str(std::str::from_utf8(&sub_out.stdout).unwrap().trim()).unwrap();
-    assert_eq!(sub_reply["result"]["isError"], true);
-    assert!(
-        sub_reply["result"]["structuredContent"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("MaxDepthExceeded")
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_restart_recovers_all_m5_persisted_entities() {
-    let srv = node().await;
+    let srv = bot_node().await;
     let dir = srv.dir.clone();
     let node_id = srv.node.clone();
     let repo_dir = dir.path().join("persist_repo");
@@ -1059,29 +599,6 @@ async fn cold_restart_recovers_all_m5_persisted_entities() {
 
     call(
         &mut ws,
-        "board.issue_create",
-        json!({
-            "project_id": "proj-persist",
-            "issue_id": "iss-persist",
-            "title": "Persisted Card",
-            "target_mount_id": "mnt-persist"
-        }),
-    )
-    .await;
-    call(
-        &mut ws,
-        "board.comment_add",
-        json!({
-            "issue_id": "iss-persist",
-            "author_kind": "human",
-            "author_id": "owner",
-            "is_steer": false,
-            "body_md": "Survives restart"
-        }),
-    )
-    .await;
-    call(
-        &mut ws,
         "bot.upsert",
         json!({
             "bot_id": "bot-persist",
@@ -1120,7 +637,9 @@ async fn cold_restart_recovers_all_m5_persisted_entities() {
     ws.close(None).await.unwrap();
     drop(ws);
     srv.shutdown().await;
-    let reopened = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let reopened = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
     let restarted = Server::bind(dir, reopened).await;
     let mut ws2 = restarted.connect().await;
 
@@ -1143,13 +662,6 @@ async fn cold_restart_recovers_all_m5_persisted_entities() {
     .await;
     assert_eq!(lease_check["result"]["valid"], true, "{lease_check}");
     assert_eq!(lease_check["result"]["current_epoch"], 1);
-
-    let issue = call(&mut ws2, "board.issue_get", json!({"issue_id": "iss-persist"})).await;
-    assert_eq!(issue["result"]["title"], "Persisted Card");
-
-    let comments = call(&mut ws2, "board.comment_list", json!({"issue_id": "iss-persist"})).await;
-    assert_eq!(comments["result"].as_array().unwrap().len(), 1);
-    assert_eq!(comments["result"][0]["body_md"], "Survives restart");
 
     let bot = call(&mut ws2, "bot.get", json!({"bot_id": "bot-persist"})).await;
     assert_eq!(bot["result"]["name"], "Persistent Bot");
@@ -1452,151 +964,8 @@ async fn p1_8_remote_lease_enforces_origin_node_and_safe_integer_ttl() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p0_3_receive_board_verify_rejects_unconfigured_mismatched_and_readonly_commands() {
-    let (a, b) = (node().await, node().await);
-    let mut ws_a = a.connect().await;
-    let mut ws_b = b.connect().await;
-    pair(&mut ws_a, &b).await;
-
-    let repo_empty = b.dir.path().join("repo_empty");
-    let repo_proj = b.dir.path().join("repo_proj");
-    let repo_ro = b.dir.path().join("repo_ro");
-    init_git_repo(&repo_empty);
-    init_git_repo(&repo_proj);
-    init_git_repo(&repo_ro);
-
-    call(
-        &mut ws_b,
-        "project.upsert",
-        json!({"project_id": "proj-no-verify", "name": "No Verify", "verify_commands": []}),
-    )
-    .await;
-    call(
-        &mut ws_b,
-        "mount.upsert",
-        json!({
-            "mount_id": "mnt-no-verify",
-            "project_id": "proj-no-verify",
-            "node_id": b.node,
-            "role": "primary-dev",
-            "local_path": repo_empty.to_str().unwrap(),
-            "strategy_kind": "git_worktree",
-            "verify_commands": []
-        }),
-    )
-    .await;
-
-    call(
-        &mut ws_b,
-        "project.upsert",
-        json!({
-            "project_id": "proj-with-verify",
-            "name": "With Verify",
-            "verify_commands": ["exit 0"]
-        }),
-    )
-    .await;
-    call(
-        &mut ws_b,
-        "mount.upsert",
-        json!({
-            "mount_id": "mnt-inherit-verify",
-            "project_id": "proj-with-verify",
-            "node_id": b.node,
-            "role": "primary-dev",
-            "local_path": repo_proj.to_str().unwrap(),
-            "strategy_kind": "git_worktree",
-            "verify_commands": []
-        }),
-    )
-    .await;
-    call(
-        &mut ws_b,
-        "mount.upsert",
-        json!({
-            "mount_id": "mnt-ro-verify",
-            "project_id": "proj-with-verify",
-            "node_id": b.node,
-            "role": "readonly-spec",
-            "local_path": repo_ro.to_str().unwrap(),
-            "strategy_kind": "read_only",
-            "verify_commands": ["exit 0"]
-        }),
-    )
-    .await;
-
-    let b_node = NodeId(b.node.clone());
-
-    // 1. Neither mount nor project has verify_commands -> forged command MUST be rejected & never run.
-    let err1 = a
-        .state
-        .remote_verify_mount(
-            &b_node,
-            &MountId("mnt-no-verify".into()),
-            &["node -e \"require('node:fs').writeFileSync('hacked.txt','1')\"".into()],
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err1.code, 403, "{err1:?}");
-    assert!(!repo_empty.join("hacked.txt").exists());
-
-    // 2. Project has verify_commands, mount inherits -> forged mismatched command MUST be rejected.
-    let err2 = a
-        .state
-        .remote_verify_mount(
-            &b_node,
-            &MountId("mnt-inherit-verify".into()),
-            &["node -e \"require('node:fs').writeFileSync('hacked2.txt','1')\"".into()],
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err2.code, 403, "{err2:?}");
-    assert!(!repo_proj.join("hacked2.txt").exists());
-
-    let err3 = a
-        .state
-        .remote_verify_mount(
-            &b_node,
-            &MountId("mnt-inherit-verify".into()),
-            &["true".into()],
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err3.code, 403, "{err3:?}");
-
-    // 3. Matching project-level fallback verify command succeeds.
-    let ok = a
-        .state
-        .remote_verify_mount(
-            &b_node,
-            &MountId("mnt-inherit-verify".into()),
-            &["exit 0".into()],
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(ok.exit_code, 0);
-
-    // 4. ReadOnly mount rejects remote verify execution.
-    let err_ro = a
-        .state
-        .remote_verify_mount(
-            &b_node,
-            &MountId("mnt-ro-verify".into()),
-            &["exit 0".into()],
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err_ro.code, 403, "{err_ro:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p0_4_bot_token_issuer_and_bot_id_checks_reject_spoofing_and_replay() {
-    let (a, b, c) = (node().await, node().await, node().await);
+    let (a, b, c) = (bot_node().await, bot_node().await, bot_node().await);
     let mut ws_a = a.connect().await;
     let mut ws_b = b.connect().await;
     let mut ws_c = c.connect().await;
@@ -1684,19 +1053,6 @@ async fn p0_4_bot_token_issuer_and_bot_id_checks_reject_spoofing_and_replay() {
         .await
         .unwrap_err();
     assert_eq!(replay_dispatch.code, 403, "{replay_dispatch:?}");
-
-    // (c-2) Node C replays Node A's legitimately signed token to Node B via board_verify -> MUST be rejected (issuer != origin).
-    let replay_verify = c
-        .state
-        .remote_verify_mount(
-            &b_node,
-            &MountId("mnt-p04".into()),
-            &["exit 0".into()],
-            Some(token_a),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(replay_verify.code, 403, "{replay_verify:?}");
 }
 
 fn write_codex_probe_stub(dir: &std::path::Path) -> String {
@@ -1727,7 +1083,13 @@ async fn p0_4_real_cross_node_worker_spawn_enforces_bot_capability_token_end_to_
     cfg_a.agents.codex.enabled = true;
     cfg_a.agents.codex.binary_path = Some(write_codex_probe_stub(dir_a.path()));
     cfg_a.save_atomic(&home_a).unwrap();
-    let a = Server::bind(dir_a, GatewayState::open(home_a).unwrap()).await;
+    let a = Server::bind(
+        dir_a,
+        GatewayState::open(home_a)
+            .unwrap()
+            .with_bots_enabled_for_test(),
+    )
+    .await;
 
     let dir_b = tempfile::tempdir().unwrap();
     let home_b = HitchHomePaths::new(dir_b.path());
@@ -1735,7 +1097,9 @@ async fn p0_4_real_cross_node_worker_spawn_enforces_bot_capability_token_end_to_
     cfg_b.agents.codex.enabled = true;
     cfg_b.agents.codex.binary_path = Some(write_codex_probe_stub(dir_b.path()));
     cfg_b.save_atomic(&home_b).unwrap();
-    let mut state_b = GatewayState::open(home_b).unwrap();
+    let mut state_b = GatewayState::open(home_b)
+        .unwrap()
+        .with_bots_enabled_for_test();
     state_b.spawner = Arc::new(Mock::default());
     let b = Server::bind(dir_b, state_b).await;
 
@@ -1936,7 +1300,7 @@ async fn p1_5_remote_higher_hlc_bot_and_takeover_updates_not_dropped_after_local
     };
     use uuid::Uuid;
 
-    let a = node().await;
+    let a = bot_node().await;
     let mut ws_a = a.connect().await;
 
     call(
@@ -2268,7 +1632,9 @@ async fn p1_7_bot_on_sleep_releases_idle_home_thread_acp_endpoint() {
     let mut cfg = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
     cfg.agents.codex.enabled = true;
     cfg.save_atomic(&home).unwrap();
-    let mut state = GatewayState::open(home).unwrap();
+    let mut state = GatewayState::open(home)
+        .unwrap()
+        .with_bots_enabled_for_test();
     state.spawner = Arc::new(CountingSpawner {
         live: live_endpoints.clone(),
     });
@@ -2329,10 +1695,6 @@ async fn p1_7_bot_on_sleep_releases_idle_home_thread_acp_endpoint() {
     let slept = call(&mut ws, "bot.sleep", json!({"bot_id": "bot-sleeper"})).await;
     assert_eq!(slept["result"]["sleep_status"], "sleeping", "{slept}");
     assert_eq!(
-        server.state.bot_sleep_count(&BotId("bot-sleeper".into())),
-        1
-    );
-    assert_eq!(
         live_endpoints.load(Ordering::SeqCst),
         0,
         "on_sleep must release the bot's idle home_thread_id ACP endpoint"
@@ -2359,7 +1721,7 @@ async fn p1_5_ws_broadcasts_carry_monotonic_canonical_hlc_keys_for_bot_and_takeo
         );
     }
 
-    let a = node().await;
+    let a = bot_node().await;
     let mut ws = a.connect().await;
     let mut events = a.connect().await;
 
@@ -2583,50 +1945,5 @@ async fn p1_5_ws_broadcasts_carry_monotonic_canonical_hlc_keys_for_bot_and_takeo
     assert!(
         hlc_bot_del > hlc_bot_5,
         "bot delete HLC {hlc_bot_del:?} must be strictly greater than {hlc_bot_5:?}"
-    );
-
-    // 10. Idle sweep -> sleeping broadcast carries strictly greater canonical HLC.
-    call(
-        &mut ws,
-        "bot.upsert",
-        json!({
-            "bot_id": "bot-ws-sweep",
-            "name": "Sweep Bot",
-            "host_node_id": a.node,
-            "visible_nodes": [a.node],
-            "default_profile": "prof-rust"
-        }),
-    )
-    .await;
-    let sweep_ev1 = recv_event_matching(&mut events, |msg| {
-        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-sweep"
-    })
-    .await;
-    let hlc_sweep_1 = sweep_ev1["params"]["last_hlc_key"].as_str().unwrap().to_owned();
-    assert_canonical_hlc(&hlc_sweep_1, &a.node, "sweep bot create");
-
-    let last_active = a
-        .state
-        .bots()
-        .get_bot(&BotId("bot-ws-sweep".into()))
-        .unwrap()
-        .unwrap()
-        .last_active_at_ms;
-    let swept = a
-        .state
-        .sweep_idle_bots(last_active + 31 * 60 * 1000)
-        .unwrap();
-    assert!(swept.contains(&BotId("bot-ws-sweep".into())));
-
-    let sweep_ev2 = recv_event_matching(&mut events, |msg| {
-        msg["method"] == "event.bot_updated" && msg["params"]["bot_id"] == "bot-ws-sweep"
-    })
-    .await;
-    let hlc_sweep_2 = sweep_ev2["params"]["last_hlc_key"].as_str().unwrap().to_owned();
-    assert_eq!(sweep_ev2["params"]["sleep_status"], "sleeping");
-    assert_canonical_hlc(&hlc_sweep_2, &a.node, "sweep bot sleep");
-    assert!(
-        hlc_sweep_2 > hlc_sweep_1,
-        "sweep bot HLC {hlc_sweep_2:?} must be strictly greater than {hlc_sweep_1:?}"
     );
 }

@@ -84,7 +84,7 @@ impl GatewayState {
         }
         catalog.modes.retain(valid);
         if catalog.modes.is_empty() && slot.enabled {
-            catalog.modes = ["read_only", "ask", "auto"].map(String::from).to_vec();
+            catalog.modes = super::lody::DEFAULT_MODES.map(String::from).to_vec();
         }
         let mut cached = build_cached_capability(
             canonical_adapter_slot(&slot.adapter),

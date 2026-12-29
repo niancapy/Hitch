@@ -10,8 +10,8 @@ use std::{
 };
 
 use hitchd_protocol::{
-    AdapterKind, AutonomyMode, BoardColumnState, BoardCommentAuthorKind, BotSleepStatus, MountRole,
-    NodeId, ProfileFallbackStep, VerifyGateReceipt, WorkspaceStrategyKind,
+    AdapterKind, AutonomyMode, BotSleepStatus, MountRole, NodeId, ProfileFallbackStep,
+    WorkspaceStrategyKind,
 };
 use hitchd_storage::{SecretRedactor, Storage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
@@ -360,7 +360,7 @@ fn append(
 }
 
 // SQL identifiers and JSON mappings are fixed here. Peer values are bound parameters.
-// Comments and worker profiles carry no `last_hlc_key` column; LWW ordering for them is
+// Worker profiles carry no `last_hlc_key` column; LWW ordering for them is
 // enforced by the `mesh_oplog` HLC check in `append()` before `project()` runs.
 fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Result<bool> {
     let key = op.hlc.canonical_key();
@@ -463,84 +463,6 @@ fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Re
                     strategy_kind,
                     strategy_json,
                     key
-                ],
-            )?;
-            Ok(count == 1)
-        }
-        "issue" => {
-            let project_id = req_str(obj, "project_id")?;
-            let parent_issue_id = opt_str(obj, "parent_issue_id")?;
-            let title = req_str(obj, "title")?;
-            let description_md = opt_str(obj, "description_md")?.unwrap_or("");
-            let column_state = req_enum_str::<BoardColumnState>(obj, "column_state")?;
-            let target_mount_id = opt_str(obj, "target_mount_id")?;
-            let blocked_by_json = json_array_text(obj, &["blocked_by", "blocked_by_json"])?;
-            let assigned_profile = opt_str(obj, "assigned_profile")?;
-            let auto_retry_count = opt_u32(obj, "auto_retry_count", 0)? as i64;
-            let verify_receipt = opt_typed_json_object::<VerifyGateReceipt>(obj, "verify_receipt")?;
-            let count = db.execute(
-                "INSERT INTO board_issues(issue_id,project_id,parent_issue_id,title,description_md,column_state,target_mount_id,blocked_by_json,assigned_profile,auto_retry_count,verify_receipt,last_hlc_key,deleted)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0)
-                 ON CONFLICT(issue_id) DO UPDATE SET
-                    project_id=excluded.project_id,
-                    parent_issue_id=excluded.parent_issue_id,
-                    title=excluded.title,
-                    description_md=excluded.description_md,
-                    column_state=excluded.column_state,
-                    target_mount_id=excluded.target_mount_id,
-                    blocked_by_json=excluded.blocked_by_json,
-                    assigned_profile=excluded.assigned_profile,
-                    auto_retry_count=excluded.auto_retry_count,
-                    verify_receipt=excluded.verify_receipt,
-                    last_hlc_key=excluded.last_hlc_key,
-                    deleted=0
-                 WHERE last_hlc_key < ?12",
-                params![
-                    op.entity_id,
-                    project_id,
-                    parent_issue_id,
-                    title,
-                    description_md,
-                    column_state,
-                    target_mount_id,
-                    blocked_by_json,
-                    assigned_profile,
-                    auto_retry_count,
-                    verify_receipt,
-                    key
-                ],
-            )?;
-            Ok(count == 1)
-        }
-        "comment" => {
-            let issue_id = req_str(obj, "issue_id")?;
-            let author_kind = req_enum_str::<BoardCommentAuthorKind>(obj, "author_kind")?;
-            let author_id = opt_str(obj, "author_id")?.unwrap_or("");
-            let is_steer = opt_bool_int(obj, "is_steer", 0)?;
-            let body_md = req_str(obj, "body_md")?;
-            let artifacts_json =
-                json_array_text(obj, &["artifact_ids", "artifacts", "artifacts_json"])?;
-            let created_at_ms = opt_i64(obj, "created_at_ms", op.created_at_ms as i64)?;
-            let count = db.execute(
-                "INSERT INTO board_comments(comment_id,issue_id,author_kind,author_id,is_steer,body_md,artifacts_json,created_at_ms)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-                 ON CONFLICT(comment_id) DO UPDATE SET
-                    issue_id=excluded.issue_id,
-                    author_kind=excluded.author_kind,
-                    author_id=excluded.author_id,
-                    is_steer=excluded.is_steer,
-                    body_md=excluded.body_md,
-                    artifacts_json=excluded.artifacts_json,
-                    created_at_ms=excluded.created_at_ms",
-                params![
-                    op.entity_id,
-                    issue_id,
-                    author_kind,
-                    author_id,
-                    is_steer,
-                    body_md,
-                    artifacts_json,
-                    created_at_ms
                 ],
             )?;
             Ok(count == 1)
@@ -760,13 +682,6 @@ fn project_delete(
     allow_unknown_entity: bool,
 ) -> Result<bool> {
     match op.entity_kind.as_str() {
-        "comment" => {
-            db.execute(
-                "DELETE FROM board_comments WHERE comment_id=?1",
-                [&op.entity_id],
-            )?;
-            Ok(true)
-        }
         "profile" => {
             db.execute(
                 "UPDATE worker_profiles SET deleted=1 WHERE profile_id=?1",
@@ -778,7 +693,6 @@ fn project_delete(
             let (table, id, flag) = match kind {
                 "project" => ("projects", "project_id", "deleted=1"),
                 "mount" => ("project_mounts", "mount_id", "deleted=1"),
-                "issue" => ("board_issues", "issue_id", "deleted=1"),
                 "bot_group" => ("bot_groups", "group_id", "deleted=1"),
                 "bot" => ("bots", "bot_id", "deleted=1"),
                 "bot_binding" => ("bot_device_bindings", "binding_id", "deleted=1"),
@@ -1035,14 +949,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(create.payload_json["description"], "[REDACTED]");
-        dst.apply_remote_ops(&[create.clone()]).unwrap();
+        dst.apply_remote_ops(std::slice::from_ref(&create)).unwrap();
         let key = r#"["team","bot","one"]"#;
         let member = json!({"group_id":"team","member_kind":"bot","member_id":"one",
                             "bot_host_node_id":"a","joined_at_ms":2});
         let join = src
             .record_local_op("bot_group_member", key, "upsert", member.clone())
             .unwrap();
-        dst.apply_remote_ops(&[join.clone()]).unwrap();
+        dst.apply_remote_ops(std::slice::from_ref(&join)).unwrap();
         let remove = dst
             .record_local_op("bot_group_member", key, "delete", member)
             .unwrap();

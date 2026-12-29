@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use hitchd_acp::tool_broker::{BotToolBroker, BotToolHandler};
 use hitchd_orchestrator::{
     CallerScope, OrchestratorError, WorkerSpawnRequest,
-    board_mcp::handle_board_mcp_request,
     bot_host::{BotMindProvider, build_caller_scope},
     bot_mind::{BotMindError, MindReadTarget, Mistake},
     channels::OutboundChannelKind,
@@ -248,7 +247,7 @@ impl BotToolRouter {
             }
             Tool::MindWrite(write) => write_mind(state, scope, id, write).await,
             Tool::CapabilityLoad { pack } => {
-                let guide = Self::guide(scope, state, &pack).await?;
+                let guide = Self::guide(&pack)?;
                 self.loaded.lock().unwrap().insert(pack);
                 Ok(guide)
             }
@@ -264,7 +263,6 @@ impl BotToolRouter {
                     return Err(INVALID);
                 }
                 match (pack.as_str(), action.as_str()) {
-                    ("board", _) => Self::board_action(scope, state, &action, payload).await,
                     ("bot_factory", "hosts_summary") if payload == json!({}) => {
                         let entries = state
                             .orchestrator()
@@ -482,7 +480,7 @@ impl BotToolRouter {
         }
     }
 
-    async fn guide(scope: &CallerScope, state: &Arc<GatewayState>, pack: &str) -> ToolResult {
+    fn guide(pack: &str) -> ToolResult {
         let empty = json!({"type":"object","properties":{},"additionalProperties":false});
         let mut actions = json!({});
         let mut pending = json!({});
@@ -494,33 +492,6 @@ impl BotToolRouter {
             })
         };
         let guide = match pack {
-            "board" => {
-                let board = state.board();
-                let reply = handle_board_mcp_request(
-                    json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-                    &board,
-                    scope,
-                )
-                .await
-                .unwrap();
-                for tool in reply["result"]["tools"].as_array().unwrap() {
-                    let name = tool["name"]
-                        .as_str()
-                        .unwrap()
-                        .strip_prefix("board_")
-                        .unwrap();
-                    if BOARD_ACTIONS.contains(&name) {
-                        let mut schema = tool["inputSchema"].clone();
-                        if name == "comment_add" {
-                            let props = schema["properties"].as_object_mut().unwrap();
-                            props.remove("author_kind");
-                            props.remove("author_id");
-                        }
-                        actions[name] = schema;
-                    }
-                }
-                "List issues first. Use verify_run before review. The host supplies the comment author."
-            }
             "bot_factory" => {
                 actions = json!({"hosts_summary":empty,"bots_summary":empty});
                 let binding = object(json!({
@@ -574,60 +545,7 @@ impl BotToolRouter {
             "actions": actions, "not_enabled_yet": pending
         }))
     }
-
-    async fn board_action(
-        scope: &CallerScope,
-        state: &Arc<GatewayState>,
-        action: &str,
-        mut payload: Value,
-    ) -> ToolResult {
-        if !BOARD_ACTIONS.contains(&action) {
-            return Err(INVALID);
-        }
-        if payload.get("bypass_gate_by_human").is_some() {
-            return Err("bypass_gate_by_human_forbidden");
-        }
-        let board = state.board();
-        if let Some(project) = &scope.project_id {
-            if action == "issue_list" || action == "issue_create" {
-                if payload.get("project_id").is_some_and(|p| p != &project.0) {
-                    return Err(DENIED);
-                }
-                payload["project_id"] = json!(project);
-            } else {
-                let issue = IssueId(payload["issue_id"].as_str().ok_or(INVALID)?.into());
-                if board.get_issue(&issue).map_err(|_| DENIED)?.project_id != *project {
-                    return Err(DENIED);
-                }
-            }
-        }
-        if action == "comment_add" {
-            if payload.get("author_kind").is_some() || payload.get("author_id").is_some() {
-                return Err(DENIED);
-            }
-            payload["author_kind"] = json!("bot");
-            payload["author_id"] = json!(scope.bot_id);
-        }
-        let reply = handle_board_mcp_request(
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":format!("board_{action}"),"arguments":payload}}),
-            &board,
-            scope,
-        )
-        .await
-        .unwrap();
-        Ok(reply["result"]["structuredContent"].clone())
-    }
 }
-
-const BOARD_ACTIONS: &[&str] = &[
-    "issue_list",
-    "issue_create",
-    "issue_update",
-    "issue_move",
-    "comment_add",
-    "verify_run",
-];
 
 async fn write_mind(
     state: &Arc<GatewayState>,

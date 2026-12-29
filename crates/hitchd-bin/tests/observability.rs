@@ -5,53 +5,13 @@ use hitchd_bin::observability::{
 };
 use hitchd_mesh::artifacts::ArtifactStore;
 use hitchd_protocol::{
-    AdapterKind, BoardColumnState, BoardIssue, IssueId, MountId, NodeId, ProfileId, Project,
-    ProjectId, QuotaCooldownRecord, ThreadEventKind, ThreadId, ThreadKind, ThreadStatus,
-    ThreadSummary, TraceId, TurnCheckpoint, TurnId, VerifyGateReceipt, WorkerRunId,
-    WorkerRunStatus, WorkerRunSummary, WorkerTaskReport,
+    AdapterKind, IssueId, NodeId, ProfileId, ProjectId, QuotaCooldownRecord, ThreadEventKind,
+    ThreadId, ThreadKind, ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
+    WorkerRunId, WorkerRunStatus, WorkerRunSummary, WorkerTaskReport,
 };
 use hitchd_storage::{SecretRedactor, Storage};
 use serde_json::json;
 use tempfile::tempdir;
-
-fn seed_project_and_issue(
-    storage: &Storage,
-    project_id: &ProjectId,
-    issue_id: &IssueId,
-    title: &str,
-    verify_receipt: Option<VerifyGateReceipt>,
-    last_hlc_key: &str,
-) {
-    storage
-        .upsert_project(&Project {
-            project_id: project_id.clone(),
-            name: "Hitch Core".to_owned(),
-            conventions_path: Some("AGENTS.md".to_owned()),
-            max_auto_cycles: 3,
-            verify_commands: vec!["cargo test".to_owned()],
-            last_hlc_key: last_hlc_key.to_owned(),
-            deleted: false,
-        })
-        .unwrap();
-
-    storage
-        .upsert_board_issue(&BoardIssue {
-            issue_id: issue_id.clone(),
-            project_id: project_id.clone(),
-            parent_issue_id: None,
-            title: title.to_owned(),
-            description_md: "Diagnose cross-node trace execution.".to_owned(),
-            column_state: BoardColumnState::InReview,
-            target_mount_id: Some(MountId("mount-win".to_owned())),
-            blocked_by: vec![],
-            assigned_profile: Some(ProfileId("profile-debugger".to_owned())),
-            auto_retry_count: 1,
-            verify_receipt,
-            last_hlc_key: last_hlc_key.to_owned(),
-            deleted: false,
-        })
-        .unwrap();
-}
 
 #[test]
 fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_redacted() {
@@ -72,16 +32,7 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
     let storage_linux = Storage::open(dir_linux.path(), SecretRedactor::default()).unwrap();
     let storage_win = Storage::open(dir_win.path(), SecretRedactor::default()).unwrap();
 
-    // --- Node A (Linux): board_issue + main thread + 2 turns of milestone events + worker_run ---
-    seed_project_and_issue(
-        &storage_linux,
-        &project_id,
-        &issue_id,
-        "Fix Windows ConPTY teardown",
-        None,
-        "00000000000003e8:00000001:node-linux",
-    );
-
+    // --- Node A (Linux): main thread + 2 turns of milestone events + worker_run ---
     let main_thread_id = ThreadId("thread-linux-main".to_owned());
     storage_linux
         .create_thread(&ThreadSummary {
@@ -244,7 +195,7 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
         })
         .unwrap();
 
-    // --- Node B (Windows): same trace_id remote debug thread + handoff + verify_receipt + run_artifact ---
+    // --- Node B (Windows): same trace_id remote debug thread + handoff + run_artifact ---
     let win_thread_id = ThreadId("thread-win-debug".to_owned());
     storage_win
         .create_thread(&ThreadSummary {
@@ -290,24 +241,6 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
         )
         .unwrap();
 
-    // Verify receipt executed on Windows with HLC timestamp 4_200 ms (0x1068) and duration 350 ms.
-    seed_project_and_issue(
-        &storage_win,
-        &project_id,
-        &issue_id,
-        "Fix Windows ConPTY teardown",
-        Some(VerifyGateReceipt {
-            mount_id: MountId("mount-win".to_owned()),
-            executed_on_node: win_node.clone(),
-            git_tree_oid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-            commands_run: vec!["cargo test -p hitchd-pty".to_owned()],
-            exit_code: 0,
-            duration_ms: 350,
-            stderr_tail: Some(format!("diag {win_secret_literal}")),
-        }),
-        "0000000000001068:00000002:node-windows",
-    );
-
     let mut win_artifacts = ArtifactStore::open(dir_win.path(), &storage_win).unwrap();
     let stored_artifact = win_artifacts
         .store_artifact(
@@ -347,7 +280,7 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
 
     assert_eq!(local_win.trace_id, trace_id);
     assert_eq!(local_win.nodes_involved, vec![win_node.clone()]);
-    assert_eq!(local_win.spans.len(), 5); // 1 handoff + 1 thread + 1 turn + 1 verify_gate + 1 artifact
+    assert_eq!(local_win.spans.len(), 4); // 1 handoff + 1 thread + 1 turn + 1 artifact
 
     // Merge Linux + Windows waterfalls.
     let merged = merge_remote_waterfalls(local_linux.clone(), vec![local_win.clone()]);
@@ -357,7 +290,7 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
         merged.nodes_involved,
         vec![linux_node.clone(), win_node.clone()]
     );
-    assert_eq!(merged.spans.len(), 9);
+    assert_eq!(merged.spans.len(), 8);
     assert_eq!(merged.started_at_ms, 1_000);
     assert_eq!(merged.ended_at_ms, 4_300);
     assert_eq!(merged.total_duration_ms, 3_300);
@@ -372,25 +305,14 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
         );
     }
 
-    // Verify all 6 span kinds are represented with expected metadata.
+    // Verify all 5 span kinds are represented with expected metadata.
     let kinds: Vec<TraceSpanKind> = merged.spans.iter().map(|s| s.kind).collect();
     assert!(kinds.contains(&TraceSpanKind::Thread));
     assert!(kinds.contains(&TraceSpanKind::Turn));
     assert!(kinds.contains(&TraceSpanKind::WorkerRun));
     assert!(kinds.contains(&TraceSpanKind::Handoff));
-    assert!(kinds.contains(&TraceSpanKind::VerifyGate));
+    assert!(!kinds.contains(&TraceSpanKind::VerifyGate));
     assert!(kinds.contains(&TraceSpanKind::Artifact));
-
-    let verify_span = merged
-        .spans
-        .iter()
-        .find(|s| s.kind == TraceSpanKind::VerifyGate)
-        .unwrap();
-    assert_eq!(verify_span.node_id, win_node);
-    assert_eq!(verify_span.status, "passed");
-    assert_eq!(verify_span.started_at_ms, 3_850);
-    assert_eq!(verify_span.ended_at_ms, 4_200);
-    assert_eq!(verify_span.duration_ms, 350);
 
     let artifact_span = merged
         .spans
@@ -467,7 +389,7 @@ fn issue_id_reverse_lookup_resolves_trace_id_and_builds_waterfall() {
     let redactor = SecretRedactor::default();
     let storage = Storage::open(dir.path(), redactor.clone()).unwrap();
     let node_id = NodeId("node-mac".to_owned());
-    let project_id = ProjectId("proj-board".to_owned());
+    let project_id = ProjectId("proj-trace".to_owned());
     let issue_id = IssueId("issue-777".to_owned());
     let expected_trace = TraceId("trace-from-issue-777".to_owned());
 
@@ -476,23 +398,6 @@ fn issue_id_reverse_lookup_resolves_trace_id_and_builds_waterfall() {
     assert_eq!(
         build_local_issue_waterfall(&storage, None, &node_id, &issue_id, &redactor).unwrap(),
         None
-    );
-
-    seed_project_and_issue(
-        &storage,
-        &project_id,
-        &issue_id,
-        "Investigate gateway timeout",
-        Some(VerifyGateReceipt {
-            mount_id: MountId("mount-mac".to_owned()),
-            executed_on_node: node_id.clone(),
-            git_tree_oid: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
-            commands_run: vec!["cargo check".to_owned()],
-            exit_code: 1,
-            duration_ms: 200,
-            stderr_tail: Some("assertion failed".to_owned()),
-        }),
-        "",
     );
 
     let thread_id = ThreadId("thread-issue-777".to_owned());
@@ -551,20 +456,10 @@ fn issue_id_reverse_lookup_resolves_trace_id_and_builds_waterfall() {
     assert_eq!(waterfall.trace_id, expected_trace);
     assert_eq!(waterfall.issue_id, Some(issue_id));
     assert_eq!(waterfall.nodes_involved, vec![node_id]);
-    assert_eq!(waterfall.spans.len(), 4); // thread + failed turn + failed verify_gate + artifact
+    assert_eq!(waterfall.spans.len(), 3); // thread + failed turn + artifact
     assert_eq!(waterfall.started_at_ms, 5_000);
     assert_eq!(waterfall.ended_at_ms, 5_900);
     assert_eq!(waterfall.total_duration_ms, 900);
-
-    let verify_span = waterfall
-        .spans
-        .iter()
-        .find(|s| s.kind == TraceSpanKind::VerifyGate)
-        .unwrap();
-    assert_eq!(verify_span.status, "failed");
-    assert_eq!(verify_span.started_at_ms, 5_600);
-    assert_eq!(verify_span.ended_at_ms, 5_800);
-    assert_eq!(verify_span.duration_ms, 200);
 }
 
 #[test]
@@ -794,7 +689,7 @@ fn mesh_resource_dashboard_sums_microdollars_without_float_drift_and_reports_ale
 }
 
 #[test]
-fn empty_observer_merges_remote_waterfalls_and_deduplicates_replicated_verify_gate() {
+fn empty_observer_merges_remote_waterfalls_and_deduplicates_replayed_threads() {
     let dir_observer = tempdir().unwrap();
     let dir_linux = tempdir().unwrap();
     let dir_win = tempdir().unwrap();
@@ -802,7 +697,7 @@ fn empty_observer_merges_remote_waterfalls_and_deduplicates_replicated_verify_ga
     let observer_node = NodeId("node-observer".to_owned());
     let linux_node = NodeId("node-linux".to_owned());
     let win_node = NodeId("node-win".to_owned());
-    let trace_id = TraceId("trace-replicated-gate".to_owned());
+    let trace_id = TraceId("trace-replayed-threads".to_owned());
     let project_id = ProjectId("proj-repl".to_owned());
     let issue_id = IssueId("issue-repl-1".to_owned());
 
@@ -810,34 +705,6 @@ fn empty_observer_merges_remote_waterfalls_and_deduplicates_replicated_verify_ga
     let storage_observer = Storage::open(dir_observer.path(), redactor.clone()).unwrap();
     let storage_linux = Storage::open(dir_linux.path(), redactor.clone()).unwrap();
     let storage_win = Storage::open(dir_win.path(), redactor.clone()).unwrap();
-
-    let receipt = VerifyGateReceipt {
-        mount_id: MountId("mount-win".to_owned()),
-        executed_on_node: win_node.clone(),
-        git_tree_oid: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
-        commands_run: vec!["cargo test".to_owned()],
-        exit_code: 0,
-        duration_ms: 400,
-        stderr_tail: None,
-    };
-
-    // Replicated board_issue exists on BOTH Linux and Windows with the same verify_receipt.
-    seed_project_and_issue(
-        &storage_linux,
-        &project_id,
-        &issue_id,
-        "Replicated gate test",
-        Some(receipt.clone()),
-        "0000000000001770:00000001:node-win",
-    );
-    seed_project_and_issue(
-        &storage_win,
-        &project_id,
-        &issue_id,
-        "Replicated gate test",
-        Some(receipt),
-        "0000000000001770:00000001:node-win",
-    );
 
     storage_linux
         .create_thread(&ThreadSummary {
@@ -890,23 +757,16 @@ fn empty_observer_merges_remote_waterfalls_and_deduplicates_replicated_verify_ga
     let wf_win =
         build_local_trace_waterfall(&storage_win, None, &win_node, &trace_id, &redactor).unwrap();
 
-    let merged = merge_remote_waterfalls(local_observer, vec![wf_win, wf_linux]);
+    let merged = merge_remote_waterfalls(local_observer, vec![wf_win.clone(), wf_linux, wf_win]);
     assert_eq!(merged.issue_id, Some(issue_id));
     assert_eq!(
         merged.nodes_involved,
         vec![linux_node, win_node.clone()]
     );
-    // 2 threads + 1 deduplicated verify_gate (not 2!).
-    assert_eq!(merged.spans.len(), 3);
-    let gate_count = merged
-        .spans
-        .iter()
-        .filter(|s| s.kind == TraceSpanKind::VerifyGate)
-        .count();
-    assert_eq!(gate_count, 1);
+    assert_eq!(merged.spans.len(), 2);
     assert_eq!(merged.started_at_ms, 2_000);
-    assert_eq!(merged.ended_at_ms, 6_000); // 0x1770 = 6000 ms
-    assert_eq!(merged.total_duration_ms, 4_000);
+    assert_eq!(merged.ended_at_ms, 5_000);
+    assert_eq!(merged.total_duration_ms, 3_000);
 }
 
 #[test]

@@ -65,7 +65,9 @@ async fn node(id: &str, recorder: &Recorder) -> Server {
     let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
     config.agents.codex.enabled = true;
     config.save_atomic(&home).unwrap();
-    let mut state = GatewayState::open(home).unwrap();
+    let mut state = GatewayState::open(home)
+        .unwrap()
+        .with_bots_enabled_for_test();
     state.spawner = Arc::new(recorder.clone());
     let server = Server::bind(dir, state).await;
     let mut ws = server.connect().await;
@@ -83,6 +85,77 @@ async fn node(id: &str, recorder: &Recorder) -> Server {
     )
     .await;
     server
+}
+
+#[tokio::test]
+async fn default_gateway_preserves_sleeping_bots_without_resuming_their_turns() {
+    let recorder = Recorder::default();
+    let first = node("alpha", &recorder).await;
+    let mut ws = first.connect().await;
+    let bot = rpc(&mut ws, "bot.sleep", json!({"bot_id":"alpha"})).await;
+    let id: ThreadId = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+    let turn = TurnId("interrupted".into());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let storage = &first.hub.storage;
+    storage
+        .append_thread_event(
+            &id,
+            &turn,
+            None,
+            ThreadEventKind::TurnStarted,
+            &json!({}),
+            now,
+        )
+        .unwrap();
+    storage
+        .append_thread_event(
+            &id,
+            &turn,
+            None,
+            ThreadEventKind::UserMessage,
+            &json!({"text":"resume"}),
+            now,
+        )
+        .unwrap();
+    storage
+        .update_thread_status(&id, ThreadStatus::Running, now)
+        .unwrap();
+    drop(ws);
+    let dir = first.shutdown().await;
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    state.spawner = Arc::new(recorder.clone());
+    let server = Server::bind(dir, state).await;
+    let mut ws = server.connect().await;
+    for (method, params) in [
+        ("bot.list", json!({})),
+        ("bot.wake", json!({"bot_id":"alpha"})),
+        ("bot.mind_history", json!({"bot_id":"alpha"})),
+        ("group.list", json!({})),
+        ("takeover.list", json!({})),
+        ("inbox.list_proposals", json!({})),
+        ("thread.prompt", json!({"thread_id":id, "text":"wake"})),
+        ("thread.handoff", json!({"thread_id":id, "target_adapter":{"slot":"codex"}})),
+    ] {
+        let response = call(&mut ws, method, params).await;
+        assert_eq!(response["error"]["code"], -32004, "{method} {response}");
+        assert_eq!(response["error"]["message"], "Bot subsystem is disabled");
+    }
+    let storage = &server.hub.storage;
+    assert_eq!(storage.list_threads().unwrap().len(), 1);
+    assert!(storage.list_pending_continuations().unwrap().is_empty());
+    assert_eq!(storage.query_events_after(&id, 0, None).unwrap().len(), 2);
+    assert_eq!(
+        storage
+            .get_bot(&BotId("alpha".into()))
+            .unwrap()
+            .unwrap()
+            .sleep_status,
+        BotSleepStatus::Sleeping
+    );
+    assert!(recorder.0.lock().unwrap().is_empty());
 }
 
 pub(super) async fn until(mut condition: impl FnMut() -> bool) {
@@ -171,7 +244,9 @@ async fn group_chat_three_hosts_sync_wake_redact_and_recover() {
     let missed = json!({"group_id":id,"message_id":uuid::Uuid::now_v7().to_string(),"body_md":"offline","mentions":["gamma"]});
     let original = rpc(&mut ws, "group.post_message", missed.clone()).await;
     assert_eq!(rpc(&mut ws, "group.post_message", missed).await, original);
-    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
     state.spawner = Arc::new(logs[2].clone());
     let c = Server::bind(dir, state).await;
     until(|| logs[2].0.lock().unwrap().len() == 2).await;
@@ -252,7 +327,9 @@ async fn group_chat_removed_sender_does_not_block_replay() {
         json!({"group_id":id,"body_md":"after removal","mentions":["beta"]}),
     )
     .await;
-    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
     state.spawner = Arc::new(log.clone());
     let b = Server::bind(dir, state).await;
     until(|| {
@@ -274,7 +351,7 @@ async fn group_chat_removed_sender_does_not_block_replay() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_chat_controller_receives_live_and_offline_bot_replies() {
-    let a = mesh::node().await;
+    let a = mesh::bot_node().await;
     let logs = [Recorder::default(), Recorder::default()];
     let b = node("beta", &logs[0]).await;
     let c = node("gamma", &logs[1]).await;
@@ -341,7 +418,9 @@ async fn group_chat_controller_receives_live_and_offline_bot_replies() {
             .find(|m| m.reply_to_id.as_ref() == Some(&question_id))
     };
     until(|| reply(&b).is_some()).await;
-    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
     let a = Server::bind(dir, state).await;
     until(|| reply(&a).is_some()).await;
     assert_eq!(reply(&a), reply(&b));

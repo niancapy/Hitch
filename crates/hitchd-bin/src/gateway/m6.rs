@@ -519,10 +519,7 @@ impl GatewayState {
             .flatten()
             .collect();
 
-        // If local node had no local thread for issue_id and synthesized a placeholder trace_id
-        // ("issue:<id>"), normalize local (even when local.spans is non-empty, e.g. verify_gate
-        // or artifact spans) and any synthetic peer waterfalls to the real trace_id discovered
-        // on a remote peer before merging.
+        // Artifact-only nodes use "issue:<id>" until a peer supplies the execution trace ID.
         if resolved_trace_id.is_none()
             && let Some(ref iid) = issue_id
         {

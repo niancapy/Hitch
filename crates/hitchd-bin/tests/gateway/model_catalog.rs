@@ -160,6 +160,7 @@ async fn codex_cache_defaults_visibility_and_redaction() {
     let entry = &r["result"]["entries"][0];
     assert_eq!(entry["default_model"], "real", "{entry}");
     assert_eq!(entry["default_effort"], "high");
+    assert_eq!(entry["modes"], json!(["ask", "auto", "full_access"]));
     let info = entry["model_info"]
         .as_array()
         .unwrap()

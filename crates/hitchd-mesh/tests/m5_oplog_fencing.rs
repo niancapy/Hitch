@@ -13,10 +13,9 @@ use hitchd_mesh::{
     },
 };
 use hitchd_protocol::{
-    AdapterKind, ArtifactId, AutonomyMode, BoardColumnState, BoardComment, BoardCommentAuthorKind,
-    BoardIssue, BotId, BotRecord, BotSleepStatus, CommentId, IssueId, MountId, MountRole, NodeId,
+    AdapterKind, AutonomyMode, BotId, BotRecord, BotSleepStatus, MountId, MountRole, NodeId,
     ProfileFallbackStep, ProfileId, Project, ProjectId, ProjectMount, ProjectTakeover, RunId,
-    TakeoverId, ThreadId, VerifyGateReceipt, WorkerProfile, WorkspaceStrategyKind,
+    TakeoverId, ThreadId, WorkerProfile, WorkspaceStrategyKind,
 };
 use hitchd_storage::{SecretRedactor, Storage};
 use rusqlite::{Connection, params};
@@ -428,7 +427,7 @@ fn read_only_mount_rejected_worktree_policy_and_pre_mutation_recheck() {
 }
 
 #[test]
-fn m5_six_entities_and_profile_converge_across_offline_pages_with_storage_readback() {
+fn m5_four_entities_and_profile_converge_across_offline_pages_with_storage_readback() {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
     let storage_a = Storage::open(dir_a.path(), SecretRedactor::default()).unwrap();
@@ -469,39 +468,6 @@ fn m5_six_entities_and_profile_converge_across_offline_pages_with_storage_readba
         verify_commands: vec!["cargo test".into()],
         last_hlc_key: String::new(),
         deleted: false,
-    };
-    let issue = BoardIssue {
-        issue_id: IssueId("iss-1".into()),
-        project_id: project.project_id.clone(),
-        parent_issue_id: Some(IssueId("iss-epic".into())),
-        title: "Verify fencing and oplog".into(),
-        description_md: "End-to-end offline convergence".into(),
-        column_state: BoardColumnState::InReview,
-        target_mount_id: Some(mount.mount_id.clone()),
-        blocked_by: vec![IssueId("iss-0".into())],
-        assigned_profile: Some(ProfileId("prof-coder".into())),
-        auto_retry_count: 2,
-        verify_receipt: Some(VerifyGateReceipt {
-            mount_id: mount.mount_id.clone(),
-            executed_on_node: NodeId("node-a".into()),
-            git_tree_oid: "a".repeat(40),
-            commands_run: vec!["cargo test".into()],
-            exit_code: 0,
-            duration_ms: 842,
-            stderr_tail: None,
-        }),
-        last_hlc_key: String::new(),
-        deleted: false,
-    };
-    let comment = BoardComment {
-        comment_id: CommentId("cmt-1".into()),
-        issue_id: issue.issue_id.clone(),
-        author_kind: BoardCommentAuthorKind::Bot,
-        author_id: "bot-guardian".into(),
-        is_steer: true,
-        body_md: "Gate passed with attached screenshot".into(),
-        artifact_ids: vec![ArtifactId("art-1".into()), ArtifactId("art-2".into())],
-        created_at_ms: 1_700_000_001_234,
     };
     let bot = BotRecord {
         bot_id: BotId("bot-guardian".into()),
@@ -565,22 +531,6 @@ fn m5_six_entities_and_profile_converge_across_offline_pages_with_storage_readba
             serde_json::to_value(&mount).unwrap(),
         )
         .unwrap();
-    let op_issue = node_a
-        .record_local_op(
-            "issue",
-            &issue.issue_id.0,
-            "upsert",
-            serde_json::to_value(&issue).unwrap(),
-        )
-        .unwrap();
-    let _op_comment = node_a
-        .record_local_op(
-            "comment",
-            &comment.comment_id.0,
-            "upsert",
-            serde_json::to_value(&comment).unwrap(),
-        )
-        .unwrap();
     let op_bot = node_a
         .record_local_op(
             "bot",
@@ -622,14 +572,14 @@ fn m5_six_entities_and_profile_converge_across_offline_pages_with_storage_readba
         assert_eq!(report.stale, 0);
         assert_eq!(report.duplicates, 0);
     }
-    assert_eq!(pages, 4);
-    assert_eq!(total_applied, 7);
+    assert_eq!(pages, 3);
+    assert_eq!(total_applied, 5);
     assert_eq!(
         node_a.version_vector().unwrap(),
         node_b.version_vector().unwrap()
     );
 
-    // Read back all 6 M5 entities + worker_profile via Node B's Storage.
+    // Read back all 4 M5 entities + worker_profile via Node B's Storage.
     let mut expected_project = project;
     expected_project.last_hlc_key = op_proj.hlc.canonical_key();
     assert_eq!(
@@ -642,20 +592,6 @@ fn m5_six_entities_and_profile_converge_across_offline_pages_with_storage_readba
     assert_eq!(
         storage_b.get_mount(&expected_mount.mount_id).unwrap(),
         Some(expected_mount)
-    );
-
-    let mut expected_issue = issue;
-    expected_issue.last_hlc_key = op_issue.hlc.canonical_key();
-    assert_eq!(
-        storage_b.get_board_issue(&expected_issue.issue_id).unwrap(),
-        Some(expected_issue.clone())
-    );
-
-    assert_eq!(
-        storage_b
-            .list_board_comments(&expected_issue.issue_id)
-            .unwrap(),
-        vec![comment]
     );
 
     let mut expected_bot = bot;
@@ -685,7 +621,7 @@ fn m5_six_entities_and_profile_converge_across_offline_pages_with_storage_readba
     let dup_report = node_b.apply_remote_ops(&all_ops).unwrap();
     assert_eq!(dup_report.applied, 0);
     assert_eq!(dup_report.stale, 0);
-    assert_eq!(dup_report.duplicates, 7);
+    assert_eq!(dup_report.duplicates, 5);
 }
 
 #[test]
@@ -746,7 +682,7 @@ fn m5_bidirectional_lww_convergence_tombstones_and_legacy_bot_compat() {
     assert_eq!(legacy_bot.sleep_status, BotSleepStatus::Awake);
     assert_eq!(legacy_bot.last_active_at_ms, 0);
 
-    // Concurrent offline edits on A and B for bot + profile + issue.
+    // Concurrent offline edits on A and B for bot + profile.
     let bot_a = node_a
         .record_local_op(
             "bot",
@@ -854,23 +790,7 @@ fn m5_bidirectional_lww_convergence_tombstones_and_legacy_bot_compat() {
         winning_prof_name
     );
 
-    // Tombstones propagate across issue, comment, takeover, bot, profile, and project.
-    node_a
-        .record_local_op(
-            "issue",
-            "i1",
-            "upsert",
-            json!({"project_id":"p1","title":"T","column_state":"todo"}),
-        )
-        .unwrap();
-    node_a
-        .record_local_op(
-            "comment",
-            "c1",
-            "upsert",
-            json!({"issue_id":"i1","author_kind":"human","author_id":"u","body_md":"hi","created_at_ms":1}),
-        )
-        .unwrap();
+    // Tombstones propagate across takeover, bot, profile, and project.
     node_a
         .record_local_op(
             "takeover",
@@ -882,14 +802,8 @@ fn m5_bidirectional_lww_convergence_tombstones_and_legacy_bot_compat() {
     let created = node_a
         .export_ops_since(&node_b.version_vector().unwrap(), 10)
         .unwrap();
-    assert_eq!(node_b.apply_remote_ops(&created).unwrap().applied, 3);
+    assert_eq!(node_b.apply_remote_ops(&created).unwrap().applied, 1);
 
-    node_a
-        .record_local_op("comment", "c1", "delete", json!(null))
-        .unwrap();
-    node_a
-        .record_local_op("issue", "i1", "delete", json!(null))
-        .unwrap();
     node_a
         .record_local_op("takeover", "tk1", "delete", json!(null))
         .unwrap();
@@ -906,20 +820,8 @@ fn m5_bidirectional_lww_convergence_tombstones_and_legacy_bot_compat() {
     let deletes = node_a
         .export_ops_since(&node_b.version_vector().unwrap(), 20)
         .unwrap();
-    assert_eq!(node_b.apply_remote_ops(&deletes).unwrap().applied, 6);
+    assert_eq!(node_b.apply_remote_ops(&deletes).unwrap().applied, 4);
 
-    assert!(
-        storage_b
-            .list_board_comments(&IssueId("i1".into()))
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        storage_b
-            .get_board_issue(&IssueId("i1".into()))
-            .unwrap()
-            .is_none()
-    );
     assert!(
         !storage_b
             .get_project_takeover(&TakeoverId("tk1".into()))

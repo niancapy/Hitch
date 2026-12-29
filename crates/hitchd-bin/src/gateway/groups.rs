@@ -322,6 +322,7 @@ impl GatewayState {
         route: Route,
         value: Value,
     ) -> RpcResult<()> {
+        self.require_bots()?;
         if !(route.is_direct() || route.is_origin_verified()) {
             return Err(error(403, "Unverified group origin"));
         }
@@ -335,6 +336,9 @@ impl GatewayState {
     }
 
     pub(super) fn schedule_bot_wake(self: &Arc<Self>, id: BotId, wake: BotWake) {
+        if !self.bots_enabled {
+            return;
+        }
         let state = self.clone();
         tokio::spawn(async move {
             if let Err(e) = state.wake_message_bot(id, wake).await {
@@ -576,8 +580,11 @@ mod tests {
     async fn group_chat_signed_one_hop_delivery_and_local_rpc_boundary() {
         let root = tempfile::tempdir().unwrap();
         let open = |name: &str| {
-            let state =
-                Arc::new(GatewayState::open(HitchHomePaths::new(root.path().join(name))).unwrap());
+            let state = Arc::new(
+                GatewayState::open(HitchHomePaths::new(root.path().join(name)))
+                    .unwrap()
+                    .with_bots_enabled_for_test(),
+            );
             state.mesh.bind(&state).unwrap();
             state
         };

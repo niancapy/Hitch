@@ -155,7 +155,9 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
 }
 
 async fn start(dir: Arc<TempDir>) -> Server {
-    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
     Server::bind(dir, state).await
 }
 

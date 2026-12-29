@@ -695,23 +695,24 @@ impl GatewayState {
                 Some(raw) => serde_json::from_value::<BotId>(raw).ok().map(Some),
                 None => Some(None),
             };
-            let valid = match (expected_bot_id, bot_token) {
-                (Some(expected_bot), Some(raw_tok)) => {
-                    serde_json::from_value::<BotCapabilityToken>(raw_tok)
-                        .ok()
-                        .is_some_and(|tok| {
-                            self.verify_incoming_bot_token_for_mount(
-                                &peer,
-                                expected_bot.as_ref(),
-                                &tok,
-                                requested_profile.as_deref(),
-                                target_mount_id.as_ref(),
-                            )
-                            .is_ok()
-                        })
-                }
-                _ => false,
-            };
+            let valid = self.bots_enabled
+                && match (expected_bot_id, bot_token) {
+                    (Some(expected_bot), Some(raw_tok)) => {
+                        serde_json::from_value::<BotCapabilityToken>(raw_tok)
+                            .ok()
+                            .is_some_and(|tok| {
+                                self.verify_incoming_bot_token_for_mount(
+                                    &peer,
+                                    expected_bot.as_ref(),
+                                    &tok,
+                                    requested_profile.as_deref(),
+                                    target_mount_id.as_ref(),
+                                )
+                                .is_ok()
+                            })
+                    }
+                    _ => false,
+                };
             if !valid {
                 let failure = MeshFrame::Event(json!({
                     "transfer": token,
@@ -767,7 +768,7 @@ impl GatewayState {
                     .as_ref()
                     .is_some_and(PreparedMountWorkspace::is_read_only)
                 {
-                    launch.permission_mode = Some(PermissionMode::ReadOnly);
+                    launch.permission_mode = Some(PermissionMode::Ask);
                 }
                 let root = mounted_workspace
                     .as_ref()

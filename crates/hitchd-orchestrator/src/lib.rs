@@ -1,9 +1,7 @@
-//! Bot and worker orchestration, permissions and board gates.
+//! Bot and worker orchestration and permissions.
 //! The gateway supplies enabled slots, a shared redactor and an ACP/Mesh backend.
 //! Each instance owns its live runs. Scope and depth come only from the gateway.
 
-pub mod board;
-pub mod board_mcp;
 pub mod bot_host;
 pub mod bot_mind;
 mod context_firewall;
@@ -68,18 +66,6 @@ fn utc_date() -> String {
 
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
-}
-
-pub use hitchd_protocol::BoardColumnState;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn blocked_issues_are_distinct_from_review() {
-        assert_ne!(BoardColumnState::Blocked, BoardColumnState::InReview);
-    }
 }
 
 pub mod channels;

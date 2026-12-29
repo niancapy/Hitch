@@ -215,6 +215,7 @@ impl GatewayState {
         sender: &BotId,
         dm: BotDm,
     ) -> RpcResult<Value> {
+        self.require_bots()?;
         if dm.text.trim().is_empty()
             || dm.text.len() > MAX_TEXT_BYTES
             || !(1..=MAX_GROUP_BOT_CHAIN).contains(&dm.chain_depth)

@@ -1,7 +1,7 @@
 use super::*;
 use hitchd_orchestrator::{CallerScope, WorkerSpawnRequest, bot_host::build_caller_scope};
 use hitchd_workspace::LeaseStore;
-use mesh::{node, pair};
+use mesh::{bot_node, pair};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -66,7 +66,9 @@ async fn node_with_spawner(spawner: Arc<dyn EndpointSpawner>) -> Server {
     config.agents.codex.enabled = true;
     config.agents.codex.binary_path = Some(write_codex_probe_stub(dir.path()));
     config.save_atomic(&home).unwrap();
-    let mut state = GatewayState::open(home).unwrap();
+    let mut state = GatewayState::open(home)
+        .unwrap()
+        .with_bots_enabled_for_test();
     state.spawner = spawner;
     Server::bind(dir, state).await
 }
@@ -190,8 +192,8 @@ impl AcpEndpoint for RecordingEndpoint {
                 final_text: "ok".into(),
             });
         }
-        let readme = fs::read_to_string(self.workspace_root.join("README.md"))
-            .map_err(|e| AcpError::Io(e))?;
+        let readme =
+            fs::read_to_string(self.workspace_root.join("README.md")).map_err(AcpError::Io)?;
         assert_eq!(readme, "initial\n");
         if text.contains("edit worktree") {
             fs::write(
@@ -214,7 +216,7 @@ impl AcpEndpoint for RecordingEndpoint {
             });
         }
         if text.contains("read only audit") {
-            assert_eq!(self.permission_mode, PermissionMode::ReadOnly);
+            assert_eq!(self.permission_mode, PermissionMode::Ask);
             return Ok(AcpTurnResult {
                 stop_reason: AcpStopReason::EndTurn,
                 final_text: format!("audited {}", readme.trim()),
@@ -590,7 +592,7 @@ async fn wait_for_turns(ws: &mut Client, id: &ThreadId, count: usize) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bot_binding_rpc_crud_oplog_replication_and_remote_admin_guard() {
-    let (a, b) = (node().await, node().await);
+    let (a, b) = (bot_node().await, bot_node().await);
     let mut ws_a = a.connect().await;
     let mut ws_b = b.connect().await;
     pair(&mut ws_a, &b).await;
@@ -759,7 +761,7 @@ async fn bot_binding_rpc_crud_oplog_replication_and_remote_admin_guard() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_only() {
-    let a = node().await;
+    let a = bot_node().await;
     let b_dir = tempfile::tempdir().unwrap();
     let repo_b = b_dir.path().join("real_git_repo");
     let nongit_b = b_dir.path().join("plain_dir");
@@ -775,14 +777,14 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
     b_cfg.agents.codex.enabled = true;
     b_cfg.agents.codex.binary_path = Some(write_codex_probe_stub(b_dir.path()));
     b_cfg.save_atomic(&b_home).unwrap();
-    let mut b_state = GatewayState::open(b_home).unwrap();
-    let spawner = Arc::new(
-        RecordingSpawner::new(Some(&repo_b)).with_lease_check(
-            b_home_dir.clone(),
-            b_state.hub.storage.clone(),
-            MountId("mnt-b-git".into()),
-        ),
-    );
+    let mut b_state = GatewayState::open(b_home)
+        .unwrap()
+        .with_bots_enabled_for_test();
+    let spawner = Arc::new(RecordingSpawner::new(Some(&repo_b)).with_lease_check(
+        b_home_dir.clone(),
+        b_state.hub.storage.clone(),
+        MountId("mnt-b-git".into()),
+    ));
     b_state.spawner = spawner.clone();
     let b = Server::bind(b_dir, b_state).await;
 
@@ -1055,7 +1057,7 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
         "MountLease must be released after worker turn finishes"
     );
 
-    // === 4. ReadOnly: forces PermissionMode::ReadOnly, and read-only mount rejects writable override ===
+    // === 4. ReadOnly: forces PermissionMode::Ask, and read-only mount rejects writable override ===
     let ro_run = orchestrator
         .worker_spawn(
             &scope,
@@ -1077,7 +1079,7 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
     assert_eq!(ro_report.status, WorkerRunStatus::Completed, "{ro_report:?}");
     assert_eq!(ro_report.summary, "audited initial");
     let ro_spawn = spawner.spawns.lock().unwrap().remove(0);
-    assert_eq!(ro_spawn.permission_mode, PermissionMode::ReadOnly);
+    assert_eq!(ro_spawn.permission_mode, PermissionMode::Ask);
 
     let count_before_elevate = spawner.count.load(Ordering::SeqCst);
     let elevate_run = orchestrator
@@ -1109,7 +1111,7 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn security_redline_rejects_unauthorized_or_forged_mount_id_with_403_and_zero_io() {
     let spawner = Arc::new(RecordingSpawner::new(None));
-    let a = node().await;
+    let a = bot_node().await;
     let b = node_with_spawner(spawner.clone()).await;
     let mut ws_a = a.connect().await;
     let mut ws_b = b.connect().await;

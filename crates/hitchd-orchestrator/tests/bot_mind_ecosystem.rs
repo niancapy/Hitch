@@ -306,13 +306,7 @@ fn progressive_context_enforces_individual_utf8_budgets() {
     assert!(prefix.contains("最新记录") && prefix.contains("older lines; use mind_read"));
     assert_eq!(prefix.matches("检查").count(), 15);
     assert!(!prefix.contains("过期") && !prefix.contains("专题正文"));
-    for name in [
-        "memory/topic9.md",
-        "board",
-        "bot_factory",
-        "takeover",
-        "group_admin",
-    ] {
+    for name in ["memory/topic9.md", "bot_factory", "takeover", "group_admin"] {
         assert!(prefix[topics..devices].contains(name));
     }
     assert_eq!(
