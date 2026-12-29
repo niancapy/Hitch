@@ -4,20 +4,20 @@
 
 :root {
   --desktop-titlebar-height: 40px;
-  --desktop-titlebar-bg: #f5f5f5;
-  --desktop-titlebar-border: #e5e5e5;
-  --desktop-titlebar-text: #1f2328;
-  --desktop-titlebar-muted: #656d76;
+  --desktop-titlebar-bg: var(--bg-rail, #f5f5f5);
+  --desktop-titlebar-border: var(--border-subtle, #e5e5e5);
+  --desktop-titlebar-text: var(--text-primary, #1f2328);
+  --desktop-titlebar-muted: var(--text-secondary, #656d76);
   --desktop-win-hover: rgba(31, 35, 40, 0.08);
   --desktop-win-active: rgba(31, 35, 40, 0.14);
   --desktop-macos-inset: 78px;
 }
 
 :root[data-theme="dark"] {
-  --desktop-titlebar-bg: #222427;
-  --desktop-titlebar-border: #2b2d30;
-  --desktop-titlebar-text: #eceef2;
-  --desktop-titlebar-muted: #98a0ad;
+  --desktop-titlebar-bg: var(--bg-rail, #222427);
+  --desktop-titlebar-border: var(--border-subtle, #2b2d30);
+  --desktop-titlebar-text: var(--text-primary, #eceef2);
+  --desktop-titlebar-muted: var(--text-secondary, #98a0ad);
   --desktop-win-hover: rgba(255, 255, 255, 0.08);
   --desktop-win-active: rgba(255, 255, 255, 0.14);
 }
@@ -57,7 +57,9 @@
   min-width: 0;
   background: var(--desktop-titlebar-bg);
   color: var(--desktop-titlebar-text);
+  border: 0;
   border-bottom: 1px solid var(--desktop-titlebar-border);
+  box-sizing: border-box;
   user-select: none;
   -webkit-user-select: none;
   position: relative;
@@ -78,6 +80,7 @@
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+  box-sizing: border-box;
   padding: 0 10px 0 12px;
   min-width: 0;
   transition:
@@ -97,11 +100,6 @@
 
 .desktop-titlebar-macos[data-fullscreen="true"] .desktop-titlebar-left {
   padding-left: 12px;
-}
-
-.desktop-titlebar-macos .desktop-titlebar-left-aligned {
-  justify-content: flex-start;
-  gap: 8px;
 }
 
 .desktop-titlebar-brand {
