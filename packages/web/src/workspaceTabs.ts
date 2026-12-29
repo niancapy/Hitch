@@ -552,14 +552,34 @@ export function promoteDraftTabToThread(
   draftKey: string,
   threadId: string,
   title?: string,
-  opts?: { activate?: boolean; nodeId?: string },
+  opts?: { activate?: boolean; nodeId?: string; targetWorkspaceId?: string },
 ): WorkspaceTabsStore {
-  if (!isSafeWorkspaceKey(workspaceId) || !isSafeKey(threadId)) return store;
+  const destWorkspaceId =
+    opts?.targetWorkspaceId && isSafeWorkspaceKey(opts.targetWorkspaceId)
+      ? opts.targetWorkspaceId
+      : workspaceId;
+  if (!isSafeWorkspaceKey(workspaceId) || !isSafeWorkspaceKey(destWorkspaceId) || !isSafeKey(threadId)) {
+    return store;
+  }
   const safeNodeId = isSafeKey(opts?.nodeId) ? opts.nodeId.trim() : undefined;
   const current = getWorkspaceTabState(store, workspaceId);
   const draftIdx = current.tabs.findIndex(
     t => t.kind === "chat" && (t.id === draftKey || t.draftKey === draftKey),
   );
+
+  if (destWorkspaceId !== workspaceId) {
+    const draftTab = draftIdx >= 0 ? current.tabs[draftIdx] : undefined;
+    const wasDraftActive = Boolean(
+      draftTab && (current.activeTabId === draftTab.id || current.activeTabId === draftKey),
+    );
+    const afterRemoval = draftTab ? closeWorkspaceTab(store, workspaceId, draftTab.id) : store;
+    const shouldActivateDest = opts?.activate ?? wasDraftActive;
+    return openChatTab(afterRemoval, destWorkspaceId, threadId, title, {
+      activate: shouldActivateDest,
+      nodeId: safeNodeId,
+    });
+  }
+
   const alreadyHasThread = current.tabs.some(t => t.kind === "chat" && t.threadId === threadId);
 
   if (draftIdx === -1) {

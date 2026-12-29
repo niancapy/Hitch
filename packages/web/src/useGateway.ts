@@ -149,11 +149,38 @@ export function useGateway(
   const busyCountRef = useRef(0);
   const [threads, setThreadsState] = useState<ThreadSummary[]>([]);
   const threadsRef = useRef<ThreadSummary[]>([]);
+  const threadMutationSeqRef = useRef(0);
+  const locallyCreatedThreadsRef = useRef(new Map<string, { thread: ThreadSummary; seq: number }>());
   function setThreads(updater: ThreadSummary[] | ((current: ThreadSummary[]) => ThreadSummary[])) {
     const raw = typeof updater === "function" ? updater(threadsRef.current) : updater;
     const next = raw.filter(isWorkspaceThread);
     threadsRef.current = next;
     setThreadsState(next);
+  }
+  function recordCreatedThread(created: ThreadSummary) {
+    if (!isWorkspaceThread(created)) return;
+    const seq = ++threadMutationSeqRef.current;
+    locallyCreatedThreadsRef.current.set(created.thread_id, { thread: created, seq });
+    setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
+  }
+  function mergeThreadListSnapshot(rows: ThreadSummary[], reqSeq: number): ThreadSummary[] {
+    const workspaceRows = rows.filter(isWorkspaceThread);
+    const seenIds = new Set(workspaceRows.map(r => r.thread_id));
+    const preserved: ThreadSummary[] = [];
+    for (const [threadId, entry] of Array.from(locallyCreatedThreadsRef.current.entries())) {
+      if (entry.seq > reqSeq) {
+        if (!seenIds.has(threadId)) {
+          const currentLocal = threadsRef.current.find(r => r.thread_id === threadId);
+          preserved.push(currentLocal ?? entry.thread);
+          seenIds.add(threadId);
+        }
+      } else {
+        locallyCreatedThreadsRef.current.delete(threadId);
+      }
+    }
+    const merged = preserved.length > 0 ? [...preserved, ...workspaceRows] : workspaceRows;
+    setThreads(merged);
+    return merged;
   }
   const [profiles, setProfiles] = useState<WorkerProfile[]>([]);
   const [quotaByNode, setQuotaByNode] = useState(new Map<string, NodeQuotaSummary>());
@@ -185,46 +212,67 @@ export function useGateway(
   const setTerminals = useCallback(
     (updater: PtySessionSummary[] | ((current: PtySessionSummary[]) => PtySessionSummary[])) => {
       const prev = terminalsRef.current;
-      const next = typeof updater === "function" ? updater(prev) : updater;
-      if (next === prev) return;
+      const rawNext = typeof updater === "function" ? updater(prev) : updater;
+      if (rawNext === prev) return;
       const prevByKey = new Map(prev.map(t => [`${t.origin_node_id}\0${t.pty_id}`, t]));
-      const nextKeys = new Set(next.map(t => `${t.origin_node_id}\0${t.pty_id}`));
-      for (const t of next) {
+      const nextKeys = new Set(rawNext.map(t => `${t.origin_node_id}\0${t.pty_id}`));
+      let committed: PtySessionSummary[] | null = null;
+      for (let i = 0; i < rawNext.length; i += 1) {
+        const t = rawNext[i]!;
         const key = `${t.origin_node_id}\0${t.pty_id}`;
         const prevTerm = prevByKey.get(key);
+        const recordedExit = exitedPtysByNodeRef.current.get(t.origin_node_id)?.get(t.pty_id);
+        const prevExited = Boolean(prevTerm && (!prevTerm.running || prevTerm.exit_code !== null));
+        let effective = t;
+        if (t.running && t.exit_code === null && (recordedExit || prevExited)) {
+          const exitCode = recordedExit ? recordedExit.exit_code : (prevTerm!.exit_code ?? null);
+          effective = { ...t, running: false, exit_code: exitCode };
+          if (!committed) committed = rawNext.slice();
+          committed[i] = effective;
+        } else if (
+          (!t.running || t.exit_code !== null) &&
+          t.exit_code === null &&
+          recordedExit &&
+          recordedExit.exit_code !== null
+        ) {
+          effective = { ...t, running: false, exit_code: recordedExit.exit_code };
+          if (!committed) committed = rawNext.slice();
+          committed[i] = effective;
+        }
         if (!prevTerm) {
-          const seq = (ptyMutationSeqByNodeRef.current.get(t.origin_node_id) ?? 0) + 1;
-          ptyMutationSeqByNodeRef.current.set(t.origin_node_id, seq);
-          let nodeMap = spawnedPtysByNodeRef.current.get(t.origin_node_id);
+          const seq = (ptyMutationSeqByNodeRef.current.get(effective.origin_node_id) ?? 0) + 1;
+          ptyMutationSeqByNodeRef.current.set(effective.origin_node_id, seq);
+          let nodeMap = spawnedPtysByNodeRef.current.get(effective.origin_node_id);
           if (!nodeMap) {
             nodeMap = new Map();
-            spawnedPtysByNodeRef.current.set(t.origin_node_id, nodeMap);
+            spawnedPtysByNodeRef.current.set(effective.origin_node_id, nodeMap);
           }
-          nodeMap.set(t.pty_id, { session: t, seq });
-          removedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
-          if (!t.running || t.exit_code !== null) {
-            let exitedMap = exitedPtysByNodeRef.current.get(t.origin_node_id);
+          nodeMap.set(effective.pty_id, { session: effective, seq });
+          removedPtysByNodeRef.current.get(effective.origin_node_id)?.delete(effective.pty_id);
+          if (!effective.running || effective.exit_code !== null) {
+            let exitedMap = exitedPtysByNodeRef.current.get(effective.origin_node_id);
             if (!exitedMap) {
               exitedMap = new Map();
-              exitedPtysByNodeRef.current.set(t.origin_node_id, exitedMap);
+              exitedPtysByNodeRef.current.set(effective.origin_node_id, exitedMap);
             }
-            exitedMap.set(t.pty_id, { exit_code: t.exit_code ?? null, seq });
-          } else {
-            exitedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
+            exitedMap.set(effective.pty_id, { exit_code: effective.exit_code ?? null, seq });
           }
-        } else if (prevTerm.running && (!t.running || t.exit_code !== null)) {
-          const seq = (ptyMutationSeqByNodeRef.current.get(t.origin_node_id) ?? 0) + 1;
-          ptyMutationSeqByNodeRef.current.set(t.origin_node_id, seq);
-          let exitedMap = exitedPtysByNodeRef.current.get(t.origin_node_id);
+        } else if (prevTerm.running && (!effective.running || effective.exit_code !== null)) {
+          const seq = (ptyMutationSeqByNodeRef.current.get(effective.origin_node_id) ?? 0) + 1;
+          ptyMutationSeqByNodeRef.current.set(effective.origin_node_id, seq);
+          let exitedMap = exitedPtysByNodeRef.current.get(effective.origin_node_id);
           if (!exitedMap) {
             exitedMap = new Map();
-            exitedPtysByNodeRef.current.set(t.origin_node_id, exitedMap);
+            exitedPtysByNodeRef.current.set(effective.origin_node_id, exitedMap);
           }
-          exitedMap.set(t.pty_id, { exit_code: t.exit_code ?? null, seq });
-          const nodeSpawned = spawnedPtysByNodeRef.current.get(t.origin_node_id);
-          const tracked = nodeSpawned?.get(t.pty_id);
+          exitedMap.set(effective.pty_id, { exit_code: effective.exit_code ?? null, seq });
+          const nodeSpawned = spawnedPtysByNodeRef.current.get(effective.origin_node_id);
+          const tracked = nodeSpawned?.get(effective.pty_id);
           if (tracked) {
-            nodeSpawned!.set(t.pty_id, { seq, session: { ...tracked.session, running: false, exit_code: t.exit_code ?? null } });
+            nodeSpawned!.set(effective.pty_id, {
+              seq,
+              session: { ...tracked.session, running: false, exit_code: effective.exit_code ?? null },
+            });
           }
         }
       }
@@ -243,6 +291,7 @@ export function useGateway(
           removedMap.set(t.pty_id, seq);
         }
       }
+      const next = committed ?? rawNext;
       terminalsRef.current = next;
       setTerminalsState(next);
     },
@@ -1958,12 +2007,12 @@ export function useGateway(
           prepared.commit();
         };
         const threadVersion = listVersion;
+        const threadReqSeq = threadMutationSeqRef.current;
         const threadListTask = client.threadList().then(
           rows => {
             if (controller.signal.aborted) return;
             if (threadVersion !== listVersion) return;
-            const workspaceRows = rows.filter(isWorkspaceThread);
-            setThreads(workspaceRows);
+            const workspaceRows = mergeThreadListSnapshot(rows, threadReqSeq);
             setThreadsHydrated(true);
             settleThreadList(workspaceRows);
             updateTurnClock(current => {
@@ -2049,6 +2098,8 @@ export function useGateway(
       setMountsHydrated(false);
       setTerminalsHydrated(false);
       setConfirmedPtyNodes(new Set());
+      threadMutationSeqRef.current = 0;
+      locallyCreatedThreadsRef.current.clear();
       ptyMutationSeqByNodeRef.current.clear();
       spawnedPtysByNodeRef.current.clear();
       exitedPtysByNodeRef.current.clear();
@@ -2180,6 +2231,7 @@ export function useGateway(
     projects, mounts,
     upsertProject, deleteProject, upsertMount, deleteMount,
     threads, setThreads, getThreadsSnapshot: () => threadsRef.current,
+    getThreadMutationSeq: () => threadMutationSeqRef.current, recordCreatedThread, mergeThreadListSnapshot,
     getThreadListEpoch: () => threadListEpochRef.current, waitForThreadList,
     events, flushPendingThreadEvents,
     getThreadEventsSnapshot: (threadId: string) => eventsRef.current[threadId] ?? [],

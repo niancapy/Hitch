@@ -404,4 +404,61 @@ describe("workspaceTabs pure state", () => {
     });
     expect(afterKeepReopened).toBe(closedAStore);
   });
+
+  it("P1-1: promoteDraftTabToThread migrates Home draft into targetWorkspaceId and survives reconcileWorkspaceTabsStore", () => {
+    let store: WorkspaceTabsStore = {};
+    store = openChatTab(store, HOME_WORKSPACE_ID, "thr-home-keep", undefined, { nodeId: "local" });
+    store = openDraftChatTab(store, HOME_WORKSPACE_ID, "draft:home:1");
+    store = openChatTab(store, "mnt-1", "thr-mnt-existing", undefined, { nodeId: "local" });
+
+    // Background migration (activate: false): removes draft from Home, adds to mnt-1 without stealing mnt-1 active tab
+    const bgMigrated = promoteDraftTabToThread(store, HOME_WORKSPACE_ID, "draft:home:1", "thr-new-bg", undefined, {
+      activate: false,
+      nodeId: "local",
+      targetWorkspaceId: "mnt-1",
+    });
+    expect(getWorkspaceTabState(bgMigrated, HOME_WORKSPACE_ID).tabs.map(t => t.id)).toEqual(["thr-home-keep"]);
+    expect(getWorkspaceTabState(bgMigrated, HOME_WORKSPACE_ID).activeTabId).toBe("thr-home-keep");
+    expect(getWorkspaceTabState(bgMigrated, "mnt-1").tabs.map(t => t.id)).toEqual(["thr-mnt-existing", "thr-new-bg"]);
+    expect(getWorkspaceTabState(bgMigrated, "mnt-1").activeTabId).toBe("thr-mnt-existing");
+
+    // Active migration (activate: true): removes draft from Home, inserts and activates in mnt-1
+    const activeMigrated = promoteDraftTabToThread(store, HOME_WORKSPACE_ID, "draft:home:1", "thr-new-active", undefined, {
+      activate: true,
+      nodeId: "local",
+      targetWorkspaceId: "mnt-1",
+    });
+    expect(getWorkspaceTabState(activeMigrated, HOME_WORKSPACE_ID).tabs.map(t => t.id)).toEqual(["thr-home-keep"]);
+    expect(getWorkspaceTabState(activeMigrated, "mnt-1").tabs.map(t => t.id)).toEqual([
+      "thr-mnt-existing",
+      "thr-new-active",
+    ]);
+    expect(getWorkspaceTabState(activeMigrated, "mnt-1").activeTabId).toBe("thr-new-active");
+
+    // Survives reconcileWorkspaceTabsStore because threadWorkspaceById agrees it belongs to mnt-1
+    const reconciled = reconcileWorkspaceTabsStore(
+      activeMigrated,
+      new Set(["thr-home-keep", "thr-mnt-existing", "thr-new-active"]),
+      new Set(),
+      new Set(["mnt-1"]),
+      {
+        threadWorkspaceById: new Map([
+          ["thr-home-keep", HOME_WORKSPACE_ID],
+          ["thr-mnt-existing", "mnt-1"],
+          ["thr-new-active", "mnt-1"],
+        ]),
+        threadNodeIdById: new Map([
+          ["thr-home-keep", "local"],
+          ["thr-mnt-existing", "local"],
+          ["thr-new-active", "local"],
+        ]),
+        localNodeId: "local",
+      },
+    );
+    expect(getWorkspaceTabState(reconciled, "mnt-1").tabs.map(t => t.id)).toEqual([
+      "thr-mnt-existing",
+      "thr-new-active",
+    ]);
+    expect(getWorkspaceTabState(reconciled, "mnt-1").activeTabId).toBe("thr-new-active");
+  });
 });

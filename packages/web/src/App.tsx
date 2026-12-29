@@ -1385,6 +1385,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       handle.disconnectedDuringSync = false;
       handle.baselineReplayUncertain = true;
       syncActiveSubState(handle);
+      const refetchReqSeq = gateway.getThreadMutationSeq();
       void client
         .threadList()
         .then(rows => {
@@ -1399,9 +1400,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
           const workspaceRows = rows.filter(isWorkspaceThread);
           const fresh = workspaceRows.find(t => t.thread_id === handle.threadId);
           if (fresh) {
-            threadsRef.current = workspaceRows;
-            gateway.setThreads(workspaceRows);
-            finalizeActiveSubAfterReplay(handle, replayEvents, expectedEpoch, workspaceRows);
+            const mergedRows = gateway.mergeThreadListSnapshot(rows, refetchReqSeq);
+            threadsRef.current = mergedRows;
+            finalizeActiveSubAfterReplay(handle, replayEvents, expectedEpoch, mergedRows);
           } else {
             clearHandleTailSync(handle);
             handle.status = "error";
@@ -3253,7 +3254,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           clearPermissionDraftIfVersionMatches(activeDraftKey, capturedPermVersion);
         }
         threadsRef.current = [created, ...threadsRef.current.filter(r => r.thread_id !== created.thread_id)];
-        gateway.setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
+        gateway.recordCreatedThread(created);
         await selectThread(created);
       } else {
         await spawn(target_node_id, { kind: "agent_tui_worker", adapter: slot.adapter,
@@ -3507,10 +3508,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         markPromptInFlight(created.thread_id);
         lockedKeys.add(created.thread_id);
         threadsRef.current = [created, ...threadsRef.current.filter(r => r.thread_id !== created.thread_id)];
-        gateway.setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
+        gateway.recordCreatedThread(created);
         gateway.markThreadQueueConfirmedEmpty(created.thread_id);
         const resolvedCreatedWsId = resolveWorkspaceForThread(created, activeMountsRef.current);
-        const targetCreatedWsId = isDraftTab ? capturedWorkspaceId : resolvedCreatedWsId;
         updateOptimisticMessages(items =>
           items.map(item =>
             item.id === optimisticId
@@ -3548,7 +3548,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
           migratePermissionDraftIfNewer(sourceDraftKey, created.thread_id, capturedPermVersion);
         };
 
-        const promoteOriginDraftIfPresent = (activateTab: boolean): boolean => {
+        const promoteOriginDraftIfPresent = (
+          activateTab: boolean,
+          opts?: { syncActiveWorkspace?: boolean },
+        ): boolean => {
           const existsNow = hasOriginDraftTab(
             workspaceTabsByIdRef.current,
             capturedWorkspaceId,
@@ -3556,15 +3559,35 @@ export function App({ socketFactory, onBackgroundPermission }: {
             originDraftInstanceKey,
           );
           if (!existsNow) return false;
+          const shouldActivateTarget = activateTab || Boolean(opts?.syncActiveWorkspace);
+          const nextPreview = promoteDraftTabToThread(
+            workspaceTabsByIdRef.current,
+            capturedWorkspaceId,
+            sourceDraftKey,
+            created.thread_id,
+            undefined,
+            {
+              activate: shouldActivateTarget,
+              nodeId: created.origin_node_id,
+              targetWorkspaceId: resolvedCreatedWsId,
+            },
+          );
+          if (nextPreview !== workspaceTabsByIdRef.current) {
+            workspaceTabsByIdRef.current = nextPreview;
+          }
           updateWorkspaceTabs(cur => {
             if (!hasOriginDraftTab(cur, capturedWorkspaceId, sourceDraftKey, originDraftInstanceKey)) {
               return cur;
             }
             return promoteDraftTabToThread(cur, capturedWorkspaceId, sourceDraftKey, created.thread_id, undefined, {
-              activate: activateTab,
+              activate: shouldActivateTarget,
               nodeId: created.origin_node_id,
+              targetWorkspaceId: resolvedCreatedWsId,
             });
           });
+          if (opts?.syncActiveWorkspace && activeWorkspaceIdRef.current !== resolvedCreatedWsId) {
+            setActiveWorkspaceId(resolvedCreatedWsId);
+          }
           migrateInFlightDraft();
           return true;
         };
@@ -3611,14 +3634,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
           } catch (subErr) {
             const subMsg = (subErr as Error)?.message || String(subErr);
             const stillHere = canActivateCreated();
+            const originDraftStillActive = isOriginDraftActiveInWorkspace();
             const userBackOnOriginView =
               pageRef.current === "studio" &&
-              (isOriginDraftActiveInWorkspace() || isOriginBlankView());
+              (originDraftStillActive || isOriginBlankView());
             const shouldCommitErrorTab = stillHere || userBackOnOriginView;
             // P1-1: Persist failure state by threadId so leaving studio (e.g. inbox) and returning preserves Retry UI.
             setThreadSubRecord(created.thread_id, { status: "error", error: subMsg });
             if (isDraftTab) {
-              promoteOriginDraftIfPresent(shouldCommitErrorTab);
+              const originDraftPreservedForReturn =
+                originDraftStillActive &&
+                (pageRef.current === "studio" || workspaceTabNavEpochRef.current === capturedTabNavEpoch);
+              promoteOriginDraftIfPresent(shouldCommitErrorTab, {
+                syncActiveWorkspace: shouldCommitErrorTab || originDraftPreservedForReturn,
+              });
             } else {
               if (shouldCommitErrorTab) {
                 setActiveWorkspaceId(resolvedCreatedWsId);
@@ -3645,7 +3674,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
               items.map(item => (item.id === optimisticId ? { ...item, pendingBlankEpoch: undefined } : item)),
             );
           }
-          // Replace the origin draft tab in-place and migrate any second paragraph typed while creating.
+          // Replace the origin draft tab in-place (migrating to resolvedCreatedWsId if needed) and migrate any second paragraph typed while creating.
           if (isDraftTab) {
             const originDraftStillActiveInWs = isOriginDraftActiveInWorkspace();
             if (!activated && originDraftStillActiveInWs) {
@@ -3653,14 +3682,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
               // promote to real created.thread_id, persist error, lock prompt until retried, never drop to invisible key.
               const interruptedMsg = "会话订阅已中断，发送已锁定，请点击重试加载";
               setThreadSubRecord(created.thread_id, { status: "error", error: interruptedMsg });
-              promoteOriginDraftIfPresent(pageRef.current === "studio");
+              const shouldSyncWs =
+                pageRef.current === "studio" || workspaceTabNavEpochRef.current === capturedTabNavEpoch;
+              promoteOriginDraftIfPresent(pageRef.current === "studio", {
+                syncActiveWorkspace: shouldSyncWs,
+              });
               if (pageRef.current === "studio") {
                 detachActiveSubForCommit(created.thread_id);
                 updateActiveSubState({ threadId: created.thread_id, status: "error", error: interruptedMsg });
               }
               throw new Error(interruptedMsg);
             }
-            promoteOriginDraftIfPresent(activated);
+            promoteOriginDraftIfPresent(activated, {
+              syncActiveWorkspace: activated && originDraftStillActiveInWs && pageRef.current === "studio",
+            });
           } else if (activated) {
             setActiveWorkspaceId(resolvedCreatedWsId);
             updateWorkspaceTabs(cur =>
@@ -3689,10 +3724,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
           }
         } else {
           // User switched away (another tab/workspace or top-level page like inbox) while thread.create was in flight.
-          // P1-2: Promote the origin draft tab in-place whenever the user either only switched top-level page
-          // (tabNavUnchanged, e.g. inbox) or is no longer sitting on that draft tab writing a fresh draft.
-          if (isDraftTab && (tabNavUnchanged || !isOriginDraftActiveInWorkspace())) {
-            promoteOriginDraftIfPresent(false);
+          // P1-2: Promote the origin draft tab (migrating to resolvedCreatedWsId when needed) whenever the user either
+          // only switched top-level page (tabNavUnchanged, e.g. inbox) or is no longer sitting on that draft tab writing a fresh draft.
+          const originDraftStillActive = isOriginDraftActiveInWorkspace();
+          if (isDraftTab && (tabNavUnchanged || !originDraftStillActive)) {
+            const shouldSyncForReturn = originDraftStillActive && tabNavUnchanged;
+            promoteOriginDraftIfPresent(shouldSyncForReturn, {
+              syncActiveWorkspace: shouldSyncForReturn,
+            });
           }
           updateOptimisticMessages(items =>
             items.map(item => (item.id === optimisticId ? { ...item, pendingBlankEpoch: undefined } : item)),
@@ -5529,11 +5568,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
                 });
               } else {
                 void run(async () => {
+                  const retryReqSeq = gateway.getThreadMutationSeq();
                   const rows = await client.threadList();
-                  const workspaceRows = rows.filter(isWorkspaceThread);
-                  threadsRef.current = workspaceRows;
-                  gateway.setThreads(workspaceRows);
-                  // P1-5: Verify both nav epoch and that the initiating tab instance is still open & active before re-activating.
+                  // Verify both nav epoch and that the initiating tab instance is still open & active BEFORE mutating global threads.
                   if (
                     chatNavEpochRef.current !== retryNavEpoch ||
                     pageRef.current !== "studio" ||
@@ -5551,7 +5588,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
                   ) {
                     return;
                   }
-                  const refreshed = workspaceRows.find(t => t.thread_id === retryThreadId);
+                  const mergedRows = gateway.mergeThreadListSnapshot(rows, retryReqSeq);
+                  threadsRef.current = mergedRows;
+                  const refreshed = mergedRows.find(t => t.thread_id === retryThreadId);
                   if (refreshed) {
                     activateChatTab(refreshed, {
                       workspaceId: retryWsId,
