@@ -25,7 +25,7 @@ fn default_max_auto_cycles() -> u32 {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct ProjectBoardConfig {
+struct ProjectConfig {
     #[serde(default = "default_max_auto_cycles")]
     max_auto_cycles: u32,
     #[serde(default)]
@@ -33,7 +33,7 @@ struct ProjectBoardConfig {
 }
 
 fn project_row(row: &Row<'_>) -> Result<Project> {
-    let cfg: ProjectBoardConfig = serde_json::from_str(&row.get::<_, String>(3)?)?;
+    let cfg: ProjectConfig = serde_json::from_str(&row.get::<_, String>(3)?)?;
     Ok(Project {
         project_id: ProjectId(row.get(0)?),
         name: row.get(1)?,
@@ -46,7 +46,7 @@ fn project_row(row: &Row<'_>) -> Result<Project> {
 }
 
 fn project_summary_row(row: &Row<'_>) -> Result<ProjectSummary> {
-    let cfg: ProjectBoardConfig = serde_json::from_str(&row.get::<_, String>(3)?)?;
+    let cfg: ProjectConfig = serde_json::from_str(&row.get::<_, String>(3)?)?;
     Ok(ProjectSummary {
         project_id: ProjectId(row.get(0)?),
         name: row.get(1)?,
@@ -55,7 +55,8 @@ fn project_summary_row(row: &Row<'_>) -> Result<ProjectSummary> {
         verify_commands: cfg.verify_commands,
         last_hlc_key: row.get(4)?,
         mount_count: row.get(5)?,
-        active_issue_count: row.get(6)?,
+        // Keep the project summary wire field for older clients.
+        active_issue_count: 0,
     })
 }
 
@@ -93,7 +94,7 @@ fn lease_row(row: &Row<'_>) -> Result<MountLease> {
 
 impl Storage {
     pub fn upsert_project(&self, project: &Project) -> Result<()> {
-        let cfg = ProjectBoardConfig {
+        let cfg = ProjectConfig {
             max_auto_cycles: project.max_auto_cycles,
             verify_commands: project
                 .verify_commands
@@ -142,9 +143,7 @@ impl Storage {
             .prepare(
                 "SELECT p.project_id, p.name, p.conventions_path, p.board_cfg_json, p.last_hlc_key,
                         (SELECT count(*) FROM project_mounts m
-                         WHERE m.project_id = p.project_id AND m.deleted = 0),
-                        (SELECT count(*) FROM board_issues i
-                         WHERE i.project_id = p.project_id AND i.deleted = 0 AND i.column_state != 'done')
+                         WHERE m.project_id = p.project_id AND m.deleted = 0)
                  FROM projects p
                  WHERE p.deleted = 0
                  ORDER BY p.name ASC, p.project_id ASC",

@@ -128,27 +128,7 @@ fn m5_safe_integers_checked_on_send_and_receive() {
 }
 
 #[test]
-fn m5_board_issue_update_preserves_null_and_omission_separately() {
-    let wire = json!({
-        "issue_id": "i-1",
-        "parent_issue_id": null,
-        "title": "Updated",
-        "target_mount_id": "m-1",
-        "assigned_profile": null
-    });
-    let parsed: BoardIssueUpdateParams = from_value(wire.clone()).unwrap();
-    assert_eq!(parsed.parent_issue_id, Some(None));
-    assert_eq!(parsed.title.as_deref(), Some("Updated"));
-    assert_eq!(parsed.description_md, None);
-    assert_eq!(parsed.target_mount_id, Some(Some(MountId("m-1".into()))));
-    assert_eq!(parsed.blocked_by, None);
-    assert_eq!(parsed.assigned_profile, Some(None));
-    assert_eq!(to_value(&parsed).unwrap(), wire);
-}
-
-#[test]
 fn m5_rpc_requests_and_events_round_trip() {
-    let _: BoardColumn = BoardColumnState::InReview;
     let _: MountStrategy = WorkspaceStrategyKind::InPlaceExclusive;
     let _: TakeoverAutonomyMode = AutonomyMode::Supervised;
 
@@ -183,31 +163,6 @@ fn m5_rpc_requests_and_events_round_trip() {
             "mount.lease_verify",
             json!({"mount_id":"m","run_id":"r","lease_epoch":2}),
         ),
-        ("board.issue_list", json!({})),
-        (
-            "board.issue_list",
-            json!({"project_id":"p","column_state":"in_progress"}),
-        ),
-        ("board.issue_get", json!({"issue_id":"i"})),
-        (
-            "board.issue_create",
-            json!({"project_id":"p","issue_id":"i","parent_issue_id":null,"title":"Task","description_md":"Do it","column_state":"todo","target_mount_id":"m","blocked_by":[],"assigned_profile":"prof"}),
-        ),
-        (
-            "board.issue_update",
-            json!({"issue_id":"i","title":"Renamed","assigned_profile":null}),
-        ),
-        (
-            "board.issue_move",
-            json!({"issue_id":"i","target_column":"in_review","bypass_gate_by_human":false,"reason":"ready"}),
-        ),
-        ("board.issue_delete", json!({"issue_id":"i"})),
-        ("board.comment_list", json!({"issue_id":"i"})),
-        (
-            "board.comment_add",
-            json!({"issue_id":"i","author_kind":"human","author_id":"owner","is_steer":true,"body_md":"fix edge case","artifact_ids":["a1"]}),
-        ),
-        ("board.verify_run", json!({"issue_id":"i"})),
         ("bot.list", json!({})),
         ("bot.get", json!({"bot_id":"b"})),
         (
@@ -258,18 +213,6 @@ fn m5_rpc_requests_and_events_round_trip() {
         );
     }
 
-    let issue = json!({
-        "issue_id":"i","project_id":"p","parent_issue_id":null,"title":"Task",
-        "description_md":"Body","column_state":"in_review","target_mount_id":"m",
-        "blocked_by":[],"assigned_profile":"prof","auto_retry_count":1,
-        "verify_receipt":{"mount_id":"m","executed_on_node":"n","git_tree_oid":"a".repeat(40),
-            "commands_run":["cargo test"],"exit_code":0,"duration_ms":42,"stderr_tail":null},
-        "last_hlc_key":"hlc-1","deleted":false
-    });
-    let comment = json!({
-        "comment_id":"c","issue_id":"i","author_kind":"human","author_id":"u",
-        "is_steer":true,"body_md":"hi","artifact_ids":["art"],"created_at_ms":10
-    });
     let bot = json!({
         "bot_id":"b","name":"Keeper","host_node_id":"n","visible_nodes":["n"],
         "default_profile":"prof","soul_sha256":null,"memory_sha256":null,
@@ -283,10 +226,6 @@ fn m5_rpc_requests_and_events_round_trip() {
     });
 
     for (method, params) in [
-        (
-            "event.board_updated",
-            json!({"project_id":"p","issue":issue,"latest_comment":comment}),
-        ),
         ("event.bot_updated", bot),
         ("event.takeover_updated", takeover),
         (

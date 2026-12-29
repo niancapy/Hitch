@@ -26,9 +26,10 @@ pub enum ThreadStatus {
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     #[default]
-    ReadOnly,
+    #[serde(alias = "read_only")]
     Ask,
     Auto,
+    FullAccess,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -127,7 +128,7 @@ pub struct ThreadSummary {
     pub issue_id: Option<IssueId>,
     pub bot_id: Option<BotId>,
     pub adapter: AdapterKind,
-    // Older daemons omit this field. The Rust decoder defaults to read-only.
+    // Older daemons omit this field. The Rust decoder defaults to ask.
     #[serde(default)]
     #[ts(as = "Option<PermissionMode>", optional)]
     pub permission_mode: PermissionMode,

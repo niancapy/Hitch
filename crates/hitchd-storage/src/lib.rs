@@ -2,7 +2,6 @@
 //! Calls are synchronous. Use a blocking thread when calling from async tasks.
 //! Only committed, redacted events are returned for broadcast and replay.
 
-mod board;
 mod bots;
 mod groups;
 mod lody;
@@ -41,6 +40,8 @@ pub enum StorageError {
     },
     #[error("unsupported SQLite schema version {0}")]
     UnsupportedVersion(i64),
+    #[error("SQLite migration left a foreign key violation")]
+    ForeignKeyViolation,
     #[error("could not enable SQLite WAL")]
     WalUnavailable,
     #[error("thread does not exist")]
@@ -142,13 +143,17 @@ impl Storage {
             return Err(StorageError::WalUnavailable);
         }
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let latest = migrations::MIGRATIONS.len() as i64;
         if !(0..=latest).contains(&version) {
             return Err(StorageError::UnsupportedVersion(version));
         }
         if version < latest {
+            // SQLite ignores foreign_keys changes inside a transaction. v12 rebuilds threads.
+            if version < 12 {
+                db.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            }
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for (idx, sql) in migrations::MIGRATIONS
                 .iter()
                 .enumerate()
@@ -160,9 +165,13 @@ impl Storage {
                     tx.execute_batch(sql)?;
                 }
             }
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(StorageError::ForeignKeyViolation);
+            }
             tx.pragma_update(None, "user_version", latest)?;
+            tx.commit()?;
+            db.execute_batch("PRAGMA foreign_keys = ON;")?;
         }
-        tx.commit()?;
         Ok(Self {
             connection: Mutex::new(db),
             redactor,

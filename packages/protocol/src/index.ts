@@ -3,7 +3,6 @@ import type { AgentOpensAs, RpcContract, WorkerSurfaceMode } from "./generated";
 export type * from "./generated";
 export type {
   AutonomyMode as TakeoverAutonomyMode,
-  BoardColumnState as BoardColumn,
   InboxResolvePermissionParams as ResolvePermissionParams,
   WorkspaceStrategyKind as MountStrategy,
 } from "./generated";

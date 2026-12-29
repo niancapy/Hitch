@@ -34,9 +34,9 @@ fn dogfood_thread_mode_roundtrip_and_legacy_default() {
     let mut legacy = json!(thread("legacy"));
     legacy.as_object_mut().unwrap().remove("permission_mode");
     let old: ThreadSummary = serde_json::from_value(legacy).unwrap();
-    assert_eq!(json!(old)["permission_mode"], "read_only");
+    assert_eq!(json!(old)["permission_mode"], "ask");
     let mut fresh = json!(thread("fresh"));
-    fresh["permission_mode"] = json!("ask");
+    fresh["permission_mode"] = json!("full_access");
     let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
     storage
         .create_thread(&serde_json::from_value(fresh).unwrap())
@@ -45,7 +45,7 @@ fn dogfood_thread_mode_roundtrip_and_legacy_default() {
     let reopened = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
     assert_eq!(
         json!(reopened.list_threads().unwrap())[0]["permission_mode"],
-        "ask"
+        "full_access"
     );
 }
 
@@ -54,6 +54,13 @@ fn migration_and_thread_roundtrip() {
     let dir = tempdir().unwrap();
     let open = || Storage::open(dir.path().join("data"), SecretRedactor::default());
     let storage = open().unwrap();
+    assert!(
+        storage
+            .db()
+            .unwrap()
+            .pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))
+            .unwrap()
+    );
     let mut first = thread("a");
     let mut other = thread("b");
     other.adapter = AdapterKind::BuiltinPi;
@@ -77,7 +84,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 11),
+        ("user_version", 12),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -100,13 +107,13 @@ fn migration_and_thread_roundtrip() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        30
+        28
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=12").unwrap();
+    conn.execute_batch("PRAGMA user_version=13").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(12))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(13))));
 }
 
 #[test]
@@ -139,7 +146,7 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            11
+            12
         );
         let mode: String = db
             .query_row(
@@ -148,7 +155,7 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(mode, "read_only");
+        assert_eq!(mode, "ask");
         for sql in &old_tables {
             if sql.contains("CREATE TABLE turn_checkpoints ") {
                 let updated: String = db
@@ -162,6 +169,11 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
                 assert_eq!(updated.replace(", workspace_dirs_json TEXT", ""), *sql);
                 continue;
             }
+            if sql.starts_with("CREATE TABLE board_") {
+                let table = sql.split_whitespace().nth(2).unwrap();
+                assert!(!db.table_exists(None, table).unwrap());
+                continue;
+            }
             if sql.contains("CREATE TABLE threads ") {
                 let updated: String = db
                     .query_row(
@@ -170,8 +182,15 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
                         |row| row.get(0),
                     )
                     .unwrap();
-                assert!(updated.starts_with(sql.strip_suffix(')').unwrap()));
-                assert!(updated.contains("permission_mode TEXT NOT NULL DEFAULT 'read_only'"));
+                let updated = updated
+                    .replace("\"threads\"", "threads")
+                    .replace("\r\n", "\n");
+                let original = sql.replace("\r\n", "\n");
+                assert_eq!(
+                    updated.split_once(",\n    permission_mode").unwrap().0,
+                    original.strip_suffix("\n)").unwrap()
+                );
+                assert!(updated.contains("permission_mode TEXT NOT NULL DEFAULT 'ask'"));
                 continue;
             }
             if sql.contains("CREATE TABLE daily_api_cost_ledger") {

@@ -99,8 +99,6 @@ pub enum RpcEvent {
     PermissionRequested(PermissionRequest),
     #[serde(rename = "event.quota_updated")]
     QuotaUpdated(NodeQuotaSummary),
-    #[serde(rename = "event.board_updated")]
-    BoardUpdated(Box<BoardUpdateEvent>),
     #[serde(rename = "event.bot_updated")]
     BotUpdated(BotRecord),
     #[serde(rename = "event.group_updated")]
@@ -202,18 +200,6 @@ methods! {
     MountLeaseRenew: "mount.lease_renew" (MountLeaseRenewParams) -> MountLease,
     MountLeaseRelease: "mount.lease_release" (MountLeaseReleaseParams) -> (),
     MountLeaseVerify: "mount.lease_verify" (MountLeaseVerifyParams) -> MountLeaseVerifyResult,
-    BoardList: "board.list" (ProjectParams) -> Vec<BoardIssue>,
-    BoardIssueList: "board.issue_list" (BoardIssueListParams) -> Vec<BoardIssue>,
-    BoardIssueGet: "board.issue_get" (BoardIssueGetParams) -> BoardIssue,
-    BoardIssueCreate: "board.issue_create" (BoardIssueCreateParams) -> BoardIssue,
-    BoardIssueUpdate: "board.issue_update" (BoardIssueUpdateParams) -> BoardIssue,
-    BoardIssueUpsert: "board.issue_upsert" (BoardIssueUpsertParams) -> BoardIssue,
-    BoardIssueMove: "board.issue_move" (BoardIssueMoveParams) -> BoardIssueMoveResult,
-    BoardIssueDelete: "board.issue_delete" (BoardIssueDeleteParams) -> BoardIssueDeleteResult,
-    BoardCommentList: "board.comment_list" (BoardCommentListParams) -> Vec<BoardComment>,
-    BoardCommentAdd: "board.comment_add" (BoardCommentAddParams) -> BoardComment,
-    BoardCommentsList: "board.comments_list" (IssueParams) -> Vec<BoardComment>,
-    BoardVerifyRun: "board.verify_run" (BoardVerifyRunParams) -> VerifyGateReceipt,
     GroupCreate: "group.create" (GroupCreateParams) -> BotGroupRecord,
     GroupList: "group.list" (GroupListParams) -> Vec<BotGroupRecord>,
     GroupAddMember: "group.add_member" (GroupAddMemberParams) -> BotGroupRecord,
@@ -410,30 +396,6 @@ pub struct InboxResolvePermissionParams {
 }
 
 pub type ResolvePermissionParams = InboxResolvePermissionParams;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct ProjectParams {
-    pub project_id: ProjectId,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct IssueParams {
-    pub issue_id: IssueId,
-}
-
-// State, retry counters and gate receipts are assigned by the orchestrator.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub struct BoardIssueUpsertParams {
-    pub project_id: ProjectId,
-    pub issue_id: Option<IssueId>,
-    pub parent_issue_id: Option<IssueId>,
-    pub title: String,
-    pub description_md: String,
-    pub target_mount_id: Option<MountId>,
-    pub blocked_by: Vec<IssueId>,
-    pub assigned_profile: Option<ProfileId>,
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct BotReleaseParams {

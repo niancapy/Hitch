@@ -1,5 +1,5 @@
 import type {
-  AgentCapabilitiesRefreshResult, BoardUpdateEvent, BotGroupMessage, BotGroupRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
+  AgentCapabilitiesRefreshResult, BotGroupMessage, BotGroupRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
   NodeQuotaSummary, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
@@ -21,7 +21,6 @@ export interface ClientOptions {
   onPermissionRequested?: (request: PermissionRequest) => void;
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
   onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
-  onBoardUpdated?: (event: BoardUpdateEvent) => void;
   onGroupUpdated?: (group: BotGroupRecord) => void;
   onGroupMessageReceived?: (message: BotGroupMessage) => void;
   onBotUpdated?: (bot: BotRecord) => void;
@@ -63,7 +62,6 @@ export class HitchRpcClient implements RpcClient {
   private exitListeners = new Set<(event: PtyExitedNotification) => void>();
   private quotaListeners = new Set<(quota: NodeQuotaSummary) => void>();
   private inboxItemListeners = new Set<(item: InboxItem) => void>();
-  private boardListeners = new Set<(event: BoardUpdateEvent) => void>();
   private botListeners = new Set<(bot: BotRecord) => void>();
   private takeoverListeners = new Set<(takeover: ProjectTakeover) => void>();
   private queueListeners = new Set<(event: QueueUpdatedNotification) => void>();
@@ -150,7 +148,6 @@ export class HitchRpcClient implements RpcClient {
     this.exitListeners.clear();
     this.quotaListeners.clear();
     this.inboxItemListeners.clear();
-    this.boardListeners.clear();
     this.botListeners.clear();
     this.takeoverListeners.clear();
     this.queueListeners.clear();
@@ -186,10 +183,6 @@ export class HitchRpcClient implements RpcClient {
         case "event.quota_updated":
           this.options.onQuotaUpdated?.(frame.params);
           for (const notify of this.quotaListeners) notify(frame.params);
-          return;
-        case "event.board_updated":
-          this.options.onBoardUpdated?.(frame.params);
-          for (const notify of this.boardListeners) notify(frame.params);
           return;
         case "event.group_updated":
           this.options.onGroupUpdated?.(frame.params);
@@ -260,9 +253,7 @@ export class HitchRpcClient implements RpcClient {
     return new Promise((resolve, reject) => {
       const defaultTimeoutMs = method === "hosts.ssh_connect_bootstrap" || method === "node.self_upgrade"
         ? 300_000
-        : method === "board.verify_run" || method === "board.issue_move"
-          ? 330_000
-          : 30_000;
+        : 30_000;
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(method + " timeout"));
@@ -583,11 +574,6 @@ export class HitchRpcClient implements RpcClient {
     return () => { this.inboxItemListeners.delete(listener); };
   }
 
-  onBoardUpdated(listener: (event: BoardUpdateEvent) => void) {
-    this.boardListeners.add(listener);
-    return () => { this.boardListeners.delete(listener); };
-  }
-
   onBotUpdated(listener: (bot: BotRecord) => void) {
     this.botListeners.add(listener);
     return () => { this.botListeners.delete(listener); };
@@ -655,42 +641,6 @@ export class HitchRpcClient implements RpcClient {
 
   mountLeaseVerify(params: Params<"mount.lease_verify">) {
     return this.call("mount.lease_verify", params);
-  }
-
-  boardIssueList(params: Params<"board.issue_list"> = {}) {
-    return this.call("board.issue_list", params);
-  }
-
-  boardIssueGet(params: Params<"board.issue_get">) {
-    return this.call("board.issue_get", params);
-  }
-
-  boardIssueCreate(params: Params<"board.issue_create">) {
-    return this.call("board.issue_create", params);
-  }
-
-  boardIssueUpdate(params: Params<"board.issue_update">) {
-    return this.call("board.issue_update", params);
-  }
-
-  boardIssueMove(params: Params<"board.issue_move">) {
-    return this.call("board.issue_move", params);
-  }
-
-  boardIssueDelete(params: Params<"board.issue_delete">) {
-    return this.call("board.issue_delete", params);
-  }
-
-  boardCommentList(params: Params<"board.comment_list">) {
-    return this.call("board.comment_list", params);
-  }
-
-  boardCommentAdd(params: Params<"board.comment_add">) {
-    return this.call("board.comment_add", params);
-  }
-
-  boardVerifyRun(params: Params<"board.verify_run">) {
-    return this.call("board.verify_run", params);
   }
 
   botList(params: Params<"bot.list"> = {}) {

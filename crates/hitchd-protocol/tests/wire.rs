@@ -2,6 +2,25 @@ use hitchd_protocol::*;
 use serde_json::{from_value, json, to_value};
 
 #[test]
+fn permission_modes_normalize_legacy_input_and_round_trip() {
+    assert_eq!(PermissionMode::default(), PermissionMode::Ask);
+    assert_eq!(
+        from_value::<PermissionMode>(json!("read_only")).unwrap(),
+        PermissionMode::Ask
+    );
+    let frozen: QueuedMessageConfig = from_value(json!({"permission_mode": "read_only"})).unwrap();
+    assert_eq!(json!(frozen), json!({"permission_mode": "ask"}));
+    for (mode, label) in [
+        (PermissionMode::Ask, "ask"),
+        (PermissionMode::Auto, "auto"),
+        (PermissionMode::FullAccess, "full_access"),
+    ] {
+        assert_eq!(to_value(mode).unwrap(), label);
+        assert_eq!(from_value::<PermissionMode>(json!(label)).unwrap(), mode);
+    }
+}
+
+#[test]
 fn gateway_extensions_round_trip_with_optional_fields_and_safe_sequences() {
     for wire in [
         json!({"method":"thread.prompt","params":{"thread_id":"t","text":"hi"}}),

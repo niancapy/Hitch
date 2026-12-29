@@ -1,5 +1,5 @@
 use hitchd_protocol::*;
-use hitchd_storage::{SecretRedactor, Storage, StorageError};
+use hitchd_storage::{SecretRedactor, Storage};
 use rusqlite::Connection;
 use tempfile::tempdir;
 
@@ -37,25 +37,23 @@ fn migration_0005_upgrades_v4_idempotently_and_preserves_legacy_bots() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        11
+        12
     );
     let idx_count: i64 = db
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN (
                 'idx_project_mounts_project',
-                'idx_board_issues_project_col',
-                'idx_board_comments_issue',
                 'idx_project_takeovers_project_bot'
              )",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(idx_count, 4);
+    assert_eq!(idx_count, 2);
 }
 
 #[test]
-fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
+fn m5_crud_redaction_leases_and_restart_recovery() {
     let dir = tempdir().unwrap();
     let redactor = SecretRedactor::default();
     redactor.register_secret("super-secret-value");
@@ -125,76 +123,6 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
     );
     assert_eq!(storage.list_mounts(None).unwrap().len(), 2);
 
-    // 3. Board Issues & Comments (including redaction verified via raw SQL)
-    let issue_todo = BoardIssue {
-        issue_id: IssueId("iss-1".into()),
-        project_id: project.project_id.clone(),
-        parent_issue_id: None,
-        title: "Fix super-secret-value".into(),
-        description_md: "Do not leak sk-proj-0123456789abcdef".into(),
-        column_state: BoardColumnState::Todo,
-        target_mount_id: Some(mount.mount_id.clone()),
-        blocked_by: vec![],
-        assigned_profile: Some(ProfileId("prof-coder".into())),
-        auto_retry_count: 1,
-        verify_receipt: Some(VerifyGateReceipt {
-            mount_id: mount.mount_id.clone(),
-            executed_on_node: NodeId("node-a".into()),
-            git_tree_oid: "b".repeat(40),
-            commands_run: vec!["cargo test".into()],
-            exit_code: 1,
-            duration_ms: 1200,
-            stderr_tail: Some("failed with super-secret-value".into()),
-        }),
-        last_hlc_key: "hlc-5".into(),
-        deleted: false,
-    };
-    let issue_done = BoardIssue {
-        issue_id: IssueId("iss-2".into()),
-        project_id: project.project_id.clone(),
-        parent_issue_id: Some(issue_todo.issue_id.clone()),
-        title: "Shipped".into(),
-        description_md: "Complete".into(),
-        column_state: BoardColumnState::Done,
-        target_mount_id: None,
-        blocked_by: vec![issue_todo.issue_id.clone()],
-        assigned_profile: None,
-        auto_retry_count: 0,
-        verify_receipt: None,
-        last_hlc_key: "hlc-6".into(),
-        deleted: false,
-    };
-    storage.upsert_board_issue(&issue_todo).unwrap();
-    storage.upsert_board_issue(&issue_done).unwrap();
-
-    let saved_issue = storage.get_board_issue(&issue_todo.issue_id).unwrap().unwrap();
-    assert_eq!(saved_issue.title, "Fix [REDACTED]");
-    assert_eq!(saved_issue.description_md, "Do not leak [REDACTED]");
-    assert_eq!(
-        saved_issue
-            .verify_receipt
-            .as_ref()
-            .unwrap()
-            .stderr_tail
-            .as_deref(),
-        Some("failed with [REDACTED]")
-    );
-    assert_eq!(
-        storage
-            .list_board_issues(Some(&project.project_id), Some(BoardColumnState::Todo))
-            .unwrap(),
-        std::slice::from_ref(&saved_issue)
-    );
-    assert_eq!(
-        storage
-            .list_board_issues(None, Some(BoardColumnState::Done))
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(storage.list_board_issues(None, None).unwrap().len(), 2);
-
-    // Summaries reflect mount & active (non-Done) issue counts
     let summaries = storage.list_project_summaries().unwrap();
     assert_eq!(summaries.len(), 2);
     let hitch_summary = summaries
@@ -202,56 +130,9 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
         .find(|s| s.project_id == project.project_id)
         .unwrap();
     assert_eq!(hitch_summary.mount_count, 1);
-    assert_eq!(hitch_summary.active_issue_count, 1);
+    assert_eq!(hitch_summary.active_issue_count, 0);
 
-    // Comments: redaction + ordering + sensitive identifier rejection
-    let bad_comment = BoardComment {
-        comment_id: CommentId("super-secret-value".into()),
-        issue_id: issue_todo.issue_id.clone(),
-        author_kind: BoardCommentAuthorKind::Human,
-        author_id: "owner".into(),
-        is_steer: true,
-        body_md: "ok".into(),
-        artifact_ids: vec![],
-        created_at_ms: 100,
-    };
-    assert!(matches!(
-        storage.insert_board_comment(&bad_comment),
-        Err(StorageError::SensitiveIdentifier)
-    ));
-
-    let c2 = storage
-        .insert_board_comment(&BoardComment {
-            comment_id: CommentId("c-2".into()),
-            issue_id: issue_todo.issue_id.clone(),
-            author_kind: BoardCommentAuthorKind::Bot,
-            author_id: "bot-1".into(),
-            is_steer: false,
-            body_md: "Found key ghp_0123456789abcdefghijklmnopqrstuvwxyz".into(),
-            artifact_ids: vec![ArtifactId("art-1".into())],
-            created_at_ms: 200,
-        })
-        .unwrap();
-    let c1 = storage
-        .insert_board_comment(&BoardComment {
-            comment_id: CommentId("c-1".into()),
-            issue_id: issue_todo.issue_id.clone(),
-            author_kind: BoardCommentAuthorKind::Human,
-            author_id: "owner".into(),
-            is_steer: true,
-            body_md: "Steer using super-secret-value".into(),
-            artifact_ids: vec![],
-            created_at_ms: 100,
-        })
-        .unwrap();
-    assert_eq!(c1.body_md, "Steer using [REDACTED]");
-    assert_eq!(c2.body_md, "Found key [REDACTED]");
-    assert_eq!(
-        storage.list_board_comments(&issue_todo.issue_id).unwrap(),
-        [c1.clone(), c2.clone()]
-    );
-
-    // 4. Bots & Project Takeovers
+    // 3. Bots & Project Takeovers
     let bot = BotRecord {
         bot_id: BotId("bot-1".into()),
         name: "Guardian super-secret-value".into(),
@@ -311,19 +192,9 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
     assert!(!inactive.active);
     assert_eq!(inactive.last_hlc_key, "hlc-9");
 
-    // 5. Mount leases query + clamping released tombstone i64::MIN to JS-safe range
+    // 4. Mount leases query + clamping released tombstone i64::MIN to JS-safe range
     drop(storage);
     let raw_db = Connection::open(dir.path().join("state.sqlite")).unwrap();
-    let raw_comment: String = raw_db
-        .query_row(
-            "SELECT body_md FROM board_comments WHERE comment_id = 'c-1'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(!raw_comment.contains("super-secret-value"));
-    assert_eq!(raw_comment, "Steer using [REDACTED]");
-
     raw_db
         .execute(
             "INSERT INTO mount_exclusive_leases (mount_id, holder_run_id, holder_node_id, lease_epoch, expires_at_ms)
@@ -334,7 +205,7 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
         .unwrap();
     drop(raw_db);
 
-    // 6. Restart recovery + soft delete + restore-on-upsert
+    // 5. Restart recovery + soft delete + restore-on-upsert
     let reopened = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
     assert_eq!(
         reopened.get_project(&project.project_id).unwrap(),
@@ -343,14 +214,6 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
     assert_eq!(
         reopened.get_mount(&mount.mount_id).unwrap(),
         Some(saved_mount)
-    );
-    assert_eq!(
-        reopened.get_board_issue(&issue_todo.issue_id).unwrap(),
-        Some(saved_issue)
-    );
-    assert_eq!(
-        reopened.list_board_comments(&issue_todo.issue_id).unwrap(),
-        [c1, c2]
     );
     assert_eq!(reopened.get_bot(&bot.bot_id).unwrap(), Some(saved_bot));
     assert_eq!(
@@ -372,12 +235,6 @@ fn m5_six_table_crud_redaction_leases_and_restart_recovery() {
     assert_eq!(reopened.list_mount_leases().unwrap(), [lease1, lease2]);
 
     // Soft-deletes & restore on re-upsert
-    assert!(reopened.delete_board_issue(&issue_done.issue_id).unwrap());
-    assert!(!reopened.delete_board_issue(&issue_done.issue_id).unwrap());
-    assert!(reopened.get_board_issue(&issue_done.issue_id).unwrap().is_none());
-    reopened.upsert_board_issue(&issue_done).unwrap();
-    assert!(reopened.get_board_issue(&issue_done.issue_id).unwrap().is_some());
-
     assert!(reopened.delete_mount(&mount.mount_id).unwrap());
     assert!(reopened.get_mount(&mount.mount_id).unwrap().is_none());
     mount.local_path = "/repos/hitch-v2".into();
@@ -532,7 +389,7 @@ fn v8_to_v9_idempotent_upgrade_and_bot_device_bindings_crud() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        11
+        12
     );
     let (primary_project_id, bot_kind): (Option<String>, String) = db
         .query_row(

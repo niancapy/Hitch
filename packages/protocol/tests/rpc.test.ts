@@ -1,5 +1,5 @@
 import type {
-  AgentCapabilitiesRefreshResult, BoardColumn, BoardIssueMoveResult, BotCapabilityToken,
+  AgentCapabilitiesRefreshResult, BotCapabilityToken,
   BotMindAccessMode, BotMindHistoryResult, BotMindRollbackResult, JsonRpcResponse,
   MeshResourceDashboard, MountStrategy, NodeSelfUpgradeResult, NodeSettingsSnapshot,
   QueueUpdatedNotification, RpcClient, RpcMethod, RpcMethods, TakeoverAutonomyMode,
@@ -19,6 +19,8 @@ const mixed: JsonRpcResponse = { ...success, ...failure };
 
 declare const client: RpcClient;
 declare const method: RpcMethod;
+// @ts-expect-error Legacy permission labels are accepted only on Rust input.
+client.call("thread.prompt", { thread_id: "t", text: "hi", permission_mode: "read_only" });
 const mapped: keyof RpcMethods = method;
 const snapshot: Promise<NodeSettingsSnapshot> = client.call("node.settings_patch", {
   target_node_id: "remote",
@@ -26,14 +28,8 @@ const snapshot: Promise<NodeSettingsSnapshot> = client.call("node.settings_patch
   patch: { enable_os_sandbox: false },
 });
 
-const col: BoardColumn = "in_review";
 const strategy: MountStrategy = "in_place_exclusive";
 const mode: TakeoverAutonomyMode = "autonomous";
-const moved: Promise<BoardIssueMoveResult> = client.call("board.issue_move", {
-  issue_id: "i-1",
-  target_column: col,
-  bypass_gate_by_human: false,
-});
 const _token: BotCapabilityToken = {
   token_id: "t",
   bot_id: "b",
@@ -62,7 +58,6 @@ const _bindingDelete: Promise<import("../src").BotBindingDeleteResult> = client.
 });
 void strategy;
 void mode;
-void moved;
 void _token;
 void _scopedToken;
 void _botKind;

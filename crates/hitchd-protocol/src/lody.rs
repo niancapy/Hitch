@@ -160,9 +160,22 @@ pub struct QueuedMessageConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "queued_permission_mode"
+    )]
     #[ts(optional)]
     pub permission_mode: Option<String>,
+}
+
+// The gateway validates free-form overrides, including blank values.
+fn queued_permission_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let mode = Option::<String>::deserialize(d)?;
+    Ok(match mode.as_deref() {
+        Some("read_only") => Some("ask".into()),
+        _ => mode,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]

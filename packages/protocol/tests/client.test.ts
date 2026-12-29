@@ -109,7 +109,7 @@ it("routes event.capabilities_updated to option and listener callbacks and relea
       reasoning_efforts: ["low", "medium", "high"],
       default_model: "gpt-5.4",
       default_effort: "high",
-      modes: ["read_only", "ask", "auto"],
+      modes: ["ask", "auto", "full_access"],
       has_model_select: true,
       authority: "authoritative",
       stale_reason: null,
@@ -124,7 +124,19 @@ it("routes event.capabilities_updated to option and listener callbacks and relea
   expect(fromListener.mock.calls).toEqual([[payload]]);
 });
 
-it("sends all M5 project, mount, lease, board, bot and takeover methods", async () => {
+it("sends each thread permission mode unchanged", async () => {
+  const { client, first } = setup();
+  for (const permission_mode of ["ask", "auto", "full_access"] as const) {
+    const params = { thread_id: "a", text: "hello", permission_mode };
+    const pending = client.threadPrompt(params);
+    const request = first.sent.at(-1)!;
+    expect(request).toMatchObject({ method: "thread.prompt", params });
+    first.receive({ id: request.id, result: "turn" });
+    await expect(pending).resolves.toBe("turn");
+  }
+});
+
+it("sends all M5 project, mount, lease, bot and takeover methods", async () => {
   const { client, first } = setup();
   const project = {
     project_id: "p", name: "Hitch", conventions_path: "AGENTS.md", max_auto_cycles: 3,
@@ -138,19 +150,6 @@ it("sends all M5 project, mount, lease, board, bot and takeover methods", async 
   const lease = {
     mount_id: "m", holder_run_id: "r", holder_node_id: "n", lease_epoch: 1, expires_at_ms: 9999,
   } satisfies import("../src").MountLease;
-  const issue = {
-    issue_id: "i", project_id: "p", parent_issue_id: null, title: "Task", description_md: "Body",
-    column_state: "todo", target_mount_id: "m", blocked_by: [], assigned_profile: "prof",
-    auto_retry_count: 0, verify_receipt: null, last_hlc_key: "3", deleted: false,
-  } satisfies import("../src").BoardIssue;
-  const comment = {
-    comment_id: "c", issue_id: "i", author_kind: "human", author_id: "owner",
-    is_steer: true, body_md: "go", artifact_ids: ["a1"], created_at_ms: 10,
-  } satisfies import("../src").BoardComment;
-  const receipt = {
-    mount_id: "m", executed_on_node: "n", git_tree_oid: "a".repeat(40),
-    commands_run: ["cargo test"], exit_code: 0, duration_ms: 12, stderr_tail: null,
-  } satisfies import("../src").VerifyGateReceipt;
   const bot = {
     bot_id: "b", name: "Keeper", host_node_id: "n", visible_nodes: ["n"], default_profile: "prof",
     soul_sha256: null, memory_sha256: null, home_thread_id: null, sleep_status: "awake",
@@ -177,15 +176,6 @@ it("sends all M5 project, mount, lease, board, bot and takeover methods", async 
     client.mountLeaseRenew({ mount_id: "m", run_id: "r", lease_epoch: 1, ttl_ms: 5000 }),
     client.mountLeaseRelease({ mount_id: "m", run_id: "r", lease_epoch: 1 }),
     client.mountLeaseVerify({ mount_id: "m", run_id: "r", lease_epoch: 1 }),
-    client.boardIssueList({ project_id: "p", column_state: "todo" }),
-    client.boardIssueGet({ issue_id: "i" }),
-    client.boardIssueCreate({ project_id: "p", issue_id: "i", parent_issue_id: null, title: "Task", description_md: "Body", column_state: "todo", target_mount_id: "m", blocked_by: [], assigned_profile: "prof" }),
-    client.boardIssueUpdate({ issue_id: "i", title: "Renamed", assigned_profile: null }),
-    client.boardIssueMove({ issue_id: "i", target_column: "in_review", bypass_gate_by_human: false }),
-    client.boardIssueDelete({ issue_id: "i" }),
-    client.boardCommentList({ issue_id: "i" }),
-    client.boardCommentAdd({ issue_id: "i", author_kind: "human", author_id: "owner", is_steer: true, body_md: "go", artifact_ids: ["a1"] }),
-    client.boardVerifyRun({ issue_id: "i" }),
     client.botList(),
     client.botGet({ bot_id: "b" }),
     client.botUpsert({ bot_id: "b", name: "Keeper", host_node_id: "n", visible_nodes: ["n"], default_profile: "prof", home_thread_id: null }),
@@ -203,18 +193,14 @@ it("sends all M5 project, mount, lease, board, bot and takeover methods", async 
     "project.list", "project.get", "project.upsert", "project.delete",
     "mount.list", "mount.upsert", "mount.delete",
     "mount.lease_acquire", "mount.lease_renew", "mount.lease_release", "mount.lease_verify",
-    "board.issue_list", "board.issue_get", "board.issue_create", "board.issue_update",
-    "board.issue_move", "board.issue_delete", "board.comment_list", "board.comment_add", "board.verify_run",
     "bot.list", "bot.get", "bot.upsert", "bot.delete", "bot.mind_get", "bot.mind_put", "bot.wake", "bot.sleep",
     "takeover.list", "takeover.bind", "takeover.unbind",
   ]);
 
   const results = [
-    [{ ...project, mount_count: 1, active_issue_count: 1 }], project, project, { deleted: true },
+    [{ ...project, mount_count: 1, active_issue_count: 0 }], project, project, { deleted: true },
     [mount], mount, { deleted: true },
     lease, lease, null, { valid: true, current_epoch: 1, holder_run_id: "r" },
-    [issue], issue, issue, issue, { issue, gate_passed: true, receipt, loop_halted: false, unlocked_issue_ids: [] },
-    { deleted: true }, [comment], comment, receipt,
     [bot], bot, bot, { deleted: true }, mind, mind, bot, bot,
     [takeover], takeover, { unbound: true },
   ];
@@ -224,29 +210,23 @@ it("sends all M5 project, mount, lease, board, bot and takeover methods", async 
   await expect(Promise.all(calls)).resolves.toEqual(results);
 });
 
-it("routes board, bot, takeover and inbox item notifications and releases listeners", () => {
+it("routes bot, takeover and inbox item notifications and releases listeners", () => {
   const { client, first } = setup();
-  const board = vi.fn();
   const bot = vi.fn();
   const takeover = vi.fn();
   const inboxItem = vi.fn();
-  const offBoard = client.onBoardUpdated(board);
   const offBot = client.onBotUpdated(bot);
   const offTakeover = client.onTakeoverUpdated(takeover);
   const offInbox = client.onInboxItem(inboxItem);
-  first.receive({ method: "event.board_updated", params: { project_id: "p", issue: { issue_id: "i" } } });
   first.receive({ method: "event.bot_updated", params: { bot_id: "b" } });
   first.receive({ method: "event.takeover_updated", params: { takeover_id: "tk" } });
   first.receive({ method: "event.inbox_item", params: { kind: "loop_halted", issue_id: "i", project_id: "p", title: "T", auto_retry_count: 3, reason: "3x", created_at_ms: 1 } });
-  offBoard();
   offBot();
   offTakeover();
   offInbox();
-  first.receive({ method: "event.board_updated", params: { project_id: "p2", issue: { issue_id: "i2" } } });
   first.receive({ method: "event.bot_updated", params: { bot_id: "b2" } });
   first.receive({ method: "event.takeover_updated", params: { takeover_id: "tk2" } });
   first.receive({ method: "event.inbox_item", params: { kind: "review_ready", issue_id: "i2", project_id: "p2", title: "T2", verify_receipt: null, created_at_ms: 2 } });
-  expect(board.mock.calls).toEqual([[{ project_id: "p", issue: { issue_id: "i" } }]]);
   expect(bot.mock.calls).toEqual([[{ bot_id: "b" }]]);
   expect(takeover.mock.calls).toEqual([[{ takeover_id: "tk" }]]);
   expect(inboxItem.mock.calls).toEqual([[{ kind: "loop_halted", issue_id: "i", project_id: "p", title: "T", auto_retry_count: 3, reason: "3x", created_at_ms: 1 }]]);
@@ -801,26 +781,6 @@ it("sends M6 self_upgrade, trace_waterfall and mesh_dashboard methods with typed
     first.receive({ id, result: results[i] });
   }
   await expect(Promise.all(calls)).resolves.toEqual(results);
-  client.disconnect();
-});
-
-it("grants long default timeouts to board verify gate calls matching the Rust runner budget", async () => {
-  vi.useFakeTimers();
-  const socket = new Socket();
-  const client = new HitchRpcClient("ws://test/ws", { socketFactory: () => socket });
-  client.connect();
-  socket.onopen!();
-  const verify = client.boardVerifyRun({ issue_id: "iss-1" });
-  const move = client.boardIssueMove({ issue_id: "iss-1", target_column: "in_review" });
-  await vi.advanceTimersByTimeAsync(60_000);
-  const receipt = {
-    mount_id: "m", executed_on_node: "n", git_tree_oid: "a".repeat(40),
-    commands_run: ["cargo test"], exit_code: 0, duration_ms: 60_000, stderr_tail: null,
-  };
-  socket.receive({ id: 1, result: receipt });
-  socket.receive({ id: 2, result: { issue: { issue_id: "iss-1" }, gate_passed: true, receipt, loop_halted: false, unlocked_issue_ids: [] } });
-  await expect(verify).resolves.toEqual(receipt);
-  await expect(move).resolves.toMatchObject({ gate_passed: true });
   client.disconnect();
 });
 
