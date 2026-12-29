@@ -77,3 +77,27 @@
 - **证据**：`992fbda2`、`8d96b1e`。首轮实现因键名大小写敏感、短选项含 `=` 时跳过粘连路径拦截、未剥离 `.exe`/`.cmd`/`.bat` 后缀、非布尔沙箱提权字段与空 `kind` 未知键放行导致绕过；前端亦漏同步排队轮次 `turn_started.frozen_config.permission_mode`。
 - **做法**：键名统一小写去分隔符；沙箱/提权键实行安全值白名单并拒绝 `env` 注入；短选项校验 `=` 前选项段禁用路径字符，程序名统一小写去后缀并按 `/`/`\\` 切分；前端运行态优先取活跃轮次 `turn_started.frozen_config.permission_mode`。用 `cargo test -p hitchd-acp` 与 `pnpm --filter @hitch/web test` 验证正反双向回归。
 - **计数**：Seen 1× (2026-12-28) | 状态：active
+
+### 按命令来源识别可执行文件的绝对路径
+
+- **证据**：`5c52925`。Windows 上 `Path::is_absolute()` 对 `/bin/zsh` 返回 `false`，误把 POSIX 程序路径当成工作区相对路径。
+- **做法**：先拒绝 UNC 前缀（`//`、`\\` 及混合双分隔符），再识别单斜杠开头的 POSIX 路径和带盘符的绝对路径。两类正反例在各平台跑同一组测试。
+- **计数**：Seen 1× (2026-12-29) | 状态：active
+
+### 逐个实测 ACP 适配器的 YOLO 入口
+
+- **证据**：`5c52925`。本机 `agy acp` 使用 `--dangerously-skip-permissions`，`codex-acp` 2.x 读取 `INITIAL_AGENT_MODE=agent-full-access`，不能照搬 Codex CLI 参数。
+- **做法**：升级时实测启动参数和会话能力。创建会话后按返回的模式选项调用 `session/set_config_option` 或 `session/set_mode`，核对实际生效的权限。
+- **计数**：Seen 1× (2026-12-29) | 状态：active
+
+### 在首帧前统一 Tauri 窗口装饰和自定义顶栏
+
+- **证据**：`a886349`、`c6d458c`。Windows 窗口显示后再关原生装饰，或前端异步探测桌面环境，都会让首帧闪现双标题栏。
+- **做法**：构造窗口时直接 `.decorations(false)`（本仓库在 `from_config` 前设置 `window.decorations = false`），用初始化脚本注入 `__HITCH_DESKTOP_CHROME__`，前端首次渲染同步读取。冷启动和重载都要验证。
+- **计数**：Seen 1× (2026-12-29) | 状态：active
+
+### 被取代的刷新必须向调用方返回未确认
+
+- **证据**：`a0a1929`、`8055af4`。挂载前的 `refreshHosts` 被并发请求取代时，仅丢弃响应仍会让调用方沿用旧的在线快照。
+- **做法**：被取代的请求显式返回 `null`。调用方只用本次确认的结果放行写入，未确认时中止挂载并保留草稿。用延迟 RPC 验证乱序返回时不会提交。
+- **计数**：Seen 1× (2026-12-29) | 状态：active
