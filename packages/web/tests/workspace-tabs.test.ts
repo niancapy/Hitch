@@ -280,4 +280,90 @@ describe("workspaceTabs pure state", () => {
     // remote terminal PRESERVED because remote-1 is not in confirmedPtyNodes
     expect(getWorkspaceTabState(reconciled, "mnt-remote").tabs.map(t => t.id)).toEqual(["pty/pty-remote-alive"]);
   });
+
+  it("W3-OMP-Fix P0-3/P0-5/P1-5/P1-8: prototype draftKey sanitization, snapshot closeOther, legacy Home pty protection, and remote chat retention", () => {
+    // P0-3: valid Home workspace with prototype-chain draftKey or id is rejected cleanly
+    const sanitized = sanitizeWorkspaceTabsStore({
+      [HOME_WORKSPACE_ID]: {
+        tabs: [
+          { id: "ok-id-bad-draft", kind: "chat", threadId: null, draftKey: "constructor" },
+          { id: "toString", kind: "chat", threadId: null, draftKey: "draft:safe" },
+          { id: "valueOf", kind: "terminal", ptyId: "valueOf" },
+          { id: "draft:valid", kind: "chat", threadId: null, draftKey: "draft:valid" },
+        ],
+        activeTabId: "ok-id-bad-draft",
+      },
+    });
+    expect(getWorkspaceTabState(sanitized, HOME_WORKSPACE_ID).tabs.map(t => t.id)).toEqual(["draft:valid"]);
+    expect(getWorkspaceTabState(sanitized, HOME_WORKSPACE_ID).activeTabId).toBe("draft:valid");
+
+    // P0-5: snapshot closeOtherWorkspaceTabs preserves newly opened tabs outside targetTabIds and preserves focus
+    let snapStore: WorkspaceTabsStore = {};
+    snapStore = openChatTab(snapStore, HOME_WORKSPACE_ID, "thr-a", undefined, { nodeId: "local" });
+    snapStore = openTerminalTab(snapStore, HOME_WORKSPACE_ID, "pty-old", "old", undefined, { nodeId: "local" });
+    const snapshotTargets = new Set(["pty/pty-old"]);
+    // New tab B opens and becomes active while async kill is in flight
+    snapStore = openDraftChatTab(snapStore, HOME_WORKSPACE_ID, "draft:new-b");
+    const closedSnap = closeOtherWorkspaceTabs(snapStore, HOME_WORKSPACE_ID, "thr-a", undefined, {
+      targetTabIds: snapshotTargets,
+      activateKeepTab: false,
+    });
+    expect(getWorkspaceTabState(closedSnap, HOME_WORKSPACE_ID).tabs.map(t => t.id)).toEqual(["thr-a", "draft:new-b"]);
+    expect(getWorkspaceTabState(closedSnap, HOME_WORKSPACE_ID).activeTabId).toBe("draft:new-b");
+
+    // P1-5: legacy Home terminal without nodeId survives local pty.list returning first when remote nodes aren't all confirmed
+    let legacyStore: WorkspaceTabsStore = {};
+    legacyStore = openTerminalTab(legacyStore, HOME_WORKSPACE_ID, "pty-legacy-rem", "legacy");
+    const keptBeforeRemote = reconcileWorkspaceTabsStore(
+      legacyStore,
+      new Set(),
+      new Set(),
+      new Set(),
+      {
+        ptyWorkspaceById: new Map(),
+        ptyNodeIdById: new Map(),
+        confirmedPtyNodes: new Set(["local"]),
+        allKnownPtyNodesConfirmed: false,
+        localNodeId: "local",
+      },
+    );
+    expect(getWorkspaceTabState(keptBeforeRemote, HOME_WORKSPACE_ID).tabs.map(t => t.id)).toEqual(["pty/pty-legacy-rem"]);
+
+    // Backfills nodeId once remote pty.list matches it
+    const backfilled = reconcileWorkspaceTabsStore(
+      keptBeforeRemote,
+      new Set(),
+      new Set(["pty-legacy-rem"]),
+      new Set(),
+      {
+        ptyWorkspaceById: new Map([["pty-legacy-rem", HOME_WORKSPACE_ID]]),
+        ptyNodeIdById: new Map([["pty-legacy-rem", "remote-1"]]),
+        confirmedPtyNodes: new Set(["local", "remote-1"]),
+        allKnownPtyNodesConfirmed: true,
+        localNodeId: "local",
+      },
+    );
+    const matchedTab = getWorkspaceTabState(backfilled, HOME_WORKSPACE_ID).tabs[0];
+    expect(matchedTab?.kind === "terminal" ? matchedTab.nodeId : undefined).toBe("remote-1");
+
+    // P1-8: missing remote chat tab is NEVER auto-pruned, whereas missing confirmed local chat tab IS pruned
+    let chatStore: WorkspaceTabsStore = {};
+    chatStore = openChatTab(chatStore, "mnt-rem", "thr-rem-offline", undefined, { nodeId: "remote-1" });
+    chatStore = openChatTab(chatStore, HOME_WORKSPACE_ID, "thr-home-unknown");
+    chatStore = openChatTab(chatStore, HOME_WORKSPACE_ID, "thr-local-dead", undefined, { nodeId: "local" });
+    const reconciledChats = reconcileWorkspaceTabsStore(
+      chatStore,
+      new Set(),
+      new Set(),
+      new Set(["mnt-rem"]),
+      {
+        threadWorkspaceById: new Map(),
+        threadNodeIdById: new Map(),
+        workspaceNodeIdByWorkspaceId: new Map([["mnt-rem", "remote-1"]]),
+        localNodeId: "local",
+      },
+    );
+    expect(getWorkspaceTabState(reconciledChats, "mnt-rem").tabs.map(t => t.id)).toEqual(["thr-rem-offline"]);
+    expect(getWorkspaceTabState(reconciledChats, HOME_WORKSPACE_ID).tabs.map(t => t.id)).toEqual(["thr-home-unknown"]);
+  });
 });

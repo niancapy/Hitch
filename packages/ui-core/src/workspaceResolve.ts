@@ -39,7 +39,8 @@ function resolveMountByIdentityAndPath(
   const activeMounts = mounts.filter(m => !m.deleted);
   if (item.mount_id) {
     const exact = activeMounts.find(m => m.mount_id === item.mount_id);
-    if (exact && (!item.project_id || exact.project_id === item.project_id)) {
+    const nodeMatches = !item.origin_node_id || exact?.node_id === item.origin_node_id;
+    if (exact && nodeMatches && (!item.project_id || exact.project_id === item.project_id)) {
       return exact.mount_id;
     }
   }

@@ -84,7 +84,7 @@ const projectThread: ThreadSummary = {
 const runningPty: PtySessionSummary = {
   pty_id: "pty-1",
   title: "zsh",
-  origin_node_id: "local",
+  origin_node_id: "remote-1",
   cwd: "/repos/poke-friends-mmo",
   project_id: "proj-1",
   mount_id: "m-1",

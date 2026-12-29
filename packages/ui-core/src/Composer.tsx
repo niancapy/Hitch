@@ -739,8 +739,9 @@ export function Composer({
       )
     : "";
 
+  const safeText = typeof text === "string" ? text : "";
   const trayCurrentConfig: QueuedMessageConfig = buildFrozenConfig();
-  const activeText = editingQueue ? editingQueue.draftText : text;
+  const activeText = editingQueue ? (typeof editingQueue.draftText === "string" ? editingQueue.draftText : "") : safeText;
   const activeModel = editingQueue ? editingQueue.draftModel : modelValue;
   const activeEffort = editingQueue ? effectiveEditEffort : effectiveEffortValue;
   const activePermMode = editingQueue ? editingQueue.draftPermissionMode : permMode;
@@ -937,14 +938,14 @@ export function Composer({
           if (isRunning && onEnqueue) {
             setSubmittingQueue(true);
             try {
-              await onEnqueue(trimmed, buildFrozenConfig(), text);
+              await onEnqueue(trimmed, buildFrozenConfig(), safeText);
             } finally {
               setSubmittingQueue(false);
             }
             return;
           }
 
-          const rawText = text;
+          const rawText = safeText;
           const model = modelValue.trim();
           const effort = effectiveEffortValue;
           const changed = modelOrEffortChanged;
@@ -1230,7 +1231,7 @@ export function Composer({
                       aria-label="加入队列"
                       title="加入待发送队列 (Enter)"
                       className="primary composer-enqueue-btn"
-                      disabled={submitBlocked || !slot || !text.trim()}
+                      disabled={submitBlocked || !slot || !safeText.trim()}
                     >
                       <IconListQueue size={14} />
                       <span>加入队列</span>
@@ -1241,7 +1242,7 @@ export function Composer({
                       aria-label="发送"
                       title="发送 (Enter)"
                       className="primary"
-                      disabled={submitBlocked || !slot || !text.trim()}
+                      disabled={submitBlocked || !slot || !safeText.trim()}
                     >
                       <IconSend size={16} />
                     </Button>
