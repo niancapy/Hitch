@@ -22,7 +22,9 @@ use tauri::menu::{AboutMetadataBuilder, Menu, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::utils::config::{FrontendDist, LogicalPosition as ConfigLogicalPosition, WindowConfig};
 use tauri::webview::PageLoadEvent;
-use tauri::{AppHandle, Manager, TitleBarStyle, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Manager, TitleBarStyle, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 
@@ -78,43 +80,27 @@ fn desktop_chrome_init_script(platform: &str) -> String {
     )
 }
 
-fn custom_titlebar_handshake_action(
+fn handle_enable_custom_titlebar(
     window_label: &str,
     is_macos: bool,
+    is_decorated: impl FnOnce() -> tauri::Result<bool>,
+    set_decorations: impl FnOnce(bool) -> tauri::Result<()>,
 ) -> std::result::Result<bool, String> {
     if window_label != "main" {
         return Err("custom titlebar is restricted to the main window".into());
     }
-    Ok(!is_macos)
-}
-
-fn handle_page_load_decorations(
-    window_label: &str,
-    event: PageLoadEvent,
-    is_macos: bool,
-    set_decorations: impl FnOnce(bool) -> tauri::Result<()>,
-) -> tauri::Result<bool> {
-    if window_label == "main" && !is_macos && event == PageLoadEvent::Started {
-        set_decorations(true)?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn handle_enable_custom_titlebar(
-    window_label: &str,
-    is_macos: bool,
-    set_decorations: impl FnOnce(bool) -> tauri::Result<()>,
-) -> std::result::Result<bool, String> {
-    let strip_decorations = custom_titlebar_handshake_action(window_label, is_macos)?;
-    if strip_decorations {
+    if !is_macos && is_decorated().map_err(|error| error.to_string())? {
         set_decorations(false).map_err(|error| error.to_string())?;
     }
     Ok(true)
 }
 
+fn should_show_on_page_load(event: PageLoadEvent, first_load: &AtomicBool) -> bool {
+    event == PageLoadEvent::Finished && first_load.swap(false, Ordering::Relaxed)
+}
+
 fn apply_platform_window_chrome(window: &mut WindowConfig, is_macos: bool) {
-    window.decorations = true;
+    window.decorations = is_macos;
     if is_macos {
         window.title_bar_style = TitleBarStyle::Overlay;
         window.hidden_title = true;
@@ -219,9 +205,12 @@ async fn get_daemon_status(app: AppHandle) -> DaemonStatusSnapshot {
 
 #[tauri::command]
 fn enable_custom_titlebar(window: WebviewWindow) -> std::result::Result<bool, String> {
-    handle_enable_custom_titlebar(window.label(), cfg!(target_os = "macos"), |decorated| {
-        window.set_decorations(decorated)
-    })
+    handle_enable_custom_titlebar(
+        window.label(),
+        cfg!(target_os = "macos"),
+        || window.is_decorated(),
+        |decorated| window.set_decorations(decorated),
+    )
 }
 
 fn show(window: &WebviewWindow) -> tauri::Result<()> {
@@ -235,34 +224,12 @@ fn build_main_window(app: &AppHandle, show_immediately: bool) -> Result<WebviewW
     let origin = url.origin();
     let first_load = AtomicBool::new(!show_immediately);
     let init_script = desktop_chrome_init_script(desktop_chrome_platform(std::env::consts::OS));
-    let builder = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-        .initialization_script(&init_script);
-    #[cfg(target_os = "macos")]
-    let builder = builder
-        .decorations(true)
-        .title_bar_style(TitleBarStyle::Overlay)
-        .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(
-            MACOS_TRAFFIC_LIGHT_X,
-            MACOS_TRAFFIC_LIGHT_Y,
-        ));
-    #[cfg(not(target_os = "macos"))]
-    let builder = builder.decorations(true);
-    let window = builder
+    // Keep the platform chrome from desktop_context across document reloads.
+    let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .initialization_script(&init_script)
         .on_navigation(move |target| target.origin() == origin)
         .on_page_load(move |window, page| {
-            log_failure(
-                "restore decorations",
-                handle_page_load_decorations(
-                    window.label(),
-                    page.event(),
-                    cfg!(target_os = "macos"),
-                    |decorated| window.set_decorations(decorated),
-                )
-                .map(|_| ()),
-            );
-            if page.event() == PageLoadEvent::Finished && first_load.swap(false, Ordering::Relaxed)
-            {
+            if should_show_on_page_load(page.event(), &first_load) {
                 log_failure("show Hitch", show(&window));
             }
         })
