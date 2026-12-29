@@ -237,7 +237,15 @@ export function useGateway(
   settingsIdRef.current = settingsId;
   const [metadata, setMetadata] = useState(() => new Map<string, Pick<Device, "os" | "version">>());
   const selection = useRef(0);
-  const [hosts, setHosts] = useState<HostsListResult>();
+  const [hosts, setHostsState] = useState<HostsListResult>();
+  const latestHostsRef = useRef<HostsListResult | undefined>(undefined);
+  function setHosts(
+    next: HostsListResult | undefined | ((current: HostsListResult | undefined) => HostsListResult | undefined),
+  ) {
+    const resolved = typeof next === "function" ? next(latestHostsRef.current) : next;
+    latestHostsRef.current = resolved;
+    setHostsState(resolved);
+  }
   const [bootstrap, setBootstrap] = useState<SshBootstrapByTarget>({});
   const [local, setLocal] = useState<{ node_id: string; display_name: string }>();
   const inboxVersion = useRef(0);
@@ -1476,7 +1484,7 @@ export function useGateway(
     return prepared.commit();
   }
 
-  async function runHostsRefresh(failureNotice?: string) {
+  async function runHostsRefresh(failureNotice?: string): Promise<void> {
     const version = ++hostVersion.current;
     try {
       const result = await client.hostsList();
@@ -1494,7 +1502,7 @@ export function useGateway(
     }
   }
 
-  async function refreshHosts() {
+  async function refreshHosts(): Promise<void> {
     await runHostsRefresh();
   }
 
@@ -1988,7 +1996,7 @@ export function useGateway(
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
-    snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, refreshHosts,
+    snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, getLatestHosts: () => latestHostsRef.current, refreshHosts,
     setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,
     bootstrap, connect,
     settings, settingsId, providers, setProviders, updateProviders, selectSettings, updateSettings, applyAgentProbes,

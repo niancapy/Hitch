@@ -405,9 +405,17 @@ describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bo
               ssh_targets: [],
             };
           }
-          return new Promise(resolve => {
-            resolveBackgroundHosts = resolve;
-          });
+          if (hostsCallCount === 2) {
+            return new Promise(resolve => {
+              resolveBackgroundHosts = resolve;
+            });
+          }
+          return {
+            local_node_id: "local",
+            local_display_name: "MacBook-Pro",
+            servers: [{ node_id: "remote-1", alias: "GPU-Box", online: false, latency_ms: null }],
+            ssh_targets: [],
+          };
         },
         "project.upsert": (params: { project_id: string; name: string; conventions_path: string | null; max_auto_cycles: number; verify_commands: string[] }) => {
           capturedProjectParams = params;
@@ -605,5 +613,141 @@ describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bo
       mount_id: (mountCalls[0]!.params as { mount_id: string }).mount_id,
     });
     expect(screen.getAllByRole("region", { name: "项目 InFlight Guard" })).toHaveLength(1);
+  });
+
+  it("W3-R1-R4 #1: blocks mount.upsert when hosts.list (remote-1 offline) and project.upsert resolve back-to-back in the same microtask without React render in between", async () => {
+    let hostsCallCount = 0;
+    let resolveBackgroundHosts: ((value: unknown) => void) | undefined;
+    let resolveDelayedProject: ((value: unknown) => void) | undefined;
+    let capturedProjectParams: { project_id: string; name: string; conventions_path: string | null; max_auto_cycles: number; verify_commands: string[] } | undefined;
+
+    const { calls } = await mountApp({
+      replies: {
+        "hosts.list": () => {
+          hostsCallCount += 1;
+          if (hostsCallCount === 1) {
+            return {
+              local_node_id: "local",
+              local_display_name: "MacBook-Pro",
+              servers: [{ node_id: "remote-1", alias: "GPU-Box", online: true, latency_ms: 12 }],
+              ssh_targets: [],
+            };
+          }
+          if (hostsCallCount === 2) {
+            return new Promise(resolve => {
+              resolveBackgroundHosts = resolve;
+            });
+          }
+          return {
+            local_node_id: "local",
+            local_display_name: "MacBook-Pro",
+            servers: [{ node_id: "remote-1", alias: "GPU-Box", online: false, latency_ms: null }],
+            ssh_targets: [],
+          };
+        },
+        "project.upsert": (params: { project_id: string; name: string; conventions_path: string | null; max_auto_cycles: number; verify_commands: string[] }) => {
+          capturedProjectParams = params;
+          return new Promise(resolve => {
+            resolveDelayedProject = resolve;
+          });
+        },
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    expect(resolveBackgroundHosts).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote-1" } });
+    fireEvent.change(screen.getByLabelText("项目名称"), { target: { value: "Same Microtask Race" } });
+    fireEvent.change(screen.getByLabelText("工作目录"), { target: { value: "/workspace/microtask-race" } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+    expect(resolveDelayedProject).toBeTruthy();
+    expect(capturedProjectParams).toBeTruthy();
+
+    // Resolve hosts.list (marking remote-1 offline) and project.upsert back-to-back inside a single callback
+    // with NO React render in between
+    await act(async () => {
+      resolveBackgroundHosts!({
+        local_node_id: "local",
+        local_display_name: "MacBook-Pro",
+        servers: [{ node_id: "remote-1", alias: "GPU-Box", online: false, latency_ms: null }],
+        ssh_targets: [],
+      });
+      resolveDelayedProject!({
+        ...capturedProjectParams!,
+        last_hlc_key: "hlc-1",
+      });
+    });
+
+    expect(calls.filter(c => c.method === "mount.upsert")).toHaveLength(0);
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+    expect(screen.getByText(/目标节点已离线/)).toBeTruthy();
+  });
+
+  it("W3-R1-R4 #2: blocks mount.upsert and shows explicit error when post-project hosts.list refresh rejects, then retries reusing the same project_id once refresh recovers", async () => {
+    let hostsCallCount = 0;
+    let shouldFailPostProjectHosts = true;
+
+    const { calls } = await mountApp({
+      replies: {
+        "hosts.list": () => {
+          hostsCallCount += 1;
+          if (hostsCallCount <= 2) {
+            return {
+              local_node_id: "local",
+              local_display_name: "MacBook-Pro",
+              servers: [{ node_id: "remote-1", alias: "GPU-Box", online: true, latency_ms: 12 }],
+              ssh_targets: [],
+            };
+          }
+          if (shouldFailPostProjectHosts) {
+            return Promise.reject(new Error("hosts.list network error"));
+          }
+          return {
+            local_node_id: "local",
+            local_display_name: "MacBook-Pro",
+            servers: [{ node_id: "remote-1", alias: "GPU-Box", online: true, latency_ms: 14 }],
+            ssh_targets: [],
+          };
+        },
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote-1" } });
+    fireEvent.change(screen.getByLabelText("项目名称"), { target: { value: "Hosts Refresh Reject" } });
+    fireEvent.change(screen.getByLabelText("工作目录"), { target: { value: "/workspace/refresh-reject" } });
+
+    // First submit: project.upsert succeeds, then post-project hosts.list refresh rejects
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+
+    const projectCallsAfterFirst = calls.filter(c => c.method === "project.upsert");
+    expect(projectCallsAfterFirst).toHaveLength(1);
+    const createdProjectId = (projectCallsAfterFirst[0]!.params as { project_id: string }).project_id;
+    expect(calls.filter(c => c.method === "mount.upsert")).toHaveLength(0);
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+    expect(screen.getByText(/刷新主机状态失败/)).toBeTruthy();
+
+    // Hosts refresh recovers -> retry succeeds without duplicate project.upsert and reuses same project_id
+    shouldFailPostProjectHosts = false;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    });
+
+    expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull();
+    expect(calls.filter(c => c.method === "project.upsert")).toHaveLength(1);
+    const mountCalls = calls.filter(c => c.method === "mount.upsert");
+    expect(mountCalls).toHaveLength(1);
+    expect(mountCalls[0]!.params).toMatchObject({
+      project_id: createdProjectId,
+      node_id: "remote-1",
+      local_path: "/workspace/refresh-reject",
+    });
+    expect(screen.getAllByRole("region", { name: "项目 Hosts Refresh Reject" })).toHaveLength(1);
   });
 });

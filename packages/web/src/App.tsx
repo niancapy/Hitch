@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import type {
-  ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
+  ClientOptions, DiffFile, HitchRpcClient, HostsListResult, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
@@ -443,6 +443,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [layout, setLayout] = useState<Layout>("single");
   const [launcher, setLauncher] = useState<NodeSettingsSnapshot>();
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const newProjectOpenRef = useRef(newProjectOpen);
+  newProjectOpenRef.current = newProjectOpen;
   const [newProjectBusy, setNewProjectBusy] = useState(false);
   const newProjectBusyRef = useRef(false);
   const [newProjectName, setNewProjectName] = useState("");
@@ -3154,8 +3156,32 @@ export function App({ socketFactory, onBackgroundPermission }: {
     };
   }
 
+  function isNodeOnlineInHostsSnapshot(
+    latestHosts: HostsListResult | undefined,
+    localNodeId: string | undefined,
+    targetNodeId: string,
+  ): boolean {
+    if (!targetNodeId) return false;
+    if (!latestHosts) {
+      return onlineNodeIdsRef.current.has(targetNodeId);
+    }
+    const statusByNode = new Map<string, boolean>();
+    const resolvedLocalId = localNodeId ?? latestHosts.local_node_id;
+    if (resolvedLocalId) statusByNode.set(resolvedLocalId, true);
+    for (const server of latestHosts.servers) {
+      statusByNode.set(server.node_id, server.online);
+    }
+    for (const target of latestHosts.ssh_targets) {
+      const boundId = target.bound_node_id;
+      if (!boundId || statusByNode.get(boundId)) continue;
+      statusByNode.set(boundId, target.connection_state.status === "connected");
+    }
+    return statusByNode.get(targetNodeId) === true;
+  }
+
   function handleNewProjectOpenChange(open: boolean) {
     if (!open && newProjectBusyRef.current) return;
+    newProjectOpenRef.current = open;
     setNewProjectOpen(open);
     if (!open) {
       newProjectDraftRef.current = {
@@ -3179,8 +3205,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setNewProjectName("");
     setNewProjectPath("");
     setNewProjectNodeId(defaultNodeId);
+    newProjectOpenRef.current = true;
     setNewProjectOpen(true);
-    void gateway.refreshHosts().catch(() => {});
+    void gateway.refreshHosts().catch(() => {
+      if (newProjectOpenRef.current) {
+        gateway.setError("刷新主机状态失败，未能确认目标节点在线状态，请稍后重试");
+      }
+    });
   }
 
   async function handleCreateProject(event: FormEvent) {
@@ -3214,7 +3245,22 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
       let createdMountId: string | null = null;
       if (trimmedPath) {
-        if (!onlineNodeIdsRef.current.has(targetNodeId) || effectiveNewProjectNodeIdRef.current !== targetNodeId) {
+        const currentHosts = gateway.getLatestHosts();
+        if (
+          !isNodeOnlineInHostsSnapshot(currentHosts, local?.node_id, targetNodeId) ||
+          effectiveNewProjectNodeIdRef.current !== targetNodeId
+        ) {
+          gateway.setError("目标节点已离线，已保留项目草稿，请确认当前在线节点后点击重试挂载");
+          return;
+        }
+        try {
+          await gateway.refreshHosts();
+        } catch {
+          gateway.setError("刷新主机状态失败，未能确认目标节点在线状态，已保留项目草稿，请重试");
+          return;
+        }
+        const refreshedHosts = gateway.getLatestHosts();
+        if (!isNodeOnlineInHostsSnapshot(refreshedHosts, local?.node_id, targetNodeId)) {
           gateway.setError("目标节点已离线，已保留项目草稿，请确认当前在线节点后点击重试挂载");
           return;
         }
