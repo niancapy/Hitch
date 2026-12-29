@@ -7,6 +7,7 @@ import {
   closeWorkspaceTab,
   formatWorkspaceShortPath,
   getWorkspaceDisplayName,
+  getWorkspaceTabInstanceKey,
   getWorkspaceTabState,
   HOME_WORKSPACE_ID,
   openChatTab,
@@ -365,5 +366,42 @@ describe("workspaceTabs pure state", () => {
     );
     expect(getWorkspaceTabState(reconciledChats, "mnt-rem").tabs.map(t => t.id)).toEqual(["thr-rem-offline"]);
     expect(getWorkspaceTabState(reconciledChats, HOME_WORKSPACE_ID).tabs.map(t => t.id)).toEqual(["thr-home-unknown"]);
+  });
+
+  it("W3-OMP-Fix2 P1-1: closeOtherWorkspaceTabs matches by tab instance identity so reopened same-ID tabs survive", () => {
+    let store: WorkspaceTabsStore = {};
+    store = openChatTab(store, HOME_WORKSPACE_ID, "thr-a", undefined, { nodeId: "local" });
+    store = openChatTab(store, HOME_WORKSPACE_ID, "thr-b", undefined, { nodeId: "local" });
+    store = openTerminalTab(store, HOME_WORKSPACE_ID, "pty-1", "zsh", undefined, { nodeId: "local" });
+
+    const before = getWorkspaceTabState(store, HOME_WORKSPACE_ID);
+    const keepA = before.tabs.find(t => t.id === "thr-a")!;
+    const keepInstanceKey = getWorkspaceTabInstanceKey(keepA);
+    const targetInstanceKeys = new Set(
+      before.tabs.filter(t => t.id !== "thr-a").map(t => getWorkspaceTabInstanceKey(t)),
+    );
+
+    // During async pty.kill, user closes thr-b and reopens thr-b (gets a brand-new instanceId)
+    store = closeWorkspaceTab(store, HOME_WORKSPACE_ID, "thr-b");
+    store = openChatTab(store, HOME_WORKSPACE_ID, "thr-b", undefined, { nodeId: "local" });
+
+    const closed = closeOtherWorkspaceTabs(store, HOME_WORKSPACE_ID, "thr-a", undefined, {
+      targetInstanceKeys,
+      keepInstanceKey,
+      activateKeepTab: false,
+    });
+    const after = getWorkspaceTabState(closed, HOME_WORKSPACE_ID);
+    expect(after.tabs.map(t => t.id)).toEqual(["thr-a", "thr-b"]);
+    expect(after.activeTabId).toBe("thr-b");
+
+    // If keepA itself was closed and reopened with a new instanceId, stale closeOther is a no-op
+    let closedAStore = closeWorkspaceTab(store, HOME_WORKSPACE_ID, "thr-a");
+    closedAStore = openChatTab(closedAStore, HOME_WORKSPACE_ID, "thr-a", undefined, { nodeId: "local" });
+    const afterKeepReopened = closeOtherWorkspaceTabs(closedAStore, HOME_WORKSPACE_ID, "thr-a", undefined, {
+      targetInstanceKeys,
+      keepInstanceKey,
+      activateKeepTab: false,
+    });
+    expect(afterKeepReopened).toBe(closedAStore);
   });
 });

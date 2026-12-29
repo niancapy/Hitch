@@ -116,6 +116,54 @@ describe("Item 83 W3-OMP-Fix ui-core regressions", () => {
     expect(resolveWorkspaceForTerminal(oldNodePty, [migratedMount])).toBe(HOME_WORKSPACE_ID);
   });
 
+  it("W3-OMP-Fix2 P1-4: empty, whitespace, or missing origin_node_id never matches a mount by mount_id or path", () => {
+    const mount = makeMount({
+      mount_id: "mnt-strict",
+      project_id: "proj-1",
+      node_id: "node-a",
+      local_path: "/srv/strict-app",
+    });
+
+    for (const badNodeId of ["", "   ", undefined as unknown as string, null as unknown as string]) {
+      expect(
+        resolveWorkspaceForThread(
+          {
+            mount_id: "mnt-strict",
+            origin_node_id: badNodeId,
+            workspace_path: "/srv/strict-app",
+            project_id: "proj-1",
+          },
+          [mount],
+        ),
+      ).toBe(HOME_WORKSPACE_ID);
+
+      expect(
+        resolveWorkspaceForTerminal(
+          {
+            mount_id: "mnt-strict",
+            origin_node_id: badNodeId,
+            cwd: "/srv/strict-app",
+            project_id: "proj-1",
+          },
+          [mount],
+        ),
+      ).toBe(HOME_WORKSPACE_ID);
+    }
+
+    // Exact non-empty origin_node_id still matches cleanly
+    expect(
+      resolveWorkspaceForThread(
+        {
+          mount_id: "mnt-strict",
+          origin_node_id: "node-a",
+          workspace_path: "/srv/other",
+          project_id: "proj-1",
+        },
+        [mount],
+      ),
+    ).toBe("mnt-strict");
+  });
+
   it("P0-3: Composer defensively guards non-string text values (e.g. Function from prototype lookup) without crashing", () => {
     const poisonedText = Object.prototype.constructor as unknown as string;
     expect(() =>

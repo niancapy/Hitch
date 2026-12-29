@@ -24,6 +24,7 @@ export type WorkspaceChatTab = {
   nodeId?: string;
   title?: string;
   preferredAdapter?: string;
+  instanceId?: string;
 };
 
 export type WorkspaceTerminalTab = {
@@ -32,9 +33,20 @@ export type WorkspaceTerminalTab = {
   ptyId: string;
   nodeId?: string;
   title?: string;
+  instanceId?: string;
 };
 
 export type WorkspaceTab = WorkspaceChatTab | WorkspaceTerminalTab;
+
+let nextTabInstanceSeq = 0;
+
+export function allocateWorkspaceTabInstanceId(): string {
+  return `tab-inst:${++nextTabInstanceSeq}`;
+}
+
+export function getWorkspaceTabInstanceKey(tab: Pick<WorkspaceTab, "id" | "instanceId">): string {
+  return tab.instanceId ? `inst:${tab.instanceId}` : `legacy:${tab.id}`;
+}
 
 export type WorkspaceTabState = {
   tabs: WorkspaceTab[];
@@ -222,8 +234,11 @@ function stripChatTitlesForStorage(store: WorkspaceTabsStore): WorkspaceTabsStor
     out[workspaceId] = {
       activeTabId: state.activeTabId,
       tabs: state.tabs.map(tab => {
-        if (tab.kind !== "chat") return tab;
-        const { title: _stripped, ...rest } = tab;
+        if (tab.kind === "chat") {
+          const { title: _stripped, instanceId: _inst, ...rest } = tab;
+          return rest;
+        }
+        const { instanceId: _inst, ...rest } = tab;
         return rest;
       }),
     };
@@ -480,6 +495,7 @@ export function openChatTab(
     id: threadId,
     kind: "chat",
     threadId,
+    instanceId: allocateWorkspaceTabInstanceId(),
     ...(safeNodeId ? { nodeId: safeNodeId } : {}),
     ...(title ? { title } : {}),
   };
@@ -518,6 +534,7 @@ export function openDraftChatTab(
     kind: "chat",
     threadId: null,
     draftKey,
+    instanceId: allocateWorkspaceTabInstanceId(),
     ...(opts?.title ? { title: opts.title } : {}),
     ...(opts?.preferredAdapter ? { preferredAdapter: opts.preferredAdapter } : {}),
   };
@@ -564,6 +581,7 @@ export function promoteDraftTabToThread(
               id: threadId,
               kind: "chat" as const,
               threadId,
+              instanceId: allocateWorkspaceTabInstanceId(),
               ...(mergedNodeId ? { nodeId: mergedNodeId } : {}),
               ...(mergedTitle ? { title: mergedTitle } : {}),
             }
@@ -576,6 +594,7 @@ export function promoteDraftTabToThread(
             id: threadId,
             kind: "chat" as const,
             threadId,
+            instanceId: allocateWorkspaceTabInstanceId(),
             ...(safeNodeId ? { nodeId: safeNodeId } : {}),
             ...(title ? { title } : {}),
           }
@@ -631,6 +650,7 @@ export function openTerminalTab(
     id: tabId,
     kind: "terminal",
     ptyId,
+    instanceId: allocateWorkspaceTabInstanceId(),
     ...(opts?.nodeId ? { nodeId: opts.nodeId } : {}),
     ...(title ? { title } : {}),
   };
@@ -698,6 +718,10 @@ export function closeWorkspaceTab(
 export type CloseOtherWorkspaceTabsOptions = {
   /** Exact snapshot of tab IDs targeted for closure; tabs opened after snapshot are preserved. */
   targetTabIds?: ReadonlySet<string>;
+  /** Exact snapshot of tab instance keys targeted for closure; reopened same-ID tabs get a new instanceId and survive. */
+  targetInstanceKeys?: ReadonlySet<string>;
+  /** Exact instance key of the kept tab; if the kept tab was closed/reopened, do not treat the new instance as the old keep target. */
+  keepInstanceKey?: string;
   /** Whether to activate keepTabId when current active tab was NOT removed (default: true). */
   activateKeepTab?: boolean;
 };
@@ -711,16 +735,28 @@ export function closeOtherWorkspaceTabs(
 ): WorkspaceTabsStore {
   if (!isSafeWorkspaceKey(workspaceId)) return store;
   const current = getWorkspaceTabState(store, workspaceId);
-  const kept = current.tabs.find(t => t.id === keepTabId);
+  const matchesKept = (t: WorkspaceTab) =>
+    t.id === keepTabId &&
+    (!options?.keepInstanceKey || getWorkspaceTabInstanceKey(t) === options.keepInstanceKey);
+  const kept = current.tabs.find(matchesKept);
   if (!kept) return store;
+  const targetInstanceKeys = options?.targetInstanceKeys;
   const targetTabIds = options?.targetTabIds;
   const remaining = current.tabs.filter(t => {
-    if (t.id === keepTabId) return true;
+    if (matchesKept(t)) return true;
     if (preserveTabIds?.has(t.id)) return true;
-    if (targetTabIds && !targetTabIds.has(t.id)) return true;
+    if (targetInstanceKeys) {
+      if (!targetInstanceKeys.has(getWorkspaceTabInstanceKey(t))) return true;
+    } else if (targetTabIds && !targetTabIds.has(t.id)) {
+      return true;
+    }
     return false;
   });
-  const removedActive = Boolean(current.activeTabId && !remaining.some(t => t.id === current.activeTabId));
+  const currentActiveTab = current.tabs.find(t => t.id === current.activeTabId) ?? null;
+  const removedActive = Boolean(
+    currentActiveTab &&
+    !remaining.some(t => getWorkspaceTabInstanceKey(t) === getWorkspaceTabInstanceKey(currentActiveTab)),
+  );
   const shouldActivateKeep = options?.activateKeepTab ?? true;
   const nextActive = shouldActivateKeep || removedActive ? keepTabId : current.activeTabId;
   if (remaining.length === current.tabs.length && current.activeTabId === nextActive) return store;

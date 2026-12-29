@@ -30,23 +30,28 @@ function isPathWithinMount(targetPath: string, mountPath: string): boolean {
 function resolveMountByIdentityAndPath(
   item: {
     mount_id?: string | null;
-    origin_node_id: string;
+    origin_node_id?: string | null;
     project_id?: string | null;
   },
   rawPath: string | null | undefined,
   mounts: readonly ProjectMount[],
 ): string {
   const activeMounts = mounts.filter(m => !m.deleted);
-  if (item.mount_id) {
+  const hasOriginNodeId =
+    typeof item.origin_node_id === "string" && item.origin_node_id.trim() !== "";
+  if (item.mount_id && hasOriginNodeId) {
     const exact = activeMounts.find(m => m.mount_id === item.mount_id);
-    const nodeMatches = !item.origin_node_id || exact?.node_id === item.origin_node_id;
-    if (exact && nodeMatches && (!item.project_id || exact.project_id === item.project_id)) {
+    if (
+      exact &&
+      exact.node_id === item.origin_node_id &&
+      (!item.project_id || exact.project_id === item.project_id)
+    ) {
       return exact.mount_id;
     }
   }
 
   const itemPath = normalizeFsPath(rawPath);
-  if (itemPath) {
+  if (itemPath && hasOriginNodeId) {
     let bestMount: ProjectMount | undefined;
     let bestLen = -1;
     for (const m of activeMounts) {

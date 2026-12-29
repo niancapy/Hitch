@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauriDesktop, notifyInbox } from "@hitch/desktop";
 import {
   adapterSlotDisplayName,
@@ -175,7 +175,52 @@ export function useGateway(
   const [traceWaterfallLoading, setTraceWaterfallLoading] = useState(false);
   const traceVersion = useRef(0);
   const [prefs, setPrefs] = useState<UiSurfacePreferences>();
-  const [terminals, setTerminals] = useState<PtySessionSummary[]>([]);
+  const [terminals, setTerminalsState] = useState<PtySessionSummary[]>([]);
+  const terminalsRef = useRef<PtySessionSummary[]>([]);
+  const ptyMutationSeqByNodeRef = useRef(new Map<string, number>());
+  const spawnedPtysByNodeRef = useRef(new Map<string, Map<string, { session: PtySessionSummary; seq: number }>>());
+  const removedPtysByNodeRef = useRef(new Map<string, Map<string, number>>());
+  const ptyListReqTokenByNodeRef = useRef(new Map<string, number>());
+  const setTerminals = useCallback(
+    (updater: PtySessionSummary[] | ((current: PtySessionSummary[]) => PtySessionSummary[])) => {
+      const prev = terminalsRef.current;
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      if (next === prev) return;
+      const prevKeys = new Set(prev.map(t => `${t.origin_node_id}\0${t.pty_id}`));
+      const nextKeys = new Set(next.map(t => `${t.origin_node_id}\0${t.pty_id}`));
+      for (const t of next) {
+        const key = `${t.origin_node_id}\0${t.pty_id}`;
+        if (!prevKeys.has(key)) {
+          const seq = (ptyMutationSeqByNodeRef.current.get(t.origin_node_id) ?? 0) + 1;
+          ptyMutationSeqByNodeRef.current.set(t.origin_node_id, seq);
+          let nodeMap = spawnedPtysByNodeRef.current.get(t.origin_node_id);
+          if (!nodeMap) {
+            nodeMap = new Map();
+            spawnedPtysByNodeRef.current.set(t.origin_node_id, nodeMap);
+          }
+          nodeMap.set(t.pty_id, { session: t, seq });
+          removedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
+        }
+      }
+      for (const t of prev) {
+        const key = `${t.origin_node_id}\0${t.pty_id}`;
+        if (!nextKeys.has(key)) {
+          const seq = (ptyMutationSeqByNodeRef.current.get(t.origin_node_id) ?? 0) + 1;
+          ptyMutationSeqByNodeRef.current.set(t.origin_node_id, seq);
+          spawnedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
+          let removedMap = removedPtysByNodeRef.current.get(t.origin_node_id);
+          if (!removedMap) {
+            removedMap = new Map();
+            removedPtysByNodeRef.current.set(t.origin_node_id, removedMap);
+          }
+          removedMap.set(t.pty_id, seq);
+        }
+      }
+      terminalsRef.current = next;
+      setTerminalsState(next);
+    },
+    [],
+  );
   const [threadsHydrated, setThreadsHydrated] = useState(false);
   const [mountsHydrated, setMountsHydrated] = useState(false);
   const [terminalsHydrated, setTerminalsHydrated] = useState(false);
@@ -1649,8 +1694,18 @@ export function useGateway(
 
   useEffect(() => {
     return client.onPtyExited(({ origin_node_id, pty_id, exit_code }) => {
-      setTerminals(current => current.map(t => t.origin_node_id === origin_node_id && t.pty_id === pty_id
-        ? { ...t, running: false, exit_code } : t));
+      const nodeSpawned = spawnedPtysByNodeRef.current.get(origin_node_id);
+      const tracked = nodeSpawned?.get(pty_id);
+      if (tracked) {
+        nodeSpawned!.set(pty_id, { ...tracked, session: { ...tracked.session, running: false, exit_code } });
+      }
+      const next = terminalsRef.current.map(t =>
+        t.origin_node_id === origin_node_id && t.pty_id === pty_id
+          ? { ...t, running: false, exit_code }
+          : t,
+      );
+      terminalsRef.current = next;
+      setTerminalsState(next);
     });
   }, [client]);
 
@@ -1959,6 +2014,10 @@ export function useGateway(
       setMountsHydrated(false);
       setTerminalsHydrated(false);
       setConfirmedPtyNodes(new Set());
+      ptyMutationSeqByNodeRef.current.clear();
+      spawnedPtysByNodeRef.current.clear();
+      removedPtysByNodeRef.current.clear();
+      ptyListReqTokenByNodeRef.current.clear();
       return;
     }
     let active = true;
@@ -1966,10 +2025,47 @@ export function useGateway(
     if (onlineIds.length === 0) return;
     let remaining = onlineIds.length;
     for (const id of onlineIds) {
+      const reqSeq = ptyMutationSeqByNodeRef.current.get(id) ?? 0;
+      const reqToken = (ptyListReqTokenByNodeRef.current.get(id) ?? 0) + 1;
+      ptyListReqTokenByNodeRef.current.set(id, reqToken);
       client.ptyList({ target_node_id: id }).then(
         sessions => {
           if (!active) return;
-          setTerminals(current => [...current.filter(t => t.origin_node_id !== id), ...sessions]);
+          if (ptyListReqTokenByNodeRef.current.get(id) !== reqToken) return;
+          const removedMap = removedPtysByNodeRef.current.get(id);
+          const spawnedMap = spawnedPtysByNodeRef.current.get(id);
+          const filteredSessions = removedMap
+            ? sessions.filter(s => {
+                const removedAt = removedMap.get(s.pty_id);
+                return removedAt === undefined || removedAt <= reqSeq;
+              })
+            : sessions;
+          const seenIds = new Set(filteredSessions.map(s => s.pty_id));
+          const newerSpawned: PtySessionSummary[] = [];
+          if (spawnedMap) {
+            for (const [ptyId, entry] of Array.from(spawnedMap.entries())) {
+              if (entry.seq > reqSeq) {
+                if (!seenIds.has(ptyId)) {
+                  newerSpawned.push(entry.session);
+                  seenIds.add(ptyId);
+                }
+              } else {
+                spawnedMap.delete(ptyId);
+              }
+            }
+          }
+          if (removedMap) {
+            for (const [ptyId, removedAt] of Array.from(removedMap.entries())) {
+              if (removedAt <= reqSeq) removedMap.delete(ptyId);
+            }
+          }
+          const mergedForNode = [...newerSpawned, ...filteredSessions];
+          const nextTerminals = [
+            ...terminalsRef.current.filter(t => t.origin_node_id !== id),
+            ...mergedForNode,
+          ];
+          terminalsRef.current = nextTerminals;
+          setTerminalsState(nextTerminals);
           setConfirmedPtyNodes(prev => {
             if (prev.has(id)) return prev;
             const next = new Set(prev);
