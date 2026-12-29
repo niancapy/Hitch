@@ -33,7 +33,14 @@
     "copyright": "Copyright (c) 2026 Nian",
     "category": "DeveloperTool",
     "shortDescription": "Hitch cross-device Agent workbench",
-    "icon": ["../icons/Hitch.ico", "icons/icon.png", "icons/32x32.png"],
+    "icon": [
+      "../icons/Hitch.ico",
+      "icons/icon.icns",
+      "icons/icon.png",
+      "icons/128x128@2x.png",
+      "icons/128x128.png",
+      "icons/32x32.png"
+    ],
     "windows": {
       "nsis": {
         "installMode": "currentUser",

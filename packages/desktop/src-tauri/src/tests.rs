@@ -309,3 +309,112 @@ fn tray_left_click_up_restores_main_window() {
     };
     assert!(!should_restore_on_tray_event(&double_click));
 }
+
+#[test]
+fn bundle_ships_desktop_icons() -> Result<()> {
+    let config: tauri::Config = serde_json::from_str(include_str!("../tauri.conf.json"))?;
+    assert_eq!(
+        config.bundle.icon,
+        [
+            "../icons/Hitch.ico",
+            "icons/icon.icns",
+            "icons/icon.png",
+            "icons/128x128@2x.png",
+            "icons/128x128.png",
+            "icons/32x32.png",
+        ]
+    );
+    for icon in config.bundle.icon {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(&icon);
+        assert!(path.is_file(), "missing bundle icon {icon}");
+    }
+    Ok(())
+}
+
+async fn assert_dock_inset(png: &[u8], size: usize) -> Result<()> {
+    use crate::process_cage::{ManagedChild, ManagedCommandSpec};
+    use tokio::io::AsyncWriteExt;
+
+    // Reuse the asset decoder since the desktop build doesn't enable Tauri's image-png feature.
+    let spec = ManagedCommandSpec::new("node")
+        .cwd(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+            import { readFileSync } from 'node:fs';
+            import { decodePng } from '../../../scripts/generate-desktop-icons.mjs';
+            process.stdout.write(decodePng(readFileSync(0), Number(process.argv[1])));
+        "#,
+        ])
+        .arg(size.to_string());
+    let mut child = ManagedChild::spawn(spec)?;
+    child.take_stdin().unwrap().write_all(png).await?;
+    let output = child.wait_with_output().await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.len(), size * size * 4);
+
+    let mut inset = [size; 4];
+    for (index, pixel) in output.stdout.chunks_exact(4).enumerate() {
+        let (x, y) = (index % size, index / size);
+        let distances = [x, y, size - 1 - x, size - 1 - y];
+        if distances.contains(&0) {
+            assert_eq!(pixel[3], 0, "{size}px edge at ({x}, {y})");
+        }
+        // Measure the opaque plate independently of its soft shadow.
+        if pixel[3] >= 240 {
+            for (margin, distance) in inset.iter_mut().zip(distances) {
+                *margin = (*margin).min(distance);
+            }
+        }
+    }
+    for margin in inset {
+        assert!(
+            (size * 6..=size * 15).contains(&(margin * 100)),
+            "{size}px insets {inset:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dock_icons_have_retina_frames_and_transparent_margins() -> Result<()> {
+    let mut expected = std::collections::BTreeMap::from([
+        ("icp4", 16),
+        ("icp5", 32),
+        ("icp6", 64),
+        ("ic07", 128),
+        ("ic08", 256),
+        ("ic09", 512),
+        ("ic10", 1024),
+        ("ic11", 32),
+        ("ic12", 64),
+        ("ic13", 256),
+        ("ic14", 512),
+    ]);
+    let number = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap()) as usize;
+    let file = include_bytes!("../icons/icon.icns");
+    assert_eq!(&file[..4], b"icns");
+    assert_eq!(number(&file[4..8]), file.len());
+    let mut chunks = &file[8..];
+    while !chunks.is_empty() {
+        let kind = std::str::from_utf8(&chunks[..4])?;
+        let length = number(&chunks[4..8]);
+        assert!((8..=chunks.len()).contains(&length), "invalid {kind} size");
+        let png = &chunks[8..length];
+        let size = expected.remove(kind).expect("unknown or duplicate frame");
+        assert_eq!(&png[..16], b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "{kind}");
+        assert_eq!(number(&png[16..20]), size, "{kind} width");
+        assert_eq!(number(&png[20..24]), size, "{kind} height");
+        if kind == "ic10" {
+            assert_dock_inset(png, size).await?;
+        }
+        chunks = &chunks[length..];
+    }
+    assert!(expected.is_empty(), "missing frames {expected:?}");
+    assert_dock_inset(include_bytes!("../icons/icon.png"), 512).await
+}
