@@ -163,6 +163,7 @@ describe("Three-tier permission UI/UX regressions (ui-core)", () => {
         busy={false}
         text=""
         queueItems={[]}
+        queuedMessageCount={0}
         onEnqueue={vi.fn().mockResolvedValue(true)}
         onSaveQueueEdit={vi.fn().mockResolvedValue(true)}
         onTextChange={vi.fn()}
@@ -174,10 +175,35 @@ describe("Three-tier permission UI/UX regressions (ui-core)", () => {
     // Initially same as persisted -> no hint
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
 
-    // Switch to auto while running (queue empty) -> status hint promises next turn
+    // Switch to auto while running (queue confirmed empty: 0) -> status hint promises next turn
     fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
     fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
     expect(screen.getByRole("status").textContent).toBe("权限已切换为「帮我批准」，将在下一轮生效");
+
+    // 1b. When queue is unconfirmed (queuedMessageCount === undefined), NEVER promise next-turn effect even if queueItems is []
+    rerender(
+      <Composer
+        nodes={[{ id: "local", name: "Workstation" }]}
+        snapshot={sampleSnapshot}
+        threadId="t-run"
+        permissionMode="auto"
+        persistedPermissionMode="ask"
+        threadRunning
+        busy={false}
+        text=""
+        queueItems={[]}
+        queuedMessageCount={undefined}
+        onEnqueue={vi.fn().mockResolvedValue(true)}
+        onSaveQueueEdit={vi.fn().mockResolvedValue(true)}
+        onTextChange={vi.fn()}
+        onNodeChange={vi.fn()}
+        onSend={vi.fn().mockResolvedValue(true)}
+      />,
+    );
+    expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe(
+      "权限已切换为「帮我批准」，仅对之后新发送的消息生效（已排队消息保留各自冻结权限）",
+    );
 
     // 2. When queued messages exist (e.g. head frozen at full_access), hint MUST NOT falsely promise next-turn effect
     rerender(
@@ -191,6 +217,7 @@ describe("Three-tier permission UI/UX regressions (ui-core)", () => {
         busy={false}
         text=""
         queueItems={[queueItem]}
+        queuedMessageCount={1}
         onEnqueue={vi.fn().mockResolvedValue(true)}
         onSaveQueueEdit={vi.fn().mockResolvedValue(true)}
         onTextChange={vi.fn()}

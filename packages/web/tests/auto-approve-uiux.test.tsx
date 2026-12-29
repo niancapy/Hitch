@@ -596,4 +596,55 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     );
     expect(screen.getByRole("button", { name: "权限模式：帮我批准" }).getAttribute("data-permission-mode")).toBe("auto");
   });
+
+  it("P1-C: never promises next-turn effect when thread.queue_list is pending or fails", async () => {
+    const tPending = makeThread({ thread_id: "t-qpend", permission_mode: "full_access", last_seq: 2, status: "running" });
+    const tFailed = makeThread({ thread_id: "t-qfail", permission_mode: "full_access", last_seq: 2, status: "running" });
+
+    let resolvePendingQueue: ((result: { thread_id: string; items: [] }) => void) | null = null;
+    await mountApp({
+      threads: [tPending, tFailed],
+      replies: {
+        "thread.subscribe": ({ thread_id }: { thread_id: string }) => [
+          makeEvent(thread_id, 1, "turn_started", { has_checkpoint: true }, "turn-1"),
+          makeEvent(thread_id, 2, "user_message", { text: "Running in full_access" }, "turn-1"),
+        ],
+        "thread.queue_list": ({ thread_id }: { thread_id: string }) => {
+          if (thread_id === "t-qpend") {
+            return new Promise<{ thread_id: string; items: [] }>(resolve => {
+              resolvePendingQueue = resolve;
+            });
+          }
+          if (thread_id === "t-qfail") {
+            return new Error("queue lookup timeout");
+          }
+          return { thread_id, items: [] };
+        },
+      },
+    });
+
+    // 1. thread.queue_list is still pending -> switching to ask MUST NOT promise next-turn effect
+    await clickButton("Codex · t-qpend");
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：完全访问" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /请求批准/ }));
+    expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
+    expect(
+      screen.getByText("权限已切换为「请求批准」，仅对之后新发送的消息生效（已排队消息保留各自冻结权限）"),
+    ).toBeTruthy();
+
+    // Once thread.queue_list resolves with empty items, confirmed 0 -> now accurately shows next-turn effect
+    await act(async () => {
+      resolvePendingQueue?.({ thread_id: "t-qpend", items: [] });
+    });
+    expect(screen.getByText("权限已切换为「请求批准」，将在下一轮生效")).toBeTruthy();
+
+    // 2. thread.queue_list fails with RPC error -> switching to ask MUST NOT promise next-turn effect
+    await clickButton("Codex · t-qfail");
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：完全访问" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /请求批准/ }));
+    expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
+    expect(
+      screen.getByText("权限已切换为「请求批准」，仅对之后新发送的消息生效（已排队消息保留各自冻结权限）"),
+    ).toBeTruthy();
+  });
 });

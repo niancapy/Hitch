@@ -738,7 +738,6 @@ export function Composer({
   const activeEffort = editingQueue ? effectiveEditEffort : effectiveEffortValue;
   const activePermMode = editingQueue ? editingQueue.draftPermissionMode : permMode;
   const activePermInfo = PERMISSION_MODES.find(m => m.value === activePermMode) ?? PERMISSION_MODES[0]!;
-  const effectiveQueuedCount = queuedMessageCount ?? queuedItems.length;
   const hasPendingPermissionSwitch = Boolean(
     !editingQueue &&
       threadRunning &&
@@ -1256,9 +1255,11 @@ export function Composer({
             )}
             {hasPendingPermissionSwitch && (
               <span role="status" className="composer-perm-pending-hint">
-                {effectiveQueuedCount > 0
-                  ? `权限已切换为「${activePermInfo.label}」，仅对之后新发送的消息生效；队列中已排队的 ${effectiveQueuedCount} 条消息保留各自冻结权限`
-                  : `权限已切换为「${activePermInfo.label}」，将在下一轮生效`}
+                {queuedMessageCount === 0
+                  ? `权限已切换为「${activePermInfo.label}」，将在下一轮生效`
+                  : queuedMessageCount !== undefined && queuedMessageCount > 0
+                    ? `权限已切换为「${activePermInfo.label}」，仅对之后新发送的消息生效；队列中已排队的 ${queuedMessageCount} 条消息保留各自冻结权限`
+                    : `权限已切换为「${activePermInfo.label}」，仅对之后新发送的消息生效（已排队消息保留各自冻结权限）`}
               </span>
             )}
             {!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key && (

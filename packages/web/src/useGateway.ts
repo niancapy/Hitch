@@ -191,6 +191,7 @@ export function useGateway(
   const [pendingApprovalIds, setPendingApprovalIds] = useState<ReadonlySet<string>>(() => new Set());
   const pendingApprovalIdsRef = useRef<Set<string>>(new Set());
   const [queueByThread, setQueueByThread] = useState<Record<string, QueuedMessage[]>>({});
+  const [queueLoadedByThread, setQueueLoadedByThread] = useState<Record<string, boolean>>({});
   const queueVersion = useRef(new Map<string, number>());
   const loadedQueueThreads = useRef(new Set<string>());
   const activeQueueThread = useRef("");
@@ -299,6 +300,13 @@ export function useGateway(
     queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
     clearDeferredQueueError({ threadId: id });
     setQueueByThread(current => ({ ...current, [id]: normalizeQueueItems(notification.items) }));
+    setQueueLoadedByThread(current => (current[id] ? current : { ...current, [id]: true }));
+  }
+
+  function markThreadQueueConfirmedEmpty(thread_id: string) {
+    loadedQueueThreads.current.add(thread_id);
+    setQueueByThread(current => (thread_id in current ? current : { ...current, [thread_id]: [] }));
+    setQueueLoadedByThread(current => (current[thread_id] ? current : { ...current, [thread_id]: true }));
   }
 
   function upsertContinuationState(record: TurnContinuationRecord) {
@@ -1006,6 +1014,9 @@ export function useGateway(
     loadedQueueThreads.current.add(thread_id);
     const version = (queueVersion.current.get(thread_id) ?? 0) + 1;
     queueVersion.current.set(thread_id, version);
+    setQueueLoadedByThread(current =>
+      current[thread_id] ? { ...current, [thread_id]: false } : current,
+    );
     clearDeferredQueueError({ threadId: thread_id });
     try {
       const result = await client.threadQueueList({ thread_id });
@@ -1013,10 +1024,14 @@ export function useGateway(
       if (queueVersion.current.get(thread_id) === version) {
         clearDeferredQueueError({ threadId: thread_id });
         setQueueByThread(current => ({ ...current, [thread_id]: normalizeQueueItems(result.items) }));
+        setQueueLoadedByThread(current => (current[thread_id] ? current : { ...current, [thread_id]: true }));
       }
     } catch (err) {
       if (signal?.aborted) return;
       if (queueVersion.current.get(thread_id) !== version) return;
+      setQueueLoadedByThread(current =>
+        current[thread_id] ? { ...current, [thread_id]: false } : current,
+      );
       if (options?.isStillCurrent && !options.isStillCurrent()) return;
       if (
         options?.deferUntilActive &&
@@ -1627,6 +1642,7 @@ export function useGateway(
 
   useEffect(() => {
     if (state !== "connected") {
+      setQueueLoadedByThread({});
       localNodeIdRef.current = null;
       localNodeEpochRef.current = 0;
       pendingLocalCapabilitiesRef.current = null;
@@ -1967,7 +1983,7 @@ export function useGateway(
     getThreadEventsSnapshot: (threadId: string) => eventsRef.current[threadId] ?? [],
     turnStartedAtMsByThread, turnClockByThread,
     getTurnClockSnapshot, sendPrompt, clearTurnStarted,
-    queueByThread, loadThreadQueue, setActiveQueueThread, clearDeferredQueueError, reconnectEpoch,
+    queueByThread, queueLoadedByThread, loadThreadQueue, markThreadQueueConfirmedEmpty, setActiveQueueThread, clearDeferredQueueError, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,

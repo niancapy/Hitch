@@ -446,6 +446,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectPath, setNewProjectPath] = useState("");
   const [newProjectNodeId, setNewProjectNodeId] = useState("");
+  const newProjectDraftRef = useRef<{
+    projectId: string | null;
+    projectName: string;
+    mountId: string | null;
+  }>({ projectId: null, projectName: "", mountId: null });
+  const effectiveNewProjectNodeId = useMemo(() => {
+    if (online.length === 0) return "";
+    if (newProjectNodeId && online.some(node => node.id === newProjectNodeId)) {
+      return newProjectNodeId;
+    }
+    const localOnline = local?.node_id ? online.find(node => node.id === local.node_id) : undefined;
+    return localOnline?.id ?? online[0]?.id ?? "";
+  }, [online, newProjectNodeId, local?.node_id]);
   type HandoffTargetState = {
     threadId: string;
     status: "loading" | "ready" | "error";
@@ -2071,6 +2084,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         markPromptInFlight(created.thread_id);
         lockedKeys.add(created.thread_id);
         gateway.setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
+        gateway.markThreadQueueConfirmedEmpty(created.thread_id);
         updateOptimisticMessages(items =>
           items.map(item =>
             item.id === optimisticId
@@ -3123,8 +3137,22 @@ export function App({ socketFactory, onBackgroundPermission }: {
     })();
   }
 
+  function handleNewProjectOpenChange(open: boolean) {
+    setNewProjectOpen(open);
+    if (!open) {
+      newProjectDraftRef.current = { projectId: null, projectName: "", mountId: null };
+    }
+  }
+
   function openNewProjectDialog() {
-    const defaultNodeId = snapshotRef.current?.node_id ?? local?.node_id ?? online[0]?.id ?? "";
+    const snapshotNodeId = snapshotRef.current?.node_id;
+    const localOnline = local?.node_id ? online.find(node => node.id === local.node_id) : undefined;
+    const defaultNodeId =
+      (snapshotNodeId && online.some(node => node.id === snapshotNodeId) ? snapshotNodeId : undefined) ??
+      localOnline?.id ??
+      online[0]?.id ??
+      "";
+    newProjectDraftRef.current = { projectId: null, projectName: "", mountId: null };
     setNewProjectName("");
     setNewProjectPath("");
     setNewProjectNodeId(defaultNodeId);
@@ -3134,22 +3162,30 @@ export function App({ socketFactory, onBackgroundPermission }: {
   async function handleCreateProject(event: FormEvent) {
     event.preventDefault();
     const trimmedName = newProjectName.trim();
-    if (!trimmedName || busy) return;
+    const targetNodeId = effectiveNewProjectNodeId;
+    if (!trimmedName || !targetNodeId || busy) return;
     const trimmedPath = newProjectPath.trim();
-    const targetNodeId = newProjectNodeId || snapshotRef.current?.node_id || local?.node_id || "";
+    const draft = newProjectDraftRef.current;
     const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const project_id = `proj-${suffix}`;
-    const okProject = await gateway.upsertProject({
-      project_id,
-      name: trimmedName,
-      conventions_path: null,
-      max_auto_cycles: 3,
-      verify_commands: [],
-    });
-    if (!okProject) return;
+    let project_id = draft.projectId;
+    if (!project_id || draft.projectName !== trimmedName) {
+      const candidateProjectId = project_id ?? `proj-${suffix}`;
+      const okProject = await gateway.upsertProject({
+        project_id: candidateProjectId,
+        name: trimmedName,
+        conventions_path: null,
+        max_auto_cycles: 3,
+        verify_commands: [],
+      });
+      if (!okProject) return;
+      project_id = candidateProjectId;
+      draft.projectId = project_id;
+      draft.projectName = trimmedName;
+    }
     let createdMountId: string | null = null;
-    if (trimmedPath && targetNodeId) {
-      createdMountId = `mnt-${suffix}`;
+    if (trimmedPath) {
+      createdMountId = draft.mountId ?? `mnt-${suffix}`;
+      draft.mountId = createdMountId;
       const okMount = await gateway.upsertMount({
         mount_id: createdMountId,
         project_id,
@@ -3163,8 +3199,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       });
       if (!okMount) return;
     }
-    setNewProjectOpen(false);
-    if (targetNodeId && trimmedPath) {
+    handleNewProjectOpenChange(false);
+    if (trimmedPath) {
       setDraftWorkspaceForNode(targetNodeId, trimmedPath, {
         projectId: project_id,
         mountId: createdMountId,
@@ -3507,6 +3543,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
           />
         ) : undefined}
         queueItems={thread ? (gateway.queueByThread[thread.thread_id] ?? []) : undefined}
+        queuedMessageCount={
+          thread && gateway.queueLoadedByThread[thread.thread_id]
+            ? (gateway.queueByThread[thread.thread_id]?.length ?? 0)
+            : undefined
+        }
         onEnqueue={thread ? (queuedText, frozen_config, rawText) =>
           enqueueFromDraft(thread.thread_id, queuedText, frozen_config, rawText) : undefined}
         onSaveQueueEdit={thread ? (queue_id, editedText, frozen_config, attachments) =>
@@ -3660,7 +3701,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </Button>)}
       {shellMenu && error}
     </Dialog>
-    <Dialog title="新建项目" open={newProjectOpen} onOpenChange={setNewProjectOpen}>
+    <Dialog title="新建项目" open={newProjectOpen} onOpenChange={handleNewProjectOpenChange}>
       <form className="stack" onSubmit={e => { void handleCreateProject(e); }}>
         <label className="stack">
           <span>项目名称</span>
@@ -3692,12 +3733,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
             </datalist>
           )}
         </label>
-        {online.length > 0 && (
+        {online.length > 0 ? (
           <label className="stack">
             <span>目标设备</span>
             <select
               aria-label="目标设备"
-              value={newProjectNodeId}
+              value={effectiveNewProjectNodeId}
               disabled={busy}
               onChange={e => setNewProjectNodeId(e.target.value)}
             >
@@ -3706,10 +3747,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
               ))}
             </select>
           </label>
+        ) : (
+          <div role="alert" className="muted">当前没有在线设备，暂时无法创建项目</div>
         )}
         <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-          <Button type="button" onClick={() => setNewProjectOpen(false)}>取消</Button>
-          <Button type="submit" className="primary" disabled={busy || !newProjectName.trim()}>创建项目</Button>
+          <Button type="button" onClick={() => handleNewProjectOpenChange(false)}>取消</Button>
+          <Button type="submit" className="primary" disabled={busy || !newProjectName.trim() || !effectiveNewProjectNodeId}>创建项目</Button>
         </div>
       </form>
       {newProjectOpen && error}
