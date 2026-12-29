@@ -139,6 +139,7 @@ async function mountApp(options: {
     "node.agents_probe": [],
     "agent.capabilities_refresh": { entries: [], degraded_slots: [] } satisfies AgentCapabilitiesRefreshResult,
     "thread.list": options.threads ?? [],
+    "thread.subscribe": [],
     "inbox.list": [],
     "inbox.list_proposals": [],
     "bot.binding_list": [],
@@ -418,11 +419,16 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       workspace_path: "/repo-b",
     };
 
+    let subBAttempts = 0;
     const { calls } = await mountApp({
       threads: [threadA, threadB],
       replies: {
         "thread.subscribe": ({ thread_id }: { thread_id: string }) => {
-          if (thread_id === "t-b") return new Error("subscribe B failed");
+          if (thread_id === "t-b") {
+            subBAttempts += 1;
+            // First subscribe opens t-b as a tab; subsequent Handoff cold-sync subscribe fails.
+            if (subBAttempts > 1) return new Error("subscribe B failed");
+          }
           return [];
         },
         "thread.handoff": {
@@ -598,8 +604,46 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
         workspace_path: "/srv/repos/remote-repo",
         project_id: "proj-remote",
         mount_id: "m-remote",
+        adapter: { slot: "codex" },
+        permission_mode: "ask",
       }),
     );
+
+    // P1-1: When backend rejects remote thread.create (e.g. 404 Unknown target node), surface error and preserve draft for retry
+    cleanup();
+    const { calls: rejectCalls } = await mountApp({
+      projects: [remoteProject],
+      mounts: [remoteMount],
+      replies: {
+        "hosts.list": {
+          local_node_id: "local",
+          local_display_name: "MacBook-Pro",
+          servers: [{ node_id: "remote-1", display_name: "Dev-Remote", online: true, latency_ms: 12 }],
+          ssh_targets: [],
+        },
+        "node.settings_get": ({ target_node_id }: { target_node_id?: string }) =>
+          target_node_id === "remote-1" ? remoteSettings : makeSettings(),
+        "thread.create": () => new Error("Unknown target node"),
+      },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "工作区 remote-repo" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "新建 Agent 对话" }));
+    });
+
+    const retryComposer = screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement;
+    fireEvent.change(retryComposer, { target: { value: "retry remote prompt" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    });
+
+    expect(rejectCalls.some(c => c.method === "thread.create")).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("Unknown target node");
+    expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).value).toBe("retry remote prompt");
+    expect(screen.getByRole("button", { name: "新对话" })).toBeTruthy();
   });
 
   it("P1-2: keeps terminal and shows error when pty.kill fails, and safely falls back without blank screen when closing active terminal", async () => {
@@ -1096,6 +1140,11 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
         "node.settings_get": (params?: { target_node_id?: string }) =>
           params?.target_node_id === "remote-1" ? remoteSettingsPromise : makeSettings(),
       },
+    });
+
+    // Open a local draft first so Composer is mounted; P0-1 keeps us on local if remote load fails
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "新建 Agent 对话" }));
     });
 
     const remoteErrRow = screen.getByRole("button", { name: "工作区 remote-err-repo" }).closest(".orca-workspace-row")!;

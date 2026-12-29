@@ -26,6 +26,7 @@ import {
   getWorkspaceDisplayName,
   getWorkspaceTabState,
   HOME_WORKSPACE_ID,
+  isSafeWorkspaceKey,
   openChatTab,
   openDraftChatTab,
   openTerminalTab,
@@ -384,44 +385,60 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const failedAutoProbeKeysRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   type WorkspaceDraftEntry = { path: string; projectId?: string | null; mountId?: string | null; version: number };
-  const [draftWorkspaceByNode, setDraftWorkspaceByNode] = useState<Record<string, WorkspaceDraftEntry>>({});
-  const draftWorkspaceByNodeRef = useRef<Record<string, WorkspaceDraftEntry>>({});
+  const [draftWorkspaceByKey, setDraftWorkspaceByKey] = useState<Record<string, WorkspaceDraftEntry>>(() => Object.create(null));
+  const draftWorkspaceByKeyRef = useRef<Record<string, WorkspaceDraftEntry>>(Object.create(null));
   type PermissionDraftEntry = { mode: PermissionMode; editVersion: number };
   const [permissionDraftByThread, setPermissionDraftByThread] = useState<Record<string, PermissionDraftEntry>>({});
   const permissionDraftByThreadRef = useRef<Record<string, PermissionDraftEntry>>({});
   const nextPermDraftVersionRef = useRef(0);
   const promptPermCommitSeqRef = useRef<Map<string, number>>(new Map());
-  function setDraftWorkspaceForNode(
-    targetNodeId: string,
+  function setDraftWorkspaceForKey(
+    key: string,
     path: string,
     meta?: { projectId?: string | null; mountId?: string | null },
   ) {
-    setDraftWorkspaceByNode(cur => {
-      const prev = cur[targetNodeId];
-      const next = {
-        ...cur,
-        [targetNodeId]: {
-          path,
-          projectId: meta ? (meta.projectId ?? null) : null,
-          mountId: meta ? (meta.mountId ?? null) : null,
-          version: (prev?.version ?? 0) + 1,
-        },
+    if (!key) return;
+    setDraftWorkspaceByKey(cur => {
+      const prev = Object.prototype.hasOwnProperty.call(cur, key) ? cur[key] : undefined;
+      const next: Record<string, WorkspaceDraftEntry> = Object.assign(Object.create(null), cur);
+      next[key] = {
+        path,
+        projectId: meta ? (meta.projectId ?? null) : null,
+        mountId: meta ? (meta.mountId ?? null) : null,
+        version: (prev?.version ?? 0) + 1,
       };
-      draftWorkspaceByNodeRef.current = next;
+      draftWorkspaceByKeyRef.current = next;
       return next;
     });
   }
-  function clearDraftWorkspaceIfVersionMatches(targetNodeId: string, expectedVersion: number) {
-    setDraftWorkspaceByNode(cur => {
-      const current = cur[targetNodeId];
-      if (!current || current.version !== expectedVersion || (current.path === "" && !current.projectId && !current.mountId)) {
-        return cur;
-      }
-      const next = {
-        ...cur,
-        [targetNodeId]: { path: "", projectId: null, mountId: null, version: current.version },
-      };
-      draftWorkspaceByNodeRef.current = next;
+  function clearDraftWorkspaceForKey(key: string) {
+    if (!key) return;
+    setDraftWorkspaceByKey(cur => {
+      if (!Object.prototype.hasOwnProperty.call(cur, key)) return cur;
+      const next: Record<string, WorkspaceDraftEntry> = Object.assign(Object.create(null), cur);
+      delete next[key];
+      draftWorkspaceByKeyRef.current = next;
+      return next;
+    });
+  }
+  function clearDraftWorkspaceIfVersionMatches(key: string, expectedVersion: number) {
+    if (!key) return;
+    setDraftWorkspaceByKey(cur => {
+      const current = Object.prototype.hasOwnProperty.call(cur, key) ? cur[key] : undefined;
+      if (!current || current.version !== expectedVersion) return cur;
+      const next: Record<string, WorkspaceDraftEntry> = Object.assign(Object.create(null), cur);
+      delete next[key];
+      draftWorkspaceByKeyRef.current = next;
+      return next;
+    });
+  }
+  function clearPermissionDraftForKey(key: string) {
+    if (!key) return;
+    setPermissionDraftByThread(cur => {
+      if (!Object.prototype.hasOwnProperty.call(cur, key)) return cur;
+      const next = { ...cur };
+      delete next[key];
+      permissionDraftByThreadRef.current = next;
       return next;
     });
   }
@@ -469,9 +486,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const activeWorkspaceIdRef = useRef(activeWorkspaceId);
   activeWorkspaceIdRef.current = activeWorkspaceId;
   const setActiveWorkspaceId = useCallback((nextId: string) => {
-    activeWorkspaceIdRef.current = nextId;
-    setActiveWorkspaceIdState(nextId);
-    writeActiveWorkspaceId(nextId);
+    const safeId = isSafeWorkspaceKey(nextId) ? nextId : HOME_WORKSPACE_ID;
+    activeWorkspaceIdRef.current = safeId;
+    setActiveWorkspaceIdState(safeId);
+    writeActiveWorkspaceId(safeId);
   }, []);
 
   const [workspaceTabsById, setWorkspaceTabsById] = useState<WorkspaceTabsStore>(() => readWorkspaceTabsStore());
@@ -487,6 +505,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }, []);
   const nextDraftTabSeqRef = useRef(0);
+  function allocateDraftKey(wsId: string): string {
+    const safeWs = isSafeWorkspaceKey(wsId) ? wsId : HOME_WORKSPACE_ID;
+    return `draft:${safeWs}:${++nextDraftTabSeqRef.current}-${Date.now().toString(36)}`;
+  }
+  const hydratedInitialTabRef = useRef(false);
 
   const activeWsState = useMemo(
     () => getWorkspaceTabState(workspaceTabsById, activeWorkspaceId),
@@ -514,38 +537,116 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   useEffect(() => {
     if (state !== "connected" || !local) return;
-    if (!gateway.threadsHydrated || !gateway.mountsHydrated || !gateway.terminalsHydrated) return;
+    if (!gateway.threadsHydrated || !gateway.mountsHydrated) return;
     const validThreads = new Set(threads.map(t => t.thread_id));
     const validPtys = new Set(terminals.map(t => t.pty_id));
     const validWorkspaces = new Set(activeMounts.map(m => m.mount_id));
-    updateWorkspaceTabs(current =>
-      reconcileWorkspaceTabsStore(current, validThreads, validPtys, validWorkspaces),
+    const threadWorkspaceById = new Map<string, string>();
+    for (const t of threads) {
+      threadWorkspaceById.set(t.thread_id, resolveWorkspaceForThread(t, activeMounts));
+    }
+    const ptyWorkspaceById = new Map<string, string>();
+    for (const p of terminals) {
+      ptyWorkspaceById.set(p.pty_id, resolveWorkspaceForTerminal(p, activeMounts));
+    }
+    const workspaceNodeIdByWorkspaceId = new Map<string, string>();
+    for (const m of activeMounts) {
+      workspaceNodeIdByWorkspaceId.set(m.mount_id, m.node_id);
+    }
+
+    const prevWsId = activeWorkspaceIdRef.current;
+    const prevWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, prevWsId);
+    const prevActiveTabId = prevWsState.activeTabId;
+
+    const nextStore = reconcileWorkspaceTabsStore(
+      workspaceTabsByIdRef.current,
+      validThreads,
+      validPtys,
+      validWorkspaces,
+      {
+        threadWorkspaceById,
+        ptyWorkspaceById,
+        confirmedPtyNodes: gateway.confirmedPtyNodes,
+        workspaceNodeIdByWorkspaceId,
+        localNodeId: local.node_id,
+      },
     );
-    if (activeWorkspaceIdRef.current !== HOME_WORKSPACE_ID && !validWorkspaces.has(activeWorkspaceIdRef.current)) {
+    if (nextStore !== workspaceTabsByIdRef.current) {
+      workspaceTabsByIdRef.current = nextStore;
+      setWorkspaceTabsById(nextStore);
+      writeWorkspaceTabsStore(nextStore);
+    }
+
+    let nextWsId = prevWsId;
+    if (prevWsId !== HOME_WORKSPACE_ID && !validWorkspaces.has(prevWsId)) {
+      nextWsId = HOME_WORKSPACE_ID;
       setActiveWorkspaceId(HOME_WORKSPACE_ID);
+    }
+
+    const nextWsState = getWorkspaceTabState(nextStore, nextWsId);
+    const nextActiveTab = nextWsState.tabs.find(t => t.id === nextWsState.activeTabId) ?? null;
+
+    if (nextWsId !== prevWsId || nextWsState.activeTabId !== prevActiveTabId) {
+      hydratedInitialTabRef.current = true;
+      if (nextActiveTab?.kind === "chat" && nextActiveTab.threadId) {
+        const chat = threads.find(t => t.thread_id === nextActiveTab.threadId);
+        if (chat && idRef.current !== chat.thread_id) {
+          bumpChatNavEpoch();
+          openThreadFromUi(chat);
+        }
+      } else if (nextActiveTab?.kind === "terminal") {
+        const pty = terminals.find(t => t.pty_id === nextActiveTab.ptyId);
+        if (pty && idRef.current !== terminalKey(pty)) {
+          bumpChatNavEpoch();
+          activate(terminalKey(pty));
+        }
+      } else if (idRef.current) {
+        bumpChatNavEpoch();
+        activate("");
+      }
     }
   }, [
     state,
     local,
     gateway.threadsHydrated,
     gateway.mountsHydrated,
-    gateway.terminalsHydrated,
+    gateway.confirmedPtyNodes,
     threads,
     terminals,
     activeMounts,
-    updateWorkspaceTabs,
     setActiveWorkspaceId,
   ]);
 
-  // Sync initial restored active terminal tab to `id` once terminals hydrate
+  // Sync initial restored active chat or terminal tab to `id` (and subscribe for chat) once hydrated.
   useEffect(() => {
-    if (!gateway.terminalsHydrated || idRef.current) return;
+    if (state !== "connected" || !gateway.threadsHydrated || !gateway.mountsHydrated) return;
+    if (hydratedInitialTabRef.current || idRef.current) return;
     const wsState = getWorkspaceTabState(workspaceTabsByIdRef.current, activeWorkspaceIdRef.current);
     const activeTab = wsState.tabs.find(t => t.id === wsState.activeTabId);
-    if (activeTab?.kind === "terminal" && terminals.some(t => t.pty_id === activeTab.ptyId)) {
-      activate(activeTab.id);
+    if (!activeTab) {
+      hydratedInitialTabRef.current = true;
+      return;
     }
-  }, [gateway.terminalsHydrated, terminals]);
+    if (activeTab.kind === "chat") {
+      if (activeTab.threadId === null) {
+        hydratedInitialTabRef.current = true;
+        return;
+      }
+      const chat = threads.find(t => t.thread_id === activeTab.threadId);
+      if (chat) {
+        hydratedInitialTabRef.current = true;
+        bumpChatNavEpoch();
+        openThreadFromUi(chat);
+      }
+      return;
+    }
+    if (activeTab.kind === "terminal") {
+      if (terminals.some(t => t.pty_id === activeTab.ptyId)) {
+        hydratedInitialTabRef.current = true;
+        activate(activeTab.id);
+      }
+    }
+  }, [state, gateway.threadsHydrated, gateway.mountsHydrated, gateway.terminalsHydrated, threads, terminals]);
 
   const [openIds, setOpenIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<Layout>("single");
@@ -597,8 +698,56 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [pendingHandoff, setPendingHandoff] = useState<ThreadHandoffResult>();
   const [shellMenu, setShellMenu] = useState(false);
   const [savedProvider, setSavedProvider] = useState("");
-  const [drawer, setDrawer] = useState("");
-  const [collapsed, setCollapsed] = useState(false);
+  const [drawerByWorkspace, setDrawerByWorkspace] = useState<Record<string, string>>(() => Object.create(null));
+  const drawerByWorkspaceRef = useRef<Record<string, string>>(Object.create(null));
+  const [drawerCollapsedByWorkspace, setDrawerCollapsedByWorkspace] = useState<Record<string, boolean>>(
+    () => Object.create(null),
+  );
+  const drawer = Object.prototype.hasOwnProperty.call(drawerByWorkspace, activeWorkspaceId)
+    ? (drawerByWorkspace[activeWorkspaceId] ?? "")
+    : "";
+  const collapsed = Object.prototype.hasOwnProperty.call(drawerCollapsedByWorkspace, activeWorkspaceId)
+    ? Boolean(drawerCollapsedByWorkspace[activeWorkspaceId])
+    : false;
+  function setDrawerForWorkspace(wsId: string, key: string) {
+    const safeWs = isSafeWorkspaceKey(wsId) ? wsId : HOME_WORKSPACE_ID;
+    setDrawerByWorkspace(cur => {
+      const prev = Object.prototype.hasOwnProperty.call(cur, safeWs) ? cur[safeWs] : "";
+      if (prev === key) return cur;
+      const next: Record<string, string> = Object.assign(Object.create(null), cur);
+      if (key) next[safeWs] = key;
+      else delete next[safeWs];
+      drawerByWorkspaceRef.current = next;
+      return next;
+    });
+  }
+  function clearDrawerKeysEverywhere(keys: ReadonlySet<string>) {
+    if (keys.size === 0) return;
+    setDrawerByWorkspace(cur => {
+      let changed = false;
+      const next: Record<string, string> = Object.create(null);
+      for (const [wsId, val] of Object.entries(cur)) {
+        if (keys.has(val)) {
+          changed = true;
+        } else {
+          next[wsId] = val;
+        }
+      }
+      if (!changed) return cur;
+      drawerByWorkspaceRef.current = next;
+      return next;
+    });
+  }
+  function setCollapsedForWorkspace(wsId: string, nextCollapsed: boolean) {
+    const safeWs = isSafeWorkspaceKey(wsId) ? wsId : HOME_WORKSPACE_ID;
+    setDrawerCollapsedByWorkspace(cur => {
+      const prev = Object.prototype.hasOwnProperty.call(cur, safeWs) ? Boolean(cur[safeWs]) : false;
+      if (prev === nextCollapsed) return cur;
+      const next: Record<string, boolean> = Object.assign(Object.create(null), cur);
+      next[safeWs] = nextCollapsed;
+      return next;
+    });
+  }
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => window.matchMedia("(max-width: 1000px)").matches,
   );
@@ -626,8 +775,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
   idRef.current = id;
   const openIdsRef = useRef(openIds);
   openIdsRef.current = openIds;
-  const drawerRef = useRef(drawer);
-  drawerRef.current = drawer;
   const terminalsRef = useRef(terminals);
   terminalsRef.current = terminals;
   const threadsRef = useRef(threads);
@@ -1448,7 +1595,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         if (pty) {
           const wsId = resolveWorkspaceForTerminal(pty, activeMountsRef.current);
           setActiveWorkspaceId(wsId);
-          updateWorkspaceTabs(cur => openTerminalTab(cur, wsId, pty.pty_id, pty.title));
+          updateWorkspaceTabs(cur =>
+            openTerminalTab(cur, wsId, pty.pty_id, pty.title, undefined, { nodeId: pty.origin_node_id }),
+          );
         }
       } else {
         const activeThread = threadsRef.current.find(t => t.thread_id === key);
@@ -1459,9 +1608,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
         }
       }
     }
-    if (drawerRef.current === key) {
-      drawerRef.current = "";
-      setDrawer(cur => (cur === key ? "" : cur));
+    if (key) {
+      clearDrawerKeysEverywhere(new Set([key]));
     }
     setFile(undefined);
     lastWorkspacePageRef.current = "studio";
@@ -1492,39 +1640,37 @@ export function App({ socketFactory, onBackgroundPermission }: {
     else sessionStorage.removeItem(key);
   }, [id, terminal, terminals, local, remoteId]);
 
+  function cleanupDraftKeyState(key: string) {
+    if (!key) return;
+    clearDraftNow(key);
+    clearDraftWorkspaceForKey(key);
+    clearPermissionDraftForKey(key);
+  }
+
   function openDraftTabInWorkspace(targetWorkspaceId: string, preferredAdapter?: string) {
     const mount =
       targetWorkspaceId === HOME_WORKSPACE_ID
         ? undefined
         : activeMountsRef.current.find(m => m.mount_id === targetWorkspaceId);
     const resolvedWsId = mount ? mount.mount_id : HOME_WORKSPACE_ID;
-    const newDraftKey = `draft:${resolvedWsId}`;
-    setActiveWorkspaceId(resolvedWsId);
-    updateWorkspaceTabs(cur =>
-      openDraftChatTab(cur, resolvedWsId, newDraftKey, {
-        title: "新对话",
-        preferredAdapter,
-      }),
-    );
+    const newDraftKey = allocateDraftKey(resolvedWsId);
 
     const currentNodeId = snapshotRef.current?.node_id ?? local?.node_id ?? "";
     const targetNodeId = mount?.node_id ?? currentNodeId;
-    const targetPath = mount?.local_path ?? "";
-    const targetProjectId = mount?.project_id ?? null;
-    const targetMountId = mount?.mount_id ?? null;
 
     if (!targetNodeId || targetNodeId === currentNodeId) {
-      if (targetNodeId) {
-        setDraftWorkspaceForNode(targetNodeId, targetPath, {
-          projectId: targetProjectId,
-          mountId: targetMountId,
-        });
-      }
+      setActiveWorkspaceId(resolvedWsId);
+      updateWorkspaceTabs(cur =>
+        openDraftChatTab(cur, resolvedWsId, newDraftKey, {
+          preferredAdapter,
+        }),
+      );
       bumpChatNavEpoch();
       activate("");
       return;
     }
 
+    // Remote draft: commit workspace/tab/active state atomically ONLY after node load succeeds.
     setError("");
     bumpChatNavEpoch();
     const capturedEpoch = chatNavEpochRef.current;
@@ -1534,7 +1680,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setPendingSwitchState({
       token: switchToken,
       epoch: capturedEpoch,
-      targetId: "",
+      targetId: newDraftKey,
       lockComposer: true,
     });
     void (async () => {
@@ -1552,10 +1698,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
           throw new Error("目标节点状态加载失败，无法在该工作区新建对话");
         }
         gateway.setDesiredNode(targetNodeId);
-        setDraftWorkspaceForNode(targetNodeId, targetPath, {
-          projectId: targetProjectId,
-          mountId: targetMountId,
-        });
+        setActiveWorkspaceId(resolvedWsId);
+        updateWorkspaceTabs(cur =>
+          openDraftChatTab(cur, resolvedWsId, newDraftKey, {
+            preferredAdapter,
+          }),
+        );
         activate("");
       } catch (err) {
         if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) return;
@@ -1572,7 +1720,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function startNewDraft() {
-    openDraftTabInWorkspace(activeWorkspaceIdRef.current);
+    const wsId = activeWorkspaceIdRef.current;
+    const wsState = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId);
+    const existingDraft = wsState.tabs.find(t => t.kind === "chat" && t.threadId === null);
+    if (existingDraft) {
+      activateWorkspaceTabItem(wsId, existingDraft);
+      return;
+    }
+    openDraftTabInWorkspace(wsId);
   }
 
   async function selectThread(
@@ -1923,27 +2078,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function activateWorkspaceTabItem(workspaceId: string, nextTab: WorkspaceTab | null) {
-    setActiveWorkspaceId(workspaceId);
-    updateWorkspaceTabs(cur => activateWorkspaceTab(cur, workspaceId, nextTab?.id ?? null));
+    const safeWsId = isSafeWorkspaceKey(workspaceId) ? workspaceId : HOME_WORKSPACE_ID;
     const mount =
-      workspaceId === HOME_WORKSPACE_ID
+      safeWsId === HOME_WORKSPACE_ID
         ? undefined
-        : activeMountsRef.current.find(m => m.mount_id === workspaceId);
+        : activeMountsRef.current.find(m => m.mount_id === safeWsId);
 
     if (!nextTab) {
+      setActiveWorkspaceId(safeWsId);
+      updateWorkspaceTabs(cur => activateWorkspaceTab(cur, safeWsId, null));
       bumpChatNavEpoch();
       activate("");
       if (mount) {
-        setDraftWorkspaceForNode(mount.node_id, mount.local_path, {
-          projectId: mount.project_id,
-          mountId: mount.mount_id,
-        });
         ensureNodeLoadedForWorkspace(mount.node_id);
       }
       return;
     }
 
     if (nextTab.kind === "terminal") {
+      setActiveWorkspaceId(safeWsId);
+      updateWorkspaceTabs(cur => activateWorkspaceTab(cur, safeWsId, nextTab.id));
       const pty = terminalsRef.current.find(t => t.pty_id === nextTab.ptyId);
       if (pty) {
         bumpChatNavEpoch();
@@ -1958,22 +2112,77 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (nextTab.threadId) {
       const chat = threadsRef.current.find(t => t.thread_id === nextTab.threadId);
       if (chat) {
+        const alreadyActive =
+          idRef.current === chat.thread_id &&
+          (!activeSubRef.current ||
+            (activeSubRef.current.threadId === chat.thread_id && activeSubRef.current.status !== "error"));
+        if (alreadyActive) {
+          if (pendingSwitchRef.current || coldSwitchControllerRef.current) {
+            bumpChatNavEpoch();
+          }
+          setActiveWorkspaceId(safeWsId);
+          updateWorkspaceTabs(cur => activateWorkspaceTab(cur, safeWsId, nextTab.id));
+          return;
+        }
+        // Cold/resubscribe switch: do NOT optimistically switch active workspace/tab before subscribe commits.
         bumpChatNavEpoch();
         openThreadFromUi(chat);
         return;
       }
     }
 
-    // Draft chat tab
+    // Draft chat tab: if remote node needs loading, commit workspace/tab/active state atomically only after node load succeeds.
+    const currentNodeId = snapshotRef.current?.node_id ?? local?.node_id ?? "";
+    if (mount && mount.node_id !== currentNodeId) {
+      setError("");
+      bumpChatNavEpoch();
+      const capturedEpoch = chatNavEpochRef.current;
+      const controller = new AbortController();
+      const switchToken = ++nextColdSwitchTokenRef.current;
+      coldSwitchControllerRef.current = controller;
+      setPendingSwitchState({
+        token: switchToken,
+        epoch: capturedEpoch,
+        targetId: nextTab.id,
+        lockComposer: true,
+      });
+      void (async () => {
+        try {
+          const prepared = await gateway.prepareNodeLoad(mount.node_id, controller.signal);
+          if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) {
+            controller.abort();
+            return;
+          }
+          const committed = prepared.commit();
+          if (committed && prepared.node.node_id === mount.node_id) {
+            snapshotRef.current = prepared.node;
+          }
+          if (!committed && gateway.getCommittedNodeId() !== mount.node_id) {
+            throw new Error("目标节点状态加载失败，无法切换至该远端草稿");
+          }
+          gateway.setDesiredNode(mount.node_id);
+          setActiveWorkspaceId(safeWsId);
+          updateWorkspaceTabs(cur => activateWorkspaceTab(cur, safeWsId, nextTab.id));
+          activate("");
+        } catch (err) {
+          if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) return;
+          gateway.setError((err as Error)?.message || String(err));
+        } finally {
+          if (coldSwitchControllerRef.current === controller) {
+            coldSwitchControllerRef.current = null;
+          }
+          if (pendingSwitchRef.current?.token === switchToken) {
+            setPendingSwitchState(null);
+          }
+        }
+      })();
+      return;
+    }
+
+    setActiveWorkspaceId(safeWsId);
+    updateWorkspaceTabs(cur => activateWorkspaceTab(cur, safeWsId, nextTab.id));
     bumpChatNavEpoch();
     activate("");
-    if (mount) {
-      setDraftWorkspaceForNode(mount.node_id, mount.local_path, {
-        projectId: mount.project_id,
-        mountId: mount.mount_id,
-      });
-      ensureNodeLoadedForWorkspace(mount.node_id);
-    }
   }
 
   function selectWorkspace(nextWorkspaceId: string) {
@@ -2005,16 +2214,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
     }
 
+    if (targetTab.kind === "chat" && targetTab.threadId === null) {
+      cleanupDraftKeyState(targetTab.draftKey ?? targetTab.id);
+    }
+
     const wasActive = wsState.activeTabId === tabId;
     const nextStore = closeWorkspaceTab(workspaceTabsByIdRef.current, wsId, tabId);
     workspaceTabsByIdRef.current = nextStore;
     setWorkspaceTabsById(nextStore);
     writeWorkspaceTabsStore(nextStore);
 
-    if (tabId === drawerRef.current) {
-      drawerRef.current = "";
-      setDrawer("");
-    }
+    clearDrawerKeysEverywhere(new Set([tabId]));
     setOpenIds(ids => ids.filter(other => other !== tabId));
 
     if (wasActive) {
@@ -2036,7 +2246,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
     const remaining = openIds.filter(other => other !== key);
     setOpenIds(remaining);
-    if (key === drawer) setDrawer("");
+    clearDrawerKeysEverywhere(new Set([key]));
     if (key === id) {
       select(remaining.filter(other => other !== drawer).at(-1) ?? "");
     } else if (pendingSwitchRef.current?.targetId === key) {
@@ -2050,7 +2260,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const removedKeySet = new Set(removedPtys.map(terminalKey));
     const latestTerminals = terminalsRef.current;
     const latestOpenIds = openIdsRef.current;
-    const latestDrawer = drawerRef.current;
     const latestId = idRef.current;
     const remainingTerminals = latestTerminals.filter(t => !removedIdSet.has(t.pty_id));
     const remainingOpen = latestOpenIds.filter(other => !removedKeySet.has(other));
@@ -2065,10 +2274,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setWorkspaceTabsById(nextWsStore);
     writeWorkspaceTabsStore(nextWsStore);
 
-    if (removedKeySet.has(latestDrawer)) {
-      drawerRef.current = "";
-      setDrawer("");
-    }
+    clearDrawerKeysEverywhere(removedKeySet);
 
     if (removedKeySet.has(latestId)) {
       const wsId = activeWorkspaceIdRef.current;
@@ -2099,6 +2305,27 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
+  async function killRunningTerminalsBatch(runningPtys: PtySessionSummary[]) {
+    const results = await Promise.allSettled(
+      runningPtys.map(other =>
+        client.ptyKill({ target_node_id: other.origin_node_id, pty_id: other.pty_id }).then(() => other),
+      ),
+    );
+    const succeeded: PtySessionSummary[] = [];
+    const failedTabIds = new Set<string>();
+    const errors: string[] = [];
+    results.forEach((res, idx) => {
+      if (res.status === "fulfilled") {
+        succeeded.push(res.value);
+      } else {
+        const failedPty = runningPtys[idx];
+        if (failedPty) failedTabIds.add(terminalKey(failedPty));
+        errors.push(res.reason instanceof Error ? res.reason.message : String(res.reason));
+      }
+    });
+    return { succeeded, failedTabIds, errors };
+  }
+
   function closeOtherTerminals(keepPtyId: string) {
     const others = terminals.filter(t => t.pty_id !== keepPtyId);
     if (!others.length) return;
@@ -2114,19 +2341,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return;
     }
     void run(async () => {
-      const results = await Promise.allSettled(
-        runningOthers.map(other =>
-          client.ptyKill({ target_node_id: other.origin_node_id, pty_id: other.pty_id }).then(() => other),
-        ),
-      );
-      const succeeded: PtySessionSummary[] = [...exitedOthers];
-      const errors: string[] = [];
-      for (const res of results) {
-        if (res.status === "fulfilled") succeeded.push(res.value);
-        else errors.push(res.reason instanceof Error ? res.reason.message : String(res.reason));
-      }
-      if (succeeded.length > 0) {
-        removeTerminalsAndFallback(succeeded, "pty/" + keepPtyId);
+      const { succeeded, errors } = await killRunningTerminalsBatch(runningOthers);
+      const allRemoved = [...exitedOthers, ...succeeded];
+      if (allRemoved.length > 0) {
+        removeTerminalsAndFallback(allRemoved, "pty/" + keepPtyId);
       }
       if (errors.length > 0) {
         throw new Error("部分终端关闭失败 · " + errors.join("；"));
@@ -2139,16 +2357,66 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const wsState = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId);
     const otherTabs = wsState.tabs.filter(t => t.id !== keepKey);
     if (!otherTabs.length) return;
-    const nextStore = closeOtherWorkspaceTabs(workspaceTabsByIdRef.current, wsId, keepKey);
-    workspaceTabsByIdRef.current = nextStore;
-    setWorkspaceTabsById(nextStore);
-    writeWorkspaceTabsStore(nextStore);
-    setOpenIds(ids => ids.filter(other => other === keepKey));
-    if (drawer && drawer !== keepKey) setDrawer("");
-    const keptTab = wsState.tabs.find(t => t.id === keepKey) ?? null;
-    if (wsState.activeTabId !== keepKey) {
-      activateWorkspaceTabItem(wsId, keptTab);
+
+    const otherDraftTabs = otherTabs.filter(
+      (t): t is Extract<WorkspaceTab, { kind: "chat" }> => t.kind === "chat" && t.threadId === null,
+    );
+    const runningPtys: PtySessionSummary[] = [];
+    const exitedPtys: PtySessionSummary[] = [];
+    const runningTabIds = new Set<string>();
+    for (const tab of otherTabs) {
+      if (tab.kind !== "terminal") continue;
+      const pty = terminalsRef.current.find(t => t.pty_id === tab.ptyId);
+      if (!pty) continue;
+      if (pty.running) {
+        runningPtys.push(pty);
+        runningTabIds.add(tab.id);
+      } else {
+        exitedPtys.push(pty);
+      }
     }
+
+    const finalizeNonRunningClose = (preserveTabIds?: ReadonlySet<string>, removedPtys: PtySessionSummary[] = exitedPtys) => {
+      for (const draftTab of otherDraftTabs) {
+        cleanupDraftKeyState(draftTab.draftKey ?? draftTab.id);
+      }
+      if (removedPtys.length > 0) {
+        const removedPtyIds = new Set(removedPtys.map(p => p.pty_id));
+        gateway.setTerminals(rows => rows.filter(t => !removedPtyIds.has(t.pty_id)));
+      }
+      const nextStore = closeOtherWorkspaceTabs(workspaceTabsByIdRef.current, wsId, keepKey, preserveTabIds);
+      workspaceTabsByIdRef.current = nextStore;
+      setWorkspaceTabsById(nextStore);
+      writeWorkspaceTabsStore(nextStore);
+      const removedTabIds = new Set(
+        otherTabs.filter(t => !preserveTabIds?.has(t.id)).map(t => t.id),
+      );
+      setOpenIds(ids => ids.filter(other => !removedTabIds.has(other)));
+      clearDrawerKeysEverywhere(removedTabIds);
+      const keptTab = wsState.tabs.find(t => t.id === keepKey) ?? null;
+      if (wsState.activeTabId !== keepKey) {
+        activateWorkspaceTabItem(wsId, keptTab);
+      }
+    };
+
+    if (runningPtys.length === 0) {
+      finalizeNonRunningClose();
+      return;
+    }
+
+    if (client.state !== "connected") {
+      finalizeNonRunningClose(runningTabIds, exitedPtys);
+      gateway.setError("连接已断开，无法关闭其他运行中的终端");
+      return;
+    }
+
+    void run(async () => {
+      const { succeeded, failedTabIds, errors } = await killRunningTerminalsBatch(runningPtys);
+      finalizeNonRunningClose(failedTabIds, [...exitedPtys, ...succeeded]);
+      if (errors.length > 0) {
+        throw new Error("部分终端关闭失败 · " + errors.join("；"));
+      }
+    });
   }
 
   const directories = new Map<string, WorkerDirectory>();
@@ -2166,28 +2434,59 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }
 
-  function showShell(key: string) {
+  function showShell(key: string, targetWsId = activeWorkspaceIdRef.current) {
     setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
-    setDrawer(key);
-    setCollapsed(false);
-    lastWorkspacePageRef.current = "studio";
-    pageRef.current = "studio";
-    setPage("studio");
+    setDrawerForWorkspace(targetWsId, key);
+    setCollapsedForWorkspace(targetWsId, false);
+    if (pageRef.current !== "studio") {
+      lastWorkspacePageRef.current = "studio";
+      pageRef.current = "studio";
+      setPage("studio");
+    }
   }
 
-  async function spawn(target_node_id: string, session_kind: PtySessionKind, directory: WorkerDirectory,
-    create_new_worktree = false, inDrawer = false, replace?: string) {
+  async function spawn(
+    target_node_id: string,
+    session_kind: PtySessionKind,
+    directory: WorkerDirectory,
+    create_new_worktree = false,
+    inDrawer = false,
+    replace?: string,
+    originWorkspaceId?: string,
+  ) {
+    const capturedNavEpoch = chatNavEpochRef.current;
+    const capturedPage = pageRef.current;
+    const capturedWorkspaceId = originWorkspaceId ?? activeWorkspaceIdRef.current;
     const created = await client.ptySpawn({
       target_node_id, session_kind, title: null, issue_id: null, project_id: directory.project_id,
       mount_id: directory.mount_id, cwd: directory.cwd || null, create_new_worktree, initial_cols: 100, initial_rows: 30,
     });
     gateway.setTerminals(rows => [created, ...rows.filter(t => t.pty_id !== created.pty_id)]);
     if (replace) setOpenIds(ids => ids.filter(key => key !== replace));
-    const targetWsId = resolveWorkspaceForTerminal(created, activeMountsRef.current);
-    setActiveWorkspaceId(targetWsId);
-    updateWorkspaceTabs(cur => openTerminalTab(cur, targetWsId, created.pty_id, created.title, replace));
-    if (inDrawer) showShell(terminalKey(created));
-    else activate(terminalKey(created));
+    const targetWsId = originWorkspaceId ?? resolveWorkspaceForTerminal(created, activeMountsRef.current);
+    const stillOnOrigin =
+      chatNavEpochRef.current === capturedNavEpoch &&
+      pageRef.current === capturedPage &&
+      activeWorkspaceIdRef.current === capturedWorkspaceId;
+
+    if (inDrawer) {
+      // Drawer shells are scoped to their workspace and NEVER steal active chat/TUI focus.
+      setOpenIds(ids => ids.includes(terminalKey(created)) ? ids : [...ids, terminalKey(created)]);
+      setDrawerForWorkspace(targetWsId, terminalKey(created));
+      setCollapsedForWorkspace(targetWsId, false);
+      return;
+    }
+
+    updateWorkspaceTabs(cur =>
+      openTerminalTab(cur, targetWsId, created.pty_id, created.title, replace, {
+        activate: stillOnOrigin,
+        nodeId: created.origin_node_id,
+      }),
+    );
+    if (stillOnOrigin) {
+      setActiveWorkspaceId(targetWsId);
+      activate(terminalKey(created));
+    }
   }
 
   function openTerminalInWorkspace(targetWorkspaceId: string, overrideNodeId?: string) {
@@ -2202,13 +2501,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
       ? { cwd: mount.local_path, project_id: mount.project_id, mount_id: mount.mount_id }
       : { cwd: "", project_id: null, mount_id: null };
     void run(async () => {
-      await spawn(targetNode, shell, directory, false, false);
+      await spawn(targetNode, shell, directory, false, false, undefined, targetWorkspaceId);
       setShellMenu(false);
     });
   }
 
-  function openShell(target = nodeId) {
+  function openShell(target = nodeId, inDrawer = false) {
     if (!target || busy) return;
+    const originWsId = activeWorkspaceIdRef.current;
     const mount = activeMountRef.current;
     const directory: WorkerDirectory =
       mount && mount.node_id === target
@@ -2217,7 +2517,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           ? { cwd: workspace ?? "", project_id: project, mount_id: terminal?.mount_id ?? null }
           : { cwd: "", project_id: null, mount_id: null };
     void run(async () => {
-      await spawn(target, shell, directory, false, false);
+      await spawn(target, shell, directory, false, inDrawer, undefined, originWsId);
       setShellMenu(false);
     });
   }
@@ -2257,7 +2557,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         e.preventDefault();
         e.stopPropagation();
         setContextMenu(null);
-        if (drawer) { navigatePage("studio"); setCollapsed(!collapsed); }
+        if (drawer) { navigatePage("studio"); setCollapsedForWorkspace(activeWorkspaceIdRef.current, !collapsed); }
         else openShell();
       }
     }
@@ -2272,14 +2572,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return;
     }
     if (busy || page !== "studio" || !nodeId) return;
-    const key = JSON.stringify([nodeId, workspace]);
+    const key = JSON.stringify([activeWorkspaceId, nodeId, workspace]);
     if (entered.current === key) return;
     entered.current = key;
     const existing = terminals.find(t => t.running && t.origin_node_id === nodeId && t.cwd === workspace
       && t.session_kind.kind === "plain_shell");
-    if (!existing) openShell();
-    else if (terminalKey(existing) !== id) showShell(terminalKey(existing));
-  }, [busy, page, prefs?.auto_open_project_shell, workspace, nodeId]);
+    if (!existing) openShell(nodeId, true);
+    else if (terminalKey(existing) !== id) showShell(terminalKey(existing), activeWorkspaceId);
+  }, [busy, page, prefs?.auto_open_project_shell, workspace, nodeId, activeWorkspaceId]);
 
   function launch({ slot, mode, create_new_worktree, ...directory }: WorkerLaunch) {
     bumpChatNavEpoch();
@@ -2401,9 +2701,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const submitSeq = ++nextSubmitSeqRef.current;
     const capturedNavEpoch = chatNavEpochRef.current;
     const capturedPermVersion = permissionDraftByThreadRef.current[sourceDraftKey]?.editVersion ?? 0;
-    const capturedWorkspaceNodeId = snapshot?.node_id ?? "";
-    const capturedDraftWorkspace = capturedWorkspaceNodeId
-      ? draftWorkspaceByNodeRef.current[capturedWorkspaceNodeId]
+    const capturedDraftWorkspace = !capturedMount && sourceDraftKey && Object.prototype.hasOwnProperty.call(draftWorkspaceByKeyRef.current, sourceDraftKey)
+      ? draftWorkspaceByKeyRef.current[sourceDraftKey]
       : undefined;
     const capturedWorkspaceVersion = capturedDraftWorkspace?.version ?? 0;
     const lockedKeys = new Set<string>();
@@ -2481,8 +2780,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
           ...current,
           permission_mode: normalizePermissionMode(current.permission_mode ?? chosenPermissionMode),
         };
-        if (!sourceThreadId && capturedWorkspaceNodeId) {
-          clearDraftWorkspaceIfVersionMatches(capturedWorkspaceNodeId, capturedWorkspaceVersion);
+        if (!sourceThreadId && sourceDraftKey && capturedWorkspaceVersion > 0) {
+          clearDraftWorkspaceIfVersionMatches(sourceDraftKey, capturedWorkspaceVersion);
         }
         if (!sourceThreadId && capturedPermVersion > 0) {
           clearPermissionDraftIfVersionMatches(sourceDraftKey, capturedPermVersion);
@@ -2515,16 +2814,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
           updateOptimisticMessages(items =>
             items.map(item => (item.id === optimisticId ? { ...item, pendingBlankEpoch: undefined } : item)),
           );
-          if (activated) {
-            if (isDraftTab && resolvedCreatedWsId === capturedWorkspaceId) {
-              updateWorkspaceTabs(cur =>
-                promoteDraftTabToThread(cur, capturedWorkspaceId, sourceDraftKey, created.thread_id, rpcText.slice(0, 48)),
-              );
-            } else {
-              updateWorkspaceTabs(cur =>
-                openChatTab(cur, resolvedCreatedWsId, created.thread_id, rpcText.slice(0, 48)),
-              );
-            }
+          // Always replace the origin draft tab in-place (never persist unsanitized raw prompt text as title).
+          if (isDraftTab) {
+            updateWorkspaceTabs(cur =>
+              promoteDraftTabToThread(cur, capturedWorkspaceId, sourceDraftKey, created.thread_id, undefined, {
+                activate: activated,
+              }),
+            );
+          } else if (activated) {
+            updateWorkspaceTabs(cur =>
+              openChatTab(cur, resolvedCreatedWsId, created.thread_id, undefined, { activate: true }),
+            );
           }
           if (activated && sourceDraftKey !== targetDraftKey) {
             setDraftStore(current => {
@@ -2545,6 +2845,22 @@ export function App({ socketFactory, onBackgroundPermission }: {
             migratePermissionDraftIfNewer(sourceDraftKey, targetDraftKey, capturedPermVersion);
           }
         } else {
+          // User switched away while thread.create was in flight.
+          // If the user is NOT currently sitting on that exact draft tab typing a new draft,
+          // replace the origin draft tab in-place silently without stealing focus (P1-4).
+          if (isDraftTab) {
+            const curWsId = activeWorkspaceIdRef.current;
+            const curWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, curWsId);
+            const userStillOnOriginDraftTab =
+              curWsId === capturedWorkspaceId && curWsState.activeTabId === sourceDraftKey;
+            if (!userStillOnOriginDraftTab) {
+              updateWorkspaceTabs(cur =>
+                promoteDraftTabToThread(cur, capturedWorkspaceId, sourceDraftKey, created.thread_id, undefined, {
+                  activate: false,
+                }),
+              );
+            }
+          }
           updateOptimisticMessages(items =>
             items.map(item => (item.id === optimisticId ? { ...item, pendingBlankEpoch: undefined } : item)),
           );
@@ -2643,6 +2959,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   async function resolvePermission(params: InboxResolvePermissionParams) {
+    if (pendingSwitchRef.current && pendingSwitchRef.current.epoch === chatNavEpochRef.current) {
+      return false;
+    }
     const matched = requests.find(r => r.request_id === params.request_id);
     if (matched) {
       recordThreadApprovalHandled(matched.thread_id, params.request_id);
@@ -3550,12 +3869,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
-  async function handleCreateWorkspace(input: { nodeId: string; localPath: string; label: string }) {
+  async function handleCreateWorkspace(input: { nodeId: string; localPath: string; label?: string }) {
     const targetProject = createWsProjectRef.current;
     if (!targetProject || busy || createWsBusyRef.current) return;
     const targetNodeId = input.nodeId;
     const trimmedPath = input.localPath.trim();
-    const trimmedLabel = input.label.trim();
+    const trimmedLabel = input.label?.trim() ?? "";
     if (!targetNodeId || !trimmedPath) return;
 
     if (!createWsDraftMountIdRef.current) {
@@ -3687,61 +4006,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
         )
       : undefined;
 
-    if (!targetNodeId || targetNodeId === currentNodeId) {
-      if (targetNodeId) {
-        setDraftWorkspaceForNode(targetNodeId, targetPath, {
-          projectId: targetProjectId,
-          mountId: matchedMount?.mount_id ?? null,
-        });
-      }
-      startNewDraft();
+    if (matchedMount) {
+      openDraftTabInWorkspace(matchedMount.mount_id);
       return;
     }
-
-    setError("");
-    bumpChatNavEpoch();
-    const capturedEpoch = chatNavEpochRef.current;
-    const controller = new AbortController();
-    const switchToken = ++nextColdSwitchTokenRef.current;
-    coldSwitchControllerRef.current = controller;
-    setPendingSwitchState({
-      token: switchToken,
-      epoch: capturedEpoch,
-      targetId: "",
-      lockComposer: true,
-    });
-    void (async () => {
-      try {
-        const prepared = await gateway.prepareNodeLoad(targetNodeId, controller.signal);
-        if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) {
-          controller.abort();
-          return;
-        }
-        const committed = prepared.commit();
-        if (committed && prepared.node.node_id === targetNodeId) {
-          snapshotRef.current = prepared.node;
-        }
-        if (!committed && gateway.getCommittedNodeId() !== targetNodeId) {
-          throw new Error("目标节点状态加载失败，无法在该远端项目新建对话");
-        }
-        gateway.setDesiredNode(targetNodeId);
-        setDraftWorkspaceForNode(targetNodeId, targetPath, {
-          projectId: targetProjectId,
-          mountId: matchedMount?.mount_id ?? null,
-        });
-        activate("");
-      } catch (err) {
-        if (chatNavEpochRef.current !== capturedEpoch || controller.signal.aborted) return;
-        gateway.setError((err as Error)?.message || String(err));
-      } finally {
-        if (coldSwitchControllerRef.current === controller) {
-          coldSwitchControllerRef.current = null;
-        }
-        if (pendingSwitchRef.current?.token === switchToken) {
-          setPendingSwitchState(null);
-        }
-      }
-    })();
+    openDraftTabInWorkspace(HOME_WORKSPACE_ID);
   }
 
   function createNewProjectDraft() {
@@ -3888,10 +4157,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       setNewProjectBusy(false);
       handleNewProjectOpenChange(false);
       if (trimmedPath && createdMountId) {
-        setDraftWorkspaceForNode(targetNodeId, trimmedPath, {
-          projectId: project_id,
-          mountId: createdMountId,
-        });
         selectWorkspace(createdMountId);
       }
     } finally {
@@ -4072,7 +4337,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return out;
   }, [activeMounts, gateway.projects, threads, terminals]);
 
-  const bottom = drawer ? terminals.find(t => terminalKey(t) === drawer) : undefined;
+  const bottom = drawer
+    ? terminals.find(t => terminalKey(t) === drawer && resolveWorkspaceForTerminal(t, activeMounts) === activeWorkspaceId)
+    : undefined;
 
   function terminalPane(t: PtySessionSummary) {
     const key = terminalKey(t);
@@ -4288,9 +4555,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
         onPermissionModeChange={mode => setPermissionDraft(draftKey, mode)}
         workspaceLocked={Boolean(activeMount)}
         workspaceLabel={activeMount ? formatWorkspaceShortPath(activeMount.local_path) : undefined}
-        workspacePath={activeMount ? activeMount.local_path : (!thread ? (draftWorkspaceByNode[snapshot.node_id]?.path ?? "") : undefined)}
+        workspacePath={
+          activeMount
+            ? activeMount.local_path
+            : !thread
+              ? (Object.prototype.hasOwnProperty.call(draftWorkspaceByKey, draftKey) ? (draftWorkspaceByKey[draftKey]?.path ?? "") : "")
+              : undefined
+        }
         workspaceDirectories={!thread && !activeMount ? composerDirectories : undefined}
-        onWorkspacePathChange={!thread && !activeMount ? (cwd => setDraftWorkspaceForNode(snapshot.node_id, cwd)) : undefined}
+        onWorkspacePathChange={!thread && !activeMount ? (cwd => setDraftWorkspaceForKey(draftKey, cwd)) : undefined}
         onOpenSettings={openModelsSettings}
         text={message} onTextChange={setMessage}
         busy={busy || draftSwitchPending}
@@ -4306,7 +4579,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             drafts={drafts}
             onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
             onResolve={resolvePermission}
-            busy={busy}
+            busy={busy || coldSwitchPending || nodeSyncPending}
             pendingRequestIds={gateway.pendingApprovalIds}
             switchGuard={activeThreadApprovalGuard}
             onClearSwitchGuard={requestId => clearThreadApprovalGuard(thread.thread_id, requestId)}
@@ -4339,9 +4612,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
           bumpChatNavEpoch();
           if (idRef.current) {
             const wsId = activeWorkspaceIdRef.current;
-            const targetBlankKey = `draft:${wsId}`;
+            const wsState = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId);
+            const existingDraft = wsState.tabs.find(
+              (t): t is Extract<WorkspaceTab, { kind: "chat" }> => t.kind === "chat" && t.threadId === null,
+            );
+            const targetBlankKey = existingDraft ? (existingDraft.draftKey ?? existingDraft.id) : allocateDraftKey(wsId);
             updateWorkspaceTabs(cur =>
-              openDraftChatTab(cur, wsId, targetBlankKey, { title: "新对话" }),
+              openDraftChatTab(cur, wsId, targetBlankKey),
             );
             activate("");
             if (sourceDraftKey && sourceDraftKey !== targetBlankKey) {
@@ -4813,7 +5090,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         }}
       />
       {workspaceTabEntries.length === 0 ? (
-        <WorkspaceEmptyState
+        <>
+          {draftSwitchPending && <div className="row" role="status">正在切换目标设备…</div>}
+          <WorkspaceEmptyState
           workspaceName={activeWorkspaceName}
           isHome={!activeMount}
           deviceName={activeMount ? deviceName(activeMount.node_id) : snapshot?.display_name}
@@ -4826,12 +5105,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
           onOpenRecentThread={threadId => {
             const target = threads.find(t => t.thread_id === threadId);
             if (target) {
-              updateWorkspaceTabs(cur => openChatTab(cur, activeWorkspaceId, target.thread_id));
               bumpChatNavEpoch();
               openThreadFromUi(target);
             }
           }}
         />
+        </>
       ) : (
         <div className={"session-grid " + layout}>
           {workspaceTabEntries.map(({ tab: wsTab, item, pty, chat }) => {
@@ -4876,7 +5155,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         </div>
       )}
       {bottom && <section className="terminal-drawer" aria-label="终端抽屉" data-collapsed={collapsed}>
-        <Button aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
+        <Button aria-expanded={!collapsed} onClick={() => setCollapsedForWorkspace(activeWorkspaceId, !collapsed)}>
           <IconTerminal size={14} /> {bottom.title} · {collapsed ? "展开终端" : "收起终端"}
         </Button>
         <div hidden={collapsed}>{terminalPane(bottom)}</div>

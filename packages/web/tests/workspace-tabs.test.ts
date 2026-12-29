@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ProjectMount, PtySessionSummary, ThreadSummary } from "@hitch/protocol";
 import {
+  ACTIVE_WORKSPACE_STORAGE_KEY,
   activateWorkspaceTab,
   closeOtherWorkspaceTabs,
   closeWorkspaceTab,
@@ -12,6 +13,7 @@ import {
   openDraftChatTab,
   openTerminalTab,
   promoteDraftTabToThread,
+  readActiveWorkspaceId,
   readWorkspaceTabsStore,
   reconcileWorkspaceTabsStore,
   removePtysFromAllWorkspaces,
@@ -188,5 +190,94 @@ describe("workspaceTabs pure state", () => {
       project_id: "proj-1",
     };
     expect(resolveWorkspaceForTerminal(ptyInSub, mounts)).toBe("mnt-sub");
+  });
+
+  it("P0-2: never persists chat tab titles to localStorage and strips legacy cached chat titles on load", () => {
+    const bag = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => bag.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        bag.set(k, v);
+      },
+    };
+
+    let store = openChatTab({}, "mnt-1", "thr-secret", "sk-secret-token-123");
+    writeWorkspaceTabsStore(store, storage);
+    expect(bag.get(WORKSPACE_TABS_STORAGE_KEY) ?? "").not.toContain("sk-secret-token-123");
+
+    // Legacy localStorage containing an unsanitized chat title must be stripped and rewritten on read
+    bag.set(
+      WORKSPACE_TABS_STORAGE_KEY,
+      JSON.stringify({
+        "mnt-1": {
+          tabs: [{ id: "thr-legacy", kind: "chat", threadId: "thr-legacy", title: "sk-legacy-secret-999" }],
+          activeTabId: "thr-legacy",
+        },
+      }),
+    );
+    const loaded = readWorkspaceTabsStore(storage);
+    expect(getWorkspaceTabState(loaded, "mnt-1").tabs[0]).toEqual({
+      id: "thr-legacy",
+      kind: "chat",
+      threadId: "thr-legacy",
+    });
+    expect(bag.get(WORKSPACE_TABS_STORAGE_KEY) ?? "").not.toContain("sk-legacy-secret-999");
+  });
+
+  it("P0-3: safely handles prototype-chain keys like constructor, __proto__, and toString without throwing", () => {
+    const bag = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => bag.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        bag.set(k, v);
+      },
+    };
+
+    bag.set(ACTIVE_WORKSPACE_STORAGE_KEY, "constructor");
+    expect(readActiveWorkspaceId(storage)).toBeNull();
+    bag.set(ACTIVE_WORKSPACE_STORAGE_KEY, "__proto__");
+    expect(readActiveWorkspaceId(storage)).toBeNull();
+
+    bag.set(
+      WORKSPACE_TABS_STORAGE_KEY,
+      '{"__proto__":{"tabs":[{"id":"x","kind":"chat","threadId":"x"}],"activeTabId":"x"},"constructor":{"tabs":[]}}',
+    );
+    const loaded = readWorkspaceTabsStore(storage);
+    expect(() => getWorkspaceTabState(loaded, "constructor")).not.toThrow();
+    expect(() => getWorkspaceTabState(loaded, "__proto__")).not.toThrow();
+    expect(() => getWorkspaceTabState(loaded, "toString")).not.toThrow();
+    expect(getWorkspaceTabState(loaded, "constructor").tabs).toEqual([]);
+    expect(getWorkspaceTabState(loaded, "toString").tabs).toEqual([]);
+  });
+
+  it("P1-7 & P1-8: reconciles tabs by workspace ownership and preserves unconfirmed remote terminals", () => {
+    let store = openChatTab({}, "mnt-a", "thr-moved");
+    store = openTerminalTab(store, "mnt-local", "pty-dead-local", "zsh", undefined, { nodeId: "local" });
+    store = openTerminalTab(store, "mnt-remote", "pty-remote-alive", "bash", undefined, { nodeId: "remote-1" });
+
+    // thr-moved now belongs to mnt-b (not mnt-a); local pty.list confirmed empty; remote-1 NOT confirmed yet
+    const reconciled = reconcileWorkspaceTabsStore(
+      store,
+      new Set(["thr-moved"]),
+      new Set(),
+      new Set(["mnt-a", "mnt-b", "mnt-local", "mnt-remote"]),
+      {
+        threadWorkspaceById: new Map([["thr-moved", "mnt-b"]]),
+        ptyWorkspaceById: new Map(),
+        confirmedPtyNodes: new Set(["local"]),
+        workspaceNodeIdByWorkspaceId: new Map([
+          ["mnt-local", "local"],
+          ["mnt-remote", "remote-1"],
+        ]),
+        localNodeId: "local",
+      },
+    );
+
+    // thr-moved pruned from mnt-a because it belongs to mnt-b
+    expect(getWorkspaceTabState(reconciled, "mnt-a").tabs).toEqual([]);
+    // dead local terminal pruned because local node was confirmed
+    expect(getWorkspaceTabState(reconciled, "mnt-local").tabs).toEqual([]);
+    // remote terminal PRESERVED because remote-1 is not in confirmedPtyNodes
+    expect(getWorkspaceTabState(reconciled, "mnt-remote").tabs.map(t => t.id)).toEqual(["pty/pty-remote-alive"]);
   });
 });

@@ -1,6 +1,18 @@
-import type { ProjectMount, PtySessionSummary, ThreadSummary } from "@hitch/protocol";
+import type { ProjectMount } from "@hitch/protocol";
+import {
+  HOME_WORKSPACE_ID,
+  normalizeFsPath,
+  resolveWorkspaceForTerminal,
+  resolveWorkspaceForThread,
+} from "@hitch/ui-core";
 
-export const HOME_WORKSPACE_ID = "__home__";
+export {
+  HOME_WORKSPACE_ID,
+  normalizeFsPath,
+  resolveWorkspaceForTerminal,
+  resolveWorkspaceForThread,
+};
+
 export const WORKSPACE_TABS_STORAGE_KEY = "hitch.workspace.tabs.v1";
 export const ACTIVE_WORKSPACE_STORAGE_KEY = "hitch.active.workspace.v1";
 
@@ -17,6 +29,7 @@ export type WorkspaceTerminalTab = {
   id: string;
   kind: "terminal";
   ptyId: string;
+  nodeId?: string;
   title?: string;
 };
 
@@ -31,13 +44,31 @@ export type WorkspaceTabsStore = Record<string, WorkspaceTabState>;
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-export function emptyWorkspaceTabState(): WorkspaceTabState {
-  return { tabs: [], activeTabId: null };
+export function isSafeWorkspaceKey(key: unknown): key is string {
+  if (typeof key !== "string") return false;
+  const trimmed = key.trim();
+  return trimmed.length > 0 && !FORBIDDEN_KEYS.has(trimmed);
 }
 
-export function normalizeFsPath(path?: string | null): string {
-  if (!path) return "";
-  return path.trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function createEmptyTabsStore(): WorkspaceTabsStore {
+  return Object.create(null) as WorkspaceTabsStore;
+}
+
+function cloneTabsStore(store: WorkspaceTabsStore): WorkspaceTabsStore {
+  const next = createEmptyTabsStore();
+  for (const key of Object.keys(store)) {
+    if (!isSafeWorkspaceKey(key)) continue;
+    next[key] = store[key]!;
+  }
+  return next;
+}
+
+export function emptyWorkspaceTabState(): WorkspaceTabState {
+  return { tabs: [], activeTabId: null };
 }
 
 export function pathBasename(path?: string | null): string {
@@ -63,63 +94,10 @@ export function getWorkspaceDisplayName(mount: Pick<ProjectMount, "mount_id" | "
   return pathBasename(mount.local_path) || mount.mount_id;
 }
 
-export function resolveWorkspaceForThread(
-  thread: Pick<ThreadSummary, "mount_id" | "origin_node_id" | "workspace_path" | "project_id">,
-  mounts: readonly ProjectMount[],
-): string {
-  const activeMounts = mounts.filter(m => !m.deleted);
-  if (thread.mount_id && activeMounts.some(m => m.mount_id === thread.mount_id)) {
-    return thread.mount_id;
-  }
-  const threadPath = normalizeFsPath(thread.workspace_path);
-  if (threadPath) {
-    let bestMount: ProjectMount | undefined;
-    let bestLen = -1;
-    for (const m of activeMounts) {
-      if (m.node_id !== thread.origin_node_id) continue;
-      const mp = normalizeFsPath(m.local_path);
-      if (!mp) continue;
-      if (threadPath === mp || threadPath.startsWith(mp + "/")) {
-        if (mp.length > bestLen) {
-          bestLen = mp.length;
-          bestMount = m;
-        }
-      }
-    }
-    if (bestMount) return bestMount.mount_id;
-  }
-  return HOME_WORKSPACE_ID;
-}
-
-export function resolveWorkspaceForTerminal(
-  pty: Pick<PtySessionSummary, "mount_id" | "origin_node_id" | "cwd" | "project_id">,
-  mounts: readonly ProjectMount[],
-): string {
-  const activeMounts = mounts.filter(m => !m.deleted);
-  if (pty.mount_id && activeMounts.some(m => m.mount_id === pty.mount_id)) {
-    return pty.mount_id;
-  }
-  const ptyPath = normalizeFsPath(pty.cwd);
-  if (ptyPath) {
-    let bestMount: ProjectMount | undefined;
-    let bestLen = -1;
-    for (const m of activeMounts) {
-      if (m.node_id !== pty.origin_node_id) continue;
-      const mp = normalizeFsPath(m.local_path);
-      if (!mp) continue;
-      if (ptyPath === mp || ptyPath.startsWith(mp + "/")) {
-        if (mp.length > bestLen) {
-          bestLen = mp.length;
-          bestMount = m;
-        }
-      }
-    }
-    if (bestMount) return bestMount.mount_id;
-  }
-  return HOME_WORKSPACE_ID;
-}
-
-function sanitizeTab(raw: unknown): WorkspaceTab | null {
+function sanitizeTab(
+  raw: unknown,
+  onStrippedLegacyChatTitle?: () => void,
+): WorkspaceTab | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const id = typeof obj.id === "string" && obj.id.trim() ? obj.id : null;
@@ -134,28 +112,32 @@ function sanitizeTab(raw: unknown): WorkspaceTab | null {
     if (threadId === undefined) return null;
     const draftKey = typeof obj.draftKey === "string" && obj.draftKey.trim() ? obj.draftKey : undefined;
     if (threadId === null && !draftKey) return null;
-    const title = typeof obj.title === "string" && obj.title.trim() ? obj.title : undefined;
+    if (typeof obj.title === "string" && obj.title.length > 0) {
+      onStrippedLegacyChatTitle?.();
+    }
     const preferredAdapter =
       typeof obj.preferredAdapter === "string" && obj.preferredAdapter.trim()
         ? obj.preferredAdapter
         : undefined;
+    // Never restore persisted chat tab titles from localStorage: derive runtime titles from redacted backend threads.
     return {
       id,
       kind: "chat",
       threadId,
       ...(draftKey ? { draftKey } : {}),
-      ...(title ? { title } : {}),
       ...(preferredAdapter ? { preferredAdapter } : {}),
     };
   }
   if (obj.kind === "terminal") {
     const ptyId = typeof obj.ptyId === "string" && obj.ptyId.trim() ? obj.ptyId : null;
     if (!ptyId) return null;
+    const nodeId = typeof obj.nodeId === "string" && obj.nodeId.trim() ? obj.nodeId.trim() : undefined;
     const title = typeof obj.title === "string" && obj.title.trim() ? obj.title : undefined;
     return {
       id,
       kind: "terminal",
       ptyId,
+      ...(nodeId ? { nodeId } : {}),
       ...(title ? { title } : {}),
     };
   }
@@ -163,17 +145,32 @@ function sanitizeTab(raw: unknown): WorkspaceTab | null {
 }
 
 export function sanitizeWorkspaceTabsStore(raw: unknown): WorkspaceTabsStore {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: WorkspaceTabsStore = {};
+  return sanitizeWorkspaceTabsStoreInternal(raw).store;
+}
+
+function sanitizeWorkspaceTabsStoreInternal(raw: unknown): {
+  store: WorkspaceTabsStore;
+  strippedLegacyData: boolean;
+} {
+  const out = createEmptyTabsStore();
+  let strippedLegacyData = false;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { store: out, strippedLegacyData: false };
+  }
   for (const [workspaceId, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (FORBIDDEN_KEYS.has(workspaceId) || !workspaceId.trim()) continue;
+    if (!isSafeWorkspaceKey(workspaceId)) {
+      strippedLegacyData = true;
+      continue;
+    }
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     const stateObj = value as Record<string, unknown>;
     const rawTabs = Array.isArray(stateObj.tabs) ? stateObj.tabs : [];
     const seen = new Set<string>();
     const tabs: WorkspaceTab[] = [];
     for (const item of rawTabs) {
-      const sanitized = sanitizeTab(item);
+      const sanitized = sanitizeTab(item, () => {
+        strippedLegacyData = true;
+      });
       if (!sanitized || seen.has(sanitized.id)) continue;
       seen.add(sanitized.id);
       tabs.push(sanitized);
@@ -182,18 +179,42 @@ export function sanitizeWorkspaceTabsStore(raw: unknown): WorkspaceTabsStore {
     const activeTabId = rawActive && seen.has(rawActive) ? rawActive : (tabs.at(-1)?.id ?? null);
     out[workspaceId] = { tabs, activeTabId };
   }
+  return { store: out, strippedLegacyData };
+}
+
+function stripChatTitlesForStorage(store: WorkspaceTabsStore): WorkspaceTabsStore {
+  const out = createEmptyTabsStore();
+  for (const workspaceId of Object.keys(store)) {
+    if (!isSafeWorkspaceKey(workspaceId)) continue;
+    const state = store[workspaceId];
+    if (!state) continue;
+    out[workspaceId] = {
+      activeTabId: state.activeTabId,
+      tabs: state.tabs.map(tab => {
+        if (tab.kind !== "chat") return tab;
+        const { title: _stripped, ...rest } = tab;
+        return rest;
+      }),
+    };
+  }
   return out;
 }
 
-export function readWorkspaceTabsStore(storage?: Pick<Storage, "getItem"> | null): WorkspaceTabsStore {
+export function readWorkspaceTabsStore(
+  storage?: (Pick<Storage, "getItem"> & Partial<Pick<Storage, "setItem">>) | null,
+): WorkspaceTabsStore {
   try {
     const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
-    if (!target) return {};
+    if (!target) return createEmptyTabsStore();
     const raw = target.getItem(WORKSPACE_TABS_STORAGE_KEY);
-    if (!raw) return {};
-    return sanitizeWorkspaceTabsStore(JSON.parse(raw));
+    if (!raw) return createEmptyTabsStore();
+    const { store, strippedLegacyData } = sanitizeWorkspaceTabsStoreInternal(JSON.parse(raw));
+    if (strippedLegacyData && typeof target.setItem === "function") {
+      writeWorkspaceTabsStore(store, target as Pick<Storage, "setItem">);
+    }
+    return store;
   } catch {
-    return {};
+    return createEmptyTabsStore();
   }
 }
 
@@ -204,7 +225,7 @@ export function writeWorkspaceTabsStore(
   try {
     const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
     if (!target) return;
-    target.setItem(WORKSPACE_TABS_STORAGE_KEY, JSON.stringify(store));
+    target.setItem(WORKSPACE_TABS_STORAGE_KEY, JSON.stringify(stripChatTitlesForStorage(store)));
   } catch {
     // Ignore storage quota or restricted environment errors.
   }
@@ -215,7 +236,9 @@ export function readActiveWorkspaceId(storage?: Pick<Storage, "getItem"> | null)
     const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
     if (!target) return null;
     const raw = target.getItem(ACTIVE_WORKSPACE_STORAGE_KEY);
-    return raw && raw.trim() ? raw.trim() : null;
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    return isSafeWorkspaceKey(trimmed) ? trimmed : null;
   } catch {
     return null;
   }
@@ -226,6 +249,7 @@ export function writeActiveWorkspaceId(
   storage?: Pick<Storage, "setItem"> | null,
 ): void {
   try {
+    if (!isSafeWorkspaceKey(workspaceId)) return;
     const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
     if (!target) return;
     target.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, workspaceId);
@@ -235,19 +259,35 @@ export function writeActiveWorkspaceId(
 }
 
 export function getWorkspaceTabState(store: WorkspaceTabsStore, workspaceId: string): WorkspaceTabState {
+  if (!isSafeWorkspaceKey(workspaceId) || !hasOwn(store, workspaceId)) {
+    return emptyWorkspaceTabState();
+  }
   return store[workspaceId] ?? emptyWorkspaceTabState();
 }
+
+export type ReconcileWorkspaceTabsOptions = {
+  threadWorkspaceById?: ReadonlyMap<string, string>;
+  ptyWorkspaceById?: ReadonlyMap<string, string>;
+  confirmedPtyNodes?: ReadonlySet<string>;
+  workspaceNodeIdByWorkspaceId?: ReadonlyMap<string, string>;
+  localNodeId?: string;
+};
 
 export function reconcileWorkspaceTabsStore(
   store: WorkspaceTabsStore,
   validThreadIds: ReadonlySet<string>,
   validPtyIds: ReadonlySet<string>,
   validWorkspaceIds?: ReadonlySet<string>,
+  options?: ReconcileWorkspaceTabsOptions,
 ): WorkspaceTabsStore {
   let changed = false;
-  const next: WorkspaceTabsStore = {};
+  const next = createEmptyTabsStore();
 
   for (const [workspaceId, state] of Object.entries(store)) {
+    if (!isSafeWorkspaceKey(workspaceId)) {
+      changed = true;
+      continue;
+    }
     if (
       validWorkspaceIds &&
       workspaceId !== HOME_WORKSPACE_ID &&
@@ -259,8 +299,26 @@ export function reconcileWorkspaceTabsStore(
 
     const filteredTabs = state.tabs.filter(tab => {
       if (tab.kind === "chat") {
-        // Keep draft tabs (threadId === null); drop persisted threads no longer returned by backend.
-        return tab.threadId === null || validThreadIds.has(tab.threadId);
+        // Keep draft tabs (threadId === null); drop persisted threads no longer returned by backend or belonging to another workspace.
+        if (tab.threadId === null) return true;
+        if (options?.threadWorkspaceById) {
+          return options.threadWorkspaceById.get(tab.threadId) === workspaceId;
+        }
+        return validThreadIds.has(tab.threadId);
+      }
+      if (options?.ptyWorkspaceById) {
+        if (options.ptyWorkspaceById.has(tab.ptyId)) {
+          return options.ptyWorkspaceById.get(tab.ptyId) === workspaceId;
+        }
+        if (options.confirmedPtyNodes) {
+          const tabNodeId =
+            tab.nodeId ??
+            options.workspaceNodeIdByWorkspaceId?.get(workspaceId) ??
+            options.localNodeId;
+          // Keep terminal tab when its owning node has not yet returned a confirmed pty.list snapshot.
+          return !(tabNodeId && options.confirmedPtyNodes.has(tabNodeId));
+        }
+        return false;
       }
       return validPtyIds.has(tab.ptyId);
     });
@@ -297,19 +355,22 @@ export function openChatTab(
   workspaceId: string,
   threadId: string,
   title?: string,
+  opts?: { activate?: boolean },
 ): WorkspaceTabsStore {
+  if (!isSafeWorkspaceKey(workspaceId)) return store;
+  const shouldActivate = opts?.activate ?? true;
   const current = getWorkspaceTabState(store, workspaceId);
   const existing = current.tabs.find(t => t.kind === "chat" && t.threadId === threadId);
   if (existing) {
-    if (current.activeTabId === existing.id && (!title || existing.title === title)) return store;
+    const nextActive = shouldActivate ? existing.id : current.activeTabId;
+    if (current.activeTabId === nextActive && (!title || existing.title === title)) return store;
     const nextTabs =
       title && existing.title !== title
         ? current.tabs.map(t => (t.id === existing.id ? { ...t, title } : t))
         : current.tabs;
-    return {
-      ...store,
-      [workspaceId]: { tabs: nextTabs, activeTabId: existing.id },
-    };
+    const next = cloneTabsStore(store);
+    next[workspaceId] = { tabs: nextTabs, activeTabId: nextActive };
+    return next;
   }
   const tab: WorkspaceChatTab = {
     id: threadId,
@@ -317,13 +378,12 @@ export function openChatTab(
     threadId,
     ...(title ? { title } : {}),
   };
-  return {
-    ...store,
-    [workspaceId]: {
-      tabs: [...current.tabs, tab],
-      activeTabId: tab.id,
-    },
+  const next = cloneTabsStore(store);
+  next[workspaceId] = {
+    tabs: [...current.tabs, tab],
+    activeTabId: shouldActivate ? tab.id : current.activeTabId,
   };
+  return next;
 }
 
 export function openDraftChatTab(
@@ -332,6 +392,7 @@ export function openDraftChatTab(
   draftKey: string,
   opts?: { title?: string; preferredAdapter?: string },
 ): WorkspaceTabsStore {
+  if (!isSafeWorkspaceKey(workspaceId)) return store;
   const current = getWorkspaceTabState(store, workspaceId);
   const existing = current.tabs.find(t => t.id === draftKey);
   if (existing && existing.kind === "chat") {
@@ -343,10 +404,9 @@ export function openDraftChatTab(
               : t,
           )
         : current.tabs;
-    return {
-      ...store,
-      [workspaceId]: { tabs: nextTabs, activeTabId: existing.id },
-    };
+    const next = cloneTabsStore(store);
+    next[workspaceId] = { tabs: nextTabs, activeTabId: existing.id };
+    return next;
   }
   const tab: WorkspaceChatTab = {
     id: draftKey,
@@ -356,13 +416,12 @@ export function openDraftChatTab(
     ...(opts?.title ? { title: opts.title } : {}),
     ...(opts?.preferredAdapter ? { preferredAdapter: opts.preferredAdapter } : {}),
   };
-  return {
-    ...store,
-    [workspaceId]: {
-      tabs: [...current.tabs, tab],
-      activeTabId: tab.id,
-    },
+  const next = cloneTabsStore(store);
+  next[workspaceId] = {
+    tabs: [...current.tabs, tab],
+    activeTabId: tab.id,
   };
+  return next;
 }
 
 export function promoteDraftTabToThread(
@@ -371,7 +430,9 @@ export function promoteDraftTabToThread(
   draftKey: string,
   threadId: string,
   title?: string,
+  opts?: { activate?: boolean },
 ): WorkspaceTabsStore {
+  if (!isSafeWorkspaceKey(workspaceId)) return store;
   const current = getWorkspaceTabState(store, workspaceId);
   const draftIdx = current.tabs.findIndex(
     t => t.kind === "chat" && (t.id === draftKey || t.draftKey === draftKey),
@@ -379,7 +440,7 @@ export function promoteDraftTabToThread(
   const alreadyHasThread = current.tabs.some(t => t.kind === "chat" && t.threadId === threadId);
 
   if (draftIdx === -1) {
-    return openChatTab(store, workspaceId, threadId, title);
+    return openChatTab(store, workspaceId, threadId, title, opts);
   }
 
   let nextTabs: WorkspaceTab[];
@@ -405,20 +466,19 @@ export function promoteDraftTabToThread(
             id: threadId,
             kind: "chat" as const,
             threadId,
-            ...(title ? { title } : tab.title ? { title: tab.title } : {}),
+            ...(title ? { title } : {}),
           }
         : tab,
     );
   }
 
   const nextActive = current.activeTabId === draftKey ? threadId : current.activeTabId;
-  return {
-    ...store,
-    [workspaceId]: {
-      tabs: nextTabs,
-      activeTabId: nextActive,
-    },
+  const next = cloneTabsStore(store);
+  next[workspaceId] = {
+    tabs: nextTabs,
+    activeTabId: nextActive,
   };
+  return next;
 }
 
 export function openTerminalTab(
@@ -427,7 +487,10 @@ export function openTerminalTab(
   ptyId: string,
   title?: string,
   replaceTabId?: string,
+  opts?: { activate?: boolean; nodeId?: string },
 ): WorkspaceTabsStore {
+  if (!isSafeWorkspaceKey(workspaceId)) return store;
+  const shouldActivate = opts?.activate ?? true;
   const tabId = `pty/${ptyId}`;
   const current = getWorkspaceTabState(store, workspaceId);
   const existing = current.tabs.find(t => t.kind === "terminal" && t.ptyId === ptyId);
@@ -435,15 +498,24 @@ export function openTerminalTab(
     const filtered = replaceTabId && replaceTabId !== existing.id
       ? current.tabs.filter(t => t.id !== replaceTabId)
       : current.tabs;
-    return {
-      ...store,
-      [workspaceId]: { tabs: filtered, activeTabId: existing.id },
-    };
+    const updated =
+      opts?.nodeId && existing.kind === "terminal" && existing.nodeId !== opts.nodeId
+        ? filtered.map(t => (t.id === existing.id && t.kind === "terminal" ? { ...t, nodeId: opts.nodeId } : t))
+        : filtered;
+    const nextActive = shouldActivate
+      ? existing.id
+      : current.activeTabId === replaceTabId
+        ? existing.id
+        : current.activeTabId;
+    const next = cloneTabsStore(store);
+    next[workspaceId] = { tabs: updated, activeTabId: nextActive };
+    return next;
   }
   const newTab: WorkspaceTerminalTab = {
     id: tabId,
     kind: "terminal",
     ptyId,
+    ...(opts?.nodeId ? { nodeId: opts.nodeId } : {}),
     ...(title ? { title } : {}),
   };
   let nextTabs: WorkspaceTab[];
@@ -457,13 +529,17 @@ export function openTerminalTab(
   } else {
     nextTabs = [...current.tabs, newTab];
   }
-  return {
-    ...store,
-    [workspaceId]: {
-      tabs: nextTabs,
-      activeTabId: newTab.id,
-    },
+  const nextActive = shouldActivate
+    ? newTab.id
+    : replaceTabId && current.activeTabId === replaceTabId
+      ? newTab.id
+      : current.activeTabId;
+  const next = cloneTabsStore(store);
+  next[workspaceId] = {
+    tabs: nextTabs,
+    activeTabId: nextActive,
   };
+  return next;
 }
 
 export function activateWorkspaceTab(
@@ -471,13 +547,13 @@ export function activateWorkspaceTab(
   workspaceId: string,
   tabId: string | null,
 ): WorkspaceTabsStore {
+  if (!isSafeWorkspaceKey(workspaceId)) return store;
   const current = getWorkspaceTabState(store, workspaceId);
   if (tabId !== null && !current.tabs.some(t => t.id === tabId)) return store;
   if (current.activeTabId === tabId) return store;
-  return {
-    ...store,
-    [workspaceId]: { ...current, activeTabId: tabId },
-  };
+  const next = cloneTabsStore(store);
+  next[workspaceId] = { ...current, activeTabId: tabId };
+  return next;
 }
 
 export function closeWorkspaceTab(
@@ -485,6 +561,7 @@ export function closeWorkspaceTab(
   workspaceId: string,
   tabId: string,
 ): WorkspaceTabsStore {
+  if (!isSafeWorkspaceKey(workspaceId)) return store;
   const current = getWorkspaceTabState(store, workspaceId);
   const idx = current.tabs.findIndex(t => t.id === tabId);
   if (idx === -1) return store;
@@ -494,31 +571,34 @@ export function closeWorkspaceTab(
     const fallback = remaining[Math.min(idx, remaining.length - 1)] ?? remaining.at(-1) ?? null;
     nextActive = fallback?.id ?? null;
   }
-  return {
-    ...store,
-    [workspaceId]: {
-      tabs: remaining,
-      activeTabId: nextActive,
-    },
+  const next = cloneTabsStore(store);
+  next[workspaceId] = {
+    tabs: remaining,
+    activeTabId: nextActive,
   };
+  return next;
 }
 
 export function closeOtherWorkspaceTabs(
   store: WorkspaceTabsStore,
   workspaceId: string,
   keepTabId: string,
+  preserveTabIds?: ReadonlySet<string>,
 ): WorkspaceTabsStore {
+  if (!isSafeWorkspaceKey(workspaceId)) return store;
   const current = getWorkspaceTabState(store, workspaceId);
   const kept = current.tabs.find(t => t.id === keepTabId);
   if (!kept) return store;
-  if (current.tabs.length === 1 && current.activeTabId === keepTabId) return store;
-  return {
-    ...store,
-    [workspaceId]: {
-      tabs: [kept],
-      activeTabId: keepTabId,
-    },
+  const remaining = current.tabs.filter(
+    t => t.id === keepTabId || (preserveTabIds?.has(t.id) ?? false),
+  );
+  if (remaining.length === current.tabs.length && current.activeTabId === keepTabId) return store;
+  const next = cloneTabsStore(store);
+  next[workspaceId] = {
+    tabs: remaining,
+    activeTabId: keepTabId,
   };
+  return next;
 }
 
 export function renameWorkspaceTab(
@@ -527,25 +607,25 @@ export function renameWorkspaceTab(
   tabId: string,
   title: string,
 ): WorkspaceTabsStore {
+  if (!isSafeWorkspaceKey(workspaceId)) return store;
   const current = getWorkspaceTabState(store, workspaceId);
   if (!current.tabs.some(t => t.id === tabId)) return store;
   const trimmed = title.trim();
-  return {
-    ...store,
-    [workspaceId]: {
-      ...current,
-      tabs: current.tabs.map(t =>
-        t.id === tabId
-          ? trimmed
-            ? { ...t, title: trimmed }
-            : (() => {
-                const { title: _ignored, ...rest } = t;
-                return rest as WorkspaceTab;
-              })()
-          : t,
-      ),
-    },
+  const next = cloneTabsStore(store);
+  next[workspaceId] = {
+    ...current,
+    tabs: current.tabs.map(t =>
+      t.id === tabId
+        ? trimmed
+          ? { ...t, title: trimmed }
+          : (() => {
+              const { title: _ignored, ...rest } = t;
+              return rest as WorkspaceTab;
+            })()
+        : t,
+    ),
   };
+  return next;
 }
 
 export function removePtysFromAllWorkspaces(
@@ -554,8 +634,12 @@ export function removePtysFromAllWorkspaces(
 ): WorkspaceTabsStore {
   if (ptyIds.size === 0) return store;
   let changed = false;
-  const next: WorkspaceTabsStore = {};
+  const next = createEmptyTabsStore();
   for (const [workspaceId, state] of Object.entries(store)) {
+    if (!isSafeWorkspaceKey(workspaceId)) {
+      changed = true;
+      continue;
+    }
     const remaining = state.tabs.filter(t => !(t.kind === "terminal" && ptyIds.has(t.ptyId)));
     if (remaining.length === state.tabs.length) {
       next[workspaceId] = state;

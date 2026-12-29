@@ -21,8 +21,13 @@ import { Button } from "../primitives";
 import type { Device } from "../Settings";
 import type { SidebarThreadItem } from "../Workbench";
 import { TAB_COLOR_SWATCHES } from "./ContextMenu";
+import {
+  HOME_WORKSPACE_ID,
+  resolveWorkspaceForTerminal,
+  resolveWorkspaceForThread,
+} from "../workspaceResolve";
 
-export const SIDEBAR_HOME_WORKSPACE_ID = "__home__";
+export const SIDEBAR_HOME_WORKSPACE_ID = HOME_WORKSPACE_ID;
 
 export type SidebarWorkspaceItem = {
   id: string;
@@ -102,11 +107,6 @@ export function sanitizeOrcaSidebarPreferences(raw: unknown): OrcaSidebarPrefere
   return out;
 }
 
-function normalizePath(path?: string | null): string {
-  if (!path) return "";
-  return path.trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
-}
-
 function pathBasename(path?: string | null): string {
   if (!path) return "";
   const cleaned = path.trim().replace(/[\\/]+$/, "");
@@ -128,54 +128,14 @@ function resolveMountIdForThread(
   thread: ThreadSummary,
   activeMounts: readonly ProjectMount[],
 ): string {
-  if (thread.mount_id && activeMounts.some(m => m.mount_id === thread.mount_id)) {
-    return thread.mount_id;
-  }
-  const threadPath = normalizePath(thread.workspace_path);
-  if (threadPath) {
-    let bestId: string | undefined;
-    let bestLen = -1;
-    for (const m of activeMounts) {
-      if (m.node_id !== thread.origin_node_id) continue;
-      const mp = normalizePath(m.local_path);
-      if (!mp) continue;
-      if (threadPath === mp || threadPath.startsWith(mp + "/")) {
-        if (mp.length > bestLen) {
-          bestLen = mp.length;
-          bestId = m.mount_id;
-        }
-      }
-    }
-    if (bestId) return bestId;
-  }
-  return SIDEBAR_HOME_WORKSPACE_ID;
+  return resolveWorkspaceForThread(thread, activeMounts);
 }
 
 function resolveMountIdForTerminal(
   pty: PtySessionSummary,
   activeMounts: readonly ProjectMount[],
 ): string {
-  if (pty.mount_id && activeMounts.some(m => m.mount_id === pty.mount_id)) {
-    return pty.mount_id;
-  }
-  const ptyPath = normalizePath(pty.cwd);
-  if (ptyPath) {
-    let bestId: string | undefined;
-    let bestLen = -1;
-    for (const m of activeMounts) {
-      if (m.node_id !== pty.origin_node_id) continue;
-      const mp = normalizePath(m.local_path);
-      if (!mp) continue;
-      if (ptyPath === mp || ptyPath.startsWith(mp + "/")) {
-        if (mp.length > bestLen) {
-          bestLen = mp.length;
-          bestId = m.mount_id;
-        }
-      }
-    }
-    if (bestId) return bestId;
-  }
-  return SIDEBAR_HOME_WORKSPACE_ID;
+  return resolveWorkspaceForTerminal(pty, activeMounts);
 }
 
 export function formatCompactRelativeTime(timestampMs?: number, nowMs: number = Date.now()): string {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { IconFolder, IconFolderGit, IconServer } from "../icons";
 import { Badge, Button, Dialog, Input } from "../primitives";
 import type { Device } from "../Settings";
@@ -20,7 +20,7 @@ export type CreateWorkspaceDialogProps = {
   error?: string;
   onPickLocalDirectory?: () => Promise<string | null> | string | null;
   onOpenChange: (open: boolean) => void;
-  onSubmit: (input: { nodeId: string; localPath: string; label: string }) => Promise<void> | void;
+  onSubmit: (input: { nodeId: string; localPath: string; label?: string }) => Promise<void> | void;
 };
 
 function basenameFromPath(raw: string): string {
@@ -50,19 +50,34 @@ export function CreateWorkspaceDialog({
   }, [initialNodeId, localNodeId, onlineDevices]);
 
   const [nodeId, setNodeId] = useState(defaultNodeId);
+  const [selectedNodeName, setSelectedNodeName] = useState("");
   const [localPath, setLocalPath] = useState("");
   const [label, setLabel] = useState("");
   const [labelTouched, setLabelTouched] = useState(false);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open || wasOpen) return;
     setNodeId(defaultNodeId);
+    setSelectedNodeName(onlineDevices.find(d => d.id === defaultNodeId)?.name ?? defaultNodeId);
     setLocalPath("");
     setLabel("");
     setLabelTouched(false);
-  }, [open, defaultNodeId]);
+  }, [open, defaultNodeId, onlineDevices]);
 
-  const effectiveNodeId = onlineDevices.some(d => d.id === nodeId) ? nodeId : defaultNodeId;
+  useEffect(() => {
+    if (!open || !nodeId) return;
+    const matched = onlineDevices.find(d => d.id === nodeId);
+    if (matched) {
+      setSelectedNodeName(matched.name);
+    }
+  }, [open, nodeId, onlineDevices]);
+
+  const effectiveNodeId = nodeId || defaultNodeId;
+  const selectedDeviceOnline = Boolean(effectiveNodeId && onlineDevices.some(d => d.id === effectiveNodeId));
+  const isSelectedOffline = Boolean(effectiveNodeId && !selectedDeviceOnline);
   const deviceCandidates = useMemo(() => {
     if (!effectiveNodeId) return [];
     const seen = new Set<string>();
@@ -97,8 +112,11 @@ export function CreateWorkspaceDialog({
   async function handleFormSubmit(e: FormEvent) {
     e.preventDefault();
     const trimmedPath = localPath.trim();
-    if (!effectiveNodeId || !trimmedPath || busy) return;
-    const finalLabel = label.trim() || basenameFromPath(trimmedPath);
+    if (!effectiveNodeId || !selectedDeviceOnline || !trimmedPath || busy) return;
+    const trimmedLabel = label.trim();
+    const finalLabel = labelTouched
+      ? (trimmedLabel || undefined)
+      : (trimmedLabel || basenameFromPath(trimmedPath) || undefined);
     await onSubmit({
       nodeId: effectiveNodeId,
       localPath: trimmedPath,
@@ -123,11 +141,20 @@ export function CreateWorkspaceDialog({
             <select
               aria-label="目标设备"
               value={effectiveNodeId}
-              disabled={busy || onlineDevices.length === 0}
-              onChange={e => setNodeId(e.target.value)}
+              disabled={busy || (onlineDevices.length === 0 && !isSelectedOffline)}
+              onChange={e => {
+                const nextId = e.target.value;
+                setNodeId(nextId);
+                setSelectedNodeName(onlineDevices.find(d => d.id === nextId)?.name ?? nextId);
+              }}
               style={{ flex: 1 }}
             >
-              {onlineDevices.length === 0 ? (
+              {isSelectedOffline && (
+                <option value={effectiveNodeId}>
+                  {(selectedNodeName || effectiveNodeId) + "（已离线）"}
+                </option>
+              )}
+              {onlineDevices.length === 0 && !isSelectedOffline ? (
                 <option value="">暂无在线设备</option>
               ) : (
                 onlineDevices.map(device => (
@@ -139,6 +166,11 @@ export function CreateWorkspaceDialog({
               )}
             </select>
           </div>
+          {isSelectedOffline && (
+            <p role="alert" className="meta" style={{ color: "var(--danger)" }}>
+              该设备已离线，请切换至其他在线设备或等待设备恢复
+            </p>
+          )}
         </label>
 
         <label className="stack" style={{ gap: 6 }}>
@@ -194,7 +226,7 @@ export function CreateWorkspaceDialog({
             onChange={e => {
               const nextVal = e.target.value;
               setLabel(nextVal);
-              setLabelTouched(nextVal.trim().length > 0);
+              setLabelTouched(true);
             }}
           />
         </label>
@@ -212,7 +244,7 @@ export function CreateWorkspaceDialog({
           <Button
             type="submit"
             className="primary"
-            disabled={busy || !effectiveNodeId || !localPath.trim()}
+            disabled={busy || !selectedDeviceOnline || !localPath.trim()}
           >
             {busy ? "创建中…" : "创建工作区"}
           </Button>

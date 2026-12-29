@@ -119,6 +119,11 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
 
 async function click(label: string) {
   if (label === "新建对话") {
+    const existingDraftTab = screen.queryByRole("button", { name: "新对话" });
+    if (existingDraftTab) {
+      await act(async () => { fireEvent.click(existingDraftTab); });
+      return;
+    }
     openNewChatDraft(true);
     await act(async () => {});
     return;
@@ -811,17 +816,18 @@ it("addresses the standalone PTY worktree and opens a single automatic shell the
   await click("终端");
   typeIn("目录策略", "new");
   await click("启动 Worker");
-  await waitFor(() => expect(calls.filter(c => c.method === "pty.spawn")).toHaveLength(2));
+  const drawer = await screen.findByLabelText("终端抽屉");
   expect(calls).toContainEqual({ method: "workspace.diff", params: { thread_id: "worker", turn_id: "worker" } });
   expect(calls.filter(c => c.method === "pty.spawn").map(c => c.params)).toEqual([
     expect.objectContaining({ cwd: "/repo", create_new_worktree: true }),
     expect.objectContaining({ cwd: "/repo-isolated", create_new_worktree: false, session_kind: shell.session_kind }),
   ]);
-  const shellPane = screen.getByLabelText("bash");
-  await act(async () => { fireEvent.click(await within(shellPane).findByText("适配本机宽度")); });
+  await act(async () => { fireEvent.click(await within(drawer).findByText("适配本机宽度")); });
   expect(calls).toContainEqual({ method: "pty.resize", params: {
     target_node_id: "local", pty_id: "shell", cols: 80, rows: 24, take_control: true,
   } });
+  fireEvent.click(within(drawer).getByRole("button", { name: "bash · 收起终端" }));
+  expect(within(drawer).getByRole("button", { name: "bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
 });
 
 const server = { node_id: "remote", alias: "DevBox", endpoint_url: "ws://dev.test:9400/mesh",

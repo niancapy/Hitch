@@ -16,6 +16,7 @@ export * from "./Timeline";
 export * from "./components/CommandPalette";
 export * from "./components/ContextMenu";
 export * from "./components/OrcaSidebar";
+export * from "./workspaceResolve";
 export * from "./components/WorkspaceTabBar";
 export * from "./components/CreateWorkspaceDialog";
 export * from "./components/WorkspaceEmptyState";

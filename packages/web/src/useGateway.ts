@@ -179,6 +179,7 @@ export function useGateway(
   const [threadsHydrated, setThreadsHydrated] = useState(false);
   const [mountsHydrated, setMountsHydrated] = useState(false);
   const [terminalsHydrated, setTerminalsHydrated] = useState(false);
+  const [confirmedPtyNodes, setConfirmedPtyNodes] = useState<ReadonlySet<string>>(() => new Set());
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
   const eventsRef = useRef<Record<string, ThreadEvent[]>>({});
   const deltaBufferByThreadRef = useRef(new Map<string, ThreadEvent[]>());
@@ -1957,6 +1958,7 @@ export function useGateway(
       setThreadsHydrated(false);
       setMountsHydrated(false);
       setTerminalsHydrated(false);
+      setConfirmedPtyNodes(new Set());
       return;
     }
     let active = true;
@@ -1967,8 +1969,13 @@ export function useGateway(
       client.ptyList({ target_node_id: id }).then(
         sessions => {
           if (!active) return;
-          setTerminals(current => [...current.filter(t => t.origin_node_id !== id ||
-            !sessions.some(s => s.pty_id === t.pty_id)), ...sessions]);
+          setTerminals(current => [...current.filter(t => t.origin_node_id !== id), ...sessions]);
+          setConfirmedPtyNodes(prev => {
+            if (prev.has(id)) return prev;
+            const next = new Set(prev);
+            next.add(id);
+            return next;
+          });
           remaining -= 1;
           if (remaining === 0) setTerminalsHydrated(true);
         },
@@ -2020,7 +2027,7 @@ export function useGateway(
     continuationsByThread, cancelTurnContinuation,
     requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
-    threadsHydrated, mountsHydrated, terminalsHydrated,
+    threadsHydrated, mountsHydrated, terminalsHydrated, confirmedPtyNodes,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, getLatestHosts: () => latestHostsRef.current, refreshHosts,
     setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,
     bootstrap, connect,

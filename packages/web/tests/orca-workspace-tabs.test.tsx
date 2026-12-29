@@ -365,7 +365,9 @@ describe("Item 83 W2-A: Orca Workspaces, Per-Workspace Tabs & Alma Chat Integrat
     expect(calls.some(c => c.method === "pty.kill")).toBe(true);
 
     // Close chat tab via middle-click -> thread stays in history and can be reopened via '+' recent threads
-    const chatTab = screen.getByRole("button", { name: "帮我检查构建状态" }).closest(".ws-tab")!;
+    // P0-2: tab title derives from safe backend summary/events rather than raw unsanitized prompt text.
+    const chatTab = screen.getByRole("button", { name: "Codex · thr-crea" }).closest(".ws-tab")!;
+    expect(localStorage.getItem("hitch.workspace.tabs.v1") ?? "").not.toContain("帮我检查构建状态");
     fireEvent(chatTab, new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
     await act(async () => { await Promise.resolve(); });
     expect(screen.getByRole("region", { name: "工作区 Mac 主仓库 空态" })).toBeTruthy();
