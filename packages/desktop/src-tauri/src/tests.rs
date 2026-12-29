@@ -17,6 +17,8 @@ fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
     let window = &config.app.windows[0];
     assert_eq!(window.label, "main");
     assert!(!window.create && !window.visible && config.app.with_global_tauri);
+    assert_eq!(window.decorations, cfg!(target_os = "macos"));
+    assert!(window.resizable && window.shadow);
     assert_eq!((window.width, window.height), (1320., 860.));
     assert_eq!(
         (window.min_width, window.min_height),
@@ -59,16 +61,12 @@ fn window_is_hidden_until_ready_and_ipc_is_local_to_main() -> Result<()> {
 }
 
 #[test]
-fn platform_window_chrome_keeps_initial_decorations_on_win_linux_and_overlay_on_macos() -> Result<()>
-{
+fn window_starts_frameless_on_windows_and_linux_with_native_overlay_on_macos() -> Result<()> {
     let context = desktop_context("127.0.0.1:9797".parse()?)?;
     let mut win_cfg = context.config().app.windows[0].clone();
 
     apply_platform_window_chrome(&mut win_cfg, false);
-    assert!(
-        win_cfg.decorations,
-        "Windows/Linux must keep native decorations until new frontend completes handshake"
-    );
+    assert!(!win_cfg.decorations);
 
     apply_platform_window_chrome(&mut win_cfg, true);
     assert!(win_cfg.decorations);
@@ -78,7 +76,10 @@ fn platform_window_chrome_keeps_initial_decorations_on_win_linux_and_overlay_on_
         .traffic_light_position
         .as_ref()
         .expect("macOS traffic light position");
-    assert_eq!((pos.x, pos.y), (MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y));
+    assert_eq!(
+        (pos.x, pos.y),
+        (MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y)
+    );
     assert_eq!((pos.x, pos.y), (14.0, 26.0));
     assert_eq!(
         MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT + MACOS_TRAFFIC_LIGHT_Y,
@@ -125,7 +126,7 @@ fn macos_reopen_restores_hidden_minimized_or_destroyed_main_window() {
 }
 
 #[test]
-fn desktop_chrome_capability_script_and_handshake_policy_are_strict() {
+fn desktop_chrome_capability_script_identifies_the_platform() {
     assert_eq!(desktop_chrome_platform("windows"), "windows");
     assert_eq!(desktop_chrome_platform("macos"), "macos");
     assert_eq!(desktop_chrome_platform("linux"), "linux");
@@ -138,90 +139,55 @@ fn desktop_chrome_capability_script_and_handshake_policy_are_strict() {
 
     let mac_script = desktop_chrome_init_script("macos");
     assert!(mac_script.contains("platform: \"macos\""));
-
-    assert_eq!(custom_titlebar_handshake_action("main", false), Ok(true));
-    assert_eq!(custom_titlebar_handshake_action("main", true), Ok(false));
-    assert!(custom_titlebar_handshake_action("other", false).is_err());
-    assert!(custom_titlebar_handshake_action("other", true).is_err());
 }
 
 #[test]
-fn same_window_reload_restores_native_decorations_until_handshake_succeeds() -> Result<()> {
-    let mut decorated = true;
+fn page_load_only_shows_the_window_once_without_a_titlebar_handshake() {
+    let first_load = AtomicBool::new(true);
+    for initial in [true, false] {
+        assert!(!should_show_on_page_load(
+            PageLoadEvent::Started,
+            &first_load
+        ));
+        assert_eq!(
+            should_show_on_page_load(PageLoadEvent::Finished, &first_load),
+            initial
+        );
+    }
+}
 
-    // 1. Initial Windows/Linux handshake hides native decorations and returns Ok(true).
-    let accepted = handle_enable_custom_titlebar("main", false, |value| {
-        decorated = value;
-        Ok(())
-    })?;
-    assert!(accepted);
-    assert!(
-        !decorated,
-        "successful Windows/Linux handshake must hide native border"
-    );
-
-    // 2. Reloading the same window starts a new document: PageLoadEvent::Started restores native border.
-    let restored = handle_page_load_decorations("main", PageLoadEvent::Started, false, |value| {
-        decorated = value;
-        Ok(())
-    })?;
-    assert!(restored);
-    assert!(
-        decorated,
-        "PageLoadEvent::Started must restore native decorations before new document handshake"
-    );
-
-    // 3. PageLoadEvent::Finished without a handshake keeps native decorations intact.
-    let finished_changed =
-        handle_page_load_decorations("main", PageLoadEvent::Finished, false, |value| {
-            decorated = value;
-            Ok(())
-        })?;
-    assert!(!finished_changed);
-    assert!(decorated);
-
-    // 4. Failed handshake (set_decorations error or non-main window) keeps native decorations intact.
-    assert!(
-        handle_enable_custom_titlebar("main", false, |_| Err(tauri::Error::Io(
-            std::io::Error::other("simulated decoration failure"),
-        )))
-        .is_err()
-    );
-    assert!(decorated);
-    assert!(
-        handle_enable_custom_titlebar("secondary", false, |value| {
-            decorated = value;
-            Ok(())
-        })
-        .is_err()
-    );
-    assert!(decorated);
-
-    // 5. Subsequent valid handshake returns Ok(true) and hides decorations again.
-    let reaccepted = handle_enable_custom_titlebar("main", false, |value| {
-        decorated = value;
-        Ok(())
-    })?;
-    assert!(reaccepted);
-    assert!(!decorated);
-
-    // 6. macOS Overlay never toggles decorations on reload or handshake, while handshake returns Ok(true).
-    let mut macos_calls = 0usize;
-    assert!(!handle_page_load_decorations(
-        "main",
-        PageLoadEvent::Started,
-        true,
-        |_| {
-            macos_calls += 1;
-            Ok(())
-        }
+#[test]
+fn titlebar_handshake_is_main_only_and_idempotent() -> Result<()> {
+    let no_read = || panic!("unexpected decoration query");
+    let no_write = |_| panic!("unexpected decoration change");
+    for is_macos in [false, true] {
+        assert!(handle_enable_custom_titlebar("secondary", is_macos, no_read, no_write).is_err());
+    }
+    assert!(handle_enable_custom_titlebar(
+        "main", true, no_read, no_write
     )?);
-    assert!(handle_enable_custom_titlebar("main", true, |_| {
-        macos_calls += 1;
-        Ok(())
-    })?);
-    assert_eq!(macos_calls, 0);
+
+    let decorated = std::cell::Cell::new(true);
+    for _ in 0..2 {
+        assert!(handle_enable_custom_titlebar(
+            "main",
+            false,
+            || Ok(decorated.get()),
+            |value| {
+                assert!(decorated.replace(value), "redundant decoration change");
+                Ok(())
+            }
+        )?);
+        assert!(!decorated.get());
+    }
     Ok(())
+}
+
+#[test]
+fn titlebar_handshake_propagates_window_errors() {
+    let failure = || tauri::Error::Io(std::io::Error::other("simulated decoration failure"));
+    assert!(handle_enable_custom_titlebar("main", false, || Err(failure()), |_| panic!()).is_err());
+    assert!(handle_enable_custom_titlebar("main", false, || Ok(true), |_| Err(failure())).is_err());
 }
 
 #[test]
