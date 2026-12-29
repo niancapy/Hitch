@@ -652,6 +652,7 @@ impl GatewayState {
                     .await?;
                 mounts.push(MountUpsertParams {
                     mount_id: saved.mount_id,
+                    label: saved.label,
                     project_id: saved.project_id,
                     node_id: saved.node_id,
                     role: saved.role,
@@ -678,6 +679,7 @@ impl GatewayState {
 
             let mount_params = MountUpsertParams {
                 mount_id: mount_id.clone(),
+                label: prev_mount.and_then(|m| m.label.clone()),
                 project_id: project_id.clone(),
                 node_id: target.node_id.clone(),
                 role: target.mount_role,

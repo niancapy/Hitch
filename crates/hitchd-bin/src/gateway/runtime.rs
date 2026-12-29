@@ -243,6 +243,7 @@ impl GatewayState {
         if params.thread_kind == ThreadKind::BotHome || params.bot_id.is_some() {
             self.require_bots()?;
         }
+        let mut project_id = params.project_id;
         let mount_path = if let Some(ref mount_id) = params.mount_id {
             let mount = self
                 .hub
@@ -253,6 +254,7 @@ impl GatewayState {
             if mount.node_id != *self.mesh.identity.node_id() {
                 return Err(error(-32602, "Mount does not belong to target node"));
             }
+            project_id.get_or_insert(mount.project_id);
             Some(PathBuf::from(mount.local_path))
         } else {
             None
@@ -280,7 +282,8 @@ impl GatewayState {
             origin_node_id: params.target_node_id,
             trace_id: TraceId(Uuid::new_v4().to_string()),
             thread_kind: params.thread_kind,
-            project_id: params.project_id,
+            project_id,
+            mount_id: params.mount_id,
             issue_id: params.issue_id,
             bot_id: params.bot_id,
             adapter: params.adapter,

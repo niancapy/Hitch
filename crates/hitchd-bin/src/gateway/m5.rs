@@ -536,6 +536,7 @@ impl GatewayState {
                     "upsert",
                     json!({
                         "project_id": p.project_id,
+                        "label": p.label,
                         "node_id": p.node_id,
                         "role": p.role,
                         "local_path": p.local_path,

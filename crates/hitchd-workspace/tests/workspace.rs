@@ -40,6 +40,7 @@ fn thread(storage: &Storage) -> ThreadId {
     let id = ThreadId("thread".into());
     storage
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: id.clone(),
             origin_node_id: NodeId("local".into()),

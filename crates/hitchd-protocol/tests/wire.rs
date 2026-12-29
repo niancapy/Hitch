@@ -2,6 +2,45 @@ use hitchd_protocol::*;
 use serde_json::{from_value, json, to_value};
 
 #[test]
+fn workspace_fields_round_trip_and_preserve_legacy_omissions() {
+    let mut params = json!({
+        "mount_id":"m","project_id":"p","node_id":"n","role":"primary-dev",
+        "local_path":"/work","strategy_kind":"git_worktree",
+        "worktree_include":[],"setup_commands":[],"verify_commands":[]
+    });
+    let mut mount = params.clone();
+    mount["last_hlc_key"] = json!("");
+    mount["deleted"] = json!(false);
+    let mut thread = json!({
+        "thread_id":"t","origin_node_id":"n","trace_id":"trace","thread_kind":"direct",
+        "project_id":"p","issue_id":null,"bot_id":null,"adapter":{"slot":"codex"},
+        "permission_mode":"ask","workspace_path":"/work","last_seq":0,"status":"idle",
+        "created_at_ms":0,"updated_at_ms":0
+    });
+    let mut list = json!({"project_id":"p"});
+    for name in [None, Some("Workspace")] {
+        if let Some(name) = name {
+            params["label"] = json!(name);
+            mount["label"] = json!(name);
+            thread["mount_id"] = json!("m");
+            list["mount_id"] = json!("m");
+        }
+        let upsert: MountUpsertParams = from_value(params.clone()).unwrap();
+        let saved: ProjectMount = from_value(mount.clone()).unwrap();
+        let summary: ThreadSummary = from_value(thread.clone()).unwrap();
+        let filter: ThreadListParams = from_value(list.clone()).unwrap();
+        assert_eq!(upsert.label.as_deref(), name);
+        assert_eq!(saved.label, upsert.label);
+        assert_eq!(summary.mount_id, name.map(|_| MountId("m".into())));
+        assert_eq!(filter.mount_id, summary.mount_id);
+        assert_eq!(to_value(upsert).unwrap(), params);
+        assert_eq!(to_value(saved).unwrap(), mount);
+        assert_eq!(to_value(summary).unwrap(), thread);
+        assert_eq!(to_value(filter).unwrap(), list);
+    }
+}
+
+#[test]
 fn permission_modes_normalize_legacy_input_and_round_trip() {
     assert_eq!(PermissionMode::default(), PermissionMode::Ask);
     assert_eq!(

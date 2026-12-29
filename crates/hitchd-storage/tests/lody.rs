@@ -8,6 +8,7 @@ mod migrations;
 
 fn make_thread(id: &str) -> ThreadSummary {
     ThreadSummary {
+        mount_id: None,
         permission_mode: Default::default(),
         thread_id: ThreadId(id.into()),
         origin_node_id: NodeId("node-local".into()),
@@ -56,7 +57,7 @@ fn migration_0006_upgrades_v5_idempotently_and_excludes_env_columns() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        12
+        13
     );
     // Replaying 0006 SQL directly must be strictly idempotent.
     db.execute_batch(include_str!(

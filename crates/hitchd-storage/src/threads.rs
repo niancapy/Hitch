@@ -1,7 +1,7 @@
 use crate::{Result, Storage, StorageError, StreamingRedactor, adapter_slot, parse_adapter_slot};
 use hitchd_protocol::{
-    BotId, IssueId, ItemId, NodeId, PermissionMode, ProjectId, ThreadEvent, ThreadEventKind,
-    ThreadId, ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
+    BotId, IssueId, ItemId, MountId, NodeId, PermissionMode, ProjectId, ThreadEvent,
+    ThreadEventKind, ThreadId, ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
 };
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const THREADS: &str = "SELECT thread_id, origin_node_id, trace_id, thread_kind, project_id,
-    issue_id, bot_id, adapter_slot, workspace_path, last_seq, status, created_at_ms, updated_at_ms, permission_mode
+    issue_id, bot_id, adapter_slot, workspace_path, last_seq, status, created_at_ms, updated_at_ms, permission_mode, mount_id
     FROM threads";
 
 const CHECKPOINTS: &str = "SELECT thread_id, turn_id, seq_before_turn, git_tree_oid, created_at_ms
@@ -37,6 +37,7 @@ fn thread_row(row: &Row<'_>) -> Result<ThreadSummary> {
         created_at_ms: row.get(11)?,
         updated_at_ms: row.get(12)?,
         permission_mode: serde_json::from_value(Value::String(row.get(13)?))?,
+        mount_id: row.get::<_, Option<String>>(14)?.map(MountId),
     })
 }
 
@@ -70,8 +71,8 @@ impl Storage {
         self.db()?.execute(
             "INSERT INTO threads
              (thread_id, origin_node_id, trace_id, thread_kind, project_id, issue_id, bot_id,
-              adapter_slot, workspace_path, status, created_at_ms, updated_at_ms, permission_mode)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              adapter_slot, workspace_path, status, created_at_ms, updated_at_ms, permission_mode, mount_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 thread.thread_id.0,
                 thread.origin_node_id.0,
@@ -86,6 +87,7 @@ impl Storage {
                 thread.created_at_ms,
                 thread.updated_at_ms,
                 label(thread.permission_mode)?,
+                thread.mount_id.as_ref().map(|id| &id.0),
             ],
         )?;
         Ok(())
@@ -118,9 +120,23 @@ impl Storage {
     }
 
     pub fn list_threads(&self) -> Result<Vec<ThreadSummary>> {
+        self.list_threads_by_mount(None)
+    }
+
+    pub fn list_threads_by_mount(&self, mount_id: Option<&MountId>) -> Result<Vec<ThreadSummary>> {
+        let filter = if mount_id.is_some() {
+            "WHERE mount_id = ?1"
+        } else {
+            ""
+        };
         self.db()?
-            .prepare(&format!("{THREADS} ORDER BY updated_at_ms DESC, thread_id"))?
-            .query_and_then([], thread_row)?
+            .prepare(&format!(
+                "{THREADS} {filter} ORDER BY updated_at_ms DESC, thread_id"
+            ))?
+            .query_and_then(
+                rusqlite::params_from_iter(mount_id.map(|id| &id.0)),
+                thread_row,
+            )?
             .collect()
     }
 

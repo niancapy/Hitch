@@ -343,6 +343,9 @@ pub struct ThreadListParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mount_id: Option<MountId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

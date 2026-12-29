@@ -44,6 +44,7 @@ fn seed_mount_and_lease(
         .unwrap();
     storage
         .upsert_mount(&ProjectMount {
+            label: None,
             mount_id: MountId(mount_id.into()),
             project_id,
             node_id: NodeId("node-host".into()),
@@ -457,6 +458,7 @@ fn m5_four_entities_and_profile_converge_across_offline_pages_with_storage_readb
         deleted: false,
     };
     let mount = ProjectMount {
+        label: None,
         mount_id: MountId("mnt-a".into()),
         project_id: project.project_id.clone(),
         node_id: NodeId("node-a".into()),
@@ -1066,6 +1068,7 @@ fn bot_binding_oplog_replication_redaction_lww_and_unknown_op_forward_compat() {
             json!({
                 "project_id": "proj-bind",
                 "node_id": "node-b",
+                "label": "  Debug  ",
                 "role": "windows-debug",
                 "local_path": "E:/repos/hitch",
                 "strategy_kind": "git_worktree"
@@ -1076,6 +1079,10 @@ fn bot_binding_oplog_replication_redaction_lww_and_unknown_op_forward_compat() {
         .export_ops_since(&node_a.version_vector().unwrap(), 10)
         .unwrap();
     assert_eq!(node_a.apply_remote_ops(&mount_ops).unwrap().applied, 1);
+    for storage in [&storage_a, &storage_b] {
+        let mount = storage.get_mount(&MountId("mnt-b".into())).unwrap().unwrap();
+        assert_eq!(mount.label.as_deref(), Some("Debug"));
+    }
 
     node_a
         .record_local_op(

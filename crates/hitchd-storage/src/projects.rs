@@ -13,7 +13,7 @@ const PROJECTS: &str =
 
 const MOUNTS: &str =
     "SELECT mount_id, project_id, node_id, role, local_path, strategy_kind, strategy_json,
-            last_hlc_key, deleted
+            last_hlc_key, deleted, label
      FROM project_mounts WHERE deleted = 0";
 
 const LEASES: &str =
@@ -64,6 +64,7 @@ fn mount_row(row: &Row<'_>) -> Result<ProjectMount> {
     let strategy: MountStrategyConfig = serde_json::from_str(&row.get::<_, String>(6)?)?;
     Ok(ProjectMount {
         mount_id: MountId(row.get(0)?),
+        label: row.get(9)?,
         project_id: ProjectId(row.get(1)?),
         node_id: NodeId(row.get(2)?),
         role: serde_json::from_value(Value::String(row.get(3)?))?,
@@ -180,9 +181,10 @@ impl Storage {
         db.execute(
             "INSERT INTO project_mounts
              (mount_id, project_id, node_id, role, local_path, strategy_kind, strategy_json,
-              last_hlc_key, deleted)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
+              last_hlc_key, deleted, label)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULLIF(?9, ''))
              ON CONFLICT (mount_id) DO UPDATE SET
+                label = CASE WHEN ?9 IS NULL THEN label ELSE excluded.label END,
                 project_id = excluded.project_id,
                 node_id = excluded.node_id,
                 role = excluded.role,
@@ -200,6 +202,7 @@ impl Storage {
                 label(mount.strategy_kind)?,
                 serde_json::to_string(&strategy)?,
                 mount.last_hlc_key,
+                mount.label.as_deref().map(str::trim),
             ],
         )?;
         Ok(())

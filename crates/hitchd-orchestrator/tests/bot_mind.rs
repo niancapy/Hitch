@@ -510,6 +510,7 @@ fn l0_redacts_secret_crossing_truncation_boundary_and_empty_visible_nodes_hides_
     assert!(!l0.contains("sk-Boundary"));
 
     let mount = hitchd_protocol::ProjectMount {
+        label: None,
         mount_id: MountId("mnt-a".into()),
         project_id: ProjectId("proj-a".into()),
         node_id: NodeId("node-a".into()),

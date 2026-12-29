@@ -334,7 +334,11 @@ impl GatewayState {
                 encode(prefs)
             }
             RpcCall::ThreadList(params) => {
-                let mut threads = self.hub.storage.list_threads().map_err(internal)?;
+                let mut threads = self
+                    .hub
+                    .storage
+                    .list_threads_by_mount(params.mount_id.as_ref())
+                    .map_err(internal)?;
                 if let Some(project) = params.project_id {
                     threads.retain(|thread| thread.project_id.as_ref() == Some(&project));
                 }

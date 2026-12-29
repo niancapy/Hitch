@@ -327,6 +327,7 @@ async fn cross_node_trace_waterfall_by_issue_id_aggregates_orders_and_redacts_wi
     a.hub
         .storage
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: main_thread.clone(),
             origin_node_id: node_a_id.clone(),
@@ -374,6 +375,7 @@ async fn cross_node_trace_waterfall_by_issue_id_aggregates_orders_and_redacts_wi
     b.hub
         .storage
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: remote_thread.clone(),
             origin_node_id: node_b_id.clone(),
@@ -589,6 +591,7 @@ async fn cross_node_mesh_dashboard_sums_microdollars_alerts_workload_and_handles
     a.hub
         .storage
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: ThreadId("th-dash-a-1".into()),
             origin_node_id: node_a_id.clone(),
@@ -641,6 +644,7 @@ async fn cross_node_mesh_dashboard_sums_microdollars_alerts_workload_and_handles
     b.hub
         .storage
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: ThreadId("th-dash-b-1".into()),
             origin_node_id: node_b_id.clone(),
@@ -982,6 +986,7 @@ async fn cross_node_issue_waterfall_normalizes_synthetic_local_trace_id_without_
     b.hub
         .storage
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: remote_thread.clone(),
             origin_node_id: node_b_id.clone(),

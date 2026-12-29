@@ -441,10 +441,12 @@ fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Re
             let local_path = req_str(obj, "local_path")?;
             let strategy_kind = req_enum_str::<WorkspaceStrategyKind>(obj, "strategy_kind")?;
             let strategy_json = mount_strategy_json(obj)?;
+            let label = opt_str(obj, "label")?.map(str::trim);
             let count = db.execute(
-                "INSERT INTO project_mounts(mount_id,project_id,node_id,role,local_path,strategy_kind,strategy_json,last_hlc_key,deleted)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)
+                "INSERT INTO project_mounts(mount_id,project_id,node_id,role,local_path,strategy_kind,strategy_json,last_hlc_key,deleted,label)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,NULLIF(?9,''))
                  ON CONFLICT(mount_id) DO UPDATE SET
+                    label=CASE WHEN ?9 IS NULL THEN label ELSE excluded.label END,
                     project_id=excluded.project_id,
                     node_id=excluded.node_id,
                     role=excluded.role,
@@ -462,7 +464,8 @@ fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Re
                     local_path,
                     strategy_kind,
                     strategy_json,
-                    key
+                    key,
+                    label
                 ],
             )?;
             Ok(count == 1)

@@ -36,6 +36,7 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
     let main_thread_id = ThreadId("thread-linux-main".to_owned());
     storage_linux
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: main_thread_id.clone(),
             origin_node_id: linux_node.clone(),
@@ -199,6 +200,7 @@ fn single_node_and_cross_node_trace_waterfall_merge_is_ordered_idempotent_and_re
     let win_thread_id = ThreadId("thread-win-debug".to_owned());
     storage_win
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: win_thread_id.clone(),
             origin_node_id: win_node.clone(),
@@ -403,6 +405,7 @@ fn issue_id_reverse_lookup_resolves_trace_id_and_builds_waterfall() {
     let thread_id = ThreadId("thread-issue-777".to_owned());
     storage
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: thread_id.clone(),
             origin_node_id: node_id.clone(),
@@ -510,6 +513,7 @@ fn mesh_resource_dashboard_sums_microdollars_without_float_drift_and_reports_ale
     // Seed active & awaiting_permission threads plus worker runs on Node A.
     storage_a
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: ThreadId("th-a-1".to_owned()),
             origin_node_id: node_a.clone(),
@@ -528,6 +532,7 @@ fn mesh_resource_dashboard_sums_microdollars_without_float_drift_and_reports_ale
         .unwrap();
     storage_a
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: ThreadId("th-a-2".to_owned()),
             origin_node_id: node_a.clone(),
@@ -708,6 +713,7 @@ fn empty_observer_merges_remote_waterfalls_and_deduplicates_replayed_threads() {
 
     storage_linux
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: ThreadId("th-repl-linux".to_owned()),
             origin_node_id: linux_node.clone(),
@@ -727,6 +733,7 @@ fn empty_observer_merges_remote_waterfalls_and_deduplicates_replayed_threads() {
 
     storage_win
         .create_thread(&ThreadSummary {
+            mount_id: None,
             permission_mode: Default::default(),
             thread_id: ThreadId("th-repl-win".to_owned()),
             origin_node_id: win_node.clone(),
