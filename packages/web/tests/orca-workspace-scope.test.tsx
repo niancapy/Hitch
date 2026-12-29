@@ -1,9 +1,7 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentCapabilitiesRefreshResult,
-  BotGroupRecord,
-  BotRecord,
   NodeAgentSlotConfig,
   NodeSettingsSnapshot,
 } from "@hitch/protocol";
@@ -53,8 +51,6 @@ function makeSettings(): NodeSettingsSnapshot {
 }
 
 async function mountApp(options: {
-  bots?: BotRecord[];
-  groups?: BotGroupRecord[];
   initialStorage?: Record<string, string>;
 } = {}) {
   const storage = new Map<string, string>(Object.entries(options.initialStorage ?? {}));
@@ -90,13 +86,6 @@ async function mountApp(options: {
     "profile.list": [],
     "project.list": [],
     "mount.list": [],
-    "board.issue_list": [],
-    "board.comment_list": [],
-    "mesh.list_artifacts": [],
-    "group.list": options.groups ?? [],
-    "group.list_messages": [],
-    "bot.list": options.bots ?? [],
-    "takeover.list": [],
     "turn.continuation_list": { continuations: [] },
     "quota.status_get": ({ target_node_id }: { target_node_id: string }) => ({
       node_id: target_node_id,
@@ -132,7 +121,6 @@ async function mountApp(options: {
     "thread.list": [],
     "inbox.list": [],
     "inbox.list_proposals": [],
-    "bot.binding_list": [],
   };
 
   const calls: { method: string; params: unknown }[] = [];
@@ -157,95 +145,38 @@ async function mountApp(options: {
   return { calls, storage };
 }
 
-describe("Item 76-B: Workspace rail label, sidebar scope & Bots folder workflows in App", () => {
-  it("renames first rail item to 工作区 and hides OrcaSidebar on non-workspace pages while preserving collapsed preference", async () => {
-    await mountApp();
+describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bot/board polling in App", () => {
+  it("renders 6-item slim navigation (retaining 资源与追踪 and 网格主机, retiring 看板 and Bots) and hides OrcaSidebar on non-workspace pages", async () => {
+    const { calls } = await mountApp();
 
-    // First rail button is now named 工作区 (not 对话)
+    // First rail button is named 工作区 (not 对话), and 看板 / Bots are removed
     const workspaceBtn = screen.getByRole("button", { name: "工作区" });
     expect(workspaceBtn.getAttribute("aria-pressed")).toBe("true");
     expect(screen.queryByRole("button", { name: "对话" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "看板" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Bots" })).toBeNull();
 
-    // Sidebar is visible in workspace view
-    expect(screen.getByRole("region", { name: "Bots 列表" })).toBeTruthy();
+    // Sidebar is visible in workspace view and has no Bots region
+    expect(screen.getByRole("textbox", { name: "筛选对话" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
 
-    // Switch to settings, board, bots, inbox, hosts -> OrcaSidebar must NOT render and topbar sidebar toggle hides
-    for (const navLabel of ["设备设置", "看板", "Bots", "审批", "网格主机"]) {
+    // Switch across all 5 non-workspace rail items (including 资源与追踪 and 网格主机)
+    for (const navLabel of ["资源与追踪", "审批", "变更", "网格主机", "设备设置"]) {
       fireEvent.click(screen.getByRole("button", { name: navLabel }));
-      expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "筛选对话" })).toBeNull();
       expect(screen.queryByRole("button", { name: "切换侧栏" })).toBeNull();
     }
 
     // Switch back to 工作区 -> OrcaSidebar reappears cleanly
     fireEvent.click(workspaceBtn);
-    expect(screen.getByRole("region", { name: "Bots 列表" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "筛选对话" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "切换侧栏" })).toBeTruthy();
-  });
 
-  it("supports creating nested folders, moving bots/groups into folders, and deleting a folder without deleting bots or groups", async () => {
-    const bot: BotRecord = {
-      bot_id: "b-1",
-      name: "Hitch负责人",
-      host_node_id: "local",
-      visible_nodes: ["local"],
-      default_profile: "default",
-      home_thread_id: null,
-      last_active_at_ms: 1,
-      sleep_status: "awake",
-      soul_sha256: "1",
-      memory_sha256: "2",
-      deleted: false,
-      last_hlc_key: "1",
-    };
-    const group: BotGroupRecord = {
-      group_id: "g-1",
-      name: "开源",
-      description: "",
-      created_at_ms: 1,
-      last_hlc_key: "1",
-      deleted: false,
-      members: [],
-    };
-
-    const { storage } = await mountApp({
-      bots: [bot],
-      groups: [group],
-      initialStorage: {
-        "hitch.sidebar.prefs": JSON.stringify({ botsExpanded: true }),
-      },
-    });
-
-    const botsRegion = screen.getByRole("region", { name: "Bots 列表" });
-    expect(screen.queryByRole("region", { name: "群聊列表" })).toBeNull();
-    expect(within(botsRegion).getByText("Hitch负责人")).toBeTruthy();
-    expect(within(botsRegion).getByText("开源")).toBeTruthy();
-
-    // Create a top-level folder via Bots '+' menu
-    fireEvent.click(within(botsRegion).getByRole("button", { name: "新建 Bot、群聊或文件夹" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "新建文件夹" }));
-    fireEvent.change(screen.getByLabelText("文件夹名称"), { target: { value: "日常协作" } });
-    fireEvent.click(screen.getByRole("button", { name: "创建文件夹" }));
-
-    expect(within(botsRegion).getByText("日常协作")).toBeTruthy();
-
-    // Right-click group -> move into folder 日常协作
-    fireEvent.contextMenu(within(botsRegion).getByRole("button", { name: /开源/ }));
-    const groupMenu = screen.getByRole("menu");
-    fireEvent.mouseEnter(within(groupMenu).getByRole("menuitem", { name: /移至文件夹/ }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "日常协作" }));
-
-    // Delete folder via context menu -> folder removed, group returns to top level and is NOT deleted
-    fireEvent.contextMenu(within(botsRegion).getByRole("button", { name: /折叠文件夹 日常协作/ }));
-    const folderMenu = screen.getByRole("menu");
-    fireEvent.click(within(folderMenu).getByRole("menuitem", { name: "删除文件夹" }));
-
-    expect(within(botsRegion).queryByText("日常协作")).toBeNull();
-    expect(within(botsRegion).getByText("开源")).toBeTruthy();
-    expect(within(botsRegion).getByText("Hitch负责人")).toBeTruthy();
-
-    // Verify persisted prefs are clean valid JSON
-    const persisted = JSON.parse(storage.get("hitch.sidebar.prefs") ?? "{}");
-    expect(persisted.botFolders).toEqual([]);
-    expect(persisted.botFolderMap).toEqual({});
+    // Verify no retired board/bot/group/takeover RPCs were called during init
+    const methods = calls.map(c => c.method);
+    expect(methods).not.toContain("board.issue_list");
+    expect(methods).not.toContain("bot.list");
+    expect(methods).not.toContain("group.list");
+    expect(methods).not.toContain("takeover.list");
   });
 });

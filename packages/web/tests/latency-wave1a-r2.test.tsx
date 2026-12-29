@@ -395,7 +395,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "Send to t1", permission_mode: "read_only" },
+      params: { thread_id: "t1", text: "Send to t1", permission_mode: "ask" },
     });
   });
 
@@ -459,7 +459,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "r", text: "Works on remote", permission_mode: "read_only" },
+      params: { thread_id: "r", text: "Works on remote", permission_mode: "ask" },
     });
   });
 
@@ -573,7 +573,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "r", text: "After reconnect on remote", permission_mode: "read_only" },
+      params: { thread_id: "r", text: "After reconnect on remote", permission_mode: "ask" },
     });
   });
 
@@ -630,7 +630,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "r", text: "Typing while remote node loads", permission_mode: "read_only" },
+      params: { thread_id: "r", text: "Typing while remote node loads", permission_mode: "ask" },
     });
   });
 
@@ -698,7 +698,7 @@ describe("Wave 1A round-2 Codex probes (P0 + P1-2..P1-5)", () => {
     expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(0);
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "fresh", permission_mode: "read_only" },
+      params: { thread_id: "t1", text: "fresh", permission_mode: "ask" },
     });
   });
 

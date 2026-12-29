@@ -5,7 +5,6 @@ import {
   isBotDirectMessage,
   isMeaningfulTurnOutputEvent,
   isTerminalTurnEvent,
-  type CreateGroupPayload, type GroupChatSendPayload,
   type Device,
   type InboxAlertItem,
   type SshBootstrapByTarget,
@@ -16,13 +15,9 @@ import {
   HitchRpcClient, type AgentCapabilitiesRefreshResult, type BuiltinPiProvidersSnapshot, type CachedAgentCapability, type HostsListResult, type ClientOptions, type ConnectionState,
   type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
-  type ProjectSummary, type ProjectMount, type BoardIssue, type BoardComment, type RunArtifact,
-  type BotGroupRecord, type BotGroupMessage,
-  type BotRecord, type ProjectTakeover, type InboxItem, type BoardUpdateEvent, type InboxResolveProposalParams,
-  type ProjectUpsertParams, type MountUpsertParams, type BoardIssueCreateParams, type BoardIssueUpdateParams,
-  type BoardIssueMoveParams, type BoardIssueMoveResult, type BoardCommentAddParams, type VerifyGateReceipt,
-  type BotUpsertParams, type BotMindDocuments, type BotMindUpdateParams, type BotMindHistoryResult,
-  type BotMindRollbackParams, type BotMindRollbackResult, type TakeoverBindParams,
+  type ProjectSummary, type ProjectMount,
+  type InboxItem, type InboxResolveProposalParams,
+  type ProjectUpsertParams, type MountUpsertParams,
   type NodeSelfUpgradeParams, type NodeSelfUpgradeResult, type TraceWaterfall, type TraceWaterfallParams,
   type MeshResourceDashboard, type QueuedMessage, type QueueUpdatedNotification,
   type ThreadQueueEnqueueParams, type ThreadQueueEditParams, type ThreadQueueRemoveParams,
@@ -61,33 +56,6 @@ function notifyDesktop({ request_id, thread_id, tool_name }: PermissionRequest) 
 function alertKey(item: InboxAlertItem) {
   if ("proposal_id" in item) return item.proposal_id;
   return `${item.kind}:${item.issue_id}`;
-}
-
-function mergeComments(existing: BoardComment[], incoming: BoardComment[]) {
-  const byId = new Map(existing.map(c => [c.comment_id, c]));
-  for (const comment of incoming) byId.set(comment.comment_id, comment);
-  return Array.from(byId.values()).sort((a, b) => a.created_at_ms - b.created_at_ms);
-}
-
-function normalizeBotGroupRecord(raw: unknown): BotGroupRecord | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const group = raw as BotGroupRecord;
-  if (typeof group.group_id !== "string" || !group.group_id) return null;
-  const rawMembers = Array.isArray(group.members) ? group.members : [];
-  const safeMembers = rawMembers.filter(
-    (m): m is BotGroupRecord["members"][number] =>
-      Boolean(m) &&
-      typeof m === "object" &&
-      !Array.isArray(m) &&
-      typeof m.member_id === "string" &&
-      typeof m.member_kind === "string",
-  );
-  return {
-    ...group,
-    name: typeof group.name === "string" ? group.name : "",
-    description: typeof group.description === "string" ? group.description : "",
-    members: safeMembers,
-  };
 }
 
 function normalizeQueueItems(items: QueuedMessage[]) {
@@ -158,10 +126,6 @@ function inspectHistoryForRunningThread(
   return { kind: "unknown" };
 }
 
-type IssueOverlay =
-  | { deleted: true }
-  | { deleted: false; issue: BoardIssue };
-
 type ProjectOverlay =
   | { deleted: true }
   | { deleted: false; project: ProjectSummary };
@@ -173,14 +137,6 @@ type MountOverlay =
 type ProfileOverlay =
   | { deleted: true }
   | { deleted: false; profile: WorkerProfile };
-
-type BotOverlay =
-  | { deleted: true }
-  | { deleted: false; bot: BotRecord };
-
-type TakeoverOverlay =
-  | { kind: "upsert"; takeover: ProjectTakeover }
-  | { kind: "unbound" };
 
 export function useGateway(
   socketFactory?: ClientOptions["socketFactory"],
@@ -206,19 +162,8 @@ export function useGateway(
   const projectsRef = useRef<ProjectSummary[]>([]);
   projectsRef.current = projects;
   const [mounts, setMounts] = useState<ProjectMount[]>([]);
-  const [issues, setIssues] = useState<BoardIssue[]>([]);
-  const [commentsByIssue, setCommentsByIssue] = useState<Record<string, BoardComment[]>>({});
-  const [artifactsByIssue, setArtifactsByIssue] = useState<Record<string, RunArtifact[]>>({});
-  const [bots, setBots] = useState<BotRecord[]>([]);
-  const [groups, setGroups] = useState<BotGroupRecord[]>([]);
-  const groupOverlay = useRef<Map<string, BotGroupRecord> | null>(null);
-  const [activeGroupId, setActiveGroupId] = useState("");
-  const [groupMessages, setGroupMessages] = useState<BotGroupMessage[]>([]);
-  const selectedGroup = useRef("");
-  const [takeovers, setTakeovers] = useState<ProjectTakeover[]>([]);
   const [inboxAlerts, setInboxAlerts] = useState<InboxAlertItem[]>([]);
   const refreshProposalLists = useRef<(() => void) | null>(null);
-  const [bindingRevisions, setBindingRevisions] = useState<Record<string, number>>({});
   const proposalOverlay = useRef<Set<string> | null>(null);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, NodeSelfUpgradeResult>>({});
   const [upgradeErrors, setUpgradeErrors] = useState<Record<string, string>>({});
@@ -306,16 +251,10 @@ export function useGateway(
   const desiredNodeRef = useRef("");
   const committedNodeIdRef = useRef("");
   const hostVersion = useRef(0);
-  const inFlightIssueOverlay = useRef<Map<string, IssueOverlay> | null>(null);
-  const inFlightIssueReceipts = useRef<Map<string, VerifyGateReceipt> | null>(null);
   const inFlightProjectOverlay = useRef<Map<string, ProjectOverlay> | null>(null);
   const inFlightMountOverlay = useRef<Map<string, MountOverlay> | null>(null);
   const inFlightProfileOverlay = useRef<Map<string, ProfileOverlay> | null>(null);
-  const inFlightBotOverlay = useRef<Map<string, BotOverlay> | null>(null);
-  const inFlightBotMind = useRef<Map<string, { soul_sha256: string; memory_sha256: string }> | null>(null);
-  const inFlightTakeoverOverlay = useRef<Map<string, TakeoverOverlay> | null>(null);
   const inFlightDeletedProjects = useRef<Set<string> | null>(null);
-  const inFlightDeletedBots = useRef<Set<string> | null>(null);
   const inFlightContinuationOverlay = useRef<Map<string, TurnContinuationRecord> | null>(null);
 
   function notifyNew(request: PermissionRequest) {
@@ -354,101 +293,6 @@ export function useGateway(
     }
     quotaVersion.current.set(id, (quotaVersion.current.get(id) ?? 0) + 1);
     setQuotaByNode(current => new Map(current).set(id, quota));
-  }
-
-  function reconcileIssueAlerts(issue: BoardIssue) {
-    setInboxAlerts(current => current.filter(item => {
-      if (!("issue_id" in item) || item.issue_id !== issue.issue_id) return true;
-      if (issue.deleted) return false;
-      if (item.kind === "loop_halted" && issue.column_state !== "blocked") return false;
-      if (item.kind === "review_ready" && issue.column_state !== "in_review") return false;
-      return true;
-    }));
-  }
-
-  function reconcileAlertsWithIssues(activeIssues: BoardIssue[]) {
-    const byId = new Map(activeIssues.map(i => [i.issue_id, i]));
-    setInboxAlerts(current => current.filter(item => {
-      if (!("issue_id" in item)) return true;
-      const issue = byId.get(item.issue_id);
-      if (!issue || issue.deleted) return false;
-      if (item.kind === "loop_halted" && issue.column_state !== "blocked") return false;
-      if (item.kind === "review_ready" && issue.column_state !== "in_review") return false;
-      return true;
-    }));
-  }
-
-  function upsertIssueState(issue: BoardIssue) {
-    const overlay = inFlightIssueOverlay.current;
-    if (overlay) {
-      if (issue.deleted) {
-        overlay.set(issue.issue_id, { deleted: true });
-        inFlightIssueReceipts.current?.delete(issue.issue_id);
-      } else {
-        const prev = overlay.get(issue.issue_id);
-        if (!prev || (!prev.deleted && issue.last_hlc_key >= prev.issue.last_hlc_key)) {
-          overlay.set(issue.issue_id, { deleted: false, issue });
-        }
-      }
-    }
-    setIssues(rows => {
-      if (issue.deleted) return rows.filter(i => i.issue_id !== issue.issue_id);
-      const exists = rows.some(i => i.issue_id === issue.issue_id);
-      return exists ? rows.map(i => i.issue_id === issue.issue_id ? issue : i) : [...rows, issue];
-    });
-    reconcileIssueAlerts(issue);
-  }
-
-  function applyBoardUpdate(event: BoardUpdateEvent) {
-    upsertIssueState(event.issue);
-    if (event.latest_comment) {
-      const comment = event.latest_comment;
-      setCommentsByIssue(current => ({
-        ...current,
-        [comment.issue_id]: mergeComments(current[comment.issue_id] ?? [], [comment]),
-      }));
-    }
-  }
-
-  function upsertBotState(bot: BotRecord) {
-    if (bot.deleted) {
-      inFlightDeletedBots.current?.add(bot.bot_id);
-      inFlightBotMind.current?.delete(bot.bot_id);
-    }
-    const overlay = inFlightBotOverlay.current;
-    if (overlay) {
-      if (bot.deleted) {
-        overlay.set(bot.bot_id, { deleted: true });
-      } else {
-        const prev = overlay.get(bot.bot_id);
-        if (!prev || (!prev.deleted && bot.last_hlc_key >= prev.bot.last_hlc_key)) {
-          overlay.set(bot.bot_id, { deleted: false, bot });
-        }
-      }
-    }
-    setBots(rows => {
-      if (bot.deleted) return rows.filter(b => b.bot_id !== bot.bot_id);
-      const exists = rows.some(b => b.bot_id === bot.bot_id);
-      return exists ? rows.map(b => b.bot_id === bot.bot_id ? bot : b) : [...rows, bot];
-    });
-    if (bot.deleted) {
-      setTakeovers(rows => rows.filter(t => t.bot_id !== bot.bot_id));
-    }
-  }
-
-  function upsertTakeoverState(takeover: ProjectTakeover) {
-    if (inFlightDeletedBots.current?.has(takeover.bot_id)) return;
-    const overlay = inFlightTakeoverOverlay.current;
-    if (overlay) {
-      const prev = overlay.get(takeover.takeover_id);
-      if (!prev || (prev.kind === "upsert" && takeover.last_hlc_key >= prev.takeover.last_hlc_key)) {
-        overlay.set(takeover.takeover_id, { kind: "upsert", takeover });
-      }
-    }
-    setTakeovers(rows => {
-      const exists = rows.some(t => t.takeover_id === takeover.takeover_id);
-      return exists ? rows.map(t => t.takeover_id === takeover.takeover_id ? takeover : t) : [...rows, takeover];
-    });
   }
 
   function applyQueueUpdate(notification: QueueUpdatedNotification) {
@@ -724,28 +568,6 @@ export function useGateway(
     setInboxAlerts(rows => [item, ...rows.filter(existing => alertKey(existing) !== key)]);
   }
 
-  function updateGroup(group: BotGroupRecord) {
-    const normalized = normalizeBotGroupRecord(group);
-    if (!normalized) return;
-    groupOverlay.current?.set(normalized.group_id, normalized);
-    setGroups(rows => {
-      const byId = new Map(rows.map(row => [row.group_id, row]));
-      if (normalized.deleted) byId.delete(normalized.group_id);
-      else byId.set(normalized.group_id, normalized);
-      return Array.from(byId.values());
-    });
-  }
-
-  function mergeGroupMessages(rows: BotGroupMessage[]) {
-    if (!rows.length || rows[0]!.group_id !== selectedGroup.current) return;
-    setGroupMessages(current => {
-      const byId = new Map(current.map(row => [row.message_id, row]));
-      for (const row of rows) byId.set(row.message_id, row);
-      return Array.from(byId.values()).sort((a, b) =>
-        a.created_at_ms - b.created_at_ms || a.message_id.localeCompare(b.message_id));
-    });
-  }
-
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
     socketFactory,
     onStateChange(nextState) {
@@ -776,11 +598,6 @@ export function useGateway(
     onQuotaUpdated(quota) {
       try { updateQuota(quota); } catch (error) { report(error as Error); }
     },
-    onBoardUpdated: applyBoardUpdate,
-    onBotUpdated: upsertBotState,
-    onGroupUpdated: updateGroup,
-    onGroupMessageReceived: message => mergeGroupMessages([message]),
-    onTakeoverUpdated: upsertTakeoverState,
     onQueueUpdated: applyQueueUpdate,
     onTurnContinuationUpdated: applyTurnContinuationUpdate,
     onCapabilitiesUpdated(result) {
@@ -855,10 +672,8 @@ export function useGateway(
     removeProposal(reply.proposal_id);
     const result = reply.result;
     if (reply.status === "approved" && result && (result.home_thread_id || result.project_id
-      || result.bot_id || "mount_id" in result || "mounts" in result)) {
+      || "mount_id" in result || "mounts" in result)) {
       refreshProposalLists.current?.();
-      const bot = result.bot_id;
-      if (bot) setBindingRevisions(rows => ({ ...rows, [bot]: (rows[bot] ?? 0) + 1 }));
     }
     return reply;
   }
@@ -1021,8 +836,6 @@ export function useGateway(
       inFlightProjectOverlay.current?.set(project_id, { deleted: true });
       setProjects(rows => rows.filter(p => p.project_id !== project_id));
       setMounts(rows => rows.filter(m => m.project_id !== project_id));
-      setIssues(rows => rows.filter(i => i.project_id !== project_id));
-      setTakeovers(rows => rows.filter(t => t.project_id !== project_id));
       setInboxAlerts(rows => rows.filter(a => !("issue_id" in a) || a.project_id !== project_id));
     });
   }
@@ -1072,203 +885,6 @@ export function useGateway(
         return next;
       });
     });
-  }
-
-  async function createIssue(params: BoardIssueCreateParams) {
-    let created: BoardIssue | undefined;
-    await run(async () => {
-      created = await client.boardIssueCreate(params);
-      upsertIssueState(created);
-    });
-    return created;
-  }
-
-  async function updateIssue(params: BoardIssueUpdateParams) {
-    let updated: BoardIssue | undefined;
-    await run(async () => {
-      updated = await client.boardIssueUpdate(params);
-      upsertIssueState(updated);
-    });
-    return updated;
-  }
-
-  async function moveIssue(params: BoardIssueMoveParams) {
-    let moved: BoardIssueMoveResult | undefined;
-    await run(async () => {
-      moved = await client.boardIssueMove(params);
-      upsertIssueState(moved.issue);
-    });
-    return moved;
-  }
-
-  function deleteIssue(issue_id: string) {
-    return run(async () => {
-      const result = await client.boardIssueDelete({ issue_id });
-      if (!result.deleted) throw new Error("卡片删除失败，请刷新后重试");
-      inFlightIssueOverlay.current?.set(issue_id, { deleted: true });
-      inFlightIssueReceipts.current?.delete(issue_id);
-      setIssues(rows => rows.filter(i => i.issue_id !== issue_id));
-      setInboxAlerts(rows => rows.filter(a => !("issue_id" in a) || a.issue_id !== issue_id));
-    });
-  }
-
-  async function loadIssueComments(issue_id: string) {
-    if (client.state !== "connected") return;
-    try {
-      const list = await client.boardCommentList({ issue_id });
-      setCommentsByIssue(current => ({
-        ...current,
-        [issue_id]: mergeComments(current[issue_id] ?? [], list),
-      }));
-    } catch (err) {
-      report(err as Error);
-    }
-  }
-
-  function addIssueComment(params: BoardCommentAddParams) {
-    return run(async () => {
-      const created = await client.boardCommentAdd(params);
-      setCommentsByIssue(current => ({
-        ...current,
-        [params.issue_id]: mergeComments(current[params.issue_id] ?? [], [created]),
-      }));
-    });
-  }
-
-  async function runIssueVerify(issue_id: string) {
-    let receipt: VerifyGateReceipt | undefined;
-    await run(async () => {
-      receipt = await client.boardVerifyRun({ issue_id });
-      const overlay = inFlightIssueOverlay.current;
-      const existing = overlay?.get(issue_id);
-      if (existing && !existing.deleted) {
-        overlay!.set(issue_id, { deleted: false, issue: { ...existing.issue, verify_receipt: receipt! } });
-      } else {
-        inFlightIssueReceipts.current?.set(issue_id, receipt!);
-      }
-      setIssues(rows => rows.map(i => i.issue_id === issue_id ? { ...i, verify_receipt: receipt! } : i));
-    });
-    return receipt;
-  }
-
-  async function loadIssueArtifacts(issue_id: string) {
-    if (client.state !== "connected") return;
-    try {
-      const list = await client.meshListArtifacts({ issue_id });
-      setArtifactsByIssue(current => ({ ...current, [issue_id]: list }));
-    } catch (err) {
-      report(err as Error);
-    }
-  }
-
-  function selectGroup(id: string) {
-    if (selectedGroup.current === id) return;
-    selectedGroup.current = id;
-    setGroupMessages([]);
-    setActiveGroupId(id);
-  }
-
-  useEffect(() => {
-    if (!activeGroupId || state !== "connected") return;
-    let cancelled = false;
-    async function loadHistory() {
-      let after_message_id: string | undefined;
-      while (!cancelled) {
-        const page = await client.call("group.list_messages", {
-          group_id: activeGroupId, after_message_id, limit: 100,
-        });
-        if (cancelled) return;
-        mergeGroupMessages(page);
-        if (page.length < 100) return;
-        after_message_id = page[page.length - 1]!.message_id;
-      }
-    }
-    void loadHistory().catch(error => { if (!cancelled) report(error); });
-    return () => { cancelled = true; };
-  }, [activeGroupId, client, state, reconnectEpoch]);
-
-  async function addGroupMember(group_id: string, member_id: string) {
-    updateGroup(await client.call("group.add_member", { group_id, member_id, member_kind: "bot" }));
-  }
-
-  async function removeGroupMember(group_id: string, member_id: string) {
-    updateGroup(await client.call("group.remove_member", { group_id, member_id, member_kind: "bot" }));
-  }
-
-  async function createGroup({ name, description, bot_ids }: CreateGroupPayload) {
-    const group = await client.call("group.create", { name, description });
-    updateGroup(group);
-    // The group already exists if a later member addition fails. Open it for retry.
-    try {
-      for (const id of bot_ids) await addGroupMember(group.group_id, id);
-    } catch (error) {
-      setError(`群聊已创建，添加成员失败 · ${error instanceof Error ? error.message : String(error)}`);
-    }
-    return group.group_id;
-  }
-
-  async function postGroupMessage(params: GroupChatSendPayload) {
-    mergeGroupMessages([await client.call("group.post_message", params)]);
-  }
-
-  async function upsertBot(params: BotUpsertParams) {
-    let saved: BotRecord | undefined;
-    await run(async () => {
-      saved = await client.botUpsert(params);
-      upsertBotState(saved);
-    });
-    return saved;
-  }
-
-  function deleteBot(bot_id: string) {
-    return run(async () => {
-      const result = await client.botDelete({ bot_id });
-      if (!result.deleted) throw new Error("Bot 删除失败，请刷新后重试");
-      inFlightBotOverlay.current?.set(bot_id, { deleted: true });
-      inFlightBotMind.current?.delete(bot_id);
-      inFlightDeletedBots.current?.add(bot_id);
-      setBots(rows => rows.filter(b => b.bot_id !== bot_id));
-      setTakeovers(rows => rows.filter(t => t.bot_id !== bot_id));
-    });
-  }
-
-  function wakeBot(bot_id: string) {
-    return run(async () => {
-      const updated = await client.botWake({ bot_id });
-      upsertBotState(updated);
-    });
-  }
-
-  function sleepBot(bot_id: string) {
-    return run(async () => {
-      const updated = await client.botSleep({ bot_id });
-      upsertBotState(updated);
-    });
-  }
-
-  function listBotBindings(bot_id: string) {
-    return client.botBindingList({ bot_id });
-  }
-
-  async function deleteBotBinding(binding_id: string) {
-    const { deleted } = await client.botBindingDelete({ binding_id });
-    if (!deleted) throw new Error("设备绑定移除失败，请刷新后重试。");
-  }
-
-  async function getBotMind(bot_id: string): Promise<BotMindDocuments | undefined> {
-    if (client.state !== "connected") return undefined;
-    return client.botMindGet({ bot_id });
-  }
-
-  async function getBotMindHistory(bot_id: string, limit = 20): Promise<BotMindHistoryResult | undefined> {
-    if (client.state !== "connected") return undefined;
-    return client.botMindHistory({ bot_id, limit });
-  }
-
-  async function rollbackBotMind(params: BotMindRollbackParams): Promise<BotMindRollbackResult> {
-    if (client.state !== "connected") throw new Error("WebSocket disconnected");
-    const result = await client.botMindRollback(params);
-    return result;
   }
 
   function clearDeferredQueueError(match?: { threadId?: string; navEpoch?: number }) {
@@ -1512,48 +1128,6 @@ export function useGateway(
           return { ...current, [thread_id]: updated };
         });
       }
-    });
-  }
-
-  async function putBotMind(params: BotMindUpdateParams) {
-    let updated: BotMindDocuments | undefined;
-    await run(async () => {
-      updated = await client.botMindPut(params);
-      const hashes = { soul_sha256: updated!.soul_sha256, memory_sha256: updated!.memory_sha256 };
-      const overlay = inFlightBotOverlay.current;
-      const existing = overlay?.get(params.bot_id);
-      if (existing && !existing.deleted) {
-        overlay!.set(params.bot_id, { deleted: false, bot: { ...existing.bot, ...hashes } });
-      } else {
-        inFlightBotMind.current?.set(params.bot_id, hashes);
-      }
-      setBots(rows => rows.map(b => b.bot_id === params.bot_id
-        ? { ...b, ...hashes } : b));
-    });
-    return updated;
-  }
-
-  function bindTakeover(params: TakeoverBindParams) {
-    return run(async () => {
-      const saved = await client.takeoverBind(params);
-      upsertTakeoverState(saved);
-    });
-  }
-
-  function unbindTakeover(takeover_id: string) {
-    return run(async () => {
-      const result = await client.takeoverUnbind({ takeover_id });
-      if (!result.unbound) throw new Error("解除工程接管失败，请刷新后重试");
-      const overlay = inFlightTakeoverOverlay.current;
-      if (overlay) {
-        const prev = overlay.get(takeover_id);
-        if (prev?.kind === "upsert") {
-          overlay.set(takeover_id, { kind: "upsert", takeover: { ...prev.takeover, active: false } });
-        } else {
-          overlay.set(takeover_id, { kind: "unbound" });
-        }
-      }
-      setTakeovers(rows => rows.map(t => t.takeover_id === takeover_id ? { ...t, active: false } : t));
     });
   }
 
@@ -2097,29 +1671,17 @@ export function useGateway(
     const activeThreadId = activeQueueThread.current;
     const inactiveQueueThreadIds = Array.from(loadedQueueThreads.current).filter(tid => tid !== activeThreadId);
     // Rebuild lists on reconnect without ever overwriting the live chat thread event ledger.
-    const issueOverlay = new Map<string, IssueOverlay>();
-    const issueReceipts = new Map<string, VerifyGateReceipt>();
     const projectOverlay = new Map<string, ProjectOverlay>();
     const changedProposals = new Set<string>();
     proposalOverlay.current = changedProposals;
     const mountOverlay = new Map<string, MountOverlay>();
     const profileOverlay = new Map<string, ProfileOverlay>();
-    const botOverlay = new Map<string, BotOverlay>();
-    const botMind = new Map<string, { soul_sha256: string; memory_sha256: string }>();
-    const takeoverOverlay = new Map<string, TakeoverOverlay>();
     const deletedProjects = new Set<string>();
-    const deletedBots = new Set<string>();
     const continuationOverlay = new Map<string, TurnContinuationRecord>();
-    inFlightIssueOverlay.current = issueOverlay;
-    inFlightIssueReceipts.current = issueReceipts;
     inFlightProjectOverlay.current = projectOverlay;
     inFlightMountOverlay.current = mountOverlay;
     inFlightProfileOverlay.current = profileOverlay;
-    inFlightBotOverlay.current = botOverlay;
-    inFlightBotMind.current = botMind;
-    inFlightTakeoverOverlay.current = takeoverOverlay;
     inFlightDeletedProjects.current = deletedProjects;
-    inFlightDeletedBots.current = deletedBots;
     inFlightContinuationOverlay.current = continuationOverlay;
 
     let refreshingLists = false;
@@ -2127,21 +1689,15 @@ export function useGateway(
     function releaseListOverlays() {
       if (inFlightProjectOverlay.current === projectOverlay) inFlightProjectOverlay.current = null;
       if (inFlightMountOverlay.current === mountOverlay) inFlightMountOverlay.current = null;
-      if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
-      if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
       if (reconnectingLists && !controller.signal.aborted) return;
       if (inFlightDeletedProjects.current === deletedProjects) inFlightDeletedProjects.current = null;
-      if (inFlightDeletedBots.current === deletedBots) inFlightDeletedBots.current = null;
     }
 
     function releaseOverlays() {
       reconnectingLists = false;
       if (controller.signal.aborted || !refreshingLists) releaseListOverlays();
       if (proposalOverlay.current === changedProposals) proposalOverlay.current = null;
-      if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
-      if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
       if (inFlightProfileOverlay.current === profileOverlay) inFlightProfileOverlay.current = null;
-      if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
       if (inFlightContinuationOverlay.current === continuationOverlay) inFlightContinuationOverlay.current = null;
     }
 
@@ -2215,29 +1771,6 @@ export function useGateway(
             );
           }
         })),
-        safeBackground(client.botList().then(list => {
-          if (controller.signal.aborted || version !== listVersion) return;
-          const map = new Map(
-            list.filter(b => !b.deleted && !deletedBots.has(b.bot_id)).map(b => [b.bot_id, b]),
-          );
-          for (const [id, entry] of botOverlay) {
-            if (entry.deleted) {
-              map.delete(id);
-            } else {
-              const snap = map.get(id);
-              if (!snap || entry.bot.last_hlc_key >= snap.last_hlc_key) {
-                map.set(id, entry.bot);
-              }
-            }
-          }
-          for (const [id, hashes] of botMind) {
-            const existing = map.get(id);
-            if (existing) map.set(id, { ...existing, ...hashes });
-          }
-          if (inFlightBotOverlay.current === botOverlay) inFlightBotOverlay.current = null;
-          if (inFlightBotMind.current === botMind) inFlightBotMind.current = null;
-          setBots(Array.from(map.values()));
-        })),
       ];
     }
 
@@ -2277,26 +1810,7 @@ export function useGateway(
 
         // Kick off non-critical workbench lists concurrently without blocking global `busy` / chat input.
         backgroundStarted = true;
-        const changedGroups = new Map<string, BotGroupRecord>();
-        groupOverlay.current = changedGroups;
         const backgroundTasks: Promise<void>[] = [
-          safeBackground(client.call("group.list", {}).then(list => {
-            if (controller.signal.aborted) return;
-            const byId = new Map<string, BotGroupRecord>();
-            if (Array.isArray(list)) {
-              for (const rawGroup of list) {
-                const normalized = normalizeBotGroupRecord(rawGroup);
-                if (normalized) byId.set(normalized.group_id, normalized);
-              }
-            }
-            for (const [id, group] of changedGroups) {
-              const normalized = normalizeBotGroupRecord(group);
-              if (normalized) byId.set(id, normalized);
-            }
-            setGroups(Array.from(byId.values()).filter(group => !group.deleted));
-          }).finally(() => {
-            if (groupOverlay.current === changedGroups) groupOverlay.current = null;
-          })),
           ...(settingsId && settingsId !== target.current ? [safeBackground(selectSettings(settingsId))] : []),
           loadNodeCapabilities(health.node_id, false),
           safeBackground(client.profileList().then(list => {
@@ -2353,51 +1867,6 @@ export function useGateway(
             setContinuationsByThread(Object.fromEntries(map.entries()));
           })),
           ...loadProposalLists(),
-          safeBackground(client.boardIssueList().then(list => {
-            if (controller.signal.aborted) return;
-            const map = new Map(
-              list.filter(i => !i.deleted && !deletedProjects.has(i.project_id)).map(i => [i.issue_id, i]),
-            );
-            for (const [id, entry] of issueOverlay) {
-              if (entry.deleted) {
-                map.delete(id);
-              } else if (!deletedProjects.has(entry.issue.project_id)) {
-                const snap = map.get(id);
-                if (!snap || entry.issue.last_hlc_key >= snap.last_hlc_key) {
-                  map.set(id, entry.issue);
-                }
-              }
-            }
-            for (const [id, receipt] of issueReceipts) {
-              const existing = map.get(id);
-              if (existing) map.set(id, { ...existing, verify_receipt: receipt });
-            }
-            if (inFlightIssueOverlay.current === issueOverlay) inFlightIssueOverlay.current = null;
-            if (inFlightIssueReceipts.current === issueReceipts) inFlightIssueReceipts.current = null;
-            const merged = Array.from(map.values());
-            setIssues(merged);
-            reconcileAlertsWithIssues(merged);
-          })),
-          safeBackground(client.takeoverList().then(list => {
-            if (controller.signal.aborted) return;
-            const map = new Map(
-              list.filter(t => !deletedProjects.has(t.project_id) && !deletedBots.has(t.bot_id))
-                .map(t => [t.takeover_id, t]),
-            );
-            for (const [id, entry] of takeoverOverlay) {
-              if (entry.kind === "unbound") {
-                const snap = map.get(id);
-                if (snap) map.set(id, { ...snap, active: false });
-              } else if (!deletedProjects.has(entry.takeover.project_id) && !deletedBots.has(entry.takeover.bot_id)) {
-                const snap = map.get(id);
-                if (!snap || entry.takeover.last_hlc_key >= snap.last_hlc_key) {
-                  map.set(id, entry.takeover);
-                }
-              }
-            }
-            if (inFlightTakeoverOverlay.current === takeoverOverlay) inFlightTakeoverOverlay.current = null;
-            setTakeovers(Array.from(map.values()));
-          })),
         ];
         void Promise.allSettled(backgroundTasks).finally(releaseOverlays);
 
@@ -2461,16 +1930,10 @@ export function useGateway(
           refreshingLists = true;
           if (!inFlightProjectOverlay.current) projectOverlay.clear();
           if (!inFlightMountOverlay.current) mountOverlay.clear();
-          if (!inFlightBotOverlay.current) botOverlay.clear();
-          if (!inFlightBotMind.current) botMind.clear();
           if (!inFlightDeletedProjects.current) deletedProjects.clear();
-          if (!inFlightDeletedBots.current) deletedBots.clear();
           inFlightProjectOverlay.current = projectOverlay;
           inFlightMountOverlay.current = mountOverlay;
-          inFlightBotOverlay.current = botOverlay;
-          inFlightBotMind.current = botMind;
           inFlightDeletedProjects.current = deletedProjects;
-          inFlightDeletedBots.current = deletedBots;
           const tasks = loadProposalLists();
           const version = listVersion;
           const before = new Map(threadsRef.current.map(row => [row.thread_id, row]));
@@ -2570,13 +2033,8 @@ export function useGateway(
   return {
     client, state, error, setError, busy: busy || state !== "connected", run,
     profiles, saveProfile, deleteProfile, quotaByNode, readQuota,
-    projects, mounts, issues, commentsByIssue, artifactsByIssue,
+    projects, mounts,
     upsertProject, deleteProject, upsertMount, deleteMount,
-    createIssue, updateIssue, moveIssue, deleteIssue,
-    loadIssueComments, addIssueComment, runIssueVerify, loadIssueArtifacts,
-    groups, activeGroupId, groupMessages, selectGroup, createGroup, postGroupMessage, addGroupMember, removeGroupMember,
-    bots, takeovers, upsertBot, deleteBot, wakeBot, sleepBot, getBotMind, putBotMind,
-    listBotBindings, bindingRevisions, deleteBotBinding, getBotMindHistory, rollbackBotMind, bindTakeover, unbindTakeover,
     threads, setThreads, getThreadsSnapshot: () => threadsRef.current,
     getThreadListEpoch: () => threadListEpochRef.current, waitForThreadList,
     events, flushPendingThreadEvents,

@@ -202,9 +202,9 @@ async function clickButton(name: string | RegExp) {
 }
 
 describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
-  it("P0-4: syncs existing thread permission_mode (default read_only) and sends updated permission_mode in thread.prompt", async () => {
+  it("P0-4: syncs existing thread permission_mode (default ask) and sends updated permission_mode in thread.prompt", async () => {
     const tAsk = makeThread({ thread_id: "t-ask", permission_mode: "ask", last_seq: 2 });
-    const tLegacy = makeThread({ thread_id: "t-legacy", last_seq: 2 }); // omitted -> default read_only
+    const tLegacy = makeThread({ thread_id: "t-legacy", last_seq: 2 }); // omitted -> default ask
 
     const { calls, push } = await mountApp({
       threads: [tAsk, tLegacy],
@@ -221,31 +221,31 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
     await clickButton("Codex · t-ask");
     expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("ask");
 
-    // Switch permission popover to read_only and send -> thread.prompt MUST carry permission_mode: "read_only"
+    // Switch permission popover to full_access and send -> thread.prompt MUST carry permission_mode: "full_access"
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /完全访问/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Run safely" } });
     await clickButton("发送");
 
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t-ask", text: "Run safely", permission_mode: "read_only" },
+      params: { thread_id: "t-ask", text: "Run safely", permission_mode: "full_access" },
     });
 
     // Complete turn-2 so thread returns to idle
     push("event.thread_event", { event: makeEvent("t-ask", 3, "turn_completed", { final_text: "Safe done" }, "turn-2") });
 
-    // Switch to legacy thread without permission_mode -> Composer defaults to "read_only"
+    // Switch to legacy thread without permission_mode -> Composer defaults to "ask"
     await clickButton("Codex · t-legacy");
-    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("ask");
 
-    // Switch back to t-ask -> cached summary was updated to "read_only"
+    // Switch back to t-ask -> cached summary was updated to "full_access"
     await clickButton("Codex · t-ask");
-    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("full_access");
 
-    // Upgrade back to auto and send -> thread.prompt carries permission_mode: "auto"
+    // Switch to auto and send -> thread.prompt carries permission_mode: "auto"
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Proceed auto" } });
     await clickButton("发送");
     expect(calls).toContainEqual({

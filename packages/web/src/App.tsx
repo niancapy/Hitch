@@ -1,15 +1,15 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type {
-  BotGroupRecord, BotRecord, ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
+  ClientOptions, DiffFile, HitchRpcClient, InboxResolvePermissionParams, PermissionMode, PermissionRequest, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
-  adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, BoardWorkbench, BotStudioPanel, Button, canMoveBotFolderToParent, CommandPalette, type CommandItem,
-  Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, deleteBotFolderReparenting, eventText, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconBellOff, IconBoard, IconBots, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolder, IconFolderGit, IconFolderPlus,
+  adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
+  Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, eventText, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
   IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconObservability, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, Inbox, Input, ProposalCard, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
-  GroupChatPanel, HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
-  type SettingsSection, type SidebarBotFolder, type SidebarProjectGroup, type SidebarThreadItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
+  HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
+  type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, SessionTabs, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
@@ -64,7 +64,13 @@ function turnActive(last?: ThreadEvent) {
 }
 
 function parsePermissionMode(value: unknown): PermissionMode | undefined {
-  return value === "read_only" || value === "ask" || value === "auto" ? value : undefined;
+  if (value === "ask" || value === "auto" || value === "full_access") return value;
+  if (value === "read_only") return "ask";
+  return undefined;
+}
+
+function normalizePermissionMode(value?: unknown): PermissionMode {
+  return parsePermissionMode(value) ?? "ask";
 }
 
 function readTurnStartedPermissionMode(event?: ThreadEvent): PermissionMode | undefined {
@@ -91,7 +97,7 @@ function BackgroundChat({ client, id, events, turnStartedAtMs, turnWaitState, on
 }
 
 const navigation = [
-  ["studio", "工作区", IconMessages], ["board", "看板", IconBoard], ["bots", "Bots", IconBots],
+  ["studio", "工作区", IconMessages],
   ["observability", "资源与追踪", IconObservability],
   ["inbox", "审批", IconInbox], ["diff", "变更", IconDiff],
   ["hosts", "网格主机", IconServer], ["settings", "设备设置", IconSettings],
@@ -237,21 +243,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [sidebarPrefs, setSidebarPrefs] = useState<OrcaSidebarPreferences>(() => readSidebarPrefs());
   const sidebarPrefsRef = useRef<OrcaSidebarPreferences>(sidebarPrefs);
   sidebarPrefsRef.current = sidebarPrefs;
-  const threadsLookupRef = useRef<ThreadSummary[]>([]);
-  const botsLookupRef = useRef<BotRecord[]>([]);
-  const isNotificationMuted = useCallback((request: PermissionRequest) => {
-    const mutedIds = sidebarPrefsRef.current.mutedBotIds;
-    if (!mutedIds || mutedIds.length === 0) return false;
-    const mutedSet = new Set(mutedIds);
-    const matchedThread = threadsLookupRef.current.find(t => t.thread_id === request.thread_id);
-    if (matchedThread?.bot_id && mutedSet.has(matchedThread.bot_id)) return true;
-    return botsLookupRef.current.some(bot => mutedSet.has(bot.bot_id) && bot.home_thread_id === request.thread_id);
-  }, []);
-  const gateway = useGateway(socketFactory, onBackgroundPermission, isNotificationMuted);
+  const gateway = useGateway(socketFactory, onBackgroundPermission);
   const { client, run, snapshot, settings, settingsId, providers, requests, threads, busy, state,
     nodes, online, local, hosts, prefs, terminals, setError } = gateway;
-  threadsLookupRef.current = threads;
-  botsLookupRef.current = gateway.bots;
   const stateRef = useRef(state);
   stateRef.current = state;
   const reconnectEpochRef = useRef(gateway.reconnectEpoch);
@@ -261,7 +255,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [page, setPage] = useState("studio");
   const pageRef = useRef(page);
   pageRef.current = page;
-  const lastWorkspacePageRef = useRef<"studio" | "groups">("studio");
+  const lastWorkspacePageRef = useRef<"studio">("studio");
   const [sidebarSearchQuery, setSidebarSearchQuery] = useState("");
   const chatNavEpochRef = useRef(0);
   const [chatNavEpoch, setChatNavEpoch] = useState(0);
@@ -343,14 +337,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function navigatePage(nextPage: string) {
     setContextMenu(null);
     bumpChatNavEpoch();
-    if (nextPage === "studio" || nextPage === "groups") {
+    if (nextPage === "studio") {
       lastWorkspacePageRef.current = nextPage;
     }
     pageRef.current = nextPage;
     setPage(nextPage);
   }
   function navigateToWorkspace() {
-    if (pageRef.current === "studio" || pageRef.current === "groups") {
+    if (pageRef.current === "studio") {
       setContextMenu(null);
       setTab("thread");
       return;
@@ -407,9 +401,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
   function setPermissionDraft(key: string, mode: PermissionMode) {
+    const normalizedMode = normalizePermissionMode(mode);
     const nextVersion = ++nextPermDraftVersionRef.current;
     setPermissionDraftByThread(cur => {
-      const next = { ...cur, [key]: { mode, editVersion: nextVersion } };
+      const next = { ...cur, [key]: { mode: normalizedMode, editVersion: nextVersion } };
       permissionDraftByThreadRef.current = next;
       return next;
     });
@@ -440,8 +435,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
   const [obsTab, setObsTab] = useState<"dashboard" | "trace">("dashboard");
   const [traceSeed, setTraceSeed] = useState<{ trace_id?: string; issue_id?: string }>({});
-  const [boardProjectId, setBoardProjectId] = useState("");
-  const [boardIssueId, setBoardIssueId] = useState("");
   const [inspector, setInspector] = useState(() => !window.matchMedia("(max-width: 1000px)").matches);
   const [tab, setTab] = useState("thread");
   const [id, setId] = useState("");
@@ -479,14 +472,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   );
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
-  const [selectedBotStudioId, setSelectedBotStudioId] = useState("");
   const [renamingTerminal, setRenamingTerminal] = useState<{ ptyId: string; value: string } | null>(null);
-  const [botFolderDialog, setBotFolderDialog] = useState<
-    | { mode: "create"; name: string; parentFolderId: string | null; moveItemKey?: string; openCreateGroupAfter?: boolean }
-    | { mode: "rename"; folderId: string; name: string }
-    | null
-  >(null);
-  const [pendingGroupFolderId, setPendingGroupFolderId] = useState<string | null>(null);
   const [refreshingCapabilities, setRefreshingCapabilities] = useState(false);
   const [dismissedDegradedKey, setDismissedDegradedKey] = useState("");
   const [cmdkOpen, setCmdkOpen] = useState(false);
@@ -1840,7 +1826,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         e.preventDefault();
         e.stopPropagation();
         setContextMenu(null);
-        if (pageRef.current === "studio" || pageRef.current === "groups") {
+        if (pageRef.current === "studio") {
           setSidebarCollapsed(value => !value);
         }
         return;
@@ -1887,7 +1873,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (mode === "chat") {
         const isBlankDraft = !id && pageRef.current === "studio";
         const capturedPermDraft = isBlankDraft ? permissionDraftByThreadRef.current[""] : undefined;
-        const chosenPermissionMode = capturedPermDraft?.mode ?? "ask";
+        const chosenPermissionMode = normalizePermissionMode(capturedPermDraft?.mode);
         const capturedPermVersion = capturedPermDraft?.editVersion ?? 0;
         const createdRaw = await client.threadCreate({
           target_node_id, adapter: slot.adapter, thread_kind: "direct", permission_mode: chosenPermissionMode,
@@ -1896,7 +1882,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         });
         const created: ThreadSummary = {
           ...createdRaw,
-          permission_mode: createdRaw.permission_mode ?? chosenPermissionMode,
+          permission_mode: normalizePermissionMode(createdRaw.permission_mode ?? chosenPermissionMode),
         };
         if (isBlankDraft && capturedPermVersion > 0) {
           clearPermissionDraftIfVersionMatches("", capturedPermVersion);
@@ -1984,7 +1970,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           agent_slot: adapterKey(adapter),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
-          permission_mode: permission_mode ?? thread.permission_mode ?? "read_only",
+          permission_mode: normalizePermissionMode(permission_mode ?? thread.permission_mode),
         }, rollbackText);
       }
       setError("当前对话正在发送中，请等待创建完成后再试，或新建对话。");
@@ -2047,7 +2033,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       let isNewThread = false;
       if (!current || adapterKey(current.adapter) !== adapterKey(adapter)) {
         isNewThread = true;
-        const chosenPermissionMode = permission_mode ?? "ask";
+        const chosenPermissionMode = normalizePermissionMode(permission_mode);
         const trimmedWorkspace = workspace_path?.trim();
         const matchesCapturedDraft = Boolean(
           sourceDraftKey === "" &&
@@ -2064,7 +2050,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         });
         const created: ThreadSummary = {
           ...current,
-          permission_mode: current.permission_mode ?? chosenPermissionMode,
+          permission_mode: normalizePermissionMode(current.permission_mode ?? chosenPermissionMode),
         };
         if (sourceDraftKey === "" && capturedWorkspaceNodeId) {
           clearDraftWorkspaceIfVersionMatches(capturedWorkspaceNodeId, capturedWorkspaceVersion);
@@ -2147,7 +2133,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         throw new Error("当前引擎未配置默认模型，调整或清空模型/推理档位需同时填写模型名称");
       }
       promptDispatched = true;
-      const effectivePermissionMode = permission_mode ?? current.permission_mode ?? "read_only";
+      const effectivePermissionMode = normalizePermissionMode(permission_mode ?? current.permission_mode);
       const permCommitSeq = (promptPermCommitSeqRef.current.get(thread_id) ?? 0) + 1;
       const promptResult = await gateway.sendPrompt({
         thread_id,
@@ -2405,21 +2391,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   const inboxUnreadCount = requests.length + gateway.inboxAlerts.length;
 
-  function jumpToIssue(projectId: string, issueId: string) {
-    setBoardProjectId(projectId);
-    setBoardIssueId(issueId);
-    navigatePage("board");
-    setTab("thread");
-  }
-
-  function inspectIssueTrace(issueId: string) {
-    setTraceSeed({ issue_id: issueId });
-    setObsTab("trace");
-    navigatePage("observability");
-    setTab("thread");
-    void gateway.loadTraceWaterfall({ issue_id: issueId, include_remote_nodes: true });
-  }
-
   function syncProbingNodes() {
     if (!mountedRef.current) return;
     const active: Record<string, boolean> = {};
@@ -2530,7 +2501,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }, [page, obsTab, state]);
 
-  const isWorkspaceView = page === "studio" || page === "groups";
+  const isWorkspaceView = page === "studio";
   const rail = <>
     <div className="rail-brand" title="Hitch">
       <HitchLogo size={22} />
@@ -2613,7 +2584,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     : undefined;
   const activeTurnFrozenPermissionMode = readTurnStartedPermissionMode(activeTurnStartedEvent);
   const persistedThreadPermissionMode: PermissionMode | undefined = thread
-    ? (thread.permission_mode ?? "read_only")
+    ? normalizePermissionMode(thread.permission_mode)
     : undefined;
   const activeEffectivePermissionMode: PermissionMode | undefined = thread
     ? ((composerThreadRunning || activeThreadRequests.length > 0) && activeTurnFrozenPermissionMode
@@ -2650,7 +2621,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       setTab("thread");
     },
     onToggleSidebar: () => {
-      if (pageRef.current === "studio" || pageRef.current === "groups") {
+      if (pageRef.current === "studio") {
         setSidebarCollapsed(value => !value);
       }
     },
@@ -2765,295 +2736,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       items,
       ariaLabel,
     });
-  }
-
-  function openBotMainChat(bot: BotRecord) {
-    updateSidebarPrefs(cur => ({
-      ...cur,
-      unreadBotIds: (cur.unreadBotIds ?? []).filter(item => item !== bot.bot_id),
-    }));
-    const homeThread = bot.home_thread_id
-      ? threads.find(t => t.thread_id === bot.home_thread_id)
-      : undefined;
-    const existingBotThread = homeThread ?? threads.find(t => t.bot_id === bot.bot_id);
-    if (existingBotThread) {
-      select(existingBotThread.thread_id);
-      return;
-    }
-    setSelectedBotStudioId(bot.bot_id);
-    navigatePage("bots");
-    setTab("thread");
-  }
-
-  function openBotSettings(bot: BotRecord) {
-    setSelectedBotStudioId(bot.bot_id);
-    navigatePage("bots");
-    setTab("thread");
-  }
-
-  function buildFlattenedBotFolders(): { folder: SidebarBotFolder; depth: number }[] {
-    const folders = sidebarPrefs.botFolders ?? [];
-    const byParent = new Map<string | null, SidebarBotFolder[]>();
-    const validIds = new Set(folders.map(f => f.id));
-    for (const f of folders) {
-      const parent = f.parentFolderId && validIds.has(f.parentFolderId) ? f.parentFolderId : null;
-      const list = byParent.get(parent) ?? [];
-      list.push(f);
-      byParent.set(parent, list);
-    }
-    const out: { folder: SidebarBotFolder; depth: number }[] = [];
-    const visited = new Set<string>();
-    const stack: { folder: SidebarBotFolder; depth: number }[] = [];
-    const roots = byParent.get(null) ?? [];
-    for (let i = roots.length - 1; i >= 0; i -= 1) {
-      stack.push({ folder: roots[i]!, depth: 0 });
-    }
-    while (stack.length > 0) {
-      const { folder, depth } = stack.pop()!;
-      if (visited.has(folder.id)) continue;
-      visited.add(folder.id);
-      out.push({ folder, depth });
-      const children = byParent.get(folder.id) ?? [];
-      for (let i = children.length - 1; i >= 0; i -= 1) {
-        if (!visited.has(children[i]!.id)) {
-          stack.push({ folder: children[i]!, depth: depth + 1 });
-        }
-      }
-    }
-    return out;
-  }
-
-  function assignBotItemToFolder(itemKey: string, folderId: string | null) {
-    updateSidebarPrefs(cur => {
-      const nextMap = { ...(cur.botFolderMap ?? {}) };
-      if (folderId) nextMap[itemKey] = folderId;
-      else delete nextMap[itemKey];
-      return { ...cur, botsExpanded: true, botFolderMap: nextMap };
-    });
-  }
-
-  function moveBotFolderToParent(folderId: string, targetParentId: string | null) {
-    updateSidebarPrefs(cur => {
-      const folders = cur.botFolders ?? [];
-      if (!canMoveBotFolderToParent(folders, folderId, targetParentId)) return cur;
-      return {
-        ...cur,
-        botFolders: folders.map(f => (f.id === folderId ? { ...f, parentFolderId: targetParentId } : f)),
-      };
-    });
-  }
-
-  function buildMoveItemToFolderSubmenu(itemKey: string): ContextMenuEntry[] {
-    const currentFolderId = sidebarPrefs.botFolderMap?.[itemKey] ?? null;
-    const flatFolders = buildFlattenedBotFolders();
-    const entries: ContextMenuEntry[] = flatFolders.map(({ folder, depth }) => ({
-      type: "item",
-      id: `move-item-${folder.id}`,
-      label: depth > 0 ? `${"  ".repeat(depth)}↳ ${folder.name}` : folder.name,
-      icon: <IconFolder size={14} />,
-      checked: currentFolderId === folder.id,
-      onSelect: () => assignBotItemToFolder(itemKey, folder.id),
-    }));
-    if (currentFolderId) {
-      if (entries.length > 0) entries.push({ type: "separator", id: "sep-remove-folder" });
-      entries.push({
-        type: "item",
-        id: "move-item-root",
-        label: "移出文件夹",
-        onSelect: () => assignBotItemToFolder(itemKey, null),
-      });
-    }
-    if (entries.length > 0) entries.push({ type: "separator", id: "sep-new-folder" });
-    entries.push({
-      type: "item",
-      id: "move-item-new-folder",
-      label: "新建文件夹…",
-      icon: <IconFolderPlus size={14} />,
-      onSelect: () => setBotFolderDialog({ mode: "create", name: "", parentFolderId: null, moveItemKey: itemKey }),
-    });
-    return entries;
-  }
-
-  function buildMoveFolderSubmenu(folder: SidebarBotFolder): ContextMenuEntry[] {
-    const folders = sidebarPrefs.botFolders ?? [];
-    const currentParent = folder.parentFolderId ?? null;
-    const flatFolders = buildFlattenedBotFolders().filter(({ folder: candidate }) =>
-      canMoveBotFolderToParent(folders, folder.id, candidate.id),
-    );
-    const entries: ContextMenuEntry[] = flatFolders.map(({ folder: candidate, depth }) => ({
-      type: "item",
-      id: `move-folder-${candidate.id}`,
-      label: depth > 0 ? `${"  ".repeat(depth)}↳ ${candidate.name}` : candidate.name,
-      icon: <IconFolder size={14} />,
-      checked: currentParent === candidate.id,
-      onSelect: () => moveBotFolderToParent(folder.id, candidate.id),
-    }));
-    if (currentParent) {
-      if (entries.length > 0) entries.push({ type: "separator", id: "sep-folder-root" });
-      entries.push({
-        type: "item",
-        id: "move-folder-root",
-        label: "移回顶层",
-        onSelect: () => moveBotFolderToParent(folder.id, null),
-      });
-    }
-    if (entries.length === 0) {
-      entries.push({
-        type: "item",
-        id: "move-folder-none",
-        label: "暂无可移入的目标文件夹",
-        disabled: true,
-      });
-    }
-    return entries;
-  }
-
-  function handleBotContextMenu(bot: BotRecord, event: MouseEvent) {
-    const pinned = Boolean(sidebarPrefs.pinnedBotIds?.includes(bot.bot_id));
-    const unread = Boolean(sidebarPrefs.unreadBotIds?.includes(bot.bot_id));
-    const muted = Boolean(sidebarPrefs.mutedBotIds?.includes(bot.bot_id));
-    const botTakeover = gateway.takeovers.find(t => t.active && t.bot_id === bot.bot_id);
-    const botMount = botTakeover
-      ? gateway.mounts.find(m => !m.deleted && m.project_id === botTakeover.project_id)
-      : undefined;
-    const workspacePath = botMount?.local_path || (bot.host_node_id === snapshot?.node_id ? snapshot?.worktree_root : "");
-
-    openMenuAt(event, [
-      {
-        type: "item",
-        id: "bot-chat",
-        label: "进入主聊天",
-        icon: <IconChat size={15} />,
-        onSelect: () => openBotMainChat(bot),
-      },
-      {
-        type: "item",
-        id: "bot-pin",
-        label: pinned ? "取消置顶" : "置顶",
-        icon: <IconPin size={15} />,
-        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, pinnedBotIds: toggleStringId(cur.pinnedBotIds, bot.bot_id) })),
-      },
-      {
-        type: "item",
-        id: "bot-move-folder",
-        label: "移至文件夹",
-        icon: <IconFolder size={15} />,
-        submenu: buildMoveItemToFolderSubmenu(`bot:${bot.bot_id}`),
-      },
-      {
-        type: "item",
-        id: "bot-settings",
-        label: "Bot 设置与记忆",
-        icon: <IconSettings size={15} />,
-        onSelect: () => openBotSettings(bot),
-      },
-      { type: "separator" },
-      {
-        type: "item",
-        id: "bot-copy-path",
-        label: "复制工作区路径",
-        icon: <IconCopy size={15} />,
-        disabled: !workspacePath,
-        onSelect: () => copyTextToClipboard(workspacePath, gateway.setError),
-      },
-      {
-        type: "item",
-        id: "bot-unread",
-        label: unread ? "标记为已读" : "标记为未读",
-        icon: <IconBell size={15} />,
-        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, unreadBotIds: toggleStringId(cur.unreadBotIds, bot.bot_id) })),
-      },
-      {
-        type: "item",
-        id: "bot-mute",
-        label: muted ? "取消静音通知" : "静音通知",
-        icon: <IconBellOff size={15} />,
-        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, mutedBotIds: toggleStringId(cur.mutedBotIds, bot.bot_id) })),
-      },
-    ], `Bot ${bot.name} 菜单`);
-  }
-
-  function handleGroupContextMenu(group: BotGroupRecord, event: MouseEvent) {
-    const pinned = Boolean(sidebarPrefs.pinnedGroupIds?.includes(group.group_id));
-    openMenuAt(event, [
-      {
-        type: "item",
-        id: "group-open",
-        label: "进入群聊",
-        icon: <IconMessages size={15} />,
-        onSelect: () => openGroup(group.group_id),
-      },
-      {
-        type: "item",
-        id: "group-pin",
-        label: pinned ? "取消置顶" : "置顶",
-        icon: <IconPin size={15} />,
-        onSelect: () => updateSidebarPrefs(cur => ({
-          ...cur,
-          pinnedGroupIds: toggleStringId(cur.pinnedGroupIds, group.group_id),
-        })),
-      },
-      {
-        type: "item",
-        id: "group-move-folder",
-        label: "移至文件夹",
-        icon: <IconFolder size={15} />,
-        submenu: buildMoveItemToFolderSubmenu(`group:${group.group_id}`),
-      },
-    ], `群聊 ${group.name} 菜单`);
-  }
-
-  function handleBotFolderContextMenu(folder: SidebarBotFolder, event: MouseEvent) {
-    openMenuAt(event, [
-      {
-        type: "item",
-        id: "folder-new-bot",
-        label: "新建 Bot",
-        icon: <IconBots size={15} />,
-        onSelect: () => { navigatePage("bots"); setTab("thread"); },
-      },
-      {
-        type: "item",
-        id: "folder-new-group",
-        label: "新建群聊到此文件夹",
-        icon: <IconMessages size={15} />,
-        onSelect: () => {
-          setPendingGroupFolderId(folder.id);
-          openGroup("");
-        },
-      },
-      {
-        type: "item",
-        id: "folder-new-subfolder",
-        label: "新建子文件夹",
-        icon: <IconFolderPlus size={15} />,
-        onSelect: () => setBotFolderDialog({ mode: "create", name: "", parentFolderId: folder.id }),
-      },
-      { type: "separator" },
-      {
-        type: "item",
-        id: "folder-rename",
-        label: "重命名文件夹",
-        icon: <IconPencil size={15} />,
-        onSelect: () => setBotFolderDialog({ mode: "rename", folderId: folder.id, name: folder.name }),
-      },
-      {
-        type: "item",
-        id: "folder-move",
-        label: "移至文件夹",
-        icon: <IconFolder size={15} />,
-        submenu: buildMoveFolderSubmenu(folder),
-      },
-      { type: "separator" },
-      {
-        type: "item",
-        id: "folder-delete",
-        label: "删除文件夹",
-        icon: <IconTrash size={15} />,
-        danger: true,
-        onSelect: () => updateSidebarPrefs(cur => deleteBotFolderReparenting(cur, folder.id)),
-      },
-    ], `文件夹 ${folder.name} 菜单`);
   }
 
   function handleThreadContextMenu(item: SidebarThreadItem, event: MouseEvent) {
@@ -3433,47 +3115,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
     })();
   }
 
-  function openGroup(groupId: string) {
-    navigatePage("groups");
-    gateway.selectGroup(groupId);
-  }
-
   const sidebar = (
     <OrcaSidebar
-      bots={gateway.bots}
-      groups={gateway.groups}
-      selectedGroupId={page === "groups" ? gateway.activeGroupId : undefined}
-      onOpenGroup={openGroup}
-      onCreateGroup={folderId => {
-        setPendingGroupFolderId(folderId ?? null);
-        openGroup("");
-      }}
-      onCreateBotFolder={parentFolderId =>
-        setBotFolderDialog({ mode: "create", name: "", parentFolderId: parentFolderId ?? null })
-      }
-      onToggleBotFolderCollapsed={folderId =>
-        updateSidebarPrefs(cur => ({
-          ...cur,
-          botFolders: (cur.botFolders ?? []).map(f =>
-            f.id === folderId ? { ...f, collapsed: !f.collapsed } : f,
-          ),
-        }))
-      }
-      onBotFolderContextMenu={handleBotFolderContextMenu}
-      onGroupContextMenu={handleGroupContextMenu}
       projects={gateway.projects}
       mounts={gateway.mounts}
       threads={sidebarThreadItems}
       terminals={terminals}
       onlineDevices={online}
       localNodeId={local?.node_id}
-      selectedId={page === "groups" ? "" : id}
+      selectedId={id}
       busy={busy}
       shortcutLabel={cmdKShortcut}
       preferences={sidebarPrefs}
       searchQuery={sidebarSearchQuery}
       onSearchQueryChange={setSidebarSearchQuery}
-      onBotsExpandedChange={expanded => updateSidebarPrefs(cur => ({ ...cur, botsExpanded: expanded }))}
       onToggleProjectCollapsed={projectId =>
         updateSidebarPrefs(cur => ({
           ...cur,
@@ -3483,9 +3138,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onRestoreHiddenProjects={() => updateSidebarPrefs(cur => ({ ...cur, hiddenProjectIds: [] }))}
       onOpenCommandPalette={() => setCmdkOpen(true)}
       onNewChat={startNewDraftInProject}
-      onNewProject={() => { navigatePage("board"); setTab("thread"); }}
-      onOpenBot={openBotMainChat}
-      onCreateBot={() => { navigatePage("bots"); setTab("thread"); }}
+      onNewProject={() => {
+        if (snapshot) {
+          setLauncher(snapshot);
+        } else {
+          startNewDraftInProject();
+        }
+      }}
       onSelectThread={t => {
         if (sidebarPrefs.unreadThreadIds?.includes(t.thread_id)) {
           updateSidebarPrefs(cur => ({
@@ -3500,7 +3159,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onOpenDeviceTerminal={targetNodeId =>
         run(() => spawn(targetNodeId, shell, { cwd: "", project_id: null, mount_id: null }, false, true))
       }
-      onBotContextMenu={handleBotContextMenu}
       onProjectContextMenu={handleProjectContextMenu}
       onThreadContextMenu={handleThreadContextMenu}
       onTerminalContextMenu={(pty, event) => handleTerminalContextMenu(pty, event, "sidebar")}
@@ -3752,13 +3410,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
               else openShell();
             },
           },
-          {
-            id: "open-board",
-            title: "打开项目看板",
-            description: "管理多节点挂载工程、卡片流转与验证门禁",
-            icon: "board",
-            onClick: () => { navigatePage("board"); setTab("thread"); },
-          },
         ]}
       />}
       {draftSwitchPending && <div className="row" role="status">正在切换目标设备…</div>}
@@ -3778,7 +3429,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         textareaRef={composerRef}
         modelEvent={events.findLast(event => event.event_kind === "model_changed")}
         adapter={thread?.adapter}
-        permissionMode={permissionDraftByThread[draftKey]?.mode ?? (thread ? (thread.permission_mode ?? "read_only") : "ask")}
+        permissionMode={permissionDraftByThread[draftKey]?.mode ?? (thread ? normalizePermissionMode(thread.permission_mode) : "ask")}
         persistedPermissionMode={activeEffectivePermissionMode}
         onPermissionModeChange={mode => setPermissionDraft(draftKey, mode)}
         workspacePath={!thread ? (draftWorkspaceByNode[snapshot.node_id]?.path ?? "") : undefined}
@@ -3849,9 +3500,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         })} onSend={send} onCancel={active && last ? () => cancel({ thread_id: id, turn_id: last.turn_id }) : undefined} />}
   </>;
 
-  const pageTitle = page === "groups"
-    ? gateway.groups.find(group => group.group_id === gateway.activeGroupId)?.name ?? "新建群聊"
-    : page === "studio" && terminal ? terminal.title
+  const pageTitle = page === "studio" && terminal ? terminal.title
     : page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1];
 
   return <Workbench rail={rail} sidebar={sidebar} inspector={details} inspectorOpen={inspector}
@@ -3862,7 +3511,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     desktopController={desktop.controller}
     title={pageTitle}
     onOpenCommandPalette={() => setCmdkOpen(true)}
-    commandPaletteVisible={desktop.isDesktop && (!isWorkspaceView || sidebarCollapsed || desktop.platform === "macos")}
+    commandPaletteVisible={desktop.isDesktop}
     topbar={<>
       {!desktop.isDesktop && (!isWorkspaceView || sidebarCollapsed) && <Button className="topbar-command-pill" aria-label="搜索或命令" title={`打开命令面板 (${cmdKShortcut})`}
         onClick={() => setCmdkOpen(true)}>
@@ -3885,75 +3534,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       ariaLabel={contextMenu?.ariaLabel}
       onClose={closeContextMenu}
     />
-    <Dialog
-      title={botFolderDialog?.mode === "rename" ? "重命名文件夹" : "新建文件夹"}
-      open={Boolean(botFolderDialog)}
-      onOpenChange={open => { if (!open) setBotFolderDialog(null); }}
-    >
-      {botFolderDialog && (
-        <form
-          className="stack"
-          onSubmit={e => {
-            e.preventDefault();
-            const trimmed = botFolderDialog.name.trim();
-            if (!trimmed) return;
-            if (botFolderDialog.mode === "create") {
-              const newFolderId = `bf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-              updateSidebarPrefs(cur => {
-                const nextFolders: SidebarBotFolder[] = [
-                  ...(cur.botFolders ?? []),
-                  {
-                    id: newFolderId,
-                    name: trimmed,
-                    collapsed: false,
-                    parentFolderId: botFolderDialog.parentFolderId,
-                  },
-                ];
-                const nextMap = { ...(cur.botFolderMap ?? {}) };
-                if (botFolderDialog.moveItemKey) {
-                  nextMap[botFolderDialog.moveItemKey] = newFolderId;
-                }
-                return {
-                  ...cur,
-                  botsExpanded: true,
-                  botFolders: nextFolders,
-                  botFolderMap: nextMap,
-                };
-              });
-              if (botFolderDialog.openCreateGroupAfter) {
-                setPendingGroupFolderId(newFolderId);
-                openGroup("");
-              }
-            } else {
-              updateSidebarPrefs(cur => ({
-                ...cur,
-                botFolders: (cur.botFolders ?? []).map(f =>
-                  f.id === botFolderDialog.folderId ? { ...f, name: trimmed } : f,
-                ),
-              }));
-            }
-            setBotFolderDialog(null);
-          }}
-        >
-          <label>
-            文件夹名称
-            <Input
-              autoFocus
-              aria-label="文件夹名称"
-              placeholder="输入文件夹名称…"
-              value={botFolderDialog.name}
-              onChange={e => setBotFolderDialog(cur => (cur ? { ...cur, name: e.target.value } : null))}
-            />
-          </label>
-          <div className="row justify-end">
-            <Button onClick={() => setBotFolderDialog(null)}>取消</Button>
-            <Button type="submit" className="primary" disabled={!botFolderDialog.name.trim()}>
-              {botFolderDialog.mode === "rename" ? "保存名称" : "创建文件夹"}
-            </Button>
-          </div>
-        </form>
-      )}
-    </Dialog>
     <Dialog
       title="更改终端标题"
       open={Boolean(renamingTerminal)}
@@ -4047,41 +3627,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
         {error}
       </>
     )}
-    {page === "groups" && <GroupChatPanel
-      key={gateway.activeGroupId} embedded busy={busy}
-      groups={gateway.groups} activeGroupId={gateway.activeGroupId}
-      availableBots={gateway.bots} messages={gateway.groupMessages}
-      nodeLabels={Object.fromEntries(nodes.map(node => [node.id, node.name]))}
-      onCancelCreate={() => { setPendingGroupFolderId(null); navigatePage("studio"); }}
-      onCreateGroup={async payload => {
-        const epoch = chatNavEpochRef.current;
-        const targetFolderId = pendingGroupFolderId;
-        const groupId = await gateway.createGroup(payload);
-        if (targetFolderId) {
-          assignBotItemToFolder(`group:${groupId}`, targetFolderId);
-          setPendingGroupFolderId(null);
-        }
-        if (pageRef.current === "groups" && epoch === chatNavEpochRef.current) gateway.selectGroup(groupId);
-      }}
-      onAddMember={gateway.addGroupMember} onRemoveMember={gateway.removeGroupMember}
-      onSendMessage={gateway.postGroupMessage}
-    />}
-    {page === "board" && <BoardWorkbench
-      projects={gateway.projects} mounts={gateway.mounts} issues={gateway.issues}
-      nodes={nodes} profiles={gateway.profiles}
-      commentsByIssue={gateway.commentsByIssue} artifactsByIssue={gateway.artifactsByIssue}
-      selectedProjectId={boardProjectId} selectedIssueId={boardIssueId}
-      onSelectProject={setBoardProjectId} onSelectIssue={setBoardIssueId}
-      busy={busy}
-      onProjectUpsert={gateway.upsertProject} onProjectDelete={gateway.deleteProject}
-      onMountUpsert={gateway.upsertMount} onMountDelete={gateway.deleteMount}
-      onIssueCreate={gateway.createIssue} onIssueUpdate={gateway.updateIssue}
-      onIssueMove={gateway.moveIssue} onIssueDelete={gateway.deleteIssue}
-      onLoadComments={gateway.loadIssueComments} onCommentAdd={gateway.addIssueComment}
-      onVerifyRun={gateway.runIssueVerify} onLoadArtifacts={gateway.loadIssueArtifacts}
-      onInspectTrace={inspectIssueTrace}
-      authorId={local?.display_name ?? "human"}
-    />}
     {page === "observability" && <div className="page observability">
       <Tabs.Root className="observability-tabs" value={obsTab}
         onValueChange={value => setObsTab(value as "dashboard" | "trace")}>
@@ -4109,38 +3654,21 @@ export function App({ socketFactory, onBackgroundPermission }: {
           <TraceWaterfallPanel
             waterfall={gateway.traceWaterfall}
             nodes={nodes}
-            issues={gateway.issues}
             initialTraceId={traceSeed.trace_id}
             initialIssueId={traceSeed.issue_id}
             loading={gateway.traceWaterfallLoading}
             busy={busy}
             error={gateway.traceWaterfallError}
             onQuery={gateway.loadTraceWaterfall}
-            onJumpToIssue={issueId => {
-              const targetIssue = gateway.issues.find(i => i.issue_id === issueId);
-              if (targetIssue) jumpToIssue(targetIssue.project_id, targetIssue.issue_id);
-            }}
           />
         </Tabs.Content>
       </Tabs.Root>
     </div>}
-    {page === "bots" && <BotStudioPanel
-      bots={gateway.bots} nodes={nodes} profiles={gateway.profiles}
-      projects={gateway.projects} takeovers={gateway.takeovers}
-      initialBotId={selectedBotStudioId || undefined}
-      busy={busy}
-      bindingRevisions={gateway.bindingRevisions} onBindingList={gateway.listBotBindings} onBindingDelete={gateway.deleteBotBinding}
-      onBotUpsert={gateway.upsertBot} onBotDelete={gateway.deleteBot}
-      onBotWake={gateway.wakeBot} onBotSleep={gateway.sleepBot}
-      onMindGet={gateway.getBotMind} onMindPut={gateway.putBotMind}
-      onMindHistory={gateway.getBotMindHistory} onMindRollback={gateway.rollbackBotMind}
-      onTakeoverBind={gateway.bindTakeover} onTakeoverUnbind={gateway.unbindTakeover}
-    />}
     {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
       pendingRequestIds={gateway.pendingApprovalIds}
       onResolveProposal={gateway.resolveProposal}
-      alerts={gateway.inboxAlerts} projects={gateway.projects} nodes={nodes} onJumpToIssue={jumpToIssue}
+      alerts={gateway.inboxAlerts} projects={gateway.projects} nodes={nodes}
       drafts={drafts} onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
       onCancel={cancel} onResolve={resolvePermission} />}
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}

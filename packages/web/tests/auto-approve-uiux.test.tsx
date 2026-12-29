@@ -213,9 +213,9 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     });
 
     // Select auto on blank draft Composer
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
-    expect(screen.getByRole("button", { name: "权限模式：自动放行" }).getAttribute("data-permission-mode")).toBe("auto");
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
+    expect(screen.getByRole("button", { name: "权限模式：帮我批准" }).getAttribute("data-permission-mode")).toBe("auto");
 
     // Launch a Chat Worker via WorkerLauncher -> must inherit permission_mode: "auto"
     await clickButton("新建 Worker");
@@ -231,27 +231,27 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     });
 
     // Newly created thread retains auto in Composer pill
-    const createdPermBtn = screen.getByRole("button", { name: "权限模式：自动放行" });
+    const createdPermBtn = screen.getByRole("button", { name: "权限模式：帮我批准" });
     expect(createdPermBtn.getAttribute("data-permission-mode")).toBe("auto");
-    expect(createdPermBtn.textContent).toContain("自动放行");
+    expect(createdPermBtn.textContent).toContain("帮我批准");
 
     // Starting a brand-new blank draft resets cleanly to default "ask" (blank draft was cleared after launch)
     await clickButton("新建对话");
-    expect(screen.getByRole("button", { name: "权限模式：每次询问" }).getAttribute("data-permission-mode")).toBe("ask");
+    expect(screen.getByRole("button", { name: "权限模式：请求批准" }).getAttribute("data-permission-mode")).toBe("ask");
   });
 
-  it("keeps permission_mode: auto when creating thread directly from blank draft send", async () => {
+  it("keeps permission_mode: auto and full_access when creating thread directly from blank draft send", async () => {
     const { calls } = await mountApp({
       replies: {
         "thread.create": ({ permission_mode }: { permission_mode?: PermissionMode }) =>
-          makeThread({ thread_id: "t-direct-auto", permission_mode }),
+          makeThread({ thread_id: `t-direct-${permission_mode}`, permission_mode }),
         "thread.subscribe": [],
         "thread.prompt": "turn-1",
       },
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Run tests in workspace" } });
     await clickButton("发送");
 
@@ -261,7 +261,23 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
         permission_mode: "auto",
       }),
     });
-    expect(screen.getByRole("button", { name: "权限模式：自动放行" }).getAttribute("data-permission-mode")).toBe("auto");
+    expect(screen.getByRole("button", { name: "权限模式：帮我批准" }).getAttribute("data-permission-mode")).toBe("auto");
+
+    // New blank draft -> select full_access (完全访问) -> thread.create sends full_access
+    await clickButton("新建对话");
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /完全访问/ }));
+    expect(screen.getByRole("button", { name: "权限模式：完全访问" }).getAttribute("data-permission-mode")).toBe("full_access");
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "YOLO deploy script" } });
+    await clickButton("发送");
+
+    expect(calls).toContainEqual({
+      method: "thread.create",
+      params: expect.objectContaining({
+        permission_mode: "full_access",
+      }),
+    });
+    expect(screen.getByRole("button", { name: "权限模式：完全访问" }).getAttribute("data-permission-mode")).toBe("full_access");
   });
 
   it("shows next-turn permission hint when switching mode mid-turn, clears when turn completes, and sends new permission_mode on next turn", async () => {
@@ -279,45 +295,45 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     });
 
     await clickButton("Codex · t-mid");
-    expect(screen.getByRole("button", { name: "权限模式：每次询问" }).getAttribute("data-permission-mode")).toBe("ask");
+    expect(screen.getByRole("button", { name: "权限模式：请求批准" }).getAttribute("data-permission-mode")).toBe("ask");
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
 
     // Switch to auto while turn-1 is running -> hint shows
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
-    expect(screen.getByText("权限已切换为「自动放行」，将在下一轮生效")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
+    expect(screen.getByText("权限已切换为「帮我批准」，将在下一轮生效")).toBeTruthy();
 
     // Revert back to ask -> hint disappears
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：自动放行" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /每次询问/ }));
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：帮我批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /请求批准/ }));
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
 
-    // Switch to auto again while running -> hint reappears
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
-    expect(screen.getByText("权限已切换为「自动放行」，将在下一轮生效")).toBeTruthy();
+    // Switch to full_access while running -> hint reappears
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /完全访问/ }));
+    expect(screen.getByText("权限已切换为「完全访问」，将在下一轮生效")).toBeTruthy();
 
-    // Turn 1 finishes -> hint disappears, but Composer retains auto selection
+    // Turn 1 finishes -> hint disappears, but Composer retains full_access selection
     push("event.thread_event", {
       event: makeEvent("t-mid", 3, "turn_completed", { final_text: "Done turn 1" }, "turn-1"),
     });
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
-    expect(screen.getByRole("button", { name: "权限模式：自动放行" }).getAttribute("data-permission-mode")).toBe("auto");
+    expect(screen.getByRole("button", { name: "权限模式：完全访问" }).getAttribute("data-permission-mode")).toBe("full_access");
 
-    // Send next turn -> carries permission_mode: "auto"
-    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Second turn with auto" } });
+    // Send next turn -> carries permission_mode: "full_access"
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Second turn with full_access" } });
     await clickButton("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
       params: {
         thread_id: "t-mid",
-        text: "Second turn with auto",
-        permission_mode: "auto",
+        text: "Second turn with full_access",
+        permission_mode: "full_access",
       },
     });
   });
 
-  it("displays auto-approve safety-boundary note in ThreadApprovalBar only for auto-mode threads and preserves legacy read_only default", async () => {
+  it("displays auto-approve safety-boundary note in ThreadApprovalBar only for auto-mode threads and normalizes legacy read_only/undefined to ask", async () => {
     const tAuto = makeThread({ thread_id: "t-auto", permission_mode: "auto", last_seq: 2, status: "running" });
     const tAsk = makeThread({ thread_id: "t-ask", permission_mode: "ask", last_seq: 2, status: "running" });
     const tLegacy = makeThread({ thread_id: "t-legacy", last_seq: 2, status: "idle" });
@@ -343,7 +359,7 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
       created_at_ms: 1_700_000_000_100,
     };
 
-    const expectedBoundaryNote = "当前为工作区自动放行；该操作超出工作区范围或属于需人工确认的敏感/高危操作";
+    const expectedBoundaryNote = "当前为「帮我批准」模式；该操作超出工作区范围或属于需人工确认的敏感/高危操作";
 
     await mountApp({
       threads: [tAuto, tAsk, tLegacy],
@@ -373,17 +389,17 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     expect(within(askRegion).queryByRole("note")).toBeNull();
     expect(within(askRegion).queryByText(expectedBoundaryNote)).toBeNull();
 
-    // Legacy thread without permission_mode -> defaults to read_only (只读)
+    // Legacy thread without permission_mode -> normalizes to ask (请求批准)
     await clickButton("Codex · t-legacy");
-    const legacyPermBtn = screen.getByRole("button", { name: "权限模式：只读" });
-    expect(legacyPermBtn.getAttribute("data-permission-mode")).toBe("read_only");
-    expect(legacyPermBtn.textContent).toContain("只读");
+    const legacyPermBtn = screen.getByRole("button", { name: "权限模式：请求批准" });
+    expect(legacyPermBtn.getAttribute("data-permission-mode")).toBe("ask");
+    expect(legacyPermBtn.textContent).toContain("请求批准");
   });
 
   it("P1-1: tracks active queued turn frozen_config.permission_mode in both directions (ask->auto and auto->ask) for Composer hint and ThreadApprovalBar", async () => {
     const tAsk = makeThread({ thread_id: "t-q-ask", permission_mode: "ask", last_seq: 2, status: "running" });
     const tAuto = makeThread({ thread_id: "t-q-auto", permission_mode: "auto", last_seq: 2, status: "running" });
-    const expectedBoundaryNote = "当前为工作区自动放行；该操作超出工作区范围或属于需人工确认的敏感/高危操作";
+    const expectedBoundaryNote = "当前为「帮我批准」模式；该操作超出工作区范围或属于需人工确认的敏感/高危操作";
 
     const reqForQueuedAuto: PermissionRequest = {
       request_id: "perm-q-auto",
@@ -456,9 +472,9 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
 
     // Direction 1: persisted "ask" thread runs turn 1, user switches to "auto" and queues turn 2
     await clickButton("Codex · t-q-ask");
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
-    expect(screen.getByText("权限已切换为「自动放行」，将在下一轮生效")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
+    expect(screen.getByText("权限已切换为「帮我批准」，将在下一轮生效")).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Queued auto run" } });
     await clickButton(/加入队列/);
@@ -488,9 +504,9 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     expect(within(askThreadApproval).getByRole("note").textContent).toBe(expectedBoundaryNote);
 
     // Switching to "ask" while Turn 2 (frozen auto) is running DOES show next-turn hint
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：自动放行" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /每次询问/ }));
-    expect(screen.getByText("权限已切换为「每次询问」，将在下一轮生效")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：帮我批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /请求批准/ }));
+    expect(screen.getByText("权限已切换为「请求批准」，将在下一轮生效")).toBeTruthy();
 
     // Direction 2: persisted "auto" thread running queued Turn 2 with frozen_config.permission_mode = "ask"
     replies["inbox.list"] = [reqForQueuedAsk];
@@ -502,11 +518,11 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     const autoThreadApproval = screen.getByRole("region", { name: "当前会话待审批" });
     expect(within(autoThreadApproval).queryByRole("note")).toBeNull();
     expect(within(autoThreadApproval).queryByText(expectedBoundaryNote)).toBeNull();
-    expect(screen.getByText("权限已切换为「自动放行」，将在下一轮生效")).toBeTruthy();
+    expect(screen.getByText("权限已切换为「帮我批准」，将在下一轮生效")).toBeTruthy();
 
     // Switching Composer to "ask" matches running frozen "ask" -> hint clears
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：自动放行" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /每次询问/ }));
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：帮我批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /请求批准/ }));
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
   });
 
@@ -532,13 +548,13 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
     });
 
     // 1. On blank draft page, select auto without sending
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
-    expect(screen.getByRole("button", { name: "权限模式：自动放行" }).getAttribute("data-permission-mode")).toBe("auto");
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
+    expect(screen.getByRole("button", { name: "权限模式：帮我批准" }).getAttribute("data-permission-mode")).toBe("auto");
 
     // 2. Navigate to existing thread t-exist (shows ask)
     await clickButton("Codex · t-exist");
-    expect(screen.getByRole("button", { name: "权限模式：每次询问" }).getAttribute("data-permission-mode")).toBe("ask");
+    expect(screen.getByRole("button", { name: "权限模式：请求批准" }).getAttribute("data-permission-mode")).toBe("ask");
 
     // 3. Launch new Chat Worker from existing thread -> MUST default to "ask", NOT silently inherit hidden blank-draft "auto"
     await clickButton("新建 Worker");
@@ -553,11 +569,11 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
         permission_mode: "ask",
       }),
     );
-    expect(screen.getByRole("button", { name: "权限模式：每次询问" }).getAttribute("data-permission-mode")).toBe("ask");
+    expect(screen.getByRole("button", { name: "权限模式：请求批准" }).getAttribute("data-permission-mode")).toBe("ask");
 
     // 4. Return to blank draft -> blank draft's auto selection MUST NOT have been cleared by the existing-thread launch
     await clickButton("新建对话");
-    expect(screen.getByRole("button", { name: "权限模式：自动放行" }).getAttribute("data-permission-mode")).toBe("auto");
+    expect(screen.getByRole("button", { name: "权限模式：帮我批准" }).getAttribute("data-permission-mode")).toBe("auto");
 
     // 5. Launch from blank draft page -> inherits auto and clears blank draft afterwards
     await clickButton("新建 Worker");
@@ -572,6 +588,6 @@ describe("Auto-approve UI/UX & permission state sync (web e2e)", () => {
         permission_mode: "auto",
       }),
     );
-    expect(screen.getByRole("button", { name: "权限模式：自动放行" }).getAttribute("data-permission-mode")).toBe("auto");
+    expect(screen.getByRole("button", { name: "权限模式：帮我批准" }).getAttribute("data-permission-mode")).toBe("auto");
   });
 });
