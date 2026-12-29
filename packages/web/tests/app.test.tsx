@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, expect, it, vi } from "vitest";
 import type { DiffFile, NodeAgentSlotConfig, NodeSettingsSnapshot, PermissionRequest, ReviewBatchSubmission } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
 
 const codex: NodeAgentSlotConfig = {
   adapter: { slot: "codex" }, label: "Codex", enabled: true, binary_path: null,
@@ -117,7 +118,20 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
 }
 
 async function click(label: string) {
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: label })); });
+  if (label === "新建对话") {
+    openNewChatDraft(true);
+    await act(async () => {});
+    return;
+  }
+  if (label.startsWith("Codex · ")) {
+    openThreadInWorkspace(label);
+    await act(async () => {});
+    return;
+  }
+  const normalized = label.startsWith("关闭 Chat Worker · ")
+    ? label.replace(/^关闭 Chat Worker · /, "关闭 ")
+    : label;
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: normalized })); });
 }
 
 function quota(node_id: string, spent = 0) {
@@ -137,6 +151,9 @@ const changes: DiffFile[] = ["a.ts", "b.ts"].map(path => ({
 }));
 
 function typeIn(label: string, value: string) {
+  if (label === "消息" && !screen.queryByLabelText("消息")) {
+    openNewChatDraft();
+  }
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
@@ -342,6 +359,7 @@ it("sends null when clearing the program path, model and effort", async () => {
 
 it("uses only enabled engines and immediately reselects after a revisioned patch", async () => {
   const { calls, replies } = await mount();
+  openNewChatDraft();
   fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
   const picker1 = screen.getByRole("dialog", { name: "选择模型与智能体" });
   expect(within(picker1).queryByRole("tab", { name: "Claude" })).toBeNull();
@@ -400,6 +418,7 @@ it("renders the SystemPi probe and writes masked provider credentials with the p
   expect(screen.getByText("已配置")).toBeTruthy();
   expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
   await click("工作区");
+  openNewChatDraft();
   fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
   const picker = screen.getByRole("dialog", { name: "选择模型与智能体" });
   fireEvent.click(within(picker).getByRole("tab", { name: "Hitch Agent" }));
@@ -441,7 +460,9 @@ it("synchronizes both themes, favicon and browser chrome and opens mobile Diff",
   expect(document.querySelector("meta")!.content).toBe("#F5F5F5");
   expect(document.querySelector("link")!.media).toBe("not all");
   await click("切换侧栏");
-  await click("新建对话");
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /Home/ }));
+  });
   expect(screen.queryByRole("dialog")).toBeNull();
   await click("变更");
   expect(screen.getByRole("button", { name: "变更" }).getAttribute("aria-pressed")).toBe("true");
@@ -457,7 +478,7 @@ it("keeps unsent text on a new thread when the gateway refuses a prompt", async 
   replies["thread.create"] = { thread_id: "new", origin_node_id: "local", adapter: { slot: "codex" } };
   replies["thread.subscribe"] = [];
   replies["thread.prompt"] = new Error("Thread busy");
-  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Retry this" } });
+  typeIn("消息", "Retry this");
   await click("发送");
   expect(screen.getByRole("alert").textContent).toContain("Thread busy");
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Retry this");
@@ -470,7 +491,7 @@ it("creates and subscribes before prompting, streams responses and removes rolle
   replies["thread.prompt"] = "turn";
   replies["thread.set_model"] = replies["thread.create"];
   replies["thread.rollback"] = { seq_before_turn: 0, turn_id: "turn", thread_id: "new" };
-  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Hello" } });
+  typeIn("消息", "Hello");
   fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
   const dlg = screen.getByRole("dialog", { name: "选择模型与智能体" });
   fireEvent.click(within(dlg).getByRole("button", { name: "推理强度：高" }));
@@ -730,12 +751,13 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   replies["pty.spawn"] = shell;
   replies["pty.attach"] = { ...shell, snapshot_base64: "" };
   await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, code: "Backquote" }); });
-  const drawer = screen.getByLabelText("终端抽屉");
-  expect(drawer.querySelector(".xterm")).toBeTruthy();
+  expect(screen.queryByLabelText("终端抽屉")).toBeNull();
   expect(calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({ cwd: "/example", session_kind: shell.session_kind }) });
   expect(document.querySelectorAll(".xterm")).toHaveLength(2);
   fireEvent.click(within(tabs).getByRole("button", { name: "Split Down" }));
   expect(screen.getByLabelText("Split Down").getAttribute("aria-pressed")).toBe("true");
+  // Focus back to TUI tab Pi so review annotation targets p
+  await act(async () => { fireEvent.click(within(tabs).getByRole("button", { name: "Pi" })); });
   expect(calls).toContainEqual({ method: "workspace.diff", params: { thread_id: "t", turn_id: "turn" } });
   const review = within(screen.getByLabelText("工作区变更"));
   fireEvent.click(review.getByText("added"));
@@ -752,7 +774,7 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   expect(screen.queryByText(/Exited \(9\)/)).toBeNull();
   push("event.pty_exited", { pty_id: "p", origin_node_id: "local", exit_code: 3 });
   expect(screen.getByText(/Exited \(3\)/)).toBeTruthy();
-  await act(async () => { fireEvent.click(within(tabs).getByRole("button", { name: "关闭 Terminal Worker · Pi" })); });
+  await act(async () => { fireEvent.click(within(tabs).getByRole("button", { name: "关闭 Pi" })); });
   expect(calls).toContainEqual({ method: "pty.detach", params: { pty_id: "p", target_node_id: "local" } });
   expect(calls.some(c => c.method === "pty.kill")).toBe(false);
 });
@@ -789,18 +811,17 @@ it("addresses the standalone PTY worktree and opens a single automatic shell the
   await click("终端");
   typeIn("目录策略", "new");
   await click("启动 Worker");
-  const drawer = await screen.findByLabelText("终端抽屉");
+  await waitFor(() => expect(calls.filter(c => c.method === "pty.spawn")).toHaveLength(2));
   expect(calls).toContainEqual({ method: "workspace.diff", params: { thread_id: "worker", turn_id: "worker" } });
   expect(calls.filter(c => c.method === "pty.spawn").map(c => c.params)).toEqual([
     expect.objectContaining({ cwd: "/repo", create_new_worktree: true }),
     expect.objectContaining({ cwd: "/repo-isolated", create_new_worktree: false, session_kind: shell.session_kind }),
   ]);
-  await act(async () => { fireEvent.click(await within(drawer).findByText("适配本机宽度")); });
+  const shellPane = screen.getByLabelText("bash");
+  await act(async () => { fireEvent.click(await within(shellPane).findByText("适配本机宽度")); });
   expect(calls).toContainEqual({ method: "pty.resize", params: {
     target_node_id: "local", pty_id: "shell", cols: 80, rows: 24, take_control: true,
   } });
-  fireEvent.click(within(drawer).getByRole("button", { name: "bash · 收起终端" }));
-  expect(within(drawer).getByRole("button", { name: "bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
 });
 
 const server = { node_id: "remote", alias: "DevBox", endpoint_url: "ws://dev.test:9400/mesh",
@@ -1024,12 +1045,14 @@ it("routes remote Shell tabs, reload, detach, shell menu and enabled Worker choi
     target_node_id: "remote", session_kind: shell.session_kind, cwd: null }) });
   const attach = { method: "pty.attach", params: { target_node_id: "remote", pty_id: "p", last_byte_offset: 0 } };
   await waitFor(() => expect(first.calls).toContainEqual(attach));
-  expect(within(screen.getByLabelText("会话标签")).getByText("DevBox · zsh")).toBeTruthy();
+  expect(within(screen.getByLabelText("会话标签")).getByText("zsh")).toBeTruthy();
   cleanup();
   const { calls, replies } = await mount(false, undefined, [], { ...initial,
+    "pty.kill": null,
     "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote" ? [shell] : [] });
   await waitFor(() => expect(calls).toContainEqual(attach));
-  await click("关闭 DevBox · zsh");
+  await click("关闭 zsh");
+  expect(calls).toContainEqual({ method: "pty.kill", params: { target_node_id: "remote", pty_id: "p" } });
   expect(calls).toContainEqual({ method: "pty.detach", params: { target_node_id: "remote", pty_id: "p" } });
   await click("打开终端");
   await click("DevBox");
@@ -1402,16 +1425,16 @@ it("supports Ctrl+K CommandPalette, Ctrl+B sidebar collapse, Ctrl+, settings and
   replies["workspace.diff"] = changes;
 
   // Empty state exposes real quick actions (without retired board action)
-  expect(screen.getByRole("button", { name: /发起编码对话/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: /打开工程终端/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /新建 Agent 对话/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /新建终端/ })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /打开项目看板/ })).toBeNull();
 
   // Workspace view: Ctrl+B collapses and restores the desktop sidebar
-  expect(screen.getByLabelText("筛选对话")).toBeTruthy();
+  expect(screen.getByLabelText("筛选项目与工作区")).toBeTruthy();
   await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "b" }); });
-  expect(screen.queryByLabelText("筛选对话")).toBeNull();
+  expect(screen.queryByLabelText("筛选项目与工作区")).toBeNull();
   await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "b" }); });
-  expect(screen.getByLabelText("筛选对话")).toBeTruthy();
+  expect(screen.getByLabelText("筛选项目与工作区")).toBeTruthy();
 
   // Ctrl+, navigates straight to Settings
   await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "," }); });
@@ -1447,10 +1470,9 @@ it("P1-6: lets Ctrl+B, Ctrl+K and Ctrl+, pass through to @xterm/xterm while keep
   replies["pty.spawn"] = shellPty;
   replies["pty.attach"] = { ...shellPty, snapshot_base64: "" };
 
-  // Open terminal drawer with Ctrl+`
+  // Open terminal tab with Ctrl+`
   await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, code: "Backquote" }); });
-  const drawer = screen.getByLabelText("终端抽屉");
-  const xtermRoot = drawer.querySelector(".xterm") as HTMLElement;
+  const xtermRoot = document.querySelector(".session-pane .xterm") as HTMLElement;
   expect(xtermRoot).toBeTruthy();
   const xtermInput = (xtermRoot.querySelector("textarea") ?? xtermRoot) as HTMLElement;
 
@@ -1458,7 +1480,7 @@ it("P1-6: lets Ctrl+B, Ctrl+K and Ctrl+, pass through to @xterm/xterm while keep
   const ctrlB = new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true, cancelable: true });
   await act(async () => { xtermInput.dispatchEvent(ctrlB); });
   expect(ctrlB.defaultPrevented).toBe(false);
-  expect(screen.getByLabelText("筛选对话")).toBeTruthy();
+  expect(screen.getByLabelText("筛选项目与工作区")).toBeTruthy();
 
   // Ctrl+K inside .xterm must NOT open CommandPalette and must NOT be prevented
   const ctrlK = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true });
@@ -1479,13 +1501,12 @@ it("P1-6: lets Ctrl+B, Ctrl+K and Ctrl+, pass through to @xterm/xterm while keep
   expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
   await act(async () => { fireEvent.keyDown(window, { key: "Escape" }); });
 
-  // Ctrl+` inside .xterm still toggles the terminal drawer
+  // Ctrl+` inside .xterm still handled by Hitch (spawns terminal tab)
   const ctrlBackquote = new KeyboardEvent("keydown", {
     key: "`", code: "Backquote", ctrlKey: true, bubbles: true, cancelable: true,
   });
   await act(async () => { xtermInput.dispatchEvent(ctrlBackquote); });
   expect(ctrlBackquote.defaultPrevented).toBe(true);
-  expect(within(drawer).getByRole("button", { name: "bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
 });
 
 it("wires Lody message queue events/RPCs and turn continuation lifecycle end-to-end", async () => {
@@ -1899,9 +1920,9 @@ it("PM-540: renders unified ThreadApprovalBar above Composer even with empty tim
     "thread.subscribe": [],
   });
 
-  // Sidebar indicates awaiting_permission from the exact same requests store
-  const threadBtn = screen.getByRole("button", { name: "Codex · t1" });
-  expect(threadBtn.querySelector(".status-dot.warn")).toBeTruthy();
+  // Sidebar workspace row indicates awaiting_permission from the exact same requests store
+  const homeBtn = screen.getByRole("button", { name: /Home/ });
+  expect(homeBtn.querySelector(".status-dot.warn")).toBeTruthy();
 
   await click("Codex · t1");
 

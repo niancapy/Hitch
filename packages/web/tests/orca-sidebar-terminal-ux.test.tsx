@@ -12,6 +12,8 @@ import type {
   ThreadSummary,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { HOME_WORKSPACE_ID, WORKSPACE_TABS_STORAGE_KEY } from "../src/workspaceTabs";
+import { openThreadInWorkspace } from "./testHelpers";
 
 afterEach(() => {
   cleanup();
@@ -293,31 +295,42 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
 
     const { calls } = await mountApp({
       terminals: [pty1, pty2],
+      initialStorage: {
+        [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({
+          [HOME_WORKSPACE_ID]: {
+            tabs: [
+              { id: "pty/pty-a", kind: "terminal", ptyId: "pty-a", title: "zsh" },
+              { id: "pty/pty-b", kind: "terminal", ptyId: "pty-b", title: "bash" },
+            ],
+            activeTabId: "pty/pty-a",
+          },
+        }),
+      },
       replies: {
         "pty.attach": ({ pty_id }: { pty_id: string }) => ({ ...(pty_id === "pty-a" ? pty1 : pty2), snapshot_base64: "" }),
       },
     });
 
-    // Right-click pty-a in sidebar -> opens context menu -> click "关闭"
-    const ptyABtn = screen.getByRole("button", { name: /^zsh\s*运行中$/ });
-    fireEvent.contextMenu(ptyABtn.closest(".sidebar-terminal-row")!, { clientX: 60, clientY: 360 });
+    // Right-click pty-a in WorkspaceTabBar -> opens context menu -> click "关闭"
+    const ptyABtn = screen.getByRole("button", { name: "zsh" });
+    fireEvent.contextMenu(ptyABtn.closest(".ws-tab")!, { clientX: 60, clientY: 40 });
     const menu = screen.getByRole("menu");
     await act(async () => {
       fireEvent.click(within(menu).getByRole("menuitem", { name: /^关闭\s*(⌘W|Ctrl\+W)$/ }));
     });
 
     expect(calls).toContainEqual({ method: "pty.kill", params: { target_node_id: "local", pty_id: "pty-a" } });
-    expect(screen.queryByRole("button", { name: /^zsh\s*运行中$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "zsh" })).toBeNull();
 
     // Inline × close button on pty-b also kills and removes it
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "关闭终端 bash" }));
+      fireEvent.click(screen.getByRole("button", { name: "关闭 bash" }));
     });
     expect(calls).toContainEqual({ method: "pty.kill", params: { target_node_id: "local", pty_id: "pty-b" } });
-    expect(screen.queryByRole("button", { name: /^bash\s*运行中$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "bash" })).toBeNull();
   });
 
-  it("renders slim Orca sidebar (Projects -> nested Sessions, without Bots section) in App", async () => {
+  it("renders slim Orca sidebar (Projects -> Workspaces, without Bots section) in App", async () => {
     const project: ProjectSummary = {
       project_id: "p-hitch",
       name: "Hitch",
@@ -347,6 +360,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       trace_id: "tr-h",
       thread_kind: "direct",
       project_id: "p-hitch",
+      mount_id: "m-hitch",
       issue_id: null,
       bot_id: null,
       adapter: { slot: "codex" },
@@ -361,7 +375,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
 
     expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
     const projectRegion = screen.getByRole("region", { name: "项目 Hitch" });
-    expect(within(projectRegion).getByRole("button", { name: "Codex · t-hitch-" })).toBeTruthy();
+    expect(within(projectRegion).getByRole("button", { name: "工作区 Hitch" })).toBeTruthy();
   });
 
   it("P0-1: starts cleanly when hitch.sidebar.prefs contains corrupted non-array/non-string fields", async () => {
@@ -378,7 +392,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
         }),
       },
     });
-    expect(screen.getByRole("textbox", { name: "筛选对话" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();
   });
 
   it("P0-2: cross-thread right-click Handoff locks target thread B and blocks submission if B fails to subscribe (never submits A)", async () => {
@@ -430,17 +444,18 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       },
     });
 
-    // Select Thread A first
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Codex · t-a" }));
-    });
+    // Open Thread A and Thread B as tabs, then select Thread A
+    openThreadInWorkspace("Codex · t-b");
+    await act(async () => {});
+    openThreadInWorkspace("Codex · t-a");
+    await act(async () => {});
 
-    // Right-click Thread B and choose "移交对话"
-    const rowB = screen.getByRole("button", { name: "Codex · t-b" }).closest(".orca-session-row")!;
-    fireEvent.contextMenu(rowB, { clientX: 80, clientY: 200 });
+    // Right-click Thread B tab and choose "换引擎接力"
+    const tabB = screen.getByRole("button", { name: "Codex · t-b" }).closest(".ws-tab")!;
+    fireEvent.contextMenu(tabB, { clientX: 80, clientY: 40 });
     const menu = screen.getByRole("menu");
     await act(async () => {
-      fireEvent.click(within(menu).getByRole("menuitem", { name: "移交对话" }));
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "换引擎接力" }));
     });
 
     // Either dialog shows error with disabled submit button, or error is reported and submit is blocked
@@ -480,13 +495,14 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
         },
       },
     });
+    openThreadInWorkspace("Codex · t-b");
+    await act(async () => {});
+    openThreadInWorkspace("Codex · t-a");
+    await act(async () => {});
+    const okTabB = screen.getByRole("button", { name: "Codex · t-b" }).closest(".ws-tab")!;
+    fireEvent.contextMenu(okTabB, { clientX: 80, clientY: 40 });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Codex · t-a" }));
-    });
-    const okRowB = screen.getByRole("button", { name: "Codex · t-b" }).closest(".orca-session-row")!;
-    fireEvent.contextMenu(okRowB, { clientX: 80, clientY: 200 });
-    await act(async () => {
-      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移交对话" }));
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "换引擎接力" }));
     });
     const okDialog = within(screen.getByRole("dialog"));
     await act(async () => {
@@ -559,8 +575,12 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       },
     });
 
+    // Select remote workspace and click 新建 Agent 对话
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "在 remote-repo 新建对话" }));
+      fireEvent.click(screen.getByRole("button", { name: "工作区 remote-repo" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "新建 Agent 对话" }));
     });
 
     // Type prompt and send
@@ -577,6 +597,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
         target_node_id: "remote-1",
         workspace_path: "/srv/repos/remote-repo",
         project_id: "proj-remote",
+        mount_id: "m-remote",
       }),
     );
   });
@@ -599,6 +620,14 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
 
     const { replies } = await mountApp({
       terminals: [pty1],
+      initialStorage: {
+        [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({
+          [HOME_WORKSPACE_ID]: {
+            tabs: [{ id: "pty/pty-fail", kind: "terminal", ptyId: "pty-fail", title: "zsh" }],
+            activeTabId: "pty/pty-fail",
+          },
+        }),
+      },
       replies: {
         "pty.attach": { ...pty1, snapshot_base64: "" },
         "pty.kill": new Error("kill permission denied"),
@@ -607,23 +636,23 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
 
     // Activate pty-fail
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^zsh\s*运行中$/ }));
+      fireEvent.click(screen.getByRole("button", { name: "zsh" }));
     });
 
     // Attempt close -> pty.kill fails -> entry MUST stay and error alert MUST appear
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "关闭终端 zsh" }));
+      fireEvent.click(screen.getByRole("button", { name: "关闭 zsh" }));
     });
-    expect(screen.getByRole("button", { name: /^zsh\s*运行中$/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "zsh" })).toBeTruthy();
     expect(screen.getAllByRole("alert").some(el => el.textContent?.includes("kill permission denied"))).toBe(true);
 
-    // Now allow pty.kill to succeed -> closes and falls back cleanly to valid draft composer (never blank)
+    // Now allow pty.kill to succeed -> closes and falls back cleanly to valid empty state (never blank)
     replies["pty.kill"] = null;
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "关闭终端 zsh" }));
+      fireEvent.click(screen.getByRole("button", { name: "关闭 zsh" }));
     });
-    expect(screen.queryByRole("button", { name: /^zsh\s*运行中$/ })).toBeNull();
-    expect(screen.getByRole("textbox", { name: "消息" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "zsh" })).toBeNull();
+    expect(screen.getByRole("button", { name: "新建 Agent 对话" })).toBeTruthy();
   });
 
   it("P1-4: Ctrl+, closes an open context menu while navigating to Settings", async () => {
@@ -643,8 +672,10 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       updated_at_ms: 1_700_000_000_000,
     };
     await mountApp({ threads: [threadA] });
-    const row = screen.getByRole("button", { name: "Codex · t-ctx" }).closest(".orca-session-row")!;
-    fireEvent.contextMenu(row, { clientX: 50, clientY: 120 });
+    openThreadInWorkspace("Codex · t-ctx");
+    await act(async () => {});
+    const tab = screen.getByRole("button", { name: "Codex · t-ctx" }).closest(".ws-tab")!;
+    fireEvent.contextMenu(tab, { clientX: 50, clientY: 40 });
     expect(screen.getByRole("menu")).toBeTruthy();
 
     await act(async () => {
@@ -706,9 +737,8 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "工作区" }));
     });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Codex · t-unboun" }));
-    });
+    openThreadInWorkspace("Codex · t-unboun");
+    await act(async () => {});
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "变更" }));
     });
@@ -762,16 +792,17 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       },
     });
 
-    // 1. Thread context menu has "查看变更" and opens Diff page
-    const threadRow = screen.getByRole("button", { name: "Codex · t-bot-ho" }).closest(".orca-session-row")!;
-    fireEvent.contextMenu(threadRow, { clientX: 60, clientY: 200 });
+    // 1. Thread tab context menu has "查看变更" and opens Diff page
+    openThreadInWorkspace("Codex · t-bot-ho");
+    await act(async () => {});
+    const threadTab = screen.getByRole("button", { name: "Codex · t-bot-ho" }).closest(".ws-tab")!;
+    fireEvent.contextMenu(threadTab, { clientX: 60, clientY: 40 });
     const threadMenu = screen.getByRole("menu");
     expect(within(threadMenu).getByRole("menuitem", { name: "查看变更" })).toBeTruthy();
 
     // 2. Clipboard copy failure surfaces alert instead of silent swallow
-    fireEvent.mouseEnter(within(threadMenu).getByRole("menuitem", { name: /复制/ }));
     await act(async () => {
-      fireEvent.click(screen.getByRole("menuitem", { name: "复制会话 ID" }));
+      fireEvent.click(within(threadMenu).getByRole("menuitem", { name: "复制会话 ID" }));
     });
     expect(screen.getByRole("alert").textContent).toContain("clipboard denied");
   });
@@ -846,16 +877,17 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       },
     });
 
-    // 1. Select local thread A first so snapshotRef is locked to "local"
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Codex · t-loc-a" }));
-    });
+    // 1. Open both tabs, select local thread A so snapshotRef is locked to "local"
+    openThreadInWorkspace("Codex · t-rem-b");
+    await act(async () => {});
+    openThreadInWorkspace("Codex · t-loc-a");
+    await act(async () => {});
 
-    // 2. Right-click remote thread B and open Handoff dialog
-    const rowB = screen.getByRole("button", { name: "Codex · t-rem-b" }).closest(".orca-session-row")!;
-    fireEvent.contextMenu(rowB, { clientX: 80, clientY: 220 });
+    // 2. Right-click remote thread B tab and open Handoff dialog
+    const tabB = screen.getByRole("button", { name: "Codex · t-rem-b" }).closest(".ws-tab")!;
+    fireEvent.contextMenu(tabB, { clientX: 80, clientY: 40 });
     await act(async () => {
-      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移交对话" }));
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "换引擎接力" }));
     });
 
     // 3. Must NOT report stale "设备状态未就绪" error and submit button MUST be enabled
@@ -960,29 +992,31 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       },
     });
 
-    // 1. Open local thread tab
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Codex · t-local-" }));
-    });
+    // 1. Open local thread tab in Home
+    openThreadInWorkspace("Codex · t-local-");
+    await act(async () => {});
     const tabsNav = screen.getByRole("navigation", { name: "会话标签" });
-    const localTabBtn = within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t-local-/ });
+    const localTabBtn = within(tabsNav).getByRole("button", { name: /^Codex · t-local-/ });
     expect(localTabBtn.getAttribute("aria-pressed")).toBe("true");
 
-    // 2. Click '+' on remote project -> remote prepareNodeLoad starts and stays in-flight
+    // 2. Right-click remote workspace -> 新建 Agent 对话 -> remote prepareNodeLoad starts and stays in-flight
+    const remoteWsRow = screen.getByRole("button", { name: "工作区 remote-slow-repo" }).closest(".orca-workspace-row")!;
+    fireEvent.contextMenu(remoteWsRow, { clientX: 60, clientY: 160 });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "在 remote-slow-repo 新建对话" }));
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "新建 Agent 对话" }));
     });
     expect(screen.getByText("正在切换目标设备…")).toBeTruthy();
     expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).disabled).toBe(true);
 
-    // 3. While remote load is pending, user clicks back on the already-open local tab
+    // 3. While remote load is pending, user clicks back on Home workspace to return to open local tab
     await act(async () => {
-      fireEvent.click(localTabBtn);
+      fireEvent.click(screen.getByRole("button", { name: /Home/ }));
     });
 
     // 4. BEFORE remote snapshot resolves, returning to local tab MUST immediately unlock input and allow sending
     expect(screen.queryByText("正在切换目标设备…")).toBeNull();
-    expect(within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t-local-/ }).getAttribute("aria-pressed")).toBe("true");
+    const homeTabsNav = screen.getByRole("navigation", { name: "会话标签" });
+    expect(within(homeTabsNav).getByRole("button", { name: /^Codex · t-local-/ }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("local");
     const composerInput = screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement;
     expect(composerInput.disabled).toBe(false);
@@ -1004,7 +1038,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       await Promise.resolve();
     });
 
-    expect(within(tabsNav).getByRole("button", { name: /^Chat Worker · Codex · t-local-/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(screen.getByRole("navigation", { name: "会话标签" })).getByRole("button", { name: /^Codex · t-local-/ }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("button", { name: /^目标设备/ }).getAttribute("data-node-id")).toBe("local");
     expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).disabled).toBe(false);
     expect(calls.filter(c => c.method === "thread.create")).toHaveLength(0);
@@ -1064,8 +1098,10 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       },
     });
 
+    const remoteErrRow = screen.getByRole("button", { name: "工作区 remote-err-repo" }).closest(".orca-workspace-row")!;
+    fireEvent.contextMenu(remoteErrRow, { clientX: 60, clientY: 160 });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "在 remote-err-repo 新建对话" }));
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "新建 Agent 对话" }));
     });
     expect(screen.getByText("正在切换目标设备…")).toBeTruthy();
     expect((screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement).disabled).toBe(true);
@@ -1108,6 +1144,17 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
 
     await mountApp({
       terminals: [ptyZsh, ptyBash],
+      initialStorage: {
+        [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({
+          [HOME_WORKSPACE_ID]: {
+            tabs: [
+              { id: "pty/pty-zsh", kind: "terminal", ptyId: "pty-zsh", title: "zsh" },
+              { id: "pty/pty-bash", kind: "terminal", ptyId: "pty-bash", title: "bash" },
+            ],
+            activeTabId: "pty/pty-bash",
+          },
+        }),
+      },
       replies: {
         "pty.attach": ({ pty_id }: { pty_id: string }) => ({
           ...(pty_id === "pty-zsh" ? ptyZsh : ptyBash),
@@ -1117,26 +1164,20 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       },
     });
 
-    // 1. Open both zsh and bash tabs, then leave bash active
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^zsh\s*运行中$/ }));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^bash\s*运行中$/ }));
-    });
+    // 1. Both zsh and bash tabs open, bash active
     const tabsNav = screen.getByRole("navigation", { name: "会话标签" });
-    expect(within(tabsNav).getByRole("button", { name: /^Shell · bash/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(tabsNav).getByRole("button", { name: "bash" }).getAttribute("aria-pressed")).toBe("true");
 
     // 2. Close zsh in the background while bash is active -> pty.kill(pty-zsh) is in flight
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "关闭终端 zsh" }));
+      fireEvent.click(screen.getByRole("button", { name: "关闭 zsh" }));
     });
 
     // 3. Before pty.kill resolves, user switches active tab from bash to zsh
     await act(async () => {
-      fireEvent.click(within(tabsNav).getByRole("button", { name: /^Shell · zsh/ }));
+      fireEvent.click(within(tabsNav).getByRole("button", { name: "zsh" }));
     });
-    expect(within(tabsNav).getByRole("button", { name: /^Shell · zsh/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(tabsNav).getByRole("button", { name: "zsh" }).getAttribute("aria-pressed")).toBe("true");
 
     // 4. pty.kill(pty-zsh) finishes -> MUST read latest selected id/terminals and fall back to bash (never 0 visible panes)
     await act(async () => {
@@ -1144,12 +1185,12 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       await Promise.resolve();
     });
 
-    expect(screen.queryByRole("button", { name: /^zsh\s*运行中$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "zsh" })).toBeNull();
     const visiblePanes = Array.from(document.querySelectorAll(".session-pane")).filter(
       el => !(el as HTMLElement).hidden,
     );
     expect(visiblePanes.length).toBeGreaterThan(0);
     expect(visiblePanes[0]!.getAttribute("aria-label")).toContain("bash");
-    expect(within(tabsNav).getByRole("button", { name: /^Shell · bash/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(tabsNav).getByRole("button", { name: "bash" }).getAttribute("aria-pressed")).toBe("true");
   });
 });

@@ -6,6 +6,7 @@ import type {
   ThreadEvent,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openThreadInWorkspace } from "./testHelpers";
 
 const codex: NodeAgentSlotConfig = {
   adapter: { slot: "codex" },
@@ -206,6 +207,11 @@ async function mountApp(
 }
 
 async function click(label: string) {
+  if (label.startsWith("Codex · ")) {
+    openThreadInWorkspace(label);
+    await act(async () => {});
+    return;
+  }
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: label }));
   });

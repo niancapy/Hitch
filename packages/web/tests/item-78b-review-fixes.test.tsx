@@ -8,6 +8,7 @@ import type {
   ThreadSummary,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openNewChatDraft } from "./testHelpers";
 
 afterEach(() => {
   cleanup();
@@ -243,11 +244,11 @@ describe("Item 78-B Review Fixes (web App)", () => {
   it("P1-4: clicking 变更 with no active session enters non-workspace diff page, hides sidebar, and renders empty state", async () => {
     await mountApp();
 
-    expect(screen.getByRole("textbox", { name: "筛选对话" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "变更" }));
 
-    expect(screen.queryByRole("textbox", { name: "筛选对话" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "筛选项目与工作区" })).toBeNull();
     expect(screen.queryByRole("button", { name: "切换侧栏" })).toBeNull();
     expect(screen.getByText(/当前对话未绑定 Git 仓库，暂无代码变更/)).toBeTruthy();
   });
@@ -275,22 +276,23 @@ describe("Item 78-B Review Fixes (web App)", () => {
     });
 
     // Type a sidebar search query
-    const filterInput = screen.getByRole("textbox", { name: "筛选对话" }) as HTMLInputElement;
+    const filterInput = screen.getByRole("textbox", { name: "筛选项目与工作区" }) as HTMLInputElement;
     fireEvent.change(filterInput, { target: { value: "alpha-service" } });
     expect(filterInput.value).toBe("alpha-service");
 
     // Navigate away to Settings -> sidebar hides
     fireEvent.click(screen.getByRole("button", { name: "设备设置" }));
-    expect(screen.queryByRole("textbox", { name: "筛选对话" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "筛选项目与工作区" })).toBeNull();
 
     // Return to 工作区 -> MUST restore sidebar filter query ("alpha-service")
     fireEvent.click(screen.getByRole("button", { name: "工作区" }));
-    const restoredFilterInput = screen.getByRole("textbox", { name: "筛选对话" }) as HTMLInputElement;
+    const restoredFilterInput = screen.getByRole("textbox", { name: "筛选项目与工作区" }) as HTMLInputElement;
     expect(restoredFilterInput.value).toBe("alpha-service");
   });
 
   it("P1-6: immediately closes open Composer portals (ModelPickerPopover, permission, node, plus menus) on shortcut page switch", async () => {
     await mountApp();
+    openNewChatDraft();
 
     // 1. ModelPickerPopover open -> press Ctrl+, to switch to Settings -> popover MUST close immediately
     fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));

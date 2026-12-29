@@ -9,6 +9,7 @@ import type {
   WorkerProfile,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openThreadInWorkspace } from "./testHelpers";
 
 const codex: NodeAgentSlotConfig = {
   adapter: { slot: "codex" },
@@ -207,6 +208,11 @@ async function mountApp(
 }
 
 async function click(label: string) {
+  if (label.startsWith("Codex · ")) {
+    openThreadInWorkspace(label);
+    await act(async () => {});
+    return;
+  }
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: label }));
   });
@@ -427,7 +433,7 @@ describe("Wave 1A blind review fixes (1 P0 + 6 P1 in web)", () => {
     ).length;
 
     // Close background tab t2 while t1 subscribe is paused
-    await click("关闭 Chat Worker · Codex · t2");
+    await click("关闭 Codex · t2");
 
     // Release slow subscribe for t1
     await act(async () => {

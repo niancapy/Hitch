@@ -6,6 +6,7 @@ import type {
   NodeSettingsSnapshot,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openNewChatDraft } from "./testHelpers";
 import { useGateway } from "../src/useGateway";
 
 afterEach(() => {
@@ -235,6 +236,7 @@ async function mountApp(options: {
 describe("Item 78 end-to-end: event.capabilities_updated + 78-A model_info wiring", () => {
   it("immediately populates ModelPickerPopover labels, context windows, and per-model effort sliders on event.capabilities_updated without page refresh", async () => {
     const { push } = await mountApp();
+    openNewChatDraft();
 
     // Open model picker while daemon is still warming up (initially empty)
     fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
@@ -390,6 +392,7 @@ describe("Item 78 end-to-end: event.capabilities_updated + 78-A model_info wirin
       degraded_slots: ["codex"],
     } satisfies AgentCapabilitiesRefreshResult);
 
+    openNewChatDraft();
     fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
     const localDialog = screen.getByRole("dialog", { name: "选择模型与智能体" });
     const retainedOption = within(localDialog).getByRole("option", { name: /GPT-5\.4 Authoritative/ });
@@ -775,6 +778,7 @@ describe("Item 78 end-to-end: event.capabilities_updated + 78-A model_info wirin
     });
 
     // Open model picker and click manual force refresh (produces codex probed_at_ms=300, claude probed_at_ms=100)
+    openNewChatDraft();
     fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
     const dialog = screen.getByRole("dialog", { name: "选择模型与智能体" });
     await act(async () => {

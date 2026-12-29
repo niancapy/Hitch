@@ -217,19 +217,19 @@ describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bo
     expect(screen.queryByRole("button", { name: "Bots" })).toBeNull();
 
     // Sidebar is visible in workspace view and has no Bots region
-    expect(screen.getByRole("textbox", { name: "筛选对话" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
 
     // Switch across all 5 non-workspace rail items (including 资源与追踪 and 网格主机)
     for (const navLabel of ["资源与追踪", "审批", "变更", "网格主机", "设备设置"]) {
       fireEvent.click(screen.getByRole("button", { name: navLabel }));
-      expect(screen.queryByRole("textbox", { name: "筛选对话" })).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "筛选项目与工作区" })).toBeNull();
       expect(screen.queryByRole("button", { name: "切换侧栏" })).toBeNull();
     }
 
     // Switch back to 工作区 -> OrcaSidebar reappears cleanly
     fireEvent.click(workspaceBtn);
-    expect(screen.getByRole("textbox", { name: "筛选对话" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "切换侧栏" })).toBeTruthy();
 
     // Verify no retired board/bot/group/takeover/proposal RPCs were called during init or navigation

@@ -10,6 +10,7 @@ import type {
   ThreadSummary,
 } from "@hitch/protocol";
 import { App } from "../src/App";
+import { openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
 
 afterEach(() => {
   cleanup();
@@ -192,10 +193,19 @@ async function mountApp(options: {
     act(() => socket.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", method, params }) }));
   }
 
+  openNewChatDraft();
+  await act(async () => {
+    await Promise.resolve();
+  });
   return { calls, replies, push, socket };
 }
 
 async function clickButton(name: string | RegExp) {
+  if (typeof name === "string" && name.startsWith("Codex · ")) {
+    openThreadInWorkspace(name);
+    await act(async () => {});
+    return;
+  }
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name }));
   });
