@@ -37,7 +37,7 @@ fn migration_0005_upgrades_v4_idempotently_and_preserves_legacy_bots() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        12
+        13
     );
     let idx_count: i64 = db
         .query_row(
@@ -87,6 +87,7 @@ fn m5_crud_redaction_leases_and_restart_recovery() {
 
     // 2. Mounts
     let mut mount = ProjectMount {
+        label: None,
         mount_id: MountId("mnt-1".into()),
         project_id: project.project_id.clone(),
         node_id: NodeId("node-a".into()),
@@ -101,6 +102,7 @@ fn m5_crud_redaction_leases_and_restart_recovery() {
     };
     storage.upsert_mount(&mount).unwrap();
     let mount_other = ProjectMount {
+        label: None,
         mount_id: MountId("mnt-2".into()),
         project_id: other_project.project_id.clone(),
         node_id: NodeId("node-b".into()),
@@ -389,7 +391,7 @@ fn v8_to_v9_idempotent_upgrade_and_bot_device_bindings_crud() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        12
+        13
     );
     let (primary_project_id, bot_kind): (Option<String>, String) = db
         .query_row(

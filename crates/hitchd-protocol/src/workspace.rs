@@ -33,6 +33,10 @@ pub struct MountStrategyConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProjectMount {
     pub mount_id: MountId,
+    // Clients fall back to the directory name when no workspace name is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<String>,
     pub project_id: ProjectId,
     pub node_id: NodeId,
     pub role: MountRole,
@@ -64,6 +68,10 @@ impl ProjectMount {
 #[serde(deny_unknown_fields)]
 pub struct MountUpsertParams {
     pub mount_id: MountId,
+    // Omit to keep the current name, or send a blank name to clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<String>,
     pub project_id: ProjectId,
     pub node_id: NodeId,
     pub role: MountRole,

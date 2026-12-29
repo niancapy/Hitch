@@ -26,6 +26,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Ok(_) => return Err("second instance acquired the SQLite lock".into()),
     }
     let thread = ThreadSummary {
+        mount_id: None,
         permission_mode: Default::default(),
         thread_id: ThreadId("self-test".into()),
         origin_node_id: NodeId(initial.node_id.clone()),

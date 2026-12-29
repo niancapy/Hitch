@@ -308,6 +308,7 @@ fn seed_interrupted_thread(
     std::fs::create_dir_all(&workspace).unwrap();
     let tid = ThreadId(thread_id.to_owned());
     let thread = ThreadSummary {
+        mount_id: None,
         permission_mode: Default::default(),
         thread_id: tid.clone(),
         origin_node_id: node_id.clone(),

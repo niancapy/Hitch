@@ -1,4 +1,6 @@
-use crate::{AdapterKind, BotId, IssueId, ItemId, NodeId, ProjectId, ThreadId, TraceId, TurnId};
+use crate::{
+    AdapterKind, BotId, IssueId, ItemId, MountId, NodeId, ProjectId, ThreadId, TraceId, TurnId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -125,6 +127,9 @@ pub struct ThreadSummary {
     pub trace_id: TraceId,
     pub thread_kind: ThreadKind,
     pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mount_id: Option<MountId>,
     pub issue_id: Option<IssueId>,
     pub bot_id: Option<BotId>,
     pub adapter: AdapterKind,

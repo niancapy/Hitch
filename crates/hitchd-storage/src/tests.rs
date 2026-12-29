@@ -9,6 +9,7 @@ use tempfile::tempdir;
 
 fn thread(id: &str) -> ThreadSummary {
     ThreadSummary {
+        mount_id: None,
         permission_mode: Default::default(),
         thread_id: ThreadId(id.into()),
         origin_node_id: NodeId("local".into()),
@@ -84,7 +85,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 12),
+        ("user_version", 13),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -110,10 +111,68 @@ fn migration_and_thread_roundtrip() {
         28
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=13").unwrap();
+    conn.execute_batch("PRAGMA user_version=14").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(13))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(14))));
+}
+
+#[test]
+fn v12_workspace_upgrade_preserves_legacy_rows_and_mount_filter_across_reopen() {
+    let dir = tempdir().unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    for sql in &migrations::MIGRATIONS[..12] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch(
+        "PRAGMA user_version = 12;
+         INSERT INTO projects(project_id,name,board_cfg_json,last_hlc_key) VALUES ('p','App','{}','1');
+         INSERT INTO project_mounts(mount_id,project_id,node_id,role,local_path,strategy_kind,strategy_json,last_hlc_key)
+         VALUES ('m','p','local','primary-dev','workspace','git_worktree','{}','2');
+         INSERT INTO threads(thread_id,origin_node_id,trace_id,thread_kind,project_id,adapter_slot,workspace_path,status,created_at_ms,updated_at_ms)
+         VALUES ('old','local','trace','direct','p','codex','workspace','idle',0,0);",
+    ).unwrap();
+    drop(db);
+
+    let id = MountId("m".into());
+    let mut new = thread("new");
+    new.project_id = Some(ProjectId("p".into()));
+    new.mount_id = Some(id.clone());
+    {
+        let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        let mut mount = storage.get_mount(&id).unwrap().unwrap();
+        assert_eq!(mount.label, None);
+        mount.label = Some("  App  ".into());
+        storage.upsert_mount(&mount).unwrap();
+        storage.create_thread(&new).unwrap();
+    }
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let old = storage
+        .get_thread(&ThreadId("old".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.mount_id, None);
+    assert_eq!(storage.get_thread(&new.thread_id).unwrap().unwrap(), new);
+    assert_eq!(storage.list_threads().unwrap(), [new.clone(), old]);
+    assert_eq!(storage.list_threads_by_mount(Some(&id)).unwrap(), [new]);
+    let mut mount = storage.get_mount(&id).unwrap().unwrap();
+    assert_eq!(mount.label.as_deref(), Some("App"));
+    assert_eq!(storage.list_mounts(None).unwrap(), [mount.clone()]);
+    mount.label = Some(" \t ".into());
+    storage.upsert_mount(&mount).unwrap();
+    assert_eq!(storage.get_mount(&id).unwrap().unwrap().label, None);
+    let db = storage.db().unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        13
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM pragma_index_list('threads') WHERE name='idx_threads_mount_id'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
 }
 
 #[test]
@@ -146,7 +205,7 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            12
+            13
         );
         let mode: String = db
             .query_row(
@@ -172,6 +231,18 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
             if sql.starts_with("CREATE TABLE board_") {
                 let table = sql.split_whitespace().nth(2).unwrap();
                 assert!(!db.table_exists(None, table).unwrap());
+                continue;
+            }
+            if sql.contains("CREATE TABLE project_mounts ") {
+                let updated: String = db
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE name = 'project_mounts'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(updated.contains(", label TEXT"));
+                assert_eq!(updated.replace(", label TEXT", ""), *sql);
                 continue;
             }
             if sql.contains("CREATE TABLE threads ") {

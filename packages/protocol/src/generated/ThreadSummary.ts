@@ -2,6 +2,7 @@
 import type { AdapterKind } from "./AdapterKind";
 import type { BotId } from "./BotId";
 import type { IssueId } from "./IssueId";
+import type { MountId } from "./MountId";
 import type { NodeId } from "./NodeId";
 import type { PermissionMode } from "./PermissionMode";
 import type { ProjectId } from "./ProjectId";
@@ -10,4 +11,4 @@ import type { ThreadKind } from "./ThreadKind";
 import type { ThreadStatus } from "./ThreadStatus";
 import type { TraceId } from "./TraceId";
 
-export type ThreadSummary = { thread_id: ThreadId, origin_node_id: NodeId, trace_id: TraceId, thread_kind: ThreadKind, project_id: ProjectId | null, issue_id: IssueId | null, bot_id: BotId | null, adapter: AdapterKind, permission_mode?: PermissionMode, workspace_path: string | null, last_seq: number, status: ThreadStatus, created_at_ms: number, updated_at_ms: number, };
+export type ThreadSummary = { thread_id: ThreadId, origin_node_id: NodeId, trace_id: TraceId, thread_kind: ThreadKind, project_id: ProjectId | null, mount_id?: MountId, issue_id: IssueId | null, bot_id: BotId | null, adapter: AdapterKind, permission_mode?: PermissionMode, workspace_path: string | null, last_seq: number, status: ThreadStatus, created_at_ms: number, updated_at_ms: number, };

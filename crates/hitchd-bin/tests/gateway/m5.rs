@@ -53,6 +53,62 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn labeled_mount_owns_threads_and_filters_within_project() {
+    let server = node().await;
+    let mut ws = server.connect().await;
+    let project = call(
+        &mut ws,
+        "project.upsert",
+        json!({"project_id":"project","name":"App","max_auto_cycles":3,"verify_commands":[]}),
+    )
+    .await;
+    assert_eq!(project["result"]["project_id"], "project", "{project}");
+    let mut mount = json!({
+        "mount_id":"dev","label":"  Development  ","project_id":"project",
+        "node_id":server.node,"role":"primary-dev","local_path":server.dir.path(),
+        "strategy_kind":"git_worktree"
+    });
+    let saved = call(&mut ws, "mount.upsert", mount.clone()).await;
+    assert_eq!(saved["result"]["label"], "Development", "{saved}");
+    mount.as_object_mut().unwrap().remove("label");
+    let legacy = call(&mut ws, "mount.upsert", mount.clone()).await;
+    assert_eq!(legacy["result"]["label"], "Development", "{legacy}");
+
+    let mut params = server.create_params();
+    params.as_object_mut().unwrap().remove("project_id");
+    params["mount_id"] = json!("dev");
+    let created = call(&mut ws, "thread.create", params).await;
+    assert_eq!(created["result"]["mount_id"], "dev", "{created}");
+    assert_eq!(created["result"]["project_id"], "project", "{created}");
+    let mut second = mount.clone();
+    let path = server.dir.path().join("other");
+    fs::create_dir(&path).unwrap();
+    second["mount_id"] = json!("second");
+    second["local_path"] = json!(path);
+    let saved = call(&mut ws, "mount.upsert", second).await;
+    assert_eq!(saved["result"]["mount_id"], "second", "{saved}");
+    let mut params = server.create_params();
+    params["mount_id"] = json!("second");
+    let other = call(&mut ws, "thread.create", params).await;
+    assert_eq!(other["result"]["mount_id"], "second", "{other}");
+    let all = call(&mut ws, "thread.list", json!({"project_id":"project"})).await;
+    assert_eq!(all["result"].as_array().unwrap().len(), 2);
+    let list = call(&mut ws, "thread.list", json!({"mount_id":"dev"})).await;
+    assert_eq!(list["result"], json!([created["result"]]));
+    let excluded = call(
+        &mut ws,
+        "thread.list",
+        json!({"project_id":"other","mount_id":"dev"}),
+    )
+    .await;
+    assert_eq!(excluded["result"], json!([]));
+    mount["label"] = json!("  ");
+    let cleared = call(&mut ws, "mount.upsert", mount).await;
+    assert_eq!(cleared["result"]["mount_id"], "dev", "{cleared}");
+    assert!(cleared["result"].get("label").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_node_mounts_fencing_lease_and_stale_epoch_rejection() {
     let (a, b) = (node().await, node().await);
     let mut ws_a = a.connect().await;

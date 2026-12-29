@@ -121,11 +121,17 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        12
+        13
     );
     db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
         .unwrap();
-    db.execute_batch("PRAGMA user_version = 7").unwrap();
+    db.execute_batch(
+        "DROP INDEX idx_threads_mount_id;
+         ALTER TABLE threads DROP COLUMN mount_id;
+         ALTER TABLE project_mounts DROP COLUMN label;
+         PRAGMA user_version = 7",
+    )
+    .unwrap();
     drop(db);
     let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
     assert_eq!(storage.list_daily_api_costs(day).unwrap(), entries);
@@ -137,7 +143,7 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        12
+        13
     );
 }
 
