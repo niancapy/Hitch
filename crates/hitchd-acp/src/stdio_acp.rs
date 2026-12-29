@@ -1,11 +1,13 @@
 //! One outstanding request per stdio session. Reverse requests share the same wire,
 //! so route by method before comparing response IDs.
+//! Live sessions select an advertised permission config (or legacy mode) before
+//! the model. Catalog probes stop at session/new and never change engine settings.
 use crate::endpoint::*;
 use crate::process_cage::ManagedChild;
 use crate::quirks::AdapterQuirkHandler;
 use crate::registry::{ActiveSessionLease, NodeAgentRegistry};
 use async_trait::async_trait;
-use hitchd_protocol::{AdapterKind, JsonRpcId, JsonRpcResponse, PermissionMode};
+use hitchd_protocol::{AdapterKind, JsonRpcId, JsonRpcResponse};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -542,7 +544,8 @@ impl StdioAcpEndpoint {
         effort: Option<String>,
     ) -> Result<Self, AcpError> {
         self.permissions = Some(permissions);
-        self.new_session().await?;
+        let session = self.new_session().await?;
+        self.apply_permission_mode(&session).await?;
         if let Some(model) = model {
             self.set_model(&model, effort.as_deref()).await?;
         } else if let Some(effort) = effort {
@@ -556,6 +559,40 @@ impl StdioAcpEndpoint {
             .await?;
         }
         Ok(self)
+    }
+
+    async fn apply_permission_mode(&mut self, session: &Value) -> Result<(), AcpError> {
+        use crate::model_catalog::{category, config_options, values};
+
+        let modes = self.quirks.permission_modes();
+        if modes.is_empty() {
+            return Ok(());
+        }
+        let select = |options: &Value| {
+            let available = values(options);
+            modes
+                .iter()
+                .find(|id| available.iter().any(|v| v == **id))
+                .copied()
+        };
+        for option in config_options(session).filter(|opt| category(opt) == "mode") {
+            if let Some(id) = option["id"].as_str()
+                && let Some(value) = select(&option["options"])
+            {
+                return self.set_option(id.to_owned(), value).await;
+            }
+        }
+        if let Some(mode) = select(&session["modes"]["availableModes"]) {
+            self.request(
+                "session/set_mode",
+                json!({"sessionId":self.session_id, "modeId":mode}),
+                &mut Turn::default(),
+            )
+            .await?;
+        } else {
+            eprintln!("ACP warning: requested permission mode unavailable, using Hitch approvals");
+        }
+        Ok(())
     }
 
     fn read_config_ids(&mut self, result: &Value) {
@@ -585,11 +622,6 @@ impl StdioAcpEndpoint {
 
     pub(crate) async fn new_session(&mut self) -> Result<Value, AcpError> {
         let config = &self.quirks.config;
-        let servers = if config.permission_mode == PermissionMode::ReadOnly {
-            &[][..]
-        } else {
-            config.mcp_servers.as_slice()
-        };
         let cwd = config
             .workspace_root
             .to_str()
@@ -597,7 +629,7 @@ impl StdioAcpEndpoint {
         let session = self
             .request(
                 "session/new",
-                json!({"cwd": cwd, "mcpServers": servers}),
+                json!({"cwd": cwd, "mcpServers": config.mcp_servers}),
                 &mut Turn::default(),
             )
             .await?;

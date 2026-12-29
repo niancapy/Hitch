@@ -159,6 +159,24 @@ for await (const line of lines) {
     end({retry:true});
     end(model);
     send({type:"agent_settled"});
+  } else if (message === "permissions") {
+    end(env.HITCH_PERM_MODE);
+  } else if (message === "legacy") {
+    env.HITCH_PERM_MODE = "read_only";
+    guard(pi);
+    end("loaded");
+  } else if (message === "full") {
+    const event = {toolName:"write", input:{path:"../outside"}};
+    const response = await fetch(env.HITCH_BROKER_HTTP_URL + "/internal/pi-permission-request", {
+      method:"POST", headers:{Authorization:"Bearer " + env.HITCH_BROKER_TOKEN},
+      body:JSON.stringify({...event, piVariant:env.HITCH_PI_VARIANT, workspaceRoot:env.HITCH_WORKSPACE_ROOT})
+    });
+    assert.deepEqual(await response.json(), {approved:true});
+    let requests = 0;
+    globalThis.fetch = () => { requests++; throw new Error("unexpected request"); };
+    assert.equal(await call(event), undefined);
+    assert.equal(await call({toolName:"bash",input:{command:"sudo reboot"}}), undefined);
+    end({requests});
   } else if (message === "info") {
     const skills = path.join(dir, "skills");
     const names = fs.existsSync(skills)
@@ -295,12 +313,24 @@ async fn pi_factory_controls_and_cancellation_during_approval() {
 }
 
 #[tokio::test]
-async fn trusted_pi_endpoint_allows_local_write_and_bash_without_review() {
-    for adapter in [AdapterKind::BuiltinPi, AdapterKind::SystemPi] {
+async fn pi_endpoint_skips_review_for_trusted_auto_and_untrusted_full_access() {
+    for (adapter, mode) in [
+        (AdapterKind::BuiltinPi, PermissionMode::Auto),
+        (AdapterKind::SystemPi, PermissionMode::Auto),
+        (AdapterKind::BuiltinPi, PermissionMode::FullAccess),
+        (AdapterKind::SystemPi, PermissionMode::FullAccess),
+    ] {
         let dir = tempdir().unwrap();
         let registry = registry(dir.path(), true);
         let mut config = session(dir.path(), adapter);
-        config.is_trusted_worktree = true;
+        config.permission_mode = mode;
+        config.is_trusted_worktree = mode == PermissionMode::Auto;
+        if mode == PermissionMode::FullAccess {
+            config.os_sandbox = hitchd_acp::process_cage::OsSandboxPolicy::LinuxBubblewrap {
+                workspace_root: dir.path().into(),
+                extra_ro_binds: vec![],
+            };
+        }
         let mut endpoint = spawn_endpoint(&registry, config, Arc::new(Pending))
             .await
             .unwrap();
@@ -791,6 +821,7 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
     let edit = json!({"toolName":"edit","input":{"path":"src/../file"}});
     for adapter in [AdapterKind::BuiltinPi, AdapterKind::SystemPi] {
         let (pi, mut inbox) = launch(&registry, root, adapter, PermissionMode::Auto).await;
+        assert_eq!(prompt(&pi, "permissions").await, "auto_in_worktree");
         assert_eq!(prompt(&pi, &edit.to_string()).await, "allowed");
         #[cfg(windows)]
         {
@@ -837,6 +868,8 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
         assert!(inbox.is_empty());
         let local = bash(&format!("cat '{}'", root.join("file").display()));
         assert_eq!(prompt(&pi, &local.to_string()).await, "allowed");
+        let outside = bash(&format!("cat '{}'", root.join("../outside").display()));
+        review(&pi, &mut inbox, root, outside, false).await;
         for input in [
             json!({"command":"ls","cwd":"../"}),
             json!({"command":"ls","workingDirectory":"/etc"}),
@@ -943,15 +976,26 @@ async fn loopback_approvals_cover_both_variants_and_shell_boundaries() {
         pi.shutdown().await.unwrap();
     }
     let (pi, mut inbox) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
-    assert_eq!(
-        prompt(&pi, &bash("cargo test").to_string()).await,
-        "allowed"
-    );
+    assert_eq!(prompt(&pi, "permissions").await, "supervised_ask");
+    review(&pi, &mut inbox, root, bash("cargo test"), false).await;
     review(&pi, &mut inbox, root, bash("cargo testing"), false).await;
     review(&pi, &mut inbox, root, bash("cargo test --workspace"), false).await;
     review(&pi, &mut inbox, root, bash("echo hello"), false).await;
     review(&pi, &mut inbox, root, edit, false).await;
     pi.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn full_access_both_pi_guards_skip_http_and_broker_approves() {
+    let dir = tempdir().unwrap();
+    let registry = registry(dir.path(), true);
+    for adapter in [AdapterKind::BuiltinPi, AdapterKind::SystemPi] {
+        let (pi, inbox) = launch(&registry, dir.path(), adapter, PermissionMode::FullAccess).await;
+        assert_eq!(prompt(&pi, "permissions").await, "full_access");
+        assert_eq!(prompt(&pi, "full").await, json!({"requests":0}));
+        assert!(inbox.is_empty());
+        pi.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1011,20 +1055,10 @@ async fn guard_refuses_ambiguous_drive_and_root_paths() {
             "file:stream".to_owned(),
         ]);
     }
-    let (pi, _) = launch(
-        &registry,
-        root,
-        AdapterKind::SystemPi,
-        PermissionMode::ReadOnly,
-    )
-    .await;
+    let (pi, mut inbox) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
     for path in &paths {
         let read = json!({"toolName":"read","input":{"path":path}});
-        assert_eq!(
-            prompt(&pi, &read.to_string()).await["block"],
-            true,
-            "{path:?}"
-        );
+        review(&pi, &mut inbox, root, read, false).await;
     }
     pi.shutdown().await.unwrap();
     let (pi, mut inbox) = launch(
@@ -1069,20 +1103,11 @@ async fn guard_checks_missing_unicode_candidates_before_read_and_edit() {
         "é's/file",
     ];
     let registry = registry(&root, true);
-    let (pi, _) = launch(
-        &registry,
-        &root,
-        AdapterKind::SystemPi,
-        PermissionMode::ReadOnly,
-    )
-    .await;
+    let (pi, mut inbox) =
+        launch(&registry, &root, AdapterKind::SystemPi, PermissionMode::Ask).await;
     for path in paths {
         let read = json!({"toolName":"read","input":{"path":path}});
-        assert_eq!(
-            prompt(&pi, &read.to_string()).await["block"],
-            true,
-            "{path}"
-        );
+        review(&pi, &mut inbox, &root, read, false).await;
     }
     pi.shutdown().await.unwrap();
     let (pi, mut inbox) = launch(
@@ -1100,7 +1125,7 @@ async fn guard_checks_missing_unicode_candidates_before_read_and_edit() {
 }
 
 #[tokio::test]
-async fn guard_blocks_url_and_expanded_reads_and_reviews_writes() {
+async fn guard_reviews_url_and_expanded_reads_and_writes() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("work");
     fs::create_dir(&root).unwrap();
@@ -1127,20 +1152,11 @@ async fn guard_blocks_url_and_expanded_reads_and_reviews_writes() {
         "~/outside.txt",
         "@/outside",
     ];
-    let (pi, inbox) = launch(
-        &registry,
-        &root,
-        AdapterKind::SystemPi,
-        PermissionMode::ReadOnly,
-    )
-    .await;
+    let (pi, mut inbox) =
+        launch(&registry, &root, AdapterKind::SystemPi, PermissionMode::Ask).await;
     for path in paths {
         let event = json!({"toolName":"read","input":{"path":path}});
-        assert_eq!(
-            prompt(&pi, &event.to_string()).await["block"],
-            true,
-            "{path}"
-        );
+        review(&pi, &mut inbox, &root, event, false).await;
     }
     assert!(inbox.is_empty());
     pi.shutdown().await.unwrap();
@@ -1159,17 +1175,12 @@ async fn guard_blocks_url_and_expanded_reads_and_reviews_writes() {
 }
 
 #[tokio::test]
-async fn read_only_blocks_writes_shell_and_escaped_reads_locally() {
+async fn ask_reviews_writes_shell_and_escaped_reads_including_legacy_mode() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let registry = registry(root, true);
-    let (pi, inbox) = launch(
-        &registry,
-        root,
-        AdapterKind::SystemPi,
-        PermissionMode::ReadOnly,
-    )
-    .await;
+    let (pi, mut inbox) = launch(&registry, root, AdapterKind::SystemPi, PermissionMode::Ask).await;
+    assert_eq!(prompt(&pi, "legacy").await, "loaded");
     for tool in ["read", "grep", "find", "ls"] {
         let event = json!({"toolName":tool, "input":{"path":"./file"}});
         assert_eq!(prompt(&pi, &event.to_string()).await, "allowed");
@@ -1182,14 +1193,7 @@ async fn read_only_blocks_writes_shell_and_escaped_reads_locally() {
         json!({"toolName":"read","input":{"path":"~/file"}}),
         json!({"toolName":"read","input":{"path":"@../file"}}),
     ] {
-        let result = prompt(&pi, &event.to_string()).await;
-        assert_eq!(result["block"], true);
-        assert!(
-            result["reason"]
-                .as_str()
-                .unwrap()
-                .starts_with("[hitchd:system_pi]")
-        );
+        review(&pi, &mut inbox, root, event, false).await;
     }
     assert!(inbox.is_empty());
     pi.shutdown().await.unwrap();
@@ -1215,16 +1219,11 @@ async fn guard_checks_existing_targets_and_missing_children_of_directory_links()
         String::from_utf8_lossy(&output.stderr)
     );
     let registry = registry(&root, true);
-    let (pi, inbox) = launch(
-        &registry,
-        &root,
-        AdapterKind::SystemPi,
-        PermissionMode::ReadOnly,
-    )
-    .await;
+    let (pi, mut inbox) =
+        launch(&registry, &root, AdapterKind::SystemPi, PermissionMode::Ask).await;
     for path in ["link/file", "link/new/sub/file"] {
         let read = json!({"toolName":"read","input":{"path":path}});
-        assert_eq!(prompt(&pi, &read.to_string()).await["block"], true);
+        review(&pi, &mut inbox, &root, read, false).await;
     }
     assert!(inbox.is_empty());
     pi.shutdown().await.unwrap();

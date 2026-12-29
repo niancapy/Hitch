@@ -180,7 +180,7 @@ impl PiRpcTransport {
             }
         }
         if adapter == AdapterKind::BuiltinPi
-            && mode != PermissionMode::ReadOnly
+            && !models_only
             && let Some(tools) = tools
         {
             let extension = install_extension(
@@ -235,16 +235,11 @@ impl PiRpcTransport {
             mirror = Some(session);
         }
         let mode_env = match mode {
-            PermissionMode::ReadOnly => "read_only",
+            PermissionMode::FullAccess => "full_access",
             PermissionMode::Auto => "auto_in_worktree",
             PermissionMode::Ask => "supervised_ask",
         };
-        let prefixes = registry
-            .config()
-            .budget_and_safety
-            .auto_allow_command_prefixes
-            .clone();
-        let broker = PermissionBroker::start_session(prefixes, decider, mode, root.clone()).await?;
+        let broker = PermissionBroker::start_session(decider, mode, root.clone()).await?;
         spec.env_remove.extend_from_slice(&registry.env_remove);
         let mut child = ManagedChild::spawn(
             spec.env("HITCH_WORKSPACE_ROOT", root)

@@ -13,8 +13,8 @@ use tokio::sync::{mpsc, watch};
 pub struct AcpSessionConfig {
     pub adapter: AdapterKind,
     pub workspace_root: PathBuf,
-    /// In trusted Antigravity worktrees, Auto and Ask allow scoped file operations
-    /// once. Other requests go to the handler. ReadOnly blocks writes and execution.
+    /// Ask defers mutations and commands. Auto checks trusted workspace boundaries.
+    /// FullAccess selects unrestricted engine permissions and disables the OS sandbox.
     pub permission_mode: PermissionMode,
     pub is_trusted_worktree: bool,
     pub model: Option<String>,
@@ -23,6 +23,16 @@ pub struct AcpSessionConfig {
     pub os_sandbox: OsSandboxPolicy,
     /// The caller supplies only the servers granted to this worker.
     pub mcp_servers: Vec<Value>,
+}
+
+impl AcpSessionConfig {
+    pub(crate) fn effective_sandbox(&self) -> OsSandboxPolicy {
+        if self.permission_mode == PermissionMode::FullAccess {
+            OsSandboxPolicy::Disabled
+        } else {
+            self.os_sandbox.clone()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

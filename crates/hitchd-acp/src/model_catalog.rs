@@ -77,7 +77,7 @@ fn choices(value: &Value) -> impl Iterator<Item = &Value> {
     })
 }
 
-fn values(value: &Value) -> Vec<String> {
+pub(crate) fn values(value: &Value) -> Vec<String> {
     let mut result = Vec::new();
     for choice in choices(value) {
         if let Some(s) = text(choice).or_else(|| {
@@ -388,7 +388,7 @@ async fn live(
             registry,
             adapter.clone(),
             workspace.path(),
-            PermissionMode::ReadOnly,
+            PermissionMode::Ask,
             Arc::new(DenyTools),
             Default::default(),
             &[],
@@ -408,7 +408,7 @@ async fn live(
         let config = AcpSessionConfig {
             adapter: adapter.clone(),
             workspace_root: workspace.path().into(),
-            permission_mode: PermissionMode::ReadOnly,
+            permission_mode: PermissionMode::Ask,
             is_trusted_worktree: false,
             model: None,
             effort: None,

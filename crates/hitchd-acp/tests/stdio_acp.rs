@@ -20,7 +20,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 fs.writeFileSync('started', String(process.pid));
 assert.equal(process.env.MOCK_API_TOKEN, 'fixture-only');
-assert.deepEqual(process.argv.slice(2), ['slot arg', 'session arg']);
+const args = ['slot arg', 'session arg'];
+if (process.env.AGY_FULL === 'true') args.push('--dangerously-skip-permissions');
+assert.deepEqual(process.argv.slice(2), args);
+if (process.env.CODEX_FULL === 'true') assert.equal(process.env.INITIAL_AGENT_MODE, 'agent-full-access');
 const send = message => console.log(JSON.stringify({jsonrpc:'2.0', ...message}));
 function writeAllSync(fd, text) {
     const buf = Buffer.from(text, 'utf8');
@@ -42,6 +45,7 @@ const chunk = text => update({sessionUpdate:'agent_message_chunk', content:{type
 const write = {toolCallId:'edit-1', title:'Write', kind:'edit', rawInput:{path:'local.txt'}};
 const options = ['allow_always','reject_always','allow_once','reject_once'].map(kind =>
     ({kind, optionId:kind.replace('_','-'), name:kind}));
+let modeChange;
 let promptId, permissionId, scenario, model, initialized, created, steered, cancelled, floodTimer;
 function startStderrFlood(mode) {
     stopStderrFlood();
@@ -91,8 +95,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
             chunk(msg.result.outcome.optionId);
             return finish();
         }
-        const auto = process.env.AUTO === 'true' && ['search','default-search','nested','exec','move','args'].includes(scenario);
-        const optionId = auto || ['inside','read'].includes(scenario) ? 'allow-once' : 'reject-once';
+        const auto = process.env.AUTO === 'true' && ['inside','search','default-search','nested','exec','move','args'].includes(scenario);
+        const optionId = auto || scenario === 'read' ? 'allow-once' : 'reject-once';
         assert.deepEqual(msg.result, {outcome:{outcome:'selected', optionId}});
         chunk(optionId === 'allow-once' ? 'approved' : 'alternative');
         return finish();
@@ -100,10 +104,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const reply = result => send({id, result});
     if (method === 'initialize') {
         assert.equal(params.protocolVersion, 1);
-        if (process.env.READ_ONLY === 'true') {
-            assert.equal(params.clientCapabilities.fs.writeTextFile, false);
-            assert.equal(params.clientCapabilities.terminal, false);
-        }
+        assert.equal(params.clientCapabilities.fs?.writeTextFile ?? false, false);
+        assert.equal(params.clientCapabilities.terminal ?? false, false);
         writeAllSync(2, 'x'.repeat(256 * 1024) + '\n');
         initialized = true;
         return reply({protocolVersion:1, agentCapabilities:{}});
@@ -111,8 +113,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     if (method === 'session/new') {
         assert.ok(initialized);
         assert.equal(fs.realpathSync(params.cwd), fs.realpathSync('.'));
-        assert.deepEqual(params.mcpServers, process.env.READ_ONLY === 'true' ? [] : [{name:'test',command:'fixture',args:[],env:[]}]);
+        assert.deepEqual(params.mcpServers, [{name:'test',command:'fixture',args:[],env:[]}]);
         created = true;
+        if (fs.existsSync("modes.json")) {
+            return reply({sessionId, ...JSON.parse(fs.readFileSync("modes.json"))});
+        }
         if (fs.existsSync("config-options")) {
             return reply({sessionId, configOptions:[{id:"engine",category:"model"}]});
         }
@@ -120,6 +125,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     }
     assert.ok(created);
     assert.equal(params.sessionId, sessionId);
+    if (method === 'session/set_mode' || (method === 'session/set_config_option' && ['mode','policy'].includes(params.configId))) {
+        assert.equal(model, undefined);
+        assert.equal(modeChange, undefined);
+        modeChange = {method, params};
+        return reply({});
+    }
     switch (method) {
         case 'session/set_model':
             model = params.modelId + '/' + params.effort;
@@ -161,6 +172,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     }
     if (scenario.startsWith('{')) return ask({...write,...JSON.parse(scenario)});
     switch (scenario) {
+        case 'mode':
+            chunk(JSON.stringify(modeChange ?? null));
+            return finish();
+        case 'only-once':
+            options.shift();
+            scenario = '{}';
+            return ask({...write, rawInput:{path:'../secret'}});
         case 'first':
         case 'second':
             chunk(scenario + ' ');
@@ -203,7 +221,6 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
             return ask({...write, kind:'execute',rawInput:{command:'echo hello'}});
         case 'wait':
         case 'untrusted':
-        case 'readonly':
             return ask(write);
         case 'quota':
             chunk('Quota exceeded. Try again in 2 minutes.');
@@ -297,8 +314,13 @@ fn fixture(
             ("MOCK_API_TOKEN".into(), "fixture-only".into()),
             ("AUTO".into(), (mode == PermissionMode::Auto).to_string()),
             (
-                "READ_ONLY".into(),
-                (mode == PermissionMode::ReadOnly).to_string(),
+                "AGY_FULL".into(),
+                (adapter == AdapterKind::Antigravity && mode == PermissionMode::FullAccess)
+                    .to_string(),
+            ),
+            (
+                "CODEX_FULL".into(),
+                (adapter == AdapterKind::Codex && mode == PermissionMode::FullAccess).to_string(),
             ),
         ]
         .into(),
@@ -486,29 +508,115 @@ async fn multi_turn_and_model_switch() {
 }
 
 #[tokio::test]
-async fn readonly_rejects_without_consulting_handler() {
-    let root = tempdir().unwrap();
-    let (registry, config) = fixture(
-        root.path(),
-        AdapterKind::Antigravity,
-        PermissionMode::ReadOnly,
-        true,
-    );
-    let handler = Arc::new(Handler::default());
-    let mut endpoint = start(&registry, config, handler.clone()).await;
-    for scenario in ["readonly", "exec"] {
-        let (result, events) = prompt(&mut *endpoint, scenario).await;
-        assert_eq!(result.final_text, "alternative");
-        assert!(events.iter().any(|event| matches!(
-            event,
-            AcpTurnEvent::PermissionResolved {
-                decision: AcpPermissionResolution::RejectOnce { .. },
-                ..
-            }
-        )));
+async fn session_applies_advertised_permissions_before_model() {
+    use AdapterKind::*;
+    use PermissionMode::*;
+    for (adapter, mode, expected) in [
+        (Claude, Ask, "default"),
+        (Claude, Auto, "acceptEdits"),
+        (Claude, FullAccess, "bypassPermissions"),
+        (Codex, FullAccess, "full-access"),
+        (Antigravity, FullAccess, "yolo"),
+        (
+            CustomAcp {
+                slot_id: "local".into(),
+            },
+            FullAccess,
+            "full_access",
+        ),
+    ] {
+        let root = tempdir().unwrap();
+        let (registry, mut config) = fixture(root.path(), adapter, mode, true);
+        if mode == FullAccess {
+            config.os_sandbox = OsSandboxPolicy::LinuxBubblewrap {
+                workspace_root: root.path().into(),
+                extra_ro_binds: vec![],
+            };
+        }
+        fs::write(
+            root.path().join("modes.json"),
+            json!({
+                "modes":{"availableModes":[{"id":"plan"},{"id":"bypass"},{"id":expected}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+        let actual = prompt(&mut *endpoint, "mode").await.0.final_text;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&actual).unwrap(),
+            json!({
+                "method":"session/set_mode", "params":{"sessionId":"mock-session","modeId":expected}
+            })
+        );
+        endpoint.shutdown().await.unwrap();
     }
-    assert!(handler.0.lock().unwrap().is_empty());
-    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mode_config_supports_grouped_values_and_ignores_unrelated_options() {
+    for (id, category) in [("policy", "mode"), ("mode", "other")] {
+        let root = tempdir().unwrap();
+        let (registry, config) = fixture(
+            root.path(),
+            AdapterKind::Codex,
+            PermissionMode::FullAccess,
+            true,
+        );
+        fs::write(
+            root.path().join("modes.json"),
+            json!({
+                "modes":{"availableModes":[{"id":"agent-full-access"}]},
+                "configOptions":[{"id":"other","options":[{"value":"yolo"}]},
+                    {"id":id,"category":category,"options":[{"group":"sandbox","options":[
+                        {"value":"agent"},{"value":"agent-full-access"}]}]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+        let actual = prompt(&mut *endpoint, "mode").await.0.final_text;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&actual).unwrap(),
+            json!({
+                "method":"session/set_config_option",
+                "params":{"sessionId":"mock-session","configId":id,"value":"agent-full-access"}
+            })
+        );
+        endpoint.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn full_access_without_matching_mode_approves_untrusted_requests() {
+    for advertised in [
+        json!({}),
+        json!({"modes":{"availableModes":[{"id":"no-bypass"}]}}),
+    ] {
+        let root = tempdir().unwrap();
+        let (registry, mut config) = fixture(
+            root.path(),
+            AdapterKind::Claude,
+            PermissionMode::FullAccess,
+            true,
+        );
+        config.is_trusted_worktree = false;
+        fs::write(root.path().join("modes.json"), advertised.to_string()).unwrap();
+        let handler = Arc::new(Handler::default());
+        let mut endpoint = start(&registry, config, handler.clone()).await;
+        assert_eq!(prompt(&mut *endpoint, "mode").await.0.final_text, "null");
+        let tool = json!({"kind":"execute","rawInput":{"command":"sudo reboot","cwd":"../"}});
+        assert_eq!(
+            prompt(&mut *endpoint, &tool.to_string()).await.0.final_text,
+            "allow-always"
+        );
+        assert_eq!(
+            prompt(&mut *endpoint, "only-once").await.0.final_text,
+            "allow-once"
+        );
+        assert!(handler.0.lock().unwrap().is_empty());
+        endpoint.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -851,14 +959,13 @@ async fn check_trusted_worktree(adapter: AdapterKind, mode: PermissionMode) {
     let (registry, mut config) = fixture(&workspace, adapter, mode, true);
     let handler = Arc::new(Handler::default());
     let mut endpoint = start(&registry, config.clone(), handler.clone()).await;
-    for scenario in ["inside", "read"] {
-        assert_eq!(
-            prompt(&mut *endpoint, scenario).await.0.final_text,
-            "approved"
-        );
-    }
+    assert_eq!(
+        prompt(&mut *endpoint, "read").await.0.final_text,
+        "approved"
+    );
     assert!(handler.0.lock().unwrap().is_empty());
     for scenario in [
+        "inside",
         "outside",
         "mixed",
         "danger",
@@ -879,7 +986,7 @@ async fn check_trusted_worktree(adapter: AdapterKind, mode: PermissionMode) {
         if mode == PermissionMode::Auto
             && matches!(
                 scenario,
-                "exec" | "search" | "default-search" | "nested" | "move" | "args"
+                "inside" | "exec" | "search" | "default-search" | "nested" | "move" | "args"
             )
         {
             assert_eq!(

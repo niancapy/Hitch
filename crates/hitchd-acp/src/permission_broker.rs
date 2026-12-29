@@ -46,15 +46,15 @@ pub struct PermissionBroker {
 }
 
 impl PermissionBroker {
+    /// The legacy prefixes argument is retained for API compatibility. Ask always consults the decider.
     pub async fn start(
-        prefixes: Vec<String>,
+        _prefixes: Vec<String>,
         decider: Arc<dyn PiPermissionDecider>,
     ) -> io::Result<Self> {
-        Self::start_session(prefixes, decider, PermissionMode::Ask, PathBuf::new()).await
+        Self::start_session(decider, PermissionMode::Ask, PathBuf::new()).await
     }
 
     pub(crate) async fn start_session(
-        prefixes: Vec<String>,
         decider: Arc<dyn PiPermissionDecider>,
         mode: PermissionMode,
         root: PathBuf,
@@ -71,7 +71,7 @@ impl PermissionBroker {
                     accepted = socket.accept() => {
                         let (stream, _) = accepted?;
                         let service = service_fn(|request| async {
-                            let reply = handle(request, &bearer, &prefixes, mode, &root, decider.as_ref(), turn.clone()).await;
+                            let reply = handle(request, &bearer, mode, &root, decider.as_ref(), turn.clone()).await;
                             Ok::<_, Infallible>(reply)
                         });
                         connections.push(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
@@ -124,7 +124,6 @@ impl Drop for PermissionBroker {
 async fn handle(
     request: Request<Incoming>,
     bearer: &str,
-    prefixes: &[String],
     mode: PermissionMode,
     root: &std::path::Path,
     decider: &dyn PiPermissionDecider,
@@ -160,19 +159,16 @@ async fn handle(
         approved: false,
         reason: Some("No active turn".into()),
     };
-    let auto = active
-        && request.tool_name == "bash"
-        && match mode {
-            PermissionMode::Auto => {
-                request.workspace_root == root
-                    && request.input["command"].is_string()
-                    && crate::quirks::safe_execution(&request.input, root).is_some()
-            }
-            PermissionMode::Ask => request.input["command"]
-                .as_str()
-                .is_some_and(|command| allowed(command, prefixes)),
-            PermissionMode::ReadOnly => false,
-        };
+    let auto = match mode {
+        PermissionMode::FullAccess => true,
+        PermissionMode::Auto => {
+            request.tool_name == "bash"
+                && request.workspace_root == root
+                && request.input["command"].is_string()
+                && crate::quirks::safe_execution(&request.input, root).is_some()
+        }
+        PermissionMode::Ask => false,
+    };
     let decision = if !active || turn.has_changed().unwrap_or(true) {
         denied
     } else if auto {
@@ -197,38 +193,4 @@ async fn handle(
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(serde_json::to_vec(&decision).unwrap().into()))
         .unwrap()
-}
-
-fn allowed(command: &str, prefixes: &[String]) -> bool {
-    simple_arguments(command)
-        && prefixes.iter().any(|prefix| {
-            let prefix = prefix.trim();
-            !prefix.is_empty()
-                && command
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-        })
-}
-
-fn simple_arguments(command: &str) -> bool {
-    // Opt in to simple flags only. Git accepts abbreviated long options and bundled shorts.
-    command.split(' ').all(|arg| {
-        if arg.starts_with('-') {
-            return matches!(
-                arg,
-                "-p" | "-r"
-                    | "--stat"
-                    | "--cached"
-                    | "--staged"
-                    | "--name-only"
-                    | "--short"
-                    | "--quiet"
-            );
-        }
-        !arg.starts_with('/')
-            && !arg.contains("..")
-            && arg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
-    })
 }

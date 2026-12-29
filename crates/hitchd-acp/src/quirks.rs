@@ -92,19 +92,55 @@ impl AdapterQuirkHandler {
                 spec = spec.env(key, value);
             }
         }
+        spec = spec.args(&slot.args).args(&self.config.extra_args);
+        if self.config.permission_mode == PermissionMode::FullAccess {
+            spec = match slot.adapter {
+                AdapterKind::Antigravity => spec.arg("--dangerously-skip-permissions"),
+                // codex-acp 2.x reads INITIAL_AGENT_MODE, not the codex CLI's -c flags.
+                AdapterKind::Codex => spec.env("INITIAL_AGENT_MODE", "agent-full-access"),
+                _ => spec,
+            };
+        }
         Ok(spec
-            .args(&slot.args)
-            .args(&self.config.extra_args)
             .cwd(&self.config.workspace_root)
-            .os_sandbox(self.config.os_sandbox.clone()))
+            .os_sandbox(self.config.effective_sandbox()))
     }
 
     pub fn client_capabilities(&self) -> Value {
-        if self.config.permission_mode == PermissionMode::ReadOnly {
-            // The agent reads through its own tools. This host exposes no filesystem RPCs.
-            json!({"fs":{"writeTextFile": false}, "terminal": false})
-        } else {
-            json!({})
+        // The agent reads through its own tools. This host exposes no filesystem RPCs.
+        json!({"fs":{"writeTextFile": false}, "terminal": false})
+    }
+
+    pub(crate) fn permission_modes(&self) -> &'static [&'static str] {
+        use AdapterKind::*;
+        use PermissionMode::*;
+        match (&self.config.adapter, self.config.permission_mode) {
+            (Claude, Ask) => &["default"],
+            (Claude, Auto) => &["acceptEdits"],
+            (Claude, FullAccess) => &[
+                "bypassPermissions",
+                "bypass",
+                "yolo",
+                "full",
+                "full-access",
+                "full_access",
+            ],
+            (Codex, FullAccess) => &[
+                "agent-full-access",
+                "full-access",
+                "danger-full-access",
+                "full_access",
+                "bypassPermissions",
+                "yolo",
+            ],
+            (_, FullAccess) => &[
+                "yolo",
+                "full_access",
+                "full-access",
+                "bypassPermissions",
+                "bypass",
+            ],
+            _ => &[],
         }
     }
 
@@ -114,12 +150,12 @@ impl AdapterQuirkHandler {
         options: &[AcpPermissionOption],
     ) -> Option<AcpPermissionResolution> {
         let kind = tool["kind"].as_str().unwrap_or_default();
-        if self.config.permission_mode == PermissionMode::ReadOnly {
-            return (!matches!(kind, "read" | "search") || file_targets(tool).is_none()).then_some(
-                AcpPermissionResolution::RejectOnce {
-                    reason: Some("read-only session".into()),
-                },
-            );
+        if self.config.permission_mode == PermissionMode::FullAccess {
+            return Some(if options.iter().any(|o| o.kind == "allow_always") {
+                AcpPermissionResolution::AllowAlways
+            } else {
+                AcpPermissionResolution::AllowOnce
+            });
         }
         if !self.config.is_trusted_worktree || !options.iter().any(|o| o.kind == "allow_once") {
             return None;
@@ -129,8 +165,8 @@ impl AdapterQuirkHandler {
             auto_tool(tool, root).is_some()
         } else {
             self.config.adapter == AdapterKind::Antigravity
-                && matches!(kind, "read" | "edit")
-                && file_targets(tool).is_some_and(|paths| {
+                && kind == "read"
+                && read_targets(tool).is_some_and(|paths| {
                     !paths.is_empty() && paths.iter().all(|p| in_workspace(p, root, false))
                 })
         };
@@ -182,7 +218,7 @@ impl AdapterQuirkHandler {
 }
 
 // Only recognize file tool schemas. A command with an in-tree cwd still needs approval.
-fn file_targets(tool: &Value) -> Option<Vec<&str>> {
+fn read_targets(tool: &Value) -> Option<Vec<&str>> {
     let mut targets = Vec::new();
     if !tool["rawInput"].is_null() {
         for (key, value) in tool["rawInput"].as_object()? {
@@ -191,10 +227,6 @@ fn file_targets(tool: &Value) -> Option<Vec<&str>> {
                     targets.push(value.as_str()?);
                 }
                 "offset" | "limit" if value.is_u64() => {}
-                "query" | "pattern" if tool["kind"] == "search" && value.is_string() => {}
-                "content" | "old_string" | "new_string" | "oldText" | "newText" | "CodeContent"
-                    if tool["kind"] == "edit" && value.is_string() => {}
-                "replace_all" if tool["kind"] == "edit" && value.is_boolean() => {}
                 _ => return None,
             }
         }
@@ -413,6 +445,8 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
         match c {
+            // Single quotes preserve literal Windows path separators.
+            '\\' if cfg!(windows) && quote == Some('\'') => word.push(c),
             '$' | '`' | '\\' | '\n' | '\r' | '\0' => return None,
             _ if quote == Some(c) => quote = None,
             _ if quote.is_some() => word.push(c),
@@ -470,16 +504,22 @@ fn normalize_program(name: &str) -> String {
 
 fn executable(word: &str, root: &Path, dir: &Path) -> Option<String> {
     if word.starts_with('-')
+        || matches!(word.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
         || word.contains("..")
         || word.contains(['~', '=', '\0', '$', '`', '\n', '\r'])
     {
         return None;
     }
-    let path = Path::new(word);
-    if !path.is_absolute() && !in_workspace(dir.join(path).to_str()?, root, false) {
+    let absolute = word.starts_with('/')
+        || matches!(
+            word.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+        );
+    if !absolute && !in_workspace(dir.join(word).to_str()?, root, false) {
         return None;
     }
-    Some(normalize_program(path.file_name()?.to_str()?))
+    let name = word.rsplit(['/', '\\']).next()?;
+    (!name.is_empty() && name != ".").then(|| normalize_program(name))
 }
 
 fn blocked_program(name: &str) -> bool {
@@ -771,6 +811,33 @@ fn reset_at(text: &str, now: SystemTime) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_recognizes_local_absolute_paths_on_every_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (word, name) in [
+            ("/bin/zsh", "zsh"),
+            ("/usr/bin/git", "git"),
+            ("/opt/homebrew/bin/pnpm", "pnpm"),
+            (r"C:\Program Files\Git\cmd\git.exe", "git"),
+        ] {
+            assert_eq!(
+                executable(word, root, root).as_deref(),
+                Some(name),
+                "{word}"
+            );
+        }
+        for word in [
+            "//server/share/cmd.exe",
+            r"\\server\share\cmd.exe",
+            r"/\server\share\git.exe",
+            "../git",
+            r"..\git.exe",
+        ] {
+            assert_eq!(executable(word, root, root), None, "{word}");
+        }
+    }
 
     #[test]
     fn permission_requires_exact_kind_except_explicit_cancel() {

@@ -78,9 +78,9 @@ export default function hitchdGuard(pi: Pi) {
   });
 
   pi.on("tool_call", async ({ toolName, input }) => {
+    if (mode === "full_access") return;
     if (!workspaceRoot || !input) return block("Missing workspace or tool input.");
     if (exploration.has(toolName) && inside(workspaceRoot, input.path ?? ".")) return;
-    if (mode === "read_only") return block(`Read-only worker cannot use ${toolName} here.`);
     if (mode === "auto_in_worktree" && (toolName === "write" || toolName === "edit")) {
       if (inside(workspaceRoot, input.path)) return;
     }

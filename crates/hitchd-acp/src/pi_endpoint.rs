@@ -127,7 +127,7 @@ impl PiAcpEndpoint {
             &config.workspace_root,
             mode,
             permissions.clone(),
-            config.os_sandbox,
+            config.effective_sandbox(),
             &config.extra_args,
             tools,
             false,
