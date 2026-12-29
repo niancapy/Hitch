@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type {
-  BoardIssue, TraceSpan, TraceSpanKind, TraceWaterfall, TraceWaterfallParams,
+  TraceSpan, TraceSpanKind, TraceWaterfall, TraceWaterfallParams,
 } from "@hitch/protocol";
 import { adapterDisplayName } from "../adapter";
 import {
@@ -10,10 +10,16 @@ import {
 import type { Device } from "../Settings";
 import { Badge, Button, Input } from "../primitives";
 
+export type TraceWaterfallIssueRef = {
+  issue_id: string;
+  title: string;
+  deleted?: boolean;
+};
+
 export type TraceWaterfallPanelProps = {
   waterfall?: TraceWaterfall;
   nodes: Device[];
-  issues?: BoardIssue[];
+  issues?: TraceWaterfallIssueRef[];
   initialTraceId?: string;
   initialIssueId?: string;
   loading: boolean;

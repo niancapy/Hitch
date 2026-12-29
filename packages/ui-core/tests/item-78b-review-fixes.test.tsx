@@ -1,7 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
-  BotGroupRecord,
   CachedAgentCapability,
   NodeAgentSlotConfig,
   NodeSettingsSnapshot,
@@ -10,10 +9,7 @@ import type {
 } from "@hitch/protocol";
 import {
   Composer,
-  OrcaSidebar,
   resolveEffectiveReasoningEffort,
-  sanitizeOrcaSidebarPreferences,
-  type SidebarBotFolder,
 } from "../src";
 
 afterEach(() => {
@@ -101,124 +97,7 @@ const capabilitiesWithRichModels = [
   },
 ] as unknown as CachedAgentCapability[];
 
-function makeDeepFolderChain(count: number): SidebarBotFolder[] {
-  const folders: SidebarBotFolder[] = [];
-  for (let i = 0; i < count; i += 1) {
-    folders.push({
-      id: `f-${i}`,
-      name: `Folder ${i}`,
-      collapsed: false,
-      parentFolderId: i === 0 ? null : `f-${i - 1}`,
-    });
-  }
-  return folders;
-}
-
-function measureMaxFolderDepth(folders: readonly SidebarBotFolder[]): number {
-  const byId = new Map(folders.map(f => [f.id, f]));
-  let maxDepth = 0;
-  for (const folder of folders) {
-    let depth = 1;
-    let cur = folder.parentFolderId ?? null;
-    const seen = new Set<string>([folder.id]);
-    while (cur && byId.has(cur) && !seen.has(cur)) {
-      seen.add(cur);
-      depth += 1;
-      cur = byId.get(cur)!.parentFolderId ?? null;
-    }
-    if (depth > maxDepth) maxDepth = depth;
-  }
-  return maxDepth;
-}
-
 describe("Item 78-B Review Fixes (ui-core)", () => {
-  it("P0-1: handles 6000-deep acyclic botFolders chain without stack overflow and caps nesting depth to <= 12", () => {
-    const deepFolders = makeDeepFolderChain(6000);
-    const sanitized = sanitizeOrcaSidebarPreferences({
-      botsExpanded: false,
-      botFolders: deepFolders,
-      botFolderMap: { "bot:b1": "f-5999" },
-    });
-
-    expect(sanitized.botFolders?.length).toBe(6000);
-    expect(measureMaxFolderDepth(sanitized.botFolders ?? [])).toBeLessThanOrEqual(12);
-
-    // Rendering OrcaSidebar with collapsed Bots and 6000-deep raw chain must NOT throw RangeError
-    expect(() =>
-      render(
-        <OrcaSidebar
-          bots={[]}
-          groups={[]}
-          projects={[]}
-          mounts={[]}
-          threads={[]}
-          terminals={[]}
-          onlineDevices={[]}
-          localNodeId="local"
-          selectedId=""
-          busy={false}
-          shortcutLabel="Ctrl+K"
-          preferences={{
-            botsExpanded: false,
-            botFolders: deepFolders,
-            botFolderMap: { "bot:b1": "f-5999" },
-          }}
-          onOpenCommandPalette={vi.fn()}
-          onNewChat={vi.fn()}
-          onOpenBot={vi.fn()}
-          onCreateBot={vi.fn()}
-          onSelectThread={vi.fn()}
-          onSelectTerminal={vi.fn()}
-          onCloseTerminal={vi.fn()}
-          onOpenDeviceTerminal={vi.fn()}
-        />,
-      ),
-    ).not.toThrow();
-  });
-
-  it("P0-2: safely renders OrcaSidebar when group.members is a malformed non-array object", () => {
-    const malformedGroup = {
-      group_id: "g-bad",
-      name: "畸形群聊",
-      description: "测试防御",
-      created_at_ms: 1,
-      last_hlc_key: "1",
-      deleted: false,
-      members: {},
-    } as unknown as BotGroupRecord;
-
-    expect(() =>
-      render(
-        <OrcaSidebar
-          bots={[]}
-          groups={[malformedGroup]}
-          projects={[]}
-          mounts={[]}
-          threads={[]}
-          terminals={[]}
-          onlineDevices={[]}
-          localNodeId="local"
-          selectedId=""
-          busy={false}
-          shortcutLabel="Ctrl+K"
-          preferences={{ botsExpanded: true }}
-          onOpenCommandPalette={vi.fn()}
-          onNewChat={vi.fn()}
-          onOpenBot={vi.fn()}
-          onCreateBot={vi.fn()}
-          onOpenGroup={vi.fn()}
-          onSelectThread={vi.fn()}
-          onSelectTerminal={vi.fn()}
-          onCloseTerminal={vi.fn()}
-          onOpenDeviceTerminal={vi.fn()}
-        />,
-      ),
-    ).not.toThrow();
-
-    expect(screen.getByText("畸形群聊")).toBeTruthy();
-    expect(screen.getByText(/0 成员/)).toBeTruthy();
-  });
-
   it("P1-1: preserves cross-engine search pick back to original thread engine when thread already has model_changed", async () => {
     const onSend = vi.fn().mockResolvedValue(true);
     const existingModelEvent: ThreadEvent = {

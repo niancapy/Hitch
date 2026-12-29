@@ -82,10 +82,10 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
     const permBtn = screen.getByRole("button", { name: /权限模式/ });
     expect(permBtn.getAttribute("data-permission-mode")).toBe("ask");
 
-    // User manually picks read_only for the next draft/queued message
+    // User manually picks full_access for the next draft/queued message
     fireEvent.click(permBtn);
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
-    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /完全访问/ }));
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("full_access");
 
     // Stale previous auto response / reconnect thread.list updates permissionMode prop to "auto"
     rerender(
@@ -104,14 +104,14 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
       />,
     );
 
-    // Must NOT overwrite user's uncommitted read_only choice with auto!
-    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
+    // Must NOT overwrite user's uncommitted full_access choice with auto!
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("full_access");
 
-    // Submitting to queue must freeze permission_mode as "read_only", NOT "auto"
+    // Submitting to queue must freeze permission_mode as "full_access", NOT "auto"
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
     expect(onEnqueue).toHaveBeenCalledWith(
       "Next queued task",
-      expect.objectContaining({ permission_mode: "read_only" }),
+      expect.objectContaining({ permission_mode: "full_access" }),
       "Next queued task",
     );
 
@@ -183,7 +183,7 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
         adapter_slot: "codex",
         capability_source_version: "0.180.0",
         models: ["gpt-5.3-codex", "o4-mini"],
-        modes: ["ask", "auto", "read_only"],
+        modes: ["ask", "auto", "full_access"],
         has_model_select: true,
         authority: "authoritative",
         stale_reason: null,

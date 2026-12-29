@@ -1,26 +1,19 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   HitchRpcClient,
-  type BoardIssue,
-  type BotMindDocuments,
-  type BotRecord,
   type DiffFile,
   type MeshResourceDashboard,
   type NodeQuotaSummary,
   type NodeSettingsSnapshot,
   type PermissionRequest,
-  type ProjectMount,
   type ProjectSummary,
-  type ProjectTakeover,
   type TraceWaterfall,
   type UiSurfacePreferences,
   type WorkerProfile,
 } from "@hitch/protocol";
 import {
   AnnotateDiffView,
-  BoardWorkbench,
-  BotStudioPanel,
   ComparisonDiff,
   Dialog,
   HandoffDialog,
@@ -73,48 +66,6 @@ const project: ProjectSummary = {
   active_issue_count: 2,
   last_hlc_key: "1",
 };
-
-const mounts: ProjectMount[] = [
-  {
-    mount_id: "mnt-1",
-    project_id: "proj-1",
-    node_id: "linux-dev",
-    role: "primary-dev",
-    local_path: "/srv/hitch",
-    strategy_kind: "git_worktree",
-    worktree_include: [],
-    setup_commands: [],
-    verify_commands: ["cargo test"],
-    last_hlc_key: "1",
-    deleted: false,
-  },
-];
-
-const issues: BoardIssue[] = [
-  {
-    issue_id: "iss-1",
-    project_id: "proj-1",
-    parent_issue_id: null,
-    title: "Wave 2 Visual Polish",
-    description_md: "Unify workbenches",
-    column_state: "in_review",
-    target_mount_id: "mnt-1",
-    blocked_by: [],
-    assigned_profile: "prof-coder",
-    auto_retry_count: 0,
-    verify_receipt: {
-      mount_id: "mnt-1",
-      executed_on_node: "linux-dev",
-      git_tree_oid: "1234567890abcdef",
-      commands_run: ["pnpm verify"],
-      exit_code: 0,
-      duration_ms: 1200,
-      stderr_tail: null,
-    },
-    last_hlc_key: "1",
-    deleted: false,
-  },
-];
 
 const diffFiles: DiffFile[] = [
   {
@@ -191,110 +142,6 @@ function assertCleanIconsAndNoEmoji(root: HTMLElement) {
     expect(svg.getAttribute("stroke")).toBe("currentColor");
   }
 }
-
-it("BoardWorkbench supports column quick-create preselection and renders clean 1.5px SVG icons", () => {
-  const { container } = render(
-    <BoardWorkbench
-      projects={[project]}
-      mounts={mounts}
-      issues={issues}
-      nodes={nodes}
-      profiles={profiles}
-      commentsByIssue={{}}
-      artifactsByIssue={{}}
-      selectedProjectId="proj-1"
-      selectedIssueId="iss-1"
-      onSelectProject={vi.fn()}
-      onSelectIssue={vi.fn()}
-      busy={false}
-      onProjectUpsert={vi.fn().mockResolvedValue(true)}
-      onProjectDelete={vi.fn().mockResolvedValue(true)}
-      onMountUpsert={vi.fn().mockResolvedValue(true)}
-      onMountDelete={vi.fn().mockResolvedValue(true)}
-      onIssueCreate={vi.fn().mockResolvedValue(undefined)}
-      onIssueUpdate={vi.fn().mockResolvedValue(undefined)}
-      onIssueMove={vi.fn().mockResolvedValue(undefined)}
-      onIssueDelete={vi.fn().mockResolvedValue(true)}
-      onLoadComments={vi.fn().mockResolvedValue(undefined)}
-      onCommentAdd={vi.fn().mockResolvedValue(true)}
-      onVerifyRun={vi.fn().mockResolvedValue(undefined)}
-      onInspectTrace={vi.fn()}
-    />,
-  );
-
-  // Column header "+" pre-selects that column in IssueForm
-  fireEvent.click(screen.getByRole("button", { name: "在 InProgress 新建卡片" }));
-  expect((screen.getByLabelText("初始列") as HTMLSelectElement).value).toBe("in_progress");
-  assertCleanIconsAndNoEmoji(container);
-});
-
-it("BotStudioPanel switches focused sub-tabs and tracks unsaved SOUL/MEMORY dirty state", async () => {
-  const bot: BotRecord = {
-    bot_id: "bot-1",
-    name: "Lead-Bot",
-    host_node_id: "linux-dev",
-    visible_nodes: ["linux-dev", "win-pc"],
-    default_profile: "prof-coder",
-    soul_sha256: "aaaa1111bbbb",
-    memory_sha256: "cccc2222dddd",
-    home_thread_id: null,
-    sleep_status: "awake",
-    last_active_at_ms: 100,
-    last_hlc_key: "1",
-    deleted: false,
-  };
-  const takeover: ProjectTakeover = {
-    takeover_id: "tk-1",
-    project_id: "proj-1",
-    bot_id: "bot-1",
-    role: "lead",
-    autonomy_mode: "supervised",
-    allowed_profiles: ["prof-coder"],
-    active: true,
-    last_hlc_key: "1",
-  };
-  const docs: BotMindDocuments = {
-    bot_id: "bot-1",
-    soul_md: "# Soul",
-    memory_md: "# Memory",
-    soul_sha256: "aaaa1111bbbb",
-    memory_sha256: "cccc2222dddd",
-  };
-
-  const { container } = render(
-    <BotStudioPanel
-      bots={[bot]}
-      nodes={nodes}
-      profiles={profiles}
-      projects={[project]}
-      takeovers={[takeover]}
-      busy={false}
-      onBotUpsert={vi.fn().mockResolvedValue(undefined)}
-      onBotDelete={vi.fn().mockResolvedValue(true)}
-      onBotWake={vi.fn().mockResolvedValue(true)}
-      onBotSleep={vi.fn().mockResolvedValue(true)}
-      onMindGet={vi.fn().mockResolvedValue(docs)}
-      onMindPut={vi.fn().mockResolvedValue(docs)}
-      onTakeoverBind={vi.fn().mockResolvedValue(true)}
-      onTakeoverUnbind={vi.fn().mockResolvedValue(true)}
-    />,
-  );
-  await act(async () => { await Promise.resolve(); });
-
-  // Takeover count badge in fleet list
-  expect(screen.getByText("接管 1")).toBeTruthy();
-
-  // Switch to SOUL / MEMORY focused tab and trigger dirty indicator
-  fireEvent.click(screen.getByRole("button", { name: "SOUL / MEMORY 记忆编辑" }));
-  expect(screen.queryByRole("heading", { name: "工程接管（Project Takeovers）" })).toBeNull();
-  fireEvent.change(screen.getByLabelText("SOUL.md"), { target: { value: "# Updated Soul" } });
-  expect(screen.getByText("未保存更改")).toBeTruthy();
-
-  // Switch to permissions tab
-  fireEvent.click(screen.getByRole("button", { name: "可见节点与 Profile 权限" }));
-  expect(screen.getByRole("region", { name: "可见节点与 Profile 权限" })).toBeTruthy();
-  assertCleanIconsAndNoEmoji(container);
-});
 
 it("Inbox supports interactive type filtering with unread counts and clean SVG icons", () => {
   const perm: PermissionRequest = {
@@ -592,26 +439,15 @@ async function readUiCoreCss(relPath: string): Promise<string> {
   return readFileSync(resolve(baseDir, relPath), "utf8");
 }
 
-it("P1-1 & P1-2: protects imported component button specificity against .btn cascade and clips long Kanban badges", async () => {
-  const [stylesCss, workbenchesCss, observabilityCss] = await Promise.all([
+it("P1-1 & P1-2: protects imported component button specificity against .btn cascade and clips long badges", async () => {
+  const [stylesCss, observabilityCss] = await Promise.all([
     readUiCoreCss("../src/styles.css"),
-    readUiCoreCss("../src/components/workbenches.css"),
     readUiCoreCss("../src/components/observability.css"),
   ]);
-
-  // P1-1: imported component button classes must use .btn.<class> to outrank styles.css .btn
-  expect(workbenchesCss).toMatch(/\.btn\.bot-item\s*\{/);
-  expect(workbenchesCss).toMatch(/\.btn\.bot-item\[aria-pressed="true"\]\s*\{/);
-  expect(workbenchesCss).toMatch(/\.btn\.kanban-col-add\s*\{/);
-  expect(workbenchesCss).toMatch(/\.btn\.wb-subtab\s*\{/);
-  expect(workbenchesCss).toMatch(/\.btn\.wb-subtab\[aria-pressed="true"\]\s*\{/);
-  expect(workbenchesCss).toMatch(/\.bot-item\s+\.meta[\s\S]*?text-overflow:\s*ellipsis/);
 
   expect(observabilityCss).toMatch(/\.btn\.trace-node-pill\s*\{[\s\S]*?border-radius:\s*999px/);
   expect(observabilityCss).toMatch(/\.btn\.trace-node-pill\[aria-pressed="true"\]\s*\{/);
   expect(observabilityCss).toMatch(/\.btn\.trace-toggle\s*\{[\s\S]*?justify-content:\s*flex-start[\s\S]*?text-align:\s*left/);
 
-  // P1-2: kanban-card and badge overflow clipping rules
-  expect(workbenchesCss).toMatch(/\.kanban-card\s*\{[\s\S]*?min-width:\s*0[\s\S]*?overflow:\s*hidden/);
   expect(stylesCss).toMatch(/\.badge\s*\{[\s\S]*?max-width:\s*100%[\s\S]*?overflow:\s*hidden[\s\S]*?text-overflow:\s*ellipsis/);
 });

@@ -1,19 +1,12 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
-  BotGroupRecord,
-  BotRecord,
   CachedAgentCapability,
   NodeAgentSlotConfig,
   NodeSettingsSnapshot,
 } from "@hitch/protocol";
 import {
-  canMoveBotFolderToParent,
   Composer,
-  deleteBotFolderReparenting,
-  OrcaSidebar,
-  sanitizeOrcaSidebarPreferences,
-  type OrcaSidebarPreferences,
 } from "../src";
 
 afterEach(() => {
@@ -101,178 +94,6 @@ const richCapabilities: CachedAgentCapability[] = [
   },
 ];
 
-const botAlpha: BotRecord = {
-  bot_id: "bot-1",
-  name: "Hitch负责人",
-  host_node_id: "local",
-  visible_nodes: ["local"],
-  default_profile: "default",
-  home_thread_id: null,
-  last_active_at_ms: 1_700_000_000_000,
-  sleep_status: "awake",
-  soul_sha256: "a",
-  memory_sha256: "b",
-  deleted: false,
-  last_hlc_key: "1",
-};
-
-const groupOss: BotGroupRecord = {
-  group_id: "grp-1",
-  name: "开源项目群",
-  description: "跨节点协作",
-  created_at_ms: 1_700_000_000_000,
-  last_hlc_key: "1",
-  deleted: false,
-  members: [
-    {
-      group_id: "grp-1",
-      member_id: "bot-1",
-      member_kind: "bot",
-      bot_host_node_id: "local",
-      muted: false,
-      joined_at_ms: 1_700_000_000_000,
-      last_hlc_key: "1",
-      deleted: false,
-    },
-    {
-      group_id: "grp-1",
-      member_id: "owner",
-      member_kind: "human",
-      bot_host_node_id: null,
-      muted: false,
-      joined_at_ms: 1_700_000_000_000,
-      last_hlc_key: "1",
-      deleted: false,
-    },
-  ],
-};
-
-describe("Item 76-B: OrcaSidebar unified Bots + groups + nested custom folders", () => {
-  it("merges groups directly into Bots with zero standalone 群聊 section and supports nested folders + collapse/expand + cycle safety", () => {
-    const onOpenGroup = vi.fn();
-    const onCreateBot = vi.fn();
-    const onCreateGroup = vi.fn();
-    const onCreateBotFolder = vi.fn();
-    const onToggleBotFolder = vi.fn();
-    const onBotFolderContextMenu = vi.fn();
-    const onGroupContextMenu = vi.fn();
-
-    const prefs: OrcaSidebarPreferences = {
-      botsExpanded: true,
-      botFolders: [
-        { id: "f-root", name: "核心研发", collapsed: false, parentFolderId: null },
-        { id: "f-sub", name: "子团队", collapsed: false, parentFolderId: "f-root" },
-      ],
-      botFolderMap: {
-        "group:grp-1": "f-sub",
-      },
-    };
-
-    const { container } = render(
-      <OrcaSidebar
-        bots={[botAlpha]}
-        groups={[groupOss]}
-        projects={[]}
-        mounts={[]}
-        threads={[]}
-        terminals={[]}
-        onlineDevices={[{ id: "local", name: "MacBook-Pro", online: true }]}
-        localNodeId="local"
-        selectedId=""
-        busy={false}
-        shortcutLabel="⌘K"
-        preferences={prefs}
-        onOpenCommandPalette={vi.fn()}
-        onNewChat={vi.fn()}
-        onOpenBot={vi.fn()}
-        onCreateBot={onCreateBot}
-        onOpenGroup={onOpenGroup}
-        onCreateGroup={onCreateGroup}
-        onCreateBotFolder={onCreateBotFolder}
-        onToggleBotFolderCollapsed={onToggleBotFolder}
-        onBotFolderContextMenu={onBotFolderContextMenu}
-        onGroupContextMenu={onGroupContextMenu}
-        onSelectThread={vi.fn()}
-        onSelectTerminal={vi.fn()}
-        onCloseTerminal={vi.fn()}
-        onOpenDeviceTerminal={vi.fn()}
-      />,
-    );
-
-    // Zero standalone 群聊 section
-    expect(screen.queryByRole("region", { name: "群聊列表" })).toBeNull();
-    expect(container.textContent).not.toMatch(EMOJI_RE);
-
-    const botsRegion = screen.getByRole("region", { name: "Bots 列表" });
-    // Top-level Bot and nested folder + nested group all live inside Bots region
-    expect(within(botsRegion).getByText("Hitch负责人")).toBeTruthy();
-    expect(within(botsRegion).getByText("核心研发")).toBeTruthy();
-    expect(within(botsRegion).getByText("子团队")).toBeTruthy();
-    expect(within(botsRegion).getByText("开源项目群")).toBeTruthy();
-
-    // Clicking group opens it
-    fireEvent.click(within(botsRegion).getByRole("button", { name: /开源项目群/ }));
-    expect(onOpenGroup).toHaveBeenCalledWith("grp-1");
-
-    // Clicking folder toggles collapse callback
-    fireEvent.click(within(botsRegion).getByRole("button", { name: /折叠文件夹 核心研发/ }));
-    expect(onToggleBotFolder).toHaveBeenCalledWith("f-root");
-
-    // Right-click folder & group invoke dedicated context menus
-    fireEvent.contextMenu(within(botsRegion).getByRole("button", { name: /折叠文件夹 核心研发/ }));
-    expect(onBotFolderContextMenu).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "f-root", name: "核心研发" }),
-      expect.anything(),
-    );
-    fireEvent.contextMenu(within(botsRegion).getByRole("button", { name: /开源项目群/ }));
-    expect(onGroupContextMenu).toHaveBeenCalledWith(groupOss, expect.anything());
-
-    // Clicking '+' button in Bots header opens add menu with 新建 Bot / 新建群聊 / 新建文件夹
-    fireEvent.click(within(botsRegion).getByRole("button", { name: "新建 Bot、群聊或文件夹" }));
-    const addMenu = screen.getByRole("menu");
-    expect(within(addMenu).getByRole("menuitem", { name: "新建 Bot" })).toBeTruthy();
-    expect(within(addMenu).getByRole("menuitem", { name: "新建群聊" })).toBeTruthy();
-    fireEvent.click(within(addMenu).getByRole("menuitem", { name: "新建文件夹" }));
-    expect(onCreateBotFolder).toHaveBeenCalledOnce();
-  });
-
-  it("sanitizes malformed botFolders / cyclic parentFolderId / invalid botFolderMap safely", () => {
-    const clean = sanitizeOrcaSidebarPreferences({
-      botsExpanded: true,
-      botFolders: [
-        { id: "a", name: "A", parentFolderId: "b", collapsed: false },
-        { id: "b", name: "B", parentFolderId: "a", collapsed: "bad" },
-        { id: "c", name: "C", parentFolderId: "missing" },
-        { id: "", name: "EmptyId" },
-        { id: "__proto__", name: "Evil" },
-        "not-an-object",
-      ],
-      botFolderMap: {
-        "bot:1": "a",
-        "group:2": "missing",
-        invalidKey: "a",
-        __proto__: "a",
-      },
-    });
-
-    expect(clean.botFolders?.map(f => f.id)).toEqual(["a", "b", "c"]);
-    // Cycle a <-> b broken cleanly so neither references a cycle, missing parent cleared
-    const byId = new Map(clean.botFolders?.map(f => [f.id, f]));
-    expect(byId.get("c")?.parentFolderId).toBeNull();
-    // Walking parent chain from every folder must terminate without loop
-    for (const f of clean.botFolders ?? []) {
-      const seen = new Set<string>([f.id]);
-      let cur = f.parentFolderId ?? null;
-      while (cur) {
-        expect(seen.has(cur)).toBe(false);
-        seen.add(cur);
-        cur = byId.get(cur)?.parentFolderId ?? null;
-      }
-    }
-    expect(clean.botFolderMap).toEqual({ "bot:1": "a" });
-  });
-});
-
 describe("Item 76-B: Minimalist Orca Composer & unified ModelPickerPopover", () => {
   it("renders zero native <select>, zero emojis, switches engines, searches across engines, refreshes capabilities, adjusts reasoning slider, and uses custom node/permission popovers", async () => {
     const onSend = vi.fn().mockResolvedValue(true);
@@ -350,7 +171,7 @@ describe("Item 76-B: Minimalist Orca Composer & unified ModelPickerPopover", () 
     // Permission popover via shield button
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
     const permMenu = screen.getByRole("menu", { name: "权限模式" });
-    fireEvent.click(within(permMenu).getByRole("menuitemradio", { name: /自动放行/ }));
+    fireEvent.click(within(permMenu).getByRole("menuitemradio", { name: /帮我批准/ }));
     expect(onPermissionModeChange).toHaveBeenCalledWith("auto", 1);
 
     // Custom node selector popover in context bar below composer
@@ -372,37 +193,7 @@ describe("Item 76-B: Minimalist Orca Composer & unified ModelPickerPopover", () 
     );
   });
 
-  it("reparents nested folders safely on delete, blocks cyclic folder moves, and handles 76-A rich model metadata + empty effort hiding", () => {
-    const folders = [
-      { id: "root", name: "总控", parentFolderId: null },
-      { id: "mid", name: "研发", parentFolderId: "root" },
-      { id: "leaf", name: "前端", parentFolderId: "mid" },
-    ];
-    expect(canMoveBotFolderToParent(folders, "root", "root")).toBe(false);
-    expect(canMoveBotFolderToParent(folders, "root", "leaf")).toBe(false);
-    expect(canMoveBotFolderToParent(folders, "leaf", "root")).toBe(true);
-
-    const afterDeleteMid = deleteBotFolderReparenting(
-      {
-        botFolders: folders,
-        botFolderMap: {
-          "bot:b1": "mid",
-          "group:g1": "mid",
-          "bot:b2": "leaf",
-        },
-      },
-      "mid",
-    );
-    expect(afterDeleteMid.botFolders?.map(f => [f.id, f.parentFolderId])).toEqual([
-      ["root", null],
-      ["leaf", "root"],
-    ]);
-    expect(afterDeleteMid.botFolderMap).toEqual({
-      "bot:b1": "root",
-      "group:g1": "root",
-      "bot:b2": "leaf",
-    });
-
+  it("handles 76-A rich model metadata + empty effort hiding", () => {
     // 76-A rich model entry with display_name, context_window, and reasoning_efforts: [] hides slider gracefully
     const futureCapabilities = [
       {

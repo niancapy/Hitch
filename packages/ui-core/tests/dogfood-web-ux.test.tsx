@@ -216,7 +216,7 @@ describe("Item 69 Package 3 (dogfood-web-ux) ui-core contracts", () => {
         adapter_slot: "codex",
         capability_source_version: "0.180.0",
         models: ["gpt-5.3-codex", "o3-pro"],
-        modes: ["ask", "auto", "read_only"],
+        modes: ["ask", "auto", "full_access"],
         has_model_select: true,
         authority: "authoritative",
         stale_reason: null,
@@ -229,7 +229,7 @@ describe("Item 69 Package 3 (dogfood-web-ux) ui-core contracts", () => {
         nodes={[{ id: "local", name: "Workstation" }]}
         snapshot={sampleSnapshot}
         capabilities={capabilities}
-        permissionMode="read_only"
+        permissionMode="full_access"
         workspacePath=""
         workspaceDirectories={[
           { cwd: "E:/WorkSpace/hitch", label: "Hitch" },
@@ -263,7 +263,7 @@ describe("Item 69 Package 3 (dogfood-web-ux) ui-core contracts", () => {
 
     // Permission mode reflects initial prop and syncs when prop changes
     const permBtn = screen.getByRole("button", { name: /权限模式/ });
-    expect(permBtn.getAttribute("data-permission-mode")).toBe("read_only");
+    expect(permBtn.getAttribute("data-permission-mode")).toBe("full_access");
     rerender(
       <Composer
         nodes={[{ id: "local", name: "Workstation" }]}
@@ -289,7 +289,7 @@ describe("Item 69 Package 3 (dogfood-web-ux) ui-core contracts", () => {
 
     // Switch permission mode via custom popover and submit with empty model + non-empty effort
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
     expect(onSend).toHaveBeenCalledWith(
       expect.objectContaining({

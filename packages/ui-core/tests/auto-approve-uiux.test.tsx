@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   NodeAgentSlotConfig,
   NodeSettingsSnapshot,
+  PermissionMode,
   PermissionRequest,
   QueuedMessage,
 } from "@hitch/protocol";
@@ -64,8 +65,8 @@ function makePermissionRequest(overrides: Partial<PermissionRequest> = {}): Perm
   };
 }
 
-describe("Auto-approve UI/UX regressions (ui-core)", () => {
-  it("renders permission pill with visible label, warn styling for auto, preserved aria/data contracts, and accurate boundary descriptions", () => {
+describe("Three-tier permission UI/UX regressions (ui-core)", () => {
+  it("renders permission pill for ask / auto / full_access with danger emphasis on full_access and accurate Chinese copy", () => {
     const { container } = render(
       <Composer
         nodes={[{ id: "local", name: "Workstation" }]}
@@ -79,34 +80,62 @@ describe("Auto-approve UI/UX regressions (ui-core)", () => {
       />,
     );
 
-    const permBtn = screen.getByRole("button", { name: "权限模式：每次询问" });
+    const permBtn = screen.getByRole("button", { name: "权限模式：请求批准" });
     expect(permBtn.getAttribute("data-permission-mode")).toBe("ask");
     expect(permBtn.getAttribute("aria-haspopup")).toBe("menu");
-    expect(permBtn.textContent).toContain("每次询问");
-    expect(permBtn.classList.contains("is-warn")).toBe(false);
+    expect(permBtn.textContent).toContain("请求批准");
+    expect(permBtn.classList.contains("is-auto")).toBe(false);
+    expect(permBtn.classList.contains("is-danger")).toBe(false);
     expect(EMOJI_RE.test(container.textContent ?? "")).toBe(false);
 
-    // Open menu and verify refined safety-boundary descriptions
+    // Open menu and verify three-tier descriptions
     fireEvent.click(permBtn);
     const menu = screen.getByRole("menu", { name: "权限模式" });
-    expect(within(menu).getByText("仅允许工作区内只读检查，拦截写入与命令")).toBeTruthy();
-    expect(within(menu).getByText("修改文件或执行命令前请求确认")).toBeTruthy();
-    expect(within(menu).getByText("工作区内读写与常规命令自动放行，越界或高危操作仍需审批")).toBeTruthy();
+    expect(within(menu).getByText("写文件、编辑代码与执行命令均需你批准")).toBeTruthy();
+    expect(within(menu).getByText("工作区内安全读写与常用命令自动放行，越界或高危仍需确认")).toBeTruthy();
+    expect(within(menu).getByText("ACP YOLO 模式：跳过审批与沙箱限制，完全自动执行")).toBeTruthy();
 
-    // Switch to auto -> label updates to 自动放行 and gains is-warn visual emphasis
-    fireEvent.click(within(menu).getByRole("menuitemradio", { name: /自动放行/ }));
-    const autoBtn = screen.getByRole("button", { name: "权限模式：自动放行" });
+    const fullAccessItem = within(menu).getByRole("menuitemradio", { name: /完全访问/ });
+    expect(fullAccessItem.classList.contains("is-danger")).toBe(true);
+
+    // Switch to auto -> label updates to 帮我批准 with is-auto styling
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: /帮我批准/ }));
+    const autoBtn = screen.getByRole("button", { name: "权限模式：帮我批准" });
     expect(autoBtn.getAttribute("data-permission-mode")).toBe("auto");
-    expect(autoBtn.textContent).toContain("自动放行");
-    expect(autoBtn.classList.contains("is-warn")).toBe(true);
+    expect(autoBtn.textContent).toContain("帮我批准");
+    expect(autoBtn.classList.contains("is-auto")).toBe(true);
+    expect(autoBtn.classList.contains("is-danger")).toBe(false);
 
-    // Switch to read_only -> label updates to 只读 and clears is-warn
+    // Switch to full_access -> label updates to 完全访问 with is-danger high-risk warning styling
     fireEvent.click(autoBtn);
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
-    const roBtn = screen.getByRole("button", { name: "权限模式：只读" });
-    expect(roBtn.getAttribute("data-permission-mode")).toBe("read_only");
-    expect(roBtn.textContent).toContain("只读");
-    expect(roBtn.classList.contains("is-warn")).toBe(false);
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /完全访问/ }),
+    );
+    const fullBtn = screen.getByRole("button", { name: "权限模式：完全访问" });
+    expect(fullBtn.getAttribute("data-permission-mode")).toBe("full_access");
+    expect(fullBtn.textContent).toContain("完全访问");
+    expect(fullBtn.classList.contains("is-danger")).toBe(true);
+    expect(fullBtn.classList.contains("is-auto")).toBe(false);
+  });
+
+  it("normalizes legacy read_only snapshot value to ask (请求批准)", () => {
+    render(
+      <Composer
+        nodes={[{ id: "local", name: "Workstation" }]}
+        snapshot={sampleSnapshot}
+        permissionMode={"read_only" as unknown as PermissionMode}
+        busy={false}
+        text=""
+        onTextChange={vi.fn()}
+        onNodeChange={vi.fn()}
+        onSend={vi.fn().mockResolvedValue(true)}
+      />,
+    );
+
+    const permBtn = screen.getByRole("button", { name: "权限模式：请求批准" });
+    expect(permBtn.getAttribute("data-permission-mode")).toBe("ask");
+    expect(permBtn.textContent).toContain("请求批准");
+    expect(permBtn.classList.contains("is-danger")).toBe(false);
   });
 
   it("shows next-turn permission hint only while running with mode different from persistedPermissionMode, and hides on revert, idle, draft, or queue edit", () => {
@@ -145,26 +174,26 @@ describe("Auto-approve UI/UX regressions (ui-core)", () => {
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
 
     // Switch to auto while running -> status hint appears
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
     const statusHint = screen.getByRole("status");
-    expect(statusHint.textContent).toBe("权限已切换为「自动放行」，将在下一轮生效");
+    expect(statusHint.textContent).toBe("权限已切换为「帮我批准」，将在下一轮生效");
 
     // Entering queue edit mode hides the running-switch hint
     fireEvent.click(screen.getByRole("button", { name: /编辑/ }));
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(screen.getByText("权限已切换为「自动放行」，将在下一轮生效")).toBeTruthy();
+    expect(screen.getByText("权限已切换为「帮我批准」，将在下一轮生效")).toBeTruthy();
 
     // Switching back to persisted mode ("ask") removes the hint
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：自动放行" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /每次询问/ }));
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：帮我批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /请求批准/ }));
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
 
-    // Switch to read_only while running -> hint appears with 只读
-    fireEvent.click(screen.getByRole("button", { name: "权限模式：每次询问" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
-    expect(screen.getByText("权限已切换为「只读」，将在下一轮生效")).toBeTruthy();
+    // Switch to full_access while running -> hint appears with 完全访问
+    fireEvent.click(screen.getByRole("button", { name: "权限模式：请求批准" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /完全访问/ }));
+    expect(screen.getByText("权限已切换为「完全访问」，将在下一轮生效")).toBeTruthy();
 
     // Once turn finishes (threadRunning = false) -> hint automatically disappears
     rerender(
@@ -172,7 +201,7 @@ describe("Auto-approve UI/UX regressions (ui-core)", () => {
         nodes={[{ id: "local", name: "Workstation" }]}
         snapshot={sampleSnapshot}
         threadId="t-run"
-        permissionMode="read_only"
+        permissionMode="full_access"
         persistedPermissionMode="ask"
         threadRunning={false}
         busy={false}
@@ -207,9 +236,10 @@ describe("Auto-approve UI/UX regressions (ui-core)", () => {
     expect(screen.queryByText(/将在下一轮生效/)).toBeNull();
   });
 
-  it("renders safety-boundary note in ThreadApprovalBar only when permissionMode is auto", () => {
+  it("renders mode notes in ThreadApprovalBar for auto and full_access fallback, and hides for ask or omitted", () => {
     const req = makePermissionRequest();
-    const expectedNote = "当前为工作区自动放行；该操作超出工作区范围或属于需人工确认的敏感/高危操作";
+    const expectedAutoNote = "当前为「帮我批准」模式；该操作超出工作区范围或属于需人工确认的敏感/高危操作";
+    const expectedFullAccessNote = "当前为「完全访问」模式；底层引擎仍发起了人工审批兜底请求，请核对后再放行";
 
     const { rerender, container } = render(
       <ThreadApprovalBar
@@ -222,9 +252,25 @@ describe("Auto-approve UI/UX regressions (ui-core)", () => {
       />,
     );
 
-    const note = screen.getByRole("note");
-    expect(note.textContent).toBe(expectedNote);
+    const autoNote = screen.getByRole("note");
+    expect(autoNote.textContent).toBe(expectedAutoNote);
+    expect(autoNote.classList.contains("is-danger")).toBe(false);
     expect(EMOJI_RE.test(container.textContent ?? "")).toBe(false);
+
+    // full_access fallback -> danger note
+    rerender(
+      <ThreadApprovalBar
+        requests={[req]}
+        adapter={{ slot: "codex" }}
+        permissionMode="full_access"
+        drafts={{}}
+        onDraft={vi.fn()}
+        onResolve={vi.fn()}
+      />,
+    );
+    const fullAccessNote = screen.getByRole("note");
+    expect(fullAccessNote.textContent).toBe(expectedFullAccessNote);
+    expect(fullAccessNote.classList.contains("is-danger")).toBe(true);
 
     // ask mode -> hidden
     rerender(
@@ -232,20 +278,6 @@ describe("Auto-approve UI/UX regressions (ui-core)", () => {
         requests={[req]}
         adapter={{ slot: "codex" }}
         permissionMode="ask"
-        drafts={{}}
-        onDraft={vi.fn()}
-        onResolve={vi.fn()}
-      />,
-    );
-    expect(screen.queryByRole("note")).toBeNull();
-    expect(screen.queryByText(expectedNote)).toBeNull();
-
-    // read_only mode -> hidden
-    rerender(
-      <ThreadApprovalBar
-        requests={[req]}
-        adapter={{ slot: "codex" }}
-        permissionMode="read_only"
         drafts={{}}
         onDraft={vi.fn()}
         onResolve={vi.fn()}

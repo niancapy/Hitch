@@ -1,11 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
-  BoardIssue, MeshResourceDashboard, NodeSelfUpgradeResult, NodeSettingsSnapshot,
-  ProjectMount, ProjectSummary, TraceWaterfall, UiSurfacePreferences,
+  MeshResourceDashboard, NodeSelfUpgradeResult, NodeSettingsSnapshot,
+  TraceWaterfall, UiSurfacePreferences,
 } from "@hitch/protocol";
 import {
-  BoardWorkbench, ResourceDashboardPanel, Settings, TraceWaterfallPanel,
+  ResourceDashboardPanel, Settings, TraceWaterfallPanel,
 } from "../src";
 
 const nodes = [
@@ -431,41 +431,4 @@ it("handles Settings remote Daemon one-click self-upgrade with promoted, rolled_
   rerender(<Settings {...baseProps} upgradeError="peer connection reset during upgrade" />);
   expect(screen.getByRole("alert", { name: "热升级错误" }).textContent).toContain("peer connection reset during upgrade");
   expect((screen.getByLabelText("升级源") as HTMLInputElement).value).toBe("https://releases.hitch.dev/hitchd-0.6.0.tar.gz");
-});
-
-it("exposes prominent Trace Waterfall action button in BoardWorkbench issue detail panel", () => {
-  const project: ProjectSummary = {
-    project_id: "proj-1", name: "Hitch v2", conventions_path: "AGENTS.md",
-    max_auto_cycles: 3, verify_commands: [], mount_count: 1, active_issue_count: 1, last_hlc_key: "1",
-  };
-  const mount: ProjectMount = {
-    mount_id: "mnt-1", project_id: "proj-1", node_id: "linux-dev", role: "primary-dev",
-    local_path: "/srv/hitch", strategy_kind: "git_worktree",
-    worktree_include: [], setup_commands: [], verify_commands: [], last_hlc_key: "1", deleted: false,
-  };
-  const issue: BoardIssue = {
-    issue_id: "iss-trace-1", project_id: "proj-1", parent_issue_id: null,
-    title: "Cross-Node Trace Verification", description_md: "Verify trace jump",
-    column_state: "in_review", target_mount_id: "mnt-1", blocked_by: [],
-    assigned_profile: null, auto_retry_count: 0, verify_receipt: null, last_hlc_key: "1", deleted: false,
-  };
-  const onInspectTrace = vi.fn();
-
-  render(<BoardWorkbench
-    projects={[project]} mounts={[mount]} issues={[issue]} nodes={nodes} profiles={[]}
-    commentsByIssue={{}} artifactsByIssue={{}}
-    selectedProjectId="proj-1" selectedIssueId="iss-trace-1"
-    onSelectProject={vi.fn()} onSelectIssue={vi.fn()} busy={false}
-    onProjectUpsert={vi.fn().mockResolvedValue(true)} onProjectDelete={vi.fn().mockResolvedValue(true)}
-    onMountUpsert={vi.fn().mockResolvedValue(true)} onMountDelete={vi.fn().mockResolvedValue(true)}
-    onIssueCreate={vi.fn().mockResolvedValue(undefined)} onIssueUpdate={vi.fn().mockResolvedValue(undefined)}
-    onIssueMove={vi.fn().mockResolvedValue(undefined)} onIssueDelete={vi.fn().mockResolvedValue(true)}
-    onLoadComments={vi.fn().mockResolvedValue(undefined)} onCommentAdd={vi.fn().mockResolvedValue(true)}
-    onVerifyRun={vi.fn().mockResolvedValue(undefined)} onInspectTrace={onInspectTrace}
-  />);
-
-  const traceBtn = screen.getByRole("button", { name: /展开执行追踪瀑布流（Trace）/ });
-  expect(traceBtn.className).toContain("primary");
-  fireEvent.click(traceBtn);
-  expect(onInspectTrace).toHaveBeenCalledWith("iss-trace-1");
 });

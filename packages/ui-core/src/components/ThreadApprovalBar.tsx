@@ -313,7 +313,12 @@ export function ThreadApprovalBar({
 
       {permissionMode === "auto" && (
         <p className="approval-bar-auto-note" role="note">
-          当前为工作区自动放行；该操作超出工作区范围或属于需人工确认的敏感/高危操作
+          当前为「帮我批准」模式；该操作超出工作区范围或属于需人工确认的敏感/高危操作
+        </p>
+      )}
+      {permissionMode === "full_access" && (
+        <p className="approval-bar-auto-note is-danger" role="note">
+          当前为「完全访问」模式；底层引擎仍发起了人工审批兜底请求，请核对后再放行
         </p>
       )}
 
