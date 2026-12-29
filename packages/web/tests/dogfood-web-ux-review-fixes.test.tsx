@@ -219,7 +219,7 @@ async function clickButton(name: string | RegExp) {
 }
 
 describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
-  it("[P0-1] protects uncommitted read_only permission choice from prior auto response and reconnect thread.list so second queue_enqueue stays read_only", async () => {
+  it("[P0-1] protects uncommitted full_access permission choice from prior auto response and reconnect thread.list so second queue_enqueue stays full_access", async () => {
     let resolveFirstPrompt!: (val: unknown) => void;
     const t1 = makeThread({ thread_id: "t-perm", permission_mode: "ask", last_seq: 2 });
 
@@ -251,14 +251,14 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
 
     // 1. User selects auto and sends msg 1 (remains in flight)
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "First auto task" } });
     await clickButton("发送");
 
-    // 2. While msg 1 is in flight, user switches permission popover to read_only for next queued msg
+    // 2. While msg 1 is in flight, user switches permission popover to full_access for next queued msg
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
-    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /完全访问/ }));
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("full_access");
 
     // 3. Msg 1's auto prompt resolves -> updates thread summary permission_mode to "auto"
     await act(async () => {
@@ -268,23 +268,23 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
       event: makeEvent("t-perm", 3, "turn_started", { has_checkpoint: true }, "turn-2"),
     });
 
-    // Permission MUST still be read_only (NOT silently overwritten to auto!)
-    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
+    // Permission MUST still be full_access (NOT silently overwritten to auto!)
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("full_access");
 
-    // 4. Enqueue second message -> frozen_config.permission_mode MUST be read_only!
-    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Second read_only task" } });
+    // 4. Enqueue second message -> frozen_config.permission_mode MUST be full_access!
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Second full_access task" } });
     await clickButton(/加入队列/);
 
     expect(calls).toContainEqual({
       method: "thread.queue_enqueue",
       params: expect.objectContaining({
         thread_id: "t-perm",
-        text: "Second read_only task",
-        frozen_config: expect.objectContaining({ permission_mode: "read_only" }),
+        text: "Second full_access task",
+        frozen_config: expect.objectContaining({ permission_mode: "full_access" }),
       }),
     });
 
-    // 5. Reconnect thread.list brings back auto -> uncommitted read_only selection MUST survive!
+    // 5. Reconnect thread.list brings back auto -> uncommitted full_access selection MUST survive!
     vi.useFakeTimers();
     replies["thread.list"] = [{ ...t1, permission_mode: "auto", last_seq: 3, status: "running" }];
     replies["thread.subscribe"] = [];
@@ -294,7 +294,7 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
       socket.onopen!();
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
-    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("full_access");
   });
 
   it("[P0-2] existing thread always explicitly sends chosen permission_mode even after ask -> auto(fail) -> ask retry", async () => {
@@ -321,14 +321,14 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
 
     // 1. Switch to auto and fail (simulating backend persisting auto before endpoint failure)
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Risky run" } });
     await clickButton("发送");
     expect(screen.getByRole("alert").textContent).toContain("endpoint failed");
 
     // 2. Switch back to ask and retry -> MUST explicitly carry permission_mode: "ask"
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /每次询问/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /请求批准/ }));
     await clickButton("发送");
 
     const promptCalls = calls.filter(c => c.method === "thread.prompt");
@@ -737,7 +737,7 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
 });
 
 describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
-  it("[P0-1] migrates in-flight new-thread permission change with draft text so second queue_enqueue and follow-up prompt stay read_only", async () => {
+  it("[P0-1] migrates in-flight new-thread permission change with draft text so second queue_enqueue and follow-up prompt stay full_access", async () => {
     let resolveCreate!: (val: unknown) => void;
     let resolveFirstPrompt!: (val: unknown) => void;
 
@@ -771,7 +771,7 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
 
     // 1. Blank draft: pick auto and send msg 1 (thread.create stays pending)
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /自动放行/ }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /帮我批准/ }));
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "First auto message" } });
     await clickButton("发送");
 
@@ -780,32 +780,32 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
       params: expect.objectContaining({ permission_mode: "auto" }),
     });
 
-    // 2. While thread.create is still in flight, switch permission to read_only and type next draft
+    // 2. While thread.create is still in flight, switch permission to full_access and type next draft
     fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /只读/ }));
-    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Second read_only draft" } });
+    fireEvent.click(within(screen.getByRole("menu", { name: "权限模式" })).getByRole("menuitemradio", { name: /完全访问/ }));
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Second full_access draft" } });
 
     // 3. thread.create resolves with permission_mode: "auto" and activates the new thread
     await act(async () => {
       resolveCreate(makeThread({ thread_id: "t-new-perm", permission_mode: "auto", last_seq: 0 }));
     });
 
-    // Draft text AND read_only permission choice must BOTH migrate to t-new-perm
-    expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Second read_only draft");
-    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
+    // Draft text AND full_access permission choice must BOTH migrate to t-new-perm
+    expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Second full_access draft");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("full_access");
 
-    // 4. Enqueue second draft while first prompt is still running -> must carry read_only (NOT auto!)
+    // 4. Enqueue second draft while first prompt is still running -> must carry full_access (NOT auto!)
     await clickButton(/加入队列/);
     expect(calls).toContainEqual({
       method: "thread.queue_enqueue",
       params: expect.objectContaining({
         thread_id: "t-new-perm",
-        text: "Second read_only draft",
-        frozen_config: expect.objectContaining({ permission_mode: "read_only" }),
+        text: "Second full_access draft",
+        frozen_config: expect.objectContaining({ permission_mode: "full_access" }),
       }),
     });
 
-    // 5. After first prompt finishes (turn_completed), follow-up thread.prompt on t-new-perm must ALSO use read_only
+    // 5. After first prompt finishes (turn_completed), follow-up thread.prompt on t-new-perm must ALSO use full_access
     await act(async () => {
       resolveFirstPrompt("turn-1");
     });
@@ -815,16 +815,16 @@ describe("Item 69 Package 3 final 4 polish regressions (web e2e)", () => {
     push("event.thread_event", {
       event: makeEvent("t-new-perm", 2, "turn_completed", { final_text: "Done" }, "turn-1"),
     });
-    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("read_only");
+    expect(screen.getByRole("button", { name: /权限模式/ }).getAttribute("data-permission-mode")).toBe("full_access");
 
-    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Third read_only prompt" } });
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "Third full_access prompt" } });
     await clickButton("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
       params: {
         thread_id: "t-new-perm",
-        text: "Third read_only prompt",
-        permission_mode: "read_only",
+        text: "Third full_access prompt",
+        permission_mode: "full_access",
       },
     });
   });

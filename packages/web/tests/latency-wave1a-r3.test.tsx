@@ -439,7 +439,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
     await click("发送");
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "r", text: "Stay on r", permission_mode: "read_only" },
+      params: { thread_id: "r", text: "Stay on r", permission_mode: "ask" },
     });
   });
 
@@ -577,7 +577,7 @@ describe("Wave 1A round-3 edge-case closures (P0-1, P0-2, P1-2A, P1-2B, P1-4)", 
     expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(0);
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "fresh", permission_mode: "read_only" },
+      params: { thread_id: "t1", text: "fresh", permission_mode: "ask" },
     });
   });
 

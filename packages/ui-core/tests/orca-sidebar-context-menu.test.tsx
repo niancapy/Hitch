@@ -1,7 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
-  BotRecord,
   NodeSettingsSnapshot,
   ProjectMount,
   ProjectSummary,
@@ -10,7 +9,6 @@ import type {
   UiSurfacePreferences,
 } from "@hitch/protocol";
 import {
-  BotStudioPanel,
   ContextMenu,
   OrcaSidebar,
   Settings,
@@ -25,21 +23,6 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
 });
-
-const sampleBot: BotRecord = {
-  bot_id: "bot-1",
-  name: "Hitch负责人",
-  host_node_id: "local",
-  visible_nodes: ["local"],
-  default_profile: "default",
-  home_thread_id: null,
-  last_active_at_ms: 1_700_000_000_000,
-  sleep_status: "awake",
-  soul_sha256: "a",
-  memory_sha256: "b",
-  deleted: false,
-  last_hlc_key: "1",
-};
 
 const sampleProject: ProjectSummary = {
   project_id: "proj-1",
@@ -178,16 +161,14 @@ describe("Orca ContextMenu component", () => {
   });
 });
 
-describe("OrcaSidebar 3-layer hierarchy & terminal quick close", () => {
-  it("renders Bots strip (collapsed & expanded) -> Projects groups -> nested Sessions -> running Terminals with inline close and context menu", () => {
+describe("OrcaSidebar 2-layer hierarchy & terminal quick close", () => {
+  it("renders Projects groups -> nested Sessions -> running Terminals with inline close and context menu, with zero Bots/groups/folders", () => {
     const onCloseTerminal = vi.fn();
     const onTerminalContextMenu = vi.fn();
     const onSelectThread = vi.fn();
-    const onOpenBot = vi.fn();
 
     render(
       <OrcaSidebar
-        bots={[sampleBot]}
         projects={[sampleProject]}
         mounts={[sampleMount]}
         threads={[
@@ -202,8 +183,6 @@ describe("OrcaSidebar 3-layer hierarchy & terminal quick close", () => {
         shortcutLabel="⌘K"
         onOpenCommandPalette={vi.fn()}
         onNewChat={vi.fn()}
-        onOpenBot={onOpenBot}
-        onCreateBot={vi.fn()}
         onSelectThread={onSelectThread}
         onSelectTerminal={vi.fn()}
         onCloseTerminal={onCloseTerminal}
@@ -212,15 +191,11 @@ describe("OrcaSidebar 3-layer hierarchy & terminal quick close", () => {
       />,
     );
 
-    // Layer 1: Bots collapsed avatar strip -> expand -> vertical list with status
-    const botsSection = screen.getByRole("region", { name: "Bots 列表" });
-    expect(botsSection.getAttribute("data-bots-expanded")).toBe("false");
-    fireEvent.click(within(botsSection).getByRole("button", { name: "展开 Bots" }));
-    expect(botsSection.getAttribute("data-bots-expanded")).toBe("true");
-    expect(within(botsSection).getByText("Hitch负责人")).toBeTruthy();
-    expect(within(botsSection).getByText("工作中")).toBeTruthy();
+    // No Bots / Group Chat / Bot Folder UI remains in slimmed sidebar
+    expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "群聊列表" })).toBeNull();
 
-    // Layer 2 & 3: Projects (Home + poke-friends-mmo) with nested sessions & remote node badge
+    // Projects (Home + poke-friends-mmo) with nested sessions & remote node badge
     const homeGroup = screen.getByRole("region", { name: "项目 Home" });
     expect(within(homeGroup).getByRole("button", { name: "My Workspace" })).toBeTruthy();
     const mmoGroup = screen.getByRole("region", { name: "项目 poke-friends-mmo" });
@@ -238,10 +213,6 @@ describe("OrcaSidebar 3-layer hierarchy & terminal quick close", () => {
 
   it("P0-1: tolerates malformed OrcaSidebar preferences without crashing", () => {
     const corruptedPrefs = {
-      botsExpanded: "yes",
-      pinnedBotIds: { bad: true },
-      unreadBotIds: null,
-      mutedBotIds: 123,
       pinnedThreadIds: [1, null, "t-home"],
       unreadThreadIds: {},
       collapsedProjectIds: { a: 1 },
@@ -253,7 +224,6 @@ describe("OrcaSidebar 3-layer hierarchy & terminal quick close", () => {
 
     render(
       <OrcaSidebar
-        bots={[sampleBot]}
         projects={[sampleProject]}
         mounts={[sampleMount]}
         threads={[{ thread: homeThread, title: "My Workspace", status: "idle" }]}
@@ -266,8 +236,6 @@ describe("OrcaSidebar 3-layer hierarchy & terminal quick close", () => {
         preferences={corruptedPrefs}
         onOpenCommandPalette={vi.fn()}
         onNewChat={vi.fn()}
-        onOpenBot={vi.fn()}
-        onCreateBot={vi.fn()}
         onSelectThread={vi.fn()}
         onSelectTerminal={vi.fn()}
         onCloseTerminal={vi.fn()}
@@ -275,63 +243,12 @@ describe("OrcaSidebar 3-layer hierarchy & terminal quick close", () => {
       />,
     );
 
-    expect(screen.getByRole("region", { name: "Bots 列表" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "项目 Home" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^zsh\s*运行中$/ })).toBeTruthy();
   });
 });
 
 describe("Item 75-B review regressions in ui-core", () => {
-  it("P0-3: BotStudioPanel resets delete confirmation and edit state when initialBotId switches to another bot", async () => {
-    const botA: BotRecord = { ...sampleBot, bot_id: "bot-a", name: "Alpha Bot" };
-    const botB: BotRecord = { ...sampleBot, bot_id: "bot-b", name: "Beta Bot" };
-    const onBotDelete = vi.fn().mockResolvedValue(true);
-    let failDelete!: (reason: Error) => void;
-    const removal = new Promise<void>((_, reject) => { failDelete = reject; });
-
-    const baseProps = {
-      bots: [botA, botB],
-      nodes: [{ id: "local", name: "MacBook", online: true }],
-      profiles: [],
-      projects: [sampleProject],
-      takeovers: [],
-      busy: false,
-      onBotUpsert: vi.fn().mockResolvedValue(undefined),
-      onBotDelete,
-      onBindingList: vi.fn().mockImplementation(async (id: string) => [{
-        bot_id: id, binding_id: id, node_id: "local", local_path: "/" + id,
-      }]),
-      onBindingDelete: vi.fn(() => removal),
-      onBotWake: vi.fn().mockResolvedValue(true),
-      onBotSleep: vi.fn().mockResolvedValue(true),
-      onMindGet: vi.fn().mockResolvedValue(undefined),
-      onMindPut: vi.fn().mockResolvedValue(undefined),
-      onTakeoverBind: vi.fn().mockResolvedValue(true),
-      onTakeoverUnbind: vi.fn().mockResolvedValue(true),
-    };
-
-    const view = render(<BotStudioPanel {...baseProps} initialBotId="bot-a" />);
-
-    fireEvent.click(await screen.findByRole("button", { name: "移除绑定 /bot-a" }));
-    // Enter delete confirmation + editing on Bot A
-    fireEvent.click(screen.getByRole("button", { name: "编辑 Bot" }));
-    expect(screen.getByText("编辑常驻 Bot")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "删除" }));
-    expect(screen.getByRole("button", { name: "确认删除" })).toBeTruthy();
-
-    // Switch externally from sidebar to Bot B
-    view.rerender(<BotStudioPanel {...baseProps} initialBotId="bot-b" />);
-
-    expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
-    expect(screen.queryByText("编辑常驻 Bot")).toBeNull();
-    expect(screen.getByRole("button", { name: "删除" })).toBeTruthy();
-    expect(onBotDelete).not.toHaveBeenCalled();
-    const removeB = await screen.findByRole("button", { name: "移除绑定 /bot-b" });
-    expect(removeB.hasAttribute("disabled")).toBe(false);
-    await act(async () => failDelete(new Error("A removal failed")));
-    expect(screen.queryByText("A removal failed")).toBeNull();
-    expect(screen.getByText("/bot-b")).toBeTruthy();
-  });
-
   it("P1-4: ContextMenu moves focus into submenu on ArrowRight, closes on Ctrl+comma, and stays interactive inside compact Sheet", () => {
     const onClose = vi.fn();
     const onSubAction = vi.fn();
@@ -387,7 +304,6 @@ describe("Item 75-B review regressions in ui-core", () => {
           onSidebarCollapsedChange={onSidebarCollapsedChange}
           sidebar={
             <OrcaSidebar
-              bots={[]}
               projects={[sampleProject]}
               mounts={[sampleMount]}
               threads={[]}
@@ -399,8 +315,6 @@ describe("Item 75-B review regressions in ui-core", () => {
               shortcutLabel="Ctrl+K"
               onOpenCommandPalette={vi.fn()}
               onNewChat={onNewChat}
-              onOpenBot={vi.fn()}
-              onCreateBot={vi.fn()}
               onSelectThread={vi.fn()}
               onSelectTerminal={vi.fn()}
               onCloseTerminal={vi.fn()}

@@ -462,7 +462,7 @@ describe("Wave 1A round-4 final 2-point closures (stale reconnect watermark + co
     expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(0);
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "should not enqueue", permission_mode: "read_only" },
+      params: { thread_id: "t1", text: "should not enqueue", permission_mode: "ask" },
     });
   });
 

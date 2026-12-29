@@ -319,7 +319,7 @@ describe("Wave 1A round-5 P0 closure (independent thread.list waiter settlement 
     expect(calls.filter(c => c.method === "thread.queue_enqueue")).toHaveLength(0);
     expect(calls).toContainEqual({
       method: "thread.prompt",
-      params: { thread_id: "t1", text: "should not enqueue", permission_mode: "read_only" },
+      params: { thread_id: "t1", text: "should not enqueue", permission_mode: "ask" },
     });
   });
 

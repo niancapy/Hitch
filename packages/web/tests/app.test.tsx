@@ -1173,228 +1173,10 @@ it("refreshes profiles and quota on reconnect", async () => {
   expect(screen.getByText("$7 / $10")).toBeTruthy();
 });
 
-it("operates Projects, Multi-Mounts, Kanban Board, VerifyGate, Steer and preserves live chat events across board pushes", async () => {
-  const proj = {
-    project_id: "p1", name: "Hitch v2", conventions_path: "AGENTS.md",
-    max_auto_cycles: 3, verify_commands: ["cargo test"], mount_count: 1, active_issue_count: 1, last_hlc_key: "1",
-  };
-  const mountItem = {
-    mount_id: "m1", project_id: "p1", node_id: "local", role: "primary-dev",
-    local_path: "/srv/hitch", strategy_kind: "git_worktree",
-    worktree_include: [], setup_commands: [], verify_commands: ["cargo test"], last_hlc_key: "1", deleted: false,
-  };
-  const issue = {
-    issue_id: "i1", project_id: "p1", parent_issue_id: null, title: "Ship Board UI",
-    description_md: "Build M5 board", column_state: "in_progress", target_mount_id: "m1",
-    blocked_by: [], assigned_profile: null, auto_retry_count: 2, verify_receipt: null, last_hlc_key: "1", deleted: false,
-  };
-  const { calls, replies, push } = await mount(false, undefined, ["t"], {
-    "project.list": [proj],
-    "mount.list": [mountItem],
-    "board.issue_list": [issue],
-    "thread.subscribe": [{ thread_id: "t", turn_id: "turn1", seq: 1, item_id: null,
-      event_kind: "assistant_delta", payload: { text: "Active chat ledger" }, created_at_ms: 1 }],
-  });
-
-  // Open chat thread first so we can verify Pure Alma ledger invariant later
-  await click("Codex · t");
-  expect(screen.getByText("Active chat ledger")).toBeTruthy();
-
-  // Navigate to Board workbench
-  await click("看板");
-  expect(screen.getByText("/srv/hitch")).toBeTruthy();
-  await click("Ship Board UI");
-  expect(calls).toContainEqual({ method: "board.comment_list", params: { issue_id: "i1" } });
-
-  // Type Steer draft, then receive live event.board_updated -> draft MUST NOT be wiped!
-  typeIn("评论或纠偏内容", "Do not drop this steer");
-  push("event.board_updated", {
-    project_id: "p1",
-    issue: { ...issue, last_hlc_key: "2" },
-    latest_comment: {
-      comment_id: "c-live", issue_id: "i1", author_kind: "worker", author_id: "w1",
-      is_steer: false, body_md: "Live worker update", artifact_ids: [], created_at_ms: 10,
-    },
-  });
-  expect(screen.getByText("Live worker update")).toBeTruthy();
-  expect((screen.getByLabelText("评论或纠偏内容") as HTMLTextAreaElement).value).toBe("Do not drop this steer");
-
-  // Submit Steer comment
-  replies["board.comment_add"] = {
-    comment_id: "c-steer", issue_id: "i1", author_kind: "human", author_id: "Local",
-    is_steer: true, body_md: "Do not drop this steer", artifact_ids: [], created_at_ms: 20,
-  };
-  fireEvent.click(screen.getByRole("checkbox", { name: /Steer（运行中纠偏注入）/ }));
-  await click("发送 Steer 纠偏");
-  expect(calls.at(-1)).toEqual({
-    method: "board.comment_add",
-    params: {
-      issue_id: "i1", author_kind: "human", author_id: "Local",
-      is_steer: true, body_md: "Do not drop this steer", artifact_ids: [],
-    },
-  });
-
-  // Move InProgress -> InReview with gate failure + loop_halted
-  const failReceipt = {
-    mount_id: "m1", executed_on_node: "local", git_tree_oid: "1122334455667788",
-    commands_run: ["cargo test"], exit_code: 1, duration_ms: 500, stderr_tail: "assert failed",
-  };
-  replies["board.issue_move"] = {
-    issue: { ...issue, column_state: "blocked", auto_retry_count: 3, verify_receipt: failReceipt, last_hlc_key: "3" },
-    gate_passed: false, receipt: failReceipt, loop_halted: true, unlocked_issue_ids: [],
-  };
-  await click("提交审阅 (InReview)");
-  expect(screen.getByRole("alert").textContent).toContain("已触发 3 次返工熔断");
-  expect(screen.getByText(/tree: 1122334455/)).toBeTruthy();
-
-  // Verify active chat thread history was NEVER overwritten
-  await click("工作区");
-  expect(screen.getByText("Active chat ledger")).toBeTruthy();
-});
-
-it("manages Bot Studio live updates, mind persistence and takeovers, plus Global Inbox alerts & deep-link Ship & Done", async () => {
-  const proj = {
-    project_id: "p1", name: "Hitch v2", conventions_path: null,
-    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 1, last_hlc_key: "1",
-  };
-  const reviewIssue = {
-    issue_id: "i-rev", project_id: "p1", parent_issue_id: null, title: "Verify M5 Delivery",
-    description_md: "", column_state: "in_review", target_mount_id: null,
-    blocked_by: [], assigned_profile: null, auto_retry_count: 0,
-    verify_receipt: {
-      mount_id: "m1", executed_on_node: "local", git_tree_oid: "9988776655443322",
-      commands_run: ["pnpm verify"], exit_code: 0, duration_ms: 300, stderr_tail: null,
-    },
-    last_hlc_key: "1", deleted: false,
-  };
-  const bot = {
-    bot_id: "b1", name: "Chief-Bot", host_node_id: "local", visible_nodes: ["local"],
-    default_profile: "review", soul_sha256: "abc1234567890", memory_sha256: "def1234567890",
-    home_thread_id: null, sleep_status: "sleeping", last_active_at_ms: 1, last_hlc_key: "1", deleted: false,
-  };
-  const { calls, replies, push, socket } = await mount(false, undefined, ["t"], {
-    "project.list": [proj],
-    "board.issue_list": [reviewIssue],
-    "bot.list": [bot],
-    "bot.mind_get": {
-      bot_id: "b1", soul_md: "# Soul v1", memory_md: "# Mem v1",
-      soul_sha256: "abc1234567890", memory_sha256: "def1234567890",
-    },
-    "thread.subscribe": [{ thread_id: "t", turn_id: "turn1", seq: 1, item_id: null,
-      event_kind: "assistant_delta", payload: { text: "Survived reconnect" }, created_at_ms: 1 }],
-  });
-
-  // Subscribe to thread first
-  await click("Codex · t");
-  expect(screen.getByText("Survived reconnect")).toBeTruthy();
-
-  // Push loop_halted & review_ready via event.inbox_item -> badge becomes 1 (existing perm) + 2 = 3
-  push("event.inbox_item", {
-    kind: "loop_halted", issue_id: "i-halt", project_id: "p1",
-    title: "Stuck Task", auto_retry_count: 3, reason: "3x failure", created_at_ms: 10,
-  });
-  push("event.inbox_item", {
-    kind: "review_ready", issue_id: "i-rev", project_id: "p1",
-    title: "Verify M5 Delivery", verify_receipt: reviewIssue.verify_receipt, created_at_ms: 20,
-  });
-  expect(screen.getByRole("button", { name: "审批" }).textContent).toBe("3");
-
-  // Open Inbox -> click "前往看板 Ship & Done" -> deep-links directly to Board + issue detail
-  await click("审批");
-  expect(screen.getByText("Stuck Task")).toBeTruthy();
-  expect(screen.getByText("Verify M5 Delivery")).toBeTruthy();
-  await click("前往看板 Ship & Done");
-  expect(screen.getByRole("region", { name: "卡片详情" })).toBeTruthy();
-
-  // Execute Ship & Done -> review_ready alert auto-clears (unread badge drops from 3 to 2)
-  replies["board.issue_move"] = {
-    issue: { ...reviewIssue, column_state: "done", last_hlc_key: "2" },
-    gate_passed: true, receipt: reviewIssue.verify_receipt, loop_halted: false, unlocked_issue_ids: [],
-  };
-  await click("Ship & Done");
-  expect(screen.getByRole("button", { name: "审批" }).textContent).toBe("2");
-
-  // Open Bot Studio -> wake bot, fail mind save (retains draft), bind takeover
-  await click("Bots");
-  expect(screen.getByDisplayValue("# Soul v1")).toBeTruthy();
-  replies["bot.wake"] = { ...bot, sleep_status: "awake", last_hlc_key: "2" };
-  await click("唤醒 (Wake)");
-  expect(calls.at(-1)).toEqual({ method: "bot.wake", params: { bot_id: "b1" } });
-
-  typeIn("SOUL.md", "# Soul Draft Kept");
-  replies["bot.mind_put"] = new Error("disk full");
-  await click("保存 SOUL & MEMORY");
-  expect(screen.getByDisplayValue("# Soul Draft Kept")).toBeTruthy();
-
-  replies["takeover.bind"] = {
-    takeover_id: "tk-9", project_id: "p1", bot_id: "b1", role: "lead",
-    autonomy_mode: "supervised", allowed_profiles: [], active: true, last_hlc_key: "2",
-  };
-  await click("接管工程 / 换帅绑定");
-  expect(calls.at(-1)).toEqual({
-    method: "takeover.bind",
-    params: { takeover_id: null, project_id: "p1", bot_id: "b1", role: "lead", autonomy_mode: "supervised", allowed_profiles: [] },
-  });
-
-  // Reconnect refreshes M5 snapshots without overwriting active chat thread ledger
-  replies["bot.list"] = [{ ...bot, sleep_status: "awake", name: "Chief-Bot-Synced", last_hlc_key: "5" }];
-  replies["thread.subscribe"] = [];
-  vi.useFakeTimers();
-  try {
-    act(() => socket.onclose!());
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
-  } finally { vi.useRealTimers(); }
-  expect(screen.getAllByText("Chief-Bot-Synced").length).toBeGreaterThanOrEqual(2);
-  // Draft edited before reconnect is still preserved!
-  expect(screen.getByDisplayValue("# Soul Draft Kept")).toBeTruthy();
-  await click("工作区");
-  expect(screen.getByText("Survived reconnect")).toBeTruthy();
-});
-
-it("handles project/mount CRUD and live bot/takeover/permission inbox_item pushes cleanly", async () => {
-  const { calls, replies, push } = await mount(false, undefined, []);
-  await click("看板");
-  await click("新建工程");
-  typeIn("工程名称", "Core Mesh");
-  typeIn("规范文件路径", "AGENTS.md");
-  replies["project.upsert"] = {
-    project_id: "p-new", name: "Core Mesh", conventions_path: "AGENTS.md",
-    max_auto_cycles: 3, verify_commands: [], last_hlc_key: "1", deleted: false,
-  };
-  await click("保存工程");
-  expect(calls.at(-1)).toMatchObject({ method: "project.upsert", params: { name: "Core Mesh", conventions_path: "AGENTS.md", max_auto_cycles: 3 } });
-
-  // Live bot_updated & takeover_updated + inbox_item(permission)
-  push("event.bot_updated", {
-    bot_id: "b-live", name: "Live-Bot", host_node_id: "local", visible_nodes: ["local"],
-    default_profile: "default", soul_sha256: null, memory_sha256: null,
-    home_thread_id: null, sleep_status: "awake", last_active_at_ms: 1, last_hlc_key: "1", deleted: false,
-  });
-  push("event.takeover_updated", {
-    takeover_id: "tk-live", project_id: "p-new", bot_id: "b-live", role: "lead",
-    autonomy_mode: "autonomous", allowed_profiles: [], active: true, last_hlc_key: "1",
-  });
-  push("event.inbox_item", {
-    kind: "permission", request_id: "r-live", node_id: "local", thread_id: "t", turn_id: "turn",
-    tool_name: "Write", summary: "write file", options: ["allow_once", "reject_once"], created_at_ms: 5,
-  });
-  expect(screen.getByRole("button", { name: "审批" }).textContent).toBe("2");
-
-  replies["bot.mind_get"] = { bot_id: "b-live", soul_md: "", memory_md: "", soul_sha256: "", memory_sha256: "" };
-  await click("Bots");
-  expect(screen.getAllByText("Live-Bot").length).toBeGreaterThanOrEqual(2);
-  expect(screen.getByText("autonomous")).toBeTruthy();
-});
-
-it("opens cross-node Trace Waterfall from Board issue detail, queries by trace_id and renders Mesh Resource Dashboard", async () => {
+it("opens Observability Mesh Resource Dashboard and cross-node Trace Waterfall and queries by trace_id", async () => {
   const proj = {
     project_id: "p-m6", name: "Hitch Mesh", conventions_path: "AGENTS.md",
     max_auto_cycles: 3, verify_commands: ["pnpm verify"], mount_count: 0, active_issue_count: 1, last_hlc_key: "1",
-  };
-  const issue = {
-    issue_id: "iss-m6-1", project_id: "p-m6", parent_issue_id: null, title: "Trace Linux+Win Pipeline",
-    description_md: "End-to-end distributed trace", column_state: "in_review", target_mount_id: null,
-    blocked_by: [], assigned_profile: null, auto_retry_count: 0, verify_receipt: null, last_hlc_key: "1", deleted: false,
   };
   const waterfall = {
     trace_id: "tr-m6-001",
@@ -1462,7 +1244,6 @@ it("opens cross-node Trace Waterfall from Board issue detail, queries by trace_i
       ssh_targets: [],
     },
     "project.list": [proj],
-    "board.issue_list": [issue],
     "observability.trace_waterfall": waterfall,
     "observability.mesh_dashboard": dashboard,
     "quota.cooldown_clear": quota("local", 2.5),
@@ -1474,33 +1255,8 @@ it("opens cross-node Trace Waterfall from Board issue detail, queries by trace_i
   await click("Codex · t");
   expect(screen.getByText("Chat kept during M6")).toBeTruthy();
 
-  // Board -> select issue -> click "展开执行追踪瀑布流（Trace）"
-  await click("看板");
-  await click("Trace Linux+Win Pipeline");
-  await click("展开执行追踪瀑布流（Trace）");
-
-  expect(calls).toContainEqual({
-    method: "observability.trace_waterfall",
-    params: { issue_id: "iss-m6-1", include_remote_nodes: true },
-  });
-  expect(screen.getByText("tr-m6-001")).toBeTruthy();
-  expect(screen.getByText("Linux Codex Run")).toBeTruthy();
-  expect(screen.getByText("Windows ConPTY Gate")).toBeTruthy();
-
-  // Direct trace_id query
-  replies["observability.trace_waterfall"] = { ...waterfall, trace_id: "tr-direct-9" };
-  typeIn("Trace ID", "tr-direct-9");
-  await click("查询 Trace");
-  expect(calls.at(-1)).toEqual({
-    method: "observability.trace_waterfall",
-    params: { trace_id: "tr-direct-9", include_remote_nodes: true },
-  });
-  expect(screen.getByText("tr-direct-9")).toBeTruthy();
-
-  // Switch to Resource Dashboard tab -> loads observability.mesh_dashboard({})
-  await act(async () => {
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "资源/配额仪表盘" }), { button: 0 });
-  });
+  // Open Observability -> loads Resource Dashboard tab first
+  await click("资源与追踪");
   expect(calls).toContainEqual({ method: "observability.mesh_dashboard", params: {} });
   expect(screen.getByText("$12.50")).toBeTruthy();
   expect(screen.getByText("2 / 2")).toBeTruthy();
@@ -1521,6 +1277,30 @@ it("opens cross-node Trace Waterfall from Board issue detail, queries by trace_i
     method: "observability.mesh_dashboard",
     params: { utc_date: "2026-12-20" },
   });
+
+  // Switch to Trace Waterfall tab and query by trace_id
+  await act(async () => {
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "分布式 Trace 瀑布流" }), { button: 0 });
+  });
+  typeIn("Trace ID", "tr-m6-001");
+  await click("查询 Trace");
+  expect(calls.at(-1)).toEqual({
+    method: "observability.trace_waterfall",
+    params: { trace_id: "tr-m6-001", include_remote_nodes: true },
+  });
+  expect(screen.getByText("tr-m6-001")).toBeTruthy();
+  expect(screen.getByText("Linux Codex Run")).toBeTruthy();
+  expect(screen.getByText("Windows ConPTY Gate")).toBeTruthy();
+
+  // Direct trace_id query update
+  replies["observability.trace_waterfall"] = { ...waterfall, trace_id: "tr-direct-9" };
+  typeIn("Trace ID", "tr-direct-9");
+  await click("查询 Trace");
+  expect(calls.at(-1)).toEqual({
+    method: "observability.trace_waterfall",
+    params: { trace_id: "tr-direct-9", include_remote_nodes: true },
+  });
+  expect(screen.getByText("tr-direct-9")).toBeTruthy();
 
   // Active chat history preserved
   await click("工作区");
@@ -1607,323 +1387,6 @@ it("triggers remote Daemon self-upgrade in Settings and surfaces promoted, rolle
   expect(screen.getByRole("alert", { name: "热升级错误" }).textContent).toContain("checksum verification failed on peer");
 });
 
-it("preserves in-flight delete tombstones when stale reconnect snapshots resolve later", async () => {
-  const proj = {
-    project_id: "p1", name: "Hitch v2", conventions_path: null,
-    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 2, last_hlc_key: "1",
-  };
-  const issueA = {
-    issue_id: "i-a", project_id: "p1", parent_issue_id: null, title: "Issue A",
-    description_md: "", column_state: "todo", target_mount_id: null,
-    blocked_by: [], assigned_profile: null, auto_retry_count: 0, verify_receipt: null, last_hlc_key: "1", deleted: false,
-  };
-  const issueB = { ...issueA, issue_id: "i-b", title: "Issue B" };
-  const botA = {
-    bot_id: "b-a", name: "Bot A", host_node_id: "local", visible_nodes: ["local"],
-    default_profile: "review", soul_sha256: null, memory_sha256: null,
-    home_thread_id: null, sleep_status: "sleeping", last_active_at_ms: 1, last_hlc_key: "1", deleted: false,
-  };
-  const botB = { ...botA, bot_id: "b-b", name: "Bot B" };
-
-  const { replies, push, socket } = await mount(false, undefined, [], {
-    "project.list": [proj],
-    "board.issue_list": [issueA, issueB],
-    "bot.list": [botA, botB],
-    "bot.mind_get": { bot_id: "b-b", soul_md: "", memory_md: "", soul_sha256: "", memory_sha256: "" },
-  });
-
-  let resolveIssues!: (value: unknown) => void;
-  let resolveBots!: (value: unknown) => void;
-  replies["board.issue_list"] = () => new Promise(resolve => { resolveIssues = resolve; });
-  replies["bot.list"] = () => new Promise(resolve => { resolveBots = resolve; });
-
-  vi.useFakeTimers();
-  try {
-    act(() => socket.onclose!());
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
-  } finally { vi.useRealTimers(); }
-
-  // Live delete events arrive while reconnect snapshots are still in flight
-  push("event.board_updated", {
-    project_id: "p1",
-    issue: { ...issueA, deleted: true, last_hlc_key: "2" },
-    latest_comment: null,
-  });
-  push("event.bot_updated", { ...botA, deleted: true, last_hlc_key: "2" });
-
-  // Stale snapshots containing the deleted items resolve afterwards
-  await act(async () => {
-    resolveIssues([issueA, issueB]);
-    resolveBots([botA, botB]);
-  });
-
-  await click("看板");
-  expect(screen.queryByText("Issue A")).toBeNull();
-  expect(screen.getByText("Issue B")).toBeTruthy();
-
-  await click("Bots");
-  expect(screen.queryByText("Bot A")).toBeNull();
-  expect(screen.getAllByText("Bot B").length).toBeGreaterThanOrEqual(1);
-});
-
-it("drops offline-deleted items while keeping unrelated in-flight live updates on reconnect", async () => {
-  const proj = {
-    project_id: "p1", name: "Hitch v2", conventions_path: null,
-    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 2, last_hlc_key: "1",
-  };
-  const issueA = {
-    issue_id: "i-a", project_id: "p1", parent_issue_id: null, title: "Zombie Issue A",
-    description_md: "", column_state: "todo", target_mount_id: null,
-    blocked_by: [], assigned_profile: null, auto_retry_count: 0, verify_receipt: null, last_hlc_key: "1", deleted: false,
-  };
-  const issueB = { ...issueA, issue_id: "i-b", title: "Issue B Old" };
-  const botA = {
-    bot_id: "b-a", name: "Zombie Bot A", host_node_id: "local", visible_nodes: ["local"],
-    default_profile: "review", soul_sha256: null, memory_sha256: null,
-    home_thread_id: null, sleep_status: "sleeping", last_active_at_ms: 1, last_hlc_key: "1", deleted: false,
-  };
-  const botB = { ...botA, bot_id: "b-b", name: "Bot B Old" };
-
-  const { replies, push, socket } = await mount(false, undefined, [], {
-    "project.list": [proj],
-    "board.issue_list": [issueA, issueB],
-    "bot.list": [botA, botB],
-    "bot.mind_get": { bot_id: "b-b", soul_md: "", memory_md: "", soul_sha256: "", memory_sha256: "" },
-  });
-
-  let resolveIssues!: (value: unknown) => void;
-  let resolveBots!: (value: unknown) => void;
-  replies["board.issue_list"] = () => new Promise(resolve => { resolveIssues = resolve; });
-  replies["bot.list"] = () => new Promise(resolve => { resolveBots = resolve; });
-
-  vi.useFakeTimers();
-  try {
-    act(() => socket.onclose!());
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
-  } finally { vi.useRealTimers(); }
-
-  // Unrelated item B receives a live update while snapshot (where A was deleted offline) is in flight
-  push("event.board_updated", {
-    project_id: "p1",
-    issue: { ...issueB, title: "Issue B Live", last_hlc_key: "3" },
-    latest_comment: null,
-  });
-  push("event.bot_updated", { ...botB, name: "Bot B Live", last_hlc_key: "3" });
-
-  // Authoritative snapshot returns without A and with older B
-  await act(async () => {
-    resolveIssues([issueB]);
-    resolveBots([botB]);
-  });
-
-  await click("看板");
-  expect(screen.queryByText("Zombie Issue A")).toBeNull();
-  expect(screen.getByText("Issue B Live")).toBeTruthy();
-  expect(screen.queryByText("Issue B Old")).toBeNull();
-
-  await click("Bots");
-  expect(screen.queryByText("Zombie Bot A")).toBeNull();
-  expect(screen.getAllByText("Bot B Live").length).toBeGreaterThanOrEqual(1);
-  expect(screen.queryByText("Bot B Old")).toBeNull();
-});
-
-it("reconciles stale review_ready and loop_halted inbox alerts against authoritative reconnect issue snapshot", async () => {
-  const proj = {
-    project_id: "p1", name: "Hitch v2", conventions_path: null,
-    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 3, last_hlc_key: "1",
-  };
-  const receipt = {
-    mount_id: "m1", executed_on_node: "local", git_tree_oid: "9988776655443322",
-    commands_run: ["pnpm verify"], exit_code: 0, duration_ms: 100, stderr_tail: null,
-  };
-  const issueDoneOffline = {
-    issue_id: "i-rev", project_id: "p1", parent_issue_id: null, title: "Completed Offline",
-    description_md: "", column_state: "in_review", target_mount_id: null,
-    blocked_by: [], assigned_profile: null, auto_retry_count: 0, verify_receipt: receipt, last_hlc_key: "1", deleted: false,
-  };
-  const issueDeletedOffline = {
-    issue_id: "i-del", project_id: "p1", parent_issue_id: null, title: "Deleted Offline",
-    description_md: "", column_state: "blocked", target_mount_id: null,
-    blocked_by: [], assigned_profile: null, auto_retry_count: 3, verify_receipt: null, last_hlc_key: "1", deleted: false,
-  };
-  const issueStillHalted = {
-    issue_id: "i-keep", project_id: "p1", parent_issue_id: null, title: "Still Halted",
-    description_md: "", column_state: "blocked", target_mount_id: null,
-    blocked_by: [], assigned_profile: null, auto_retry_count: 3, verify_receipt: null, last_hlc_key: "1", deleted: false,
-  };
-
-  const { replies, push, socket } = await mount(false, undefined, [], {
-    "project.list": [proj],
-    "board.issue_list": [issueDoneOffline, issueDeletedOffline, issueStillHalted],
-  });
-
-  push("event.inbox_item", {
-    kind: "review_ready", issue_id: "i-rev", project_id: "p1",
-    title: "Completed Offline", verify_receipt: receipt, created_at_ms: 10,
-  });
-  push("event.inbox_item", {
-    kind: "loop_halted", issue_id: "i-del", project_id: "p1",
-    title: "Deleted Offline", auto_retry_count: 3, reason: "stale halt", created_at_ms: 20,
-  });
-  push("event.inbox_item", {
-    kind: "loop_halted", issue_id: "i-keep", project_id: "p1",
-    title: "Still Halted", auto_retry_count: 3, reason: "still blocked", created_at_ms: 30,
-  });
-  // 1 pending permission + 3 board alerts = 4
-  expect(screen.getByRole("button", { name: "审批" }).textContent).toBe("4");
-
-  // On reconnect: i-rev is done, i-del is deleted, i-keep remains blocked
-  replies["board.issue_list"] = [
-    { ...issueDoneOffline, column_state: "done", last_hlc_key: "2" },
-    issueStillHalted,
-  ];
-  vi.useFakeTimers();
-  try {
-    act(() => socket.onclose!());
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
-  } finally { vi.useRealTimers(); }
-
-  // Only 1 permission + 1 still-blocked alert remain
-  expect(screen.getByRole("button", { name: "审批" }).textContent).toBe("2");
-  await click("审批");
-  expect(screen.queryByText("Completed Offline")).toBeNull();
-  expect(screen.queryByText("Deleted Offline")).toBeNull();
-  expect(screen.getByText("Still Halted")).toBeTruthy();
-});
-
-it("retains live canonical-HLC bot and takeover updates when stale reconnect snapshots resolve later", async () => {
-  const proj = {
-    project_id: "p1", name: "Hitch v2", conventions_path: null,
-    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 0, last_hlc_key: "0000019b00000001:00000001:local",
-  };
-  const oldBot = {
-    bot_id: "b-hlc", name: "Bot Stale Snapshot", host_node_id: "local", visible_nodes: ["local"],
-    default_profile: "review", soul_sha256: null, memory_sha256: null,
-    home_thread_id: null, sleep_status: "sleeping", last_active_at_ms: 1,
-    last_hlc_key: "0000019b00000001:00000001:local", deleted: false,
-  };
-  const oldTakeover = {
-    takeover_id: "tk-hlc", project_id: "p1", bot_id: "b-hlc", role: "stale-role",
-    autonomy_mode: "supervised", allowed_profiles: [], active: true,
-    last_hlc_key: "0000019b00000001:00000002:local",
-  };
-
-  const { replies, push, socket } = await mount(false, undefined, [], {
-    "project.list": [proj],
-    "bot.list": [oldBot],
-    "takeover.list": [oldTakeover],
-    "bot.mind_get": { bot_id: "b-hlc", soul_md: "", memory_md: "", soul_sha256: "", memory_sha256: "" },
-  });
-
-  let resolveBots!: (value: unknown) => void;
-  let resolveTakeovers!: (value: unknown) => void;
-  replies["bot.list"] = () => new Promise(resolve => { resolveBots = resolve; });
-  replies["takeover.list"] = () => new Promise(resolve => { resolveTakeovers = resolve; });
-
-  vi.useFakeTimers();
-  try {
-    act(() => socket.onclose!());
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
-  } finally { vi.useRealTimers(); }
-
-  // Live updates with strictly greater canonical HLC keys arrive during reconnect
-  push("event.bot_updated", {
-    ...oldBot,
-    name: "Bot Live Canonical",
-    sleep_status: "awake",
-    last_hlc_key: "0000019b00000002:00000001:local",
-  });
-  push("event.takeover_updated", {
-    ...oldTakeover,
-    role: "live-canonical-role",
-    autonomy_mode: "autonomous",
-    last_hlc_key: "0000019b00000002:00000002:local",
-  });
-
-  // Stale snapshots resolve afterwards -> must NOT roll back live canonical updates
-  await act(async () => {
-    resolveBots([oldBot]);
-    resolveTakeovers([oldTakeover]);
-  });
-
-  await click("Bots");
-  expect(screen.getAllByText("Bot Live Canonical").length).toBeGreaterThanOrEqual(1);
-  expect(screen.queryByText("Bot Stale Snapshot")).toBeNull();
-  expect(screen.getByText(/live-canonical-role/)).toBeTruthy();
-  expect(screen.getByText("autonomous")).toBeTruthy();
-  expect(screen.queryByText(/stale-role/)).toBeNull();
-});
-
-it("records remote bot.deleted tombstone during reconnect so stale takeoverList cannot resurrect deleted bot or its takeover", async () => {
-  const proj = {
-    project_id: "p1", name: "Hitch v2", conventions_path: null,
-    max_auto_cycles: 3, verify_commands: [], mount_count: 0, active_issue_count: 0, last_hlc_key: "0000019b00000001:00000001:local",
-  };
-  const doomedBot = {
-    bot_id: "b-doomed", name: "Doomed Bot", host_node_id: "local", visible_nodes: ["local"],
-    default_profile: "review", soul_sha256: null, memory_sha256: null,
-    home_thread_id: null, sleep_status: "awake", last_active_at_ms: 1,
-    last_hlc_key: "0000019b00000001:00000001:local", deleted: false,
-  };
-  const survivorBot = {
-    ...doomedBot, bot_id: "b-survivor", name: "Survivor Bot",
-    last_hlc_key: "0000019b00000001:00000002:local",
-  };
-  const doomedTakeover = {
-    takeover_id: "tk-doomed", project_id: "p1", bot_id: "b-doomed", role: "lead",
-    autonomy_mode: "autonomous", allowed_profiles: [], active: true,
-    last_hlc_key: "0000019b00000001:00000003:local",
-  };
-  const survivorTakeover = {
-    takeover_id: "tk-survivor", project_id: "p1", bot_id: "b-survivor", role: "survivor-reviewer",
-    autonomy_mode: "supervised", allowed_profiles: [], active: true,
-    last_hlc_key: "0000019b00000001:00000004:local",
-  };
-
-  const { replies, push, socket } = await mount(false, undefined, [], {
-    "project.list": [proj],
-    "bot.list": [doomedBot, survivorBot],
-    "takeover.list": [doomedTakeover, survivorTakeover],
-    "bot.mind_get": { bot_id: "b-survivor", soul_md: "", memory_md: "", soul_sha256: "", memory_sha256: "" },
-  });
-
-  let resolveBots!: (value: unknown) => void;
-  let resolveTakeovers!: (value: unknown) => void;
-  replies["bot.list"] = () => new Promise(resolve => { resolveBots = resolve; });
-  replies["takeover.list"] = () => new Promise(resolve => { resolveTakeovers = resolve; });
-
-  vi.useFakeTimers();
-  try {
-    act(() => socket.onclose!());
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
-  } finally { vi.useRealTimers(); }
-
-  // Even if bot.list resolves first (releasing inFlightBotOverlay) before the remote delete arrives,
-  // receiving event.bot_updated({ deleted: true }) while takeover.list is still in flight
-  // must record the tombstone in inFlightDeletedBots and clear the deleted bot's takeover!
-  await act(async () => {
-    resolveBots([doomedBot, survivorBot]);
-  });
-
-  push("event.bot_updated", {
-    ...doomedBot,
-    deleted: true,
-    last_hlc_key: "0000019b00000003:00000001:remote",
-  });
-
-  // Stale takeover.list containing doomedTakeover(active=true) resolves afterwards
-  await act(async () => {
-    resolveTakeovers([doomedTakeover, survivorTakeover]);
-  });
-
-  await click("Bots");
-  expect(screen.queryByText("Doomed Bot")).toBeNull();
-  expect(screen.queryByText(/绑定将换帅/)).toBeNull();
-  expect(screen.queryByText(/b-doomed/)).toBeNull();
-  expect(screen.getAllByText("Survivor Bot").length).toBeGreaterThanOrEqual(1);
-  expect(screen.getByText(/survivor-reviewer/)).toBeTruthy();
-});
-
 it("supports Ctrl+K CommandPalette, Ctrl+B sidebar collapse, Ctrl+, settings and guided empty state actions", async () => {
   const { replies } = await mount(false, undefined, ["t"]);
   replies["thread.subscribe"] = [{
@@ -1938,13 +1401,12 @@ it("supports Ctrl+K CommandPalette, Ctrl+B sidebar collapse, Ctrl+, settings and
   }];
   replies["workspace.diff"] = changes;
 
-  // Empty state exposes real quick actions
+  // Empty state exposes real quick actions (without retired board action)
   expect(screen.getByRole("button", { name: /发起编码对话/ })).toBeTruthy();
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /打开项目看板/ })); });
-  expect(screen.getByRole("heading", { name: "看板" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /打开工程终端/ })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /打开项目看板/ })).toBeNull();
 
-  // Return to workspace view: Ctrl+B collapses and restores the desktop sidebar
-  await click("工作区");
+  // Workspace view: Ctrl+B collapses and restores the desktop sidebar
   expect(screen.getByLabelText("筛选对话")).toBeTruthy();
   await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, key: "b" }); });
   expect(screen.queryByLabelText("筛选对话")).toBeNull();
@@ -2026,12 +1488,7 @@ it("P1-6: lets Ctrl+B, Ctrl+K and Ctrl+, pass through to @xterm/xterm while keep
   expect(within(drawer).getByRole("button", { name: "bash · 展开终端" }).getAttribute("aria-expanded")).toBe("false");
 });
 
-it("wires Lody message queue events/RPCs, turn continuation lifecycle, and Bot mind Git history/rollback end-to-end", async () => {
-  const bot = {
-    bot_id: "b-mind", name: "Mind-Lead", host_node_id: "local", visible_nodes: ["local"],
-    default_profile: "default", soul_sha256: "aaaa1111bbbb", memory_sha256: "cccc2222dddd",
-    home_thread_id: null, sleep_status: "awake", last_active_at_ms: 100, last_hlc_key: "1", deleted: false,
-  };
+it("wires Lody message queue events/RPCs and turn continuation lifecycle end-to-end", async () => {
   const pendingContinuation = {
     thread_id: "t", interrupted_turn_id: "turn-old", continuation_turn_id: null,
     attempt_count: 0, status: "pending", cancel_reason: null, created_at_ms: 10, updated_at_ms: 10,
@@ -2054,18 +1511,6 @@ it("wires Lody message queue events/RPCs, turn continuation lifecycle, and Bot m
       thread_id: "t", turn_id: "turn-live", item_id: null, seq: 1,
       event_kind: "assistant_delta", payload: { text: "Streaming reply" }, created_at_ms: 50,
     }],
-    "bot.list": [bot],
-    "bot.mind_get": {
-      bot_id: "b-mind", soul_md: "# Soul v2", memory_md: "# Mem v2",
-      soul_sha256: "aaaa1111bbbb", memory_sha256: "cccc2222dddd",
-    },
-    "bot.mind_history": {
-      bot_id: "b-mind", session_frozen: true,
-      commits: [{
-        commit_oid: "1122334455667788", message: "Update persona rules",
-        timestamp_ms: Date.now() - 120_000, changed_paths: ["SOUL.md"],
-      }],
-    },
   });
 
   // 1. Select active thread -> shows pending continuation banner + queued message tray loaded via thread.queue_list
@@ -2136,36 +1581,6 @@ it("wires Lody message queue events/RPCs, turn continuation lifecycle, and Bot m
     method: "thread.queue_remove",
     params: { thread_id: "t", queue_id: "q-1" },
   });
-
-  // 3. Open Bots -> shows session_frozen badge & Git history -> confirm rollback calls bot.mind_rollback and refreshes
-  await click("Bots");
-  expect(calls).toContainEqual({ method: "bot.mind_history", params: { bot_id: "b-mind", limit: 20 } });
-  expect(screen.getByText("当前常驻会话已冻结记忆快照（保护 Prompt 缓存，新会话或重连生效）")).toBeTruthy();
-  expect(screen.getByText("1122334")).toBeTruthy();
-
-  replies["bot.mind_rollback"] = {
-    bot_id: "b-mind", rolled_back_to: "1122334455667788",
-    new_commit_oid: "ffeeddccbbaa9988", session_frozen: true,
-  };
-  replies["bot.mind_get"] = {
-    bot_id: "b-mind", soul_md: "# Soul v1", memory_md: "# Mem v1",
-    soul_sha256: "000011112222", memory_sha256: "999988887777",
-  };
-  replies["bot.mind_history"] = {
-    bot_id: "b-mind", session_frozen: true,
-    commits: [
-      { commit_oid: "ffeeddccbbaa9988", message: "Rollback to 1122334", timestamp_ms: Date.now(), changed_paths: ["SOUL.md"] },
-      { commit_oid: "1122334455667788", message: "Update persona rules", timestamp_ms: Date.now() - 120_000, changed_paths: ["SOUL.md"] },
-    ],
-  };
-  await click("回滚至 1122334");
-  await click("确认回滚至 1122334");
-  expect(calls).toContainEqual({
-    method: "bot.mind_rollback",
-    params: { bot_id: "b-mind", commit_oid: "1122334455667788" },
-  });
-  expect((screen.getByLabelText("SOUL.md") as HTMLTextAreaElement).value).toBe("# Soul v1");
-  expect(screen.getByText("ffeeddc")).toBeTruthy();
 });
 
 it("P0 & P1-1: keeps unsent draft intact when switching threads mid-queue-edit, skips no-op queue_edit RPC, and preserves attachments", async () => {
@@ -2715,7 +2130,7 @@ it("P1-4: end-to-end prompt rollback preserves indentation, trailing whitespace,
   // RPC sends trimmed text
   expect(calls.findLast(c => c.method === "thread.prompt")).toEqual({
     method: "thread.prompt",
-    params: { thread_id: "t1", text: rawCode.trim(), permission_mode: "read_only" },
+    params: { thread_id: "t1", text: rawCode.trim(), permission_mode: "ask" },
   });
 
   // User types whitespace-only follow-up while in flight
@@ -3454,7 +2869,7 @@ it("Wave 2 resolves only the active thread draft inline and rejects another in I
     draft: { name: "Editor", host_node_id: "local", default_profile: "default", soul_md: "Review",
       bindings: [{ node_id: "local", local_path: "/work" }], memory_seed: [] },
   };
-  const { calls, replies, push } = await mount(false, undefined, ["t", "other"], {
+  const { calls, replies } = await mount(false, undefined, ["t", "other"], {
     "thread.subscribe": [],
     "inbox.list_proposals": [item, { ...item, proposal_id: "p2", thread_id: "other",
       draft: { ...item.draft, name: "Builder" } }],
@@ -3467,25 +2882,19 @@ it("Wave 2 resolves only the active thread draft inline and rejects another in I
   expect(screen.queryByText("创建 Bot · Builder")).toBeNull();
   fireEvent.click(screen.getByText("微调"));
   typeIn("名称", "Reviewer");
-  const bot = { bot_id: "editor", name: "Reviewer", host_node_id: "local", visible_nodes: ["local"],
-    default_profile: "default", last_hlc_key: "1", sleep_status: "awake", home_thread_id: "home" };
   replies["thread.list"] = [...replies["thread.list"] as object[], {
     thread_id: "home", bot_id: "editor", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/work",
   }];
-  let finishList!: (bots: object[]) => void;
-  replies["bot.list"] = new Promise(resolve => { finishList = resolve; });
   const beforeApproval = calls.length;
   await click("确认创建");
-  for (const method of ["thread.list", "project.list", "mount.list", "bot.list"]) {
+  for (const method of ["thread.list", "project.list", "mount.list"]) {
     expect(calls.slice(beforeApproval).map(call => call.method)).toContain(method);
   }
+  expect(calls.slice(beforeApproval).map(call => call.method)).not.toContain("bot.list");
   expect(calls).toContainEqual({ method: "inbox.resolve_proposal", params: {
     proposal_id: "p1", action: "approve", overrides: { name: "Reviewer" },
   } });
   expect(screen.queryByText("创建 Bot · Reviewer")).toBeNull();
-  push("event.bot_updated", { ...bot, name: "Live Reviewer", last_hlc_key: "2" });
-  await act(async () => finishList([bot]));
-  expect(screen.getByRole("button", { name: "打开 Bot Live Reviewer" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Codex · home" })).toBeTruthy();
   await click("审批");
   expect(screen.getByText("创建 Bot · Builder")).toBeTruthy();
@@ -3494,29 +2903,4 @@ it("Wave 2 resolves only the active thread draft inline and rejects another in I
   expect(calls.slice(beforeRejection).map(call => call.method)).not.toContain("thread.list");
   expect(calls).toContainEqual({ method: "inbox.resolve_proposal", params: { proposal_id: "p2", action: "reject" } });
   expect(screen.queryByText("创建 Bot · Builder")).toBeNull();
-});
-
-it("Wave 2 lists and removes the selected Bot Studio device binding", async () => {
-  const { calls } = await mount(false, undefined, ["t"], {
-    "bot.list": [{ bot_id: "lead", name: "Lead", host_node_id: "local", visible_nodes: ["local", "peer"],
-      default_profile: "default", soul_sha256: "", memory_sha256: "", sleep_status: "awake" }],
-    "bot.mind_get": { bot_id: "lead", soul_md: "", memory_md: "" },
-    "bot.binding_list": [
-      { binding_id: "one", bot_id: "lead", node_id: "local", local_path: "/work/a", role_label: "primary",
-        workspace_strategy: "git_worktree", is_primary: true },
-      { binding_id: "two", bot_id: "lead", node_id: "peer", local_path: "/work/b", role_label: "remote-dev",
-        workspace_strategy: "read_only", is_primary: false },
-    ],
-    "bot.binding_delete": { deleted: true },
-  });
-  await click("Bots");
-  const panel = within(screen.getByRole("region", { name: "设备绑定" }));
-  expect(calls).toContainEqual({ method: "bot.binding_list", params: { bot_id: "lead" } });
-  for (const text of ["主设备", "peer", "/work/a", "/work/b", "remote-dev", "read_only"]) {
-    expect(panel.getByText(text)).toBeTruthy();
-  }
-  await click("移除绑定 /work/b");
-  expect(calls).toContainEqual({ method: "bot.binding_delete", params: { binding_id: "two" } });
-  expect(panel.queryByText("/work/b")).toBeNull();
-  expect(panel.getByText("/work/a")).toBeTruthy();
 });

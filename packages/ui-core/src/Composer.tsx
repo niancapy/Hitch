@@ -196,13 +196,13 @@ type EditingQueueState = {
 };
 
 const PERMISSION_MODES: { value: PermissionMode; label: string; desc: string }[] = [
-  { value: "read_only", label: "只读", desc: "仅允许工作区内只读检查，拦截写入与命令" },
-  { value: "ask", label: "每次询问", desc: "修改文件或执行命令前请求确认" },
-  { value: "auto", label: "自动放行", desc: "工作区内读写与常规命令自动放行，越界或高危操作仍需审批" },
+  { value: "ask", label: "请求批准", desc: "写文件、编辑代码与执行命令均需你批准" },
+  { value: "auto", label: "帮我批准", desc: "工作区内安全读写与常用命令自动放行，越界或高危仍需确认" },
+  { value: "full_access", label: "完全访问", desc: "ACP YOLO 模式：跳过审批与沙箱限制，完全自动执行" },
 ];
 
 function toPermissionMode(value?: string | null): PermissionMode {
-  if (value === "read_only" || value === "auto" || value === "ask") return value;
+  if (value === "ask" || value === "auto" || value === "full_access") return value;
   return "ask";
 }
 
@@ -431,7 +431,7 @@ export function Composer({
   disabled,
   submitDisabled,
   visible = true,
-  permissionMode: initialPermissionMode = "ask",
+  permissionMode: rawInitialPermissionMode = "ask",
   persistedPermissionMode,
   onPermissionModeChange,
   workspacePath,
@@ -453,6 +453,10 @@ export function Composer({
 }: ComposerProps) {
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const resolvedTextareaRef = textareaRef ?? internalTextareaRef;
+  const initialPermissionMode = toPermissionMode(rawInitialPermissionMode);
+  const normalizedPersistedPermissionMode = persistedPermissionMode
+    ? toPermissionMode(persistedPermissionMode)
+    : undefined;
   const plusBtnRef = useRef<HTMLButtonElement>(null);
   const permBtnRef = useRef<HTMLButtonElement>(null);
   const nodeBtnRef = useRef<HTMLButtonElement>(null);
@@ -731,9 +735,12 @@ export function Composer({
   const activeModel = editingQueue ? editingQueue.draftModel : modelValue;
   const activeEffort = editingQueue ? effectiveEditEffort : effectiveEffortValue;
   const activePermMode = editingQueue ? editingQueue.draftPermissionMode : permMode;
-  const activePermInfo = PERMISSION_MODES.find(m => m.value === activePermMode) ?? PERMISSION_MODES[1]!;
+  const activePermInfo = PERMISSION_MODES.find(m => m.value === activePermMode) ?? PERMISSION_MODES[0]!;
   const hasPendingPermissionSwitch = Boolean(
-    !editingQueue && threadRunning && persistedPermissionMode && permMode !== persistedPermissionMode,
+    !editingQueue &&
+      threadRunning &&
+      normalizedPersistedPermissionMode &&
+      permMode !== normalizedPersistedPermissionMode,
   );
 
   const editingPosition = editingQueue
@@ -848,11 +855,11 @@ export function Composer({
   }
 
   const PermIcon =
-    activePermMode === "auto"
+    activePermMode === "full_access"
       ? IconShieldAlert
-      : activePermMode === "read_only"
-        ? IconShield
-        : IconShieldCheck;
+      : activePermMode === "auto"
+        ? IconShieldCheck
+        : IconShield;
 
   return (
     <div className="composer-dock">
@@ -1112,9 +1119,15 @@ export function Composer({
             {(activeSlot || editingQueue) && (
               <Button
                 ref={permBtnRef}
-                className={`composer-perm-btn${permMenuOpen ? " is-active" : ""}${activePermMode === "auto" ? " is-warn" : ""}`}
+                className={`composer-perm-btn${permMenuOpen ? " is-active" : ""}${
+                  activePermMode === "full_access"
+                    ? " is-danger"
+                    : activePermMode === "auto"
+                      ? " is-auto"
+                      : ""
+                }`}
                 aria-label={`权限模式：${activePermInfo.label}`}
-                title={`权限模式：${activePermInfo.label}`}
+                title={`权限模式：${activePermInfo.label} — ${activePermInfo.desc}`}
                 aria-haspopup="menu"
                 aria-expanded={permMenuOpen}
                 data-permission-mode={activePermMode}
@@ -1362,19 +1375,21 @@ export function Composer({
       >
         {PERMISSION_MODES.map(mode => {
           const selectedMode = activePermMode === mode.value;
+          const isDangerMode = mode.value === "full_access";
           const ModeIcon =
-            mode.value === "auto"
+            mode.value === "full_access"
               ? IconShieldAlert
-              : mode.value === "read_only"
-                ? IconShield
-                : IconShieldCheck;
+              : mode.value === "auto"
+                ? IconShieldCheck
+                : IconShield;
           return (
             <button
               key={mode.value}
               type="button"
               role="menuitemradio"
               aria-checked={selectedMode}
-              className={`composer-popover-item${selectedMode ? " is-selected" : ""}`}
+              data-permission-mode={mode.value}
+              className={`composer-popover-item${selectedMode ? " is-selected" : ""}${isDangerMode ? " is-danger" : ""}`}
               onClick={() => handleSelectPermMode(mode.value)}
             >
               <ModeIcon size={14.5} />

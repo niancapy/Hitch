@@ -2559,6 +2559,12 @@ pre {
   color: var(--text-secondary);
 }
 
+.approval-bar-auto-note.is-danger {
+  border-color: color-mix(in srgb, var(--status-danger) 36%, var(--border-subtle));
+  background: color-mix(in srgb, var(--status-danger) 9%, var(--bg-elevated));
+  color: var(--status-danger);
+}
+
 .approval-bar-structured {
   display: flex;
   flex-direction: column;

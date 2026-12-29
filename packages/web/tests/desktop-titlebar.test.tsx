@@ -155,6 +155,7 @@ describe("App desktop titlebar integration", () => {
     expect(header).toBeTruthy();
     expect(header.dataset.platform).toBe("windows");
     expect(container.querySelectorAll("header").length).toBe(1);
+    expect(header.querySelector('button[aria-label="搜索或命令"]')).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "最小化" }));
     expect(mockWin.minimize).toHaveBeenCalledTimes(1);
@@ -198,6 +199,7 @@ describe("App desktop titlebar integration", () => {
     const header = container.querySelector("header.desktop-titlebar") as HTMLElement;
     expect(header).toBeTruthy();
     expect(header.dataset.platform).toBe("macos");
+    expect(header.querySelector('button[aria-label="搜索或命令"]')).toBeTruthy();
     expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
     expect(screen.queryByRole("button", { name: "关闭窗口" })).toBeNull();
     expect(screen.getAllByText("⌘K").length).toBeGreaterThanOrEqual(1);
@@ -239,7 +241,7 @@ describe("App desktop titlebar integration", () => {
     expect(invoke).not.toHaveBeenCalledWith("enable_custom_titlebar");
   });
 
-  it("P1-1: falls back to Web topbar when Windows enable_custom_titlebar handshake rejects", async () => {
+  it("P1-1: keeps Windows desktop custom titlebar from frame 0 without degrading when enable_custom_titlebar handshake rejects", async () => {
     const invoke = vi.fn(async (cmd: string) => {
       if (cmd === "enable_custom_titlebar") throw new Error("handshake failed");
       return false;
@@ -263,10 +265,12 @@ describe("App desktop titlebar integration", () => {
     const { container } = await mountApp();
 
     expect(invoke).toHaveBeenCalledWith("enable_custom_titlebar");
-    expect(container.querySelector("header.topbar")).toBeTruthy();
-    expect(container.querySelector("header.desktop-titlebar")).toBeNull();
-    expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
-    expect(mockWin.onResized).not.toHaveBeenCalled();
+    const header = container.querySelector("header.desktop-titlebar") as HTMLElement;
+    expect(header).toBeTruthy();
+    expect(header.dataset.platform).toBe("windows");
+    expect(header.querySelector('button[aria-label="搜索或命令"]')).toBeTruthy();
+    expect(container.querySelector("header.topbar")).toBeNull();
+    expect(screen.getByRole("button", { name: "最小化" })).toBeTruthy();
   });
 
   it("P1-2: synchronizes narrow-window (980px) sidebar drawer across button, Cmd/Ctrl+B, and macOS menu event", async () => {

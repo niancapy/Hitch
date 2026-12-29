@@ -11,9 +11,10 @@ export type QueueConfigDiffTag = {
 };
 
 const PERMISSION_LABELS: Record<string, string> = {
-  read_only: "只读",
-  ask: "询问",
-  auto: "自动",
+  ask: "请求批准",
+  auto: "帮我批准",
+  full_access: "完全访问",
+  read_only: "请求批准",
 };
 
 function norm(value?: string | null): string {

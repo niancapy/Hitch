@@ -2,14 +2,11 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentCapabilitiesRefreshResult,
-  BotGroupRecord,
-  BotRecord,
   NodeAgentSlotConfig,
   NodeSettingsSnapshot,
   ThreadEvent,
   ThreadSummary,
 } from "@hitch/protocol";
-import type { SidebarBotFolder } from "@hitch/ui-core";
 import { App } from "../src/App";
 
 afterEach(() => {
@@ -56,8 +53,6 @@ function makeSettings(): NodeSettingsSnapshot {
 }
 
 async function mountApp(options: {
-  bots?: BotRecord[];
-  groups?: unknown[];
   threads?: ThreadSummary[];
   replies?: Record<string, unknown>;
   initialStorage?: Record<string, string>;
@@ -95,13 +90,6 @@ async function mountApp(options: {
     "profile.list": [],
     "project.list": [],
     "mount.list": [],
-    "board.issue_list": [],
-    "board.comment_list": [],
-    "mesh.list_artifacts": [],
-    "group.list": options.groups ?? [],
-    "group.list_messages": [],
-    "bot.list": options.bots ?? [],
-    "takeover.list": [],
     "turn.continuation_list": { continuations: [] },
     "quota.status_get": ({ target_node_id }: { target_node_id: string }) => ({
       node_id: target_node_id,
@@ -191,66 +179,6 @@ async function mountApp(options: {
 }
 
 describe("Item 78-B Review Fixes (web App)", () => {
-  it("P0-1: boots App safely when localStorage hitch.sidebar.prefs contains a 6000-layer acyclic parentFolderId chain", async () => {
-    const deepFolders: SidebarBotFolder[] = [];
-    for (let i = 0; i < 6000; i += 1) {
-      deepFolders.push({
-        id: `f-${i}`,
-        name: `Layer ${i}`,
-        collapsed: false,
-        parentFolderId: i === 0 ? null : `f-${i - 1}`,
-      });
-    }
-
-    await expect(
-      mountApp({
-        initialStorage: {
-          "hitch.sidebar.prefs": JSON.stringify({
-            botsExpanded: false,
-            botFolders: deepFolders,
-          }),
-        },
-      }),
-    ).resolves.toBeTruthy();
-
-    expect(screen.getByRole("region", { name: "Bots 列表" })).toBeTruthy();
-  });
-
-  it("P0-2: survives malformed non-array members from both group.list and GroupUpdated push events", async () => {
-    const { push } = await mountApp({
-      groups: [
-        {
-          group_id: "g-list-bad",
-          name: "列表畸形群",
-          description: "来自 group.list",
-          created_at_ms: 1,
-          last_hlc_key: "1",
-          deleted: false,
-          members: {},
-        },
-      ],
-      initialStorage: {
-        "hitch.sidebar.prefs": JSON.stringify({ botsExpanded: true }),
-      },
-    });
-
-    const botsRegion = screen.getByRole("region", { name: "Bots 列表" });
-    expect(within(botsRegion).getByText("列表畸形群")).toBeTruthy();
-
-    push("event.group_updated", {
-      group_id: "g-push-bad",
-      name: "推送畸形群",
-      description: "来自 GroupUpdated",
-      created_at_ms: 2,
-      last_hlc_key: "2",
-      deleted: false,
-      members: { broken: true },
-    });
-
-    expect(within(botsRegion).getByText("推送畸形群")).toBeTruthy();
-    expect(within(botsRegion).getByText(/0 成员 · 来自 GroupUpdated/)).toBeTruthy();
-  });
-
   it("P1-1 (end-to-end): calls thread.set_model before thread.prompt when cross-engine search picks a new Codex model on a thread with existing model_changed", async () => {
     const thread: ThreadSummary = {
       thread_id: "t-codex",
@@ -315,25 +243,16 @@ describe("Item 78-B Review Fixes (web App)", () => {
   it("P1-4: clicking 变更 with no active session enters non-workspace diff page, hides sidebar, and renders empty state", async () => {
     await mountApp();
 
-    expect(screen.getByRole("region", { name: "Bots 列表" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "筛选对话" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "变更" }));
 
-    expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "筛选对话" })).toBeNull();
     expect(screen.queryByRole("button", { name: "切换侧栏" })).toBeNull();
     expect(screen.getByText(/当前对话未绑定 Git 仓库，暂无代码变更/)).toBeTruthy();
   });
 
-  it("P1-5: preserves active group chat selection and sidebar search filter when switching to settings and returning to 工作区", async () => {
-    const group: BotGroupRecord = {
-      group_id: "g-alpha",
-      name: "核心架构群",
-      description: "讨论架构",
-      created_at_ms: 1,
-      last_hlc_key: "1",
-      deleted: false,
-      members: [],
-    };
+  it("P1-5: preserves sidebar search filter when switching to settings and returning to 工作区", async () => {
     const thread: ThreadSummary = {
       thread_id: "t-search-hit",
       origin_node_id: "local",
@@ -352,36 +271,20 @@ describe("Item 78-B Review Fixes (web App)", () => {
     };
 
     await mountApp({
-      groups: [group],
       threads: [thread],
-      initialStorage: {
-        "hitch.sidebar.prefs": JSON.stringify({ botsExpanded: true }),
-      },
     });
 
-    // Type a sidebar search query and open the group chat
+    // Type a sidebar search query
     const filterInput = screen.getByRole("textbox", { name: "筛选对话" }) as HTMLInputElement;
     fireEvent.change(filterInput, { target: { value: "alpha-service" } });
     expect(filterInput.value).toBe("alpha-service");
 
-    const botsRegion = screen.getByRole("region", { name: "Bots 列表" });
-    await act(async () => {
-      fireEvent.click(within(botsRegion).getByRole("button", { name: /核心架构群/ }));
-    });
-    expect(screen.getByLabelText("跨设备 Bot 群聊")).toBeTruthy();
-
     // Navigate away to Settings -> sidebar hides
     fireEvent.click(screen.getByRole("button", { name: "设备设置" }));
-    expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
-    expect(screen.queryByLabelText("跨设备 Bot 群聊")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "筛选对话" })).toBeNull();
 
-    // Return to 工作区 -> MUST restore BOTH group chat panel (核心架构群) AND sidebar filter query ("alpha-service")
+    // Return to 工作区 -> MUST restore sidebar filter query ("alpha-service")
     fireEvent.click(screen.getByRole("button", { name: "工作区" }));
-    expect(screen.getByLabelText("跨设备 Bot 群聊")).toBeTruthy();
-    const restoredGroupBtn = within(screen.getByRole("region", { name: "Bots 列表" })).getByRole("button", {
-      name: /核心架构群/,
-    });
-    expect(restoredGroupBtn.getAttribute("aria-current")).toBe("page");
     const restoredFilterInput = screen.getByRole("textbox", { name: "筛选对话" }) as HTMLInputElement;
     expect(restoredFilterInput.value).toBe("alpha-service");
   });

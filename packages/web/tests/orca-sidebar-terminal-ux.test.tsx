@@ -192,67 +192,6 @@ const cli = {
   visible_nodes: ["local"], default_profile: "default", sleep_status: "awake",
   last_active_at_ms: 1, soul_sha256: "", memory_sha256: "", deleted: false, last_hlc_key: "1",
 } satisfies BotRecord;
-const withCli = { ...group, members: [{ member_id: "cli", member_kind: "bot", bot_host_node_id: "local" }] };
-
-it("opens a group, merges delayed history and live messages, and posts all and named mentions", async () => {
-  let resolveHistory!: (rows: unknown[]) => void;
-  const message = {
-    group_id: "oss", message_id: "2", body_md: "收到更新", created_at_ms: 2,
-    sender_id: "cli", sender_name: "CLI-Bot", sender_kind: "bot", mentions: [], chain_depth: 1,
-  };
-  const { calls, push } = await mountApp({ bots: [cli], replies: {
-    "group.list": [group],
-    "group.list_messages": new Promise(resolve => { resolveHistory = resolve; }),
-    "group.post_message": (params: { body_md: string }) => ({
-      ...message, ...params, sender_kind: "human", sender_id: "owner", message_id: params.body_md,
-    }),
-  } });
-  expect(calls).toContainEqual({ method: "group.list", params: {} });
-  // Groups live directly inside Bots section (collapsed strip & expanded list) with zero standalone 群聊 section
-  expect(screen.queryByRole("region", { name: "群聊列表" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "展开 Bots" }));
-  fireEvent.click(screen.getByRole("button", { name: /开源项目群/ }));
-  expect(calls).toContainEqual({ method: "group.list_messages", params: { group_id: "oss", limit: 100 } });
-  act(() => {
-    push("event.group_updated", withCli);
-    push("event.group_message_received", message);
-  });
-  expect(screen.getByText("收到更新")).toBeTruthy();
-  await act(async () => resolveHistory([{ ...message, message_id: "1", body_md: "历史通知" }, message]));
-  expect(screen.getByText("历史通知")).toBeTruthy();
-  expect(screen.getAllByText("收到更新")).toHaveLength(1);
-  const panel = within(screen.getByLabelText("跨设备 Bot 群聊"));
-  for (const [body, id] of [["@all 更新", "all"], ["@CLI-Bot 报告", "cli"]]) {
-    fireEvent.change(panel.getByLabelText("群聊消息输入"), { target: { value: body } });
-    await act(async () => { fireEvent.click(panel.getByRole("button", { name: "发送" })); });
-    expect(calls).toContainEqual({ method: "group.post_message",
-      params: { group_id: "oss", body_md: body, mentions: [id] } });
-  }
-  const botsRegion = screen.getByRole("region", { name: "Bots 列表" });
-  fireEvent.click(within(botsRegion).getByRole("button", { name: /CLI-Bot/ }));
-  expect(screen.queryByLabelText("跨设备 Bot 群聊")).toBeNull();
-});
-
-it("creates a group from the sidebar and adds and removes a bot", async () => {
-  const { calls } = await mountApp({ bots: [cli], replies: {
-    "group.create": group, "group.list_messages": [],
-    "group.add_member": withCli, "group.remove_member": group,
-  } });
-  fireEvent.click(screen.getByRole("button", { name: "新建 Bot、群聊或文件夹" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "新建群聊" }));
-  fireEvent.change(screen.getByLabelText("群名称"), { target: { value: "开源项目群" } });
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "创建群聊" })); });
-  expect(calls).toContainEqual({ method: "group.create", params: { name: "开源项目群", description: "" } });
-  const panel = within(screen.getByLabelText("跨设备 Bot 群聊"));
-  fireEvent.click(panel.getByRole("button", { name: /添加成员/ }));
-  await act(async () => { fireEvent.click(panel.getByRole("button", { name: /CLI-Bot/ })); });
-  await act(async () => { fireEvent.click(panel.getByRole("button", { name: "移除 CLI-Bot" })); });
-  for (const method of ["group.add_member", "group.remove_member"]) {
-    expect(calls).toContainEqual({ method, params: { group_id: "oss", member_kind: "bot", member_id: "cli" } });
-  }
-  expect(panel.queryByLabelText("移除 CLI-Bot")).toBeNull();
-});
-
 describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & friendly Diff empty state", () => {
   it("suppresses capability degraded banner for disabled slots and shows a dismissible notice only for enabled degraded slots", async () => {
     // 1. All degraded slots are disabled -> ZERO alert banner
@@ -378,21 +317,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     expect(screen.queryByRole("button", { name: /^bash\s*运行中$/ })).toBeNull();
   });
 
-  it("renders Orca 3-layer sidebar (Bots avatar strip -> Projects -> nested Sessions) in App", async () => {
-    const bot: BotRecord = {
-      bot_id: "b-1",
-      name: "运维助手",
-      host_node_id: "local",
-      visible_nodes: ["local"],
-      default_profile: "default",
-      home_thread_id: null,
-      last_active_at_ms: 1_700_000_000_000,
-      sleep_status: "awake",
-      soul_sha256: "1",
-      memory_sha256: "2",
-      deleted: false,
-      last_hlc_key: "1",
-    };
+  it("renders slim Orca sidebar (Projects -> nested Sessions, without Bots section) in App", async () => {
     const project: ProjectSummary = {
       project_id: "p-hitch",
       name: "Hitch",
@@ -432,10 +357,9 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       updated_at_ms: 1_700_000_000_000,
     };
 
-    await mountApp({ bots: [bot], projects: [project], mounts: [mount], threads: [thread] });
+    await mountApp({ projects: [project], mounts: [mount], threads: [thread] });
 
-    const botsRegion = screen.getByRole("region", { name: "Bots 列表" });
-    expect(botsRegion).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
     const projectRegion = screen.getByRole("region", { name: "项目 Hitch" });
     expect(within(projectRegion).getByRole("button", { name: "Codex · t-hitch-" })).toBeTruthy();
   });
@@ -454,7 +378,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
         }),
       },
     });
-    expect(screen.getByRole("region", { name: "Bots 列表" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "筛选对话" })).toBeTruthy();
   });
 
   it("P0-2: cross-thread right-click Handoff locks target thread B and blocks submission if B fails to subscribe (never submits A)", async () => {
@@ -796,29 +720,15 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     expect(screen.getByRole("button", { name: /选择工作目录|工作目录/ })).toBeTruthy();
   });
 
-  it("P1-6: thread menu includes 查看变更, surfaces clipboard copy error, and Bot mute suppresses background permission notifications", async () => {
-    const bot: BotRecord = {
-      bot_id: "bot-muted",
-      name: "静默助手",
-      host_node_id: "local",
-      visible_nodes: ["local"],
-      default_profile: "default",
-      home_thread_id: "t-bot-home",
-      last_active_at_ms: 1_700_000_000_000,
-      sleep_status: "awake",
-      soul_sha256: "1",
-      memory_sha256: "2",
-      deleted: false,
-      last_hlc_key: "1",
-    };
-    const botThread: ThreadSummary = {
+  it("P1-6: thread menu includes 查看变更 and surfaces clipboard copy error", async () => {
+    const thread: ThreadSummary = {
       thread_id: "t-bot-home",
       origin_node_id: "local",
       trace_id: "tr-bot",
       thread_kind: "direct",
       project_id: null,
       issue_id: null,
-      bot_id: "bot-muted",
+      bot_id: null,
       adapter: { slot: "codex" },
       workspace_path: "/Users/dev/bot-repo",
       last_seq: 1,
@@ -826,12 +736,9 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       created_at_ms: 1_700_000_000_000,
       updated_at_ms: 1_700_000_000_000,
     };
-    const onBackgroundPermission = vi.fn();
 
-    const { push } = await mountApp({
-      bots: [bot],
-      threads: [botThread],
-      onBackgroundPermission,
+    await mountApp({
+      threads: [thread],
       replies: {
         "thread.subscribe": [
           {
@@ -867,45 +774,6 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       fireEvent.click(screen.getByRole("menuitem", { name: "复制会话 ID" }));
     });
     expect(screen.getByRole("alert").textContent).toContain("clipboard denied");
-
-    // 3. Mute Bot via context menu -> suppresses background permission notifications for that Bot's thread
-    const botChip = screen.getByRole("button", { name: "打开 Bot 静默助手" });
-    fireEvent.contextMenu(botChip, { clientX: 40, clientY: 60 });
-    const botMenu = screen.getByRole("menu");
-    fireEvent.click(within(botMenu).getByRole("menuitem", { name: "静音通知" }));
-
-    await act(async () => {
-      push("event.permission_requested", {
-        request_id: "perm-1",
-        thread_id: "t-bot-home",
-        turn_id: "turn-1",
-        origin_node_id: "local",
-        tool_name: "shell",
-        tool_input: {},
-        risk_level: "high",
-        options: [{ option_id: "allow_once", label: "允许" }],
-        created_at_ms: 1_700_000_000_000,
-      });
-    });
-    expect(onBackgroundPermission).not.toHaveBeenCalled();
-
-    // Unmuting restores background permission notifications
-    fireEvent.contextMenu(botChip, { clientX: 40, clientY: 60 });
-    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "取消静音通知" }));
-    await act(async () => {
-      push("event.permission_requested", {
-        request_id: "perm-2",
-        thread_id: "t-bot-home",
-        turn_id: "turn-1",
-        origin_node_id: "local",
-        tool_name: "shell",
-        tool_input: {},
-        risk_level: "high",
-        options: [{ option_id: "allow_once", label: "允许" }],
-        created_at_ms: 1_700_000_000_001,
-      });
-    });
-    expect(onBackgroundPermission).toHaveBeenCalledTimes(1);
   });
 
   it("Final race 1: cross-node A->B right-click handoff uses newly committed B snapshot instead of stale snapshotRef", async () => {
