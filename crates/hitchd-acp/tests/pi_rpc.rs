@@ -1,9 +1,12 @@
 use async_trait::async_trait;
+use futures::FutureExt;
 use hitchd_acp::{
     AdapterKind,
     config::{HitchHomePaths, NodeLocalConfig},
     endpoint::*,
-    permission_broker::{PiPermissionDecider, PiPermissionDecision, PiPermissionRequest},
+    permission_broker::{
+        PermissionBroker, PiPermissionDecider, PiPermissionDecision, PiPermissionRequest,
+    },
     pi_rpc::{PiRpcError, PiRpcTransport},
     process_cage::{ManagedChild, ManagedCommandSpec},
     registry::{NodeAgentRegistry, RegistryError},
@@ -1317,6 +1320,18 @@ async fn disabled_or_non_pi_slots_never_launch_or_install_the_guard() {
 }
 
 #[tokio::test]
+async fn interrupted_broker_shutdown_still_joins_the_listener() {
+    let (tx, inbox) = mpsc::unbounded_channel();
+    let mut broker = PermissionBroker::start(vec![], Arc::new(Inbox(tx)))
+        .await
+        .unwrap();
+    // Cancel the first wait before the current-thread runtime can process the abort.
+    assert!(broker.shutdown().now_or_never().is_none());
+    timeout(LIMIT, broker.shutdown()).await.unwrap().unwrap();
+    assert!(inbox.is_closed());
+}
+
+#[tokio::test]
 async fn shutdown_and_drop_reap_tree_broker_and_pending_approvals() {
     let dir = tempdir().unwrap();
     let registry = registry(dir.path(), true);
@@ -1347,11 +1362,28 @@ async fn shutdown_and_drop_reap_tree_broker_and_pending_approvals() {
         };
         if explicit {
             pi.shutdown().await.unwrap();
+            assert!(answer.is_closed());
+            assert!(inbox.is_closed());
         } else {
             drop(pi);
+            timeout(LIMIT, answer.closed()).await.unwrap();
         }
-        timeout(LIMIT, answer.closed()).await.unwrap();
-        assert!(TcpStream::connect(endpoint).await.is_err());
+        assert!(timeout(LIMIT, inbox.recv()).await.unwrap().is_none());
+        // A closed approval alone doesn't prove the loopback port has stopped listening.
+        timeout(LIMIT, async {
+            loop {
+                match TcpStream::connect(endpoint).await {
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    Err(error) => panic!("unexpected broker probe error: {error}"),
+                    Ok(stream) => drop(stream),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("broker port {port} still open after shutdown (explicit={explicit})")
+        });
         assert_eq!(registry.active_session_count(), 0);
         let check = r#"
             const pids = JSON.parse(process.argv[1]);

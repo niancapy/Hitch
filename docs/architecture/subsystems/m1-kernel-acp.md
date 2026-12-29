@@ -31,6 +31,8 @@ Stdio execute 和 Pi bash 共用 Auto 命令检查。只接受明确的命令、
 - 两者都通过 `--extension` 加载[权限守卫](../../../runtime-assets/pi-extensions/hitchd-guard.ts)。自动放行只接受本地字面路径，同时校验词法范围和真实路径，目标缺失时检查最近已存在父目录及 Unicode 候选拼写（NFD、NFC、弯引号和空格变体）。候选越界或指向多个现存目标、含空字节、盘符相对路径、MSYS 盘符别名和 Windows 无盘符根相对路径均不得自动放行。`file://` 等 URL 和以 `~`、`@` 开头的路径在只读模式下被拒绝，其他模式下转交审批。只有受信任工作树可自动放行范围内写入。
 - [PermissionBroker](../../../crates/hitchd-acp/src/permission_broker.rs) 在 `127.0.0.1` 校验会话令牌，仅在活动轮次内受理审批。不受信任的 Auto 降为 Ask。Ask 下 Bash 自动放行须同时匹配配置的命令前缀和安全参数白名单。跨轮请求失效，`CancelTurn` 关闭审批入口并触发 `abort`，轮次以 `Cancelled` 结束。
 
+监听任务管理回环套接字、连接和待决审批。显式 `shutdown()` 等待任务退出，中断等待后可再次等待。会话 `Drop` 在回收进程树前请求取消监听任务，资源由运行时异步释放。Unix 上并发 `fork` 的子进程在清理继承的描述符前仍可能短暂持有套接字，因此[关停测试](../../../crates/hitchd-acp/tests/pi_rpc.rs)分别验证审批通道关闭、回环端口在时限内拒绝连接和进程树退出。
+
 ## CLI 验收
 
 [hitchd-bin](../../../crates/hitchd-bin/src/main.rs) 提供 `hitchd --version`、`hitchd self-test` 与 `hitchd probe [--home <dir>] [--json]`。自检使用独立临时目录，核对 WAL、锁冲突、关闭重开后的脱敏事件、配置版本冲突和磁盘与热加载结果的一致性。

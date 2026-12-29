@@ -71,8 +71,9 @@ struct Turn {
 }
 
 pub struct PiRpcTransport {
-    child: ManagedChild,
+    // Request broker cancellation before ManagedChild starts reaping the tree.
     broker: PermissionBroker,
+    child: ManagedChild,
     commands: mpsc::Sender<Command>,
     driver: JoinHandle<io::Result<()>>,
     startup: StartupStderr,

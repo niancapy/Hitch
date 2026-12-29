@@ -66,9 +66,11 @@ impl PermissionBroker {
         let (active, turn) = watch::channel(false);
         let listener = tokio::spawn(async move {
             let mut connections = FuturesUnordered::new();
+            // Drop the listener before pending approvals when this task is cancelled.
+            let listener = socket;
             loop {
                 tokio::select! {
-                    accepted = socket.accept() => {
+                    accepted = listener.accept() => {
                         let (stream, _) = accepted?;
                         let service = service_fn(|request| async {
                             let reply = handle(request, &bearer, mode, &root, decider.as_ref(), turn.clone()).await;
@@ -101,11 +103,14 @@ impl PermissionBroker {
     }
 
     pub async fn shutdown(&mut self) -> io::Result<()> {
-        let Some(listener) = self.listener.take() else {
+        // Keep the join handle if the caller cancels this wait and retries shutdown.
+        let Some(listener) = self.listener.as_mut() else {
             return Ok(());
         };
         listener.abort();
-        match listener.await {
+        let result = listener.await;
+        self.listener = None;
+        match result {
             Ok(result) => result,
             Err(error) if error.is_cancelled() => Ok(()),
             Err(error) => Err(io::Error::other(error)),
