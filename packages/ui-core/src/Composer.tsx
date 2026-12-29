@@ -401,6 +401,8 @@ type ComposerProps = {
   workspaceDirectories?: readonly ComposerDirectoryOption[];
   onWorkspacePathChange?: (cwd: string) => void;
   onOpenSettings?: () => void;
+  onOpenNewDraftWithAdapter?: (adapterSlot: string) => void;
+  onOpenHandoff?: () => void;
   text: string;
   onTextChange: (text: string) => void;
   onNodeChange: (id: string) => void;
@@ -445,6 +447,8 @@ export function Composer({
   workspaceDirectories,
   onWorkspacePathChange,
   onOpenSettings,
+  onOpenNewDraftWithAdapter,
+  onOpenHandoff,
   text,
   onTextChange,
   onNodeChange,
@@ -677,7 +681,13 @@ export function Composer({
   const hasRunningProp = threadRunning !== undefined;
   const isRunning = hasRunningProp ? Boolean(threadRunning) : Boolean(onCancel || (busy && onEnqueue));
   const inputDisabled = Boolean(disabled || submittingQueue || (hasRunningProp ? busy : busy && !onEnqueue));
-  const submitBlocked = Boolean(inputDisabled || submitDisabled);
+  const hasAdapterMismatch = Boolean(
+    !editingQueue && slot && adapter && key && adapterKey(adapter) !== key,
+  );
+  const canRevertToThreadAdapter = Boolean(
+    adapter && enabled.some(s => adapterKey(s.adapter) === adapterKey(adapter)),
+  );
+  const submitBlocked = Boolean(inputDisabled || submitDisabled || hasAdapterMismatch);
 
   function cancelQueueEdit() {
     if (!editingQueue) return;
@@ -930,6 +940,10 @@ export function Composer({
           }
 
           if (!slot) return;
+
+          if (hasAdapterMismatch) {
+            return;
+          }
 
           if (effortNeedsModel) {
             return;
@@ -1255,7 +1269,7 @@ export function Composer({
 
         {(effortNeedsModel ||
           hasPendingPermissionSwitch ||
-          (!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key)) && (
+          hasAdapterMismatch) && (
           <div className="composer-status-hints">
             {effortNeedsModel && (
               <span role="alert" className="composer-effort-hint">
@@ -1271,8 +1285,41 @@ export function Composer({
                     : `权限已切换为「${activePermInfo.label}」，仅对之后新发送的消息生效（已排队消息保留各自冻结权限）`}
               </span>
             )}
-            {!editingQueue && !isRunning && slot && adapter && adapterKey(adapter) !== key && (
-              <span role="status">将用新引擎开启新对话</span>
+            {hasAdapterMismatch && adapter && key && (
+              <div role="status" className="composer-adapter-mismatch-hint">
+                <span>
+                  {`当前对话绑定「${adapterSlotDisplayName(adapterKey(adapter))}」，无法直接向该会话发送「${adapterSlotDisplayName(key)}」消息`}
+                </span>
+                <div className="composer-adapter-mismatch-actions">
+                  {onOpenNewDraftWithAdapter && (
+                    <Button
+                      className="subtle-outline"
+                      disabled={inputDisabled}
+                      onClick={() => onOpenNewDraftWithAdapter(key)}
+                    >
+                      {`用 ${adapterSlotDisplayName(key)} 新建对话标签页`}
+                    </Button>
+                  )}
+                  {canRevertToThreadAdapter && (
+                    <Button
+                      className="subtle-outline"
+                      disabled={inputDisabled}
+                      onClick={() => handleSelectEngine(adapterKey(adapter))}
+                    >
+                      {`切回 ${adapterSlotDisplayName(adapterKey(adapter))}`}
+                    </Button>
+                  )}
+                  {onOpenHandoff && (
+                    <Button
+                      className="subtle-outline"
+                      disabled={inputDisabled}
+                      onClick={onOpenHandoff}
+                    >
+                      发起接力
+                    </Button>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         )}

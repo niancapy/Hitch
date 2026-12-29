@@ -179,6 +179,7 @@ export function useGateway(
   const terminalsRef = useRef<PtySessionSummary[]>([]);
   const ptyMutationSeqByNodeRef = useRef(new Map<string, number>());
   const spawnedPtysByNodeRef = useRef(new Map<string, Map<string, { session: PtySessionSummary; seq: number }>>());
+  const exitedPtysByNodeRef = useRef(new Map<string, Map<string, { exit_code: number | null; seq: number }>>());
   const removedPtysByNodeRef = useRef(new Map<string, Map<string, number>>());
   const ptyListReqTokenByNodeRef = useRef(new Map<string, number>());
   const setTerminals = useCallback(
@@ -186,11 +187,12 @@ export function useGateway(
       const prev = terminalsRef.current;
       const next = typeof updater === "function" ? updater(prev) : updater;
       if (next === prev) return;
-      const prevKeys = new Set(prev.map(t => `${t.origin_node_id}\0${t.pty_id}`));
+      const prevByKey = new Map(prev.map(t => [`${t.origin_node_id}\0${t.pty_id}`, t]));
       const nextKeys = new Set(next.map(t => `${t.origin_node_id}\0${t.pty_id}`));
       for (const t of next) {
         const key = `${t.origin_node_id}\0${t.pty_id}`;
-        if (!prevKeys.has(key)) {
+        const prevTerm = prevByKey.get(key);
+        if (!prevTerm) {
           const seq = (ptyMutationSeqByNodeRef.current.get(t.origin_node_id) ?? 0) + 1;
           ptyMutationSeqByNodeRef.current.set(t.origin_node_id, seq);
           let nodeMap = spawnedPtysByNodeRef.current.get(t.origin_node_id);
@@ -200,6 +202,30 @@ export function useGateway(
           }
           nodeMap.set(t.pty_id, { session: t, seq });
           removedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
+          if (!t.running || t.exit_code !== null) {
+            let exitedMap = exitedPtysByNodeRef.current.get(t.origin_node_id);
+            if (!exitedMap) {
+              exitedMap = new Map();
+              exitedPtysByNodeRef.current.set(t.origin_node_id, exitedMap);
+            }
+            exitedMap.set(t.pty_id, { exit_code: t.exit_code ?? null, seq });
+          } else {
+            exitedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
+          }
+        } else if (prevTerm.running && (!t.running || t.exit_code !== null)) {
+          const seq = (ptyMutationSeqByNodeRef.current.get(t.origin_node_id) ?? 0) + 1;
+          ptyMutationSeqByNodeRef.current.set(t.origin_node_id, seq);
+          let exitedMap = exitedPtysByNodeRef.current.get(t.origin_node_id);
+          if (!exitedMap) {
+            exitedMap = new Map();
+            exitedPtysByNodeRef.current.set(t.origin_node_id, exitedMap);
+          }
+          exitedMap.set(t.pty_id, { exit_code: t.exit_code ?? null, seq });
+          const nodeSpawned = spawnedPtysByNodeRef.current.get(t.origin_node_id);
+          const tracked = nodeSpawned?.get(t.pty_id);
+          if (tracked) {
+            nodeSpawned!.set(t.pty_id, { seq, session: { ...tracked.session, running: false, exit_code: t.exit_code ?? null } });
+          }
         }
       }
       for (const t of prev) {
@@ -208,6 +234,7 @@ export function useGateway(
           const seq = (ptyMutationSeqByNodeRef.current.get(t.origin_node_id) ?? 0) + 1;
           ptyMutationSeqByNodeRef.current.set(t.origin_node_id, seq);
           spawnedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
+          exitedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
           let removedMap = removedPtysByNodeRef.current.get(t.origin_node_id);
           if (!removedMap) {
             removedMap = new Map();
@@ -1694,10 +1721,18 @@ export function useGateway(
 
   useEffect(() => {
     return client.onPtyExited(({ origin_node_id, pty_id, exit_code }) => {
+      const seq = (ptyMutationSeqByNodeRef.current.get(origin_node_id) ?? 0) + 1;
+      ptyMutationSeqByNodeRef.current.set(origin_node_id, seq);
+      let exitedMap = exitedPtysByNodeRef.current.get(origin_node_id);
+      if (!exitedMap) {
+        exitedMap = new Map();
+        exitedPtysByNodeRef.current.set(origin_node_id, exitedMap);
+      }
+      exitedMap.set(pty_id, { exit_code, seq });
       const nodeSpawned = spawnedPtysByNodeRef.current.get(origin_node_id);
       const tracked = nodeSpawned?.get(pty_id);
       if (tracked) {
-        nodeSpawned!.set(pty_id, { ...tracked, session: { ...tracked.session, running: false, exit_code } });
+        nodeSpawned!.set(pty_id, { seq, session: { ...tracked.session, running: false, exit_code } });
       }
       const next = terminalsRef.current.map(t =>
         t.origin_node_id === origin_node_id && t.pty_id === pty_id
@@ -2016,6 +2051,7 @@ export function useGateway(
       setConfirmedPtyNodes(new Set());
       ptyMutationSeqByNodeRef.current.clear();
       spawnedPtysByNodeRef.current.clear();
+      exitedPtysByNodeRef.current.clear();
       removedPtysByNodeRef.current.clear();
       ptyListReqTokenByNodeRef.current.clear();
       return;
@@ -2034,19 +2070,41 @@ export function useGateway(
           if (ptyListReqTokenByNodeRef.current.get(id) !== reqToken) return;
           const removedMap = removedPtysByNodeRef.current.get(id);
           const spawnedMap = spawnedPtysByNodeRef.current.get(id);
-          const filteredSessions = removedMap
-            ? sessions.filter(s => {
-                const removedAt = removedMap.get(s.pty_id);
-                return removedAt === undefined || removedAt <= reqSeq;
-              })
-            : sessions;
+          const exitedMap = exitedPtysByNodeRef.current.get(id);
+          const existingById = new Map(
+            terminalsRef.current.filter(t => t.origin_node_id === id).map(t => [t.pty_id, t]),
+          );
+          const filteredSessions = (
+            removedMap
+              ? sessions.filter(s => {
+                  const removedAt = removedMap.get(s.pty_id);
+                  return removedAt === undefined || removedAt <= reqSeq;
+                })
+              : sessions
+          ).map(s => {
+            const exitedEntry = exitedMap?.get(s.pty_id);
+            const existing = existingById.get(s.pty_id);
+            const locallyTerminal = Boolean(existing && (!existing.running || existing.exit_code !== null));
+            if (exitedEntry && (exitedEntry.seq > reqSeq || s.running)) {
+              return { ...s, running: false, exit_code: exitedEntry.exit_code };
+            }
+            if (locallyTerminal && s.running) {
+              return { ...s, running: false, exit_code: existing!.exit_code ?? s.exit_code };
+            }
+            return s;
+          });
           const seenIds = new Set(filteredSessions.map(s => s.pty_id));
           const newerSpawned: PtySessionSummary[] = [];
           if (spawnedMap) {
             for (const [ptyId, entry] of Array.from(spawnedMap.entries())) {
               if (entry.seq > reqSeq) {
                 if (!seenIds.has(ptyId)) {
-                  newerSpawned.push(entry.session);
+                  const exitedEntry = exitedMap?.get(ptyId);
+                  newerSpawned.push(
+                    exitedEntry
+                      ? { ...entry.session, running: false, exit_code: exitedEntry.exit_code }
+                      : entry.session,
+                  );
                   seenIds.add(ptyId);
                 }
               } else {
@@ -2057,6 +2115,15 @@ export function useGateway(
           if (removedMap) {
             for (const [ptyId, removedAt] of Array.from(removedMap.entries())) {
               if (removedAt <= reqSeq) removedMap.delete(ptyId);
+            }
+          }
+          if (exitedMap) {
+            const sessionById = new Map(sessions.map(s => [s.pty_id, s]));
+            for (const [ptyId, entry] of Array.from(exitedMap.entries())) {
+              const serverSession = sessionById.get(ptyId);
+              if (entry.seq <= reqSeq && (!serverSession || !serverSession.running)) {
+                exitedMap.delete(ptyId);
+              }
             }
           }
           const mergedForNode = [...newerSpawned, ...filteredSessions];

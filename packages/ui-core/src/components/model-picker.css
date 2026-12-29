@@ -652,6 +652,24 @@ input.orca-mp-search-input:focus {
   font-weight: 500;
 }
 
+.composer-adapter-mismatch-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  color: var(--status-warn);
+  font-weight: 500;
+}
+
+.composer-adapter-mismatch-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 @media (max-width: 520px) {
   .composer-toolbar {
     flex-wrap: wrap;

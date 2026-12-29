@@ -333,6 +333,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const lastWorkspacePageRef = useRef<"studio">("studio");
   const [sidebarSearchQuery, setSidebarSearchQuery] = useState("");
   const chatNavEpochRef = useRef(0);
+  const workspaceTabNavEpochRef = useRef(0);
   const [chatNavEpoch, setChatNavEpoch] = useState(0);
   const coldSwitchControllerRef = useRef<AbortController | null>(null);
   const activeSubControllerRef = useRef<AbortController | null>(null);
@@ -358,7 +359,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
     token: number;
     epoch: number;
     targetId: string;
+    targetInstanceKey?: string;
+    workspaceId?: string;
     lockComposer?: boolean;
+  };
+  type ThreadSubscribeRecord = {
+    status: "syncing" | "ready" | "error";
+    error?: string;
+    baselineReplayUncertain?: boolean;
   };
   const nextSubTokenRef = useRef(0);
   const nextColdSwitchTokenRef = useRef(0);
@@ -369,8 +377,63 @@ export function App({ socketFactory, onBackgroundPermission }: {
     baselineReplayUncertain?: boolean;
     error?: string;
   } | null>(null);
+  const [subStateByThreadId, setSubStateByThreadId] = useState<Record<string, ThreadSubscribeRecord>>(
+    () => createNullDict<ThreadSubscribeRecord>(),
+  );
+  const subStateByThreadIdRef = useRef<Record<string, ThreadSubscribeRecord>>(
+    createNullDict<ThreadSubscribeRecord>(),
+  );
+  function setThreadSubRecord(threadId: string, record: ThreadSubscribeRecord | null) {
+    if (!threadId || !isSafeDictKey(threadId)) return;
+    const next = record
+      ? ownSet(subStateByThreadIdRef.current, threadId, record)
+      : ownDelete(subStateByThreadIdRef.current, threadId);
+    subStateByThreadIdRef.current = next;
+    setSubStateByThreadId(next);
+  }
+  function updateActiveSubState(
+    next: {
+      threadId: string;
+      status: "syncing" | "ready" | "error";
+      baselineReplayUncertain?: boolean;
+      error?: string;
+    } | null,
+  ) {
+    setActiveSubState(next);
+    if (next?.threadId) {
+      setThreadSubRecord(next.threadId, {
+        status: next.status,
+        ...(next.error ? { error: next.error } : {}),
+        ...(next.baselineReplayUncertain ? { baselineReplayUncertain: true } : {}),
+      });
+    }
+  }
+  function clearThreadSubRecordIfNotOpenAnywhere(threadId: string, store: WorkspaceTabsStore) {
+    if (!threadId) return;
+    for (const wsState of Object.values(store)) {
+      if (wsState?.tabs.some(t => t.kind === "chat" && t.threadId === threadId)) {
+        return;
+      }
+    }
+    setThreadSubRecord(threadId, null);
+  }
+  function hasOriginDraftTab(
+    store: WorkspaceTabsStore,
+    workspaceId: string,
+    draftKey: string,
+    instanceKey: string | null,
+  ): boolean {
+    const wsState = getWorkspaceTabState(store, workspaceId);
+    return wsState.tabs.some(
+      t =>
+        t.kind === "chat" &&
+        t.threadId === null &&
+        (t.id === draftKey || t.draftKey === draftKey) &&
+        (!instanceKey || getWorkspaceTabInstanceKey(t) === instanceKey),
+    );
+  }
   function syncActiveSubState(handle: ActiveSubHandle | null) {
-    setActiveSubState(
+    updateActiveSubState(
       handle
         ? {
             threadId: handle.threadId,
@@ -408,22 +471,75 @@ export function App({ socketFactory, onBackgroundPermission }: {
     pendingSwitchRef.current = next;
     setPendingSwitch(next);
   }
-  function bumpChatNavEpoch() {
+  function bumpChatNavEpoch(opts?: { preserveTabEpoch?: boolean }) {
     chatNavEpochRef.current += 1;
     setChatNavEpoch(chatNavEpochRef.current);
+    if (!opts?.preserveTabEpoch) {
+      workspaceTabNavEpochRef.current += 1;
+    }
     setPendingSwitchState(null);
     gateway.clearDeferredQueueError();
     coldSwitchControllerRef.current?.abort();
     coldSwitchControllerRef.current = null;
   }
   function navigatePage(nextPage: string) {
+    const prevPage = pageRef.current;
     setContextMenu(null);
-    bumpChatNavEpoch();
+    bumpChatNavEpoch({ preserveTabEpoch: true });
     if (nextPage === "studio") {
       lastWorkspacePageRef.current = nextPage;
     }
     pageRef.current = nextPage;
     setPage(nextPage);
+    if (nextPage === "studio" && prevPage !== "studio" && hydratedInitialTabRef.current) {
+      const curWsId = activeWorkspaceIdRef.current;
+      const curWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, curWsId);
+      const curTab = curWsState.tabs.find(t => t.id === curWsState.activeTabId) ?? null;
+      if (curTab?.kind === "chat" && curTab.threadId) {
+        const activeThreadId = curTab.threadId;
+        const sub = activeSubRef.current;
+        const alreadyReady = Boolean(
+          sub && sub.threadId === activeThreadId && sub.status === "ready" && idRef.current === activeThreadId,
+        );
+        const activelySyncing = Boolean(
+          sub &&
+            sub.threadId === activeThreadId &&
+            sub.status === "syncing" &&
+            activeSubControllerRef.current &&
+            !activeSubControllerRef.current.signal.aborted,
+        );
+        if (!alreadyReady && !activelySyncing) {
+          const persisted = ownGet(subStateByThreadIdRef.current, activeThreadId);
+          if (persisted?.status === "error") {
+            if (idRef.current !== activeThreadId) {
+              idRef.current = activeThreadId;
+              setId(activeThreadId);
+            }
+            setActiveSubState({
+              threadId: activeThreadId,
+              status: "error",
+              error: persisted.error,
+            });
+          } else if (persisted?.status === "syncing") {
+            const interruptedMsg = "当前会话订阅已中断，请点击重试加载";
+            updateActiveSubState({
+              threadId: activeThreadId,
+              status: "error",
+              error: interruptedMsg,
+            });
+          } else {
+            const chat = threadsRef.current.find(t => t.thread_id === activeThreadId);
+            if (chat) {
+              activateChatTab(chat, {
+                workspaceId: curWsId,
+                mode: "commit",
+                expectedTab: { workspaceId: curWsId, instanceKey: getWorkspaceTabInstanceKey(curTab) },
+              });
+            }
+          }
+        }
+      }
+    }
   }
   function navigateToWorkspace() {
     if (pageRef.current === "studio") {
@@ -674,7 +790,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         } else {
           bumpChatNavEpoch();
           detachActiveSubForCommit(nextActiveTab.threadId);
-          setActiveSubState({
+          updateActiveSubState({
             threadId: nextActiveTab.threadId,
             status: "error",
             error: "该会话暂不可用，请重试加载",
@@ -727,7 +843,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       } else {
         bumpChatNavEpoch();
         detachActiveSubForCommit(activeTab.threadId);
-        setActiveSubState({
+        updateActiveSubState({
           threadId: activeTab.threadId,
           status: "error",
           error: "该会话暂不可用，请重试加载",
@@ -1257,7 +1373,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         handle.status = "error";
         handle.disconnectedDuringSync = false;
         handle.baselineReplayUncertain = false;
-        setActiveSubState({
+        updateActiveSubState({
           threadId: handle.threadId,
           status: "error",
           error: "会话摘要尚未同步（远端列表暂缺该会话），发送与审批已锁定，请重试加载",
@@ -1290,7 +1406,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             clearHandleTailSync(handle);
             handle.status = "error";
             handle.baselineReplayUncertain = false;
-            setActiveSubState({
+            updateActiveSubState({
               threadId: handle.threadId,
               status: "error",
               error: "会话摘要尚未同步（远端列表暂缺该会话），发送与审批已锁定，请重试加载",
@@ -1307,7 +1423,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           clearHandleTailSync(handle);
           handle.status = "error";
           handle.baselineReplayUncertain = false;
-          setActiveSubState({
+          updateActiveSubState({
             threadId: handle.threadId,
             status: "error",
             error: "会话摘要同步失败，发送与审批已锁定，请重试加载",
@@ -1524,7 +1640,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           if (controller.signal.aborted || activeSubRef.current?.token !== token) return;
           if (!committed) {
             handle.status = "error";
-            setActiveSubState({ threadId, status: "error" });
+            updateActiveSubState({ threadId, status: "error", error: "目标设备状态同步失败，请点击会话重试" });
             gateway.setError("目标设备状态同步失败，请点击会话重试");
             return;
           }
@@ -1537,8 +1653,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
           invalidateHandleForDisconnect(handle);
         } else {
           handle.status = "error";
-          setActiveSubState({ threadId, status: "error" });
-          gateway.setError((err as Error)?.message || String(err));
+          const msg = (err as Error)?.message || String(err);
+          updateActiveSubState({ threadId, status: "error", error: msg });
+          gateway.setError(msg);
         }
       }
     })();
@@ -1771,6 +1888,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (previous && previous.token !== subHandle?.token) {
       clearHandleTailSync(previous);
       previous.unsubscribe().catch(error => gateway.setError(error.message));
+      if (previous.threadId !== subHandle?.threadId) {
+        setThreadSubRecord(previous.threadId, null);
+      }
       if (activeSubControllerRef.current && activeSubControllerRef.current !== activeController) {
         activeSubControllerRef.current.abort();
         activeSubControllerRef.current = null;
@@ -1946,6 +2066,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     forceColdSync = false,
     onNodeSnapshot?: (node: NodeSettingsSnapshot) => void,
     rethrowOnError = false,
+    expectedTab?: { workspaceId: string; instanceKey: string },
   ): Promise<boolean> {
     if (!isWorkspaceThread(next)) {
       startNewDraft();
@@ -1954,8 +2075,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (idRef.current) gateway.flushPendingThreadEvents(idRef.current);
     const capturedNavEpoch = chatNavEpochRef.current;
     const capturedReconnectEpoch = reconnectEpochRef.current;
+    const isExpectedTabStillOpen = () => {
+      if (!expectedTab) return true;
+      const wsState = getWorkspaceTabState(workspaceTabsByIdRef.current, expectedTab.workspaceId);
+      return wsState.tabs.some(t => getWorkspaceTabInstanceKey(t) === expectedTab.instanceKey);
+    };
     const isStillCurrent = () =>
-      shouldActivate ? shouldActivate() : chatNavEpochRef.current === capturedNavEpoch;
+      (shouldActivate ? shouldActivate() : chatNavEpochRef.current === capturedNavEpoch) &&
+      isExpectedTabStillOpen();
 
     const hasCachedHistory = !forceColdSync && !shouldActivate && gateway.getThreadEventsSnapshot(next.thread_id).length > 0;
     const needsNodeLoad =
@@ -1963,6 +2090,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       (gateway.getCommittedNodeId() !== "" && gateway.getCommittedNodeId() !== next.origin_node_id);
 
     if (hasCachedHistory) {
+      if (!isExpectedTabStillOpen()) return false;
       const controller = new AbortController();
       if (!skipQueueLoad) {
         void gateway.loadThreadQueue(next.thread_id, controller.signal, {
@@ -2002,13 +2130,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
               controller.signal,
               () => activeSubRef.current?.token === subToken,
             );
-            if (activeSubRef.current?.token !== subToken || controller.signal.aborted) {
+            if (activeSubRef.current?.token !== subToken || controller.signal.aborted || !isExpectedTabStillOpen()) {
               void subscription.unsubscribe().catch(() => {});
               return;
             }
             if (!committed) {
               handle.status = "error";
-              setActiveSubState({ threadId: next.thread_id, status: "error" });
+              updateActiveSubState({ threadId: next.thread_id, status: "error", error: "目标设备状态同步失败，请点击会话重试" });
               gateway.setError("目标设备状态同步失败，请点击会话重试");
               return;
             }
@@ -2024,8 +2152,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
               return;
             }
             handle.status = "error";
-            setActiveSubState({ threadId: next.thread_id, status: "error" });
-            gateway.setError((retryErr as Error)?.message || String(retryErr));
+            const msg = (retryErr as Error)?.message || String(retryErr);
+            updateActiveSubState({ threadId: next.thread_id, status: "error", error: msg });
+            gateway.setError(msg);
           }
         },
         error => {
@@ -2044,8 +2173,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
           }
           void subscription.unsubscribe().catch(() => {});
           handle.status = "error";
-          setActiveSubState({ threadId: next.thread_id, status: "error" });
-          gateway.setError((error as Error)?.message || String(error));
+          const msg = (error as Error)?.message || String(error);
+          updateActiveSubState({ threadId: next.thread_id, status: "error", error: msg });
+          gateway.setError(msg);
         },
       );
       return true;
@@ -2059,7 +2189,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (trackColdSwitchLock) {
       coldSwitchControllerRef.current?.abort();
       coldSwitchControllerRef.current = coldController;
-      setPendingSwitchState({ token: coldToken, epoch: capturedNavEpoch, targetId: next.thread_id });
+      setPendingSwitchState({
+        token: coldToken,
+        epoch: capturedNavEpoch,
+        targetId: next.thread_id,
+        ...(expectedTab
+          ? { targetInstanceKey: expectedTab.instanceKey, workspaceId: expectedTab.workspaceId }
+          : {}),
+      });
     }
     if (!skipQueueLoad) {
       void gateway.loadThreadQueue(next.thread_id, coldController.signal, {
@@ -2146,11 +2283,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (previous) {
       clearHandleTailSync(previous);
       previous.unsubscribe().catch(error => gateway.setError(error.message));
+      if (previous.threadId !== targetThreadId) {
+        setThreadSubRecord(previous.threadId, null);
+      }
     }
     activeSubControllerRef.current?.abort();
     activeSubControllerRef.current = null;
     activeSubRef.current = null;
-    setActiveSubState({ threadId: targetThreadId, status: "syncing" });
+    updateActiveSubState({ threadId: targetThreadId, status: "syncing" });
     gateway.setActiveQueueThread(targetThreadId, chatNavEpochRef.current);
     setFile(undefined);
     lastWorkspacePageRef.current = "studio";
@@ -2158,6 +2298,37 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setPage("studio");
     idRef.current = targetThreadId;
     setId(targetThreadId);
+  }
+
+  function markTabSubscribeErrorIfStillUnready(threadId: string, reason: string) {
+    const sub = activeSubRef.current;
+    if (sub && sub.threadId === threadId && sub.status === "ready" && idRef.current === threadId) {
+      return;
+    }
+    if (
+      sub &&
+      sub.threadId === threadId &&
+      sub.status === "syncing" &&
+      activeSubControllerRef.current &&
+      !activeSubControllerRef.current.signal.aborted
+    ) {
+      return;
+    }
+    if (
+      pendingSwitchRef.current &&
+      pendingSwitchRef.current.targetId === threadId &&
+      pendingSwitchRef.current.epoch === chatNavEpochRef.current
+    ) {
+      return;
+    }
+    const curWsId = activeWorkspaceIdRef.current;
+    const curWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, curWsId);
+    const curTab = curWsState.tabs.find(t => t.id === curWsState.activeTabId) ?? null;
+    if (!curTab || curTab.kind !== "chat" || curTab.threadId !== threadId) return;
+    setThreadSubRecord(threadId, { status: "error", error: reason });
+    if (pageRef.current === "studio" || idRef.current === threadId) {
+      setActiveSubState({ threadId, status: "error", error: reason });
+    }
   }
 
   function markUnreadyActiveTabErrorAfterFailedSwitch(reason?: string) {
@@ -2179,7 +2350,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     ) {
       return;
     }
-    setActiveSubState({
+    updateActiveSubState({
       threadId: activeThreadId,
       status: "error",
       error: reason ? `切换失败且当前会话未完成订阅（${reason}），请重试加载` : "当前会话订阅已中断，请点击重试加载",
@@ -2188,7 +2359,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function activateChatTab(
     chat: ThreadSummary,
-    opts?: { workspaceId?: string; mode?: "switch" | "commit" },
+    opts?: {
+      workspaceId?: string;
+      mode?: "switch" | "commit";
+      expectedTab?: { workspaceId: string; instanceKey: string };
+    },
   ) {
     const mode = opts?.mode ?? (idRef.current === chat.thread_id ? "commit" : "switch");
     const resolvedWsId = opts?.workspaceId && isSafeWorkspaceKey(opts.workspaceId)
@@ -2228,19 +2403,30 @@ export function App({ socketFactory, onBackgroundPermission }: {
           nodeId: chat.origin_node_id,
         }),
       );
+      const committedWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, resolvedWsId);
+      const committedTab = committedWsState.tabs.find(t => t.kind === "chat" && t.threadId === chat.thread_id);
+      const commitExpectedTab =
+        opts?.expectedTab ??
+        (committedTab ? { workspaceId: resolvedWsId, instanceKey: getWorkspaceTabInstanceKey(committedTab) } : undefined);
       detachActiveSubForCommit(chat.thread_id);
-      void selectThread(chat).catch(error => {
-        if (chatNavEpochRef.current === capturedEpoch) {
+      void selectThread(chat, false, undefined, false, undefined, false, commitExpectedTab).then(
+        activated => {
+          if (activated) return;
+          markTabSubscribeErrorIfStillUnready(chat.thread_id, "当前会话订阅已中断，请点击重试加载");
+        },
+        error => {
           const msg = (error as Error)?.message || String(error);
-          setActiveSubState({ threadId: chat.thread_id, status: "error", error: msg });
-          gateway.setError(msg);
-        }
-      });
+          if (chatNavEpochRef.current === capturedEpoch) {
+            gateway.setError(msg);
+          }
+          markTabSubscribeErrorIfStillUnready(chat.thread_id, msg);
+        },
+      );
       return;
     }
 
     // Switch mode: do NOT mutate workspace/tab selection until subscribe + node load commit atomically.
-    void selectThread(chat).catch(error => {
+    void selectThread(chat, false, undefined, false, undefined, false, opts?.expectedTab).catch(error => {
       if (chatNavEpochRef.current === capturedEpoch) {
         const msg = (error as Error)?.message || String(error);
         gateway.setError(msg);
@@ -2445,7 +2631,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (nextTab.threadId) {
       const chat = threadsRef.current.find(t => t.thread_id === nextTab.threadId);
       if (chat) {
-        activateChatTab(chat, { workspaceId: safeWsId, mode: opts?.mode ?? "switch" });
+        activateChatTab(chat, {
+          workspaceId: safeWsId,
+          mode: opts?.mode ?? "switch",
+          expectedTab: { workspaceId: safeWsId, instanceKey: getWorkspaceTabInstanceKey(nextTab) },
+        });
         return;
       }
       // Preserved remote/unavailable chat tab not in current thread.list: commit selection and lock send/approval.
@@ -2453,7 +2643,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       setActiveWorkspaceId(safeWsId);
       updateWorkspaceTabs(cur => activateWorkspaceTab(cur, safeWsId, nextTab.id));
       detachActiveSubForCommit(nextTab.threadId);
-      setActiveSubState({
+      updateActiveSubState({
         threadId: nextTab.threadId,
         status: "error",
         error: "该会话暂不可用，请重试加载",
@@ -2550,11 +2740,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
       cleanupDraftKeyState(targetTab.draftKey ?? targetTab.id);
     }
 
+    const targetInstanceKey = getWorkspaceTabInstanceKey(targetTab);
     const wasActive = wsState.activeTabId === tabId;
     const nextStore = closeWorkspaceTab(workspaceTabsByIdRef.current, wsId, tabId);
     workspaceTabsByIdRef.current = nextStore;
     setWorkspaceTabsById(nextStore);
     writeWorkspaceTabsStore(nextStore);
+
+    if (targetTab.kind === "chat" && targetTab.threadId) {
+      clearThreadSubRecordIfNotOpenAnywhere(targetTab.threadId, nextStore);
+    }
 
     clearDrawerKeysEverywhere(new Set([tabId]));
     setOpenIds(ids => ids.filter(other => other !== tabId));
@@ -2564,7 +2759,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
       const nextTab =
         nextWsState.tabs.find(t => t.id === nextWsState.activeTabId) ?? nextWsState.tabs.at(-1) ?? null;
       activateWorkspaceTabItem(wsId, nextTab, { mode: "commit" });
-    } else if (pendingSwitchRef.current?.targetId === tabId) {
+    } else if (
+      pendingSwitchRef.current &&
+      (pendingSwitchRef.current.targetId === tabId ||
+        (targetTab.kind === "chat" && targetTab.threadId && pendingSwitchRef.current.targetId === targetTab.threadId) ||
+        pendingSwitchRef.current.targetInstanceKey === targetInstanceKey)
+    ) {
       bumpChatNavEpoch();
     }
   }
@@ -2777,7 +2977,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
       for (const removedTab of actuallyRemovedTabs) {
         if (removedTab.kind === "chat" && removedTab.threadId === null) {
           cleanupDraftKeyState(removedTab.draftKey ?? removedTab.id);
+        } else if (removedTab.kind === "chat" && removedTab.threadId) {
+          clearThreadSubRecordIfNotOpenAnywhere(removedTab.threadId, nextStore);
         }
+      }
+
+      // P1-4: Cancel any in-flight cold switch targeting a tab instance that was actually removed by closeOtherTabs.
+      const pendingBeforeClose = pendingSwitchRef.current;
+      if (
+        pendingBeforeClose &&
+        actuallyRemovedTabs.some(
+          removedTab =>
+            removedTab.id === pendingBeforeClose.targetId ||
+            (removedTab.kind === "chat" &&
+              removedTab.threadId &&
+              removedTab.threadId === pendingBeforeClose.targetId) ||
+            (pendingBeforeClose.targetInstanceKey !== undefined &&
+              getWorkspaceTabInstanceKey(removedTab) === pendingBeforeClose.targetInstanceKey),
+        )
+      ) {
+        bumpChatNavEpoch();
       }
 
       const removedPtyIds = new Set<string>(killedRunningPtys.map(p => p.pty_id));
@@ -3107,6 +3326,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     rawText?: string,
   ): Promise<boolean> {
     if (isSubmitBlockedForThread(threadId)) return false;
+    const existingThread = threadsRef.current.find(t => t.thread_id === threadId);
+    if (existingThread && frozen_config.agent_slot && adapterKey(existingThread.adapter) !== frozen_config.agent_slot) {
+      setError("当前标签页绑定了不同引擎，禁止跨引擎加入队列；请新建所选引擎对话标签页或切回当前引擎");
+      return false;
+    }
     const submitSeq = ++nextSubmitSeqRef.current;
     const rollbackText = rawText ?? queuedText;
     clearDraftNow(threadId);
@@ -3150,8 +3374,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
         setError("当前会话摘要尚未同步，发送已锁定，请点击「重试加载」后再试");
         return false;
       }
+      if (adapterKey(liveSummary.adapter) !== adapterKey(adapter)) {
+        setError("当前标签页绑定了不同引擎，禁止跨引擎直接发送；请用所选引擎新建对话标签页、切回当前引擎或发起接力");
+        return false;
+      }
     }
     const isDraftTab = !sourceThreadId && sourceDraftKey.startsWith("draft:");
+    const originDraftInstanceKey =
+      isDraftTab && curWsTabAtSend && curWsTabAtSend.kind === "chat" && curWsTabAtSend.threadId === null
+        ? getWorkspaceTabInstanceKey(curWsTabAtSend)
+        : null;
     const targetClock = sourceThreadId ? gateway.getTurnClockSnapshot(sourceThreadId) : undefined;
 
     if (inFlightPromptsRef.current.has(sourceDraftKey) || targetClock?.pendingLocal) {
@@ -3174,6 +3406,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
     const submitSeq = ++nextSubmitSeqRef.current;
     const capturedNavEpoch = chatNavEpochRef.current;
+    const capturedTabNavEpoch = workspaceTabNavEpochRef.current;
     const capturedPermVersion = ownGet(permissionDraftByThreadRef.current, sourceDraftKey)?.editVersion ?? 0;
     const capturedDraftWorkspace = !capturedMount && sourceDraftKey
       ? ownGet(draftWorkspaceByKeyRef.current, sourceDraftKey)
@@ -3230,6 +3463,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (activeExistingTabThreadId) {
         if (!current || current.thread_id !== activeExistingTabThreadId) {
           throw new Error("当前会话摘要尚未同步，禁止退化为新建线程");
+        }
+        if (adapterKey(current.adapter) !== adapterKey(adapter)) {
+          throw new Error("当前标签页绑定了不同引擎，禁止跨引擎直接发送");
         }
       } else if (!current || adapterKey(current.adapter) !== adapterKey(adapter)) {
         isNewThread = true;
@@ -3312,50 +3548,96 @@ export function App({ socketFactory, onBackgroundPermission }: {
           migratePermissionDraftIfNewer(sourceDraftKey, created.thread_id, capturedPermVersion);
         };
 
-        const canActivateCreated = () =>
-          chatNavEpochRef.current === capturedNavEpoch && pageRef.current === "studio";
+        const promoteOriginDraftIfPresent = (activateTab: boolean): boolean => {
+          const existsNow = hasOriginDraftTab(
+            workspaceTabsByIdRef.current,
+            capturedWorkspaceId,
+            sourceDraftKey,
+            originDraftInstanceKey,
+          );
+          if (!existsNow) return false;
+          updateWorkspaceTabs(cur => {
+            if (!hasOriginDraftTab(cur, capturedWorkspaceId, sourceDraftKey, originDraftInstanceKey)) {
+              return cur;
+            }
+            return promoteDraftTabToThread(cur, capturedWorkspaceId, sourceDraftKey, created.thread_id, undefined, {
+              activate: activateTab,
+              nodeId: created.origin_node_id,
+            });
+          });
+          migrateInFlightDraft();
+          return true;
+        };
 
-        if (canActivateCreated()) {
+        const isOriginDraftActiveInWorkspace = () => {
+          const curWsId = activeWorkspaceIdRef.current;
+          const curWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, curWsId);
+          const curActiveTab = curWsState.tabs.find(t => t.id === curWsState.activeTabId) ?? null;
+          return Boolean(
+            isDraftTab &&
+              curWsId === capturedWorkspaceId &&
+              curActiveTab?.kind === "chat" &&
+              curActiveTab.threadId === null &&
+              (curActiveTab.id === sourceDraftKey || curActiveTab.draftKey === sourceDraftKey) &&
+              (!originDraftInstanceKey || getWorkspaceTabInstanceKey(curActiveTab) === originDraftInstanceKey),
+          );
+        };
+
+        const isOriginBlankView = () => {
+          if (isDraftTab) return false;
+          if (chatNavEpochRef.current !== capturedNavEpoch) return false;
+          const curWsId = activeWorkspaceIdRef.current;
+          const curWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, curWsId);
+          return curWsId === capturedWorkspaceId && curWsState.activeTabId === null && !idRef.current;
+        };
+
+        // P1-2: If user stayed on the origin draft/blank view (no workspace/tab switch — top-level
+        // studio <-> inbox roundtrip preserves workspaceTabNavEpoch), subscribe & promote cleanly.
+        const tabNavUnchanged = workspaceTabNavEpochRef.current === capturedTabNavEpoch;
+        const shouldSubscribeNow =
+          pageRef.current === "studio" &&
+          tabNavUnchanged &&
+          (isOriginDraftActiveInWorkspace() || isOriginBlankView());
+
+        if (shouldSubscribeNow) {
+          const subNavEpoch = chatNavEpochRef.current;
+          const canActivateCreated = () =>
+            chatNavEpochRef.current === subNavEpoch && pageRef.current === "studio";
           let activated = false;
           try {
-            // P1-3: Pass rethrowOnError=true so a failed initial subscribe is NEVER swallowed when the user
-            // navigated away and returned while subscribe was in-flight (always blocks prompt & surfaces Retry).
+            // P1-1 / P1-3: Pass rethrowOnError=true so a failed initial subscribe is NEVER swallowed when the user
+            // navigated away (e.g. to inbox) while subscribe was in-flight (always blocks prompt & persists Retry).
             activated = await selectThread(created, true, canActivateCreated, false, undefined, true);
           } catch (subErr) {
+            const subMsg = (subErr as Error)?.message || String(subErr);
             const stillHere = canActivateCreated();
-            const curWsId = activeWorkspaceIdRef.current;
-            const curWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, curWsId);
             const userBackOnOriginView =
               pageRef.current === "studio" &&
-              curWsId === capturedWorkspaceId &&
-              (isDraftTab ? curWsState.activeTabId === sourceDraftKey : curWsState.activeTabId === null && !idRef.current);
+              (isOriginDraftActiveInWorkspace() || isOriginBlankView());
             const shouldCommitErrorTab = stillHere || userBackOnOriginView;
+            // P1-1: Persist failure state by threadId so leaving studio (e.g. inbox) and returning preserves Retry UI.
+            setThreadSubRecord(created.thread_id, { status: "error", error: subMsg });
             if (isDraftTab) {
-              updateWorkspaceTabs(cur =>
-                promoteDraftTabToThread(cur, capturedWorkspaceId, sourceDraftKey, created.thread_id, undefined, {
-                  activate: shouldCommitErrorTab,
-                  nodeId: created.origin_node_id,
-                }),
-              );
-              migrateInFlightDraft();
+              promoteOriginDraftIfPresent(shouldCommitErrorTab);
             } else {
               if (shouldCommitErrorTab) {
                 setActiveWorkspaceId(resolvedCreatedWsId);
               }
+              const shouldOpenActiveInBackground =
+                pageRef.current !== "studio" && isOriginBlankView();
               updateWorkspaceTabs(cur =>
                 openChatTab(cur, resolvedCreatedWsId, created.thread_id, undefined, {
-                  activate: shouldCommitErrorTab,
+                  activate: shouldCommitErrorTab || shouldOpenActiveInBackground,
                   nodeId: created.origin_node_id,
                 }),
               );
-              if (shouldCommitErrorTab) {
+              if (shouldCommitErrorTab || shouldOpenActiveInBackground) {
                 migrateInFlightDraft();
               }
             }
             if (shouldCommitErrorTab) {
               detachActiveSubForCommit(created.thread_id);
-              const subMsg = (subErr as Error)?.message || String(subErr);
-              setActiveSubState({ threadId: created.thread_id, status: "error", error: subMsg });
+              updateActiveSubState({ threadId: created.thread_id, status: "error", error: subMsg });
             }
             throw subErr;
           } finally {
@@ -3365,35 +3647,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
           }
           // Replace the origin draft tab in-place and migrate any second paragraph typed while creating.
           if (isDraftTab) {
-            const curWsId = activeWorkspaceIdRef.current;
-            const curWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, curWsId);
-            const userReturnedToOriginDraft =
-              !activated &&
-              pageRef.current === "studio" &&
-              curWsId === capturedWorkspaceId &&
-              curWsState.activeTabId === sourceDraftKey;
-            if (userReturnedToOriginDraft) {
-              // User navigated away and came back to the origin draft tab before subscribe settled:
-              // promote to real created.thread_id, lock prompt until explicitly ready/retried, never drop to invisible key.
-              updateWorkspaceTabs(cur =>
-                promoteDraftTabToThread(cur, capturedWorkspaceId, sourceDraftKey, created.thread_id, undefined, {
-                  activate: true,
-                  nodeId: created.origin_node_id,
-                }),
-              );
-              migrateInFlightDraft();
-              detachActiveSubForCommit(created.thread_id);
+            const originDraftStillActiveInWs = isOriginDraftActiveInWorkspace();
+            if (!activated && originDraftStillActiveInWs) {
+              // User navigated away (e.g. to inbox) and/or came back to the origin draft tab before subscribe settled:
+              // promote to real created.thread_id, persist error, lock prompt until retried, never drop to invisible key.
               const interruptedMsg = "会话订阅已中断，发送已锁定，请点击重试加载";
-              setActiveSubState({ threadId: created.thread_id, status: "error", error: interruptedMsg });
+              setThreadSubRecord(created.thread_id, { status: "error", error: interruptedMsg });
+              promoteOriginDraftIfPresent(pageRef.current === "studio");
+              if (pageRef.current === "studio") {
+                detachActiveSubForCommit(created.thread_id);
+                updateActiveSubState({ threadId: created.thread_id, status: "error", error: interruptedMsg });
+              }
               throw new Error(interruptedMsg);
             }
-            updateWorkspaceTabs(cur =>
-              promoteDraftTabToThread(cur, capturedWorkspaceId, sourceDraftKey, created.thread_id, undefined, {
-                activate: activated,
-                nodeId: created.origin_node_id,
-              }),
-            );
-            migrateInFlightDraft();
+            promoteOriginDraftIfPresent(activated);
           } else if (activated) {
             setActiveWorkspaceId(resolvedCreatedWsId);
             updateWorkspaceTabs(cur =>
@@ -3417,28 +3684,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
               activeSubRef.current.status !== "ready")
           ) {
             const notReadyMsg = "会话订阅尚未就绪，发送已锁定，请重试加载";
-            setActiveSubState({ threadId: created.thread_id, status: "error", error: notReadyMsg });
+            updateActiveSubState({ threadId: created.thread_id, status: "error", error: notReadyMsg });
             throw new Error(notReadyMsg);
           }
         } else {
-          // User switched away while thread.create was in flight.
-          // If the user is NOT currently sitting on that exact draft tab typing a new draft,
-          // replace the origin draft tab in-place silently without stealing focus (P1-4) AND
-          // atomically migrate any second paragraph typed into sourceDraftKey (P0-4).
-          if (isDraftTab) {
-            const curWsId = activeWorkspaceIdRef.current;
-            const curWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, curWsId);
-            const userStillOnOriginDraftTab =
-              curWsId === capturedWorkspaceId && curWsState.activeTabId === sourceDraftKey;
-            if (!userStillOnOriginDraftTab) {
-              updateWorkspaceTabs(cur =>
-                promoteDraftTabToThread(cur, capturedWorkspaceId, sourceDraftKey, created.thread_id, undefined, {
-                  activate: false,
-                  nodeId: created.origin_node_id,
-                }),
-              );
-              migrateInFlightDraft();
-            }
+          // User switched away (another tab/workspace or top-level page like inbox) while thread.create was in flight.
+          // P1-2: Promote the origin draft tab in-place whenever the user either only switched top-level page
+          // (tabNavUnchanged, e.g. inbox) or is no longer sitting on that draft tab writing a fresh draft.
+          if (isDraftTab && (tabNavUnchanged || !isOriginDraftActiveInWorkspace())) {
+            promoteOriginDraftIfPresent(false);
           }
           updateOptimisticMessages(items =>
             items.map(item => (item.id === optimisticId ? { ...item, pendingBlankEpoch: undefined } : item)),
@@ -4399,9 +4653,29 @@ export function App({ socketFactory, onBackgroundPermission }: {
               id: "tab-diff",
               label: "查看变更",
               icon: <IconDiff size={15} />,
+              disabled: busy,
               onSelect: () => {
-                void selectThread(item.thread).then(ok => {
-                  if (ok) showDiff();
+                const wsId = activeWorkspaceIdRef.current;
+                const tabInstanceKey = getWorkspaceTabInstanceKey(tabItem);
+                const alreadyReady =
+                  idRef.current === item.thread.thread_id &&
+                  activeSubRef.current?.threadId === item.thread.thread_id &&
+                  activeSubRef.current.status === "ready";
+                bumpChatNavEpoch();
+                void run(async () => {
+                  if (!alreadyReady) {
+                    const ok = await selectThread(
+                      item.thread,
+                      false,
+                      undefined,
+                      false,
+                      undefined,
+                      false,
+                      { workspaceId: wsId, instanceKey: tabInstanceKey },
+                    );
+                    if (!ok) return;
+                  }
+                  showDiff();
                 });
               },
             },
@@ -4979,13 +5253,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
     ? threads.find(t => t.thread_id === activeExistingChatThreadId)
     : undefined;
   const subscribedThreadId = activeSubState?.status === "ready" ? activeSubState.threadId : null;
+  const persistedActiveSubRecord = activeExistingChatThreadId
+    ? ownGet(subStateByThreadId, activeExistingChatThreadId)
+    : undefined;
+  const effectiveActiveSubError =
+    (activeSubState?.threadId === activeExistingChatThreadId && activeSubState.status === "error"
+      ? activeSubState.error
+      : undefined) ??
+    (persistedActiveSubRecord?.status === "error" ? persistedActiveSubRecord.error : undefined);
+  const isActiveSubError = Boolean(
+    activeExistingChatThreadId &&
+      ((activeSubState?.threadId === activeExistingChatThreadId && activeSubState.status === "error") ||
+        persistedActiveSubRecord?.status === "error"),
+  );
   const activeExistingSummaryMissing = Boolean(
     activeExistingChatThreadId &&
     gateway.threadsHydrated &&
     !activeExistingThreadSummary,
   );
   const threadSubscribeState: "idle" | "loading" | "ready" | "error" = activeExistingChatThreadId
-    ? activeSubState?.threadId === activeExistingChatThreadId && activeSubState.status === "error"
+    ? isActiveSubError
       ? "error"
       : subscribedThreadId === activeExistingChatThreadId &&
         id === activeExistingChatThreadId &&
@@ -5216,7 +5503,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       {activeExistingChatThreadId && threadSubscribeState === "error" && (
         <div className="row" role="alert">
           <span>
-            {activeSubState?.error ||
+            {effectiveActiveSubError ||
               (activeExistingSummaryMissing
                 ? "会话摘要尚未同步，发送与审批已锁定"
                 : "会话订阅失败，发送与审批已锁定")}
@@ -5224,18 +5511,53 @@ export function App({ socketFactory, onBackgroundPermission }: {
           <Button
             disabled={busy}
             onClick={() => {
-              const target = threadsRef.current.find(t => t.thread_id === activeExistingChatThreadId);
+              const retryThreadId = activeExistingChatThreadId;
+              const retryWsId = activeWorkspaceIdRef.current;
+              const retryWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, retryWsId);
+              const retryTab = retryWsState.tabs.find(t => t.id === retryWsState.activeTabId) ?? null;
+              const retryInstanceKey = retryTab ? getWorkspaceTabInstanceKey(retryTab) : null;
+              const retryExpectedTab = retryInstanceKey
+                ? { workspaceId: retryWsId, instanceKey: retryInstanceKey }
+                : undefined;
+              const retryNavEpoch = chatNavEpochRef.current;
+              const target = threadsRef.current.find(t => t.thread_id === retryThreadId);
               if (target) {
-                activateChatTab(target, { workspaceId: activeWorkspaceIdRef.current, mode: "commit" });
+                activateChatTab(target, {
+                  workspaceId: retryWsId,
+                  mode: "commit",
+                  expectedTab: retryExpectedTab,
+                });
               } else {
                 void run(async () => {
                   const rows = await client.threadList();
                   const workspaceRows = rows.filter(isWorkspaceThread);
                   threadsRef.current = workspaceRows;
                   gateway.setThreads(workspaceRows);
-                  const refreshed = workspaceRows.find(t => t.thread_id === activeExistingChatThreadId);
+                  // P1-5: Verify both nav epoch and that the initiating tab instance is still open & active before re-activating.
+                  if (
+                    chatNavEpochRef.current !== retryNavEpoch ||
+                    pageRef.current !== "studio" ||
+                    activeWorkspaceIdRef.current !== retryWsId
+                  ) {
+                    return;
+                  }
+                  const latestWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, retryWsId);
+                  const latestActiveTab = latestWsState.tabs.find(t => t.id === latestWsState.activeTabId) ?? null;
+                  if (
+                    !latestActiveTab ||
+                    latestActiveTab.kind !== "chat" ||
+                    latestActiveTab.threadId !== retryThreadId ||
+                    (retryInstanceKey && getWorkspaceTabInstanceKey(latestActiveTab) !== retryInstanceKey)
+                  ) {
+                    return;
+                  }
+                  const refreshed = workspaceRows.find(t => t.thread_id === retryThreadId);
                   if (refreshed) {
-                    activateChatTab(refreshed, { workspaceId: activeWorkspaceIdRef.current, mode: "commit" });
+                    activateChatTab(refreshed, {
+                      workspaceId: retryWsId,
+                      mode: "commit",
+                      expectedTab: retryExpectedTab,
+                    });
                   } else {
                     throw new Error("未找到该会话，目标设备可能仍离线");
                   }
@@ -5280,6 +5602,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
         workspaceDirectories={!thread && !activeMount ? composerDirectories : undefined}
         onWorkspacePathChange={!thread && !activeMount ? (cwd => setDraftWorkspaceForKey(draftKey, cwd)) : undefined}
         onOpenSettings={openModelsSettings}
+        onOpenNewDraftWithAdapter={thread ? (slotKey => openDraftTabInWorkspace(activeWorkspaceIdRef.current, slotKey)) : undefined}
+        onOpenHandoff={thread ? (() => openHandoffForThread(thread)) : undefined}
         text={message} onTextChange={setMessage}
         busy={busy || draftSwitchPending}
         threadRunning={composerThreadRunning}
