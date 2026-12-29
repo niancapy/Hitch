@@ -99,46 +99,23 @@ export function DesktopTitleBar(props: DesktopTitleBarProps) {
         style={alignLeftColumn ? { width: `${props.sidebarColumnWidth}px` } : undefined}
         {...dragDeepAttr}
       >
-        {isMac ? (
-          <>
-            {props.onToggleSidebar && (
-              <Button
-                className="desktop-titlebar-icon-btn"
-                aria-label="切换侧栏"
-                title={`切换侧栏 (${sidebarShortcut})`}
-                aria-expanded={props.sidebarOpen}
-                onClick={props.onToggleSidebar}
-                {...noDragAttr}
-              >
-                <IconSidebarToggle size={15} />
-              </Button>
-            )}
-            <span className="desktop-titlebar-brand" {...dragDeepAttr}>
-              <HitchLogo size={16} />
-              {props.sidebarOpen && <span className="desktop-titlebar-brand-name">Hitch</span>}
-            </span>
-          </>
-        ) : (
-          <>
-            {isDesktop && (
-              <span className="desktop-titlebar-brand" {...dragDeepAttr}>
-                <HitchLogo size={17} />
-                <span className="desktop-titlebar-brand-name">Hitch</span>
-              </span>
-            )}
-            {props.onToggleSidebar && (
-              <Button
-                className="desktop-titlebar-icon-btn"
-                aria-label="切换侧栏"
-                title={`切换侧栏 (${sidebarShortcut})`}
-                aria-expanded={props.sidebarOpen}
-                onClick={props.onToggleSidebar}
-                {...noDragAttr}
-              >
-                <IconSidebarToggle size={15} />
-              </Button>
-            )}
-          </>
+        {isDesktop && (
+          <span className="desktop-titlebar-brand" {...dragDeepAttr}>
+            <HitchLogo size={16} />
+            <span className="desktop-titlebar-brand-name">Hitch</span>
+          </span>
+        )}
+        {props.onToggleSidebar && (
+          <Button
+            className="desktop-titlebar-icon-btn"
+            aria-label="切换侧栏"
+            title={`切换侧栏 (${sidebarShortcut})`}
+            aria-expanded={props.sidebarOpen}
+            onClick={props.onToggleSidebar}
+            {...noDragAttr}
+          >
+            <IconSidebarToggle size={15} />
+          </Button>
         )}
       </div>
 

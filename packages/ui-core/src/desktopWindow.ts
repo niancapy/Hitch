@@ -165,15 +165,15 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
   const host = asTauriGlobal(env?.globalObj);
   const capability = readDesktopChromeCapability(host);
   const detectedPlatform: DesktopPlatform = capability ? capability.platform : "web";
+  const isDesktopDetected = detectedPlatform !== "web";
   const needsHandshake = detectedPlatform === "windows" || detectedPlatform === "linux";
 
-  let currentState: DesktopWindowState =
-    detectedPlatform === "macos"
-      ? { platform: "macos", isDesktop: true, isMaximized: false, isFullscreen: false }
-      : { platform: "web", isDesktop: false, isMaximized: false, isFullscreen: false };
+  let currentState: DesktopWindowState = isDesktopDetected
+    ? { platform: detectedPlatform, isDesktop: true, isMaximized: false, isFullscreen: false }
+    : { platform: "web", isDesktop: false, isMaximized: false, isFullscreen: false };
 
   let handshakeStatus: "idle" | "pending" | "ready" | "failed" =
-    detectedPlatform === "macos" ? "ready" : needsHandshake ? "idle" : "failed";
+    !isDesktopDetected ? "failed" : needsHandshake ? "idle" : "ready";
   let handshakePromise: Promise<boolean> | null = null;
 
   const stateListeners = new Set<(patch: DesktopWindowStatePatch) => void>();
@@ -316,6 +316,7 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
     }
 
     browserDoc?.addEventListener("fullscreenchange", scheduleRefreshWindowMetrics);
+    browserWin?.addEventListener("focus", scheduleRefreshWindowMetrics);
   }
 
   function detachSharedWindowListeners() {
@@ -326,6 +327,7 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
     const browserWin = typeof window !== "undefined" ? window : undefined;
     const browserDoc = typeof document !== "undefined" ? document : undefined;
     browserWin?.removeEventListener("resize", scheduleRefreshWindowMetrics);
+    browserWin?.removeEventListener("focus", scheduleRefreshWindowMetrics);
     browserDoc?.removeEventListener("fullscreenchange", scheduleRefreshWindowMetrics);
     if (unlistenResize) {
       const fn = unlistenResize;
@@ -338,19 +340,9 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
     }
   }
 
-  function failHandshake(): false {
-    handshakeStatus = "failed";
-    currentState = {
-      platform: "web",
-      isDesktop: false,
-      isMaximized: false,
-      isFullscreen: false,
-    };
-    notifyListeners({ ...currentState });
-    return false;
-  }
-
   async function enableCustomTitlebar(): Promise<boolean> {
+    if (!isDesktopDetected) return false;
+    if (!needsHandshake) return true;
     if (handshakeStatus === "ready") return true;
     if (handshakeStatus === "failed") return false;
     if (handshakePromise) return handshakePromise;
@@ -360,23 +352,19 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
       try {
         const invoke = resolveTauriInvoke(host);
         if (typeof invoke !== "function") {
-          return failHandshake();
+          handshakeStatus = "failed";
+          return false;
         }
         const accepted = await invoke("enable_custom_titlebar");
-        if (accepted !== true) {
-          return failHandshake();
+        if (accepted === true) {
+          handshakeStatus = "ready";
+          return true;
         }
-        handshakeStatus = "ready";
-        currentState = {
-          ...currentState,
-          platform: detectedPlatform,
-          isDesktop: true,
-        };
-        notifyListeners({ platform: currentState.platform, isDesktop: true });
-        attachSharedWindowListeners();
-        return true;
+        handshakeStatus = "failed";
+        return false;
       } catch {
-        return failHandshake();
+        handshakeStatus = "failed";
+        return false;
       } finally {
         handshakePromise = null;
       }
@@ -386,19 +374,19 @@ export function createDesktopWindowController(env?: DesktopPlatformEnv): Desktop
   }
 
   function subscribeWindowState(listener: (patch: DesktopWindowStatePatch) => void): () => void {
-    if (detectedPlatform === "web") return () => {};
+    if (!currentState.isDesktop) return () => {};
     stateListeners.add(listener);
 
-    if (currentState.isDesktop) {
-      if (listening) {
-        if (initialQueried) {
-          listener({ ...currentState });
-        }
-      } else {
-        attachSharedWindowListeners();
-      }
-    } else if (needsHandshake && handshakeStatus === "idle") {
+    if (needsHandshake && handshakeStatus === "idle") {
       void enableCustomTitlebar();
+    }
+
+    if (listening) {
+      if (initialQueried) {
+        listener({ ...currentState });
+      }
+    } else {
+      attachSharedWindowListeners();
     }
 
     return () => {

@@ -435,56 +435,155 @@ describe("DesktopTitleBar platform rendering & interactions", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("P1-1: falls back to Web topbar when Windows/Linux enable_custom_titlebar handshake fails", async () => {
+  it("renders identical left DOM order [Brand, SidebarToggle] on macOS and Windows regardless of sidebarOpen", () => {
+    for (const platform of ["macos", "windows"] as const) {
+      for (const sidebarOpen of [true, false]) {
+        const mock = createMockController(platform);
+        const { container, unmount } = render(
+          <DesktopTitleBar
+            controller={mock.controller}
+            title="Unified Chrome"
+            sidebarOpen={sidebarOpen}
+            sidebarColumnWidth={sidebarOpen ? 304 : undefined}
+            onToggleSidebar={vi.fn()}
+            onOpenCommandPalette={vi.fn()}
+            commandPaletteVisible
+          />,
+        );
+
+        const left = container.querySelector(".desktop-titlebar-left") as HTMLElement;
+        expect(left).toBeTruthy();
+        const children = Array.from(left.children);
+        expect(children.length).toBe(2);
+        const [brandEl, sidebarBtn] = children;
+        expect(brandEl?.classList.contains("desktop-titlebar-brand")).toBe(true);
+        expect(brandEl?.querySelector(".hitch-logo")).toBeTruthy();
+        expect(brandEl?.querySelector(".desktop-titlebar-brand-name")?.textContent).toBe("Hitch");
+        expect(sidebarBtn?.getAttribute("aria-label")).toBe("切换侧栏");
+
+        const winControls = container.querySelector(".desktop-window-controls");
+        if (platform === "windows") {
+          expect(winControls).toBeTruthy();
+          expect(winControls?.querySelectorAll("button").length).toBe(3);
+        } else {
+          expect(winControls).toBeNull();
+        }
+        unmount();
+      }
+    }
+  });
+
+  it("initializes Windows/Linux synchronously as desktop on frame 1 and never downgrades if enable_custom_titlebar rejects or returns non-true", async () => {
     vi.stubGlobal("matchMedia", () => ({
       matches: false,
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     }));
-    const invoke = vi.fn(async (cmd: string) => {
-      if (cmd === "enable_custom_titlebar") throw new Error("ACL denied");
-      return false;
-    });
-    const mockWin = {
-      minimize: vi.fn(async () => {}),
-      toggleMaximize: vi.fn(async () => {}),
-      close: vi.fn(async () => {}),
-      startDragging: vi.fn(async () => {}),
-      isMaximized: vi.fn(async () => false),
-      isFullscreen: vi.fn(async () => false),
-      onResized: vi.fn(async () => () => {}),
-    };
-    const hostGlobal = {
-      __HITCH_DESKTOP_CHROME__: { version: 1, platform: "windows" as const },
-      __TAURI__: {
-        core: { invoke },
-        window: { getCurrentWindow: () => mockWin },
+
+    const cases: Array<{
+      label: string;
+      platform: "windows" | "linux";
+      impl: (cmd: string) => Promise<unknown>;
+    }> = [
+      {
+        label: "throws ACL error",
+        platform: "windows",
+        impl: async cmd => {
+          if (cmd === "enable_custom_titlebar") throw new Error("ACL denied");
+          return false;
+        },
       },
-    };
-    const controller = createDesktopWindowController({ globalObj: hostGlobal });
-    const { container } = render(
-      <Workbench
-        desktopController={controller}
-        title="握手失败回退"
-        rail={<div>rail</div>}
-        sidebar={<div>sidebar</div>}
-        topbar={<button type="button">新建 Worker</button>}
-        inspector={<div>inspector</div>}
-        inspectorOpen={false}
-        onInspectorChange={vi.fn()}
-      >
-        <div>content</div>
-      </Workbench>,
-    );
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(invoke).toHaveBeenCalledWith("enable_custom_titlebar");
-    expect(container.querySelector("header.topbar")).toBeTruthy();
-    expect(container.querySelector("header.desktop-titlebar")).toBeNull();
-    expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
-    expect(mockWin.onResized).not.toHaveBeenCalled();
+      {
+        label: "returns false",
+        platform: "windows",
+        impl: async cmd => {
+          if (cmd === "enable_custom_titlebar") return false;
+          return false;
+        },
+      },
+      {
+        label: "returns undefined",
+        platform: "linux",
+        impl: async cmd => {
+          if (cmd === "enable_custom_titlebar") return undefined;
+          return false;
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const invoke = vi.fn(testCase.impl);
+      const unlistenResize = vi.fn();
+      const mockWin = {
+        minimize: vi.fn(async () => {}),
+        toggleMaximize: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+        startDragging: vi.fn(async () => {}),
+        isMaximized: vi.fn(async () => false),
+        isFullscreen: vi.fn(async () => false),
+        onResized: vi.fn(async () => unlistenResize),
+      };
+      const hostGlobal = {
+        __HITCH_DESKTOP_CHROME__: { version: 1, platform: testCase.platform },
+        __TAURI__: {
+          core: { invoke },
+          window: { getCurrentWindow: () => mockWin },
+        },
+      };
+
+      // Frame 1 synchronous state before any async handshake resolves
+      const controller = createDesktopWindowController({ globalObj: hostGlobal });
+      expect(controller.platform).toBe(testCase.platform);
+      expect(controller.isDesktop).toBe(true);
+      expect(controller.getSnapshot?.()).toEqual({
+        platform: testCase.platform,
+        isDesktop: true,
+        isMaximized: false,
+        isFullscreen: false,
+      });
+
+      const { container, unmount } = render(
+        <Workbench
+          desktopController={controller}
+          title={`首帧同步 ${testCase.label}`}
+          rail={<div>rail</div>}
+          sidebar={<div>sidebar</div>}
+          topbar={<button type="button">新建 Worker</button>}
+          inspector={<div>inspector</div>}
+          inspectorOpen={false}
+          onInspectorChange={vi.fn()}
+        >
+          <div>content</div>
+        </Workbench>,
+      );
+
+      // Immediately renders DesktopTitleBar on first synchronous render (zero Web .topbar flash)
+      expect(container.querySelector("header.desktop-titlebar")).toBeTruthy();
+      expect(container.querySelector("header.topbar")).toBeNull();
+      expect(screen.getByRole("button", { name: "最小化" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "最大化" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "关闭窗口" })).toBeTruthy();
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Background enable_custom_titlebar was called idempotently and failure never downgrades state
+      expect(invoke).toHaveBeenCalledWith("enable_custom_titlebar");
+      expect(invoke).toHaveBeenCalledTimes(1);
+      await controller.enableCustomTitlebar?.();
+      expect(invoke).toHaveBeenCalledTimes(1);
+
+      expect(controller.platform).toBe(testCase.platform);
+      expect(controller.isDesktop).toBe(true);
+      expect(container.querySelector("header.desktop-titlebar")).toBeTruthy();
+      expect(container.querySelector("header.topbar")).toBeNull();
+      expect(mockWin.onResized).toHaveBeenCalledTimes(1);
+
+      unmount();
+      expect(unlistenResize).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("shares a single resize listener and single initial state query across Workbench and DesktopTitleBar", async () => {
@@ -536,65 +635,47 @@ describe("DesktopTitleBar platform rendering & interactions", () => {
     expect(unlistenResize).toHaveBeenCalledTimes(1);
   });
 
-  it("P1-1: rejects custom titlebar and falls back to Web topbar unless handshake strictly returns true", async () => {
-    vi.stubGlobal("matchMedia", () => ({
-      matches: false,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    }));
+  it("refreshes window metrics on focus changes and coalesces with resize events", async () => {
+    let maximized = false;
+    const mockWin = {
+      minimize: vi.fn(async () => {}),
+      toggleMaximize: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      startDragging: vi.fn(async () => {}),
+      isMaximized: vi.fn(async () => maximized),
+      isFullscreen: vi.fn(async () => false),
+      onResized: vi.fn(async () => () => {}),
+    };
+    const hostGlobal = {
+      __HITCH_DESKTOP_CHROME__: { version: 1, platform: "windows" as const },
+      __TAURI__: {
+        core: { invoke: vi.fn(async () => true) },
+        window: { getCurrentWindow: () => mockWin },
+      },
+    };
 
-    for (const nonTrueValue of [false, undefined] as const) {
-      const invoke = vi.fn(async (cmd: string) => {
-        if (cmd === "enable_custom_titlebar") return nonTrueValue;
-        return false;
-      });
-      const mockWin = {
-        minimize: vi.fn(async () => {}),
-        toggleMaximize: vi.fn(async () => {}),
-        close: vi.fn(async () => {}),
-        startDragging: vi.fn(async () => {}),
-        isMaximized: vi.fn(async () => false),
-        isFullscreen: vi.fn(async () => false),
-        onResized: vi.fn(async () => () => {}),
-      };
-      const hostGlobal = {
-        __HITCH_DESKTOP_CHROME__: { version: 1, platform: "windows" as const },
-        __TAURI__: {
-          core: { invoke },
-          window: { getCurrentWindow: () => mockWin },
-        },
-      };
-      const controller = createDesktopWindowController({ globalObj: hostGlobal });
-      const { container, unmount } = render(
-        <Workbench
-          desktopController={controller}
-          title={`非 true 握手回退 ${String(nonTrueValue)}`}
-          rail={<div>rail</div>}
-          sidebar={<div>sidebar</div>}
-          topbar={<button type="button">新建 Worker</button>}
-          inspector={<div>inspector</div>}
-          inspectorOpen={false}
-          onInspectorChange={vi.fn()}
-        >
-          <div>content</div>
-        </Workbench>,
-      );
+    const controller = createDesktopWindowController({ globalObj: hostGlobal });
+    const onState = vi.fn();
+    const unsub = controller.subscribeWindowState(onState);
 
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    mockWin.isMaximized.mockClear();
+    mockWin.isFullscreen.mockClear();
 
-      expect(invoke).toHaveBeenCalledWith("enable_custom_titlebar");
-      expect(await controller.enableCustomTitlebar?.()).toBe(false);
-      expect(controller.platform).toBe("web");
-      expect(controller.isDesktop).toBe(false);
-      expect(container.querySelector("header.topbar")).toBeTruthy();
-      expect(container.querySelector("header.desktop-titlebar")).toBeNull();
-      expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
-      expect(mockWin.onResized).not.toHaveBeenCalled();
-      unmount();
-    }
+    maximized = true;
+    window.dispatchEvent(new Event("focus"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mockWin.isMaximized).toHaveBeenCalledTimes(1);
+    expect(mockWin.isFullscreen).toHaveBeenCalledTimes(1);
+    expect(onState).toHaveBeenLastCalledWith({ isMaximized: true, isFullscreen: false });
+    unsub();
   });
 
   it("coalesces dual-source Tauri and DOM resize events into a single window metrics IPC query", async () => {
