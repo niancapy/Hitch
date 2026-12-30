@@ -1,21 +1,21 @@
 /* Shared Workbench Badge Utilities */
 
-.badge-danger {
+.badge.badge-danger {
   color: var(--status-danger);
   border-color: color-mix(in srgb, var(--status-danger) 28%, var(--border-subtle));
   background: var(--status-danger-soft);
 }
-.badge-success {
+.badge.badge-success {
   color: var(--status-success);
   border-color: color-mix(in srgb, var(--status-success) 28%, var(--border-subtle));
   background: var(--status-success-soft);
 }
-.badge-warn {
+.badge.badge-warn {
   color: var(--status-warn);
   border-color: color-mix(in srgb, var(--status-warn) 30%, var(--border-subtle));
   background: var(--status-warn-soft);
 }
-.badge-accent {
+.badge.badge-accent {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 28%, var(--border-subtle));
   background: var(--accent-soft);
