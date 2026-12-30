@@ -145,6 +145,18 @@ function localizeProbeNote(raw: string): ProbeHintItem {
   if (/^Run pi to configure a provider$/i.test(text)) {
     return { text: "请先运行 Pi 命令配置模型供应商：", command: "pi" };
   }
+  if (/^Run omp login$/i.test(text) || /^请运行 omp login 或配置模型供应商凭据$/i.test(text)) {
+    return { text: "尚未完成登录，请配置模型供应商凭据或运行登录命令：", command: "omp login" };
+  }
+  if (/未发现 OMP 登录凭据/i.test(text)) {
+    return { text: "未发现 OMP 登录凭据，请运行登录命令：", command: "omp login" };
+  }
+  if (/未检测到可用 OMP CLI|Install (?:oh-my-pi|OMP CLI)/i.test(text)) {
+    return { text: "未检测到可用 OMP CLI，请先安装 oh-my-pi 后运行登录命令：", command: "omp login" };
+  }
+  if (/OMP 登录状态未确认|OMP sign-in not verified/i.test(text)) {
+    return { text: "OMP 登录状态待确认，可运行命令核实当前账号：", command: "omp login" };
+  }
   if (/Install Codex CLI/i.test(text)) {
     return { text: "请先安装 Codex CLI 并登录：", command: "npm i -g @openai/codex && codex login" };
   }
@@ -215,7 +227,7 @@ function Probe({ probe, probing }: { probe?: NodeAgentProbeStatus; probing?: boo
 
   const noteItems: ProbeHintItem[] = [];
   if (probe.detail_note) {
-    for (const part of probe.detail_note.split(/\.\s+/)) {
+    for (const part of probe.detail_note.split(/\.\s+|；/)) {
       const trimmed = part.trim().replace(/\.$/, "");
       if (!trimmed) continue;
       const localized = localizeProbeNote(trimmed);

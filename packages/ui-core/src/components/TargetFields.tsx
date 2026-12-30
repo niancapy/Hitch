@@ -4,7 +4,7 @@ import { adapterSlotDisplayName } from "../Composer";
 import type { Device } from "../Settings";
 import { Input } from "../primitives";
 
-const slots = ["codex", "antigravity", "claude", "builtin_pi", "system_pi", "custom_acp"] as const;
+const slots = ["codex", "antigravity", "claude", "omp", "builtin_pi", "system_pi", "custom_acp"] as const;
 
 export function field(data: FormData, name: string) {
   return String(data.get(name) ?? "").trim();

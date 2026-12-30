@@ -14,6 +14,8 @@ export function adapterDisplayName(
       return "Hitch Agent";
     case "system_pi":
       return "Pi";
+    case "omp":
+      return fallbackLabel?.trim() || "OMP";
     case "codex":
       return fallbackLabel?.trim() || "Codex";
     case "antigravity":
@@ -28,6 +30,7 @@ export function adapterDisplayName(
 export function adapterSlotDisplayName(slot: string, _compact = false): string {
   if (slot === "builtin_pi") return "Hitch Agent";
   if (slot === "system_pi") return "Pi";
+  if (slot === "omp") return "OMP";
   if (slot === "codex") return "Codex";
   if (slot === "antigravity") return "Antigravity";
   if (slot === "claude") return "Claude";
