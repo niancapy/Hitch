@@ -67,3 +67,28 @@ it("requires confirmation, sends the turn id and clears rolled-back content on r
   rerender(<Timeline busy={false} events={[...events, event(3, "rolled_back", {})]} onRollback={onRollback} />);
   expect(screen.queryByText("before")).toBeNull();
 });
+
+it("renders rollback, handoff and touched-file diff entry without a 查看 Trace action", () => {
+  const onOpenDiff = vi.fn();
+  const onHandoff = vi.fn();
+  render(
+    <Timeline
+      busy={false}
+      onRollback={vi.fn()}
+      onOpenDiff={onOpenDiff}
+      onHandoff={onHandoff}
+      events={[
+        event(1, "turn_started", { has_checkpoint: true }),
+        event(2, "user_message", "edit app"),
+        event(3, "tool_call", { tool_name: "edit_file", arguments: { path: "src/app.ts" } }),
+        event(4, "turn_completed", { final_text: "updated" }),
+      ]}
+    />,
+  );
+
+  expect(screen.queryByRole("button", { name: /查看 Trace/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /回滚到此轮前/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "从此处换引擎接力" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "src/app.ts" }));
+  expect(onOpenDiff).toHaveBeenCalledWith("src/app.ts");
+});

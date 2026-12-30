@@ -1,7 +1,6 @@
 @import "./components/annotate-diff.css";
 @import "./components/operate.css";
 @import "./components/workbenches.css";
-@import "./components/observability.css";
 @import "./components/desktop-titlebar.css";
 @import "./components/context-menu.css";
 @import "./components/orca-sidebar.css";
@@ -3132,6 +3131,26 @@ pre {
 
 .settings-content {
   min-width: 0;
+}
+
+.self-upgrade-receipt {
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.self-upgrade-receipt[data-outcome="promoted"] {
+  border-color: color-mix(in srgb, var(--status-success) 40%, var(--border-subtle));
+}
+
+.self-upgrade-receipt[data-outcome="rolled_back"],
+.self-upgrade-receipt[data-outcome="rejected"] {
+  border-color: color-mix(in srgb, var(--status-danger) 42%, var(--border-subtle));
 }
 
 .shortcuts-grid {
