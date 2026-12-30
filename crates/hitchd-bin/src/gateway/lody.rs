@@ -162,6 +162,7 @@ fn build_capability_from_probe(
         || matches!(
             slot.adapter,
             AdapterKind::Codex
+                | AdapterKind::Omp
                 | AdapterKind::Claude
                 | AdapterKind::BuiltinPi
                 | AdapterKind::SystemPi
@@ -342,6 +343,7 @@ pub(super) fn canonical_adapter_slot(adapter: &AdapterKind) -> String {
     match adapter {
         AdapterKind::BuiltinPi => "builtin_pi".to_owned(),
         AdapterKind::SystemPi => "system_pi".to_owned(),
+        AdapterKind::Omp => "omp".to_owned(),
         AdapterKind::Codex => "codex".to_owned(),
         AdapterKind::Antigravity => "antigravity".to_owned(),
         AdapterKind::Claude => "claude".to_owned(),
@@ -369,6 +371,7 @@ pub(super) fn parse_adapter_slot_str(raw: &str) -> RpcResult<AdapterKind> {
     match trimmed {
         "builtin_pi" => Ok(AdapterKind::BuiltinPi),
         "system_pi" => Ok(AdapterKind::SystemPi),
+        "omp" => Ok(AdapterKind::Omp),
         "codex" => Ok(AdapterKind::Codex),
         "antigravity" => Ok(AdapterKind::Antigravity),
         "claude" => Ok(AdapterKind::Claude),
@@ -424,6 +427,7 @@ fn slot_raw_extra_env<'a>(
     match adapter {
         AdapterKind::BuiltinPi => Some(&agents.builtin_pi.extra_env),
         AdapterKind::SystemPi => Some(&agents.system_pi.extra_env),
+        AdapterKind::Omp => Some(&agents.omp.extra_env),
         AdapterKind::Codex => Some(&agents.codex.extra_env),
         AdapterKind::Antigravity => Some(&agents.antigravity.extra_env),
         AdapterKind::Claude => Some(&agents.claude.extra_env),
@@ -475,6 +479,21 @@ fn compute_slot_env_fingerprint(
     if let Some(extra_env) = extra_env {
         for (k, v) in extra_env {
             pairs.push((format!("env:{k}"), v.clone()));
+        }
+    }
+    if slot.adapter == AdapterKind::Omp {
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let path = |key| extra_env?.get(key).map(std::path::PathBuf::from);
+        if let Some(dir) = path("PI_CODING_AGENT_DIR").or_else(|| {
+            path(home).or_else(std::env::home_dir).map(|p| p.join(".omp/agent"))
+        })
+        {
+            for name in ["config.yml", "models.yml", "agent.db", "models.db"] {
+                if let Ok(meta) = dir.join(name).metadata() {
+                    let stamp = format!("{}:{:?}", meta.len(), meta.modified().ok());
+                    pairs.push((format!("omp:{name}"), stamp));
+                }
+            }
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {

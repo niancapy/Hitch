@@ -249,6 +249,41 @@ async fn decimal_usage_reaches_the_daily_cap_exactly() {
 }
 
 #[tokio::test]
+async fn omp_uses_an_independent_acp_ledger_and_cooldown() {
+    let (_dir, store, _) = setup(1);
+    let day = "2026-12-24";
+    DailyBudgetGuard::new(store.clone())
+        .record_api_usage(day, &AdapterKind::Omp, "lab", 1, 2, 1.0, 1.0)
+        .unwrap();
+    let (cost, entries) = store.daily_api_costs(day).unwrap();
+    assert_eq!(cost, 1_000_000);
+    assert_eq!(entries[0].adapter_slot, "omp");
+    let breaker = QuotaCircuitBreaker::new(store);
+    let health = |adapter| {
+        breaker
+            .evaluate_quota_health(&node("c"), &adapter, 1.0, day, 1)
+            .unwrap()
+    };
+    assert_eq!(health(AdapterKind::Omp), QuotaHealthState::Healthy);
+    breaker
+        .record_quota_exhausted(&node("c"), &AdapterKind::Omp, 100, "limit", 1)
+        .unwrap();
+    assert!(matches!(
+        health(AdapterKind::Omp),
+        QuotaHealthState::Cooldown {
+            reset_at_ms: 100,
+            ..
+        }
+    ));
+    assert_eq!(health(AdapterKind::Codex), QuotaHealthState::Healthy);
+    assert!(
+        breaker
+            .clear_cooldown(&node("c"), &AdapterKind::Omp)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn worker_turn_budget_charges_before_failure() {
     let (_dir, store, svc) = setup(1);
     let mut limited = profile();
@@ -510,13 +545,13 @@ async fn mcp_stdio_three_parallel_nodes() {
         .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
         .await
         .unwrap();
-    assert_eq!(
-        call!("tools/list", json!({}))["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        6
-    );
+    let list = call!("tools/list", json!({}));
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+    let spawn = tools.iter().find(|t| t["name"] == "worker_spawn").unwrap();
+    let slots =
+        &spawn["inputSchema"]["properties"]["adapter"]["oneOf"][0]["properties"]["slot"]["enum"];
+    assert!(slots.as_array().unwrap().contains(&json!("omp")));
     let result = call!(
         "tools/call",
         json!({"name":"worker_catalog","arguments":{}})

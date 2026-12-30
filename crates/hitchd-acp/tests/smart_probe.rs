@@ -936,3 +936,58 @@ async fn claude_account_uuid_metadata_and_auth_timeout_never_mark_ready() {
         "timed-out Claude auth probe must report timeout in detail_note: {claude_timeout:?}"
     );
 }
+
+#[tokio::test]
+async fn omp_probe_uses_version_and_file_presence_without_reading_agent_data() {
+    let temp = tempdir().unwrap();
+    let home = HitchHomePaths::new(temp.path().join("hitch"));
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.omp.enabled = true;
+    let registry = NodeAgentRegistry::new(home, config);
+    let bin = temp.path().join("bin");
+    let dir = temp.path().join(".omp/agent");
+    fs::create_dir_all(&dir).unwrap();
+    let ctx = ProbeEnvContext {
+        hydrated_path: bin.display().to_string(),
+        user_home: Some(temp.path().into()),
+        host_pi_dir: None,
+        env_overrides: [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+        ]
+        .map(|k| (k.into(), String::new()))
+        .into(),
+    };
+    let mut runner = SmartMockRunner::new();
+    runner.insert("omp", "--version", 0, "omp/19.9.0\n", "");
+    let probe = || async {
+        registry
+            .probe_all_agents_with_context(&runner, &ctx)
+            .await
+            .into_iter()
+            .find(|p| p.adapter == AdapterKind::Omp)
+            .unwrap()
+    };
+    assert!(probe().await.detail_note.unwrap().contains("oh-my-pi"));
+    make_fake_executable(&bin, "omp");
+    let missing = probe().await;
+    assert_eq!(missing.version.as_deref(), Some("19.9.0"));
+    assert!(
+        matches!(missing.auth_state, AgentAuthState::MissingCredentials { hint } if hint.contains("omp login"))
+    );
+    fs::write(dir.join("agent.db"), [0xff]).unwrap();
+    assert_eq!(probe().await.auth_state, AgentAuthState::Unknown);
+    fs::write(dir.join("config.yml"), [0xff]).unwrap();
+    assert_eq!(probe().await.auth_state, AgentAuthState::Ready);
+    assert_eq!(fs::read(dir.join("agent.db")).unwrap(), [0xff]);
+    assert!(
+        runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(name, args)| name == "omp" && args == &["--version"])
+    );
+}

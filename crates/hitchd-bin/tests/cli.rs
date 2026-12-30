@@ -131,7 +131,7 @@ async fn probe_uses_explicit_home_and_reports_all_default_slots() {
     assert!(!dir.path().join("node/node.local.toml").exists());
     assert!(!dir.path().join("node").exists());
     let slots: Vec<Value> = serde_json::from_str(&output).unwrap();
-    assert_eq!(slots.len(), 5);
+    assert_eq!(slots.len(), 6);
     let summary = run(dir.path(), &["probe", "--home", "node"]).await;
     for (slot, label) in [
         ("codex", "Codex"),
@@ -139,6 +139,7 @@ async fn probe_uses_explicit_home_and_reports_all_default_slots() {
         ("claude", "Claude"),
         ("builtin_pi", "Hitch Agent"),
         ("system_pi", "Pi"),
+        ("omp", "OMP"),
     ] {
         assert!(
             slots

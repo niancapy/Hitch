@@ -274,6 +274,9 @@ impl NodeAgentRegistry {
                     path_env: Some(slot_path),
                 };
                 let result = check_cli(self, runner, program, ctx, &mut status).await;
+                if slot.adapter == AdapterKind::Omp && matches!(result, Ok(Some(0))) {
+                    status.auth_state = omp_auth(&slot, ctx);
+                }
                 if self.ensure_enabled(&slot.adapter).is_err() {
                     return empty_status(slot.adapter, false);
                 }
@@ -315,6 +318,16 @@ impl NodeAgentRegistry {
                     AdapterKind::BuiltinPi => {
                         "请安装内置 Hitch Agent 运行时并在设置中配置模型供应商与密钥"
                     }
+                    AdapterKind::Omp
+                        if status.binary_found
+                            && matches!(
+                                status.auth_state,
+                                AgentAuthState::MissingCredentials { .. }
+                            ) =>
+                    {
+                        "未发现 OMP 登录凭据，请运行 omp login"
+                    }
+                    AdapterKind::Omp => "未检测到可用 OMP CLI，请安装 oh-my-pi 并运行 omp login",
                     AdapterKind::SystemPi => {
                         "未检测到可用 Pi CLI，请确认 pi 在 PATH 中并运行 pi 配置模型供应商"
                     }
@@ -322,6 +335,11 @@ impl NodeAgentRegistry {
                 }
                 .into(),
             );
+        } else if slot.adapter == AdapterKind::Omp
+            && slot.enabled
+            && status.auth_state == AgentAuthState::Unknown
+        {
+            notes.push("OMP 登录状态未确认，请运行 omp login 核实".into());
         } else if slot.adapter == AdapterKind::Antigravity
             && slot.enabled
             && status.auth_state == AgentAuthState::Unknown
@@ -377,6 +395,7 @@ pub(crate) fn resolve_binary(
             let managed_str = managed.to_string_lossy();
             resolve_executable(&[managed_str.as_ref()], hydrated_path)
         }
+        AdapterKind::Omp => resolve_executable(&["omp"], hydrated_path),
         AdapterKind::SystemPi => resolve_executable(&["pi"], hydrated_path),
         AdapterKind::CustomAcp { .. } => None,
     }
@@ -398,6 +417,49 @@ fn skill_count(skills: &Path) -> io::Result<usize> {
     Ok(count)
 }
 
+fn omp_auth(slot: &NodeAgentSlotConfig, ctx: &ProbeEnvContext) -> AgentAuthState {
+    let has_key = [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+    ]
+    .iter()
+    .any(|key| {
+        slot.extra_env
+            .get(*key)
+            .map_or_else(|| ctx.env_non_empty(key), |v| !v.trim().is_empty())
+    });
+    if has_key {
+        return AgentAuthState::Ready;
+    }
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let dir = slot
+        .extra_env
+        .get("PI_CODING_AGENT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            slot.extra_env
+                .get(home)
+                .map(PathBuf::from)
+                .or_else(|| ctx.user_home.clone())
+                .map(|p| p.join(".omp/agent"))
+        });
+    let Some(dir) = dir else {
+        return AgentAuthState::Unknown;
+    };
+    // A clean ACP handshake creates agent.db even without a login.
+    let db = dir.join("agent.db").is_file();
+    let configured = dir.join("models.yml").is_file() || dir.join("config.yml").is_file();
+    if db && configured {
+        AgentAuthState::Ready
+    } else if db || configured {
+        AgentAuthState::Unknown
+    } else {
+        missing_credentials(&slot.adapter)
+    }
+}
+
 fn missing_credentials(adapter: &AdapterKind) -> AgentAuthState {
     AgentAuthState::MissingCredentials {
         hint: match adapter {
@@ -405,6 +467,7 @@ fn missing_credentials(adapter: &AdapterKind) -> AgentAuthState {
             AdapterKind::Claude => "请运行 claude auth login 或配置 ANTHROPIC_API_KEY",
             AdapterKind::Antigravity => "请运行 agy 登录账号",
             AdapterKind::BuiltinPi => "请在设置中为 Hitch Agent 配置模型供应商与密钥",
+            AdapterKind::Omp => "请运行 omp login 或配置模型供应商凭据",
             AdapterKind::SystemPi => "请运行 pi 配置本地模型供应商与凭据",
             AdapterKind::CustomAcp { .. } => "请在目标节点配置对应引擎凭据",
         }
@@ -546,7 +609,7 @@ async fn check_cli(
                 }
             }
         }
-        AdapterKind::BuiltinPi | AdapterKind::CustomAcp { .. } => {}
+        AdapterKind::Omp | AdapterKind::BuiltinPi | AdapterKind::CustomAcp { .. } => {}
     }
 
     Ok(Some(output.exit_code))
@@ -564,7 +627,11 @@ pub(crate) fn parse_version_from_output(output: &ProbeCommandOutput) -> Option<S
         .split_whitespace()
         .chain(output.stderr.split_whitespace())
         .map(|word| word.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')')))
-        .map(|word| word.trim_start_matches('v'))
+        .map(|word| {
+            word.strip_prefix("omp/")
+                .unwrap_or(word)
+                .trim_start_matches('v')
+        })
         .find_map(|word| {
             if word.is_empty()
                 || word.len() > 64

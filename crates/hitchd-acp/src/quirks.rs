@@ -49,6 +49,15 @@ impl AdapterQuirkHandler {
             (AdapterKind::BuiltinPi | AdapterKind::SystemPi, _) => {
                 return Err(AcpError::Protocol("Pi requires RPC mode"));
             }
+            (AdapterKind::Omp, path) => {
+                let path = path.unwrap_or("omp");
+                let resolved = crate::env_path::resolve_executable(&[path], path_env)
+                    .unwrap_or_else(|| path.into());
+                ManagedCommandSpec::new(resolved)
+                    .args(["acp", "--no-session"])
+                    .env_remove("PI_CODING_AGENT_DIR")
+                    .env_remove("PI_CODING_AGENT_SESSION_DIR")
+            }
             (AdapterKind::Antigravity, Some(path)) => {
                 let resolved = crate::env_path::resolve_executable(&[path], path_env)
                     .unwrap_or_else(|| std::path::PathBuf::from(path));
@@ -93,7 +102,25 @@ impl AdapterQuirkHandler {
             }
         }
         spec = spec.args(&slot.args).args(&self.config.extra_args);
-        if self.config.permission_mode == PermissionMode::FullAccess {
+        if slot.adapter == AdapterKind::Omp {
+            if slot.args.iter().chain(&self.config.extra_args).any(|arg| {
+                matches!(
+                    arg.split('=').next(),
+                    Some(
+                        "--" | "--approval-mode" | "--auto-approve" | "--session-dir" | "--session"
+                    )
+                )
+            }) {
+                return Err(AcpError::Protocol(
+                    "OMP approvals and sessions are managed by Hitch",
+                ));
+            }
+            let approval = match self.config.permission_mode {
+                PermissionMode::Ask | PermissionMode::Auto => "always-ask",
+                PermissionMode::FullAccess => "yolo",
+            };
+            spec = spec.args(["--approval-mode", approval]);
+        } else if self.config.permission_mode == PermissionMode::FullAccess {
             spec = match slot.adapter {
                 AdapterKind::Antigravity => spec.arg("--dangerously-skip-permissions"),
                 // codex-acp 2.x reads INITIAL_AGENT_MODE, not the codex CLI's -c flags.
@@ -115,6 +142,7 @@ impl AdapterQuirkHandler {
         use AdapterKind::*;
         use PermissionMode::*;
         match (&self.config.adapter, self.config.permission_mode) {
+            (Omp, _) => &[],
             (Claude, Ask) => &["default"],
             (Claude, Auto) => &["acceptEdits"],
             (Claude, FullAccess) => &[

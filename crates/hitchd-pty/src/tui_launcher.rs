@@ -45,6 +45,7 @@ fn program(adapter: &AdapterKind, home: &HitchHomePaths) -> Result<PathBuf, PtyE
             .unwrap()
             .join("node_modules/.bin/pi"),
         AdapterKind::SystemPi => "pi".into(),
+        AdapterKind::Omp => "omp".into(),
         AdapterKind::CustomAcp { .. } => return Err(PtyError::Invalid("unsupported TUI adapter")),
     })
 }
@@ -90,7 +91,10 @@ pub(super) fn launch(
         } => {
             let slot = &lease.unwrap().slot.config;
             let mut configured = slot.tui_command.as_deref().filter(|s| !s.is_empty());
-            if matches!(adapter, AdapterKind::BuiltinPi | AdapterKind::SystemPi) {
+            if matches!(
+                adapter,
+                AdapterKind::BuiltinPi | AdapterKind::SystemPi | AdapterKind::Omp
+            ) {
                 configured =
                     configured.or_else(|| slot.binary_path.as_deref().filter(|s| !s.is_empty()));
                 if slot.tui_extra_args.iter().chain(extra_args).any(|arg| {
@@ -99,7 +103,7 @@ pub(super) fn launch(
                         Some("--session" | "--session-dir" | "--agent-dir")
                     )
                 }) {
-                    return Err(PtyError::Invalid("Pi session paths are managed by Hitch"));
+                    return Err(PtyError::Invalid("Session paths are managed by Hitch"));
                 }
             }
             let executable = match configured {
@@ -125,6 +129,11 @@ pub(super) fn launch(
                     fs::create_dir_all(&dir)?;
                     cmd.env("PI_CODING_AGENT_DIR", &dir);
                     cmd.env("PI_CODING_AGENT_SESSION_DIR", dir.join("sessions"));
+                }
+                AdapterKind::Omp => {
+                    cmd.env_remove("PI_CODING_AGENT_DIR");
+                    cmd.env_remove("PI_CODING_AGENT_SESSION_DIR");
+                    cmd.arg("--no-session");
                 }
                 AdapterKind::SystemPi => {
                     let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -159,7 +168,7 @@ pub(super) fn launch(
                         cmd.arg("-c");
                         cmd.arg(format!("model_reasoning_effort={effort}"));
                     }
-                    AdapterKind::BuiltinPi | AdapterKind::SystemPi => {
+                    AdapterKind::BuiltinPi | AdapterKind::SystemPi | AdapterKind::Omp => {
                         cmd.args(["--thinking", effort])
                     }
                     _ => cmd.args(["--effort", effort]),

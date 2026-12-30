@@ -86,6 +86,7 @@ impl GatewayState {
             &agents.claude,
             &agents.antigravity,
             &agents.system_pi,
+            &agents.omp,
             &agents.builtin_pi,
         ]
         .map(|slot| &slot.extra_env)

@@ -21,7 +21,7 @@ fn tools() -> Value {
         json!({
             "prompt":string,"profile_id":string,"node_id":string,"workspace_path":string,"model":string,"effort":string,
             "adapter":{"oneOf":[
-                {"type":"object","properties":{"slot":{"enum":["codex","antigravity","claude","builtin_pi","system_pi"]}},"required":["slot"],"additionalProperties":false},
+                {"type":"object","properties":{"slot":{"enum":["codex","antigravity","claude","builtin_pi","system_pi","omp"]}},"required":["slot"],"additionalProperties":false},
                 {"type":"object","properties":{"slot":{"const":"custom_acp"},"slot_id":string},"required":["slot","slot_id"],"additionalProperties":false}
             ]}
         }),

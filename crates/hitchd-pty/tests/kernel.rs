@@ -743,3 +743,39 @@ async fn kill_finishes_even_when_another_session_keeps_the_slave_open() {
     kill(pid, Signal::SIGKILL).unwrap();
     result.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn omp_native_tui_uses_thinking_and_round_trips_the_stored_slot() {
+    let f = Fixture::new(|config, _| {
+        let slot = &mut config.agents.omp;
+        slot.enabled = true;
+        slot.binary_path = Some("node".into());
+        slot.tui_extra_args = vec![
+            "-e".into(),
+            "console.log(process.argv.slice(1).join('|')); setInterval(()=>{},1000)".into(),
+            "--".into(),
+        ];
+    });
+    let mut req = f.request("");
+    req.session_kind = PtySessionKind::AgentTuiWorker {
+        adapter: AdapterKind::Omp,
+        model: Some("lab/model".into()),
+        effort: Some("high".into()),
+        extra_args: vec!["end".into()],
+    };
+    let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
+    let args = f.until(&id, "end").await;
+    assert_eq!(
+        args.trim(),
+        "--no-session|--model|lab/model|--thinking|high|end"
+    );
+    assert_eq!(
+        f.storage
+            .get_pty_session(&id)
+            .unwrap()
+            .unwrap()
+            .session_kind,
+        PtySessionType::AgentTuiWorker(AdapterKind::Omp)
+    );
+    f.manager.kill(&id).await.unwrap();
+}
