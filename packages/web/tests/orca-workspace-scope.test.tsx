@@ -205,23 +205,25 @@ async function mountApp(options: {
   return { calls, storage, replies, sockets };
 }
 
-describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bot/board polling in App", () => {
-  it("renders 6-item slim navigation (retaining 资源与追踪 and 网格主机, retiring 看板 and Bots) and hides OrcaSidebar on non-workspace pages", async () => {
+describe("Slim 4-item navigation, workspace sidebar scope & disabled retired polling in App", () => {
+  it("renders 4-item slim navigation (retiring 变更 and 资源与追踪) and hides OrcaSidebar on non-workspace pages", async () => {
     const { calls } = await mountApp();
 
-    // First rail button is named 工作区 (not 对话), and 看板 / Bots are removed
+    // First rail button is named 工作区, and retired nav items are absent
     const workspaceBtn = screen.getByRole("button", { name: "工作区" });
     expect(workspaceBtn.getAttribute("aria-pressed")).toBe("true");
     expect(screen.queryByRole("button", { name: "对话" })).toBeNull();
     expect(screen.queryByRole("button", { name: "看板" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Bots" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "变更" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "资源与追踪" })).toBeNull();
 
     // Sidebar is visible in workspace view and has no Bots region
     expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
 
-    // Switch across all 5 non-workspace rail items (including 资源与追踪 and 网格主机)
-    for (const navLabel of ["资源与追踪", "审批", "变更", "网格主机", "设备设置"]) {
+    // Switch across all 3 non-workspace rail items
+    for (const navLabel of ["审批", "网格主机", "设备设置"]) {
       fireEvent.click(screen.getByRole("button", { name: navLabel }));
       expect(screen.queryByRole("textbox", { name: "筛选项目与工作区" })).toBeNull();
       expect(screen.queryByRole("button", { name: "切换侧栏" })).toBeNull();
@@ -232,10 +234,10 @@ describe("Item 81: Slim 6-item navigation, workspace sidebar scope & disabled bo
     expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "切换侧栏" })).toBeTruthy();
 
-    // Verify no retired board/bot/group/takeover/proposal RPCs were called during init or navigation
+    // Verify no retired board/bot/group/takeover/proposal/observability RPCs were called during init or navigation
     const methods = calls.map(c => c.method);
     for (const method of methods) {
-      expect(method).not.toMatch(/^(board|bot|group|takeover)\./);
+      expect(method).not.toMatch(/^(board|bot|group|takeover|observability)\./);
       expect(method).not.toMatch(/^inbox\..*proposal/);
     }
   });

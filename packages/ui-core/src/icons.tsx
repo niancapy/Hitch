@@ -102,14 +102,6 @@ export function IconInbox(props: IconProps) {
   );
 }
 
-export function IconObservability(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <path d="M3 12h3.5l2.2-6 4.6 12 2.2-6H21" />
-    </svg>
-  );
-}
-
 export function IconSettings(props: IconProps) {
   return (
     <svg {...svgProps(props)}>
@@ -263,17 +255,6 @@ export function IconHandoff(props: IconProps) {
   );
 }
 
-export function IconTrace(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <path d="M4 6h8" />
-      <path d="M8 12h10" />
-      <path d="M12 18h8" />
-      <circle cx="4" cy="12" r="1.25" />
-      <circle cx="8" cy="18" r="1.25" />
-    </svg>
-  );
-}
 
 export function IconChevronLeft(props: IconProps) {
   return (

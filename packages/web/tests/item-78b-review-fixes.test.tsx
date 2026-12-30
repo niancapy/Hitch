@@ -241,15 +241,17 @@ describe("Item 78-B Review Fixes (web App)", () => {
     expect(calls.some(c => c.method === "thread.prompt")).toBe(true);
   });
 
-  it("P1-4: clicking 变更 with no active session enters non-workspace diff page, hides sidebar, and renders empty state", async () => {
+  it("P1-4: removes top-level 变更 nav and renders empty state in Studio Inspector Diff tab when no active session", async () => {
     await mountApp();
 
     expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "变更" })).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "变更" }));
+    await act(async () => {
+      fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
+    });
 
-    expect(screen.queryByRole("textbox", { name: "筛选项目与工作区" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "切换侧栏" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();
     expect(screen.getByText(/当前对话未绑定 Git 仓库，暂无代码变更/)).toBeTruthy();
   });
 

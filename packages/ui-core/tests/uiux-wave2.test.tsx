@@ -3,12 +3,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   HitchRpcClient,
   type DiffFile,
-  type MeshResourceDashboard,
   type NodeQuotaSummary,
   type NodeSettingsSnapshot,
   type PermissionRequest,
   type ProjectSummary,
-  type TraceWaterfall,
   type UiSurfacePreferences,
   type WorkerProfile,
 } from "@hitch/protocol";
@@ -20,9 +18,7 @@ import {
   Inbox,
   QuotaPanel,
   RemoteHosts,
-  ResourceDashboardPanel,
   Settings,
-  TraceWaterfallPanel,
   WorkerProfilesPanel,
   type InboxAlertItem,
 } from "../src";
@@ -206,78 +202,51 @@ it("Inbox supports interactive type filtering with unread counts and clean SVG i
   assertCleanIconsAndNoEmoji(container);
 });
 
-it("ResourceDashboardPanel & QuotaPanel apply three-tier budget progress bars (normal / >=80% warning / over-budget)", () => {
-  const dashboard: MeshResourceDashboard = {
-    utc_date: "2026-12-25",
-    total_spent_usd: 26,
-    total_spent_micros: 26_000_000,
-    online_nodes: 2,
-    total_nodes: 2,
-    alert_slots: [],
-    nodes: [
-      {
-        node_id: "linux-dev",
-        display_name: "Linux-DevBox",
-        online: true,
-        utc_date: "2026-12-25",
-        daily_cap_usd: 20,
-        today_spent_usd: 17, // 85% -> warning tier
-        spent_micros: 17_000_000,
-        cap_micros: 20_000_000,
-        budget_reached: false,
-        cost_entries: [],
-        cooldowns: [],
-        workload: { active_threads: 2, running_workers: 1, open_issues: 3 },
-      },
-      {
-        node_id: "win-pc",
-        display_name: "Windows-PC",
-        online: true,
-        utc_date: "2026-12-25",
-        daily_cap_usd: 10,
-        today_spent_usd: 10, // 100% -> over-budget
-        spent_micros: 10_000_000,
-        cap_micros: 10_000_000,
-        budget_reached: true,
-        cost_entries: [],
-        cooldowns: [],
-        workload: { active_threads: 0, running_workers: 0, open_issues: 1 },
-      },
-    ],
-  };
-
-  const { container } = render(
-    <ResourceDashboardPanel dashboard={dashboard} loading={false} onLoad={vi.fn()} />,
-  );
-
-  const linuxBar = screen.getByLabelText("Linux-DevBox 日预算进度");
-  expect(linuxBar.className).toContain("near-budget");
-  expect(screen.getByText("预算预警 85%")).toBeTruthy();
-
-  const winBar = screen.getByLabelText("Windows-PC 日预算进度");
-  expect(winBar.className).toContain("over-budget");
-  assertCleanIconsAndNoEmoji(container);
-
-  cleanup();
-  const quota: NodeQuotaSummary = {
+it("QuotaPanel applies three-tier budget progress bars (normal / >=80% warning / over-budget)", () => {
+  const normalQuota: NodeQuotaSummary = {
     node_id: "linux-dev",
     cooldowns: [],
     budget: {
       node_id: "linux-dev",
       utc_date: "2026-12-25",
-      today_spent_usd: 8.5,
+      today_spent_usd: 3,
       daily_cap_usd: 10,
       budget_reached: false,
       entries: [],
     },
   };
-  const qView = render(<QuotaPanel quota={quota} busy={false} onClear={vi.fn()} />);
+  const { container, rerender } = render(<QuotaPanel quota={normalQuota} busy={false} onClear={vi.fn()} />);
+  expect(screen.getByLabelText("每日 API 花费").className).not.toContain("near-budget");
+  expect(screen.getByLabelText("每日 API 花费").className).not.toContain("over-budget");
+
+  rerender(
+    <QuotaPanel
+      quota={{
+        ...normalQuota,
+        budget: { ...normalQuota.budget, today_spent_usd: 8.5, budget_reached: false },
+      }}
+      busy={false}
+      onClear={vi.fn()}
+    />,
+  );
   expect(screen.getByLabelText("每日 API 花费").className).toContain("near-budget");
   expect(screen.getByText("预警 85%")).toBeTruthy();
-  assertCleanIconsAndNoEmoji(qView.container);
+
+  rerender(
+    <QuotaPanel
+      quota={{
+        ...normalQuota,
+        budget: { ...normalQuota.budget, today_spent_usd: 10, budget_reached: true },
+      }}
+      busy={false}
+      onClear={vi.fn()}
+    />,
+  );
+  expect(screen.getByLabelText("每日 API 花费").className).toContain("over-budget");
+  assertCleanIconsAndNoEmoji(container);
 });
 
-it("ComparisonDiff, AnnotateDiffView, TraceWaterfallPanel, Settings, WorkerProfiles, RemoteHosts and Dialog render with zero emojis and full a11y", () => {
+it("ComparisonDiff, AnnotateDiffView, Settings, WorkerProfiles, RemoteHosts and Dialog render with zero emojis and full a11y", () => {
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 
   // 1. ComparisonDiff
@@ -303,37 +272,7 @@ it("ComparisonDiff, AnnotateDiffView, TraceWaterfallPanel, Settings, WorkerProfi
   assertCleanIconsAndNoEmoji(diffView.container);
   cleanup();
 
-  // 3. TraceWaterfallPanel
-  const wf: TraceWaterfall = {
-    trace_id: "tr-w2",
-    issue_id: "iss-1",
-    started_at_ms: 0,
-    ended_at_ms: 1000,
-    total_duration_ms: 1000,
-    nodes_involved: ["linux-dev"],
-    spans: [
-      {
-        span_id: "sp-1",
-        parent_span_id: null,
-        node_id: "linux-dev",
-        kind: "worker_run",
-        label: "Build Web",
-        adapter: { slot: "codex" },
-        status: "ok",
-        started_at_ms: 0,
-        ended_at_ms: 1000,
-        duration_ms: 1000,
-        detail: "clean build",
-      },
-    ],
-  };
-  const traceView = render(
-    <TraceWaterfallPanel waterfall={wf} nodes={nodes} loading={false} onQuery={vi.fn()} />,
-  );
-  assertCleanIconsAndNoEmoji(traceView.container);
-  cleanup();
-
-  // 4. Settings (section filtering + appearance/shortcuts) + WorkerProfiles
+  // 3. Settings (section filtering + appearance/shortcuts) + WorkerProfiles
   const onToggleTheme = vi.fn();
   const settingsView = render(
     <Settings
@@ -438,15 +377,10 @@ async function readUiCoreCss(relPath: string): Promise<string> {
   return readFileSync(resolve(baseDir, relPath), "utf8");
 }
 
-it("P1-1 & P1-2: protects imported component button specificity against .btn cascade and clips long badges", async () => {
-  const [stylesCss, observabilityCss] = await Promise.all([
-    readUiCoreCss("../src/styles.css"),
-    readUiCoreCss("../src/components/observability.css"),
-  ]);
+it("P1-1 & P1-2: keeps self-upgrade receipt styling in styles.css and clips long badges", async () => {
+  const stylesCss = await readUiCoreCss("../src/styles.css");
 
-  expect(observabilityCss).toMatch(/\.btn\.trace-node-pill\s*\{[\s\S]*?border-radius:\s*999px/);
-  expect(observabilityCss).toMatch(/\.btn\.trace-node-pill\[aria-pressed="true"\]\s*\{/);
-  expect(observabilityCss).toMatch(/\.btn\.trace-toggle\s*\{[\s\S]*?justify-content:\s*flex-start[\s\S]*?text-align:\s*left/);
-
+  expect(stylesCss).toMatch(/\.self-upgrade-receipt\s*\{/);
+  expect(stylesCss).toMatch(/\.self-upgrade-receipt\[data-outcome="promoted"\]\s*\{/);
   expect(stylesCss).toMatch(/\.badge\s*\{[\s\S]*?max-width:\s*100%[\s\S]*?overflow:\s*hidden[\s\S]*?text-overflow:\s*ellipsis/);
 });

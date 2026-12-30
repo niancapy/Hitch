@@ -191,7 +191,6 @@ it("Wave1A-4: memoizes closed history turns in Timeline so streaming deltas into
       onRollback={() => {}}
       onOpenDiff={() => {}}
       onHandoff={() => {}}
-      onInspectTrace={() => {}}
       {...({ __onTurnRenderForTest: onTurnRender } as Record<string, unknown>)}
     />,
   );
@@ -207,7 +206,6 @@ it("Wave1A-4: memoizes closed history turns in Timeline so streaming deltas into
       onRollback={() => {}}
       onOpenDiff={() => {}}
       onHandoff={() => {}}
-      onInspectTrace={() => {}}
       {...({ __onTurnRenderForTest: onTurnRender } as Record<string, unknown>)}
     />,
   );

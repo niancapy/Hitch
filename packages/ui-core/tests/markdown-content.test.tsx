@@ -319,7 +319,6 @@ it("Timeline keeps closed history turn Markdown at zero re-parses and zero re-re
       onRollback={() => {}}
       onOpenDiff={() => {}}
       onHandoff={() => {}}
-      onInspectTrace={() => {}}
       __onTurnRenderForTest={onTurnRender}
       __onMarkdownParseForTest={onMarkdownParse}
     />,
@@ -350,7 +349,6 @@ it("Timeline keeps closed history turn Markdown at zero re-parses and zero re-re
         onRollback={() => {}}
         onOpenDiff={() => {}}
         onHandoff={() => {}}
-        onInspectTrace={() => {}}
         __onTurnRenderForTest={onTurnRender}
         __onMarkdownParseForTest={onMarkdownParse}
       />,
@@ -593,7 +591,6 @@ it("hides streaming closing fence prefix until disambiguated or streaming ends, 
       onRollback={() => {}}
       onOpenDiff={() => {}}
       onHandoff={() => {}}
-      onInspectTrace={() => {}}
     />,
   );
 
@@ -616,7 +613,6 @@ it("hides streaming closing fence prefix until disambiguated or streaming ends, 
       onRollback={() => {}}
       onOpenDiff={() => {}}
       onHandoff={() => {}}
-      onInspectTrace={() => {}}
     />,
   );
   const turn2CodesAfter = timelineRender.container.querySelectorAll(

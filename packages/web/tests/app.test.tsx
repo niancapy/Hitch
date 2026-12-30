@@ -162,14 +162,24 @@ function typeIn(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
+async function openInspectorDiffTab() {
+  if (!screen.queryByRole("tab", { name: /^Diff/ })) {
+    await click("切换检查器");
+  }
+  await act(async () => {
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /^Diff/ }), { button: 0 });
+  });
+}
+
 it("retains the full review across navigation, resize, refresh and RPC failure, then streams the new turn", { timeout: 15_000 }, async () => {
   const { calls, replies, push, media } = await mount();
   const event = { thread_id: "t", turn_id: "turn", item_id: null, created_at_ms: 1 };
   replies["thread.subscribe"] = [{ ...event, seq: 1, event_kind: "turn_completed", payload: {} }];
   replies["workspace.diff"] = changes;
   await click("Codex · t");
-  await click("变更");
+  await openInspectorDiffTab();
   expect(calls.at(-1)).toEqual({ method: "workspace.diff", params: { thread_id: "t", turn_id: "turn" } });
+  expect(screen.queryByRole("button", { name: "展开审阅" })).toBeNull();
   expect(document.documentElement.dataset.theme).toBe("light");
   expect(screen.getByText("removed").closest("button")!.className).toContain("deletion");
   fireEvent.click(screen.getByText("removed"));
@@ -184,9 +194,10 @@ it("retains the full review across navigation, resize, refresh and RPC failure, 
   await click("切换深色");
   expect(document.documentElement.dataset.theme).toBe("dark");
   expect(screen.getByText("more").closest("button")!.getAttribute("aria-pressed")).toBe("true");
-  for (const page of ["工作区", "审批", "设备设置"]) {
+  for (const page of ["审批", "设备设置"]) {
     await click(page);
-    await click("变更");
+    await click("工作区");
+    await openInspectorDiffTab();
     expect(screen.getByText("待发批注 · 3")).toBeTruthy();
     expect(screen.getByDisplayValue("three")).toBeTruthy();
   }
@@ -194,6 +205,7 @@ it("retains the full review across navigation, resize, refresh and RPC failure, 
     media.matches = true;
     media.dispatchEvent(new Event("change"));
   });
+  await click("切换检查器");
   await click("刷新变更");
   expect(screen.getByDisplayValue("check all")).toBeTruthy();
   await click("编辑批注 1");
@@ -224,7 +236,7 @@ it("retains the full review across navigation, resize, refresh and RPC failure, 
     ...event, turn_id: "next", seq: 2, event_kind: "assistant_delta", payload: { text: "revising" },
   } });
   expect(screen.getByText("revising")).toBeTruthy();
-  await click("变更");
+  await openInspectorDiffTab();
   expect(screen.getByText("待发批注 · 0")).toBeTruthy();
   expect(screen.queryByDisplayValue("check all")).toBeNull();
   expect(calls.at(-1)).toEqual({ method: "workspace.diff", params: { thread_id: "t", turn_id: "next" } });
@@ -236,7 +248,7 @@ it("keeps thread drafts isolated through the inspector, a mobile failure and a s
   replies["thread.subscribe"] = [{ ...event, thread_id: "t" }];
   replies["workspace.diff"] = changes;
   await click("Codex · t");
-  fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
+  await openInspectorDiffTab();
   fireEvent.click(await screen.findByText("removed"));
   typeIn("行批注", "first draft");
   typeIn("总评", "original");
@@ -249,16 +261,14 @@ it("keeps thread drafts isolated through the inspector, a mobile failure and a s
   replies["workspace.submit_review_batch"] = new Error("Please retry");
   await click("发送批注打回");
   expect(within(screen.getByRole("dialog")).getByRole("alert").textContent).toContain("Please retry");
-  await click("展开审阅");
-  expect(screen.getByDisplayValue("first draft")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "展开审阅" })).toBeNull();
   act(() => {
     media.matches = false;
     media.dispatchEvent(new Event("change"));
   });
   replies["thread.subscribe"] = [{ ...event, thread_id: "other" }];
-  await click("工作区");
   await click("Codex · other");
-  await click("变更");
+  await openInspectorDiffTab();
   expect(screen.getByText("待发批注 · 0")).toBeTruthy();
   expect(screen.queryByDisplayValue("original")).toBeNull();
   fireEvent.click(screen.getByText("more"));
@@ -269,9 +279,8 @@ it("keeps thread drafts isolated through the inspector, a mobile failure and a s
   expect(screen.queryByLabelText("行批注")).toBeNull();
   replies["thread.subscribe"] = [];
   replies["workspace.diff"] = new Error("Read failed");
-  await click("工作区");
   await click("Codex · t");
-  await click("变更");
+  await openInspectorDiffTab();
   expect(screen.getByRole("alert").textContent).toContain("Read failed");
   replies["workspace.diff"] = changes;
   await click("刷新变更");
@@ -453,7 +462,7 @@ it("keeps drafts by request id through push reorder and navigation, then sends o
   expect(calls).toContainEqual({ method: "thread.cancel", params: { thread_id: "t", turn_id: "turn" } });
 });
 
-it("synchronizes both themes, favicon and browser chrome and opens mobile Diff", async () => {
+it("synchronizes both themes, favicon and browser chrome and opens mobile Inspector Diff", async () => {
   document.head.innerHTML = '<meta name="theme-color"><link rel="icon" href="/icons/favicon_dark.ico"><link rel="apple-touch-icon">';
   await mount(true);
   await click("切换深色");
@@ -469,13 +478,13 @@ it("synchronizes both themes, favicon and browser chrome and opens mobile Diff",
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /Home/ }));
   });
   expect(screen.queryByRole("dialog")).toBeNull();
-  await click("变更");
-  expect(screen.getByRole("button", { name: "变更" }).getAttribute("aria-pressed")).toBe("true");
-  expect(screen.queryByRole("button", { name: "切换侧栏" })).toBeNull();
-  expect(screen.getByText(/当前对话未绑定 Git 仓库，暂无代码变更/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "变更" })).toBeNull();
   await click("切换检查器");
   expect(screen.getByRole("dialog", { name: "检查器" })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: "Diff" })).toBeTruthy();
+  await act(async () => {
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
+  });
+  expect(screen.getByText(/当前对话未绑定 Git 仓库，暂无代码变更/)).toBeTruthy();
 });
 
 it("keeps unsent text on a new thread when the gateway refuses a prompt", async () => {
@@ -536,9 +545,8 @@ it("projects a remote rollback identically on replay and keeps the next turn", a
   expect(screen.getByRole("button", { name: "old prompt" })).toBeTruthy();
   live.push("event.thread_event", { event: rollback });
   expect(screen.queryAllByText("old prompt")).toHaveLength(0);
-  await click("变更");
+  await openInspectorDiffTab();
   expect(screen.getByText("此对话暂无可审阅的轮次")).toBeTruthy();
-  await click("工作区");
   live.push("event.thread_event", { event: next });
   expect(screen.getByText("new response")).toBeTruthy();
   cleanup();
@@ -1200,140 +1208,6 @@ it("refreshes profiles and quota on reconnect", async () => {
   await click("设备设置");
   expect(screen.getByText("Reviewer")).toBeTruthy();
   expect(screen.getByText("$7 / $10")).toBeTruthy();
-});
-
-it("opens Observability Mesh Resource Dashboard and cross-node Trace Waterfall and queries by trace_id", async () => {
-  const proj = {
-    project_id: "p-m6", name: "Hitch Mesh", conventions_path: "AGENTS.md",
-    max_auto_cycles: 3, verify_commands: ["pnpm verify"], mount_count: 0, active_issue_count: 1, last_hlc_key: "1",
-  };
-  const waterfall = {
-    trace_id: "tr-m6-001",
-    issue_id: "iss-m6-1",
-    started_at_ms: 1000,
-    ended_at_ms: 3000,
-    total_duration_ms: 2000,
-    nodes_involved: ["local", "win-box"],
-    spans: [
-      {
-        span_id: "sp-1", parent_span_id: null, node_id: "local", kind: "worker_run",
-        label: "Linux Codex Run", adapter: { slot: "codex" }, status: "completed",
-        started_at_ms: 1000, ended_at_ms: 2200, duration_ms: 1200, detail: "linux build ok",
-      },
-      {
-        span_id: "sp-2", parent_span_id: "sp-1", node_id: "win-box", kind: "verify_gate",
-        label: "Windows ConPTY Gate", adapter: null, status: "ok",
-        started_at_ms: 2200, ended_at_ms: 3000, duration_ms: 800, detail: "windows tests passed",
-      },
-    ],
-  };
-  const dashboard = {
-    utc_date: "2026-12-25",
-    total_spent_usd: 12.5,
-    total_spent_micros: 12_500_000,
-    online_nodes: 2,
-    total_nodes: 2,
-    alert_slots: [
-      {
-        node_id: "local", node_name: "Local", adapter: { slot: "claude" },
-        kind: "cooldown", reason: "429 rate limit", remaining_cooldown_ms: 45_000,
-        spent_usd: 2.5, cap_usd: 10,
-      },
-      {
-        node_id: "win-box", node_name: "Win-Box", adapter: { slot: "codex" },
-        kind: "daily_budget_reached", reason: "daily cap hit", remaining_cooldown_ms: null,
-        spent_usd: 10, cap_usd: 10,
-      },
-    ],
-    nodes: [
-      {
-        node_id: "local", display_name: "Local", online: true, utc_date: "2026-12-25",
-        daily_cap_usd: 10, today_spent_usd: 2.5, spent_micros: 2_500_000, cap_micros: 10_000_000,
-        budget_reached: false,
-        cost_entries: [{ adapter_slot: "codex", provider_name: "openai", input_tokens: 1000, output_tokens: 500, est_cost_usd: 2.5 }],
-        cooldowns: [],
-        workload: { active_threads: 2, running_workers: 1, open_issues: 3 },
-      },
-      {
-        node_id: "win-box", display_name: "Win-Box", online: true, utc_date: "2026-12-25",
-        daily_cap_usd: 10, today_spent_usd: 10, spent_micros: 10_000_000, cap_micros: 10_000_000,
-        budget_reached: true,
-        cost_entries: [{ adapter_slot: "codex", provider_name: "openai", input_tokens: 5000, output_tokens: 1500, est_cost_usd: 10 }],
-        cooldowns: [],
-        workload: { active_threads: 1, running_workers: 0, open_issues: 1 },
-      },
-    ],
-  };
-
-  const { calls, replies } = await mount(false, undefined, ["t"], {
-    "hosts.list": {
-      local_node_id: "local", local_display_name: "Local",
-      servers: [{ node_id: "win-box", alias: "Win-Box", endpoint_url: "ws://win:9400", online: true,
-        latency_ms: 8, daemon_version: "0.5.0", enabled_agents: [{ slot: "codex" }], reconnect_on_launch: true }],
-      ssh_targets: [],
-    },
-    "project.list": [proj],
-    "observability.trace_waterfall": waterfall,
-    "observability.mesh_dashboard": dashboard,
-    "quota.cooldown_clear": quota("local", 2.5),
-    "thread.subscribe": [{ thread_id: "t", turn_id: "turn1", seq: 1, item_id: null,
-      event_kind: "assistant_delta", payload: { text: "Chat kept during M6" }, created_at_ms: 1 }],
-  });
-
-  // Subscribe chat first to verify no overwrite
-  await click("Codex · t");
-  expect(screen.getByText("Chat kept during M6")).toBeTruthy();
-
-  // Open Observability -> loads Resource Dashboard tab first
-  await click("资源与追踪");
-  expect(calls).toContainEqual({ method: "observability.mesh_dashboard", params: {} });
-  expect(screen.getByText("$12.50")).toBeTruthy();
-  expect(screen.getByText("2 / 2")).toBeTruthy();
-  expect(screen.getByText(/剩余冷却 45s/)).toBeTruthy();
-  expect(screen.getByText(/预算超限 · Daily Budget Reached/)).toBeTruthy();
-
-  // Clear cooldown triggers quota.cooldown_clear and refreshes dashboard
-  await click("解除冷却");
-  expect(calls).toContainEqual({
-    method: "quota.cooldown_clear",
-    params: { target_node_id: "local", adapter: { slot: "claude" } },
-  });
-
-  // Custom UTC date query
-  fireEvent.change(screen.getByLabelText("UTC 日期"), { target: { value: "2026-12-20" } });
-  await click("查询日期");
-  expect(calls.at(-1)).toEqual({
-    method: "observability.mesh_dashboard",
-    params: { utc_date: "2026-12-20" },
-  });
-
-  // Switch to Trace Waterfall tab and query by trace_id
-  await act(async () => {
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "分布式 Trace 瀑布流" }), { button: 0 });
-  });
-  typeIn("Trace ID", "tr-m6-001");
-  await click("查询 Trace");
-  expect(calls.at(-1)).toEqual({
-    method: "observability.trace_waterfall",
-    params: { trace_id: "tr-m6-001", include_remote_nodes: true },
-  });
-  expect(screen.getByText("tr-m6-001")).toBeTruthy();
-  expect(screen.getByText("Linux Codex Run")).toBeTruthy();
-  expect(screen.getByText("Windows ConPTY Gate")).toBeTruthy();
-
-  // Direct trace_id query update
-  replies["observability.trace_waterfall"] = { ...waterfall, trace_id: "tr-direct-9" };
-  typeIn("Trace ID", "tr-direct-9");
-  await click("查询 Trace");
-  expect(calls.at(-1)).toEqual({
-    method: "observability.trace_waterfall",
-    params: { trace_id: "tr-direct-9", include_remote_nodes: true },
-  });
-  expect(screen.getByText("tr-direct-9")).toBeTruthy();
-
-  // Active chat history preserved
-  await click("工作区");
-  expect(screen.getByText("Chat kept during M6")).toBeTruthy();
 });
 
 it("triggers remote Daemon self-upgrade in Settings and surfaces promoted, rolled_back and RPC errors without swallowing", async () => {
