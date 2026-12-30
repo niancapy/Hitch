@@ -1,3 +1,21 @@
+---
+title: M6 自愈热升级看门狗、全链路 Trace 与全网资源仪表盘
+summary:  A/B 双槽看门狗切槽回滚、跨节点 Trace 瀑布流与定点微美元资源聚合。
+applies_to:
+  - "crates/hitchd-bin/src/bootstrap.rs"
+  - "crates/hitchd-bin/src/gateway/m6.rs"
+  - "crates/hitchd-bin/src/gateway/mesh.rs"
+  - "crates/hitchd-bin/src/observability.rs"
+  - "crates/hitchd-bin/src/watchdog.rs"
+  - "crates/hitchd-bin/tests/gateway/m6.rs"
+  - "crates/hitchd-bin/tests/observability.rs"
+  - "crates/hitchd-bin/tests/watchdog.rs"
+  - "crates/hitchd-protocol/src/observability.rs"
+  - "crates/hitchd-protocol/tests/m6.rs"
+  - "packages/ui-core/src/Settings.tsx"
+  - "packages/ui-core/src/index.ts"
+---
+
 # M6 自愈热升级看门狗、全链路 Trace 与全网资源仪表盘
 
 ## A/B 双槽自愈热升级看门狗

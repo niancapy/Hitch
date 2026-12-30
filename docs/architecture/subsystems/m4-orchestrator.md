@@ -1,3 +1,15 @@
+---
+title: M4 Worker 编排、配额与交接
+summary: 设备目录、用量结算、跨节点执行与续推。
+applies_to:
+  - "crates/hitchd-bin/src/gateway/orchestration.rs"
+  - "crates/hitchd-bin/src/gateway/orchestration/**"
+  - "crates/hitchd-bin/tests/cli.rs"
+  - "crates/hitchd-bin/tests/gateway/m4.rs"
+  - "crates/hitchd-orchestrator/**"
+  - "crates/hitchd-protocol/src/orchestration.rs"
+---
+
 # M4 Worker 编排、配额与交接
 
 ## 执行边界

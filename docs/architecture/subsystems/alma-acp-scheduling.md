@@ -1,3 +1,14 @@
+---
+title: Alma ACP 网关调度
+summary: 热会话回收、重放与压缩、取消和后台轮次收口、工具结算与静默通知。
+applies_to:
+  - "crates/hitchd-acp/src/scheduling.rs"
+  - "crates/hitchd-bin/src/gateway/acp_pool.rs"
+  - "crates/hitchd-bin/src/gateway/replay.rs"
+  - "crates/hitchd-bin/src/gateway/runtime.rs"
+  - "crates/hitchd-bin/tests/gateway/alma_scheduling.rs"
+---
+
 # Alma ACP 网关调度
 
 [网关运行时](../../../crates/hitchd-bin/src/gateway/runtime.rs) 按线程持有会话，使用 [ACP 调度原语](../../../crates/hitchd-acp/src/scheduling.rs)。交互式终端由独立的 PTY 轨道管理。

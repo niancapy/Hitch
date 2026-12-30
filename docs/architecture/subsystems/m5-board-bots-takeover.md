@@ -1,3 +1,37 @@
+---
+title: M5 跨机多挂载点、看板门禁、常驻 Bot 与接管工作台
+summary:  Fencing 锁、Board DAG 门禁与熔断、常驻 Bot L0/L1/L2、能力令牌双重围栏、换帅、`board-mcp` 与四大薄工作台。
+applies_to:
+  - "crates/hitchd-bin/src/gateway/bot_factory.rs"
+  - "crates/hitchd-bin/src/gateway/m5.rs"
+  - "crates/hitchd-bin/src/gateway/takeover_flow.rs"
+  - "crates/hitchd-bin/tests/gateway/m5.rs"
+  - "crates/hitchd-bin/tests/gateway/wave2_e2e.rs"
+  - "crates/hitchd-mesh/src/bot_token.rs"
+  - "crates/hitchd-mesh/src/oplog.rs"
+  - "crates/hitchd-mesh/tests/bot_token.rs"
+  - "crates/hitchd-mesh/tests/m5_oplog_fencing.rs"
+  - "crates/hitchd-orchestrator/src/bo*.rs"
+  - "crates/hitchd-orchestrator/src/takeover.rs"
+  - "crates/hitchd-orchestrator/tests/bot_mind.rs"
+  - "crates/hitchd-orchestrator/tests/bot_takeover.rs"
+  - "crates/hitchd-protocol/src/bots.rs"
+  - "crates/hitchd-protocol/src/projects.rs"
+  - "crates/hitchd-protocol/tests/m5.rs"
+  - "crates/hitchd-protocol/tests/wire.rs"
+  - "crates/hitchd-storage/src/bots.rs"
+  - "crates/hitchd-workspace/src/lease.rs"
+  - "crates/hitchd-workspace/src/verify.rs"
+  - "crates/hitchd-workspace/tests/verify_and_lease.rs"
+  - "packages/protocol/src/client.ts"
+  - "packages/protocol/tests/client.test.ts"
+  - "packages/ui-core/src/Inbox.tsx"
+  - "packages/ui-core/tests/m5.test.tsx"
+  - "packages/web/src/App.tsx"
+  - "packages/web/src/useGateway.ts"
+  - "packages/web/tests/app.test.tsx"
+---
+
 # M5 跨机多挂载点、看板门禁、常驻 Bot 与接管工作台
 
 ## 跨机多挂载点与 Fencing 锁

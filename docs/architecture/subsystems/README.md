@@ -4,10 +4,18 @@ paths:
   - "crates/**"
   - "packages/**"
   - "runtime-assets/**"
+  - "Cargo.toml"
+  - "Cargo.lock"
+  - "package.json"
+  - "pnpm-*"
+  - "docs/examples/**"
+  - "scripts/**"
   - "ARCHITECTURE.md"
 ---
 
 # Hitch 子系统索引
+
+先读[架构不变量](../invariants.md)。新增子系统时填写 YAML 头，使用 `title` 和 `applies_to`（或 `paths`）路由，`summary` 供人阅读。运行 `node scripts/rule-index.mjs write` 后按代表路径核对命中。
 
 > **读取时机**：定位职责、调整模块边界或派发跨包任务前
 

@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+/**
+ * Zero-dependency Node.js path & filename-suffix rule router (write / check / for).
+ */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -25,7 +29,7 @@ function parseFrontmatter(text) {
     if (kv) {
       const key = kv[1].trim();
       const val = kv[2].trim().replace(/^["']|["']$/g, "");
-      if (key === "paths") {
+      if (key === "paths" || key === "applies_to") {
         inPaths = true;
         if (val.startsWith("[") && val.endsWith("]")) {
           const items = val
@@ -38,36 +42,55 @@ function parseFrontmatter(text) {
         }
       } else {
         inPaths = false;
-        meta[key] = val;
+        if (key === "title") meta.title = val;
       }
     } else if (inPaths && line.trimStart().startsWith("- ")) {
       const item = line.trimStart().slice(2).trim().replace(/^["']|["']$/g, "");
       if (item) meta.paths.push(item);
     }
   }
+  meta.paths = [...new Set(meta.paths)];
   return meta;
 }
 
-function globToRe(g) {
-  let re = "^";
-  for (let i = 0; i < g.length; i++) {
-    const c = g[i];
+function globToRegex(pattern) {
+  const pat = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+  let out = "^";
+  for (let i = 0; i < pat.length; ) {
+    const c = pat[i];
     if (c === "*") {
-      if (g[i + 1] === "*") {
-        if (g[i + 2] === "/") { re += "(?:.*/)?"; i += 2; }
-        else { re += ".*"; i += 1; }
-      } else re += "[^/]*";
-    } else if (c === "?") re += "[^/]";
-    else if ("+.^$|()[]\\{}".includes(c)) re += "\\" + c;
-    else re += c;
+      if (pat[i + 1] === "*") {
+        if (pat[i + 2] === "/") {
+          out += "(?:.*/)?";
+          i += 3;
+        } else {
+          out += ".*";
+          i += 2;
+        }
+      } else {
+        out += "[^/]*";
+        i += 1;
+      }
+    } else if (c === "?") {
+      out += "[^/]";
+      i += 1;
+    } else {
+      out += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
   }
-  return new RegExp(re + "$");
+  out += "$";
+  return new RegExp(out, "u");
 }
 
 function matchPath(target, pattern) {
   const normTarget = target.replace(/\\/g, "/").replace(/^\.\//, "");
   const normPat = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
-  return globToRe(normPat).test(normPat.includes("/") ? normTarget : path.posix.basename(normTarget));
+  if (!normPat.includes("/")) {
+    const base = normTarget.split("/").pop();
+    if (globToRegex(normPat).test(base)) return true;
+  }
+  return globToRegex(normPat).test(normTarget);
 }
 
 function walkMarkdown(dir) {
@@ -81,30 +104,36 @@ function walkMarkdown(dir) {
   return res;
 }
 
-function buildIndex(dirs, root) {
+function buildIndex(rulesDir, root) {
   const entries = [];
-  for (const file of dirs.flatMap(walkMarkdown).sort()) {
-    const rel = path.relative(root, file).replace(/\\/g, "/");
-    const meta = parseFrontmatter(fs.readFileSync(file, "utf8"));
-    if (!meta.paths || !meta.paths.length) continue;
-    entries.push({
-      file: rel,
-      title: meta.title || path.basename(file, ".md"),
-      paths: meta.paths,
-    });
+  const sources = [rulesDir];
+  if (path.resolve(rulesDir) === path.resolve(DEFAULT_RULES_DIR)) {
+    sources.push("docs/architecture/subsystems");
   }
-  return entries;
+  for (const dir of sources) {
+    for (const file of walkMarkdown(dir)) {
+      const rel = path.relative(root, file).replace(/\\/g, "/");
+      const meta = parseFrontmatter(fs.readFileSync(file, "utf8"));
+      if (!meta.paths || !meta.paths.length) continue;
+      entries.push({
+        file: rel,
+        title: meta.title || path.basename(file, ".md"),
+        paths: meta.paths,
+      });
+    }
+  }
+  return entries.sort((a, b) => Buffer.compare(Buffer.from(a.file), Buffer.from(b.file)));
 }
 
 function main() {
   const root = process.cwd();
   let args = process.argv.slice(2);
-  let dirs = [DEFAULT_RULES_DIR, "docs/architecture"];
+  let rulesDir = DEFAULT_RULES_DIR;
   if (args[0] === "--rules-dir" && args[1]) {
-    dirs = [args[1]];
+    rulesDir = args[1];
     args = args.slice(2);
   }
-  const indexFile = path.join(dirs[0], "INDEX.json");
+  const indexFile = path.join(rulesDir, "INDEX.json");
   const cmd = args[0];
 
   if (!cmd) {
@@ -113,7 +142,7 @@ function main() {
   }
 
   if (cmd === "write") {
-    const entries = buildIndex(dirs, root);
+    const entries = buildIndex(rulesDir, root);
     fs.mkdirSync(path.dirname(indexFile), { recursive: true });
     fs.writeFileSync(indexFile, JSON.stringify(entries, null, 2) + "\n", "utf8");
     console.log(`Wrote ${entries.length} rule entries to ${indexFile}`);
@@ -121,7 +150,7 @@ function main() {
   }
 
   if (cmd === "check") {
-    const expected = JSON.stringify(buildIndex(dirs, root), null, 2) + "\n";
+    const expected = JSON.stringify(buildIndex(rulesDir, root), null, 2) + "\n";
     if (!fs.existsSync(indexFile)) {
       console.error(`Missing index file: ${indexFile}`);
       process.exit(1);
@@ -136,17 +165,40 @@ function main() {
   }
 
   if (cmd === "for") {
-    const targets = args.slice(1);
-    if (!targets.length) {
-      console.error("Usage: rule-index.mjs for <path> [<path> ...]");
+    let targets = args.slice(1);
+    if (!targets.length || (targets.includes("--diff") &&
+        (targets[0] !== "--diff" || targets.length > 2 || targets[1]?.startsWith("-")))) {
+      console.error("Usage: rule-index.mjs for <path> ... | for --diff [base-ref]");
       process.exit(2);
+    }
+    if (targets[0] === "--diff") {
+      const diff = ["diff", "-z", "--name-only", "--diff-filter=ACMRTUXB"];
+      const commands = targets.length === 2
+        ? [[...diff, targets[1] + "...HEAD", "--"]]
+        : [[...diff, "--cached"], diff, ["ls-files", "-z", "--others", "--exclude-standard"]];
+      try {
+        const files = commands.flatMap(command =>
+          execFileSync("git", command, { encoding: "utf8", maxBuffer: Infinity }).split("\0"));
+        targets = [...new Set(files.filter(Boolean))];
+      } catch (error) {
+        console.error(error.message);
+        process.exit(1);
+      }
+      if (!targets.length) return;
     }
     const entries = fs.existsSync(indexFile)
       ? JSON.parse(fs.readFileSync(indexFile, "utf8"))
-      : buildIndex(dirs, root);
-    const matched = entries.filter((entry) =>
-      targets.some((target) => entry.paths.some((pattern) => matchPath(target, pattern))),
-    );
+      : buildIndex(rulesDir, root);
+    const seen = new Set();
+    const matched = [];
+    for (const entry of entries) {
+      if (targets.some((t) => entry.paths.some((p) => matchPath(t, p)))) {
+        if (!seen.has(entry.file)) {
+          seen.add(entry.file);
+          matched.push(entry);
+        }
+      }
+    }
     if (!matched.length) {
       console.log("No matching rules.");
       return;

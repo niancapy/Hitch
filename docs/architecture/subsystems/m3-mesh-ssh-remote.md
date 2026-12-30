@@ -1,3 +1,19 @@
+---
+title: M3 对等网络、SSH 与远程终端
+summary: 身份互信、一跳中继、SSH 自举、增量同步与跨设备设置。
+applies_to:
+  - "crates/hitchd-bin/src/gateway/mesh.rs"
+  - "crates/hitchd-bin/src/gateway/mesh/**"
+  - "crates/hitchd-bin/tests/gateway/mesh.rs"
+  - "crates/hitchd-bin/tests/gateway/relay_gateway.rs"
+  - "crates/hitchd-mesh/**"
+  - "crates/hitchd-protocol/src/node.rs"
+  - "crates/hitchd-relay/**"
+  - "packages/ui-core/src/RemoteHosts.tsx"
+  - "packages/web/src/useGateway.ts"
+  - "packages/web/tests/app.test.tsx"
+---
+
 # M3 对等网络、SSH 与远程终端
 
 ## 身份、配对与路由

@@ -1,3 +1,18 @@
+---
+title: EXT-01 交互终端与双轨执行
+summary: 人工启动选项、终端生命周期、二进制续传和独立 PTY Diff。
+applies_to:
+  - "crates/hitchd-acp/src/system_pi.rs"
+  - "crates/hitchd-bin/src/gateway/pty.rs"
+  - "crates/hitchd-bin/src/gateway/pty/**"
+  - "crates/hitchd-bin/src/gateway/workspace.rs"
+  - "crates/hitchd-bin/tests/gateway/pty_shell.rs"
+  - "crates/hitchd-protocol/src/pty_and_surface.rs"
+  - "crates/hitchd-pty/**"
+  - "packages/ui-core/src/WorkerLauncher.tsx"
+  - "packages/ui-terminal/**"
+---
+
 # EXT-01 交互终端与双轨执行
 
 ## 启动与生命周期

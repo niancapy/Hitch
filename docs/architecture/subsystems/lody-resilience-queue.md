@@ -1,3 +1,32 @@
+---
+title: Hitch v2.2 Lody 韧性、队列与心智版本控制
+summary: 冻结配置可编辑线程队列、至多一次中断续跑、ACP 能力缓存反降级与内存环境指纹、Bot 心智自动 Git 历史、会话期冻结与只读隔离。
+applies_to:
+  - "crates/hitchd-acp/src/capability_cache.rs"
+  - "crates/hitchd-acp/src/stdio_acp.rs"
+  - "crates/hitchd-acp/tests/capability_cache.rs"
+  - "crates/hitchd-acp/tests/stdio_acp.rs"
+  - "crates/hitchd-bin/src/gateway/lody.rs"
+  - "crates/hitchd-bin/src/gateway/m5.rs"
+  - "crates/hitchd-bin/src/gateway/mesh.rs"
+  - "crates/hitchd-bin/src/gateway/runtime.rs"
+  - "crates/hitchd-bin/src/gateway/settings.rs"
+  - "crates/hitchd-bin/tests/gateway/lody.rs"
+  - "crates/hitchd-orchestrator/src/bot_host.rs"
+  - "crates/hitchd-orchestrator/src/bot_mind.rs"
+  - "crates/hitchd-orchestrator/tests/bot_mind.rs"
+  - "crates/hitchd-protocol/src/lody.rs"
+  - "crates/hitchd-protocol/tests/lody.rs"
+  - "crates/hitchd-storage/src/lody.rs"
+  - "packages/ui-core/src/Composer.tsx"
+  - "packages/ui-core/src/Timeline.tsx"
+  - "packages/ui-core/src/components/MessageQueueTray.tsx"
+  - "packages/ui-core/tests/lody-queue-mind.test.tsx"
+  - "packages/web/src/App.tsx"
+  - "packages/web/src/useGateway.ts"
+  - "packages/web/tests/app.test.tsx"
+---
+
 # Hitch v2.2 Lody 韧性、队列与心智版本控制
 
 本子系统将四项生产韧性与体验核心能力在协议、存储、ACP、编排器、网关与薄前端全链路收口，严格遵守双轨物理隔离（控制面零 PTY、`hitchd-acp` 与 `hitchd-orchestrator` 零 `hitchd-pty` 依赖）。

@@ -1,7 +1,7 @@
 [
   {
-    "file": "docs/architecture/invariants.md",
-    "title": "Hitch 架构不变量",
+    "file": "docs/architecture/subsystems/README.md",
+    "title": "Hitch 子系统索引",
     "paths": [
       "crates/**",
       "packages/**",
@@ -11,17 +11,174 @@
       "package.json",
       "pnpm-*",
       "docs/examples/**",
-      "scripts/**"
+      "scripts/**",
+      "ARCHITECTURE.md"
     ]
   },
   {
-    "file": "docs/architecture/subsystems/README.md",
-    "title": "Hitch 子系统索引",
+    "file": "docs/architecture/subsystems/alma-acp-scheduling.md",
+    "title": "Alma ACP 网关调度",
     "paths": [
-      "crates/**",
-      "packages/**",
-      "runtime-assets/**",
-      "ARCHITECTURE.md"
+      "crates/hitchd-acp/src/scheduling.rs",
+      "crates/hitchd-bin/src/gateway/acp_pool.rs",
+      "crates/hitchd-bin/src/gateway/replay.rs",
+      "crates/hitchd-bin/src/gateway/runtime.rs",
+      "crates/hitchd-bin/tests/gateway/alma_scheduling.rs"
+    ]
+  },
+  {
+    "file": "docs/architecture/subsystems/ext01-terminal-and-dual-mode.md",
+    "title": "EXT-01 交互终端与双轨执行",
+    "paths": [
+      "crates/hitchd-acp/src/system_pi.rs",
+      "crates/hitchd-bin/src/gateway/pty.rs",
+      "crates/hitchd-bin/src/gateway/pty/**",
+      "crates/hitchd-bin/src/gateway/workspace.rs",
+      "crates/hitchd-bin/tests/gateway/pty_shell.rs",
+      "crates/hitchd-protocol/src/pty_and_surface.rs",
+      "crates/hitchd-pty/**",
+      "packages/ui-core/src/WorkerLauncher.tsx",
+      "packages/ui-terminal/**"
+    ]
+  },
+  {
+    "file": "docs/architecture/subsystems/lody-resilience-queue.md",
+    "title": "Hitch v2.2 Lody 韧性、队列与心智版本控制",
+    "paths": [
+      "crates/hitchd-acp/src/capability_cache.rs",
+      "crates/hitchd-acp/src/stdio_acp.rs",
+      "crates/hitchd-acp/tests/capability_cache.rs",
+      "crates/hitchd-acp/tests/stdio_acp.rs",
+      "crates/hitchd-bin/src/gateway/lody.rs",
+      "crates/hitchd-bin/src/gateway/m5.rs",
+      "crates/hitchd-bin/src/gateway/mesh.rs",
+      "crates/hitchd-bin/src/gateway/runtime.rs",
+      "crates/hitchd-bin/src/gateway/settings.rs",
+      "crates/hitchd-bin/tests/gateway/lody.rs",
+      "crates/hitchd-orchestrator/src/bot_host.rs",
+      "crates/hitchd-orchestrator/src/bot_mind.rs",
+      "crates/hitchd-orchestrator/tests/bot_mind.rs",
+      "crates/hitchd-protocol/src/lody.rs",
+      "crates/hitchd-protocol/tests/lody.rs",
+      "crates/hitchd-storage/src/lody.rs",
+      "packages/ui-core/src/Composer.tsx",
+      "packages/ui-core/src/Timeline.tsx",
+      "packages/ui-core/src/components/MessageQueueTray.tsx",
+      "packages/ui-core/tests/lody-queue-mind.test.tsx",
+      "packages/web/src/App.tsx",
+      "packages/web/src/useGateway.ts",
+      "packages/web/tests/app.test.tsx"
+    ]
+  },
+  {
+    "file": "docs/architecture/subsystems/m1-kernel-acp.md",
+    "title": "M1 内核与引擎接入",
+    "paths": [
+      "crates/hitchd-acp/**",
+      "crates/hitchd-bin/src/main.rs",
+      "crates/hitchd-bin/tests/cli.rs",
+      "crates/hitchd-protocol/**",
+      "crates/hitchd-storage/**",
+      "packages/protocol/**",
+      "runtime-assets/pi-extensions/**"
+    ]
+  },
+  {
+    "file": "docs/architecture/subsystems/m2-gateway-workspace-surfaces.md",
+    "title": "M2 网关、工作区与客户端",
+    "paths": [
+      ".github/workflows/release.yml",
+      "crates/hitchd-bin/build.rs",
+      "crates/hitchd-bin/src/gateway/**",
+      "crates/hitchd-bin/src/observability.rs",
+      "crates/hitchd-bin/tests/gateway/**",
+      "crates/hitchd-workspace/**",
+      "packages/desktop/**",
+      "packages/protocol/src/client*",
+      "packages/ui-core/**",
+      "packages/web/**",
+      "scripts/package-desktop-local.mjs",
+      "scripts/package-release.mjs"
+    ]
+  },
+  {
+    "file": "docs/architecture/subsystems/m3-mesh-ssh-remote.md",
+    "title": "M3 对等网络、SSH 与远程终端",
+    "paths": [
+      "crates/hitchd-bin/src/gateway/mesh.rs",
+      "crates/hitchd-bin/src/gateway/mesh/**",
+      "crates/hitchd-bin/tests/gateway/mesh.rs",
+      "crates/hitchd-bin/tests/gateway/relay_gateway.rs",
+      "crates/hitchd-mesh/**",
+      "crates/hitchd-protocol/src/node.rs",
+      "crates/hitchd-relay/**",
+      "packages/ui-core/src/RemoteHosts.tsx",
+      "packages/web/src/useGateway.ts",
+      "packages/web/tests/app.test.tsx"
+    ]
+  },
+  {
+    "file": "docs/architecture/subsystems/m4-orchestrator.md",
+    "title": "M4 Worker 编排、配额与交接",
+    "paths": [
+      "crates/hitchd-bin/src/gateway/orchestration.rs",
+      "crates/hitchd-bin/src/gateway/orchestration/**",
+      "crates/hitchd-bin/tests/cli.rs",
+      "crates/hitchd-bin/tests/gateway/m4.rs",
+      "crates/hitchd-orchestrator/**",
+      "crates/hitchd-protocol/src/orchestration.rs"
+    ]
+  },
+  {
+    "file": "docs/architecture/subsystems/m5-board-bots-takeover.md",
+    "title": "M5 跨机多挂载点、看板门禁、常驻 Bot 与接管工作台",
+    "paths": [
+      "crates/hitchd-bin/src/gateway/bot_factory.rs",
+      "crates/hitchd-bin/src/gateway/m5.rs",
+      "crates/hitchd-bin/src/gateway/takeover_flow.rs",
+      "crates/hitchd-bin/tests/gateway/m5.rs",
+      "crates/hitchd-bin/tests/gateway/wave2_e2e.rs",
+      "crates/hitchd-mesh/src/bot_token.rs",
+      "crates/hitchd-mesh/src/oplog.rs",
+      "crates/hitchd-mesh/tests/bot_token.rs",
+      "crates/hitchd-mesh/tests/m5_oplog_fencing.rs",
+      "crates/hitchd-orchestrator/src/bo*.rs",
+      "crates/hitchd-orchestrator/src/takeover.rs",
+      "crates/hitchd-orchestrator/tests/bot_mind.rs",
+      "crates/hitchd-orchestrator/tests/bot_takeover.rs",
+      "crates/hitchd-protocol/src/bots.rs",
+      "crates/hitchd-protocol/src/projects.rs",
+      "crates/hitchd-protocol/tests/m5.rs",
+      "crates/hitchd-protocol/tests/wire.rs",
+      "crates/hitchd-storage/src/bots.rs",
+      "crates/hitchd-workspace/src/lease.rs",
+      "crates/hitchd-workspace/src/verify.rs",
+      "crates/hitchd-workspace/tests/verify_and_lease.rs",
+      "packages/protocol/src/client.ts",
+      "packages/protocol/tests/client.test.ts",
+      "packages/ui-core/src/Inbox.tsx",
+      "packages/ui-core/tests/m5.test.tsx",
+      "packages/web/src/App.tsx",
+      "packages/web/src/useGateway.ts",
+      "packages/web/tests/app.test.tsx"
+    ]
+  },
+  {
+    "file": "docs/architecture/subsystems/m6-watchdog-observability.md",
+    "title": "M6 自愈热升级看门狗、全链路 Trace 与全网资源仪表盘",
+    "paths": [
+      "crates/hitchd-bin/src/bootstrap.rs",
+      "crates/hitchd-bin/src/gateway/m6.rs",
+      "crates/hitchd-bin/src/gateway/mesh.rs",
+      "crates/hitchd-bin/src/observability.rs",
+      "crates/hitchd-bin/src/watchdog.rs",
+      "crates/hitchd-bin/tests/gateway/m6.rs",
+      "crates/hitchd-bin/tests/observability.rs",
+      "crates/hitchd-bin/tests/watchdog.rs",
+      "crates/hitchd-protocol/src/observability.rs",
+      "crates/hitchd-protocol/tests/m6.rs",
+      "packages/ui-core/src/Settings.tsx",
+      "packages/ui-core/src/index.ts"
     ]
   },
   {

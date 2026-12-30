@@ -1,3 +1,16 @@
+---
+title: M1 内核与引擎接入
+summary: 协议、存储、七类引擎与 CLI 的实现边界和验收入口。
+applies_to:
+  - "crates/hitchd-acp/**"
+  - "crates/hitchd-bin/src/main.rs"
+  - "crates/hitchd-bin/tests/cli.rs"
+  - "crates/hitchd-protocol/**"
+  - "crates/hitchd-storage/**"
+  - "packages/protocol/**"
+  - "runtime-assets/pi-extensions/**"
+---
+
 # M1 内核与引擎接入
 
 ## 协议与存储

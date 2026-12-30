@@ -1,3 +1,21 @@
+---
+title: M2 网关、工作区与客户端
+summary: 事件续订、Git 快照、Diff 批注和桌面通知的实现边界与验收入口。
+applies_to:
+  - ".github/workflows/release.yml"
+  - "crates/hitchd-bin/build.rs"
+  - "crates/hitchd-bin/src/gateway/**"
+  - "crates/hitchd-bin/src/observability.rs"
+  - "crates/hitchd-bin/tests/gateway/**"
+  - "crates/hitchd-workspace/**"
+  - "packages/desktop/**"
+  - "packages/protocol/src/client*"
+  - "packages/ui-core/**"
+  - "packages/web/**"
+  - "scripts/package-desktop-local.mjs"
+  - "scripts/package-release.mjs"
+---
+
 # M2 网关、工作区与客户端
 
 ## 本机网关
