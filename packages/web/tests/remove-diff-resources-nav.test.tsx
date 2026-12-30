@@ -9,7 +9,7 @@ import type {
   ThreadEvent,
   ThreadSummary,
 } from "@hitch/protocol";
-import { App } from "../src/App";
+import { App, toWorkspaceRelativePath } from "../src/App";
 import { HOME_WORKSPACE_ID, WORKSPACE_TABS_STORAGE_KEY } from "../src/workspaceTabs";
 
 afterEach(() => {
@@ -442,5 +442,158 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
     expect(screen.getByText("预警 83%")).toBeTruthy();
 
     expect(calls.some(c => c.method.startsWith("observability."))).toBe(false);
+  });
+
+  it("normalizes Windows verbatim/UNC and case-insensitive roots while preserving relative file casing", () => {
+    expect(
+      toWorkspaceRelativePath("c:\\users\\dev\\repo\\src\\Beta.ts", "\\\\?\\C:\\Users\\dev\\repo"),
+    ).toBe("src/Beta.ts");
+    expect(
+      toWorkspaceRelativePath("\\\\?\\C:\\Users\\dev\\repo\\src\\Beta.ts", "\\\\?\\C:\\Users\\dev\\repo\\"),
+    ).toBe("src/Beta.ts");
+    expect(
+      toWorkspaceRelativePath("\\\\server\\share\\repo\\src\\Beta.ts", "\\\\?\\UNC\\Server\\Share\\Repo"),
+    ).toBe("src/Beta.ts");
+    expect(
+      toWorkspaceRelativePath("/Users/dev/repo/src/Beta.ts", "/Users/dev/repo/"),
+    ).toBe("src/Beta.ts");
+    // POSIX roots stay case-sensitive
+    expect(
+      toWorkspaceRelativePath("/users/dev/repo/src/Beta.ts", "/Users/dev/repo"),
+    ).toBe("/users/dev/repo/src/Beta.ts");
+    expect(
+      toWorkspaceRelativePath(".\\src\\Beta.ts", "\\\\?\\C:\\Users\\dev\\repo"),
+    ).toBe("src/Beta.ts");
+  });
+
+  it("focuses Windows case-mismatched touched files and preserves target file when showDiff switches from non-studio page", async () => {
+    const winThread: ThreadSummary = {
+      thread_id: "thread-win-1",
+      thread_kind: "direct",
+      adapter: { slot: "codex" },
+      origin_node_id: "local",
+      workspace_path: "\\\\?\\C:\\Users\\dev\\repo",
+      project_id: null,
+      issue_id: null,
+      bot_id: null,
+      status: "idle",
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+      trace_id: "tr-win-1",
+      last_seq: 4,
+      permission_mode: "ask",
+    };
+
+    const winDiffFiles: DiffFile[] = [
+      sampleDiffFiles[0]!,
+      {
+        old_path: "src/Beta.ts",
+        new_path: "src/Beta.ts",
+        binary: false,
+        hunks: [
+          {
+            header: "@@ -1,1 +1,1 @@",
+            old_start: 1,
+            old_lines: 1,
+            new_start: 1,
+            new_lines: 1,
+            lines: [
+              { kind: "deletion", old_line: 1, new_line: null, content: "export const Beta = 'old';" },
+              { kind: "addition", old_line: null, new_line: 1, content: "export const Beta = 'new';" },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const winEvents: ThreadEvent[] = [
+      {
+        thread_id: winThread.thread_id,
+        turn_id: "turn-win-1",
+        item_id: null,
+        seq: 1,
+        event_kind: "turn_started",
+        payload: { has_checkpoint: true },
+        created_at_ms: 1_700_000_000_000,
+      },
+      {
+        thread_id: winThread.thread_id,
+        turn_id: "turn-win-1",
+        item_id: null,
+        seq: 2,
+        event_kind: "user_message",
+        payload: { text: "Update Windows Beta" },
+        created_at_ms: 1_700_000_000_001,
+      },
+      {
+        thread_id: winThread.thread_id,
+        turn_id: "turn-win-1",
+        item_id: null,
+        seq: 3,
+        event_kind: "tool_call",
+        payload: { tool_name: "edit_file", arguments: { path: "c:\\users\\dev\\repo\\src\\Beta.ts" } },
+        created_at_ms: 1_700_000_000_002,
+      },
+      {
+        thread_id: winThread.thread_id,
+        turn_id: "turn-win-1",
+        item_id: null,
+        seq: 4,
+        event_kind: "turn_completed",
+        payload: { final_text: "Updated Windows Beta" },
+        created_at_ms: 1_700_000_000_005,
+      },
+    ];
+
+    await mountApp({
+      threads: [winThread],
+      initialStorage: {
+        [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({
+          [HOME_WORKSPACE_ID]: {
+            activeTabId: winThread.thread_id,
+            tabs: [{ id: winThread.thread_id, kind: "chat", threadId: winThread.thread_id, nodeId: "local" }],
+          },
+        }),
+      },
+      replies: {
+        "thread.subscribe": winEvents,
+        "workspace.diff": winDiffFiles,
+      },
+    });
+
+    expect(await screen.findByText("Updated Windows Beta")).toBeTruthy();
+
+    // (a) Windows \\?\C:\Users\dev\repo root + lowercase c:\users\dev\repo\src\Beta.ts focuses src/Beta.ts
+    fireEvent.click(screen.getByRole("button", { name: "切换检查器" }));
+    expect(screen.queryByRole("tab", { name: /^Diff/ })).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "c:\\users\\dev\\repo\\src\\Beta.ts" }));
+    });
+    expect(await screen.findByLabelText("工作区变更")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /^Diff/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("button", { name: "src/Beta.ts" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("export const Beta = 'new';")).toBeTruthy();
+
+    // Switch diff selection back to src/alpha.ts, collapse inspector, and navigate away to Settings (non-studio)
+    fireEvent.click(screen.getByRole("button", { name: "src/alpha.ts" }));
+    expect(screen.getByRole("button", { name: "src/alpha.ts" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "切换检查器" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "设备设置" }));
+    });
+    expect(screen.getByRole("button", { name: "设备设置" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "工作区" }).getAttribute("aria-pressed")).toBe("false");
+
+    // (b) Invoking showDiff(filePath) from non-studio page switches to studio and preserves src/Beta.ts
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "c:\\users\\dev\\repo\\src\\Beta.ts", hidden: true }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "工作区" }).getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getByRole("tab", { name: /^Diff/ }).getAttribute("aria-selected")).toBe("true");
+      expect(screen.getByRole("button", { name: "src/Beta.ts" }).getAttribute("aria-pressed")).toBe("true");
+    });
+    expect(screen.getByText("export const Beta = 'new';")).toBeTruthy();
   });
 });

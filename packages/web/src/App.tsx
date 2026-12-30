@@ -115,6 +115,29 @@ const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
 
 function terminalKey(session: Pick<PtySessionSummary, "pty_id">) { return "pty/" + session.pty_id; }
 
+function normalizeCanonicalPath(raw: string): string {
+  const slashed = raw.replaceAll("\\", "/");
+  if (/^\/\/\?\/UNC\//i.test(slashed)) return "//" + slashed.slice(8);
+  if (slashed.startsWith("//?/")) return slashed.slice(4);
+  return slashed;
+}
+
+export function toWorkspaceRelativePath(filePath: string, workspaceRoot?: string | null): string {
+  const normalized = normalizeCanonicalPath(filePath);
+  const rootDir = normalizeCanonicalPath(workspaceRoot ?? "").replace(/\/+$/, "");
+  if (rootDir) {
+    const rootPrefix = rootDir + "/";
+    const isWindowsPath = /^[a-zA-Z]:\//.test(rootPrefix) || rootPrefix.startsWith("//");
+    const matches = isWindowsPath
+      ? normalized.toLowerCase().startsWith(rootPrefix.toLowerCase())
+      : normalized.startsWith(rootPrefix);
+    if (matches) {
+      return normalized.slice(rootDir.length + 1);
+    }
+  }
+  return normalized.replace(/^\.\//, "");
+}
+
 function agentConfigsCapabilitySig(node: Pick<NodeSettingsSnapshot, "agent_configs">): string {
   return node.agent_configs
     .map(slot =>
@@ -3884,12 +3907,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function showDiff(filePath?: string) {
+    if (pageRef.current !== "studio") {
+      navigatePage("studio");
+    }
     if (filePath) {
-      const normalized = filePath.replaceAll("\\", "/");
-      const rootDir = (thread?.workspace_path ?? terminal?.cwd ?? "").replaceAll("\\", "/").replace(/\/+$/, "");
-      const relativePath = rootDir && normalized.startsWith(rootDir + "/")
-        ? normalized.slice(rootDir.length + 1)
-        : normalized.replace(/^\.\//, "");
+      const relativePath = toWorkspaceRelativePath(filePath, thread?.workspace_path ?? terminal?.cwd);
       setFile(previous => ({ path: relativePath, request: (previous?.request ?? 0) + 1 }));
       const activeId = idRef.current;
       if (activeId) {
@@ -3899,9 +3921,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
           return { ...current, [activeId]: { ...existing, editing: undefined } };
         });
       }
-    }
-    if (pageRef.current !== "studio") {
-      navigatePage("studio");
     }
     setInspector(true);
     setTab("diff");
@@ -5283,13 +5302,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
         onCanvasContextMenu={ctx => handleTerminalCanvasContextMenu(t, ctx)}
         onRestart={() => run(() => spawn(t.origin_node_id, t.session_kind, t, false, key === drawer, key))}
         onOpenFilePath={path => {
-          if (id !== key) activate(key);
-          const normalized = path.replaceAll("\\", "/");
-          const root = t.cwd.replaceAll("\\", "/") + "/";
-          const relativePath = normalized.startsWith(root) ? normalized.slice(root.length) : normalized.replace(/^\.\//, "");
+          if (pageRef.current !== "studio") navigatePage("studio");
+          if (idRef.current !== key) activate(key);
+          const relativePath = toWorkspaceRelativePath(path, t.cwd);
           setFile(previous => ({ path: relativePath, request: (previous?.request ?? 0) + 1 }));
           setReviews(current => ({ ...current, [key]: { ...(current[key] ?? { annotations: [], summary: "" }), editing: undefined } }));
-          if (pageRef.current !== "studio") navigatePage("studio");
           setInspector(true);
           setTab("diff");
         }} />

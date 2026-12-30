@@ -294,7 +294,7 @@ describe("OMP adapter UI/UX contracts", () => {
         default_model: "lab/alpha",
         reasoning_efforts: ["low", "medium", "high"],
         default_effort: "medium",
-        modes: ["default", "plan"],
+        modes: ["ask", "auto", "full_access"],
         has_model_select: true,
         authority: "authoritative",
         stale_reason: null,

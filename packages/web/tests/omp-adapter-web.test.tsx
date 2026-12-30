@@ -72,7 +72,7 @@ const ompCapabilities: CachedAgentCapability[] = [
     default_model: "lab/omp-default",
     reasoning_efforts: ["low", "high"],
     default_effort: "high",
-    modes: ["default", "plan"],
+    modes: ["ask", "auto", "full_access"],
     has_model_select: true,
     authority: "authoritative",
     stale_reason: null,
