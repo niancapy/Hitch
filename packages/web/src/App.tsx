@@ -4330,7 +4330,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       label: "打开终端",
       group: "快捷操作",
       keywords: ["shell", "pty", "terminal", "终端"],
-      shortcut: "Ctrl `",
+      shortcut: formatShortcut("`", desktop.platform),
       icon: <IconTerminal size={15} />,
       onSelect: () => {
         if (!nodeId || !prefs) return;
@@ -6066,7 +6066,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
               onSave={gateway.saveProfile} onDelete={gateway.deleteProfile} />
           )}
           {settingsSection !== "profiles" && (settings && providers && prefs && settings.node_id === settingsId && providers.node_id === settingsId ? <Settings key={settings.node_id}
-            snapshot={settings} localNodeId={local.node_id} section={settingsSection}
+            snapshot={settings} localNodeId={local.node_id} platform={desktop.platform} section={settingsSection}
             dark={dark} onToggleTheme={toggleTheme}
             providers={providers}
             prefs={prefs} onSavePrefs={prefs => run(async () => { gateway.setPrefs(await client.prefsUiSurfacePut({ prefs })); })}

@@ -210,7 +210,7 @@ it("wires SSH transport mode switching and all blind relay RPCs through App and 
 
   // Navigate to Remote Hosts
   fireEvent.click(screen.getByRole("button", { name: "网格主机" }));
-  const hostsHeading = await screen.findByRole("heading", { name: "Remote Hosts" });
+  const hostsHeading = await screen.findByRole("heading", { level: 1, name: "网格主机" });
   const hostsView = within(hostsHeading.closest(".hosts") as HTMLElement);
   await hostsView.findByText("GPU Box");
 
@@ -435,7 +435,7 @@ it("[P1-5] preserves write success with independent refresh notice when hosts.li
   await act(async () => socket.onopen!());
 
   fireEvent.click(screen.getByRole("button", { name: "网格主机" }));
-  const hostsHeading = await screen.findByRole("heading", { name: "Remote Hosts" });
+  const hostsHeading = await screen.findByRole("heading", { level: 1, name: "网格主机" });
   const hostsView = within(hostsHeading.closest(".hosts") as HTMLElement);
   await hostsView.findByText("GPU Box");
 
@@ -632,7 +632,7 @@ it("[P1-5] guards out-of-order refresh failures, clears blind_relay online state
   await act(async () => socket.onopen!());
 
   fireEvent.click(screen.getByRole("button", { name: "网格主机" }));
-  const hostsHeading = await screen.findByRole("heading", { name: "Remote Hosts" });
+  const hostsHeading = await screen.findByRole("heading", { level: 1, name: "网格主机" });
   const hostsView = within(hostsHeading.closest(".hosts") as HTMLElement);
   await hostsView.findByText("Dual Path Box");
 
@@ -883,7 +883,7 @@ it("[P1-6] disconnects same-node connected SSH targets (auto and blind_relay) an
   await act(async () => socket.onopen!());
 
   fireEvent.click(screen.getByRole("button", { name: "网格主机" }));
-  const hostsHeading = await screen.findByRole("heading", { name: "Remote Hosts" });
+  const hostsHeading = await screen.findByRole("heading", { level: 1, name: "网格主机" });
   const hostsView = within(hostsHeading.closest(".hosts") as HTMLElement);
   await hostsView.findByText("SSH Auto Relay Box");
   await hostsView.findByText("GPU Auto Box");
