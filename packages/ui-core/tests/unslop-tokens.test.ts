@@ -67,6 +67,39 @@ function contrastRatio(fgHex: string, bgHex: string): number {
   return (bright + 0.05) / (dark + 0.05);
 }
 
+const PURE_ROOT_TOKEN_BLOCK_RE = /^:root(?:\[data-theme="dark"\])?\s*\{/;
+
+function scanNonRootViolations(css: string, label: string): { legacyHits: string[]; hardcodedHits: string[] } {
+  const legacyHits: string[] = [];
+  const hardcodedHits: string[] = [];
+  const lines = stripComments(css).split("\n");
+  let rootBraceDepth = 0;
+
+  lines.forEach((line, idx) => {
+    const trimmed = line.trim();
+    const opens = (line.match(/\{/g) ?? []).length;
+    const closes = (line.match(/\}/g) ?? []).length;
+
+    if (rootBraceDepth === 0 && PURE_ROOT_TOKEN_BLOCK_RE.test(trimmed)) {
+      rootBraceDepth = Math.max(0, opens - closes);
+      return;
+    }
+    if (rootBraceDepth > 0) {
+      rootBraceDepth = Math.max(0, rootBraceDepth + opens - closes);
+      return;
+    }
+
+    if (/var\(--(surface|selected|bar|text|success|shadow-lg)(?=[,\s)])/.test(line)) {
+      legacyHits.push(`${label}:${idx + 1}: ${trimmed}`);
+    }
+    if (/(#[0-9a-fA-F]{3,8}\b|rgba?\()/.test(line)) {
+      hardcodedHits.push(`${label}:${idx + 1}: ${trimmed}`);
+    }
+  });
+
+  return { legacyHits, hardcodedHits };
+}
+
 async function loadStylesContext() {
   const { fs, path, repoRoot } = await loadNodeModules();
   const stylesPath = path.join(repoRoot, "packages/ui-core/src/styles.css");
@@ -90,26 +123,32 @@ async function loadStylesContext() {
 }
 
 describe("unslop design system static contract", () => {
-  it("meets WCAG AA (>= 4.5:1) for --text-muted and --text-secondary in light and dark themes", async () => {
+  it("meets WCAG AA (>= 4.5:1) for --text-muted and --text-secondary across all solid surfaces in light and dark themes", async () => {
     const { lightTokens, darkTokens } = await loadStylesContext();
+    const surfaceKeys = [
+      "--bg-canvas",
+      "--bg-surface",
+      "--bg-popover",
+      "--bg-elevated",
+      "--bg-rail",
+      "--bg-sidebar",
+    ] as const;
 
-    const lightBgCanvas = lightTokens.get("--bg-canvas") ?? "";
-    const lightBgSidebar = lightTokens.get("--bg-sidebar") ?? "";
     const lightMuted = lightTokens.get("--text-muted") ?? "";
     const lightSecondary = lightTokens.get("--text-secondary") ?? "";
+    for (const key of surfaceKeys) {
+      const bg = lightTokens.get(key) ?? "";
+      expect(contrastRatio(lightMuted, bg), `light --text-muted on ${key}`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(lightSecondary, bg), `light --text-secondary on ${key}`).toBeGreaterThanOrEqual(4.5);
+    }
 
-    expect(contrastRatio(lightMuted, lightBgCanvas)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(lightMuted, lightBgSidebar)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(lightSecondary, lightBgSidebar)).toBeGreaterThanOrEqual(4.5);
-
-    const darkBgCanvas = darkTokens.get("--bg-canvas") ?? "";
-    const darkBgRail = darkTokens.get("--bg-rail") ?? "";
     const darkMuted = darkTokens.get("--text-muted") ?? "";
     const darkSecondary = darkTokens.get("--text-secondary") ?? "";
-
-    expect(contrastRatio(darkMuted, darkBgCanvas)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(darkMuted, darkBgRail)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(darkSecondary, darkBgRail)).toBeGreaterThanOrEqual(4.5);
+    for (const key of surfaceKeys) {
+      const bg = darkTokens.get(key) ?? "";
+      expect(contrastRatio(darkMuted, bg), `dark --text-muted on ${key}`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(darkSecondary, bg), `dark --text-secondary on ${key}`).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   it("has zero undefined CSS custom property references across stylesheets", async () => {
@@ -137,35 +176,34 @@ describe("unslop design system static contract", () => {
     expect(missing).toEqual([]);
   });
 
-  it("eliminates legacy variable usage and hardcoded colors outside :root token blocks", async () => {
+  it("eliminates legacy variable usage and hardcoded colors outside pure :root token blocks", async () => {
     const { fs, path, repoRoot, cssFiles } = await loadStylesContext();
     const legacyHits: string[] = [];
     const hardcodedHits: string[] = [];
 
     for (const file of cssFiles) {
-      const lines = stripComments(fs.readFileSync(file, "utf8")).split("\n");
-      let inRoot = false;
-      lines.forEach((line, idx) => {
-        const trimmed = line.trim();
-        if (/^:root\b/.test(trimmed) && trimmed.includes("{")) {
-          inRoot = true;
-          return;
-        }
-        if (inRoot) {
-          if (trimmed === "}") inRoot = false;
-          return;
-        }
-        if (/var\(--(surface|selected|bar|text|success|shadow-lg)(?=[,\s)])/.test(line)) {
-          legacyHits.push(`${path.relative(repoRoot, file)}:${idx + 1}: ${trimmed}`);
-        }
-        if (/(#[0-9a-fA-F]{3,8}\b|rgba?\()/.test(line)) {
-          hardcodedHits.push(`${path.relative(repoRoot, file)}:${idx + 1}: ${trimmed}`);
-        }
-      });
+      const label = path.relative(repoRoot, file);
+      const result = scanNonRootViolations(fs.readFileSync(file, "utf8"), label);
+      legacyHits.push(...result.legacyHits);
+      hardcodedHits.push(...result.hardcodedHits);
     }
 
     expect(legacyHits).toEqual([]);
     expect(hardcodedHits).toEqual([]);
+
+    // Verify scanner catches dark-theme component overrides and does not leak after single-line :root blocks
+    const darkOverrideScan = scanNonRootViolations(
+      `:root[data-theme="dark"] .popover { background: #27292c; color: var(--text); }`,
+      "synthetic-dark-override",
+    );
+    expect(darkOverrideScan.hardcodedHits).toHaveLength(1);
+    expect(darkOverrideScan.legacyHits).toHaveLength(1);
+
+    const singleLineRootScan = scanNonRootViolations(
+      `:root { --ok: #ffffff; }\n.leaked { background: #111111; }`,
+      "synthetic-single-line-root",
+    );
+    expect(singleLineRootScan.hardcodedHits).toHaveLength(1);
   });
 
   it("enforces single easing curve, zero transition: all, and preserves prefers-reduced-motion", async () => {
