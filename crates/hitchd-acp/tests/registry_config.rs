@@ -94,7 +94,11 @@ fn v2_config_defaults_to_chat_and_keeps_acp_arguments_local() {
     assert_eq!(terminal.scrollback_ring_bytes, 2_097_152);
     assert_eq!(terminal.exited_retention_secs, 3600);
     let slots = registry.all_slot_configs();
-    assert_eq!(slots.len(), 6);
+    assert_eq!(slots.len(), 7);
+    assert!(matches!(
+        registry.ensure_enabled(&AdapterKind::Omp),
+        Err(RegistryError::AdapterDisabled(AdapterKind::Omp))
+    ));
     for slot in slots {
         assert_eq!(slot.opens_as, AgentOpensAs::FollowDefault);
         assert_eq!(slot.tui_command, None);
@@ -355,17 +359,17 @@ fn hot_disable_preserves_lease_and_private_slot_values() {
     let mut slots = registry
         .build_settings_snapshot("linux", "2", 0.0, vec![])
         .agent_configs;
-    assert_eq!(slots.len(), 6);
+    assert_eq!(slots.len(), 7);
     assert_eq!(slots[3].label, "Hitch Agent");
     assert_eq!(slots[4].label, "Pi");
-    assert_eq!(slots[5].extra_env["TOKEN"], "[REDACTED]");
+    assert_eq!(slots[6].extra_env["TOKEN"], "[REDACTED]");
     assert!(!serde_json::to_string(&slots).unwrap().contains("fixture"));
     slots[0].enabled = false;
     slots[0].binary_path = Some("new-codex".into());
     slots[0].default_model = Some("new-model".into());
     slots[0].default_effort = Some("low".into());
-    slots[5].enabled = true;
-    slots[5].binary_path = Some("custom".into());
+    slots[6].enabled = true;
+    slots[6].binary_path = Some("custom".into());
     registry
         .patch_settings(request(
             1,
@@ -738,7 +742,9 @@ async fn parallel_probes_keep_pi_isolated_and_never_write_host_skills() {
     )
     .await
     .unwrap();
-    assert_eq!(probes.len(), 8);
+    assert_eq!(probes.len(), 9);
+    assert_eq!(probes[5].adapter, AdapterKind::Omp);
+    assert!(!probes[5].enabled);
     assert_eq!(probes[0].adapter, AdapterKind::Codex);
     assert_eq!(probes[0].version.as_deref(), Some("1.2.3"));
     assert_eq!(probes[0].auth_state, AgentAuthState::Ready);
@@ -781,16 +787,16 @@ async fn parallel_probes_keep_pi_isolated_and_never_write_host_skills() {
             .contains("Detected 2 local skills")
     );
     assert!(matches!(
-        probes[5].quota_state,
+        probes[6].quota_state,
         QuotaHealthState::Cooldown {
             reset_at_ms: 1900000000000,
             ..
         }
     ));
-    assert!(!probes[6].binary_found);
-    assert!(probes[6].resolved_path.is_none());
-    assert!(!probes[7].enabled && probes[7].binary_found);
-    assert!(probes[7].version.is_none() && probes[7].detail_note.is_none());
+    assert!(!probes[7].binary_found);
+    assert!(probes[7].resolved_path.is_none());
+    assert!(!probes[8].enabled && probes[8].binary_found);
+    assert!(probes[8].version.is_none() && probes[8].detail_note.is_none());
     assert_eq!(directory_snapshot(&host), before);
     let snapshot = registry.build_settings_snapshot("linux", "2", 0.0, probes.clone());
     assert_eq!(snapshot.agent_probes, probes);

@@ -41,6 +41,7 @@ pub(super) fn command_budget(
     let command = match binary.filter(|s| !s.trim().is_empty()) {
         Some(path) => path,
         None if *adapter == AdapterKind::Antigravity => "agy",
+        None if *adapter == AdapterKind::Omp => "omp",
         None => "",
     };
     AcpReplayBudget::new(ReplayBudgetConfig {

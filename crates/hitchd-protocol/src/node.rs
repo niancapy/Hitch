@@ -8,6 +8,7 @@ use ts_rs::TS;
 pub enum AdapterKind {
     BuiltinPi,
     SystemPi,
+    Omp,
     Codex,
     Antigravity,
     Claude,
@@ -19,6 +20,7 @@ impl std::fmt::Display for AdapterKind {
         match self {
             Self::BuiltinPi => f.write_str("Hitch Agent"),
             Self::SystemPi => f.write_str("Pi"),
+            Self::Omp => f.write_str("OMP"),
             other => write!(f, "{other:?}"),
         }
     }

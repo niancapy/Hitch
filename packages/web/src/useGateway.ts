@@ -18,8 +18,7 @@ import {
   type ProjectSummary, type ProjectMount,
   type InboxItem,
   type ProjectUpsertParams, type MountUpsertParams,
-  type NodeSelfUpgradeParams, type NodeSelfUpgradeResult, type TraceWaterfall, type TraceWaterfallParams,
-  type MeshResourceDashboard, type QueuedMessage, type QueueUpdatedNotification,
+  type NodeSelfUpgradeParams, type NodeSelfUpgradeResult, type QueuedMessage, type QueueUpdatedNotification,
   type ThreadQueueEnqueueParams, type ThreadQueueEditParams, type ThreadQueueRemoveParams,
   type TurnContinuationRecord, type TurnContinuationUpdatedNotification,
   type SshHostTarget, type SshTransportSetParams, type RelayConfigureParams, type RelayPairParams, type RelayRevokeParams,
@@ -193,14 +192,6 @@ export function useGateway(
   const [upgradeResults, setUpgradeResults] = useState<Record<string, NodeSelfUpgradeResult>>({});
   const [upgradeErrors, setUpgradeErrors] = useState<Record<string, string>>({});
   const [upgradingNodeId, setUpgradingNodeId] = useState("");
-  const [meshDashboard, setMeshDashboard] = useState<MeshResourceDashboard>();
-  const [meshDashboardError, setMeshDashboardError] = useState("");
-  const [meshDashboardLoading, setMeshDashboardLoading] = useState(false);
-  const dashboardVersion = useRef(0);
-  const [traceWaterfall, setTraceWaterfall] = useState<TraceWaterfall>();
-  const [traceWaterfallError, setTraceWaterfallError] = useState("");
-  const [traceWaterfallLoading, setTraceWaterfallLoading] = useState(false);
-  const traceVersion = useRef(0);
   const [prefs, setPrefs] = useState<UiSurfacePreferences>();
   const [terminals, setTerminalsState] = useState<PtySessionSummary[]>([]);
   const terminalsRef = useRef<PtySessionSummary[]>([]);
@@ -852,38 +843,6 @@ export function useGateway(
     } finally {
       setUpgradingNodeId("");
       endBusy();
-    }
-  }
-
-  async function loadMeshDashboard(utcDate?: string) {
-    const version = ++dashboardVersion.current;
-    setMeshDashboardError("");
-    setMeshDashboardLoading(true);
-    try {
-      const result = await client.observabilityMeshDashboard(utcDate ? { utc_date: utcDate } : {});
-      if (version === dashboardVersion.current) setMeshDashboard(result);
-    } catch (err) {
-      if (version === dashboardVersion.current) {
-        setMeshDashboardError((err as Error).message || "全网资源仪表盘读取失败");
-      }
-    } finally {
-      if (version === dashboardVersion.current) setMeshDashboardLoading(false);
-    }
-  }
-
-  async function loadTraceWaterfall(params: TraceWaterfallParams) {
-    const version = ++traceVersion.current;
-    setTraceWaterfallError("");
-    setTraceWaterfallLoading(true);
-    try {
-      const result = await client.observabilityTraceWaterfall(params);
-      if (version === traceVersion.current) setTraceWaterfall(result);
-    } catch (err) {
-      if (version === traceVersion.current) {
-        setTraceWaterfallError((err as Error).message || "Trace 瀑布流查询失败");
-      }
-    } finally {
-      if (version === traceVersion.current) setTraceWaterfallLoading(false);
     }
   }
 
@@ -2249,7 +2208,5 @@ export function useGateway(
     settings, settingsId, providers, setProviders, updateProviders, selectSettings, updateSettings, applyAgentProbes,
     capabilitiesByNode, degradedCapabilitiesByNode, clearDegradedCapabilities, loadNodeCapabilities, getCapabilitiesConfigSig,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
-    meshDashboard, meshDashboardError, meshDashboardLoading, loadMeshDashboard,
-    traceWaterfall, traceWaterfallError, traceWaterfallLoading, loadTraceWaterfall,
   };
 }

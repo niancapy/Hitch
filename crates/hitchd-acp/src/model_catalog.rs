@@ -319,7 +319,7 @@ impl ModelCatalog {
                     }
                 }
             }
-            AdapterKind::CustomAcp { .. } => {}
+            AdapterKind::Omp | AdapterKind::CustomAcp { .. } => {}
         }
         Ok(())
     }
@@ -604,7 +604,10 @@ impl NodeAgentRegistry {
                 info.default_effort = Some(effort.clone());
             }
         }
-        catalog.modes = remote.modes;
+        // OMP's default/plan selector controls planning, not Hitch permissions.
+        if *adapter != AdapterKind::Omp {
+            catalog.modes = remote.modes;
+        }
         catalog
     }
 }

@@ -1281,7 +1281,9 @@ async fn bot_dual_fence_capability_token_wake_and_takeover_handoff() {
         )
         .await
         .unwrap();
-    assert_eq!(allowed.as_array().unwrap().len(), 5);
+    let probes = allowed.as_array().unwrap();
+    assert_eq!(probes.len(), 6);
+    assert!(probes.iter().any(|p| p["adapter"]["slot"] == "omp"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

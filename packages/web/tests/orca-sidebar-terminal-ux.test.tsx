@@ -266,7 +266,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       fireEvent.click(screen.getByRole("button", { name: "Codex · t-unboun" }));
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "变更" }));
+      fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
     });
 
     expect(screen.getByText(/当前对话未绑定 Git 仓库，暂无代码变更/)).toBeTruthy();
@@ -772,19 +772,16 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       fireEvent.click(screen.getByRole("button", { name: "Codex · t-bound" }));
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "变更" }));
+      fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
     });
     expect(screen.getByRole("alert").textContent).toContain("Internal error");
     expect(screen.queryByText(/当前对话未绑定 Git 仓库/)).toBeNull();
 
-    // 2. Unbound thread -> return to 工作区 -> DiffEmptyState -> click bind button -> MUST switch to new blank draft with workspace selector
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "工作区" }));
-    });
+    // 2. Unbound thread -> Studio Inspector DiffEmptyState -> click bind button -> MUST switch to new blank draft with workspace selector
     openThreadInWorkspace("Codex · t-unboun");
     await act(async () => {});
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "变更" }));
+      fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
     });
     const bindBtn = screen.getByRole("button", { name: /前往.*绑定/ });
     await act(async () => {

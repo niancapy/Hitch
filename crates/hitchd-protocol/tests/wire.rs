@@ -404,3 +404,11 @@ fn stream_cursor_and_ssh_progress_have_stable_names() {
         "hosts.ssh_target_restore"
     );
 }
+
+#[test]
+fn omp_is_a_standard_adapter_slot() {
+    let slot = json!({"slot": "omp"});
+    assert_eq!(to_value(AdapterKind::Omp).unwrap(), slot);
+    assert_eq!(from_value::<AdapterKind>(slot).unwrap(), AdapterKind::Omp);
+    assert_eq!(AdapterKind::Omp.to_string(), "OMP");
+}

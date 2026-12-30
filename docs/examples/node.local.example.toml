@@ -61,6 +61,13 @@ tui_extra_args = []
 binary_path = "pi"
 default_model = ""
 
+# Native Stdio ACP and TUI share the local ~/.omp/agent login (omp login).
+[agents.omp]
+enabled = false
+opens_as = "follow_default"
+binary_path = ""
+tui_extra_args = []
+
 [[agents.custom_acp]]
 slot_id = "opencode-local"
 label = "OpenCode ACP"

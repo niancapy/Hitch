@@ -1004,6 +1004,7 @@ fn adapter_slot_key(adapter: &AdapterKind) -> String {
     match adapter {
         AdapterKind::BuiltinPi => "builtin_pi".to_owned(),
         AdapterKind::SystemPi => "system_pi".to_owned(),
+        AdapterKind::Omp => "omp".to_owned(),
         AdapterKind::Codex => "codex".to_owned(),
         AdapterKind::Antigravity => "antigravity".to_owned(),
         AdapterKind::Claude => "claude".to_owned(),
@@ -1015,6 +1016,7 @@ fn parse_adapter_slot_key(slot: &str) -> Option<AdapterKind> {
     match slot {
         "builtin_pi" => Some(AdapterKind::BuiltinPi),
         "system_pi" => Some(AdapterKind::SystemPi),
+        "omp" => Some(AdapterKind::Omp),
         "codex" => Some(AdapterKind::Codex),
         "antigravity" => Some(AdapterKind::Antigravity),
         "claude" => Some(AdapterKind::Claude),

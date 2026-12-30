@@ -6,10 +6,10 @@ import type {
 import {
   adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
   Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
-  IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconObservability, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
+  IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, Inbox, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
-  HandoffDialog, HandoffSummary, QuotaPanel, ResourceDashboardPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
-  type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, type SidebarWorkspaceItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, TraceWaterfallPanel, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
+  HandoffDialog, HandoffSummary, QuotaPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
+  type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, type SidebarWorkspaceItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   type WorkspaceDirectoryCandidate, WorkspaceEmptyState, type WorkspaceEngineOption, type WorkspaceRecentThreadOption, WorkspaceTabBar, type WorkspaceTabItem,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
@@ -115,6 +115,29 @@ const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
 
 function terminalKey(session: Pick<PtySessionSummary, "pty_id">) { return "pty/" + session.pty_id; }
 
+function normalizeCanonicalPath(raw: string): string {
+  const slashed = raw.replaceAll("\\", "/");
+  if (/^\/\/\?\/UNC\//i.test(slashed)) return "//" + slashed.slice(8);
+  if (slashed.startsWith("//?/")) return slashed.slice(4);
+  return slashed;
+}
+
+export function toWorkspaceRelativePath(filePath: string, workspaceRoot?: string | null): string {
+  const normalized = normalizeCanonicalPath(filePath);
+  const rootDir = normalizeCanonicalPath(workspaceRoot ?? "").replace(/\/+$/, "");
+  if (rootDir) {
+    const rootPrefix = rootDir + "/";
+    const isWindowsPath = /^[a-zA-Z]:\//.test(rootPrefix) || rootPrefix.startsWith("//");
+    const matches = isWindowsPath
+      ? normalized.toLowerCase().startsWith(rootPrefix.toLowerCase())
+      : normalized.startsWith(rootPrefix);
+    if (matches) {
+      return normalized.slice(rootDir.length + 1);
+    }
+  }
+  return normalized.replace(/^\.\//, "");
+}
+
 function agentConfigsCapabilitySig(node: Pick<NodeSettingsSnapshot, "agent_configs">): string {
   return node.agent_configs
     .map(slot =>
@@ -173,10 +196,11 @@ function BackgroundChat({ client, id, events, turnStartedAtMs, turnWaitState, on
 
 const navigation = [
   ["studio", "工作区", IconMessages],
-  ["observability", "资源与追踪", IconObservability],
-  ["inbox", "审批", IconInbox], ["diff", "变更", IconDiff],
-  ["hosts", "网格主机", IconServer], ["settings", "设备设置", IconSettings],
+  ["inbox", "审批", IconInbox],
+  ["hosts", "网格主机", IconServer],
+  ["settings", "设备设置", IconSettings],
 ] as const;
+type Page = (typeof navigation)[number][0];
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
 
 const SIDEBAR_PREFS_KEY = "hitch.sidebar.prefs";
@@ -327,8 +351,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   reconnectEpochRef.current = gateway.reconnectEpoch;
   const { dark, toggleTheme } = useTheme();
   const desktop = useDesktopWindowState();
-  const [page, setPage] = useState("studio");
-  const pageRef = useRef(page);
+  const [page, setPage] = useState<Page>("studio");
+  const pageRef = useRef<Page>(page);
   pageRef.current = page;
   const lastWorkspacePageRef = useRef<"studio">("studio");
   const [sidebarSearchQuery, setSidebarSearchQuery] = useState("");
@@ -482,7 +506,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     coldSwitchControllerRef.current?.abort();
     coldSwitchControllerRef.current = null;
   }
-  function navigatePage(nextPage: string) {
+  function navigatePage(nextPage: Page) {
     const prevPage = pageRef.current;
     setContextMenu(null);
     bumpChatNavEpoch({ preserveTabEpoch: true });
@@ -647,8 +671,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return next;
     });
   }
-  const [obsTab, setObsTab] = useState<"dashboard" | "trace">("dashboard");
-  const [traceSeed, setTraceSeed] = useState<{ trace_id?: string; issue_id?: string }>({});
   const [inspector, setInspector] = useState(() => !window.matchMedia("(max-width: 1000px)").matches);
   const [tab, setTab] = useState("thread");
   const [id, setId] = useState("");
@@ -3884,10 +3906,24 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
-  function showDiff() {
-    navigatePage("diff");
-    setInspector(false);
-    setTab("thread");
+  function showDiff(filePath?: string) {
+    if (pageRef.current !== "studio") {
+      navigatePage("studio");
+    }
+    if (filePath) {
+      const relativePath = toWorkspaceRelativePath(filePath, thread?.workspace_path ?? terminal?.cwd);
+      setFile(previous => ({ path: relativePath, request: (previous?.request ?? 0) + 1 }));
+      const activeId = idRef.current;
+      if (activeId) {
+        setReviews(current => {
+          const existing = current[activeId];
+          if (!existing || existing.editing === undefined) return current;
+          return { ...current, [activeId]: { ...existing, editing: undefined } };
+        });
+      }
+    }
+    setInspector(true);
+    setTab("diff");
   }
 
   useEffect(() => client.onPtyInputError((_, error) => {
@@ -4133,23 +4169,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
     void gateway.loadNodeCapabilities(snapshot.node_id, isConfigChange, snapshotCapSig, snapshot.config_revision);
   }, [state, snapshot?.node_id, snapshot?.config_revision, snapshotCapSig]);
 
-  useEffect(() => {
-    if (page === "observability" && obsTab === "dashboard" && state === "connected") {
-      void gateway.loadMeshDashboard();
-    }
-  }, [page, obsTab, state]);
-
   const isWorkspaceView = page === "studio";
   const rail = <>
     <div className="rail-brand" title="Hitch">
       <HitchLogo size={22} />
     </div>
     {navigation.map(([key, label, Icon]) => <Button key={key} aria-label={label} title={label}
-      aria-pressed={(key === "studio" ? isWorkspaceView : page === key) || (key === "diff" && inspector && tab === "diff")}
+      aria-pressed={key === "studio" ? isWorkspaceView : page === key}
       onClick={() => {
-        if (key === "diff") {
-          showDiff();
-        } else if (key === "studio") {
+        if (key === "studio") {
           navigateToWorkspace();
         } else {
           navigatePage(key);
@@ -4285,8 +4313,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       shortcut: key === "settings" ? cmdCommaShortcut : undefined,
       icon: <Icon size={15} />,
       onSelect: () => {
-        if (key === "diff") showDiff();
-        else if (key === "studio") navigateToWorkspace();
+        if (key === "studio") navigateToWorkspace();
         else { navigatePage(key); setTab("thread"); }
       },
     })),
@@ -5110,7 +5137,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </>}
     </Tabs.Content>
     <Tabs.Content value="diff" className="review-inspector">
-      {(thread || terminal) && <Button onClick={showDiff}><IconDiff size={14} />展开审阅</Button>}
       {reviewingInInspector && <>{diff}{error}{feedback}</>}
     </Tabs.Content>
   </Tabs.Root>;
@@ -5276,10 +5302,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         onCanvasContextMenu={ctx => handleTerminalCanvasContextMenu(t, ctx)}
         onRestart={() => run(() => spawn(t.origin_node_id, t.session_kind, t, false, key === drawer, key))}
         onOpenFilePath={path => {
-          if (id !== key) activate(key);
-          const normalized = path.replaceAll("\\", "/");
-          const root = t.cwd.replaceAll("\\", "/") + "/";
-          const relativePath = normalized.startsWith(root) ? normalized.slice(root.length) : normalized.replace(/^\.\//, "");
+          if (pageRef.current !== "studio") navigatePage("studio");
+          if (idRef.current !== key) activate(key);
+          const relativePath = toWorkspaceRelativePath(path, t.cwd);
           setFile(previous => ({ path: relativePath, request: (previous?.request ?? 0) + 1 }));
           setReviews(current => ({ ...current, [key]: { ...(current[key] ?? { annotations: [], summary: "" }), editing: undefined } }));
           setInspector(true);
@@ -5461,18 +5486,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
             continuation={gateway.continuationsByThread[thread.thread_id]}
             continuationBusy={busy}
             onCancelContinuation={() => { void gateway.cancelTurnContinuation(thread.thread_id); }}
-            onOpenDiff={filePath => {
-              if (filePath) setFile(previous => ({ path: filePath, request: (previous?.request ?? 0) + 1 }));
-              showDiff();
-            }}
+            onOpenDiff={showDiff}
             onHandoff={() => openHandoffForThread(thread)}
-            onInspectTrace={thread.trace_id ? () => {
-              setTraceSeed({ trace_id: thread.trace_id });
-              setObsTab("trace");
-              navigatePage("observability");
-              setTab("thread");
-              void gateway.loadTraceWaterfall({ trace_id: thread.trace_id, include_remote_nodes: true });
-            } : undefined}
           />
         </div>
         {!atBottom && <Button className="scroll-bottom-btn" onClick={scrollToBottom}>
@@ -6005,44 +6020,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
         {error}
       </>
     )}
-    {page === "observability" && <div className="page observability">
-      <Tabs.Root className="observability-tabs" value={obsTab}
-        onValueChange={value => setObsTab(value as "dashboard" | "trace")}>
-        <Tabs.List className="row" aria-label="观测工作台">
-          <Tabs.Trigger value="dashboard">资源/配额仪表盘</Tabs.Trigger>
-          <Tabs.Trigger value="trace">分布式 Trace 瀑布流</Tabs.Trigger>
-        </Tabs.List>
-        <Tabs.Content value="dashboard">
-          <ResourceDashboardPanel
-            dashboard={gateway.meshDashboard}
-            loading={gateway.meshDashboardLoading}
-            busy={busy}
-            error={gateway.meshDashboardError}
-            onLoad={gateway.loadMeshDashboard}
-            onClearCooldown={(targetNodeId, adapter) => {
-              void run(async () => {
-                await gateway.readQuota(targetNodeId, adapter);
-                await gateway.loadMeshDashboard(gateway.meshDashboard?.utc_date);
-              });
-            }}
-            onManageNode={manage}
-          />
-        </Tabs.Content>
-        <Tabs.Content value="trace">
-          <TraceWaterfallPanel
-            waterfall={gateway.traceWaterfall}
-            nodes={nodes}
-            initialTraceId={traceSeed.trace_id}
-            initialIssueId={traceSeed.issue_id}
-            loading={gateway.traceWaterfallLoading}
-            busy={busy}
-            error={gateway.traceWaterfallError}
-            onQuery={gateway.loadTraceWaterfall}
-          />
-        </Tabs.Content>
-      </Tabs.Root>
-    </div>}
-    {page === "diff" && <>{feedback}{diff}</>}
     {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
       pendingRequestIds={gateway.pendingApprovalIds}
       alerts={gateway.inboxAlerts} projects={gateway.projects} nodes={nodes}

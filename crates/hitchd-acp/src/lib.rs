@@ -58,6 +58,7 @@ pub async fn spawn_endpoint_with_tools(
         )),
         AdapterKind::Codex
         | AdapterKind::Antigravity
+        | AdapterKind::Omp
         | AdapterKind::Claude
         | AdapterKind::CustomAcp { .. } => Ok(Box::new(
             stdio_acp::StdioAcpEndpoint::spawn(registry, config, permission_handler).await?,

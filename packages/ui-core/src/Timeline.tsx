@@ -11,7 +11,6 @@ import {
   IconHandoff,
   IconRefresh,
   IconRollback,
-  IconTrace,
 } from "./icons";
 import { Button, Dialog } from "./primitives";
 import { MarkdownContent } from "./MarkdownContent";
@@ -648,14 +647,12 @@ type TimelineTurnRowProps = {
   turnIndex: number;
   busy: boolean;
   copied: boolean;
-  canInspectTrace: boolean;
   canHandoff: boolean;
   inlineOptimisticText?: string;
   onCopy: (turnId: string, markdown: string) => void;
   onRequestRollback: (turnId: string) => void;
   onOpenDiff: (path?: string) => void;
   onHandoff: () => void;
-  onInspectTrace: (turnId: string) => void;
   registerTurnNode: (turnId: string, el: HTMLElement | null) => void;
   onRenderForTest?: (turnId: string) => void;
   onMarkdownParseForTest?: (turnId?: string) => void;
@@ -666,14 +663,12 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
   turnIndex,
   busy,
   copied,
-  canInspectTrace,
   canHandoff,
   inlineOptimisticText,
   onCopy,
   onRequestRollback,
   onOpenDiff,
   onHandoff,
-  onInspectTrace,
   registerTurnNode,
   onRenderForTest,
   onMarkdownParseForTest,
@@ -850,11 +845,6 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
             <IconRollback size={13.5} /> 回滚到此轮前
           </Button>
         )}
-        {canInspectTrace && (
-          <Button disabled={busy} onClick={() => onInspectTrace(id)}>
-            <IconTrace size={13.5} /> 查看 Trace
-          </Button>
-        )}
         {canHandoff && (
           <Button disabled={busy} aria-label="从此处换引擎接力" onClick={onHandoff}>
             <IconHandoff size={13.5} /> 接力
@@ -871,7 +861,6 @@ export type TimelineProps = {
   busy: boolean;
   onOpenDiff?: (path?: string) => void;
   onHandoff?: () => void;
-  onInspectTrace?: (turnId: string) => void;
   continuation?: TurnContinuationRecord;
   onCancelContinuation?: () => void;
   continuationBusy?: boolean;
@@ -891,7 +880,6 @@ export function Timeline({
   busy,
   onOpenDiff,
   onHandoff,
-  onInspectTrace,
   continuation,
   onCancelContinuation,
   continuationBusy = false,
@@ -916,8 +904,6 @@ export function Timeline({
   onOpenDiffRef.current = onOpenDiff;
   const onHandoffRef = useRef(onHandoff);
   onHandoffRef.current = onHandoff;
-  const onInspectTraceRef = useRef(onInspectTrace);
-  onInspectTraceRef.current = onInspectTrace;
   const onTurnRenderForTestRef = useRef(__onTurnRenderForTest);
   onTurnRenderForTestRef.current = __onTurnRenderForTest;
   const onMarkdownParseForTestRef = useRef(__onMarkdownParseForTest);
@@ -1080,10 +1066,6 @@ export function Timeline({
     onHandoffRef.current?.();
   }, []);
 
-  const handleInspectTrace = useCallback((turnId: string) => {
-    onInspectTraceRef.current?.(turnId);
-  }, []);
-
   const stableOnTurnRenderForTest = useCallback((turnId: string) => {
     onTurnRenderForTestRef.current?.(turnId);
   }, []);
@@ -1092,7 +1074,6 @@ export function Timeline({
     if (turnId) onMarkdownParseForTestRef.current?.(turnId);
   }, []);
 
-  const canInspectTrace = Boolean(onInspectTrace);
   const canHandoff = Boolean(onHandoff);
 
   const { inlineOptimisticByTurnId, suppressedOptimisticIds } = useMemo(() => {
@@ -1132,14 +1113,12 @@ export function Timeline({
             turnIndex={turnIndex}
             busy={busy}
             copied={copiedTurnId === turn.id}
-            canInspectTrace={canInspectTrace}
             canHandoff={canHandoff}
             inlineOptimisticText={inlineOptimisticByTurnId.get(turn.id)?.text}
             onCopy={handleCopy}
             onRequestRollback={handleRequestRollback}
             onOpenDiff={handleOpenDiff}
             onHandoff={handleHandoff}
-            onInspectTrace={handleInspectTrace}
             registerTurnNode={registerTurnNode}
             onRenderForTest={__onTurnRenderForTest ? stableOnTurnRenderForTest : undefined}
             onMarkdownParseForTest={__onMarkdownParseForTest ? stableOnMarkdownParseForTest : undefined}

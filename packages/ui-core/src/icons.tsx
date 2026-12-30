@@ -102,14 +102,6 @@ export function IconInbox(props: IconProps) {
   );
 }
 
-export function IconObservability(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <path d="M3 12h3.5l2.2-6 4.6 12 2.2-6H21" />
-    </svg>
-  );
-}
-
 export function IconSettings(props: IconProps) {
   return (
     <svg {...svgProps(props)}>
@@ -263,17 +255,6 @@ export function IconHandoff(props: IconProps) {
   );
 }
 
-export function IconTrace(props: IconProps) {
-  return (
-    <svg {...svgProps(props)}>
-      <path d="M4 6h8" />
-      <path d="M8 12h10" />
-      <path d="M12 18h8" />
-      <circle cx="4" cy="12" r="1.25" />
-      <circle cx="8" cy="18" r="1.25" />
-    </svg>
-  );
-}
 
 export function IconChevronLeft(props: IconProps) {
   return (
@@ -874,6 +855,16 @@ export function IconAdapterMark({ slot, size = 14, ...props }: IconProps & { slo
   }
   if (slot === "builtin_pi") {
     return <HitchLogo size={size} />;
+  }
+  if (slot === "omp") {
+    return (
+      <svg {...svgProps({ size, ...props })}>
+        <circle cx="12" cy="12" r="8.5" />
+        <path d="M8 9.25h8" />
+        <path d="M10.25 9.25v6.25" />
+        <path d="M13.75 9.25v4.85a1.4 1.4 0 0 0 1.4 1.4" />
+      </svg>
+    );
   }
   return (
     <svg {...svgProps({ size, ...props })}>
