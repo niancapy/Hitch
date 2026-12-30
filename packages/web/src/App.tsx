@@ -5,7 +5,7 @@ import type {
 } from "@hitch/protocol";
 import {
   adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
-  Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
+  Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatControlShortcut, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
   IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, Inbox, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
   HandoffDialog, HandoffSummary, QuotaPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
@@ -4330,7 +4330,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       label: "打开终端",
       group: "快捷操作",
       keywords: ["shell", "pty", "terminal", "终端"],
-      shortcut: formatShortcut("`", desktop.platform),
+      shortcut: formatControlShortcut("`", desktop.platform),
       icon: <IconTerminal size={15} />,
       onSelect: () => {
         if (!nodeId || !prefs) return;

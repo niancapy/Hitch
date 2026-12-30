@@ -196,7 +196,8 @@ describe("unslop views polish", () => {
     const { rerender } = render(<Settings {...baseProps} platform="macos" />);
     expect(screen.getByText("⌘K")).toBeTruthy();
     expect(screen.getByText("⌘B")).toBeTruthy();
-    expect(screen.getByText("⌘`")).toBeTruthy();
+    expect(screen.getByText("⌃`")).toBeTruthy();
+    expect(screen.queryByText("⌘`")).toBeNull();
     expect(screen.getByText("⌘,")).toBeTruthy();
 
     rerender(<Settings {...baseProps} platform="windows" />);
@@ -207,6 +208,7 @@ describe("unslop views polish", () => {
 
     rerender(<Settings {...baseProps} platform="linux" />);
     expect(screen.getByText("Ctrl K")).toBeTruthy();
+    expect(screen.getByText("Ctrl `")).toBeTruthy();
   });
 
   it("removes legacy GroupChatPanel export and localizes Inbox permission badge", () => {

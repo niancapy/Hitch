@@ -5,7 +5,9 @@ import type {
   NodeSettingsPatchParams, NodeSettingsSnapshot, UiSurfacePreferences,
 } from "@hitch/protocol";
 import { adapterDisplayName, adapterKey } from "./Composer";
-import { detectDesktopPlatform, formatShortcut, type DesktopPlatform } from "./desktopWindow";
+import {
+  detectDesktopPlatform, formatControlShortcut, formatShortcut, type DesktopPlatform,
+} from "./desktopWindow";
 import {
   IconArrowUpCircle, IconKeyboard, IconMoon, IconPlus, IconRefresh, IconScanSearch, IconSun,
 } from "./icons";
@@ -542,7 +544,7 @@ function WorkbenchSettings({
         </div>
         <div className="shortcut-row">
           <span>打开 / 折叠终端抽屉</span>
-          <kbd>{formatShortcut("`", platform)}</kbd>
+          <kbd>{formatControlShortcut("`", platform)}</kbd>
         </div>
         <div className="shortcut-row">
           <span>打开设备设置</span>
