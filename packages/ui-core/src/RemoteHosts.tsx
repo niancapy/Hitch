@@ -23,7 +23,7 @@ const stages = [
 ] as const satisfies readonly [SshBootstrapStage, string][];
 
 const TRANSPORT_MODE_OPTIONS: ReadonlyArray<readonly [TransportMode, string]> = [
-  ["auto", "自动 (Auto)"],
+  ["auto", "自动"],
   ["ssh_forward", "SSH 隧道 (-L)"],
   ["ssh_stdio", "SSH Stdio"],
   ["blind_relay", "自托管盲中继"],
@@ -644,7 +644,7 @@ export function RemoteHosts({
     <header className="wb-header row flex-wrap">
       <div className="row grow">
         <span className="wb-header-icon" aria-hidden="true"><IconServer size={18} /></span>
-        <h1>Remote Hosts</h1>
+        <h1>网格主机</h1>
       </div>
       <Button className="subtle-outline" disabled={busy} onClick={() => run(runTrackedRefresh)}><IconRefresh size={14} />刷新主机列表</Button>
     </header>
@@ -703,10 +703,18 @@ export function RemoteHosts({
               <strong>{server.alias}</strong>
               <span className={server.online ? "connection connected" : "connection"}>{server.online ? "在线" : "离线"}</span>
               {server.active_path && <ActivePathBadge path={server.active_path} />}
-              {server.latency_ms != null && <span className="meta tabular">{server.latency_ms} ms</span>}
-              {server.daemon_version && <span className="meta tabular">hitchd {server.daemon_version}</span>}
             </div>
-            <code className="meta host-endpoint">{server.endpoint_url}</code>
+            <div className="row flex-wrap">
+              <code className="meta host-endpoint">{server.endpoint_url}</code>
+              {(server.latency_ms != null || server.daemon_version) && (
+                <span className="meta tabular">
+                  {[
+                    server.latency_ms != null ? `${server.latency_ms} ms` : null,
+                    server.daemon_version ? `hitchd ${server.daemon_version}` : null,
+                  ].filter(Boolean).join(" · ")}
+                </span>
+              )}
+            </div>
             {blindPeer && <p className="relay-e2ee-inline meta">
               <IconLock size={12} />
               <span>端到端 Noise 加密 · 中继服务器不可见明文</span>
@@ -822,7 +830,7 @@ export function RemoteHosts({
         </div>
         {relayConfigError && <p role="alert">{relayConfigError}</p>}
         <div className="row flex-wrap">
-          <Button type="submit" className="primary" disabled={busy || relaySaving}>
+          <Button type="submit" className={relayStatus === "registered" ? "subtle-outline" : "primary"} disabled={busy || relaySaving}>
             {relaySaving ? "连接中…" : "保存并连接中继"}
           </Button>
           <span className="meta">提交后自动清空输入框，服务端永不回显密钥。</span>
@@ -889,7 +897,7 @@ export function RemoteHosts({
         </label>
         {relayPairError && <p role="alert">{relayPairError}</p>}
         <div className="row flex-wrap">
-          <Button type="submit" className="primary" disabled={busy || relayPairing}>
+          <Button type="submit" className={relayStatus === "registered" ? "primary" : "subtle-outline"} disabled={busy || relayPairing}>
             {relayPairing ? "配对中…" : "配对连接"}
           </Button>
           <span className="meta">验证签名与有效期后通过端到端 Noise 通道接入对端节点。</span>
@@ -934,11 +942,11 @@ export function RemoteHosts({
           <div className="grow">
             <div className="row flex-wrap">
               <strong>{target.label}</strong>
-              <Badge>{source.kind === "manual" ? "手动" : ".ssh/config"}</Badge>
               <span className={connected ? "connection connected" : "connection"}>
                 {connected ? "已连接 · hitchd " + state.daemon_version : connecting ? "连接中" : "未连接"}
               </span>
               {boundServer?.active_path && <ActivePathBadge path={boundServer.active_path} />}
+              <span className="meta tabular">{source.kind === "manual" ? "手动" : ".ssh/config"}</span>
             </div>
             <code className="meta host-endpoint">{target.username}@{target.hostname}:{target.port}
               {target.proxy_jump && " · 经 " + target.proxy_jump}</code>

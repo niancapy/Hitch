@@ -589,7 +589,7 @@ it("saves terminal preferences and follows the global, per-device and per-launch
   await click("保存工作台偏好");
   expect(calls.at(-1)).toEqual({ method: "prefs.ui_surface_put", params: { prefs } });
   await click("新建 Worker");
-  expect(screen.getByText("终端").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("button", { name: "终端" }).getAttribute("aria-pressed")).toBe("true");
   await click("关闭");
   const pi = { ...settings.agent_configs[1]!, opens_as: "terminal", tui_command: "pi", tui_extra_args: ["--flag"] };
   const updated = { ...settings, config_revision: 8, agent_configs: [codex, pi] };
@@ -600,11 +600,11 @@ it("saves terminal preferences and follows the global, per-device and per-launch
   replies["node.settings_patch"] = { ...updated, config_revision: 9, agent_configs: [{ ...codex, opens_as: "chat" }, pi] };
   await act(async () => typeIn("Codex 默认打开方式", "chat"));
   await click("新建 Worker");
-  expect(screen.getByText("聊天").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("button", { name: "聊天" }).getAttribute("aria-pressed")).toBe("true");
   typeIn("Agent", "system_pi");
-  expect(screen.getByText("终端").getAttribute("aria-pressed")).toBe("true");
-  await click("聊天");
-  expect(screen.getByText("聊天").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("button", { name: "终端" }).getAttribute("aria-pressed")).toBe("true");
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "聊天" })); });
+  expect(screen.getByRole("button", { name: "聊天" }).getAttribute("aria-pressed")).toBe("true");
   await click("关闭");
   fireEvent.click(screen.getAllByText("路径与默认模型")[1]!);
   const form = within(screen.getByText("保存 Pi").closest("form")!);
@@ -1262,7 +1262,8 @@ it("triggers remote Daemon self-upgrade in Settings and surfaces promoted, rolle
     },
   });
   const rollbackAlert = screen.getByRole("alert", { name: "Daemon 热升级结果" });
-  expect(rollbackAlert.textContent).toContain("RolledBack");
+  expect(rollbackAlert.getAttribute("data-outcome")).toBe("rolled_back");
+  expect(rollbackAlert.textContent).toContain("看门狗已自动回滚");
   expect(rollbackAlert.textContent).toContain("0.5.0 -> 0.5.0");
   expect(rollbackAlert.textContent).toContain("watchdog health check failed after 15s");
 
@@ -1279,7 +1280,8 @@ it("triggers remote Daemon self-upgrade in Settings and surfaces promoted, rolle
   };
   await click("一键热升级远端 Daemon");
   const promotedStatus = screen.getByRole("status", { name: "Daemon 热升级结果" });
-  expect(promotedStatus.textContent).toContain("Promoted");
+  expect(promotedStatus.getAttribute("data-outcome")).toBe("promoted");
+  expect(promotedStatus.textContent).toContain("热升级已生效");
   expect(promotedStatus.textContent).toContain("0.5.0 -> 0.6.0");
   expect(promotedStatus.textContent).toContain("30000 ms");
   await waitFor(() => expect(screen.getByText(/hitchd 0\.6\.0 · 修订 7/)).toBeTruthy());
