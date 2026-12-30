@@ -8,6 +8,18 @@ import path from "node:path";
 
 const DEFAULT_RULES_DIR = "docs/rules";
 
+function stripQuotes(val) {
+  const s = val.trim();
+  if (s.length >= 2 && s[0] === s[s.length - 1] && (s[0] === '"' || s[0] === "'")) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function normalizePath(p) {
+  return p.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
 function parseFrontmatter(text) {
   const lines = text.split(/\r?\n/);
   if (!lines.length || lines[0].trim() !== "---") return {};
@@ -28,14 +40,14 @@ function parseFrontmatter(text) {
     const kv = line.match(/^([a-zA-Z0-9_-]+)\s*:(.*)$/);
     if (kv) {
       const key = kv[1].trim();
-      const val = kv[2].trim().replace(/^["']|["']$/g, "");
+      const val = stripQuotes(kv[2]);
       if (key === "paths" || key === "applies_to") {
         inPaths = true;
         if (val.startsWith("[") && val.endsWith("]")) {
           const items = val
             .slice(1, -1)
             .split(",")
-            .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+            .map((s) => stripQuotes(s))
             .filter(Boolean);
           meta.paths.push(...items);
           inPaths = false;
@@ -45,7 +57,7 @@ function parseFrontmatter(text) {
         if (key === "title") meta.title = val;
       }
     } else if (inPaths && line.trimStart().startsWith("- ")) {
-      const item = line.trimStart().slice(2).trim().replace(/^["']|["']$/g, "");
+      const item = stripQuotes(line.trimStart().slice(2));
       if (item) meta.paths.push(item);
     }
   }
@@ -53,8 +65,7 @@ function parseFrontmatter(text) {
   return meta;
 }
 
-function globToRegex(pattern) {
-  const pat = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+function globToRegex(pat) {
   let out = "^";
   for (let i = 0; i < pat.length; ) {
     const c = pat[i];
@@ -84,13 +95,13 @@ function globToRegex(pattern) {
 }
 
 function matchPath(target, pattern) {
-  const normTarget = target.replace(/\\/g, "/").replace(/^\.\//, "");
-  const normPat = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
-  if (!normPat.includes("/")) {
-    const base = normTarget.split("/").pop();
-    if (globToRegex(normPat).test(base)) return true;
+  const normTarget = normalizePath(target);
+  const normPat = normalizePath(pattern);
+  const re = globToRegex(normPat);
+  if (!normPat.includes("/") && re.test(normTarget.split("/").pop())) {
+    return true;
   }
-  return globToRegex(normPat).test(normTarget);
+  return re.test(normTarget);
 }
 
 function walkMarkdown(dir) {
@@ -173,13 +184,17 @@ function main() {
     }
     if (targets[0] === "--diff") {
       const diff = ["diff", "-z", "--name-only", "--diff-filter=ACMRTUXB"];
-      const commands = targets.length === 2
+      const hasBase = targets.length === 2;
+      const commands = hasBase
         ? [[...diff, targets[1] + "...HEAD", "--"]]
         : [[...diff, "--cached"], diff, ["ls-files", "-z", "--others", "--exclude-standard"]];
       try {
         const files = commands.flatMap(command =>
           execFileSync("git", command, { encoding: "utf8", maxBuffer: Infinity }).split("\0"));
         targets = [...new Set(files.filter(Boolean))];
+        if (!hasBase) {
+          targets = targets.filter((f) => fs.existsSync(path.join(root, f)));
+        }
       } catch (error) {
         console.error(error.message);
         process.exit(1);
@@ -189,16 +204,9 @@ function main() {
     const entries = fs.existsSync(indexFile)
       ? JSON.parse(fs.readFileSync(indexFile, "utf8"))
       : buildIndex(rulesDir, root);
-    const seen = new Set();
-    const matched = [];
-    for (const entry of entries) {
-      if (targets.some((t) => entry.paths.some((p) => matchPath(t, p)))) {
-        if (!seen.has(entry.file)) {
-          seen.add(entry.file);
-          matched.push(entry);
-        }
-      }
-    }
+    const matched = entries.filter((entry) =>
+      targets.some((t) => entry.paths.some((p) => matchPath(t, p)))
+    );
     if (!matched.length) {
       console.log("No matching rules.");
       return;
