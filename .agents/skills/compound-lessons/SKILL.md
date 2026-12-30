@@ -1,13 +1,16 @@
 ---
 name: compound-lessons
-description: Review recent fix/revert commits and merge handoff notes, update LESSONS.md Seen counts, promote repeated patterns (>=3 days) into invariants or checks, and tighten stale permissive verification commands in AGENTS.md.
+description: Hitch 主控在每轮修复或阶段合入收口时归并候选错题，按 no-prose 下沉硬检查、收紧验证命令并清理过时规则。
 ---
 
 # Compound Lessons
 
-1. 扫本轮或近期 `git log` 中的 fix / revert / hotfix、重复返工模块，以及并行实现分支汇报的系统性踩坑证据。
-2. 只提取未来会再犯的系统性根因，忽略一次性需求改动。
-3. 统一在合入收口更新 `LESSONS.md`：已有条目补证据并递增 `Seen N×`；新模式按模板新增。
-4. `Seen ≥ 3×` 或 P0 事故优先固化为 lint/单测，无法静态检查的迁入 `docs/architecture/invariants.md`，随后从 `LESSONS.md` 移除；过时条目清理或标 `stale`。
-5. 检查 `AGENTS.md`「环境与验证」：若项目已新增正式门禁、补齐测试或清零历史告警，同步收紧旧的宽容/临时验证命令，避免长期残留。
-6. 汇报新增错题、晋升条目、建议补上的门禁及验证命令收紧情况。
+常规分支和实现 Worker 只提交候选证据，三份共享规范由主控统一维护。
+
+1. 从 PR、方案收尾回执、`worker_done` 和近期 `git log` 的 fix / revert / hotfix 中提取反复返工的系统性根因，略过一次性需求调整。
+2. 按根因归并 `LESSONS.md`，同日重复证据只计一次 Seen。第 2 次出现时按模板收录，最多 20 条，满额先清理。
+3. **no-prose**。跨日期 `Seen >= 3x` 或 P0 优先下沉为 0-Token 硬检查。复核 `AGENTS.md` 中可自动化的存量规则，选类型、Clippy、静态脚本或回归测试，用历史反例证明旧行为失败、修复后通过，立即删除对应冗余文字。仅机器无法检查的原则才精简写入 `docs/architecture/invariants.md` 并移除错题原文。
+4. 60 天未触发或主力模型换代时复核旧提醒，清理失效、重复或已被门禁覆盖的规则，存疑标 `stale`。记录证据，禁止为腾位置丢弃仍有效的约束。
+5. 对照 `package.json`、CI 与 `AGENTS.md` 的验证命令。新增正式门禁、补齐测试或清零历史告警后收紧临时宽容项。规则头有变时运行 `node scripts/rule-index.mjs write`，提交前实跑 `pnpm verify`。
+
+汇报新增、合并、下沉并删除原文的条数，附门禁路径、验证结果、命令收紧情况与待清理清单。

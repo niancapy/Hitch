@@ -1,0 +1,55 @@
+[
+  {
+    "file": "docs/architecture/invariants.md",
+    "title": "Hitch 架构不变量",
+    "paths": [
+      "crates/**",
+      "packages/**",
+      "runtime-assets/**",
+      "Cargo.toml",
+      "Cargo.lock",
+      "package.json",
+      "pnpm-*",
+      "docs/examples/**",
+      "scripts/**"
+    ]
+  },
+  {
+    "file": "docs/architecture/subsystems/README.md",
+    "title": "Hitch 子系统索引",
+    "paths": [
+      "crates/**",
+      "packages/**",
+      "runtime-assets/**",
+      "ARCHITECTURE.md"
+    ]
+  },
+  {
+    "file": "docs/rules/orca-orchestration.md",
+    "title": "Hitch 的 Orca 多 Worker 协作契约",
+    "paths": [
+      "AGENTS.md",
+      "LESSONS.md",
+      "REVIEW.md",
+      "docs/plans/**",
+      ".agents/skills/**",
+      "docs/rules/orca-orchestration.md",
+      "docs/architecture/invariants.md",
+      ".github/PULL_REQUEST_TEMPLATE.md"
+    ]
+  },
+  {
+    "file": "docs/rules/test-standards.md",
+    "title": "Hitch 测试规范",
+    "paths": [
+      "crates/**/*.rs",
+      "packages/protocol/**",
+      "**/tests/**",
+      "*.test.*",
+      "**/*.spec.*",
+      "**/Cargo.toml",
+      "**/package.json",
+      "**/tsconfig*.json"
+    ]
+  }
+]

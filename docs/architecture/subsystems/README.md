@@ -1,7 +1,15 @@
+---
+title: Hitch 子系统索引
+paths:
+  - "crates/**"
+  - "packages/**"
+  - "runtime-assets/**"
+  - "ARCHITECTURE.md"
+---
+
 # Hitch 子系统索引
 
 > **读取时机**：定位职责、调整模块边界或派发跨包任务前
-> **适用路径**：`crates/**`、`packages/**`、`runtime-assets/**`、`ARCHITECTURE.md`
 
 [M1 内核与引擎接入](m1-kernel-acp.md) 记录协议、存储、六类引擎与 CLI 的实现边界和验收入口。
 

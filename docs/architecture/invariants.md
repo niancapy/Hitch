@@ -1,7 +1,32 @@
+---
+title: Hitch 架构不变量
+paths:
+  - "crates/**"
+  - "packages/**"
+  - "runtime-assets/**"
+  - "Cargo.toml"
+  - "Cargo.lock"
+  - "package.json"
+  - "pnpm-*"
+  - "docs/examples/**"
+  - "scripts/**"
+---
+
 # Hitch 架构不变量
 
 > **读取时机**：修改模块依赖、协议、状态归属、跨平台执行或高风险边界前
-> **适用路径**：`crates/**`、`packages/**`、`runtime-assets/**`、`Cargo.toml`、`Cargo.lock`、`package.json`、`pnpm-*`、`docs/examples/**`、`scripts/**`
+
+## 项目目标与量化护栏
+
+首要目标是让用户从同一工作台可靠地操作跨设备 Agent，执行、授权与数据归属始终由目标节点把关。
+
+| 指标 | 基线 | 复测条件 |
+| --- | --- | --- |
+| Rust 构建耗时 | `<FILL>` | `cargo build --workspace`，区分冷构建与增量构建 |
+| Rust 全量测试耗时 | `<FILL>` | `cargo test --workspace`，注明编译缓存状态 |
+| 核心指标，每次 BotHome 冷启的 L0 + L1 上下文字节数 | `<FILL>` | 固定同一份脱敏输入，按 UTF-8 计数，遵守下文硬上限 |
+
+同平台、相同工具链和负载下对比变更前后，记录提交、命令与实测结果。基线未填时先测量，不能把设计上限当成实测值。
 
 ## 单向依赖
 

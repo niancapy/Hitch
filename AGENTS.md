@@ -12,12 +12,20 @@ Hitch 是跨设备 Agent 工作台。Rust 守护进程 `hitchd` 管理本机执�
   - `pnpm -r typecheck`
   - `node scripts/rule-index.mjs check`
 - 协议改动定向跑 `cargo test -p hitchd-protocol` 与 `pnpm --filter @hitch/protocol typecheck`。按测试规范更新生成文件，严禁手改。
-- 规则头改动后执行 `node scripts/rule-index.mjs write` 并复查索引。
+- `docs/rules` 和 `docs/architecture` 中的路径规则用 YAML 头 `title`、`paths`。改动后执行 `node scripts/rule-index.mjs write` 并复查索引。
+
+## 约束金字塔（从高到低）
+
+1. **0-Token 硬检查优先**。能用类型、lint、脚本或回归测试拦截的错误交给门禁。
+2. **核心规范**。本文件和 [架构不变量](docs/architecture/invariants.md) 保留机器难以裁决的目标、护栏与边界。
+3. **临时错题**。[LESSONS.md](LESSONS.md) 缓冲重复失误，跨日期 Seen ≥ 3× 或 P0 按 no-prose 下沉后立即删除原文。
 
 ## 施工纪律
 
 - 先检查 `git status`，扫 [LESSONS.md](LESSONS.md) 活跃条目和架构不变量，运行 `node scripts/rule-index.mjs for <路径…>` 并查阅命中规则。
-- 只做当前工单。先核对前提、复用已有机制，优先简化根因。数据、鉴权、并发、外部协议从严。
+- 实证优先。陌生 API、外部依赖或大改动先核对当前源码、官方文档或最小复现。只做当前工单，复用已有机制，优先简化根因。数据、鉴权、并发、外部协议从严。
+- 注释只简述外部约束或历史原因（Why），禁止复述代码行为（What）。文件名即规则，`*.test.*` 须遵守[测试规范](docs/rules/test-standards.md)。
+- 常规开发分支和实现 Worker 对 `AGENTS.md`、`docs/architecture/invariants.md`、`LESSONS.md` 只读。候选错题附证据随方案或汇报交主控收口。
 - 保留未提交改动。未经授权禁止推送、合并、发布或打标签。v2 开发禁止移动 `main`。
 - 凭证、私钥、敏感路径和真实个人数据禁止入库或进入日志。禁止跳过测试、弱化断言和特判过关。
 - 接口、数据、状态机、边界、兼容性或失败语义变动同提交更新设计与回归测试。
@@ -38,13 +46,14 @@ Hitch 是跨设备 Agent 工作台。Rust 守护进程 `hitchd` 管理本机执�
 
 ## Orca 协作
 
-1. 主控 Antigravity 冻结接口、分配互不重叠的文件范围，必要时按 [方案模板](docs/plans/TEMPLATE.md) 落盘。
-2. Codex Worker 在独立 worktree 施工，交付改动前后差异、实跑结果、残余风险与系统性踩坑证据。并行实现分支不直接修改 `LESSONS.md`。
-3. 跨模块或高风险改动合入前，由独立 Review Worker 在干净上下文按 [REVIEW.md](REVIEW.md) 盲审 P0/P1。
-4. 每轮修复或阶段合入收口由主控执行 [compound-lessons](.agents/skills/compound-lessons/SKILL.md)，统一更新经验并收紧门禁。跨日期 Seen ≥ 3× 或 P0 优先固化为检查或单测，其次写入不变量。
+1. 主控 Antigravity 实证后裁决（Adopt / Adapt / Reject / Ask），冻结接口、分配互不重叠的文件范围，必要时按[方案模板](docs/plans/TEMPLATE.md)落盘。
+2. Codex Worker 在独立 worktree 施工，交付改动前后差异、实跑结果、残余风险与系统性踩坑证据。
+3. 跨模块或高风险改动合入前，由独立 Review Worker 在干净上下文按 [REVIEW.md](REVIEW.md) 盲审 P0/P1 并检查 AI Slop。
+4. 每轮修复或阶段合入收口由主控执行 [compound-lessons](.agents/skills/compound-lessons/SKILL.md)，统一更新经验并收紧门禁。
 
 ## 按需查阅
 
-- [Orca 协作契约](docs/rules/orca-orchestration.md) · [规则索引](docs/rules/rule-index.md) · [测试规范](docs/rules/test-standards.md)
+- [Orca 协作契约](docs/rules/orca-orchestration.md) · [规则索引](docs/rules/INDEX.json) · [测试规范](docs/rules/test-standards.md)
+- 阶段复盘或发现构建变慢、测试不稳、代码冗余、性能退化时，主控按 [repo-hygiene](.agents/skills/repo-hygiene/SKILL.md) 选择单一模式。
 - [架构不变量](docs/architecture/invariants.md) · [子系统索引](docs/architecture/subsystems/README.md) · [单机配置示例](docs/examples/node.local.example.toml)
 - 运行态根目录 `~/.hitch/`，可由 `HITCH_HOME` 覆盖。默认端口 `9400`，配对链接 `hitch://pair?...`。
