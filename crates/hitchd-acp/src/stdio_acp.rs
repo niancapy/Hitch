@@ -308,6 +308,7 @@ async fn run_stderr_task(
 pub struct StdioAcpEndpoint {
     child: ManagedChild,
     _lease: ActiveSessionLease,
+    _omp_sessions: Option<tempfile::TempDir>,
     quirks: AdapterQuirkHandler,
     permissions: Option<Arc<dyn AcpPermissionHandler>>,
     stdin: ChildStdin,
@@ -489,6 +490,21 @@ impl StdioAcpEndpoint {
         config.workspace_root = std::path::absolute(config.workspace_root)?;
         let quirks = AdapterQuirkHandler::new(config);
         let mut spec = quirks.command(&lease)?;
+        // OMP 19.9 creates JSONL even with --no-session on the ACP path.
+        let omp = quirks.config.adapter == AdapterKind::Omp;
+        let omp_sessions = if omp {
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let dir = builder.tempdir()?;
+            spec = spec.arg("--session-dir").arg(dir.path());
+            Some(dir)
+        } else {
+            None
+        };
         spec.env_remove.extend_from_slice(&registry.env_remove);
         let name = command_name(std::path::Path::new(&spec.program));
         let mut child =
@@ -502,6 +518,7 @@ impl StdioAcpEndpoint {
         let mut endpoint = Self {
             child,
             _lease: lease,
+            _omp_sessions: omp_sessions,
             quirks,
             permissions: None,
             stdin,
@@ -514,8 +531,8 @@ impl StdioAcpEndpoint {
             pending_prompt: None,
             pending_permission: None,
             pending_available_commands: None,
-            model_config_id: None,
-            effort_config_id: None,
+            model_config_id: omp.then(|| "model".into()),
+            effort_config_id: omp.then(|| "thinking".into()),
         };
         let init = endpoint
             .request(

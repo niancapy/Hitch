@@ -138,6 +138,8 @@ pub struct Agents {
     pub claude: AgentSlotConfig,
     pub builtin_pi: AgentSlotConfig,
     pub system_pi: AgentSlotConfig,
+    #[serde(default)]
+    pub omp: AgentSlotConfig,
     pub custom_acp: Vec<CustomAcpSlotConfig>,
 }
 
@@ -353,6 +355,7 @@ impl Agents {
         self.claude.enabled = enabled(AdapterKind::Claude);
         self.antigravity.enabled = enabled(AdapterKind::Antigravity);
         self.system_pi.enabled = enabled(AdapterKind::SystemPi);
+        self.omp.enabled = enabled(AdapterKind::Omp);
         self.builtin_pi.enabled = enabled(AdapterKind::BuiltinPi);
     }
 
@@ -363,6 +366,7 @@ impl Agents {
             (AdapterKind::Claude, &self.claude),
             (AdapterKind::BuiltinPi, &self.builtin_pi),
             (AdapterKind::SystemPi, &self.system_pi),
+            (AdapterKind::Omp, &self.omp),
         ]
         .into_iter()
         .map(|(adapter, slot)| NodeAgentSlotConfig {
@@ -410,6 +414,7 @@ impl Agents {
             AdapterKind::Claude => &mut self.claude,
             AdapterKind::BuiltinPi => &mut self.builtin_pi,
             AdapterKind::SystemPi => &mut self.system_pi,
+            AdapterKind::Omp => &mut self.omp,
             AdapterKind::CustomAcp { slot_id } => {
                 let custom = self
                     .custom_acp

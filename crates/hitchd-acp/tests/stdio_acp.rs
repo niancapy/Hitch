@@ -21,6 +21,14 @@ const path = require('node:path');
 fs.writeFileSync('started', String(process.pid));
 assert.equal(process.env.MOCK_API_TOKEN, 'fixture-only');
 const args = ['slot arg', 'session arg'];
+if (process.env.OMP_APPROVAL) {
+    const dir = process.argv.at(-1);
+    assert.ok(fs.statSync(dir).isDirectory());
+    if (process.platform !== "win32") assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    fs.writeFileSync('session-dir', dir);
+    args.unshift('--no-session');
+    args.push('--approval-mode', process.env.OMP_APPROVAL, '--session-dir', dir);
+}
 if (process.env.AGY_FULL === 'true') args.push('--dangerously-skip-permissions');
 assert.deepEqual(process.argv.slice(2), args);
 if (process.env.CODEX_FULL === 'true') assert.equal(process.env.INITIAL_AGENT_MODE, 'agent-full-access');
@@ -133,6 +141,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     }
     switch (method) {
         case 'session/set_model':
+            assert.ok(!process.env.OMP_APPROVAL);
             model = params.modelId + '/' + params.effort;
             if (params.modelId === 'switch') {
                 update({sessionUpdate:'available_commands_update', availableCommands:[{name:'/compress'}]});
@@ -140,6 +149,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
             }
             return reply({});
         case 'session/set_config_option':
+            if (process.env.OMP_APPROVAL) {
+                if (params.configId === "model") model = params.value;
+                else {
+                    assert.equal(params.configId, "thinking");
+                    model += "/" + params.value;
+                }
+                return reply({});
+            }
             if (params.configId === "engine") {
                 model = params.value;
                 return reply({configOptions:[{id:"depth",category:"reasoning_effort"}]});
@@ -326,11 +343,20 @@ fn fixture(
         .into(),
         ..Default::default()
     };
-    if adapter != AdapterKind::Antigravity {
+    if adapter == AdapterKind::Omp {
+        let approval = if mode == PermissionMode::FullAccess {
+            "yolo"
+        } else {
+            "always-ask"
+        };
+        slot.extra_env
+            .insert("OMP_APPROVAL".into(), approval.into());
+    } else if adapter != AdapterKind::Antigravity {
         slot.args.insert(0, "acp".into());
     }
     match &adapter {
         AdapterKind::Codex => config.agents.codex = slot,
+        AdapterKind::Omp => config.agents.omp = slot,
         AdapterKind::Claude => config.agents.claude = slot,
         AdapterKind::Antigravity => config.agents.antigravity = slot,
         AdapterKind::CustomAcp { slot_id } => config.agents.custom_acp.push(CustomAcpSlotConfig {
@@ -935,6 +961,7 @@ async fn auto_validates_authority_paths_and_command_boundaries() {
 #[tokio::test]
 async fn trusted_auto_checks_files_and_commands_for_all_adapters() {
     for adapter in [
+        AdapterKind::Omp,
         AdapterKind::Antigravity,
         AdapterKind::Claude,
         AdapterKind::Codex,
@@ -1310,4 +1337,79 @@ async fn continuous_stderr_flood_never_starves_prompt_or_cancel() {
     let (stopped, _) = prompt(&mut *endpoint, "stderr-flood-stop").await;
     assert_eq!(stopped.final_text, "stopped");
     endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_uses_native_approval_and_config_ids_and_disposes_session_files() {
+    for mode in [PermissionMode::Ask, PermissionMode::FullAccess] {
+        let root = tempdir().unwrap();
+        let (registry, config) = fixture(root.path(), AdapterKind::Omp, mode, true);
+        fs::write(
+            root.path().join("modes.json"),
+            json!({"configOptions":[
+                {"id":"mode","category":"mode","options":[{"value":"default"},{"value":"plan"}]},
+                {"id":"model","category":"model"},
+                {"id":"thinking","category":"thought_level"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let handler = Arc::new(Handler::default());
+        let mut endpoint = start(&registry, config, handler.clone()).await;
+        assert_eq!(prompt(&mut *endpoint, "mode").await.0.final_text, "null");
+        assert_eq!(
+            prompt(&mut *endpoint, "first").await.0.final_text,
+            "first initial/low"
+        );
+        endpoint.set_model("lab/next", Some("high")).await.unwrap();
+        assert_eq!(
+            prompt(&mut *endpoint, "second").await.0.final_text,
+            "second lab/next/high"
+        );
+        if mode == PermissionMode::Ask {
+            let result = prompt(&mut *endpoint, "retry").await.0;
+            assert_eq!(result.stop_reason, AcpStopReason::EndTurn);
+            assert_eq!(result.final_text, "alternative");
+            assert_eq!(handler.0.lock().unwrap()[0].input["path"], "local.txt");
+        } else {
+            assert_eq!(
+                prompt(&mut *endpoint, "only-once").await.0.final_text,
+                "allow-once"
+            );
+            assert!(handler.0.lock().unwrap().is_empty());
+        }
+        let sessions = fs::read_to_string(root.path().join("session-dir")).unwrap();
+        endpoint.shutdown().await.unwrap();
+        assert!(!Path::new(&sessions).exists());
+    }
+}
+
+#[test]
+fn omp_full_access_alone_disables_sandbox_and_approval_overrides_fail_closed() {
+    use hitchd_acp::quirks::AdapterQuirkHandler;
+    let dir = tempdir().unwrap();
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::Auto,
+        PermissionMode::FullAccess,
+    ] {
+        let (registry, mut config) = fixture(dir.path(), AdapterKind::Omp, mode, true);
+        let lease = registry.acquire_session(&AdapterKind::Omp).unwrap();
+        config.os_sandbox = OsSandboxPolicy::LinuxBubblewrap {
+            workspace_root: dir.path().into(),
+            extra_ro_binds: vec![],
+        };
+        let cmd = AdapterQuirkHandler::new(config.clone())
+            .build_command_for_test(&lease)
+            .unwrap();
+        assert_eq!(
+            cmd.os_sandbox == OsSandboxPolicy::Disabled,
+            mode == PermissionMode::FullAccess
+        );
+        config.extra_args.push("--auto-approve".into());
+        assert!(matches!(
+            AdapterQuirkHandler::new(config).build_command_for_test(&lease),
+            Err(AcpError::Protocol(_))
+        ));
+    }
 }

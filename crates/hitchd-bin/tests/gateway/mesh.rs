@@ -349,7 +349,7 @@ async fn paired_settings_probe_and_untrusted_mesh() {
         409
     );
     let probes = call(&mut client, "node.agents_probe", target.clone()).await;
-    assert_eq!(probes["result"].as_array().unwrap().len(), 5);
+    assert_eq!(probes["result"].as_array().unwrap().len(), 6);
     assert!(
         probes["result"]
             .as_array()

@@ -228,3 +228,30 @@ impl GatewayState {
         reaped
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omp_standby_is_scoped_to_permission_mode_and_revision() {
+        let mut config = AcpSessionConfig {
+            adapter: AdapterKind::Omp,
+            workspace_root: "work".into(),
+            permission_mode: PermissionMode::Ask,
+            is_trusted_worktree: true,
+            os_sandbox: OsSandboxPolicy::Disabled,
+            model: None,
+            effort: None,
+            extra_args: vec![],
+            mcp_servers: vec![],
+        };
+        let ask = StandbyKey::new(&config, 1);
+        config.permission_mode = PermissionMode::Auto;
+        let auto = StandbyKey::new(&config, 1);
+        config.permission_mode = PermissionMode::FullAccess;
+        let full = StandbyKey::new(&config, 1);
+        assert!(ask != auto && ask != full && auto != full);
+        assert!(full != StandbyKey::new(&config, 2));
+    }
+}

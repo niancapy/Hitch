@@ -55,6 +55,16 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
         ]}});
         return;
     }
+    if (process.argv.includes("--approval-mode")) {
+        const model = fs.existsSync(__dirname + "/.omp/agent/models.yml") ? "lab/new" : "lab/old";
+        const result = method === "initialize" ? {protocolVersion:1} :
+            {sessionId:"omp",configOptions:[
+                {id:"mode",category:"mode",options:[{value:"default"},{value:"plan"}]},
+                {id:"model",category:"model",currentValue:model,options:[{value:model,name:"Demo"}]},
+                {id:"thinking",category:"thought_level",currentValue:"high",options:[{value:"low"},{value:"high"}]}
+            ]};
+        return send({jsonrpc:"2.0",id,result});
+    }
     const result = method === "initialize"
         ? {protocolVersion:1,models:{availableModels:[{modelId:"init",name:"Initial"}]}}
         : {sessionId:"session",models:{availableModels:[{modelId:"neon",name:"Gemini Neon"}]},
@@ -86,6 +96,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
         AdapterKind::Codex => &mut config.agents.codex,
         AdapterKind::Antigravity => &mut config.agents.antigravity,
         AdapterKind::SystemPi => &mut config.agents.system_pi,
+        AdapterKind::Omp => &mut config.agents.omp,
         AdapterKind::Claude => &mut config.agents.claude,
         AdapterKind::BuiltinPi => &mut config.agents.builtin_pi,
         _ => unreachable!(),
@@ -470,4 +481,62 @@ async fn hitch_agent_uses_managed_provider_directory() {
     assert!(models.contains(&json!("custom/org/model")));
     assert!(models.contains(&json!("lab/live")));
     assert!(agent.join("probe-marker").exists());
+}
+
+#[tokio::test]
+async fn omp_model_metadata_refreshes_after_local_change_and_disable_removes_worker() {
+    let (dir, home) = fixture(AdapterKind::Omp);
+    let agent = dir.path().join(".omp/agent");
+    fs::create_dir_all(&agent).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    for (force, id) in [(true, "lab/old"), (false, "lab/new")] {
+        if !force {
+            fs::write(agent.join("models.yml"), "fixture").unwrap();
+        }
+        let r = call(
+            &mut ws,
+            "agent.capabilities_refresh",
+            json!({"adapter_slot":"omp", "force":force}),
+        )
+        .await;
+        let entry = &r["result"]["entries"][0];
+        assert_eq!(entry["adapter_slot"], "omp", "{r}");
+        assert_eq!(entry["models"], json!([id]));
+        assert_eq!(entry["default_model"], id);
+        assert_eq!(entry["default_effort"], "high");
+        assert_eq!(entry["reasoning_efforts"], json!(["low", "high"]));
+        assert_eq!(entry["modes"], json!(["ask", "auto", "full_access"]));
+    }
+    let workers = server.state.orchestrator();
+    let scope = Default::default();
+    assert!(
+        workers
+            .worker_catalog(&scope)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.adapter == AdapterKind::Omp)
+    );
+    let r = call(&mut ws, "node.settings_patch", json!({"target_node_id":server.node,"expected_revision":1,
+        "patch":{"agent_configs":[{"adapter":{"slot":"omp"},"enabled":false,"default_model":"lab/new","default_effort":"high","opens_as":"terminal"}]}})).await;
+    assert_eq!(r["result"]["config_revision"], 2, "{r}");
+    let slot = r["result"]["agent_configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["adapter"]["slot"] == "omp")
+        .unwrap();
+    assert_eq!(slot["label"], "OMP");
+    assert_eq!(slot["default_model"], "lab/new");
+    assert_eq!(slot["default_effort"], "high");
+    assert_eq!(slot["opens_as"], "terminal");
+    assert!(
+        workers
+            .worker_catalog(&scope)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.adapter != AdapterKind::Omp)
+    );
 }

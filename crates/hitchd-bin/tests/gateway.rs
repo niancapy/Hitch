@@ -1753,7 +1753,7 @@ async fn provider_secrets_revision_and_rpc_errors() {
     );
     assert!(!settings.to_string().contains("test-private-value"));
     let probes = call(&mut ws, "node.agents_probe", node.clone()).await;
-    assert_eq!(probes["result"].as_array().unwrap().len(), 5);
+    assert_eq!(probes["result"].as_array().unwrap().len(), 6);
     assert_eq!(
         call(&mut ws, "node.settings_get", node).await["result"]["agent_probes"],
         probes["result"]
