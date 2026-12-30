@@ -25,6 +25,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
+      updater: ${{ steps.meta.outputs.updater }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -37,15 +38,18 @@ jobs:
       - name: Validate repository versions and release tag
         id: meta
         shell: bash
+        env:
+          UPDATER_ENABLED: ${{ vars.TAURI_UPDATER_PUBKEY != '' && secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            node scripts/package-release.mjs --check-version --tag "${{ github.ref_name }}"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            node scripts/package-release.mjs --check-version --tag "$GITHUB_REF_NAME"
           else
             node scripts/package-release.mjs --check-version
           fi
           VERSION="$(node -e "import('./scripts/package-release.mjs').then(m => console.log(m.checkVersions().version))")"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "updater=$UPDATER_ENABLED" >> "$GITHUB_OUTPUT"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "dry_run=${{ inputs.dry_run }}" >> "$GITHUB_OUTPUT"
           else
@@ -230,7 +234,7 @@ jobs:
             arch: arm64,x64
             target: aarch64-apple-darwin
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: dmg
+            bundles: ${{ needs.preflight.outputs.updater == 'true' && 'app,dmg' || 'dmg' }}
           # Matches build-hitchd's ubuntu-22.04 runner so the embedded hitchd sidecar
           # shares the exact same glibc 2.35 baseline.
           - os: ubuntu-22.04
@@ -361,19 +365,15 @@ jobs:
       - name: Generate Tauri release config overlay
         shell: bash
         env:
-          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          TAURI_UPDATER_PUBKEY: ${{ needs.preflight.outputs.updater == 'true' && vars.TAURI_UPDATER_PUBKEY || '' }}
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
-          if [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
-            EXTRA_ARGS+=(--updater-pubkey "$TAURI_UPDATER_PUBKEY")
-          fi
           node scripts/package-release.mjs \
             --kind tauri-config \
             --platform "${{ matrix.platform }}" \
             --version "${{ needs.preflight.outputs.version }}" \
             --sidecar \
-            "${EXTRA_ARGS[@]}" \
+            --updater-pubkey "${TAURI_UPDATER_PUBKEY:-}" \
             --output "${{ runner.temp }}/tauri-release-overlay.json"
 
       - name: Build Tauri v2 desktop installers
@@ -483,21 +483,35 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: dist-release
+          pattern: "{hitchd,desktop}-*"
           merge-multiple: true
 
-      - name: Generate Tauri updater manifest (latest.json) when signatures exist
+      - name: Check release matrix and generate signed updater manifest
         shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          UPDATER_ENABLED: ${{ needs.preflight.outputs.updater }}
         run: |
           set -euo pipefail
-          if compgen -G "dist-release/*.sig" > /dev/null; then
+          for file in hitchd-"$VERSION"-{windows-x64.zip,{linux,macos}-{arm64,x64}.tar.gz} \
+                      hitch-"$VERSION"-{windows-x64.exe,linux-x64.{AppImage,deb},macos-{arm64,x64}.dmg}; do
+            test -s "dist-release/$file" || { echo "::error::Missing or empty $file"; exit 1; }
+          done
+          if [ "$UPDATER_ENABLED" = true ]; then
+            for file in hitch-"$VERSION"-{windows-x64.exe,linux-x64.AppImage,macos-{arm64,x64}.app.tar.gz}; do
+              test -s "dist-release/$file" && test -s "dist-release/$file.sig" || {
+                echo "::error::Missing or empty signed updater for $file"
+                exit 1
+              }
+            done
             node scripts/package-release.mjs \
               --kind updater-manifest \
               --dir dist-release \
-              --version "${{ needs.preflight.outputs.version }}" \
+              --version "$VERSION" \
               --repo "${{ github.repository }}" \
-              --tag "v${{ needs.preflight.outputs.version }}"
+              --tag "v$VERSION"
           else
-            echo "No .sig updater artifacts present; skipping latest.json generation."
+            echo "Updater signing disabled; skipping latest.json generation."
           fi
 
       - name: Validate artifact names and generate unified SHA256SUMS.txt
@@ -522,23 +536,24 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: release-bundle-${{ needs.preflight.outputs.version }}
+          overwrite: true
           path: dist-release/*
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag' && needs.preflight.outputs.dry_run != 'true'
+        if: github.ref_type == 'tag' && needs.preflight.outputs.dry_run == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${{ needs.preflight.outputs.version }}"
-          EXTRA_FLAGS=()
+          set --
           if [[ "$VERSION" == *-* ]]; then
-            EXTRA_FLAGS+=(--prerelease)
+            set -- --prerelease
           fi
-          gh release create "${{ github.ref_name }}" dist-release/* \
+          gh release create "$GITHUB_REF_NAME" dist-release/* \
             --verify-tag \
-            --title "Hitch ${{ github.ref_name }}" \
+            --title "Hitch $GITHUB_REF_NAME" \
             --generate-notes \
-            "${EXTRA_FLAGS[@]}"
+            "$@"

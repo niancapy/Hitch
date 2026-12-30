@@ -12,14 +12,14 @@ export const DEFAULT_ROOT = path.resolve(SCRIPT_DIR, "..");
 
 export const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 export const ARTIFACT_NAME_RE =
-  /^(hitch|hitchd)-\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?-(windows|macos|linux)-(x64|arm64)\.(exe|dmg|AppImage|deb|zip|tar\.gz)$/;
+  /^(hitch|hitchd)-\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?-(windows|macos|linux)-(x64|arm64)\.(exe|dmg|app\.tar\.gz|AppImage|deb|zip|tar\.gz)$/;
 export const ARTIFACT_PARSE_RE =
-  /^(hitch|hitchd)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-(windows|macos|linux)-(x64|arm64)\.(exe|dmg|AppImage|deb|zip|tar\.gz)$/;
+  /^(hitch|hitchd)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-(windows|macos|linux)-(x64|arm64)\.(exe|dmg|app\.tar\.gz|AppImage|deb|zip|tar\.gz)$/;
 
 const ALLOWED_EXTENSIONS = {
   hitch: {
     windows: ["exe"],
-    macos: ["dmg"],
+    macos: ["dmg", "app.tar.gz"],
     linux: ["AppImage", "deb"],
   },
   hitchd: {
@@ -31,7 +31,10 @@ const ALLOWED_EXTENSIONS = {
 
 const DESKTOP_BUNDLE_SUBDIRS = {
   windows: [{ bundle: "nsis", subdir: "nsis", ext: "exe" }],
-  macos: [{ bundle: "dmg", subdir: "dmg", ext: "dmg" }],
+  macos: [
+    { bundle: "dmg", subdir: "dmg", ext: "dmg" },
+    { bundle: "app", subdir: "macos", ext: "app.tar.gz" },
+  ],
   linux: [
     { bundle: "appimage", subdir: "appimage", ext: "AppImage" },
     { bundle: "deb", subdir: "deb", ext: "deb" },
@@ -41,6 +44,7 @@ const DESKTOP_BUNDLE_SUBDIRS = {
 const EXT_CANONICAL = new Map([
   ["exe", "exe"],
   ["dmg", "dmg"],
+  ["app.tar.gz", "app.tar.gz"],
   ["appimage", "AppImage"],
   ["deb", "deb"],
   ["zip", "zip"],
@@ -332,8 +336,13 @@ export function writeChecksums({ dir, outputPath = null, expectedVersion = null 
       continue;
     }
     if (entry.name.endsWith(".sig")) {
-      const baseParsed = parseArtifactName(entry.name.slice(0, -4));
-      if (baseParsed && (!expectedVersion || baseParsed.version === expectedVersion)) {
+      const baseName = entry.name.slice(0, -4);
+      const baseParsed = parseArtifactName(baseName);
+      if (
+        baseParsed?.name === "hitch" &&
+        (!expectedVersion || baseParsed.version === expectedVersion) &&
+        fs.existsSync(path.join(resolvedDir, baseName))
+      ) {
         continue;
       }
       invalidEntries.push(entry.name);
@@ -804,12 +813,15 @@ export function collectDesktopBundles({
       ext,
     });
     const destPath = path.join(resolvedOutDir, fileName);
-    fs.copyFileSync(sourcePath, destPath);
-
     // Copy companion Tauri updater signature (.sig) if produced by a signed build.
     const sourceSigPath = `${sourcePath}.sig`;
+    const hasSignature = fs.statSync(sourceSigPath, { throwIfNoEntry: false })?.isFile();
+    if (ext === "app.tar.gz" && !hasSignature) {
+      throw new Error(`Missing macOS updater signature: ${sourceSigPath}`);
+    }
+    fs.copyFileSync(sourcePath, destPath);
     let sigPath = null;
-    if (fs.existsSync(sourceSigPath) && fs.statSync(sourceSigPath).isFile()) {
+    if (hasSignature) {
       sigPath = `${destPath}.sig`;
       fs.copyFileSync(sourceSigPath, sigPath);
     }
@@ -833,7 +845,7 @@ const UPDATER_PLATFORM_KEY = {
 
 const UPDATER_PREFERRED_EXT = {
   windows: "exe",
-  macos: "dmg",
+  macos: "app.tar.gz",
   linux: "AppImage",
 };
 

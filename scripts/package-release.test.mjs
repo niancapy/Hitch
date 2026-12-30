@@ -308,6 +308,38 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
     });
   });
 
+  it("publishes signed macOS app archives for both updater targets alongside the DMGs", () => {
+    withTempDir((dir) => {
+      const bundleDir = path.join(dir, "bundle");
+      const outDir = path.join(dir, "release");
+      const version = "2.0.0-alpha.1";
+      fs.mkdirSync(path.join(bundleDir, "dmg"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "macos"));
+      fs.writeFileSync(path.join(bundleDir, "dmg", "Hitch.dmg"), "installer");
+      const archive = path.join(bundleDir, "macos", "Hitch.app.tar.gz");
+      fs.writeFileSync(archive, "update");
+      const options = { bundleDir, outDir, platform: "macos", version, expectedBundles: "app,dmg" };
+      assert.throws(() => collectDesktopBundles({ ...options, arch: "arm64" }), /missing.*signature/i);
+      for (const arch of ["arm64", "x64"]) {
+        fs.writeFileSync(`${archive}.sig`, `sig-${arch}`);
+        collectDesktopBundles({ ...options, arch });
+      }
+      const { manifest } = generateUpdaterManifest({ dir: outDir, version });
+      for (const [key, arch] of [["darwin-aarch64", "arm64"], ["darwin-x86_64", "x64"]]) {
+        assert.deepEqual(manifest.platforms[key], {
+          signature: `sig-${arch}`,
+          url: `https://github.com/niancapy/Hitch/releases/download/v${version}/hitch-${version}-macos-${arch}.app.tar.gz`,
+        });
+      }
+      assert.equal(writeChecksums({ dir: outDir, expectedVersion: version }).entries.length, 4);
+      fs.unlinkSync(path.join(outDir, `hitch-${version}-macos-x64.app.tar.gz`));
+      assert.throws(
+        () => writeChecksums({ dir: outDir, expectedVersion: version }),
+        /macos-x64\.app\.tar\.gz\.sig/
+      );
+    });
+  });
+
   it("collects macOS .dmg (ignoring .app and rw.* temp images) and Linux .AppImage/.deb, rejecting duplicates", () => {
     withTempDir((root) => {
       writeFixtureRepo(root);
@@ -660,6 +692,8 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
         "--version",
         "2.0.0",
         "--sidecar",
+        "--updater-pubkey",
+        "",
         "--output",
         stablePath,
       ]);
@@ -800,6 +834,19 @@ function extractWorkflowStep(yamlText, stepName) {
 }
 
 describe("GitHub Actions workflow quoting and shell regression guards (P1-2)", () => {
+  it("keeps release arguments safe under Bash 3.2 nounset with zero secrets and stable tags", () => {
+    const yaml = fs.readFileSync(path.join(DEFAULT_ROOT, ".github/workflows/release.yml"), "utf8");
+    assert.equal(yaml.match(/"\$\{\w+\[@\]\}"/)?.[0], undefined);
+    assert.ok(yaml.includes("vars.TAURI_UPDATER_PUBKEY != '' && secrets.TAURI_SIGNING_PRIVATE_KEY != ''"));
+    assert.ok(yaml.includes("needs.preflight.outputs.updater == 'true' && 'app,dmg' || 'dmg'"));
+    const overlay = extractWorkflowStep(yaml, "Generate Tauri release config overlay");
+    assert.ok(overlay.includes('--updater-pubkey "${TAURI_UPDATER_PUBKEY:-}"'));
+    const publish = extractWorkflowStep(yaml, "Publish GitHub Release");
+    assert.match(publish, /if: github\.ref_type == 'tag' && needs\.preflight\.outputs\.dry_run == 'false'/);
+    assert.ok(publish.includes('set -- --prerelease'));
+    assert.ok(publish.includes('"$@"'));
+  });
+
   it("pins release.yml Build Tauri v2 desktop installers to shell: bash with quoted arguments", () => {
     const releaseYaml = fs.readFileSync(
       path.join(DEFAULT_ROOT, ".github/workflows/release.yml"),

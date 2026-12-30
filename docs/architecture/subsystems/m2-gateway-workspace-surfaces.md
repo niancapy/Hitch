@@ -40,6 +40,8 @@ Windows 在用户交互会话内复用通过探测的服务。仅在连接失败
 
 [自动更新](../../../packages/desktop/src-tauri/src/updater.rs) 在注册插件、检查与安装时共用配置判断。仅当 Tauri 更新插件能解析配置、签名公钥非空且至少有一个更新地址时才注册。未配置时检查返回当前版本及 `configured: false`、`available: false`。正式构建由 [发布脚本](../../../scripts/package-release.mjs) 注入更新配置。[本地打包脚本](../../../scripts/package-desktop-local.mjs) 收集 macOS DMG 后删除构建目录中的中间产物 `macos/Hitch.app`，避免 Spotlight 重复索引。
 
+[发布工作流](../../../.github/workflows/release.yml) 仅在同时配置更新公钥和签名私钥时启用自动更新。演练和正式发布都核验 5 个守护进程归档和 5 个桌面安装包。启用更新时还须提供 Windows NSIS、Linux AppImage 和两个 macOS 架构的签名，缺件时停止汇总。macOS 的 DMG 用于手动安装，`latest.json` 指向对应架构的 `.app.tar.gz`。
+
 ## 验证入口
 
 先执行 `pnpm --filter @hitch/web build`，再执行 `pnpm verify`，使网关测试核对实际嵌入的 HTML 和脚本。另跑 `pnpm test` 和 `cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml` 覆盖前端交互与独立桌面宿主。
