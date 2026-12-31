@@ -189,6 +189,7 @@ it("PM-540: ThreadApprovalBar renders pending tool/ACP/script approvals, multi-i
   expect(within(region).getByText("git status --short && pnpm --filter @hitch/web test")).toBeTruthy();
   const countBadge = within(region).getByText("1 / 2 待审批");
   expect(countBadge.classList.contains("tabular")).toBe(true);
+  expect(region.querySelector(".status-dot, .badge-warn")).toBeNull();
   assertCleanSvgAndNoEmoji(container);
 
   // Allow once
@@ -223,7 +224,10 @@ it("PM-540: ThreadApprovalBar renders pending tool/ACP/script approvals, multi-i
   expect((within(region).getByRole("button", { name: "始终允许" }) as HTMLButtonElement).disabled).toBe(true);
 
   // Edit rejection reason invokes onDraft keyed by request_id
-  fireEvent.change(within(region).getByLabelText("审批拒绝理由 perm-2"), { target: { value: "Wait for review" } });
+  const reason = within(region).getByLabelText("审批拒绝理由 perm-2");
+  expect(reason.matches("input.approval-reason-input")).toBe(true);
+  reason.focus();
+  fireEvent.change(reason, { target: { value: "Wait for review" } });
   expect(onDraft).toHaveBeenCalledWith("perm-2", "Wait for review");
 
   // Once req1 is resolved, rerendering with only req2 updates count to "1 项待审批"
@@ -237,6 +241,7 @@ it("PM-540: ThreadApprovalBar renders pending tool/ACP/script approvals, multi-i
     />,
   );
   expect(within(region).getByText("1 项待审批")).toBeTruthy();
+  expect(document.activeElement).toBe(reason);
   assertCleanSvgAndNoEmoji(container);
 
   // Empty requests renders nothing
@@ -244,6 +249,28 @@ it("PM-540: ThreadApprovalBar renders pending tool/ACP/script approvals, multi-i
     <ThreadApprovalBar requests={[]} drafts={{}} onDraft={onDraft} onResolve={onResolve} busy={false} />,
   );
   expect(screen.queryByRole("region", { name: "当前会话待审批" })).toBeNull();
+});
+
+it("closes raw details on paging and never substitutes persistent rejection for reject_once", () => {
+  const summary = JSON.stringify({ command: "git status", path: "src", description: "检查状态" });
+  const requests = [
+    makePermission({ request_id: "first", summary }),
+    makePermission({ request_id: "next", summary, options: ["allow_once", "reject_always"] }),
+  ];
+  const onResolve = vi.fn();
+  render(<ThreadApprovalBar requests={requests} drafts={{}} onDraft={vi.fn()} onResolve={onResolve} />);
+  const bar = screen.getByRole("region", { name: "当前会话待审批" });
+  const details = () => within(bar).getByText("查看原始参数").closest("details")!;
+  expect(details().open).toBe(false);
+  fireEvent.click(within(bar).getByText("查看原始参数"));
+  expect(details().open).toBe(true);
+  fireEvent.click(within(bar).getByRole("button", { name: "下一条待审批" }));
+  expect(bar.dataset.requestId).toBe("next");
+  expect(details().open).toBe(false);
+  const reject = within(bar).getByRole("button", { name: "拒绝" });
+  expect(reject.matches(":disabled")).toBe(true);
+  fireEvent.click(reject);
+  expect(onResolve).not.toHaveBeenCalled();
 });
 
 it("protects new ThreadApprovalBar CSS button selectors against .btn cascade", async () => {
