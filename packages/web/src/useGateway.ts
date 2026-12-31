@@ -27,6 +27,8 @@ import {
 const HOSTS_REFRESH_FAILED_NOTICE = "操作已生效，列表刷新失败（请重试刷新）";
 const HOSTS_REFRESH_STALE_NOTICE = "主机列表刷新失败，当前列表可能已过期（请手动刷新）";
 
+type ErrorSetter = (message: string) => void;
+
 function isHostsRefreshNotice(message: string) {
   return message === HOSTS_REFRESH_FAILED_NOTICE || message === HOSTS_REFRESH_STALE_NOTICE;
 }
@@ -405,8 +407,8 @@ export function useGateway(
     if (busyCountRef.current === 0) setBusy(false);
   }
 
-  function report(error: Error) {
-    setError(/revision conflict/i.test(error.message) ? "配置版本冲突，请刷新设备设置后重试。" : error.message);
+  function report(error: Error, showError: ErrorSetter = setError) {
+    showError(/revision conflict/i.test(error.message) ? "配置版本冲突，请刷新设备设置后重试。" : error.message);
   }
 
   function updateQuota(quota: NodeQuotaSummary) {
@@ -767,15 +769,15 @@ export function useGateway(
     onThreadEvent: handleIncomingThreadEvent,
   }));
 
-  async function run(action: () => Promise<unknown>, revisioned = false) {
-    setError("");
+  async function run(action: () => Promise<unknown>, revisioned = false, showError: ErrorSetter = setError) {
+    showError("");
     beginBusy();
     try {
       await action();
       return true;
     } catch (error) {
-      if (revisioned && (error as { code?: number }).code === 409) setError("配置版本冲突，请刷新设备设置后重试。");
-      else report(error as Error);
+      if (revisioned && (error as { code?: number }).code === 409) showError("配置版本冲突，请刷新设备设置后重试。");
+      else report(error as Error, showError);
       return false;
     } finally {
       endBusy();
@@ -873,7 +875,7 @@ export function useGateway(
     });
   }
 
-  function upsertProject(params: ProjectUpsertParams) {
+  function upsertProject(params: ProjectUpsertParams, showError?: ErrorSetter) {
     return run(async () => {
       const saved = await client.projectUpsert(params);
       inFlightDeletedProjects.current?.delete(saved.project_id);
@@ -897,7 +899,7 @@ export function useGateway(
         inFlightProjectOverlay.current?.set(saved.project_id, { deleted: false, project: nextSummary });
         return previous ? rows.map(p => p.project_id === saved.project_id ? nextSummary : p) : [...rows, nextSummary];
       });
-    });
+    }, false, showError);
   }
 
   function deleteProject(project_id: string) {
@@ -912,7 +914,7 @@ export function useGateway(
     });
   }
 
-  function upsertMount(params: MountUpsertParams) {
+  function upsertMount(params: MountUpsertParams, showError?: ErrorSetter) {
     return run(async () => {
       const saved = await client.mountUpsert(params);
       inFlightMountOverlay.current?.set(saved.mount_id, { deleted: false, mount: saved });
@@ -931,7 +933,7 @@ export function useGateway(
         }));
         return next;
       });
-    });
+    }, false, showError);
   }
 
   function deleteMount(mount_id: string) {

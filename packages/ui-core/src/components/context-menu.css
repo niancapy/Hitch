@@ -10,8 +10,8 @@
   max-height: calc(100vh - 16px);
   overflow-y: auto;
   pointer-events: auto;
-  padding: 4px;
-  border-radius: 12px;
+  padding: 8px;
+  border-radius: var(--radius-lg);
   background: var(--bg-popover);
   color: var(--text-primary);
   border: 1px solid var(--border-popover);
@@ -43,18 +43,18 @@
 .hitch-context-menu-item {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   width: 100%;
-  height: 32px;
-  min-height: 32px;
-  padding: 0 12px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 10px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 13px;
-  font-weight: 450;
+  font-weight: 400;
   line-height: 1.25;
   text-align: left;
   cursor: pointer;
@@ -118,7 +118,7 @@
 
 .hitch-context-menu-shortcut {
   margin-left: 12px;
-  font-size: 11.5px;
+  font: 12px/1.5 var(--mono);
   color: var(--text-muted);
   letter-spacing: 0.02em;
   flex-shrink: 0;
@@ -170,9 +170,7 @@
   cursor: pointer;
   background: transparent;
   color: var(--text-muted);
-  transition:
-    transform var(--duration-fast) var(--ease-standard),
-    box-shadow var(--duration-fast) var(--ease-standard);
+  transition: transform var(--duration-fast) var(--ease-standard);
 }
 
 .hitch-context-swatch:hover {
@@ -184,6 +182,7 @@
   background: transparent;
 }
 
-.hitch-context-swatch.is-selected {
-  box-shadow: 0 0 0 2px var(--bg-popover), 0 0 0 3.5px var(--text-primary);
+.hitch-context-swatch.is-selected:not(:focus-visible) {
+  outline: 1px solid var(--text-primary);
+  outline-offset: 2px;
 }

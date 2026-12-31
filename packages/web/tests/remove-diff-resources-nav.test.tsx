@@ -364,8 +364,7 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
     expect(screen.getByRole("button", { name: /回滚到此轮前/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: "从此处换引擎接力" })).toBeTruthy();
 
-    // Collapse Inspector first to verify all diff entries expand it automatically
-    fireEvent.click(screen.getByRole("button", { name: "切换检查器" }));
+    expect(screen.getByRole("button", { name: "切换检查器" }).getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByRole("tab", { name: /^Diff/ })).toBeNull();
 
     // 1. Clicking Timeline touched file opens Studio Inspector Diff tab and focuses src/beta.ts
@@ -564,7 +563,7 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
     expect(await screen.findByText("Updated Windows Beta")).toBeTruthy();
 
     // (a) Windows \\?\C:\Users\dev\repo root + lowercase c:\users\dev\repo\src\Beta.ts focuses src/Beta.ts
-    fireEvent.click(screen.getByRole("button", { name: "切换检查器" }));
+    expect(screen.getByRole("button", { name: "切换检查器" }).getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByRole("tab", { name: /^Diff/ })).toBeNull();
 
     await act(async () => {

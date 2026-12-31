@@ -53,6 +53,7 @@ export type WorkspaceTabBarProps = {
   onTabContextMenu?: (tab: WorkspaceTabItem, event: MouseEvent) => void;
   onNewChat: (adapterSlot?: string) => void;
   onNewTerminal: () => void;
+  onNewTui?: () => void;
   onOpenRecentThread: (threadId: string) => void;
 };
 
@@ -70,6 +71,7 @@ export function WorkspaceTabBar({
   onTabContextMenu,
   onNewChat,
   onNewTerminal,
+  onNewTui,
   onOpenRecentThread,
 }: WorkspaceTabBarProps) {
   const activeRef = useRef<HTMLDivElement>(null);
@@ -315,6 +317,13 @@ export function WorkspaceTabBar({
                 <span className="ws-newtab-item-desc">在工作区目录打开交互 Shell</span>
               </span>
             </button>
+
+            {onNewTui && <button
+              type="button" role="menuitem" className="ws-newtab-item" disabled={busy}
+              onClick={() => { setMenuOpen(false); onNewTui(); }}
+            >
+              <IconTerminal size={14.5} />新建 TUI Worker
+            </button>}
 
             {recentThreads.length > 0 && (
               <>

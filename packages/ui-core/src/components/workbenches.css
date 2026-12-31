@@ -2,23 +2,19 @@
 
 .badge.badge-danger {
   color: var(--status-danger);
-  border-color: color-mix(in srgb, var(--status-danger) 28%, var(--border-subtle));
-  background: var(--status-danger-soft);
+  border-color: currentColor;
 }
 .badge.badge-success {
   color: var(--status-success);
-  border-color: color-mix(in srgb, var(--status-success) 28%, var(--border-subtle));
-  background: var(--status-success-soft);
+  border-color: currentColor;
 }
 .badge.badge-warn {
   color: var(--status-warn);
-  border-color: color-mix(in srgb, var(--status-warn) 30%, var(--border-subtle));
-  background: var(--status-warn-soft);
+  border-color: currentColor;
 }
 .badge.badge-accent {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--border-subtle));
-  background: var(--accent-soft);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
 }
 .badge svg {
   width: 12px;

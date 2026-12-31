@@ -31,6 +31,7 @@ const request: PermissionRequest = {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   sessionStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -445,12 +446,18 @@ it("keeps drafts by request id through push reorder and navigation, then sends o
   expect(screen.getByText(/Codex.*\/example/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText("拒绝理由 r1"), { target: { value: "保留文件" } });
   const second = { ...request, request_id: "r2" };
+  vi.useFakeTimers();
   push("event.inbox_updated", { pending: [second, request] });
   await click("工作区");
   await click("审批");
   expect((screen.getByLabelText("拒绝理由 r1") as HTMLTextAreaElement).value).toBe("保留文件");
   expect((screen.getByLabelText("拒绝理由 r2") as HTMLTextAreaElement).value).toBe("");
-  await act(async () => { fireEvent.click(screen.getAllByText("允许本次")[0]!); });
+  const allow = screen.getAllByRole("button", { name: "允许一次" })[0] as HTMLButtonElement;
+  expect(allow.disabled).toBe(true);
+  act(() => vi.advanceTimersByTime(400));
+  await act(async () => { fireEvent.click(allow); });
+  expect((screen.getByRole("button", { name: "拒绝并继续" }) as HTMLButtonElement).disabled).toBe(true);
+  act(() => vi.advanceTimersByTime(400));
   replies["inbox.list"] = [];
   await click("拒绝并继续");
   expect(calls.filter(c => c.method === "inbox.resolve_permission").map(c => c.params)).toEqual([
@@ -458,8 +465,11 @@ it("keeps drafts by request id through push reorder and navigation, then sends o
     { target_node_id: "local", request_id: "r1", decision: "reject_once", reason: "保留文件" },
   ]);
   push("event.inbox_updated", { pending: [second] });
+  expect((screen.getByRole("button", { name: "中止本轮" }) as HTMLButtonElement).disabled).toBe(true);
+  act(() => vi.advanceTimersByTime(400));
+  vi.useRealTimers();
   await click("中止本轮");
-  expect(calls).toContainEqual({ method: "thread.cancel", params: { thread_id: "t", turn_id: "turn" } });
+  expect(calls).toContainEqual({ method: "thread.cancel", params: { target_node_id: "local", thread_id: "t", turn_id: "turn" } });
 });
 
 it("synchronizes both themes, favicon and browser chrome and opens mobile Inspector Diff", async () => {
@@ -641,6 +651,7 @@ async function draftTerminalReview() {
   await attached;
   expect(gateway.calls).toContainEqual({ method: "pty.attach",
     params: { pty_id: "p", target_node_id: "local", last_byte_offset: 0 } });
+  await click("查看 Diff");
   const review = within(screen.getByLabelText("工作区变更"));
   fireEvent.click(review.getByText("removed"));
   fireEvent.change(review.getByLabelText("行批注"), { target: { value: "first" } });
@@ -748,6 +759,7 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   replies["pty.spawn"] = tui;
   replies["pty.attach"] = { ...tui, snapshot_base64: "" };
   await click("Codex · t");
+  await click("查看 Diff");
   await click("新建 Worker");
   typeIn("Agent", "system_pi");
   await click("终端");
@@ -825,6 +837,7 @@ it("addresses the standalone PTY worktree and opens a single automatic shell the
   typeIn("目录策略", "new");
   await click("启动 Worker");
   const drawer = await screen.findByLabelText("终端抽屉");
+  await click("查看 Diff");
   expect(calls).toContainEqual({ method: "workspace.diff", params: { thread_id: "worker", turn_id: "worker" } });
   expect(calls.filter(c => c.method === "pty.spawn").map(c => c.params)).toEqual([
     expect.objectContaining({ cwd: "/repo", create_new_worktree: true }),
@@ -2074,7 +2087,8 @@ it("P1-5: prevents duplicate inbox.resolve_permission across tab switches, unrel
 
   // Switch to Inbox page -> same request_id MUST also be disabled there
   await click("审批");
-  const inboxAllowBtn = screen.getByRole("button", { name: "允许本次" }) as HTMLButtonElement;
+  const inbox = within(screen.getByRole("region", { name: "跨会话审批" }));
+  const inboxAllowBtn = inbox.getByRole("button", { name: "允许一次" }) as HTMLButtonElement;
   expect(inboxAllowBtn.disabled).toBe(true);
   fireEvent.click(inboxAllowBtn);
   expect(calls.filter(c => c.method === "inbox.resolve_permission")).toHaveLength(1);
@@ -2082,12 +2096,12 @@ it("P1-5: prevents duplicate inbox.resolve_permission across tab switches, unrel
   // Failure unlocks and shows error
   await act(async () => { resolvePerm(new Error("permission error")); });
   expect(screen.getByRole("alert").textContent).toContain("permission error");
-  expect((screen.getByRole("button", { name: "允许本次" }) as HTMLButtonElement).disabled).toBe(false);
+  expect((inbox.getByRole("button", { name: "允许一次" }) as HTMLButtonElement).disabled).toBe(false);
 
   // Retry succeeds and removes item
   replies["inbox.resolve_permission"] = null;
   replies["inbox.list"] = [];
-  await click("允许本次");
+  await act(async () => { fireEvent.click(inbox.getByRole("button", { name: "允许一次" })); });
   expect(calls.filter(c => c.method === "inbox.resolve_permission")).toHaveLength(2);
   expect(screen.queryByText("bash.exec")).toBeNull();
 });
@@ -2393,7 +2407,7 @@ it("R2-New-P0: failed thread.create and unsent blank-page drafts stay recoverabl
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Failed create A2\n\nNew draft C");
 });
 
-it("R2-P1-1: late thread.create does not steal focus or draft C after closing last tab or navigating to Inbox", async () => {
+it("R2-P1-1: late thread.create does not steal focus or draft C after closing last tab or navigating to Hosts", async () => {
   let resolveCreate1!: (value: unknown) => void;
   let resolveCreate2!: (value: unknown) => void;
   const { calls, replies } = await mount(false, undefined, ["t1"], {
@@ -2420,19 +2434,19 @@ it("R2-P1-1: late thread.create does not steal focus or draft C after closing la
   expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("Draft C after close");
   expect(calls.some(c => c.method === "thread.subscribe" && (c.params as { thread_id: string }).thread_id === "new-after-close")).toBe(false);
 
-  // Scenario B: blank page sends B -> navigate to Inbox ("审批") -> late create resolves
+  // Scenario B: blank page sends B -> navigate to Hosts ("网格主机") -> late create resolves
   replies["thread.create"] = () => new Promise(resolve => { resolveCreate2 = resolve; });
   replies["thread.prompt"] = "turn-b";
   typeIn("消息", "Prompt B");
   await click("发送");
-  await click("审批");
+  await click("网格主机");
 
   await act(async () => {
-    resolveCreate2({ thread_id: "new-while-inbox", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
+    resolveCreate2({ thread_id: "new-while-hosts", adapter: { slot: "codex" }, origin_node_id: "local", workspace_path: "/example" });
   });
-  // Must stay on Inbox page (pressed) and NOT steal focus back to studio or subscribe leaked thread
-  expect(screen.getByRole("button", { name: "审批" }).getAttribute("aria-pressed")).toBe("true");
-  expect(calls.some(c => c.method === "thread.subscribe" && (c.params as { thread_id: string }).thread_id === "new-while-inbox")).toBe(false);
+  // Must stay on Hosts page (pressed) and NOT steal focus back to studio or subscribe leaked thread
+  expect(screen.getByRole("button", { name: "网格主机" }).getAttribute("aria-pressed")).toBe("true");
+  expect(calls.some(c => c.method === "thread.subscribe" && (c.params as { thread_id: string }).thread_id === "new-while-hosts")).toBe(false);
 });
 
 it("R2-P1-2: locks newly created thread before activation through prompt in-flight and pre-turn_started window so follow-ups enqueue", async () => {
@@ -2844,4 +2858,114 @@ it("never calls retired bot/group/takeover/proposal RPCs, filters legacy bot_hom
   expect(screen.queryByText("Legacy Review Issue")).toBeNull();
   expect(screen.queryByText("创建 Bot · Editor")).toBeNull();
   expect(screen.getByText("当前没有待处理的权限请求")).toBeTruthy();
+});
+
+it("Orca keeps the live composer and tab through approvals, hosts, settings and Escape", async () => {
+  const { calls } = await mount(false, undefined, ["t"], { "thread.subscribe": [] });
+  await click("Codex · t");
+  typeIn("消息", "保留现场");
+  const composer = screen.getByLabelText("消息");
+  const tabs = screen.getByRole("navigation", { name: "会话标签" });
+  expect(document.querySelector("header.topbar")?.contains(tabs)).toBe(true);
+  expect(screen.queryByLabelText("终端抽屉")).toBeNull();
+  expect(screen.queryByRole("tab", { name: "Diff" })).toBeNull();
+  await click("审批");
+  expect(screen.getByLabelText("消息")).toBe(composer);
+  expect(screen.getByRole("navigation", { name: "会话标签" })).toBe(tabs);
+  typeIn("拒绝理由 r1", "先检查");
+  await click("回到原会话 · Read");
+  expect(document.activeElement?.closest(".approval-bar")).toBeTruthy();
+  expect(within(screen.getByRole("region", { name: "当前会话待审批" })).getByDisplayValue("先检查")).toBeTruthy();
+  await click("工作区");
+  expect(screen.getByLabelText("消息")).toBe(composer);
+  for (const page of ["网格主机", "设备设置"]) {
+    await click(page);
+    expect(document.querySelector(".sidebar-shell")).toBeNull();
+    expect(screen.queryByRole("navigation", { name: "会话标签" })).toBeNull();
+    if (page === "网格主机") fireEvent.keyDown(window, { key: "Escape" });
+    else await click("工作区");
+    expect(screen.getByRole("button", { name: "Codex · t" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByDisplayValue("保留现场")).toBe(composer);
+  }
+  expect(calls.filter(c => c.method === "thread.subscribe").map(c => c.params)).toEqual([expect.objectContaining({ thread_id: "t" })]);
+  await click("查看 Diff");
+  expect(screen.getByRole("tab", { name: "Diff" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("separator", { name: "调整检查器宽度" }).getAttribute("aria-valuenow")).toBe("360");
+});
+
+it("Orca resolves another session's request in place and jumps to a specific pending request", async () => {
+  const allow = { ...request, thread_id: "t2", tool_name: "Read other", options: ["allow_once", "allow_always", "reject_once"] };
+  const edit = { ...request, request_id: "r2", thread_id: "t2", tool_name: "Edit other" };
+  const { calls, replies } = await mount(false, undefined, ["t1", "t2"], {
+    "inbox.list": [allow, edit], "thread.subscribe": [],
+  });
+  await click("Codex · t1");
+  typeIn("消息", "保留 t1");
+  await click("审批");
+  const panel = within(screen.getByRole("region", { name: "跨会话审批" }));
+  typeIn("拒绝理由 r2", "保护文件");
+  await click("回到原会话 · Edit other");
+  const bar = within(screen.getByRole("region", { name: "当前会话待审批" }));
+  expect(bar.getByLabelText("审批拒绝理由 r2")).toBe(document.activeElement);
+  expect(bar.getByDisplayValue("保护文件")).toBeTruthy();
+  await click("Codex · t1");
+  replies["inbox.list"] = [edit];
+  await act(async () => { fireEvent.click(panel.getAllByRole("button", { name: "始终允许" })[0]!); });
+  expect(calls).toContainEqual({ method: "inbox.resolve_permission", params: {
+    target_node_id: "local", request_id: "r1", decision: "allow_always",
+  } });
+  expect(screen.getByDisplayValue("保留 t1")).toBeTruthy();
+  fireEvent.click(panel.getByRole("button", { name: "全部" }));
+  expect(panel.getByText("Read other").closest("article")?.textContent).toContain("始终允许");
+  fireEvent.click(panel.getByRole("button", { name: "待处理" }));
+  expect(panel.queryByText("Read other")).toBeNull();
+  expect(panel.getByDisplayValue("保护文件")).toBeTruthy();
+});
+
+it("Orca guards a replaced approval at the end of a non-empty list for 400ms", async () => {
+  const second = { ...request, request_id: "r2" };
+  const { calls, push, replies } = await mount(false, undefined, ["t"], { "inbox.list": [request, second] });
+  await click("审批");
+  vi.useFakeTimers();
+  replies["inbox.list"] = [request];
+  const action = (name: string) => screen.getAllByRole("button", { name })[1] as HTMLButtonElement;
+  await act(async () => { fireEvent.click(action("允许一次")); });
+  push("event.permission_requested", { ...request, request_id: "r3" });
+  act(() => vi.advanceTimersByTime(399));
+  expect(action("允许一次").disabled).toBe(true);
+  expect(action("中止本轮").disabled).toBe(true);
+  fireEvent.click(action("允许一次"));
+  expect(calls.filter(c => c.method === "inbox.resolve_permission")).toHaveLength(1);
+  act(() => vi.advanceTimersByTime(1));
+  expect(action("允许一次").disabled).toBe(false);
+  expect(action("中止本轮").disabled).toBe(false);
+});
+
+it("Orca skips the current tab on both sides of a closed history entry", async () => {
+  await mount(false, undefined, ["x", "a", "b", "y"], { "thread.subscribe": [] });
+  for (const id of ["x", "a", "b", "a", "y"]) await click("Codex · " + id);
+  await click("关闭 Codex · b");
+  for (const [direction, expected] of [["后退", "a"], ["后退", "x"], ["前进", "a"], ["前进", "y"]] as const) {
+    await click(direction);
+    expect(screen.getByRole("button", { name: "Codex · " + expected }).getAttribute("aria-pressed")).toBe("true");
+  }
+});
+
+it("Orca keeps approval errors visible inside a compact sheet with the draft intact", async () => {
+  await mount(true, undefined, ["t"], { "inbox.resolve_permission": new Error("审批失败") });
+  await click("审批");
+  typeIn("拒绝理由 r1", "等确认");
+  await click("拒绝并继续");
+  const panel = within(screen.getByRole("region", { name: "跨会话审批" }));
+  expect(panel.getByRole("alert").textContent).toContain("审批失败");
+  expect(panel.getByDisplayValue("等确认")).toBeTruthy();
+});
+
+it("Orca surfaces approval errors in zen mode after hiding Diff", async () => {
+  await mount(false, undefined, ["t"], { "thread.subscribe": [], "inbox.resolve_permission": new Error("审批失败") });
+  await click("Codex · t");
+  await click("查看 Diff");
+  await click("禅模式");
+  await click("允许一次");
+  expect(screen.getByRole("alert").textContent).toContain("审批失败");
 });
