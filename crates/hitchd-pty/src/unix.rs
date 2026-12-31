@@ -19,7 +19,29 @@ pub(super) struct ProcessTree {
     child: Box<dyn Child + Send + Sync>,
 }
 
+// portable-pty closes Rust's exec error pipe before exec, hiding a missing shebang interpreter.
+fn check_interpreter(program: &std::ffi::OsStr) -> io::Result<()> {
+    use std::{io::Read, os::unix::ffi::OsStrExt, path::Path};
+
+    let mut header = [0; 256];
+    let Ok(n) = std::fs::File::open(program).and_then(|mut file| file.read(&mut header)) else {
+        return Ok(()); // Execute-only files need not be readable.
+    };
+    let Some(line) = header[..n].strip_prefix(b"#!") else {
+        return Ok(());
+    };
+    let line = line.trim_ascii_start();
+    if let Some(end) = line.iter().position(u8::is_ascii_whitespace) {
+        let interpreter = Path::new(std::ffi::OsStr::from_bytes(&line[..end]));
+        if interpreter.is_absolute() {
+            interpreter.metadata()?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn open(command: CommandBuilder, size: PtySize) -> io::Result<(Master, Process)> {
+    check_interpreter(&command.get_argv()[0])?;
     let pair = native_pty_system()
         .openpty(size)
         .map_err(io::Error::other)?;
@@ -44,7 +66,7 @@ pub(super) fn open(command: CommandBuilder, size: PtySize) -> io::Result<(Master
     let mut child = pair
         .slave
         .spawn_command(command)
-        .map_err(io::Error::other)?;
+        .map_err(|err| err.downcast::<io::Error>().unwrap_or_else(io::Error::other))?;
     let Some(pid) = child.process_id() else {
         child.kill()?;
         child.wait()?;

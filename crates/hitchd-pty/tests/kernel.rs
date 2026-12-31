@@ -276,6 +276,121 @@ async fn input_claims_control_and_detach_releases_without_killing() {
 }
 
 #[tokio::test]
+async fn missing_tui_command_reports_the_engine_without_private_settings() {
+    let f = Fixture::new(|config, dir| {
+        let slot = &mut config.agents.codex;
+        slot.tui_command = Some(dir.join("private-command").to_str().unwrap().into());
+        slot.extra_env.insert("PATH".into(), "private-path".into());
+    });
+    let err = f.manager.spawn(f.request(""), "A").await.unwrap_err();
+    let message = err.to_string();
+    assert!(matches!(err, PtyError::Io(ref cause) if cause.kind() == std::io::ErrorKind::NotFound));
+    assert!(message.contains("codex") && message.contains("设备设置"));
+    assert!(!message.contains("private-"));
+    assert_eq!(f.registry.active_session_count(), 0);
+    assert!(f.storage.list_pty_sessions(None, false).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_script_interpreter_reports_executable_failure_after_resolution() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(|config, dir| {
+        fs::create_dir(dir.join("tools")).unwrap();
+        let path = dir.join("tools/private-launcher");
+        fs::write(&path, "#!/missing-fixture-interpreter\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        config.agents.codex.tui_command = Some("tools/private-launcher".into());
+    });
+    let err = f.manager.spawn(f.request(""), "A").await.unwrap_err();
+    let message = err.launch_diagnostic().unwrap();
+    assert!(message.contains("codex") && message.contains("解释器"));
+    assert!(!message.contains("private-"));
+    assert!(matches!(err, PtyError::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gui_path_reaches_tui_shell_and_system_pi_children() {
+    use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+    use std::os::unix::fs::PermissionsExt;
+
+    // The hydrated PATH is process-cached. Isolate it from concurrent tests.
+    if std::env::var_os("HITCH_PTY_GUI_TEST").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        let slot_bin = home.path().join("work:1/slot");
+        fs::create_dir_all(&slot_bin).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        for (dir, marker) in [(&bin, "hydrated"), (&slot_bin, "override")] {
+            for (name, script) in [
+                (
+                    "fixture-cli",
+                    format!("printf {marker}-; exec fixture-helper"),
+                ),
+                ("fixture-helper", format!("echo {marker}; exec /bin/cat")),
+            ] {
+                let path = dir.join(name);
+                fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let spec = ManagedCommandSpec::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gui_path_reaches_tui_shell_and_system_pi_children",
+            ])
+            .env("HITCH_PTY_GUI_TEST", "1")
+            .env_remove("HITCH_DISABLE_PATH_HYDRATION")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env("HOME", home.path())
+            .env("HITCH_HOME", home.path())
+            .env("SHELL", "/bin/sh")
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        let output = spawn_and_capture(spec, Duration::from_secs(30))
+            .await
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && report.contains("1 passed"),
+            "{report}"
+        );
+        return;
+    }
+
+    let f = Fixture::new(|config, _| {
+        config.agents.codex.tui_command = Some("fixture-cli".into());
+        let pi = &mut config.agents.system_pi;
+        pi.enabled = true;
+        pi.tui_command = Some("fixture-cli".into());
+        pi.extra_env.insert("PATH".into(), "slot:/usr/bin".into());
+    });
+    let mut req = f.request("");
+    let shell = PtySessionKind::PlainShell {
+        shell_override: Some("fixture-cli".into()),
+    };
+    let pi = PtySessionKind::AgentTuiWorker {
+        adapter: AdapterKind::SystemPi,
+        model: None,
+        effort: None,
+        extra_args: vec![],
+    };
+    let home = std::env::home_dir().unwrap();
+    for (kind, cwd, marker) in [
+        (req.session_kind.clone(), None, "hydrated-hydrated"),
+        (shell, None, "hydrated-hydrated"),
+        (pi, Some(home.join("work:1")), "override-override"),
+    ] {
+        req.session_kind = kind;
+        req.cwd = cwd.as_ref().map(|p| p.to_str().unwrap().into());
+        let session = f.manager.spawn(req.clone(), "A").await.unwrap();
+        assert_eq!(Path::new(&session.cwd), cwd.as_ref().unwrap_or(&home));
+        assert_eq!(f.until(&session.pty_id, marker).await.trim(), marker);
+        f.manager.kill(&session.pty_id).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn disabled_slot_is_rejected_before_worktree_creation() {
     let f = Fixture::new(|config, _| config.agents.codex.enabled = false);
     let mut req = f.request("require('fs').writeFileSync('started', 'yes')");

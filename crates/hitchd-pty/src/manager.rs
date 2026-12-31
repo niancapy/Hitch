@@ -422,9 +422,11 @@ impl PtySessionManager {
         let config = self.registry.config();
         let cwd = match request.cwd.as_deref() {
             Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
-            Some(_) => return Err(PtyError::Invalid("absolute cwd required")),
+            Some(_) => return Err(PtyError::Invalid("工作目录必须是绝对路径。")),
             None if request.create_new_worktree => {
-                return Err(PtyError::Invalid("repository cwd required"));
+                return Err(PtyError::Invalid(
+                    "创建工作树时请选择 Git 仓库作为工作目录。",
+                ));
             }
             None => tui_launcher::user_home()?,
         };
@@ -501,7 +503,8 @@ impl PtySessionManager {
                 settings.scrollback_ring_bytes,
                 summary.clone(),
                 owner,
-            )?;
+            )
+            .map_err(|err| tui_launcher::launch_error(&summary.session_kind, err.kind()))?;
             let (stop, requests) = mpsc::sync_channel(1);
             let (finished, done) = watch::channel(None);
             let handle = LivePtyHandle {

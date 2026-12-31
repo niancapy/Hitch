@@ -1,6 +1,7 @@
 use crate::PtyError;
 use hitchd_acp::{
     config::{HitchHomePaths, SystemPiMirror, TerminalAndSurfaceConfig},
+    env_path::{effective_path, hydrated_path, is_path_env_key, resolve_executable},
     process_cage::ManagedCommandSpec,
     registry::ActiveSessionLease,
 };
@@ -12,15 +13,12 @@ use std::{
 };
 
 #[cfg(windows)]
-fn shell() -> PathBuf {
-    ["pwsh.exe", "powershell.exe"]
-        .into_iter()
-        .find_map(|name| which::which(name).ok())
-        .unwrap_or_else(|| "cmd.exe".into())
+fn shell(path: &str) -> PathBuf {
+    resolve_executable(&["pwsh.exe", "powershell.exe"], path).unwrap_or_else(|| "cmd.exe".into())
 }
 
 #[cfg(unix)]
-fn shell() -> PathBuf {
+fn shell(_path: &str) -> PathBuf {
     env::var_os("SHELL")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -34,24 +32,72 @@ fn shell() -> PathBuf {
         })
 }
 
-fn program(adapter: &AdapterKind, home: &HitchHomePaths) -> Result<PathBuf, PtyError> {
-    Ok(match adapter {
-        AdapterKind::Codex => "codex".into(),
-        AdapterKind::Antigravity => "agy".into(),
-        AdapterKind::Claude => "claude".into(),
-        AdapterKind::BuiltinPi => home
-            .builtin_pi_agent_dir()
-            .parent()
-            .unwrap()
-            .join("node_modules/.bin/pi"),
-        AdapterKind::SystemPi => "pi".into(),
-        AdapterKind::Omp => "omp".into(),
-        AdapterKind::CustomAcp { .. } => return Err(PtyError::Invalid("unsupported TUI adapter")),
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct LaunchDiagnostic(String);
+
+fn diagnostic(kind: io::ErrorKind, message: impl Into<String>) -> PtyError {
+    io::Error::new(kind, LaunchDiagnostic(message.into())).into()
+}
+
+impl PtyError {
+    // Native PTY errors can include the entire PATH and configured command.
+    pub fn launch_diagnostic(&self) -> Option<&str> {
+        let Self::Io(err) = self else { return None };
+        Some(&err.get_ref()?.downcast_ref::<LaunchDiagnostic>()?.0)
+    }
+}
+
+fn command_name(kind: &PtySessionKind) -> &'static str {
+    let PtySessionKind::AgentTuiWorker { adapter, .. } = kind else {
+        return "Shell";
+    };
+    match adapter {
+        AdapterKind::Codex => "codex",
+        AdapterKind::Antigravity => "agy",
+        AdapterKind::Claude => "claude",
+        AdapterKind::BuiltinPi | AdapterKind::SystemPi => "pi",
+        AdapterKind::Omp => "omp",
+        AdapterKind::CustomAcp { .. } => "自定义 TUI",
+    }
+}
+
+pub(super) fn launch_error(kind: &PtySessionKind, cause: io::ErrorKind) -> PtyError {
+    let name = command_name(kind);
+    let message = match cause {
+        io::ErrorKind::NotFound => {
+            format!("无法启动 {name}，请检查目标设备上的启动命令及其脚本解释器。")
+        }
+        io::ErrorKind::PermissionDenied => {
+            format!("无法启动 {name}，请检查命令执行权限和工作目录访问权限。")
+        }
+        _ => format!("无法为 {name} 启动终端，请检查目标设备的终端资源和启动命令。"),
+    };
+    diagnostic(cause, message)
+}
+
+pub(super) fn user_home() -> Result<PathBuf, PtyError> {
+    env::home_dir().ok_or_else(|| {
+        diagnostic(
+            io::ErrorKind::NotFound,
+            "无法确定目标设备的主目录，请选择工作目录。",
+        )
     })
 }
 
-pub(super) fn user_home() -> io::Result<PathBuf> {
-    env::home_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing user home"))
+fn resolve_program(mut program: PathBuf, cwd: &Path, path: &str) -> Option<PathBuf> {
+    if program.is_relative() && program.components().nth(1).is_some() {
+        program = cwd.join(program);
+    }
+    let entries = || env::split_paths(path).filter(|dir| !dir.as_os_str().is_empty());
+    if program.is_absolute() || entries().all(|dir| dir.is_absolute()) {
+        return resolve_executable(&[&program.to_string_lossy()], path);
+    }
+    // A session cwd can itself contain the PATH separator, so never join it back into PATH.
+    entries().find_map(|dir| {
+        let candidate = cwd.join(dir).join(&program);
+        resolve_executable(&[&candidate.to_string_lossy()], "")
+    })
 }
 
 pub(super) fn launch(
@@ -61,21 +107,42 @@ pub(super) fn launch(
     config: &TerminalAndSurfaceConfig,
     lease: Option<&ActiveSessionLease>,
 ) -> Result<(CommandBuilder, Option<SystemPiMirror>), PtyError> {
-    if !cwd.metadata()?.is_dir() {
-        return Err(PtyError::Invalid("cwd must be a directory"));
+    let metadata = cwd.metadata().map_err(|err| {
+        diagnostic(
+            err.kind(),
+            "工作目录不存在或无法访问，请检查目标设备的挂载路径和权限。",
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(PtyError::Invalid("工作目录指向了文件，请选择文件夹。"));
     }
+    let hydrated = hydrated_path();
+    let path = lease.map_or(hydrated.as_str(), |lease| {
+        effective_path(&hydrated, &lease.slot.config.extra_env)
+    });
+    let resolve = |program| {
+        resolve_program(program, cwd, path).ok_or_else(|| {
+            let name = command_name(&request.session_kind);
+            diagnostic(
+                io::ErrorKind::NotFound,
+                format!(
+                    "找不到或无法执行 {name}，请检查目标设备上的安装，或在设备设置中配置启动命令。"
+                ),
+            )
+        })
+    };
     let mut mirror = None;
     let mut cmd = match &request.session_kind {
         PtySessionKind::PlainShell { shell_override } => {
-            let path = shell_override
+            let program = shell_override
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
                     (!config.default_shell.is_empty()).then_some(config.default_shell.as_str())
                 })
                 .map(PathBuf::from)
-                .unwrap_or_else(shell);
-            let mut cmd = CommandBuilder::new(path);
+                .unwrap_or_else(|| shell(path));
+            let mut cmd = CommandBuilder::new(resolve(program)?);
             cmd.args(&config.default_shell_args);
             #[cfg(unix)]
             if config.default_shell_args.is_empty() {
@@ -90,13 +157,13 @@ pub(super) fn launch(
             extra_args,
         } => {
             let slot = &lease.unwrap().slot.config;
-            let mut configured = slot.tui_command.as_deref().filter(|s| !s.is_empty());
+            let mut configured = slot.tui_command.as_deref().filter(|s| !s.trim().is_empty());
             if matches!(
                 adapter,
                 AdapterKind::BuiltinPi | AdapterKind::SystemPi | AdapterKind::Omp
             ) {
-                configured =
-                    configured.or_else(|| slot.binary_path.as_deref().filter(|s| !s.is_empty()));
+                configured = configured
+                    .or_else(|| slot.binary_path.as_deref().filter(|s| !s.trim().is_empty()));
                 if slot.tui_extra_args.iter().chain(extra_args).any(|arg| {
                     matches!(
                         arg.split('=').next(),
@@ -108,10 +175,24 @@ pub(super) fn launch(
             }
             let executable = match configured {
                 Some(command) => PathBuf::from(command),
-                None => program(adapter, home)?,
+                None if *adapter == AdapterKind::BuiltinPi => {
+                    std::path::absolute(home.builtin_pi_agent_dir())?
+                        .parent()
+                        .unwrap()
+                        .join("node_modules/.bin/pi")
+                }
+                None if matches!(adapter, AdapterKind::CustomAcp { .. }) => {
+                    return Err(PtyError::Invalid(
+                        "请先在设备设置中配置自定义 TUI 的启动命令。",
+                    ));
+                }
+                None => command_name(&request.session_kind).into(),
             };
-            let mut cmd = CommandBuilder::new(executable);
+            let mut cmd = CommandBuilder::new(resolve(executable)?);
             for (key, value) in &slot.extra_env {
+                if is_path_env_key(key) {
+                    continue;
+                }
                 let name = key.to_ascii_uppercase();
                 if !name.starts_with("HITCH_")
                     && !matches!(
@@ -145,11 +226,8 @@ pub(super) fn launch(
                     {
                         spec = spec.env(key, value);
                     }
-                    mirror = Some(SystemPiMirror::prepare(
-                        home,
-                        &mut spec,
-                        cmd.get_env("PATH"),
-                    )?);
+                    mirror = Some(SystemPiMirror::prepare(home, &mut spec, Some(path.as_ref()))
+                        .map_err(|err| diagnostic(err.kind(), "无法准备 Pi 的隔离副本，请检查目标设备上的 Pi 安装和目录权限。"))?);
                     cmd.get_argv_mut()[0] = spec.program;
                     cmd.env_remove("PI_MANAGED_INSTALL_ROOT");
                     for (key, value) in spec.env {
@@ -179,6 +257,7 @@ pub(super) fn launch(
         }
     };
     cmd.cwd(cwd);
+    cmd.env("PATH", path);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("LANG", "en_US.UTF-8");

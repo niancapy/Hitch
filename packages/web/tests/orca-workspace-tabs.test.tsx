@@ -512,6 +512,40 @@ it("Orca manages only the selected project's mounts and locks a newly bound remo
   }) });
 });
 
+it("shows TUI engine icons and models, and keeps dismissible spawn errors local to the dialog", async () => {
+  const missing = "找不到 codex，请在设备设置中检查命令路径。";
+  const invalid = "工作目录不存在，请检查挂载路径。";
+  const { calls } = await mountApp({ replies: {
+    "pty.spawn": vi.fn().mockReturnValueOnce(new Error(missing)).mockReturnValue(new Error(invalid)),
+  } });
+  const open = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "在 Mac 主仓库 新建会话或终端" }));
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "新建 TUI Worker" })); });
+    return within(screen.getByRole("dialog", { name: "新建 TUI Worker" }));
+  };
+  const dialog = await open();
+  const codex = dialog.getByRole("button", { name: "Codex" });
+  expect(codex.querySelectorAll("svg")).toHaveLength(2);
+  expect(codex.textContent).toContain("gpt-5.4");
+  await act(async () => { fireEvent.click(codex); });
+  expect(dialog.getByRole("alert").textContent).toContain(missing);
+  expect(calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({
+    target_node_id: "local", cwd: "/Users/dev/Code/Hitch", mount_id: "mnt-mac", project_id: "proj-hitch",
+    initial_cols: 100, initial_rows: 30, create_new_worktree: false,
+    session_kind: { kind: "agent_tui_worker", adapter: { slot: "codex" }, model: "gpt-5.4", effort: "medium", extra_args: [] },
+  }) });
+  await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Hitch Agent" })); });
+  expect(dialog.queryByText(missing)).toBeNull();
+  expect(dialog.getByRole("alert").textContent).toContain(invalid);
+  fireEvent.click(dialog.getByRole("button", { name: "关闭错误" }));
+  expect(dialog.queryByRole("alert")).toBeNull();
+  await act(async () => { fireEvent.click(codex); });
+  expect(dialog.getByRole("alert").textContent).toContain(invalid);
+  fireEvent.click(dialog.getByRole("button", { name: "关闭" }));
+  expect(screen.queryByText(invalid)).toBeNull();
+  expect((await open()).queryByRole("alert")).toBeNull();
+});
+
 it("Orca opens a separate resizable drawer and targets a different workspace's TUI without borrowing its chat node", async () => {
   const { calls } = await mountApp();
   const button = (name: string) => screen.getByRole("button", { name });

@@ -81,7 +81,25 @@ impl PtyGatewayService for PtySessionManager {
         request: PtySpawnRequest,
         client_id: &str,
     ) -> RpcResult<PtySessionSummary> {
-        self.spawn(request, client_id).await.map_err(pty_error)
+        self.spawn(request, client_id)
+            .await
+            .map_err(|err| match err {
+                PtyError::Invalid(reason) => error(-32602, reason),
+                PtyError::Io(_) => error(
+                    -32603,
+                    err.launch_diagnostic()
+                        .unwrap_or("无法准备终端运行目录，请检查目标设备的配置和文件权限。"),
+                ),
+                PtyError::Workspace(_) => {
+                    error(-32603, "无法创建工作树，请检查 Git 仓库和工作树目录权限。")
+                }
+                PtyError::Storage(_) => error(
+                    -32603,
+                    "无法保存终端会话，请检查目标设备的存储空间和写入权限。",
+                ),
+                PtyError::Join(_) => error(-32603, "终端启动任务中断，请重试。"),
+                other => pty_error(other),
+            })
     }
 
     async fn list(&self, params: PtyListParams) -> RpcResult<Vec<PtySessionSummary>> {

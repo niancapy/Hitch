@@ -200,6 +200,61 @@ pub(super) async fn output_until(
 }
 
 #[tokio::test]
+async fn tui_spawn_diagnoses_missing_cli_and_invalid_cwd_without_echoing_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.agents.codex.tui_command = Some("private-missing-cli".into());
+    config.agents.codex.extra_env.insert(
+        "PATH".into(),
+        dir.path().join("private-bin").to_str().unwrap().into(),
+    );
+    config.save_atomic(&home).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let mut params = json!({
+        "target_node_id":server.node, "cwd":server.dir.path(), "create_new_worktree":false,
+        "session_kind":{"kind":"agent_tui_worker","adapter":{"slot":"codex"},"extra_args":[]},
+        "initial_cols":100,"initial_rows":30
+    });
+    let reply = call(&mut ws, "pty.spawn", params.clone()).await;
+    assert_eq!(reply["error"]["code"], -32603);
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("codex") && message.contains("设备设置"),
+        "{message}"
+    );
+    assert!(!reply.to_string().contains("private-"));
+    let file = server.dir.path().join("private-file");
+    fs::write(&file, "").unwrap();
+    for (cwd, code) in [
+        (json!(server.dir.path().join("private-missing")), -32603),
+        (json!(file), -32602),
+        (json!(""), -32602),
+    ] {
+        params["cwd"] = cwd;
+        let reply = call(&mut ws, "pty.spawn", params.clone()).await;
+        assert_eq!(reply["error"]["code"], code);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("工作目录")
+        );
+        assert!(!reply.to_string().contains("private-"));
+    }
+    assert!(
+        server
+            .hub
+            .storage
+            .list_pty_sessions(None, false)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn shell_reconnect_diff_and_tree_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let home = HitchHomePaths::new(dir.path());
