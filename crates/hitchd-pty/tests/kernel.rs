@@ -435,6 +435,7 @@ async fn builtin_pi_edits_an_isolated_worktree_and_only_metadata_is_stored() {
         .unwrap();
     let mut req = f.request("");
     req.cwd = Some(source.to_str().unwrap().into());
+    req.title = None;
     req.create_new_worktree = true;
     req.session_kind = PtySessionKind::AgentTuiWorker {
         adapter: AdapterKind::BuiltinPi,
@@ -478,6 +479,8 @@ async fn builtin_pi_edits_an_isolated_worktree_and_only_metadata_is_stored() {
         PtySessionType::AgentTuiWorker(AdapterKind::BuiltinPi)
     );
     assert_eq!(record.command_line, "node");
+    assert_eq!(record.title, "node");
+    assert_eq!(session.title, "node");
     assert!(record.transcript_path.is_none());
     let list = |running| PtyListParams {
         project_id: session.project_id.clone(),
@@ -569,6 +572,27 @@ async fn configured_ring_and_manager_drop() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn default_tui_title_and_command_exclude_pathext() {
+    let f = Fixture::new(|config, dir| {
+        fs::write(dir.join("codex.cmd"), "@echo shim-ready\r\n").unwrap();
+        let slot = &mut config.agents.codex;
+        slot.tui_command = None;
+        slot.extra_env
+            .insert("Path".into(), dir.to_str().unwrap().into());
+    });
+    let mut req = f.request("");
+    req.title = None;
+    let session = f.manager.spawn(req, "A").await.unwrap();
+    f.until(&session.pty_id, "shim-ready").await;
+    f.manager.kill(&session.pty_id).await.unwrap();
+    let record = f.storage.get_pty_session(&session.pty_id).unwrap().unwrap();
+    assert_eq!(session.title, "codex");
+    assert_eq!(record.title, "codex");
+    assert_eq!(record.command_line, "codex");
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn batch_shim_and_failed_spawn() {
     let f = Fixture::new(|config, dir| {
         let shim = dir.join("agent shim.cmd");
@@ -590,6 +614,9 @@ async fn batch_shim_and_failed_spawn() {
     let bytes = f.attach(&id, "A", 0).await.snapshot_bytes;
     assert_eq!(code, Some(4), "{:?}", String::from_utf8_lossy(&bytes));
     assert!(String::from_utf8_lossy(&bytes).contains("arg=two words"));
+    let record = f.storage.get_pty_session(&id).unwrap().unwrap();
+    assert_eq!(record.command_line, "agent shim.cmd");
+    assert_eq!(record.title, "test");
     assert!(!bytes.starts_with(b"\x1b[6n"));
     let mut req = f.request("");
     req.session_kind = PtySessionKind::PlainShell {

@@ -106,7 +106,7 @@ pub(super) fn launch(
     home: &HitchHomePaths,
     config: &TerminalAndSurfaceConfig,
     lease: Option<&ActiveSessionLease>,
-) -> Result<(CommandBuilder, Option<SystemPiMirror>), PtyError> {
+) -> Result<(CommandBuilder, Option<SystemPiMirror>, String), PtyError> {
     let metadata = cwd.metadata().map_err(|err| {
         diagnostic(
             err.kind(),
@@ -120,8 +120,14 @@ pub(super) fn launch(
     let path = lease.map_or(hydrated.as_str(), |lease| {
         effective_path(&hydrated, &lease.slot.config.extra_env)
     });
-    let resolve = |program| {
-        resolve_program(program, cwd, path).ok_or_else(|| {
+    let build_command = |program: PathBuf| -> Result<_, PtyError> {
+        // Windows PATHEXT may add a suffix that wasn't in the requested command.
+        let display_program = program
+            .file_name()
+            .ok_or(PtyError::Invalid("missing command"))?
+            .to_string_lossy()
+            .into_owned();
+        let executable = resolve_program(program, cwd, path).ok_or_else(|| {
             let name = command_name(&request.session_kind);
             diagnostic(
                 io::ErrorKind::NotFound,
@@ -129,10 +135,11 @@ pub(super) fn launch(
                     "找不到或无法执行 {name}，请检查目标设备上的安装，或在设备设置中配置启动命令。"
                 ),
             )
-        })
+        })?;
+        Ok((CommandBuilder::new(executable), display_program))
     };
     let mut mirror = None;
-    let mut cmd = match &request.session_kind {
+    let (mut cmd, display_program) = match &request.session_kind {
         PtySessionKind::PlainShell { shell_override } => {
             let program = shell_override
                 .as_deref()
@@ -142,13 +149,13 @@ pub(super) fn launch(
                 })
                 .map(PathBuf::from)
                 .unwrap_or_else(|| shell(path));
-            let mut cmd = CommandBuilder::new(resolve(program)?);
+            let (mut cmd, display_program) = build_command(program)?;
             cmd.args(&config.default_shell_args);
             #[cfg(unix)]
             if config.default_shell_args.is_empty() {
                 cmd.arg("-l");
             }
-            cmd
+            (cmd, display_program)
         }
         PtySessionKind::AgentTuiWorker {
             adapter,
@@ -188,7 +195,7 @@ pub(super) fn launch(
                 }
                 None => command_name(&request.session_kind).into(),
             };
-            let mut cmd = CommandBuilder::new(resolve(executable)?);
+            let (mut cmd, display_program) = build_command(executable)?;
             for (key, value) in &slot.extra_env {
                 if is_path_env_key(key) {
                     continue;
@@ -253,7 +260,7 @@ pub(super) fn launch(
                 }
             }
             cmd.args(extra_args);
-            cmd
+            (cmd, display_program)
         }
     };
     cmd.cwd(cwd);
@@ -272,5 +279,5 @@ pub(super) fn launch(
     if let Some(mount) = &request.mount_id {
         cmd.env("HITCH_MOUNT_ID", &mount.0);
     }
-    Ok((cmd, mirror))
+    Ok((cmd, mirror, display_program))
 }

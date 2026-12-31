@@ -454,13 +454,8 @@ impl PtySessionManager {
         let retention = config.terminal_and_surface.exited_retention_secs;
         let (summary, handle) = spawn_blocking(move || -> Result<_, PtyError> {
             let settings = &config.terminal_and_surface;
-            let (command, mirror) =
+            let (command, mirror, display_program) =
                 tui_launcher::launch(&request, &cwd, &home, settings, lease.as_ref())?;
-            let program = Path::new(&command.get_argv()[0])
-                .file_name()
-                .ok_or(PtyError::Invalid("missing command"))?
-                .to_string_lossy()
-                .into_owned();
             let record = PtySessionRecord {
                 pty_id: id.clone(),
                 origin_node_id: request.target_node_id.clone(),
@@ -473,9 +468,9 @@ impl PtySessionManager {
                 project_id: request.project_id.clone(),
                 mount_id: request.mount_id.clone(),
                 issue_id: request.issue_id,
-                title: request.title.unwrap_or_else(|| program.clone()),
+                title: request.title.unwrap_or_else(|| display_program.clone()),
                 cwd: cwd.to_string_lossy().into_owned(),
-                command_line: program,
+                command_line: display_program,
                 cols: initial.cols,
                 rows: initial.rows,
                 status: PtySessionStatus::Running,
