@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { cleanup, render } from "@testing-library/react";
+import { createElement } from "react";
+import { afterEach, describe, expect, it } from "vitest";
+import { HitchLogo, IconArrowLeft, IconArrowRight } from "../src/icons";
 
 interface NodeFs {
   readFileSync: (path: string, encoding: "utf8") => string;
@@ -123,7 +126,9 @@ async function loadStylesContext() {
 }
 
 describe("unslop design system static contract", () => {
-  it("meets WCAG AA (>= 4.5:1) for --text-muted and --text-secondary across all solid surfaces in light and dark themes", async () => {
+  afterEach(cleanup);
+
+  it("meets WCAG AA for text, status and accent colors on all six solid surfaces in both themes", async () => {
     const { lightTokens, darkTokens } = await loadStylesContext();
     const surfaceKeys = [
       "--bg-canvas",
@@ -134,21 +139,62 @@ describe("unslop design system static contract", () => {
       "--bg-sidebar",
     ] as const;
 
-    const lightMuted = lightTokens.get("--text-muted") ?? "";
-    const lightSecondary = lightTokens.get("--text-secondary") ?? "";
-    for (const key of surfaceKeys) {
-      const bg = lightTokens.get(key) ?? "";
-      expect(contrastRatio(lightMuted, bg), `light --text-muted on ${key}`).toBeGreaterThanOrEqual(4.5);
-      expect(contrastRatio(lightSecondary, bg), `light --text-secondary on ${key}`).toBeGreaterThanOrEqual(4.5);
+    const foregrounds = [
+      "--text-primary", "--text-secondary", "--text-muted",
+      "--accent", "--accent-hover", "--status-success", "--status-warn", "--status-danger",
+    ];
+    for (const [theme, tokens] of Object.entries({ light: lightTokens, dark: darkTokens })) {
+      for (const surface of surfaceKeys) {
+        for (const fg of foregrounds) {
+          const ratio = contrastRatio(tokens.get(fg) ?? "", tokens.get(surface) ?? "");
+          expect(ratio, `${theme} ${fg} on ${surface}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      for (const action of ["accent", "primary"]) {
+        for (const bg of [`--${action}`, `--${action}-hover`]) {
+          const ratio = contrastRatio(tokens.get(`--text-on-${action}`) ?? "", tokens.get(bg) ?? "");
+          expect(ratio, `${theme} label on ${bg}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
     }
+  });
 
-    const darkMuted = darkTokens.get("--text-muted") ?? "";
-    const darkSecondary = darkTokens.get("--text-secondary") ?? "";
-    for (const key of surfaceKeys) {
-      const bg = darkTokens.get(key) ?? "";
-      expect(contrastRatio(darkMuted, bg), `dark --text-muted on ${key}`).toBeGreaterThanOrEqual(4.5);
-      expect(contrastRatio(darkSecondary, bg), `dark --text-secondary on ${key}`).toBeGreaterThanOrEqual(4.5);
+  it("reserves a single soft shadow for popovers and keeps the composer flat even on focus", async () => {
+    const { lightTokens, darkTokens, stylesSource } = await loadStylesContext();
+    for (const tokens of [lightTokens, darkTokens]) {
+      expect(tokens.get("--shadow-sm")).toBe("none");
+      expect(tokens.get("--shadow-md")).toBe("none");
     }
+    expect(lightTokens.get("--shadow-popover")).toBe("0 8px 24px rgba(20, 22, 30, 0.09)");
+    expect(darkTokens.get("--shadow-popover")).toBe("0 12px 28px rgba(0, 0, 0, 0.36)");
+    for (const selector of [
+      ".composer", ".composer:focus-within", ".composer.is-editing-queue", ".approval-bar", ".queue-tray", ".card", ".md-code-block",
+    ]) {
+      expect(extractBlock(stylesSource, selector), selector).not.toMatch(/box-shadow\s*:(?!\s*none;)/);
+    }
+  });
+
+  it("renders hairline icons while respecting explicit stroke widths", () => {
+    const { container, rerender } = render(createElement(IconArrowLeft));
+    expect(container.querySelector("svg")?.style.strokeWidth).toBe("1.35");
+    rerender(createElement(IconArrowRight, { strokeWidth: 2 }));
+    expect(container.querySelector("svg")?.style.strokeWidth).toBe("2");
+  });
+
+  it("preserves the official Hitch H and independent cobalt bridge", async () => {
+    const { lightTokens, darkTokens } = await loadStylesContext();
+    const { container } = render(createElement(HitchLogo));
+    const logo = container.querySelector("svg");
+    expect(logo?.getAttribute("viewBox")).toBe("-32 -32 576 576");
+    const paths = container.querySelectorAll("path");
+    expect(Array.from(paths, path => path.getAttribute("d"))).toEqual([
+      "M115 266V78a8 8 0 0 1 12-7l35 19q10 5 10 17v126l-48 26q-5 3-9 7ZM115 434V290q0-14 13-21l202-110v51l-158 86v109q0 12-10 17l-35 19a8 8 0 0 1-12-7ZM340 107q0-12 10-17l35-19a8 8 0 0 1 12 7v356a8 8 0 0 1-12 7l-35-19q-10-5-10-17Z",
+      "M182 302l202-110q13-7 13-21v51q0 14-13 21L182 353Z",
+    ]);
+    expect(paths[0]?.getAttribute("fill")).toBe("currentColor");
+    expect(paths[1]?.getAttribute("fill")).toBe("var(--brand-cobalt, var(--accent, #1E4FD6))");
+    expect(lightTokens.get("--brand-cobalt")).toBe("#1e4fd6");
+    expect(darkTokens.get("--brand-cobalt")).toBe("#3b6ef5");
   });
 
   it("has zero undefined CSS custom property references across stylesheets", async () => {

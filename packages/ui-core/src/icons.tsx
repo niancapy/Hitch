@@ -9,6 +9,7 @@ function svgProps({ size = 16, className, ...props }: IconProps): SVGProps<SVGSV
     viewBox: "0 0 24 24",
     fill: "none",
     stroke: "currentColor",
+    // Keep the SVG presentation attribute compatible for consumers that read it directly.
     strokeWidth: 1.5,
     strokeLinecap: "round",
     strokeLinejoin: "round",
@@ -16,6 +17,7 @@ function svgProps({ size = 16, className, ...props }: IconProps): SVGProps<SVGSV
     focusable: false,
     className: className ? `hitch-icon ${className}` : "hitch-icon",
     ...props,
+    style: { strokeWidth: props.strokeWidth ?? 1.35, ...props.style },
   };
 }
 
@@ -36,7 +38,7 @@ export function HitchLogo({ size = 28, className, ...props }: IconProps) {
         fill="currentColor"
         d="M115 266V78a8 8 0 0 1 12-7l35 19q10 5 10 17v126l-48 26q-5 3-9 7ZM115 434V290q0-14 13-21l202-110v51l-158 86v109q0 12-10 17l-35 19a8 8 0 0 1-12-7ZM340 107q0-12 10-17l35-19a8 8 0 0 1 12 7v356a8 8 0 0 1-12 7l-35-19q-10-5-10-17Z"
       />
-      <path fill="var(--accent, #1E4FD6)" d="M182 302l202-110q13-7 13-21v51q0 14-13 21L182 353Z" />
+      <path fill="var(--brand-cobalt, var(--accent, #1E4FD6))" d="M182 302l202-110q13-7 13-21v51q0 14-13 21L182 353Z" />
     </svg>
   );
 }
@@ -276,6 +278,22 @@ export function IconChevronDown(props: IconProps) {
   return (
     <svg {...svgProps(props)}>
       <path d="m6 9 6 6 6-6" />
+    </svg>
+  );
+}
+
+export function IconArrowLeft(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M19 12H5m5.5-5.5L5 12l5.5 5.5" />
+    </svg>
+  );
+}
+
+export function IconArrowRight(props: IconProps) {
+  return (
+    <svg {...svgProps(props)}>
+      <path d="M5 12h14m-5.5-5.5L19 12l-5.5 5.5" />
     </svg>
   );
 }

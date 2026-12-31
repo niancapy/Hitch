@@ -55,19 +55,23 @@
 }
 
 .diff-files .btn[aria-pressed="true"] {
-  color: var(--accent);
-  background: var(--accent-soft);
-  font-weight: 550;
+  color: var(--text-primary);
+  background: var(--bg-active);
+  font-weight: 500;
 }
 
 .diff-files .btn[aria-pressed="true"] svg {
-  color: var(--accent);
+  color: currentColor;
+}
+
+.diff-source {
+  background: var(--bg-elevated);
 }
 
 .diff-comparison-bar {
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: var(--bg-surface);
 }
 
 .diff-file-summary {
@@ -110,11 +114,11 @@
   justify-content: space-between;
   align-items: center;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: var(--bg-surface);
 }
 
 .diff-heading strong, .diff-header, .diff-line {
-  font: 12px/1.6 var(--mono);
+  font: 12px/1.8 var(--mono);
 }
 
 .diff-header {
@@ -137,7 +141,7 @@
 }
 
 .diff-line > span {
-  color: var(--text-muted);
+  color: var(--text-secondary);
   text-align: right;
   font-size: 11px;
   padding-right: 6px;
@@ -146,7 +150,7 @@
 .diff-line b {
   text-align: center;
   color: var(--sign);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .diff-line code {
@@ -165,11 +169,7 @@
 }
 
 .diff-line:is(.addition, .deletion) {
-  background: color-mix(in srgb, var(--sign) 10%, var(--bg-canvas));
-}
-
-:root[data-theme="dark"] .diff-line:is(.addition, .deletion) {
-  background: color-mix(in srgb, var(--sign) 13%, var(--bg-canvas));
+  background: color-mix(in srgb, var(--sign) 6%, var(--bg-elevated));
 }
 
 .diff-line:hover {
@@ -177,22 +177,21 @@
 }
 
 .diff-line[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--accent) 16%, var(--bg-canvas));
+  background: var(--bg-active);
 }
 
 .diff-line[aria-pressed="true"] > span,
 .diff-line[data-marked="true"] > span {
-  color: var(--text-on-accent);
-  background: var(--accent);
+  color: var(--text-on-primary);
+  background: var(--primary);
 }
 
 .diff-editor {
   margin: 8px 12px;
   padding: 12px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--accent);
+  border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
-  box-shadow: var(--shadow-sm);
 }
 
 .diff-editor .row {
