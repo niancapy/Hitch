@@ -5408,6 +5408,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
           ? "error"
           : "loading"
     : "idle";
+  const showingSubscriptionError =
+    page === "studio" && threadSubscribeState === "error" && gateway.error === effectiveActiveSubError;
   const activeChatTabSubscribeBlocked = Boolean(
     activeExistingChatThreadId && threadSubscribeState !== "ready",
   );
@@ -6172,7 +6174,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {!launcher && !newProjectOpen && !shellMenu && !handoffTarget && !tuiTarget && !renamingProject && !renamingWorkspace && !managedProject && !reviewingInInspector && (
       <>
         {degradedNotice}
-        {!approvalSheetOpen && error}
+        {!approvalSheetOpen && !showingSubscriptionError && error}
       </>
     )}
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}

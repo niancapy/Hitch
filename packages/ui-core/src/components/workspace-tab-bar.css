@@ -369,10 +369,13 @@
   overflow-wrap: anywhere;
 }
 
-.ws-empty-icon,
-.welcome-minimal .hitch-logo {
-  width: 42px;
-  height: 42px;
+.ws-empty-icon {
+  width: 40px;
+  height: 40px;
+  padding: 5px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
   color: var(--text-primary);
 }
 

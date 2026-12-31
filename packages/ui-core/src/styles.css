@@ -2153,11 +2153,6 @@ summary.activity-summary {
   gap: 8px;
 }
 
-.welcome-minimal .welcome-mark {
-  border: none;
-  background: transparent;
-}
-
 .welcome-mark {
   width: 48px;
   height: 48px;
@@ -2337,6 +2332,7 @@ summary.activity-summary {
   min-width: 0;
   max-height: 62%;
   overflow-y: auto;
+  scroll-padding-block: 24px;
 }
 
 .composer-dock > * {
