@@ -218,13 +218,16 @@ it("renders fenced code blocks with language badge, deterministic syntax highlig
 
   expect(writeText).toHaveBeenCalledTimes(1);
   expect(writeText).toHaveBeenCalledWith(rustCode);
-  expect(within(rustBlock).getByText("已复制")).toBeTruthy();
+  expect(within(rustBlock).getByRole("button", { name: "已复制代码" })).toBe(copyBtn);
+  expect(copyBtn.classList.contains("is-copied")).toBe(true);
+  expect(copyBtn.title).toBe("已复制代码");
 
   // Transient confirmation resets after ~1.5s
   act(() => {
     vi.advanceTimersByTime(1600);
   });
-  expect(within(rustBlock).getByText("复制")).toBeTruthy();
+  expect(within(rustBlock).getByRole("button", { name: "复制代码" })).toBe(copyBtn);
+  expect(copyBtn.classList.contains("is-copied")).toBe(false);
 });
 
 it("falls back gracefully when navigator.clipboard.writeText rejects", async () => {
@@ -251,7 +254,41 @@ it("falls back gracefully when navigator.clipboard.writeText rejects", async () 
 
   expect(writeText).toHaveBeenCalledWith("pnpm verify");
   expect(execCommand).toHaveBeenCalledWith("copy");
-  expect(screen.getByText("已复制")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "已复制代码" })).toBe(copyBtn);
+});
+
+it("keeps wrapping local to each code block and floats icon actions only for language-free fences", () => {
+  const md = "```text\nfirst\n```\n\n```\nsecond";
+  const { container, rerender } = render(<MarkdownContent content={md} streaming />);
+  const [named, plain] = container.querySelectorAll<HTMLElement>(".md-code-block");
+  expect(named!.querySelector(".md-code-header > .md-code-lang")?.textContent).toBe("text");
+  expect(named!.querySelector(".md-code-floating-actions")).toBeNull();
+  expect(plain!.classList.contains("is-langless")).toBe(true);
+  expect(plain!.querySelector(".md-code-header")).toBeNull();
+  expect(plain!.getAttribute("data-streaming")).toBe("true");
+  for (const actions of [
+    named!.querySelector<HTMLElement>(".md-code-header > .md-code-actions")!,
+    plain!.querySelector<HTMLElement>(".md-code-floating-actions")!,
+  ]) {
+    const wrap = within(actions).getByRole("button", { name: "切换自动折行", pressed: false });
+    expect(wrap.matches("button.btn.md-code-wrap[type=button]")).toBe(true);
+    expect(wrap.title).toBe("开启自动折行");
+    expect(wrap.querySelector("svg.hitch-icon")?.getAttribute("aria-hidden")).toBe("true");
+    expect(within(actions).getByRole("button", { name: "复制代码" }).title).toBe("复制代码");
+    expect(actions.textContent).toBe("");
+  }
+  assertCleanSvgAndNoEmoji(container);
+  const toggle = within(plain!).getByRole("button", { name: "切换自动折行" });
+  fireEvent.click(toggle);
+  rerender(<MarkdownContent content={md + " line\n```"} />);
+  expect(container.querySelectorAll(".md-code-block.is-wrapped")).toHaveLength(1);
+  expect(plain!.matches(".is-wrapped.is-langless")).toBe(true);
+  expect(plain!.querySelector("code.md-code")?.textContent).toBe("second line");
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  expect(toggle.classList.contains("is-active")).toBe(true);
+  expect(toggle.title).toBe("关闭自动折行");
+  fireEvent.click(toggle);
+  expect(plain!.classList.contains("is-wrapped")).toBe(false);
 });
 
 it("tolerates unclosed streaming fenced code blocks without crashing, flickering, or dropping characters", () => {
@@ -363,8 +400,9 @@ it("Timeline keeps closed history turn Markdown at zero re-parses and zero re-re
 
   // Turn-level "复制" copies the raw Markdown string (not DOM-scraped text)
   const turnToolbar = within(turn1).getByRole("toolbar", { name: "第 1 轮操作" });
-  fireEvent.click(within(turnToolbar).getByRole("button", { name: "复制" }));
+  fireEvent.click(within(turnToolbar).getByRole("button", { name: "复制回复" }));
   expect(writeText).toHaveBeenLastCalledWith(historyMarkdown);
+  expect(within(turnToolbar).getByRole("button", { name: "已复制回复" }).title).toBe("已复制回复");
 
   // Code-block-level "复制" copies only the code block body
   await act(async () => {
@@ -428,8 +466,8 @@ it("highlights TS, Bash, Python, SQL, CSS, Diff, and plain fallback while preser
 
   // Diff block also highlights deletions
   expect(blocks[5]!.querySelector(".md-tok-diff-del")?.textContent).toContain("-const oldVal = 1;");
-  // Unspecified language displays "text"
-  expect(within(blocks[6] as HTMLElement).getByText("text")).toBeTruthy();
+  expect(blocks[6]!.getAttribute("data-language")).toBe("text");
+  expect(blocks[6]!.querySelector(".md-code-lang")).toBeNull();
 });
 
 it("handles unclosed inline streaming tokens, 4-backtick nested fences, and extra XSS vectors safely", async () => {
@@ -646,12 +684,12 @@ it("clears code copy state on code change and ignores stale or unmounted clipboa
     fireEvent.click(within(view1.container).getByRole("button", { name: "复制代码" }));
     await Promise.resolve();
   });
-  expect(within(view1.container).getByText("已复制")).toBeTruthy();
+  expect(within(view1.container).getByRole("button", { name: "已复制代码" })).toBeTruthy();
   expect(vi.getTimerCount()).toBe(1);
 
   view1.rerender(<MarkdownContent content={"```ts\nconst a = 1;\nconst b = 2;\n```"} />);
-  expect(within(view1.container).queryByText("已复制")).toBeNull();
-  expect(within(view1.container).getByText("复制")).toBeTruthy();
+  expect(within(view1.container).queryByRole("button", { name: "已复制代码" })).toBeNull();
+  expect(within(view1.container).getByRole("button", { name: "复制代码" }).title).toBe("复制代码");
   expect(vi.getTimerCount()).toBe(0);
   view1.unmount();
 
@@ -681,9 +719,9 @@ it("clears code copy state on code change and ignores stale or unmounted clipboa
   });
 
   expect(execCommand).not.toHaveBeenCalled();
-  expect(within(view2.container).queryByText("已复制")).toBeNull();
-  expect(within(view2.container).queryByText("复制失败")).toBeNull();
-  expect(within(view2.container).getByText("复制")).toBeTruthy();
+  expect(within(view2.container).queryByRole("button", { name: "已复制代码" })).toBeNull();
+  expect(within(view2.container).queryByRole("button", { name: "复制代码失败" })).toBeNull();
+  expect(within(view2.container).getByRole("button", { name: "复制代码" }).title).toBe("复制代码");
   expect(vi.getTimerCount()).toBe(0);
   view2.unmount();
 
@@ -752,7 +790,7 @@ function waitForMutation(
         reject(err);
       }
     });
-    observer.observe(host, { childList: true, subtree: true, characterData: true });
+    observer.observe(host, { childList: true, subtree: true, characterData: true, attributes: true });
     if (predicate()) {
       observer.disconnect();
       try {
@@ -803,13 +841,13 @@ it("createRoot + MutationObserver: resets copied UI on first committed frame whe
 
     const copiedCommitted = waitForMutation(
       host,
-      () => host.querySelector(".md-code-copy")?.textContent === "已复制",
+      () => host.querySelector(".md-code-copy.is-copied")?.getAttribute("aria-label") === "已复制代码",
     );
     fireEvent.click(host.querySelector(".md-code-copy") as HTMLElement);
     await copiedCommitted;
     expect(vi.getTimerCount()).toBe(1);
 
-    let firstFrameLabel: string | null | undefined;
+    let firstFrameTitle: string | null | undefined;
     let firstFrameAria: string | null | undefined;
     let firstFrameHasCopiedClass: boolean | undefined;
     let timersAtFirstCommit: number | undefined;
@@ -819,7 +857,7 @@ it("createRoot + MutationObserver: resets copied UI on first committed frame whe
       () => host.querySelector("code")?.textContent === "const A = 1;\nconst B = 2;",
       () => {
         const btn = host.querySelector(".md-code-copy");
-        firstFrameLabel = btn?.textContent;
+        firstFrameTitle = btn?.getAttribute("title");
         firstFrameAria = btn?.getAttribute("aria-label");
         firstFrameHasCopiedClass = btn?.classList.contains("is-copied");
         timersAtFirstCommit = vi.getTimerCount();
@@ -828,7 +866,7 @@ it("createRoot + MutationObserver: resets copied UI on first committed frame whe
     root.render(<MarkdownContent content={"```ts\nconst A = 1;\nconst B = 2;\n```"} />);
     await updated;
 
-    expect(firstFrameLabel).toBe("复制");
+    expect(firstFrameTitle).toBe("复制代码");
     expect(firstFrameAria).toBe("复制代码");
     expect(firstFrameHasCopiedClass).toBe(false);
     expect(timersAtFirstCommit).toBe(0);
@@ -878,7 +916,7 @@ it("createRoot + MutationObserver: rejecting stale writeText(A) right after A->A
 
     expect(execCommand).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
-    expect(host.querySelector(".md-code-copy")?.textContent).toBe("复制");
+    expect(host.querySelector(".md-code-copy")?.getAttribute("aria-label")).toBe("复制代码");
   } finally {
     await unmountCreateRoot(root, host);
   }

@@ -1,4 +1,4 @@
-.quota .card, .profiles .card, .handoff-summary {
+.quota .card, .profiles .card {
   background: var(--bg-surface);
   gap: 12px;
   padding: 16px;
@@ -49,6 +49,8 @@
 
 /* Handoff Summary Banner */
 .handoff-summary {
+  padding: 8px 12px;
+  line-height: 1.4;
   overflow-wrap: anywhere;
   max-height: 28dvh;
   flex-shrink: 0;
@@ -71,8 +73,8 @@
 .handoff-rows {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-top: 8px;
+  gap: 2px;
+  margin-top: 4px;
 }
 
 .handoff-rows p {

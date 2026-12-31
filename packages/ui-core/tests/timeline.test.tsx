@@ -45,9 +45,65 @@ it("groups streamed content and shows tools, thoughts and quota failures", () =>
   ]} />);
   expect(screen.getByText("分析中").closest("details")!.open).toBe(false);
   expect(screen.getByText("Hello world")).toBeTruthy();
-  expect(screen.getByText(/工具调用/).textContent).toContain("read");
-  expect(screen.getByText(/工具结果/).textContent).toContain("done");
+  const tools = document.querySelectorAll(".tool-entry");
+  expect(tools).toHaveLength(2);
+  expect(tools[0]!.querySelector(".tool-entry-head")?.textContent).toContain("读取");
+  expect(tools[0]!.querySelector(".tool-entry-head")?.textContent).toContain("read");
+  expect(tools[1]!.querySelector(".tool-entry-pre")?.textContent).toContain("done");
   expect(screen.getByRole("alert").textContent).toContain("配额已耗尽 · daily");
+});
+
+it("keeps full command input and output in one nested disclosure below a short single-line heading", () => {
+  const command = "echo\n" + "x".repeat(120);
+  const { container } = render(<Timeline busy={false} onRollback={vi.fn()} events={[
+    { ...event(1, "tool_call", { tool_name: "Bash", input: { command } }), item_id: "shell" },
+    { ...event(2, "tool_result", { output: "raw output" }), item_id: "shell" },
+    event(3, "turn_completed", {}),
+  ]} />);
+  expect(screen.getByText("已执行 1 条命令")).toBeTruthy();
+  const head = container.querySelector(".tool-entry-head")!;
+  expect(head.textContent).toContain("echo " + "x".repeat(90) + "…");
+  expect(head.textContent).not.toMatch(/\n|raw output/);
+  const raw = container.querySelector<HTMLDetailsElement>(".tool-entry > details.tool-entry-raw")!;
+  expect(raw.open).toBe(false);
+  expect(raw.querySelector("summary.tool-entry-raw-toggle")?.textContent).toBe("查看详情");
+  const pre = raw.querySelector("pre.tool-entry-pre")!;
+  expect(pre.textContent).toContain("x".repeat(120));
+  expect(pre.textContent).toContain("raw output");
+});
+
+it("counts thinking time separately from tool runtime and falls back for unknown tools and approvals", () => {
+  const { container } = render(<Timeline busy={false} onRollback={vi.fn()} events={[
+    event(1, "thought_delta", "more"),
+    event(2, "permission_requested", { tool_name: "bash" }),
+    event(3, "tool_call", { tool_name: "delegate" }),
+    event(4, "assistant_delta", "done"),
+    event(5, "tool_call", { tool_name: "thread" }),
+    event(6, "assistant_delta", "answer"),
+    event(7, "thought_delta", "thinking"),
+    { ...event(8, "turn_completed", {}), created_at_ms: 9000 },
+  ]} />);
+  expect(Array.from(container.querySelectorAll(".activity-summary-text"), node => node.textContent))
+    .toEqual(["已思考并执行 2 项操作", "已执行 1 项操作", "已思考 8s"]);
+});
+
+it("toggles long prompts independently without truncating or duplicating the user message", () => {
+  const { container } = render(<Timeline busy={false} onRollback={vi.fn()} events={[
+    event(1, "user_message", "字".repeat(600)),
+    event(2, "user_message", "字".repeat(601)),
+    event(3, "user_message", "短\n".repeat(7)),
+    event(4, "user_message", "短\n".repeat(8)),
+  ]} />);
+  const bubbles = container.querySelectorAll(".timeline-stream .user-message-wrap > p.message.user");
+  expect(bubbles).toHaveLength(4);
+  expect(bubbles[1]!.textContent).toBe("字".repeat(601));
+  const toggles = screen.getAllByRole("button", { name: "展开全部", expanded: false });
+  expect(toggles).toEqual([bubbles[1]!.nextElementSibling, bubbles[3]!.nextElementSibling]);
+  fireEvent.click(toggles[0]!);
+  expect(screen.getByRole("button", { name: "收起", expanded: true })).toBe(toggles[0]);
+  expect(container.querySelector(".is-collapsible.is-expanded > p")).toBe(bubbles[1]);
+  fireEvent.click(toggles[0]!);
+  expect(container.querySelector(".user-message-wrap.is-expanded")).toBeNull();
 });
 
 it("requires confirmation, sends the turn id and clears rolled-back content on replay", () => {
@@ -57,10 +113,10 @@ it("requires confirmation, sends the turn id and clears rolled-back content on r
     event(2, "user_message", "before"),
   ];
   const { rerender } = render(<Timeline busy={false} events={events} onRollback={onRollback} />);
-  fireEvent.click(screen.getByText("回滚到此轮前"));
+  fireEvent.click(screen.getByRole("button", { name: "回滚到此轮前" }));
   fireEvent.click(screen.getByText("取消"));
   expect(onRollback).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByText("回滚到此轮前"));
+  fireEvent.click(screen.getByRole("button", { name: "回滚到此轮前" }));
   fireEvent.click(screen.getByText("确认回滚"));
   expect(onRollback).toHaveBeenCalledWith("turn-1");
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -71,6 +127,7 @@ it("requires confirmation, sends the turn id and clears rolled-back content on r
 it("renders rollback, handoff and touched-file diff entry without a 查看 Trace action", () => {
   const onOpenDiff = vi.fn();
   const onHandoff = vi.fn();
+  const date = new Date(2026, 11, 31, 9, 5, 41);
   render(
     <Timeline
       busy={false}
@@ -78,7 +135,7 @@ it("renders rollback, handoff and touched-file diff entry without a 查看 Trace
       onOpenDiff={onOpenDiff}
       onHandoff={onHandoff}
       events={[
-        event(1, "turn_started", { has_checkpoint: true }),
+        { ...event(1, "turn_started", { has_checkpoint: true }), created_at_ms: date.getTime() },
         event(2, "user_message", "edit app"),
         event(3, "tool_call", { tool_name: "edit_file", arguments: { path: "src/app.ts" } }),
         event(4, "turn_completed", { final_text: "updated" }),
@@ -87,8 +144,21 @@ it("renders rollback, handoff and touched-file diff entry without a 查看 Trace
   );
 
   expect(screen.queryByRole("button", { name: /查看 Trace/ })).toBeNull();
-  expect(screen.getByRole("button", { name: /回滚到此轮前/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "从此处换引擎接力" })).toBeTruthy();
+  expect(document.querySelector(".turn-meta")).toBeNull();
+  const toolbar = screen.getByRole("toolbar", { name: "第 1 轮操作" });
+  const time = toolbar.querySelector("time.turn-actions-time.tabular:last-child")!;
+  expect(time.textContent).toBe("09:05");
+  expect(time.getAttribute("datetime")).toBe(date.toISOString());
+  expect(time.getAttribute("title")).toBe(date.toLocaleString());
+  for (const name of ["复制回复", "回滚到此轮前", "从此处换引擎接力"]) {
+    const button = screen.getByRole("button", { name });
+    expect(button.matches(".btn.turn-action-icon")).toBe(true);
+    expect(button.textContent).toBe("");
+    expect(button.title).toBe(name);
+    expect(button.querySelector("svg.hitch-icon")).toBeTruthy();
+  }
+  fireEvent.click(screen.getByRole("button", { name: "从此处换引擎接力" }));
+  expect(onHandoff).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole("button", { name: "src/app.ts" }));
   expect(onOpenDiff).toHaveBeenCalledWith("src/app.ts");
 });
