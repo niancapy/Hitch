@@ -222,8 +222,11 @@ describe("Slim 4-item navigation, workspace sidebar scope & disabled retired pol
     expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
 
-    // Switch across all 3 non-workspace rail items
-    for (const navLabel of ["审批", "网格主机", "设备设置"]) {
+    fireEvent.click(screen.getByRole("button", { name: "审批" }));
+    expect(screen.queryByRole("textbox", { name: "筛选项目与工作区" })).toBeNull();
+    expect(screen.getByRole("button", { name: "切换侧栏" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("region", { name: "跨会话审批" })).toBeTruthy();
+    for (const navLabel of ["网格主机", "设备设置"]) {
       fireEvent.click(screen.getByRole("button", { name: navLabel }));
       expect(screen.queryByRole("textbox", { name: "筛选项目与工作区" })).toBeNull();
       expect(screen.queryByRole("button", { name: "切换侧栏" })).toBeNull();

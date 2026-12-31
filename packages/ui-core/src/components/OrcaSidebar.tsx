@@ -3,20 +3,22 @@ import type {
   ProjectMount,
   ProjectSummary,
   PtySessionSummary,
-  ThreadSummary,
 } from "@hitch/protocol";
 import {
   IconChevronDown,
   IconChevronRight,
   IconClose,
   IconEye,
-  IconFolder,
   IconFolderGit,
   IconHome,
-  IconMoreHorizontal,
+  IconSettings,
+  IconChat,
+  IconTerminal,
+  IconServer,
   IconPlus,
   IconSearch,
 } from "../icons";
+import type { WorkspaceTabItem } from "./WorkspaceTabBar";
 import { Button } from "../primitives";
 import type { Device } from "../Settings";
 import type { SidebarThreadItem } from "../Workbench";
@@ -58,6 +60,8 @@ export type OrcaSidebarPreferences = {
   unreadThreadIds?: string[];
   collapsedProjectIds?: string[];
   hiddenProjectIds?: string[];
+  hiddenWorkspaceIds?: string[];
+  collapsedWorkspaceIds?: string[];
   pinnedTerminalIds?: string[];
   terminalCustomTitles?: Record<string, string>;
   terminalColors?: Record<string, string>;
@@ -98,6 +102,10 @@ export function sanitizeOrcaSidebarPreferences(raw: unknown): OrcaSidebarPrefere
   if (collapsedProjectIds !== undefined) out.collapsedProjectIds = collapsedProjectIds;
   const hiddenProjectIds = sanitizeStringArray(obj.hiddenProjectIds);
   if (hiddenProjectIds !== undefined) out.hiddenProjectIds = hiddenProjectIds;
+  const hidden = sanitizeStringArray(obj.hiddenWorkspaceIds);
+  if (hidden) out.hiddenWorkspaceIds = hidden;
+  const collapsed = sanitizeStringArray(obj.collapsedWorkspaceIds);
+  if (collapsed) out.collapsedWorkspaceIds = collapsed;
   const pinnedTerminalIds = sanitizeStringArray(obj.pinnedTerminalIds);
   if (pinnedTerminalIds !== undefined) out.pinnedTerminalIds = pinnedTerminalIds;
   const terminalCustomTitles = sanitizeStringRecord(obj.terminalCustomTitles);
@@ -122,20 +130,6 @@ function formatShortPath(path?: string | null): string {
   const parts = cleaned.split(/[\\/]/).filter(Boolean);
   if (parts.length <= 2) return cleaned;
   return parts.slice(-2).join("/");
-}
-
-function resolveMountIdForThread(
-  thread: ThreadSummary,
-  activeMounts: readonly ProjectMount[],
-): string {
-  return resolveWorkspaceForThread(thread, activeMounts);
-}
-
-function resolveMountIdForTerminal(
-  pty: PtySessionSummary,
-  activeMounts: readonly ProjectMount[],
-): string {
-  return resolveWorkspaceForTerminal(pty, activeMounts);
 }
 
 export function formatCompactRelativeTime(timestampMs?: number, nowMs: number = Date.now()): string {
@@ -168,6 +162,14 @@ export type OrcaSidebarProps = {
   onNewProject?: () => void;
   onCreateWorkspace?: (project: ProjectSummary) => void;
   onSelectWorkspace: (workspaceId: string) => void;
+  sessions?: ReadonlyMap<string, WorkspaceTabItem[]>;
+  selectedTabId?: string | null;
+  onToggleWorkspace?: (id: string) => void;
+  onSelectSession?: (workspaceId: string, tabId: string) => void;
+  onCloseSession?: (workspaceId: string, tabId: string) => void;
+  onQuickCreate?: (workspaceId: string, event: MouseEvent) => void;
+  onManageProject?: (project: ProjectSummary) => void;
+  onOpenHosts?: () => void;
   onProjectContextMenu?: (group: SidebarProjectGroup, event: MouseEvent) => void;
   onWorkspaceContextMenu?: (workspace: SidebarWorkspaceItem, event: MouseEvent) => void;
 };
@@ -191,6 +193,8 @@ export function OrcaSidebar({
   onNewProject,
   onCreateWorkspace,
   onSelectWorkspace,
+  sessions, selectedTabId, onToggleWorkspace, onSelectSession, onCloseSession,
+  onQuickCreate, onManageProject, onOpenHosts,
   onProjectContextMenu,
   onWorkspaceContextMenu,
 }: OrcaSidebarProps) {
@@ -225,15 +229,24 @@ export function OrcaSidebar({
     return map;
   }, [onlineDevices]);
 
-  const { visibleGroups, hiddenCount, homeStats } = useMemo(() => {
+  const { visibleGroups, hiddenCount, homeStats, available } = useMemo(() => {
     const activeMounts = mounts.filter(m => !m.deleted);
 
+    const available = new Map<string, WorkspaceTabItem[]>();
+    const openIds = new Set(Array.from(sessions?.values() ?? []).flatMap(items => items.map(item => item.id)));
+    function addAvailable(wsId: string, item: WorkspaceTabItem) {
+      if (openIds.has(item.id)) return;
+      const rows = available.get(wsId) ?? [];
+      rows.push(item);
+      available.set(wsId, rows);
+    }
     const runningAgentsByWs = new Map<string, number>();
     const pendingApprovalsByWs = new Map<string, number>();
     const runningTerminalsByWs = new Map<string, number>();
 
     for (const item of threads) {
-      const wsId = resolveMountIdForThread(item.thread, activeMounts);
+      const wsId = resolveWorkspaceForThread(item.thread, activeMounts);
+      addAvailable(wsId, { kind: "chat", id: item.thread.thread_id, label: item.title, status: item.status });
       if (item.status === "running") {
         runningAgentsByWs.set(wsId, (runningAgentsByWs.get(wsId) ?? 0) + 1);
       } else if (item.status === "awaiting_permission") {
@@ -242,13 +255,16 @@ export function OrcaSidebar({
     }
 
     for (const pty of terminals) {
+      const wsId = resolveWorkspaceForTerminal(pty, activeMounts);
+      addAvailable(wsId, { kind: "terminal", id: "pty/" + pty.pty_id,
+        label: safePrefs.terminalCustomTitles?.[pty.pty_id] || pty.title, status: pty.running ? "running" : "exited" });
       if (!pty.running) continue;
-      const wsId = resolveMountIdForTerminal(pty, activeMounts);
       runningTerminalsByWs.set(wsId, (runningTerminalsByWs.get(wsId) ?? 0) + 1);
     }
 
     const mountsByProject = new Map<string, ProjectMount[]>();
     for (const m of activeMounts) {
+      if (safePrefs.hiddenWorkspaceIds?.includes(m.mount_id)) continue;
       const list = mountsByProject.get(m.project_id) ?? [];
       list.push(m);
       mountsByProject.set(m.project_id, list);
@@ -290,7 +306,9 @@ export function OrcaSidebar({
             ws =>
               ws.name.toLowerCase().includes(normalizedQuery) ||
               ws.mount.local_path.toLowerCase().includes(normalizedQuery) ||
-              ws.nodeName.toLowerCase().includes(normalizedQuery),
+              ws.nodeName.toLowerCase().includes(normalizedQuery) ||
+              available.get(ws.id)?.some(item => item.label.toLowerCase().includes(normalizedQuery)) ||
+              sessions?.get(ws.id)?.some(item => item.label.toLowerCase().includes(normalizedQuery)),
           );
 
       if (normalizedQuery && !projectNameMatches && filteredWorkspaces.length === 0) {
@@ -316,6 +334,7 @@ export function OrcaSidebar({
     }
 
     return {
+      available,
       visibleGroups: visible,
       hiddenCount: hidden,
       homeStats: {
@@ -324,9 +343,73 @@ export function OrcaSidebar({
         runningTerminalCount: runningTerminalsByWs.get(SIDEBAR_HOME_WORKSPACE_ID) ?? 0,
       },
     };
-  }, [projects, mounts, threads, terminals, localNodeId, deviceNameMap, hiddenProjectSet, searchQuery]);
+  }, [projects, mounts, threads, terminals, localNodeId, deviceNameMap, hiddenProjectSet, safePrefs, sessions, searchQuery]);
 
-  const homeActive = activeWorkspaceId === SIDEBAR_HOME_WORKSPACE_ID;
+  const query = searchQuery.trim().toLowerCase();
+  function workspaceRow(ws?: SidebarWorkspaceItem) {
+    const id = ws?.id ?? SIDEBAR_HOME_WORKSPACE_ID;
+    const name = ws?.name ?? "Home";
+    const selected = id === activeWorkspaceId;
+    const offline = ws?.isRemote && !onlineDevices.some(node => node.id === ws.mount.node_id && node.online);
+    const device = !ws ? "未绑定目录" : ws.isRemote ? ws.nodeName : "本机";
+    const stats = ws ?? homeStats;
+    const filter = query && ![name, ws?.project.name, device, ws?.mount.local_path].some(v => v?.toLowerCase().includes(query));
+    const matches = (items: WorkspaceTabItem[] = []) =>
+      filter ? items.filter(item => item.label.toLowerCase().includes(query)) : items;
+    const tabs = matches(sessions?.get(id));
+    const others = matches(available.get(id));
+    const open = Boolean(query || !safePrefs.collapsedWorkspaceIds?.includes(id));
+    const location = ws ? name + " · " + device + " · " + ws.mount.local_path : "Home · 临时对话 · 未绑定目录";
+    const description = ws ? name : "临时工作区";
+    function session(item: WorkspaceTabItem, isTab: boolean) {
+      return <div key={item.id} className="orca-session">
+        <button type="button" className="orca-session-link" data-close-sidebar
+          aria-label={(isTab ? "切换到 " : "打开会话 ") + item.label}
+          aria-pressed={isTab && selected && selectedTabId === item.id}
+          title={item.label} onClick={() => onSelectSession?.(id, item.id)}>
+          {item.kind === "terminal" ? <IconTerminal size={14} />
+            : item.status === "awaiting_permission" ? <span className="status-dot warn" />
+            : item.status === "running" ? <span className="status-dot running" />
+            : <IconChat size={14} />}
+          <span className="truncate">{item.label}</span>
+        </button>
+        {isTab && onCloseSession && <button type="button" className="orca-reveal"
+          aria-label={"关闭标签 " + item.label} onClick={() => onCloseSession(id, item.id)}>
+          <IconClose size={13} />
+        </button>}
+      </div>;
+    }
+    return <div className="orca-branch" key={id}>
+      <div className="orca-workspace-row" onContextMenu={ws ? e => onWorkspaceContextMenu?.(ws, e) : undefined}>
+        {onToggleWorkspace && <button type="button" className="orca-fold" aria-expanded={open}
+          aria-label={(open ? "收起 " : "展开 ") + description + " 的会话"}
+          onClick={() => onToggleWorkspace(id)}>
+          {open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+        </button>}
+        <button type="button" className="orca-workspace-btn" aria-pressed={selected}
+          aria-label={ws ? "工作区 " + name : "Home"} title={location} disabled={busy} data-close-sidebar
+          onClick={() => onSelectWorkspace(id)}>
+          {stats.pendingApprovalCount ? <span className="status-dot warn" aria-label="待审批" />
+            : stats.runningAgentCount ? <span className="status-dot running" aria-label="运行中" />
+            : ws ? <IconFolderGit size={14} /> : <IconHome size={15} />}
+          <span className="truncate">{name}</span>
+          <small className="truncate" data-offline={offline}>{device}{offline && " 离线"}</small>
+          {renderActiveSummary(stats.runningAgentCount, stats.runningTerminalCount)}
+        </button>
+        {onQuickCreate && !offline && <button type="button" className="orca-reveal"
+          aria-label={"在 " + description + " 新建会话或终端"} disabled={busy}
+          onClick={e => onQuickCreate(id, e)}><IconPlus size={14} /></button>}
+      </div>
+      {open && sessions && <div className="orca-sessions" role="group" aria-label={name + " 下的会话"}>
+        {!tabs.length && !others.length && <small>{offline ? "等待设备上线" : "暂无打开的会话"}</small>}
+        {tabs.map(item => session(item, true))}
+        {others.length > 0 && <div className="orca-available">
+          <small>其他会话 · {others.length}</small>
+          {others.map(item => session(item, false))}
+        </div>}
+      </div>}
+    </div>;
+  }
 
   function renderActiveSummary(agentCount: number, terminalCount: number) {
     const parts: string[] = [];
@@ -342,7 +425,6 @@ export function OrcaSidebar({
 
   return (
     <div className="orca-sidebar">
-      {/* Top search bar + New Project button */}
       <div className="orca-sidebar-top">
         <div className="orca-search-box">
           <IconSearch size={14} className="orca-search-icon" />
@@ -350,7 +432,7 @@ export function OrcaSidebar({
             type="text"
             className="orca-search-input"
             aria-label="筛选项目与工作区"
-            placeholder="搜索项目、工作区或设备"
+            placeholder="搜索工作区或会话"
             value={searchQuery}
             onChange={e => updateSearchQuery(e.target.value)}
           />
@@ -366,7 +448,7 @@ export function OrcaSidebar({
           ) : (
             <button
               type="button"
-              className="orca-search-kbd-btn"
+              className="orca-search-kbd-btn" data-close-sidebar
               aria-label="打开命令面板"
               title={`打开命令面板 (${shortcutLabel})`}
               onClick={onOpenCommandPalette}
@@ -375,63 +457,27 @@ export function OrcaSidebar({
             </button>
           )}
         </div>
-        {onNewProject && (
-          <Button
-            className="orca-new-project-btn"
-            aria-label="新建项目"
-            title="新建项目"
-            disabled={busy}
-            onClick={onNewProject}
-          >
-            <IconPlus size={15} />
-          </Button>
-        )}
+        {onQuickCreate && <Button aria-label="快速新建" title="快速新建" disabled={busy}
+          onClick={event => onQuickCreate(activeWorkspaceId, event)}><IconPlus size={16} /></Button>}
       </div>
-
-      {/* Scrollable Projects -> Workspaces Tree */}
       <div className="orca-projects-scroll">
-        {/* Lightweight Home workspace entry */}
-        <div className="orca-home-entry">
-          <button
-            type="button"
-            className={`orca-workspace-btn orca-home-btn${homeActive ? " is-selected" : ""}`}
-            aria-pressed={homeActive}
-            disabled={busy}
-            onClick={() => onSelectWorkspace(SIDEBAR_HOME_WORKSPACE_ID)}
-          >
-            <span className="orca-ws-leading">
-              {homeStats.runningAgentCount > 0 ? (
-                <span className="status-dot running" aria-label="运行中" />
-              ) : homeStats.pendingApprovalCount > 0 ? (
-                <span className="status-dot warn" aria-label="待审批" />
-              ) : (
-                <IconHome size={14.5} className="orca-ws-icon" />
-              )}
-            </span>
-            <span className="orca-ws-main">
-              <span className="orca-ws-top">
-                <span className="orca-ws-name truncate">Home</span>
-                {renderActiveSummary(homeStats.runningAgentCount, homeStats.runningTerminalCount)}
-              </span>
-            </span>
-          </button>
-        </div>
-
+        <section className="orca-home-entry" aria-label="临时工作区">{workspaceRow()}</section>
         <div className="orca-section-bar">
-          <span className="orca-section-title">项目</span>
-          <span className="orca-section-count tabular">{visibleGroups.length}</span>
+          <span>工程</span>
+          {onNewProject && <button type="button" aria-label="新建项目" data-close-sidebar
+            disabled={busy} onClick={onNewProject}><IconPlus size={13} />新建工程</button>}
         </div>
 
         {visibleGroups.length === 0 ? (
           <div className="orca-empty-projects">
             <p className="orca-project-empty">
-              {searchQuery.trim() ? "无匹配项目或工作区" : "暂无项目，点击右上角 + 创建"}
+              {searchQuery.trim() ? "无匹配项目或工作区" : "暂无工程"}
             </p>
           </div>
         ) : (
           <div className="orca-projects-list">
             {visibleGroups.map(group => {
-              const collapsed = isProjectCollapsed(group.id);
+              const collapsed = !query && isProjectCollapsed(group.id);
               const project = group.project!;
               return (
                 <section
@@ -452,8 +498,8 @@ export function OrcaSidebar({
                       <span className="orca-project-chevron" aria-hidden="true">
                         {collapsed ? <IconChevronRight size={13} /> : <IconChevronDown size={13} />}
                       </span>
-                      <IconFolder size={14.5} className="orca-project-icon" />
                       <span className="orca-project-name truncate">{group.name}</span>
+                      <small aria-hidden="true">{group.workspaces.length}</small>
                     </button>
                     <div className="orca-project-actions">
                       {onCreateWorkspace && (
@@ -461,7 +507,7 @@ export function OrcaSidebar({
                           type="button"
                           className="orca-project-action-btn orca-project-add-ws-btn"
                           aria-label={`在 ${group.name} 新建工作区`}
-                          title="新建工作区"
+                          title="绑定设备位置" data-close-sidebar
                           disabled={busy}
                           onClick={() => {
                             onCreateWorkspace(project);
@@ -470,18 +516,15 @@ export function OrcaSidebar({
                           <IconPlus size={13} />
                         </button>
                       )}
-                      {onProjectContextMenu && (
+                      {onManageProject && (
                         <button
                           type="button"
                           className="orca-project-action-btn"
-                          aria-label={`${group.name} 更多操作`}
-                          title="项目菜单"
-                          onClick={e => {
-                            e.stopPropagation();
-                            onProjectContextMenu(group, e);
-                          }}
+                          aria-label={`管理 ${group.name} 工程工作区`}
+                          title="工程工作区管理" data-close-sidebar
+                          onClick={() => onManageProject(project)}
                         >
-                          <IconMoreHorizontal size={13} />
+                          <IconSettings size={14} />
                         </button>
                       )}
                     </div>
@@ -495,7 +538,7 @@ export function OrcaSidebar({
                           {onCreateWorkspace && (
                             <button
                               type="button"
-                              className="orca-ws-inline-add"
+                              className="orca-ws-inline-add" data-close-sidebar
                               disabled={busy}
                               onClick={() => onCreateWorkspace(project)}
                             >
@@ -504,52 +547,7 @@ export function OrcaSidebar({
                           )}
                         </div>
                       ) : (
-                        group.workspaces.map(ws => {
-                          const selected = ws.id === activeWorkspaceId;
-                          return (
-                            <div
-                              key={ws.id}
-                              className={`orca-workspace-row${selected ? " is-selected" : ""}`}
-                              onContextMenu={e => onWorkspaceContextMenu?.(ws, e)}
-                            >
-                              <button
-                                type="button"
-                                className={`orca-workspace-btn${selected ? " is-selected" : ""}`}
-                                aria-label={`工作区 ${ws.name}`}
-                                aria-pressed={selected}
-                                title={`${ws.name} · ${ws.nodeName} · ${ws.mount.local_path}`}
-                                disabled={busy}
-                                onClick={() => onSelectWorkspace(ws.id)}
-                              >
-                                <span className="orca-ws-leading">
-                                  {ws.runningAgentCount > 0 ? (
-                                    <span className="status-dot running" aria-label="运行中" />
-                                  ) : ws.pendingApprovalCount > 0 ? (
-                                    <span className="status-dot warn" aria-label="待审批" />
-                                  ) : (
-                                    <IconFolderGit size={14} className="orca-ws-icon" />
-                                  )}
-                                </span>
-                                <span className="orca-ws-main">
-                                  <span className="orca-ws-top">
-                                    <span className="orca-ws-name truncate">{ws.name}</span>
-                                    {renderActiveSummary(ws.runningAgentCount, ws.runningTerminalCount)}
-                                  </span>
-                                  <span className="orca-ws-meta">
-                                    {ws.isRemote && (
-                                      <span className="orca-node-pill truncate" title={ws.nodeName}>
-                                        {ws.nodeName}
-                                      </span>
-                                    )}
-                                    <span className="orca-ws-path truncate" title={ws.mount.local_path}>
-                                      {ws.shortPath}
-                                    </span>
-                                  </span>
-                                </span>
-                              </button>
-                            </div>
-                          );
-                        })
+                        group.workspaces.map(workspaceRow)
                       )}
                     </div>
                   )}
@@ -570,6 +568,14 @@ export function OrcaSidebar({
           </button>
         )}
       </div>
+      {onOpenHosts && <footer className="orca-side-foot">
+        <button type="button" data-close-sidebar onClick={onOpenHosts}>
+          <IconServer size={14} />{onlineDevices.filter(d => d.online).length}/{onlineDevices.length} 设备在线
+          <IconChevronRight size={13} />
+        </button>
+        <button type="button" aria-label="创建新工程" title="新建工程" disabled={busy} data-close-sidebar
+          onClick={onNewProject}><IconPlus size={15} /></button>
+      </footer>}
     </div>
   );
 }
