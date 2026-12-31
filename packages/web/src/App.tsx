@@ -5568,11 +5568,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </div> : activeExistingChatThreadId ? (
         <div className="chat-viewport">
           <div className="history" ref={scroll}>
-            <p role="status">
-              {threadSubscribeState === "error"
-                ? "会话订阅失败，请点击下方「重试加载」重新连接该会话。"
-                : "正在加载会话内容…"}
-            </p>
+            {threadSubscribeState === "loading" && <p role="status">正在加载会话内容…</p>}
           </div>
         </div>
       ) : <WelcomeEmptyState

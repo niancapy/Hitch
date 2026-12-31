@@ -767,6 +767,8 @@ describe("Item 83 W3-OMP-Fix3 regressions (1 P0 + 7 P1)", () => {
 
     // Missing-summary tab shows Retry button
     const retryBtn = await screen.findByRole("button", { name: "重试加载" });
+    expect(retryBtn.closest('[role="alert"]')?.textContent).toContain("该会话暂不可用");
+    expect(screen.queryByText(/请点击下方「重试加载」/)).toBeNull();
     fireEvent.click(retryBtn);
     await act(async () => {});
 
