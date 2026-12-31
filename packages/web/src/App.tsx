@@ -1,13 +1,13 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import type {
   ClientOptions, DiffFile, HitchRpcClient, HostsListResult, InboxResolvePermissionParams, PermissionMode, PermissionRequest, ProjectMount, ProjectSummary, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
   adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
-  Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatControlShortcut, formatMenuShortcut, formatShortcut, HitchLogo, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
+  Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatControlShortcut, formatMenuShortcut, formatShortcut, IconChevronLeft, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
   IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
-  IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, Inbox, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
+  IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, SidebarApprovalPanel, type ApprovalReceipt, ProjectWorkspaceManagerModal, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
   HandoffDialog, HandoffSummary, QuotaPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
   type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, type SidebarWorkspaceItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   type WorkspaceDirectoryCandidate, WorkspaceEmptyState, type WorkspaceEngineOption, type WorkspaceRecentThreadOption, WorkspaceTabBar, type WorkspaceTabItem,
@@ -200,7 +200,8 @@ const navigation = [
   ["hosts", "网格主机", IconServer],
   ["settings", "设备设置", IconSettings],
 ] as const;
-type Page = (typeof navigation)[number][0];
+type Destination = (typeof navigation)[number][0];
+type Page = Exclude<Destination, "inbox">;
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
 
 const SIDEBAR_PREFS_KEY = "hitch.sidebar.prefs";
@@ -351,10 +352,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
   reconnectEpochRef.current = gateway.reconnectEpoch;
   const { dark, toggleTheme } = useTheme();
   const desktop = useDesktopWindowState();
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
+  const approvalsOpenRef = useRef(approvalsOpen);
+  approvalsOpenRef.current = approvalsOpen;
+  const [zen, setZen] = useState(false);
   const [page, setPage] = useState<Page>("studio");
   const pageRef = useRef<Page>(page);
   pageRef.current = page;
-  const lastWorkspacePageRef = useRef<"studio">("studio");
   const [sidebarSearchQuery, setSidebarSearchQuery] = useState("");
   const chatNavEpochRef = useRef(0);
   const workspaceTabNavEpochRef = useRef(0);
@@ -510,9 +514,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const prevPage = pageRef.current;
     setContextMenu(null);
     bumpChatNavEpoch({ preserveTabEpoch: true });
-    if (nextPage === "studio") {
-      lastWorkspacePageRef.current = nextPage;
-    }
     pageRef.current = nextPage;
     setPage(nextPage);
     if (nextPage === "studio" && prevPage !== "studio" && hydratedInitialTabRef.current) {
@@ -565,14 +566,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
     }
   }
-  function navigateToWorkspace() {
-    if (pageRef.current === "studio") {
-      setContextMenu(null);
-      setTab("thread");
-      return;
+  function navigate(destination: Destination) {
+    setZen(false);
+    if (destination === "studio" || destination === "inbox") {
+      setApprovalsOpen(destination === "inbox");
+      const compact = window.matchMedia("(max-width: 1000px)").matches;
+      setSidebarCollapsed(compact && destination === "studio" && pageRef.current !== "studio");
+      if (pageRef.current !== "studio") navigatePage("studio");
+      if (compact) setInspector(false);
+    } else {
+      navigatePage(destination);
     }
-    navigatePage(lastWorkspacePageRef.current);
-    setTab("thread");
   }
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("all");
   const [probingNodes, setProbingNodes] = useState<Record<string, boolean>>({});
@@ -671,7 +675,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return next;
     });
   }
-  const [inspector, setInspector] = useState(() => !window.matchMedia("(max-width: 1000px)").matches);
+  const [inspector, setInspector] = useState(false);
   const [tab, setTab] = useState("thread");
   const [id, setId] = useState("");
   const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<string>(
@@ -915,6 +919,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [openIds, setOpenIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<Layout>("single");
   const [launcher, setLauncher] = useState<NodeSettingsSnapshot>();
+  const [managedProjectId, setManagedProjectId] = useState("");
+  const managedProject = gateway.projects.find(p => p.project_id === managedProjectId);
   const [createWsProject, setCreateWsProject] = useState<ProjectSummary | null>(null);
   const createWsProjectRef = useRef<ProjectSummary | null>(null);
   createWsProjectRef.current = createWsProject;
@@ -960,7 +966,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const handoffReqTokenRef = useRef(0);
   const [handoffs, setHandoffs] = useState<Record<string, ThreadHandoffResult>>({});
   const [pendingHandoff, setPendingHandoff] = useState<ThreadHandoffResult>();
-  const [shellMenu, setShellMenu] = useState(false);
+  const [shellMenu, setShellMenu] = useState<boolean | "drawer">(false);
+  const [tuiTarget, setTuiTarget] = useState<{ wsId: string; node: NodeSettingsSnapshot }>();
   const [savedProvider, setSavedProvider] = useState("");
   const [drawerByWorkspace, setDrawerByWorkspace] = useState<Record<string, string>>(() => Object.create(null));
   const drawerByWorkspaceRef = useRef<Record<string, string>>(Object.create(null));
@@ -1273,6 +1280,25 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const message = typeof rawMessage === "string" ? rawMessage : "";
   function setMessage(text: string) { setDraftForKey(draftKey, text); }
   const promptInFlight = inFlightPrompts.has(draftKey);
+  const [approvalFocus, setApprovalFocus] = useState<{ threadId: string; requestId: string; serial: number }>();
+  const focusPending = useRef(false);
+  const [receipts, setReceipts] = useState<ApprovalReceipt[]>([]);
+  const previousRequests = useRef(requests);
+  const vacatedUntil = useRef(0);
+  const [shiftedRequests, setShiftedRequests] = useState<Set<string>>(() => new Set());
+  useLayoutEffect(() => {
+    const previous = previousRequests.current;
+    previousRequests.current = requests;
+    if (requests.length < previous.length) vacatedUntil.current = Date.now() + APPROVAL_AUTO_SWITCH_GUARD_MS;
+    const shifted = requests.filter((r, i) =>
+      previous[i] ? previous[i].request_id !== r.request_id : Date.now() < vacatedUntil.current);
+    if (shifted.length) setShiftedRequests(ids => new Set([...ids, ...shifted.map(r => r.request_id)]));
+  }, [requests]);
+  useEffect(() => {
+    if (!shiftedRequests.size) return;
+    const timer = window.setTimeout(() => setShiftedRequests(new Set()), APPROVAL_AUTO_SWITCH_GUARD_MS);
+    return () => window.clearTimeout(timer);
+  }, [shiftedRequests]);
   const [drafts, setDrafts] = useState<Record<string, string>>(() => createNullDict<string>());
   const [reviews, setReviews] = useState<Record<string, ReviewDraft>>(() => createNullDict<ReviewDraft>());
   const [sent, setSent] = useState("");
@@ -1971,7 +1997,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       clearDrawerKeysEverywhere(new Set([key]));
     }
     setFile(undefined);
-    lastWorkspacePageRef.current = "studio";
     pageRef.current = "studio";
     setPage("studio");
     idRef.current = key;
@@ -2011,16 +2036,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
       targetWorkspaceId === HOME_WORKSPACE_ID
         ? undefined
         : activeMountsRef.current.find(m => m.mount_id === targetWorkspaceId);
-    const resolvedWsId = mount ? mount.mount_id : HOME_WORKSPACE_ID;
-    const newDraftKey = allocateDraftKey(resolvedWsId);
+    if (targetWorkspaceId !== HOME_WORKSPACE_ID && !mount) return;
+    const newDraftKey = allocateDraftKey(targetWorkspaceId);
 
     const currentNodeId = snapshotRef.current?.node_id ?? local?.node_id ?? "";
     const targetNodeId = mount?.node_id ?? currentNodeId;
 
     if (!targetNodeId || targetNodeId === currentNodeId) {
-      setActiveWorkspaceId(resolvedWsId);
+      setActiveWorkspaceId(targetWorkspaceId);
       updateWorkspaceTabs(cur =>
-        openDraftChatTab(cur, resolvedWsId, newDraftKey, {
+        openDraftChatTab(cur, targetWorkspaceId, newDraftKey, {
           preferredAdapter,
         }),
       );
@@ -2057,9 +2082,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
           throw new Error("目标节点状态加载失败，无法在该工作区新建对话");
         }
         gateway.setDesiredNode(targetNodeId);
-        setActiveWorkspaceId(resolvedWsId);
+        setActiveWorkspaceId(targetWorkspaceId);
         updateWorkspaceTabs(cur =>
-          openDraftChatTab(cur, resolvedWsId, newDraftKey, {
+          openDraftChatTab(cur, targetWorkspaceId, newDraftKey, {
             preferredAdapter,
           }),
         );
@@ -2316,7 +2341,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
     updateActiveSubState({ threadId: targetThreadId, status: "syncing" });
     gateway.setActiveQueueThread(targetThreadId, chatNavEpochRef.current);
     setFile(undefined);
-    lastWorkspacePageRef.current = "studio";
     pageRef.current = "studio";
     setPage("studio");
     idRef.current = targetThreadId;
@@ -2407,7 +2431,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
           nodeId: chat.origin_node_id,
         }),
       );
-      lastWorkspacePageRef.current = "studio";
       pageRef.current = "studio";
       setPage("studio");
       return;
@@ -2541,7 +2564,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function select(key: string) {
     if (id === key) {
-      lastWorkspacePageRef.current = "studio";
       pageRef.current = "studio";
       setPage("studio");
       if (pendingSwitchRef.current || coldSwitchControllerRef.current) {
@@ -2745,8 +2767,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     activateWorkspaceTabItem(wsId, targetTab);
   }
 
-  function closeTabInActiveWorkspace(tabId: string) {
-    const wsId = activeWorkspaceIdRef.current;
+  function closeTabInActiveWorkspace(tabId: string, wsId = activeWorkspaceIdRef.current) {
     const wsState = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId);
     const targetTab = wsState.tabs.find(t => t.id === tabId);
     if (!targetTab) return;
@@ -2764,7 +2785,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
 
     const targetInstanceKey = getWorkspaceTabInstanceKey(targetTab);
-    const wasActive = wsState.activeTabId === tabId;
+    const wasActive = wsId === activeWorkspaceIdRef.current && wsState.activeTabId === tabId;
     const nextStore = closeWorkspaceTab(workspaceTabsByIdRef.current, wsId, tabId);
     workspaceTabsByIdRef.current = nextStore;
     setWorkspaceTabsById(nextStore);
@@ -3093,7 +3114,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setDrawerForWorkspace(targetWsId, key);
     setCollapsedForWorkspace(targetWsId, false);
     if (pageRef.current !== "studio") {
-      lastWorkspacePageRef.current = "studio";
       pageRef.current = "studio";
       setPage("studio");
     }
@@ -3110,7 +3130,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   ) {
     const capturedNavEpoch = chatNavEpochRef.current;
     const capturedPage = pageRef.current;
-    const capturedWorkspaceId = originWorkspaceId ?? activeWorkspaceIdRef.current;
+    const capturedWorkspaceId = activeWorkspaceIdRef.current;
     const created = await client.ptySpawn({
       target_node_id, session_kind, title: null, issue_id: null, project_id: directory.project_id,
       mount_id: directory.mount_id, cwd: directory.cwd || null, create_new_worktree, initial_cols: 100, initial_rows: 30,
@@ -3121,6 +3141,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const stillOnOrigin =
       chatNavEpochRef.current === capturedNavEpoch &&
       pageRef.current === capturedPage &&
+      approvalsOpenRef.current === approvalsOpen &&
       activeWorkspaceIdRef.current === capturedWorkspaceId;
 
     if (inDrawer) {
@@ -3143,19 +3164,36 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }
 
-  function openTerminalInWorkspace(targetWorkspaceId: string, overrideNodeId?: string) {
+  function chooseTui(wsId: string) {
+    const target = wsId === HOME_WORKSPACE_ID ? nodeId : activeMounts.find(m => m.mount_id === wsId)?.node_id;
+    if (!target || busy) return;
+    const epoch = chatNavEpochRef.current;
+    void run(async () => {
+      const node = snapshot?.node_id === target ? snapshot : await client.nodeSettingsGet({ target_node_id: target });
+      if (node.node_id !== target) throw new Error("设备快照与请求目标不匹配");
+      if (epoch === chatNavEpochRef.current) setTuiTarget({ wsId, node });
+    });
+  }
+
+  function openTerminalInWorkspace(targetWorkspaceId: string, overrideNodeId?: string, slot?: WorkerLaunch["slot"]) {
     if (busy) return;
     const mount =
       targetWorkspaceId === HOME_WORKSPACE_ID
         ? undefined
         : activeMountsRef.current.find(m => m.mount_id === targetWorkspaceId);
+    if (targetWorkspaceId !== HOME_WORKSPACE_ID && !mount) return;
+    if (mount && overrideNodeId && mount.node_id !== overrideNodeId) return;
     const targetNode = overrideNodeId ?? mount?.node_id ?? nodeId;
     if (!targetNode) return;
     const directory: WorkerDirectory = mount
       ? { cwd: mount.local_path, project_id: mount.project_id, mount_id: mount.mount_id }
       : { cwd: "", project_id: null, mount_id: null };
     void run(async () => {
-      await spawn(targetNode, shell, directory, false, false, undefined, targetWorkspaceId);
+      await spawn(targetNode, slot ? {
+        kind: "agent_tui_worker", adapter: slot.adapter,
+        model: slot.default_model, effort: slot.default_effort, extra_args: [],
+      } : shell, directory, false, false, undefined, targetWorkspaceId);
+      setTuiTarget(undefined);
       setShellMenu(false);
     });
   }
@@ -3180,6 +3218,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
     function shortcut(e: KeyboardEvent) {
       const inTerminal = Boolean((e.target as Element | null)?.closest?.(".xterm"));
       const key = e.key.toLowerCase();
+      if (key === "escape" && (pageRef.current !== "studio" || zen) && !e.defaultPrevented &&
+          !document.querySelector('[role="dialog"], [role="menu"]') &&
+          (!document.activeElement?.closest("input,textarea,select,[contenteditable=true],.xterm") ||
+            document.activeElement.closest("[hidden]")) &&
+          !(e.target as Element | null)?.closest?.("input,textarea,select,[contenteditable=true],.xterm")) {
+        e.preventDefault();
+        if (zen) setZen(false);
+        else {
+          navigatePage("studio");
+          setApprovalsOpen(false);
+        }
+        return;
+      }
       if (inTerminal && e.ctrlKey && !e.metaKey && (key === "b" || key === "k" || e.key === ",")) {
         return;
       }
@@ -3852,9 +3903,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }
 
-  async function resolvePermission(params: InboxResolvePermissionParams) {
-    const matched = requests.find(r => r.request_id === params.request_id);
-    if (pageRef.current === "studio") {
+  function recordReceipt({ request_id, node_id, thread_id, tool_name }: PermissionRequest, decision: ApprovalReceipt["decision"]) {
+    setReceipts(prev => [{ request_id, node_id, thread_id, tool_name, decision },
+      ...prev.filter(r => r.request_id !== request_id)]);
+    setDrafts(previous => ownDelete(previous, request_id));
+  }
+
+  async function resolvePermission(params: InboxResolvePermissionParams, fromSidebar = false) {
+    const matched = requests.find(r => r.request_id === params.request_id && r.node_id === params.target_node_id);
+    if (!matched || !matched.options.includes(params.decision)) return false;
+    if (fromSidebar && shiftedRequests.has(params.request_id)) return false;
+    if (!fromSidebar) {
       if (pendingSwitchRef.current && pendingSwitchRef.current.epoch === chatNavEpochRef.current) {
         return false;
       }
@@ -3864,18 +3923,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
         if (idRef.current !== curWsTab.threadId) return false;
         const sub = activeSubRef.current;
         if (!sub || sub.threadId !== curWsTab.threadId || sub.status !== "ready") return false;
-        if (matched && matched.thread_id !== curWsTab.threadId) return false;
+        if (matched.thread_id !== curWsTab.threadId) return false;
       }
     }
-    if (matched) {
-      recordThreadApprovalHandled(matched.thread_id, params.request_id);
-    }
+    recordThreadApprovalHandled(matched.thread_id, params.request_id);
     const ok = await gateway.resolvePermission(params);
     if (ok) {
-      if (matched) {
-        recordThreadApprovalHandled(matched.thread_id, params.request_id);
-      }
-      setDrafts(previous => ownDelete(previous, params.request_id));
+      recordThreadApprovalHandled(matched.thread_id, params.request_id);
+      recordReceipt(matched, params.decision);
     }
     return ok;
   }
@@ -3884,6 +3939,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const clockSnapshot = gateway.getTurnClockSnapshot(params.thread_id);
     void run(async () => {
       await client.threadCancel(params);
+      for (const request of requests) {
+        if (request.thread_id === params.thread_id && request.turn_id === params.turn_id &&
+            (!params.target_node_id || request.node_id === params.target_node_id)) recordReceipt(request, "cancel_turn");
+      }
       gateway.clearTurnStarted(params.thread_id, {
         turnId: params.turn_id,
         startedAtMs: clockSnapshot?.startedAtMs,
@@ -4054,7 +4113,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
     <span className="grow">{gateway.error}</span>
     <Button aria-label="关闭错误" onClick={() => gateway.setError("")}><IconClose size={14} /></Button>
   </div>;
-  const reviewingInInspector = inspector && tab === "diff" && page === "studio";
+  const reviewingInInspector = !zen && inspector && tab === "diff" && page === "studio";
+  const approvalSheetOpen = page === "studio" && approvalsOpen && !sidebarCollapsed && !zen &&
+    window.matchMedia("(max-width: 1000px)").matches;
 
   function manage(id: string) {
     navigatePage("settings");
@@ -4170,33 +4231,36 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }, [state, snapshot?.node_id, snapshot?.config_revision, snapshotCapSig]);
 
   const isWorkspaceView = page === "studio";
+  const currentDestination = isWorkspaceView && approvalsOpen ? "inbox" : page;
   const rail = <>
-    <div className="rail-brand" title="Hitch">
-      <HitchLogo size={22} />
-    </div>
     {navigation.map(([key, label, Icon]) => <Button key={key} aria-label={label} title={label}
-      aria-pressed={key === "studio" ? isWorkspaceView : page === key}
-      onClick={() => {
-        if (key === "studio") {
-          navigateToWorkspace();
-        } else {
-          navigatePage(key);
-          setTab("thread");
-        }
-      }}>
+      aria-pressed={currentDestination === key} className={"rail-" + key}
+      onClick={() => navigate(key)}>
       <Icon size={18} />
       {key === "inbox" && inboxUnreadCount > 0 && <span className="count">{inboxUnreadCount}</span>}
     </Button>)}
-    <Button aria-label={dark ? "切换浅色" : "切换深色"} title={dark ? "切换浅色主题" : "切换深色主题"} onClick={toggleTheme}>
+    <Button className="rail-theme" aria-label={dark ? "切换浅色" : "切换深色"}
+      title={dark ? "切换浅色主题" : "切换深色主题"} onClick={toggleTheme}>
       {dark ? <IconSun size={18} /> : <IconMoon size={18} />}
     </Button>
   </>;
 
   const pendingThreadIds = useMemo(() => new Set(requests.map(r => r.thread_id)), [requests]);
-  const activeThreadRequests = useMemo(
-    () => (thread ? requests.filter(r => r.thread_id === thread.thread_id) : []),
-    [requests, thread],
-  );
+  const activeThreadRequests = useMemo(() => {
+    const pending = requests.filter(r => r.thread_id === thread?.thread_id && r.node_id === thread?.origin_node_id);
+    const index = pending.findIndex(r => r.request_id === approvalFocus?.requestId);
+    if (index > 0) pending.unshift(...pending.splice(index, 1));
+    return pending;
+  }, [requests, thread, approvalFocus]);
+  useEffect(() => {
+    if (!focusPending.current || !approvalFocus || approvalFocus.threadId !== thread?.thread_id || !isWorkspaceView) return;
+    if (activeThreadRequests[0]?.request_id !== approvalFocus.requestId) return;
+    const input = document.querySelector<HTMLInputElement>(".approval-bar input");
+    if (input && !input.disabled) {
+      focusPending.current = false;
+      input.focus();
+    }
+  }, [approvalFocus, activeThreadRequests, thread?.thread_id, isWorkspaceView, activeSubState?.status, busy, pendingSwitch]);
 
   const activeThreadApprovalGuard: ApprovalSwitchGuard | null = (() => {
     if (!thread) return null;
@@ -4258,7 +4322,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         : persistedThreadPermissionMode)
     : undefined;
 
-  const sidebarThreadItems: SidebarThreadItem[] = threads.map(t => {
+  const sidebarThreadItems = useMemo<SidebarThreadItem[]>(() => threads.map(t => {
     const lastEvent = gateway.events[t.thread_id]?.at(-1);
     const threadStatus: SidebarThreadItem["status"] = pendingThreadIds.has(t.thread_id)
       ? "awaiting_permission"
@@ -4268,7 +4332,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           ? "failed"
           : "idle";
     return { thread: t, title: title(t), status: threadStatus };
-  });
+  }), [threads, gateway.events, pendingThreadIds]);
 
   const cmdKShortcut = formatShortcut("K", desktop.platform);
   const cmdBShortcut = formatShortcut("B", desktop.platform);
@@ -4312,10 +4376,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       keywords: [key, label],
       shortcut: key === "settings" ? cmdCommaShortcut : undefined,
       icon: <Icon size={15} />,
-      onSelect: () => {
-        if (key === "studio") navigateToWorkspace();
-        else { navigatePage(key); setTab("thread"); }
-      },
+      onSelect: () => navigate(key),
     })),
     {
       id: "action:new-chat",
@@ -4391,6 +4452,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (shouldIgnoreContextMenuEvent(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
+    if (event.currentTarget instanceof Element && event.currentTarget.closest(".sheet.left")) setSidebarCollapsed(true);
     const hasCoords = event.clientX !== 0 || event.clientY !== 0;
     const rect = !hasCoords && event.currentTarget instanceof Element
       ? event.currentTarget.getBoundingClientRect()
@@ -4570,6 +4632,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
     ], `项目 ${group.name} 菜单`);
   }
 
+  function toggleHiddenWorkspace(id: string) {
+    updateSidebarPrefs(cur => ({ ...cur, hiddenWorkspaceIds: toggleStringId(cur.hiddenWorkspaceIds, id) }));
+  }
+
+  async function removeWorkspace(id: string) {
+    if (await gateway.deleteMount(id) && activeWorkspaceIdRef.current === id) selectWorkspace(HOME_WORKSPACE_ID);
+  }
+
   function handleWorkspaceContextMenu(ws: SidebarWorkspaceItem, event: MouseEvent) {
     openMenuAt(event, [
       {
@@ -4607,19 +4677,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
       { type: "separator" },
       {
         type: "item",
+        id: "ws-hide",
+        label: "隐藏工作区",
+        icon: <IconEyeOff size={15} />,
+        onSelect: () => toggleHiddenWorkspace(ws.id),
+      },
+      {
+        type: "item",
         id: "ws-remove",
         label: "移除工作区",
         icon: <IconTrash size={15} />,
         danger: true,
         disabled: busy,
-        onSelect: () => {
-          void run(async () => {
-            await gateway.deleteMount(ws.mount.mount_id);
-            if (activeWorkspaceIdRef.current === ws.mount.mount_id) {
-              selectWorkspace(HOME_WORKSPACE_ID);
-            }
-          });
-        },
+        onSelect: () => void removeWorkspace(ws.id),
       },
     ], `工作区 ${ws.name} 菜单`);
   }
@@ -4801,6 +4871,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const trimmedPath = input.localPath.trim();
     const trimmedLabel = input.label?.trim() ?? "";
     if (!targetNodeId || !trimmedPath) return;
+    if (activeMounts.some(m => m.project_id === targetProject.project_id && m.node_id === targetNodeId &&
+        normalizeFsPath(m.local_path) === normalizeFsPath(trimmedPath))) {
+      setCreateWsError("此设备目录已绑定到该工程");
+      return;
+    }
 
     if (!createWsDraftMountIdRef.current) {
       const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -4856,6 +4931,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
       createWsDraftMountIdRef.current = null;
       setCreateWsProject(null);
+      setManagedProjectId("");
+      setSidebarSearchQuery("");
+      updateSidebarPrefs(cur => ({
+        ...cur, collapsedProjectIds: cur.collapsedProjectIds?.filter(id => id !== targetProject.project_id),
+      }));
       selectWorkspace(mountId);
     } finally {
       createWsBusyRef.current = false;
@@ -5092,13 +5172,107 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }
 
-  const sidebar = (
+  const details = <Tabs.Root value={tab} onValueChange={setTab}>
+    <Tabs.List className="row" aria-label="检查器">
+      <Tabs.Trigger value="thread">对话信息</Tabs.Trigger>
+      <Tabs.Trigger value="diff">Diff{review.annotations.length ? " · " + review.annotations.length : ""}</Tabs.Trigger>
+    </Tabs.List>
+    <Tabs.Content value="thread">
+      {nodeId && <><h2>目标设备</h2><p>{deviceName(nodeId)}{activeDevice?.os && " · " + activeDevice.os}</p></>}
+      {terminal && <><h2>终端</h2><p>{terminal.title}</p><h2>工作区</h2><p>{terminal.cwd}</p></>}
+      {thread && <>
+        <h2>线程</h2><p>{thread.thread_id}</p>
+        <h2>引擎</h2><p>{adapterDisplayName(thread.adapter, { compact: true })}</p>
+        <h2>工作区</h2><p>{thread.workspace_path ?? "未挂载"}</p>
+      </>}
+    </Tabs.Content>
+    <Tabs.Content value="diff" className="review-inspector">
+      {reviewingInInspector && <>{diff}{error}{feedback}</>}
+    </Tabs.Content>
+  </Tabs.Root>;
+
+  const workspaceEntries = useMemo(() => {
+    const chatById = new Map(sidebarThreadItems.map(item => [item.thread.thread_id, item]));
+    const ptyById = new Map(terminals.map(t => [t.pty_id, t]));
+    const defaultAdapter = snapshot?.agent_configs.find(s => s.enabled)?.adapter;
+    function projectTab(tab: WorkspaceTab): { tab: WorkspaceTab; item: WorkspaceTabItem; pty?: PtySessionSummary; chat?: ThreadSummary } {
+      if (tab.kind === "terminal") {
+        const pty = ptyById.get(tab.ptyId);
+        return { tab, pty, item: {
+          id: tab.id, kind: "terminal",
+          label: sidebarPrefs.terminalCustomTitles?.[tab.ptyId]?.trim() || tab.title?.trim() || pty?.title || tab.ptyId,
+          status: pty?.running ? "running" : "exited",
+          color: sidebarPrefs.terminalColors?.[tab.ptyId] ?? null,
+          pinned: Boolean(sidebarPrefs.pinnedTerminalIds?.includes(tab.ptyId)),
+        } };
+      }
+      if (tab.threadId === null) {
+        return { tab, item: {
+          id: tab.id, kind: "chat", label: tab.title?.trim() || "新对话", isDraft: true, status: "idle",
+          adapterSlot: tab.preferredAdapter ?? (defaultAdapter && adapterKey(defaultAdapter)),
+        } };
+      }
+      // Remote tabs can outlive the last confirmed node snapshot.
+      const entry = chatById.get(tab.threadId);
+      return { tab, chat: entry?.thread, item: {
+        id: tab.id, kind: "chat",
+        label: tab.title?.trim() || entry?.title || "对话 · " + tab.threadId.slice(0, 8),
+        adapterSlot: entry && adapterKey(entry.thread.adapter),
+        status: entry?.status ?? "idle",
+        pinned: Boolean(sidebarPrefs.pinnedThreadIds?.includes(tab.threadId)),
+      } };
+    }
+    return new Map(Object.entries(workspaceTabsById).map(([wsId, state]) => [wsId, state.tabs.map(projectTab)]));
+  }, [workspaceTabsById, terminals, sidebarThreadItems, snapshot, sidebarPrefs]);
+  const workspaceTabEntries = workspaceEntries.get(activeWorkspaceId) ?? [];
+  const sessions = useMemo(() => new Map(Array.from(workspaceEntries, ([wsId, entries]) =>
+    [wsId, entries.map(e => e.item)])), [workspaceEntries]);
+  const workspaceTabItems = sessions.get(activeWorkspaceId) ?? [];
+
+  function quickCreate(wsId: string, event: MouseEvent) {
+    openMenuAt(event, [
+      { type: "item", id: "chat", label: "新建 Agent 对话", icon: <IconChat size={15} />,
+        onSelect: () => openDraftTabInWorkspace(wsId) },
+      { type: "item", id: "shell", label: "新建 Shell", icon: <IconTerminal size={15} />,
+        onSelect: () => openTerminalInWorkspace(wsId) },
+      { type: "item", id: "tui", label: "新建 TUI Worker", icon: <IconTerminal size={15} />,
+        onSelect: () => chooseTui(wsId) },
+    ], "快速新建");
+  }
+
+  const sidebar = approvalsOpen ? (
+    <SidebarApprovalPanel error={approvalSheetOpen && error} requests={requests} threads={threads} receipts={receipts} busy={busy}
+      pendingRequestIds={new Set([...gateway.pendingApprovalIds, ...shiftedRequests])}
+      drafts={drafts} onDraft={(key, value) => setDrafts(prev => ownSet(prev, key, value))}
+      onResolve={params => resolvePermission(params, true)} onCancel={cancel}
+      onJumpToThread={(chat, request) => {
+        focusPending.current = Boolean(request);
+        setApprovalFocus(last => request ? {
+          threadId: chat.thread_id, requestId: request.request_id, serial: (last?.serial ?? 0) + 1,
+        } : undefined);
+        openThreadFromUi(chat);
+      }} />
+  ) : (
     <OrcaSidebar
       projects={gateway.projects}
       mounts={gateway.mounts}
       threads={sidebarThreadItems}
       terminals={terminals}
-      onlineDevices={online}
+      onlineDevices={nodes}
+      sessions={sessions}
+      selectedTabId={activeWsState.activeTabId}
+      onToggleWorkspace={id => updateSidebarPrefs(cur => ({
+        ...cur, collapsedWorkspaceIds: toggleStringId(cur.collapsedWorkspaceIds, id),
+      }))}
+      onQuickCreate={quickCreate}
+      onSelectSession={(wsId, tabId) => {
+        const tab = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId).tabs.find(t => t.id === tabId);
+        if (tab) activateWorkspaceTabItem(wsId, tab);
+        else select(tabId);
+      }}
+      onCloseSession={(wsId, tabId) => closeTabInActiveWorkspace(tabId, wsId)}
+      onManageProject={project => setManagedProjectId(project.project_id)}
+      onOpenHosts={() => navigate("hosts")}
       localNodeId={local?.node_id}
       activeWorkspaceId={activeWorkspaceId}
       busy={busy}
@@ -5121,127 +5295,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onWorkspaceContextMenu={handleWorkspaceContextMenu}
     />
   );
-
-  const details = <Tabs.Root value={tab} onValueChange={setTab}>
-    <Tabs.List className="row" aria-label="检查器">
-      <Tabs.Trigger value="thread">对话信息</Tabs.Trigger>
-      <Tabs.Trigger value="diff">Diff{review.annotations.length ? " · " + review.annotations.length : ""}</Tabs.Trigger>
-    </Tabs.List>
-    <Tabs.Content value="thread">
-      {nodeId && <><h2>目标设备</h2><p>{deviceName(nodeId)}{activeDevice?.os && " · " + activeDevice.os}</p></>}
-      {terminal && <><h2>终端</h2><p>{terminal.title}</p><h2>工作区</h2><p>{terminal.cwd}</p></>}
-      {thread && <>
-        <h2>线程</h2><p>{thread.thread_id}</p>
-        <h2>引擎</h2><p>{adapterDisplayName(thread.adapter, { compact: true })}</p>
-        <h2>工作区</h2><p>{thread.workspace_path ?? "未挂载"}</p>
-      </>}
-    </Tabs.Content>
-    <Tabs.Content value="diff" className="review-inspector">
-      {reviewingInInspector && <>{diff}{error}{feedback}</>}
-    </Tabs.Content>
-  </Tabs.Root>;
-
-  const workspaceTabEntries = useMemo(() => {
-    return activeWsState.tabs
-      .map(tab => {
-        if (tab.kind === "terminal") {
-          const pty = terminals.find(t => t.pty_id === tab.ptyId);
-          if (!pty) {
-            // Preserve unconfirmed / remote terminal tabs visibly in the tab bar (P1-5 / P1-6).
-            return {
-              tab,
-              item: {
-                id: tab.id,
-                kind: "terminal" as const,
-                label: sidebarPrefs.terminalCustomTitles?.[tab.ptyId]?.trim() || tab.title?.trim() || tab.ptyId,
-                status: "exited" as const,
-                color: sidebarPrefs.terminalColors?.[tab.ptyId] ?? null,
-                pinned: Boolean(sidebarPrefs.pinnedTerminalIds?.includes(tab.ptyId)),
-              } satisfies WorkspaceTabItem,
-              pty: undefined as PtySessionSummary | undefined,
-              chat: undefined as ThreadSummary | undefined,
-            };
-          }
-          const customTitle = sidebarPrefs.terminalCustomTitles?.[pty.pty_id]?.trim() || tab.title?.trim() || pty.title;
-          return {
-            tab,
-            item: {
-              id: tab.id,
-              kind: "terminal" as const,
-              label: customTitle,
-              status: pty.running ? ("running" as const) : ("exited" as const),
-              color: sidebarPrefs.terminalColors?.[pty.pty_id] ?? null,
-              pinned: Boolean(sidebarPrefs.pinnedTerminalIds?.includes(pty.pty_id)),
-            } satisfies WorkspaceTabItem,
-            pty,
-            chat: undefined as ThreadSummary | undefined,
-          };
-        }
-        if (tab.threadId === null) {
-          const defaultSlot =
-            tab.preferredAdapter ??
-            (snapshot?.agent_configs.find(s => s.enabled)?.adapter
-              ? adapterKey(snapshot.agent_configs.find(s => s.enabled)!.adapter)
-              : undefined);
-          return {
-            tab,
-            item: {
-              id: tab.id,
-              kind: "chat" as const,
-              label: tab.title?.trim() || "新对话",
-              adapterSlot: defaultSlot,
-              status: "idle" as const,
-              isDraft: true,
-            } satisfies WorkspaceTabItem,
-            pty: undefined as PtySessionSummary | undefined,
-            chat: undefined as ThreadSummary | undefined,
-          };
-        }
-        const chat = threads.find(t => t.thread_id === tab.threadId);
-        if (!chat) {
-          // P1-8: Preserve remote or not-yet-hydrated chat tabs visibly in the tab bar instead of dropping them.
-          return {
-            tab,
-            item: {
-              id: tab.id,
-              kind: "chat" as const,
-              label: tab.title?.trim() || "对话 · " + tab.threadId.slice(0, 8),
-              status: "idle" as const,
-              pinned: Boolean(sidebarPrefs.pinnedThreadIds?.includes(tab.threadId)),
-            } satisfies WorkspaceTabItem,
-            pty: undefined as PtySessionSummary | undefined,
-            chat: undefined as ThreadSummary | undefined,
-          };
-        }
-        const lastEvent = ownGet(gateway.events, chat.thread_id)?.at(-1);
-        const running = turnActive(lastEvent) ?? chat.status === "running";
-        const awaiting = requests.some(r => r.thread_id === chat.thread_id);
-        const failed = lastEvent ? lastEvent.event_kind === "turn_failed" : chat.status === "failed";
-        const label = tab.title?.trim() || title(chat);
-        return {
-          tab,
-          item: {
-            id: tab.id,
-            kind: "chat" as const,
-            label,
-            adapterSlot: adapterKey(chat.adapter),
-            status: awaiting
-              ? ("awaiting_permission" as const)
-              : running
-                ? ("running" as const)
-                : failed
-                  ? ("failed" as const)
-                  : ("idle" as const),
-            pinned: Boolean(sidebarPrefs.pinnedThreadIds?.includes(chat.thread_id)),
-          } satisfies WorkspaceTabItem,
-          pty: undefined as PtySessionSummary | undefined,
-          chat,
-        };
-      })
-      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-  }, [activeWsState.tabs, terminals, threads, snapshot, sidebarPrefs, gateway.events, requests]);
-
-  const workspaceTabItems = useMemo(() => workspaceTabEntries.map(e => e.item), [workspaceTabEntries]);
 
   const workspaceEngineOptions: WorkspaceEngineOption[] = useMemo(() => {
     if (!snapshot) return [];
@@ -5666,6 +5719,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         visible={page === "studio"}
         approvalBar={thread && activeThreadRequests.length > 0 ? (
           <ThreadApprovalBar
+            key={approvalFocus?.serial}
             requests={activeThreadRequests}
             adapter={thread.adapter}
             permissionMode={activeEffectivePermissionMode}
@@ -5737,30 +5791,104 @@ export function App({ socketFactory, onBackgroundPermission }: {
         })} onSend={send} onCancel={active && last ? () => cancel({ thread_id: id, turn_id: last.turn_id }) : undefined} />}
   </>;
 
-  const pageTitle = page === "studio" && terminal ? terminal.title
-    : page === "studio" && thread ? title(thread) : navigation.find(([key]) => key === page)?.[1];
+  type Visit = { wsId: string; tabId: string | null };
+  const [history, setHistory] = useState<{ visits: Visit[]; cursor: number }>({ visits: [], cursor: -1 });
+  const requestedVisit = useRef<Visit | undefined>(undefined);
+  useEffect(() => {
+    const tabId = activeWsState.activeTabId;
+    const requested = requestedVisit.current;
+    requestedVisit.current = undefined;
+    setHistory(({ visits, cursor }) => {
+      const index = requested && requested.wsId === activeWorkspaceId && requested.tabId === tabId
+        ? visits.indexOf(requested) : -1;
+      if (index >= 0) return { visits, cursor: index };
+      const next = [...visits.slice(0, cursor + 1), { wsId: activeWorkspaceId, tabId }].slice(-100);
+      return { visits: next, cursor: next.length - 1 };
+    });
+  }, [activeWorkspaceId, activeWsState.activeTabId]);
 
-  return <Workbench rail={rail} sidebar={sidebar} inspector={details} inspectorOpen={inspector}
-    onInspectorChange={setInspector}
+  function historyButton(step: number) {
+    const { visits, cursor } = history;
+    const valid = (visit: Visit) => {
+      if (visit.wsId === activeWorkspaceId && visit.tabId === activeWsState.activeTabId) return false;
+      if (visit.wsId !== HOME_WORKSPACE_ID && !activeMounts.some(m => m.mount_id === visit.wsId)) return false;
+      const ws = getWorkspaceTabState(workspaceTabsById, visit.wsId);
+      return visit.tabId ? ws.tabs.some(t => t.id === visit.tabId) : !ws.tabs.length;
+    };
+    const visit = step < 0 ? visits.slice(0, cursor).findLast(valid) : visits.slice(cursor + 1).find(valid);
+    const label = step < 0 ? "后退" : "前进";
+    return <Button disabled={!visit} aria-label={label} title={label} data-tauri-drag-region={desktop.isDesktop ? "false" : undefined}
+      onClick={() => {
+        if (!visit) return;
+        requestedVisit.current = visit;
+        const ws = getWorkspaceTabState(workspaceTabsByIdRef.current, visit.wsId);
+        activateWorkspaceTabItem(visit.wsId, ws.tabs.find(t => t.id === visit.tabId) ?? null);
+      }}>{step < 0 ? <IconChevronLeft size={15} /> : <IconChevronRight size={15} />}</Button>;
+  }
+
+  return <Workbench rail={rail} sidebar={sidebar} inspector={details} inspectorOpen={isWorkspaceView && !zen && inspector}
+    onInspectorChange={setInspector} zen={isWorkspaceView && zen}
     sidebarVisible={isWorkspaceView}
+    sidebarTitle={approvalsOpen ? "审批待办" : "工作区列表"}
     sidebarCollapsed={sidebarCollapsed}
     onSidebarCollapsedChange={setSidebarCollapsed}
+    onReturnToWorkspace={() => navigate("studio")}
     desktopController={desktop.controller}
-    title={pageTitle}
+    title={!isWorkspaceView && navigation.find(([key]) => key === page)?.[1]}
+    history={<div className="titlebar-history">{historyButton(-1)}{historyButton(1)}</div>}
     onOpenCommandPalette={() => setCmdkOpen(true)}
-    commandPaletteVisible={desktop.isDesktop}
+    commandPaletteVisible={!zen && (desktop.isDesktop || !isWorkspaceView || sidebarCollapsed)}
+    tabs={isWorkspaceView && !zen && (
+      <WorkspaceTabBar
+        workspaceName={activeWorkspaceName}
+        tabs={workspaceTabItems}
+        activeTabId={activeWsState.activeTabId}
+        engines={workspaceEngineOptions}
+        recentThreads={workspaceRecentThreads}
+        layout={layout}
+        busy={busy}
+        onLayout={setLayout}
+        onSelectTab={selectTabInActiveWorkspace}
+        onCloseTab={closeTabInActiveWorkspace}
+        onTabContextMenu={handleWorkspaceTabContextMenu}
+        onNewChat={adapterSlot => openDraftTabInWorkspace(activeWorkspaceId, adapterSlot)}
+        onNewTui={() => chooseTui(activeWorkspaceId)}
+        onNewTerminal={() => openTerminalInWorkspace(activeWorkspaceId)}
+        onOpenRecentThread={threadId => {
+          const target = threads.find(t => t.thread_id === threadId);
+          if (target) {
+            activateChatTab(target, { workspaceId: activeWorkspaceId, mode: "switch" });
+          }
+        }}
+      />
+    )}
+    drawer={isWorkspaceView && !zen && bottom && <section className="terminal-drawer" aria-label="终端抽屉" data-collapsed={collapsed}>
+        <Button aria-expanded={!collapsed} onClick={() => setCollapsedForWorkspace(activeWorkspaceId, !collapsed)}>
+          <IconTerminal size={14} /> {bottom.title} · {collapsed ? "展开终端" : "收起终端"}
+        </Button>
+        <div hidden={collapsed}>{terminalPane(bottom)}</div>
+      </section>}
     topbar={<>
-      {!desktop.isDesktop && (!isWorkspaceView || sidebarCollapsed) && <Button className="topbar-command-pill" aria-label="搜索或命令" title={`打开命令面板 (${cmdKShortcut})`}
-        onClick={() => setCmdkOpen(true)}>
-        <IconSearch size={13.5} /><span>搜索或命令</span><kbd>{cmdKShortcut}</kbd>
-      </Button>}
-      {page === "studio" && thread && <Button aria-label="换引擎接力" title="换引擎接力" disabled={busy || !snapshot}
-        onClick={() => openHandoffForThread(thread)}><IconHandoff size={15} /><span>接力</span></Button>}
-      <Button aria-label="新建 Worker" title="新建 Worker" disabled={busy || !prefs || !snapshot}
-        onClick={() => setLauncher(snapshot)}><IconPlus size={15} /><span>新建 Worker</span></Button>
-      <Button aria-label="打开终端" disabled={busy || !nodeId || !prefs}
-        onClick={() => online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()} title="Ctrl + `"><IconTerminal size={15} /><span>打开终端</span></Button>
-      <span className={"connection " + state}>{status[state]}</span>
+      {!zen && <>
+        {isWorkspaceView && thread && <Button className="titlebar-extra" aria-label="换引擎接力" title="换引擎接力" disabled={busy || !snapshot}
+          onClick={() => openHandoffForThread(thread)}><IconHandoff size={15} /></Button>}
+        <Button className="titlebar-extra" aria-label="新建 Worker" title="新建 Worker" disabled={busy || !prefs || !snapshot}
+          onClick={() => setLauncher(snapshot)}><IconPlus size={15} /></Button>
+        {isWorkspaceView && <>
+          <Button aria-label="查看 Diff" title="查看 Diff" aria-pressed={inspector && tab === "diff"}
+            onClick={() => inspector && tab === "diff" ? setInspector(false) : showDiff()}><IconDiff size={16} /></Button>
+          <Button aria-label="打开终端" aria-expanded={Boolean(bottom && !collapsed)} disabled={busy || !nodeId || !prefs}
+            onClick={() => {
+              if (bottom) setCollapsedForWorkspace(activeWorkspaceId, !collapsed);
+              else if (activeMount) openShell(activeMount.node_id, true);
+              else if (online.length > 1 || !activeDevice?.online) setShellMenu("drawer");
+              else openShell(nodeId, true);
+            }} title="终端抽屉"><IconTerminal size={16} /></Button>
+        </>}
+        <span className={"connection " + state} title={status[state]}>{status[state]}</span>
+      </>}
+      {isWorkspaceView && <Button aria-label={zen ? "退出禅模式" : "禅模式"} title={zen ? "退出禅模式" : "禅模式"}
+        aria-pressed={zen} onClick={() => setZen(current => !current)}><IconLayoutSingle size={16} /></Button>}
     </>}>
     <CommandPalette open={cmdkOpen} onOpenChange={setCmdkOpen} items={commandItems} />
     <ContextMenu
@@ -5842,12 +5970,33 @@ export function App({ socketFactory, onBackgroundPermission }: {
           await openHandoff(result);
         });
       }} />}
-    <Dialog title="打开终端" open={shellMenu} onOpenChange={setShellMenu}>
-      {online.map(node => <Button key={node.id} disabled={busy} onClick={() => openShell(node.id)}>
+    <Dialog title="新建 TUI Worker" open={!!tuiTarget} onOpenChange={() => setTuiTarget(undefined)}>
+      {tuiTarget && <>
+        <p>{tuiTarget.node.display_name} · 选择终端引擎</p>
+        {!tuiTarget.node.agent_configs.some(s => s.enabled) && <p>请在设备设置启用引擎</p>}
+        {tuiTarget.node.agent_configs.filter(s => s.enabled).map(slot =>
+          <Button key={adapterKey(slot.adapter)} disabled={busy}
+            onClick={() => openTerminalInWorkspace(tuiTarget.wsId, tuiTarget.node.node_id, slot)}>
+            {adapterDisplayName(slot.adapter, { compact: true, fallbackLabel: slot.label })}
+          </Button>)}
+        {error}
+      </>}
+    </Dialog>
+    <Dialog title="打开终端" open={!!shellMenu} onOpenChange={setShellMenu}>
+      {online.map(node => <Button key={node.id} disabled={busy} onClick={() => openShell(node.id, shellMenu === "drawer")}>
         <IconTerminal size={14} /> <span className="truncate">{node.name}</span>
       </Button>)}
       {shellMenu && error}
     </Dialog>
+    {managedProject && !renamingProject && !renamingWorkspace && !createWsProject &&
+      <ProjectWorkspaceManagerModal project={managedProject} mounts={activeMounts} devices={nodes} hosts={hosts}
+        hiddenIds={sidebarPrefs.hiddenWorkspaceIds} busy={busy} error={gateway.error}
+        onClose={() => setManagedProjectId("")}
+        onRename={() => setRenamingProject({ project: managedProject, value: managedProject.name })}
+        onBind={() => openCreateWorkspaceDialog(managedProject)}
+        onRenameMount={mount => setRenamingWorkspace({ mount, value: getWorkspaceDisplayName(mount) })}
+        onToggleHidden={toggleHiddenWorkspace} onRemove={removeWorkspace}
+        onEnter={id => { setManagedProjectId(""); selectWorkspace(id); }} />}
     <CreateWorkspaceDialog
       open={Boolean(createWsProject)}
       projectName={createWsProject?.name ?? ""}
@@ -5876,22 +6025,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
         <form className="stack" onSubmit={e => {
           e.preventDefault();
           const target = renamingWorkspace;
-          setRenamingWorkspace(null);
           const trimmed = target.value.trim();
-          void run(async () => {
-            await gateway.upsertMount({
-              mount_id: target.mount.mount_id,
-              label: trimmed,
-              project_id: target.mount.project_id,
-              node_id: target.mount.node_id,
-              role: target.mount.role,
-              local_path: target.mount.local_path,
-              strategy_kind: target.mount.strategy_kind,
-              worktree_include: target.mount.worktree_include,
-              setup_commands: target.mount.setup_commands,
-              verify_commands: target.mount.verify_commands,
-            });
-          });
+          void gateway.upsertMount({
+            mount_id: target.mount.mount_id,
+            label: trimmed,
+            project_id: target.mount.project_id,
+            node_id: target.mount.node_id,
+            role: target.mount.role,
+            local_path: target.mount.local_path,
+            strategy_kind: target.mount.strategy_kind,
+            worktree_include: target.mount.worktree_include,
+            setup_commands: target.mount.setup_commands,
+            verify_commands: target.mount.verify_commands,
+          }).then(ok => { if (ok) setRenamingWorkspace(null); });
         }}>
           <label className="stack">
             <span>工作区名称（留空则恢复默认目录名）</span>
@@ -5903,9 +6049,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
             />
           </label>
           <div className="row justify-end">
-            <Button onClick={() => setRenamingWorkspace(null)}>取消</Button>
-            <Button type="submit" className="primary">保存名称</Button>
+            <Button disabled={busy} onClick={() => setRenamingWorkspace(null)}>取消</Button>
+            <Button type="submit" disabled={busy} className="primary">保存名称</Button>
           </div>
+          {error}
         </form>
       )}
     </Dialog>
@@ -5920,16 +6067,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
           const target = renamingProject;
           const trimmed = target.value.trim();
           if (!trimmed) return;
-          setRenamingProject(null);
-          void run(async () => {
-            await gateway.upsertProject({
-              project_id: target.project.project_id,
-              name: trimmed,
-              conventions_path: null,
-              max_auto_cycles: 3,
-              verify_commands: [],
-            });
-          });
+          void gateway.upsertProject({
+            project_id: target.project.project_id,
+            name: trimmed,
+            conventions_path: target.project.conventions_path,
+            max_auto_cycles: target.project.max_auto_cycles,
+            verify_commands: target.project.verify_commands,
+          }).then(ok => { if (ok) setRenamingProject(null); });
         }}>
           <label className="stack">
             <span>项目名称</span>
@@ -5942,9 +6086,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
             />
           </label>
           <div className="row justify-end">
-            <Button onClick={() => setRenamingProject(null)}>取消</Button>
-            <Button type="submit" className="primary">保存名称</Button>
+            <Button disabled={busy} onClick={() => setRenamingProject(null)}>取消</Button>
+            <Button type="submit" disabled={busy} className="primary">保存名称</Button>
           </div>
+          {error}
         </form>
       )}
     </Dialog>
@@ -6014,17 +6159,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
         })} onLaunch={launch} />}
       {launcher && error}
     </Dialog>
-    {!launcher && !newProjectOpen && !shellMenu && !handoffTarget && !reviewingInInspector && (
+    {!launcher && !newProjectOpen && !shellMenu && !handoffTarget && !tuiTarget && !renamingProject && !renamingWorkspace && !managedProject && !reviewingInInspector && (
       <>
         {degradedNotice}
-        {error}
+        {!approvalSheetOpen && error}
       </>
     )}
-    {page === "inbox" && <Inbox requests={requests} threads={threads} busy={busy}
-      pendingRequestIds={gateway.pendingApprovalIds}
-      alerts={gateway.inboxAlerts} projects={gateway.projects} nodes={nodes}
-      drafts={drafts} onDraft={(key, value) => setDrafts(prev => ({ ...prev, [key]: value }))}
-      onCancel={cancel} onResolve={resolvePermission} />}
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}
       bootstrap={gateway.bootstrap} connect={gateway.connect}
       refresh={async () => { await gateway.refreshHosts(); }} onManage={manage}
@@ -6120,27 +6260,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </div>
     </div>}
     <div className="studio" hidden={page !== "studio"}>
-      <WorkspaceTabBar
-        workspaceName={activeWorkspaceName}
-        tabs={workspaceTabItems}
-        activeTabId={activeWsState.activeTabId}
-        engines={workspaceEngineOptions}
-        recentThreads={workspaceRecentThreads}
-        layout={layout}
-        busy={busy}
-        onLayout={setLayout}
-        onSelectTab={selectTabInActiveWorkspace}
-        onCloseTab={closeTabInActiveWorkspace}
-        onTabContextMenu={handleWorkspaceTabContextMenu}
-        onNewChat={adapterSlot => openDraftTabInWorkspace(activeWorkspaceId, adapterSlot)}
-        onNewTerminal={() => openTerminalInWorkspace(activeWorkspaceId)}
-        onOpenRecentThread={threadId => {
-          const target = threads.find(t => t.thread_id === threadId);
-          if (target) {
-            activateChatTab(target, { workspaceId: activeWorkspaceId, mode: "switch" });
-          }
-        }}
-      />
       {workspaceTabEntries.length === 0 ? (
         <>
           {draftSwitchPending && <div className="row" role="status">正在切换目标设备…</div>}
@@ -6211,12 +6330,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
           })}
         </div>
       )}
-      {bottom && <section className="terminal-drawer" aria-label="终端抽屉" data-collapsed={collapsed}>
-        <Button aria-expanded={!collapsed} onClick={() => setCollapsedForWorkspace(activeWorkspaceId, !collapsed)}>
-          <IconTerminal size={14} /> {bottom.title} · {collapsed ? "展开终端" : "收起终端"}
-        </Button>
-        <div hidden={collapsed}>{terminalPane(bottom)}</div>
-      </section>}
     </div>
   </Workbench>;
 }

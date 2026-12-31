@@ -266,7 +266,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       fireEvent.click(screen.getByRole("button", { name: "Codex · t-unboun" }));
     });
     await act(async () => {
-      fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
+      fireEvent.click(screen.getByRole("button", { name: "查看 Diff" }));
     });
 
     expect(screen.getByText(/当前对话未绑定 Git 仓库，暂无代码变更/)).toBeTruthy();
@@ -772,7 +772,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       fireEvent.click(screen.getByRole("button", { name: "Codex · t-bound" }));
     });
     await act(async () => {
-      fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
+      fireEvent.click(screen.getByRole("button", { name: "查看 Diff" }));
     });
     expect(screen.getByRole("alert").textContent).toContain("Internal error");
     expect(screen.queryByText(/当前对话未绑定 Git 仓库/)).toBeNull();

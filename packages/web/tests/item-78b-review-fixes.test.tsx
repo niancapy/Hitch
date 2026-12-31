@@ -248,7 +248,7 @@ describe("Item 78-B Review Fixes (web App)", () => {
     expect(screen.queryByRole("button", { name: "变更" })).toBeNull();
 
     await act(async () => {
-      fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
+      fireEvent.click(screen.getByRole("button", { name: "查看 Diff" }));
     });
 
     expect(screen.getByRole("textbox", { name: "筛选项目与工作区" })).toBeTruthy();

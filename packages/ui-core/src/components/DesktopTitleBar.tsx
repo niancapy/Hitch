@@ -23,6 +23,8 @@ export type DesktopTitleBarProps = {
   isMaximized?: boolean;
   isFullscreen?: boolean;
   title?: ReactNode;
+  tabs?: ReactNode;
+  history?: ReactNode;
   sidebarOpen?: boolean;
   sidebarColumnWidth?: number;
   onToggleSidebar?: () => void;
@@ -82,7 +84,7 @@ export function DesktopTitleBar(props: DesktopTitleBarProps) {
           ? "desktop-titlebar desktop-titlebar-macos"
           : isDesktop
             ? "desktop-titlebar desktop-titlebar-framed"
-            : "desktop-titlebar desktop-titlebar-web"
+            : "topbar desktop-titlebar-web"
       }
       data-platform={platform}
       data-maximized={isMaximized ? "true" : "false"}
@@ -99,16 +101,14 @@ export function DesktopTitleBar(props: DesktopTitleBarProps) {
         style={alignLeftColumn ? { width: `${props.sidebarColumnWidth}px` } : undefined}
         {...dragDeepAttr}
       >
-        {isDesktop && (
-          <span className="desktop-titlebar-brand" {...dragDeepAttr}>
-            <HitchLogo size={16} />
-            <span className="desktop-titlebar-brand-name">Hitch</span>
-          </span>
-        )}
+        <span className="desktop-titlebar-brand" {...dragDeepAttr}>
+          <HitchLogo size={16} />
+          <span className="desktop-titlebar-brand-name">Hitch</span>
+        </span>
         {props.onToggleSidebar && (
           <Button
             className="desktop-titlebar-icon-btn"
-            aria-label="切换侧栏"
+            aria-label={props.sidebarOpen === undefined ? "返回工作区" : "切换侧栏"}
             title={`切换侧栏 (${sidebarShortcut})`}
             aria-expanded={props.sidebarOpen}
             onClick={props.onToggleSidebar}
@@ -117,9 +117,11 @@ export function DesktopTitleBar(props: DesktopTitleBarProps) {
             <IconSidebarToggle size={15} />
           </Button>
         )}
+        {alignLeftColumn && props.history}
       </div>
 
       <div className="desktop-titlebar-main" {...dragRootAttr}>
+        {props.tabs && <div className="titlebar-tabs" {...noDragAttr}>{props.tabs}</div>}
         <div className="desktop-titlebar-drag-zone" {...dragDeepAttr}>
           {props.title && <h2 className="desktop-titlebar-title truncate">{props.title}</h2>}
         </div>

@@ -6,13 +6,11 @@ import { useDesktopWindowState, type DesktopWindowController } from "./desktopWi
 import {
   IconChat,
   IconClose,
-  IconInspectorToggle,
   IconLayoutSingle,
   IconLayoutSplitDown,
   IconLayoutSplitRight,
   IconPin,
   IconSearch,
-  IconSidebarToggle,
   IconTerminal,
 } from "./icons";
 import { Badge, Button, Sheet } from "./primitives";
@@ -288,6 +286,12 @@ type WorkbenchProps = {
   rail: ReactNode;
   sidebar: ReactNode;
   topbar: ReactNode;
+  tabs?: ReactNode;
+  history?: ReactNode;
+  drawer?: ReactNode;
+  sidebarTitle?: string;
+  zen?: boolean;
+  onReturnToWorkspace?: () => void;
   title?: ReactNode;
   children: ReactNode;
   inspector: ReactNode;
@@ -309,7 +313,9 @@ export function Workbench(props: WorkbenchProps) {
     () => window.matchMedia("(max-width: 1000px)").matches,
   );
   const [sidebarWidth, setSidebarWidth] = useState(readStoredSidebarWidth);
-  const [resizing, setResizing] = useState(false);
+  const [inspectorWidth, setInspectorWidth] = useState(360);
+  const [drawerHeight, setDrawerHeight] = useState(260);
+  const [resizing, setResizing] = useState("");
   const [autoScrolled, setAutoScrolled] = useState(false);
   const cleanupResizeRef = useRef<(() => void) | null>(null);
   const onSidebarCollapsedChangeRef = useRef(props.onSidebarCollapsedChange);
@@ -333,70 +339,74 @@ export function Workbench(props: WorkbenchProps) {
     return () => media.removeEventListener("change", resize);
   }, [props.onInspectorChange]);
 
-  useEffect(() => {
-    if (compact || collapsed) {
-      cleanupResizeRef.current?.();
-    }
-  }, [compact, collapsed]);
+  useEffect(() => () => cleanupResizeRef.current?.(), [
+    compact, collapsed, props.sidebarVisible, props.inspectorOpen, Boolean(props.drawer), props.zen,
+  ]);
 
-  useEffect(() => {
-    return () => {
-      cleanupResizeRef.current?.();
-    };
-  }, []);
-
-  function startResize(e: React.PointerEvent<HTMLDivElement>) {
-    e.preventDefault();
-    cleanupResizeRef.current?.();
-    const startX = e.clientX;
-    const startWidth = sidebarWidth;
-    setResizing(true);
-    let latest = startWidth;
-
-    function onMove(moveEvent: PointerEvent) {
-      const next = Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(startWidth + (moveEvent.clientX - startX))));
-      latest = next;
-      setSidebarWidth(next);
-    }
-
-    function teardown(persist: boolean) {
-      setResizing(false);
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onCancel);
-      if (cleanupResizeRef.current === cancelCleanup) {
-        cleanupResizeRef.current = null;
-      }
-      if (persist) {
+  function separator(
+    label: string, value: number, update: (n: number) => void,
+    min: number, max: number, initial: number, side: "left" | "right" | "bottom",
+  ) {
+    const vertical = side !== "bottom";
+    const direction = side === "left" ? 1 : -1;
+    function resize(next: number, persist = true) {
+      const size = Math.max(min, Math.min(max, Math.round(next)));
+      update(size);
+      if (side === "left" && persist) {
         try {
-          localStorage.setItem(SIDEBAR_WIDTH_KEY, String(latest));
+          localStorage.setItem(SIDEBAR_WIDTH_KEY, String(size));
         } catch {
-          // Ignore storage errors.
+          // Storage may be restricted in WebViews.
         }
       }
     }
-
-    function onUp() {
-      teardown(true);
-    }
-
-    function onCancel() {
-      teardown(false);
-    }
-
-    function cancelCleanup() {
-      teardown(false);
-    }
-
-    cleanupResizeRef.current = cancelCleanup;
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onCancel);
+    return <div
+      className={side === "left" ? "sidebar-resizer" : "stage-resizer"}
+      role="separator" tabIndex={0} aria-label={label}
+      aria-orientation={vertical ? "vertical" : "horizontal"}
+      aria-valuemin={min} aria-valuemax={max} aria-valuenow={value}
+      onDoubleClick={() => resize(initial)}
+      onKeyDown={e => {
+        const step = e.key === (vertical ? "ArrowLeft" : "ArrowUp") ? -1
+          : e.key === (vertical ? "ArrowRight" : "ArrowDown") ? 1 : 0;
+        if (step) {
+          e.preventDefault();
+          resize(value + direction * step * 12);
+        }
+      }}
+      onPointerDown={e => {
+        e.preventDefault();
+        cleanupResizeRef.current?.();
+        setResizing(side);
+        const axis = vertical ? "clientX" : "clientY";
+        const start = e[axis];
+        let latest = value;
+        function move(event: PointerEvent) {
+          latest = value + direction * (event[axis] - start);
+          resize(latest, false);
+        }
+        function finish() {
+          resize(latest);
+          cancel();
+        }
+        function cancel() {
+          setResizing("");
+          window.removeEventListener("pointermove", move);
+          window.removeEventListener("pointerup", finish);
+          window.removeEventListener("pointercancel", cancel);
+          cleanupResizeRef.current = null;
+        }
+        cleanupResizeRef.current = cancel;
+        window.addEventListener("pointermove", move);
+        window.addEventListener("pointerup", finish);
+        window.addEventListener("pointercancel", cancel);
+      }}
+    />;
   }
 
   const isScrolled = props.scrolled ?? autoScrolled;
   const sidebarVisible = props.sidebarVisible ?? true;
-  const sidebarOpen = sidebarVisible && !collapsed;
+  const sidebarOpen = sidebarVisible && !collapsed && !props.zen;
   const toggleSidebar = () => setCollapsed(!collapsed);
 
   const bodyContent = (
@@ -406,123 +416,86 @@ export function Workbench(props: WorkbenchProps) {
       </nav>
       {sidebarVisible && (
         compact ? (
-          <Sheet side="left" title="工作区列表" open={sidebarOpen} onOpenChange={open => setCollapsed(!open)}>
+          <Sheet side="left" title={props.sidebarTitle ?? "工作区列表"} open={sidebarOpen} onOpenChange={open => setCollapsed(!open)}>
             <nav
               onClick={event => {
                 const target = event.target as Element;
-                if (
-                  target.closest(
-                    ".sidebar-filter-clear, .orca-project-toggle, .orca-project-action-btn:not(.orca-project-add-ws-btn), .orca-restore-hidden-btn",
-                  )
-                ) {
-                  return;
-                }
-                if (target.closest("button")) setCollapsed(true);
+                if (target.closest(".thread, [data-close-sidebar]")) setCollapsed(true);
               }}
             >
               {props.sidebar}
             </nav>
           </Sheet>
         ) : (
-          !collapsed && (
+          sidebarOpen && (
             <div
               className="sidebar-shell"
-              data-resizing={resizing ? "true" : "false"}
+              data-resizing={resizing === "left" ? "true" : "false"}
               style={{ width: `${sidebarWidth}px` }}
             >
               <aside className="sidebar">{props.sidebar}</aside>
-              <div
-                className="sidebar-resizer"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="调整侧栏宽度"
-                aria-valuemin={SIDEBAR_MIN_WIDTH}
-                aria-valuemax={SIDEBAR_MAX_WIDTH}
-                aria-valuenow={sidebarWidth}
-                onPointerDown={startResize}
-                onDoubleClick={() => {
-                  setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
-                  try {
-                    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(SIDEBAR_DEFAULT_WIDTH));
-                  } catch {
-                    // Ignore storage errors.
-                  }
-                }}
-              />
+              {separator("调整侧栏宽度", sidebarWidth, setSidebarWidth,
+                SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH, "left")}
             </div>
           )
         )
       )}
-      <main
-        onScrollCapture={event => {
-          const target = event.target as HTMLElement | null;
-          if (target && typeof target.scrollTop === "number") {
-            setAutoScrolled(target.scrollTop > 4);
-          }
-        }}
-      >
-        {!desktop.isDesktop && (
-          <header className="topbar" data-scrolled={isScrolled ? "true" : "false"}>
-            {sidebarVisible && (
-              <Button
-                aria-label="切换侧栏"
-                title="切换侧栏 (Ctrl+B)"
-                aria-expanded={sidebarOpen}
-                onClick={toggleSidebar}
-              >
-                <IconSidebarToggle size={16} />
-              </Button>
-            )}
-            {props.title && <h2 className="grow truncate">{props.title}</h2>}
-            {props.topbar}
-            <Button
-              aria-label="切换检查器"
-              title="切换检查器"
-              aria-expanded={props.inspectorOpen}
-              onClick={() => props.onInspectorChange(!props.inspectorOpen)}
-            >
-              <IconInspectorToggle size={16} />
-            </Button>
-          </header>
-        )}
-        {props.children}
-      </main>
-      {compact ? (
-        <Sheet side="right" title="检查器" open={props.inspectorOpen} onOpenChange={props.onInspectorChange}>
-          {props.inspector}
-        </Sheet>
-      ) : (
-        props.inspectorOpen && <aside className="inspector">{props.inspector}</aside>
-      )}
+      <div className="orca-stage" data-inset={!sidebarOpen || compact} data-resizing={resizing}>
+        <div className="stage-center">
+          <main
+            onScrollCapture={event => {
+              const target = event.target as HTMLElement | null;
+              if (target && typeof target.scrollTop === "number") {
+                setAutoScrolled(target.scrollTop > 4);
+              }
+            }}
+          >
+            {props.children}
+          </main>
+          {props.drawer && <>
+            {separator("调整终端高度", drawerHeight, setDrawerHeight, 130, 720, 260, "bottom")}
+            <div className="stage-drawer" style={{ height: drawerHeight }}>{props.drawer}</div>
+          </>}
+        </div>
+        {compact ? (
+          <Sheet side="right" title="检查器" open={props.inspectorOpen} onOpenChange={props.onInspectorChange}>
+            {props.inspector}
+          </Sheet>
+        ) : props.inspectorOpen && <>
+          {separator("调整检查器宽度", inspectorWidth, setInspectorWidth, 260, 900, 360, "right")}
+          <aside className="inspector" style={{ width: inspectorWidth }}>{props.inspector}</aside>
+        </>}
+      </div>
     </>
   );
 
   return (
     <div
       className={desktop.isDesktop ? "workbench workbench-desktop" : "workbench"}
+      data-zen={Boolean(props.zen)}
       data-desktop-platform={desktop.isDesktop ? desktop.platform : undefined}
     >
-      {desktop.isDesktop && (
-        <DesktopTitleBar
-          controller={desktop.controller}
-          platform={desktop.platform}
-          isMaximized={desktop.isMaximized}
-          isFullscreen={desktop.isFullscreen}
-          onMinimize={desktop.minimize}
-          onToggleMaximize={desktop.toggleMaximize}
-          onClose={desktop.close}
-          title={props.title}
-          sidebarOpen={sidebarOpen}
-          sidebarColumnWidth={sidebarVisible && !compact && !collapsed ? 48 + sidebarWidth : undefined}
-          onToggleSidebar={sidebarVisible ? toggleSidebar : undefined}
-          inspectorOpen={props.inspectorOpen}
-          onToggleInspector={() => props.onInspectorChange(!props.inspectorOpen)}
-          onOpenCommandPalette={props.onOpenCommandPalette}
-          commandPaletteVisible={props.commandPaletteVisible}
-          actions={props.topbar}
-          scrolled={isScrolled}
-        />
-      )}
+      <DesktopTitleBar
+        controller={desktop.controller}
+        platform={desktop.platform}
+        isMaximized={desktop.isMaximized}
+        isFullscreen={desktop.isFullscreen}
+        onMinimize={desktop.minimize}
+        onToggleMaximize={desktop.toggleMaximize}
+        onClose={desktop.close}
+        title={props.title}
+        tabs={props.tabs}
+        history={props.history}
+        sidebarOpen={sidebarVisible ? sidebarOpen : undefined}
+        sidebarColumnWidth={sidebarOpen && !compact ? 44 + sidebarWidth : undefined}
+        onToggleSidebar={sidebarVisible ? toggleSidebar : props.onReturnToWorkspace}
+        inspectorOpen={props.inspectorOpen}
+        onToggleInspector={sidebarVisible && !props.zen ? () => props.onInspectorChange(!props.inspectorOpen) : undefined}
+        onOpenCommandPalette={props.onOpenCommandPalette}
+        commandPaletteVisible={props.commandPaletteVisible}
+        actions={props.topbar}
+        scrolled={isScrolled}
+      />
       <div className="workbench-body">{bodyContent}</div>
     </div>
   );

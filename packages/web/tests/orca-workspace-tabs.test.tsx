@@ -123,6 +123,7 @@ const existingMacThread: ThreadSummary = {
 };
 
 async function mountApp(options: {
+  compact?: boolean;
   initialStorage?: Record<string, string>;
   replies?: Record<string, unknown>;
 } = {}) {
@@ -140,8 +141,8 @@ async function mountApp(options: {
     }),
   );
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
-  vi.stubGlobal("matchMedia", () =>
-    Object.assign(new EventTarget(), { matches: false, addListener: vi.fn(), removeListener: vi.fn() }),
+  vi.stubGlobal("matchMedia", (query: string) =>
+    Object.assign(new EventTarget(), { matches: Boolean(options.compact && query.includes("max-width")), addListener: vi.fn(), removeListener: vi.fn() }),
   );
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
 
@@ -178,7 +179,9 @@ async function mountApp(options: {
     "hosts.list": {
       local_node_id: "local",
       local_display_name: "MacBook-Pro",
-      servers: [{ node_id: "remote-win", display_name: "WinDev", online: true, os_arch: "windows-x86_64", daemon_version: "2.0.0", last_seen_ms: 1 }],
+      servers: [{ node_id: "remote-win", alias: "WinDev", endpoint_url: "ws://dev.test:9400/mesh",
+        active_path: "direct_ws", online: true, latency_ms: 31, daemon_version: "2.0.0",
+        enabled_agents: [{ slot: "codex" }], reconnect_on_launch: true }],
       ssh_targets: [],
     },
     "node.settings_get": (params?: { target_node_id?: string }) =>
@@ -231,7 +234,7 @@ async function mountApp(options: {
     "pty.spawn": (params: Record<string, unknown>): PtySessionSummary => ({
       pty_id: `pty-created-${++createdPtySeq}`,
       origin_node_id: String(params.target_node_id ?? "local"),
-      session_kind: { kind: "plain_shell", shell_override: null },
+      session_kind: params.session_kind as PtySessionSummary["session_kind"],
       title: "zsh",
       project_id: (params.project_id as string | null) ?? null,
       mount_id: (params.mount_id as string | null) ?? null,
@@ -343,7 +346,7 @@ describe("Item 83 W2-A: Orca Workspaces, Per-Workspace Tabs & Alma Chat Integrat
       cwd: "/Users/dev/Code/Hitch",
     });
     expect(screen.queryByLabelText("终端抽屉")).toBeNull();
-    expect(screen.getByTestId("terminal-view-pane")).toBeTruthy();
+    expect(await within(screen.getByRole("main")).findByTestId("terminal-view-pane")).toBeTruthy();
 
     // Switch to Win 构建机 workspace -> completely isolated tab bar (empty state)
     fireEvent.click(screen.getByRole("button", { name: "工作区 Win 构建机" }));
@@ -403,4 +406,138 @@ describe("Item 83 W2-A: Orca Workspaces, Per-Workspace Tabs & Alma Chat Integrat
     });
     expect(screen.getByRole("button", { name: "工作区 Win CI 工作区" })).toBeTruthy();
   });
+});
+
+it("Orca mirrors open sessions between the collapsible project tree and the top tabs", async () => {
+  await mountApp();
+  fireEvent.click(screen.getByRole("button", { name: "工作区 Mac 主仓库" }));
+  fireEvent.click(screen.getByRole("button", { name: "新建 Agent 对话" }));
+  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "草稿一" } });
+  fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /新建 Agent 对话/ }));
+  const group = () => within(screen.getByRole("group", { name: "Mac 主仓库 下的会话" }));
+  const tabs = within(screen.getByRole("navigation", { name: "会话标签" }));
+  fireEvent.click(group().getAllByRole("button", { name: "切换到 新对话" })[0]!);
+  expect(screen.getByDisplayValue("草稿一")).toBeTruthy();
+  expect(tabs.getAllByRole("button", { name: "新对话" })[0]!.getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(tabs.getAllByRole("button", { name: "新对话" })[1]!);
+  expect(group().getAllByRole("button", { name: "切换到 新对话" })[1]!.getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "收起 Mac 主仓库 的会话" }));
+  expect(screen.queryByRole("group", { name: "Mac 主仓库 下的会话" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "展开 Mac 主仓库 的会话" }));
+  fireEvent.click(group().getAllByRole("button", { name: "关闭标签 新对话" })[1]!);
+  expect(tabs.getAllByRole("button", { name: "新对话" })).toHaveLength(1);
+  expect(screen.getByDisplayValue("草稿一")).toBeTruthy();
+});
+
+it("Orca manages only the selected project's mounts and locks a newly bound remote draft", async () => {
+  const { calls } = await mountApp({ replies: { "mount.delete": { deleted: true } } });
+  const manage = () => fireEvent.click(screen.getByRole("button", { name: "管理 Hitch 工程工作区" }));
+  const panel = () => within(screen.getByRole("dialog", { name: "工程工作区管理" }));
+  manage();
+  expect(panel().getByText("/Users/dev/Code/Hitch")).toBeTruthy();
+  expect(panel().getByText("直连 · 31 ms")).toBeTruthy();
+  fireEvent.click(panel().getByRole("button", { name: "隐藏 Mac 主仓库" }));
+  fireEvent.click(panel().getByText("完成"));
+  expect(screen.queryByRole("button", { name: "工作区 Mac 主仓库" })).toBeNull();
+  manage();
+  fireEvent.click(panel().getByRole("button", { name: "恢复 Mac 主仓库" }));
+  fireEvent.click(panel().getByRole("button", { name: "重命名别名 Mac 主仓库" }));
+  fireEvent.change(screen.getByLabelText("新工作区名称"), { target: { value: "开发" } });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "保存名称" })));
+  expect(calls).toContainEqual({ method: "mount.upsert", params: expect.objectContaining({ mount_id: "mnt-mac", label: "开发", node_id: "local" }) });
+  fireEvent.click(panel().getByRole("button", { name: "解绑 开发" }));
+  await act(async () => fireEvent.click(panel().getByText("确认解绑")));
+  expect(calls).toContainEqual({ method: "mount.delete", params: { mount_id: "mnt-mac" } });
+  expect(panel().queryByText("/Users/dev/Code/Hitch")).toBeNull();
+  await act(async () => fireEvent.click(panel().getByText("绑定设备位置")));
+  fireEvent.change(screen.getByLabelText("目标设备"), { target: { value: "remote-win" } });
+  fireEvent.change(screen.getByLabelText("工作区目录路径"), { target: { value: "D:\\CI" } });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "创建工作区" })));
+  expect(screen.getByRole("button", { name: "工作区 CI" }).getAttribute("aria-pressed")).toBe("true");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "新建 Agent 对话" })));
+  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "检查 CI" } });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "发送" })));
+  expect(calls).toContainEqual({ method: "thread.create", params: expect.objectContaining({
+    target_node_id: "remote-win", project_id: "proj-hitch", workspace_path: "D:\\CI",
+  }) });
+});
+
+it("Orca opens a separate resizable drawer and targets a different workspace's TUI without borrowing its chat node", async () => {
+  const { calls } = await mountApp();
+  const button = (name: string) => screen.getByRole("button", { name });
+  await act(async () => { fireEvent.click(button("工作区 Mac 主仓库")); });
+  fireEvent.click(button("新建 Agent 对话"));
+  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "保留在 Mac" } });
+  expect(screen.queryByLabelText("终端抽屉")).toBeNull();
+  await act(async () => { fireEvent.click(button("打开终端")); });
+  expect(screen.getByLabelText("终端抽屉").closest(".stage-drawer")).toBeTruthy();
+  expect(screen.getByDisplayValue("保留在 Mac")).toBeTruthy();
+  const grip = screen.getByRole("separator", { name: "调整终端高度" });
+  fireEvent.pointerDown(grip, { clientY: 520 });
+  fireEvent.pointerMove(window, { clientY: 480 });
+  fireEvent.pointerUp(window);
+  expect(grip.getAttribute("aria-valuenow")).toBe("300");
+  fireEvent.doubleClick(grip);
+  expect(grip.getAttribute("aria-valuenow")).toBe("260");
+  fireEvent.click(button("查看 Diff"));
+  const diff = screen.getByRole("separator", { name: "调整检查器宽度" });
+  fireEvent.pointerDown(diff, { clientX: 860 });
+  fireEvent.pointerMove(window, { clientX: 800 });
+  fireEvent.pointerUp(window);
+  expect(diff.getAttribute("aria-valuenow")).toBe("420");
+  fireEvent.doubleClick(diff);
+  expect(diff.getAttribute("aria-valuenow")).toBe("360");
+  fireEvent.click(button("在 Win 构建机 新建会话或终端"));
+  await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "新建 TUI Worker" })); });
+  const engines = within(screen.getByRole("dialog", { name: "新建 TUI Worker" }));
+  await act(async () => { fireEvent.click(engines.getByRole("button", { name: "Codex" })); });
+  expect(calls.filter(c => c.method === "pty.spawn").map(c => c.params)).toEqual([
+    expect.objectContaining({ target_node_id: "local", mount_id: "mnt-mac", session_kind: { kind: "plain_shell", shell_override: null } }),
+    expect.objectContaining({ target_node_id: "remote-win", mount_id: "mnt-win", cwd: "E:\\WorkSpace\\Hitch",
+      session_kind: expect.objectContaining({ kind: "agent_tui_worker", adapter: { slot: "codex" } }) }),
+  ]);
+  expect(button("工作区 Win 构建机").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.queryByLabelText("终端抽屉")).toBeNull();
+  await act(async () => { fireEvent.click(button("后退")); });
+  expect(screen.getByDisplayValue("保留在 Mac")).toBeTruthy();
+  expect(screen.getByLabelText("终端抽屉")).toBeTruthy();
+});
+
+it("Orca preserves project settings on rename and never lists another project's paths", async () => {
+  const project = { ...sampleProjects[0], conventions_path: "rules.md", max_auto_cycles: 6, verify_commands: ["pnpm test"] };
+  const { calls } = await mountApp({ replies: {
+    "project.list": [project, { ...project, project_id: "other", name: "Other" }],
+    "mount.list": [...sampleMounts, { ...sampleMounts[0], project_id: "other", mount_id: "other-path", local_path: "/other" }],
+    "project.upsert": (params: object) => ({ ...params, last_hlc_key: "2" }),
+  } });
+  fireEvent.click(screen.getByRole("button", { name: "管理 Hitch 工程工作区" }));
+  const panel = within(screen.getByRole("dialog", { name: "工程工作区管理" }));
+  expect(panel.queryByText("/other")).toBeNull();
+  fireEvent.click(panel.getByRole("button", { name: "重命名工程" }));
+  fireEvent.change(screen.getByLabelText("新项目名称"), { target: { value: "Hitch Next" } });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "保存名称" })); });
+  expect(calls).toContainEqual({ method: "project.upsert", params: {
+    project_id: "proj-hitch", name: "Hitch Next", conventions_path: "rules.md", max_auto_cycles: 6, verify_commands: ["pnpm test"],
+  } });
+  expect(within(screen.getByRole("dialog", { name: "工程工作区管理" })).getByText("Hitch Next")).toBeTruthy();
+});
+
+it("Orca closes the compact sheet before opening project management or a quick-create menu", async () => {
+  await mountApp({ compact: true });
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  click("工作区");
+  click("管理 Hitch 工程工作区");
+  expect(document.querySelector(".sheet.left")).toBeNull();
+  expect(screen.getByRole("dialog", { name: "工程工作区管理" })).toBeTruthy();
+  click("完成");
+  click("工作区");
+  click("在 Mac 主仓库 新建会话或终端");
+  expect(document.querySelector(".sheet.left")).toBeNull();
+  fireEvent.click(screen.getByRole("menuitem", { name: "新建 Agent 对话" }));
+  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "窄屏草稿" } });
+  click("网格主机");
+  click("工作区");
+  expect(document.querySelector(".sheet.left")).toBeNull();
+  expect(screen.getByDisplayValue("窄屏草稿")).toBeTruthy();
 });

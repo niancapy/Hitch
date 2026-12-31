@@ -299,7 +299,7 @@ describe("Web App OMP end-to-end UI/UX integration", () => {
   it("renders OMP thread approval bar with Stdio ACP audit hint and OMP card in Settings", async () => {
     const { calls } = await mountApp();
 
-    openThreadInWorkspace(/OMP · omp-thre/);
+    openThreadInWorkspace("OMP · omp-thre");
     await waitFor(() => expect(screen.getByText("拒绝理由会记入时间线审计")).toBeTruthy());
 
     fireEvent.change(screen.getByLabelText("审批拒绝理由 omp-req-1"), {

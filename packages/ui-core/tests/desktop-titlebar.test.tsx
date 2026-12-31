@@ -328,7 +328,7 @@ describe("DesktopTitleBar platform rendering & interactions", () => {
       />,
     );
 
-    const header = container.querySelector("header.desktop-titlebar") as HTMLElement;
+    const header = container.querySelector("header.topbar") as HTMLElement;
     expect(header.dataset.platform).toBe("web");
     expect(header.hasAttribute("data-tauri-drag-region")).toBe(false);
     expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
