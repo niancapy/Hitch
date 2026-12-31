@@ -97,7 +97,16 @@ async fn full_writer(remote: bool) {
     config.agents.codex.enabled = remote;
     config.terminal_and_surface.default_shell_args = vec![
         "-e".into(),
-        "console.log('ready');setTimeout(()=>{},60000)".into(),
+        r#"
+        process.stdin.setRawMode(true);
+        process.stdin.once('data', () => {
+            process.stdin.pause();
+            console.log('paused');
+        });
+        console.log('ready');
+        setTimeout(()=>{},60000);
+        "#
+        .into(),
     ];
     config.save_atomic(&home).unwrap();
     let state = GatewayState::open(home).unwrap();
@@ -128,10 +137,15 @@ async fn full_writer(remote: bool) {
         call(&mut ws, "pty.attach", attach).await["result"]["running"],
         true
     );
-    output_until(&mut ws, &id.0, &mut 0, "ready").await;
+    let mut offset = 0;
+    output_until(&mut ws, &id.0, &mut offset, "ready").await;
+
+    // Wait for the writer to dequeue its first frame before filling the queue behind it.
+    let bytes = vec![b'x'; 256 * 1024];
+    pty.write_input(&id, "producer", &bytes).await.unwrap();
+    output_until(&mut ws, &id.0, &mut offset, "paused").await;
 
     // Fill the writer directly so a full WebSocket command queue cannot produce the 429.
-    let bytes = vec![b'x'; 256 * 1024];
     let mut accepted = 0;
     for _ in 0..128 {
         match pty.write_input(&id, "producer", &bytes).await {
