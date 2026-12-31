@@ -173,6 +173,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                 model = model.split("/")[0] + "/" + params.value;
                 return reply({});
             }
+            if (params.configId === "echo-depth") {
+                fs.appendFileSync("effort-log", params.value + "\n");
+                return reply({configOptions:[{id:"echo-depth",category:"thought_level",
+                    currentValue:params.value,options:["low","high","default"]}]});
+            }
             if (params.configId === "engine") {
                 model = params.value;
                 return reply({configOptions:[{id:"depth",category:"reasoning_effort"}]});
@@ -453,6 +458,95 @@ fn assert_replayed_commands(events: &[AcpTurnEvent], expected: &[&str]) {
     );
 }
 
+async fn start_unpinned(
+    root: &Path,
+    session: serde_json::Value,
+    effort: Option<&str>,
+) -> Box<dyn AcpEndpoint> {
+    fs::write(root.join("modes.json"), session.to_string()).unwrap();
+    let (registry, mut config) = fixture(root, AdapterKind::Antigravity, PermissionMode::Ask, true);
+    config.model = None;
+    config.effort = effort.map(str::to_owned);
+    start(&registry, config, Arc::new(Handler::default())).await
+}
+
+#[tokio::test]
+async fn option_snapshot_observes_the_session_model_without_pinning_it() {
+    let root = tempdir().unwrap();
+    let mut endpoint = start_unpinned(
+        root.path(),
+        json!({
+            "models":{"currentModelId":"passive"},
+            "configOptions":[{"id":"depth","category":"thought_level","options":["low","high"]}]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(endpoint.model_info().unwrap().id, "passive");
+    assert_eq!(endpoint.model_pin().unwrap().model, None);
+    endpoint.set_model("", Some("high")).await.unwrap();
+    assert_eq!(endpoint.model_pin().unwrap().model, None);
+    endpoint.set_model("explicit", Some("low")).await.unwrap();
+    assert_eq!(
+        endpoint.model_pin().unwrap().model.as_deref(),
+        Some("explicit")
+    );
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn option_snapshot_effort_echo_cannot_become_the_reset_default() {
+    let root = tempdir().unwrap();
+    let mut endpoint = start_unpinned(root.path(), json!({
+        "models":{"currentModelId":"passive"},
+        "configOptions":[{"id":"echo-depth","category":"thought_level","options":["low","high","default"]}]
+    }), Some("high")).await;
+    assert_eq!(endpoint.model_info().unwrap().default_effort, None);
+    endpoint.set_model("", None).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(root.path().join("effort-log")).unwrap(),
+        "high\ndefault\n"
+    );
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn option_snapshot_ignores_blank_model_and_effort_values() {
+    let root = tempdir().unwrap();
+    let mut endpoint = start_unpinned(
+        root.path(),
+        json!({
+            "models":{"currentModelId":"passive"},
+            "configOptions":[{"id":"engine","category":"model","currentValue":"  "},
+                {"id":"echo-depth","category":"thought_level","options":["low","high","default"],
+                 "defaultValue":"","currentValue":" \t "}]
+        }),
+        Some("high"),
+    )
+    .await;
+    let info = endpoint.model_info().unwrap();
+    assert_eq!(info.id, "passive");
+    assert_eq!(info.default_effort, None);
+    endpoint.set_model("", None).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(root.path().join("effort-log")).unwrap(),
+        "high\ndefault\n"
+    );
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn option_snapshot_effort_only_fallback_keeps_inline_legacy_effort() {
+    let root = tempdir().unwrap();
+    let mut endpoint = start_unpinned(root.path(), json!({}), Some("low")).await;
+    endpoint.set_model("next", Some("high")).await.unwrap();
+    assert_eq!(
+        prompt(&mut *endpoint, "first").await.0.final_text,
+        "first next/high"
+    );
+    endpoint.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn seamless_dynamic_efforts_clamp_up_reset_and_reject_stale_ids() {
     let root = tempdir().unwrap();
@@ -491,6 +585,10 @@ async fn seamless_dynamic_efforts_clamp_up_reset_and_reject_stale_ids() {
         endpoint.set_model("plain", Some("high")).await,
         Err(AcpError::Protocol(_))
     ));
+    assert_eq!(
+        endpoint.model_pin().unwrap().model.as_deref(),
+        Some("initial")
+    );
     endpoint.shutdown().await.unwrap();
 }
 

@@ -11,7 +11,7 @@ fn fixture(adapter: AdapterKind) -> (TempDir, HitchHomePaths) {
 const fs = require("node:fs");
 const send = v => console.log(JSON.stringify(v));
 if (process.argv.includes("--version")) {
-    console.log("logged in 1.2.3");
+    console.log(fs.existsSync(__dirname + "/upgrade") ? "logged in 2.0.0" : "logged in 1.2.3");
     process.exit(0);
 }
 if (process.argv.includes("login")) process.exit(0);
@@ -298,6 +298,16 @@ async fn catalog(ws: &mut Client, force: bool) -> Value {
     r["result"]["entries"][0].take()
 }
 
+fn damage_sidecar(path: &std::path::Path, missing: bool) {
+    if missing {
+        fs::remove_file(path).unwrap();
+    } else {
+        let mut data: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        data["codex"]["probed_at_ms"] = json!(1);
+        fs::write(path, data.to_string()).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn seamless_catalog_repairs_missing_and_mismatched_sidecar_inside_ttl() {
     let (dir, home) = fixture(AdapterKind::Codex);
@@ -307,13 +317,7 @@ async fn seamless_catalog_repairs_missing_and_mismatched_sidecar_inside_ttl() {
     let initial = catalog(&mut ws, true).await;
     assert_eq!(initial["reasoning_efforts"], json!(["low", "high"]));
     for missing in [true, false] {
-        if missing {
-            fs::remove_file(&path).unwrap();
-        } else {
-            let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            data["codex"]["probed_at_ms"] = json!(1);
-            fs::write(&path, data.to_string()).unwrap();
-        }
+        damage_sidecar(&path, missing);
         let refreshed = catalog(&mut ws, false).await;
         assert_eq!(refreshed["model_info"], initial["model_info"]);
         assert_eq!(refreshed["reasoning_efforts"], initial["reasoning_efforts"]);
@@ -393,6 +397,124 @@ async fn seamless_session_only_update_reports_degraded_slot() {
             .unwrap()
             .contains(&json!("neon"))
     );
+}
+
+#[tokio::test]
+async fn catalog_refresh_drops_previous_cli_efforts_after_upgrade() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let mode = dir.path().join("dynamic");
+    fs::write(&mode, "partial").unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let first = catalog(&mut ws, true).await;
+    assert_eq!(carbon(&first)["default_effort"], "high");
+    fs::write(server.dir.path().join("upgrade"), "").unwrap();
+    fs::write(mode, "unsupported").unwrap();
+    let refreshed = catalog(&mut ws, true).await;
+    assert_ne!(
+        refreshed["capability_source_version"],
+        first["capability_source_version"]
+    );
+    assert_eq!(carbon(&refreshed)["reasoning_efforts"], json!([]));
+    assert!(carbon(&refreshed)["default_effort"].is_null());
+}
+
+#[tokio::test]
+async fn catalog_refresh_drops_previous_launch_efforts_after_settings_change() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let mode = dir.path().join("dynamic");
+    fs::write(&mode, "partial").unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let first = catalog(&mut ws, true).await;
+    assert_eq!(carbon(&first)["default_effort"], "high");
+    fs::write(mode, "unsupported").unwrap();
+    let patch = call(
+        &mut ws,
+        "node.settings_patch",
+        json!({
+            "target_node_id":server.node,"expected_revision":1,
+            "patch":{"agent_configs":[{"adapter":{"slot":"codex"},"default_model":"neon"}]}
+        }),
+    )
+    .await;
+    assert_eq!(patch["result"]["config_revision"], 2, "{patch}");
+    let refreshed = catalog(&mut ws, false).await;
+    assert_eq!(
+        refreshed["capability_source_version"],
+        first["capability_source_version"]
+    );
+    assert_eq!(carbon(&refreshed)["reasoning_efforts"], json!([]));
+    assert!(carbon(&refreshed)["default_effort"].is_null());
+}
+
+#[tokio::test]
+async fn catalog_refresh_respects_levels_and_defaults_removed_by_codex_cache() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let path = dir.path().join("models_cache.json");
+    fs::write(&path, json!({"models":[
+        {"slug":"local","supported_reasoning_levels":["low","high"],"default_reasoning_level":"high"}
+    ]}).to_string()).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let first = catalog(&mut ws, true).await;
+    assert_eq!(first["model_info"][0]["id"], "local");
+    assert_eq!(first["model_info"][0]["default_effort"], "high");
+    for levels in [json!(["low", "high"]), json!([])] {
+        fs::write(
+            &path,
+            json!({"models":[
+                {"slug":"local","supported_reasoning_levels":levels}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let refreshed = catalog(&mut ws, true).await;
+        let model = &refreshed["model_info"][0];
+        assert_eq!(model["id"], "local");
+        assert_eq!(model["source"], "codex_cache");
+        assert!(model["default_effort"].is_null(), "{model}");
+        assert_eq!(model["reasoning_efforts"], levels);
+    }
+}
+
+#[tokio::test]
+async fn catalog_refresh_repairs_sidecar_before_live_publication() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let mode = dir.path().join("dynamic");
+    let path = dir.path().join("model-catalog.json");
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let select = json!({"thread_id":created["result"]["thread_id"],"adapter":{"slot":"codex"},"model":"carbon"});
+    let mut listener = server.connect().await;
+    for missing in [true, false] {
+        fs::write(&mode, "partial").unwrap();
+        let first = catalog(&mut ws, true).await;
+        damage_sidecar(&path, missing);
+        let before = fs::read_to_string(&path).ok();
+        fs::write(&mode, "live").unwrap();
+        let reply = call(&mut ws, "thread.set_model", select.clone()).await;
+        assert!(reply["result"].is_object(), "{reply}");
+        assert_eq!(fs::read_to_string(&path).ok(), before);
+        fs::write(&mode, "partial").unwrap();
+        let repaired = catalog(&mut ws, false).await;
+        assert_eq!(repaired["model_info"], first["model_info"]);
+        fs::write(&mode, "live").unwrap();
+        let reply = call(&mut ws, "thread.set_model", select.clone()).await;
+        assert!(reply["result"].is_object(), "{reply}");
+        let notice = next_notification(&mut listener, "event.capabilities_updated").await;
+        let published = &notice["params"]["entries"][0];
+        assert_eq!(
+            published["model_info"].as_array().unwrap().len(),
+            first["models"].as_array().unwrap().len()
+        );
+        assert_eq!(
+            carbon(published)["reasoning_efforts"],
+            json!(["high", "xhigh", "max"])
+        );
+        assert_eq!(catalog(&mut ws, false).await, *published);
+    }
 }
 
 #[tokio::test]

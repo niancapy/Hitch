@@ -156,6 +156,8 @@ impl GatewayState {
             .get_acp_capability_cache(&key)
             .map_err(internal)?;
         let mut entry = match &previous {
+            // One observation cannot repair an incomplete catalog for the whole slot.
+            Some(row) if !complete_catalog(row, &catalogs) => return Ok(()),
             Some(row) => cached_entry(row.clone(), &catalogs),
             None => observed,
         };
@@ -264,14 +266,15 @@ pub(super) fn retain_details(candidate: &mut AgentCapability, previous: &AgentCa
         let Some(known) = old.iter().find(|m| m.id == model.id) else {
             continue;
         };
-        if model.reasoning_efforts.is_empty() {
+        if model.source == "acp" && model.reasoning_efforts.is_empty() {
             model.reasoning_efforts.clone_from(&known.reasoning_efforts);
             extend_efforts(
                 candidate.reasoning_efforts.get_or_insert_default(),
                 &known.reasoning_efforts,
             );
         }
-        if model.default_effort.is_none()
+        if model.source == "acp"
+            && model.default_effort.is_none()
             && known
                 .default_effort
                 .as_ref()

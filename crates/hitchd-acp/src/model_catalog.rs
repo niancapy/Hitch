@@ -38,7 +38,7 @@ pub struct ModelCatalog {
     session_efforts: Vec<String>,
 }
 
-fn text(value: &Value) -> Option<&str> {
+pub(crate) fn text(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 

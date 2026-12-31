@@ -323,9 +323,16 @@ pub struct StdioAcpEndpoint {
     pending_available_commands: Option<Vec<String>>,
     model_config_id: Option<String>,
     effort_config_id: Option<String>,
+    current_model: Option<String>,
     pin: ModelPin,
     efforts: Vec<String>,
     default_effort: Option<String>,
+}
+
+enum OptionsSource<'a> {
+    Initial,
+    Model(&'a str),
+    Other,
 }
 
 #[derive(Default)]
@@ -536,6 +543,7 @@ impl StdioAcpEndpoint {
             pending_available_commands: None,
             model_config_id: omp.then(|| "model".into()),
             effort_config_id: omp.then(|| "thinking".into()),
+            current_model: None,
             pin: ModelPin::default(),
             efforts: Vec::new(),
             default_effort: None,
@@ -552,7 +560,7 @@ impl StdioAcpEndpoint {
         if init["protocolVersion"] != 1 {
             return Err(AcpError::Protocol("unsupported ACP version"));
         }
-        endpoint.read_options(&init, None);
+        endpoint.read_options(&init, OptionsSource::Initial);
         Ok((endpoint, init))
     }
 
@@ -610,19 +618,23 @@ impl StdioAcpEndpoint {
         Ok(())
     }
 
-    fn read_options(&mut self, result: &Value, selected: Option<&str>) {
-        use crate::model_catalog::{category, config_options, values};
+    fn read_options(&mut self, result: &Value, source: OptionsSource<'_>) {
+        use crate::model_catalog::{category, config_options, text, values};
 
+        let selected = match source {
+            OptionsSource::Model(id) => Some(id),
+            _ => None,
+        };
         let model = config_options(result)
             .find(|opt| category(opt) == "model")
-            .and_then(|opt| opt["currentValue"].as_str())
+            .and_then(|opt| text(&opt["currentValue"]))
             .or(selected)
-            .or_else(|| result["models"]["currentModelId"].as_str());
+            .or_else(|| text(&result["models"]["currentModelId"]));
         let mut previous_default = None;
         if let Some(model) = model
-            && self.pin.model.as_deref() != Some(model)
+            && self.current_model.as_deref() != Some(model)
         {
-            self.pin.model = Some(model.into());
+            self.current_model = Some(model.into());
             previous_default = self.default_effort.take();
             self.efforts.clear();
         }
@@ -640,12 +652,12 @@ impl StdioAcpEndpoint {
                 "effort" => {
                     self.effort_config_id = Some(id.to_owned());
                     self.efforts = values(&option["options"]);
-                    if let Some(default) = option["defaultValue"].as_str() {
+                    if let Some(default) = text(&option["defaultValue"]) {
                         self.default_effort = Some(default.into());
                     } else if self.default_effort.is_none()
-                        && (selected.is_some() || self.pin.effort.is_none())
+                        && !matches!(source, OptionsSource::Other)
                     {
-                        let current = option["currentValue"].as_str();
+                        let current = text(&option["currentValue"]);
                         // Some bridges carry the last explicit level across models.
                         self.default_effort =
                             if self.pin.effort.is_some() && current == self.pin.effort.as_deref() {
@@ -668,10 +680,12 @@ impl StdioAcpEndpoint {
                 &mut Turn::default(),
             )
             .await?;
-        self.read_options(
-            &result,
-            (self.model_config_id.as_ref() == Some(&id)).then_some(value),
-        );
+        let source = if self.model_config_id.as_ref() == Some(&id) {
+            OptionsSource::Model(value)
+        } else {
+            OptionsSource::Other
+        };
+        self.read_options(&result, source);
         Ok(())
     }
 
@@ -681,10 +695,34 @@ impl StdioAcpEndpoint {
             .clone()
             .ok_or(AcpError::Protocol("missing model selector"))?;
         self.set_option(id, model).await?;
-        if self.pin.model.as_deref() != Some(model) {
+        if self.current_model.as_deref() != Some(model) {
             return Err(AcpError::Protocol("agent did not select requested model"));
         }
         Ok(())
+    }
+
+    async fn set_effort_option(
+        &mut self,
+        id: String,
+        effort: Option<&str>,
+    ) -> Result<Option<String>, AcpError> {
+        let value = if let Some(requested) = effort {
+            Some(
+                crate::model_catalog::resolve_effort(requested, &self.efforts)
+                    .ok_or(AcpError::Protocol("unsupported reasoning effort"))?
+                    .to_owned(),
+            )
+        } else if self.pin.effort.is_some() {
+            self.default_effort
+                .clone()
+                .or_else(|| self.efforts.iter().find(|v| *v == "default").cloned())
+        } else {
+            None
+        };
+        if let Some(value) = &value {
+            self.set_option(id, value).await?;
+        }
+        Ok(effort.and(value))
     }
 
     pub(crate) async fn new_session(&mut self) -> Result<Value, AcpError> {
@@ -706,7 +744,7 @@ impl StdioAcpEndpoint {
             .filter(|id| !id.is_empty())
             .ok_or(AcpError::Protocol("missing sessionId"))?
             .to_owned();
-        self.read_options(&session, None);
+        self.read_options(&session, OptionsSource::Initial);
         Ok(session)
     }
 
@@ -1023,7 +1061,7 @@ impl AcpEndpoint for StdioAcpEndpoint {
         if self.efforts.is_empty() {
             return None;
         }
-        let id = self.pin.model.clone()?;
+        let id = self.current_model.clone()?;
         Some(hitchd_protocol::ModelInfo {
             label: id.clone(),
             id,
@@ -1035,53 +1073,38 @@ impl AcpEndpoint for StdioAcpEndpoint {
     }
 
     async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<(), AcpError> {
-        if model.is_empty() {
-            if self.effort_config_id.is_none() && self.model_config_id.is_none() {
-                self.effort_config_id = Some("effort".into());
-            }
-        } else if self.model_config_id.is_some() {
-            self.select_model_option(model).await?;
-        } else {
-            let mut params = json!({"sessionId":self.session_id, "modelId":model});
-            let inline = self.effort_config_id.is_none();
-            if inline && let Some(value) = effort {
-                params["effort"] = json!(value);
-            }
-            let result = self
-                .request("session/set_model", params, &mut Turn::default())
-                .await?;
-            self.read_options(&result, Some(model));
-            if inline && self.effort_config_id.is_none() {
-                self.pin.effort = effort.map(str::to_owned);
-                return Ok(());
+        let mut inline = false;
+        if !model.is_empty() {
+            if self.model_config_id.is_some() {
+                self.select_model_option(model).await?;
+            } else {
+                let mut params = json!({"sessionId":self.session_id, "modelId":model});
+                inline = self.effort_config_id.is_none();
+                if inline && let Some(value) = effort {
+                    params["effort"] = json!(value);
+                }
+                let result = self
+                    .request("session/set_model", params, &mut Turn::default())
+                    .await?;
+                self.read_options(&result, OptionsSource::Model(model));
             }
         }
-        let Some(id) = self.effort_config_id.clone() else {
-            if effort.is_some() {
-                return Err(AcpError::Protocol(
-                    "model does not advertise reasoning effort",
-                ));
-            }
-            self.pin.effort = None;
-            return Ok(());
-        };
-        let value = if let Some(requested) = effort {
-            Some(
-                crate::model_catalog::resolve_effort(requested, &self.efforts)
-                    .ok_or(AcpError::Protocol("unsupported reasoning effort"))?
-                    .to_owned(),
-            )
-        } else if self.pin.effort.is_some() {
-            self.default_effort
-                .clone()
-                .or_else(|| self.efforts.iter().find(|v| *v == "default").cloned())
+        let effort_id = self.effort_config_id.clone().or_else(|| {
+            (model.is_empty() && self.model_config_id.is_none() && effort.is_some())
+                .then(|| "effort".into())
+        });
+        self.pin.effort = if let Some(id) = effort_id {
+            self.set_effort_option(id, effort).await?
+        } else if inline || effort.is_none() {
+            effort.map(str::to_owned)
         } else {
-            None
+            return Err(AcpError::Protocol(
+                "model does not advertise reasoning effort",
+            ));
         };
-        if let Some(value) = &value {
-            self.set_option(id, value).await?;
+        if !model.is_empty() {
+            self.pin.model = Some(model.to_owned());
         }
-        self.pin.effort = effort.and(value);
         Ok(())
     }
 

@@ -35,7 +35,10 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
     if (method === "session/set_model" && params.modelId === "invalid")
         return send({id,error:{code:-32000,message:"model rejected"}});
     if (method === "initialize") return send({id,result:{protocolVersion:1}});
-    if (method === "session/new") return send({id,result:{sessionId}});
+    if (method === "session/new") {
+        const models = fs.existsSync(path.join(__dirname, "passive-model")) ? {currentModelId:"observed"} : undefined;
+        return send({id,result:{sessionId,models}});
+    }
     if (method === "session/set_model" && params.modelId === "initial" &&
         params.effort === "high" && !advertised) {
         advertised = true;
@@ -372,6 +375,35 @@ async fn seamless_busy_does_not_interrupt_turn() {
         server.hub.storage.get_thread(&id).unwrap().unwrap().adapter,
         AdapterKind::Codex
     );
+}
+
+#[tokio::test]
+async fn permission_rebuild_uses_new_slot_default_over_passive_session_model() {
+    let server = fixture("1k", "").await;
+    fs::write(server.dir.path().join("passive-model"), "").unwrap();
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    complete(&server, &mut ws, &id, "first").await;
+    let patch = call(
+        &mut ws,
+        "node.settings_patch",
+        json!({"target_node_id":server.node,"expected_revision":1,
+            "patch":{"agent_configs":[{"adapter":{"slot":"codex"},"default_model":"new-default"}]}}),
+    )
+    .await;
+    assert_eq!(patch["result"]["config_revision"], 2, "{patch}");
+    let reply = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"auto","permission_mode":"auto"}),
+    )
+    .await;
+    let turn: TurnId = serde_json::from_value(reply["result"].clone()).unwrap();
+    wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+    let calls = handshake_log(&server, &id);
+    assert_ne!(calls[1]["sessionId"], calls[3]["sessionId"]);
+    assert_eq!(calls[4]["method"], "session/set_model");
+    assert_eq!(calls[4]["params"]["modelId"], "new-default");
 }
 
 #[tokio::test]

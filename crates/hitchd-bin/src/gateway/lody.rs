@@ -1102,6 +1102,7 @@ impl GatewayState {
             slot: NodeAgentSlotConfig,
             slot_key: String,
             env_fingerprint: [u8; 32],
+            retain_details: bool,
             existing: Option<CachedAgentCapability>,
         }
 
@@ -1158,6 +1159,10 @@ impl GatewayState {
                 slot,
                 slot_key,
                 env_fingerprint,
+                retain_details: !matches!(
+                    stale_reason,
+                    Some("launch-env-changed" | "source-version-mismatch")
+                ),
                 existing: existing.cloned(),
             });
         }
@@ -1202,8 +1207,10 @@ impl GatewayState {
                     entry.stale_reason = Some("probe_missing".to_owned());
                     cached_entry(entry, &catalogs)
                 });
-                if let Some(old) = catalogs.get(&pending.slot_key)
+                if pending.retain_details
+                    && let Some(old) = catalogs.get(&pending.slot_key)
                     && pending.existing.as_ref() == Some(&old.cached)
+                    && candidate.capability_source_version == old.capability_source_version
                 {
                     retain_details(&mut candidate, old);
                 }

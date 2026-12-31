@@ -36,7 +36,13 @@ Stdio execute 和 Pi bash 共用 Auto 命令检查。只接受明确的命令、
 
 ## 会话模型与推理档位
 
-Stdio 的模型配置优先走 `session/set_config_option`，旧接口走 `session/set_model`。模型响应中的 `configOptions` 可更换模型和档位 ID、档位列表乃至移除档位。按新选项精确匹配，`off` 与 `none` 仅互为别名。其余已知档位按 minimal、low、medium、high、xhigh、max、ultra、persistent 向上就近匹配，超出范围取最高支持值。显式档位没有可用选择器或无法匹配时返回错误。清除选择时优先恢复引擎报告的默认值。换模型后若回包仍沿用手动档位，且未声明新默认值，则沿用新模型仍支持的原默认档位。Pi 在 `get_state` 后按模型、思考级别的顺序应用，报告了 `thinkingLevel` 时可据此恢复初始值。Pi 同引擎切换时裸模型名沿用当前供应商，成功应用后按 `provider/model` 保存，冷启时恢复相同供应商。
+Stdio 用 `initialize` 和 `session/new` 返回的当前模型识别能力。只有显式指定非空模型并成功应用配置后，才把模型写入 `ModelPin`。未固定模型的会话重建时可采用新的槽位默认值。
+
+模型配置优先走 `session/set_config_option`，旧接口走 `session/set_model`。旧接口仅调档位时可临时尝试 `effort` 选择器，后续切模型仍可内联档位。模型响应中的 `configOptions` 可更换模型和档位 ID、档位列表乃至移除档位。按新选项精确匹配，`off` 与 `none` 仅互为别名。其余已知档位按 minimal、low、medium、high、xhigh、max、ultra、persistent 向上就近匹配，超出范围取最高支持值。显式档位没有可用选择器或无法匹配时返回错误。
+
+清除选择时优先恢复引擎报告的默认值。忽略空白的 `currentValue` 和 `defaultValue`。仅初始化和切模型时可用 `currentValue` 推断默认档位，调档回包只采信显式 `defaultValue`。换模型后若回包仍沿用手动档位，且未声明新默认值，则沿用新模型仍支持的原默认档位。
+
+Pi 在 `get_state` 后按模型、思考级别的顺序应用，报告了 `thinkingLevel` 时可据此恢复初始值。Pi 同引擎切换时裸模型名沿用当前供应商，成功应用后按 `provider/model` 保存，冷启时恢复相同供应商。
 
 [模型探针](../../../crates/hitchd-acp/src/model_catalog.rs) 在独立的无工具工作区内使用一次性会话。保留当前模型和各候选自带的能力，仅切换模型选择器中尚未采到档位的其他候选。额外探测最多 24 次、共 4 秒，计入单槽 8 秒上限。方法不支持或超时即停止，保留已取得的结果。探针不发用户指令，当前模型的档位不能推给未探到的模型。
 
