@@ -184,6 +184,11 @@ impl GatewayState {
                 .map_err(internal)?
                 .entry;
         }
+        let degraded_slots = if entry.authority == CapabilityAuthority::Degraded {
+            vec![key.clone()]
+        } else {
+            vec![]
+        };
         catalogs.insert(key, entry.clone());
         self.save_catalogs(&catalogs)?;
         let _ = self
@@ -191,7 +196,7 @@ impl GatewayState {
             .capability_updates
             .send(AgentCapabilitiesRefreshResult {
                 entries: vec![entry],
-                degraded_slots: vec![],
+                degraded_slots,
             });
         Ok(())
     }

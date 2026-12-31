@@ -471,6 +471,15 @@ async fn seamless_dynamic_efforts_clamp_up_reset_and_reject_stale_ids() {
         prompt(&mut *endpoint, "first").await.0.final_text,
         "first initial/high"
     );
+    endpoint.set_model("other", None).await.unwrap();
+    assert_eq!(
+        prompt(&mut *endpoint, "second").await.0.final_text,
+        "second other/low"
+    );
+    assert_eq!(
+        endpoint.model_info().unwrap().default_effort.as_deref(),
+        Some("low")
+    );
     for (requested, actual) in [(Some("max"), "high"), (Some("off"), "none"), (None, "low")] {
         endpoint.set_model("initial", requested).await.unwrap();
         assert_eq!(

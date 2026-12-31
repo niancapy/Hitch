@@ -10,7 +10,7 @@ use super::{
 use async_trait::async_trait;
 use hitchd_acp::{
     AcpEndpoint, AcpError, AcpPermissionHandler, AcpSessionConfig,
-    endpoint::{AcpPermissionResolution, AcpStopReason, AcpTurnEvent, AcpTurnResult},
+    endpoint::{AcpPermissionResolution, AcpStopReason, AcpTurnEvent, AcpTurnResult, ModelPin},
     process_cage::OsSandboxPolicy,
     registry::NodeAgentRegistry,
     scheduling::{
@@ -151,8 +151,7 @@ struct SpawnedConfig {
     mind_access_mode: BotMindAccessMode,
     adapter: AdapterKind,
     mode: PermissionMode,
-    model: Option<String>,
-    effort: Option<String>,
+    pin: ModelPin,
     compact_guard: AcpCompactGuard,
     window_override: Option<usize>,
     last_used_tokens: usize,
@@ -183,8 +182,10 @@ impl SpawnedConfig {
             mind_access_mode,
             adapter: config.adapter.clone(),
             mode: config.permission_mode,
-            model: config.model.clone(),
-            effort: config.effort.clone(),
+            pin: ModelPin {
+                model: config.model.clone(),
+                effort: config.effort.clone(),
+            },
             window_override,
             compact_guard: AcpCompactGuard::new(window, mark).with_advertised_commands(commands),
             last_used_tokens: 0,
@@ -479,14 +480,14 @@ impl GatewayState {
             .map_err(|err| self.diagnostic("Load workspace environment", err))?;
         let live_model = model
             .clone()
-            .or_else(|| same_adapter.and_then(|prev| prev.model.clone()));
+            .or_else(|| same_adapter.and_then(|prev| prev.pin.model.clone()));
         let live_effort = effort
             .clone()
-            .or_else(|| same_adapter.and_then(|prev| prev.effort.clone()));
+            .or_else(|| same_adapter.and_then(|prev| prev.pin.effort.clone()));
         if let Some(prev) = compatible
             && session.decision() != CompactDecision::DropAndReplay
         {
-            if prev.model == live_model && prev.effort == live_effort {
+            if prev.pin.model == live_model && prev.pin.effort == live_effort {
                 return Ok((endpoint, workspace));
             }
             if let Some(id) = live_model.as_deref()
@@ -499,11 +500,11 @@ impl GatewayState {
             {
                 let engine = endpoint.as_deref().unwrap();
                 self.observe_model(engine, prev.revision);
-                let applied = engine
-                    .applied_effort()
-                    .map(str::to_owned)
-                    .or_else(|| live_effort.clone());
-                self.update_session_model(session, id, applied);
+                let applied = engine.model_pin().cloned().unwrap_or_else(|| ModelPin {
+                    model: live_model.clone(),
+                    effort: live_effort.clone(),
+                });
+                self.update_session_model(session, applied);
                 if session.decision() != CompactDecision::DropAndReplay {
                     return Ok((endpoint, workspace));
                 }
@@ -607,8 +608,8 @@ impl GatewayState {
             },
         );
         let engine = endpoint.as_deref().unwrap();
-        if let Some(level) = engine.applied_effort() {
-            spawned.effort = Some(level.to_owned());
+        if let Some(pin) = engine.model_pin() {
+            spawned.pin.clone_from(pin);
         }
         self.observe_model(engine, spawned.revision);
         *session.tool_broker.lock().unwrap() = broker;
@@ -619,12 +620,11 @@ impl GatewayState {
         Ok(())
     }
 
-    fn update_session_model(&self, session: &Session, model: &str, effort: Option<String>) {
+    fn update_session_model(&self, session: &Session, pin: ModelPin) {
         let mut spawned = session.spawned.lock().unwrap();
         let engine = spawned.as_mut().unwrap();
-        engine.model = nonblank(model);
-        engine.effort = effort;
-        let context_window = replay::window(engine.window_override, Some(model));
+        engine.pin = pin;
+        let context_window = replay::window(engine.window_override, engine.pin.model.as_deref());
         engine.compact_guard.set_window_tokens(context_window);
         if let Some(budget) = engine.replay {
             engine.replay = Some(AcpReplayBudget::new(
@@ -872,8 +872,8 @@ impl GatewayState {
             let spawned = session.spawned.lock().unwrap();
             let engine = spawned.as_ref().unwrap();
             if resident {
-                model.clone_from(&engine.model);
-                effort.clone_from(&engine.effort);
+                model.clone_from(&engine.pin.model);
+                effort.clone_from(&engine.pin.effort);
             }
             engine.replay
         };
@@ -1176,27 +1176,37 @@ impl GatewayState {
         let switching = thread.adapter != params.adapter;
         let mut model = nonblank(&params.model);
         params.effort = params.effort.as_deref().and_then(nonblank);
-        if !switching && model.is_none() {
-            model = session
+        let bare_pi = matches!(
+            params.adapter,
+            AdapterKind::BuiltinPi | AdapterKind::SystemPi
+        ) && model.as_ref().is_some_and(|m| !m.contains('/'));
+        if !switching && (model.is_none() || bare_pi) {
+            let mut current = session
                 .spawned
                 .lock()
                 .unwrap()
                 .as_ref()
                 .filter(|s| s.adapter == params.adapter)
-                .and_then(|s| s.model.clone());
-            if model.is_none() {
-                let pin = self
+                .and_then(|s| s.pin.model.clone());
+            if current.is_none() {
+                if let Some(pin) = self
                     .hub
                     .storage
                     .latest_model_change(&params.thread_id, &params.adapter)
-                    .map_err(internal)?;
-                if pin.is_none() && params.effort.is_none() {
+                    .map_err(internal)?
+                {
+                    current = nonblank(&pin.model);
+                    slot.default_model = None;
+                } else if model.is_none() && params.effort.is_none() {
                     return Ok(thread);
                 }
-                if let Some(pin) = pin {
-                    model = nonblank(&pin.model);
-                    slot.default_model = None;
+            }
+            if bare_pi {
+                if let Some((provider, _)) = current.as_deref().and_then(|m| m.split_once('/')) {
+                    slot.default_provider = Some(provider.into());
                 }
+            } else {
+                model = current;
             }
         }
         self.check_quota(&params.adapter)?;
@@ -1261,10 +1271,18 @@ impl GatewayState {
                 let revision = session.spawned.lock().unwrap().as_ref().unwrap().revision;
                 self.observe_model(endpoint.as_deref().unwrap(), revision);
             }
-            if let Some(level) = endpoint.as_deref().unwrap().applied_effort() {
-                params.effort = Some(level.to_owned());
-            }
-            self.update_session_model(&session, &params.model, params.effort.clone());
+            let applied = endpoint
+                .as_deref()
+                .unwrap()
+                .model_pin()
+                .cloned()
+                .unwrap_or_else(|| ModelPin {
+                    model: nonblank(&params.model),
+                    effort: params.effort.clone(),
+                });
+            params.model = applied.model.clone().unwrap_or_default();
+            params.effort.clone_from(&applied.effort);
+            self.update_session_model(&session, applied);
         }
         self.release_bot_mind_for_thread(&thread.thread_id);
         let turn = TurnId(Uuid::new_v4().to_string());

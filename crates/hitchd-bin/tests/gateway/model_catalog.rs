@@ -55,6 +55,16 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
         ]}});
         return;
     }
+    if (type) {
+        const data = type === "get_state" ? {sessionId:"pi", model:{provider:"current"}} : {};
+        if (type === "set_model") {
+            const {provider,modelId} = JSON.parse(line);
+            fs.appendFileSync(__dirname + "/pi-models", provider + "/" + modelId + "\n");
+        }
+        send({type:"response",id,command:type,success:true,data});
+        if (type === "prompt") send({type:"agent_end",messages:[{role:"assistant",stopReason:"stop",content:[]}]});
+        return;
+    }
     if (process.argv.includes("--approval-mode")) {
         const model = fs.existsSync(__dirname + "/.omp/agent/models.yml") ? "lab/new" : "lab/old";
         const result = method === "initialize" ? {protocolVersion:1} :
@@ -319,6 +329,70 @@ fn carbon(entry: &Value) -> &Value {
         .iter()
         .find(|m| m["id"] == "carbon")
         .unwrap()
+}
+
+#[tokio::test]
+async fn seamless_pi_pin_keeps_resolved_provider_after_restart() {
+    let (dir, home) = fixture(AdapterKind::BuiltinPi);
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let mut params = server.create_params();
+    params["adapter"] = json!({"slot":"builtin_pi"});
+    let created = call(&mut ws, "thread.create", params).await;
+    let id = &created["result"]["thread_id"];
+    for model in ["first", "demo/chosen", "second"] {
+        let reply = call(
+            &mut ws,
+            "thread.set_model",
+            json!({"thread_id":id,"adapter":{"slot":"builtin_pi"},"model":model}),
+        )
+        .await;
+        assert!(reply["result"].is_object(), "{reply}");
+    }
+    drop(ws);
+    let server = restart_dogfood_server(server).await;
+    let reply = call(
+        &mut server.connect().await,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"resume"}),
+    )
+    .await;
+    assert!(reply["result"].is_string(), "{reply}");
+    let log = fs::read_to_string(server.dir.path().join("pi-models")).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["current/first", "demo/chosen", "demo/second", "demo/second"]
+    );
+    let changes = server
+        .hub
+        .storage
+        .query_events_after(&ThreadId(id.as_str().unwrap().into()), 0, Some(3))
+        .unwrap();
+    assert_eq!(changes[0].payload["model"], "current/first");
+    assert_eq!(changes[2].payload["model"], "demo/second");
+}
+
+#[tokio::test]
+async fn seamless_session_only_update_reports_degraded_slot() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    fs::write(dir.path().join("dynamic"), "live").unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let mut listener = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let reply = call(&mut ws, "thread.set_model", json!({"thread_id":created["result"]["thread_id"],"adapter":{"slot":"codex"},"model":"carbon"})).await;
+    assert!(reply["result"].is_object(), "{reply}");
+    let notice = next_notification(&mut listener, "event.capabilities_updated").await;
+    assert_eq!(notice["params"]["entries"][0]["authority"], "degraded");
+    assert_eq!(notice["params"]["degraded_slots"], json!(["codex"]));
+    let refreshed = catalog(&mut ws, false).await;
+    assert_eq!(refreshed["authority"], "authoritative");
+    assert!(
+        refreshed["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("neon"))
+    );
 }
 
 #[tokio::test]

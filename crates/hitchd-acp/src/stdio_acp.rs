@@ -323,10 +323,9 @@ pub struct StdioAcpEndpoint {
     pending_available_commands: Option<Vec<String>>,
     model_config_id: Option<String>,
     effort_config_id: Option<String>,
-    current_model: Option<String>,
+    pin: ModelPin,
     efforts: Vec<String>,
     default_effort: Option<String>,
-    pinned_effort: Option<String>,
 }
 
 #[derive(Default)]
@@ -537,10 +536,9 @@ impl StdioAcpEndpoint {
             pending_available_commands: None,
             model_config_id: omp.then(|| "model".into()),
             effort_config_id: omp.then(|| "thinking".into()),
-            current_model: None,
+            pin: ModelPin::default(),
             efforts: Vec::new(),
             default_effort: None,
-            pinned_effort: None,
         };
         let init = endpoint
             .request(
@@ -620,11 +618,12 @@ impl StdioAcpEndpoint {
             .and_then(|opt| opt["currentValue"].as_str())
             .or(selected)
             .or_else(|| result["models"]["currentModelId"].as_str());
+        let mut previous_default = None;
         if let Some(model) = model
-            && self.current_model.as_deref() != Some(model)
+            && self.pin.model.as_deref() != Some(model)
         {
-            self.current_model = Some(model.into());
-            self.default_effort = None;
+            self.pin.model = Some(model.into());
+            previous_default = self.default_effort.take();
             self.efforts.clear();
         }
         // A model switch can remove the selector. Older agents return no snapshot at all.
@@ -644,9 +643,16 @@ impl StdioAcpEndpoint {
                     if let Some(default) = option["defaultValue"].as_str() {
                         self.default_effort = Some(default.into());
                     } else if self.default_effort.is_none()
-                        && (selected.is_some() || self.pinned_effort.is_none())
+                        && (selected.is_some() || self.pin.effort.is_none())
                     {
-                        self.default_effort = option["currentValue"].as_str().map(str::to_owned);
+                        let current = option["currentValue"].as_str();
+                        // Some bridges carry the last explicit level across models.
+                        self.default_effort =
+                            if self.pin.effort.is_some() && current == self.pin.effort.as_deref() {
+                                previous_default.take().filter(|v| self.efforts.contains(v))
+                            } else {
+                                current.map(str::to_owned)
+                            };
                     }
                 }
                 _ => {}
@@ -675,7 +681,7 @@ impl StdioAcpEndpoint {
             .clone()
             .ok_or(AcpError::Protocol("missing model selector"))?;
         self.set_option(id, model).await?;
-        if self.current_model.as_deref() != Some(model) {
+        if self.pin.model.as_deref() != Some(model) {
             return Err(AcpError::Protocol("agent did not select requested model"));
         }
         Ok(())
@@ -1009,15 +1015,15 @@ impl AcpEndpoint for StdioAcpEndpoint {
         Ok(())
     }
 
-    fn applied_effort(&self) -> Option<&str> {
-        self.pinned_effort.as_deref()
+    fn model_pin(&self) -> Option<&ModelPin> {
+        Some(&self.pin)
     }
 
     fn model_info(&self) -> Option<hitchd_protocol::ModelInfo> {
         if self.efforts.is_empty() {
             return None;
         }
-        let id = self.current_model.clone()?;
+        let id = self.pin.model.clone()?;
         Some(hitchd_protocol::ModelInfo {
             label: id.clone(),
             id,
@@ -1046,7 +1052,7 @@ impl AcpEndpoint for StdioAcpEndpoint {
                 .await?;
             self.read_options(&result, Some(model));
             if inline && self.effort_config_id.is_none() {
-                self.pinned_effort = effort.map(str::to_owned);
+                self.pin.effort = effort.map(str::to_owned);
                 return Ok(());
             }
         }
@@ -1056,7 +1062,7 @@ impl AcpEndpoint for StdioAcpEndpoint {
                     "model does not advertise reasoning effort",
                 ));
             }
-            self.pinned_effort = None;
+            self.pin.effort = None;
             return Ok(());
         };
         let value = if let Some(requested) = effort {
@@ -1065,7 +1071,7 @@ impl AcpEndpoint for StdioAcpEndpoint {
                     .ok_or(AcpError::Protocol("unsupported reasoning effort"))?
                     .to_owned(),
             )
-        } else if self.pinned_effort.is_some() {
+        } else if self.pin.effort.is_some() {
             self.default_effort
                 .clone()
                 .or_else(|| self.efforts.iter().find(|v| *v == "default").cloned())
@@ -1075,7 +1081,7 @@ impl AcpEndpoint for StdioAcpEndpoint {
         if let Some(value) = &value {
             self.set_option(id, value).await?;
         }
-        self.pinned_effort = effort.and(value);
+        self.pin.effort = effort.and(value);
         Ok(())
     }
 

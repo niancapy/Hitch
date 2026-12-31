@@ -105,7 +105,7 @@ pub(crate) struct PiAcpEndpoint {
     session_id: String,
     provider: Option<String>,
     default_effort: Option<String>,
-    effort_pinned: bool,
+    pin: ModelPin,
 }
 
 impl PiAcpEndpoint {
@@ -147,7 +147,7 @@ impl PiAcpEndpoint {
             session_id: field(&state, "sessionId")?,
             provider: state["model"]["provider"].as_str().map(str::to_owned),
             default_effort: state["thinkingLevel"].as_str().map(str::to_owned),
-            effort_pinned: false,
+            pin: ModelPin::default(),
         };
         if config.model.is_some() || config.effort.is_some() {
             endpoint
@@ -203,6 +203,10 @@ impl AcpEndpoint for PiAcpEndpoint {
     }
     fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    fn model_pin(&self) -> Option<&ModelPin> {
+        Some(&self.pin)
     }
 
     async fn prompt(
@@ -323,16 +327,17 @@ impl AcpEndpoint for PiAcpEndpoint {
                 return Err(AcpError::Protocol("empty Pi provider or model"));
             }
             self.transport.set_model(provider, id).await?;
+            self.pin.model = Some(format!("{provider}/{id}"));
             self.provider = Some(provider.to_owned());
         }
         if let Some(level) = effort.or_else(|| {
             self.default_effort
                 .as_deref()
-                .filter(|_| self.effort_pinned)
+                .filter(|_| self.pin.effort.is_some())
         }) {
             self.transport.set_thinking_level(level).await?;
         }
-        self.effort_pinned = effort.is_some();
+        self.pin.effort = effort.map(str::to_owned);
         Ok(())
     }
 
