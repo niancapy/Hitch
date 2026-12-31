@@ -34,6 +34,12 @@ Stdio execute 和 Pi bash 共用 Auto 命令检查。只接受明确的命令、
 - Git 提交消息按文本处理，show 和 diff 的 `<rev>:<relpath>` 检查相对路径。选项名与参数值分别检查，含 `=` 的选项也不能在等号前粘连路径。粘连路径的短参数、强推、危险 Git 配置、提权、系统破坏、其他受限 Shell 和解释器内联执行参数转审。
 - Auto 不读取 Ask 的前缀配置。命令检查不约束可执行文件及项目脚本内部行为，仅在信任项目和工具链时启用 Auto。
 
+## 会话模型与推理档位
+
+Stdio 的模型配置优先走 `session/set_config_option`，旧接口走 `session/set_model`。模型响应中的 `configOptions` 可更换模型和档位 ID、档位列表乃至移除档位。按新选项精确匹配，`off` 与 `none` 仅互为别名。其余已知档位按 minimal、low、medium、high、xhigh、max、ultra、persistent 向上就近匹配，超出范围取最高支持值。显式档位没有可用选择器或无法匹配时返回错误。清除选择时优先恢复引擎报告的默认值。Pi 在 `get_state` 后按模型、思考级别的顺序应用，报告了 `thinkingLevel` 时可据此恢复初始值。
+
+[模型探针](../../../crates/hitchd-acp/src/model_catalog.rs) 在独立的无工具工作区内使用一次性会话。保留当前模型和各候选自带的能力，仅切换模型选择器中尚未采到档位的其他候选。额外探测最多 24 次、共 4 秒，计入单槽 8 秒上限。方法不支持或超时即停止，保留已取得的结果。探针不发用户指令，当前模型的档位不能推给未探到的模型。
+
 ## OMP（oh-my-pi）
 
 - 线协议使用 `{"slot":"omp"}`，展示名为 `OMP`。旧配置缺少 `[agents.omp]` 时默认禁用。首次建配置时参与 CLI 自动发现。禁用后停止新建会话并移出 Worker 目录，已有会话保留租约。

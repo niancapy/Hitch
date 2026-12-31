@@ -157,6 +157,22 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
                 }
                 return reply({});
             }
+            if (fs.existsSync("dynamic-options")) {
+                if (params.configId === "engine" || params.configId === "next-model") {
+                    assert.equal(params.configId, model ? "next-model" : "engine");
+                    const previous = model?.split("/")[1] ?? "low";
+                    model = params.value + "/" + previous;
+                    const configOptions = [{id:"next-model", category:"model", currentValue:params.value}];
+                    if (params.value !== "plain") configOptions.push({
+                        id:"new-depth",category:"thought_level",currentValue:previous,
+                        options:["high","low","none"]
+                    });
+                    return reply({configOptions});
+                }
+                assert.equal(params.configId, "new-depth");
+                model = model.split("/")[0] + "/" + params.value;
+                return reply({});
+            }
             if (params.configId === "engine") {
                 model = params.value;
                 return reply({configOptions:[{id:"depth",category:"reasoning_effort"}]});
@@ -435,6 +451,38 @@ fn assert_replayed_commands(events: &[AcpTurnEvent], expected: &[&str]) {
             .iter()
             .any(|e| matches!(e, AcpTurnEvent::AvailableCommands { .. }))
     );
+}
+
+#[tokio::test]
+async fn seamless_dynamic_efforts_clamp_up_reset_and_reject_stale_ids() {
+    let root = tempdir().unwrap();
+    for name in ["config-options", "dynamic-options"] {
+        fs::write(root.path().join(name), "").unwrap();
+    }
+    let (registry, mut config) = fixture(
+        root.path(),
+        AdapterKind::Antigravity,
+        PermissionMode::Ask,
+        true,
+    );
+    config.effort = Some("medium".into());
+    let mut endpoint = start(&registry, config, Arc::new(Handler::default())).await;
+    assert_eq!(
+        prompt(&mut *endpoint, "first").await.0.final_text,
+        "first initial/high"
+    );
+    for (requested, actual) in [(Some("max"), "high"), (Some("off"), "none"), (None, "low")] {
+        endpoint.set_model("initial", requested).await.unwrap();
+        assert_eq!(
+            prompt(&mut *endpoint, "second").await.0.final_text,
+            format!("second initial/{actual}")
+        );
+    }
+    assert!(matches!(
+        endpoint.set_model("plain", Some("high")).await,
+        Err(AcpError::Protocol(_))
+    ));
+    endpoint.shutdown().await.unwrap();
 }
 
 #[tokio::test]

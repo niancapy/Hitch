@@ -27,6 +27,45 @@ fn make_thread(id: &str) -> ThreadSummary {
 }
 
 #[test]
+fn model_change_is_atomic_and_history_is_scoped_by_adapter() {
+    let dir = tempdir().unwrap();
+    let db = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let thread = make_thread("switch");
+    db.create_thread(&thread).unwrap();
+    let mut change = ThreadSetModelParams {
+        thread_id: thread.thread_id.clone(),
+        adapter: AdapterKind::Claude,
+        model: "chosen".into(),
+        effort: Some("high".into()),
+    };
+    let save = |p: &ThreadSetModelParams| {
+        db.append_model_change(p, &thread.origin_node_id, &TurnId("select".into()), 1001)
+    };
+    save(&change).unwrap();
+    change.adapter = AdapterKind::Codex;
+    change.model = "other".into();
+    save(&change).unwrap();
+    let pin = db
+        .latest_model_change(&thread.thread_id, &AdapterKind::Claude)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pin.model, "chosen");
+    assert_eq!(pin.effort.as_deref(), Some("high"));
+    let connection = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    connection.execute_batch("CREATE TRIGGER fail_change BEFORE INSERT ON thread_events BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+    change.adapter = AdapterKind::Omp;
+    assert!(save(&change).is_err());
+    let stored = db.get_thread(&thread.thread_id).unwrap().unwrap();
+    assert_eq!(stored.adapter, AdapterKind::Codex);
+    assert_eq!(stored.last_seq, 2);
+    assert!(
+        db.latest_model_change(&thread.thread_id, &AdapterKind::Omp)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn migration_0006_upgrades_v5_idempotently_and_excludes_env_columns() {
     let dir = tempdir().unwrap();
     let db = Connection::open(dir.path().join("state.sqlite")).unwrap();

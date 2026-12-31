@@ -1,6 +1,6 @@
 //! Discovery never prompts an agent. Only model fields cross the configuration boundary.
 use crate::{
-    AcpEndpoint, AcpSessionConfig, AdapterKind,
+    AcpEndpoint, AcpError, AcpSessionConfig, AdapterKind,
     env_path::{effective_path, hydrated_path, is_path_env_key},
     permission_broker::{PiPermissionDecider, PiPermissionDecision, PiPermissionRequest},
     pi_rpc::PiRpcTransport,
@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 #[derive(Default)]
@@ -91,6 +91,44 @@ pub(crate) fn values(value: &Value) -> Vec<String> {
         }
     }
     result
+}
+
+pub(crate) fn resolve_effort<'a>(requested: &'a str, supported: &'a [String]) -> Option<&'a str> {
+    if supported.is_empty() || supported.iter().any(|v| v == requested) {
+        return Some(requested);
+    }
+    if matches!(requested, "off" | "none") {
+        return supported
+            .iter()
+            .find(|v| matches!(v.as_str(), "none" | "off"))
+            .map(String::as_str);
+    }
+    let levels = [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+    ];
+    let rank = levels.iter().position(|&v| v == requested)?;
+    levels[rank..]
+        .iter()
+        .chain(levels[..rank].iter().rev())
+        .copied()
+        .find(|level| supported.iter().any(|v| v == level))
+}
+
+#[test]
+fn effort_matching_preserves_off_and_custom_levels() {
+    let options = ["xhigh", "low", "custom", "high"].map(str::to_owned);
+    assert_eq!(resolve_effort("custom", &options), Some("custom"));
+    assert_eq!(resolve_effort("off", &options), None);
+    assert_eq!(resolve_effort("none", &options), None);
+    assert_eq!(resolve_effort("medium", &options), Some("high"));
+    assert_eq!(resolve_effort("max", &options), Some("xhigh"));
 }
 
 fn model(value: &Value, source: &str) -> Option<ModelInfo> {
@@ -377,10 +415,54 @@ impl PiPermissionDecider for DenyTools {
     }
 }
 
+async fn probe_model_efforts(
+    endpoint: &mut StdioAcpEndpoint,
+    session: &Value,
+    catalog: &mut ModelCatalog,
+    deadline: Instant,
+) {
+    let Some(selector) =
+        config_options(session).find(|opt| category(opt) == "model" && text(&opt["id"]).is_some())
+    else {
+        return;
+    };
+    let ids = values(&selector["options"]);
+    if ids.len() < 2 {
+        return;
+    }
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(4));
+    let mut remaining = 24;
+    for id in ids {
+        if remaining == 0 || Instant::now() >= deadline {
+            break;
+        }
+        let Some(info) = catalog.models.iter_mut().find(|m| m.id == id) else {
+            continue;
+        };
+        if !info.reasoning_efforts.is_empty()
+            || (text(&selector["currentValue"]) == Some(&id) && !catalog.session_efforts.is_empty())
+        {
+            continue;
+        }
+        remaining -= 1;
+        match timeout_at(deadline, endpoint.select_model_option(&id)).await {
+            Err(_) | Ok(Err(AcpError::Rpc { code: -32601, .. })) => break,
+            Ok(Err(_)) => continue,
+            Ok(Ok(())) => {
+                if let Some(observed) = endpoint.model_info().filter(|m| m.id == id) {
+                    info.reasoning_efforts = observed.reasoning_efforts;
+                    info.default_effort = observed.default_effort;
+                }
+            }
+        }
+    }
+}
+
 async fn live(
     registry: &NodeAgentRegistry,
     adapter: &AdapterKind,
     catalog: &mut ModelCatalog,
+    deadline: Instant,
 ) -> Result<(), &'static str> {
     let workspace = tempfile::tempdir().map_err(|_| "workspace_unavailable")?;
     if matches!(adapter, AdapterKind::SystemPi | AdapterKind::BuiltinPi) {
@@ -420,12 +502,22 @@ async fn live(
             .await
             .map_err(|_| "acp_initialize_failed")?;
         catalog.acp(&init);
-        let session = endpoint.new_session().await;
+        let session = endpoint
+            .new_session()
+            .await
+            .map_err(|_| "acp_session_failed")?;
+        catalog.acp(&session);
+        probe_model_efforts(
+            &mut endpoint,
+            &session,
+            catalog,
+            deadline - Duration::from_millis(250),
+        )
+        .await;
         Box::new(endpoint)
             .shutdown()
             .await
             .map_err(|_| "acp_shutdown_failed")?;
-        catalog.acp(&session.map_err(|_| "acp_session_failed")?);
     }
     if catalog.models.is_empty() {
         return Err("empty-model-catalog");
@@ -527,26 +619,34 @@ impl NodeAgentRegistry {
                 .ok()?;
             parse_version_from_output(&result)
         };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let fallback_budget = || {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(2))
+        };
         let mut remote = ModelCatalog::default();
         let (ver, result) = tokio::join!(
             version,
-            timeout(Duration::from_secs(8), live(self, adapter, &mut remote))
+            timeout_at(deadline, live(self, adapter, &mut remote, deadline))
         );
         catalog.version = ver;
         if let Err(reason) = result.unwrap_or(Err("model_probe_timeout")) {
             catalog.failure = Some(reason);
             if *adapter == AdapterKind::Codex
+                && Instant::now() < deadline
                 && remote.models.is_empty()
                 && !catalog.models.iter().any(|m| m.source == "codex_cache")
                 && slot.binary_path.is_none()
                 && self.ensure_enabled(adapter).is_ok()
                 && let Some(program) = &binary
                 && let Ok(Ok(models)) =
-                    timeout(Duration::from_secs(2), codex_models(program, path)).await
+                    timeout(fallback_budget(), codex_models(program, path)).await
             {
                 remote.models = models;
             }
             if *adapter == AdapterKind::Antigravity
+                && Instant::now() < deadline
                 && self.ensure_enabled(adapter).is_ok()
                 && let Some(program) = binary
             {
@@ -560,7 +660,7 @@ impl NodeAgentRegistry {
                     }
                 }
                 spec.env_remove.extend_from_slice(&self.env_remove);
-                if let Ok(output) = spawn_and_capture(spec, Duration::from_secs(2)).await
+                if let Ok(output) = spawn_and_capture(spec, fallback_budget()).await
                     && output.status.success()
                 {
                     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -587,10 +687,8 @@ impl NodeAgentRegistry {
         for info in remote.models {
             catalog.add(info);
         }
-        catalog.default_model = catalog.default_model.or(remote.default_model);
-        catalog.default_effort = catalog.default_effort.or(remote.default_effort);
         for info in &mut catalog.models {
-            if info.source != "acp" {
+            if info.source != "acp" || remote.default_model.as_ref() != Some(&info.id) {
                 continue;
             }
             // A session-wide selector is less specific than the CLI's per-model levels.
@@ -598,12 +696,14 @@ impl NodeAgentRegistry {
                 info.reasoning_efforts.clone_from(&remote.session_efforts);
             }
             if info.default_effort.is_none()
-                && let Some(effort) = &catalog.default_effort
+                && let Some(effort) = &remote.default_effort
                 && info.reasoning_efforts.contains(effort)
             {
                 info.default_effort = Some(effort.clone());
             }
         }
+        catalog.default_model = catalog.default_model.or(remote.default_model);
+        catalog.default_effort = catalog.default_effort.or(remote.default_effort);
         // OMP's default/plan selector controls planning, not Hitch permissions.
         if *adapter != AdapterKind::Omp {
             catalog.modes = remote.modes;

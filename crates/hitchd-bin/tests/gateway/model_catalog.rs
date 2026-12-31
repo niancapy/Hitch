@@ -65,6 +65,25 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
             ]};
         return send({jsonrpc:"2.0",id,result});
     }
+    if (fs.existsSync(__dirname + "/dynamic") && method !== "initialize") {
+        const mode = fs.readFileSync(__dirname + "/dynamic", "utf8");
+        const {params} = JSON.parse(line);
+        const value = params.value || "neon";
+        if (method === "session/set_config_option") {
+            fs.appendFileSync(__dirname + "/calls", params.configId + ":" + value + "\n");
+            if (params.configId === "depth") return send({jsonrpc:"2.0",id,result:{}});
+            if (value === "stop" && mode === "timeout") return;
+            if (value === "stop" || mode === "unsupported")
+                return send({jsonrpc:"2.0",id,error:{code:-32601,message:"unsupported"}});
+        }
+        const options = mode === "many" ? Array.from({length:40}, (_,i)=>"m"+i)
+            : ["neon",{value:"known",reasoningEfforts:["low"]},"carbon","stop","tail"];
+        const configOptions = [{category:"model",id:"selector",currentValue:value,options}];
+        if (value === "neon") configOptions.push({id:"depth",category:"thought_level",currentValue:"low",options:["low"]});
+        if (value === "carbon") configOptions.push({id:"depth",category:"thought_level",currentValue:"high",
+            options:mode === "live" ? ["high","max","sk-secret123456789"] : ["high","xhigh"]});
+        return send({jsonrpc:"2.0",id,result:{sessionId:"session",configOptions}});
+    }
     const result = method === "initialize"
         ? {protocolVersion:1,models:{availableModels:[{modelId:"init",name:"Initial"}]}}
         : {sessionId:"session",models:{availableModels:[{modelId:"neon",name:"Gemini Neon"}]},
@@ -231,6 +250,135 @@ async fn acp_merges_initialize_session_and_config_options() {
         assert_eq!(neon["default_effort"], "high");
         assert_eq!(neon["reasoning_efforts"], json!(["low", "high"]));
     }
+}
+
+#[tokio::test]
+async fn seamless_probe_keeps_partial_results_on_timeout_or_method_missing() {
+    for mode in ["partial", "timeout", "many"] {
+        let (dir, home) = fixture(AdapterKind::Codex);
+        fs::write(dir.path().join("dynamic"), mode).unwrap();
+        let registry = NodeAgentRegistry::load(home).unwrap();
+        let catalog = registry
+            .discover_models(&AdapterKind::Codex, Default::default())
+            .await;
+        assert_eq!(catalog.failure, None, "{mode}");
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        if mode == "many" {
+            assert_eq!(calls.lines().last(), Some("selector:m23"));
+        } else {
+            assert_eq!(calls, "selector:carbon\nselector:stop\n");
+            let model = |id| catalog.models.iter().find(|m| m.id == id).unwrap();
+            assert_eq!(model("known").reasoning_efforts, ["low"]);
+            assert_eq!(model("carbon").reasoning_efforts, ["high", "xhigh"]);
+            assert_eq!(model("carbon").default_effort.as_deref(), Some("high"));
+            assert!(model("tail").reasoning_efforts.is_empty());
+        }
+        assert_eq!(registry.active_session_count(), 0);
+    }
+}
+
+async fn catalog(ws: &mut Client, force: bool) -> Value {
+    let mut r = call(
+        ws,
+        "agent.capabilities_refresh",
+        json!({"adapter_slot":"codex","force":force}),
+    )
+    .await;
+    assert!(r["result"]["entries"][0].is_object(), "{r}");
+    r["result"]["entries"][0].take()
+}
+
+#[tokio::test]
+async fn seamless_catalog_repairs_missing_and_mismatched_sidecar_inside_ttl() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let path = dir.path().join("model-catalog.json");
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let initial = catalog(&mut ws, true).await;
+    assert_eq!(initial["reasoning_efforts"], json!(["low", "high"]));
+    for missing in [true, false] {
+        if missing {
+            fs::remove_file(&path).unwrap();
+        } else {
+            let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            data["codex"]["probed_at_ms"] = json!(1);
+            fs::write(&path, data.to_string()).unwrap();
+        }
+        let refreshed = catalog(&mut ws, false).await;
+        assert_eq!(refreshed["model_info"], initial["model_info"]);
+        assert_eq!(refreshed["reasoning_efforts"], initial["reasoning_efforts"]);
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["codex"], refreshed);
+    }
+}
+
+fn carbon(entry: &Value) -> &Value {
+    entry["model_info"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "carbon")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn seamless_live_efforts_survive_partial_and_failed_refreshes() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let mode = dir.path().join("dynamic");
+    fs::write(&mode, "partial").unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let first = catalog(&mut ws, true).await;
+    assert_eq!(
+        carbon(&first)["reasoning_efforts"],
+        json!(["high", "xhigh"])
+    );
+    fs::write(&mode, "unsupported").unwrap();
+    assert_eq!(carbon(&catalog(&mut ws, true).await), carbon(&first));
+    let mut listener = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let id = &created["result"]["thread_id"];
+    fs::write(&mode, "live").unwrap();
+    let initial = call(
+        &mut ws,
+        "thread.set_model",
+        json!({"thread_id":id,"adapter":{"slot":"codex"},"model":"neon"}),
+    )
+    .await;
+    assert_eq!(initial["result"]["last_seq"], 1, "{initial}");
+    let reply = call(
+        &mut ws,
+        "thread.set_model",
+        json!({"thread_id":id,"adapter":{"slot":"codex"},"model":"carbon","effort":"medium"}),
+    )
+    .await;
+    assert!(reply["result"].is_object(), "{reply}");
+    let events = server
+        .hub
+        .storage
+        .query_events_after(&ThreadId(id.as_str().unwrap().into()), 1, None)
+        .unwrap();
+    assert_eq!(events[0].payload["effort"], "high");
+    let notice = next_notification(&mut listener, "event.capabilities_updated").await;
+    let updated = &notice["params"]["entries"][0];
+    assert_eq!(
+        carbon(updated)["reasoning_efforts"],
+        json!(["high", "xhigh", "max"])
+    );
+    assert_eq!(
+        updated["reasoning_efforts"],
+        json!(["low", "high", "xhigh", "max"])
+    );
+    assert!(
+        !fs::read_to_string(server.dir.path().join("model-catalog.json"))
+            .unwrap()
+            .contains("sk-secret")
+    );
+    assert_eq!(catalog(&mut ws, false).await, *updated);
+    fs::write(&mode, "unsupported").unwrap();
+    assert_eq!(carbon(&catalog(&mut ws, true).await), carbon(updated));
+    fs::write(server.dir.path().join("offline"), "").unwrap();
+    assert_eq!(carbon(&catalog(&mut ws, true).await), carbon(updated));
 }
 
 #[tokio::test]

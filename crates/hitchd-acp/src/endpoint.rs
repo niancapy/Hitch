@@ -265,6 +265,12 @@ pub trait AcpPermissionHandler: Send + Sync {
 pub trait AcpEndpoint: Send + Sync {
     fn adapter(&self) -> &AdapterKind;
     fn session_id(&self) -> &str;
+    fn applied_effort(&self) -> Option<&str> {
+        None
+    }
+    fn model_info(&self) -> Option<hitchd_protocol::ModelInfo> {
+        None
+    }
     async fn prompt(
         &mut self,
         text: &str,
