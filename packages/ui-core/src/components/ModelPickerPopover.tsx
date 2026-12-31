@@ -136,7 +136,7 @@ function parseRichModelEntry(raw: unknown): RichModelCandidate | null {
 
 export function extractEngineModels(
   slotKey: string,
-  snapshot: NodeSettingsSnapshot,
+  snapshot: Pick<NodeSettingsSnapshot, "builtin_pi_providers">,
   capability?: CachedAgentCapability,
 ): { models: RichModelCandidate[]; slotEfforts: string[]; explicitSlotEfforts: string[] | undefined } {
   const byId = new Map<string, RichModelCandidate>();
@@ -161,7 +161,7 @@ export function extractEngineModels(
   if (slotKey === "builtin_pi") {
     for (const provider of snapshot.builtin_pi_providers) {
       for (const model of provider.models) {
-        const id = `${provider.name}/${model}`;
+        const id = model.startsWith(provider.name + "/") ? model : `${provider.name}/${model}`;
         addCandidate({ id, displayName: id });
       }
     }

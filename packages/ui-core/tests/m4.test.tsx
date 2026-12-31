@@ -27,6 +27,7 @@ it("validates a positive turn budget and preserves custom slots and models when 
   const second = within(screen.getByRole("group", { name: "备选 2" }));
   fireEvent.change(second.getByLabelText("引擎"), { target: { value: "custom_acp" } });
   fireEvent.change(second.getByLabelText("槽位 ID"), { target: { value: "local-tool" } });
+  fireEvent.click(second.getByLabelText("自定义模型 ID"));
   fireEvent.change(second.getByLabelText("模型"), { target: { value: "fast" } });
   fireEvent.click(second.getByLabelText("上移"));
   fireEvent.click(screen.getByText("保存工种"));

@@ -333,6 +333,9 @@ export function useGateway(
   const [settings, setSettings] = useState<NodeSettingsSnapshot>();
   const [providers, setProviders] = useState<BuiltinPiProvidersSnapshot>();
   const [capabilitiesByNode, setCapabilitiesByNode] = useState<Record<string, CachedAgentCapability[]>>({});
+  const [loadingCapabilities, setLoadingCapabilities] = useState(new Map<string, number>());
+  const [snapshotsByNode, setSnapshotsByNode] = useState<Record<string, NodeSettingsSnapshot>>({});
+  const loadingProfileNodes = useRef(new Set<string>());
   const capabilitiesByNodeRef = useRef<Record<string, CachedAgentCapability[]>>({});
   const [degradedCapabilitiesByNode, setDegradedCapabilitiesByNode] = useState<Record<string, string[]>>({});
   const degradedCapabilitiesByNodeRef = useRef<Record<string, string[]>>({});
@@ -711,6 +714,9 @@ export function useGateway(
         localNodeEpochRef.current = 0;
         pendingLocalCapabilitiesRef.current = null;
         inFlightForceCapabilitiesVersion.current.clear();
+        setLoadingCapabilities(new Map());
+        loadingProfileNodes.current.clear();
+        setSnapshotsByNode({});
         capabilitiesAttemptedRef.current.clear();
         capabilitiesConfigSigRef.current.clear();
         capabilitiesForceRevisionRef.current.clear();
@@ -1238,6 +1244,7 @@ export function useGateway(
   }
 
   function updateSettings(node: NodeSettingsSnapshot, config?: BuiltinPiProvidersSnapshot) {
+    setSnapshotsByNode(current => ({ ...current, [node.node_id]: node }));
     recordNodeConfigRevision(node.node_id, node.config_revision);
     if (settingsIdRef.current === node.node_id) {
       setSettings(node);
@@ -1305,7 +1312,7 @@ export function useGateway(
           ...entry,
           models: prev.models,
           ...(prev.model_info && prev.model_info.length > 0 ? { model_info: prev.model_info } : {}),
-          ...(prev.reasoning_efforts && prev.reasoning_efforts.length > 0
+          ...(prev.reasoning_efforts
             ? { reasoning_efforts: prev.reasoning_efforts }
             : {}),
           ...(prev.default_model ? { default_model: prev.default_model } : {}),
@@ -1398,8 +1405,8 @@ export function useGateway(
       );
     }
 
-    const existingEntries = capabilitiesByNodeRef.current[nodeId] ?? [];
-    const existingDegraded = degradedCapabilitiesByNodeRef.current[nodeId] ?? [];
+    const existingEntries = Object.hasOwn(capabilitiesByNodeRef.current, nodeId) ? capabilitiesByNodeRef.current[nodeId]! : [];
+    const existingDegraded = Object.hasOwn(degradedCapabilitiesByNodeRef.current, nodeId) ? degradedCapabilitiesByNodeRef.current[nodeId]! : [];
     const merged = mergeCapabilitiesState(existingEntries, existingDegraded, entries, degradedSlots, {
       enforceMonotonicProbedAt: !isNewerRevision,
       isPush,
@@ -1416,17 +1423,16 @@ export function useGateway(
     }));
 
     const nextDegraded = merged.degradedSlots;
-    const prevDegraded = degradedCapabilitiesByNodeRef.current[nodeId] ?? [];
     if (
-      prevDegraded.length !== nextDegraded.length ||
-      prevDegraded.some((slot, idx) => slot !== nextDegraded[idx])
+      existingDegraded.length !== nextDegraded.length ||
+      existingDegraded.some((slot, idx) => slot !== nextDegraded[idx])
     ) {
       degradedCapabilitiesByNodeRef.current = {
         ...degradedCapabilitiesByNodeRef.current,
         [nodeId]: nextDegraded,
       };
       setDegradedCapabilitiesByNode(current => {
-        const prev = current[nodeId] ?? [];
+        const prev = Object.hasOwn(current, nodeId) ? current[nodeId]! : [];
         if (
           prev.length === nextDegraded.length &&
           prev.every((slot, idx) => slot === nextDegraded[idx])
@@ -1479,6 +1485,7 @@ export function useGateway(
     if (force) {
       inFlightForceCapabilitiesVersion.current.set(nodeId, version);
     }
+    setLoadingCapabilities(current => new Map(current).set(nodeId, version));
     try {
       const result = await client.agentCapabilitiesRefresh({ node_id: nodeId, force });
       if (stateRef.current !== "connected" || requestEpoch !== reconnectEpochRef.current) return;
@@ -1491,9 +1498,34 @@ export function useGateway(
         setError("模型能力刷新失败，已保留原有模型候选 · " + ((err as Error)?.message || String(err)));
       }
     } finally {
+      setLoadingCapabilities(current => {
+        if (current.get(nodeId) !== version) return current;
+        const next = new Map(current);
+        next.delete(nodeId);
+        return next;
+      });
       if (force && inFlightForceCapabilitiesVersion.current.get(nodeId) === version) {
         inFlightForceCapabilitiesVersion.current.delete(nodeId);
       }
+    }
+  }
+
+  async function loadProfileNode(nodeId: string) {
+    if (client.state !== "connected") return;
+    void loadNodeCapabilities(nodeId);
+    if (Object.hasOwn(snapshotsByNode, nodeId) || loadingProfileNodes.current.has(nodeId)) return;
+    const epoch = reconnectEpochRef.current;
+    loadingProfileNodes.current.add(nodeId);
+    try {
+      const node = await client.nodeSettingsGet({ target_node_id: nodeId });
+      if (epoch !== reconnectEpochRef.current || stateRef.current !== "connected") return;
+      if (node.node_id !== nodeId) throw new Error("设备快照与请求目标不匹配");
+      // A settings read or save may have already supplied a newer snapshot.
+      setSnapshotsByNode(current => Object.hasOwn(current, nodeId) ? current : { ...current, [nodeId]: node });
+    } catch (error) {
+      if (epoch === reconnectEpochRef.current && stateRef.current === "connected") report(error as Error);
+    } finally {
+      if (epoch === reconnectEpochRef.current) loadingProfileNodes.current.delete(nodeId);
     }
   }
 
@@ -1559,6 +1591,8 @@ export function useGateway(
           setSettingsId(id);
           updateSettings(node, config);
           void readQuota(id).catch(report);
+        } else {
+          setSnapshotsByNode(current => ({ ...current, [node.node_id]: node }));
         }
         return true;
       },
@@ -2209,6 +2243,7 @@ export function useGateway(
     bootstrap, connect,
     settings, settingsId, providers, setProviders, updateProviders, selectSettings, updateSettings, applyAgentProbes,
     capabilitiesByNode, degradedCapabilitiesByNode, clearDegradedCapabilities, loadNodeCapabilities, getCapabilitiesConfigSig,
+    loadingCapabilities, snapshotsByNode, loadProfileNode,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,
   };
 }

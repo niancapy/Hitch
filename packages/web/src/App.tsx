@@ -146,6 +146,7 @@ function agentConfigsCapabilitySig(node: Pick<NodeSettingsSnapshot, "agent_confi
         slot.enabled ? "1" : "0",
         slot.binary_path ?? "",
         slot.default_model ?? "",
+        slot.default_effort ?? "",
         slot.default_provider ?? "",
       ].join("="),
     )
@@ -4230,13 +4231,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
   ]);
 
   const snapshotCapSig = snapshot ? agentConfigsCapabilitySig(snapshot) : "";
+  const settingsTarget = page === "settings" && settings?.node_id === settingsId && online.some(n => n.id === settingsId)
+    ? settings : undefined;
+  const settingsCapSig = settingsTarget ? agentConfigsCapabilitySig(settingsTarget) : "";
   useEffect(() => {
-    if (state !== "connected" || !snapshot?.node_id) return;
-    const prevSig = gateway.getCapabilitiesConfigSig(snapshot.node_id);
-    if (prevSig === snapshotCapSig) return;
-    const isConfigChange = prevSig !== undefined;
-    void gateway.loadNodeCapabilities(snapshot.node_id, isConfigChange, snapshotCapSig, snapshot.config_revision);
-  }, [state, snapshot?.node_id, snapshot?.config_revision, snapshotCapSig]);
+    if (state !== "connected") return;
+    for (const [node, sig] of [[snapshot, snapshotCapSig], [settingsTarget, settingsCapSig]] as const) {
+      if (!node) continue;
+      const prevSig = gateway.getCapabilitiesConfigSig(node.node_id);
+      if (prevSig !== sig) void gateway.loadNodeCapabilities(node.node_id, prevSig !== undefined, sig, node.config_revision);
+    }
+  }, [state, snapshot?.node_id, snapshot?.config_revision, snapshotCapSig,
+    settingsTarget?.node_id, settingsTarget?.config_revision, settingsCapSig]);
+
+  const modelSources = {
+    connected: state === "connected",
+    capabilitiesByNode: gateway.capabilitiesByNode,
+    degradedCapabilitiesByNode: gateway.degradedCapabilitiesByNode,
+    loadingCapabilities: gateway.loadingCapabilities,
+    onRefreshCapabilities: (id: string) => gateway.loadNodeCapabilities(id, true),
+  };
 
   const isWorkspaceView = page === "studio";
   const currentDestination = isWorkspaceView && approvalsOpen ? "inbox" : page;
@@ -5950,6 +5964,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       )}
     </Dialog>
     {handoffTarget && (handoffTarget.nodeSnapshot ?? snapshot) && <HandoffDialog
+      {...modelSources} onLoadCapabilities={gateway.loadNodeCapabilities}
       key={`${handoffTarget.threadId}:${(handoffTarget.nodeSnapshot ?? snapshot)!.node_id}`}
       nodes={online}
       current={(handoffTarget.nodeSnapshot ?? snapshot)!}
@@ -6222,9 +6237,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
           )}
           {(settingsSection === "all" || settingsSection === "profiles") && (
             <WorkerProfilesPanel nodes={nodes} profiles={gateway.profiles} busy={busy}
+              {...modelSources} currentNodeId={settingsId} snapshotsByNode={gateway.snapshotsByNode}
+              onLoadCapabilities={gateway.loadProfileNode}
               onSave={gateway.saveProfile} onDelete={gateway.deleteProfile} />
           )}
           {settingsSection !== "profiles" && (settings && providers && prefs && settings.node_id === settingsId && providers.node_id === settingsId ? <Settings key={settings.node_id}
+            {...modelSources} connected={!!settingsTarget && state === "connected"}
             snapshot={settings} localNodeId={local.node_id} platform={desktop.platform} section={settingsSection}
             dark={dark} onToggleTheme={toggleTheme}
             providers={providers}
@@ -6250,7 +6268,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
               }
             }, true)}
             onProbe={() => {
-              void runNodeAgentsProbe(settings.node_id, settings.config_revision, { manual: true });
+              void runNodeAgentsProbe(settings.node_id, settings.config_revision, { manual: true })
+                .then(() => gateway.loadNodeCapabilities(settings.node_id, true));
             }}
             onClone={settingsId !== local.node_id && online.some(n => n.id === settingsId) ? async () => {
               let source;
@@ -6272,6 +6291,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
                 throw new Error("设备供应商回包与当前设置设备不匹配");
               }
               gateway.updateSettings({ ...settings, builtin_pi_providers: updated.providers }, updated);
+              void gateway.loadNodeCapabilities(targetNodeId, true);
               setSavedProvider(settings.display_name + " 的 Provider 配置已保存");
             }, true)} /> : <Button disabled={busy} onClick={() => manage(settingsId)}>刷新设备设置</Button>)}
           {savedProvider && <p role="status">{savedProvider}</p>}
