@@ -1,7 +1,8 @@
 use crate::{Result, Storage, StorageError, StreamingRedactor, adapter_slot, parse_adapter_slot};
 use hitchd_protocol::{
-    BotId, IssueId, ItemId, MountId, NodeId, PermissionMode, ProjectId, ThreadEvent,
-    ThreadEventKind, ThreadId, ThreadStatus, ThreadSummary, TraceId, TurnCheckpoint, TurnId,
+    AdapterKind, BotId, IssueId, ItemId, MountId, NodeId, PermissionMode, ProjectId, ThreadEvent,
+    ThreadEventKind, ThreadId, ThreadSetModelParams, ThreadStatus, ThreadSummary, TraceId,
+    TurnCheckpoint, TurnId,
 };
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
@@ -144,9 +145,18 @@ impl Storage {
         &self,
         id: &ThreadId,
         node: &NodeId,
-        adapter: &hitchd_protocol::AdapterKind,
+        adapter: &AdapterKind,
     ) -> Result<()> {
-        let count = self.db()?.execute(
+        Self::update_target(&*self.db()?, id, node, adapter)
+    }
+
+    fn update_target(
+        db: &rusqlite::Connection,
+        id: &ThreadId,
+        node: &NodeId,
+        adapter: &AdapterKind,
+    ) -> Result<()> {
+        let count = db.execute(
             "UPDATE threads SET origin_node_id = ?2, adapter_slot = ?3 WHERE thread_id = ?1",
             params![id.0, node.0, adapter_slot(adapter)?],
         )?;
@@ -154,6 +164,57 @@ impl Storage {
             return Err(StorageError::ThreadNotFound);
         }
         Ok(())
+    }
+
+    /// Keep the target and its replay pin in the same commit, even on disk failure.
+    pub fn append_model_change(
+        &self,
+        change: &ThreadSetModelParams,
+        node: &NodeId,
+        turn: &TurnId,
+        now: i64,
+    ) -> Result<ThreadEvent> {
+        self.append_prepared(
+            &change.thread_id,
+            turn,
+            None,
+            ThreadEventKind::ModelChanged,
+            now,
+            |tx| {
+                Self::update_target(tx, &change.thread_id, node, &change.adapter)?;
+                Ok(Some(
+                    self.redactor.redact_json(&serde_json::to_value(change)?),
+                ))
+            },
+        )
+        .map(Option::unwrap)
+    }
+
+    pub fn latest_model_change(
+        &self,
+        id: &ThreadId,
+        adapter: &AdapterKind,
+    ) -> Result<Option<ThreadSetModelParams>> {
+        let db = self.db()?;
+        let mut query = db.prepare(
+            "SELECT payload_json FROM thread_events
+             WHERE thread_id = ?1 AND event_kind = ?2 ORDER BY seq DESC",
+        )?;
+        let mut rows = query.query(params![id.0, label(ThreadEventKind::ModelChanged)?])?;
+        let target = serde_json::to_value(adapter)?;
+        while let Some(row) = rows.next()? {
+            let payload: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if payload["adapter"] == target {
+                // Handoff fallbacks can record a null model for the engine default.
+                return Ok(Some(ThreadSetModelParams {
+                    thread_id: id.clone(),
+                    adapter: adapter.clone(),
+                    model: payload["model"].as_str().unwrap_or_default().into(),
+                    effort: payload["effort"].as_str().map(str::to_owned),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     pub fn update_thread_permission_mode(&self, id: &ThreadId, mode: PermissionMode) -> Result<()> {
@@ -199,7 +260,7 @@ impl Storage {
             item_id,
             event_kind,
             created_at_ms,
-            || Some(self.redactor.redact_json(payload_json)),
+            |_| Ok(Some(self.redactor.redact_json(payload_json))),
         )
         .map(Option::unwrap)
     }
@@ -216,12 +277,13 @@ impl Storage {
         finish: bool,
         created_at_ms: i64,
     ) -> Result<Option<ThreadEvent>> {
-        self.append_prepared(thread_id, turn_id, None, kind, created_at_ms, || {
+        self.append_prepared(thread_id, turn_id, None, kind, created_at_ms, |_| {
             let mut text = stream.push(chunk, &self.redactor);
             if finish {
                 text.push_str(&stream.flush(&self.redactor));
             }
-            (!text.is_empty()).then(|| self.redactor.redact_json(&serde_json::json!({"text":text})))
+            Ok((!text.is_empty())
+                .then(|| self.redactor.redact_json(&serde_json::json!({"text":text}))))
         })
     }
 
@@ -232,7 +294,7 @@ impl Storage {
         item_id: Option<&ItemId>,
         event_kind: ThreadEventKind,
         created_at_ms: i64,
-        prepare: impl FnOnce() -> Option<Value>,
+        prepare: impl FnOnce(&rusqlite::Transaction) -> Result<Option<Value>>,
     ) -> Result<Option<ThreadEvent>> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -253,7 +315,7 @@ impl Storage {
         {
             return Err(StorageError::SensitiveIdentifier);
         }
-        let Some(payload) = prepare() else {
+        let Some(payload) = prepare(&tx)? else {
             // A withheld prefix must not advance last_seq.
             tx.rollback()?;
             return Ok(None);

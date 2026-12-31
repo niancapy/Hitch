@@ -76,11 +76,7 @@ impl GatewayState {
             info.description = info.description.as_deref().map(clean);
             info.default_effort = info.default_effort.take().filter(valid);
             info.reasoning_efforts.retain(valid);
-            for effort in &info.reasoning_efforts {
-                if !efforts.contains(effort) {
-                    efforts.push(effort.clone());
-                }
-            }
+            extend_efforts(&mut efforts, &info.reasoning_efforts);
         }
         catalog.modes.retain(valid);
         if catalog.modes.is_empty() && slot.enabled {
@@ -105,6 +101,106 @@ impl GatewayState {
             default_model: catalog.default_model.filter(valid),
             default_effort: catalog.default_effort.filter(valid),
         }
+    }
+
+    pub(super) fn observe_model(
+        self: &Arc<Self>,
+        endpoint: &dyn hitchd_acp::AcpEndpoint,
+        revision: u64,
+    ) {
+        let Some(info) = endpoint.model_info() else {
+            return;
+        };
+        let adapter = endpoint.adapter().clone();
+        let persist = move |state: &Self| {
+            if state.registry.config().config_revision == revision
+                && let Ok(slot) = state.registry.ensure_enabled(&adapter)
+                && let Err(err) = state.merge_live_model(&slot.config, info)
+            {
+                eprintln!(
+                    "model metadata update failed: {}",
+                    state.redactor.redact_diagnostic(&err.message)
+                );
+            }
+        };
+        if let Ok(_guard) = self.lody.capability_refresh.try_lock() {
+            persist(self);
+        } else {
+            // A slow discovery must not hold up the interactive session.
+            let state = Arc::downgrade(self);
+            tokio::spawn(async move {
+                if let Some(state) = state.upgrade() {
+                    let _guard = state.lody.capability_refresh.lock().await;
+                    persist(&state);
+                }
+            });
+        }
+    }
+
+    fn merge_live_model(&self, slot: &NodeAgentSlotConfig, info: ModelInfo) -> RpcResult<()> {
+        let mut snapshot = ModelCatalog::default();
+        snapshot.models.push(info);
+        snapshot.failure = Some("session-only");
+        let mut observed = self.catalog_entry(slot, snapshot);
+        let Some(info) = observed.model_info.as_mut().unwrap().pop() else {
+            return Ok(());
+        };
+        if info.reasoning_efforts.is_empty() {
+            return Ok(());
+        }
+        let key = observed.adapter_slot.clone();
+        let mut catalogs = self.read_catalogs();
+        let previous = self
+            .hub
+            .storage
+            .get_acp_capability_cache(&key)
+            .map_err(internal)?;
+        let mut entry = match &previous {
+            // One observation cannot repair an incomplete catalog for the whole slot.
+            Some(row) if !complete_catalog(row, &catalogs) => return Ok(()),
+            Some(row) => cached_entry(row.clone(), &catalogs),
+            None => observed,
+        };
+        if !entry.models.contains(&info.id) {
+            entry.cached.models.push(info.id.clone());
+        }
+        let levels = entry.reasoning_efforts.get_or_insert_default();
+        extend_efforts(levels, &info.reasoning_efforts);
+        let models = entry.model_info.get_or_insert_default();
+        if let Some(old) = models.iter_mut().find(|m| m.id == info.id) {
+            extend_efforts(&mut old.reasoning_efforts, &info.reasoning_efforts);
+            if info.default_effort.is_some() {
+                old.default_effort = info.default_effort;
+            }
+        } else {
+            models.push(info);
+        }
+        if catalogs.get(&key) == Some(&entry) {
+            return Ok(());
+        }
+        if previous.as_ref() != Some(&entry.cached) {
+            entry.cached = self
+                .hub
+                .storage
+                .upsert_acp_capability_cache(&entry.cached)
+                .map_err(internal)?
+                .entry;
+        }
+        let degraded_slots = if entry.authority == CapabilityAuthority::Degraded {
+            vec![key.clone()]
+        } else {
+            vec![]
+        };
+        catalogs.insert(key, entry.clone());
+        self.save_catalogs(&catalogs)?;
+        let _ = self
+            .lody
+            .capability_updates
+            .send(AgentCapabilitiesRefreshResult {
+                entries: vec![entry],
+                degraded_slots,
+            });
+        Ok(())
     }
 
     pub(super) async fn probe_catalogs(
@@ -139,6 +235,63 @@ impl GatewayState {
     }
 }
 
+fn extend_efforts(levels: &mut Vec<String>, additions: &[String]) {
+    for value in additions {
+        if !levels.contains(value) {
+            levels.push(value.clone());
+        }
+    }
+}
+
+pub(super) fn complete_catalog(row: &CachedAgentCapability, catalogs: &Catalogs) -> bool {
+    catalogs.get(&row.adapter_slot).is_some_and(|entry| {
+        let Some(efforts) = &entry.reasoning_efforts else {
+            return false;
+        };
+        entry.cached == *row
+            && entry.model_info.as_ref().is_some_and(|info| {
+                row.models.iter().eq(info.iter().map(|m| &m.id))
+                    && info
+                        .iter()
+                        .all(|m| m.reasoning_efforts.iter().all(|v| efforts.contains(v)))
+            })
+    })
+}
+
+pub(super) fn retain_details(candidate: &mut AgentCapability, previous: &AgentCapability) {
+    let Some(old) = &previous.model_info else {
+        return;
+    };
+    for model in candidate.model_info.iter_mut().flatten() {
+        let Some(known) = old.iter().find(|m| m.id == model.id) else {
+            continue;
+        };
+        if model.source == "acp" && model.reasoning_efforts.is_empty() {
+            model.reasoning_efforts.clone_from(&known.reasoning_efforts);
+            extend_efforts(
+                candidate.reasoning_efforts.get_or_insert_default(),
+                &known.reasoning_efforts,
+            );
+        }
+        if model.source == "acp"
+            && model.default_effort.is_none()
+            && known
+                .default_effort
+                .as_ref()
+                .is_some_and(|v| model.reasoning_efforts.contains(v))
+        {
+            model.default_effort.clone_from(&known.default_effort);
+        }
+        if model.label == model.id {
+            model.label.clone_from(&known.label);
+        }
+        model.context_window = model.context_window.or(known.context_window);
+        if model.description.is_none() {
+            model.description.clone_from(&known.description);
+        }
+    }
+}
+
 pub(super) fn cached_entry(cached: CachedAgentCapability, catalogs: &Catalogs) -> AgentCapability {
     if let Some(entry) = catalogs.get(&cached.adapter_slot)
         && entry.cached == cached
@@ -170,12 +323,10 @@ pub(super) fn retain_models(kept: &mut AgentCapability, candidate: AgentCapabili
         if !kept.cached.models.contains(&model.id) {
             kept.cached.models.push(model.id.clone());
         }
-        let efforts = kept.reasoning_efforts.get_or_insert_with(Vec::new);
-        for level in &model.reasoning_efforts {
-            if !efforts.contains(level) {
-                efforts.push(level.clone());
-            }
-        }
+        extend_efforts(
+            kept.reasoning_efforts.get_or_insert_default(),
+            &model.reasoning_efforts,
+        );
         info.push(model);
     }
     if candidate

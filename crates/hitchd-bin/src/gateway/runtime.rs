@@ -10,7 +10,7 @@ use super::{
 use async_trait::async_trait;
 use hitchd_acp::{
     AcpEndpoint, AcpError, AcpPermissionHandler, AcpSessionConfig,
-    endpoint::{AcpPermissionResolution, AcpStopReason, AcpTurnEvent, AcpTurnResult},
+    endpoint::{AcpPermissionResolution, AcpStopReason, AcpTurnEvent, AcpTurnResult, ModelPin},
     process_cage::OsSandboxPolicy,
     registry::NodeAgentRegistry,
     scheduling::{
@@ -147,11 +147,11 @@ pub(super) struct PromptOverrides {
 
 #[derive(Clone, PartialEq, Eq)]
 struct SpawnedConfig {
+    revision: u64,
     mind_access_mode: BotMindAccessMode,
     adapter: AdapterKind,
     mode: PermissionMode,
-    model: Option<String>,
-    effort: Option<String>,
+    pin: ModelPin,
     compact_guard: AcpCompactGuard,
     window_override: Option<usize>,
     last_used_tokens: usize,
@@ -164,6 +164,7 @@ impl SpawnedConfig {
         slot: &NodeAgentSlotConfig,
         config: &AcpSessionConfig,
         mark: String,
+        revision: u64,
         mind_access_mode: BotMindAccessMode,
     ) -> Self {
         let window_override = replay::window_override(slot);
@@ -177,11 +178,14 @@ impl SpawnedConfig {
             .filter_map(nonblank)
             .collect();
         Self {
+            revision,
             mind_access_mode,
             adapter: config.adapter.clone(),
             mode: config.permission_mode,
-            model: config.model.clone(),
-            effort: config.effort.clone(),
+            pin: ModelPin {
+                model: config.model.clone(),
+                effort: config.effort.clone(),
+            },
             window_override,
             compact_guard: AcpCompactGuard::new(window, mark).with_advertised_commands(commands),
             last_used_tokens: 0,
@@ -404,18 +408,6 @@ impl GatewayState {
         })
     }
 
-    async fn endpoint(
-        self: &Arc<Self>,
-        session: &Session,
-        thread: &ThreadSummary,
-        model: Option<String>,
-        effort: Option<String>,
-    ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
-        self.check_quota(&thread.adapter)?;
-        self.endpoint_with_config(session, thread, None, None, model, effort, None, true, None)
-            .await
-    }
-
     pub(super) fn try_lock_session_and_workspace(
         self: &Arc<Self>,
         thread: &ThreadSummary,
@@ -446,7 +438,6 @@ impl GatewayState {
         model: Option<String>,
         effort: Option<String>,
         prelocked: Option<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)>,
-        explicit_model: bool,
         mind_access: Option<BotMindAccessMode>,
     ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
         if thread.thread_kind == ThreadKind::BotHome {
@@ -487,34 +478,35 @@ impl GatewayState {
         self.redactor
             .load_workspace_env_files(root)
             .map_err(|err| self.diagnostic("Load workspace environment", err))?;
-        let explicit_model = explicit_model && model.is_some();
-        let model = model.or_else(|| same_adapter.and_then(|prev| prev.model.clone()));
-        let effort = if explicit_model {
-            effort
-        } else {
-            effort.or_else(|| same_adapter.and_then(|prev| prev.effort.clone()))
-        };
+        let live_model = model
+            .clone()
+            .or_else(|| same_adapter.and_then(|prev| prev.pin.model.clone()));
+        let live_effort = effort
+            .clone()
+            .or_else(|| same_adapter.and_then(|prev| prev.pin.effort.clone()));
         if let Some(prev) = compatible
             && session.decision() != CompactDecision::DropAndReplay
         {
-            if !explicit_model && prev.model == model && prev.effort == effort {
+            if prev.pin.model == live_model && prev.pin.effort == live_effort {
                 return Ok((endpoint, workspace));
             }
-            if let Some(id) = model.as_deref() {
-                match endpoint
+            if let Some(id) = live_model.as_deref()
+                && endpoint
                     .as_mut()
                     .unwrap()
-                    .set_model(id, effort.as_deref())
+                    .set_model(id, live_effort.as_deref())
                     .await
-                {
-                    Ok(()) => {
-                        self.update_session_model(session, id, effort.clone());
-                        if session.decision() != CompactDecision::DropAndReplay {
-                            return Ok((endpoint, workspace));
-                        }
-                    }
-                    Err(err) if explicit_model => return Err(self.diagnostic("ACP set_model", err)),
-                    Err(_) => {} // A prompt override may require a fresh session.
+                    .is_ok()
+            {
+                let engine = endpoint.as_deref().unwrap();
+                self.observe_model(engine, prev.revision);
+                let applied = engine.model_pin().cloned().unwrap_or_else(|| ModelPin {
+                    model: live_model.clone(),
+                    effort: live_effort.clone(),
+                });
+                self.update_session_model(session, applied);
+                if session.decision() != CompactDecision::DropAndReplay {
+                    return Ok((endpoint, workspace));
                 }
             }
         }
@@ -523,9 +515,22 @@ impl GatewayState {
             .ensure_enabled(&adapter)
             .map_err(disabled)?
             .config;
-        if explicit_model {
+        let pin = self
+            .hub
+            .storage
+            .latest_model_change(&thread.thread_id, &adapter)
+            .map_err(internal)?;
+        let (model, effort) = if let Some(pin) = pin {
+            // An explicit null resets to the engine default, even if the slot has an override.
+            slot.default_model = None;
             slot.default_effort = None;
-        }
+            (
+                model.or_else(|| nonblank(&pin.model)),
+                effort.or(pin.effort),
+            )
+        } else {
+            (live_model, live_effort)
+        };
         self.retire_endpoint(&thread.thread_id, session, &mut endpoint);
         let config = self.session_config(slot.clone(), root.to_owned(), mode, model, effort);
         self.spawn_session(
@@ -550,7 +555,13 @@ impl GatewayState {
         mind_access_mode: BotMindAccessMode,
     ) -> RpcResult<()> {
         let mark = session.thread_compaction_mark.lock().unwrap().clone();
-        let spawned = SpawnedConfig::new(slot, &config, mark, mind_access_mode);
+        let mut spawned = SpawnedConfig::new(
+            slot,
+            &config,
+            mark,
+            self.registry.config().config_revision,
+            mind_access_mode,
+        );
         // Worker launches use session_config directly, never this verified BotHome path.
         let broker = if self.bots_enabled && config.adapter != AdapterKind::SystemPi {
             BotToolRouter::start(self, thread, mind_access_mode).await?
@@ -596,6 +607,11 @@ impl GatewayState {
                 })?
             },
         );
+        let engine = endpoint.as_deref().unwrap();
+        if let Some(pin) = engine.model_pin() {
+            spawned.pin.clone_from(pin);
+        }
+        self.observe_model(engine, spawned.revision);
         *session.tool_broker.lock().unwrap() = broker;
         *session.spawned.lock().unwrap() = Some(spawned);
         if !session.turn_guard.is_in_flight() {
@@ -604,12 +620,11 @@ impl GatewayState {
         Ok(())
     }
 
-    fn update_session_model(&self, session: &Session, model: &str, effort: Option<String>) {
+    fn update_session_model(&self, session: &Session, pin: ModelPin) {
         let mut spawned = session.spawned.lock().unwrap();
         let engine = spawned.as_mut().unwrap();
-        engine.model = Some(model.to_owned());
-        engine.effort = effort;
-        let context_window = replay::window(engine.window_override, Some(model));
+        engine.pin = pin;
+        let context_window = replay::window(engine.window_override, engine.pin.model.as_deref());
         engine.compact_guard.set_window_tokens(context_window);
         if let Some(budget) = engine.replay {
             engine.replay = Some(AcpReplayBudget::new(
@@ -785,6 +800,11 @@ impl GatewayState {
             Some(locked) => locked,
             None => self.try_lock_session_and_workspace(&thread, false)?,
         };
+        // A concurrent switch may have committed before we acquired the session.
+        let current = self.thread(&thread_id)?;
+        if current.adapter != thread.adapter || current.origin_node_id != thread.origin_node_id {
+            return Err(error(409, "Thread busy"));
+        }
         if let Some(mode) = overrides.permission_mode {
             self.hub
                 .storage
@@ -804,7 +824,6 @@ impl GatewayState {
                 model.clone(),
                 effort.clone(),
                 Some((endpoint, workspace)),
-                false,
                 Some(mind_access_mode),
             )
             .await?
@@ -853,8 +872,8 @@ impl GatewayState {
             let spawned = session.spawned.lock().unwrap();
             let engine = spawned.as_ref().unwrap();
             if resident {
-                model.clone_from(&engine.model);
-                effort.clone_from(&engine.effort);
+                model.clone_from(&engine.pin.model);
+                effort.clone_from(&engine.pin.effort);
             }
             engine.replay
         };
@@ -1075,6 +1094,9 @@ impl GatewayState {
                 && endpoint.is_some()
                 && !state.remote(&target)
                 && session.tool_broker.lock().unwrap().is_none();
+            if prewarm {
+                state.prewarm_stdio(&adapter, workspace::root(&thread).unwrap(), effective_mode);
+            }
             let id = thread_id.clone();
             let persisted = tokio::task::spawn_blocking(move || {
                 let mut workspace = workspace;
@@ -1091,9 +1113,6 @@ impl GatewayState {
             if !matches!(persisted, Ok(Ok(()))) {
                 eprintln!("hitchd: failed to persist terminal event or thread status");
                 return;
-            }
-            if prewarm {
-                state.prewarm_stdio(&adapter, workspace::root(&thread).unwrap(), effective_mode);
             }
             if completed {
                 state.schedule_queue_dispatch(thread_id);
@@ -1121,7 +1140,10 @@ impl GatewayState {
             active.steering.push(params.text);
             return Ok(());
         }
-        let (mut endpoint, workspace) = self.endpoint(&session, &thread, None, None).await?;
+        self.check_quota(&thread.adapter)?;
+        let (mut endpoint, workspace) = self
+            .endpoint_with_config(&session, &thread, None, None, None, None, None, None)
+            .await?;
         endpoint
             .as_mut()
             .unwrap()
@@ -1134,43 +1156,145 @@ impl GatewayState {
         self: &Arc<Self>,
         mut params: ThreadSetModelParams,
     ) -> RpcResult<ThreadSummary> {
-        let thread = self.thread(&params.thread_id)?;
-        if params.adapter != thread.adapter {
-            return Err(invalid());
+        let mut slot = self
+            .registry
+            .ensure_enabled(&params.adapter)
+            .map_err(disabled)?
+            .config;
+        let session = self.session(&self.thread(&params.thread_id)?);
+        let mut endpoint = session.try_lock()?;
+        if session.active.lock().unwrap().is_some() {
+            return Err(error(409, "Thread busy"));
         }
-        let Some(model) = nonblank(&params.model) else {
-            return Ok(thread);
-        };
-        params.model = model;
+        let thread = self.thread(&params.thread_id)?;
+        if thread.thread_kind == ThreadKind::BotHome {
+            self.require_bots()?;
+        }
+        if self.remote(&thread.origin_node_id) {
+            return Err(error(409, "Remote command unavailable"));
+        }
+        let switching = thread.adapter != params.adapter;
+        let mut model = nonblank(&params.model);
         params.effort = params.effort.as_deref().and_then(nonblank);
-        let session = self.session(&thread);
-        let native = self.spawner.native_acp();
-        let (mut endpoint, _workspace) = self
-            .endpoint(
-                &session,
-                &thread,
-                native.then(|| params.model.clone()),
-                if native { params.effort.clone() } else { None },
-            )
-            .await?;
-        if !native {
-            endpoint
-                .as_mut()
+        let bare_pi = matches!(
+            params.adapter,
+            AdapterKind::BuiltinPi | AdapterKind::SystemPi
+        ) && model.as_ref().is_some_and(|m| !m.contains('/'));
+        if !switching && (model.is_none() || bare_pi) {
+            let mut current = session
+                .spawned
+                .lock()
                 .unwrap()
-                .set_model(&params.model, params.effort.as_deref())
-                .await
-                .map_err(|err| self.diagnostic("ACP set_model", err))?;
-            self.update_session_model(&session, &params.model, params.effort.clone());
+                .as_ref()
+                .filter(|s| s.adapter == params.adapter)
+                .and_then(|s| s.pin.model.clone());
+            if current.is_none() {
+                if let Some(pin) = self
+                    .hub
+                    .storage
+                    .latest_model_change(&params.thread_id, &params.adapter)
+                    .map_err(internal)?
+                {
+                    current = nonblank(&pin.model);
+                    slot.default_model = None;
+                } else if model.is_none() && params.effort.is_none() {
+                    return Ok(thread);
+                }
+            }
+            if bare_pi {
+                if let Some((provider, _)) = current.as_deref().and_then(|m| m.split_once('/')) {
+                    slot.default_provider = Some(provider.into());
+                }
+            } else {
+                model = current;
+            }
+        }
+        self.check_quota(&params.adapter)?;
+        if !switching || model.is_some() {
+            slot.default_effort = None;
+        }
+        let root = workspace::root(&thread)?;
+        let mode = *session.mode.lock().unwrap();
+        let config = self.session_config(slot.clone(), root.to_owned(), mode, model, params.effort);
+        params.model = config.model.clone().unwrap_or_default();
+        params.effort = config.effort.clone();
+
+        if switching
+            || endpoint
+                .as_ref()
+                .is_some_and(|e| e.adapter() != &params.adapter)
+        {
+            let previous = endpoint.take();
+            self.retire_endpoint(&thread.thread_id, &session, &mut endpoint);
+            self.workspaces.standby.discard(&thread.adapter, root);
+            if let Some(engine) = previous {
+                // Drop still closes the managed tree if a bridge stalls during shutdown.
+                if let Ok(Err(err)) =
+                    tokio::time::timeout(Duration::from_millis(300), engine.shutdown()).await
+                {
+                    return Err(self.turn_diagnostic(root, "ACP shutdown", err));
+                }
+            }
+        } else if endpoint.is_some() || (thread.last_seq == 0 && !params.model.is_empty()) {
+            // New threads validate the initial selection immediately and surface CLI errors.
+            std::fs::create_dir_all(root)
+                .map_err(|err| self.diagnostic("Create workspace", err))?;
+            let _workspace = self.claim_workspace(&thread)?;
+            self.redactor
+                .load_workspace_env_files(root)
+                .map_err(|err| self.diagnostic("Load workspace environment", err))?;
+            let cold = endpoint.is_none();
+            if cold {
+                self.spawn_session(
+                    &thread,
+                    &session,
+                    &mut endpoint,
+                    &slot,
+                    config,
+                    Default::default(),
+                )
+                .await?;
+            }
+            if !cold || !self.spawner.native_acp() {
+                if let Err(err) = endpoint
+                    .as_mut()
+                    .unwrap()
+                    .set_model(&params.model, params.effort.as_deref())
+                    .await
+                {
+                    // The model may already have changed before a rejected effort.
+                    self.retire_endpoint(&thread.thread_id, &session, &mut endpoint);
+                    return Err(self.turn_diagnostic(root, "ACP set_model", err));
+                }
+            }
+            if !cold {
+                let revision = session.spawned.lock().unwrap().as_ref().unwrap().revision;
+                self.observe_model(endpoint.as_deref().unwrap(), revision);
+            }
+            let applied = endpoint
+                .as_deref()
+                .unwrap()
+                .model_pin()
+                .cloned()
+                .unwrap_or_else(|| ModelPin {
+                    model: nonblank(&params.model),
+                    effort: params.effort.clone(),
+                });
+            params.model = applied.model.clone().unwrap_or_default();
+            params.effort.clone_from(&applied.effort);
+            self.update_session_model(&session, applied);
         }
         self.release_bot_mind_for_thread(&thread.thread_id);
-        self.hub
-            .append(
-                &thread.thread_id,
-                &TurnId(Uuid::new_v4().to_string()),
-                Kind::ModelChanged,
-                &json!(params),
-            )
-            .map_err(|err| self.diagnostic("Record model change", err))?;
+        let turn = TurnId(Uuid::new_v4().to_string());
+        if let Err(err) = self.hub.commit(&thread.thread_id, || {
+            self.hub
+                .storage
+                .append_model_change(&params, &thread.origin_node_id, &turn, now_ms())
+                .map(Some)
+        }) {
+            self.retire_endpoint(&thread.thread_id, &session, &mut endpoint);
+            return Err(self.diagnostic("Record model change", err));
+        }
         self.thread(&thread.thread_id)
     }
 

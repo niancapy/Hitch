@@ -85,6 +85,8 @@ for await (const line of lines) {
   const {type, id, message, provider, modelId, level} = JSON.parse(line);
   const response = {id, type:"response", command:type, success:true};
   if (type === "get_state") response.data = {sessionId:"pi-session",model:{provider:"current"}};
+  if (type === "get_state" && fs.existsSync("thinking-default")) response.data.thinkingLevel = "medium";
+  if (type === "set_model" && fs.existsSync("thinking-default")) delete model.level;
   if (type === "set_model" && modelId === "missing") {
     send({...response, success:false, error:"unknown model"});
     continue;
@@ -268,6 +270,29 @@ impl AcpPermissionHandler for Pending {
     async fn resolve(&self, _: AcpPermissionRequest) -> AcpPermissionResolution {
         std::future::pending().await
     }
+}
+
+#[tokio::test]
+async fn seamless_pi_applies_model_before_effort_and_restores_reported_default() {
+    let dir = tempdir().unwrap();
+    let registry = registry(dir.path(), true);
+    fs::write(dir.path().join("thinking-default"), "").unwrap();
+    let mut config = session(dir.path(), AdapterKind::BuiltinPi);
+    config.model = Some("demo/chosen".into());
+    let mut endpoint = spawn_endpoint(&registry, config, Arc::new(Pending))
+        .await
+        .unwrap();
+    for expected in ["low", "medium"] {
+        if expected == "medium" {
+            endpoint.set_model("demo/chosen", None).await.unwrap();
+        }
+        let result = endpoint.prompt("settings", None).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.final_text).unwrap(),
+            json!({"provider":"demo","modelId":"chosen","level":expected})
+        );
+    }
+    endpoint.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -77,6 +77,13 @@ impl Drop for Standby {
 pub(super) struct StandbyPool(Mutex<Vec<Standby>>);
 
 impl StandbyPool {
+    pub(super) fn discard(&self, adapter: &AdapterKind, cwd: &Path) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|s| &s.key.adapter != adapter || s.key.cwd != cwd);
+    }
+
     fn live(&self, now: Instant, revision: u64) -> std::sync::MutexGuard<'_, Vec<Standby>> {
         let mut pool = self.0.lock().unwrap();
         pool.retain(|entry| {

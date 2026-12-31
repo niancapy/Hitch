@@ -35,7 +35,10 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
     if (method === "session/set_model" && params.modelId === "invalid")
         return send({id,error:{code:-32000,message:"model rejected"}});
     if (method === "initialize") return send({id,result:{protocolVersion:1}});
-    if (method === "session/new") return send({id,result:{sessionId}});
+    if (method === "session/new") {
+        const models = fs.existsSync(path.join(__dirname, "passive-model")) ? {currentModelId:"observed"} : undefined;
+        return send({id,result:{sessionId,models}});
+    }
     if (method === "session/set_model" && params.modelId === "initial" &&
         params.effort === "high" && !advertised) {
         advertised = true;
@@ -102,6 +105,11 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
     }
     if (text === "full" || text === "reset") usage(900);
     if (text === "reset") update({sessionUpdate:"usage_update",used:0,input:900,cost:{amount:0}});
+    if (text.endsWith("after switch")) {
+        const previous = Number(fs.readFileSync("previous","utf8"));
+        try { process.kill(previous,0); throw new Error("old engine still running"); }
+        catch (error) { if (error.code !== "ESRCH") throw error; }
+    }
     if (text.endsWith("after cancel")) {
         const previous = Number(fs.readFileSync("cancelled","utf8"));
         for (let retry = 0; ; retry++) {
@@ -130,6 +138,10 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
         .insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), window.into());
     slot.extra_env
         .insert("HITCH_ACP_ADVERTISED_COMMANDS".into(), commands.into());
+    config.agents.claude = slot.clone();
+    config.agents.claude.default_model = Some("claude-default".into());
+    config.agents.claude.default_effort = Some("medium".into());
+    config.agents.omp.enabled = false;
     config.save_atomic(&home).unwrap();
     let mut state = GatewayState::open(home)
         .unwrap()
@@ -270,6 +282,193 @@ fn handshake_log(server: &Server, id: &ThreadId) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+async fn select(
+    ws: &mut Client,
+    id: &ThreadId,
+    slot: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Value {
+    call(
+        ws,
+        "thread.set_model",
+        json!({
+            "thread_id":id, "adapter":{"slot":slot}, "model":model, "effort":effort
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn seamless_switch_retires_old_engine_and_replays_only_on_prompt() {
+    let server = fixture("14k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    complete(&server, &mut ws, &id, &"旧".repeat(1800)).await;
+    let before = server.hub.storage.get_thread(&id).unwrap().unwrap();
+    let disabled = select(&mut ws, &id, "omp", "", None).await;
+    assert_eq!(disabled["error"]["code"], 403, "{disabled}");
+    assert_eq!(server.hub.storage.get_thread(&id).unwrap().unwrap(), before);
+    complete(&server, &mut ws, &id, "large").await;
+    let old = prompts(&server, &id);
+    assert_eq!(old[0]["sessionId"], old[1]["sessionId"]);
+    fs::write(
+        root(&server, &id).join("previous"),
+        old[0]["sessionId"].as_str().unwrap(),
+    )
+    .unwrap();
+    let reply = select(&mut ws, &id, "claude", "", None).await;
+    let thread: ThreadSummary = serde_json::from_value(reply["result"].clone()).unwrap();
+    assert_eq!(thread.thread_id, id);
+    assert_eq!(thread.origin_node_id, before.origin_node_id);
+    assert_eq!(thread.adapter, AdapterKind::Claude);
+    assert_eq!(server.hub.storage.get_thread(&id).unwrap().unwrap(), thread);
+    assert_eq!(server.state.registry.active_session_count(), 0);
+    assert_eq!(handshake_log(&server, &id).len(), 2);
+    let changes = server
+        .hub
+        .storage
+        .query_events_after(&id, thread.last_seq - 1, None)
+        .unwrap();
+    assert_eq!(changes[0].event_kind, ThreadEventKind::ModelChanged);
+    assert_eq!(
+        changes[0].payload,
+        json!({"thread_id":id,"adapter":{"slot":"claude"},"model":"claude-default","effort":"medium"})
+    );
+    complete(&server, &mut ws, &id, "after switch").await;
+    let log = prompts(&server, &id);
+    assert_ne!(log[2]["sessionId"], old[0]["sessionId"]);
+    let wire = log[2]["text"].as_str().unwrap();
+    assert!(!wire.contains("旧"));
+    assert!(
+        wire.contains("large")
+            && wire.contains("...[truncated]")
+            && wire.ends_with("\nafter switch")
+    );
+    let calls = handshake_log(&server, &id);
+    assert_eq!(calls[4]["params"]["modelId"], "claude-default");
+    assert_eq!(calls[4]["params"]["effort"], "medium");
+    let back = select(&mut ws, &id, "codex", "", None).await;
+    assert_eq!(back["result"]["adapter"]["slot"], "codex");
+    let latest = "完整🦀".repeat(4000);
+    complete(&server, &mut ws, &id, &latest).await;
+    assert_eq!(prompts(&server, &id)[3]["text"], latest);
+    assert_eq!(handshake_log(&server, &id).len(), 7);
+}
+
+#[tokio::test]
+async fn seamless_busy_does_not_interrupt_turn() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    let turn = start(&mut ws, &id, "burst").await;
+    wait_for(&server, &id, &turn, ThreadEventKind::AssistantDelta).await;
+    let reply = select(&mut ws, &id, "claude", "other", None).await;
+    assert_eq!(reply["error"]["code"], 409, "{reply}");
+    assert_eq!(reply["error"]["message"], "Thread busy");
+    fs::write(root(&server, &id).join("continue"), "").unwrap();
+    fs::write(root(&server, &id).join("finish"), "").unwrap();
+    wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+    assert_eq!(
+        server.hub.storage.get_thread(&id).unwrap().unwrap().adapter,
+        AdapterKind::Codex
+    );
+}
+
+#[tokio::test]
+async fn permission_rebuild_uses_new_slot_default_over_passive_session_model() {
+    let server = fixture("1k", "").await;
+    fs::write(server.dir.path().join("passive-model"), "").unwrap();
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    complete(&server, &mut ws, &id, "first").await;
+    let patch = call(
+        &mut ws,
+        "node.settings_patch",
+        json!({"target_node_id":server.node,"expected_revision":1,
+            "patch":{"agent_configs":[{"adapter":{"slot":"codex"},"default_model":"new-default"}]}}),
+    )
+    .await;
+    assert_eq!(patch["result"]["config_revision"], 2, "{patch}");
+    let reply = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"auto","permission_mode":"auto"}),
+    )
+    .await;
+    let turn: TurnId = serde_json::from_value(reply["result"].clone()).unwrap();
+    wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+    let calls = handshake_log(&server, &id);
+    assert_ne!(calls[1]["sessionId"], calls[3]["sessionId"]);
+    assert_eq!(calls[4]["method"], "session/set_model");
+    assert_eq!(calls[4]["params"]["modelId"], "new-default");
+}
+
+#[tokio::test]
+async fn seamless_pin_survives_restart_and_permission_rebuild() {
+    let server = fixture_with_defaults("1k", "", true).await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    let reply = select(&mut ws, &id, "codex", "saved", Some("medium")).await;
+    assert_eq!(reply["result"]["last_seq"], 1);
+    drop(ws);
+    let dir = server.shutdown().await;
+    let home = HitchHomePaths::new(dir.path());
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    complete(&server, &mut ws, &id, "after restart").await;
+    let reply = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"auto","permission_mode":"auto"}),
+    )
+    .await;
+    let turn: TurnId = serde_json::from_value(reply["result"].clone()).unwrap();
+    wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
+    let calls = handshake_log(&server, &id);
+    for index in [5, 8] {
+        assert_ne!(calls[index]["sessionId"], calls[index - 3]["sessionId"]);
+        assert_eq!(calls[index]["params"]["modelId"], "saved");
+        assert_eq!(calls[index]["params"]["effort"], "medium");
+    }
+}
+
+#[tokio::test]
+async fn seamless_effort_only_and_cold_pin_override_slot_defaults() {
+    let server = fixture_with_defaults("1k", "", true).await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    complete(&server, &mut ws, &id, "first").await;
+    let reap = || {
+        server
+            .state
+            .reap_idle_sessions_at(Instant::now() + ACP_IDLE_TTL, Default::default())
+    };
+    for (model, effort) in [("chosen", "medium"), ("", "low")] {
+        let reply = select(&mut ws, &id, "codex", model, Some(effort)).await;
+        assert!(reply["result"].is_object(), "{reply}");
+        let calls = handshake_log(&server, &id);
+        let last = calls.last().unwrap();
+        assert_eq!(last["sessionId"], calls[0]["sessionId"]);
+        assert_eq!(last["params"]["modelId"], "chosen");
+        assert_eq!(last["params"]["effort"], effort);
+    }
+    assert_eq!(reap(), 1);
+    complete(&server, &mut ws, &id, "second").await;
+    let calls = handshake_log(&server, &id);
+    assert_ne!(calls[7]["sessionId"], calls[0]["sessionId"]);
+    assert_eq!(calls[7]["params"]["modelId"], "chosen");
+    assert_eq!(calls[7]["params"]["effort"], "low");
+    assert_eq!(reap(), 1);
+    let reset = select(&mut ws, &id, "codex", "chosen", None).await;
+    assert!(reset["result"].is_object(), "{reset}");
+    assert_eq!(server.state.registry.active_session_count(), 0);
+    complete(&server, &mut ws, &id, "third").await;
+    let calls = handshake_log(&server, &id);
+    assert_eq!(calls[10]["params"]["modelId"], "chosen");
+    assert_eq!(calls[10]["params"].get("effort"), None);
 }
 
 #[tokio::test]
