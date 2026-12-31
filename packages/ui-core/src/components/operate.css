@@ -6,15 +6,15 @@
 
 .quota progress {
   width: 100%;
-  height: 8px;
+  height: 4px;
   appearance: none;
   border-radius: 999px;
   overflow: hidden;
   background: var(--border-subtle);
 }
 .quota progress::-webkit-progress-bar { background: var(--border-subtle); }
-.quota progress::-webkit-progress-value { background: var(--accent); border-radius: 999px; }
-.quota progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
+.quota progress::-webkit-progress-value { background: var(--primary); border-radius: 999px; }
+.quota progress::-moz-progress-bar { background: var(--primary); border-radius: 999px; }
 .quota progress.near-budget::-webkit-progress-value { background: var(--status-warn); }
 .quota progress.near-budget::-moz-progress-bar { background: var(--status-warn); }
 .quota progress.over-budget::-webkit-progress-value { background: var(--status-danger); }
@@ -22,8 +22,7 @@
 
 .quota .warning .badge {
   color: var(--status-danger);
-  border-color: color-mix(in srgb, var(--status-danger) 30%, var(--border-subtle));
-  background: var(--status-danger-soft);
+  border-color: currentColor;
 }
 
 .usage, .profile-step {
@@ -55,11 +54,12 @@
   flex-shrink: 0;
   overflow: auto;
   background: var(--bg-elevated);
-  border-bottom: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
 }
 
 .handoff-summary summary {
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-primary);
   list-style: none;
 }
