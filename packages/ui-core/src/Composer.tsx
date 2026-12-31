@@ -27,7 +27,6 @@ import {
   IconShield,
   IconShieldAlert,
   IconShieldCheck,
-  IconSparkles,
   IconStop,
   IconTerminal,
 } from "./icons";
@@ -87,35 +86,26 @@ export function WelcomeEmptyState({
     board: IconBoard,
   };
   return (
-    <section className="welcome" aria-label="开始工作">
+    <section className={onboarding ? "welcome" : "welcome welcome-minimal"} aria-label="开始工作">
       <div className="welcome-mark">
         <HitchLogo size={28} />
       </div>
       <h1>Hitch</h1>
-      <p className="welcome-subtitle">跨设备 AI 工程工作台 · 在本地与远端节点间自由切换对话与终端。</p>
-      {deviceName && <Badge>{deviceName}</Badge>}
-      {onboarding && (
+      {onboarding ? (
         <div className="welcome-onboarding" role="region" aria-label="引擎就绪引导">
-          <div className="welcome-onboarding-head">
-            <span className="welcome-action-icon" aria-hidden="true">
-              <IconSparkles size={15} />
-            </span>
-            <div className="welcome-onboarding-copy">
-              <strong className="welcome-onboarding-title">
-                {onboarding.detectedLabels.length > 0
-                  ? "一步就绪 · 检测到本机可用引擎"
-                  : onboarding.probing
-                    ? "一步就绪 · 正在探测本机引擎"
-                    : "一步就绪 · 启用首个引擎"}
-              </strong>
-              <p className="welcome-onboarding-desc">
-                {onboarding.detectedLabels.length > 0
-                  ? `已在本机检测到 ${onboarding.detectedLabels.join("、")}，一键启用即可开始对话。`
-                  : onboarding.probing
-                    ? "正在只读检查本机已安装的引擎与环境，请稍候…"
-                    : "当前设备尚未启用引擎，前往设备设置可查看安装与登录指引并开启引擎。"}
-              </p>
-            </div>
+          <div className="welcome-onboarding-copy">
+            <strong className="welcome-onboarding-title">
+              {onboarding.detectedLabels.length > 0
+                ? "检测到可用引擎"
+                : onboarding.probing ? "正在探测引擎" : "启用首个引擎"}
+            </strong>
+            <p className="welcome-onboarding-desc">
+              {onboarding.detectedLabels.length > 0
+                ? `${deviceName || "当前设备"} 已检测到 ${onboarding.detectedLabels.join("、")}，启用后即可对话。`
+                : onboarding.probing
+                  ? "正在检查已安装的引擎，请稍候…"
+                  : "前往设备设置查看安装与登录指引，启用引擎后即可对话。"}
+            </p>
           </div>
           <div className="welcome-onboarding-actions">
             {onboarding.detectedLabels.length > 0 && onboarding.onEnableDetected ? (
@@ -160,20 +150,17 @@ export function WelcomeEmptyState({
             )}
           </div>
         </div>
+      ) : (
+        <p className="welcome-subtitle">{deviceName && `在 ${deviceName} 上`}开始对话，或打开工程终端。</p>
       )}
       {actions.length > 0 && (
-        <div className="welcome-actions">
+        <div className="welcome-actions is-compact">
           {actions.map(action => {
             const Icon = iconMap[action.icon];
             return (
-              <Button key={action.id} className="welcome-action" onClick={action.onClick}>
-                <span className="welcome-action-icon" aria-hidden="true">
-                  <Icon size={15} />
-                </span>
-                <span className="welcome-action-copy">
-                  <span className="welcome-action-title">{action.title}</span>
-                  <span className="welcome-action-desc">{action.description}</span>
-                </span>
+              <Button key={action.id} className="welcome-action" title={action.description} onClick={action.onClick}>
+                <Icon size={15} />
+                <span className="welcome-action-title">{action.title}</span>
               </Button>
             );
           })}
@@ -842,11 +829,25 @@ export function Composer({
         ? IconShieldCheck
         : IconShield;
 
+  const engineSetup = !enabled.length && (
+    onOpenSettings ? (
+      <Button className="subtle-outline composer-enable-cta" disabled={busy} onClick={onOpenSettings}>
+        <IconSettings size={13} />
+        <span>前往启用引擎</span>
+      </Button>
+    ) : (
+      <span role="status" className="meta">请在设备设置启用引擎</span>
+    )
+  );
+
   return (
-    <div className="composer-dock">
+    <div
+      className={`composer-dock${queuedItems.length > 0 ? " has-queue-tray" : ""}${approvalBar ? " has-approval-bar" : ""}`}
+    >
       {approvalBar}
       {queueItems !== undefined && (
         <MessageQueueTray
+          attached
           items={queueItems}
           currentConfig={trayCurrentConfig}
           editingQueueId={editingQueue?.queueId ?? null}
@@ -943,6 +944,7 @@ export function Composer({
               <span className="composer-edit-banner-text tabular">
                 {`正在编辑第 ${editingPosition} 条排队消息 · 原位保存，不改变发送顺序`}
               </span>
+              {engineSetup}
             </div>
             {editingQueue.draftAttachments.length > 0 && (
               <div className="composer-edit-attachments" aria-label="排队消息附件">
@@ -1067,7 +1069,6 @@ export function Composer({
           </div>
         )}
 
-        {/* Single-row minimalist Orca toolbar */}
         <div className="composer-toolbar">
           <div className="composer-toolbar-left">
             {hasPlusActions && (
@@ -1119,21 +1120,7 @@ export function Composer({
             {!slot && enabled.length > 0 && !editingQueue && (
               <span role="status" className="meta">原引擎不可用，请选择模型</span>
             )}
-            {!enabled.length &&
-              (onOpenSettings ? (
-                <Button
-                  className="subtle-outline composer-enable-cta"
-                  disabled={busy}
-                  onClick={onOpenSettings}
-                >
-                  <IconSettings size={13} />
-                  <span>前往启用引擎</span>
-                </Button>
-              ) : (
-                <span role="status" className="meta">
-                  请在设备设置启用引擎
-                </span>
-              ))}
+            {!editingQueue && engineSetup}
           </div>
 
           <div className="composer-toolbar-right">
@@ -1161,6 +1148,8 @@ export function Composer({
                 <>
                   <Button
                     className="subtle-outline composer-cancel-edit"
+                    aria-label="取消"
+                    title="取消编辑 (Escape)"
                     disabled={inputDisabled}
                     onClick={cancelQueueEdit}
                   >
@@ -1273,9 +1262,8 @@ export function Composer({
         )}
       </form>
 
-      {/* Lightweight Context Bar below Composer card (Alma + Orca Reference) */}
       {!editingQueue && (
-        <div className="composer-context-bar" aria-label="运行上下文">
+        <div className="composer-context-bar" role="group" aria-label="运行上下文">
           <div className="composer-context-left">
             {workspaceLocked ? (
               <div

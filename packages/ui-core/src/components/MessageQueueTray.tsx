@@ -1,7 +1,7 @@
 import { useId, useMemo, useState } from "react";
 import type { QueuedMessage, QueuedMessageConfig } from "@hitch/protocol";
 import { adapterSlotDisplayName } from "../adapter";
-import { IconChevronDown, IconChevronRight, IconListQueue, IconPencil, IconTrash } from "../icons";
+import { IconChevronDown, IconChevronRight, IconPencil, IconTrash } from "../icons";
 import { Button } from "../primitives";
 
 export type QueueConfigDiffTag = {
@@ -69,6 +69,7 @@ export function computeQueueConfigDiffs(
 
 export type MessageQueueTrayProps = {
   items: QueuedMessage[];
+  attached?: boolean;
   currentConfig?: QueuedMessageConfig;
   editingQueueId?: string | null;
   busy?: boolean;
@@ -78,6 +79,7 @@ export type MessageQueueTrayProps = {
 
 export function MessageQueueTray({
   items,
+  attached,
   currentConfig,
   editingQueueId,
   busy = false,
@@ -98,7 +100,7 @@ export function MessageQueueTray({
   if (queued.length === 0) return null;
 
   return (
-    <section className="queue-tray" aria-label="待发送排队消息">
+    <section className={attached ? "queue-tray composer-tray-attached" : "queue-tray"} aria-label="待发送排队消息">
       <button
         type="button"
         className="btn queue-tray-toggle"
@@ -107,12 +109,9 @@ export function MessageQueueTray({
         onClick={() => setExpanded(current => !current)}
       >
         {expanded ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
-        <IconListQueue size={14} />
         <span className="queue-tray-title">待发送队列</span>
-        <span className="badge badge-accent tabular queue-tray-count">{queued.length}</span>
-        <span className="meta queue-tray-hint grow">
-          {expanded ? "当前轮次结束后按序自动发送" : "已折叠 · 新增仅更新数量"}
-        </span>
+        <span className="tabular queue-tray-count">{queued.length}</span>
+        <span className="meta queue-tray-hint grow">本轮完成后依次发送</span>
       </button>
 
       {expanded && (
@@ -131,12 +130,6 @@ export function MessageQueueTray({
                   <span className="queue-row-text" title={item.text}>
                     {item.text}
                   </span>
-                  {item.attachments.length > 0 && (
-                    <span className="badge tabular queue-attachment-count" title={item.attachments.join(", ")}>
-                      {`附件 ${item.attachments.length}`}
-                    </span>
-                  )}
-                  {isEditing && <span className="badge badge-accent">编辑中</span>}
                   {diffs.length > 0 && (
                     <div className="queue-diff-tags" aria-label="冻结配置差异">
                       {diffs.map(diff => (
@@ -147,7 +140,13 @@ export function MessageQueueTray({
                     </div>
                   )}
                 </div>
+                {item.attachments.length > 0 && (
+                  <span className="badge tabular queue-attachment-count" title={item.attachments.join(", ")}>
+                    {`附件 ${item.attachments.length}`}
+                  </span>
+                )}
                 <div className="queue-row-actions">
+                  {isEditing && <span className="badge badge-accent">编辑中</span>}
                   <Button
                     className="queue-row-btn"
                     disabled={busy}

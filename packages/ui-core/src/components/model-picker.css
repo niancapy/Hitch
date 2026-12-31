@@ -6,11 +6,11 @@
 .orca-model-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   height: 32px;
   min-width: 0;
-  max-width: 240px;
-  padding: 0 12px 0 8px;
+  max-width: 220px;
+  padding: 0 6px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
@@ -46,6 +46,10 @@
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 400;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -545,21 +549,78 @@ input.orca-mp-search-input:focus {
   transition: left var(--duration-fast) var(--ease-standard);
 }
 
-/* Minimalist Composer Toolbar + Context Bar Below Card */
+/* Composer welcome and attached controls */
+.welcome-mark .hitch-logo {
+  width: 28px;
+  height: 28px;
+}
+
+.welcome.welcome-minimal .welcome-mark {
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+}
+
+.welcome-actions.is-compact {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin-top: 4px;
+  gap: 4px;
+}
+
+.is-compact .welcome-action {
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 0;
+  background: transparent;
+}
+
+.composer-tray-attached .btn.queue-tray-toggle {
+  min-height: 32px;
+  padding-inline: 12px;
+  gap: 6px;
+}
+
+.composer-tray-attached .queue-row {
+  gap: 6px;
+  padding: 2px 6px;
+}
+
+.approval-bar .approval-bar-title-group {
+  flex: 1;
+  flex-wrap: nowrap;
+}
+
+.approval-bar .approval-bar-structured {
+  gap: 4px;
+}
+
+.approval-bar .approval-bar-command {
+  padding-block: 4px;
+}
+
+.approval-bar .approval-bar-file {
+  padding-block: 2px;
+}
+
+.composer-dock {
+  container-type: inline-size;
+}
+
 .composer-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding-top: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
 }
 
 .composer-toolbar-left {
   display: flex;
   align-items: center;
-  gap: 4px;
-  min-width: 0;
+  gap: 2px;
 }
 
 .composer-toolbar-right {
@@ -568,10 +629,27 @@ input.orca-mp-search-input:focus {
   gap: 4px;
   min-width: 0;
   margin-left: auto;
-  max-width: 100%;
+}
+
+.composer-toolbar-right .composer-submit-group {
+  flex: none;
+  gap: 4px;
+  margin-left: 0;
+}
+
+.composer-submit-group .btn.composer-stop,
+.composer-submit-group .btn.composer-enqueue-btn:disabled {
+  background: var(--bg-active);
+  color: var(--text-secondary);
+}
+
+.composer-submit-group .btn.composer-stop:hover:not(:disabled) {
+  background: var(--status-danger-soft);
+  color: var(--status-danger);
 }
 
 .btn.composer-icon-btn {
+  flex: none;
   width: 32px;
   height: 32px;
   min-height: 32px;
@@ -594,11 +672,11 @@ input.orca-mp-search-input:focus {
 .btn.composer-perm-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   height: 32px;
   min-height: 32px;
   max-width: 100%;
-  padding: 0 12px 0 8px;
+  padding: 0 7px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
@@ -681,6 +759,7 @@ input.orca-mp-search-input:focus {
 
 .composer-adapter-switch-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -692,18 +771,52 @@ input.orca-mp-search-input:focus {
 }
 
 @media (max-width: 520px) {
-  .composer-toolbar {
-    row-gap: 6px;
-  }
-
-  .btn.composer-perm-btn {
-    padding: 0 7px;
-    gap: 4px;
-    font-size: 11.5px;
-  }
-
   .orca-model-trigger {
-    max-width: 170px;
+    max-width: 156px;
+  }
+}
+
+@container (max-width: 520px) {
+  .orca-model-trigger {
+    max-width: 156px;
+    padding: 0 4px;
+  }
+
+  .composer-toolbar,
+  .composer-toolbar-right {
+    gap: 2px;
+  }
+}
+
+@container (max-width: 400px) {
+  .orca-model-trigger-caret,
+  .composer-cancel-edit span {
+    display: none;
+  }
+
+  .composer .composer-toolbar .composer-submit-group .btn {
+    min-width: 32px;
+    padding-inline: 6px;
+  }
+}
+
+@container (max-width: 360px) {
+  .composer-enqueue-btn span {
+    display: none;
+  }
+}
+
+@container (max-width: 320px) {
+  .composer-tray-attached .queue-row-actions .badge,
+  .orca-model-trigger > svg,
+  .composer-save-edit span {
+    display: none;
+  }
+}
+
+@container (max-width: 280px) {
+  .composer-perm-label {
+    display: none;
   }
 }
 
@@ -712,7 +825,7 @@ input.orca-mp-search-input:focus {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 4px 0;
+  padding: 4px 2px 0;
   min-height: 28px;
 }
 
@@ -720,17 +833,22 @@ input.orca-mp-search-input:focus {
 .composer-context-right {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
+}
+
+.composer-context-right {
+  flex-shrink: 0;
 }
 
 .composer-context-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
   max-width: 220px;
   min-height: 24px;
-  padding: 4px 8px;
+  padding: 2px 6px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
