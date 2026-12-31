@@ -308,19 +308,31 @@ function activitySummaryLabel(block: Extract<RenderBlock, { kind: "activity" }>,
     return live ? "正在思考…" : thought;
   }
   const counts = { read: 0, search: 0, edit: 0, command: 0, other: 0 };
+  const failed = { ...counts };
   for (const item of block.items) {
-    if ("category" in item) counts[item.category] += 1;
+    if (!("category" in item)) continue;
+    const output = item.kind === "tool_result" ? item.payload : item.result;
+    if (!live && item.kind !== "permission" && toolStatus(output, live) === "失败") {
+      failed[item.category] += 1;
+    } else {
+      counts[item.category] += 1;
+    }
   }
-  const { read, search, edit, command, other } = counts;
-  if (!live && thoughtCount && other === toolCount) return `已思考并执行 ${other} 项操作`;
-  const actions = [
+  if (!live && thoughtCount && counts.other === toolCount) return `已思考并执行 ${counts.other} 项操作`;
+  const actions = ({ read, search, edit, command, other }: typeof counts) => [
     read && `读取 ${read} 个文件`,
     search && `搜索 ${search} 次`,
     edit && `修改 ${edit} 个文件`,
     command && `执行 ${command} 条命令`,
     other && `执行 ${other} 项操作`,
-  ].filter(Boolean).join("、");
-  return (live ? "正在" : thoughtCount ? `${thought} · ` : "已") + actions;
+  ].filter(Boolean);
+  const completed = actions(counts);
+  const attempts = actions(failed);
+  if (!attempts.length) return (live ? "正在" : thoughtCount ? `${thought} · ` : "已") + completed.join("、");
+  return (thoughtCount ? `${thought} · ` : "") + [
+    ...completed.map(action => `已${action}`),
+    ...attempts.map(action => `尝试${action}`),
+  ].join("、");
 }
 
 function extractTurnMarkdown(events: readonly ThreadEvent[]): string {
@@ -823,8 +835,9 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const date = new Date(turn.createdAtMs);
   const shortTime = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-  const copyLabel = copied ? "已复制回复" : "复制回复";
   const { id, blocks, touchedFiles, live, markdown } = turn;
+  const hasReply = blocks.some(b => b.kind === "assistant" && b.text.trim().length > 0);
+  const copyLabel = hasReply ? (copied ? "已复制回复" : "复制回复") : (copied ? "已复制" : "复制");
   const hasCopyable = markdown.length > 0;
   const hasUserBlock = blocks.some(b => b.kind === "user");
 

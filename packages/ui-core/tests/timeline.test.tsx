@@ -95,6 +95,33 @@ it("keeps old output separate when the gateway reuses a call ID for another comm
   expect(entries[1]!.querySelector(".tool-entry-head")?.textContent).toContain("失败");
 });
 
+it("distinguishes failed edits from completed activity in collapsed summaries", () => {
+  const read = [
+    event(1, "tool_call", { tool_name: "read", call_id: "r" }),
+    event(2, "tool_result", { call_id: "r", output: "contents" }),
+  ];
+  const edit = event(3, "tool_call", { tool_name: "edit_file", call_id: "e" });
+  const failed = event(4, "tool_result", { call_id: "e", is_error: true });
+  const timeline = (events: ThreadEvent[]) => ( <Timeline busy={false} onRollback={vi.fn()} events={[...events, event(5, "turn_completed", {})]} /> );
+  const { container, rerender } = render(timeline([edit, failed]));
+  const summary = () => container.querySelector(".activity-summary-text")?.textContent;
+  expect(summary()).toBe("尝试修改 1 个文件");
+  expect(screen.queryByText("已修改 1 个文件")).toBeNull();
+  rerender(timeline([...read, edit, failed]));
+  expect(summary()).toBe("已读取 1 个文件、尝试修改 1 个文件");
+  rerender(timeline([...read, edit, event(4, "tool_result", { call_id: "e", output: "ok" })]));
+  expect(summary()).toBe("已读取 1 个文件、修改 1 个文件");
+});
+
+it("uses a reply-specific copy label only when assistant text is present", () => {
+  const user = event(1, "user_message", "question");
+  const { rerender } = render(<Timeline busy={false} onRollback={vi.fn()} events={[user]} />);
+  expect(screen.getByRole("button", { name: "复制" }).title).toBe("复制");
+  expect(screen.queryByRole("button", { name: "复制回复" })).toBeNull();
+  rerender(<Timeline busy={false} onRollback={vi.fn()} events={[user, event(2, "assistant_delta", "answer")]} />);
+  expect(screen.getByRole("button", { name: "复制回复" }).title).toBe("复制回复");
+});
+
 it("attaches a late result across assistant text without creating a second activity group", () => {
   const { container } = render(<Timeline busy={false} onRollback={vi.fn()} events={[
     { ...event(1, "tool_call", { tool_name: "read" }), item_id: "a" },

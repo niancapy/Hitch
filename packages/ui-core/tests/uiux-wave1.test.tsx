@@ -150,7 +150,7 @@ it("groups tool actions by semantics and pairs interleaved item IDs and gateway 
     { ...makeEvent(9, "t", "tool_result", { output: "contents" }), item_id: "a" },
     makeEvent(10, "t", "assistant_delta", "Answer"),
   ]} onRollback={vi.fn()} />);
-  expect(summary.textContent).toBe("已" + actions);
+  expect(summary.textContent).toBe("已读取 2 个文件、已搜索 2 次、已修改 1 个文件、已执行 1 项操作、尝试执行 1 条命令");
   expect(container.querySelector(".activity-group.is-live")).toBeNull();
   const entries = container.querySelectorAll(".tool-entry");
   expect(entries).toHaveLength(7);
