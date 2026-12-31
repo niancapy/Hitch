@@ -9,8 +9,13 @@ import {
   IconCopy,
   IconFileCode,
   IconHandoff,
+  IconPencil,
   IconRefresh,
   IconRollback,
+  IconSearch,
+  IconShield,
+  IconSparkles,
+  IconTerminal,
 } from "./icons";
 import { Button, Dialog } from "./primitives";
 import { MarkdownContent } from "./MarkdownContent";
@@ -61,16 +66,33 @@ export function eventText(event: ThreadEvent) {
   return JSON.stringify(payload);
 }
 
+const TOOL_ACTIONS = {
+  read: { label: "读取", icon: IconFileCode },
+  search: { label: "搜索", icon: IconSearch },
+  edit: { label: "修改", icon: IconPencil },
+  command: { label: "执行", icon: IconTerminal },
+  other: { label: "操作", icon: IconSparkles },
+};
+
+type ToolItem = {
+  kind: "tool_call" | "tool_result" | "permission";
+  key: number;
+  category: keyof typeof TOOL_ACTIONS;
+  text: string;
+  preview: string;
+  payload: JsonValue;
+  result?: JsonValue;
+};
+
 type ActivityItem =
   | { kind: "thought"; key: number; text: string }
-  | { kind: "tool_call" | "tool_result"; key: number; text: string; payload: JsonValue }
-  | { kind: "permission"; key: number; text: string }
+  | ToolItem
   | { kind: "permission_resolved"; key: number; decision: string; reason: string | null };
 
 type RenderBlock =
   | { kind: "user"; key: number; text: string }
   | { kind: "assistant"; key: number; text: string }
-  | { kind: "activity"; groupId: string; items: ActivityItem[]; thoughtCount: number; toolCount: number }
+  | { kind: "activity"; groupId: string; items: ActivityItem[]; thoughtCount: number; thoughtMs: number; toolCount: number }
   | { kind: "failed"; key: number; event: ThreadEvent; text: string }
   | { kind: "cancelled"; key: number };
 
@@ -109,20 +131,81 @@ function parsePermissionResolvedPayload(payload: JsonValue): { decision: string;
   return { decision: typeof payload === "string" ? payload : "", reason: null };
 }
 
+function toolFields(value: JsonValue | undefined): Record<string, JsonValue | undefined> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function singleLine(...values: (JsonValue | undefined)[]) {
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const line = value.trim().replace(/\s+/g, " ");
+    if (line) return line.length > 96 ? line.slice(0, 95) + "…" : line;
+  }
+  return "";
+}
+
+function describeTool(payload: JsonValue) {
+  const root = toolFields(payload);
+  const input = root.input ?? root.arguments ?? root.params ?? root.args ?? root.rawInput;
+  const args = toolFields(input);
+  const field = (key: string) => args[key] ?? root[key];
+  const text = singleLine(root.tool_name, root.toolName, root.tool, root.name, root.title, root.kind, root.text, payload);
+  const name = text.toLowerCase().split(/[\s(]/, 1)[0]!.replaceAll("-", "_");
+  const cmd = field("command") ?? field("cmd");
+  const command = singleLine(Array.isArray(cmd) ? cmd.filter(arg => typeof arg === "string").join(" ") : cmd);
+  const query = singleLine(field("query"), field("pattern"), field("url"), field("glob"));
+  const path = singleLine(field("file_path"), field("filePath"), field("path"), field("target_file"), field("new_path"));
+  let category: ToolItem["category"] = "other";
+  if (/(?:^|[.:/_])(?:read|view|cat|inspect|(?:read|open|get)_?file)$/.test(name)) {
+    category = "read";
+  } else if (/(?:^|[.:/_])(?:search|grep|rg|find|glob|list_?dir|ls|websearch|fetch)$/.test(name)) {
+    category = "search";
+  } else if (/(?:^|[.:/_])(?:edit|write|patch|applypatch|replace|multiedit|(?:edit|write|create|delete)_?file)$/.test(name)) {
+    category = "edit";
+  } else if (/(?:^|[.:/_])(?:bash|shell|exec|execute|runcommand|terminal|command)$/.test(name) || command) {
+    category = "command";
+  } else if (query) {
+    category = "search";
+  } else if (field("patch") || field("new_string") || (path && field("content") !== undefined)) {
+    category = "edit";
+  } else if (path && (!text || name === "unknown")) {
+    category = "read";
+  }
+  const preview = command || query || path || singleLine(field("description"), field("summary"), input);
+  return { category, text, preview };
+}
+
 function buildTurnBlocks(turnId: string, events: readonly ThreadEvent[]): RenderBlock[] {
   const blocks: RenderBlock[] = [];
   const hasAssistantDelta = events.some(e => e.event_kind === "assistant_delta");
+  const pendingCalls = new Map<string, ToolItem[]>();
 
-  for (const event of events) {
-    const text = eventText(event);
+  for (const [index, event] of events.entries()) {
+    let last = blocks.at(-1);
+    const previous = events[index - 1];
+    if (last?.kind === "activity" && previous?.event_kind === "thought_delta") {
+      last.thoughtMs += Math.max(0, event.created_at_ms - previous.created_at_ms);
+    }
     if (ACTIVITY_EVENT_KINDS.has(event.event_kind)) {
-      let last = blocks.at(-1);
+      const { payload, event_kind } = event;
+      // Gateway call IDs may be reused, and replies can arrive between a call and its result.
+      const callId = toolFields(payload).call_id;
+      const id = event.item_id ? `item:${event.item_id}`
+        : typeof callId === "string" && callId ? `call:${callId}` : "";
+      if (event_kind === "tool_result" && id) {
+        const call = pendingCalls.get(id)?.shift();
+        if (call) {
+          call.result = payload;
+          continue;
+        }
+      }
       if (!last || last.kind !== "activity") {
-        const groupId = `${turnId}:${event.item_id ?? event.seq}`;
-        last = { kind: "activity", groupId, items: [], thoughtCount: 0, toolCount: 0 };
+        const groupId = `${turnId}:${event.seq}`;
+        last = { kind: "activity", groupId, items: [], thoughtCount: 0, thoughtMs: 0, toolCount: 0 };
         blocks.push(last);
       }
-      if (event.event_kind === "thought_delta") {
+      if (event_kind === "thought_delta") {
+        const text = eventText(event);
         const prevItem = last.items.at(-1);
         if (prevItem && prevItem.kind === "thought") {
           prevItem.text += text;
@@ -130,26 +213,31 @@ function buildTurnBlocks(turnId: string, events: readonly ThreadEvent[]): Render
           last.items.push({ kind: "thought", key: event.seq, text });
           last.thoughtCount += 1;
         }
-      } else if (event.event_kind === "tool_call" || event.event_kind === "tool_result") {
-        last.items.push({ kind: event.event_kind, key: event.seq, text, payload: event.payload });
-        last.toolCount += 1;
-      } else if (event.event_kind === "permission_requested") {
-        last.items.push({ kind: "permission", key: event.seq, text });
-        last.toolCount += 1;
-      } else if (event.event_kind === "permission_resolved") {
-        const { decision, reason } = parsePermissionResolvedPayload(event.payload);
+      } else if (event_kind === "permission_resolved") {
+        const { decision, reason } = parsePermissionResolvedPayload(payload);
         last.items.push({ kind: "permission_resolved", key: event.seq, decision, reason });
+      } else {
+        const kind = event_kind === "tool_call" || event_kind === "tool_result" ? event_kind : "permission";
+        const item: ToolItem = { kind, key: event.seq, payload, ...describeTool(payload) };
+        if (kind === "permission") item.category = "other";
+        if (kind === "tool_call" && id) {
+          const pending = pendingCalls.get(id) ?? [];
+          pending.push(item);
+          pendingCalls.set(id, pending);
+        }
+        last.items.push(item);
+        last.toolCount += 1;
       }
       continue;
     }
 
+    const text = eventText(event);
     switch (event.event_kind) {
       case "user_message":
         blocks.push({ kind: "user", key: event.seq, text });
         break;
       case "assistant_delta": {
-        const prev = blocks.at(-1);
-        if (prev && prev.kind === "assistant") prev.text += text;
+        if (last?.kind === "assistant") last.text += text;
         else blocks.push({ kind: "assistant", key: event.seq, text });
         break;
       }
@@ -213,18 +301,26 @@ export function extractTouchedFiles(events: readonly ThreadEvent[]): string[] {
 }
 
 function activitySummaryLabel(block: Extract<RenderBlock, { kind: "activity" }>, live: boolean): string {
-  const { thoughtCount, toolCount } = block;
-  if (live) {
-    if (thoughtCount > 0 && toolCount > 0) return `正在思考并执行 · ${toolCount} 项操作`;
-    if (toolCount > 0) return `正在执行 ${toolCount} 项操作…`;
-    return "正在思考…";
+  const { thoughtCount, thoughtMs, toolCount } = block;
+  const thought = thoughtMs >= 1000 ? `已思考 ${formatSilentDuration(thoughtMs / 1000)}` : "已思考";
+  if (!toolCount) {
+    if (!thoughtCount) return "已记录审批决议";
+    return live ? "正在思考…" : thought;
   }
-  if (thoughtCount > 0 && toolCount > 0) return `已思考并执行 ${toolCount} 项操作`;
-  if (toolCount > 0) return `已执行 ${toolCount} 项操作`;
-  if (thoughtCount === 0 && block.items.some(item => item.kind === "permission_resolved")) {
-    return "已记录审批决议";
+  const counts = { read: 0, search: 0, edit: 0, command: 0, other: 0 };
+  for (const item of block.items) {
+    if ("category" in item) counts[item.category] += 1;
   }
-  return "已思考";
+  const { read, search, edit, command, other } = counts;
+  if (!live && thoughtCount && other === toolCount) return `已思考并执行 ${other} 项操作`;
+  const actions = [
+    read && `读取 ${read} 个文件`,
+    search && `搜索 ${search} 次`,
+    edit && `修改 ${edit} 个文件`,
+    command && `执行 ${command} 条命令`,
+    other && `执行 ${other} 项操作`,
+  ].filter(Boolean).join("、");
+  return (live ? "正在" : thoughtCount ? `${thought} · ` : "已") + actions;
 }
 
 function extractTurnMarkdown(events: readonly ThreadEvent[]): string {
@@ -642,6 +738,59 @@ export function TurnContinuationBanner({ record, busy = false, onCancel }: TurnC
   );
 }
 
+function toolStatus(output: JsonValue | undefined, live: boolean) {
+  if (output === undefined) return live ? "进行中" : "未返回";
+  if (isDiagnosticStderrToolResult({ event_kind: "tool_result", payload: output })) return "诊断";
+  const fields = toolFields(output);
+  const failed = fields.is_error || fields.isError || fields.error || fields.status === "failed";
+  return failed ? "失败" : "已完成";
+}
+
+const ToolEntry = memo(function ToolEntry({
+  kind, category, text, preview, payload, result, live,
+}: Omit<ToolItem, "key"> & { live: boolean }) {
+  const permission = kind === "permission";
+  const { label, icon } = TOOL_ACTIONS[category];
+  const Icon = permission ? IconShield : icon;
+  const output = kind === "tool_result" ? payload : result;
+  const hasDetails = result !== undefined || typeof payload !== "object" || Array.isArray(payload) ||
+    Object.keys(toolFields(payload)).some(key =>
+      !["tool_name", "toolName", "name", "tool", "call_id", "title", "kind"].includes(key));
+  return (
+    <div className="tool-entry">
+      <div className="tool-entry-head">
+        <Icon size={13} />
+        <span>{permission ? "请求权限" : label}{text && ` · ${text}`}</span>
+        {preview && <span>{preview}</span>}
+        {!permission && <span>{toolStatus(output, live)}</span>}
+      </div>
+      {hasDetails && (
+        <details className="tool-entry-raw">
+          <summary className="tool-entry-raw-toggle">查看详情</summary>
+          <pre className="tool-entry-pre">
+            {JSON.stringify(result === undefined ? payload : { call: payload, result }, null, 2)}
+          </pre>
+        </details>
+      )}
+    </div>
+  );
+});
+
+function UserMessage({ text, optimistic = false }: { text: string; optimistic?: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const isLongUserMsg = text.length > 600 || (text.match(/\n/g)?.length ?? 0) >= 8;
+  return (
+    <div className={`user-message-wrap${isLongUserMsg ? " is-collapsible" : ""}${expanded ? " is-expanded" : ""}`}>
+      <p className={optimistic ? "message user optimistic" : "message user"}>{text}</p>
+      {isLongUserMsg && (
+        <Button className="user-message-toggle" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+          {expanded ? "收起" : "展开全部"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 type TimelineTurnRowProps = {
   turn: ProjectedTurn;
   turnIndex: number;
@@ -676,7 +825,9 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
   onRenderForTest?.(turn.id);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const date = new Date(turn.createdAtMs);
-  const { id, blocks, touchedFiles, live, lastActivityIdx, markdown } = turn;
+  const shortTime = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  const copyLabel = copied ? "已复制回复" : "复制回复";
+  const { id, blocks, touchedFiles, live, markdown } = turn;
   const hasCopyable = markdown.length > 0;
   const hasUserBlock = blocks.some(b => b.kind === "user");
 
@@ -690,22 +841,13 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
       data-turn-id={id}
       ref={el => registerTurnNode(id, el)}
     >
-      <div className="turn-meta">
-        <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>
-        <span className="tabular">#{turnIndex + 1}</span>
-      </div>
-
       {inlineOptimisticText && !hasUserBlock && (
-        <p className="message user optimistic">{inlineOptimisticText}</p>
+        <UserMessage text={inlineOptimisticText} optimistic />
       )}
 
       {blocks.map((block, blockIdx) => {
         if (block.kind === "user") {
-          return (
-            <p key={block.key} className="message user">
-              {block.text}
-            </p>
-          );
+          return <UserMessage key={block.key} text={block.text} />;
         }
         if (block.kind === "assistant") {
           return (
@@ -721,7 +863,7 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
         }
         if (block.kind === "activity") {
           const isOpen = Boolean(expandedGroups[block.groupId]);
-          const groupLive = live && blockIdx === lastActivityIdx;
+          const groupLive = live && blockIdx === blocks.length - 1;
           return (
             <details
               key={block.groupId}
@@ -735,9 +877,12 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
                   toggleGroup(block.groupId);
                 }}
               >
-                <IconChevronRight className="activity-chevron" size={14} />
-                {groupLive && <span className="status-dot running" aria-hidden="true" />}
-                <span className="activity-count">{activitySummaryLabel(block, groupLive)}</span>
+                <span className="activity-leading-icon" aria-hidden="true">
+                  {block.thoughtCount ? <IconSparkles size={14} /> : <IconTerminal size={14} />}
+                  {groupLive && <span className="activity-status-dot" />}
+                </span>
+                <span className="activity-summary-text">{activitySummaryLabel(block, groupLive)}</span>
+                <span className="activity-chevron" aria-hidden="true"><IconChevronRight size={13} /></span>
               </summary>
               <div className="activity-body">
                 {block.items.map(item => {
@@ -745,13 +890,6 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
                     return (
                       <p key={item.key} className="activity-thought">
                         {item.text}
-                      </p>
-                    );
-                  }
-                  if (item.kind === "permission") {
-                    return (
-                      <p key={item.key} className="meta">
-                        请求权限 · {item.text}
                       </p>
                     );
                   }
@@ -777,16 +915,8 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
                       </div>
                     );
                   }
-                  return (
-                    <div key={item.key} className="tool-entry">
-                      <div className="tool-entry-head">
-                        <span>
-                          {item.kind === "tool_call" ? "工具调用" : "工具结果"} · {item.text.slice(0, 72)}
-                        </span>
-                      </div>
-                      <pre>{JSON.stringify(item.payload, null, 2)}</pre>
-                    </div>
-                  );
+                  const { key, ...tool } = item;
+                  return <ToolEntry key={key} {...tool} live={live} />;
                 })}
               </div>
             </details>
@@ -835,21 +965,29 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
 
       <div className="turn-actions" role="toolbar" aria-label={`第 ${turnIndex + 1} 轮操作`}>
         {hasCopyable && (
-          <Button onClick={() => onCopy(id, markdown)}>
+          <Button className="turn-action-icon" aria-label={copyLabel} title={copyLabel} onClick={() => onCopy(id, markdown)}>
             {copied ? <IconCheck size={13.5} /> : <IconCopy size={13.5} />}
-            {copied ? "已复制" : "复制"}
           </Button>
         )}
         {turn.hasCheckpoint && (
-          <Button disabled={busy} onClick={() => onRequestRollback(id)}>
-            <IconRollback size={13.5} /> 回滚到此轮前
+          <Button
+            className="turn-action-icon" disabled={busy} aria-label="回滚到此轮前" title="回滚到此轮前"
+            onClick={() => onRequestRollback(id)}
+          >
+            <IconRollback size={13.5} />
           </Button>
         )}
         {canHandoff && (
-          <Button disabled={busy} aria-label="从此处换引擎接力" onClick={onHandoff}>
-            <IconHandoff size={13.5} /> 接力
+          <Button
+            className="turn-action-icon" disabled={busy} aria-label="从此处换引擎接力" title="从此处换引擎接力"
+            onClick={onHandoff}
+          >
+            <IconHandoff size={13.5} />
           </Button>
         )}
+        <time className="turn-actions-time tabular" dateTime={date.toISOString()} title={date.toLocaleString()}>
+          {shortTime}
+        </time>
       </div>
     </article>
   );
@@ -1124,22 +1262,11 @@ export function Timeline({
             onMarkdownParseForTest={__onMarkdownParseForTest ? stableOnMarkdownParseForTest : undefined}
           />
         ))}
-        {trailingOptimistic.map((item, idx) => {
-          const date = new Date(item.createdAtMs);
-          return (
-            <article
-              key={item.id}
-              className="turn optimistic-turn"
-              data-optimistic-id={item.id}
-            >
-              <div className="turn-meta">
-                <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>
-                <span className="tabular">#{turns.length + idx + 1}</span>
-              </div>
-              <p className="message user optimistic">{item.text}</p>
-            </article>
-          );
-        })}
+        {trailingOptimistic.map(item => (
+          <article key={item.id} className="turn optimistic-turn" data-optimistic-id={item.id}>
+            <UserMessage text={item.text} optimistic />
+          </article>
+        ))}
         {isSilentWaiting && (
           <div className="silent-thinking-row" role="status" aria-live="polite">
             <span className="status-dot running" aria-hidden="true" />

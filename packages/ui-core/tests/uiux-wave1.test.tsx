@@ -97,15 +97,18 @@ it("keeps ActivityGroup collapsed by default and preserves explicit user toggle 
   const initial: ThreadEvent[] = [
     makeEvent(1, "turn-1", "user_message", "Fix the bug"),
     makeEvent(2, "turn-1", "thought_delta", { text: "Reading " }),
-    makeEvent(3, "turn-1", "tool_call", { tool_name: "read_file", path: "src/app.ts" }),
-    makeEvent(4, "turn-1", "tool_result", { output: "ok", file_path: "src/app.ts" }),
+    { ...makeEvent(3, "turn-1", "tool_call", { tool_name: "read_file", path: "src/app.ts" }), item_id: "read" },
+    { ...makeEvent(4, "turn-1", "tool_result", { output: "ok", file_path: "src/app.ts" }), item_id: "read" },
   ];
 
   const { rerender } = render(<Timeline busy={false} events={initial} onRollback={vi.fn()} />);
 
   const details = screen.getByText(/Reading/).closest("details")!;
   expect(details.open).toBe(false);
-  expect(details.querySelector("summary")!.textContent).toContain("正在思考并执行");
+  const summary = details.querySelector("summary.activity-summary")!;
+  expect(summary.querySelector(".activity-leading-icon .activity-status-dot")).toBeTruthy();
+  expect(summary.querySelector(".activity-summary-text")?.textContent).toBe("正在读取 1 个文件");
+  expect(summary.querySelector(".activity-chevron svg")).toBeTruthy();
 
   // User explicitly expands the activity group
   fireEvent.click(details.querySelector("summary")!);
@@ -122,8 +125,64 @@ it("keeps ActivityGroup collapsed by default and preserves explicit user toggle 
 
   const detailsAfter = screen.getByText(/Reading/).closest("details")!;
   expect(detailsAfter.open).toBe(true);
-  expect(detailsAfter.querySelector("summary")!.textContent).toContain("已思考并执行 3 项操作");
+  expect(detailsAfter.querySelector("summary")!.textContent).toBe("已思考 1s · 读取 1 个文件、修改 1 个文件");
+  expect(detailsAfter.querySelector(".activity-status-dot")).toBeNull();
   expect(screen.getByText("Fixed both files.")).toBeTruthy();
+});
+
+it("groups tool actions by semantics and pairs interleaved item IDs and gateway call IDs only once", () => {
+  const calls = [
+    { ...makeEvent(1, "t", "tool_call", { tool_name: "mcp__fs__READ_FILE", input: { path: "a.ts" } }), item_id: "a" },
+    makeEvent(2, "t", "tool_call", { name: "view", path: "b.ts" }),
+    makeEvent(3, "t", "tool_call", { tool_name: "tools.rg", arguments: { pattern: "TODO" } }),
+    makeEvent(4, "t", "tool_call", { input: { query: "Hitch" } }),
+    makeEvent(5, "t", "tool_call", { tool_name: "apply_patch", file_path: "c.ts" }),
+    makeEvent(6, "t", "tool_call", { call_id: "cmd", input: { command: "git status" } }),
+    makeEvent(7, "t", "tool_call", { tool_name: "unknown" }),
+  ];
+  const { container, rerender } = render(<Timeline busy events={calls} onRollback={vi.fn()} />);
+  const summary = container.querySelector(".activity-group.is-live .activity-summary-text")!;
+  const actions = "读取 2 个文件、搜索 2 次、修改 1 个文件、执行 1 条命令、执行 1 项操作";
+  expect(summary.textContent).toBe("正在" + actions);
+  rerender(<Timeline busy events={[
+    ...calls,
+    makeEvent(8, "t", "tool_result", { call_id: "cmd", output: "failed", is_error: true }),
+    { ...makeEvent(9, "t", "tool_result", { output: "contents" }), item_id: "a" },
+    makeEvent(10, "t", "assistant_delta", "Answer"),
+  ]} onRollback={vi.fn()} />);
+  expect(summary.textContent).toBe("已" + actions);
+  expect(container.querySelector(".activity-group.is-live")).toBeNull();
+  const entries = container.querySelectorAll(".tool-entry");
+  expect(entries).toHaveLength(7);
+  expect(entries[0]!.querySelector(".tool-entry-head")?.textContent).toContain("a.ts");
+  expect(entries[2]!.querySelector(".tool-entry-head")?.textContent).toContain("TODO");
+  expect(entries[5]!.querySelector(".tool-entry-head")?.textContent).toContain("git status");
+  expect(entries[5]!.querySelector(".tool-entry-head")?.textContent).toContain("失败");
+});
+
+it.each([
+  ["read read_file view cat open_file get_file inspect", "已读取 7 个文件"],
+  ["search grep rg find glob list_dir ls web_search fetch", "已搜索 9 次"],
+  ["edit write write_file patch apply_patch create_file delete_file replace multi_edit", "已修改 9 个文件"],
+  ["bash shell exec run_command terminal command", "已执行 6 条命令"],
+])("recognizes tool aliases: %s", (names, expected) => {
+  const calls = names.split(" ").map((name, i) => makeEvent(i + 1, "t", "tool_call", { name }));
+  const { container } = render(<Timeline busy={false} onRollback={vi.fn()} events={[
+    ...calls, makeEvent(calls.length + 1, "t", "turn_completed", {}),
+  ]} />);
+  expect(container.querySelector(".activity-summary-text")?.textContent).toBe(expected);
+});
+
+it("uses payload clues for generic tool names and keeps the tool name separate from argument names", () => {
+  const { container } = render(<Timeline busy onRollback={vi.fn()} events={[
+    makeEvent(1, "t", "tool_call", { name: "unknown", path: "a.ts", content: "updated" }),
+    makeEvent(2, "t", "tool_call", { name: "ReadFile", input: { name: "target", path: "b.ts" } }),
+    makeEvent(3, "t", "tool_call", { name: "shell", input: { command: ["git", "status"] } }),
+  ]} />);
+  expect(container.querySelector(".activity-summary-text")?.textContent).toBe("正在读取 1 个文件、修改 1 个文件、执行 1 条命令");
+  const headings = container.querySelectorAll(".tool-entry-head");
+  expect(headings[1]!.textContent).toContain("ReadFile");
+  expect(headings[2]!.textContent).toContain("git status");
 });
 
 it("extracts edited/touched files and wires Edited Files capsule click to onOpenDiff", () => {
@@ -170,6 +229,7 @@ it("renders Conversation Outline Rail only for >= 2 turns with hover preview and
   // Hovering tick 1 reveals the prompt preview tooltip
   fireEvent.mouseEnter(ticks[0]!.parentElement!);
   expect(within(rail).getByRole("tooltip").textContent).toContain("First question");
+  expect(within(rail).getByRole("tooltip").textContent).toContain("#1");
 
   // Clicking tick 1 marks it active and scrolls the turn into view
   const scrollIntoView = vi.fn();

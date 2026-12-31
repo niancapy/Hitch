@@ -239,6 +239,24 @@ it("Wave1A-1: Timeline renders optimistic user bubbles immediately without fake 
   expect(screen.getAllByRole("button", { name: /回滚到此轮前/ })).toHaveLength(1);
 });
 
+it("keeps one collapsible user bubble across optimistic, inline and acknowledged states", () => {
+  const text = "prompt".repeat(101);
+  const optimisticMessages = [{ id: "opt", text, createdAtMs: 1000, turnId: "turn-1" }];
+  const props = { busy: true, onRollback: vi.fn(), optimisticMessages };
+  const { container, rerender } = render(<Timeline events={[]} {...props} />);
+  expect(container.querySelector("[data-optimistic-id=opt] .is-collapsible > p.message.user")?.textContent).toBe(text);
+  expect(container.querySelector(".turn-meta")).toBeNull();
+  const started = ev(1, "turn-1", "turn_started", {});
+  rerender(<Timeline events={[started]} {...props} />);
+  expect(container.querySelectorAll(".timeline-stream p.message.user")).toHaveLength(1);
+  expect(container.querySelector(".turn .is-collapsible > p.message.user")?.textContent).toBe(text);
+  rerender(<Timeline events={[started, ev(2, "turn-1", "user_message", { text })]} {...props} />);
+  expect(container.querySelectorAll(".timeline-stream p.message.user")).toHaveLength(1);
+  expect(container.querySelector(".timeline-stream [data-optimistic-id]")).toBeNull();
+  expect(container.querySelector("p.message.user")?.className).toBe("message user");
+  expect(screen.getByRole("button", { name: "展开全部" })).toBeTruthy();
+});
+
 it("Fix-8 [P1]: out-of-order input watermark uses sorted max seq so subsequent appends never misorder text or resurrect rolled-back content", async () => {
   const mod = await import("../src/Timeline") as Record<string, unknown>;
   const projectTimelineIncremental = mod.projectTimelineIncremental as (
