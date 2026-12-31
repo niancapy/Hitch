@@ -282,7 +282,7 @@ button, summary, select {
   cursor: default;
 }
 
-.tabular, time, kbd, .count, .badge, .sidebar-group-count, .activity-count, .silent-thinking-metrics, .approval-bar-count, .queue-row-index, .queue-tray-count {
+.tabular, time, kbd, .count, .badge, .sidebar-group-count, .activity-summary-text, .silent-thinking-metrics, .approval-bar-count, .queue-row-index, .queue-tray-count {
   font-variant-numeric: tabular-nums;
 }
 
@@ -1683,13 +1683,15 @@ p.message.user {
   flex-shrink: 0;
 }
 
-.md-code-copy > span {
-  display: none;
-}
-
 .btn.md-code-wrap:hover:not(:disabled),
 .btn.md-code-copy:hover:not(:disabled) {
   color: var(--text-primary);
+}
+
+.btn.md-code-wrap.is-active,
+.btn.md-code-wrap[aria-pressed="true"] {
+  color: var(--text-primary);
+  background: var(--bg-active);
 }
 
 .btn.md-code-copy.is-copied {
@@ -1807,6 +1809,10 @@ summary.activity-summary {
 
 .activity-leading-icon {
   position: relative;
+}
+
+.activity-leading-icon,
+.activity-chevron {
   width: 14px;
   height: 14px;
   display: inline-flex;
@@ -1827,7 +1833,8 @@ summary.activity-summary {
   animation: hitch-pulse 1.8s var(--ease-standard) infinite;
 }
 
-.activity-summary-text {
+.activity-summary-text,
+.tool-entry-preview {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1835,10 +1842,13 @@ summary.activity-summary {
 }
 
 .activity-chevron {
-  width: 14px;
-  height: 14px;
   opacity: 0;
   transition: opacity var(--duration-fast) var(--ease-standard), transform var(--duration-fast) var(--ease-standard);
+}
+
+.activity-chevron svg {
+  width: 13px;
+  height: 13px;
 }
 
 .activity-summary:hover .activity-chevron,
@@ -1899,6 +1909,10 @@ summary.activity-summary {
   color: var(--text-primary);
 }
 
+.tool-entry-head > span:not(.tool-entry-preview) {
+  flex-shrink: 0;
+}
+
 .tool-entry-raw {
   margin-top: 3px;
 }
@@ -1918,13 +1932,6 @@ summary.activity-summary {
   background: var(--chat-code-bg);
   max-height: 220px;
   overflow: auto;
-}
-
-.tool {
-  padding: 8px 12px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
 }
 
 /* Edited Files Capsule Strip */
@@ -2298,26 +2305,12 @@ summary.activity-summary {
   flex-shrink: 0;
 }
 
-.welcome-action-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
 .welcome-action-title {
   font-size: 13px;
   font-weight: 500;
   color: var(--text-primary);
 }
 
-.welcome-action-desc {
-  font-size: 12px;
-  color: var(--text-secondary);
-  line-height: 1.4;
-}
-
-.welcome + .composer,
 .welcome + .composer-dock {
   margin-bottom: auto;
 }
@@ -2327,6 +2320,7 @@ summary.activity-summary {
   width: min(var(--chat-reading-width), 100% - 64px);
   margin: 0 auto 12px;
   padding-top: 4px;
+  padding-bottom: 4px;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -2682,17 +2676,6 @@ summary.activity-summary {
   flex-shrink: 0;
 }
 
-.approval-bar-title-group:has(.approval-bar-icon) .status-dot {
-  display: none;
-}
-
-.approval-bar-title {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-primary);
-  flex-shrink: 0;
-}
-
 .approval-bar-tool {
   font: 11.5px/1.4 var(--mono);
   color: var(--text-primary);
@@ -2861,7 +2844,6 @@ summary.activity-summary {
   min-height: 28px;
   padding: 3px 8px;
   font-size: 12px;
-  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   background: transparent;
 }

@@ -146,6 +146,18 @@ describe("unslop design system static contract", () => {
     }
   });
 
+  it("keeps the active code wrap button at WCAG AA contrast in both themes", async () => {
+    const { stylesSource, lightTokens, darkTokens } = await loadStylesContext();
+    const selector = '.btn.md-code-wrap.is-active, .btn.md-code-wrap[aria-pressed="true"]';
+    const active = extractBlock(stylesSource.replace(/,\s*/g, ", "), selector);
+    expect(active).toContain("color: var(--text-primary);");
+    expect(active).toContain("background: var(--bg-active);");
+    for (const tokens of [lightTokens, darkTokens]) {
+      const ratio = contrastRatio(tokens.get("--text-primary") ?? "", tokens.get("--bg-active") ?? "");
+      expect(ratio).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it("adapts to pane width and bounds the scrolling dock independently of history", async () => {
     const { stylesSource } = await loadStylesContext();
     expect(extractBlock(stylesSource, ".session-pane")).toContain("container-type: inline-size");
@@ -158,6 +170,7 @@ describe("unslop design system static contract", () => {
     expect(extractBlock(stylesSource, ".chat-viewport")).toContain("min-height: min(30%, 80px)");
     const dock = extractBlock(stylesSource, ".composer-dock");
     expect(dock).toContain("overflow-y: auto");
+    expect(dock).toContain("padding-bottom: 4px");
     expect(dock).toContain("max-height: 62%");
     expect(extractBlock(stylesSource, ".composer-dock > *")).toContain("flex-shrink: 0");
     expect(extractBlock(stylesSource, ".session-grid.down .composer-dock")).toContain("max-height: 56%");

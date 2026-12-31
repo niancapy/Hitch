@@ -381,7 +381,6 @@ export type ProjectedTurn = {
   live: boolean;
   hasCheckpoint: boolean;
   createdAtMs: number;
-  lastActivityIdx: number;
 };
 
 export type TimelineProjectionState = {
@@ -408,7 +407,6 @@ function buildProjectedTurn(
   const preview = turnPromptPreview(items, turnIndex);
   const live = isLast && isTurnLive(items);
   const hasCheckpoint = turnHasCheckpoint(items);
-  const lastActivityIdx = blocks.reduce((acc, b, idx) => (b.kind === "activity" ? idx : acc), -1);
   return {
     id,
     events: items,
@@ -419,7 +417,6 @@ function buildProjectedTurn(
     live,
     hasCheckpoint,
     createdAtMs: items[0]!.created_at_ms,
-    lastActivityIdx,
   };
 }
 
@@ -761,7 +758,7 @@ const ToolEntry = memo(function ToolEntry({
       <div className="tool-entry-head">
         <Icon size={13} />
         <span>{permission ? "请求权限" : label}{text && ` · ${text}`}</span>
-        {preview && <span>{preview}</span>}
+        {preview && <span className="tool-entry-preview">{preview}</span>}
         {!permission && <span>{toolStatus(output, live)}</span>}
       </div>
       {hasDetails && (
