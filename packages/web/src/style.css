@@ -4,3 +4,31 @@
 
 .review-inspector { padding: 0; }
 .review-sent { padding: 4px 12px; background: var(--bg-active); }
+
+.tui-engines {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tui-engines .btn {
+  justify-content: flex-start;
+  min-height: 44px;
+  gap: 10px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.tui-engines .btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.tui-engines svg { flex-shrink: 0; }
+.tui-engines .meta {
+  margin-left: auto;
+  max-width: 48%;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+.tui-engines .btn > svg:last-child { color: var(--text-muted); }

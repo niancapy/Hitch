@@ -6,7 +6,7 @@ import type {
 import {
   adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
   Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatControlShortcut, formatMenuShortcut, formatShortcut, IconChevronLeft, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
-  IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
+  IconAdapterMark, IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, SidebarApprovalPanel, type ApprovalReceipt, ProjectWorkspaceManagerModal, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
   HandoffDialog, HandoffSummary, QuotaPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
   type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, type SidebarWorkspaceItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
@@ -967,7 +967,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [handoffs, setHandoffs] = useState<Record<string, ThreadHandoffResult>>({});
   const [pendingHandoff, setPendingHandoff] = useState<ThreadHandoffResult>();
   const [shellMenu, setShellMenu] = useState<boolean | "drawer">(false);
-  const [tuiTarget, setTuiTarget] = useState<{ wsId: string; node: NodeSettingsSnapshot }>();
+  const [tuiTarget, setTuiTarget] = useState<{ wsId: string; node: NodeSettingsSnapshot; error?: string }>();
+  const setTuiError = (error: string) => setTuiTarget(cur => cur && { ...cur, error });
   const [savedProvider, setSavedProvider] = useState("");
   const [drawerByWorkspace, setDrawerByWorkspace] = useState<Record<string, string>>(() => Object.create(null));
   const drawerByWorkspaceRef = useRef<Record<string, string>>(Object.create(null));
@@ -3195,7 +3196,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       } : shell, directory, false, false, undefined, targetWorkspaceId);
       setTuiTarget(undefined);
       setShellMenu(false);
-    });
+    }, false, slot ? setTuiError : undefined);
   }
 
   function openShell(target = nodeId, inDrawer = false) {
@@ -5985,14 +5986,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }} />}
     <Dialog title="新建 TUI Worker" open={!!tuiTarget} onOpenChange={() => setTuiTarget(undefined)}>
       {tuiTarget && <>
-        <p>{tuiTarget.node.display_name} · 选择终端引擎</p>
-        {!tuiTarget.node.agent_configs.some(s => s.enabled) && <p>请在设备设置启用引擎</p>}
-        {tuiTarget.node.agent_configs.filter(s => s.enabled).map(slot =>
-          <Button key={adapterKey(slot.adapter)} disabled={busy}
-            onClick={() => openTerminalInWorkspace(tuiTarget.wsId, tuiTarget.node.node_id, slot)}>
-            {adapterDisplayName(slot.adapter, { compact: true, fallbackLabel: slot.label })}
-          </Button>)}
-        {error}
+        <p className="meta">{tuiTarget.node.display_name} · 选择终端引擎</p>
+        <div className="tui-engines">
+          {!tuiTarget.node.agent_configs.some(s => s.enabled) && <p>请在设备设置启用引擎</p>}
+          {tuiTarget.node.agent_configs.filter(s => s.enabled).map(slot =>
+            <Button key={adapterKey(slot.adapter)} disabled={busy}
+              onClick={() => openTerminalInWorkspace(tuiTarget.wsId, tuiTarget.node.node_id, slot)}>
+              <IconAdapterMark slot={slot.adapter.slot} size={18} />
+              <span className="truncate">{adapterDisplayName(slot.adapter, { compact: true, fallbackLabel: slot.label })}</span>
+              <span className="meta truncate" aria-hidden="true">{slot.default_model}</span>
+              <IconChevronRight size={14} />
+            </Button>)}
+        </div>
+        {errorAlert(tuiTarget.error, setTuiError)}
       </>}
     </Dialog>
     <Dialog title="打开终端" open={!!shellMenu} onOpenChange={setShellMenu}>

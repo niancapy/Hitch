@@ -19,7 +19,45 @@ pub(super) struct ProcessTree {
     child: Box<dyn Child + Send + Sync>,
 }
 
+// portable-pty closes Rust's exec error pipe before exec, hiding a missing shebang interpreter.
+fn check_interpreter(program: &std::ffi::OsStr) -> io::Result<()> {
+    use std::{
+        io::Read,
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+        path::Path,
+    };
+
+    // Read one byte past macOS's 512-byte shebang limit to distinguish truncation from EOF.
+    let mut header = [0; 513];
+    let Ok(n) = std::fs::File::open(program).and_then(|mut file| file.read(&mut header)) else {
+        return Ok(()); // Execute-only files need not be readable.
+    };
+    let first = header[..n]
+        .split(|b| matches!(b, b'\r' | b'\n'))
+        .next()
+        .unwrap();
+    let Some(line) = first.strip_prefix(b"#!") else {
+        return Ok(());
+    };
+    let mut words = line.split(|b| matches!(b, b' ' | b'\t'));
+    let Some(name) = words.find(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if first.len() == header.len() && words.next().is_none() {
+        return Ok(());
+    }
+    let interpreter = Path::new(std::ffi::OsStr::from_bytes(name));
+    if interpreter.is_absolute() {
+        let meta = interpreter.metadata()?;
+        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn open(command: CommandBuilder, size: PtySize) -> io::Result<(Master, Process)> {
+    check_interpreter(&command.get_argv()[0])?;
     let pair = native_pty_system()
         .openpty(size)
         .map_err(io::Error::other)?;
@@ -44,7 +82,7 @@ pub(super) fn open(command: CommandBuilder, size: PtySize) -> io::Result<(Master
     let mut child = pair
         .slave
         .spawn_command(command)
-        .map_err(io::Error::other)?;
+        .map_err(|err| err.downcast::<io::Error>().unwrap_or_else(io::Error::other))?;
     let Some(pid) = child.process_id() else {
         child.kill()?;
         child.wait()?;
@@ -179,4 +217,39 @@ fn signal(group: Pid, signal: Option<Signal>) -> io::Result<bool> {
         Err(Errno::EPERM) if macos_process_group::exited(group) => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+#[test]
+fn shebang_checks_only_the_first_line_and_requires_an_executable_file() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script");
+    let check = |header: &str| {
+        fs::write(&script, header).unwrap();
+        check_interpreter(script.as_os_str()).map_err(|err| err.kind())
+    };
+    assert_eq!(check("#!\n/missing-interpreter\n"), Ok(()));
+    assert_eq!(check("#! \t\r/missing-interpreter\n"), Ok(()));
+    assert_eq!(check("#! \t/bin/sh -e\r\n"), Ok(()));
+    assert_eq!(check(&format!("#!{}/bin/sh\n", "/.".repeat(127))), Ok(()));
+    assert_eq!(check(&format!("#!{}/bin/sh\n", "/.".repeat(256))), Ok(()));
+    assert_eq!(
+        check(&format!("#!/missing-interpreter {}\n", "x".repeat(600))),
+        Err(io::ErrorKind::NotFound)
+    );
+    assert_eq!(
+        check(&format!("#!{}/missing-interpreter", "/.".repeat(127))),
+        Err(io::ErrorKind::NotFound)
+    );
+    assert_eq!(
+        check("#!/missing-interpreter"),
+        Err(io::ErrorKind::NotFound)
+    );
+    assert_eq!(check("#!/\n"), Err(io::ErrorKind::PermissionDenied));
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        check(&format!("#!{}\n", script.display())),
+        Err(io::ErrorKind::PermissionDenied)
+    );
 }

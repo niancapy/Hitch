@@ -422,9 +422,11 @@ impl PtySessionManager {
         let config = self.registry.config();
         let cwd = match request.cwd.as_deref() {
             Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
-            Some(_) => return Err(PtyError::Invalid("absolute cwd required")),
+            Some(_) => return Err(PtyError::Invalid("工作目录必须是绝对路径。")),
             None if request.create_new_worktree => {
-                return Err(PtyError::Invalid("repository cwd required"));
+                return Err(PtyError::Invalid(
+                    "创建工作树时请选择 Git 仓库作为工作目录。",
+                ));
             }
             None => tui_launcher::user_home()?,
         };
@@ -452,13 +454,8 @@ impl PtySessionManager {
         let retention = config.terminal_and_surface.exited_retention_secs;
         let (summary, handle) = spawn_blocking(move || -> Result<_, PtyError> {
             let settings = &config.terminal_and_surface;
-            let (command, mirror) =
+            let (command, mirror, display_program) =
                 tui_launcher::launch(&request, &cwd, &home, settings, lease.as_ref())?;
-            let program = Path::new(&command.get_argv()[0])
-                .file_name()
-                .ok_or(PtyError::Invalid("missing command"))?
-                .to_string_lossy()
-                .into_owned();
             let record = PtySessionRecord {
                 pty_id: id.clone(),
                 origin_node_id: request.target_node_id.clone(),
@@ -471,9 +468,9 @@ impl PtySessionManager {
                 project_id: request.project_id.clone(),
                 mount_id: request.mount_id.clone(),
                 issue_id: request.issue_id,
-                title: request.title.unwrap_or_else(|| program.clone()),
+                title: request.title.unwrap_or_else(|| display_program.clone()),
                 cwd: cwd.to_string_lossy().into_owned(),
-                command_line: program,
+                command_line: display_program,
                 cols: initial.cols,
                 rows: initial.rows,
                 status: PtySessionStatus::Running,
@@ -501,7 +498,8 @@ impl PtySessionManager {
                 settings.scrollback_ring_bytes,
                 summary.clone(),
                 owner,
-            )?;
+            )
+            .map_err(|err| tui_launcher::launch_error(&summary.session_kind, err.kind()))?;
             let (stop, requests) = mpsc::sync_channel(1);
             let (finished, done) = watch::channel(None);
             let handle = LivePtyHandle {
