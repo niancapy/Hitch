@@ -894,7 +894,9 @@ async fn omp_native_tui_uses_thinking_and_round_trips_the_stored_slot() {
         slot.binary_path = Some("node".into());
         slot.tui_extra_args = vec![
             "-e".into(),
-            "console.log(process.argv.slice(1).join('|')); setInterval(()=>{},1000)".into(),
+            // Frame the complete argv separately from ConPTY's startup and cursor sequences.
+            "console.log('argv='+JSON.stringify(process.argv.slice(1))+'!'); setInterval(()=>{},1000)"
+                .into(),
             "--".into(),
         ];
     });
@@ -906,10 +908,11 @@ async fn omp_native_tui_uses_thinking_and_round_trips_the_stored_slot() {
         extra_args: vec!["end".into()],
     };
     let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
-    let args = f.until(&id, "end").await;
+    let output = f.until(&id, "]!").await;
+    let (_, args) = output.split_once("argv=").unwrap();
     assert_eq!(
-        args.trim(),
-        "--no-session|--model|lab/model|--thinking|high|end"
+        args.split_once('!').unwrap().0,
+        r#"["--no-session","--model","lab/model","--thinking","high","end"]"#
     );
     assert_eq!(
         f.storage
