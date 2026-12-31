@@ -1,15 +1,14 @@
 import type { WelcomeOnboarding } from "../Composer";
 import {
+  HitchLogo,
   IconAdapterMark,
   IconChat,
   IconCheck,
-  IconFolderGit,
-  IconHome,
   IconSettings,
   IconSparkles,
   IconTerminal,
 } from "../icons";
-import { Badge, Button } from "../primitives";
+import { Button } from "../primitives";
 import type { WorkspaceRecentThreadOption } from "./WorkspaceTabBar";
 
 export type WorkspaceEmptyStateProps = {
@@ -40,18 +39,16 @@ export function WorkspaceEmptyState({
   return (
     <section className="ws-empty-state" aria-label={`工作区 ${workspaceName} 空态`}>
       <div className="ws-empty-header">
-        <div className="ws-empty-icon" aria-hidden="true">
-          {isHome ? <IconHome size={20} /> : <IconFolderGit size={20} />}
-        </div>
+        <HitchLogo className="ws-empty-icon" />
         <h2 className="ws-empty-title">{workspaceName}</h2>
         <div className="ws-empty-meta">
-          {deviceName && <Badge>{deviceName}</Badge>}
+          {deviceName && <span>{deviceName}</span>}
           {workspacePath ? (
             <span className="ws-empty-path" title={workspacePath}>
               {workspacePath}
             </span>
           ) : isHome ? (
-            <span>未绑定具体挂载目录的快速会话与零散终端</span>
+            <span>无需绑定目录即可开始</span>
           ) : null}
         </div>
       </div>
@@ -125,18 +122,18 @@ export function WorkspaceEmptyState({
       )}
 
       <div className="ws-empty-actions">
-        <Button className="primary" disabled={busy} onClick={onNewChat}>
+        <Button className="subtle-outline" disabled={busy} onClick={onNewChat}>
           <IconChat size={15} />
           <span>新建 Agent 对话</span>
         </Button>
-        <Button className="subtle-outline" disabled={busy} onClick={onNewTerminal}>
+        <Button disabled={busy} onClick={onNewTerminal}>
           <IconTerminal size={15} />
           <span>新建终端</span>
         </Button>
       </div>
 
       {recentThreads.length > 0 && onOpenRecentThread && (
-        <div className="ws-empty-recent" aria-label="最近对话">
+        <div className="ws-empty-recent" role="group" aria-label="最近对话">
           <div className="ws-empty-recent-title">最近对话</div>
           {recentThreads.slice(0, 5).map(item => (
             <button

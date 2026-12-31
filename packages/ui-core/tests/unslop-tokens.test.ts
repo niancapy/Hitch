@@ -128,6 +128,41 @@ async function loadStylesContext() {
 describe("unslop design system static contract", () => {
   afterEach(cleanup);
 
+  it("keeps chat prose and its secondary text readable on both palettes", async () => {
+    const { lightTokens, darkTokens, stylesSource } = await loadStylesContext();
+    expect(lightTokens.get("--chat-reading-width")).toBe("736px");
+    expect(lightTokens.get("--chat-prose-size")).toBe("14.5px");
+    expect(lightTokens.get("--chat-prose-line-height")).toBe("1.65");
+    expect(extractBlock(stylesSource, ".timeline-stream")).toContain("max-width: var(--chat-reading-width)");
+    const prose = extractBlock(stylesSource, ".markdown-body");
+    expect(prose).toContain("font-size: var(--chat-prose-size)");
+    expect(prose).toContain("line-height: var(--chat-prose-line-height)");
+    for (const tokens of [lightTokens, darkTokens]) {
+      for (const bg of ["user-bg", "code-bg", "inline-code-bg", "activity-hover", "activity-body-bg"]) {
+        for (const fg of ["--text-primary", "--text-secondary", "--text-muted"]) {
+          expect(contrastRatio(tokens.get(fg) ?? "", tokens.get("--chat-" + bg) ?? ""), bg).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+  });
+
+  it("adapts to pane width and bounds the scrolling dock independently of history", async () => {
+    const { stylesSource } = await loadStylesContext();
+    expect(extractBlock(stylesSource, ".session-pane")).toContain("container-type: inline-size");
+    const narrow = extractBlock(stylesSource, "@container (max-width: 560px)");
+    expect(narrow).toMatch(/\.outline-rail\s*\{[^}]*display:\s*none/);
+    expect(narrow).toMatch(/\.history\s*\{[^}]*padding-inline:\s*12px/);
+    const history = extractBlock(stylesSource, ".history");
+    expect(history).toContain("overflow-y: auto");
+    expect(history).toContain("mask-size: calc(100% - 12px)");
+    expect(extractBlock(stylesSource, ".chat-viewport")).toContain("min-height: min(30%, 80px)");
+    const dock = extractBlock(stylesSource, ".composer-dock");
+    expect(dock).toContain("overflow-y: auto");
+    expect(dock).toContain("max-height: 62%");
+    expect(extractBlock(stylesSource, ".composer-dock > *")).toContain("flex-shrink: 0");
+    expect(extractBlock(stylesSource, ".session-grid.down .composer-dock")).toContain("max-height: 56%");
+  });
+
   it("meets WCAG AA for text, status and accent colors on all six solid surfaces in both themes", async () => {
     const { lightTokens, darkTokens } = await loadStylesContext();
     const surfaceKeys = [

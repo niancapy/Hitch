@@ -675,7 +675,13 @@ describe("Item 83 W3-OMP-Fix structural regressions (5 P0 + 8 P1)", () => {
       },
     });
 
-    await waitFor(() => expect(screen.getByRole("button", { name: "重试加载" })).toBeTruthy());
+    const retry = await screen.findByRole("button", { name: "重试加载" });
+    const failure = screen.getByText("restore subscribe failed");
+    expect(failure.closest('[role="alert"]')?.contains(retry)).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "查看 Diff" }));
+    expect(screen.getByRole("tab", { name: "Diff" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("restore subscribe failed")).toBe(failure);
+    fireEvent.click(screen.getByRole("button", { name: "查看 Diff" }));
 
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "do not spawn new thread" } });
     expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(true);
@@ -689,7 +695,7 @@ describe("Item 83 W3-OMP-Fix structural regressions (5 P0 + 8 P1)", () => {
     // Retry succeeds -> sends thread.prompt to thr-restore-fail
     shouldFail = false;
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "重试加载" }));
+      fireEvent.click(retry);
       await Promise.resolve();
       await Promise.resolve();
     });
