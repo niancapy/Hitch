@@ -87,9 +87,13 @@ pub async fn install_update(app: AppHandle) -> std::result::Result<bool, String>
     // On Windows NSIS passive mode, download_and_install hands off directly to the
     // installer which overwrites in place and relaunches; on Unix platforms restart explicitly.
     #[cfg(not(target_os = "windows"))]
-    app.restart();
-
-    Ok(true)
+    {
+        app.restart();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

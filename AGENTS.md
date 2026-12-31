@@ -6,12 +6,9 @@ Hitch 是跨设备 Agent 工作台，见[架构概览](ARCHITECTURE.md)。
 ## 环境与验证
 
 - Rust 1.85+（edition 2024），Node.js ≥26，pnpm 12.30.1。根目录执行 `pnpm install --frozen-lockfile`。测试使用隔离目录和本地替身。
-- 提交前实跑 `pnpm verify`，逐项门禁如下。保留首次失败、退出码和未覆盖场景，红灯不得宣称通过。
-  - `cargo check --workspace --tests`
-  - `cargo test --workspace`
-  - `cargo clippy --workspace -- -D warnings`
-  - `pnpm -r typecheck`
-  - `node scripts/rule-index.mjs check`
+- 纯前端本地跑 `pnpm verify:web`，不编译 Rust。Rust 改动对受影响的 crate 跑 `cargo check -p <crate>` 和 `cargo test -p <crate>`。
+- 全仓 `pnpm verify` 各项（含 Clippy）与 Linux、Windows、macOS 校验优先交给 GitHub Actions PR CI。合入 `main` 前须由负责人确认。
+- 保留首次失败、退出码和未覆盖场景，红灯不得宣称通过。
 - 协议改动定向跑 `cargo test -p hitchd-protocol` 与 `pnpm --filter @hitch/protocol typecheck`。按测试规范更新生成文件，严禁手改。
 - `docs/rules` 和 `docs/architecture/subsystems` 中的路径规则用 YAML 头 `title`、`paths` 或 `applies_to`。改动后执行 `node scripts/rule-index.mjs write` 并复查索引。
 

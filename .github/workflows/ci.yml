@@ -17,8 +17,70 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      web: ${{ steps.paths.outputs.web }}
+      rust: ${{ steps.paths.outputs.rust }}
+      desktop: ${{ steps.paths.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - id: paths
+        shell: bash
+        run: |
+          rust=true
+          desktop=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            rust=false
+            desktop=false
+            # The PR merge commit's first parent is the base tested by this run.
+            git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/paths"
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                packages/web/*|packages/ui-core/*|packages/ui-terminal/*|packages/protocol/*|docs/*) ;;
+                packages/desktop/*) desktop=true ;;
+                # Workflows, manifests, locks, scripts, crates, runtime assets and unknown paths.
+                *) rust=true; desktop=true; break ;;
+              esac
+            done < "$RUNNER_TEMP/paths"
+          fi
+          echo "web=true" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
+
+  web-and-rules:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify:web
+
+      - name: Verify cross-manifest version consistency
+        run: node scripts/package-release.mjs --check-version
+
+      - name: Run release packaging unit tests
+        run: node --test scripts/package-release.test.mjs
+
   linux-kernel-and-web:
-    name: Linux Kernel & Web
+    name: linux-rust
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -51,28 +113,17 @@ jobs:
         run: cargo check --workspace --tests --locked
 
       - name: Cargo test workspace
+        env:
+          RUST_TEST_THREADS: "4"
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Cargo clippy workspace
         run: cargo clippy --workspace --locked -- -D warnings
 
-      - name: TypeScript typecheck
-        run: pnpm -r typecheck
-
-      - name: TypeScript tests
-        run: pnpm -r test
-
-      - name: Check rule index
-        run: node scripts/rule-index.mjs check
-
-      - name: Verify cross-manifest version consistency
-        run: node scripts/package-release.mjs --check-version
-
-      - name: Run release packaging unit tests
-        run: node --test scripts/package-release.test.mjs
-
   windows-desktop-and-packaging:
     name: Windows Desktop & Packaging
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.desktop == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -157,3 +208,65 @@ jobs:
           & (Join-Path $extractDir 'hitchd.exe') self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Recurse -Force $smokeDir
+
+  macos-kernel-and-desktop:
+    name: macOS Kernel & Desktop
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.desktop == 'true'
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust workspace and desktop builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            packages/desktop/src-tauri
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @hitch/web bundle
+        run: pnpm --filter @hitch/web build
+
+      - name: Cargo test workspace
+        env:
+          RUST_TEST_THREADS: "4"
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Cargo check desktop Tauri host
+        run: cargo check --manifest-path packages/desktop/src-tauri/Cargo.toml --tests --locked
+
+      - name: Cargo test desktop Tauri host
+        run: cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml --locked
+
+      - name: Cargo clippy desktop Tauri host
+        shell: bash
+        run: cargo clippy --manifest-path packages/desktop/src-tauri/Cargo.toml --locked -- -D warnings
+
+  ci-gate:
+    # Keep the existing required check name for branch protection.
+    name: Linux Kernel & Web
+    needs: [changes, web-and-rules, linux-kernel-and-web, windows-desktop-and-packaging, macos-kernel-and-desktop]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$FAILED" = false
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
