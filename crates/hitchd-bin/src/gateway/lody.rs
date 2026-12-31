@@ -7,7 +7,7 @@
 //!    backed directly by `hitchd_orchestrator::{BotMindStore, BotHostManager}`.
 
 use super::{
-    capabilities::{cached_entry, retain_models},
+    capabilities::{cached_entry, complete_catalog, retain_details, retain_models},
     GatewayState, RpcResult, now_ms,
     rpc::{encode, error, internal, invalid},
     runtime::{PromptOverrides, Session},
@@ -280,7 +280,7 @@ pub(super) struct LodyRuntime {
     scheduled_continuations: Mutex<HashSet<(ThreadId, TurnId)>>,
     continuation_dispatch_delay: Mutex<Duration>,
     capability_probe: Mutex<Option<Arc<dyn CapabilityProbeProvider>>>,
-    capability_refresh: tokio::sync::Mutex<()>,
+    pub(super) capability_refresh: tokio::sync::Mutex<()>,
     pub(super) capability_updates: broadcast::Sender<AgentCapabilitiesRefreshResult>,
 }
 
@@ -1102,6 +1102,7 @@ impl GatewayState {
             slot: NodeAgentSlotConfig,
             slot_key: String,
             env_fingerprint: [u8; 32],
+            retain_details: bool,
             existing: Option<CachedAgentCapability>,
         }
 
@@ -1148,6 +1149,7 @@ impl GatewayState {
             if !params.force
                 && stale_reason.is_none()
                 && let Some(cached) = existing
+                && (probe_provider.is_some() || complete_catalog(cached, &catalogs))
             {
                 entries.push(cached_entry(cached.clone(), &catalogs));
                 continue;
@@ -1157,6 +1159,10 @@ impl GatewayState {
                 slot,
                 slot_key,
                 env_fingerprint,
+                retain_details: !matches!(
+                    stale_reason,
+                    Some("launch-env-changed" | "source-version-mismatch")
+                ),
                 existing: existing.cloned(),
             });
         }
@@ -1201,6 +1207,13 @@ impl GatewayState {
                     entry.stale_reason = Some("probe_missing".to_owned());
                     cached_entry(entry, &catalogs)
                 });
+                if pending.retain_details
+                    && let Some(old) = catalogs.get(&pending.slot_key)
+                    && pending.existing.as_ref() == Some(&old.cached)
+                    && candidate.capability_source_version == old.capability_source_version
+                {
+                    retain_details(&mut candidate, old);
+                }
                 let reason = candidate.stale_reason.as_deref()
                     .map(|s| self.redactor.redact_diagnostic(s));
                 candidate.cached.stale_reason.clone_from(&reason);

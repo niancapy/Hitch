@@ -56,6 +56,10 @@ applies_to:
 - **纯内存环境指纹隔离与 Hitch Agent 缓存失效**：`LaunchProbeInput` 刻意不实现 `Serialize` / `Deserialize`，启动环境键值对经 `compute_env_fingerprint`（自包含 FIPS 180-4 SHA-256 + 排序与长度前缀）仅保存在守护进程内存 `RwLock` 中，绝不落盘 SQLite、绝不通过 RPC 返回或跨 Mesh 同步。进程重启后内存表为空（`process-restarted`），即使 `force: false` 也强制执行首次探测；本机 `node.settings_patch` 修改配置或 `extra_env` 时内存指纹即刻变化（`launch-env-changed`）触发重探。`Hitch Agent` 额外将 `models.json` 的 `config_revision`（`__hitch_builtin_pi_models_revision`）计入环境指纹，且 [网关设置](../../../crates/hitchd-bin/src/gateway/settings.rs) 持久化 `models.json` 后主动调用 `invalidate_capability_slot("builtin_pi")`，确保模型增删即时失效旧缓存。
 - **Stdio ACP stderr 控制优先与单次在途排空**：`run_stderr_task` 的 `tokio::select! { biased; }` 将控制指令通道（`Attach` / `Flush`）置于 `stderr.read()` 之前，避免高频 stderr 洪泛饿死控制响应；`drain_available_stderr` 通过 `waited_in_flight` 保证每次同步排空至多等待一个短窗口，防止持续低速输出拖慢或阻塞 `Flush`。
 
+[模型目录](../../../crates/hitchd-bin/src/gateway/capabilities.rs) 的 SQLite 行保留模型 ID，`model-catalog.json` 记录对应的富元数据。实时目录只有在两边的缓存行完全相同、逐模型信息完整且存在档位列表时才可复用 30 分钟 TTL。文件丢失、损坏或失配时重新探测，失败保留可验证的旧条目并标记降级。仅当缓存未因启动环境或来源版本变更失效、且本次探测版本与缓存一致时，才按模型 ID 补全旧元数据。只有 `acp` 来源可继承缺失的档位与默认值，Pi 和 Codex 等逐模型来源可以移除已失效的档位。
+
+会话观测到的新档位经脱敏后在同一刷新锁内增量合并，不延长探测 TTL。已有 SQLite 行但侧车不完整时，跳过本次增量写入和广播，等待完整刷新。探测正在进行时延后合并，过期配置的会话不能更新新配置的目录。只有目录实际变化且落盘成功，才通过既有 `event.capabilities_updated` 推送该槽位。仅凭会话观测建立的条目仍需完整探测，推送的 `degraded_slots` 保留降级标记。
+
 ## 4. 常驻 Bot 心智自动 Git 历史、会话冻结与只读隔离
 
 [Bot 心智存储](../../../crates/hitchd-orchestrator/src/bot_mind.rs) 与 [Bot 宿主管理器](../../../crates/hitchd-orchestrator/src/bot_host.rs) 直接挂载至 [网关 M5/Lody 入口](../../../crates/hitchd-bin/src/gateway/m5.rs)（零临时适配器），服务 `bot.mind_put`、`bot.mind_history`、`bot.mind_rollback`：

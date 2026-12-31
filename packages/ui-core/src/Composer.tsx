@@ -253,15 +253,11 @@ function resolveEffortCapabilitiesForTarget(
   const slotCfg = snapshot.agent_configs.find(s => adapterKey(s.adapter) === targetSlotKey);
   const cap = capabilities?.find(c => c.adapter_slot === targetSlotKey);
   const { models: richModels, explicitSlotEfforts } = extractEngineModels(targetSlotKey, snapshot, cap);
-  const trimmedModel = targetModelId.trim() || (cap?.default_model ?? "").trim();
+  const trimmedModel = targetModelId.trim() || slotCfg?.default_model?.trim() || (cap?.default_model ?? "").trim();
   const modelMeta = trimmedModel ? richModels.find(m => m.id === trimmedModel) : undefined;
   const explicitEfforts =
     modelMeta?.reasoningEfforts !== undefined ? modelMeta.reasoningEfforts : explicitSlotEfforts;
-  const rawDefault = (modelMeta?.defaultEffort ?? slotCfg?.default_effort ?? cap?.default_effort ?? "").trim();
-  const defaultEffort =
-    explicitEfforts !== undefined
-      ? (rawDefault && explicitEfforts.includes(rawDefault) ? rawDefault : "")
-      : rawDefault;
+  const defaultEffort = modelMeta?.defaultEffort ?? slotCfg?.default_effort ?? cap?.default_effort ?? "";
   return { explicitEfforts, defaultEffort };
 }
 
@@ -474,13 +470,12 @@ export function Composer({
   const nodeBtnRef = useRef<HTMLButtonElement>(null);
 
   const enabled = snapshot.agent_configs.filter(slot => slot.enabled === true);
-  const [choice, setChoice] = useState<string | undefined>(() => {
-    const adapterSlot = adapter ? adapterKey(adapter) : preferredAdapter;
-    if (adapterSlot && enabled.some(s => adapterKey(s.adapter) === adapterSlot)) {
-      return adapterSlot;
-    }
-    return enabled[0] ? adapterKey(enabled[0].adapter) : undefined;
-  });
+  const threadSlot = adapter && adapterKey(adapter);
+  // Never transfer an existing thread to the first enabled provider implicitly.
+  const initialSlot = enabled.find(s => adapterKey(s.adapter) === (threadSlot ?? preferredAdapter))
+    ?? (threadSlot ? undefined : enabled[0]);
+  const initialSlotKey = initialSlot && adapterKey(initialSlot.adapter);
+  const [choice, setChoice] = useState(initialSlotKey);
   const [editingQueue, setEditingQueue] = useState<EditingQueueState | null>(null);
   const [submittingQueue, setSubmittingQueue] = useState(false);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
@@ -497,7 +492,7 @@ export function Composer({
     }
   }, [visible]);
 
-  const slot = enabled.find(s => adapterKey(s.adapter) === choice) ?? enabled[0];
+  const slot = enabled.find(s => adapterKey(s.adapter) === choice) ?? initialSlot;
   const key = slot && adapterKey(slot.adapter);
 
   const activeSlotKey = editingQueue ? (editingQueue.draftSlot ?? key) : key;
@@ -520,11 +515,18 @@ export function Composer({
       ? rawModelPayload
       : undefined;
 
+  // The new summary can arrive before the corresponding model_changed event.
+  const eventAdapter = rawSelected?.adapter;
+  const threadSelection = !eventAdapter || (
+    typeof eventAdapter === "object" && !Array.isArray(eventAdapter) && eventAdapter.slot === adapter?.slot &&
+    (adapter?.slot !== "custom_acp" || eventAdapter.slot_id === adapter.slot_id)
+  ) ? rawSelected : undefined;
+
   function resolveInitialForSlot(targetSlotKey?: string): { model: string; effort: string } {
     if (!targetSlotKey) return { model: "", effort: "" };
     const slotCfg = enabled.find(s => adapterKey(s.adapter) === targetSlotKey);
     const matchesThreadAdapter = Boolean(adapter && adapterKey(adapter) === targetSlotKey);
-    const eventSelected = matchesThreadAdapter ? rawSelected : undefined;
+    const eventSelected = matchesThreadAdapter ? threadSelection : undefined;
     const model =
       typeof eventSelected?.model === "string" ? eventSelected.model : (slotCfg?.default_model ?? "");
     const rawEffort = eventSelected ? String(eventSelected.effort ?? "") : (slotCfg?.default_effort ?? "");
@@ -532,15 +534,10 @@ export function Composer({
     return { model, effort };
   }
 
-  const payload = adapter && adapterKey(adapter) === key && modelEvent?.payload;
-  const selected = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : undefined;
+  const selected = adapter && adapterKey(adapter) === key ? threadSelection : undefined;
   const initialModel = typeof selected?.model === "string" ? selected.model : slot?.default_model ?? "";
 
-  const threadContextKey = [
-    snapshot.node_id,
-    threadId,
-    adapter ? adapterKey(adapter) : (preferredAdapter ?? ""),
-  ].join("\0");
+  const threadContextKey = [snapshot.node_id, threadId, preferredAdapter ?? ""].join("\0");
 
   const modelEventSyncId = modelEvent
     ? [
@@ -556,6 +553,7 @@ export function Composer({
     : "";
 
   const [syncedThreadContext, setSyncedThreadContext] = useState(threadContextKey);
+  const [syncedThreadSlot, setSyncedThreadSlot] = useState(threadSlot);
   const [syncedModelEventId, setSyncedModelEventId] = useState(modelEventSyncId);
   const [syncedSlotDefaultSig, setSyncedSlotDefaultSig] = useState(activeSlotDefaultSig);
   const [selectionEditVersion, setSelectionEditVersion] = useState(0);
@@ -573,29 +571,21 @@ export function Composer({
   const hasExplicitSelection = selectionEditVersion > committedSelectionEditVersion;
   const hasAnyExplicitSelection = selectionEditVersion > 0;
 
-  if (syncedThreadContext !== threadContextKey) {
+  // A set_model reply may arrive after the user has already picked the next turn's model.
+  const followThreadSlot = syncedThreadSlot !== threadSlot && !hasExplicitSelection &&
+    !(hasAnyExplicitSelection && threadSlot === key);
+  if (syncedThreadSlot !== threadSlot) setSyncedThreadSlot(threadSlot);
+  if (syncedThreadContext !== threadContextKey || followThreadSlot) {
     setSyncedThreadContext(threadContextKey);
     setSyncedModelEventId(modelEventSyncId);
-    const requestedSlot = adapter ? adapterKey(adapter) : preferredAdapter;
-    const nextSlotKey =
-      requestedSlot && enabled.some(s => adapterKey(s.adapter) === requestedSlot)
-        ? requestedSlot
-        : (enabled[0] ? adapterKey(enabled[0].adapter) : undefined);
-    const nextSlotCfg = nextSlotKey
-      ? enabled.find(s => adapterKey(s.adapter) === nextSlotKey)
-      : undefined;
     setSyncedSlotDefaultSig(
-      nextSlotCfg
-        ? `${adapterKey(nextSlotCfg.adapter)}=${nextSlotCfg.default_model ?? ""}:${nextSlotCfg.default_effort ?? ""}`
-        : "",
+      initialSlot ? `${initialSlotKey}=${initialSlot.default_model ?? ""}:${initialSlot.default_effort ?? ""}` : "",
     );
     setSelectionEditVersion(0);
     setCommittedSelectionEditVersion(0);
     selectionEditVersionRef.current = 0;
-    if (choice !== nextSlotKey) {
-      setChoice(nextSlotKey);
-    }
-    const nextInitial = resolveInitialForSlot(nextSlotKey);
+    setChoice(initialSlotKey);
+    const nextInitial = resolveInitialForSlot(initialSlotKey);
     setModelValue(nextInitial.model);
     setEffortValue(nextInitial.effort);
   } else if (choice !== key) {
@@ -665,10 +655,12 @@ export function Composer({
   const modelChanged = trimmedModelValue !== trimmedInitialModel;
   const effortChanged = trimmedEffortValue !== trimmedInitialEffort;
   const modelOrEffortChanged = modelChanged || effortChanged;
-  const fallbackDefaultModel = (slot?.default_model || activeCapability?.default_model || models[0] || "").trim();
-  const effortNeedsModel = Boolean(
-    !editingQueue && !trimmedModelValue && modelOrEffortChanged && !fallbackDefaultModel,
-  );
+  const adapterChanged = Boolean(slot && threadSlot && threadSlot !== key);
+  const defaultModel = slot?.default_model || activeCapability?.default_model || (!adapter && models[0]) || "";
+  const effectiveModel = trimmedModelValue || (modelOrEffortChanged && !adapterChanged ? defaultModel.trim() : "");
+
+  // On the same engine an empty ID keeps the pinned model, even when changing effort.
+  const missingResetTarget = Boolean(!editingQueue && selected && modelChanged && !effectiveModel);
 
   const queuedItems = useMemo(
     () =>
@@ -681,13 +673,11 @@ export function Composer({
   const hasRunningProp = threadRunning !== undefined;
   const isRunning = hasRunningProp ? Boolean(threadRunning) : Boolean(onCancel || (busy && onEnqueue));
   const inputDisabled = Boolean(disabled || submittingQueue || (hasRunningProp ? busy : busy && !onEnqueue));
-  const hasAdapterMismatch = Boolean(
-    !editingQueue && slot && adapter && key && adapterKey(adapter) !== key,
-  );
+  const pendingAdapterSwitch = !editingQueue && adapterChanged;
   const canRevertToThreadAdapter = Boolean(
     adapter && enabled.some(s => adapterKey(s.adapter) === adapterKey(adapter)),
   );
-  const submitBlocked = Boolean(inputDisabled || submitDisabled || hasAdapterMismatch);
+  const submitBlocked = Boolean(inputDisabled || submitDisabled || missingResetTarget);
 
   function cancelQueueEdit() {
     if (!editingQueue) return;
@@ -724,14 +714,11 @@ export function Composer({
   }
 
   function buildFrozenConfig(profileId?: string): QueuedMessageConfig {
-    const trimmedModel = modelValue.trim();
-    const trimmedEffort = effectiveEffortValue;
-    const effectiveModel = trimmedModel || (modelOrEffortChanged ? fallbackDefaultModel : "");
     return {
       ...(key ? { agent_slot: key } : {}),
       ...(profileId ? { profile_id: profileId } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
-      ...(trimmedEffort ? { effort: trimmedEffort } : {}),
+      ...(effectiveEffortValue ? { effort: effectiveEffortValue } : {}),
       permission_mode: permMode,
     };
   }
@@ -790,40 +777,13 @@ export function Composer({
     setPermMenuOpen(false);
   }
 
-  function handleSelectEngine(nextSlot: string) {
-    if (editingQueue) {
-      setEditingQueue(current => {
-        if (!current) return current;
-        const nextSlotVal = nextSlot || undefined;
-        if (nextSlotVal === (current.draftSlot ?? key)) return current;
-        const nextSlotCfg = nextSlotVal
-          ? enabled.find(s => adapterKey(s.adapter) === nextSlotVal)
-          : undefined;
-        const nextModel = nextSlotCfg?.default_model ?? "";
-        const nextEffort = nextSlotVal
-          ? reconcileEffortForTarget(
-              nextSlotVal,
-              nextModel,
-              nextSlotCfg?.default_effort ?? "",
-              snapshot,
-              capabilities,
-            )
-          : "";
-        return {
-          ...current,
-          draftSlot: nextSlotVal,
-          draftModel: nextModel,
-          draftEffort: nextEffort,
-        };
-      });
-      return;
-    }
-    if (nextSlot === key) return;
+  function revertEngine() {
+    if (!threadSlot) return;
     markExplicitSelection();
-    const nextInitial = resolveInitialForSlot(nextSlot);
-    setChoice(nextSlot);
-    setModelValue(nextInitial.model);
-    setEffortValue(nextInitial.effort);
+    const initial = resolveInitialForSlot(threadSlot);
+    setChoice(threadSlot);
+    setModelValue(initial.model);
+    setEffortValue(initial.effort);
   }
 
   function handleSelectModel(nextSlot: string, nextModel: string) {
@@ -917,7 +877,7 @@ export function Composer({
         onSubmit={async e => {
           e.preventDefault();
           const trimmed = activeText.trim();
-          if (inputDisabled || (!editingQueue && submitDisabled) || !trimmed) return;
+          if (!trimmed || (editingQueue ? inputDisabled : submitBlocked)) return;
 
           if (editingQueue) {
             const frozenConfig = buildEditFrozenConfig(editingQueue, effectiveEditEffort);
@@ -941,14 +901,6 @@ export function Composer({
 
           if (!slot) return;
 
-          if (hasAdapterMismatch) {
-            return;
-          }
-
-          if (effortNeedsModel) {
-            return;
-          }
-
           if (isRunning && onEnqueue) {
             setSubmittingQueue(true);
             try {
@@ -960,10 +912,6 @@ export function Composer({
           }
 
           const rawText = safeText;
-          const model = modelValue.trim();
-          const effort = effectiveEffortValue;
-          const changed = modelOrEffortChanged;
-          const effectiveModel = model || (changed ? fallbackDefaultModel : "");
           const trimmedWorkspace = workspacePath?.trim();
           const submitPermEditVersion = permEditVersionRef.current;
           const submitSelectionEditVersion = selectionEditVersionRef.current;
@@ -971,8 +919,8 @@ export function Composer({
             text: trimmed,
             rawText,
             adapter: slot.adapter,
-            model: changed ? effectiveModel : "",
-            effort: effort || null,
+            model: adapterChanged || modelOrEffortChanged ? effectiveModel : "",
+            effort: effectiveEffortValue || null,
             modelChanged,
             effortChanged,
             permission_mode: permMode,
@@ -1168,7 +1116,10 @@ export function Composer({
               </Button>
             )}
 
-            {!slot &&
+            {!slot && enabled.length > 0 && !editingQueue && (
+              <span role="status" className="meta">原引擎不可用，请选择模型</span>
+            )}
+            {!enabled.length &&
               (onOpenSettings ? (
                 <Button
                   className="subtle-outline composer-enable-cta"
@@ -1186,7 +1137,7 @@ export function Composer({
           </div>
 
           <div className="composer-toolbar-right">
-            {(activeSlot || editingQueue) && (
+            {(enabled.length > 0 || editingQueue) && (
               <ModelPickerPopover
                 snapshot={snapshot}
                 capabilities={capabilities}
@@ -1194,11 +1145,12 @@ export function Composer({
                 unlistedSlotKey={hasUnlistedEditSlot ? editingQueue?.draftSlot : undefined}
                 modelValue={activeModel}
                 effortValue={activeEffort}
-                disabled={controlsDisabled || (!activeSlot && !hasUnlistedEditSlot)}
+                disabled={inputDisabled || (!enabled.length && !hasUnlistedEditSlot)}
                 visible={visible}
                 refreshing={refreshingCapabilities}
                 onRefreshCapabilities={onRefreshCapabilities}
-                onSelectEngine={handleSelectEngine}
+                onSelectEngine={nextSlot => handleSelectModel(nextSlot,
+                  enabled.find(s => adapterKey(s.adapter) === nextSlot)?.default_model ?? "")}
                 onSelectModel={handleSelectModel}
                 onEffortChange={handleEffortChange}
               />
@@ -1267,14 +1219,10 @@ export function Composer({
           </div>
         </div>
 
-        {(effortNeedsModel ||
-          hasPendingPermissionSwitch ||
-          hasAdapterMismatch) && (
+        {(missingResetTarget || hasPendingPermissionSwitch || pendingAdapterSwitch) && (
           <div className="composer-status-hints">
-            {effortNeedsModel && (
-              <span role="alert" className="composer-effort-hint">
-                当前引擎未配置默认模型，调整或清空模型/推理档位需填写模型名称
-              </span>
+            {missingResetTarget && (
+              <span role="alert">当前引擎未提供默认模型，请选择模型或填写模型 ID。</span>
             )}
             {hasPendingPermissionSwitch && (
               <span role="status" className="composer-perm-pending-hint">
@@ -1285,12 +1233,12 @@ export function Composer({
                     : `权限已切换为「${activePermInfo.label}」，仅对之后新发送的消息生效（已排队消息保留各自冻结权限）`}
               </span>
             )}
-            {hasAdapterMismatch && adapter && key && (
-              <div role="status" className="composer-adapter-mismatch-hint">
+            {pendingAdapterSwitch && adapter && key && slot && (
+              <div role="status" className="composer-adapter-switch-hint">
                 <span>
-                  {`当前对话绑定「${adapterSlotDisplayName(adapterKey(adapter))}」，无法直接向该会话发送「${adapterSlotDisplayName(key)}」消息`}
+                  {`将在下次发送时原地切换至 ${adapterDisplayName(slot.adapter, { fallbackLabel: slot.label })}（保留当前对话上下文）`}
                 </span>
-                <div className="composer-adapter-mismatch-actions">
+                <div className="composer-adapter-switch-actions">
                   {onOpenNewDraftWithAdapter && (
                     <Button
                       className="subtle-outline"
@@ -1304,7 +1252,7 @@ export function Composer({
                     <Button
                       className="subtle-outline"
                       disabled={inputDisabled}
-                      onClick={() => handleSelectEngine(adapterKey(adapter))}
+                      onClick={revertEngine}
                     >
                       {`切回 ${adapterSlotDisplayName(adapterKey(adapter))}`}
                     </Button>

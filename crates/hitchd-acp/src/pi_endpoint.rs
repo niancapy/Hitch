@@ -104,6 +104,8 @@ pub(crate) struct PiAcpEndpoint {
     adapter: AdapterKind,
     session_id: String,
     provider: Option<String>,
+    default_effort: Option<String>,
+    pin: ModelPin,
 }
 
 impl PiAcpEndpoint {
@@ -144,11 +146,16 @@ impl PiAcpEndpoint {
             adapter: config.adapter,
             session_id: field(&state, "sessionId")?,
             provider: state["model"]["provider"].as_str().map(str::to_owned),
+            default_effort: state["thinkingLevel"].as_str().map(str::to_owned),
+            pin: ModelPin::default(),
         };
-        if let Some(model) = config.model {
-            endpoint.set_model(&model, config.effort.as_deref()).await?;
-        } else if let Some(level) = config.effort {
-            endpoint.transport.set_thinking_level(&level).await?;
+        if config.model.is_some() || config.effort.is_some() {
+            endpoint
+                .set_model(
+                    config.model.as_deref().unwrap_or_default(),
+                    config.effort.as_deref(),
+                )
+                .await?;
         }
         Ok(endpoint)
     }
@@ -196,6 +203,10 @@ impl AcpEndpoint for PiAcpEndpoint {
     }
     fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    fn model_pin(&self) -> Option<&ModelPin> {
+        Some(&self.pin)
     }
 
     async fn prompt(
@@ -302,23 +313,31 @@ impl AcpEndpoint for PiAcpEndpoint {
     }
 
     async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<(), AcpError> {
-        let (provider, id) = match model.split_once('/') {
-            Some(parts) => parts,
-            None => (
-                self.provider
-                    .as_deref()
-                    .ok_or(AcpError::Protocol("Pi model requires a provider"))?,
-                model,
-            ),
-        };
-        if provider.is_empty() || id.is_empty() {
-            return Err(AcpError::Protocol("empty Pi provider or model"));
+        if !model.is_empty() {
+            let (provider, id) = match model.split_once('/') {
+                Some(parts) => parts,
+                None => (
+                    self.provider
+                        .as_deref()
+                        .ok_or(AcpError::Protocol("Pi model requires a provider"))?,
+                    model,
+                ),
+            };
+            if provider.is_empty() || id.is_empty() {
+                return Err(AcpError::Protocol("empty Pi provider or model"));
+            }
+            self.transport.set_model(provider, id).await?;
+            self.pin.model = Some(format!("{provider}/{id}"));
+            self.provider = Some(provider.to_owned());
         }
-        self.transport.set_model(provider, id).await?;
-        self.provider = Some(provider.to_owned());
-        if let Some(level) = effort {
+        if let Some(level) = effort.or_else(|| {
+            self.default_effort
+                .as_deref()
+                .filter(|_| self.pin.effort.is_some())
+        }) {
             self.transport.set_thinking_level(level).await?;
         }
+        self.pin.effort = effort.map(str::to_owned);
         Ok(())
     }
 

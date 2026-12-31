@@ -238,10 +238,35 @@ input.orca-mp-search-input:focus {
   padding: 6px 0;
 }
 
-.orca-mp-search-group {
-  display: flex;
-  flex-direction: column;
-  margin-bottom: 6px;
+.orca-mp-row {
+  position: relative;
+}
+
+.orca-mp-star {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .orca-mp-row:not(:hover, :focus-within) .orca-mp-star[aria-pressed="false"] {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.orca-mp-star:hover,
+.orca-mp-star[aria-pressed="true"] {
+  color: var(--accent);
 }
 
 .orca-mp-group-label {
@@ -261,7 +286,7 @@ input.orca-mp-search-input:focus {
   gap: 8px;
   width: 100%;
   min-height: 36px;
-  padding: 6px 12px;
+  padding: 8px 40px 8px 12px;
   border: 0;
   background: transparent;
   color: var(--text-primary);
@@ -349,6 +374,10 @@ input.orca-mp-search-input:focus {
 }
 
 .orca-mp-manual-wrap {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   flex-shrink: 0;
   border-top: 1px solid var(--border-subtle);
   padding: 8px 12px;
@@ -356,7 +385,7 @@ input.orca-mp-search-input:focus {
 
 .orca-mp-manual-toggle {
   border: 0;
-  padding: 2px 0;
+  padding: 4px 0;
   background: transparent;
   color: var(--text-muted);
   font-size: 11.5px;
@@ -368,6 +397,7 @@ input.orca-mp-search-input:focus {
 }
 
 .orca-mp-manual-form {
+  width: 100%;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -640,22 +670,25 @@ input.orca-mp-search-input:focus {
   font-weight: 500;
 }
 
-.composer-adapter-mismatch-hint {
+.composer-adapter-switch-hint {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
   width: 100%;
-  color: var(--status-warn);
-  font-weight: 500;
 }
 
-.composer-adapter-mismatch-actions {
+.composer-adapter-switch-actions {
   display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
+}
+
+.composer-adapter-switch-actions .btn {
+  font-size: inherit;
+  min-height: 24px;
+  padding: 0 4px;
+  border: 0;
 }
 
 @media (max-width: 520px) {

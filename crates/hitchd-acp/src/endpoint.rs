@@ -261,10 +261,23 @@ pub trait AcpPermissionHandler: Send + Sync {
     async fn resolve(&self, req: AcpPermissionRequest) -> AcpPermissionResolution;
 }
 
+/// The engine may qualify a model ID or choose a supported reasoning level.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ModelPin {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 #[async_trait]
 pub trait AcpEndpoint: Send + Sync {
     fn adapter(&self) -> &AdapterKind;
     fn session_id(&self) -> &str;
+    fn model_pin(&self) -> Option<&ModelPin> {
+        None
+    }
+    fn model_info(&self) -> Option<hitchd_protocol::ModelInfo> {
+        None
+    }
     async fn prompt(
         &mut self,
         text: &str,

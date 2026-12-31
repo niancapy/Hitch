@@ -11,7 +11,7 @@ fn fixture(adapter: AdapterKind) -> (TempDir, HitchHomePaths) {
 const fs = require("node:fs");
 const send = v => console.log(JSON.stringify(v));
 if (process.argv.includes("--version")) {
-    console.log("logged in 1.2.3");
+    console.log(fs.existsSync(__dirname + "/upgrade") ? "logged in 2.0.0" : "logged in 1.2.3");
     process.exit(0);
 }
 if (process.argv.includes("login")) process.exit(0);
@@ -55,6 +55,16 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
         ]}});
         return;
     }
+    if (type) {
+        const data = type === "get_state" ? {sessionId:"pi", model:{provider:"current"}} : {};
+        if (type === "set_model") {
+            const {provider,modelId} = JSON.parse(line);
+            fs.appendFileSync(__dirname + "/pi-models", provider + "/" + modelId + "\n");
+        }
+        send({type:"response",id,command:type,success:true,data});
+        if (type === "prompt") send({type:"agent_end",messages:[{role:"assistant",stopReason:"stop",content:[]}]});
+        return;
+    }
     if (process.argv.includes("--approval-mode")) {
         const model = fs.existsSync(__dirname + "/.omp/agent/models.yml") ? "lab/new" : "lab/old";
         const result = method === "initialize" ? {protocolVersion:1} :
@@ -64,6 +74,25 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
                 {id:"thinking",category:"thought_level",currentValue:"high",options:[{value:"low"},{value:"high"}]}
             ]};
         return send({jsonrpc:"2.0",id,result});
+    }
+    if (fs.existsSync(__dirname + "/dynamic") && method !== "initialize") {
+        const mode = fs.readFileSync(__dirname + "/dynamic", "utf8");
+        const {params} = JSON.parse(line);
+        const value = params.value || "neon";
+        if (method === "session/set_config_option") {
+            fs.appendFileSync(__dirname + "/calls", params.configId + ":" + value + "\n");
+            if (params.configId === "depth") return send({jsonrpc:"2.0",id,result:{}});
+            if (value === "stop" && mode === "timeout") return;
+            if (value === "stop" || mode === "unsupported")
+                return send({jsonrpc:"2.0",id,error:{code:-32601,message:"unsupported"}});
+        }
+        const options = mode === "many" ? Array.from({length:40}, (_,i)=>"m"+i)
+            : ["neon",{value:"known",reasoningEfforts:["low"]},"carbon","stop","tail"];
+        const configOptions = [{category:"model",id:"selector",currentValue:value,options}];
+        if (value === "neon") configOptions.push({id:"depth",category:"thought_level",currentValue:"low",options:["low"]});
+        if (value === "carbon") configOptions.push({id:"depth",category:"thought_level",currentValue:"high",
+            options:mode === "live" ? ["high","max","sk-secret123456789"] : ["high","xhigh"]});
+        return send({jsonrpc:"2.0",id,result:{sessionId:"session",configOptions}});
     }
     const result = method === "initialize"
         ? {protocolVersion:1,models:{availableModels:[{modelId:"init",name:"Initial"}]}}
@@ -231,6 +260,321 @@ async fn acp_merges_initialize_session_and_config_options() {
         assert_eq!(neon["default_effort"], "high");
         assert_eq!(neon["reasoning_efforts"], json!(["low", "high"]));
     }
+}
+
+#[tokio::test]
+async fn seamless_probe_keeps_partial_results_on_timeout_or_method_missing() {
+    for mode in ["partial", "timeout", "many"] {
+        let (dir, home) = fixture(AdapterKind::Codex);
+        fs::write(dir.path().join("dynamic"), mode).unwrap();
+        let registry = NodeAgentRegistry::load(home).unwrap();
+        let catalog = registry
+            .discover_models(&AdapterKind::Codex, Default::default())
+            .await;
+        assert_eq!(catalog.failure, None, "{mode}");
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        if mode == "many" {
+            assert_eq!(calls.lines().last(), Some("selector:m23"));
+        } else {
+            assert_eq!(calls, "selector:carbon\nselector:stop\n");
+            let model = |id| catalog.models.iter().find(|m| m.id == id).unwrap();
+            assert_eq!(model("known").reasoning_efforts, ["low"]);
+            assert_eq!(model("carbon").reasoning_efforts, ["high", "xhigh"]);
+            assert_eq!(model("carbon").default_effort.as_deref(), Some("high"));
+            assert!(model("tail").reasoning_efforts.is_empty());
+        }
+        assert_eq!(registry.active_session_count(), 0);
+    }
+}
+
+async fn catalog(ws: &mut Client, force: bool) -> Value {
+    let mut r = call(
+        ws,
+        "agent.capabilities_refresh",
+        json!({"adapter_slot":"codex","force":force}),
+    )
+    .await;
+    assert!(r["result"]["entries"][0].is_object(), "{r}");
+    r["result"]["entries"][0].take()
+}
+
+fn damage_sidecar(path: &std::path::Path, missing: bool) {
+    if missing {
+        fs::remove_file(path).unwrap();
+    } else {
+        let mut data: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        data["codex"]["probed_at_ms"] = json!(1);
+        fs::write(path, data.to_string()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn seamless_catalog_repairs_missing_and_mismatched_sidecar_inside_ttl() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let path = dir.path().join("model-catalog.json");
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let initial = catalog(&mut ws, true).await;
+    assert_eq!(initial["reasoning_efforts"], json!(["low", "high"]));
+    for missing in [true, false] {
+        damage_sidecar(&path, missing);
+        let refreshed = catalog(&mut ws, false).await;
+        assert_eq!(refreshed["model_info"], initial["model_info"]);
+        assert_eq!(refreshed["reasoning_efforts"], initial["reasoning_efforts"]);
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["codex"], refreshed);
+    }
+}
+
+fn carbon(entry: &Value) -> &Value {
+    entry["model_info"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "carbon")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn seamless_pi_pin_keeps_resolved_provider_after_restart() {
+    let (dir, home) = fixture(AdapterKind::BuiltinPi);
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let mut params = server.create_params();
+    params["adapter"] = json!({"slot":"builtin_pi"});
+    let created = call(&mut ws, "thread.create", params).await;
+    let id = &created["result"]["thread_id"];
+    for model in ["first", "demo/chosen", "second"] {
+        let reply = call(
+            &mut ws,
+            "thread.set_model",
+            json!({"thread_id":id,"adapter":{"slot":"builtin_pi"},"model":model}),
+        )
+        .await;
+        assert!(reply["result"].is_object(), "{reply}");
+    }
+    drop(ws);
+    let server = restart_dogfood_server(server).await;
+    let reply = call(
+        &mut server.connect().await,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"resume"}),
+    )
+    .await;
+    assert!(reply["result"].is_string(), "{reply}");
+    let log = fs::read_to_string(server.dir.path().join("pi-models")).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["current/first", "demo/chosen", "demo/second", "demo/second"]
+    );
+    let changes = server
+        .hub
+        .storage
+        .query_events_after(&ThreadId(id.as_str().unwrap().into()), 0, Some(3))
+        .unwrap();
+    assert_eq!(changes[0].payload["model"], "current/first");
+    assert_eq!(changes[2].payload["model"], "demo/second");
+}
+
+#[tokio::test]
+async fn seamless_session_only_update_reports_degraded_slot() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    fs::write(dir.path().join("dynamic"), "live").unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let mut listener = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let reply = call(&mut ws, "thread.set_model", json!({"thread_id":created["result"]["thread_id"],"adapter":{"slot":"codex"},"model":"carbon"})).await;
+    assert!(reply["result"].is_object(), "{reply}");
+    let notice = next_notification(&mut listener, "event.capabilities_updated").await;
+    assert_eq!(notice["params"]["entries"][0]["authority"], "degraded");
+    assert_eq!(notice["params"]["degraded_slots"], json!(["codex"]));
+    let refreshed = catalog(&mut ws, false).await;
+    assert_eq!(refreshed["authority"], "authoritative");
+    assert!(
+        refreshed["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("neon"))
+    );
+}
+
+#[tokio::test]
+async fn catalog_refresh_drops_previous_cli_efforts_after_upgrade() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let mode = dir.path().join("dynamic");
+    fs::write(&mode, "partial").unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let first = catalog(&mut ws, true).await;
+    assert_eq!(carbon(&first)["default_effort"], "high");
+    fs::write(server.dir.path().join("upgrade"), "").unwrap();
+    fs::write(mode, "unsupported").unwrap();
+    let refreshed = catalog(&mut ws, true).await;
+    assert_ne!(
+        refreshed["capability_source_version"],
+        first["capability_source_version"]
+    );
+    assert_eq!(carbon(&refreshed)["reasoning_efforts"], json!([]));
+    assert!(carbon(&refreshed)["default_effort"].is_null());
+}
+
+#[tokio::test]
+async fn catalog_refresh_drops_previous_launch_efforts_after_settings_change() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let mode = dir.path().join("dynamic");
+    fs::write(&mode, "partial").unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let first = catalog(&mut ws, true).await;
+    assert_eq!(carbon(&first)["default_effort"], "high");
+    fs::write(mode, "unsupported").unwrap();
+    let patch = call(
+        &mut ws,
+        "node.settings_patch",
+        json!({
+            "target_node_id":server.node,"expected_revision":1,
+            "patch":{"agent_configs":[{"adapter":{"slot":"codex"},"default_model":"neon"}]}
+        }),
+    )
+    .await;
+    assert_eq!(patch["result"]["config_revision"], 2, "{patch}");
+    let refreshed = catalog(&mut ws, false).await;
+    assert_eq!(
+        refreshed["capability_source_version"],
+        first["capability_source_version"]
+    );
+    assert_eq!(carbon(&refreshed)["reasoning_efforts"], json!([]));
+    assert!(carbon(&refreshed)["default_effort"].is_null());
+}
+
+#[tokio::test]
+async fn catalog_refresh_respects_levels_and_defaults_removed_by_codex_cache() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let path = dir.path().join("models_cache.json");
+    fs::write(&path, json!({"models":[
+        {"slug":"local","supported_reasoning_levels":["low","high"],"default_reasoning_level":"high"}
+    ]}).to_string()).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let first = catalog(&mut ws, true).await;
+    assert_eq!(first["model_info"][0]["id"], "local");
+    assert_eq!(first["model_info"][0]["default_effort"], "high");
+    for levels in [json!(["low", "high"]), json!([])] {
+        fs::write(
+            &path,
+            json!({"models":[
+                {"slug":"local","supported_reasoning_levels":levels}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let refreshed = catalog(&mut ws, true).await;
+        let model = &refreshed["model_info"][0];
+        assert_eq!(model["id"], "local");
+        assert_eq!(model["source"], "codex_cache");
+        assert!(model["default_effort"].is_null(), "{model}");
+        assert_eq!(model["reasoning_efforts"], levels);
+    }
+}
+
+#[tokio::test]
+async fn catalog_refresh_repairs_sidecar_before_live_publication() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let mode = dir.path().join("dynamic");
+    let path = dir.path().join("model-catalog.json");
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let select = json!({"thread_id":created["result"]["thread_id"],"adapter":{"slot":"codex"},"model":"carbon"});
+    let mut listener = server.connect().await;
+    for missing in [true, false] {
+        fs::write(&mode, "partial").unwrap();
+        let first = catalog(&mut ws, true).await;
+        damage_sidecar(&path, missing);
+        let before = fs::read_to_string(&path).ok();
+        fs::write(&mode, "live").unwrap();
+        let reply = call(&mut ws, "thread.set_model", select.clone()).await;
+        assert!(reply["result"].is_object(), "{reply}");
+        assert_eq!(fs::read_to_string(&path).ok(), before);
+        fs::write(&mode, "partial").unwrap();
+        let repaired = catalog(&mut ws, false).await;
+        assert_eq!(repaired["model_info"], first["model_info"]);
+        fs::write(&mode, "live").unwrap();
+        let reply = call(&mut ws, "thread.set_model", select.clone()).await;
+        assert!(reply["result"].is_object(), "{reply}");
+        let notice = next_notification(&mut listener, "event.capabilities_updated").await;
+        let published = &notice["params"]["entries"][0];
+        assert_eq!(
+            published["model_info"].as_array().unwrap().len(),
+            first["models"].as_array().unwrap().len()
+        );
+        assert_eq!(
+            carbon(published)["reasoning_efforts"],
+            json!(["high", "xhigh", "max"])
+        );
+        assert_eq!(catalog(&mut ws, false).await, *published);
+    }
+}
+
+#[tokio::test]
+async fn seamless_live_efforts_survive_partial_and_failed_refreshes() {
+    let (dir, home) = fixture(AdapterKind::Codex);
+    let mode = dir.path().join("dynamic");
+    fs::write(&mode, "partial").unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    let mut ws = server.connect().await;
+    let first = catalog(&mut ws, true).await;
+    assert_eq!(
+        carbon(&first)["reasoning_efforts"],
+        json!(["high", "xhigh"])
+    );
+    fs::write(&mode, "unsupported").unwrap();
+    assert_eq!(carbon(&catalog(&mut ws, true).await), carbon(&first));
+    let mut listener = server.connect().await;
+    let created = call(&mut ws, "thread.create", server.create_params()).await;
+    let id = &created["result"]["thread_id"];
+    fs::write(&mode, "live").unwrap();
+    let initial = call(
+        &mut ws,
+        "thread.set_model",
+        json!({"thread_id":id,"adapter":{"slot":"codex"},"model":"neon"}),
+    )
+    .await;
+    assert_eq!(initial["result"]["last_seq"], 1, "{initial}");
+    let reply = call(
+        &mut ws,
+        "thread.set_model",
+        json!({"thread_id":id,"adapter":{"slot":"codex"},"model":"carbon","effort":"medium"}),
+    )
+    .await;
+    assert!(reply["result"].is_object(), "{reply}");
+    let events = server
+        .hub
+        .storage
+        .query_events_after(&ThreadId(id.as_str().unwrap().into()), 1, None)
+        .unwrap();
+    assert_eq!(events[0].payload["effort"], "high");
+    let notice = next_notification(&mut listener, "event.capabilities_updated").await;
+    let updated = &notice["params"]["entries"][0];
+    assert_eq!(
+        carbon(updated)["reasoning_efforts"],
+        json!(["high", "xhigh", "max"])
+    );
+    assert_eq!(
+        updated["reasoning_efforts"],
+        json!(["low", "high", "xhigh", "max"])
+    );
+    assert!(
+        !fs::read_to_string(server.dir.path().join("model-catalog.json"))
+            .unwrap()
+            .contains("sk-secret")
+    );
+    assert_eq!(catalog(&mut ws, false).await, *updated);
+    fs::write(&mode, "unsupported").unwrap();
+    assert_eq!(carbon(&catalog(&mut ws, true).await), carbon(updated));
+    fs::write(server.dir.path().join("offline"), "").unwrap();
+    assert_eq!(carbon(&catalog(&mut ws, true).await), carbon(updated));
 }
 
 #[tokio::test]
