@@ -3,4 +3,4 @@
 @source "../../ui-core/src";
 
 .review-inspector { padding: 0; }
-.review-sent { padding: 4px 12px; background: var(--selected); }
+.review-sent { padding: 4px 12px; background: var(--bg-active); }

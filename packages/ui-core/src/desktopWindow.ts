@@ -144,6 +144,10 @@ export function formatShortcut(key: string, platform: DesktopPlatform): string {
   return platform === "macos" ? `⌘${key}` : `Ctrl ${key}`;
 }
 
+export function formatControlShortcut(key: string, platform: DesktopPlatform): string {
+  return platform === "macos" ? `⌃${key}` : `Ctrl ${key}`;
+}
+
 function resolveTauriWindow(host: TauriGlobal): TauriWindowHandle | undefined {
   try {
     return (

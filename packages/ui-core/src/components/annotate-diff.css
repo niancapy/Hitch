@@ -65,7 +65,7 @@
 }
 
 .diff-comparison-bar {
-  padding: 6px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
 }
@@ -100,13 +100,13 @@
 }
 
 .diff-heading, .diff-source > .meta {
-  padding: 11px 14px;
+  padding: 12px 16px;
 }
 
 .diff-heading {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 12px;
+  gap: 8px 12px;
   justify-content: space-between;
   align-items: center;
   border-bottom: 1px solid var(--border-subtle);
@@ -114,11 +114,11 @@
 }
 
 .diff-heading strong, .diff-header, .diff-line {
-  font: 12px/1.65 var(--mono);
+  font: 12px/1.6 var(--mono);
 }
 
 .diff-header {
-  padding: 5px 12px;
+  padding: 4px 12px;
   background: var(--bg-sidebar);
   color: var(--text-muted);
   border-block: 1px solid var(--border-subtle);
@@ -182,31 +182,31 @@
 
 .diff-line[aria-pressed="true"] > span,
 .diff-line[data-marked="true"] > span {
-  color: #ffffff;
+  color: var(--text-on-accent);
   background: var(--accent);
 }
 
 .diff-editor {
-  margin: 6px 12px;
-  padding: 10px 12px;
+  margin: 8px 12px;
+  padding: 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--accent);
-  background: var(--surface);
+  background: var(--bg-surface);
   box-shadow: var(--shadow-sm);
 }
 
 .diff-editor .row {
-  margin-bottom: 6px;
+  margin-bottom: 8px;
   font-size: 12px;
 }
 
 .diff-review {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   background: var(--bg-sidebar);
   border-left: 1px solid var(--border-subtle);
-  padding: 14px;
+  padding: 12px;
 }
 
 .diff-review > * {
@@ -218,7 +218,7 @@
   padding: 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
-  background: var(--surface);
+  background: var(--bg-surface);
 }
 
 .diff-preview > .btn.grow {

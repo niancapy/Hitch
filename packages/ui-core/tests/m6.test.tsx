@@ -94,7 +94,8 @@ it("handles Settings remote Daemon one-click self-upgrade with promoted, rolled_
   };
   rerender(<Settings {...baseProps} upgradeResult={promoted} />);
   const promotedReceipt = screen.getByRole("status", { name: "Daemon 热升级结果" });
-  expect(promotedReceipt.textContent).toContain("Promoted");
+  expect(promotedReceipt.getAttribute("data-outcome")).toBe("promoted");
+  expect(promotedReceipt.textContent).toContain("热升级已生效");
   expect(promotedReceipt.textContent).toContain("0.5.2 -> 0.6.0");
   expect(promotedReceipt.textContent).toContain("25000 ms");
 
@@ -109,7 +110,8 @@ it("handles Settings remote Daemon one-click self-upgrade with promoted, rolled_
   };
   rerender(<Settings {...baseProps} upgradeResult={rolledBack} />);
   const rollbackAlert = screen.getByRole("alert", { name: "Daemon 热升级结果" });
-  expect(rollbackAlert.textContent).toContain("RolledBack");
+  expect(rollbackAlert.getAttribute("data-outcome")).toBe("rolled_back");
+  expect(rollbackAlert.textContent).toContain("看门狗已自动回滚");
   expect(rollbackAlert.textContent).toContain("0.5.2 -> 0.5.2");
   expect(rollbackAlert.textContent).toContain("12000 ms");
   expect(rollbackAlert.textContent).toContain("new daemon crashed during /health watchdog probe");
@@ -124,7 +126,9 @@ it("handles Settings remote Daemon one-click self-upgrade with promoted, rolled_
     rollback_reason: "sha256 digest mismatch",
   };
   rerender(<Settings {...baseProps} upgradeResult={rejected} />);
-  expect(screen.getByRole("alert", { name: "Daemon 热升级结果" }).textContent).toContain("Rejected");
+  const rejectedAlert = screen.getByRole("alert", { name: "Daemon 热升级结果" });
+  expect(rejectedAlert.getAttribute("data-outcome")).toBe("rejected");
+  expect(rejectedAlert.textContent).toContain("升级已拒绝");
   expect(screen.getByRole("alert", { name: "Daemon 热升级结果" }).textContent).toContain("sha256 digest mismatch");
 
   // RPC failure never swallowed and preserves source input

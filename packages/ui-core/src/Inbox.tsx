@@ -96,7 +96,7 @@ export function Inbox({
         <div className="row flex-wrap">
           <span className="status-dot warn" aria-hidden="true" />
           <h2 className="grow">{request.tool_name}</h2>
-          <span className="badge badge-warn"><IconShieldAlert size={12} /> Permission</span>
+          <span className="badge badge-warn"><IconShieldAlert size={12} /> 权限审批</span>
         </div>
         <p className="meta tabular">
           {node_id} / {thread_id} · {thread && adapterDisplayName(thread.adapter)} {thread?.workspace_path}

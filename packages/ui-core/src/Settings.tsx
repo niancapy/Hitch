@@ -6,6 +6,9 @@ import type {
 } from "@hitch/protocol";
 import { adapterDisplayName, adapterKey } from "./Composer";
 import {
+  detectDesktopPlatform, formatControlShortcut, formatShortcut, type DesktopPlatform,
+} from "./desktopWindow";
+import {
   IconArrowUpCircle, IconKeyboard, IconMoon, IconPlus, IconRefresh, IconScanSearch, IconSun,
 } from "./icons";
 import { Badge, Button, Card, Input, Switch, Textarea } from "./primitives";
@@ -298,6 +301,7 @@ export function NodeSwitcherBar({ nodes, local, selected, onChange, busy }: {
 type SettingsProps = {
   snapshot: NodeSettingsSnapshot;
   localNodeId?: string;
+  platform?: DesktopPlatform;
   section?: SettingsSection;
   dark?: boolean;
   onToggleTheme?: () => void;
@@ -318,9 +322,9 @@ type SettingsProps = {
 };
 
 const UPGRADE_OUTCOME_META = {
-  promoted: { label: "Promoted · 热升级已生效", badge: "badge-success", isAlert: false },
-  rolled_back: { label: "RolledBack · 看门狗已自动回滚", badge: "badge-danger", isAlert: true },
-  rejected: { label: "Rejected · 升级已拒绝", badge: "badge-danger", isAlert: true },
+  promoted: { label: "热升级已生效", badge: "badge-success", isAlert: false },
+  rolled_back: { label: "看门狗已自动回滚", badge: "badge-danger", isAlert: true },
+  rejected: { label: "升级已拒绝", badge: "badge-danger", isAlert: true },
 } as const;
 
 function SelfUpgradeSection({
@@ -346,8 +350,7 @@ function SelfUpgradeSection({
     <div className="row flex-wrap">
       <IconArrowUpCircle size={16} />
       <h2 className="grow">{isRemote ? "一键热升级远端 Daemon" : "一键热升级 Daemon"}</h2>
-      <Badge>{snapshot.display_name}</Badge>
-      <Badge>当前 hitchd {snapshot.daemon_version}</Badge>
+      <span className="meta tabular">{snapshot.display_name} · 当前 hitchd {snapshot.daemon_version}</span>
     </div>
     <p className="meta">
       仅支持受控缓存标识（cache://&lt;name&gt;）或 HTTPS Release URL，且必须提供 64 位 SHA-256 摘要；切槽后看门狗自动观察新进程健康度，异常时自动回滚至上一版本。
@@ -420,9 +423,9 @@ function SelfUpgradeSection({
       >
         <div className="row flex-wrap">
           <span className={"badge " + outcomeMeta.badge}>{outcomeMeta.label}</span>
-          <Badge>{upgradeResult.previous_version} -&gt; {upgradeResult.active_version}</Badge>
-          <Badge>看门狗观察 {upgradeResult.observed_ms} ms</Badge>
-          <Badge>{upgradeResult.node_id}</Badge>
+          <span className="meta tabular">
+            {upgradeResult.previous_version} -&gt; {upgradeResult.active_version} · 看门狗观察 {upgradeResult.observed_ms} ms · {upgradeResult.node_id}
+          </span>
         </div>
         {upgradeResult.rollback_reason && (
           <p className="meta">回滚 / 拒绝原因：{upgradeResult.rollback_reason}</p>
@@ -463,7 +466,9 @@ function writeLocalTerminalAppearance(next: { fontFamily?: string; fontSize?: nu
   }
 }
 
-function WorkbenchSettings({ prefs, onSavePrefs, busy, dark, onToggleTheme }: Pick<SettingsProps, "prefs" | "onSavePrefs" | "busy" | "dark" | "onToggleTheme">) {
+function WorkbenchSettings({
+  prefs, onSavePrefs, busy, dark, onToggleTheme, platform,
+}: Pick<SettingsProps, "prefs" | "onSavePrefs" | "busy" | "dark" | "onToggleTheme"> & { platform: DesktopPlatform }) {
   const [draft, setDraft] = useState(prefs);
 
   function updateTerminalField(patch: Partial<UiSurfacePreferences>) {
@@ -480,7 +485,7 @@ function WorkbenchSettings({ prefs, onSavePrefs, busy, dark, onToggleTheme }: Pi
 
   return <>
     <Card>
-      <h2>工作台与终端 · Workbench &amp; Terminal</h2>
+      <h2>工作台与终端</h2>
       <form className="stack" onSubmit={event => {
         event.preventDefault();
         writeLocalTerminalAppearance({
@@ -493,8 +498,8 @@ function WorkbenchSettings({ prefs, onSavePrefs, busy, dark, onToggleTheme }: Pi
         <fieldset className="fields" disabled={busy}>
           <label>默认 Worker 打开方式<select value={draft.default_worker_surface}
             onChange={e => setDraft({ ...draft, default_worker_surface: e.target.value as UiSurfacePreferences["default_worker_surface"] })}>
-            <option value="chat">聊天 · Chat</option>
-            <option value="terminal">终端 · Terminal</option>
+            <option value="chat">聊天</option>
+            <option value="terminal">终端</option>
           </select></label>
           <label>终端字体<Input required maxLength={256} list="hitch-terminal-font-presets" value={draft.terminal_font_family}
             placeholder="MesloLGS NF / JetBrainsMono Nerd Font"
@@ -531,27 +536,28 @@ function WorkbenchSettings({ prefs, onSavePrefs, busy, dark, onToggleTheme }: Pi
       <div className="shortcuts-grid">
         <div className="shortcut-row">
           <span>全局命令面板</span>
-          <kbd>Ctrl K</kbd>
+          <kbd>{formatShortcut("K", platform)}</kbd>
         </div>
         <div className="shortcut-row">
           <span>折叠 / 展开对话侧栏</span>
-          <kbd>Ctrl B</kbd>
+          <kbd>{formatShortcut("B", platform)}</kbd>
         </div>
         <div className="shortcut-row">
           <span>打开 / 折叠终端抽屉</span>
-          <kbd>Ctrl `</kbd>
+          <kbd>{formatControlShortcut("`", platform)}</kbd>
         </div>
         <div className="shortcut-row">
           <span>打开设备设置</span>
-          <kbd>Ctrl ,</kbd>
+          <kbd>{formatShortcut(",", platform)}</kbd>
         </div>
       </div>
     </Card>
   </>;
 }
 
-export function Settings({ snapshot, localNodeId, section = "all", dark, onToggleTheme, providers, onPatch, onSave,
+export function Settings({ snapshot, localNodeId, platform, section = "all", dark, onToggleTheme, providers, onPatch, onSave,
   onProbe, onRefresh, busy, probing, prefs, onSavePrefs, onClone, onSelfUpgrade, upgradeResult, upgradeError, upgrading }: SettingsProps) {
+  const resolvedPlatform = platform ?? detectDesktopPlatform();
   function patch(slot: NodeAgentSlotPatch) {
     onPatch({
       target_node_id: snapshot.node_id, expected_revision: snapshot.config_revision,
@@ -610,13 +616,13 @@ export function Settings({ snapshot, localNodeId, section = "all", dark, onToggl
         return <Card key={key}>
           <div className="row">
             <h2 className="grow">{displayName}
-              {slot.adapter.slot === "custom_acp" && <> <Badge>自定义 ACP · {slot.adapter.slot_id}</Badge></>}
+              {slot.adapter.slot === "custom_acp" && <> <span className="meta tabular">自定义 ACP · {slot.adapter.slot_id}</span></>}
             </h2>
             <Switch aria-label={displayName} checked={slot.enabled} disabled={busy}
               onCheckedChange={enabled => patch({ adapter: slot.adapter, enabled })} />
           </div>
           <Probe probe={probe} probing={probing} />
-          <label className="row flex-wrap">默认打开方式 (Opens as)
+          <label className="row flex-wrap">默认打开方式
             <select aria-label={displayName + " 默认打开方式"} value={slot.opens_as} disabled={busy}
               onChange={e => patch({ adapter: slot.adapter, opens_as: e.target.value as NodeAgentSlotPatch["opens_as"] })}>
               <option value="follow_default">跟随全局默认</option>
@@ -693,6 +699,6 @@ export function Settings({ snapshot, localNodeId, section = "all", dark, onToggl
     </>}
 
     {showAppearance && <WorkbenchSettings key={JSON.stringify(prefs)} prefs={prefs} onSavePrefs={onSavePrefs}
-      busy={busy} dark={dark} onToggleTheme={onToggleTheme} />}
+      busy={busy} dark={dark} onToggleTheme={onToggleTheme} platform={resolvedPlatform} />}
   </>;
 }
