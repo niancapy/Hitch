@@ -178,7 +178,7 @@ function describeTool(payload: JsonValue) {
 function buildTurnBlocks(turnId: string, events: readonly ThreadEvent[]): RenderBlock[] {
   const blocks: RenderBlock[] = [];
   const hasAssistantDelta = events.some(e => e.event_kind === "assistant_delta");
-  const tools = new Map<string, ToolItem>();
+  const pendingCalls = new Map<string, ToolItem[]>();
 
   for (const [index, event] of events.entries()) {
     let last = blocks.at(-1);
@@ -187,13 +187,24 @@ function buildTurnBlocks(turnId: string, events: readonly ThreadEvent[]): Render
       last.thoughtMs += Math.max(0, event.created_at_ms - previous.created_at_ms);
     }
     if (ACTIVITY_EVENT_KINDS.has(event.event_kind)) {
+      const { payload, event_kind } = event;
+      // Gateway call IDs may be reused, and replies can arrive between a call and its result.
+      const callId = toolFields(payload).call_id;
+      const id = event.item_id ? `item:${event.item_id}`
+        : typeof callId === "string" && callId ? `call:${callId}` : "";
+      if (event_kind === "tool_result" && id) {
+        const call = pendingCalls.get(id)?.shift();
+        if (call) {
+          call.result = payload;
+          continue;
+        }
+      }
       if (!last || last.kind !== "activity") {
-        tools.clear();
         const groupId = `${turnId}:${event.seq}`;
         last = { kind: "activity", groupId, items: [], thoughtCount: 0, thoughtMs: 0, toolCount: 0 };
         blocks.push(last);
       }
-      if (event.event_kind === "thought_delta") {
+      if (event_kind === "thought_delta") {
         const text = eventText(event);
         const prevItem = last.items.at(-1);
         if (prevItem && prevItem.kind === "thought") {
@@ -202,30 +213,18 @@ function buildTurnBlocks(turnId: string, events: readonly ThreadEvent[]): Render
           last.items.push({ kind: "thought", key: event.seq, text });
           last.thoughtCount += 1;
         }
-      } else if (event.event_kind === "permission_resolved") {
-        const { decision, reason } = parsePermissionResolvedPayload(event.payload);
+      } else if (event_kind === "permission_resolved") {
+        const { decision, reason } = parsePermissionResolvedPayload(payload);
         last.items.push({ kind: "permission_resolved", key: event.seq, decision, reason });
       } else {
-        const { payload, event_kind } = event;
         const kind = event_kind === "tool_call" || event_kind === "tool_result" ? event_kind : "permission";
-        // Gateway events carry call_id in the payload when item_id is absent.
-        const callId = toolFields(payload).call_id;
-        const id = event.item_id ? `item:${event.item_id}`
-          : typeof callId === "string" && callId ? `call:${callId}` : "";
-        const paired = kind !== "permission" && id && tools.get(id);
-        if (paired && kind === "tool_result") {
-          paired.result = payload;
-          continue;
-        }
-        const info = describeTool(payload);
-        if (paired) {
-          if (paired.kind === "tool_result") paired.result = paired.payload;
-          Object.assign(paired, info, { kind, payload });
-          continue;
-        }
-        const item: ToolItem = { kind, key: event.seq, payload, ...info };
+        const item: ToolItem = { kind, key: event.seq, payload, ...describeTool(payload) };
         if (kind === "permission") item.category = "other";
-        else if (id) tools.set(id, item);
+        if (kind === "tool_call" && id) {
+          const pending = pendingCalls.get(id) ?? [];
+          pending.push(item);
+          pendingCalls.set(id, pending);
+        }
         last.items.push(item);
         last.toolCount += 1;
       }
@@ -917,7 +916,7 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
                     );
                   }
                   const { key, ...tool } = item;
-                  return <ToolEntry key={key} {...tool} live={groupLive} />;
+                  return <ToolEntry key={key} {...tool} live={live} />;
                 })}
               </div>
             </details>

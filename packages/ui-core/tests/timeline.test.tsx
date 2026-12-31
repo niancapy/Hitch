@@ -72,6 +72,44 @@ it("keeps full command input and output in one nested disclosure below a short s
   expect(pre.textContent).toContain("raw output");
 });
 
+it("keeps old output separate when the gateway reuses a call ID for another command", () => {
+  const calls = [
+    event(1, "tool_call", { call_id: "reused", tool_name: "bash", input: { command: "first" } }),
+    event(2, "tool_result", { call_id: "reused", output: "old", is_error: false }),
+    event(3, "tool_call", { call_id: "reused", tool_name: "bash", input: { command: "second" } }),
+  ];
+  const { container, rerender } = render(<Timeline busy events={calls} onRollback={vi.fn()} />);
+  expect(screen.getByText("正在执行 2 条命令")).toBeTruthy();
+  const entries = container.querySelectorAll(".tool-entry");
+  expect(entries).toHaveLength(2);
+  expect(entries[1]!.querySelector(".tool-entry-head")?.textContent).toContain("进行中");
+  expect(entries[1]!.textContent).not.toContain("old");
+  rerender(<Timeline busy={false} onRollback={vi.fn()} events={[
+    ...calls,
+    event(4, "tool_result", { call_id: "reused", output: "interrupted", is_error: true }),
+    event(5, "turn_failed", "interrupted"),
+  ]} />);
+  expect(entries[0]!.querySelector(".tool-entry-pre")?.textContent).toContain("old");
+  expect(entries[0]!.querySelector(".tool-entry-head")?.textContent).toContain("已完成");
+  expect(entries[1]!.querySelector(".tool-entry-pre")?.textContent).toContain("interrupted");
+  expect(entries[1]!.querySelector(".tool-entry-head")?.textContent).toContain("失败");
+});
+
+it("attaches a late result across assistant text without creating a second activity group", () => {
+  const { container } = render(<Timeline busy={false} onRollback={vi.fn()} events={[
+    { ...event(1, "tool_call", { tool_name: "read" }), item_id: "a" },
+    event(2, "assistant_delta", "Progress"),
+    { ...event(3, "tool_result", { output: "late" }), item_id: "a" },
+    event(4, "assistant_delta", " and answer"),
+    event(5, "turn_completed", {}),
+  ]} />);
+  expect(container.querySelectorAll(".activity-group")).toHaveLength(1);
+  expect(screen.getByText("已读取 1 个文件")).toBeTruthy();
+  expect(container.querySelector(".tool-entry-head")?.textContent).toContain("已完成");
+  expect(container.querySelector(".tool-entry-pre")?.textContent).toContain("late");
+  expect(screen.getByText("Progress and answer")).toBeTruthy();
+});
+
 it("counts thinking time separately from tool runtime and falls back for unknown tools and approvals", () => {
   const { container } = render(<Timeline busy={false} onRollback={vi.fn()} events={[
     event(1, "thought_delta", "more"),
