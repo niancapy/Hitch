@@ -5181,7 +5181,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }
 
-  const details = <Tabs.Root value={tab} onValueChange={setTab}>
+  const renderDetails = () => <Tabs.Root value={tab} onValueChange={setTab}>
     <Tabs.List className="row" aria-label="检查器">
       <Tabs.Trigger value="thread">对话信息</Tabs.Trigger>
       <Tabs.Trigger value="diff">Diff{review.annotations.length ? " · " + review.annotations.length : ""}</Tabs.Trigger>
@@ -5196,7 +5196,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </>}
     </Tabs.Content>
     <Tabs.Content value="diff" className="review-inspector">
-      {reviewingInInspector && <>{diff}{error}{feedback}</>}
+      {reviewingInInspector && <>{diff}{workspaceError}{feedback}</>}
     </Tabs.Content>
   </Tabs.Root>;
 
@@ -5408,6 +5408,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
           ? "error"
           : "loading"
     : "idle";
+  const workspaceError =
+    page === "studio" && threadSubscribeState === "error" && gateway.error === effectiveActiveSubError
+      ? null
+      : error;
   const activeChatTabSubscribeBlocked = Boolean(
     activeExistingChatThreadId && threadSubscribeState !== "ready",
   );
@@ -5568,11 +5572,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </div> : activeExistingChatThreadId ? (
         <div className="chat-viewport">
           <div className="history" ref={scroll}>
-            <p role="status">
-              {threadSubscribeState === "error"
-                ? "会话订阅失败，请点击下方「重试加载」重新连接该会话。"
-                : "正在加载会话内容…"}
-            </p>
+            {threadSubscribeState === "loading" && <p role="status">正在加载会话内容…</p>}
           </div>
         </div>
       ) : <WelcomeEmptyState
@@ -5834,7 +5834,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }}>{step < 0 ? <IconChevronLeft size={15} /> : <IconChevronRight size={15} />}</Button>;
   }
 
-  return <Workbench rail={rail} sidebar={sidebar} inspector={details} inspectorOpen={isWorkspaceView && !zen && inspector}
+  return <Workbench rail={rail} sidebar={sidebar} inspector={renderDetails()} inspectorOpen={isWorkspaceView && !zen && inspector}
     onInspectorChange={setInspector} zen={isWorkspaceView && zen}
     sidebarVisible={isWorkspaceView}
     sidebarTitle={approvalsOpen ? "审批待办" : "工作区列表"}
@@ -6176,7 +6176,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {!launcher && !newProjectOpen && !shellMenu && !handoffTarget && !tuiTarget && !renamingProject && !renamingWorkspace && !managedProject && !reviewingInInspector && (
       <>
         {degradedNotice}
-        {!approvalSheetOpen && error}
+        {!approvalSheetOpen && workspaceError}
       </>
     )}
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}

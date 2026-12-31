@@ -1,5 +1,5 @@
 import { Fragment, memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { IconCheck, IconCopy } from "./icons";
+import { IconAlertTriangle, IconCheck, IconCopy } from "./icons";
 import { tokenizeCode } from "./markdownSyntax";
 import { Button } from "./primitives";
 
@@ -794,6 +794,18 @@ function fallbackCopyText(text: string): boolean {
   }
 }
 
+function IconWrap() {
+  return (
+    <svg
+      width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+      focusable={false} className="hitch-icon" style={{ strokeWidth: 1.35 }}
+    >
+      <path d="M3 5h18M3 11h14a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h5" />
+    </svg>
+  );
+}
+
 type CodeBlockViewProps = {
   language: string;
   code: string;
@@ -801,6 +813,7 @@ type CodeBlockViewProps = {
 };
 
 const CodeBlockView = memo(function CodeBlockView({ language, code, unclosed }: CodeBlockViewProps) {
+  const [wrapped, setWrapped] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<{ status: "copied" | "failed"; code: string } | null>(null);
   const mountedRef = useRef(true);
   const copySeqRef = useRef(0);
@@ -873,30 +886,45 @@ const CodeBlockView = memo(function CodeBlockView({ language, code, unclosed }: 
 
   const tokens = useMemo(() => tokenizeCode(code, language), [code, language]);
   const copyState = copyFeedback && copyFeedback.code === code ? copyFeedback.status : "idle";
-  const displayLang = language || "text";
   const copyLabel =
-    copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制";
-  const copyAria =
     copyState === "copied" ? "已复制代码" : copyState === "failed" ? "复制代码失败" : "复制代码";
+  const CopyIcon = copyState === "copied" ? IconCheck : copyState === "failed" ? IconAlertTriangle : IconCopy;
+  const actions = (
+    <div className={language ? "md-code-actions" : "md-code-floating-actions"}>
+      <Button
+        type="button"
+        className={`md-code-wrap${wrapped ? " is-active" : ""}`}
+        aria-pressed={wrapped}
+        aria-label="切换自动折行"
+        title={wrapped ? "关闭自动折行" : "开启自动折行"}
+        onClick={() => setWrapped(value => !value)}
+      >
+        <IconWrap />
+      </Button>
+      <Button
+        type="button"
+        className={copyState === "copied" ? "md-code-copy is-copied" : "md-code-copy"}
+        aria-label={copyLabel}
+        title={copyLabel}
+        onClick={handleCopy}
+      >
+        <CopyIcon size={13} />
+      </Button>
+    </div>
+  );
 
   return (
     <div
-      className="md-code-block"
-      data-language={displayLang}
+      className={`md-code-block${wrapped ? " is-wrapped" : ""}${language ? "" : " is-langless"}`}
+      data-language={language || "text"}
       data-streaming={unclosed ? "true" : undefined}
     >
-      <div className="md-code-header">
-        <span className="md-code-lang">{displayLang}</span>
-        <Button
-          type="button"
-          className={copyState === "copied" ? "md-code-copy is-copied" : "md-code-copy"}
-          aria-label={copyAria}
-          onClick={handleCopy}
-        >
-          {copyState === "copied" ? <IconCheck size={13} /> : <IconCopy size={13} />}
-          <span>{copyLabel}</span>
-        </Button>
-      </div>
+      {language ? (
+        <div className="md-code-header">
+          <span className="md-code-lang">{language}</span>
+          {actions}
+        </div>
+      ) : actions}
       <pre className="md-code-pre">
         <code className={language ? `md-code language-${language}` : "md-code"}>
           {tokens.map((tok, idx) =>

@@ -187,6 +187,28 @@ describe("Item 83 W2-A ui-core components", () => {
     expect(onOpenRecentThread).toHaveBeenCalledWith("thr-9");
   });
 
+  it("keeps Home shortcuts accessible when engine setup gives way to the ready state", () => {
+    const props = { workspaceName: "Home", isHome: true, onNewChat: vi.fn(), onNewTerminal: vi.fn() };
+    const onEnableDetected = vi.fn();
+    const { rerender } = render(
+      <WorkspaceEmptyState
+        {...props}
+        onboarding={{ detectedLabels: ["Codex"], onEnableDetected, onOpenSettings: vi.fn() }}
+      />,
+    );
+    const region = screen.getByRole("region", { name: "工作区 Home 空态" });
+    const home = within(region);
+    const guide = within(home.getByRole("region", { name: "引擎就绪引导" }));
+    fireEvent.click(guide.getByRole("button", { name: "一键启用检测到的引擎" }));
+    expect(onEnableDetected).toHaveBeenCalledOnce();
+
+    rerender(<WorkspaceEmptyState {...props} />);
+    expect(home.queryByRole("region", { name: "引擎就绪引导" })).toBeNull();
+    expect(region.querySelector(".hitch-logo")?.getAttribute("aria-hidden")).toBe("true");
+    fireEvent.click(home.getByRole("button", { name: "新建 Agent 对话" }));
+    expect(props.onNewChat).toHaveBeenCalledOnce();
+  });
+
   it("Composer hides node/dir switchers when workspaceLocked and displays read-only workspace context + 3-tier permission selector", () => {
     const onPermChange = vi.fn();
     render(

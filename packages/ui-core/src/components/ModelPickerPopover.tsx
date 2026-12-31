@@ -460,6 +460,7 @@ export function ModelPickerPopover({
     activeModelMeta?.defaultEffort ?? activeEngine?.defaultEffort,
   );
   const triggerEffortLabel = formatReasoningEffortLabel(effectiveEffort);
+  const triggerLabel = triggerEffortLabel ? `${triggerModelLabel} ${triggerEffortLabel}` : triggerModelLabel;
 
   // Determine supported reasoning efforts for the currently viewed / active model
   const sliderEngine = viewedEngine ?? activeEngine;
@@ -933,7 +934,8 @@ export function ModelPickerPopover({
         ref={triggerRef}
         type="button"
         className={`orca-model-trigger${isOpen ? " is-open" : ""}`}
-        aria-label={`选择模型与智能体：${triggerModelLabel}${triggerEffortLabel ? ` ${triggerEffortLabel}` : ""}`}
+        aria-label={`选择模型与智能体：${triggerLabel}`}
+        title={triggerLabel}
         aria-haspopup="dialog"
         aria-expanded={isOpen}
         disabled={disabled || engineOptions.length === 0}

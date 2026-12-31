@@ -179,6 +179,58 @@ it("MessageQueueTray keeps user-collapsed state across new enqueued items and sh
   expect(onRemove).toHaveBeenCalledWith("q-2");
 });
 
+it("attaches only queued rows to the dock and keeps a collapsed tray closed across a drained queue", () => {
+  const item = makeQueued({ queue_id: "q1", position: 1, text: "Review", attachments: ["src/a.ts"] });
+  const props = {
+    nodes, snapshot, busy: false, threadRunning: true, text: "",
+    onTextChange: vi.fn(), onNodeChange: vi.fn(), onSend: vi.fn(), onEnqueue: vi.fn(), onCancel: vi.fn(),
+  };
+  const { rerender } = render(<Composer {...props} queueItems={[item]} approvalBar={<div>待审批</div>} />);
+  const tray = screen.getByRole("region", { name: "待发送排队消息" });
+  const dock = screen.getByLabelText("消息").closest(".composer-dock")!;
+  expect(dock.matches(".has-queue-tray.has-approval-bar")).toBe(true);
+  expect(tray.matches(".queue-tray.composer-tray-attached")).toBe(true);
+  expect(tray.nextElementSibling).toBe(screen.getByLabelText("消息").closest("form"));
+  expect(within(tray).getByText("附件 1").title).toBe("src/a.ts");
+  expect(screen.getByRole("button", { name: "加入队列" }).matches(":disabled")).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "中止本轮" }));
+  expect(props.onCancel).toHaveBeenCalledOnce();
+  expect(props.onEnqueue).not.toHaveBeenCalled();
+
+  fireEvent.click(within(tray).getByRole("button", { name: /待发送队列/ }));
+  rerender(<Composer {...props} queueItems={[{ ...item, status: "dispatched" }]} />);
+  expect(dock.matches(".has-queue-tray, .has-approval-bar")).toBe(false);
+  expect(screen.queryByLabelText("待发送排队消息")).toBeNull();
+  rerender(<Composer {...props} queueItems={[{ ...item, queue_id: "q2" }]} />);
+  expect(dock.classList.contains("has-queue-tray")).toBe(true);
+  expect(screen.getByRole("button", { name: /待发送队列/ }).getAttribute("aria-expanded")).toBe("false");
+});
+
+it("keeps engine setup out of the queue edit toolbar when all engines are disabled", () => {
+  const onOpenSettings = vi.fn();
+  render(
+    <Composer
+      nodes={nodes}
+      snapshot={{ ...snapshot, agent_configs: [] }}
+      busy={false}
+      text=""
+      onTextChange={vi.fn()}
+      onNodeChange={vi.fn()}
+      onSend={vi.fn()}
+      onOpenSettings={onOpenSettings}
+      queueItems={[makeQueued({ queue_id: "q1", position: 1, text: "Review" })]}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "编辑第 1 条排队消息" }));
+  const setup = screen.getByRole("button", { name: "前往启用引擎" });
+  expect(setup.closest(".composer-edit-banner")).not.toBeNull();
+  expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("o3");
+  fireEvent.click(setup);
+  expect(onOpenSettings).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(screen.getByRole("button", { name: "前往启用引擎" }).closest(".composer-toolbar")).not.toBeNull();
+});
+
 it("Composer supports enqueueing while busy, in-place queue editing with lossless draft stash/restore, Escape cancel, and removal", async () => {
   const onSend = vi.fn().mockResolvedValue(true);
   const onEnqueue = vi.fn().mockResolvedValue(true);

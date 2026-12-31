@@ -2,18 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import type {
   AdapterKind,
   InboxResolvePermissionParams,
-  PermissionDecision,
   PermissionMode,
   PermissionRequest,
 } from "@hitch/protocol";
 import {
-  IconCheck,
   IconChevronLeft,
   IconChevronRight,
-  IconClose,
   IconFileCode,
-  IconShieldAlert,
-  IconShieldCheck,
+  IconShield,
 } from "../icons";
 import { Button, Input } from "../primitives";
 
@@ -87,12 +83,6 @@ function parseApprovalSummary(raw: string): ParsedApprovalSummary | null {
   } catch {
     return null;
   }
-}
-
-function resolveRejectDecision(options: readonly PermissionDecision[]): PermissionDecision | null {
-  if (options.includes("reject_once")) return "reject_once";
-  if (options.includes("reject_always")) return "reject_always";
-  return null;
 }
 
 export function ThreadApprovalBar({
@@ -216,7 +206,7 @@ export function ThreadApprovalBar({
   const target = { target_node_id: node_id, request_id };
   const allowOnceEnabled = options.includes("allow_once");
   const allowAlwaysEnabled = options.includes("allow_always");
-  const rejectDecision = resolveRejectDecision(options);
+  const rejectOnceEnabled = options.includes("reject_once");
   const total = requests.length;
   const isResolving = Boolean(busy || pendingRequestIds?.has(request_id));
   const guardNow = switchGuardUntilRef.current;
@@ -254,6 +244,7 @@ export function ThreadApprovalBar({
   return (
     <section
       className="approval-bar"
+      data-request-id={request_id}
       role="region"
       aria-label="当前会话待审批"
       aria-live="polite"
@@ -269,15 +260,13 @@ export function ThreadApprovalBar({
     >
       <div className="approval-bar-header">
         <div key={`title:${request_id}`} className="approval-bar-title-group">
-          <span className="status-dot warn" aria-hidden="true" />
-          <IconShieldAlert size={15} className="approval-bar-icon" />
-          <span className="approval-bar-title">等待审批</span>
+          <IconShield size={15} className="approval-bar-icon" />
           <code className="approval-bar-tool" title={tool_name}>
             {tool_name}
           </code>
         </div>
         <div className="approval-bar-meta">
-          <span className="badge badge-warn tabular approval-bar-count">
+          <span className="tabular approval-bar-count">
             {total > 1 ? `${activeIndex + 1} / ${total} 待审批` : "1 项待审批"}
           </span>
           {total > 1 && (
@@ -332,7 +321,7 @@ export function ThreadApprovalBar({
           {structuredSummary.filePath && (
             <div className="approval-bar-file">
               <IconFileCode size={13.5} />
-              <code>{structuredSummary.filePath}</code>
+              <code title={structuredSummary.filePath}>{structuredSummary.filePath}</code>
             </div>
           )}
           {structuredSummary.explanation && (
@@ -349,10 +338,12 @@ export function ThreadApprovalBar({
         </pre>
       )}
 
-      <div key={`footer:${request_id}`} className="approval-bar-footer">
+      <div key={request_id} className="approval-bar-footer">
         <div className="approval-bar-reason">
           <Input
-            aria-label={"审批拒绝理由 " + request_id}
+            className="approval-reason-input"
+            aria-label={`审批拒绝理由 ${request_id}`}
+            autoComplete="off"
             placeholder="拒绝理由（可选）"
             value={reasonDraft}
             disabled={isResolving}
@@ -373,8 +364,7 @@ export function ThreadApprovalBar({
             disabled={actionDisabled || !allowOnceEnabled}
             onClick={() => submitDecision(request_id, { ...target, decision: "allow_once" })}
           >
-            <IconCheck size={13.5} />
-            <span>允许一次</span>
+            允许一次
           </Button>
           <Button
             key={`allow-always:${request_id}`}
@@ -384,25 +374,22 @@ export function ThreadApprovalBar({
             title={allowAlwaysEnabled ? "本会话始终允许该工具" : "当前工具仅支持单次放行"}
             onClick={() => submitDecision(request_id, { ...target, decision: "allow_always" })}
           >
-            <IconShieldCheck size={13.5} />
-            <span>始终允许</span>
+            始终允许
           </Button>
           <Button
             key={`reject:${request_id}`}
             data-request-id={request_id}
             className="danger danger-outline approval-action-btn"
-            disabled={actionDisabled || !rejectDecision}
+            disabled={actionDisabled || !rejectOnceEnabled}
             onClick={() => {
-              if (!rejectDecision) return;
               submitDecision(request_id, {
                 ...target,
-                decision: rejectDecision,
+                decision: "reject_once",
                 ...(trimmedReason ? { reason: trimmedReason } : {}),
               });
             }}
           >
-            <IconClose size={13.5} />
-            <span>拒绝</span>
+            拒绝
           </Button>
         </div>
       </div>

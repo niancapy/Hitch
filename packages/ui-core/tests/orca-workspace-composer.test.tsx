@@ -7,6 +7,7 @@ import type {
 } from "@hitch/protocol";
 import {
   Composer,
+  WelcomeEmptyState,
 } from "../src";
 
 afterEach(() => {
@@ -95,6 +96,30 @@ const richCapabilities: CachedAgentCapability[] = [
 ];
 
 describe("Item 76-B: Minimalist Orca Composer & unified ModelPickerPopover", () => {
+  it("keeps the welcome shortcuts compact and switches to engine setup while probing", () => {
+    const onClick = vi.fn();
+    const actions = [{ id: "chat", icon: "chat" as const, title: "开始对话", description: "发送第一条消息", onClick }];
+    const { rerender } = render(<WelcomeEmptyState deviceName="Local" actions={actions} />);
+    const welcome = screen.getByRole("region", { name: "开始工作" });
+    expect(welcome.classList.contains("welcome-minimal")).toBe(true);
+    const chat = within(welcome).getByRole("button", { name: "开始对话" });
+    expect(chat.closest(".welcome-actions.is-compact")).not.toBeNull();
+    expect(chat.title).toBe("发送第一条消息");
+    fireEvent.click(chat);
+    expect(onClick).toHaveBeenCalledOnce();
+
+    const onboarding = { detectedLabels: [], onOpenSettings: vi.fn(), onRetryProbe: vi.fn() };
+    rerender(<WelcomeEmptyState actions={[]} onboarding={{ ...onboarding, probing: true }} />);
+    expect(welcome.classList.contains("welcome-minimal")).toBe(false);
+    const setup = within(screen.getByRole("region", { name: "引擎就绪引导" }));
+    expect(setup.queryByRole("button", { name: "重新探测" })).toBeNull();
+    fireEvent.click(setup.getByRole("button", { name: "前往设备设置查看安装指引" }));
+    expect(onboarding.onOpenSettings).toHaveBeenCalledOnce();
+    rerender(<WelcomeEmptyState actions={[]} onboarding={onboarding} />);
+    fireEvent.click(setup.getByRole("button", { name: "重新探测" }));
+    expect(onboarding.onRetryProbe).toHaveBeenCalledOnce();
+  });
+
   it("renders zero native <select>, zero emojis, switches engines, searches across engines, refreshes capabilities, adjusts reasoning slider, and uses custom node/permission popovers", async () => {
     const onSend = vi.fn().mockResolvedValue(true);
     const onNodeChange = vi.fn();
@@ -129,6 +154,8 @@ describe("Item 76-B: Minimalist Orca Composer & unified ModelPickerPopover", () 
 
     // Open unified Orca model picker popover
     const modelTrigger = screen.getByRole("button", { name: /选择模型与智能体/ });
+    expect(modelTrigger.title).toBe("gpt-5.4 高");
+    expect(modelTrigger.nextElementSibling).toBe(screen.getByRole("button", { name: "发送" }).parentElement);
     expect(modelTrigger.textContent).toContain("gpt-5.4");
     expect(modelTrigger.textContent).toContain("高");
     fireEvent.click(modelTrigger);
@@ -175,7 +202,8 @@ describe("Item 76-B: Minimalist Orca Composer & unified ModelPickerPopover", () 
     expect(onPermissionModeChange).toHaveBeenCalledWith("auto", 1);
 
     // Custom node selector popover in context bar below composer
-    fireEvent.click(screen.getByRole("button", { name: /目标设备/ }));
+    const context = screen.getByRole("group", { name: "运行上下文" });
+    fireEvent.click(within(context).getByRole("button", { name: /目标设备/ }));
     const nodeMenu = screen.getByRole("menu", { name: "选择运行设备" });
     fireEvent.click(within(nodeMenu).getByRole("menuitemradio", { name: /100\.114\.158\.30/ }));
     expect(onNodeChange).toHaveBeenCalledWith("remote-1");

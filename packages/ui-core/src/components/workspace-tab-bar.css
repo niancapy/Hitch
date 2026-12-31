@@ -349,10 +349,15 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  padding: 32px 24px;
-  gap: 16px;
+  justify-content: safe center;
+  padding: 24px 16px;
+  gap: 14px;
   overflow-y: auto;
+}
+
+.ws-empty-state > * {
+  flex-shrink: 0;
+  max-width: min(100%, 480px);
 }
 
 .ws-empty-header {
@@ -361,26 +366,23 @@
   align-items: center;
   gap: 6px;
   text-align: center;
-  max-width: 480px;
+  overflow-wrap: anywhere;
 }
 
 .ws-empty-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: var(--bg-elevated);
+  width: 40px;
+  height: 40px;
+  padding: 5px;
+  border-radius: 50%;
   border: 1px solid var(--border-subtle);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-secondary);
-  margin-bottom: 4px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
 }
 
 .ws-empty-title {
   margin: 0;
   font-size: 18px;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--text-primary);
 }
@@ -391,8 +393,13 @@
   justify-content: center;
   flex-wrap: wrap;
   gap: 6px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-muted);
+}
+
+.ws-empty-meta > span + span::before {
+  content: "·";
+  margin-inline-end: 6px;
 }
 
 .ws-empty-path {
@@ -406,29 +413,26 @@
   align-items: center;
   justify-content: center;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 6px;
 }
 
 .ws-empty-actions .btn {
-  min-width: 148px;
-  height: 36px;
-  border-radius: var(--radius-md);
-  justify-content: center;
-  gap: 8px;
+  gap: 6px;
+  padding-inline: 10px;
 }
 
 .ws-empty-recent {
   width: 100%;
-  max-width: 420px;
+  max-width: 360px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   margin-top: 8px;
 }
 
 .ws-empty-recent-title {
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-muted);
   padding: 0 8px 4px;
 }
@@ -438,19 +442,18 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 36px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--text-primary);
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
   font-size: 12.5px;
   text-align: left;
   cursor: pointer;
 }
 
 .ws-empty-recent-item:hover:not(:disabled) {
-  border-color: var(--border-strong);
+  color: var(--text-primary);
   background: var(--bg-hover);
 }
 
