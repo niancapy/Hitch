@@ -286,7 +286,8 @@ button.orca-search-clear {
 .orca-sidebar :is(.orca-workspace-btn, .orca-session-link):hover { background: var(--bg-hover); }
 .orca-sidebar :is(.orca-workspace-btn, .orca-session-link)[aria-pressed="true"] {
   background: var(--bg-active);
-  color: var(--accent);
+  color: var(--text-primary);
+  font-weight: 500;
 }
 .orca-workspace-btn > span.truncate { flex: 1; }
 .orca-workspace-btn small { max-width: 45%; }

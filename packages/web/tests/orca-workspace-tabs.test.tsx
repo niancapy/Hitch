@@ -277,7 +277,8 @@ async function mountApp(options: {
         calls.push({ method, params });
         const reply = replies[method];
         const result = typeof reply === "function" ? reply(params) : reply;
-        socket.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, result }) });
+        const response = result instanceof Error ? { error: { code: -32000, message: result.message } } : { result };
+        socket.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, ...response }) });
       },
     };
     queueMicrotask(() => socket.onopen?.());
@@ -428,6 +429,54 @@ it("Orca mirrors open sessions between the collapsible project tree and the top 
   fireEvent.click(group().getAllByRole("button", { name: "关闭标签 新对话" })[1]!);
   expect(tabs.getAllByRole("button", { name: "新对话" })).toHaveLength(1);
   expect(screen.getByDisplayValue("草稿一")).toBeTruthy();
+});
+
+it("leaves Escape to the IME until composition ends", async () => {
+  await mountApp();
+  const hosts = screen.getByRole("button", { name: "网格主机" });
+  await act(async () => fireEvent.click(hosts));
+  fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+  expect(hosts.getAttribute("aria-pressed")).toBe("true");
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.getByRole("button", { name: "工作区" }).getAttribute("aria-pressed")).toBe("true");
+});
+
+it.each([
+  ["重命名工程", "project.upsert"],
+  ["重命名别名 Mac 主仓库", "mount.upsert"],
+])("discards only the failed %s error when cancelling back to management", async (action, method) => {
+  await mountApp({ replies: { [method]: new Error("名称冲突"), "mount.delete": { deleted: false } } });
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  const panel = () => within(screen.getByRole("dialog", { name: "工程工作区管理" }));
+  click("管理 Hitch 工程工作区");
+  click(action);
+  click("保存名称");
+  await act(async () => click("关闭"));
+  expect(screen.getByRole("alert").textContent).toContain("名称冲突");
+  click("取消");
+  expect(panel().queryByRole("alert")).toBeNull();
+  click("解绑 Mac 主仓库");
+  await act(async () => click("确认解绑"));
+  expect(panel().getByRole("alert").textContent).toContain("挂载点删除失败");
+  click(action);
+  click("取消");
+  expect(panel().getByRole("alert").textContent).toContain("挂载点删除失败");
+});
+
+it("removes only the unbound mount from hidden and collapsed preferences after successful deletion", async () => {
+  const prefs = { hiddenWorkspaceIds: ["mnt-mac", "mnt-win"], collapsedWorkspaceIds: ["mnt-win", "mnt-mac"] };
+  const { storage } = await mountApp({
+    initialStorage: { "hitch.sidebar.prefs": JSON.stringify(prefs) },
+    replies: { "mount.delete": vi.fn().mockReturnValueOnce({ deleted: false }).mockReturnValue({ deleted: true }) },
+  });
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  const saved = () => JSON.parse(storage.get("hitch.sidebar.prefs")!);
+  click("管理 Hitch 工程工作区");
+  click("解绑 Mac 主仓库");
+  await act(async () => click("确认解绑"));
+  expect(saved()).toEqual(prefs);
+  await act(async () => click("确认解绑"));
+  expect(saved()).toEqual({ hiddenWorkspaceIds: ["mnt-win"], collapsedWorkspaceIds: ["mnt-win"] });
 });
 
 it("Orca manages only the selected project's mounts and locks a newly bound remote draft", async () => {

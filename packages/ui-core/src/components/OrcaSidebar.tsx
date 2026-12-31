@@ -353,7 +353,8 @@ export function OrcaSidebar({
     const offline = ws?.isRemote && !onlineDevices.some(node => node.id === ws.mount.node_id && node.online);
     const device = !ws ? "未绑定目录" : ws.isRemote ? ws.nodeName : "本机";
     const stats = ws ?? homeStats;
-    const filter = query && ![name, ws?.project.name, device, ws?.mount.local_path].some(v => v?.toLowerCase().includes(query));
+    const filter = query && ![name, ws?.project.name, device, ws?.nodeName, ws?.mount.local_path]
+      .some(v => v?.toLowerCase().includes(query));
     const matches = (items: WorkspaceTabItem[] = []) =>
       filter ? items.filter(item => item.label.toLowerCase().includes(query)) : items;
     const tabs = matches(sessions?.get(id));

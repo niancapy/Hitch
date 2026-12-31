@@ -928,8 +928,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const createWsBusyRef = useRef(false);
   const [createWsError, setCreateWsError] = useState("");
   const createWsDraftMountIdRef = useRef<string | null>(null);
-  const [renamingWorkspace, setRenamingWorkspace] = useState<{ mount: ProjectMount; value: string } | null>(null);
-  const [renamingProject, setRenamingProject] = useState<{ project: ProjectSummary; value: string } | null>(null);
+  const [renamingWorkspace, setRenamingWorkspace] = useState<{ mount: ProjectMount; value: string; error?: string } | null>(null);
+  const [renamingProject, setRenamingProject] = useState<{ project: ProjectSummary; value: string; error?: string } | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const newProjectOpenRef = useRef(newProjectOpen);
   newProjectOpenRef.current = newProjectOpen;
@@ -3216,6 +3216,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
+      if (e.isComposing) return;
       const inTerminal = Boolean((e.target as Element | null)?.closest?.(".xterm"));
       const key = e.key.toLowerCase();
       if (key === "escape" && (pageRef.current !== "studio" || zen) && !e.defaultPrevented &&
@@ -4109,10 +4110,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
     </div>
   );
 
-  const error = gateway.error && <div role="alert" className="row">
-    <span className="grow">{gateway.error}</span>
-    <Button aria-label="关闭错误" onClick={() => gateway.setError("")}><IconClose size={14} /></Button>
-  </div>;
+  function errorAlert(message: string | undefined, clear: (message: string) => void) {
+    return message && <div role="alert" className="row">
+      <span className="grow">{message}</span>
+      <Button aria-label="关闭错误" onClick={() => clear("")}><IconClose size={14} /></Button>
+    </div>;
+  }
+  const error = errorAlert(gateway.error, setError);
+  const canCancelRename = !busy || state !== "connected";
+  const setWorkspaceRenameError = (error: string) => setRenamingWorkspace(cur => cur && { ...cur, error });
+  const setProjectRenameError = (error: string) => setRenamingProject(cur => cur && { ...cur, error });
   const reviewingInInspector = !zen && inspector && tab === "diff" && page === "studio";
   const approvalSheetOpen = page === "studio" && approvalsOpen && !sidebarCollapsed && !zen &&
     window.matchMedia("(max-width: 1000px)").matches;
@@ -4637,7 +4644,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   async function removeWorkspace(id: string) {
-    if (await gateway.deleteMount(id) && activeWorkspaceIdRef.current === id) selectWorkspace(HOME_WORKSPACE_ID);
+    if (!await gateway.deleteMount(id)) return;
+    updateSidebarPrefs(cur => ({
+      ...cur,
+      hiddenWorkspaceIds: cur.hiddenWorkspaceIds?.filter(mountId => mountId !== id),
+      collapsedWorkspaceIds: cur.collapsedWorkspaceIds?.filter(mountId => mountId !== id),
+    }));
+    if (activeWorkspaceIdRef.current === id) selectWorkspace(HOME_WORKSPACE_ID);
   }
 
   function handleWorkspaceContextMenu(ws: SidebarWorkspaceItem, event: MouseEvent) {
@@ -6019,7 +6032,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     <Dialog
       title="重命名工作区"
       open={Boolean(renamingWorkspace)}
-      onOpenChange={open => { if (!open) setRenamingWorkspace(null); }}
+      onOpenChange={open => { if (!open && canCancelRename) setRenamingWorkspace(null); }}
     >
       {renamingWorkspace && (
         <form className="stack" onSubmit={e => {
@@ -6037,7 +6050,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             worktree_include: target.mount.worktree_include,
             setup_commands: target.mount.setup_commands,
             verify_commands: target.mount.verify_commands,
-          }).then(ok => { if (ok) setRenamingWorkspace(null); });
+          }, setWorkspaceRenameError).then(ok => { if (ok) setRenamingWorkspace(null); });
         }}>
           <label className="stack">
             <span>工作区名称（留空则恢复默认目录名）</span>
@@ -6049,17 +6062,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
             />
           </label>
           <div className="row justify-end">
-            <Button disabled={busy} onClick={() => setRenamingWorkspace(null)}>取消</Button>
+            <Button disabled={!canCancelRename} onClick={() => setRenamingWorkspace(null)}>取消</Button>
             <Button type="submit" disabled={busy} className="primary">保存名称</Button>
           </div>
-          {error}
+          {errorAlert(renamingWorkspace.error, setWorkspaceRenameError)}
         </form>
       )}
     </Dialog>
     <Dialog
       title="重命名项目"
       open={Boolean(renamingProject)}
-      onOpenChange={open => { if (!open) setRenamingProject(null); }}
+      onOpenChange={open => { if (!open && canCancelRename) setRenamingProject(null); }}
     >
       {renamingProject && (
         <form className="stack" onSubmit={e => {
@@ -6073,7 +6086,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             conventions_path: target.project.conventions_path,
             max_auto_cycles: target.project.max_auto_cycles,
             verify_commands: target.project.verify_commands,
-          }).then(ok => { if (ok) setRenamingProject(null); });
+          }, setProjectRenameError).then(ok => { if (ok) setRenamingProject(null); });
         }}>
           <label className="stack">
             <span>项目名称</span>
@@ -6086,10 +6099,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
             />
           </label>
           <div className="row justify-end">
-            <Button disabled={busy} onClick={() => setRenamingProject(null)}>取消</Button>
+            <Button disabled={!canCancelRename} onClick={() => setRenamingProject(null)}>取消</Button>
             <Button type="submit" disabled={busy} className="primary">保存名称</Button>
           </div>
-          {error}
+          {errorAlert(renamingProject.error, setProjectRenameError)}
         </form>
       )}
     </Dialog>

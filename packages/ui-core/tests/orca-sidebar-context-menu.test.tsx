@@ -162,6 +162,28 @@ describe("Orca ContextMenu component", () => {
 });
 
 describe("OrcaSidebar 2-layer hierarchy (Projects -> Workspaces)", () => {
+  it("keeps open sessions when the local device name matches and narrows title-only matches", () => {
+    render(<OrcaSidebar
+      projects={[sampleProject]} mounts={[{ ...sampleMount, node_id: "local" }]}
+      threads={[]} terminals={[]} localNodeId="local"
+      onlineDevices={[{ id: "local", name: "MacBook", online: true }]}
+      activeWorkspaceId="m-1" busy={false} shortcutLabel="⌘K"
+      sessions={new Map([["m-1", [
+        { id: "chat", kind: "chat", label: "修复搜索" },
+        { id: "pty/1", kind: "terminal", label: "zsh" },
+      ]]])}
+      onOpenCommandPalette={vi.fn()} onSelectWorkspace={vi.fn()}
+    />);
+    const search = screen.getByLabelText("筛选项目与工作区");
+    fireEvent.change(search, { target: { value: "macbook" } });
+    const group = within(screen.getByRole("group", { name: "poke-friends-mmo 下的会话" }));
+    expect(group.getByRole("button", { name: "切换到 修复搜索" })).toBeTruthy();
+    expect(group.getByRole("button", { name: "切换到 zsh" })).toBeTruthy();
+    fireEvent.change(search, { target: { value: "搜索" } });
+    expect(group.getByRole("button", { name: "切换到 修复搜索" })).toBeTruthy();
+    expect(group.queryByRole("button", { name: "切换到 zsh" })).toBeNull();
+  });
+
   it("renders Home entry, Projects groups -> Workspaces with remote node badge, active counts, and context menus, with zero flat thread/terminal clutter", () => {
     const onSelectWorkspace = vi.fn();
     const onCreateWorkspace = vi.fn();
