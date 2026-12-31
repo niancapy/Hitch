@@ -101,6 +101,39 @@ describe("Composer engine selection", () => {
     expect(onSend).toHaveBeenLastCalledWith(expect.objectContaining({ adapter: { slot: "codex" } }));
   });
 
+  it.each([false, true])("requires a deliberate choice after the original engine is disabled (running=%s)", async running => {
+    const snapshot = makeSnapshot();
+    const onSend = vi.fn().mockResolvedValue(true);
+    const onEnqueue = vi.fn().mockResolvedValue(true);
+    const props = {
+      nodes: [], threadId: "thr-codex-1", adapter: { slot: "codex" } as const, busy: false,
+      threadRunning: running, text: "keep private", onTextChange: vi.fn(), onNodeChange: vi.fn(), onSend, onEnqueue,
+    };
+    const disabled = { ...snapshot, agent_configs: snapshot.agent_configs.slice(1) };
+    const { rerender } = render(<Composer {...props} snapshot={running ? snapshot : disabled} />);
+    if (running) rerender(<Composer {...props} snapshot={disabled} />);
+    const submit = screen.getByRole("button", { name: running ? "加入队列" : "发送" }) as HTMLButtonElement;
+    fireEvent.submit(submit.form!);
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onEnqueue).not.toHaveBeenCalled();
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /Claude/ }));
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "使用该引擎默认模型" }));
+    expect(submit.disabled).toBe(false);
+    await act(async () => { fireEvent.click(submit); });
+    if (running) {
+      expect(onEnqueue).toHaveBeenCalledWith("keep private", expect.objectContaining({
+        agent_slot: "claude", model: "claude-sonnet-4-5", effort: "high",
+      }), "keep private");
+    } else {
+      expect(onSend).toHaveBeenCalledWith(expect.objectContaining({
+        adapter: { slot: "claude" }, model: "claude-sonnet-4-5", effort: "high",
+      }));
+    }
+  });
+
   it("keeps preview effort local until selection and supports restricted storage", async () => {
     const blocked = () => { throw new Error("storage disabled"); };
     vi.stubGlobal("localStorage", { getItem: blocked, setItem: blocked });

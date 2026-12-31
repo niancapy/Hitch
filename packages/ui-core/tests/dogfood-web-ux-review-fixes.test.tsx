@@ -322,7 +322,7 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
 });
 
 describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
-  it("[P1-4] clearing both existing model and non-empty effort resolves effective default model or requests the engine default explicitly", () => {
+  it("[P1-4] clearing both existing model and non-empty effort resolves effective default model or warns when the engine cannot clear its pinned model", () => {
     const modelEvent = {
       thread_id: "t-1",
       turn_id: "turn-1",
@@ -399,11 +399,10 @@ describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
     fireEvent.click(within(dlgB).getByRole("button", { name: "手动输入模型 ID…" }));
     fireEvent.change(within(dlgB).getByLabelText("自定义模型 ID"), { target: { value: "" } });
     fireEvent.click(within(dlgB).getByRole("button", { name: "应用" }));
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("默认模型");
+    expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
-    expect(onSendDefault).toHaveBeenCalledWith(expect.objectContaining({
-      model: "", effort: null, modelChanged: true, effortChanged: true,
-    }));
+    expect(onSendDefault).not.toHaveBeenCalled();
 
     unmountB();
 

@@ -325,6 +325,46 @@ describe("Item 83 W3-OMP-Fix3 regressions (1 P0 + 7 P1)", () => {
     },
   );
 
+  function pushModel(sockets: FakeSocket[], seq: number, slot: string, model: string) {
+    act(() => {
+      const event = {
+        thread_id: "thr-codex-a", turn_id: "model-" + seq, seq, item_id: null, created_at_ms: 1000 + seq,
+        event_kind: "model_changed", payload: { thread_id: "thr-codex-a", adapter: { slot }, model, effort: "medium" },
+      };
+      sockets.at(-1)?.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", method: "event.thread_event", params: { event } }) });
+    });
+  }
+
+  it("restores the draft when another client supersedes an in-flight switch", async () => {
+    let reply!: (thread: ThreadSummary) => void;
+    const { calls, sockets, dialog, textarea } = await mountCodex({
+      "thread.set_model": () => new Promise<ThreadSummary>(resolve => { reply = resolve; }),
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "使用该引擎默认模型" }));
+    fireEvent.change(textarea, { target: { value: "only for Claude" } });
+    await act(async () => { fireEvent.submit(textarea.form!); });
+    pushModel(sockets, 2, "codex", "gpt-5");
+    await act(async () => { reply(makeThread("thr-codex-a", { adapter: { slot: "claude" }, last_seq: 1 })); });
+    expect(calls.some(c => c.method === "thread.prompt")).toBe(false);
+    expect(screen.getByRole("button", { name: "Codex · thr-code" }).getAttribute("aria-pressed")).toBe("true");
+    expect(textarea.value).toBe("only for Claude");
+  });
+
+  it("projects model changes from another client without treating them as a running handoff", async () => {
+    const { calls, sockets, textarea } = await mountCodex({});
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.change(textarea, { target: { value: "continue on the updated model" } });
+    pushModel(sockets, 2, "claude", "claude-opus");
+    pushModel(sockets, 1, "codex", "gpt-5");
+    expect(screen.getByRole("button", { name: "Claude · thr-code" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("claude-opus中");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "发送" })); });
+    expect(calls.some(c => c.method === "thread.set_model" || c.method === "thread.create")).toBe(false);
+    expect(calls.find(c => c.method === "thread.prompt")?.params).toMatchObject({
+      thread_id: "thr-codex-a", text: "continue on the updated model",
+    });
+  });
+
   it("freezes the new engine, model and effort in the queue without changing the running turn", async () => {
     const { calls, dialog, textarea } = await mountCodex({
       "thread.subscribe": [{

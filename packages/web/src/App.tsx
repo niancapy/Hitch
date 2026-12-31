@@ -3814,12 +3814,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
         if (updated.thread_id !== thread_id || adapterKey(updated.adapter) !== adapterKey(adapter)) {
           throw new Error("引擎切换未确认，消息未发送");
         }
-        if (adapterChanged) {
-          gateway.setThreads(rows => rows.map(row =>
-            row.thread_id === thread_id ? { ...row, adapter: updated.adapter } : row,
-          ));
-          threadsRef.current = gateway.getThreadsSnapshot();
+        if (!gateway.syncThreadModel(updated)) {
+          throw new Error("会话已变更，请确认模型后重新发送");
         }
+        threadsRef.current = gateway.getThreadsSnapshot();
       }
       promptDispatched = true;
       const effectivePermissionMode = normalizePermissionMode(permission_mode ?? current.permission_mode);

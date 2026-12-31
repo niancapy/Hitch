@@ -363,8 +363,8 @@ export function ModelPickerPopover({
     return list;
   }, [snapshot, capabilities, unlistedSlotKey]);
 
-  const activeEngine = engineOptions.find(e => e.slotKey === activeSlotKey) ?? engineOptions[0];
-  const viewedEngine = engineOptions.find(e => e.slotKey === browsingSlot) ?? activeEngine;
+  const activeEngine = engineOptions.find(e => e.slotKey === activeSlotKey);
+  const viewedEngine = engineOptions.find(e => e.slotKey === browsingSlot) ?? activeEngine ?? engineOptions[0];
 
   useEffect(() => {
     if (isOpen) {
@@ -449,7 +449,7 @@ export function ModelPickerPopover({
     activeModelMeta?.displayName ||
     activeModelId ||
     activeEngine?.defaultModel ||
-    (activeEngine ? `${activeEngine.label} 默认` : "未启用引擎");
+    (activeEngine ? `${activeEngine.label} 默认` : engineOptions.length ? "选择模型" : "未启用引擎");
   const activeExplicitEfforts =
     activeModelMeta?.reasoningEfforts !== undefined
       ? activeModelMeta.reasoningEfforts
