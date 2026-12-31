@@ -78,6 +78,9 @@ it("keeps unlisted settings, then reconciles effort on model changes and submits
   expect(values(effort)).toEqual(["", "high", "xhigh"]);
   expect(effort.value).toBe("high");
   expect(effort.options[2]?.text).toMatch(/超高.*xhigh/);
+  change(effort, "xhigh");
+  change(restored, "basic");
+  expect(effort.value).toBe("medium");
   change(restored, "plain");
   expect(effort.disabled).toBe(true);
   expect(effort.value).toBe("");
@@ -102,13 +105,13 @@ it("matches short Pi IDs to the selected provider and keeps qualified IDs when f
   change(select("默认档位"), "high");
   change(provider, "west");
   expect(values(select("默认模型"))).toEqual(["", "quick", "full", "west/org/nested"]);
-  expect(select("默认档位").value).toBe("");
+  expect(select("默认档位").value).toBe("medium");
   change(provider, "");
   const model = select("默认模型");
   expect(values(model)).toContain("west/quick");
   change(model, "west/quick");
   const data = new FormData(model.form!);
-  expect([data.get("provider"), data.get("model")]).toEqual(["", "west/quick"]);
+  expect([data.get("provider"), data.get("model"), data.get("effort")]).toEqual(["", "west/quick", "medium"]);
   fireEvent.click(screen.getByLabelText("自定义供应商"));
   change(screen.getByLabelText("默认供应商"), "east");
   const manual = new FormData(select("默认模型").form!);

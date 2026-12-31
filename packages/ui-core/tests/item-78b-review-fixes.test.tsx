@@ -172,11 +172,11 @@ describe("Item 78-B Review Fixes (ui-core)", () => {
     const initialTrigger = screen.getByRole("button", { name: /选择模型与智能体/ });
     expect(initialTrigger.textContent).toContain("高");
 
-    // Switch to codex-fast (supports ["low", "medium"], default_effort: "low") -> unsupported "high" must reconcile to "low"
+    // The highest supported level takes priority over a lower engine default.
     fireEvent.click(initialTrigger);
     let dialog = screen.getByRole("dialog", { name: "选择模型与智能体" });
     fireEvent.click(within(dialog).getByRole("option", { name: /Codex Fast/ }));
-    expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("低");
+    expect(screen.getByRole("button", { name: /选择模型与智能体/ }).textContent).toContain("中");
 
     // Switch back to gpt-5.4 and pick "high" again, then switch to codex-tiny (reasoning_efforts: []) -> effort MUST be cleared
     fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
@@ -243,11 +243,10 @@ describe("Item 78-B Review Fixes (ui-core)", () => {
     fireEvent.click(screen.getByRole("button", { name: /编辑/ }));
     expect(screen.getByText(/正在编辑第 1 条排队消息/)).toBeTruthy();
 
-    // Open model picker and switch engine rail from Codex to Claude (without clicking a specific model)
     fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
     const dialog = screen.getByRole("dialog", { name: "选择模型与智能体" });
     fireEvent.click(within(dialog).getByRole("tab", { name: "Claude" }));
-    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "使用该引擎默认模型" }));
 
     // Save queue edit -> MUST NOT retain Codex's old gpt-5.4 or xhigh!
     fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
@@ -872,12 +871,25 @@ describe("Item 78-B Review Fixes (ui-core)", () => {
     expect(resolveEffectiveReasoningEffort("low", [], "low")).toBe("");
     expect(resolveEffectiveReasoningEffort("high", [])).toBe("");
 
-    // Explicit non-empty list: keep valid, reconcile unsupported non-empty to valid fallback or empty, keep explicit empty
     expect(resolveEffectiveReasoningEffort("low", ["low", "medium"], "medium")).toBe("low");
     expect(resolveEffectiveReasoningEffort("high", ["low", "medium"], "medium")).toBe("medium");
-    expect(resolveEffectiveReasoningEffort("high", ["low", "medium"])).toBe("");
-    expect(resolveEffectiveReasoningEffort("high", ["low", "medium"], "xhigh")).toBe("");
+    expect(resolveEffectiveReasoningEffort("high", ["low", "medium"])).toBe("medium");
+    expect(resolveEffectiveReasoningEffort("high", ["low", "medium"], "xhigh")).toBe("medium");
     expect(resolveEffectiveReasoningEffort("", ["low", "medium"], "medium")).toBe("");
     expect(resolveEffectiveReasoningEffort(null, ["low", "medium"], "medium")).toBe("");
+  });
+
+  it("rounds up by intensity, caps at the maximum and preserves supported spellings", () => {
+    const levels = ["high", "low", "medium"];
+    expect(resolveEffectiveReasoningEffort(" xhigh ", levels, "low")).toBe("high");
+    expect(resolveEffectiveReasoningEffort("minimal", levels, "high")).toBe("low");
+    expect(resolveEffectiveReasoningEffort("medium", ["xhigh", "low", "high"])).toBe("high");
+    expect(resolveEffectiveReasoningEffort("off", levels)).toBe("");
+    expect(resolveEffectiveReasoningEffort("NONE", levels, "med")).toBe("medium");
+    expect(resolveEffectiveReasoningEffort("off", ["none", "high"])).toBe("none");
+    expect(resolveEffectiveReasoningEffort("xlow", ["minimal"])).toBe("minimal");
+    expect(resolveEffectiveReasoningEffort("MAX", ["xhigh", "low"])).toBe("xhigh");
+    expect(resolveEffectiveReasoningEffort(" medium ", ["MED", "high"])).toBe("MED");
+    expect(resolveEffectiveReasoningEffort("custom", ["other"], "other")).toBe("other");
   });
 });

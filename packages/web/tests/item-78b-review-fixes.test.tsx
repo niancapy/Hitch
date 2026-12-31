@@ -143,7 +143,7 @@ async function mountApp(options: {
     "thread.list": options.threads ?? [],
     "thread.subscribe": [],
     "thread.queue_list": { items: [] },
-    "thread.set_model": {},
+    "thread.set_model": ({ thread_id }: { thread_id: string }) => options.threads?.find(t => t.thread_id === thread_id),
     "thread.prompt": { turn_id: "turn-new" },
     "inbox.list": [],
     "inbox.list_proposals": [],

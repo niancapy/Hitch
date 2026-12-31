@@ -8,6 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { Star } from "lucide-react";
 import type { AdapterKind, CachedAgentCapability, NodeSettingsSnapshot } from "@hitch/protocol";
 import { adapterDisplayName, adapterKey, adapterSlotDisplayName } from "../adapter";
 import { IconAdapterMark, IconCheck, IconChevronDown, IconClose, IconRefresh, IconSearch } from "../icons";
@@ -35,29 +36,38 @@ export type EngineOption = {
   ready: boolean;
 };
 
+const EFFORT_ORDER = [["off", "none"], ["minimal", "xlow"], ["low"], ["medium", "med"], ["high"], ["xhigh", "max"]];
+
+function effortRank(value: string) {
+  const normalized = value.trim().toLowerCase();
+  return EFFORT_ORDER.findIndex(aliases => aliases.includes(normalized));
+}
+
 export function resolveEffectiveReasoningEffort(
   currentEffort: string | null | undefined,
   explicitSupportedEfforts: readonly string[] | undefined,
   fallbackEffort?: string | null,
 ): string {
   const trimmedCurrent = (currentEffort ?? "").trim();
-  if (explicitSupportedEfforts === undefined) {
-    return trimmedCurrent;
+  if (explicitSupportedEfforts === undefined) return trimmedCurrent;
+  if (!trimmedCurrent || !explicitSupportedEfforts.length) return "";
+
+  const match = (value: string) => {
+    const rank = effortRank(value);
+    const normalized = value.toLowerCase();
+    return explicitSupportedEfforts.find(item => item.toLowerCase() === normalized) ??
+      (rank >= 0 ? explicitSupportedEfforts.find(item => effortRank(item) === rank) : undefined);
+  };
+  const supported = match(trimmedCurrent);
+  if (supported) return supported;
+
+  const rank = effortRank(trimmedCurrent);
+  if (rank > 0) {
+    const levels = explicitSupportedEfforts.filter(item => effortRank(item) >= 0)
+      .sort((a, b) => effortRank(a) - effortRank(b));
+    if (levels.length) return levels.find(item => effortRank(item) > rank) ?? levels.at(-1)!;
   }
-  if (explicitSupportedEfforts.length === 0) {
-    return "";
-  }
-  if (!trimmedCurrent) {
-    return "";
-  }
-  if (explicitSupportedEfforts.includes(trimmedCurrent)) {
-    return trimmedCurrent;
-  }
-  const trimmedFallback = (fallbackEffort ?? "").trim();
-  if (trimmedFallback && explicitSupportedEfforts.includes(trimmedFallback)) {
-    return trimmedFallback;
-  }
-  return "";
+  return match(fallbackEffort?.trim() ?? "") ?? "";
 }
 
 const DEFAULT_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"] as const;
@@ -205,7 +215,36 @@ export type ModelPickerPopoverProps = {
   onEffortChange: (effort: string) => void;
 };
 
+const FAVORITES_KEY = "hitch.favoriteModels.v1";
+
+function readFavorites(): Set<string> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(FAVORITES_KEY) ?? "[]");
+    if (Array.isArray(raw)) return new Set(raw.filter(item => typeof item === "string"));
+  } catch {
+    // Storage can be blocked or contain a malformed previous value.
+  }
+  return new Set();
+}
+
+const separators = /[\s_./:-]+/;
+const squash = (value: string) => value.split(separators).join("");
+
+function matchScore(engine: EngineOption, model: RichModelCandidate, compact: string, terms: string[]) {
+  const fields = [model.displayName, model.id, engine.label, engine.slotKey].map(value => value.toLowerCase());
+  const normalized = fields.map(squash);
+  if (normalized.includes(compact)) return 4;
+  if (normalized.some(field => field.startsWith(compact))) return 3;
+  const words = fields.flatMap(field => field.split(separators));
+  if (terms.every(term => words.some(word => word.startsWith(term)))) return 2;
+  normalized.push(squash(model.description?.toLowerCase() ?? ""));
+  return terms.every(term => normalized.some(field => field.includes(term))) ? 1 : 0;
+}
+
 type FlattenedSearchRow = {
+  key: string;
+  favorite: boolean;
+  score: number;
   slotKey: string;
   engineLabel: string;
   model: RichModelCandidate;
@@ -253,6 +292,8 @@ export function ModelPickerPopover({
 }: ModelPickerPopoverProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
+  const [favorites, setFavorites] = useState(readFavorites);
+  const [previewEffort, setPreviewEffort] = useState<string>();
   const [browsingSlot, setBrowsingSlot] = useState<string>(activeSlotKey ?? "");
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [manualOpen, setManualOpen] = useState(false);
@@ -331,7 +372,7 @@ export function ModelPickerPopover({
       setSearch("");
       setHighlightIdx(0);
       setManualOpen(false);
-      setManualDraft(modelValue);
+      setPreviewEffort(undefined);
     }
   }, [isOpen, activeSlotKey]);
 
@@ -346,7 +387,7 @@ export function ModelPickerPopover({
       setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.isComposing) {
         event.preventDefault();
         event.stopPropagation();
         setOpen(false);
@@ -362,31 +403,37 @@ export function ModelPickerPopover({
   }, [isOpen]);
 
   const query = search.trim().toLowerCase();
-  const visibleRows = useMemo<FlattenedSearchRow[]>(() => {
-    if (query) {
-      const matched: FlattenedSearchRow[] = [];
-      for (const engine of engineOptions) {
-        const engineMatches = engine.label.toLowerCase().includes(query) || engine.slotKey.toLowerCase().includes(query);
-        for (const model of engine.models) {
-          if (
-            engineMatches ||
-            model.displayName.toLowerCase().includes(query) ||
-            model.id.toLowerCase().includes(query) ||
-            (model.description?.toLowerCase().includes(query) ?? false)
-          ) {
-            matched.push({ slotKey: engine.slotKey, engineLabel: engine.label, model });
-          }
-        }
+  const visibleRows = useMemo(() => {
+    const rows: FlattenedSearchRow[] = [];
+    if (!isOpen) return rows;
+    const terms = query.split(/\s+/).map(squash).filter(Boolean);
+    const compact = terms.join("");
+    if (query && !compact) return rows;
+    for (const engine of engineOptions) {
+      if (!query && !favorites.size && engine !== viewedEngine) continue;
+      for (const model of engine.models) {
+        const key = JSON.stringify([snapshot.node_id, engine.slotKey, model.id]);
+        const favorite = Boolean(engine.adapter && favorites.has(key));
+        if (!query && !favorite && engine !== viewedEngine) continue;
+        const score = query ? matchScore(engine, model, compact, terms) : Number(favorite);
+        if (query && !score) continue;
+        rows.push({ key, slotKey: engine.slotKey, engineLabel: engine.label, model, favorite, score });
       }
-      return matched;
     }
-    if (!viewedEngine) return [];
-    return viewedEngine.models.map(model => ({
-      slotKey: viewedEngine.slotKey,
-      engineLabel: viewedEngine.label,
-      model,
-    }));
-  }, [query, engineOptions, viewedEngine]);
+    return rows.sort((a, b) => b.score - a.score);
+  }, [isOpen, query, engineOptions, viewedEngine, snapshot.node_id, favorites]);
+
+  function toggleFavorite(row: FlattenedSearchRow) {
+    const next = new Set(favorites);
+    if (row.favorite) next.delete(row.key);
+    else next.add(row.key);
+    setFavorites(next);
+    try {
+      localStorage.setItem(FAVORITES_KEY, JSON.stringify([...next]));
+    } catch {
+      // Keep the in-memory choice when storage is restricted.
+    }
+  }
 
   useEffect(() => {
     if (highlightIdx >= visibleRows.length) {
@@ -424,8 +471,10 @@ export function ModelPickerPopover({
     sliderModelMeta?.reasoningEfforts !== undefined
       ? sliderModelMeta.reasoningEfforts
       : sliderEngine?.explicitReasoningEfforts;
+  const previewing = viewedEngine !== activeEngine;
+  const changeEffort = previewing ? setPreviewEffort : onEffortChange;
   const sliderEffectiveEffort = resolveEffectiveReasoningEffort(
-    effortValue,
+    previewing ? previewEffort ?? sliderEngine?.defaultEffort : effortValue,
     sliderExplicitEfforts,
     sliderModelMeta?.defaultEffort ?? sliderEngine?.defaultEffort,
   );
@@ -514,7 +563,7 @@ export function ModelPickerPopover({
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const idx = Math.round(ratio * (effortOptions.length - 1));
     const chosen = effortOptions[idx];
-    if (chosen) onEffortChange(chosen);
+    if (chosen) changeEffort(chosen);
   }
 
   function handleSliderPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
@@ -540,22 +589,32 @@ export function ModelPickerPopover({
     if (event.key === "ArrowRight" || event.key === "ArrowUp") {
       event.preventDefault();
       const next = Math.min(effortOptions.length - 1, Math.max(0, activeEffortIdx) + 1);
-      onEffortChange(effortOptions[next]!);
+      changeEffort(effortOptions[next]!);
     } else if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
       event.preventDefault();
       const prev = Math.max(0, Math.max(0, activeEffortIdx) - 1);
-      onEffortChange(effortOptions[prev]!);
+      changeEffort(effortOptions[prev]!);
     } else if (event.key === "Home") {
       event.preventDefault();
-      onEffortChange(effortOptions[0]!);
+      changeEffort(effortOptions[0]!);
     } else if (event.key === "End") {
       event.preventDefault();
-      onEffortChange(effortOptions[effortOptions.length - 1]!);
+      changeEffort(effortOptions[effortOptions.length - 1]!);
     }
   }
 
+  function selectModel(slotKey: string, id?: string) {
+    if (id === undefined) onSelectEngine(slotKey);
+    else onSelectModel(slotKey, id);
+    if (previewing && slotKey === viewedEngine?.slotKey && previewEffort !== undefined) {
+      onEffortChange(previewEffort);
+    }
+    setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  }
+
   function handleSearchKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
-    if (visibleRows.length === 0) return;
+    if (event.nativeEvent.isComposing || visibleRows.length === 0) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setHighlightIdx(idx => (idx + 1) % visibleRows.length);
@@ -565,11 +624,7 @@ export function ModelPickerPopover({
     } else if (event.key === "Enter") {
       event.preventDefault();
       const row = visibleRows[highlightIdx];
-      if (row) {
-        onSelectModel(row.slotKey, row.model.id);
-        setOpen(false);
-        triggerRef.current?.focus({ preventScroll: true });
-      }
+      if (row) selectModel(row.slotKey, row.model.id);
     }
   }
 
@@ -583,22 +638,9 @@ export function ModelPickerPopover({
     }
   }
 
-  // Group search results by engine when searching
-  const searchGroups = useMemo(() => {
-    if (!query) return null;
-    const grouped: { slotKey: string; engineLabel: string; rows: { row: FlattenedSearchRow; flatIdx: number }[] }[] = [];
-    const bySlot = new Map<string, (typeof grouped)[number]>();
-    visibleRows.forEach((row, flatIdx) => {
-      let bucket = bySlot.get(row.slotKey);
-      if (!bucket) {
-        bucket = { slotKey: row.slotKey, engineLabel: row.engineLabel, rows: [] };
-        bySlot.set(row.slotKey, bucket);
-        grouped.push(bucket);
-      }
-      bucket.rows.push({ row, flatIdx });
-    });
-    return grouped;
-  }, [query, visibleRows]);
+  useLayoutEffect(() => {
+    if (isOpen) popoverRef.current?.querySelector(".is-highlighted")?.scrollIntoView?.({ block: "nearest" });
+  }, [isOpen, highlightIdx, query, browsingSlot]);
 
   const popoverNode =
     isOpen && typeof document !== "undefined"
@@ -663,7 +705,8 @@ export function ModelPickerPopover({
                       onClick={() => {
                         setSearch("");
                         setBrowsingSlot(engine.slotKey);
-                        onSelectEngine(engine.slotKey);
+                        setPreviewEffort(undefined);
+                        setManualOpen(false);
                         setHighlightIdx(0);
                       }}
                     >
@@ -679,89 +722,58 @@ export function ModelPickerPopover({
 
               <div className="orca-mp-list-pane">
                 <div className="orca-mp-list" role="listbox" aria-label="模型列表">
-                  {query ? (
-                    searchGroups && searchGroups.length > 0 ? (
-                      searchGroups.map(group => (
-                        <div key={group.slotKey} className="orca-mp-search-group">
-                          <div className="orca-mp-group-label">
-                            <IconAdapterMark slot={group.slotKey} size={12.5} />
-                            <span>{group.engineLabel}</span>
-                          </div>
-                          {group.rows.map(({ row, flatIdx }) => {
-                            const selected =
-                              row.slotKey === activeEngine?.slotKey && row.model.id === activeModelId;
-                            const ctxText = formatContextWindow(row.model.contextWindow);
-                            return (
-                              <button
-                                key={`${row.slotKey}:${row.model.id}`}
-                                type="button"
-                                role="option"
-                                aria-selected={selected}
-                                title={row.model.description || undefined}
-                                className={`orca-mp-option${selected ? " is-selected" : ""}${flatIdx === highlightIdx ? " is-highlighted" : ""}`}
-                                onMouseEnter={() => setHighlightIdx(flatIdx)}
-                                onClick={() => {
-                                  onSelectModel(row.slotKey, row.model.id);
-                                  setOpen(false);
-                                  triggerRef.current?.focus({ preventScroll: true });
-                                }}
-                              >
-                                <span className="orca-mp-option-main">
-                                  <span className="orca-mp-option-name truncate">{row.model.displayName}</span>
-                                  {(row.model.displayName !== row.model.id || ctxText) && (
-                                    <span className="orca-mp-option-sub truncate">
-                                      {row.model.displayName !== row.model.id ? row.model.id : ""}
-                                      {row.model.displayName !== row.model.id && ctxText ? " · " : ""}
-                                      {ctxText}
-                                    </span>
-                                  )}
-                                </span>
-                                {selected && <IconCheck size={14} className="orca-mp-check" />}
-                              </button>
-                            );
-                          })}
+                  {!query && visibleRows[0]?.favorite && (
+                    <div className="orca-mp-group-label">常用收藏</div>
+                  )}
+                  {visibleRows.map((row, idx) => {
+                    const { model, slotKey, engineLabel, favorite } = row;
+                    const selected = slotKey === activeEngine?.slotKey && model.id === activeModelId;
+                    const subtitle = [
+                      (query || favorite) && engineLabel,
+                      model.displayName !== model.id && model.id,
+                      formatContextWindow(model.contextWindow),
+                    ].filter(Boolean).join(" · ");
+                    return (
+                      <div key={row.key}>
+                        {!query && !favorite && visibleRows[idx - 1]?.favorite && (
+                          <div className="orca-mp-group-label">{engineLabel}</div>
+                        )}
+                        <div className="orca-mp-row" onMouseEnter={() => setHighlightIdx(idx)}>
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={selected}
+                            title={model.description}
+                            className={`orca-mp-option${selected ? " is-selected" : ""}${idx === highlightIdx ? " is-highlighted" : ""}`}
+                            onClick={() => selectModel(slotKey, model.id)}
+                          >
+                            <span className="orca-mp-option-main">
+                              <span className="orca-mp-option-name truncate">{model.displayName}</span>
+                              {subtitle && <span className="orca-mp-option-sub truncate">{subtitle}</span>}
+                            </span>
+                            {selected && <IconCheck size={14} className="orca-mp-check" />}
+                          </button>
+                          {slotKey !== unlistedSlotKey && (
+                            <button
+                              type="button"
+                              className="orca-mp-star"
+                              aria-label={`${favorite ? "取消收藏" : "收藏"} ${engineLabel} · ${model.displayName}`}
+                              aria-pressed={favorite}
+                              onClick={() => toggleFavorite(row)}
+                            >
+                              <Star size={16} strokeWidth={1.5} fill={favorite ? "currentColor" : "none"} aria-hidden="true" />
+                            </button>
+                          )}
                         </div>
-                      ))
-                    ) : (
-                      <div className="orca-mp-empty">
-                        <p className="orca-mp-empty-text">未找到匹配的模型或智能体</p>
                       </div>
-                    )
-                  ) : visibleRows.length > 0 ? (
-                    visibleRows.map((row, idx) => {
-                      const selected =
-                        row.slotKey === activeEngine?.slotKey && row.model.id === activeModelId;
-                      const ctxText = formatContextWindow(row.model.contextWindow);
-                      return (
-                        <button
-                          key={row.model.id}
-                          type="button"
-                          role="option"
-                          aria-selected={selected}
-                          title={row.model.description || undefined}
-                          className={`orca-mp-option${selected ? " is-selected" : ""}${idx === highlightIdx ? " is-highlighted" : ""}`}
-                          onMouseEnter={() => setHighlightIdx(idx)}
-                          onClick={() => {
-                            onSelectModel(row.slotKey, row.model.id);
-                            setOpen(false);
-                            triggerRef.current?.focus({ preventScroll: true });
-                          }}
-                        >
-                          <span className="orca-mp-option-main">
-                            <span className="orca-mp-option-name truncate">{row.model.displayName}</span>
-                            {(row.model.displayName !== row.model.id || ctxText) && (
-                              <span className="orca-mp-option-sub truncate">
-                                {row.model.displayName !== row.model.id ? row.model.id : ""}
-                                {row.model.displayName !== row.model.id && ctxText ? " · " : ""}
-                                {ctxText}
-                              </span>
-                            )}
-                          </span>
-                          {selected && <IconCheck size={14} className="orca-mp-check" />}
-                        </button>
-                      );
-                    })
-                  ) : (
+                    );
+                  })}
+                  {query && !visibleRows.length && (
+                    <div className="orca-mp-empty">
+                      <p className="orca-mp-empty-text">未找到匹配的模型或智能体</p>
+                    </div>
+                  )}
+                  {!query && !viewedModelsCount && (
                     <div className="orca-mp-empty">
                       <p className="orca-mp-empty-title">
                         {viewedEngine ? `${viewedEngine.label} 暂无模型列表` : "暂无可用模型"}
@@ -786,44 +798,46 @@ export function ModelPickerPopover({
                 {/* Collapsible manual model ID fallback */}
                 <div className="orca-mp-manual-wrap">
                   {!manualOpen ? (
-                    <button
-                      type="button"
-                      className="orca-mp-manual-toggle"
-                      onClick={() => {
-                        setManualDraft(activeModelId);
-                        setManualOpen(true);
-                      }}
-                    >
-                      手动输入模型 ID…
-                    </button>
+                    <>
+                      {viewedEngine && (
+                        <button
+                          type="button"
+                          className="orca-mp-manual-toggle"
+                          onClick={() => selectModel(viewedEngine.slotKey)}
+                        >
+                          使用该引擎默认模型
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="orca-mp-manual-toggle"
+                        onClick={() => {
+                          setManualDraft(previewing ? "" : activeModelId);
+                          setManualOpen(true);
+                        }}
+                      >
+                        手动输入模型 ID…
+                      </button>
+                    </>
                   ) : (
                     <div className="orca-mp-manual-form">
                       <Input
+                        autoFocus
                         aria-label="自定义模型 ID"
                         placeholder="输入模型 ID（留空使用默认）"
                         value={manualDraft}
                         onChange={e => setManualDraft(e.target.value)}
                         onKeyDown={e => {
-                          if (e.key === "Enter") {
+                          if (e.key === "Enter" && !e.nativeEvent.isComposing && viewedEngine) {
                             e.preventDefault();
                             e.stopPropagation();
-                            if (viewedEngine) {
-                              onSelectModel(viewedEngine.slotKey, manualDraft.trim());
-                            }
-                            setManualOpen(false);
-                            setOpen(false);
+                            selectModel(viewedEngine.slotKey, manualDraft.trim());
                           }
                         }}
                       />
                       <Button
                         className="subtle-outline orca-mp-manual-apply"
-                        onClick={() => {
-                          if (viewedEngine) {
-                            onSelectModel(viewedEngine.slotKey, manualDraft.trim());
-                          }
-                          setManualOpen(false);
-                          setOpen(false);
-                        }}
+                        onClick={() => viewedEngine && selectModel(viewedEngine.slotKey, manualDraft.trim())}
                       >
                         应用
                       </Button>
@@ -877,7 +891,7 @@ export function ModelPickerPopover({
                             title={label}
                             onClick={e => {
                               e.stopPropagation();
-                              onEffortChange(opt);
+                              changeEffort(opt);
                             }}
                           />
                         );
@@ -901,7 +915,7 @@ export function ModelPickerPopover({
                     className="orca-mp-effort-clear"
                     aria-label="重置推理强度"
                     title="重置推理强度为默认"
-                    onClick={() => onEffortChange("")}
+                    onClick={() => changeEffort("")}
                   >
                     <IconClose size={12} />
                   </button>
