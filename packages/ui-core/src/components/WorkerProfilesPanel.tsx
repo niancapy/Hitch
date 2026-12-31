@@ -4,9 +4,9 @@ import { adapterDisplayName } from "../adapter";
 import { IconArrowDown, IconArrowUp, IconLayers, IconPlus, IconTrash } from "../icons";
 import type { Device } from "../Settings";
 import { Badge, Button, Card, Input, Textarea } from "../primitives";
-import { field, readTarget, TargetFields } from "./TargetFields";
+import { field, readTarget, TargetFields, type TargetSources } from "./TargetFields";
 
-type Props = {
+type Props = TargetSources & {
   profiles: WorkerProfile[];
   nodes: Device[];
   busy: boolean;
@@ -19,12 +19,13 @@ function primary(profile: WorkerProfile): ProfileFallbackStep {
     model: profile.default_model, effort: profile.default_effort };
 }
 
-function ProfileEditor({ profile, nodes, busy, onSave, close }: Pick<Props, "nodes" | "busy" | "onSave"> & {
+function ProfileEditor({ profile, nodes, busy, onSave, close, ...models }: TargetSources & Pick<Props, "nodes" | "busy" | "onSave"> & {
   profile?: WorkerProfile; close: () => void;
 }) {
   const [steps, setSteps] = useState<{ key: number; initial?: ProfileFallbackStep }[]>(
     () => (profile?.fallback_chain ?? []).map((initial, key) => ({ key, initial })));
   const nextKey = useRef(steps.length);
+  const [primaryNode, setPrimaryNode] = useState(profile?.default_node_id ?? "");
   const [budget, setBudget] = useState(String(profile?.max_turn_budget_usd ?? ""));
   const invalid = budget !== "" && !(Number(budget) > 0 && Number.isFinite(Number(budget)));
   // LAN HTTP pages can use getRandomValues even without a secure context.
@@ -58,7 +59,7 @@ function ProfileEditor({ profile, nodes, busy, onSave, close }: Pick<Props, "nod
       </div>
       {invalid && <p role="alert">单轮预算必须为正数</p>}
       <label>描述<Input name="description" defaultValue={profile?.description} /></label>
-      <TargetFields nodes={nodes} prefix="primary" initial={profile && primary(profile)} />
+      <TargetFields {...models} nodes={nodes} prefix="primary" initial={profile && primary(profile)} onNodeChange={setPrimaryNode} />
       <label>系统提示词前缀<Textarea name="prompt" defaultValue={profile?.system_prompt_prefix ?? ""} /></label>
       <div className="row"><strong className="grow">降级链</strong>
         <Button className="subtle-outline" onClick={() => setSteps([...steps, { key: nextKey.current++ }])}>
@@ -72,7 +73,8 @@ function ProfileEditor({ profile, nodes, busy, onSave, close }: Pick<Props, "nod
           <Button aria-label="下移" disabled={i === steps.length - 1} onClick={() => move(i, i + 1)}><IconArrowDown size={13.5} /></Button>
           <Button aria-label="删除备选" onClick={() => setSteps(steps.filter(step => step.key !== key))}><IconTrash size={13.5} /></Button>
         </div>
-        <TargetFields nodes={nodes} prefix={"step" + key} initial={initial} />
+        <TargetFields {...models} currentNodeId={primaryNode || models.currentNodeId}
+          nodes={nodes} prefix={"step" + key} initial={initial} />
       </fieldset>)}
       <div className="row justify-end">
         <Button onClick={close}>取消</Button>
@@ -82,7 +84,7 @@ function ProfileEditor({ profile, nodes, busy, onSave, close }: Pick<Props, "nod
   </form>;
 }
 
-export function WorkerProfilesPanel({ profiles, nodes, busy, onSave, onDelete }: Props) {
+export function WorkerProfilesPanel({ profiles, nodes, busy, onSave, onDelete, ...models }: Props) {
   const [editing, setEditing] = useState<WorkerProfile | "new">();
   const [deleting, setDeleting] = useState<string>();
   function describe(step: ProfileFallbackStep) {
@@ -97,7 +99,7 @@ export function WorkerProfilesPanel({ profiles, nodes, busy, onSave, onDelete }:
         <IconPlus size={14} />新建工种
       </Button>
     </div>
-    {editing && <Card><ProfileEditor profile={editing === "new" ? undefined : editing}
+    {editing && <Card><ProfileEditor {...models} profile={editing === "new" ? undefined : editing}
       nodes={nodes} busy={busy} onSave={onSave} close={() => setEditing(undefined)} /></Card>}
     {!editing && !profiles.length && <p className="meta">暂无工种画像，可点击“新建工种”配置模型与降级链。</p>}
     {!editing && profiles.map(profile => <Card key={profile.profile_id}>

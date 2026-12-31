@@ -5,6 +5,7 @@ import type {
   NodeSettingsPatchParams, NodeSettingsSnapshot, UiSurfacePreferences,
 } from "@hitch/protocol";
 import { adapterDisplayName, adapterKey } from "./Composer";
+import { ModelEffortFields, type ModelSources } from "./components/ModelEffortFields";
 import {
   detectDesktopPlatform, formatControlShortcut, formatShortcut, type DesktopPlatform,
 } from "./desktopWindow";
@@ -298,7 +299,7 @@ export function NodeSwitcherBar({ nodes, local, selected, onChange, busy }: {
   </nav>;
 }
 
-type SettingsProps = {
+type SettingsProps = ModelSources & {
   snapshot: NodeSettingsSnapshot;
   localNodeId?: string;
   platform?: DesktopPlatform;
@@ -556,7 +557,8 @@ function WorkbenchSettings({
 }
 
 export function Settings({ snapshot, localNodeId, platform, section = "all", dark, onToggleTheme, providers, onPatch, onSave,
-  onProbe, onRefresh, busy, probing, prefs, onSavePrefs, onClone, onSelfUpgrade, upgradeResult, upgradeError, upgrading }: SettingsProps) {
+  onProbe, onRefresh, busy, probing, prefs, onSavePrefs, onClone, onSelfUpgrade, upgradeResult, upgradeError, upgrading,
+  ...models }: SettingsProps) {
   const resolvedPlatform = platform ?? detectDesktopPlatform();
   function patch(slot: NodeAgentSlotPatch) {
     onPatch({
@@ -672,9 +674,7 @@ export function Settings({ snapshot, localNodeId, platform, section = "all", dar
                     仅用于覆盖 ACP 协议适配器（如 <code>{bridgeName}</code>），切勿填入普通 <code>{cliName}</code> CLI 以免握手失败；如需自定义普通 CLI 路径，请填写右侧「启动命令」。
                   </p>
                 )}
-                <label>默认模型<Input name="model" defaultValue={slot.default_model ?? ""} /></label>
-                <label>默认档位<Input name="effort" defaultValue={slot.default_effort ?? ""} /></label>
-                {key === "builtin_pi" && <label>默认供应商<Input name="provider" defaultValue={slot.default_provider ?? ""} /></label>}
+                <ModelEffortFields {...models} defaults nodeId={snapshot.node_id} slotKey={key} snapshot={snapshot} />
               </fieldset>
               <fieldset className="stack" disabled={busy}>
                 <legend>Terminal (TUI) 启动参数</legend>

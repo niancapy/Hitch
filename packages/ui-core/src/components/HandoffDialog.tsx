@@ -1,29 +1,32 @@
-import { useState } from "react";
-import type { NodeSettingsSnapshot, ThreadHandoffParams, ThreadHandoffResult, WorkerProfile } from "@hitch/protocol";
+import { useRef, useState } from "react";
+import type { ThreadHandoffParams, ThreadHandoffResult, WorkerProfile } from "@hitch/protocol";
 import { adapterDisplayName, adapterKey } from "../Composer";
 import { IconHandoff } from "../icons";
 import type { Device } from "../Settings";
-import { Button, Dialog, Input, Textarea } from "../primitives";
+import { Button, Dialog, Textarea } from "../primitives";
+import { ModelEffortFields, type ModelSnapshot, type ModelSources } from "./ModelEffortFields";
 import { field } from "./TargetFields";
 
-type Target = Pick<NodeSettingsSnapshot, "node_id" | "agent_configs">;
-
-export function HandoffDialog({ profiles, nodes, current, busy, error, submitDisabled = false, statusMessage, onLoadNode, onClose, onSubmit, onResume }: {
+export function HandoffDialog({ profiles, nodes, current, busy, error, submitDisabled = false, statusMessage,
+  onLoadNode, onClose, onSubmit, onResume, ...models }: ModelSources & {
   profiles: WorkerProfile[];
   nodes: Device[];
-  current: Target;
+  current: ModelSnapshot;
   busy: boolean;
   error: string;
   submitDisabled?: boolean;
   statusMessage?: string;
-  onLoadNode: (id: string) => Promise<Target | undefined>;
+  onLoadNode: (id: string) => Promise<ModelSnapshot | undefined>;
   onClose: () => void;
   onSubmit: (params: Omit<ThreadHandoffParams, "thread_id">) => void;
   onResume?: () => void;
 }) {
   const [manual, setManual] = useState(!profiles.length);
   const [target, setTarget] = useState(current);
+  const request = useRef(0);
+  const [selected, setSelected] = useState("");
   const enabled = target.agent_configs.filter(config => config.enabled);
+  const engineKey = selected || (enabled[0] && adapterKey(enabled[0].adapter));
   const blocked = busy || submitDisabled;
   return <Dialog open title="换引擎接力" onOpenChange={open => { if (!open && !busy) onClose(); }}>
     <form className="stack" onSubmit={event => {
@@ -52,17 +55,23 @@ export function HandoffDialog({ profiles, nodes, current, busy, error, submitDis
         </div>
         <div className="fields" hidden={!manual}>
           <label>目标设备<select value={target.node_id} onChange={async e => {
-            const next = await onLoadNode(e.target.value);
-            if (next) setTarget(next);
+            const id = e.target.value;
+            const version = ++request.current;
+            const next = await onLoadNode(id);
+            if (version === request.current && next?.node_id === id) {
+              setTarget(next);
+              setSelected("");
+            }
           }}>
             {nodes.map(node => <option key={node.id} value={node.id}>{node.name}</option>)}
           </select></label>
-          <label>目标引擎<select name="engine" key={target.node_id} required={manual}>
+          <label>目标引擎<select name="engine" value={engineKey ?? ""} onChange={e => setSelected(e.target.value)} required={manual}>
             {enabled.map(({ adapter, label }) => <option key={adapterKey(adapter)} value={adapterKey(adapter)}>{adapterDisplayName(adapter, { compact: true, fallbackLabel: label })}</option>)}
           </select></label>
           {manual && !enabled.length && <p role="alert">此设备没有已启用的引擎</p>}
-          <label>模型<Input name="model" /></label>
-          <label>推理档位<Input name="effort" /></label>
+          {engineKey && <ModelEffortFields {...models} key={JSON.stringify([target.node_id, engineKey])}
+            online={nodes.some(n => n.id === target.node_id && n.online)}
+            nodeId={target.node_id} snapshot={target} slotKey={engineKey} />}
         </div>
         <label>交接补充指令<Textarea name="instruction" rows={3} /></label>
       </fieldset>

@@ -146,6 +146,7 @@ function agentConfigsCapabilitySig(node: Pick<NodeSettingsSnapshot, "agent_confi
         slot.enabled ? "1" : "0",
         slot.binary_path ?? "",
         slot.default_model ?? "",
+        slot.default_effort ?? "",
         slot.default_provider ?? "",
       ].join("="),
     )
@@ -3402,11 +3403,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
     rawText?: string,
   ): Promise<boolean> {
     if (isSubmitBlockedForThread(threadId)) return false;
-    const existingThread = threadsRef.current.find(t => t.thread_id === threadId);
-    if (existingThread && frozen_config.agent_slot && adapterKey(existingThread.adapter) !== frozen_config.agent_slot) {
-      setError("当前标签页绑定了不同引擎，禁止跨引擎加入队列；请新建所选引擎对话标签页或切回当前引擎");
-      return false;
-    }
     const submitSeq = ++nextSubmitSeqRef.current;
     const rollbackText = rawText ?? queuedText;
     clearDraftNow(threadId);
@@ -3450,10 +3446,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
         setError("当前会话摘要尚未同步，发送已锁定，请点击「重试加载」后再试");
         return false;
       }
-      if (adapterKey(liveSummary.adapter) !== adapterKey(adapter)) {
-        setError("当前标签页绑定了不同引擎，禁止跨引擎直接发送；请用所选引擎新建对话标签页、切回当前引擎或发起接力");
-        return false;
-      }
     }
     const isDraftTab = !sourceThreadId && sourceDraftKey.startsWith("draft:");
     const originDraftInstanceKey =
@@ -3463,7 +3455,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const targetClock = sourceThreadId ? gateway.getTurnClockSnapshot(sourceThreadId) : undefined;
 
     if (inFlightPromptsRef.current.has(sourceDraftKey) || targetClock?.pendingLocal) {
-      if (thread && sourceThreadId && adapterKey(thread.adapter) === adapterKey(adapter)) {
+      if (thread && sourceThreadId) {
         return enqueueFromDraft(sourceThreadId, rpcText, {
           agent_slot: adapterKey(adapter),
           ...(model ? { model } : {}),
@@ -3540,10 +3532,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         if (!current || current.thread_id !== activeExistingTabThreadId) {
           throw new Error("当前会话摘要尚未同步，禁止退化为新建线程");
         }
-        if (adapterKey(current.adapter) !== adapterKey(adapter)) {
-          throw new Error("当前标签页绑定了不同引擎，禁止跨引擎直接发送");
-        }
-      } else if (!current || adapterKey(current.adapter) !== adapterKey(adapter)) {
+      } else if (!current) {
         isNewThread = true;
         const chosenPermissionMode = normalizePermissionMode(permission_mode);
         const trimmedWorkspace = capturedMount ? capturedMount.local_path.trim() : workspace_path?.trim();
@@ -3819,23 +3808,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
       const thread_id = current.thread_id;
       targetDraftKey = thread_id;
-      const trimmedModel = model.trim();
-      const needsModelChange = Boolean(modelChanged || effortChanged);
-      const resolvedModel =
-        trimmedModel ||
-        (needsModelChange
-          ? snapshot?.agent_configs.find(s => adapterKey(s.adapter) === adapterKey(adapter))?.default_model?.trim() ||
-            (adapter.slot === "builtin_pi"
-              ? snapshot?.builtin_pi_providers.flatMap(p => p.models.map(m => `${p.name}/${m}`))[0]?.trim()
-              : "") ||
-            gateway.capabilitiesByNode[snapshot?.node_id ?? ""]?.find(c => c.adapter_slot === adapterKey(adapter))?.default_model?.trim() ||
-            gateway.capabilitiesByNode[snapshot?.node_id ?? ""]?.find(c => c.adapter_slot === adapterKey(adapter))?.models[0]?.trim() ||
-            ""
-          : "");
-      if (resolvedModel) {
-        await client.threadSetModel({ thread_id, adapter, model: resolvedModel, effort });
-      } else if (needsModelChange) {
-        throw new Error("当前引擎未配置默认模型，调整或清空模型/推理档位需同时填写模型名称");
+      const adapterChanged = adapterKey(current.adapter) !== adapterKey(adapter);
+      if (adapterChanged || modelChanged || effortChanged) {
+        const updated = await client.threadSetModel({ thread_id, adapter, model, effort });
+        if (updated.thread_id !== thread_id || adapterKey(updated.adapter) !== adapterKey(adapter)) {
+          throw new Error("引擎切换未确认，消息未发送");
+        }
+        if (!gateway.syncThreadModel(updated)) {
+          throw new Error("会话已变更，请确认模型后重新发送");
+        }
+        threadsRef.current = gateway.getThreadsSnapshot();
       }
       promptDispatched = true;
       const effectivePermissionMode = normalizePermissionMode(permission_mode ?? current.permission_mode);
@@ -4230,13 +4212,26 @@ export function App({ socketFactory, onBackgroundPermission }: {
   ]);
 
   const snapshotCapSig = snapshot ? agentConfigsCapabilitySig(snapshot) : "";
+  const settingsTarget = page === "settings" && settings?.node_id === settingsId && online.some(n => n.id === settingsId)
+    ? settings : undefined;
+  const settingsCapSig = settingsTarget ? agentConfigsCapabilitySig(settingsTarget) : "";
   useEffect(() => {
-    if (state !== "connected" || !snapshot?.node_id) return;
-    const prevSig = gateway.getCapabilitiesConfigSig(snapshot.node_id);
-    if (prevSig === snapshotCapSig) return;
-    const isConfigChange = prevSig !== undefined;
-    void gateway.loadNodeCapabilities(snapshot.node_id, isConfigChange, snapshotCapSig, snapshot.config_revision);
-  }, [state, snapshot?.node_id, snapshot?.config_revision, snapshotCapSig]);
+    if (state !== "connected") return;
+    for (const [node, sig] of [[snapshot, snapshotCapSig], [settingsTarget, settingsCapSig]] as const) {
+      if (!node) continue;
+      const prevSig = gateway.getCapabilitiesConfigSig(node.node_id);
+      if (prevSig !== sig) void gateway.loadNodeCapabilities(node.node_id, prevSig !== undefined, sig, node.config_revision);
+    }
+  }, [state, snapshot?.node_id, snapshot?.config_revision, snapshotCapSig,
+    settingsTarget?.node_id, settingsTarget?.config_revision, settingsCapSig]);
+
+  const modelSources = {
+    connected: state === "connected",
+    capabilitiesByNode: gateway.capabilitiesByNode,
+    degradedCapabilitiesByNode: gateway.degradedCapabilitiesByNode,
+    loadingCapabilities: gateway.loadingCapabilities,
+    onRefreshCapabilities: (id: string) => gateway.loadNodeCapabilities(id, true),
+  };
 
   const isWorkspaceView = page === "studio";
   const currentDestination = isWorkspaceView && approvalsOpen ? "inbox" : page;
@@ -5691,7 +5686,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         </div>
       )}
       {draftSwitchPending && <div className="row" role="status">正在切换目标设备…</div>}
-      {snapshot && <Composer key={[snapshot.node_id, draftKey, thread && adapterKey(thread.adapter), activeDraftTab?.preferredAdapter ?? ""].join("/")}
+      {snapshot && <Composer key={[snapshot.node_id, draftKey, activeDraftTab?.preferredAdapter ?? ""].join("/")}
         snapshot={snapshot} nodes={online}
         capabilities={gateway.capabilitiesByNode[snapshot.node_id]}
         refreshingCapabilities={refreshingCapabilities}
@@ -5724,7 +5719,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
         onWorkspacePathChange={!thread && !activeMount ? (cwd => setDraftWorkspaceForKey(draftKey, cwd)) : undefined}
         onOpenSettings={openModelsSettings}
         onOpenNewDraftWithAdapter={thread ? (slotKey => openDraftTabInWorkspace(activeWorkspaceIdRef.current, slotKey)) : undefined}
-        onOpenHandoff={thread ? (() => openHandoffForThread(thread)) : undefined}
         text={message} onTextChange={setMessage}
         busy={busy || draftSwitchPending}
         threadRunning={composerThreadRunning}
@@ -5950,6 +5944,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       )}
     </Dialog>
     {handoffTarget && (handoffTarget.nodeSnapshot ?? snapshot) && <HandoffDialog
+      {...modelSources} onLoadCapabilities={gateway.loadNodeCapabilities}
       key={`${handoffTarget.threadId}:${(handoffTarget.nodeSnapshot ?? snapshot)!.node_id}`}
       nodes={online}
       current={(handoffTarget.nodeSnapshot ?? snapshot)!}
@@ -6222,9 +6217,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
           )}
           {(settingsSection === "all" || settingsSection === "profiles") && (
             <WorkerProfilesPanel nodes={nodes} profiles={gateway.profiles} busy={busy}
+              {...modelSources} currentNodeId={settingsId} snapshotsByNode={gateway.snapshotsByNode}
+              onLoadCapabilities={gateway.loadProfileNode}
               onSave={gateway.saveProfile} onDelete={gateway.deleteProfile} />
           )}
           {settingsSection !== "profiles" && (settings && providers && prefs && settings.node_id === settingsId && providers.node_id === settingsId ? <Settings key={settings.node_id}
+            {...modelSources} connected={!!settingsTarget && state === "connected"}
             snapshot={settings} localNodeId={local.node_id} platform={desktop.platform} section={settingsSection}
             dark={dark} onToggleTheme={toggleTheme}
             providers={providers}
@@ -6250,7 +6248,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
               }
             }, true)}
             onProbe={() => {
-              void runNodeAgentsProbe(settings.node_id, settings.config_revision, { manual: true });
+              void runNodeAgentsProbe(settings.node_id, settings.config_revision, { manual: true })
+                .then(() => gateway.loadNodeCapabilities(settings.node_id, true));
             }}
             onClone={settingsId !== local.node_id && online.some(n => n.id === settingsId) ? async () => {
               let source;
@@ -6272,6 +6271,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
                 throw new Error("设备供应商回包与当前设置设备不匹配");
               }
               gateway.updateSettings({ ...settings, builtin_pi_providers: updated.providers }, updated);
+              void gateway.loadNodeCapabilities(targetNodeId, true);
               setSavedProvider(settings.display_name + " 的 Provider 配置已保存");
             }, true)} /> : <Button disabled={busy} onClick={() => manage(settingsId)}>刷新设备设置</Button>)}
           {savedProvider && <p role="status">{savedProvider}</p>}

@@ -352,6 +352,8 @@ describe("Item 83 W3-OMP-Fix2 structural regressions (3 P0 + 4 Web P1)", () => {
     expect(calls.some(c => c.method === "thread.create")).toBe(false);
     expect(calls.some(c => c.method === "thread.prompt")).toBe(false);
 
+    expect(calls.some(c => c.method === "thread.set_model" || c.method === "thread.queue_enqueue")).toBe(false);
+
     // Remote row returns -> clicking Retry refreshes thread.list, subscribes, unlocks, and sends to thr-rem-p01!
     includeRemoteThread = true;
     await act(async () => {

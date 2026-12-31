@@ -346,7 +346,7 @@ it("exposes a small Tauri notification event only in the background", async () =
 });
 
 it("sends null when clearing the program path, model and effort", async () => {
-  const { calls, replies } = await mount();
+  const { calls, replies } = await mount(false, undefined, ["t"], { "agent.capabilities_refresh": modelCatalog });
   await click("设备设置");
   const populated = { ...codex, binary_path: "codex", default_model: "gpt-5", default_effort: "high" };
   replies["node.settings_patch"] = { ...settings, config_revision: 8, agent_configs: [populated] };
@@ -357,11 +357,15 @@ it("sends null when clearing the program path, model and effort", async () => {
     fireEvent.change(form().getByLabelText(label), { target: { value } });
   }
   await click("保存 Codex");
+  expect(calls).toContainEqual({ method: "node.settings_patch", params: {
+    target_node_id: "local", expected_revision: 7,
+    patch: { agent_configs: [{ adapter: codex.adapter, binary_path: "codex", default_model: "gpt-5", default_effort: "high" }] },
+  } });
   replies["node.settings_patch"] = { ...settings, config_revision: 9 };
   for (const [label, value] of fields) {
     const input = form().getByLabelText<HTMLInputElement>(label);
     expect(input.value).toBe(value);
-    fireEvent.change(input, { target: { value: label === "默认模型" ? "" : "  " } });
+    fireEvent.change(input, { target: { value: input.tagName === "SELECT" ? "" : "  " } });
   }
   await click("保存 Codex");
   expect(calls).toContainEqual({ method: "node.settings_patch", params: {
@@ -865,8 +869,56 @@ const remoteReplies = {
     : { node_id: "remote", config_revision: 21, providers: [] },
 };
 
+function modelCatalog({ node_id }: { node_id: string }) {
+  return { entries: [{ adapter_slot: "codex", capability_source_version: "1", modes: [], has_model_select: true,
+    authority: "authoritative", stale_reason: null, probed_at_ms: 1,
+    models: node_id === "local" ? ["gpt-5"] : ["fast"], reasoning_efforts: node_id === "local" ? ["high"] : ["low"] }],
+    degraded_slots: [] };
+}
+
+it("loads the profile target independently, reuses its capabilities in settings and refreshes stale results", async () => {
+  const { calls, replies } = await mount(false, undefined, [], {
+    ...remoteReplies, "agent.capabilities_refresh": modelCatalog,
+    "node.settings_get": ({ target_node_id }: { target_node_id: string }) => target_node_id === "local"
+      ? settings : { ...remote, builtin_pi_providers: [provider] },
+  });
+  await click("设备设置");
+  await click("Worker Profiles");
+  await click("新建工种");
+  const models = () => Array.from(screen.getByLabelText<HTMLSelectElement>("模型").options, option => option.value);
+  expect(models()).toEqual(["", "gpt-5"]);
+  await act(async () => typeIn("默认设备", "remote"));
+  expect(models()).toEqual(["", "fast"]);
+  expect(screen.getByLabelText("推理档位").textContent).toMatch(/低.*low/);
+  typeIn("主引擎", "builtin_pi");
+  expect(models()).toEqual(["", "example/one"]);
+  await click("模型与供应商");
+  await act(async () => fireEvent.click(within(screen.getByRole("navigation", { name: "设置设备" }))
+    .getByRole("button", { name: /DevBox/ })));
+  fireEvent.click(screen.getByText("路径与默认模型"));
+  const model = screen.getByRole<HTMLSelectElement>("combobox", { name: "默认模型" });
+  expect(model.options[1]?.value).toBe("fast");
+  expect(calls.filter(c => c.method === "agent.capabilities_refresh").map(c => c.params)).toEqual([
+    { node_id: "local", force: false }, { node_id: "remote", force: false },
+  ]);
+  replies["node.agents_probe"] = [];
+  const entry = modelCatalog({ node_id: "remote" }).entries[0];
+  replies["agent.capabilities_refresh"] = { entries: [{ ...entry, reasoning_efforts: [] }], degraded_slots: [] };
+  await click("重新探测");
+  replies["agent.capabilities_refresh"] = { entries: [{ ...entry, models: [], reasoning_efforts: undefined,
+    stale_reason: "timeout" }], degraded_slots: ["codex"] };
+  await click("重新探测");
+  expect(model.options[1]?.value).toBe("fast");
+  expect(screen.getByLabelText<HTMLSelectElement>("默认档位").disabled).toBe(true);
+  replies["agent.capabilities_refresh"] = { entries: [{ ...entry, models: ["fresh"] }], degraded_slots: [] };
+  await click("刷新模型");
+  expect(model.options[1]?.value).toBe("fresh");
+  expect(screen.getByLabelText<HTMLSelectElement>("默认档位").disabled).toBe(false);
+  expect(calls.at(-1)).toEqual({ method: "agent.capabilities_refresh", params: { node_id: "remote", force: true } });
+});
+
 it("discards late device snapshots, handles remote revision conflicts and clones only public provider fields", async () => {
-  const { calls, replies } = await mount(false, undefined, [], remoteReplies);
+  const { calls, replies } = await mount(false, undefined, [], { ...remoteReplies, "agent.capabilities_refresh": modelCatalog });
   await click("设备设置");
   let finish!: (node: NodeSettingsSnapshot) => void;
   const delayed = new Promise<NodeSettingsSnapshot>(resolve => { finish = resolve; });
@@ -881,6 +933,8 @@ it("discards late device snapshots, handles remote revision conflicts and clones
   await choose(/DevBox/);
   await act(async () => finish({ ...remote, display_name: "stale", config_revision: 3 }));
   expect(screen.getByText(/修订 42/)).toBeTruthy();
+  expect(calls).toContainEqual({ method: "agent.capabilities_refresh", params: { node_id: "remote", force: false } });
+  expect(screen.getByLabelText<HTMLSelectElement>("默认模型").options[1]?.value).toBe("fast");
   replies["node.settings_patch"] = new Error("Conflict");
   const toggle = () => fireEvent.click(screen.getByRole("switch", { name: "Remote Codex" }));
   await act(async () => { toggle(); });
@@ -898,7 +952,8 @@ it("discards late device snapshots, handles remote revision conflicts and clones
     expected_revision: 42, patch: { worktree_root: "/dev/repo", daily_api_cap_usd: 12.5 } } });
   replies["node.agents_probe"] = [];
   await click("重新探测");
-  expect(calls.at(-1)).toEqual({ method: "node.agents_probe", params: { target_node_id: "remote" } });
+  const refresh = { method: "agent.capabilities_refresh", params: { node_id: "remote", force: true } };
+  expect(calls.slice(-2)).toEqual([{ method: "node.agents_probe", params: { target_node_id: "remote" } }, refresh]);
   await click("从本机克隆 Provider 配置到此设备");
   expect(calls.at(-1)).toEqual({ method: "node.builtin_pi_providers_get", params: { target_node_id: "local" } });
   expect(screen.getByText(/本机密钥不可读/)).toBeTruthy();
@@ -906,10 +961,10 @@ it("discards late device snapshots, handles remote revision conflicts and clones
   typeIn("API Key", "new-test-key");
   replies["node.builtin_pi_providers_put"] = { node_id: "remote", config_revision: 22, providers: [provider] };
   await click("确认克隆并保存");
-  expect(calls.at(-1)).toEqual({ method: "node.builtin_pi_providers_put", params: {
+  expect(calls.slice(-2)).toEqual([{ method: "node.builtin_pi_providers_put", params: {
     target_node_id: "remote", expected_revision: 21, api_keys: { example: "new-test-key" },
     providers: [{ ...provider, has_api_key: false }],
-  } });
+  } }, refresh]);
   expect(screen.getByText(/DevBox 的 Provider 配置已保存/)).toBeTruthy();
 });
 
@@ -925,8 +980,9 @@ it("never sends a provider update that would reuse a key at a new URL", async ()
   expect(screen.getByRole("alert").textContent).toContain("旧密钥");
   typeIn("API Key", "replacement");
   await click("保存供应商");
-  expect(calls.at(-1)).toEqual({ method, params: { target_node_id: "local", expected_revision: 7,
-    providers: [changed], api_keys: { example: "replacement" } } });
+  expect(calls.slice(-2)).toEqual([{ method, params: { target_node_id: "local", expected_revision: 7,
+    providers: [changed], api_keys: { example: "replacement" } } },
+    { method: "agent.capabilities_refresh", params: { node_id: "local", force: true } }]);
 });
 
 it("keeps interleaved SSH bootstraps independent when host-a fails and host-b connects", async () => {
@@ -1162,13 +1218,17 @@ const handoff = {
 };
 
 it("retains a rejected handoff and subscribes to the new device thread with structured context", async () => {
-  const { calls, replies, push } = await mount(false, undefined, ["t"], { ...remoteReplies, "thread.subscribe": [] });
+  const { calls, replies, push } = await mount(false, undefined, ["t"], {
+    ...remoteReplies, "thread.subscribe": [], "agent.capabilities_refresh": modelCatalog,
+  });
   await click("Codex · t");
   await click("换引擎接力");
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.queryByRole("option", { name: "Claude" })).toBeNull();
   await act(async () => { fireEvent.change(dialog.getByLabelText("目标设备"), { target: { value: "remote" } }); });
   expect(dialog.getByRole("option", { name: "Remote Codex" })).toBeTruthy();
+  expect(dialog.getByRole<HTMLSelectElement>("combobox", { name: "模型" }).options[1]?.value).toBe("fast");
+  expect(dialog.getByLabelText("推理档位").textContent).toMatch(/低.*low/);
   fireEvent.change(dialog.getByLabelText("模型"), { target: { value: "fast" } });
   typeIn("交接补充指令", "keep tests");
   replies["thread.handoff"] = new Error("engine busy");

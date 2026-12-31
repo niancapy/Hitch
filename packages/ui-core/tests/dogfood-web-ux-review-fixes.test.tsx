@@ -176,7 +176,7 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
     expect(screen.queryByDisplayValue("https://api.anthropic.com")).toBeNull();
   });
 
-  it("[P1-4] Composer resolves effective default model when effort changes with empty model, and shows inline alert when no model can be resolved", () => {
+  it("[P1-4] Composer resolves effective default model when effort changes with empty model, and preserves the effort for an engine-defined default", () => {
     const onSendResolved = vi.fn().mockResolvedValue(true);
     const capabilities: CachedAgentCapability[] = [
       {
@@ -220,7 +220,6 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
 
     unmount();
 
-    // Case B: no default_model, no modelEvent, and empty capabilities -> shows inline alert and refuses silent drop
     const onSendNoModel = vi.fn().mockResolvedValue(true);
     render(
       <Composer
@@ -238,10 +237,11 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
     fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
     fireEvent.click(within(screen.getByRole("dialog", { name: "选择模型与智能体" })).getByRole("button", { name: "推理强度：高" }));
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.getByRole("alert").textContent).toMatch(/模型/);
-
+    expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
-    expect(onSendNoModel).not.toHaveBeenCalled();
+    expect(onSendNoModel).toHaveBeenCalledWith(expect.objectContaining({
+      model: "", effort: "high", effortChanged: true,
+    }));
   });
 
   it("[P1-5] HandoffDialog and HandoffSummary render Hitch Agent and Pi instead of builtin_pi and system_pi", () => {
@@ -322,7 +322,7 @@ describe("Item 69 Package 3 blind review fixes (ui-core)", () => {
 });
 
 describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
-  it("[P1-4] clearing both existing model and non-empty effort resolves effective default model or shows inline alert without silently skipping", () => {
+  it("[P1-4] clearing both existing model and non-empty effort resolves effective default model or warns when the engine cannot clear its pinned model", () => {
     const modelEvent = {
       thread_id: "t-1",
       turn_id: "turn-1",
@@ -376,8 +376,7 @@ describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
 
     unmount();
 
-    // Case B: NO default_model and empty capabilities -> clearing both model & effort shows inline alert and refuses silent submit
-    const onSendBlocked = vi.fn().mockResolvedValue(true);
+    const onSendDefault = vi.fn().mockResolvedValue(true);
     const { unmount: unmountB } = render(
       <Composer
         nodes={[{ id: "node-a", name: "Node A" }]}
@@ -387,10 +386,10 @@ describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
         adapter={{ slot: "codex" }}
         modelEvent={modelEvent}
         busy={false}
-        text="Cannot reset silently"
+        text="Reset to engine default"
         onTextChange={vi.fn()}
         onNodeChange={vi.fn()}
-        onSend={onSendBlocked}
+        onSend={onSendDefault}
       />,
     );
 
@@ -400,15 +399,14 @@ describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
     fireEvent.click(within(dlgB).getByRole("button", { name: "手动输入模型 ID…" }));
     fireEvent.change(within(dlgB).getByLabelText("自定义模型 ID"), { target: { value: "" } });
     fireEvent.click(within(dlgB).getByRole("button", { name: "应用" }));
-    expect(screen.getByRole("alert").textContent).toMatch(/模型/);
-
+    expect(screen.getByRole("alert").textContent).toContain("默认模型");
+    expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
-    expect(onSendBlocked).not.toHaveBeenCalled();
+    expect(onSendDefault).not.toHaveBeenCalled();
 
     unmountB();
 
-    // Case C: clearing non-empty effort alone when model is empty & no default model -> shows inline alert and blocks submit
-    const onSendEffortClearBlocked = vi.fn().mockResolvedValue(true);
+    const onSendEffortClear = vi.fn().mockResolvedValue(true);
     const snapshotWithEffortOnly: NodeSettingsSnapshot = {
       ...sampleSnapshot,
       agent_configs: [
@@ -427,7 +425,7 @@ describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
         text="Clear effort only"
         onTextChange={vi.fn()}
         onNodeChange={vi.fn()}
-        onSend={onSendEffortClearBlocked}
+        onSend={onSendEffortClear}
       />,
     );
 
@@ -435,10 +433,11 @@ describe("Item 69 Package 3 final 4 polish regressions (ui-core)", () => {
     const dlgC = screen.getByRole("dialog", { name: "选择模型与智能体" });
     fireEvent.click(within(dlgC).getByRole("button", { name: "重置推理强度" }));
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.getByRole("alert").textContent).toMatch(/模型/);
-
+    expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.submit(screen.getByLabelText("消息").closest("form")!);
-    expect(onSendEffortClearBlocked).not.toHaveBeenCalled();
+    expect(onSendEffortClear).toHaveBeenCalledWith(expect.objectContaining({
+      model: "", effort: null, modelChanged: false, effortChanged: true,
+    }));
   });
 
   it("[P1-5] adapterDisplayName, adapterSlotDisplayName and Settings consistently render Hitch Agent and Pi without 内置", () => {
