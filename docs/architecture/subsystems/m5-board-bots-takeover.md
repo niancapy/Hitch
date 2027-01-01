@@ -78,7 +78,7 @@ applies_to:
 - [投递与恢复](../../../crates/hitchd-bin/src/gateway/groups/history.rs) 按来源节点及群保存时间与消息 ID。实时消息不推进补拉游标。补拉新消息和游标同事务，单条拒收可越过，错源、错群、乱序和存储失败停页。发帖 `request_id` 与摘要随消息保存，重试复用原回执，异参返回 409。`seq` 按本机入库顺序递增，跨机按消息 ID 去重。
 - [轮次控制](../../../crates/hitchd-bin/src/gateway/groups/control.rs) 沿用已认证 Mesh 内部请求，未获得根节点预留时禁止执行。每根默认 12 轮，按触发消息、宿主和 Bot 去重计数，熔断标记和一次性系统提示同事务落盘。跨群和私聊接力保留来源群、沿途群暂停批次及同一预算。暂停和删除按轮次 ID 取消，等待本机、成员宿主与根节点登记的在途宿主确认，失联时报错，已提交的暂停和墓碑保留。本机按当前批次持久化停止确认，恢复时补齐缺少的确认并切换批次。已确认或已切换批次释放残留预留，不返还轮次。暂停期间仍收发，旧批次补拉不触发新轮。
 - 群轮次复用 BotHome 的宿主绑定与互斥锁，获得锁后先复核暂停批次再唤醒。每个 Bot 在每个群使用独立的[内部席位线程](../../../crates/hitchd-bin/src/gateway/events.rs)，携带群根的私聊另按来源群分隔。事件、检查点与重放归属席位，席位不进入 `thread.list`，用席位 ID 订阅、查询工作区差异或绑定 Home 均返回 404。群内提案仍用 Home 校验权限，服务端生成的提案 ID 保存席位归属，延迟审批回执也写回原席位。显式发送给主人的 `user_dm` 以独立消息写入 Home。ACP 端点和工具代理在群轮次边界退役，重启时中断的群轮次不走 Home 的自动续跑。
-- [CLI](../../../crates/hitchd-bin/src/cli/rooms.rs) 的 `room` 和 `group` 共用命令目录，详见 `hitch skills get rooms`。例如 `hitch room post Team --kind status --file -` 和 `hitch group messages Team --watch --since 0 --timeout 30s`。监听按行输出 JSON，15 秒保活写 stderr，超时退出 124。收到 `event.group_resync` 或重连时从已输出序号补拉，断线退避重试并重新校验同一节点的运行信息。TS 客户端通过 `onGroupResync` 通知调用者刷新列表和消息。
+- [CLI](../../../crates/hitchd-bin/src/cli/rooms.rs) 的 `room` 和 `group` 共用命令目录，详见 `hitch skills get rooms`。例如 `hitch room post Team --kind status --file -` 和 `hitch group messages Team --watch --since 0 --timeout 30s`。监听按行输出 JSON，15 秒保活写 stderr，超时退出 124。收到 `event.group_resync` 或重连时从已输出序号补拉，断线退避重试并重新校验同一节点的运行信息。自动发现的连接在重启期间等待缺失的 `runtime.json`，不探测配置中的备用地址。旧 PID 与启动时间未变时，原端口返回 `WRONG_SERVICE` 也继续退避，受原超时限制。显式指定 `--listen` 或发现新实例时，`WRONG_SERVICE` 立即返回。TS 客户端通过 `onGroupResync` 通知调用者刷新列表和消息。
 
 ## 群目标与任务
 

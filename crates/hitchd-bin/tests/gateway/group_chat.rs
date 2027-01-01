@@ -1013,6 +1013,14 @@ async fn rooms_watch_replays_then_streams_until_timeout() {
     let row = read(lines.next_line().await.unwrap().unwrap());
     assert_eq!(row["body_md"], "first");
     assert_eq!(row["message_id"], first["message_id"]);
+    let other = handoff::node_with_tui().await;
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    assert_ne!(config.node_id, other.node);
+    config.listen_addr = other.addr.to_string();
+    config.save_atomic(&home).unwrap();
+    // Forced shutdown can leave discovery behind on some platforms.
+    std::fs::remove_file(dir.path().join("runtime.json")).unwrap();
     daemon.terminate().await.unwrap();
     tokio::time::sleep(Duration::from_millis(550)).await;
     let state = GatewayState::open(HitchHomePaths::new(dir.path()))

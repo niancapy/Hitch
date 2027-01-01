@@ -56,6 +56,12 @@ impl Local {
         })
     }
 
+    pub fn runtime_identity(&self) -> Option<(u32, u64)> {
+        self.runtime
+            .as_ref()
+            .map(|r| (r.pid, r.started_at_ms as u64))
+    }
+
     pub async fn health(&self) -> Result<Value> {
         let health = HttpHealthProbe::new(self.addr)
             .inspect()
@@ -107,6 +113,7 @@ impl Local {
         Ok(Client {
             ws,
             node: self.config.node_id.clone(),
+            runtime_identity: self.runtime_identity(),
             room_dirty: false,
             request_id: request_id.map(str::to_owned),
         })
@@ -116,6 +123,7 @@ impl Local {
 pub struct Client {
     ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     pub node: String,
+    pub runtime_identity: Option<(u32, u64)>,
     request_id: Option<String>,
     pub room_dirty: bool,
 }
@@ -226,6 +234,7 @@ mod tests {
         let mut client = Client {
             ws,
             node: "local".into(),
+            runtime_identity: None,
             room_dirty: false,
             request_id: None,
         };

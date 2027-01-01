@@ -1113,7 +1113,9 @@ async fn agent_tui_drops_inherited_control_credentials() {
     }
     assert!(std::env::var_os("HITCH_CLI_TOKEN").is_some());
     let f = Fixture::new(|_, _| {});
-    let req=f.request(r#"console.log("scope", ["HITCH_CLI_TOKEN","HITCH_WORKER_MCP_TICKET","HITCH_TOOL_BROKER_TOKEN"].some(k=>k in process.env), process.env.HITCH_AGENT_CONTEXT, "ready");setInterval(()=>{},1000)"#);
+    let req = f.request(
+        r#"console.log(`scope ${["HITCH_CLI_TOKEN","HITCH_WORKER_MCP_TICKET","HITCH_TOOL_BROKER_TOKEN"].some(k=>k in process.env)} ${process.env.HITCH_AGENT_CONTEXT} ready`);setInterval(()=>{},1000)"#,
+    );
     let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
     let output = f.until(&id, "ready").await;
     f.manager.kill(&id).await.unwrap();

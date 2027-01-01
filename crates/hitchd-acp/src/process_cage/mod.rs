@@ -122,6 +122,8 @@ impl ManagedCommandSpec {
         self
     }
 
+    // Desktop includes this module via #[path] but never launches agents.
+    #[allow(dead_code)]
     pub(crate) fn agent(self) -> Self {
         self.env_remove("HITCH_CLI_TOKEN")
             .env_remove("HITCH_WORKER_MCP_TICKET")
