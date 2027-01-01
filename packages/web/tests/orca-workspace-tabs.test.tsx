@@ -641,6 +641,141 @@ describe("workspace modes and creation", () => {
     { ...baseSlot, adapter: { slot: "claude" }, label: "Claude", default_model: "sonnet" },
   ] } satisfies NodeSettingsSnapshot;
 
+  it("loads creation engines for an uncached remote chat from the tab plus menu", async () => {
+    const { calls } = await mountApp({
+      initialStorage: { "hitch.workspace.tabs.v1": JSON.stringify({
+        "mnt-win": { activeTabId: "unavailable", tabs: [
+          { id: "unavailable", kind: "chat", threadId: "unavailable", nodeId: "remote-win" },
+        ] },
+      }) },
+      replies: { "node.settings_get": ({ target_node_id }: { target_node_id: string }) =>
+        target_node_id === "remote-win" ? remote : local },
+    });
+    await click("工作区 Win 构建机");
+    expect(button("切换到对话视图").getAttribute("aria-pressed")).toBe("true");
+    await click("新建标签页");
+    expect(calls).toContainEqual({ method: "node.settings_get", params: { target_node_id: "remote-win" } });
+    expect(menuItem("Claude 对话").textContent).toBe("Claude 对话");
+    expect(within(screen.getByRole("menu")).queryByText(/Codex/)).toBeNull();
+  });
+
+  it("loads creation engines in an empty remote workspace when full node sync fails", async () => {
+    await mountApp({ replies: {
+      "node.settings_get": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote-win" ? remote : local,
+      "node.builtin_pi_providers_get": ({ target_node_id }: { target_node_id: string }) =>
+        target_node_id === "remote-win" ? new Error("providers unavailable") : { node_id: "local", providers: [] },
+    } });
+    await click("工作区 Win 构建机");
+    const empty = within(screen.getByLabelText("工作区 Win 构建机 空态"));
+    expect(empty.queryByText(/正在加载引擎|Codex/)).toBeNull();
+    expect(empty.getByRole("button", { name: "Claude TUI" }).textContent).toBe("Claude TUI");
+  });
+
+  it("dismisses the open menu in Composer before opening the terminal picker", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    await mountApp();
+    await click("新建 Agent 对话");
+    await click("更多操作");
+    const menu = screen.getByRole("menu", { name: "更多操作" });
+    fireEvent.keyDown(menu, { code: "Backslash", key: "|", ctrlKey: true, shiftKey: true });
+    expect(screen.getByRole("dialog", { name: "选择终端或 TUI Agent" })).toBeTruthy();
+    expect(menu.isConnected).toBe(false);
+  });
+
+  it("retries a failed terminal preview from the empty workspace", async () => {
+    let failed = true;
+    await mountApp({ replies: {
+      "node.settings_get": ({ target_node_id }: { target_node_id: string }) =>
+        target_node_id === "remote-win" ? (failed ? new Error("unavailable") : remote) : local,
+    } });
+    await click("工作区 Win 构建机");
+    const empty = within(screen.getByLabelText("工作区 Win 构建机 空态"));
+    expect(empty.getByRole("status").textContent).toBe("无法加载目标设备引擎");
+    failed = false;
+    await click("重试加载引擎");
+    expect(empty.getByRole("button", { name: "Claude 对话" }).textContent).toBe("Claude 对话");
+    expect(empty.queryByText(/Codex/)).toBeNull();
+  });
+
+  it.each(["新建标签页", "快速新建", "新建 TUI Worker"])("retries a failed terminal preview on %s", async entry => {
+    let failed = true;
+    await mountApp({ replies: {
+      "node.settings_get": ({ target_node_id }: { target_node_id: string }) =>
+        target_node_id === "remote-win" ? (failed ? new Error("temporarily unavailable") : remote) : local,
+    } });
+    await click("在 Win 构建机 新建会话或终端");
+    await act(async () => { fireEvent.click(menuItem("新建终端")); });
+    await click("新建标签页");
+    expect(menuItem("无法加载目标设备引擎").textContent).toBe("无法加载目标设备引擎");
+    failed = false;
+    if (entry === "新建 TUI Worker") {
+      await act(async () => { fireEvent.click(menuItem(entry)); });
+      const picker = within(screen.getByRole("dialog", { name: entry }));
+      expect(picker.getByRole("button", { name: "Claude" }).textContent).toContain("sonnet");
+    } else {
+      fireEvent.keyDown(window, { key: "Escape" });
+      await click(entry);
+      expect(menuItem("Claude TUI").textContent).toBe("Claude TUI");
+    }
+    expect(screen.queryByText(/Codex TUI/)).toBeNull();
+  });
+
+  it("keeps Shell selected when remote engines arrive during keyboard navigation", async () => {
+    let resolve!: (node: NodeSettingsSnapshot) => void;
+    const pending = new Promise<NodeSettingsSnapshot>(done => { resolve = done; });
+    const { calls } = await mountApp({ replies: {
+      "node.settings_get": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote-win" ? pending : local,
+    } });
+    await click("在 Win 构建机 新建会话或终端");
+    const menu = screen.getByRole("menu");
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(menuItem("新建终端").classList.contains("is-active")).toBe(true);
+    await act(async () => { resolve(remote); });
+    expect(menuItem("Claude 对话").textContent).toBe("Claude 对话");
+    await act(async () => { fireEvent.keyDown(menu, { key: "Enter" }); });
+    expect(calls.find(c => c.method === "pty.spawn")?.params).toMatchObject({
+      target_node_id: "remote-win", mount_id: "mnt-win", session_kind: { kind: "plain_shell" },
+    });
+  });
+
+  it("falls back to local creation in Home after the selected remote goes offline", async () => {
+    let online = true;
+    const { calls } = await mountApp({ replies: {
+      "hosts.list": () => ({ local_node_id: "local", local_display_name: "MacBook-Pro", ssh_targets: [],
+        servers: [{ node_id: "remote-win", alias: "WinDev", endpoint_url: "ws://dev.test:9400/mesh",
+          online, active_path: "direct_ws", enabled_agents: [], daemon_version: "2.0.0" }] }),
+      "node.settings_get": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote-win" ? remote : local,
+    } });
+    await click("工作区 Win 构建机");
+    expect(button("Claude 对话").textContent).toBe("Claude 对话");
+    online = false;
+    await click("网格主机");
+    await click("刷新主机列表");
+    await click("工作区");
+    await click("Home");
+    expect((button("新建 Agent 对话") as HTMLButtonElement).disabled).toBe(false);
+    await click("切换到终端视图");
+    const picker = screen.getByRole("dialog", { name: "选择终端或 TUI Agent" });
+    expect(within(picker).getByRole("button", { name: "Codex" }).textContent).toContain("gpt-5.4");
+    fireEvent.keyDown(picker, { key: "Escape" });
+    await click("切换到对话视图");
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "local only" } });
+    await click("发送");
+    expect(calls.find(c => c.method === "thread.create")?.params).toMatchObject({
+      target_node_id: "local", mount_id: null, adapter: { slot: "codex" },
+    });
+  });
+
+  it("keeps the Home shortcut shell in its resolved workspace", async () => {
+    const { calls } = await mountApp();
+    await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, code: "Backquote", key: "`" }); });
+    expect(calls.find(c => c.method === "pty.spawn")?.params).toMatchObject({ cwd: null, mount_id: null });
+    expect(button("工作区 Mac 主仓库").getAttribute("aria-pressed")).toBe("true");
+    expect(button("切换到终端视图").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByLabelText("终端抽屉")).toBeNull();
+  });
+
   it("keeps a Home shell visible when its returned cwd belongs to a mount", async () => {
     const { calls } = await mountApp();
     await click("切换到终端视图");

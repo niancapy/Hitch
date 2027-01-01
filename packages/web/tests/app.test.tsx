@@ -3030,6 +3030,29 @@ it("Orca surfaces approval errors in zen mode after hiding Diff", async () => {
   expect(screen.getByRole("alert").textContent).toContain("审批失败");
 });
 
+it.each([["MacIntel", "新建标签页"], ["Win32", "更多操作"]])(
+  "dismisses the open menu on %s before restoring xterm focus from %s", async (platform, trigger) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    await Promise.all([mount(false, undefined, [], {
+      "pty.spawn": tui, "pty.attach": { ...tui, snapshot_base64: "" },
+    }), import("../src/TerminalSession")]);
+    await click("Pi TUI");
+    await waitFor(() => expect(document.querySelector(".session-pane .xterm-helper-textarea")).toBeTruthy());
+    const input = document.querySelector(".session-pane .xterm-helper-textarea")!;
+    await click("切换到对话视图");
+    await click("Split Right");
+    await click(trigger);
+    const menu = screen.getByRole("menu");
+    const keys = { code: "Backslash", key: "|", shiftKey: true, metaKey: platform === "MacIntel", ctrlKey: platform !== "MacIntel" };
+    fireEvent.keyDown(menu, { ...keys, altKey: true });
+    expect(screen.getByRole("menu")).toBe(menu);
+    fireEvent.keyDown(menu, keys);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(input);
+  },
+);
+
 it("switches back to the same xterm and draft through the segments and Composer in split view", async () => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   const [{ calls }] = await Promise.all([mount(false, undefined, [], {

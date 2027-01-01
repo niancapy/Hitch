@@ -128,6 +128,7 @@ export function WorkspaceEmptyState({
       </div>
 
       {createProps.engineHint && <p role="status">{createProps.engineHint}</p>}
+      {createProps.onRetryEngines && <Button onClick={createProps.onRetryEngines}>重试加载引擎</Button>}
 
       {recentThreads.length > 0 && onOpenRecentThread && (
         <div className="ws-empty-recent" role="group" aria-label="最近对话">

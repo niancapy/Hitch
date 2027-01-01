@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { isWorkspaceModeShortcut } from "./desktopWindow";
 import type {
   AdapterKind,
   CachedAgentCapability,
@@ -325,6 +326,7 @@ function FloatingComposerMenu({
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.repeat && isWorkspaceModeShortcut(e)) onClose();
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

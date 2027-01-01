@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import {
   IconAdapterMark,
   IconChat,
@@ -41,6 +41,7 @@ export type WorkspaceRecentThreadOption = {
 export type WorkspaceCreateProps = {
   engines?: WorkspaceEngineOption[];
   engineHint?: string;
+  onRetryEngines?: () => void;
   offline?: boolean;
   busy?: boolean;
   onNewChat: (adapterSlot?: string) => void;
@@ -89,6 +90,7 @@ export type WorkspaceTabBarProps = WorkspaceCreateProps & {
   onTabContextMenu?: (tab: WorkspaceTabItem, event: MouseEvent) => void;
   onSwitchMode?: (mode: WorkspaceTabItem["kind"]) => void;
   onOpenRecentThread: (threadId: string) => void;
+  onCreateMenuOpenChange?: (open: boolean) => void;
 };
 
 export function WorkspaceTabBar({
@@ -103,21 +105,32 @@ export function WorkspaceTabBar({
   onCloseTab,
   onTabContextMenu,
   onOpenRecentThread,
-  ...createProps
+  onCreateMenuOpenChange,
+  onRetryEngines,
+  engines, engineHint, offline, busy, onNewChat, onNewTerminal, onNewTui,
 }: WorkspaceTabBarProps) {
   const activeRef = useRef<HTMLDivElement>(null);
   const activeMode = tabs.find(tab => tab.id === activeTabId)?.kind;
   const [trigger, setTrigger] = useState<HTMLButtonElement>();
   const anchor = trigger?.getBoundingClientRect();
-  const menu = trigger ? workspaceCreateMenu(createProps) : [];
-  if (trigger && recentThreads.length) {
-    menu.push({ type: "heading", label: "打开最近对话" });
+  const closeMenu = useCallback(() => setTrigger(undefined), []);
+  useEffect(() => {
+    if (!trigger) return;
+    onCreateMenuOpenChange?.(true);
+    return () => onCreateMenuOpenChange?.(false);
+  }, [trigger, onCreateMenuOpenChange]);
+
+  const menu = useMemo(() => {
+    if (!trigger) return [];
+    const items = workspaceCreateMenu({ engines, engineHint, offline, busy, onNewChat, onNewTerminal, onNewTui });
+    if (recentThreads.length) items.push({ type: "heading", label: "打开最近对话" });
     for (const recent of recentThreads.slice(0, 5)) {
-      menu.push({ type: "item", id: "recent/" + recent.threadId, label: recent.title,
+      items.push({ type: "item", id: "recent/" + recent.threadId, label: recent.title,
         icon: <IconAdapterMark slot={recent.adapterSlot} size={14} />,
         onSelect: () => onOpenRecentThread(recent.threadId) });
     }
-  }
+    return items;
+  }, [trigger, engines, engineHint, offline, busy, onNewChat, onNewTerminal, onNewTui, recentThreads, onOpenRecentThread]);
 
   useEffect(() => {
     const reveal = () => activeRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
@@ -218,7 +231,11 @@ export function WorkspaceTabBar({
           title="新建 Agent 对话或终端"
           aria-haspopup="menu"
           aria-expanded={!!trigger}
-          onClick={event => setTrigger(trigger ? undefined : event.currentTarget)}
+          onClick={event => {
+            if (trigger) return closeMenu();
+            onRetryEngines?.();
+            setTrigger(event.currentTarget);
+          }}
         >
           <IconPlus size={14} />
         </button>
@@ -258,7 +275,7 @@ export function WorkspaceTabBar({
       )}
 
       {anchor && <ContextMenu open trigger={trigger} x={anchor.left} y={anchor.bottom + 6}
-        ariaLabel="新建标签页菜单" items={menu} onClose={() => setTrigger(undefined)} />}
+        ariaLabel="新建标签页菜单" items={menu} onClose={closeMenu} />}
     </div>
   );
 }
