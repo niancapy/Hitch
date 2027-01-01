@@ -70,8 +70,8 @@ impl GatewayState {
             slot,
             dir.path().to_owned(),
             PermissionMode::Ask,
-            bot.default_model.clone(),
-            bot.default_effort.clone(),
+            bot.default_model.clone().filter(|s| !s.trim().is_empty()),
+            bot.default_effort.clone().filter(|s| !s.trim().is_empty()),
         );
         let engine = self
             .spawner

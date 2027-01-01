@@ -3,6 +3,7 @@
 use super::{
     GatewayState, RpcResult, now_ms,
     rpc::{encode, error, internal, invalid},
+    runtime::nonblank,
 };
 use hitchd_mesh::{
     hlc::HlcClock,
@@ -54,6 +55,8 @@ impl GatewayState {
         if let Some(nodes) = &mut draft.visible_nodes {
             self.check_bot_visibility(nodes)?;
         }
+        draft.default_model = draft.default_model.as_deref().and_then(nonblank);
+        draft.default_effort = draft.default_effort.as_deref().and_then(nonblank);
         let payload = json!(draft);
         if self.redactor.redact_json(&payload) != payload
             || [
@@ -515,11 +518,11 @@ impl GatewayState {
                 .map_err(super::runtime::disabled)?;
             bot.default_adapter = Some(adapter);
         }
-        if p.model.is_some() {
-            bot.default_model = p.model;
+        if let Some(model) = p.model {
+            bot.default_model = nonblank(&model);
         }
-        if p.effort.is_some() {
-            bot.default_effort = p.effort;
+        if let Some(effort) = p.effort {
+            bot.default_effort = nonblank(&effort);
         }
         for value in [
             Some(&bot.record.name),

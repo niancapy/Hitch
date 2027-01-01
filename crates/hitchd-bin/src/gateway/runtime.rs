@@ -279,7 +279,7 @@ pub(super) fn disabled(_: impl std::fmt::Debug) -> JsonRpcError {
     error(403, "Agent disabled")
 }
 
-fn nonblank(value: &str) -> Option<String> {
+pub(super) fn nonblank(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
 }
@@ -850,8 +850,8 @@ impl GatewayState {
                 .pop()
             {
                 if details.default_adapter.as_ref() == Some(&adapter) {
-                    model = model.or(details.default_model);
-                    effort = effort.or(details.default_effort);
+                    model = model.or(details.default_model.filter(|s| !s.trim().is_empty()));
+                    effort = effort.or(details.default_effort.filter(|s| !s.trim().is_empty()));
                 }
             } else if self
                 .hub

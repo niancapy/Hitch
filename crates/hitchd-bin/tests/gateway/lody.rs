@@ -290,6 +290,107 @@ fn enable_codex_on_disk(dir: &Path) -> NodeId {
     NodeId(config.node_id)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_update_clears_model_and_effort_for_dm_and_consult() {
+    use super::{cli_workspace::cli, group_chat::rpc};
+
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    enable_codex_on_disk(dir.path());
+    let spawner = Arc::new(ScriptedSpawner::default());
+    let server = start_scripted(dir, spawner.clone()).await;
+    let mut ws = server.connect().await;
+    let create = |name: &str, model: &str, effort: &str| {
+        json!({
+            "name":name, "adapter":{"slot":"codex"}, "model":model, "effort":effort
+        })
+    };
+    let bot = rpc(&mut ws, "bot.create", create("Scout", "model-x", "high")).await;
+    let id = bot["bot_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(server.dir.path().join("state.sqlite")).unwrap();
+    let defaults = |id: &str| {
+        db.query_row(
+            "SELECT default_model,default_effort FROM bots WHERE bot_id=?",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(defaults(id), (Some("model-x".into()), Some("high".into())));
+    spawner.push_action(PromptAction::ImmediateOk("before".into()));
+    assert_eq!(
+        cli(&server, &["bot", "ask", id, "first"]).await["final_text"],
+        "before"
+    );
+    rpc(
+        &mut ws,
+        "bot.update",
+        json!({"bot":id,"model":"","effort":""}),
+    )
+    .await;
+    assert_eq!(defaults(id), (None, None));
+
+    let legacy = rpc(&mut ws, "bot.create", create("Legacy", "  ", " ")).await;
+    let legacy_id = legacy["bot_id"].as_str().unwrap();
+    assert_eq!(defaults(legacy_id), (None, None));
+    db.execute(
+        "UPDATE bots SET default_model='',default_effort='  ' WHERE bot_id=?",
+        [legacy_id],
+    )
+    .unwrap();
+    rpc(
+        &mut ws,
+        "bot.update",
+        json!({"bot":legacy_id,"model":null,"description":"legacy"}),
+    )
+    .await;
+    assert_eq!(defaults(legacy_id), (Some(String::new()), Some("  ".into())));
+    for recipient in [id, legacy_id] {
+        for mode in ["ask", "consult"] {
+            spawner.push_action(PromptAction::ImmediateOk(mode.into()));
+            let answer = cli(&server, &["bot", mode, recipient, "check defaults"]).await;
+            assert_eq!(answer["final_text"], mode);
+        }
+    }
+    let selections: Vec<_> = spawner
+        .spawns
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| (s.model.clone(), s.effort.clone()))
+        .collect();
+    assert_eq!(
+        selections,
+        [
+            (Some("model-x".into()), Some("high".into())),
+            (None, None),
+            (None, None),
+            (None, None),
+            (None, None),
+        ]
+    );
+
+    rpc(
+        &mut ws,
+        "bot.update",
+        json!({"bot":id,"model":" model-y ","effort":" low "}),
+    )
+    .await;
+    rpc(
+        &mut ws,
+        "bot.update",
+        json!({"bot":id,"description":"updated"}),
+    )
+    .await;
+    assert_eq!(defaults(id), (Some("model-y".into()), Some("low".into())));
+    rpc(&mut ws, "bot.update", json!({"bot":id,"effort":"  "})).await;
+    assert_eq!(defaults(id), (Some("model-y".into()), None));
+}
+
 fn seed_interrupted_thread(
     dir: &Path,
     node_id: &NodeId,

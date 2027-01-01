@@ -121,12 +121,20 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        16
+        17
     );
     db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
         .unwrap();
     db.execute_batch(
-        "DROP TABLE bot_send_requests;
+        "DROP TRIGGER bot_group_retire_reservations;
+         DROP TABLE bot_group_reservations;
+         DROP TABLE bot_group_root_turns;
+         DROP TABLE bot_group_sync_cursors;
+         DROP INDEX idx_room_mutes;
+         DROP TABLE bot_group_messages;
+         DROP TABLE bot_group_members;
+         DROP TABLE bot_groups;
+         DROP TABLE bot_send_requests;
          DROP INDEX idx_active_bot_slug;
          ALTER TABLE bots DROP COLUMN slug;
          ALTER TABLE bots DROP COLUMN description;
@@ -158,7 +166,7 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        16
+        17
     );
 }
 
