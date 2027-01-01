@@ -203,19 +203,12 @@ impl GatewayState {
             .get_bot(&recipient)
             .map_err(|_| invalid())?
             .ok_or_else(|| error(404, "Unknown bot"))?;
-        let mut delegation_chain = self
-            .group_turns
-            .lock()
-            .unwrap()
-            .get(turn)
-            .map(|c| c.delegation_chain.clone())
-            .unwrap_or_default();
-        delegation_chain.push(sender.0.clone());
+        let (chain_depth, delegation_chain) = self.next_bot_hop(sender, turn)?;
         let dm = BotDm {
             delegation_chain,
             recipient,
             text: text.into(),
-            chain_depth: self.next_bot_depth(turn)?,
+            chain_depth,
         };
         dm.validate_chain(sender)?;
         let local = self.mesh.identity.node_id();

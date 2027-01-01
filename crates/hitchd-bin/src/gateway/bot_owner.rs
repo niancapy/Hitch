@@ -82,7 +82,7 @@ impl GatewayState {
             for (host, reply) in pages {
                 let page: Vec<BotDetails> = match reply {
                     Ok(page) => serde_json::from_value(page).map_err(internal)?,
-                    Err(e) if matches!(e.code, 404 | 408 | -32004) => continue,
+                    Err(e) if matches!(e.code, 403 | 404 | 408 | -32004) => continue,
                     Err(e) => return Err(e),
                 };
                 if page
@@ -317,7 +317,7 @@ impl GatewayState {
     async fn owner_send(
         self: &Arc<Self>,
         bot: BotDetails,
-        p: BotSendParams,
+        mut p: BotSendParams,
         origin: &NodeId,
     ) -> RpcResult<Value> {
         if p.text.trim().is_empty() {
@@ -336,14 +336,14 @@ impl GatewayState {
             return Err(error(403, "Invalid BotHome"));
         }
         let _admission = self.admit_thread(&id)?;
-        let key = p
+        p.request_id = p
             .request_id
             .as_deref()
             .map(Uuid::parse_str)
             .transpose()
             .map_err(|_| invalid())?
             .map(|id| id.to_string());
-        if let Some(key) = &key {
+        if let Some(key) = &p.request_id {
             let digest = Sha256::digest(serde_json::to_vec(&p).map_err(internal)?);
             let existing=self.hub.storage.transaction(|tx|{
                 if tx.execute("INSERT OR IGNORE INTO bot_send_requests(origin_node_id,request_id,digest) VALUES(?,?,?)",params![origin.0,key,&digest[..]])?==1 {
@@ -389,7 +389,7 @@ impl GatewayState {
             })
         }
         .await;
-        if let Some(key) = key {
+        if let Some(key) = p.request_id {
             self.hub.storage.transaction(|tx|{
                 match &dispatch {
                     Ok(reply)=>tx.execute("UPDATE bot_send_requests SET receipt=? WHERE origin_node_id=? AND request_id=?",params![reply.to_string(),origin.0,key])?,
@@ -421,16 +421,11 @@ impl GatewayState {
         self.require_bots()?;
         let denied = || error(403, "Outside BotHome scope");
         if id.0.starts_with("consult_") {
-            if self
-                .consultations
-                .lock()
-                .unwrap()
-                .get(id)
-                .is_some_and(|c| &c.controller == peer)
-            {
-                return Ok(());
-            }
-            return Err(denied());
+            return match self.consultations.lock().unwrap().get(id) {
+                Some(session) if &session.controller == peer => Ok(()),
+                Some(_) => Err(denied()),
+                None => Err(error(404, "Expired consultation")),
+            };
         }
         let thread = self.thread(id).map_err(|_| denied())?;
         if thread.thread_kind != ThreadKind::BotHome || self.remote(&thread.origin_node_id) {

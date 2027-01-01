@@ -335,12 +335,7 @@ async fn remote_rollback_and_revocation_recheck_host_authority() {
     .await;
     let mind = ok(&mut ws, "bot.mind_get", json!({"bot_id":id})).await;
     assert_eq!(mind["soul_md"], "original");
-    let trust = hitchd_mesh::peer_store::PeerTrustStore::open(
-        &HitchHomePaths::new(b.dir.path()),
-        b.hub.storage.clone(),
-    )
-    .unwrap();
-    trust.remove_peer(&NodeId(a.node.clone())).unwrap();
+    revoke(&b, &a);
     for (method, p) in [
         ("bot.mind_put", json!({"bot_id":id,"soul_md":"illegal"})),
         ("bot.delete", json!({"bot_id":id})),
@@ -458,4 +453,184 @@ async fn file_input_stdin_and_cli_timeout() {
     let value = serde_json::from_slice::<Value>(&expired.stdout).unwrap();
     assert_eq!(value["error"]["code"], "TIMEOUT");
     assert!(value["request_id"].is_string());
+}
+
+pub(super) async fn expect_subscription_end(ws: &mut Client, host: &Server, thread: &ThreadId) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let msg = next(ws).await;
+            if msg["method"] == "event.thread_deleted" {
+                assert_eq!(
+                    msg["params"],
+                    json!({"thread_id":thread,"origin_node_id":host.node})
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("subscription did not notify the waiting client");
+}
+
+fn revoke(host: &Server, controller: &Server) {
+    hitchd_mesh::peer_store::PeerTrustStore::open(
+        &HitchHomePaths::new(host.dir.path()),
+        host.hub.storage.clone(),
+    )
+    .unwrap()
+    .remove_peer(&NodeId(controller.node.clone()))
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscription_ends_on_revocation() {
+    let a = node_with_tui().await;
+    let b = node_with_tui().await;
+    let mut ws = a.connect().await;
+    mesh::pair(&mut ws, &b).await;
+    let bot = ok(
+        &mut ws,
+        "bot.create",
+        json!({"name":"Remote","target_node_id":b.node}),
+    )
+    .await;
+    let id = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+    subscribe(&mut ws, &id, 0).await;
+    revoke(&b, &a);
+    expect_subscription_end(&mut ws, &b, &id).await;
+    assert_eq!(
+        ok(
+            &mut b.connect().await,
+            "bot.get",
+            json!({"bot_id":bot["bot_id"]})
+        )
+        .await["name"],
+        "Remote"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoked_host_does_not_hide_healthy_catalog_entries() {
+    let a = node_with_tui().await;
+    let b = node_with_tui().await;
+    let c = node_with_tui().await;
+    let mut ws = a.connect().await;
+    mesh::pair(&mut ws, &b).await;
+    mesh::pair(&mut ws, &c).await;
+    let local = ok(&mut ws, "bot.create", json!({"name":"Same"})).await;
+    let remote = ok(
+        &mut ws,
+        "bot.create",
+        json!({"name":"Same","target_node_id":b.node}),
+    )
+    .await;
+    let healthy = ok(
+        &mut ws,
+        "bot.create",
+        json!({"name":"Other","target_node_id":c.node}),
+    )
+    .await;
+    group_chat::until(|| a.hub.storage.list_bots().unwrap().len() == 3).await;
+    revoke(&b, &a);
+    let list = ok(&mut ws, "bot.list", json!({})).await;
+    let bots = list.as_array().unwrap();
+    assert_eq!(bots.len(), 2, "{list}");
+    for bot in [&local, &healthy] {
+        assert!(bots.iter().any(|b| b["bot_id"] == bot["bot_id"]));
+    }
+    let blocked = call(&mut ws, "bot.delete", json!({"bot_id":"@same"})).await;
+    assert_eq!(blocked["error"]["code"], 404, "{blocked}");
+    let denied = call(&mut ws, "bot.delete", json!({"bot_id":remote["bot_id"]})).await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    assert_eq!(
+        ok(&mut ws, "bot.get", json!({"bot_id":local["bot_id"]})).await["name"],
+        "Same"
+    );
+}
+
+#[tokio::test]
+async fn derived_handle_trims_a_truncated_separator() {
+    let a = node_with_tui().await;
+    let mut ws = a.connect().await;
+    for n in [63, 72] {
+        let name = format!("{} later", "A".repeat(n));
+        let bot = ok(&mut ws, "bot.create", json!({"name":name})).await;
+        assert_eq!(bot["slug"], "a".repeat(n.min(64)));
+    }
+    assert_eq!(
+        call(
+            &mut ws,
+            "bot.create",
+            json!({"name":"Strict","slug":"b".repeat(65)})
+        )
+        .await["error"]["code"],
+        -32602
+    );
+}
+
+#[tokio::test]
+async fn uuid_case_retries_reuse_turn() {
+    let a = node_with_tui().await;
+    let mut ws = a.connect().await;
+    ok(&mut ws, "bot.create", json!({"name":"Case"})).await;
+    let key = "fcf239af-ddff-469c-89ac-b06dca7d3a99";
+    let send = |id: &str| json!({"bot":"case","mode":"ask","text":"once","request_id":id});
+    let first = ok(&mut ws, "bot.send", send(&key.to_uppercase())).await;
+    assert_eq!(first, ok(&mut ws, "bot.send", send(key)).await);
+}
+
+#[tokio::test]
+async fn consult_shuts_down_engine_before_removing_workspace() {
+    let mock = Arc::new(Mock {
+        edit_workspace: true,
+        ..Default::default()
+    });
+    let a = Server::start(mock.clone()).await;
+    let mut ws = a.connect().await;
+    a.create(&mut ws).await;
+    ok(
+        &mut ws,
+        "bot.create",
+        json!({"name":"Review","adapter":{"slot":"codex"}}),
+    )
+    .await;
+    let result = ok(
+        &mut ws,
+        "bot.send",
+        json!({"bot":"review","text":"hello","mode":"consult"}),
+    )
+    .await;
+    let id = serde_json::from_value(result["thread_id"].clone()).unwrap();
+    let events = subscribe(&mut ws, &id, 0).await;
+    if !events
+        .iter()
+        .any(|e| e.event_kind == ThreadEventKind::TurnCompleted)
+    {
+        while event(&mut ws).await.event_kind != ThreadEventKind::TurnCompleted {}
+    }
+    group_chat::until(|| Arc::strong_count(&mock.observed) == 1).await;
+    let observed = mock.observed.lock().unwrap();
+    assert!(
+        observed
+            .iter()
+            .any(|s| s.starts_with("Read-only consultation."))
+    );
+    assert_eq!(observed.last().unwrap(), "shutdown before cleanup = true");
+}
+
+#[tokio::test]
+async fn expired_consult_notifies_resumed_subscriber() {
+    let a = node_with_tui().await;
+    let mut ws = a.connect().await;
+    ok(&mut ws, "bot.create", json!({"name":"Brief"})).await;
+    let answer = cli(&a, &["bot", "consult", "brief", "question"]).await;
+    let id: ThreadId = serde_json::from_value(answer["thread_id"].clone()).unwrap();
+    let events = subscribe(&mut ws, &id, 0).await;
+    let last = events.last().unwrap();
+    assert_eq!(last.event_kind, ThreadEventKind::TurnCompleted);
+    assert!(subscribe(&mut ws, &id, last.seq).await.is_empty());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    expect_subscription_end(&mut ws, &a, &id).await;
 }

@@ -752,6 +752,12 @@ impl AcpEndpoint for Engine {
         Ok(())
     }
     async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
+        if let Some(root) = &self.edit_root {
+            self.observed
+                .lock()
+                .unwrap()
+                .push(format!("shutdown before cleanup = {}", root.is_dir()));
+        }
         Ok(())
     }
 }

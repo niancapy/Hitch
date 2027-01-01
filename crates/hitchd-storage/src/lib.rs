@@ -16,6 +16,7 @@ mod redaction;
 mod threads;
 mod workers;
 
+pub use groups::{GroupDelivery, GroupDeliveryPage};
 pub use hitchd_protocol::ThreadId;
 pub use lody::CapabilityCacheUpsertOutcome;
 pub use pty::{PtySessionRecord, PtySessionStatus, PtySessionType};

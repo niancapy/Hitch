@@ -579,3 +579,177 @@ async fn bot_owner_delete_stops_active_home_and_keeps_history() {
         404
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_group_dm_preserves_ancestry_and_three_hop_limit() {
+    let ([mut a, mut b, mut c], group) = team(
+        "mixed",
+        [("alpha", "Alpha"), ("beta", "Beta"), ("gamma", "Gamma")],
+    )
+    .await;
+    let fourth = c.bot("delta", "Delta", &[&c.server.node]).await;
+    let fifth = c.bot("epsilon", "Epsilon", &[&c.server.node]).await;
+    let mut ws = a.server.connect().await;
+    rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":group,"body_md":"start group","mentions":["alpha"]}),
+    )
+    .await;
+    let t = a.turn("start group").await;
+    let (_proxy, mut tools) = t.tools();
+    post(&mut tools, &group, "ask beta", &["beta"]).await;
+    t.finish.send(()).unwrap();
+    let t = b.turn("ask beta").await;
+    let (_proxy, mut tools) = t.tools();
+    let report = tools
+        .tool(
+            "msg_send",
+            json!({"text":"private question","targets":[
+        {"channel":"bot_dm","id":"gamma"},{"channel":"bot_dm","id":"alpha"}]}),
+        )
+        .await;
+    assert_eq!(report["receipts"][0]["ok"], true, "{report}");
+    assert_eq!(report["receipts"][1]["ok"], false, "{report}");
+    t.finish.send(()).unwrap();
+    let t = c.turn("private question").await;
+    assert!(c.events().iter().any(
+        |e| e.payload["delegation_chain"] == json!(["alpha", "beta"])
+            && e.payload["chain_depth"] == 2
+    ));
+    let (_proxy, mut tools) = t.tools();
+    let report = tools
+        .tool(
+            "msg_send",
+            json!({"text":"third hop","targets":[{"channel":"bot_dm","id":"delta"}]}),
+        )
+        .await;
+    assert_eq!(report["all_ok"], true, "{report}");
+    t.finish.send(()).unwrap();
+    let t = c.turn("third hop").await;
+    let (_proxy, mut tools) = t.tools();
+    let report = tools
+        .tool(
+            "msg_send",
+            json!({"text":"too far","targets":[{"channel":"bot_dm","id":"epsilon"}]}),
+        )
+        .await;
+    assert_eq!(report["all_ok"], false, "{report}");
+    assert!(
+        c.server
+            .hub
+            .storage
+            .query_events_after(&fifth, 0, None)
+            .unwrap()
+            .is_empty()
+    );
+    t.finish.send(()).unwrap();
+    a.completed(1).await;
+    b.completed(1).await;
+    c.completed(1).await;
+
+    let t = a.start().await;
+    let (_proxy, mut tools) = t.tools();
+    let report = tools
+        .tool(
+            "msg_send",
+            json!({"text":"start private","targets":[{"channel":"bot_dm","id":"beta"}]}),
+        )
+        .await;
+    assert_eq!(report["all_ok"], true, "{report}");
+    t.finish.send(()).unwrap();
+    let t = b.turn("start private").await;
+    let (_proxy, mut tools) = t.tools();
+    let dir = c.server.shutdown().await;
+    post(&mut tools, &group, "ask gamma", &["gamma"]).await;
+    t.finish.send(()).unwrap();
+    // The group hop must survive an origin-only sync rather than a live notification.
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
+    let (tx, turns) = mpsc::unbounded_channel();
+    state.spawner = Arc::new(Model(tx, Value::Null));
+    c.turns = turns;
+    c.server = Server::bind(dir, state).await;
+    let t = c.turn("ask gamma").await;
+    let (_proxy, mut tools) = t.tools();
+    let report = tools
+        .tool(
+            "msg_send",
+            json!({"text":"last hop","targets":[
+        {"channel":"bot_dm","id":"alpha"},{"channel":"bot_dm","id":"delta"}]}),
+        )
+        .await;
+    assert_eq!(report["receipts"][0]["ok"], false, "{report}");
+    assert_eq!(report["receipts"][1]["ok"], true, "{report}");
+    t.finish.send(()).unwrap();
+    let t = c.turn("last hop").await;
+    assert!(
+        c.server
+            .hub
+            .storage
+            .query_events_after(&fourth, 0, None)
+            .unwrap()
+            .iter()
+            .any(|e| e.payload["text"] == "last hop"
+                && e.payload["delegation_chain"] == json!(["alpha", "beta", "gamma"])
+                && e.payload["chain_depth"] == 3)
+    );
+    t.finish.send(()).unwrap();
+    a.completed(2).await;
+    b.completed(2).await;
+    c.completed(2).await;
+    let page = rpc(&mut ws, "group.sync_since", json!({"group_id":group})).await;
+    assert!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("delegation_chain").is_none())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_remote_ask_subscription_ends_on_delete() {
+    let caller = Host::new("caller").await;
+    let mut host = Host::new("host").await;
+    let mut ws = caller.server.connect().await;
+    mesh::pair(&mut ws, &host.server).await;
+    let bot = rpc(
+        &mut ws,
+        "bot.create",
+        json!({"name":"Busy","target_node_id":host.server.node,"adapter":{"slot":"codex"}}),
+    )
+    .await;
+    let sent = rpc(
+        &mut ws,
+        "bot.send",
+        json!({"bot":bot["bot_id"],"mode":"ask","text":"hold"}),
+    )
+    .await;
+    let t = host.turn("hold").await;
+    let thread: ThreadId = serde_json::from_value(sent["thread_id"].clone()).unwrap();
+    assert!(
+        subscribe(&mut ws, &thread, 0)
+            .await
+            .iter()
+            .any(|e| e.turn_id.0 == sent["turn_id"])
+    );
+    let deleted = rpc(
+        &mut host.server.connect().await,
+        "bot.delete",
+        json!({"bot_id":bot["bot_id"]}),
+    )
+    .await;
+    assert_eq!(deleted["deleted"], true);
+    assert!(t.finish.is_closed());
+    super::bot_owner::expect_subscription_end(&mut ws, &host.server, &thread).await;
+    let late = call(
+        &mut ws,
+        "thread.subscribe",
+        json!({"thread_id":thread,"after_seq":0}),
+    )
+    .await;
+    assert_eq!(late["error"]["code"], 404, "{late}");
+    assert_eq!(late["error"]["data"]["kind"], "thread_missing", "{late}");
+}

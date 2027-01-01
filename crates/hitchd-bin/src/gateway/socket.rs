@@ -543,6 +543,9 @@ async fn page(
         let more = events.len() == PAGE_SIZE;
         return Ok((events, more));
     };
+    if !thread.0.starts_with("chat_") {
+        state.require_bot_peer(owner)?;
+    }
     let call = RpcCall::ThreadSubscribe(ThreadSubscribeParams {
         thread_id: thread.clone(),
         after_seq: cursor,
@@ -638,11 +641,20 @@ async fn subscribe(
                     state.thread_deleted(node, &thread);
                     return Ok(());
                 }
-                // The initial RPC has already replied. Retry from the same cursor on
-                // the next hint or poll without closing unrelated subscriptions.
                 Err(e) if e.code == 403 || thread.0.starts_with("consult_") && e.code == 404 => {
-                    return Ok(());
+                    // Lost access ends this subscription without invalidating other controllers.
+                    let end = ThreadDeletedNotification {
+                        origin_node_id: owner
+                            .unwrap_or_else(|| state.mesh.identity.node_id().clone()),
+                        thread_id: thread,
+                    };
+                    return out
+                        .high_priority_tx
+                        .send(Some(notification(RpcEvent::ThreadDeleted(end))?))
+                        .await
+                        .map_err(|_| ());
                 }
+                // Retry transient failures from the same cursor on the next hint or poll.
                 Err(e) if owner.is_some() => {
                     eprintln!("Remote chat replay unavailable ({})", e.code);
                     more = false;

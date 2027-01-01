@@ -239,17 +239,17 @@ impl GatewayState {
                     return Err(denied());
                 }
                 let subscribing = matches!(call, RpcCall::ThreadSubscribe(_));
-                if subscribing && !id.0.starts_with("chat_") {
-                    self.authorize_bot_subscription(id, peer)?;
+                let authorization = if subscribing && !id.0.starts_with("chat_") {
+                    self.authorize_bot_subscription(id, peer)
                 } else {
                     self.authorize_chat(id, &scope, !subscribing)
-                        .map_err(|mut err| {
-                            if subscribing && err.code == 404 {
-                                err.data = Some(serde_json::json!({"kind":"thread_missing"}));
-                            }
-                            err
-                        })?;
-                }
+                };
+                authorization.map_err(|mut err| {
+                    if subscribing && err.code == 404 {
+                        err.data = Some(serde_json::json!({"kind":"thread_missing"}));
+                    }
+                    err
+                })?;
                 if let RpcCall::ThreadSubscribe(p) = call {
                     let events = socket::history(self, &p.thread_id, p.after_seq).await?;
                     let mut page = Vec::new();

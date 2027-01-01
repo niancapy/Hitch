@@ -167,7 +167,10 @@ impl GatewayState {
                     json!({"message":"Consultation failed or expired"}),
                 ),
             }
-            drop(engine);
+            // Windows cannot remove the working directory while the bridge still holds it.
+            if let Some(engine) = engine {
+                let _ = tokio::time::timeout(Duration::from_secs(5), engine.shutdown()).await;
+            }
             drop(dir);
             let weak = Arc::downgrade(&state);
             drop(state);

@@ -370,13 +370,17 @@ impl GatewayState {
         let host = self.mesh.identity.node_id();
         let bot = BotId(format!("bot_{}", Uuid::now_v7()));
         let slug = p.slug.unwrap_or_else(|| {
-            let slug = p
+            let mut slug = p
                 .name
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join("-")
                 .to_ascii_lowercase();
+            slug.truncate(64);
+            if slug.ends_with('-') {
+                slug.pop();
+            }
             if slug.is_empty() { bot.0.clone() } else { slug }
         });
         let adapter = p
