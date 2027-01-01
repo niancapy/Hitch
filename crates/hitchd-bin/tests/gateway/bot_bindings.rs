@@ -881,7 +881,7 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
     let scope = build_caller_scope(&bot, None);
     let orchestrator = a.state.orchestrator();
 
-    // Remote writes must wait for 3B delivery protection.
+    // Explicit and mount-default Git strategies retain their isolated checkout.
     let wt_run = orchestrator
         .worker_spawn(
             &scope,
@@ -893,11 +893,13 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
         )
         .await
         .unwrap();
-    let denied = orchestrator.worker_wait(&scope, &[wt_run.run_id], 10_000)
+    let delivered = orchestrator.worker_wait(&scope, &[wt_run.run_id], 10_000)
         .await.unwrap().remove(0);
-    assert_eq!(denied.status, WorkerRunStatus::Failed);
-    assert!(denied.error_summary.unwrap().contains("3B delivery protection"));
-    assert_eq!(spawner.count.load(Ordering::SeqCst),0);
+    assert_eq!(delivered.status, WorkerRunStatus::Completed, "{delivered:?}");
+    assert!(delivered.diff_stats.unwrap().contains("branch=hitch-worker-"));
+    assert_eq!(spawner.count.load(Ordering::SeqCst),1);
+    let checkout=spawner.spawns.lock().unwrap().remove(0);
+    assert!(checkout.is_linked_worktree && checkout.workspace_root.join("wt_change.txt").exists());
     assert!(!repo_b.join("wt_change.txt").exists());
 
     let implicit = orchestrator.worker_spawn(&scope, WorkerSpawnRequest {
@@ -907,10 +909,12 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
         adapter: Some(AdapterKind::Codex),
         ..Default::default()
     }).await.unwrap();
-    let denied = orchestrator.worker_wait(&scope, &[implicit.run_id], 10_000).await.unwrap().remove(0);
-    assert_eq!(denied.status, WorkerRunStatus::Failed);
-    assert!(denied.error_summary.unwrap().contains("3B delivery protection"));
-    assert_eq!(spawner.count.load(Ordering::SeqCst), 0);
+    let delivered = orchestrator.worker_wait(&scope, &[implicit.run_id], 10_000).await.unwrap().remove(0);
+    assert_eq!(delivered.status, WorkerRunStatus::Completed,"{delivered:?}");
+    assert_eq!(spawner.count.load(Ordering::SeqCst),2);
+    let other=spawner.spawns.lock().unwrap().remove(0);
+    assert!(other.is_linked_worktree && other.workspace_root.exists());
+    assert_ne!(checkout.workspace_root,other.workspace_root);
 
     let local = b.state.orchestrator();
     let wt_run = local.worker_spawn(&scope, WorkerSpawnRequest {
@@ -945,13 +949,8 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
         "expected real linked git worktree, got {:?}",
         wt_spawn.workspace_root
     );
-    // Main checkout on node B stays clean and isolated; temporary worktree is cleaned up.
     assert!(!repo_b.join("wt_change.txt").exists());
-    assert!(
-        !wt_spawn.workspace_root.exists(),
-        "ephemeral worker worktree should be cleaned up: {:?}",
-        wt_spawn.workspace_root
-    );
+    assert_eq!(fs::read_to_string(wt_spawn.workspace_root.join("wt_change.txt")).unwrap(),"from-worktree sk-leak12345678\n");
 
     // === 2. GitWorktree on non-Git directory fails cleanly without spawning ===
     let before_count = spawner.count.load(Ordering::SeqCst);
@@ -1162,7 +1161,7 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
                 result
                     .error_summary
                     .unwrap()
-                    .contains("3B delivery protection")
+                    .contains("GitWorktree strategy requires a valid Git repository")
             );
             assert_eq!(spawner.count.load(Ordering::SeqCst), count_before_elevate);
         } else {

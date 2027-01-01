@@ -982,25 +982,26 @@ impl GatewayState {
                     let mut frozen = overrides.frozen_config.clone().unwrap_or_default();
                     frozen.permission_mode =
                         Some(super::lody::canonical_permission_mode(effective_mode).into());
-                    let mut turn_started_payload = json!(TurnStartedPayload {
+                    let mut turn_started_payload = TurnStartedPayload {
                         has_checkpoint: Some(has_checkpoint),
                         queue_id: overrides.queue_id.clone(),
                         frozen_config: Some(frozen),
                         continuation: overrides.is_continuation.then_some(true),
-                    });
+                        ..Default::default()
+                    };
                     if let Some(batch) = &feedback {
                         state.authorize_parent(&thread.thread_id)?;
                         state.check_quota(&thread.adapter)?;
-                        turn_started_payload["source"] = json!("worker_feedback");
-                        turn_started_payload["batch_id"] = batch["batch_id"].clone();
-                        turn_started_payload["watermarks"] = batch["watermarks"].clone();
-                        turn_started_payload["text"] = json!(text);
+                        turn_started_payload.source = Some(TurnSource::WorkerFeedback);
+                        turn_started_payload.batch_id = Some(super::orchestration::direct::digest((&thread.thread_id, batch)));
+                        turn_started_payload.watermarks = Some(batch.clone());
+                        turn_started_payload.text = Some(text.clone());
                     }
                     hub.append(
                         &thread.thread_id,
                         &id,
                         Kind::TurnStarted,
-                        &turn_started_payload,
+                        &json!(turn_started_payload),
                     )
                     .map_err(|err| state.diagnostic("Record turn start", err))?;
                     if append_user_message {

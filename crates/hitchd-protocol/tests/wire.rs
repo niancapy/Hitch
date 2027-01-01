@@ -454,3 +454,48 @@ fn session_lifecycle_wire() {
         );
     }
 }
+
+#[test]
+fn worker_panel_wire_keeps_gate_identity_and_feedback() {
+    let mut params =
+        json!({"parent_thread_id":"p","target_node_id":"host","dispatch_id":"d","run_id":"r"});
+    for method in ["orchestrator.task_cancel", "orchestrator.gate_resolve"] {
+        if method.ends_with("resolve") {
+            params["request_id"] = json!("q");
+            params["content_id"] = json!("c");
+            params["decision"] = json!("reject_once");
+        }
+        let raw = json!({"method":method,"params":params});
+        assert_eq!(
+            to_value(from_value::<RpcCall>(raw.clone()).unwrap()).unwrap(),
+            raw
+        );
+    }
+    let started =
+        json!({"source":"worker_feedback","batch_id":"b","watermarks":{"d":42},"text":"untrusted"});
+    assert_eq!(
+        to_value(from_value::<TurnStartedPayload>(started.clone()).unwrap()).unwrap(),
+        started
+    );
+    let update = json!({"method":"event.orchestrator_updated","params":{"parent_thread_id":"p","origin_node_id":"host"}});
+    assert_eq!(
+        to_value(from_value::<RpcEvent>(update.clone()).unwrap()).unwrap(),
+        update
+    );
+}
+
+#[test]
+fn worker_gate_expiry_is_a_safe_integer_in_both_directions() {
+    let mut wire = json!({"request_version":1,"dispatch_id":"d","run_id":"r","request_id":"q","content_id":"v",
+        "kind":"permission","requires_human":true,"node_id":"n","adapter":{"slot":"codex"},"action":"write",
+        "impact":"file","summary":"write","options":["allow_once","reject_once"],"expires_at_ms":0});
+    for sign in [-1_i64, 1] {
+        wire["expires_at_ms"] = json!(sign * 9_007_199_254_740_991);
+        let mut gate = from_value::<WorkerGate>(wire.clone()).unwrap();
+        assert_eq!(to_value(&gate).unwrap(), wire);
+        gate.expires_at_ms += sign;
+        wire["expires_at_ms"] = json!(gate.expires_at_ms);
+        assert!(from_value::<WorkerGate>(wire.clone()).is_err());
+        assert!(to_value(gate).is_err());
+    }
+}

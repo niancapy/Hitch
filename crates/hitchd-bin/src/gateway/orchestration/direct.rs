@@ -1,6 +1,8 @@
 //! Direct parents own task graphs. The execution node owns the dispatch and the process.
+mod delivery;
 mod execution;
 mod feedback;
+mod gates;
 mod scheduler;
 mod tools;
 
@@ -30,6 +32,8 @@ struct Spec {
     node: NodeId,
     mount: Option<MountId>,
     strategy: Option<WorkspaceStrategyKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_mode: Option<WorkerDeliveryMode>,
     profile: Option<ProfileId>,
     adapter: AdapterKind,
     model: Option<String>,
@@ -45,7 +49,7 @@ struct Order {
     attempt: u32,
 }
 
-fn digest(value: impl Serialize) -> String {
+pub(in crate::gateway) fn digest(value: impl Serialize) -> String {
     hex::encode(Sha256::digest(
         serde_json::to_vec(&value).expect("serializable dispatch"),
     ))
@@ -90,6 +94,20 @@ fn validate(ok: bool) -> DbResult<()> {
 fn task(row: &rusqlite::Row<'_>) -> DbResult<OrchestrationTask> {
     let spec: Spec = serde_json::from_str(&row.get::<_, String>(0)?)?;
     Ok(OrchestrationTask {
+        parent_thread_id: spec.parent,
+        adapter: spec.adapter,
+        pending_gate: row
+            .get::<_, Option<String>>(10)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?,
+        last_answer: row.get(11)?,
+        summary: row.get(12)?,
+        delivery_mode: spec.delivery_mode.unwrap_or_default(),
+        delivery: row
+            .get::<_, Option<String>>(13)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?,
+        previous_deliveries: serde_json::from_str(&row.get::<_, String>(14)?)?,
         task_id: spec.task_id,
         node_id: spec.node,
         target_mount_id: spec.mount,
@@ -105,7 +123,13 @@ fn task(row: &rusqlite::Row<'_>) -> DbResult<OrchestrationTask> {
     })
 }
 
-const TASKS: &str = "SELECT spec,deps_json,dispatch_id,run_id,status,reason,attempt,failure_streak,circuit_broken,reachability FROM orchestration_tasks WHERE parent_thread_id=?1";
+const TASKS: &str = "SELECT spec,deps_json,dispatch_id,run_id,status,reason,attempt,failure_streak,circuit_broken,reachability,
+    (SELECT card FROM worker_gates g WHERE g.run_id=t.run_id AND answer IS NULL AND t.status='dispatched' AND t.reachability<>'unverifiable'),
+    (SELECT answer FROM worker_gates g WHERE g.run_id=t.run_id AND answer IS NOT NULL ORDER BY rowid DESC LIMIT 1),
+    coalesce((SELECT json_extract(report_json,'$.summary') FROM worker_runs r WHERE r.run_id=t.run_id),''),
+    (SELECT delivery FROM worker_deliveries d WHERE d.run_id=t.run_id),
+    (SELECT json_group_array(json(delivery)) FROM worker_deliveries d WHERE d.parent_thread_id=t.parent_thread_id AND d.task_id=t.task_id AND d.run_id<>t.run_id)
+    FROM orchestration_tasks t WHERE parent_thread_id=?1";
 
 fn refresh_dependencies(tx: &Transaction, parent: &ThreadId) -> DbResult<()> {
     tx.execute("UPDATE orchestration_tasks AS t SET status='ready',reason=NULL
@@ -121,6 +145,23 @@ fn refresh_dependencies(tx: &Transaction, parent: &ThreadId) -> DbResult<()> {
 }
 
 impl GatewayState {
+    fn panel_changed(&self, parent: &ThreadId) {
+        if self.authorize_parent(parent).is_err() {
+            return;
+        }
+        let event = OrchestratorUpdatedNotification {
+            parent_thread_id: parent.clone(),
+            origin_node_id: self.mesh.identity.node_id().clone(),
+        };
+        if let Some(peer) = chat::controller(parent) {
+            let _ = self.mesh.router.route_binary_stream(
+                &peer,
+                hitchd_mesh::transport::MeshFrame::Event(json!({"orchestrator_updated":parent})),
+            );
+        }
+        let _ = self.dispatch.updates.send(event);
+    }
+
     fn db<T>(&self, apply: impl FnOnce(&Transaction) -> DbResult<T>) -> RpcResult<T> {
         self.hub.storage.transaction(apply).map_err(|e| match e {
             hitchd_storage::StorageError::Sql(rusqlite::Error::InvalidQuery) => invalid(),
@@ -186,7 +227,7 @@ impl GatewayState {
     fn validate_worker_target(&self, s: &Spec) -> RpcResult<()> {
         let remote = s.parent_host != s.node;
         let Some(m) = &s.mount else {
-            return if remote || s.strategy.is_some() {
+            return if remote || s.strategy.is_some() || s.delivery_mode.is_some() {
                 Err(invalid())
             } else {
                 Ok(())
@@ -205,8 +246,8 @@ impl GatewayState {
         {
             return Err(error(403, "Mount outside parent scope"));
         }
-        if remote && strategy == WorkspaceStrategyKind::GitWorktree {
-            return Err(remote::delivery_required());
+        if s.delivery_mode.is_some() && strategy != WorkspaceStrategyKind::GitWorktree {
+            return Err(invalid());
         }
         if !self.remote(&s.node) && !Path::new(&mount.local_path).is_dir() {
             return Err(invalid());
@@ -262,6 +303,7 @@ impl GatewayState {
                 .next()
                 .unwrap()
         })?;
+        self.panel_changed(parent);
         self.dispatch.notify.notify_one();
         Ok(result)
     }
@@ -289,6 +331,7 @@ impl GatewayState {
             Ok((hold, tasks))
         })?;
         if set.is_some() {
+            self.panel_changed(parent);
             self.dispatch.notify.notify_one();
         }
         let runs = self

@@ -1,4 +1,4 @@
-pub const MIGRATIONS: [&str; 14] = [
+pub const MIGRATIONS: [&str; 15] = [
     include_str!("0001_initial.sql"),
     include_str!("0002_ext_pty_and_surface_mode.sql"),
     include_str!("0003_m4_orchestrator_arena.sql"),
@@ -13,4 +13,5 @@ pub const MIGRATIONS: [&str; 14] = [
     include_str!("0012_item81_drop_board_and_permission_modes.sql"),
     include_str!("0013_workspace_labels_and_thread_mount.sql"),
     include_str!("0014_orchestration.sql"),
+    include_str!("0015_worker_gates_delivery.sql"),
 ];

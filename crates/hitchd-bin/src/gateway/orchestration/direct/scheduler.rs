@@ -5,6 +5,9 @@ use tokio::sync::{Notify, Semaphore};
 pub(super) const QUEUE_LIMIT: i64 = 32;
 pub(in crate::gateway) struct Scheduler {
     pub(in crate::gateway) notify: Notify,
+    pub(in crate::gateway) updates: tokio::sync::broadcast::Sender<OrchestratorUpdatedNotification>,
+    pub(super) permissions:
+        std::sync::Mutex<BTreeMap<String, oneshot::Sender<AcpPermissionResolution>>>,
     pub(in crate::gateway::orchestration) permits: Arc<Semaphore>,
 }
 
@@ -12,6 +15,8 @@ impl Default for Scheduler {
     fn default() -> Self {
         Self {
             notify: Notify::new(),
+            updates: tokio::sync::broadcast::channel(256).0,
+            permissions: Default::default(),
             permits: Arc::new(Semaphore::new(4)),
         }
     }
@@ -28,6 +33,8 @@ pub(super) enum Command {
     Verify {
         dispatch_id: String,
         payload_digest: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delivery: bool,
     },
     Status {
         dispatch_id: String,
@@ -35,10 +42,15 @@ pub(super) enum Command {
     Cancel {
         dispatch_id: String,
     },
-    Reply {
+    Resolve {
+        params: Box<OrchestratorGateResolveParams>,
+        human: bool,
+    },
+    Update {
         dispatch_id: String,
-        question_id: String,
-        reply: String,
+        seq: u32,
+        run_id: WorkerRunId,
+        update: Box<feedback::Change>,
     },
     Unverifiable {
         dispatch_id: String,
@@ -98,15 +110,20 @@ impl GatewayState {
             .await
     }
 
-    pub(super) async fn verify_order(self: &Arc<Self>, order: &Order) -> RpcResult<()> {
+    pub(super) async fn verify_order(
+        self: &Arc<Self>,
+        order: &Order,
+        delivery: bool,
+    ) -> RpcResult<()> {
         let s = &order.spec;
         let id = order.id();
         let check = Command::Verify {
             dispatch_id: id.clone(),
             payload_digest: digest(order),
+            delivery,
         };
         let grant = if s.parent_host == s.node {
-            self.grant(&s.node, &id, &digest(order))?
+            self.grant(&s.node, &id, &digest(order), delivery)?
         } else {
             self.trusted(&s.parent_host)?;
             self.mesh
@@ -125,7 +142,7 @@ impl GatewayState {
         Ok(())
     }
 
-    fn grant(&self, peer: &NodeId, id: &str, hash: &str) -> RpcResult<Value> {
+    fn grant(&self, peer: &NodeId, id: &str, hash: &str, delivery: bool) -> RpcResult<Value> {
         let (order, hold) = self.db(|tx| {
             let (spec, attempt, hold) = tx
                 .query_row("SELECT spec,attempt,hold FROM orchestration_tasks WHERE dispatch_id=?1 AND node_id=?2 AND status='dispatched'", params![id, peer.0], |r| {
@@ -141,7 +158,7 @@ impl GatewayState {
                 hold,
             ))
         })?;
-        if hold {
+        if hold && !delivery {
             return Err(error(423, "Parent on hold"));
         }
         let s = &order.spec;
@@ -153,7 +170,9 @@ impl GatewayState {
         self.registry
             .ensure_enabled(&parent.adapter)
             .map_err(disabled)?;
-        self.check_quota(&parent.adapter)?;
+        if !delivery {
+            self.check_quota(&parent.adapter)?;
+        }
         Ok(json!({"dispatch_id":id,"expires_ms":now_ms()+15000}))
     }
 
@@ -166,7 +185,8 @@ impl GatewayState {
             Command::Verify {
                 dispatch_id,
                 payload_digest,
-            } => self.grant(peer, &dispatch_id, &payload_digest),
+                delivery,
+            } => self.grant(peer, &dispatch_id, &payload_digest, delivery),
             Command::Submit {
                 dispatch_id,
                 order,
@@ -186,7 +206,7 @@ impl GatewayState {
                 {
                     return Ok(old);
                 }
-                self.verify_order(&order).await?;
+                self.verify_order(&order, false).await?;
                 self.registry.ensure_enabled(&s.adapter).map_err(disabled)?;
                 self.check_quota(&s.adapter)?;
                 self.admit_order(&order)
@@ -194,13 +214,15 @@ impl GatewayState {
             Command::Status { dispatch_id } => Ok(self
                 .dispatch_status(peer, &dispatch_id, None)?
                 .unwrap_or(json!({"accepted":false}))),
-            Command::Reply {
+            Command::Resolve { params, human } => self.consume_gate(peer, &params, human).await,
+            Command::Update {
                 dispatch_id,
-                question_id,
-                reply,
+                seq,
+                run_id,
+                update,
             } => {
-                self.resume_dispatch(peer, &dispatch_id, &question_id, &reply)
-                    .await
+                let ack = self.receive_change(peer, &dispatch_id, seq, run_id, update)?;
+                self.delivery_ack(peer, &dispatch_id, ack)
             }
             Command::Cancel { dispatch_id } => self.cancel_dispatch(peer, &dispatch_id).await,
             Command::Unverifiable {
@@ -209,7 +231,7 @@ impl GatewayState {
                 run_id,
             } => {
                 let ack = self.receive_unverified(peer, &dispatch_id, seq, run_id)?;
-                Ok(json!({"dispatch_id":dispatch_id,"ack":ack}))
+                self.delivery_ack(peer, &dispatch_id, ack)
             }
             Command::Feedback {
                 dispatch_id,
@@ -218,7 +240,7 @@ impl GatewayState {
                 startup,
             } => {
                 let ack = self.receive_feedback(peer, &dispatch_id, seq, *report, startup)?;
-                Ok(json!({"dispatch_id":dispatch_id,"ack":ack}))
+                self.delivery_ack(peer, &dispatch_id, ack)
             }
         }
     }
@@ -357,7 +379,9 @@ impl GatewayState {
                 WHERE dispatch_id=?1 AND status='dispatched'
                 AND NOT (reachability='unverifiable' AND retry_at=?7)", params![id, status, reach, reason, ack, retry, i64::MAX])?;
             Ok(())
-        })
+        })?;
+        self.panel_changed(&o.spec.parent);
+        Ok(())
     }
 
     pub(in crate::gateway) fn reset_worker_links(
@@ -408,6 +432,8 @@ impl GatewayState {
                 SELECT min(retry_at) due FROM orchestration_tasks WHERE (status='ready' AND hold=0)
                     OR (status='dispatched' AND retry_at<9223372036854775807)
                 UNION ALL SELECT min(retry_at) FROM worker_dispatches WHERE state='queued'
+                UNION ALL SELECT min(json_extract(card,'$.expires_at_ms')) FROM worker_gates JOIN worker_dispatches USING(run_id)
+                    WHERE answer IS NULL AND state='waiting_reply'
                 UNION ALL SELECT min(retry_at) FROM worker_feedback_outbox WHERE owed=1
                 UNION ALL SELECT min(first_pending)+5000 FROM idle_worker_parents
             )",
@@ -447,8 +473,14 @@ impl GatewayState {
                 }
             };
             let now = now_ms();
+            if self.refresh_questions(now).is_err() {
+                eprintln!("Worker question refresh failed");
+            }
             if let Ok(due) = self.reconcile_orders(now, changed) {
                 for (o, accepted) in due {
+                    if changed {
+                        self.panel_changed(&o.spec.parent);
+                    }
                     let state = self.clone();
                     transfers.spawn(async move { state.send_order(o, true, accepted).await });
                 }
@@ -457,6 +489,7 @@ impl GatewayState {
                 && let Ok(due) = self.claim_orders(now)
             {
                 for o in due {
+                    self.panel_changed(&o.spec.parent);
                     let state = self.clone();
                     transfers.spawn(async move { state.send_order(o, false, false).await });
                 }

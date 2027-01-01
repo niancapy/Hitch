@@ -58,6 +58,8 @@ fn thread_id(call: &RpcCall) -> Option<&ThreadId> {
         RpcCall::ThreadSetModel(p) => &p.thread_id,
         RpcCall::ThreadSteer(p) => &p.thread_id,
         RpcCall::OrchestratorHoldSet(p) => &p.parent_thread_id,
+        RpcCall::OrchestratorGateResolve(p) => &p.parent_thread_id,
+        RpcCall::OrchestratorTaskCancel(p) => &p.parent_thread_id,
         RpcCall::OrchestratorTasksList(p) => &p.parent_thread_id,
         RpcCall::ThreadQueueList(p) => &p.thread_id,
         _ => return None,
@@ -112,6 +114,8 @@ impl GatewayState {
     pub(in crate::gateway) fn chat_target(&self, call: &RpcCall) -> RpcResult<Option<NodeId>> {
         let targeted = match call {
             RpcCall::OrchestratorHoldSet(p) => Some((&p.parent_thread_id, p.target_node_id.as_ref())),
+            RpcCall::OrchestratorGateResolve(p) => Some((&p.parent_thread_id, p.target_node_id.as_ref())),
+            RpcCall::OrchestratorTaskCancel(p) => Some((&p.parent_thread_id, p.target_node_id.as_ref())),
             RpcCall::OrchestratorTasksList(p) => Some((&p.parent_thread_id, p.target_node_id.as_ref())),
             RpcCall::ThreadCancel(p) => Some((&p.thread_id, p.target_node_id.as_ref())),
             RpcCall::ThreadDelete(p) => Some((&p.thread_id, p.target_node_id.as_ref())),

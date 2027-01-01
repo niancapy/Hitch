@@ -491,12 +491,12 @@ impl WorkerExecutor for GatewayWorker<'_> {
                     launch,
                     prepared.path(),
                     None,
-                    Arc::new(WorkerPermission(Some(mailbox))),
+                    Arc::new(WorkerPermission(mailbox)),
                     &mut self.workspace,
                     None,
                 )
                 .await;
-            prepared.cleanup().await;
+            prepared.cleanup();
             turn_res
         } else {
             state
@@ -504,7 +504,7 @@ impl WorkerExecutor for GatewayWorker<'_> {
                     launch,
                     &root,
                     None,
-                    Arc::new(WorkerPermission(Some(mailbox))),
+                    Arc::new(WorkerPermission(mailbox)),
                     &mut self.workspace,
                     None,
                 )
@@ -649,20 +649,23 @@ impl Baseline {
     }
 }
 
-struct WorkerPermission(Option<WorkerMailboxHandle>);
+// Legacy Bot and handoff streams have neither a Direct dispatch nor a human gate.
+struct UnboundPermission;
+#[async_trait]
+impl AcpPermissionHandler for UnboundPermission {
+    async fn resolve(&self,_:AcpPermissionRequest)->AcpPermissionResolution{
+        AcpPermissionResolution::RejectOnce{reason:None}
+    }
+}
+
+struct WorkerPermission(WorkerMailboxHandle);
 
 #[async_trait]
 impl AcpPermissionHandler for WorkerPermission {
     async fn resolve(&self, request: AcpPermissionRequest) -> AcpPermissionResolution {
-        if let Some(mailbox) = &self.0 {
-            let question = format!("Allow once? {} {}", request.tool_name, request.input);
-            match mailbox.ask(question).await {
-                Ok(reply) if reply.trim() == "allow_once" => {
-                    return AcpPermissionResolution::AllowOnce;
-                }
-                Err(_) => return AcpPermissionResolution::CancelTurn,
-                _ => {}
-            }
+        let question = format!("Permission required: {} {}", request.tool_name, request.input);
+        if self.0.ask(question).await.is_err() {
+            return AcpPermissionResolution::CancelTurn;
         }
         AcpPermissionResolution::RejectOnce { reason: None }
     }

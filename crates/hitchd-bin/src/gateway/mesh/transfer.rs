@@ -315,11 +315,12 @@ impl GatewayState {
                         return Err(invalid());
                     }
                     let data = wire.bytes("", p.artifact.byte_size).await?;
-                    encode(
-                        self.artifacts()?
-                            .receive_remote_artifact(&p.artifact, &data)
-                            .map_err(|_| invalid())?,
-                    )
+                    let mut store=self.artifacts()?;
+                    let meta=store.receive_remote_artifact(&p.artifact,&data).map_err(|_|invalid())?;
+                    if store.read_artifact_bytes(&meta.artifact_id).map_err(|_|invalid())?.0!=meta {
+                        return Err(error(409,"Artifact verification failed"));
+                    }
+                    encode(meta)
                 }
                 RpcCall::MeshSyncWorkspace(p) => {
                     let local = self.mesh.identity.node_id().clone();

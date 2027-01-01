@@ -1,6 +1,6 @@
 import type {
   AgentCapabilitiesRefreshResult, BotGroupMessage, BotGroupRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
-  NodeQuotaSummary, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
+  NodeQuotaSummary, OrchestratorUpdatedNotification, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtyRemovedNotification, ThreadDeletedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
 } from "./generated";
@@ -20,6 +20,7 @@ export interface ClientOptions {
   onProposalUpdated?: (proposal: NeedsYouProposal) => void;
   onPermissionRequested?: (request: PermissionRequest) => void;
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
+  onOrchestratorUpdated?: (orchestrator: OrchestratorUpdatedNotification) => void;
   onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
   onGroupUpdated?: (group: BotGroupRecord) => void;
   onGroupMessageReceived?: (message: BotGroupMessage) => void;
@@ -63,6 +64,7 @@ export class HitchRpcClient implements RpcClient {
   private removedListeners = new Set<(event: PtyRemovedNotification) => void>();
   private deletedListeners = new Set<(event: ThreadDeletedNotification) => void>();
   private exitListeners = new Set<(event: PtyExitedNotification) => void>();
+  private orchestratorListeners = new Set<(orchestrator: OrchestratorUpdatedNotification) => void>();
   private quotaListeners = new Set<(quota: NodeQuotaSummary) => void>();
   private inboxItemListeners = new Set<(item: InboxItem) => void>();
   private botListeners = new Set<(bot: BotRecord) => void>();
@@ -151,6 +153,7 @@ export class HitchRpcClient implements RpcClient {
     this.exitListeners.clear();
     this.removedListeners.clear();
     this.deletedListeners.clear();
+    this.orchestratorListeners.clear();
     this.quotaListeners.clear();
     this.inboxItemListeners.clear();
     this.botListeners.clear();
@@ -220,6 +223,10 @@ export class HitchRpcClient implements RpcClient {
           return;
         case "event.permission_requested": return this.options.onPermissionRequested?.(frame.params);
         case "event.ssh_bootstrap_progress": return this.options.onSshBootstrapProgress?.(frame.params);
+        case "event.orchestrator_updated":
+          this.options.onOrchestratorUpdated?.(frame.params);
+          for (const notify of this.orchestratorListeners) notify(frame.params);
+          return;
         case "event.quota_updated":
           this.options.onQuotaUpdated?.(frame.params);
           for (const notify of this.quotaListeners) notify(frame.params);
@@ -619,6 +626,10 @@ export class HitchRpcClient implements RpcClient {
     return this.call("observability.mesh_dashboard", params);
   }
 
+  onOrchestratorUpdated(listener: (orchestrator: OrchestratorUpdatedNotification) => void) {
+    this.orchestratorListeners.add(listener);
+    return () => { this.orchestratorListeners.delete(listener); };
+  }
   onQuotaUpdated(listener: (quota: NodeQuotaSummary) => void) {
     this.quotaListeners.add(listener);
     return () => { this.quotaListeners.delete(listener); };
@@ -780,6 +791,14 @@ export class HitchRpcClient implements RpcClient {
 
   workspaceHandoff(params: Params<"workspace.handoff">) {
     return this.call("workspace.handoff", params);
+  }
+
+  orchestratorGateResolve(params: Params<"orchestrator.gate_resolve">) {
+    return this.call("orchestrator.gate_resolve", params);
+  }
+
+  orchestratorTaskCancel(params: Params<"orchestrator.task_cancel">) {
+    return this.call("orchestrator.task_cancel", params);
   }
 
   orchestratorHoldSet(params: Params<"orchestrator.hold_set">) {

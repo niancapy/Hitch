@@ -101,6 +101,8 @@ pub enum RpcEvent {
     SshBootstrapProgress(SshBootstrapProgressEvent),
     #[serde(rename = "event.permission_requested")]
     PermissionRequested(PermissionRequest),
+    #[serde(rename = "event.orchestrator_updated")]
+    OrchestratorUpdated(OrchestratorUpdatedNotification),
     #[serde(rename = "event.quota_updated")]
     QuotaUpdated(NodeQuotaSummary),
     #[serde(rename = "event.bot_updated")]
@@ -241,6 +243,8 @@ methods! {
     QuotaStatusGet: "quota.status_get" (QuotaStatusGetParams) -> NodeQuotaSummary,
     QuotaCooldownClear: "quota.cooldown_clear" (QuotaCooldownClearParams) -> NodeQuotaSummary,
     WorkspaceHandoff: "workspace.handoff" (WorkspaceHandoffParams) -> WorkspaceHandoffResult,
+    OrchestratorGateResolve: "orchestrator.gate_resolve" (OrchestratorGateResolveParams) -> OrchestratorGateResolveResult,
+    OrchestratorTaskCancel: "orchestrator.task_cancel" (OrchestratorTaskCancelParams) -> OrchestratorTaskCancelResult,
     OrchestratorHoldSet: "orchestrator.hold_set" (OrchestratorHoldSetParams) -> OrchestratorSnapshot,
     OrchestratorTasksList: "orchestrator.tasks_list" (OrchestratorTasksListParams) -> OrchestratorSnapshot,
     ThreadHandoff: "thread.handoff" (ThreadHandoffParams) -> ThreadHandoffResult,

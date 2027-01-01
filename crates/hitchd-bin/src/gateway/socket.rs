@@ -130,6 +130,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     let mut removals = state.removals.subscribe();
     let mut proposals = state.inbox.proposals.subscribe();
     let mut progress = state.mesh.progress.subscribe();
+    let mut panels = state.dispatch.updates.subscribe();
     let mut quotas = state.quota_updates.subscribe();
     let mut group_updates = state.group_updates.subscribe();
     let mut capabilities = state.lody.capability_updates.subscribe();
@@ -200,6 +201,12 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     Err(e) if e.is_cancelled() => continue,
                     _ => return Err(()),
                 },
+                event = panels.recv() => {
+                    let event = event.map_err(|_| ())?;
+                    let message = notification(RpcEvent::OrchestratorUpdated(event))?;
+                    out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                    continue;
+                }
                 event = quotas.recv() => {
                     let message = notification(RpcEvent::QuotaUpdated(event.map_err(|_| ())?))?;
                     out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;

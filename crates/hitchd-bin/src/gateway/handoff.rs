@@ -48,7 +48,7 @@ struct Target {
 // Unknown RpcCall variants close older transports. An unknown Step returns invalid params.
 pub(super) fn mesh_call(call: RpcCall) -> RpcResult<RpcCall> {
     match call {
-        RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) =>
+        RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) | RpcCall::OrchestratorGateResolve(_) | RpcCall::OrchestratorTaskCancel(_) =>
             Ok(RpcCall::MeshHandoff(encode(Step::ParentV1(encode(call)?))?)),
         _ => Ok(call),
     }
@@ -690,7 +690,7 @@ impl GatewayState {
         match serde_json::from_value(value).map_err(|_| invalid())? {
             Step::ParentV1(command) => {
                 let call = serde_json::from_value(command).map_err(|_| invalid())?;
-                if !matches!(call, RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_)) {
+                if !matches!(call, RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) | RpcCall::OrchestratorGateResolve(_) | RpcCall::OrchestratorTaskCancel(_)) {
                     return Err(invalid());
                 }
                 self.incoming_chat(route, call).await
@@ -698,7 +698,7 @@ impl GatewayState {
             Step::WorkerV1(command) => self.receive_direct_worker(peer, command).await,
             Step::GuardedMountWorker(payload) => {
                 if !payload["worker"]["target_mount_id"].is_string()
-                    || !payload["worker"]["workspace_strategy"].is_null()
+                    || !(payload["worker"]["workspace_strategy"].is_null() || payload["worker"]["workspace_strategy"]=="git_worktree")
                 {
                     return Err(invalid());
                 }

@@ -39,6 +39,7 @@ fn fixture() -> (tempfile::TempDir, Arc<GatewayState>, Order) {
         node,
         mount: None,
         strategy: None,
+        delivery_mode: None,
         profile: None,
         adapter: AdapterKind::Codex,
         model: None,
@@ -395,7 +396,9 @@ async fn worker_queue_backpressure_preserves_unanswered_question_and_restart_rep
         prompt: "keep?".into(),
         created_at_ms: 1,
     });
+    let card = o.question_card(ask.pending_question.as_ref().unwrap(), Default::default());
     s.db(|tx| {
+        feedback::change(tx, &o, 1, feedback::Change::Gate(card.clone()))?;
         tx.execute("UPDATE worker_dispatches SET state='waiting_reply'", [])?;
         feedback::record(tx, &o, 1, ask, false)
     })
@@ -408,10 +411,7 @@ async fn worker_queue_backpressure_preserves_unanswered_question_and_restart_rep
         s.submit(next.clone(), vec![]).unwrap();
         s.admit_order(&next).unwrap();
     }
-    let err = s
-        .resume_dispatch(&o.spec.node, &o.id(), "pending", "yes")
-        .await
-        .unwrap_err();
+    let err = s.resume_dispatch(&o, 1, &card, "yes").unwrap_err();
     assert_eq!(err.code, 429);
     assert_eq!(err.data.unwrap()["accepted"], false);
     drop(s);
@@ -419,7 +419,7 @@ async fn worker_queue_backpressure_preserves_unanswered_question_and_restart_rep
     assert!(s.orchestration_snapshot(&o.spec.parent, None).unwrap().hold);
     assert!(s.db(scheduler::queue_full).unwrap());
     let pending = s.unsent(now_ms()).unwrap();
-    assert_eq!(pending.len(), 1);
+    assert_eq!(pending.len(), 2);
     s.push_feedback(pending).await;
     assert!(s.unsent(i64::MAX - 5000).unwrap().is_empty());
     assert!(s.due_parents(now_ms() + 5000, 5000).unwrap().is_empty());
@@ -431,9 +431,7 @@ async fn worker_queue_backpressure_preserves_unanswered_question_and_restart_rep
     );
     s.db(|tx| Ok(tx.execute("UPDATE worker_dispatches SET state='cancelled' WHERE rowid=(SELECT min(rowid) FROM worker_dispatches WHERE state='queued')",[])?)).unwrap();
     assert_eq!(
-        s.resume_dispatch(&o.spec.node, &o.id(), "pending", "yes")
-            .await
-            .unwrap()["replied"],
+        s.resume_dispatch(&o, 1, &card, "yes").unwrap()["replied"],
         true
     );
     assert!(s.db(scheduler::queue_full).unwrap());
@@ -640,4 +638,196 @@ fn worker_link_change_preserves_confirmed_remote_fence() {
     assert_eq!(task.reachability, WorkerReachability::Unverifiable);
     assert_eq!(task.status, OrchestrationTaskStatus::Dispatched);
     assert_eq!(s.worker_deadline().unwrap(), None);
+}
+
+#[tokio::test]
+async fn worker_expired_question_rotates_content_and_cannot_resume_twice() {
+    let (_tmp, s, o) = fixture();
+    s.submit(o.clone(), vec![]).unwrap();
+    s.claim_orders(0).unwrap();
+    s.admit_order(&o).unwrap();
+    let mut report = o.report(WorkerRunStatus::WaitingReply);
+    let q = WorkerQuestion {
+        question_id: "question".into(),
+        prompt: "which?".into(),
+        created_at_ms: 1,
+    };
+    let mut card = o.question_card(&q, Default::default());
+    card.expires_at_ms = 10;
+    report.pending_question = Some(q);
+    s.db(|tx| {
+        tx.execute("UPDATE worker_dispatches SET state='waiting_reply'", [])?;
+        feedback::change(tx, &o, 1, feedback::Change::Gate(card.clone()))?;
+        feedback::record(tx, &o, 1, report, false)
+    })
+    .unwrap();
+    let mut p = OrchestratorGateResolveParams {
+        parent_thread_id: o.spec.parent.clone(),
+        target_node_id: None,
+        run_id: o.run(),
+        dispatch_id: o.id(),
+        request_id: card.request_id.clone(),
+        content_id: card.content_id.clone(),
+        decision: WorkerGateDecision::Reply,
+        reply: Some("left".into()),
+    };
+    assert_eq!(
+        s.resolve_worker_gate(p.clone(), true)
+            .await
+            .unwrap_err()
+            .code,
+        409
+    );
+    s.refresh_questions(now_ms()).unwrap();
+    let fresh = s
+        .orchestration_snapshot(&o.spec.parent, None)
+        .unwrap()
+        .tasks
+        .remove(0)
+        .pending_gate
+        .unwrap();
+    assert_eq!(fresh.request_version, 2);
+    assert_ne!(fresh.content_id, card.content_id);
+    assert_eq!(
+        s.resolve_worker_gate(p.clone(), true)
+            .await
+            .unwrap_err()
+            .code,
+        409
+    );
+    p.content_id = fresh.content_id;
+    let (a, b) = tokio::join!(
+        s.resolve_worker_gate(p.clone(), true),
+        s.resolve_worker_gate(p, true)
+    );
+    assert_eq!(a.unwrap()["replied"], true);
+    assert_eq!(b.unwrap_err().code, 409);
+    assert_eq!(
+        s.orchestration_snapshot(&o.spec.parent, None)
+            .unwrap()
+            .tasks[0]
+            .last_answer
+            .as_deref(),
+        Some("left")
+    );
+}
+
+#[tokio::test]
+async fn worker_drop_reopen_and_corrupt_artifact_never_prune() {
+    let (tmp, s, mut o) = fixture();
+    let source = tmp.path().join("source");
+    let repo = git2::Repository::init(&source).unwrap();
+    let sig = git2::Signature::now("Fixture", "fixture@hitch.invalid").unwrap();
+    let tree = repo
+        .find_tree(repo.index().unwrap().write_tree().unwrap())
+        .unwrap();
+    let baseline = repo
+        .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+    let project = ProjectId("p".into());
+    let mount = MountId("m".into());
+    s.hub
+        .storage
+        .upsert_project(
+            &serde_json::from_value(json!({"project_id":project,"name":"Test"})).unwrap(),
+        )
+        .unwrap();
+    s.hub
+        .storage
+        .upsert_mount(
+            &serde_json::from_value(
+                json!({"mount_id":mount,"project_id":project,"node_id":o.spec.node,
+        "role":"primary-dev","strategy_kind":"git_worktree","local_path":source}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    s.db(|tx| {
+        Ok(tx.execute(
+            "UPDATE threads SET project_id=?1 WHERE thread_id=?2",
+            params![project.0, o.spec.parent.0],
+        )?)
+    })
+    .unwrap();
+    o.spec.project = Some(project);
+    o.spec.mount = Some(mount.clone());
+    o.spec.strategy = Some(WorkspaceStrategyKind::GitWorktree);
+    o.spec.delivery_mode = Some(WorkerDeliveryMode::Patch);
+    s.submit(o.clone(), vec![]).unwrap();
+    s.claim_orders(0).unwrap();
+    s.admit_order(&o).unwrap();
+    s.db(|tx| Ok(tx.execute("UPDATE worker_dispatches SET state='running'", [])?))
+        .unwrap();
+    s.reserve_tree(&o, 1).unwrap();
+    let prepared = remote::PreparedMountWorkspace::prepare(
+        &s,
+        &mount,
+        o.spec.strategy,
+        &o.run().0,
+        &o.spec.node,
+    )
+    .await
+    .unwrap();
+    let root = prepared.path().to_owned();
+    s.pin_tree(&o, 1).await.unwrap();
+    drop(prepared);
+    s.finish_tree(&o, 1).await.unwrap();
+    let record = s
+        .orchestration_snapshot(&o.spec.parent, None)
+        .unwrap()
+        .tasks
+        .remove(0)
+        .delivery
+        .unwrap();
+    let artifact = record.artifact.as_ref().unwrap();
+    assert_eq!(artifact.byte_size, 0);
+    assert!(root.exists());
+    s.db(|tx| Ok(tx.execute("UPDATE worker_dispatches SET state='completed'", [])?))
+        .unwrap();
+    assert!(s.prune_after_ack(&o.id(), &Value::Null).await.is_err());
+    assert!(root.exists());
+    for (len, hash) in [(1, artifact.sha256_hex.clone()), (0, "0".repeat(64))] {
+        let mut bad = artifact.clone();
+        bad.byte_size = len;
+        bad.sha256_hex = hash;
+        assert!(
+            s.artifacts()
+                .unwrap()
+                .receive_remote_artifact(&bad, b"")
+                .is_err()
+        );
+        s.db(|tx| {
+            Ok(tx.execute(
+                "UPDATE run_artifacts SET byte_size=?1,sha256_hex=?2",
+                params![bad.byte_size, bad.sha256_hex],
+            )?)
+        })
+        .unwrap();
+        assert!(s.prune_after_ack(&o.id(), &json!(artifact)).await.is_err());
+        assert!(root.exists());
+    }
+    s.db(|tx| Ok(tx.execute("UPDATE worker_dispatches SET state='running'", [])?))
+        .unwrap();
+    std::fs::write(root.join("note"), "recovery").unwrap();
+    drop(s);
+    let reopened = GatewayState::open(HitchHomePaths::new(tmp.path())).unwrap();
+    let retained = reopened
+        .orchestration_snapshot(&o.spec.parent, None)
+        .unwrap()
+        .tasks
+        .remove(0)
+        .delivery
+        .unwrap();
+    assert_eq!(retained, record);
+    assert_eq!(
+        repo.find_branch(&retained.branch, git2::BranchType::Local)
+            .unwrap()
+            .get()
+            .target(),
+        Some(baseline)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("note")).unwrap(),
+        "recovery"
+    );
 }

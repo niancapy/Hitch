@@ -1107,3 +1107,23 @@ it.each([
   for (const { id } of first.sent) first.receive({ id, result });
   await expect(Promise.all(pending)).resolves.toEqual([result, result]);
 });
+
+it("binds decisions and cancellation to the remote parent and invalidates the panel", async () => {
+  const { client, first } = setup();
+  const task = { parent_thread_id: "p", target_node_id: "host", run_id: "r", dispatch_id: "d" };
+  const gate = { ...task, request_id: "q", content_id: "v", decision: "reject_once" } as const;
+  const pending = [client.orchestratorGateResolve(gate), client.orchestratorTaskCancel(task)];
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["orchestrator.gate_resolve", gate], ["orchestrator.task_cancel", task],
+  ]);
+  const update = vi.fn();
+  const off = client.onOrchestratorUpdated(update);
+  const params = { parent_thread_id: "p", origin_node_id: "host" };
+  first.receive({ method: "event.orchestrator_updated", params });
+  off();
+  first.receive({ method: "event.orchestrator_updated", params });
+  expect(update.mock.calls).toEqual([[params]]);
+  first.receive({ id: first.sent[1]!.id, result: { cancelled: true } });
+  first.receive({ id: first.sent[0]!.id, result: { resolved: true } });
+  await expect(Promise.all(pending)).resolves.toEqual([{ resolved: true }, { cancelled: true }]);
+});

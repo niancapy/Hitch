@@ -1,4 +1,4 @@
-use super::feedback::record;
+use super::feedback::{Change, change, record};
 use super::*;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -25,8 +25,10 @@ struct Done {
 impl BotToolHandler for Reporter {
     fn tools(&self) -> Value {
         json!({"tools":[
-            {"name":"worker_ask","description":"Ask the parent a question and suspend this turn.",
-                "inputSchema":{"type":"object","additionalProperties":false,"required":["prompt"],"properties":{"prompt":{"type":"string"}}}},
+            {"name":"worker_ask","description":"Ask and suspend. Set escalate for human review, including irreversible actions, new permissions and choices outside delegated scope.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["prompt"],"properties":{"prompt":{"type":"string"},
+                "escalate":{"type":"boolean"},"irreversible":{"type":"boolean"},"out_of_scope":{"type":"boolean"},"requires_permission":{"type":"boolean"},
+                "action":{"type":"string"},"impact":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}}}},
             {"name":"worker_done","description":"Submit the final result for this turn.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["summary"],"properties":{
                     "summary":{"type":"string"},"status":{"enum":["completed","failed"]},"error_summary":{"type":"string"},
@@ -41,19 +43,41 @@ impl BotToolHandler for Reporter {
         let invalid = json!({"error":"invalid_request"});
         let order = &self.order;
         let mut report = order.report(WorkerRunStatus::Completed);
+        let mut question = None;
         match name {
             "worker_ask" => {
-                let Some(prompt) = args["prompt"]
-                    .as_str()
-                    .filter(|p| !p.trim().is_empty() && args.as_object().unwrap().len() == 1)
+                if state.redactor.load_workspace_env_files(&self.root).is_err() {
+                    return invalid;
+                }
+                let Ok(mut ask) =
+                    serde_json::from_value::<gates::Ask>(state.redactor.redact_json(&args))
                 else {
                     return invalid;
                 };
+                if ask.prompt.trim().is_empty()
+                    || ask.prompt.len() > 8192
+                    || ask.action.len() > 512
+                    || ask.impact.len() > 8192
+                    || ask.options.len() > 32
+                    || ask
+                        .options
+                        .iter()
+                        .any(|x| x.trim().is_empty() || x.len() > 512)
+                {
+                    return invalid;
+                }
+                let prompt = state.redactor.redact_handoff(&ask.prompt);
+                ask.action = state.redactor.redact_handoff(&ask.action);
+                ask.impact = state.redactor.redact_handoff(&ask.impact);
+                for option in &mut ask.options {
+                    *option = state.redactor.redact_handoff(option);
+                }
+                question = Some(ask);
                 report.status = WorkerRunStatus::WaitingReply;
                 report.finished_at_ms = None;
                 report.pending_question = Some(WorkerQuestion {
                     question_id: Uuid::new_v4().to_string(),
-                    prompt: prompt.to_string(),
+                    prompt,
                     created_at_ms: now_ms(),
                 });
             }
@@ -80,7 +104,7 @@ impl BotToolHandler for Reporter {
         if state.redactor.load_workspace_env_files(&self.root).is_err() {
             return json!({"error":"redaction_failed"});
         }
-        let report = sanitize_task_report(report, &state.redactor);
+        let report = feedback::direct_report(report, &state.redactor);
         let ask = report.pending_question.is_some();
         let result = state.db(|tx| {
             validate(
@@ -95,7 +119,9 @@ impl BotToolHandler for Reporter {
                     ],
                 )? == 1,
             )?;
-            if ask {
+            if let Some(q) = &report.pending_question {
+                let card = order.question_card(q, question.unwrap());
+                change(tx, order, self.turn, Change::Gate(card))?;
                 record(tx, order, self.turn, report, false)?;
             }
             Ok(())
@@ -113,7 +139,11 @@ impl BotToolHandler for Reporter {
 }
 
 impl GatewayState {
-    fn bound_dispatch(&self, peer: &NodeId, id: &str) -> RpcResult<(Order, u32, String)> {
+    pub(super) fn bound_dispatch(
+        &self,
+        peer: &NodeId,
+        id: &str,
+    ) -> RpcResult<(Order, u32, String)> {
         self.db(|tx| {
             let (raw, turn, status) = tx
                 .query_row(
@@ -128,34 +158,30 @@ impl GatewayState {
         })
     }
 
-    pub(super) async fn resume_dispatch(
+    pub(super) fn resume_dispatch(
         self: &Arc<Self>,
-        peer: &NodeId,
-        id: &str,
-        q: &str,
+        o: &Order,
+        turn: u32,
+        card: &WorkerGate,
         reply: &str,
     ) -> RpcResult<Value> {
-        if reply.trim().is_empty() || reply.len() > 8192 {
-            return Err(invalid());
-        }
-        let (o, turn, state) = self.bound_dispatch(peer, id)?;
-        if state == "suspending" {
-            self.orchestrator()
-                .wait_for_dispatch_exit(&o.run())
-                .await
-                .map_err(orchestration_error)?;
-        }
+        let id = o.id();
+        let q = &card.request_id;
+        self.validate_worker_target(&o.spec)
+            .map_err(|_| error(403, "Worker mount revoked"))?;
         let reply = self.redactor.redact_str(reply);
         let accepted = self.db(|tx| {
             if scheduler::queue_full(tx)? {
                 return Ok(false);
             }
+            gates::check_scope(tx,o,card)?;
+            change(tx,o,turn,Change::Answer{content_id:card.content_id.clone(),answer:reply.clone()})?;
             validate(tx.execute("UPDATE worker_mailbox SET reply=?3,replied_at_ms=?4 WHERE question_id=?1 AND run_id=?2 AND reply IS NULL", params![q, o.run().0, reply, now_ms()])? == 1)?;
             validate(tx.execute("UPDATE worker_dispatches SET state='queued',turn=turn+1,explicit_report=NULL,retry_at=0
                 WHERE dispatch_id=?1 AND state='waiting_reply' AND turn=?2", params![id, turn])? == 1)?;
-            record(tx, &o, turn, o.report(WorkerRunStatus::Queued), false)?;
+            record(tx, o, turn, o.report(WorkerRunStatus::Queued), false)?;
             Ok(true)
-        })?;
+        }).map_err(|e|if e.code == -32602 {error(409,"question_mismatch")}else{e})?;
         if !accepted {
             return Err(scheduler::backoff());
         }
@@ -185,6 +211,7 @@ impl GatewayState {
             Ok(true)
         })?;
         if cancelled {
+            self.panel_changed(&task.parent_thread_id);
             self.orchestrator().notify_change();
         }
         Ok(cancelled)
@@ -281,7 +308,7 @@ impl GatewayState {
         _permit: OwnedSemaphorePermit,
     ) -> RpcResult<()> {
         let id = o.id();
-        if let Err(e) = self.verify_order(o).await {
+        if let Err(e) = self.verify_order(o, false).await {
             self.db(|tx| Ok(tx.execute("UPDATE worker_dispatches SET retry_at=?2 WHERE dispatch_id=?1 AND state='queued'", params![id, now_ms() + 1000])?))?;
             if matches!(e.code, 404 | 408 | 423 | 429 | 502) {
                 return Ok(());
@@ -300,6 +327,7 @@ impl GatewayState {
         }
         self.dispatch.notify.notify_one();
         let result = self.run_child(o, turn, &mut cancel).await;
+        self.close_permission(o);
         let write_live = self
             .db(|tx| Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM mount_exclusive_leases l
             JOIN worker_dispatches d USING(mount_id) WHERE d.dispatch_id=?1 AND l.holder_run_id='worker-'||d.run_id
@@ -346,7 +374,7 @@ impl GatewayState {
             .as_str()
             .or_else(|| payload["reason"].as_str())
             .map(str::to_owned);
-        let fallback = sanitize_task_report(fallback, &self.redactor);
+        let fallback = feedback::direct_report(fallback, &self.redactor);
         self.db(|tx| {
             if tx.execute("UPDATE worker_dispatches SET state='waiting_reply',lease_epoch=NULL WHERE dispatch_id=?1 AND turn=?2 AND state='suspending'",params![id,turn])? == 1 {
                 return Ok(());
@@ -396,6 +424,9 @@ impl GatewayState {
         self.registry.ensure_enabled(&s.adapter).map_err(disabled)?;
         self.check_quota(&s.adapter)?;
         let resume_tree = turn > 1 && s.strategy == Some(WorkspaceStrategyKind::GitWorktree);
+        if turn == 1 && s.strategy == Some(WorkspaceStrategyKind::GitWorktree) {
+            self.reserve_tree(o, turn)?;
+        }
         let mut mounted = match &s.mount {
             _ if resume_tree => None,
             Some(m) => Some(
@@ -412,7 +443,6 @@ impl GatewayState {
         };
         let base = PathBuf::from(&self.registry.config().worktree_root);
         let root = if let Some(m) = &mut mounted {
-            m.retain_for_delivery();
             m.path().to_path_buf()
         } else if resume_tree {
             base.join(format!("worker-{}", o.run().0))
@@ -444,6 +474,9 @@ impl GatewayState {
             }
             let identity = digest((source, tree, std::fs::read(git).map_err(internal)?));
             self.db(|tx| validate(tx.execute("UPDATE worker_dispatches SET tree_identity=?2 WHERE dispatch_id=?1 AND state='running' AND (turn=1 OR tree_identity=?2)", params![o.id(),identity])? == 1))?;
+        }
+        if s.strategy == Some(WorkspaceStrategyKind::GitWorktree) {
+            self.pin_tree(o, turn).await?;
         }
         let mut text = s.prompt.clone();
         if turn > 1 {
@@ -511,13 +544,30 @@ impl GatewayState {
                 launch,
                 &root,
                 Some(control),
-                Arc::new(WorkerPermission(None)),
+                Arc::new(gates::Permission {
+                    state: Arc::downgrade(self),
+                    order: o.clone(),
+                    turn,
+                    root: root.clone(),
+                }),
                 &mut None,
                 None,
             )
             .await;
+        if s.strategy == Some(WorkspaceStrategyKind::GitWorktree)
+            && result.as_ref().is_ok_and(|(t, _)| {
+                matches!(
+                    t.stop_reason,
+                    AcpStopReason::EndTurn | AcpStopReason::MaxTokens
+                )
+            })
+        {
+            self.finish_tree(o, turn)
+                .await
+                .map_err(|_| error(409, "Delivery failed; worktree retained"))?;
+        }
         if let Some(m) = &mut mounted {
-            m.cleanup().await;
+            m.cleanup();
         }
         result
     }

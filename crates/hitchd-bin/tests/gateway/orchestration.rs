@@ -60,6 +60,7 @@ async fn worker_cross_call_reply_and_release() {
 }
 
 struct Turn {
+    permission: Arc<dyn AcpPermissionHandler>,
     tools: Value,
     prompt: String,
     finish: oneshot::Sender<()>,
@@ -72,6 +73,7 @@ struct Agent(
     Value,
     std::path::PathBuf,
     Option<Arc<tokio::sync::Notify>>,
+    Arc<dyn AcpPermissionHandler>,
 );
 
 #[async_trait]
@@ -80,7 +82,7 @@ impl EndpointSpawner for Capture {
         &self,
         registry: &NodeAgentRegistry,
         config: AcpSessionConfig,
-        _: Arc<dyn AcpPermissionHandler>,
+        permission: Arc<dyn AcpPermissionHandler>,
     ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
         if config.model.as_deref() == Some("offline") {
             return Err(AcpError::Startup("test handshake".into()));
@@ -101,6 +103,7 @@ impl EndpointSpawner for Capture {
             config.workspace_root,
             (config.model.as_deref() == Some("gated-shutdown"))
                 .then(|| Arc::new(tokio::sync::Notify::new())),
+            permission,
         )))
     }
 }
@@ -122,6 +125,7 @@ impl AcpEndpoint for Agent {
         assert!(
             self.0
                 .send(Turn {
+                    permission: self.4.clone(),
                     tools: self.1.clone(),
                     root: self.2.clone(),
                     shutdown_gate: self.3.clone(),
@@ -420,8 +424,13 @@ async fn worker_remote_reconnect_replays_only_receipts() {
     tools
         .reject(
             "worker_spawn",
-            request.clone(),
-            "Remote writable GitWorktree requires 3B delivery protection",
+            {
+                let mut invalid = request.clone();
+                invalid["target_mount_id"] = json!("exclusive");
+                invalid["workspace_strategy"] = json!("git_worktree");
+                invalid
+            },
+            "Mount outside parent scope",
         )
         .await;
     request["workspace_strategy"] = json!("read_only");
@@ -765,4 +774,496 @@ async fn worker_concurrent_direct_cancellations_wait_for_one_shutdown() {
     assert_eq!(first["cancelled"], true);
     assert_eq!(second["cancelled"], true);
     status(&mut ws, &id, "cancel", "cancelled").await;
+}
+
+async fn gate(ws: &mut Client, id: &Value, previous: &Value) -> Value {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let card = listed(ws, id).await["tasks"][0]["pending_gate"].clone();
+            if card.is_object() && card["content_id"] != *previous {
+                return card;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("pending gate on parent")
+}
+
+fn ask_permission(child: &Turn) -> tokio::task::JoinHandle<AcpPermissionResolution> {
+    let handler = child.permission.clone();
+    tokio::spawn(async move {
+        handler
+            .resolve(AcpPermissionRequest {
+                request_id: "request".into(),
+                tool_name: "edit".into(),
+                input: json!({"path":"file"}),
+                options: ["allow_once", "reject_once"]
+                    .into_iter()
+                    .map(|kind| AcpPermissionOption {
+                        kind: kind.into(),
+                        option_id: format!("option-{kind}"),
+                        name: kind.into(),
+                    })
+                    .collect(),
+            })
+            .await
+    })
+}
+
+#[tokio::test]
+async fn worker_remote_live_permission_only_once_and_reject_continues() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let (peer, mut remote) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    mesh::pair(&mut ws, &peer).await;
+    remote_mounts(&server, &peer);
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    let mut request = task("permission");
+    request["target_mount_id"] = json!("exclusive");
+    let run = tools.tool("worker_spawn", request).await;
+    let child = turn(&mut remote).await;
+    let mut previous = Value::Null;
+    for choice in ["reject_once", "allow_once", "revoked"] {
+        let live = ask_permission(&child);
+        let card = gate(&mut ws, &id, &previous).await;
+        assert_eq!(card["kind"], "permission");
+        assert_eq!(card["node_id"], peer.node);
+        assert_eq!(card["action"], "edit");
+        assert_eq!(card["options"], json!(["allow_once", "reject_once"]));
+        assert_eq!(card["dispatch_id"], run["dispatch_id"]);
+        assert_eq!(card["run_id"], run["run_id"]);
+        assert_eq!(card["content_id"].as_str().unwrap().len(), 64);
+        let params = json!({"parent_thread_id":id,"dispatch_id":run["dispatch_id"],"run_id":run["run_id"],"request_id":card["request_id"],"content_id":card["content_id"],"decision":if choice=="revoked" {"allow_once"}else{choice}});
+        tools.reject("worker_reply",json!({"run_id":run["run_id"],"question_id":card["request_id"],"reply":"allow_once"}),"question_mismatch").await;
+        for field in ["run_id", "dispatch_id", "content_id", "request_id"] {
+            let mut wrong = params.clone();
+            wrong[field] = if field == "content_id" && previous.is_string() {
+                previous.clone()
+            } else {
+                json!("old")
+            };
+            assert_eq!(
+                call(&mut ws, "orchestrator.gate_resolve", wrong).await["error"]["code"],
+                409
+            );
+        }
+        assert!(!live.is_finished());
+        previous = card["content_id"].clone();
+        if choice == "revoked" {
+            peer.hub
+                .storage
+                .delete_mount(&MountId("exclusive".into()))
+                .unwrap();
+            assert_eq!(
+                call(&mut ws, "orchestrator.gate_resolve", params).await["error"]["code"],
+                403
+            );
+            assert!(!live.is_finished());
+            let result=call(&mut ws,"orchestrator.task_cancel",json!({"parent_thread_id":id,"run_id":run["run_id"],"dispatch_id":run["dispatch_id"]})).await;
+            assert_eq!(result["result"]["cancelled"], true, "{result}");
+            assert_ne!(live.await.unwrap(), AcpPermissionResolution::AllowOnce);
+            break;
+        }
+        let response = call(&mut ws, "orchestrator.gate_resolve", params.clone()).await;
+        assert_eq!(response["result"]["resolved"], true, "{response}");
+        assert_eq!(
+            live.await.unwrap(),
+            if choice == "allow_once" {
+                AcpPermissionResolution::AllowOnce
+            } else {
+                AcpPermissionResolution::RejectOnce { reason: None }
+            }
+        );
+        assert_eq!(
+            call(&mut ws, "orchestrator.gate_resolve", params).await["error"]["code"],
+            409
+        );
+        assert!(!child.finish.is_closed());
+    }
+    status(&mut ws, &id, "permission", "cancelled").await;
+}
+
+#[tokio::test]
+async fn worker_remote_delivery_modes_keep_data_and_source_branch() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let (peer, mut remote) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    mesh::pair(&mut ws, &peer).await;
+    remote_mounts(&server, &peer);
+    let path = peer.dir.path().join("target");
+    bot_bindings::init_git_repo(&path);
+    let repo = git2::Repository::open(&path).unwrap();
+    let initial = repo.head().unwrap().target().unwrap().to_string();
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    for mode in ["keep_worktree", "patch", "commit"] {
+        let mut request = task(mode);
+        request["target_mount_id"] = json!("remote");
+        request["delivery_mode"] = json!(mode);
+        tools.tool("worker_spawn", request).await;
+        let child = turn(&mut remote).await;
+        std::fs::write(child.root.join("README.md"), "tracked edit\n").unwrap();
+        std::fs::write(child.root.join("note"), "untracked").unwrap();
+        child.finish.send(()).unwrap();
+        let row = status(&mut ws, &id, mode, "succeeded").await;
+        let d = &row["delivery"];
+        assert_eq!(row["parent_thread_id"], id);
+        assert_eq!(row["adapter"]["slot"], "codex");
+        assert_eq!(row["delivery_mode"], mode);
+        assert_eq!(d["baseline_sha"], initial);
+        assert_eq!(d["retained"], true);
+        assert_eq!(d["mount_id"], "remote");
+        assert_eq!(
+            d["worktree_path_ref"],
+            child.root.file_name().unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(child.root.join("note")).unwrap(),
+            "untracked"
+        );
+        assert_eq!(repo.head().unwrap().target().unwrap().to_string(), initial);
+        assert_eq!(
+            std::fs::read_to_string(path.join("README.md")).unwrap(),
+            "initial\n"
+        );
+        if mode == "commit" {
+            let tip = repo
+                .find_branch(d["branch"].as_str().unwrap(), git2::BranchType::Local)
+                .unwrap()
+                .get()
+                .target()
+                .unwrap()
+                .to_string();
+            assert_ne!(tip, initial);
+            assert_eq!(d["commit_sha"], tip);
+        }
+        if mode == "patch" {
+            assert_eq!(d["verified"], true);
+            assert_eq!(d["omitted"][0]["path"], "note");
+            let items = call(&mut ws, "mesh.list_artifacts", json!({"thread_id":id})).await;
+            assert_eq!(
+                items["result"][0]["artifact_id"], d["artifact"]["artifact_id"],
+                "{items}"
+            );
+            assert!(!items.to_string().contains("local_cache_path"));
+            let (meta, data) =
+                hitchd_mesh::artifacts::ArtifactStore::open(server.dir.path(), &server.hub.storage)
+                    .unwrap()
+                    .read_artifact_bytes(
+                        &serde_json::from_value(d["artifact"]["artifact_id"].clone()).unwrap(),
+                    )
+                    .unwrap();
+            assert_eq!(meta.byte_size, data.len() as u64);
+            assert!(String::from_utf8(data).unwrap().contains("+tracked edit"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn worker_real_remote_acp_gate_survives_parent_restart() {
+    for (prompt, decision) in [("ask", "reject_once"), ("approve", "allow_once")] {
+        let (server, mut rx) = node(m4::fixture(false)).await;
+        let dir = m4::fixture(false);
+        let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+        let peer = Server::bind(dir, state).await;
+        let mut ws = server.connect().await;
+        mesh::pair(&mut ws, &peer).await;
+        remote_mounts(&server, &peer);
+        let (id, root) = root(&server, &mut rx, &mut ws).await;
+        let (proxy, mut tools) = Mcp::connect(&root.tools);
+        let mut request = task(prompt);
+        request["target_mount_id"] = json!("exclusive");
+        let run = tools.tool("worker_spawn", request).await;
+        let first = gate(&mut ws, &id, &Value::Null).await;
+        assert!(first["impact"].as_str().unwrap().contains("file"));
+        drop((proxy, tools, ws));
+        root.finish.send(()).unwrap();
+        let dir = server.shutdown().await;
+        let executor = peer
+            .hub
+            .storage
+            .get_worker_run(&WorkerRunId(run["run_id"].as_str().unwrap().into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(executor.status, WorkerRunStatus::Running);
+        assert!(executor.pending_question.is_none());
+        let (server, _) = node(dir).await;
+        let mut ws = server.connect().await;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let row = status(&mut ws, &id, prompt, "dispatched").await;
+                if row["reachability"] == "reachable" {
+                    assert_eq!(row["pending_gate"], first);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let response = call(
+            &mut ws,
+            "orchestrator.gate_resolve",
+            json!({"parent_thread_id":id,"run_id":run["run_id"],"dispatch_id":run["dispatch_id"],
+            "request_id":first["request_id"],"content_id":first["content_id"],"decision":decision}),
+        )
+        .await;
+        assert_eq!(response["result"]["resolved"], true, "{response}");
+        let row = status(&mut ws, &id, prompt, "succeeded").await;
+        assert!(row["pending_gate"].is_null());
+        assert_eq!(row["last_answer"], decision);
+    }
+}
+
+#[tokio::test]
+async fn worker_panel_events_escalation_and_hold_cancellation() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let (peer, mut remote) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    mesh::pair(&mut ws, &peer).await;
+    remote_mounts(&server, &peer);
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    let mut request = task("escalation");
+    request["target_mount_id"] = json!("exclusive");
+    let run = tools.tool("worker_spawn", request).await;
+    let event = next(&mut ws).await;
+    assert_eq!(event["method"], "event.orchestrator_updated");
+    assert_eq!(
+        event["params"],
+        json!({"origin_node_id":server.node,"parent_thread_id":id})
+    );
+    let child = turn(&mut remote).await;
+    let (_child_proxy, mut agent) = Mcp::connect(&child.tools);
+    agent.tool("worker_ask",json!({"prompt":"Which migration?","action":"migration","irreversible":true,"options":["delay","proceed"]})).await;
+    let card = gate(&mut ws, &id, &Value::Null).await;
+    assert_eq!(card["kind"], "question");
+    assert_eq!(card["requires_human"], true);
+    tools
+        .reject(
+            "worker_reply",
+            json!({"run_id":run["run_id"],"question_id":card["request_id"],"reply":"proceed"}),
+            "question_mismatch",
+        )
+        .await;
+    let mut choice = json!({"parent_thread_id":id,"dispatch_id":run["dispatch_id"],"run_id":run["run_id"],"request_id":card["request_id"],"content_id":card["content_id"],"decision":"reply","reply":"invalid"});
+    assert_eq!(
+        call(&mut ws, "orchestrator.gate_resolve", choice.clone()).await["error"]["code"],
+        409
+    );
+    choice["reply"] = json!("delay");
+    let result = call(&mut ws, "orchestrator.gate_resolve", choice.clone()).await;
+    assert_eq!(result["result"]["resolved"], true, "{result}");
+    assert_eq!(
+        call(&mut ws, "orchestrator.gate_resolve", choice).await["error"]["code"],
+        409
+    );
+    let next_turn = turn(&mut remote).await;
+    assert!(next_turn.prompt.contains("delay"));
+    let (_proxy2, mut reporter) = Mcp::connect(&next_turn.tools);
+    reporter
+        .tool("worker_ask", json!({"prompt":"Which time?"}))
+        .await;
+    let business = gate(&mut ws, &id, &card["content_id"]).await;
+    assert_eq!(business["requires_human"], false);
+    let escalated=tools.tool("worker_reply",json!({"run_id":run["run_id"],"question_id":business["request_id"],"content_id":business["content_id"],"escalate":true})).await;
+    assert_eq!(escalated["escalated"], true);
+    let updated = gate(&mut ws, &id, &business["content_id"]).await;
+    assert_eq!(updated["requires_human"], true);
+    let mut choice = json!({"parent_thread_id":id,"dispatch_id":run["dispatch_id"],"run_id":run["run_id"],
+        "request_id":business["request_id"],"content_id":business["content_id"],"decision":"reply","reply":"tomorrow"});
+    assert_eq!(
+        call(&mut ws, "orchestrator.gate_resolve", choice.clone()).await["error"]["code"],
+        409
+    );
+    choice["content_id"] = updated["content_id"].clone();
+    assert_eq!(
+        call(&mut ws, "orchestrator.gate_resolve", choice).await["result"]["resolved"],
+        true
+    );
+    let next_turn = turn(&mut remote).await;
+    assert!(next_turn.prompt.contains("tomorrow"));
+    assert_eq!(
+        call(
+            &mut ws,
+            "orchestrator.hold_set",
+            json!({"parent_thread_id":id,"hold":true})
+        )
+        .await["result"]["hold"],
+        true
+    );
+    let mut ws = server.connect().await;
+    assert_eq!(listed(&mut ws, &id).await["hold"], true);
+    let mut cancel =
+        json!({"parent_thread_id":id,"dispatch_id":run["dispatch_id"],"run_id":"wrong"});
+    assert_eq!(
+        call(&mut ws, "orchestrator.task_cancel", cancel.clone()).await["error"]["code"],
+        409
+    );
+    assert!(!next_turn.finish.is_closed());
+    cancel["run_id"] = run["run_id"].clone();
+    assert_eq!(
+        call(&mut ws, "orchestrator.task_cancel", cancel).await["result"]["cancelled"],
+        true
+    );
+    assert!(next_turn.finish.is_closed());
+    let row = status(&mut ws, &id, "escalation", "cancelled").await;
+    assert_eq!(row["last_answer"], "tomorrow");
+    assert!(row["pending_gate"].is_null());
+}
+
+#[tokio::test]
+async fn worker_delivery_only_prunes_confirmed_clean_patch() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let (peer, mut remote) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    mesh::pair(&mut ws, &peer).await;
+    remote_mounts(&server, &peer);
+    let repo = peer.dir.path().join("target");
+    bot_bindings::init_git_repo(&repo);
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    for (name, expected) in [
+        ("error", "failed"),
+        ("abort", "cancelled"),
+        ("cancel", "cancelled"),
+        ("dirty", "succeeded"),
+        ("clean", "succeeded"),
+    ] {
+        let mut request = task(name);
+        request["target_mount_id"] = json!("remote");
+        request["delivery_mode"] = json!("patch");
+        let run = tools.tool("worker_spawn", request).await;
+        let child = turn(&mut remote).await;
+        if name == "dirty" {
+            std::fs::write(child.root.join("README.md"), "unsaved").unwrap();
+        }
+        if name == "cancel" {
+            tools
+                .tool("worker_cancel", json!({"run_id":run["run_id"]}))
+                .await;
+            assert!(child.finish.is_closed());
+        } else {
+            child.finish.send(()).unwrap();
+        }
+        let row = status(&mut ws, &id, name, expected).await;
+        let reference = &row["delivery"];
+        assert_eq!(reference["run_id"], run["run_id"]);
+        if name == "clean" {
+            assert_eq!(reference["verified"], true);
+            timeout(Duration::from_secs(7), async {
+                while status(&mut ws, &id, name, expected).await["delivery"]["retained"] != false {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("clean checkout was not released");
+            assert!(!child.root.exists());
+        } else {
+            assert_eq!(reference["retained"], true);
+            assert!(child.root.exists());
+            assert!(
+                git2::Repository::open(&repo)
+                    .unwrap()
+                    .find_branch(
+                        reference["branch"].as_str().unwrap(),
+                        git2::BranchType::Local
+                    )
+                    .is_ok()
+            );
+            if name == "dirty" {
+                assert_eq!(
+                    std::fs::read_to_string(child.root.join("README.md")).unwrap(),
+                    "unsaved"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn worker_three_nodes_only_bound_controller_can_decide() {
+    let (host, mut parent_turns) = node(m4::fixture(false)).await;
+    let (executor, mut children) = node(m4::fixture(false)).await;
+    let controller = mesh::node().await;
+    let mut local = host.connect().await;
+    mesh::pair(&mut local, &executor).await;
+    remote_mounts(&host, &executor);
+    let root = host.dir.path().join("parent");
+    bot_bindings::init_git_repo(&root);
+    host.hub
+        .storage
+        .upsert_mount(
+            &serde_json::from_value(
+                json!({"mount_id":"parent","project_id":"project","node_id":host.node,
+        "role":"primary-dev","local_path":root,"strategy_kind":"git_worktree"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut ws = controller.connect().await;
+    mesh::pair(&mut ws, &host).await;
+    let mut create = host.create_params();
+    create["mount_id"] = json!("parent");
+    let id = call(&mut ws, "thread.create", create).await["result"]["thread_id"].clone();
+    assert!(id.is_string());
+    let started = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"coordinate"}),
+    )
+    .await;
+    assert!(started["error"].is_null(), "{started}");
+    let parent = turn(&mut parent_turns).await;
+    let (_proxy, mut tools) = Mcp::connect(&parent.tools);
+    let mut request = task("three");
+    request["target_mount_id"] = json!("exclusive");
+    let task = tools.tool("worker_spawn", request).await;
+    let child = turn(&mut children).await;
+    let live = ask_permission(&child);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let event = next(&mut ws).await;
+            if event["method"] == "event.orchestrator_updated" {
+                assert_eq!(
+                    event["params"],
+                    json!({"origin_node_id":host.node,"parent_thread_id":id})
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let card = gate(&mut ws, &id, &Value::Null).await;
+    let p = json!({"parent_thread_id":id,"target_node_id":host.node,"dispatch_id":task["dispatch_id"],"run_id":task["run_id"],
+        "request_id":card["request_id"],"content_id":card["content_id"],"decision":"reject_once"});
+    let mut other = executor.connect().await;
+    assert_eq!(
+        call(&mut other, "orchestrator.gate_resolve", p.clone()).await["error"]["code"],
+        403
+    );
+    assert!(!live.is_finished());
+    let response = call(&mut ws, "orchestrator.gate_resolve", p).await;
+    assert_eq!(response["result"]["resolved"], true, "{response}");
+    assert_eq!(
+        live.await.unwrap(),
+        AcpPermissionResolution::RejectOnce { reason: None }
+    );
+    let live = ask_permission(&child);
+    let new = gate(&mut ws, &id, &card["content_id"]).await;
+    let peers = hitchd_mesh::peer_store::PeerTrustStore::open(
+        &HitchHomePaths::new(host.dir.path()),
+        host.hub.storage.clone(),
+    )
+    .unwrap();
+    peers.remove_peer(&NodeId(controller.node.clone())).unwrap();
+    let denied=call(&mut ws,"orchestrator.gate_resolve",json!({"parent_thread_id":id,"target_node_id":host.node,
+        "dispatch_id":task["dispatch_id"],"run_id":task["run_id"],"request_id":new["request_id"],"content_id":new["content_id"],"decision":"allow_once"})).await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    assert!(!live.is_finished());
+    child.finish.send(()).unwrap();
+    assert_ne!(live.await.unwrap(), AcpPermissionResolution::AllowOnce);
 }

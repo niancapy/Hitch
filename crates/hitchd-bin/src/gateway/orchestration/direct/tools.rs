@@ -14,6 +14,7 @@ struct Spawn {
     node_id: Option<NodeId>,
     target_mount_id: Option<MountId>,
     workspace_strategy: Option<WorkspaceStrategyKind>,
+    delivery_mode: Option<WorkerDeliveryMode>,
     profile_id: Option<ProfileId>,
     adapter: Option<AdapterKind>,
     model: Option<String>,
@@ -25,7 +26,10 @@ struct Spawn {
 struct Reply {
     run_id: WorkerRunId,
     question_id: String,
-    reply: String,
+    content_id: Option<String>,
+    reply: Option<String>,
+    #[serde(default)]
+    escalate: bool,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: Value) -> RpcResult<T> {
@@ -115,6 +119,7 @@ impl GatewayState {
             strategy: p
                 .workspace_strategy
                 .or_else(|| mount.map(|m| m.strategy_kind)),
+            delivery_mode: p.delivery_mode,
             profile: p.profile_id,
             adapter,
             model: p.model.or_else(|| profile.as_ref()?.default_model.clone()),
@@ -171,20 +176,21 @@ impl GatewayState {
                     .map_err(orchestration_error)
             }
             "worker_cancel" | "worker_release" | "worker_reply" => {
-                let (run, reply) = if name == "worker_reply" {
-                    let r: Reply = parse(args)?;
-                    if r.reply.trim().is_empty() || r.reply.len() > 8192 {
+                let reply = if name == "worker_reply" {
+                    Some(parse::<Reply>(args.clone())?)
+                } else {
+                    None
+                };
+                let run = if let Some(r) = &reply {
+                    if r.escalate == r.reply.is_some() {
                         return Err(invalid());
                     }
-                    (
-                        r.run_id,
-                        Some((r.question_id, self.redactor.redact_str(&r.reply))),
-                    )
+                    r.run_id.clone()
                 } else {
                     if args.as_object().is_none_or(|a| a.len() != 1) {
                         return Err(invalid());
                     }
-                    (parse(args["run_id"].clone())?, None)
+                    parse(args["run_id"].clone())?
                 };
                 let task = self
                     .orchestration_snapshot(parent, None)?
@@ -192,32 +198,45 @@ impl GatewayState {
                     .into_iter()
                     .find(|t| t.run_id == run)
                     .ok_or_else(invalid)?;
-                let cmd = if let Some((question_id, reply)) = reply {
-                    let current = service
-                        .worker_inspect(&scope, &run)
-                        .await
-                        .map_err(orchestration_error)?;
-                    if current
-                        .pending_question
-                        .is_none_or(|q| q.question_id != question_id)
-                    {
-                        return Err(error(409, "question_mismatch"));
-                    }
-                    Command::Reply {
-                        dispatch_id: task.dispatch_id,
-                        question_id,
-                        reply,
-                    }
-                } else {
-                    // Cancellation follows the persisted parent and dispatch, even after unmount.
-                    if self.cancel_unstarted(&task)? {
-                        return Ok(json!({"released":true,"cancelled":true}));
-                    }
+                if let Some(r) = reply {
+                    let card = task
+                        .pending_gate
+                        .filter(|c| {
+                            c.kind == WorkerGateKind::Question
+                                && !c.requires_human
+                                && c.request_id == r.question_id
+                                && r.content_id
+                                    .as_ref()
+                                    .map_or(c.request_version == 1, |id| id == &c.content_id)
+                        })
+                        .ok_or_else(|| error(409, "question_mismatch"))?;
+                    return self
+                        .resolve_worker_gate(
+                            OrchestratorGateResolveParams {
+                                parent_thread_id: parent.clone(),
+                                target_node_id: None,
+                                run_id: run,
+                                dispatch_id: task.dispatch_id,
+                                request_id: r.question_id,
+                                content_id: card.content_id,
+                                decision: WorkerGateDecision::Reply,
+                                reply: r.reply,
+                            },
+                            false,
+                        )
+                        .await;
+                }
+                // Cancellation follows the persisted parent and dispatch, even after unmount.
+                if self.cancel_unstarted(&task)? {
+                    return Ok(json!({"released":true,"cancelled":true}));
+                }
+                self.worker_request(
+                    &task.node_id,
                     Command::Cancel {
                         dispatch_id: task.dispatch_id,
-                    }
-                };
-                self.worker_request(&task.node_id, cmd).await
+                    },
+                )
+                .await
             }
             _ => Err(error(403, "forbidden")),
         }
@@ -246,8 +265,22 @@ impl BotToolHandler for Root {
             "workspace_strategy".into(),
             json!({"enum":["read_only","in_place_exclusive","git_worktree"]}),
         );
+        fields.insert(
+            "delivery_mode".into(),
+            json!({"enum":["keep_worktree","patch","commit"]}),
+        );
         spawn["description"] = json!(
             "Submit a task. Returns task_id, dispatch_id and run_id immediately. Results arrive asynchronously. Remote nodes require a same-project mount."
+        );
+        let reply = tools
+            .iter_mut()
+            .find(|v| v["name"] == "worker_reply")
+            .unwrap();
+        reply["inputSchema"]["properties"]["content_id"] = json!({"type":"string"});
+        reply["inputSchema"]["properties"]["escalate"] = json!({"type":"boolean"});
+        reply["inputSchema"]["required"] = json!(["run_id", "question_id", "content_id"]);
+        reply["description"] = json!(
+            "Use the content_id from worker_list. Supply reply only for delegated business questions, or escalate=true to request a human decision. Never answer permissions."
         );
         let mut cancel = tools
             .iter()

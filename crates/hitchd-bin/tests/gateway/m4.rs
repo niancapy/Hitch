@@ -20,6 +20,7 @@ if (process.argv.includes("--version")) {
 }
 let model = "default";
 let pending;
+let expectedPermission;
 const send = value => console.log(JSON.stringify(value));
 require("node:readline").createInterface({input: process.stdin}).on("line", line => {
     const {id, method, params, type} = JSON.parse(line);
@@ -32,7 +33,8 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         return;
     }
     if (!method && id === "permission") {
-        if (JSON.parse(line).result.outcome.optionId !== "yes") process.exit(2);
+        const outcome = JSON.parse(line).result.outcome;
+        if (outcome.outcome !== "selected" || outcome.optionId !== expectedPermission) process.exit(2);
         send({jsonrpc:"2.0",id:pending,result:{stopReason:"end_turn"}});
         return;
     }
@@ -76,11 +78,12 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
             fs.writeFileSync("added.txt", "new\n");
             fs.unlinkSync("deleted.txt");
         }
-        if (text === "ask" || text.endsWith("local check") || text.endsWith("outside check")) {
+        if (text === "ask" || text === "approve" || text.endsWith("local check") || text.endsWith("outside check")) {
             pending = id;
+            expectedPermission = text === "ask" ? "no" : "yes";
             send({jsonrpc:"2.0",method:"session/request_permission",id:"permission",params:{
                 sessionId:"s",toolCall:{toolCallId:"write",name:"write",kind:"edit",rawInput:{path:text.endsWith("outside check")?"../outside":"file"}},
-                options:[{optionId:"yes",name:"Allow",kind:"allow_once"}]
+                options:[{optionId:"yes",name:"Allow",kind:"allow_once"},{optionId:"no",name:"Reject",kind:"reject_once"}]
             }});
             return;
         }

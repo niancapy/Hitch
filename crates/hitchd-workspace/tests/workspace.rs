@@ -706,8 +706,14 @@ fn subdir_workspace_diff_isolates_siblings_and_cross_boundary_renames() {
             .iter()
             .find(|f| f.old_path.as_deref() == old && f.new_path.as_deref() == new)
     };
-    assert!(find(Some("packages/app/main.rs"), Some("packages/app/main.rs")).is_some(), "{files:?}");
-    assert!(find(None, Some("packages/app/nested/added.rs")).is_some(), "{files:?}");
+    assert!(
+        find(Some("packages/app/main.rs"), Some("packages/app/main.rs")).is_some(),
+        "{files:?}"
+    );
+    assert!(
+        find(None, Some("packages/app/nested/added.rs")).is_some(),
+        "{files:?}"
+    );
     assert!(
         find(
             Some("packages/app/inside_old.txt"),
@@ -724,7 +730,11 @@ fn subdir_workspace_diff_isolates_siblings_and_cross_boundary_renames() {
         find(Some("packages/app/moved_out.txt"), None).is_some(),
         "cross-boundary IN->OUT rename must become pure deletion without new_path: {files:?}"
     );
-    assert_eq!(files.len(), 5, "unexpected extra entries in subdir diff: {files:?}");
+    assert_eq!(
+        files.len(),
+        5,
+        "unexpected extra entries in subdir diff: {files:?}"
+    );
 
     // Literal pathspec with glob characters (`[app]`) must match literally via disable_pathspec_match(true).
     fs::write(glob_dir.join("glob.txt"), b"literal bracket after\n").unwrap();
@@ -734,4 +744,100 @@ fn subdir_workspace_diff_isolates_siblings_and_cross_boundary_renames() {
         glob_files[0].new_path.as_deref(),
         Some("packages/[app]/glob.txt")
     );
+}
+
+#[tokio::test]
+async fn worker_cleanup_refuses_switched_branch() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let repo = init(&source, &[("file", b"original")]);
+    let initial = repo.head().unwrap().peel_to_commit().unwrap();
+    repo.branch("another", &initial, false).unwrap();
+    let manager = WorktreeManager {
+        source,
+        worktree_root: tmp.path().join("worktrees"),
+        redactor: SecretRedactor::default(),
+        setup_timeout: Duration::from_secs(1),
+    };
+    let path = manager
+        .prepare_worktree("worker-run", &[], &[], |_| {})
+        .await
+        .unwrap();
+    let linked = Repository::open(&path).unwrap();
+    linked.set_head("refs/heads/another").unwrap();
+    assert!(manager.remove_worktree("worker-run").is_err());
+    assert_eq!(fs::read(path.join("file")).unwrap(), b"original");
+    assert_eq!(repo.head().unwrap().target(), Some(initial.id()));
+}
+
+#[tokio::test]
+async fn worker_patch_names_omissions_and_keeps_ignored_and_untracked_data() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let repo = init(
+        &source,
+        &[
+            ("text", b"old\n"),
+            ("large", b"old"),
+            ("binary", b"old"),
+            ("credentials", b"old"),
+            (".gitignore", b"ignored\n"),
+        ],
+    );
+    let initial = repo.head().unwrap().target().unwrap().to_string();
+    let manager = WorktreeManager {
+        source,
+        worktree_root: tmp.path().join("worktrees"),
+        redactor: SecretRedactor::default(),
+        setup_timeout: Duration::from_secs(1),
+    };
+    let path = manager
+        .prepare_worktree("worker-patch", &[], &[], |_| {})
+        .await
+        .unwrap();
+    fs::write(path.join("text"), "new\n").unwrap();
+    fs::write(path.join("binary"), b"bytes\0raw").unwrap();
+    fs::write(path.join("large"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    fs::write(path.join("credentials"), "private").unwrap();
+    fs::write(path.join("untracked"), "personal").unwrap();
+    let (bytes, omitted) = manager.worker_patch("worker-patch", &initial).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("--- a/text\n+++ b/text\n") && text.contains("-old\n+new\n"));
+    assert!(!text.contains("private") && !text.contains("personal"));
+    assert_eq!(
+        omitted
+            .iter()
+            .map(|o| (o.path.as_str(), o.reason.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("binary", "binary"),
+            ("[REDACTED]", "sensitive"),
+            ("large", "too_large"),
+            ("untracked", "untracked")
+        ]
+    );
+    assert!(
+        manager
+            .remove_delivered_patch("worker-patch", &initial)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("untracked")).unwrap(),
+        "personal"
+    );
+    let path = manager
+        .prepare_worktree("worker-ignored", &[], &[], |_| {})
+        .await
+        .unwrap();
+    fs::write(path.join("ignored"), "personal").unwrap();
+    assert!(
+        manager
+            .remove_delivered_patch("worker-ignored", &initial)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("ignored")).unwrap(),
+        "personal"
+    );
+    assert_eq!(repo.head().unwrap().target().unwrap().to_string(), initial);
 }

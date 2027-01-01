@@ -12,7 +12,83 @@ struct Receipt {
 #[serde(untagged)]
 enum Delivery {
     Report(Box<Receipt>),
-    Unverified { unverifiable: WorkerRunId },
+    Update {
+        run_id: WorkerRunId,
+        update: Box<Change>,
+    },
+    Unverified {
+        unverifiable: WorkerRunId,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Change {
+    Gate(WorkerGate),
+    Answer { content_id: String, answer: String },
+    Tree(WorkerDelivery),
+}
+
+impl Change {
+    fn project(&self, tx: &Transaction, o: &Order) -> DbResult<()> {
+        let run = o.run();
+        match self {
+            Self::Gate(card) => {
+                validate(
+                    card.run_id == run
+                        && card.dispatch_id == o.id()
+                        && card.node_id == o.spec.node
+                        && card.adapter == o.spec.adapter
+                        && card.content_id.len() == 64
+                        && card.summary.len() <= 8192
+                        && card.impact.len() <= 8192
+                        && card.action.len() <= 512
+                        && card.options.len() <= 32
+                        && card.options.iter().all(|v| v.len() <= 512)
+                        && (card.kind != WorkerGateKind::Permission || card.requires_human),
+                )?;
+                tx.execute("INSERT INTO worker_gates(run_id,content_id,card,mount_scope) VALUES(?1,?2,?3,?4)",params![run.0,card.content_id,serde_json::to_string(&card)?,gates::mount_scope(tx,&o.spec)?])?;
+            }
+            Self::Answer { content_id, answer } => {
+                validate(tx.execute("UPDATE worker_gates SET answer=?3 WHERE run_id=?1 AND content_id=?2 AND answer IS NULL",
+                    params![run.0,content_id,answer])?==1)?;
+            }
+            Self::Tree(tree) => {
+                validate(
+                    tree.run_id == run
+                        && tree.exec_node_id == o.spec.node
+                        && Some(&tree.mount_id) == o.spec.mount.as_ref()
+                        && tree.worktree_path_ref == format!("worker-{}", run.0)
+                        && tree.branch == format!("hitch-{}", tree.worktree_path_ref)
+                        && o.spec.strategy == Some(WorkspaceStrategyKind::GitWorktree),
+                )?;
+                tx.execute("INSERT INTO worker_deliveries(run_id,parent_thread_id,task_id,delivery) VALUES(?1,?2,?3,?4)
+                    ON CONFLICT(run_id) DO UPDATE SET delivery=excluded.delivery",params![run.0,o.spec.parent.0,o.spec.task_id,serde_json::to_string(tree)?])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn change(tx: &Transaction, o: &Order, turn: u32, update: Change) -> DbResult<()> {
+    update.project(tx, o)?;
+    let payload = Delivery::Update {
+        run_id: o.run(),
+        update: Box::new(update),
+    };
+    tx.execute(
+        "INSERT INTO worker_feedback_outbox(exec_node_id,dispatch_id,seq,run_id,turn,kind,payload)
+        SELECT ?1,?2,coalesce(max(seq),0)+1,?3,?4,'update-'||(coalesce(max(seq),0)+1),?5
+        FROM worker_feedback_outbox WHERE exec_node_id=?1 AND dispatch_id=?2",
+        params![
+            o.spec.node.0,
+            o.id(),
+            o.run().0,
+            turn,
+            serde_json::to_string(&payload)?
+        ],
+    )?;
+    Ok(())
 }
 
 pub(super) struct Pending {
@@ -45,6 +121,22 @@ impl Order {
     }
 }
 
+pub(super) fn direct_report(
+    mut report: WorkerTaskReport,
+    redactor: &hitchd_storage::SecretRedactor,
+) -> WorkerTaskReport {
+    report.summary = redactor.redact_handoff(&report.summary);
+    for value in report
+        .changed_files
+        .iter_mut()
+        .chain(report.error_summary.iter_mut())
+        .chain(report.diff_stats.iter_mut())
+    {
+        *value = redactor.redact_handoff(value);
+    }
+    sanitize_task_report(report, redactor)
+}
+
 fn project(tx: &Transaction, r: &WorkerTaskReport) -> DbResult<()> {
     let now = now_ms();
     validate(
@@ -58,6 +150,15 @@ fn project(tx: &Transaction, r: &WorkerTaskReport) -> DbResult<()> {
             ],
         )? == 1,
     )?;
+    if matches!(
+        r.status,
+        WorkerRunStatus::Failed | WorkerRunStatus::Cancelled | WorkerRunStatus::Completed
+    ) {
+        tx.execute(
+            "UPDATE worker_gates SET answer='[closed]' WHERE run_id=?1 AND answer IS NULL",
+            [&r.run_id.0],
+        )?;
+    }
     if let Some(q) = &r.pending_question {
         tx.execute(
             "INSERT INTO worker_mailbox(question_id,run_id,prompt,created_at_ms) VALUES(?1,?2,?3,?4)",
@@ -140,6 +241,29 @@ fn advance(tx: &Transaction, o: &Order, r: &Receipt) -> DbResult<bool> {
 }
 
 impl GatewayState {
+    pub(super) fn receive_change(
+        self: &Arc<Self>,
+        peer: &NodeId,
+        id: &str,
+        seq: u32,
+        run_id: WorkerRunId,
+        mut update: Box<Change>,
+    ) -> RpcResult<u32> {
+        match &mut *update {
+            Change::Gate(g) => {
+                g.action = self.redactor.redact_str(&g.action);
+                g.summary = self.redactor.redact_str(&g.summary);
+                g.impact = self.redactor.redact_str(&g.impact);
+                for option in &mut g.options {
+                    *option = self.redactor.redact_str(option);
+                }
+            }
+            Change::Answer { answer, .. } => *answer = self.redactor.redact_str(answer),
+            Change::Tree(tree) => self.verify_received_tree(peer, id, tree)?,
+        }
+        self.receive_delivery(peer, id, seq, Delivery::Update { run_id, update })
+    }
+
     pub(super) fn receive_feedback(
         self: &Arc<Self>,
         peer: &NodeId,
@@ -151,7 +275,7 @@ impl GatewayState {
         if &report.executed_node_id != peer {
             return Err(invalid());
         }
-        let report = sanitize_task_report(report, &self.redactor);
+        let report = direct_report(report, &self.redactor);
         self.receive_delivery(
             peer,
             id,
@@ -187,19 +311,20 @@ impl GatewayState {
         if seq == 0 {
             return Err(invalid());
         }
-        let ack = self.db(|tx| {
+        let (ack,parent) = self.db(|tx| {
             let (mut high, fenced) = tx.query_row(
                 "SELECT seq,json_type(payload,'$.unverifiable') IS NOT NULL FROM worker_feedback_inbox
                  WHERE exec_node_id=?1 AND dispatch_id=?2 AND applied=1 ORDER BY seq DESC LIMIT 1",
                 params![peer.0, id], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?))
             ).optional()?.unwrap_or_default();
             if seq <= high {
-                return Ok(high);
+                return Ok((high,None));
             }
             // Neither a late result nor a startup error proves the old process exited.
             validate(!fenced)?;
+            let prune=matches!(&delivery,Delivery::Update{update,..} if matches!(&**update,Change::Tree(tree) if !tree.retained && tree.verified));
             let (spec, attempt) = tx
-                .query_row("SELECT spec,attempt FROM orchestration_tasks WHERE node_id=?1 AND dispatch_id=?2 AND status='dispatched' ", params![peer.0, id], |r| {
+                .query_row("SELECT spec,attempt FROM orchestration_tasks WHERE node_id=?1 AND dispatch_id=?2 AND (status='dispatched' OR (?3 AND status='succeeded')) ", params![peer.0, id,prune], |r| {
                     Ok((r.get::<_, String>(0)?, r.get(1)?))
                 })
                 .optional()?
@@ -210,6 +335,7 @@ impl GatewayState {
             };
             validate(seq - high <= 256)?;
             match &delivery {
+                Delivery::Update {run_id,..} => validate(*run_id==order.run())?,
                 Delivery::Unverified { unverifiable } => validate(*unverifiable == order.run())?,
                 Delivery::Report(receipt) => {
                     let report = &receipt.report;
@@ -239,7 +365,14 @@ impl GatewayState {
                             | WorkerRunStatus::Completed | WorkerRunStatus::Cancelled);
                         (advance(tx, &order, &receipt)?, terminal)
                     }
+                    Delivery::Update {update,..} => {
+                        if order.spec.node!=order.spec.parent_host {
+                            update.project(tx,&order)?;
+                        }
+                        (false,false)
+                    }
                     Delivery::Unverified { .. } => {
+                        tx.execute("UPDATE worker_gates SET answer='[closed]' WHERE run_id=?1 AND answer IS NULL",[order.run().0])?;
                         tx.execute("UPDATE orchestration_tasks SET reachability='unverifiable',accepted=1,retry_at=?2,
                             reason='Worker exit unverified' WHERE dispatch_id=?1 AND status='dispatched'", params![id, i64::MAX])?;
                         (false, true)
@@ -251,8 +384,11 @@ impl GatewayState {
                     break;
                 }
             }
-            Ok(high)
+            Ok((high,Some(order.spec.parent)))
         })?;
+        if let Some(parent) = parent {
+            self.panel_changed(&parent);
+        }
         self.orchestrator().notify_change();
         self.dispatch.notify.notify_one();
         Ok(ack)
@@ -280,6 +416,7 @@ impl GatewayState {
         stream::iter(batch)
             .for_each_concurrent(8, |p| async move {
                 let cmd = match p.payload {
+                    Delivery::Update {run_id,update} => Command::Update {dispatch_id:p.dispatch_id.clone(),seq:p.seq,run_id,update},
                     Delivery::Unverified { unverifiable } => Command::Unverifiable {
                         dispatch_id: p.dispatch_id.clone(),
                         seq: p.seq,
@@ -299,8 +436,11 @@ impl GatewayState {
                     return;
                 }
                 if let Some(high) = reply["ack"].as_u64().filter(|v| *v <= u32::MAX as u64) {
-                    let _ = self.db(|tx| Ok(tx.execute("UPDATE worker_feedback_outbox SET owed=0 WHERE dispatch_id=?1 AND owed=1 AND seq<=?2
+                    let cleared = self.db(|tx| Ok(tx.execute("UPDATE worker_feedback_outbox SET owed=0 WHERE dispatch_id=?1 AND owed=1 AND seq<=?2
                     AND ?2<=(SELECT max(seq) FROM worker_feedback_outbox WHERE dispatch_id=?1)", params![p.dispatch_id, high])?));
+                    if cleared.is_ok_and(|count|count>0) && reply["verified_artifact"].is_object() {
+                        let _=self.prune_after_ack(&p.dispatch_id,&reply["verified_artifact"]).await;
+                    }
                 }
             })
             .await
@@ -378,10 +518,10 @@ impl GatewayState {
         if marks.is_empty() {
             return Ok(());
         }
-        let batch = json!({"batch_id":digest((&parent,&marks)),"watermarks":marks});
+
         self.prompt_with_locked_overrides(
             parent,
-            Prompt::WorkerFeedback(text, batch),
+            Prompt::WorkerFeedback(text, marks),
             Default::default(),
             Some(locks),
         )

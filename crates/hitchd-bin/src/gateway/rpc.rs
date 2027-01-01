@@ -306,6 +306,15 @@ impl GatewayState {
                 self.check_parent_target(p.target_node_id.as_ref())?;
                 encode(self.orchestration_snapshot(&p.parent_thread_id, None)?)
             }
+            RpcCall::OrchestratorGateResolve(p) => {
+                self.check_parent_target(p.target_node_id.as_ref())?;
+                self.resolve_worker_gate(p,true).await?;
+                encode(OrchestratorGateResolveResult { resolved:true })
+            }
+            RpcCall::OrchestratorTaskCancel(p) => {
+                self.check_parent_target(p.target_node_id.as_ref())?;
+                self.cancel_worker_task(p).await
+            }
             RpcCall::OrchestratorHoldSet(p) => {
                 self.check_parent_target(p.target_node_id.as_ref())?;
                 encode(self.orchestration_snapshot(&p.parent_thread_id, Some(p.hold))?)

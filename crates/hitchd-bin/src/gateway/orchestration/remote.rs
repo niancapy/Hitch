@@ -199,13 +199,6 @@ struct WireWorkerLaunch {
     workspace_strategy: Option<WorkspaceStrategyKind>,
 }
 
-pub(super) fn delivery_required() -> JsonRpcError {
-    error(
-        403,
-        "Remote writable GitWorktree requires 3B delivery protection",
-    )
-}
-
 const REMOTE_WORKER_LEASE_TTL_MS: i64 = 3_600_000;
 
 pub(super) struct ExclusiveLeaseGuard {
@@ -235,109 +228,9 @@ impl Drop for ExclusiveLeaseGuard {
     }
 }
 
-pub(super) struct EphemeralWorktree {
-    source: PathBuf,
-    worktree_root: PathBuf,
-    wt_name: String,
-    wt_path: PathBuf,
-    redactor: SecretRedactor,
-    cleaned: bool,
-}
-
-fn safe_worktree_branch(wt_name: &str) -> String {
-    format!(
-        "hitch-{}",
-        wt_name
-            .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            })
-            .collect::<String>()
-    )
-}
-
-async fn cleanup_worktree_async(
-    source: PathBuf,
-    worktree_root: PathBuf,
-    wt_name: String,
-    wt_path: PathBuf,
-    redactor: SecretRedactor,
-) {
-    let source_for_rm = source.clone();
-    let root_for_rm = worktree_root.clone();
-    let name_for_rm = wt_name.clone();
-    let redactor_for_rm = redactor.clone();
-    let clean_removed = tokio::task::spawn_blocking(move || {
-        let manager = hitchd_workspace::WorktreeManager {
-            source: source_for_rm,
-            worktree_root: root_for_rm,
-            setup_timeout: Duration::from_secs(30),
-            redactor: redactor_for_rm,
-        };
-        manager.remove_worktree(&name_for_rm).is_ok()
-    })
-    .await
-    .unwrap_or(false);
-    if clean_removed {
-        return;
-    }
-    // Worker runs often leave uncommitted/untracked files inside their ephemeral worktree.
-    // Force-remove via ManagedChild git subprocess, safely delete un-advanced branch with `-d`.
-    let branch_name = safe_worktree_branch(&wt_name);
-    let wt_path_str = wt_path.to_string_lossy().into_owned();
-    let rm_spec = hitchd_acp::process_cage::ManagedCommandSpec::new("git")
-        .cwd(&source)
-        .args(["worktree", "remove", "--force", &wt_path_str])
-        .stdin(hitchd_acp::process_cage::StdioMode::Null)
-        .allow_gui_window(false);
-    let _ = hitchd_acp::process_cage::spawn_and_capture(rm_spec, Duration::from_secs(15)).await;
-    let br_spec = hitchd_acp::process_cage::ManagedCommandSpec::new("git")
-        .cwd(&source)
-        .args(["branch", "-d", &branch_name])
-        .stdin(hitchd_acp::process_cage::StdioMode::Null)
-        .allow_gui_window(false);
-    let _ = hitchd_acp::process_cage::spawn_and_capture(br_spec, Duration::from_secs(15)).await;
-    if wt_path.exists() {
-        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&wt_path)).await;
-    }
-}
-
-impl Drop for EphemeralWorktree {
-    fn drop(&mut self) {
-        if !self.cleaned {
-            self.cleaned = true;
-            let source = self.source.clone();
-            let worktree_root = self.worktree_root.clone();
-            let wt_name = self.wt_name.clone();
-            let wt_path = self.wt_path.clone();
-            let redactor = self.redactor.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(cleanup_worktree_async(
-                    source,
-                    worktree_root,
-                    wt_name,
-                    wt_path,
-                    redactor,
-                ));
-            } else {
-                let manager = hitchd_workspace::WorktreeManager {
-                    source,
-                    worktree_root,
-                    setup_timeout: Duration::from_secs(30),
-                    redactor,
-                };
-                if manager.remove_worktree(&wt_name).is_err() && wt_path.exists() {
-                    let _ = std::fs::remove_dir_all(&wt_path);
-                }
-            }
-        }
-    }
-}
-
+// An interrupted future has no delivery acknowledgement. Only the receipt owner can prune.
 pub(super) enum PreparedMountWorkspace {
-    Worktree(EphemeralWorktree),
+    Worktree(PathBuf),
     InPlaceExclusive {
         path: PathBuf,
         _lease: ExclusiveLeaseGuard,
@@ -378,10 +271,6 @@ impl PreparedMountWorkspace {
             ));
         }
 
-        if state.remote(holder_node_id) && effective_strategy == WorkspaceStrategyKind::GitWorktree
-        {
-            return Err(delivery_required());
-        }
         match effective_strategy {
             WorkspaceStrategyKind::GitWorktree => {
                 let worktree_root = PathBuf::from(&state.registry.config().worktree_root);
@@ -406,14 +295,7 @@ impl PreparedMountWorkspace {
                             &format!("GitWorktree strategy requires a valid Git repository: {err}"),
                         )
                     })?;
-                Ok(Self::Worktree(EphemeralWorktree {
-                    source: local_path,
-                    worktree_root,
-                    wt_name,
-                    wt_path,
-                    redactor: state.redactor.clone(),
-                    cleaned: false,
-                }))
+                Ok(Self::Worktree(wt_path))
             }
             WorkspaceStrategyKind::InPlaceExclusive => {
                 let data_dir = state.data_dir();
@@ -446,16 +328,9 @@ impl PreparedMountWorkspace {
         }
     }
 
-    // A Direct task can resume on another turn. Its tree belongs to the Run until delivery.
-    pub(super) fn retain_for_delivery(&mut self) {
-        if let Self::Worktree(tree) = self {
-            tree.cleaned = true;
-        }
-    }
-
     pub(super) fn path(&self) -> &Path {
         match self {
-            Self::Worktree(wt) => &wt.wt_path,
+            Self::Worktree(path) => path,
             Self::InPlaceExclusive { path, .. } | Self::ReadOnly { path } => path,
         }
     }
@@ -464,25 +339,9 @@ impl PreparedMountWorkspace {
         matches!(self, Self::ReadOnly { .. })
     }
 
-    pub(super) async fn cleanup(&mut self) {
-        match self {
-            Self::Worktree(wt) => {
-                if !wt.cleaned {
-                    wt.cleaned = true;
-                    cleanup_worktree_async(
-                        wt.source.clone(),
-                        wt.worktree_root.clone(),
-                        wt.wt_name.clone(),
-                        wt.wt_path.clone(),
-                        wt.redactor.clone(),
-                    )
-                    .await;
-                }
-            }
-            Self::InPlaceExclusive { _lease, .. } => {
-                _lease.release();
-            }
-            Self::ReadOnly { .. } => {}
+    pub(super) fn cleanup(&mut self) {
+        if let Self::InPlaceExclusive { _lease, .. } = self {
+            _lease.release();
         }
     }
 }
@@ -507,21 +366,6 @@ impl GatewayState {
         bot_auth: Option<RemoteBotAuth>,
         mut interactive: Option<(&mut runtime::TurnEvents, &mut oneshot::Receiver<()>)>,
     ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
-        if let Some(target) = &workspace_target {
-            let strategy = match target.workspace_strategy {
-                Some(strategy) => Some(strategy),
-                None => self
-                    .hub
-                    .storage
-                    .get_mount(&target.target_mount_id)
-                    .map_err(internal)?
-                    .filter(|mount| &mount.node_id == peer)
-                    .map(|mount| mount.strategy_kind),
-            };
-            if strategy == Some(WorkspaceStrategyKind::GitWorktree) {
-                return Err(delivery_required());
-            }
-        }
         let router = &self.mesh.router;
         let (_, mut link) = self.mesh.link(peer)?;
         let run = RemoteRun {
@@ -546,7 +390,7 @@ impl GatewayState {
                 payload["requested_profile"] = json!(profile);
             }
         }
-        if wire_launch.target_mount_id.is_some() && wire_launch.workspace_strategy.is_none() {
+        if wire_launch.target_mount_id.is_some() && matches!(wire_launch.workspace_strategy,None | Some(WorkspaceStrategyKind::GitWorktree)) {
             // Phase 2 accepts an unguarded default over the legacy event channel.
             self.send_default_mount_worker(peer, payload).await?;
         } else {
@@ -853,7 +697,7 @@ impl GatewayState {
                             launch,
                             &root,
                             None,
-                            Arc::new(WorkerPermission(None)),
+                            Arc::new(UnboundPermission),
                             &mut None,
                             events.as_mut().map(|events| (events, &mut cancel_rx)),
                         )
@@ -861,7 +705,7 @@ impl GatewayState {
                 }
                 .await;
                 if let Some(ref mut ws) = mounted_workspace {
-                    ws.cleanup().await;
+                    ws.cleanup();
                 }
                 let mut changes = AttemptReport::default();
                 let (_, status, payload) = runtime::terminal(
@@ -871,6 +715,9 @@ impl GatewayState {
                         turn
                     }),
                 );
+                if let Some(PreparedMountWorkspace::Worktree(_))=mounted_workspace && let Some(mount)=target_mount_id {
+                    changes.stats=Some(format!("{}; mount={} branch=hitch-worker-{token}",changes.stats.unwrap_or_default(),mount.0));
+                }
                 let quota = state.quota_summary()?;
                 let mut outcome = json!({"quota_changed":quota!=initial,"quota":quota,
                     "changes":state.redactor.redact_json(&json!(changes)),

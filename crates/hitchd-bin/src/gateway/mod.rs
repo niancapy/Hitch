@@ -153,6 +153,7 @@ impl GatewayState {
         storage.transaction(|tx| {
             // A process handle cannot survive the gateway. Never reclaim a possibly live writer.
             tx.execute("UPDATE worker_dispatches SET state='unverifiable' WHERE state IN ('running','stopping','suspending')", [])?;
+            tx.execute("UPDATE worker_gates SET answer='[closed]' WHERE answer IS NULL AND run_id IN (SELECT run_id FROM worker_dispatches WHERE state='unverifiable')",[])?;
             Self::reset_worker_links(tx, None)
         })?;
         let hub = Arc::new(ThreadEventHub::new(storage));

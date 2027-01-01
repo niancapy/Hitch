@@ -72,7 +72,7 @@ fn compute_workspace_diff(gateway: &GatewayState, path: &Path) -> RpcResult<Vec<
 pub(super) enum Prompt {
     Text(String),
     StoredBotDm(String),
-    WorkerFeedback(String, serde_json::Value),
+    WorkerFeedback(String, std::collections::BTreeMap<String, u32>),
     Handoff(ThreadEvent, Vec<hitchd_orchestrator::ResolvedCandidate>, Option<Box<HandoffContext>>),
     Review(ReviewBatchSubmission),
 }

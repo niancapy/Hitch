@@ -344,6 +344,16 @@ impl Mesh {
                             }
                             continue;
                         }
+                        if let Some(id) = value.get("orchestrator_updated").and_then(Value::as_str) {
+                            let Some(state) = owner.upgrade() else { break };
+                            let parent_thread_id = ThreadId(id.to_owned());
+                            if (route.is_direct() || route.is_origin_verified())
+                                && state.chat_owner(&parent_thread_id).as_ref() == Some(&route.origin_node_id)
+                                && state.mesh.peers.get_peer(&route.origin_node_id).ok().flatten().is_some() {
+                                let _ = state.dispatch.updates.send(OrchestratorUpdatedNotification {parent_thread_id,origin_node_id:route.origin_node_id});
+                            }
+                            continue;
+                        }
                         if let Some(id) = value.get("chat_changed").and_then(Value::as_str) {
                             let Some(state) = owner.upgrade() else { break };
                             let thread = ThreadId(id.to_owned());
