@@ -2155,12 +2155,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   async function selectThread(
     next: ThreadSummary,
-    skipQueueLoad = false,
-    shouldActivate?: () => boolean,
-    forceColdSync = false,
-    onNodeSnapshot?: (node: NodeSettingsSnapshot) => void,
-    rethrowOnError = false,
-    expectedTab?: { workspaceId: string; instanceKey: string },
+    { initialPrompt, forceColdSync, onNodeSnapshot, expectedTab }: {
+      initialPrompt?: { canActivate: () => boolean; prepareModel?: () => Promise<void> };
+      forceColdSync?: boolean;
+      onNodeSnapshot?: (node: NodeSettingsSnapshot) => void;
+      expectedTab?: { workspaceId: string; instanceKey: string };
+    } = {},
   ): Promise<boolean> {
     if (gateway.isThreadDeleted(next.thread_id)) return false;
     if (!isWorkspaceThread(next)) {
@@ -2176,10 +2176,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return wsState.tabs.some(t => getWorkspaceTabInstanceKey(t) === expectedTab.instanceKey);
     };
     const isStillCurrent = () =>
-      (shouldActivate ? shouldActivate() : chatNavEpochRef.current === capturedNavEpoch) &&
+      (initialPrompt ? initialPrompt.canActivate() : chatNavEpochRef.current === capturedNavEpoch) &&
       !gateway.isThreadDeleted(next.thread_id) && isExpectedTabStillOpen();
 
-    const hasCachedHistory = !forceColdSync && !shouldActivate && gateway.getThreadEventsSnapshot(next.thread_id).length > 0;
+    const hasCachedHistory = !forceColdSync && !initialPrompt && gateway.getThreadEventsSnapshot(next.thread_id).length > 0;
     const needsNodeLoad =
       next.origin_node_id !== snapshotRef.current?.node_id ||
       (gateway.getCommittedNodeId() !== "" && gateway.getCommittedNodeId() !== next.origin_node_id);
@@ -2187,13 +2187,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (hasCachedHistory) {
       if (!isExpectedTabStillOpen()) return false;
       const controller = new AbortController();
-      if (!skipQueueLoad) {
-        void gateway.loadThreadQueue(next.thread_id, controller.signal, {
-          silentIfInactive: true,
-          navEpoch: capturedNavEpoch,
-          isStillCurrent: () => chatNavEpochRef.current === capturedNavEpoch,
-        });
-      }
+      void gateway.loadThreadQueue(next.thread_id, controller.signal, {
+        silentIfInactive: true,
+        navEpoch: capturedNavEpoch,
+        isStillCurrent: () => chatNavEpochRef.current === capturedNavEpoch,
+      });
       const localMaxSeq = maxEventSeq(gateway.getThreadEventsSnapshot(next.thread_id));
       const subscription = client.threadSubscribe({ thread_id: next.thread_id, after_seq: localMaxSeq });
       const nodePromise = needsNodeLoad
@@ -2277,8 +2275,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
 
     // Cold switch initiated by navigation: lock submit actions for this epoch until both subscribe and node load commit atomically.
-    // Blank-page thread.create activation passes `shouldActivate` and is already guarded by `inFlightPromptsRef`.
-    const trackColdSwitchLock = !shouldActivate;
+    const trackColdSwitchLock = !initialPrompt;
     const coldController = new AbortController();
     const coldToken = ++nextColdSwitchTokenRef.current;
     if (trackColdSwitchLock) {
@@ -2292,8 +2289,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
           ? { targetInstanceKey: expectedTab.instanceKey, workspaceId: expectedTab.workspaceId }
           : {}),
       });
-    }
-    if (!skipQueueLoad) {
       void gateway.loadThreadQueue(next.thread_id, coldController.signal, {
         silentIfInactive: true,
         deferUntilActive: true,
@@ -2317,6 +2312,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
     try {
       const [replayEvents, preparedNode] = await Promise.all([subscription, nodePromise]);
+      // Keep typing in the original draft until the last pre-prompt RPC settles.
+      if (initialPrompt?.prepareModel && !gateway.isThreadDeleted(next.thread_id)) await initialPrompt.prepareModel();
       if (!isStillCurrent() || coldController.signal.aborted) {
         coldController.abort();
         gateway.clearDeferredQueueError({ threadId: next.thread_id, navEpoch: capturedNavEpoch });
@@ -2359,7 +2356,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       coldController.abort();
       gateway.clearDeferredQueueError({ threadId: next.thread_id, navEpoch: capturedNavEpoch });
       await releaseSubscription();
-      if (!rethrowOnError && !isStillCurrent()) return false;
+      if (!initialPrompt && !isStillCurrent()) return false;
       throw error;
     } finally {
       coldController.signal.removeEventListener("abort", onColdAbort);
@@ -2504,7 +2501,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         opts?.expectedTab ??
         (committedTab ? { workspaceId: resolvedWsId, instanceKey: getWorkspaceTabInstanceKey(committedTab) } : undefined);
       detachActiveSubForCommit(chat.thread_id);
-      void selectThread(chat, false, undefined, false, undefined, false, commitExpectedTab).then(
+      void selectThread(chat, { expectedTab: commitExpectedTab }).then(
         activated => {
           if (activated) return;
           markTabSubscribeErrorIfStillUnready(chat.thread_id, "当前会话订阅已中断，请点击重试加载");
@@ -2521,7 +2518,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
 
     // Switch mode: do NOT mutate workspace/tab selection until subscribe + node load commit atomically.
-    void selectThread(chat, false, undefined, false, undefined, false, opts?.expectedTab).catch(error => {
+    void selectThread(chat, { expectedTab: opts?.expectedTab }).catch(error => {
       if (chatNavEpochRef.current === capturedEpoch) {
         const msg = (error as Error)?.message || String(error);
         gateway.setError(msg);
@@ -2559,9 +2556,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
     bumpChatNavEpoch();
     let resolvedSnapshot: NodeSettingsSnapshot | undefined;
-    void selectThread(targetThread, false, undefined, true, node => {
-      resolvedSnapshot = node;
-    }).then(
+    void selectThread(targetThread, { forceColdSync: true, onNodeSnapshot: node => { resolvedSnapshot = node; } }).then(
       ok => {
         if (handoffReqTokenRef.current !== token) return;
         if (!ok) {
@@ -3578,6 +3573,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const lockedKeys = new Set<string>();
     let targetDraftKey = sourceDraftKey;
     let promptDispatched = false;
+    const needsModelUpdate = (t: ThreadSummary) => modelChanged || effortChanged || adapterKey(t.adapter) !== adapterKey(adapter);
+    async function updateModel(thread_id: string) {
+      const updated = await client.threadSetModel({ thread_id, adapter, model, effort });
+      if (updated.thread_id !== thread_id || adapterKey(updated.adapter) !== adapterKey(adapter)) {
+        throw new Error("引擎切换未确认，消息未发送");
+      }
+      if (!gateway.syncThreadModel(updated)) {
+        throw new Error("会话已变更，请确认模型后重新发送");
+      }
+      threadsRef.current = gateway.getThreadsSnapshot();
+    }
 
     if (sourceThreadId) gateway.flushPendingThreadEvents(sourceThreadId);
     const baseSeqWatermark = sourceThreadId
@@ -3657,12 +3663,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
           permission_mode: normalizePermissionMode(current.permission_mode ?? chosenPermissionMode),
         };
         if (gateway.isThreadDeleted(created.thread_id)) throw new Error("会话已删除，消息未发送");
-        if (!sourceThreadId && sourceDraftKey && capturedWorkspaceVersion > 0) {
-          clearDraftWorkspaceIfVersionMatches(sourceDraftKey, capturedWorkspaceVersion);
-        }
-        if (!sourceThreadId && capturedPermVersion > 0) {
-          clearPermissionDraftIfVersionMatches(sourceDraftKey, capturedPermVersion);
-        }
         current = created;
         targetDraftKey = created.thread_id;
         markPromptInFlight(created.thread_id);
@@ -3705,6 +3705,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
             const nextReturned = ownDelete(current.returned, sourceDraftKey);
             return { messages: nextMessages, returned: nextReturned };
           });
+          if (capturedWorkspaceVersion) clearDraftWorkspaceIfVersionMatches(sourceDraftKey, capturedWorkspaceVersion);
+          if (capturedPermVersion) clearPermissionDraftIfVersionMatches(sourceDraftKey, capturedPermVersion);
           migratePermissionDraftIfNewer(sourceDraftKey, created.thread_id, capturedPermVersion);
         };
 
@@ -3782,15 +3784,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
           tabNavUnchanged &&
           (isOriginDraftActiveInWorkspace() || isOriginBlankView());
 
+        let modelError: Error | undefined;
+        const prepareModel = needsModelUpdate(created)
+          ? () => updateModel(created.thread_id).catch(err => {
+              // A model error still leaves a subscribed session for retry.
+              modelError = err instanceof Error ? err : new Error(String(err));
+            })
+          : undefined;
         if (shouldSubscribeNow) {
           const subNavEpoch = chatNavEpochRef.current;
           const canActivateCreated = () =>
             chatNavEpochRef.current === subNavEpoch && pageRef.current === "studio";
           let activated = false;
           try {
-            // P1-1 / P1-3: Pass rethrowOnError=true so a failed initial subscribe is NEVER swallowed when the user
-            // navigated away (e.g. to inbox) while subscribe was in-flight (always blocks prompt & persists Retry).
-            activated = await selectThread(created, true, canActivateCreated, false, undefined, true);
+            activated = await selectThread(created, { initialPrompt: { canActivate: canActivateCreated, prepareModel } });
             if (gateway.isThreadDeleted(created.thread_id)) throw new Error("会话已删除");
           } catch (subErr) {
             if (gateway.isThreadDeleted(created.thread_id)) throw subErr;
@@ -3885,6 +3892,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
             throw new Error(notReadyMsg);
           }
         } else {
+          if (prepareModel) await prepareModel();
+          if (gateway.isThreadDeleted(created.thread_id)) throw new Error("会话已删除");
           // User switched away (another tab/workspace or top-level page like inbox) while thread.create was in flight.
           // P1-2: Promote the origin draft tab (migrating to resolvedCreatedWsId when needed) whenever the user either
           // only switched top-level page (tabNavUnchanged, e.g. inbox) or is no longer sitting on that draft tab writing a fresh draft.
@@ -3899,6 +3908,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             items.map(item => (item.id === optimisticId ? { ...item, pendingBlankEpoch: undefined } : item)),
           );
         }
+        if (modelError) throw modelError;
         if (sourceDraftKey !== created.thread_id) {
           clearPromptInFlight(sourceDraftKey);
           lockedKeys.delete(sourceDraftKey);
@@ -3906,17 +3916,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
       const thread_id = current.thread_id;
       targetDraftKey = thread_id;
-      const adapterChanged = adapterKey(current.adapter) !== adapterKey(adapter);
-      if (adapterChanged || modelChanged || effortChanged) {
-        const updated = await client.threadSetModel({ thread_id, adapter, model, effort });
-        if (updated.thread_id !== thread_id || adapterKey(updated.adapter) !== adapterKey(adapter)) {
-          throw new Error("引擎切换未确认，消息未发送");
-        }
-        if (!gateway.syncThreadModel(updated)) {
-          throw new Error("会话已变更，请确认模型后重新发送");
-        }
-        threadsRef.current = gateway.getThreadsSnapshot();
-      }
+      if (!isNewThread && needsModelUpdate(current)) await updateModel(thread_id);
       promptDispatched = true;
       const effectivePermissionMode = normalizePermissionMode(permission_mode ?? current.permission_mode);
       const permCommitSeq = (promptPermCommitSeqRef.current.get(thread_id) ?? 0) + 1;
@@ -4604,7 +4604,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     bumpChatNavEpoch();
     void run(async () => {
       if (active?.threadId !== t.thread_id || active.status !== "ready" || idRef.current !== t.thread_id) {
-        if (!await selectThread(t, false, undefined, false, undefined, false, expected)) return;
+        if (!await selectThread(t, { expectedTab: expected })) return;
       }
       showDiff();
     });

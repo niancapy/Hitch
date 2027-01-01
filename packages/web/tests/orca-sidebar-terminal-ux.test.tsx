@@ -1339,19 +1339,40 @@ describe("sidebar session lifecycle", () => {
     expect(menu("切换到 remote shell")).toEqual(["更改终端标题…", "复制终端 ID", "关闭标签"]);
   });
 
-  it("restores unsent text to the same draft if deletion interrupts its first replay", async () => {
-    const { calls, push } = await mountApp({ replies: {
-      "thread.create": chat, "thread.subscribe": new Promise(() => {}),
+  it.each(["thread.subscribe", "thread.set_model"])("preserves unsent draft and settings when deleted during %s", async pending => {
+    let finish!: (result: ThreadSummary | never[]) => void;
+    const { calls, push, replies } = await mountApp({ replies: {
+      "thread.create": { ...chat, last_seq: 0, workspace_path: "/repo", permission_mode: "full_access" },
+      [pending]: new Promise(resolve => { finish = resolve; }),
     } });
     await click("新建 Agent 对话");
+    await click("选择工作目录");
+    fireEvent.change(screen.getByLabelText("工作目录路径"), { target: { value: "/repo" } });
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /完全访问/ }));
+    if (pending === "thread.set_model") {
+      fireEvent.click(screen.getByRole("button", { name: /选择模型与智能体/ }));
+      await click("推理强度：高");
+      await click("手动输入模型 ID…");
+      fireEvent.change(screen.getByLabelText("自定义模型 ID"), { target: { value: "chosen" } });
+      await click("应用");
+    }
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "第一段" } });
     await click("发送");
-    expect(calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "chat", after_seq: 0 } });
+    expect(calls.some(c => c.method === pending)).toBe(true);
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "第二段" } });
-    await act(async () => push("event.thread_deleted", { origin_node_id: "local", thread_id: "chat" }));
+    await act(async () => {
+      push("event.thread_deleted", { origin_node_id: "local", thread_id: "chat" });
+      finish(pending === "thread.set_model" ? chat : []);
+    });
     expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("第一段\n\n第二段");
     expect(calls.some(c => c.method === "thread.prompt")).toBe(false);
     expect(button("切换到 新对话").getAttribute("aria-pressed")).toBe("true");
+    replies["thread.create"] = new Error("offline");
+    await click("发送");
+    expect(calls.filter(c => c.method === "thread.create").map(c => c.params)).toEqual(
+      Array(2).fill(expect.objectContaining({ workspace_path: "/repo", permission_mode: "full_access" })),
+    );
   });
 
   it("never infers a terminal exit from a mismatched kill acknowledgement", async () => {
@@ -1513,6 +1534,25 @@ describe("sidebar session lifecycle", () => {
     expect(calls.some(c => ["pty.remove", "pty.kill"].includes(c.method))).toBe(false);
     await click("停止并清除");
     expect(calls).toContainEqual({ method: "pty.remove", params: { pty_id: "p", target_node_id: "local", force: true } });
+    expect(screen.queryByLabelText("打开会话 shell")).toBeNull();
+  });
+
+  it("keeps the remote terminal until its owner confirms the right ID", async () => {
+    const { calls, replies } = await mountApp({ replies: {
+      "hosts.list": { servers: [{ node_id: "remote", alias: "Workstation", online: true }], ssh_targets: [] },
+      "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote" ? [{ ...shell, origin_node_id: "remote" }] : [],
+      "pty.remove": { pty_id: "other", removed: true },
+    } });
+    menu("打开会话 shell");
+    await choose("彻底清除");
+    expect(screen.getByRole("dialog").textContent).toContain("Workstation");
+    await click("停止并清除");
+    expect(screen.getByRole("alert").textContent).toContain("设备未确认");
+    expect(screen.getByLabelText("打开会话 shell")).toBeTruthy();
+    replies["pty.remove"] = { pty_id: "p", removed: true };
+    await click("停止并清除");
+    expect(calls.filter(c => c.method === "pty.remove").map(c => c.params))
+      .toEqual(Array(2).fill({ pty_id: "p", target_node_id: "remote", force: true }));
     expect(screen.queryByLabelText("打开会话 shell")).toBeNull();
   });
 
