@@ -1044,8 +1044,10 @@ it("ignores stale attach and replay replies after deletion and does not resubscr
   first.receive({ method: "event.pty_removed", params: { origin_node_id: "node", pty_id: "p" } });
   first.receive({ method: "event.thread_deleted", params: { origin_node_id: "node", thread_id: "a" } });
   first.receive({ id: 1, result: attached });
+  const settled = expect(replay).resolves.toEqual([]);
+  await vi.advanceTimersByTimeAsync(1001);
+  await settled;
   first.receive({ id: 2, result: [event(1)] });
-  await expect(replay).resolves.toEqual([]);
   expect(ready).not.toHaveBeenCalled();
   expect(events).toEqual([]);
   first.close();

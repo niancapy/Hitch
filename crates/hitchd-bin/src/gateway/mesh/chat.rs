@@ -219,7 +219,7 @@ impl GatewayState {
             RpcCall::InboxResolvePermission(p) => self.resolve_permission(p, Some(&scope)),
             RpcCall::ThreadDelete(p) => {
                 self.authorize_chat(&p.thread_id, &scope, true)?;
-                encode(self.delete_thread(p, Some(&scope)).await?)
+                encode(self.delete_thread(p, Some(peer)).await?)
             }
             _ => {
                 let id = thread_id(&call).ok_or_else(denied)?;
@@ -230,7 +230,14 @@ impl GatewayState {
                 {
                     return Err(denied());
                 }
-                self.authorize_chat(id, &scope, !matches!(call, RpcCall::ThreadSubscribe(_)))?;
+                let subscribing = matches!(call, RpcCall::ThreadSubscribe(_));
+                self.authorize_chat(id, &scope, !subscribing)
+                    .map_err(|mut err| {
+                        if subscribing && err.code == 404 {
+                            err.data = Some(serde_json::json!({"kind":"thread_missing"}));
+                        }
+                        err
+                    })?;
                 if let RpcCall::ThreadSubscribe(p) = call {
                     let events = socket::history(self, &p.thread_id, p.after_seq).await?;
                     let mut page = Vec::new();

@@ -23,6 +23,7 @@ struct Link {
     path: LinkEpoch,
     epoch: u64,
     lifetime: watch::Sender<()>,
+    pending_removals: HashMap<PtySessionId, u8>,
 }
 
 impl Links {
@@ -32,6 +33,7 @@ impl Links {
             path,
             epoch: self.next_epoch,
             lifetime: watch::channel(()).0,
+            pending_removals: HashMap::new(),
         };
         self.active.entry(peer).insert_entry(link).into_mut()
     }
@@ -86,11 +88,20 @@ impl Mesh {
         };
         for peer in peers {
             let node = &peer.peer_node_id;
-            if Some(node) != caller && self.router.link_epoch(node).is_ok() {
-                let hint = MeshFrame::Event(serde_json::json!({"pty_removed": id}));
-                let _ = self.router.route_binary_stream(node, hint);
+            if Some(node) == caller || self.link(node).is_err() {
+                continue;
+            }
+            if let Some(link) = self.links.lock().unwrap().active.get_mut(node) {
+                // Older peers cannot acknowledge. Bound retries to four sync intervals.
+                link.pending_removals.insert(id.clone(), 4);
+                self.send_pty_removal(node, id);
             }
         }
+    }
+
+    fn send_pty_removal(&self, node: &NodeId, id: &PtySessionId) {
+        let hint = MeshFrame::Event(serde_json::json!({"pty_removed": id}));
+        let _ = self.router.route_binary_stream(node, hint);
     }
 
     pub(in crate::gateway) fn link(&self, peer: &NodeId) -> RpcResult<(u64, watch::Receiver<()>)> {
@@ -160,6 +171,7 @@ impl Mesh {
         let mut shutdown = self.shutdown.subscribe();
         tokio::spawn(async move {
             let mut sync = interval(Duration::from_secs(15));
+            let mut recent_removals = std::collections::VecDeque::new();
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
@@ -211,7 +223,12 @@ impl Mesh {
                         if !previous.is_empty() {
                             state.mesh.publish_approvals(&approvals.borrow_and_update(), &mut previous);
                         }
-                        for (peer, link) in &state.mesh.links.lock().unwrap().active {
+                        for (peer, link) in &mut state.mesh.links.lock().unwrap().active {
+                            link.pending_removals.retain(|id, remaining| {
+                                state.mesh.send_pty_removal(peer, id);
+                                *remaining -= 1;
+                                *remaining > 0
+                            });
                             if link.path.via.is_none() && state.oplog_sync(peer, None).is_err() {
                                 eprintln!("Mesh oplog exchange failed");
                             }
@@ -242,13 +259,31 @@ impl Mesh {
                             }
                             continue;
                         }
-                        if let Some(id) = value.get("pty_removed").and_then(Value::as_str) {
+                        if let Some(id) = value.get("pty_removed").or_else(|| value.get("pty_removed_ack")).and_then(Value::as_str) {
                             let Some(state) = owner.upgrade() else { break };
-                            if (route.is_direct() || route.is_origin_verified())
-                                && state.mesh.peers.get_peer(&route.origin_node_id).is_ok_and(|peer| peer.is_some()) {
-                                let _ = state.removals.send(RpcEvent::PtyRemoved(PtyRemovedNotification {
-                                    origin_node_id:route.origin_node_id, pty_id:PtySessionId(id.to_owned())
-                                }));
+                            let mesh = &state.mesh;
+                            let peer = &route.origin_node_id;
+                            if !(1..=pty::MAX_ID).contains(&id.len())
+                                || !(route.is_direct() || route.is_origin_verified())
+                                || !mesh.peers.get_peer(peer).is_ok_and(|peer| peer.is_some()) {
+                                continue;
+                            }
+                            let id = PtySessionId(id.to_owned());
+                            if value.get("pty_removed").is_none() {
+                                if let Some(link) = mesh.links.lock().unwrap().active.get_mut(peer) {
+                                    link.pending_removals.remove(&id);
+                                }
+                                continue;
+                            }
+                            let ack = MeshFrame::Event(serde_json::json!({"pty_removed_ack":id}));
+                            let _ = mesh.router.reply_stream(&route, ack);
+                            let event = PtyRemovedNotification { origin_node_id:peer.clone(), pty_id:id };
+                            if !recent_removals.contains(&event) {
+                                if recent_removals.len() == 256 {
+                                    recent_removals.pop_front();
+                                }
+                                recent_removals.push_back(event.clone());
+                                let _ = state.removals.send(RpcEvent::PtyRemoved(event));
                             }
                             continue;
                         }

@@ -43,6 +43,7 @@ type PtySubscription = {
 };
 type Subscription = { listeners: number; lastSeq: number; buffer?: ThreadEvent[]; replay?: Promise<ThreadEvent[]> };
 type Pending = {
+  replayThread?: string;
   timer: ReturnType<typeof setTimeout>;
   resolve: (value: JsonRpcResponse["result"]) => void;
   reject: (error: Error) => void;
@@ -194,10 +195,18 @@ export class HitchRpcClient implements RpcClient {
         }
         case "event.thread_deleted": {
           const { thread_id } = frame.params;
+          if (typeof thread_id !== "string") throw new Error("Invalid deleted thread ID");
           const sub = this.subscriptions.get(thread_id);
           if (sub) sub.buffer = undefined;
           this.subscriptions.delete(thread_id);
           this.lastSeqByThread.delete(thread_id);
+          // The gateway aborts the subscription even if its first page is still pending.
+          for (const [id, request] of this.pending) {
+            if (request.replayThread !== thread_id) continue;
+            clearTimeout(request.timer);
+            this.pending.delete(id);
+            request.resolve([]);
+          }
           for (const notify of this.deletedListeners) notify(frame.params);
           return;
         }
@@ -291,6 +300,7 @@ export class HitchRpcClient implements RpcClient {
       }, this.options.timeoutMs ?? defaultTimeoutMs);
       this.pending.set(id, {
         timer, reject,
+        replayThread: method === "thread.subscribe" ? (params as ThreadSubscribeParams).thread_id : undefined,
         resolve(value) {
           onSuccess?.();
           resolve(value);

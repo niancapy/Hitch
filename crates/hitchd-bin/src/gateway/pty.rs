@@ -23,7 +23,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const MAX_ID: usize = 256;
+pub(super) const MAX_ID: usize = 256;
 pub(super) const MAX_PAYLOAD: usize = 256 * 1024;
 const MAX_VIEWS: usize = 128;
 const INPUT_TIMEOUT: Duration = Duration::from_millis(100);

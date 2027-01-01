@@ -195,6 +195,7 @@ impl GatewayState {
         self: &Arc<Self>,
         params: ThreadHandoffParams,
     ) -> RpcResult<ThreadHandoffResult> {
+        let _admission = self.admit_thread(&params.thread_id)?;
         let source = self.thread(&params.thread_id)?;
         if source.thread_kind == ThreadKind::BotHome {
             self.require_bots()?;

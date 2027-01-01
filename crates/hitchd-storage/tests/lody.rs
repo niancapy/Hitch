@@ -628,18 +628,18 @@ fn delete_thread_is_atomic_scoped_and_protects_system_threads() {
     };
     let id = ThreadId("delete".into());
     assert!(matches!(
-        db.delete_thread(&id, false),
+        db.delete_thread(&id, false, None),
         Err(StorageError::PendingApproval)
     ));
     sql.execute_batch(
         "CREATE TRIGGER stop BEFORE DELETE ON threads BEGIN SELECT RAISE(ABORT,'stop'); END;",
     )
     .unwrap();
-    assert!(db.delete_thread(&id, true).is_err());
+    assert!(db.delete_thread(&id, true, None).is_err());
     check("delete", 1);
     sql.execute_batch("DROP TRIGGER stop").unwrap();
-    assert!(db.delete_thread(&id, true).unwrap());
-    assert!(!db.delete_thread(&id, true).unwrap());
+    assert!(db.delete_thread(&id, true, None).unwrap());
+    assert!(!db.delete_thread(&id, true, None).unwrap());
     check("delete", 0);
     check("keep", 1);
     for (id, kind) in [
@@ -659,7 +659,7 @@ fn delete_thread_is_atomic_scoped_and_protects_system_threads() {
     for id in ["bot", "worker", "parent", "keep", "home"] {
         let id = ThreadId(id.into());
         assert!(matches!(
-            db.delete_thread(&id, true),
+            db.delete_thread(&id, true, None),
             Err(StorageError::ProtectedThread)
         ));
         assert!(db.get_thread(&id).unwrap().is_some());

@@ -3,7 +3,7 @@ use hitchd_acp::scheduling::NO_TOOL_RESULT_RECORDED;
 use hitchd_bin::gateway::acp_pool::*;
 use std::{fs, path::PathBuf};
 
-async fn fixture(window: &str, commands: &str) -> Server {
+pub(super) async fn fixture(window: &str, commands: &str) -> Server {
     fixture_with_defaults(window, commands, false).await
 }
 
@@ -934,10 +934,13 @@ async fn thread_delete_excludes_new_work_and_reaps_a_hung_agent() {
         "thread.prompt",
         "thread.steer",
         "thread.queue_enqueue",
+        "thread.handoff",
         "thread.delete",
     ] {
         let params = if method == "thread.delete" {
             delete.clone()
+        } else if method == "thread.handoff" {
+            json!({"thread_id":id,"target_adapter":{"slot":"codex"}})
         } else {
             json!({"thread_id":id,"text":"late"})
         };

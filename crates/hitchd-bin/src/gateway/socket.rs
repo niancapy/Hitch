@@ -526,6 +526,17 @@ async fn subscribe(
         if more {
             match page(&state, &thread, owner.as_ref(), cursor).await {
                 Ok(next) => (replay, more) = next,
+                // Only the owner can confirm a missing thread. An offline route also returns 404.
+                Err(e)
+                    if let Some(node) = &owner
+                        && e.code == 404
+                        && e.data
+                            .as_ref()
+                            .is_some_and(|d| d["kind"] == "thread_missing") =>
+                {
+                    state.thread_deleted(node, &thread);
+                    return Ok(());
+                }
                 // The initial RPC has already replied. Retry from the same cursor on
                 // the next hint or poll without closing unrelated subscriptions.
                 Err(e) if owner.is_some() => {

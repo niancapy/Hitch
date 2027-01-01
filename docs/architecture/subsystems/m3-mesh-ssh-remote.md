@@ -71,7 +71,7 @@ applies_to:
 - [Remote Hosts](../../../packages/ui-core/src/RemoteHosts.tsx) 调用 `hosts.list` 展示本机、服务器及 SSH 目标。`bound_node_id` 表示已绑定，网关仅在本次探测成功后返回 `connected` 和版本。并发自举按 `target_id` 独立记录进度和错误，仅处理进行中目标的事件，成功后刷新列表。
 - 设置顶栏按 `target_node_id` 切换设备。设置与 Hitch Agent Provider 各使用自己的 `config_revision` 作为 `expected_revision`，冲突返回 409。读取 Provider 仅返回 `has_api_key` 表示密钥状态。修改已有密钥的 `base_url`（含克隆）须换新密钥或显式传空串清除，遗漏或复用旧密钥返回 `-32602`。仅无查询和片段的地址忽略尾斜杠。探针在目标机执行。
 - 一键远程终端从 `pty.spawn` 取得所属节点与会话 ID。`pty.attach` 按 `last_byte_offset` 续传。浏览器输入帧为 `0x01 | u16 大端 ID 字节数 | UTF-8 ID | 输入`，输出在 ID 后增加 u64 大端结束偏移。Mesh 以视图标识隔离挂载，目标节点的内存环形缓冲区负责回放，原始字节禁止进入事件库。批注经 `pty.write_input` 确认写入字节数，退出按 `event.pty_exited` 的 `origin_node_id` 和 `pty_id` 匹配。
-- `event.pty_exited` 缺省 `reason` 或值为 `exited` 表示进程退出。`disconnected` 仅表示远端视图失联。协议客户端停止发送按键，保留字节游标，重新挂载时探测状态，不触发退出回调。控制端仍可显式发起 kill 或 remove。远端 `pty.remove` 须由目标节点确认，离线、视图节点不符或响应 ID 不符均报错。已连接的配对设备按来源节点和终端 ID 接收清除通知。
+- `event.pty_exited` 缺省 `reason` 或值为 `exited` 表示进程退出。`disconnected` 仅表示远端视图失联。协议客户端停止发送按键，保留字节游标，重新挂载时探测状态，不触发退出回调。控制端仍可显式发起 kill 或 remove。远端 `pty.remove` 须由目标节点确认，离线、视图节点不符或响应 ID 不符均报错。已连接的配对设备按来源节点和终端 ID 接收清除通知。请求端从 RPC 回包发布通知，其他在线设备通过 Mesh 确认收件。宿主未收到确认时按 15 秒同步周期最多重发四次，断链后停止。挂载已退出的 PTY 时，宿主在尾部回放获得确认后即释放视图名额。
 - 每个对端最多 128 个终端视图，逐视图确认输出偏移并重发未确认块。仅接受当前中继发来的 `PtyRouteFailed`，按目标节点、`pty_id`、`view_id` 和方向匹配。输入失败回报客户端，输出拥塞限时重试，离线释放对应视图。通用 `RouteFailed` 只处理 RPC。链路或中继断开时两端清理旧挂载，重连后重新挂载。
 - 每次直连建立或断开都推进路由器代次。邻居表携带每条直连的代次，两端通过 watch 核对第一跳和中继第二跳的代次，即使断开和重连合并为一次通知也清理旧挂载。
 - WS 发起远端 spawn 或 attach 前按视图 UUID 登记待确认请求。关闭连接时撤销登记，迟到的成功响应触发对应 detach。目标收到退出通知后等待输出流结束并逐块收到确认。源网关在 WS 写入完成后才确认字节偏移，保证尾部输出先于退出事件送达。

@@ -1334,7 +1334,7 @@ impl GatewayState {
     pub(super) async fn delete_thread(
         &self,
         params: ThreadDeleteParams,
-        scope: Option<&str>,
+        controller: Option<&NodeId>,
     ) -> RpcResult<ThreadDeleteResult> {
         if let Some(node) = &params.target_node_id {
             self.local(node)?;
@@ -1345,7 +1345,7 @@ impl GatewayState {
         self.local(&thread.origin_node_id)?;
         let protected = |e| match e {
             hitchd_storage::StorageError::ProtectedThread => {
-                error(403, "System or referenced thread cannot be deleted")
+                error(403, "Protected thread or revoked deletion authority")
             }
             hitchd_storage::StorageError::PendingApproval => error(
                 409,
@@ -1417,18 +1417,19 @@ impl GatewayState {
                 .map_err(|_| error(408, "Timed out stopping thread process"))?
                 .map_err(|_| error(500, "Thread process shutdown failed"))?;
         }
-        if let Some(scope) = scope {
-            self.authorize_chat(&id, scope, true)?;
+        if let Some(peer) = controller {
+            let scope = super::mesh::chat::prefix(peer, self.mesh.identity.node_id());
+            self.authorize_chat(&id, &scope, true)?;
         }
         let deleted = self
             .hub
             .storage
-            .delete_thread(&id, force)
+            .delete_thread(&id, force, controller)
             .map_err(protected)?;
         self.sessions.lock().unwrap().remove(&id);
         if deleted {
             self.thread_deleted(self.mesh.identity.node_id(), &id);
-            if scope.is_none() {
+            if controller.is_none() {
                 self.publish_chat_deletion(&id);
             }
         }

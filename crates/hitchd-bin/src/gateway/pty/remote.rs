@@ -483,6 +483,7 @@ pub(crate) async fn incoming(
     };
     drop(previous);
     let attached = session.is_some();
+    let already_exited = session.as_ref().is_some_and(|(_, stream)| !stream.running);
     let detach_pending = {
         let mut views = state.mesh.views.lock().unwrap();
         let slot = views.get_mut(&index).unwrap();
@@ -534,6 +535,10 @@ pub(crate) async fn incoming(
                 tokio::select! {
                     result = &mut output, if !ended => {
                         result?;
+                        // Late attaches have already missed the exit broadcast.
+                        if already_exited {
+                            return Ok(());
+                        }
                         ended = true;
                     }
                     event = exits.recv() => {

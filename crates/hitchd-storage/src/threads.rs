@@ -77,10 +77,27 @@ impl Storage {
         check_deletion(&*self.db()?, id, force)
     }
 
-    pub fn delete_thread(&self, id: &ThreadId, force: bool) -> Result<bool> {
+    pub fn delete_thread(
+        &self,
+        id: &ThreadId,
+        force: bool,
+        controller: Option<&NodeId>,
+    ) -> Result<bool> {
         self.transaction(|tx| {
             if !check_deletion(tx, id, force)? {
                 return Ok(false);
+            }
+            // Revocation can commit while the gateway waits for the process tree.
+            if let Some(peer) = controller
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mesh_peers WHERE peer_node_id = ?1)
+                        AND EXISTS(SELECT 1 FROM threads t JOIN project_mounts m ON m.mount_id=t.mount_id
+                                   WHERE t.thread_id=?2 AND m.node_id=t.origin_node_id
+                                     AND m.project_id=t.project_id AND m.deleted=0 AND m.strategy_kind!='read_only')",
+                    params![peer.0,id.0], |row| row.get::<_,bool>(0),
+                )?
+            {
+                return Err(StorageError::ProtectedThread);
             }
             // These two tables have no foreign key to threads.
             tx.execute(
