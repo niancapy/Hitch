@@ -369,10 +369,13 @@ impl GatewayState {
                     Delivery::Report(mut receipt) => {
                         if receipt.report.status == WorkerRunStatus::Completed
                             && order.spec.delivery_mode == Some(WorkerDeliveryMode::Patch)
-                            && !tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_deliveries WHERE run_id=?1
-                                AND json_extract(delivery,'$.verified')=1)", [order.run().0], |r| r.get::<_,bool>(0))? {
+                            && !self.confirm_patch(tx, &order.run())? {
                             receipt.report.status = WorkerRunStatus::Failed;
                             receipt.report.error_summary = Some("Patch verification failed; worktree retained".into());
+                            if order.spec.parent_host == order.spec.node {
+                                project(tx, &receipt.report)?;
+                                tx.execute("UPDATE worker_dispatches SET state='failed' WHERE dispatch_id=?1 AND state='completed'", [id])?;
+                            }
                             tx.execute("UPDATE worker_feedback_inbox SET payload=?4 WHERE exec_node_id=?1 AND dispatch_id=?2 AND seq=?3",
                                 params![peer.0,id,high+1,serde_json::to_string(&receipt)?])?;
                         }

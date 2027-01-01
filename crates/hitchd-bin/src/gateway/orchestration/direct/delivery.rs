@@ -188,15 +188,43 @@ impl GatewayState {
         let thread = meta.thread_id.as_ref().ok_or_else(invalid)?;
         self.db(|tx|validate(tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs WHERE run_id=?1 AND thread_id=?2 AND parent_thread_id=?3 AND node_id=?4)",
             params![tree.run_id.0,id,thread.0,peer.0],|r|r.get(0))?))?;
-        Ok(tree.verified
-            && self
-                .artifacts()
-                .and_then(|store| {
-                    store
-                        .read_artifact_bytes(&meta.artifact_id)
-                        .map_err(internal)
-                })
-                .is_ok_and(|(stored, _)| stored == *meta))
+        Ok(tree.verified && self.artifact_matches(meta))
+    }
+
+    fn artifact_matches(&self, meta: &RunArtifact) -> bool {
+        self.artifacts()
+            .and_then(|store| {
+                store
+                    .read_artifact_bytes(&meta.artifact_id)
+                    .map_err(internal)
+            })
+            .is_ok_and(|(stored, _)| stored == *meta)
+    }
+
+    pub(super) fn confirm_patch(&self, tx: &Transaction, run: &WorkerRunId) -> DbResult<bool> {
+        let raw = tx
+            .query_row(
+                "SELECT delivery FROM worker_deliveries WHERE run_id=?1",
+                [&run.0],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(false) };
+        let tree: WorkerDelivery = serde_json::from_str(&raw)?;
+        if tree.verified
+            && tree
+                .artifact
+                .as_ref()
+                .is_some_and(|meta| self.artifact_matches(meta))
+        {
+            return Ok(true);
+        }
+        tx.execute(
+            "UPDATE worker_deliveries SET delivery=json_set(delivery,'$.verified',json('false'),
+                    '$.retained',json('true')) WHERE run_id=?1",
+            [&run.0],
+        )?;
+        Ok(false)
     }
 
     pub(super) fn delivery_ack(&self, peer: &NodeId, id: &str, ack: u32) -> RpcResult<Value> {

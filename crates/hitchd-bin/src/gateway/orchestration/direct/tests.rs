@@ -839,14 +839,28 @@ async fn worker_drop_reopen_and_corrupt_artifact_never_prune() {
 
 #[test]
 fn worker_missing_push_cannot_block_terminal_receipt_or_unlock_dependents() {
-    let (_tmp, s, mut o) = fixture();
-    let peer = NodeId("remote".into());
+    check_patch_failure(false, true);
+}
+
+#[test]
+fn worker_corruption_after_tree_before_terminal_fails_local_and_remote() {
+    check_patch_failure(true, false);
+    check_patch_failure(false, false);
+}
+
+fn check_patch_failure(local: bool, late_tree: bool) {
+    let (tmp, s, mut o) = fixture();
+    let peer = if local {
+        o.spec.node.clone()
+    } else {
+        NodeId("remote".into())
+    };
     let mount = MountId("remote-tree".into());
     s.hub
         .storage
         .upsert_project(&serde_json::from_value(json!({"project_id":"p","name":"Test"})).unwrap())
         .unwrap();
-    s.hub.storage.upsert_mount(&serde_json::from_value(json!({"mount_id":mount,"project_id":"p","node_id":peer,"role":"primary-dev","local_path":"remote","strategy_kind":"git_worktree"})).unwrap()).unwrap();
+    s.hub.storage.upsert_mount(&serde_json::from_value(json!({"mount_id":mount,"project_id":"p","node_id":peer,"role":"primary-dev","local_path":tmp.path(),"strategy_kind":"git_worktree"})).unwrap()).unwrap();
     o.spec.node = peer.clone();
     o.spec.mount = Some(mount.clone());
     o.spec.project = Some(ProjectId("p".into()));
@@ -870,7 +884,9 @@ fn worker_missing_push_cannot_block_terminal_receipt_or_unlock_dependents() {
             now_ms(),
         )
         .unwrap();
-    meta.sha256_hex = "0".repeat(64);
+    if late_tree {
+        meta.sha256_hex = "0".repeat(64);
+    }
     let tree = WorkerDelivery {
         run_id: o.run(),
         exec_node_id: peer.clone(),
@@ -884,32 +900,72 @@ fn worker_missing_push_cannot_block_terminal_receipt_or_unlock_dependents() {
         verified: true,
         omitted: vec![],
     };
-    assert_eq!(
+    let done = || {
         s.receive_feedback(
             &peer,
             &o.id(),
             2,
             o.report(WorkerRunStatus::Completed),
-            false
+            false,
         )
-        .unwrap(),
-        0
-    );
-    assert_eq!(
-        s.receive_change(
+        .unwrap()
+    };
+    if late_tree {
+        assert_eq!(done(), 0);
+    }
+    if local {
+        s.admit_order(&o).unwrap();
+        s.db(|tx| {
+            tx.execute(
+                "UPDATE worker_dispatches SET state='completed' WHERE dispatch_id=?1",
+                [o.id()],
+            )?;
+            feedback::change(tx, &o, 1, feedback::Change::Tree(tree.clone()))?;
+            feedback::record(tx, &o, 1, o.report(WorkerRunStatus::Completed), false)
+        })
+        .unwrap();
+    }
+    let high = s
+        .receive_change(
             &peer,
             &o.id(),
             1,
             o.run(),
-            Box::new(feedback::Change::Tree(tree))
+            Box::new(feedback::Change::Tree(tree)),
         )
-        .unwrap(),
-        2
-    );
+        .unwrap();
+    if late_tree {
+        assert_eq!(high, 2);
+    } else {
+        assert_eq!(high, 1);
+        let cache = s
+            .db(|tx| {
+                Ok(
+                    tx.query_row("SELECT local_cache_path FROM run_artifacts", [], |r| {
+                        r.get::<_, String>(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        std::fs::write(cache, "other").unwrap();
+        assert_eq!(done(), 2);
+    }
     assert!(s.delivery_ack(&peer, &o.id(), 2).unwrap()["verified_artifact"].is_null());
     let snap = s.orchestration_snapshot(&o.spec.parent, None).unwrap();
     let task = snap.tasks.iter().find(|t| t.run_id == o.run()).unwrap();
     assert_eq!(task.status, OrchestrationTaskStatus::Failed);
+    assert_eq!(
+        s.hub
+            .storage
+            .get_worker_run(&o.run())
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkerRunStatus::Failed
+    );
+    if local {
+        assert_eq!(s.bound_dispatch(&peer, &o.id()).unwrap().2, "failed");
+    }
     assert!(!task.delivery.as_ref().unwrap().verified);
     assert!(task.delivery.as_ref().unwrap().retained);
     assert!(s.claim_orders(0).unwrap().is_empty());
