@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { BotDetails, BotRoutine, BotRoutineActionParams, ScheduleKind } from "@hitch/protocol";
 import { Button, Input, Textarea } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
@@ -20,12 +20,13 @@ export function BotRoutines({ gateway, bot, online, runs }: {
 }) {
   const { client } = gateway;
   const { bot_id: id, host_node_id } = bot;
+  const scheduleHint = useId();
   const [editing, setEditing] = useState<BotRoutine | "new">();
   const [kind, setKind] = useState<ScheduleKind>("every");
   const [deleting, setDeleting] = useState<BotRoutine>();
   const [notice, setNotice] = useState("");
   const [limit, setLimit] = useState(30);
-  const { data, disabled, saving, write, feedback, idFor } = usePlanning(gateway, online, bot, async () => {
+  const { data, disabled, busy, saving, write, feedback, idFor, reload } = usePlanning(gateway, online, bot, async () => {
     const rows = await client.botRoutineList({ bot: id });
     if (rows.some(row => row.bot_id !== id || row.host_node_id !== host_node_id)) throw new Error("例程归属不匹配");
     return rows;
@@ -66,7 +67,8 @@ export function BotRoutines({ gateway, bot, online, runs }: {
     }
   }
 
-  function run(row: BotRoutine, attempt: BotRoutineActionParams) {
+  function run(row: BotRoutine, pending?: BotRoutineActionParams) {
+    const attempt = pending ?? params(row);
     setNotice("");
     void write(async () => {
       const key = id + "/" + row.routine_id;
@@ -77,11 +79,13 @@ export function BotRoutines({ gateway, bot, online, runs }: {
           throw new Error("宿主未确认本次运行，请用原请求重试。");
         if (runs.get(key) === attempt) runs.delete(key);
       } catch (cause) {
-        // Only a recorded failure is final. A timeout may have lost a successful receipt.
-        if ((cause as { data?: { recorded?: boolean } }).data?.recorded && runs.get(key) === attempt) runs.delete(key);
+        // A rejected replay cannot rule out execution of the original request.
+        const rpc = cause as { code: number; data?: { recorded?: boolean } };
+        const rejected = !pending && [409, 403, 404, -32602].includes(rpc?.code);
+        if ((rpc?.data?.recorded || rejected) && runs.get(key) === attempt) runs.delete(key);
         throw cause;
       }
-    }, () => setNotice(row.name + " 已受理，请查看执行结果。"), "run");
+    }, () => setNotice(row.name + " 已受理，请查看执行结果。"), pending ? "retry" : "run");
   }
 
   return <>
@@ -96,8 +100,8 @@ export function BotRoutines({ gateway, bot, online, runs }: {
           <option value="every">固定间隔 · every</option>
           <option value="cron">定时 · cron</option>
         </select></label>
-        <label>表达式<Input required name="expr" defaultValue={initial?.schedule_expr} aria-describedby="schedule-hint" /></label>
-        <small className="col-span-full" id="schedule-hint">{hints[kind]}，时区支持 UTC、Z 或 ±HH:MM（最大 ±14:00）。</small>
+        <label>表达式<Input required name="expr" defaultValue={initial?.schedule_expr} aria-describedby={scheduleHint} /></label>
+        <small className="col-span-full" id={scheduleHint}>{hints[kind]}，时区支持 UTC、Z 或 ±HH:MM（最大 ±14:00）。</small>
         <label>时区<Input required name="timezone" defaultValue={initial?.timezone ?? "UTC"} /></label>
         <label>漏跑策略<select name="policy" defaultValue={initial?.missed_policy ?? "skip"}>
           {Object.entries(policies).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -127,7 +131,7 @@ export function BotRoutines({ gateway, bot, online, runs }: {
             <small>下次 · {time(row.next_run_at_utc_ms)}</small>
             <small>上次 · {time(row.last_run_at_utc_ms)} {row.last_status && (results[row.last_status] ?? row.last_status)}</small>
             {row.last_error && <p>{row.last_error}</p>}
-            {pending && <small>上次请求未确认，重试将使用同一请求 ID。</small>}
+            {pending && <small>上次请求未确认，重试将使用同一请求 ID。放弃前请核对上次执行结果。</small>}
             {deleting?.routine_id === row.routine_id ? <div className="row flex-wrap">
               删除此例程？
               <Button disabled={saving} onClick={reset}>返回</Button>
@@ -138,7 +142,11 @@ export function BotRoutines({ gateway, bot, online, runs }: {
               <Button disabled={blocked || !row.enabled} onClick={() => write(() => row.paused
                 ? client.botRoutineResume(params(row)) : client.botRoutinePause(params(row)), reset)}>{row.paused ? "恢复" : "暂停"}</Button>
               <Button disabled={blocked || !row.enabled || row.paused || bot.sleep_status === "sleeping" || !bot.home_thread_id}
-                onClick={() => run(row, pending ?? params(row))}>{pending ? "重试运行" : "立即运行"}</Button>
+                onClick={() => run(row, pending)}>{pending ? "重试运行" : "立即运行"}</Button>
+              {pending && <Button disabled={busy || !!deleting} onClick={() => {
+                if (runs.get(key) === pending) runs.delete(key);
+                void reload();
+              }}>放弃重试</Button>}
               <Button disabled={blocked} onClick={() => { setDeleting(row); setNotice(""); }}>删除例程</Button>
             </div>}
           </article>;

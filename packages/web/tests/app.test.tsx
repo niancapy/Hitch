@@ -4615,6 +4615,83 @@ it("Planning preserves an uncertain run across reopen and reconciles only the cu
   expect(runs()[2]).not.toMatchObject({ request_id: (runs()[0] as { request_id: string }).request_id });
 });
 
+const acceptedRun = { bot_id: "bot-1", host_node_id: "remote", thread_id: "home-1", turn_id: "turn",
+  slug: "scribe", accepted: true };
+
+it.each([409, 403, 404, -32602])("Planning releases a fresh run rejected with %i before recording", async code => {
+  const { calls, replies } = await mountBots({ "bot.routine_list": [routine],
+    "bot.routine_run": Object.assign(new Error("Rejected"), { code }) });
+  await click("打开对话 Scribe");
+  await click("例程");
+  replies["bot.routine_list"] = [{ ...routine, revision: 5, name: "修订后校对" }];
+  await click("立即运行");
+  expect(screen.queryByRole("button", { name: "重试运行" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "放弃重试" })).toBeNull();
+  if (code === 409) expect(screen.getByRole("alert").textContent).toContain("版本已变化");
+  else await click("重新加载");
+  expect(screen.getByRole("article", { name: "修订后校对" }).textContent).toContain("已启用");
+  replies["bot.routine_run"] = acceptedRun;
+  await click("立即运行");
+  const attempts = calls.filter(c => c.method === "bot.routine_run").map(c => c.params);
+  expect(attempts).toEqual([
+    { bot: "bot-1", routine_id: "daily", expected_revision: 4, request_id: uuid },
+    { bot: "bot-1", routine_id: "daily", expected_revision: 5, request_id: uuid },
+  ]);
+  expect(attempts[1]).not.toMatchObject({ request_id: (attempts[0] as { request_id: string }).request_id });
+  expect(screen.getByText(/已受理/)).toBeTruthy();
+});
+
+it.each([false, true])("Planning keeps a timed-out run until explicit abandonment (retry conflict=%s)", async retry => {
+  const { calls, replies, push } = await mountBots({ "bot.routine_list": [routine],
+    "bot.routine_run": Object.assign(new Error("timeout"), { code: 408 }) });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("立即运行");
+  const attempts = () => calls.filter(c => c.method === "bot.routine_run").map(c => c.params);
+  const first = attempts()[0] as { request_id: string };
+  expect(first).toEqual({ bot: "bot-1", routine_id: "daily", expected_revision: 4, request_id: uuid });
+  expect(screen.getByRole("button", { name: "重试运行" })).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "放弃重试" }).disabled).toBe(false);
+  expect(screen.getByRole("alert").textContent).toContain("请核对当前状态 · Error: timeout");
+  replies["bot.routine_list"] = [{ ...routine, revision: 6 }];
+  if (retry) {
+    await act(async () => push("event.bot_routine_updated", routineEvent));
+    replies["bot.routine_run"] = Object.assign(new Error("Conflict"), { code: 409 });
+    await click("重试运行");
+    expect(screen.getByRole("button", { name: "重试运行" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "立即运行" })).toBeNull();
+  }
+  await click("放弃重试");
+  expect(attempts()).toEqual(retry ? [first, first] : [first]);
+  expect(screen.queryByRole("button", { name: "重试运行" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "放弃重试" })).toBeNull();
+  replies["bot.routine_run"] = acceptedRun;
+  await click("立即运行");
+  expect(attempts().at(-1)).toEqual({ bot: "bot-1", routine_id: "daily", expected_revision: 6, request_id: uuid });
+  expect(attempts().at(-1)).not.toMatchObject({ request_id: first.request_id });
+  expect(screen.getByText(/已受理/)).toBeTruthy();
+});
+
+it("Planning retries a failed read without discarding a draft hidden behind the error", async () => {
+  const { replies, push } = await mountBots({ "bot.routine_list": [routine] });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("编辑例程");
+  typeIn("提示词", "待核对的修改");
+  const changed = { ...routine, revision: 5, prompt: "其他设备的内容" };
+  replies["bot.routine_list"] = [changed];
+  await act(async () => push("event.bot_routine_updated", routineEvent));
+  replies["bot.routine_list"] = Object.assign(new Error("Forbidden"), { code: 403 });
+  await act(async () => push("event.group_resync", {}));
+  expect(screen.getByRole("alert").textContent).toContain("无权");
+  replies["bot.routine_list"] = [changed];
+  await click("重新加载");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("待核对的修改");
+  expect(screen.getByRole("alert").textContent).toContain("版本冲突");
+  await click("重新加载");
+  expect(screen.queryByLabelText("提示词")).toBeNull();
+});
+
 it("Planning rechecks remote host availability before writes and retains the offline draft", async () => {
   const { calls, replies } = await mountBots({ "bot.routine_list": [routine] });
   await click("打开对话 Scribe");
@@ -4627,6 +4704,35 @@ it("Planning rechecks remote host availability before writes and retains the off
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存例程" }).disabled).toBe(true);
   expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("离线保留");
   expect(calls.filter(c => planMethod.test(c.method))).toEqual([{ method: "bot.routine_list", params: { bot: "bot-1" } }]);
+});
+
+it("Planning releases an offline save without letting its late reply unlock a later save", async () => {
+  let finishOld!: (row: BotRoutine) => void;
+  let finishNew!: (row: BotRoutine) => void;
+  const { replies } = await mountBots({ "bot.routine_list": [routine],
+    "bot.routine_update": new Promise<BotRoutine>(resolve => { finishOld = resolve; }) });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("编辑例程");
+  const save = () => screen.getByRole<HTMLButtonElement>("button", { name: "保存例程" });
+  typeIn("提示词", "旧请求");
+  await click("保存例程");
+  replies["bot.list"] = ({ target_node_id }: { target_node_id?: string }) => target_node_id ? new Error("Host timeout") : [];
+  await act(async () => fireEvent.focus(window));
+  expect(screen.getByRole("dialog").textContent).toContain("离线");
+  replies["bot.list"] = [bot];
+  await act(async () => fireEvent.focus(window));
+  expect(save().disabled).toBe(false);
+  typeIn("提示词", "新请求");
+  replies["bot.routine_update"] = new Promise<BotRoutine>(resolve => { finishNew = resolve; });
+  await click("保存例程");
+  await act(async () => finishOld({ ...routine, prompt: "旧请求" }));
+  expect(save().disabled).toBe(true);
+  expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("新请求");
+  const updated = { ...routine, prompt: "新请求", revision: 5 };
+  replies["bot.routine_list"] = [updated];
+  await act(async () => finishNew(updated));
+  expect(screen.queryByLabelText("提示词")).toBeNull();
 });
 
 it.each([["打开群聊 校对组", "目标", "新建任务"], ["打开对话 Scribe", "例程", "新建例程"]])(
