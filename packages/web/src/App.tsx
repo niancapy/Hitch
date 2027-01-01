@@ -17,6 +17,7 @@ import {
 import type { TerminalCanvasContextMenuEvent } from "@hitch/ui-terminal";
 import { handoffLink, handoffSource, matches, useHandoffLinks, type Endpoint, type Session } from "./handoff";
 import { threadStorageNodeId } from "./threadStorage";
+import { useBotViews } from "./Bots";
 import { SubtaskPanel } from "./SubtaskPanel";
 import { isWorkspaceThread, useGateway } from "./useGateway";
 import { useTheme } from "./theme";
@@ -238,7 +239,7 @@ function endpointKey(peer: RemovedSession) {
   return JSON.stringify(["pty_id" in peer ? "terminal" : "chat", peer.origin_node_id, sessionKey(peer)]);
 }
 
-type SessionMenu = { wsId: string; item: WorkspaceTabItem; isTab: boolean; returnFocusTo?: HTMLElement };
+type SessionMenu = { wsId: string; item: WorkspaceTabItem; isTab: boolean };
 type RemovalPrompt = {
   session: RemovedSession;
   title: string;
@@ -249,7 +250,7 @@ type RemovalPrompt = {
 };
 
 type Destination = (typeof navigation)[number][0];
-type Page = Exclude<Destination, "inbox">;
+type Page = Exclude<Destination, "inbox"> | "bot";
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
 
 const SIDEBAR_PREFS_KEY = "hitch.sidebar.prefs";
@@ -1121,7 +1122,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     },
     [],
   );
-  const [contextMenu, setContextMenu] = useState<(ContextMenuState & { createIn?: string; session?: SessionMenu }) | null>(null);
+  const [contextMenu, setContextMenu] = useState<(ContextMenuState & { createIn?: string; session?: SessionMenu; botId?: string; returnFocusTo?: HTMLElement }) | null>(null);
   const [tabMenuOpen, setTabMenuOpen] = useState(false);
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
   const [removal, setRemoval] = useState<RemovalPrompt | null>(null);
@@ -3462,7 +3463,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         e.preventDefault();
         e.stopPropagation();
         setContextMenu(null);
-        if (pageRef.current === "studio") {
+        if (pageRef.current === "studio" || pageRef.current === "bot") {
           setSidebarCollapsed(value => !value);
         }
         return;
@@ -4351,7 +4352,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     void gateway.selectSettings(id);
   }
 
-  const inboxUnreadCount = requests.length;
+  const inboxUnreadCount = requests.length + gateway.inboxAlerts.length;
 
   function syncProbingNodes() {
     if (!mountedRef.current) return;
@@ -4693,13 +4694,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function openMenuAt(
     event: MouseEvent | React.KeyboardEvent, items: ContextMenuEntry[], ariaLabel: string,
-    target?: string | SessionMenu,
+    target?: string | SessionMenu | { botId: string },
   ) {
     const createIn = typeof target === "string" ? target : undefined;
     if (shouldIgnoreContextMenuEvent(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
-    if (event.currentTarget instanceof Element && event.currentTarget.closest(".sheet.left")) setSidebarCollapsed(true);
+    const botId = typeof target === "object" && "botId" in target ? target.botId : undefined;
+    // Keep the compact trigger mounted until a Bot action is chosen, so Escape can restore focus.
+    if (!botId && event.currentTarget instanceof Element && event.currentTarget.closest(".sheet.left")) setSidebarCollapsed(true);
     const x = "clientX" in event ? event.clientX : 0;
     const y = "clientY" in event ? event.clientY : 0;
     const hasCoords = x !== 0 || y !== 0;
@@ -4713,7 +4716,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
       items,
       ariaLabel,
       createIn,
-      session: typeof target === "object" ? target : undefined,
+      session: typeof target === "object" && "wsId" in target ? target : undefined,
+      botId,
+      returnFocusTo: typeof target === "object" && event.target instanceof Element
+        ? event.target.closest("button") ?? event.currentTarget.querySelector("button") ?? undefined : undefined,
     });
   }
 
@@ -5572,8 +5578,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
     openMenuAt(event, [], "快速新建", wsId);
   }
 
+  const botViews = useBotViews(gateway, page === "bot", open => {
+    setApprovalsOpen(false);
+    navigatePage(open ? "bot" : "studio");
+  }, openMenuAt);
   const sidebar = approvalsOpen ? (
-    <SidebarApprovalPanel error={approvalSheetOpen && error} requests={requests} threads={threads} receipts={receipts} busy={busy}
+    <SidebarApprovalPanel proposals={gateway.inboxAlerts} onResolveProposal={gateway.resolveProposal}
+      error={approvalSheetOpen && error} requests={requests} threads={threads} receipts={receipts} busy={busy}
       pendingRequestIds={new Set([...gateway.pendingApprovalIds, ...shiftedRequests])}
       drafts={drafts} onDraft={(key, value) => setDrafts(prev => ownSet(prev, key, value))}
       onResolve={params => resolvePermission(params, true)} onCancel={cancel}
@@ -5586,6 +5597,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }} />
   ) : (
     <OrcaSidebar
+      bots={botViews.sidebar}
       projects={gateway.projects}
       mounts={gateway.mounts}
       threads={sidebarThreadItems}
@@ -5599,9 +5611,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onQuickCreate={quickCreate}
       onSelectSession={selectSession}
       onSessionContextMenu={(wsId, item, isTab, event) =>
-        openMenuAt(event, [], "会话 " + item.label + " 菜单", {
-          wsId, item, isTab, returnFocusTo: event.target instanceof Element ? event.target.closest("button") ?? undefined : undefined,
-        })}
+        openMenuAt(event, [], "会话 " + item.label + " 菜单", { wsId, item, isTab })}
       onRemoveTerminal={requestPtyRemoval}
       onCloseSession={(wsId, tabId) => closeTabInActiveWorkspace(tabId, wsId)}
       onManageProject={project => setManagedProjectId(project.project_id)}
@@ -6211,9 +6221,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }}>{step < 0 ? <IconChevronLeft size={15} /> : <IconChevronRight size={15} />}</Button>;
   }
 
-  return <Workbench rail={rail} sidebar={sidebar} inspector={renderDetails()} inspectorOpen={isWorkspaceView && !zen && inspector}
+  return <Workbench rail={rail} sidebar={sidebar} inspector={page === "bot" ? null : renderDetails()} inspectorOpen={isWorkspaceView && !zen && inspector}
     onInspectorChange={setInspector} zen={isWorkspaceView && zen}
-    sidebarVisible={isWorkspaceView}
+    sidebarVisible={isWorkspaceView || page === "bot"}
     sidebarTitle={approvalsOpen ? "审批待办" : "工作区列表"}
     sidebarCollapsed={sidebarCollapsed}
     onSidebarCollapsedChange={setSidebarCollapsed}
@@ -6276,9 +6286,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
       open={Boolean(contextMenu)}
       x={contextMenu?.x ?? 0}
       y={contextMenu?.y ?? 0}
-      items={contextMenu?.session ? sessionMenu(contextMenu.session) : contextItems}
+      items={contextMenu?.session ? sessionMenu(contextMenu.session)
+        : contextMenu?.botId ? botViews.menuItems?.(contextMenu.botId, () => {
+          if (contextMenu.returnFocusTo?.closest(".sheet.left")) setSidebarCollapsed(true);
+        }) ?? [] : contextItems}
       compact={Boolean(contextMenu?.session)}
-      returnFocusTo={contextMenu?.session?.returnFocusTo}
+      returnFocusTo={contextMenu?.returnFocusTo}
       ariaLabel={contextMenu?.ariaLabel}
       onClose={closeContextMenu}
     />
@@ -6704,6 +6717,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
         </div>
       </div>
     </div>}
+    {botViews.modal}
+    {botViews.chat}
     <div className="studio" hidden={page !== "studio"}>
       {workspaceTabEntries.length === 0 ? (
         <>

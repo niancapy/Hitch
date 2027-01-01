@@ -6,10 +6,11 @@ import {
   isMeaningfulTurnOutputEvent,
   isTerminalTurnEvent,
   type Device,
-  type InboxAlertItem,
+  type ProposalItem,
   type SshBootstrapByTarget,
   type TurnWaitState,
 } from "@hitch/ui-core";
+import { useBots } from "./useBots";
 import { threadStorageNodeId } from "./threadStorage";
 import { appendThreadEventsBatch, isBatchableDeltaEvent } from "./threadEventBatch";
 import {
@@ -17,7 +18,7 @@ import {
   type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type PtyRemovedNotification, type ThreadDeletedNotification, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ProjectSummary, type ProjectMount,
-  type InboxItem,
+  type InboxItem, type InboxResolveProposalParams,
   type ProjectUpsertParams, type MountUpsertParams,
   type NodeSelfUpgradeParams, type NodeSelfUpgradeResult, type QueuedMessage, type QueueUpdatedNotification,
   type ThreadQueueEnqueueParams, type ThreadQueueEditParams, type ThreadQueueRemoveParams,
@@ -249,7 +250,9 @@ export function useGateway(
   const projectsRef = useRef<ProjectSummary[]>([]);
   projectsRef.current = projects;
   const [mounts, setMounts] = useState<ProjectMount[]>([]);
-  const [inboxAlerts, setInboxAlerts] = useState<InboxAlertItem[]>([]);
+  const [inboxAlerts, setInboxAlerts] = useState<ProposalItem[]>([]);
+  const proposalOverlay = useRef<Map<string, ProposalItem | null> | null>(null);
+  const acceptingProposals = useRef(false);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, NodeSelfUpgradeResult>>({});
   const [upgradeErrors, setUpgradeErrors] = useState<Record<string, string>>({});
   const [upgradingNodeId, setUpgradingNodeId] = useState("");
@@ -464,7 +467,7 @@ export function useGateway(
     setHostsState(resolved);
   }
   const [bootstrap, setBootstrap] = useState<SshBootstrapByTarget>({});
-  const [local, setLocal] = useState<{ node_id: string; display_name: string }>();
+  const [local, setLocal] = useState<{ node_id: string; display_name: string; bots_enabled?: boolean }>();
   const inboxVersion = useRef(0);
   const pendingIds = useRef(new Set<string>());
   const notify = useRef(onBackgroundPermission);
@@ -806,7 +809,17 @@ export function useGateway(
       notifyNew(request);
       return;
     }
-    // Retired Bot proposals and legacy Board alerts are ignored so they never inflate Inbox badges.
+    applyProposal(item, true);
+  }
+
+  function applyProposal(item: InboxItem, pending: boolean) {
+    if (item.kind !== "bot_draft_confirm" || !acceptingProposals.current) return;
+    const id = item.proposal_id;
+    proposalOverlay.current?.set(id, pending ? item : null);
+    setInboxAlerts(rows => {
+      const rest = rows.filter(row => row.proposal_id !== id);
+      return pending ? [...rest, item] : rest;
+    });
   }
 
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
@@ -863,6 +876,7 @@ export function useGateway(
       applyCapabilitiesResult(localNodeId, result, version, true);
     },
     onInboxItem: applyInboxItem,
+    onProposalUpdated: ({ item, status }) => applyProposal(item, status === "pending"),
     onSshBootstrapProgress({ target_id, stage, detail }) {
       setBootstrap(current => current[target_id]?.inFlight
         ? { ...current, [target_id]: { inFlight: true, stage, detail } } : current);
@@ -1026,7 +1040,6 @@ export function useGateway(
       inFlightProjectOverlay.current?.set(project_id, { deleted: true });
       setProjects(rows => rows.filter(p => p.project_id !== project_id));
       setMounts(rows => rows.filter(m => m.project_id !== project_id));
-      setInboxAlerts(rows => rows.filter(a => !("issue_id" in a) || a.project_id !== project_id));
     });
   }
 
@@ -2202,6 +2215,37 @@ export function useGateway(
   }, [local, hosts]);
   const nodes = devices.map(node => ({ ...node, ...metadata.get(node.id) }));
   const online = nodes.filter(node => node.online);
+  const botsEnabled = local?.bots_enabled === true;
+  const botsReady = botsEnabled && state === "connected" && localNodeEpochRef.current === reconnectEpoch;
+  const catalog = useBots(client, botsEnabled, botsReady, refreshHosts, () => latestHostsRef.current);
+
+  useEffect(() => {
+    setInboxAlerts([]);
+    if (!botsReady) return;
+    const overlay = new Map<string, ProposalItem | null>();
+    acceptingProposals.current = true;
+    proposalOverlay.current = overlay;
+    void client.inboxListProposals().then(items => {
+      if (proposalOverlay.current !== overlay) return;
+      const pending = items.filter(item => item.kind === "bot_draft_confirm");
+      setInboxAlerts([...pending.filter(item => !overlay.has(item.proposal_id)),
+        ...Array.from(overlay.values()).filter(item => item !== null)]);
+    }).catch(error => { if (proposalOverlay.current === overlay) report(error); })
+      .finally(() => { if (proposalOverlay.current === overlay) proposalOverlay.current = null; });
+    return () => {
+      acceptingProposals.current = false;
+      proposalOverlay.current = null;
+    };
+  }, [client, botsReady]);
+
+  async function resolveProposal(params: InboxResolveProposalParams) {
+    const item = inboxAlerts.find(row => row.proposal_id === params.proposal_id);
+    if (!item || !botsReady) return;
+    const reply = await client.inboxResolveProposal(params);
+    if (reconnectEpoch !== reconnectEpochRef.current) return;
+    if (reply.status !== "pending") applyProposal(item, false);
+    if (reply.status === "approved") void catalog.refreshBots();
+  }
   useEffect(() => {
     if (state !== "connected") {
       setThreadsHydrated(false);
@@ -2353,7 +2397,7 @@ export function useGateway(
     queueByThread, queueLoadedByThread, loadThreadQueue, markThreadQueueConfirmedEmpty, setActiveQueueThread, clearDeferredQueueError, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
-    requests, inboxAlerts, refreshInbox, resolvePermission, pendingApprovalIds,
+    ...catalog, requests, inboxAlerts, refreshInbox, resolvePermission, resolveProposal, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
     threadsHydrated, mountsHydrated, terminalsHydrated, confirmedPtyNodes,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, getLatestHosts: () => latestHostsRef.current, refreshHosts,

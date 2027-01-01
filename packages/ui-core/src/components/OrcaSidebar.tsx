@@ -146,6 +146,7 @@ export function formatCompactRelativeTime(timestampMs?: number, nowMs: number = 
 }
 
 export type OrcaSidebarProps = {
+  bots?: React.ReactNode;
   projects: ProjectSummary[];
   mounts: ProjectMount[];
   threads: SidebarThreadItem[];
@@ -179,6 +180,7 @@ export type OrcaSidebarProps = {
 };
 
 export function OrcaSidebar({
+  bots,
   projects,
   mounts,
   threads,
@@ -486,6 +488,7 @@ export function OrcaSidebar({
       </div>
       <div className="orca-projects-scroll">
         <section className="orca-home-entry" aria-label="临时工作区">{workspaceRow()}</section>
+        {bots}
         <div className="orca-section-bar">
           <span>工程</span>
           {onNewProject && <button type="button" aria-label="新建项目" data-close-sidebar

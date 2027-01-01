@@ -21,6 +21,7 @@ export * from "./components/WorkspaceTabBar";
 export * from "./components/CreateWorkspaceDialog";
 export * from "./components/WorkspaceEmptyState";
 export * from "./components/ModelPickerPopover";
+export { ModelEffortFields } from "./components/ModelEffortFields";
 export * from "./components/MessageQueueTray";
 export * from "./components/ThreadApprovalBar";
 export * from "./components/annotate-diff";
