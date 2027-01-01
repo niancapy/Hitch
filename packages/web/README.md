@@ -12,6 +12,14 @@
 - 回滚成功后，时间线、标题和审阅目标统一按事件流投影。`rolled_back` 的 `payload.seq_before_turn` 给出保留边界，标记本身和后续新轮次继续按序追加。刷新页面从 `after_seq: 0` 重放同一规则。
 - Rust 方法表和通知类型生成 `thread.list({ project_id? })`、`inbox.resolve_permission` 的可选 `reason`、`event.thread_event({ event })` 和 `event.inbox_updated({ pending })`。
 
+## 跨设备 Bot
+
+- 仅当前连接的 `/health` 明确返回 `bots_enabled: true` 时启动 `bot.list` 和 `inbox.list_proposals`。工作区始终过滤 BotHome 和已关联 Bot 的线程。侧栏按 Bot ID 寻址，展示宿主与在线状态。右键、Shift+F10 或行末菜单可编辑、休眠、唤醒、查看心智和确认软删除。
+- 列表接收 `event.bot_updated`，页面可见时每 30 秒及窗口重新聚焦时核对宿主与列表。已知离线 Bot 留在本页，远端写入前再读取设备状态，未确认时保留输入。审批侧栏只显示 Bot 创建提案，按提案 ID 合并推送和在途快照。
+- 创建时选择宿主及其已启用引擎、模型与推理档位。宿主与 slug 创建后固定。编辑通过 `bot.update`，SOUL 后续变更在抽屉内保存。软删除停止 Bot，保留知识与历史，不修改工作区文件和 Git 记录。
+- 私聊与只读咨询按 `bot.send` 回执订阅线程。同一次未确认发送在当前对话用原文重试时复用请求 UUID。咨询每次独立运行，宿主只在终态后保留 5 分钟内存回放。切回私聊继续按 BotHome 游标补帧。Bot 输入与咨询不写入工作区标签或浏览器持久存储。
+- SOUL 与记忆逐文件保存。宿主拒绝敏感信息时保留草稿。遗忘前确认事实或主题，历史回滚会一并恢复当时的遗忘记录。会话冻结时须在重建会话后查看生效结果。
+
 ## 网格主机与设备设置
 
 - `hosts.list` 提供服务器和 SSH 目标。按节点 ID 合并设备，已绑定的离线设备仍可在设置栏查看，启动菜单只列在线设备。系统和架构取自该节点返回的设置快照。

@@ -63,6 +63,11 @@ input.orca-search-input:focus {
   outline: none;
 }
 
+.orca-search-input::placeholder,
+.orca-sidebar .orca-workspace-btn[aria-pressed="true"] small {
+  color: var(--text-secondary);
+}
+
 .orca-search-kbd-btn,
 .orca-search-clear {
   position: absolute;

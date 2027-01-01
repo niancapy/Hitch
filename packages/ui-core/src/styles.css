@@ -616,7 +616,7 @@ main, .studio {
 .sidebar-resizer {
   position: absolute;
   top: 0;
-  right: -2px;
+  right: 0;
   bottom: 0;
   width: 5px;
   cursor: col-resize;

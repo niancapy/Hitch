@@ -17,6 +17,7 @@ import {
 import type { TerminalCanvasContextMenuEvent } from "@hitch/ui-terminal";
 import { handoffLink, handoffSource, matches, useHandoffLinks, type Endpoint, type Session } from "./handoff";
 import { threadStorageNodeId } from "./threadStorage";
+import { useBotViews } from "./Bots";
 import { SubtaskPanel } from "./SubtaskPanel";
 import { isWorkspaceThread, useGateway } from "./useGateway";
 import { useTheme } from "./theme";
@@ -249,7 +250,7 @@ type RemovalPrompt = {
 };
 
 type Destination = (typeof navigation)[number][0];
-type Page = Exclude<Destination, "inbox">;
+type Page = Exclude<Destination, "inbox"> | "bot";
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
 
 const SIDEBAR_PREFS_KEY = "hitch.sidebar.prefs";
@@ -3462,7 +3463,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         e.preventDefault();
         e.stopPropagation();
         setContextMenu(null);
-        if (pageRef.current === "studio") {
+        if (pageRef.current === "studio" || pageRef.current === "bot") {
           setSidebarCollapsed(value => !value);
         }
         return;
@@ -4351,7 +4352,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     void gateway.selectSettings(id);
   }
 
-  const inboxUnreadCount = requests.length;
+  const inboxUnreadCount = requests.length + gateway.inboxAlerts.length;
 
   function syncProbingNodes() {
     if (!mountedRef.current) return;
@@ -5572,8 +5573,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
     openMenuAt(event, [], "快速新建", wsId);
   }
 
+  const botViews = useBotViews(gateway, page === "bot", open => {
+    setApprovalsOpen(false);
+    navigatePage(open ? "bot" : "studio");
+  }, openMenuAt);
   const sidebar = approvalsOpen ? (
-    <SidebarApprovalPanel error={approvalSheetOpen && error} requests={requests} threads={threads} receipts={receipts} busy={busy}
+    <SidebarApprovalPanel proposals={gateway.inboxAlerts} onResolveProposal={gateway.resolveProposal}
+      error={approvalSheetOpen && error} requests={requests} threads={threads} receipts={receipts} busy={busy}
       pendingRequestIds={new Set([...gateway.pendingApprovalIds, ...shiftedRequests])}
       drafts={drafts} onDraft={(key, value) => setDrafts(prev => ownSet(prev, key, value))}
       onResolve={params => resolvePermission(params, true)} onCancel={cancel}
@@ -5586,6 +5592,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }} />
   ) : (
     <OrcaSidebar
+      bots={botViews.sidebar}
       projects={gateway.projects}
       mounts={gateway.mounts}
       threads={sidebarThreadItems}
@@ -6211,9 +6218,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }}>{step < 0 ? <IconChevronLeft size={15} /> : <IconChevronRight size={15} />}</Button>;
   }
 
-  return <Workbench rail={rail} sidebar={sidebar} inspector={renderDetails()} inspectorOpen={isWorkspaceView && !zen && inspector}
+  return <Workbench rail={rail} sidebar={sidebar} inspector={page === "bot" ? null : renderDetails()} inspectorOpen={isWorkspaceView && !zen && inspector}
     onInspectorChange={setInspector} zen={isWorkspaceView && zen}
-    sidebarVisible={isWorkspaceView}
+    sidebarVisible={isWorkspaceView || page === "bot"}
     sidebarTitle={approvalsOpen ? "审批待办" : "工作区列表"}
     sidebarCollapsed={sidebarCollapsed}
     onSidebarCollapsedChange={setSidebarCollapsed}
@@ -6704,6 +6711,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
         </div>
       </div>
     </div>}
+    {botViews.modal}
+    {botViews.chat}
     <div className="studio" hidden={page !== "studio"}>
       {workspaceTabEntries.length === 0 ? (
         <>
