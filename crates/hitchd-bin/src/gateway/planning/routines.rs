@@ -47,7 +47,7 @@ fn claim(
     key: Option<&str>,
     now: i64,
 ) -> DbResult<Option<String>> {
-    let run = format!("routine_{}", Uuid::now_v7());
+    let run = Uuid::new_v4().to_string();
     let n = tx.execute(
         "INSERT INTO bot_routine_runs(run_id,routine_id,scheduled_at_utc_ms,origin_node_id,request_id,status,created_at_ms,turn_id,revision)
          VALUES(?,?,?,?,?,'claimed',?,?1,?7) ON CONFLICT(routine_id,scheduled_at_utc_ms) DO NOTHING",
@@ -78,6 +78,32 @@ fn change(r: &BotRoutine) -> RpcEvent {
 }
 
 impl GatewayState {
+    pub(in crate::gateway) fn is_routine_turn(&self, id: &TurnId) -> RpcResult<bool> {
+        self.hub
+            .storage
+            .transaction(|tx| {
+                Ok(tx
+                    .prepare("SELECT 1 FROM bot_routine_runs WHERE run_id=?")?
+                    .exists([&id.0])?)
+            })
+            .map_err(internal)
+    }
+
+    pub(in crate::gateway) fn check_routine_prompt(
+        &self,
+        adapter: &AdapterKind,
+        text: &str,
+    ) -> RpcResult<()> {
+        if self.redactor.redact_str(text) != text {
+            return Err(error(409, "Routine prompt unavailable"));
+        }
+        self.check_quota(adapter)?;
+        if self.quota_summary()?.budget.budget_reached {
+            return Err(error(429, "DailyBudgetReached"));
+        }
+        Ok(())
+    }
+
     pub(in crate::gateway) async fn dispatch_routine(
         self: &Arc<Self>,
         bot: BotDetails,
@@ -101,7 +127,8 @@ impl GatewayState {
                         .collect::<DbResult<Vec<_>>>()?;
                     Ok(serde_json::to_value(rows)?)
                 })
-                .map_err(failure);
+                .map_err(failure)
+                .map(|v| self.planning_view(v));
         }
         let (outcome, fresh) = self.owner_change(&call, origin, |tx, key| {
             let now = now_ms();
@@ -200,9 +227,10 @@ impl GatewayState {
             };
             text(&r.name, 256)?;
             text(&r.prompt, 65536)?;
-            if self.redactor.redact_str(&r.prompt) != r.prompt
-                || self.redactor.redact_str(&r.name) != r.name
-            {
+            let stopping = matches!(&call, RpcCall::BotRoutinePause(_) | RpcCall::BotRoutineDelete(_))
+                || matches!(&call, RpcCall::BotRoutineUpdate(p) if p.enabled == Some(false) && p.name.is_none() && p.prompt.is_none());
+            if !stopping && (self.redactor.redact_str(&r.prompt) != r.prompt
+                || self.redactor.redact_str(&r.name) != r.name) {
                 return Err(DbError::InvalidPlan);
             }
             if reset {
@@ -283,8 +311,7 @@ impl GatewayState {
                 .transaction(|tx| {
                     Ok(tx.prepare("SELECT 1 FROM bot_routines r JOIN bots b USING(bot_id)
                      WHERE r.routine_id=?1 AND r.revision=?2 AND r.host_node_id=?3 AND b.host_node_id=?3 AND b.home_thread_id=?4
-                     AND r.enabled=1 AND r.paused=0 AND r.deleted=0 AND b.deleted=0 AND b.sleep_status='awake'
-                     AND NOT EXISTS(SELECT 1 FROM parent_wakeup_batches WHERE parent_thread_id=?4 AND batch_id='' AND hold=1)")?.exists(params![
+                     AND r.enabled=1 AND r.paused=0 AND r.deleted=0 AND b.deleted=0 AND b.sleep_status='awake'")?.exists(params![
                         r.routine_id,
                         r.revision,
                         self.mesh.identity.node_id().0,
@@ -292,16 +319,13 @@ impl GatewayState {
                     ])?)
                 })
                 .map_err(internal)?;
-            if !allowed {
+            if !allowed || self.redactor.redact_str(&r.name) != r.name {
                 return Err(error(409, "Routine or Bot is unavailable or on hold"));
             }
             self.registry
                 .ensure_enabled(&thread.adapter)
                 .map_err(|_| error(409, "Bot adapter unavailable"))?;
-            self.check_quota(&thread.adapter)?;
-            if self.quota_summary()?.budget.budget_reached {
-                return Err(error(429, "DailyBudgetReached"));
-            }
+            self.check_routine_prompt(&thread.adapter, &r.prompt)?;
             self.owner_send(
                 bot,
                 BotSendParams {

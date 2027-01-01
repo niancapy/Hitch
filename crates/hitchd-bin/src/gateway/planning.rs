@@ -46,6 +46,31 @@ enum Outcome {
 }
 
 impl GatewayState {
+    fn planning_view(&self, mut value: Value) -> Value {
+        // A new provider key can also occur in older snapshots and cached replies.
+        let items = match &mut value {
+            Value::Array(rows) => rows.as_mut_slice(),
+            item => std::slice::from_mut(item),
+        };
+        for item in items {
+            for field in [
+                "goal_md",
+                "title",
+                "description",
+                "linked_task_id",
+                "artifact_id",
+                "name",
+                "prompt",
+                "last_error",
+            ] {
+                if let Some(Value::String(s)) = item.get_mut(field) {
+                    *s = self.redactor.redact_str(s);
+                }
+            }
+        }
+        value
+    }
+
     fn owner_change(
         &self,
         call: &RpcCall,
@@ -70,10 +95,14 @@ impl GatewayState {
                     }
                     let reply: RpcResult<Value> =
                         serde_json::from_str(&reply.ok_or(DbError::Conflict)?)?;
-                    return Ok(reply.map(|v| (Outcome::Reply(v), false)));
+                    return Ok(reply.map(|v| (Outcome::Reply(self.planning_view(v)), false)).map_err(|mut e| {
+                        e.message = self.redactor.redact_diagnostic(&e.message);
+                        e
+                    }));
                 }
-                let outcome = apply(tx, &key)?;
-                if let Outcome::Reply(v) = &outcome {
+                let mut outcome = apply(tx, &key)?;
+                if let Outcome::Reply(v) = &mut outcome {
+                    *v = self.planning_view(v.take());
                     store_reply(tx, origin, &key, &Ok(v.clone()))?;
                 }
                 Ok(Ok((outcome, true)))

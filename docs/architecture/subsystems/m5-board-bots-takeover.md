@@ -85,8 +85,8 @@ applies_to:
 [迁移 0018](../../../crates/hitchd-storage/migrations/0018_goals_and_routines.sql) 随存储升级事务提交。群创建节点独占目标和任务。网关从群创建操作的 actor 定位宿主，找不到创建记录时拒绝写入。已认证的配对主人可以经 Mesh 操作，接收节点重新核对来源、群墓碑与归属，拒绝再次转发。目标、任务和例程均不进入 Bot 能力白名单。关闭 Bot 后 RPC 返回 `-32004`，历史保留。
 
 - [目标](../../../crates/hitchd-bin/src/gateway/planning/goals.rs) 由 `group.goal_get/set/clear` 读写。初始版本为 0。清除保留空正文和递增版本。修改必须提交当前 `expected_revision`，冲突返回 409。用 `hitch room goal show Team` 读取，首次写入可用 `hitch group goal set Team --expected-revision 0 --file -`。
-- `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。
-- 执行仍走 [Direct 授权入口](m4-orchestrator.md)。创建或更新任务时用 `--linked-task-id` 或 `--linked-run-id` 关联群创建节点已有的调度任务。任务 ID 重名时提供 Run 消歧。远端须为原 Direct 控制者。父线程与任务 ID 唯一绑定，启动重试随原任务切换 Run。状态和 Run 都未变化时，重复反馈不推进版本。群内只展示状态、产物 ID 和有无待答门禁。已关联任务的取消须经原 Worker 入口，避免将取消意图误报成已停止。
+- `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。成员退出后仍可取消未派发任务。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。
+- 执行仍走 [Direct 授权入口](m4-orchestrator.md)。创建或更新任务时用 `--linked-task-id` 或 `--linked-run-id` 关联群创建节点已有的调度任务。任务 ID 重名时提供 Run 消歧。远端须为原 Direct 控制者。父线程与任务 ID 唯一绑定，启动重试随原任务切换 Run。原请求重试按持久绑定复核控制者，返回首次回执。状态和 Run 都未变化时，重复反馈不推进版本。群内只展示状态、产物 ID 和有无待答门禁。已关联任务的取消须经原 Worker 入口，避免将取消意图误报成已停止。
 
 ## 主人例程
 
@@ -94,7 +94,8 @@ applies_to:
 
 - [时刻计算](../../../crates/hitchd-bin/src/gateway/planning/schedule.rs) 接受未来 UTC 毫秒时间戳 `at`、正整数秒 `every` 和五字段 `cron`。省略时区使用 UTC，也接受 Z 和 ±HH:MM 固定偏移，最大 ±14:00。其他名称或非法偏移返回 `-32602`。例如 `hitch bot routine create @scout --name Check --kind cron --expr '0 9 * * MON-FRI' --timezone +08:00 --file -`。
 - [调度循环](../../../crates/hitchd-bin/src/gateway/planning/routines.rs) 只在启用时启动。每半秒最多处理 32 项，正常轮询允许小于一秒的延迟。重启前的时隙或跨过多个时隙时，默认 skip 直接前移，coalesce_latest 至多认领最近一次。下一时刻与唯一时隙认领同事务落盘。一次性任务到期后下一时刻为空。
-- 触发前复核控制者配对、BotHome、睡眠、暂停、引擎、Hold、配额和节点日预算。派发前预留轮次 ID，复用主人发送和 ACP。回执表示接受，终态以持久化轮次事件为准。重启时中断的例程只记失败，结果不明的认领保留 unknown，不通过 Home 续跑。
+- 例程的暂停由 `bot.routine_pause` 控制，`bot.sleep` 阻止该 Bot 的全部例程。Direct Hold 属于父线程，Room Hold 属于群席位，两者均不跨作用域暂停 BotHome。触发前复核控制者配对、BotHome、睡眠、暂停、引擎、配额和节点日预算。派发前预留轮次 ID，复用主人发送和 ACP。回执表示接受，终态以持久化轮次事件为准。重启时中断的例程只记失败，结果不明的认领保留 unknown，不通过 Home 续跑。
+- 已保存的例程文案如命中新登记的密钥，禁止运行，允许暂停、停用和删除。读取及重放回执按当前密钥脱敏。
 - [请求去重](../../../crates/hitchd-bin/src/gateway/planning.rs) 复用宿主 `bot_send_requests`，写方法在 params 内携带 UUID `request_id`。按来源节点和 ID 查重，摘要绑定方法与规范参数。相同请求复用已提交结果，异参或结果未定返回 409。手动运行独立于定时时隙，先提交执行意图再派发。客户端收到 `event.group_goal_updated` 或 `event.bot_routine_updated` 后按标识重读，断线或 `event.group_resync` 后刷新快照。通知不携带正文和 prompt。
 
 ## 常驻 Bot、L0/L1/L2 与 SHA-256 防重注入

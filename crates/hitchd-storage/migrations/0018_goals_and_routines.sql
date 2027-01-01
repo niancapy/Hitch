@@ -92,7 +92,7 @@ CREATE INDEX routine_terminal ON thread_events(thread_id,turn_id,seq)
 
 -- A slow ACP handshake can outlive a pause, deletion, unpair or configuration edit.
 CREATE TRIGGER routine_start BEFORE INSERT ON thread_events
-WHEN NEW.event_kind='turn_started' AND NEW.turn_id GLOB 'routine_*' BEGIN
+WHEN NEW.event_kind='turn_started' AND EXISTS (SELECT 1 FROM bot_routine_runs WHERE run_id=NEW.turn_id) BEGIN
     SELECT RAISE(ABORT,'routine unavailable') WHERE NOT EXISTS (
         SELECT 1 FROM bot_routine_runs x JOIN bot_routines r USING(routine_id) JOIN bots b USING(bot_id)
         WHERE x.run_id=NEW.turn_id AND x.status='claimed' AND x.revision=r.revision
@@ -100,7 +100,5 @@ WHEN NEW.event_kind='turn_started' AND NEW.turn_id GLOB 'routine_*' BEGIN
         AND b.home_thread_id=NEW.thread_id AND b.host_node_id=r.host_node_id
         AND (x.origin_node_id=r.host_node_id OR EXISTS (
             SELECT 1 FROM mesh_peers WHERE peer_node_id=x.origin_node_id))
-        AND NOT EXISTS (SELECT 1 FROM parent_wakeup_batches
-            WHERE parent_thread_id=NEW.thread_id AND batch_id='' AND hold=1)
     );
 END;

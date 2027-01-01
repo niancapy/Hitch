@@ -183,7 +183,9 @@ fn save_task(
     if task.description.len() > 16384 || task.deps.len() > 256 {
         return Err(DbError::InvalidPlan);
     }
-    if let Some(bot) = &task.assignee_bot_id {
+    if task.status != Status::Cancelled
+        && let Some(bot) = &task.assignee_bot_id
+    {
         let node = tx
             .query_row("SELECT m.bot_host_node_id FROM bot_group_members m
              JOIN bots b ON b.bot_id=m.member_id AND b.host_node_id=m.bot_host_node_id
@@ -285,18 +287,27 @@ impl GatewayState {
     }
 
     fn link_parent(&self, call: &RpcCall, origin: &NodeId) -> RpcResult<Option<ThreadId>> {
-        let (task, run) = match call {
-            RpcCall::GroupTaskAdd(p) => (&p.linked_task_id, &p.linked_run_id),
-            RpcCall::GroupTaskUpdate(p) => (&p.linked_task_id, &p.linked_run_id),
+        let (task, run, request) = match call {
+            RpcCall::GroupTaskAdd(p) => (&p.linked_task_id, &p.linked_run_id, &p.request_id),
+            RpcCall::GroupTaskUpdate(p) => (&p.linked_task_id, &p.linked_run_id, &p.request_id),
             _ => return Ok(None),
         };
         if task.is_none() && run.is_none() {
             return Ok(None);
         }
+        let key = Uuid::parse_str(request).map_err(|_| invalid())?.to_string();
         let parents = self
             .hub
             .storage
             .transaction(|tx| {
+                // Re-authorize the original Direct even after a retry replaced its Run.
+                if let Some(parent) = tx.query_row(
+                    "SELECT t.linked_parent_id FROM bot_send_requests b
+                     JOIN room_goal_tasks t ON t.task_id=json_extract(b.receipt,'$.Ok.task_id')
+                     WHERE b.origin_node_id=? AND b.request_id=? AND t.linked_parent_id IS NOT NULL",
+                    params![origin.0,key], |r|r.get(0).map(ThreadId)).optional()? {
+                    return Ok(vec![parent]);
+                }
                 Ok(tx
                     .prepare(
                         "SELECT parent_thread_id FROM orchestration_tasks
@@ -350,7 +361,8 @@ impl GatewayState {
                         serde_json::to_value(tasks(tx, &id, None)?)?
                     })
                 })
-                .map_err(failure);
+                .map_err(failure)
+                .map(|v| self.planning_view(v));
         }
         let (reply, changed) = self.owner_change(&call, author, |tx, _| {
             if creator(tx, &id)? != host {

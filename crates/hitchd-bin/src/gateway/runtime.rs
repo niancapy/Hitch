@@ -802,6 +802,7 @@ impl GatewayState {
             ),
             _ => (TurnId(Uuid::new_v4().to_string()), None, None, None, vec![]),
         };
+        let explicit_home_turn = thread.thread_kind == ThreadKind::BotHome && overrides.turn_id.is_some();
         if let Some(explicit_turn_id) = overrides.turn_id {
             id = explicit_turn_id;
         }
@@ -984,6 +985,10 @@ impl GatewayState {
                             .redactor
                             .load_workspace_env_files(&workspace.root)
                             .map_err(|err| state.diagnostic("Load workspace environment", err))?;
+                    }
+                    // Starting ACP can register additional secrets from the Home environment.
+                    if explicit_home_turn && state.is_routine_turn(&id)? {
+                        state.check_routine_prompt(&thread.adapter, &text)?;
                     }
                     let prefix = match binding {
                         Some((adapter, model, effort)) => state.freeze_bot_mind_for_thread(

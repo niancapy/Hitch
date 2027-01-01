@@ -1368,6 +1368,95 @@ async fn p4_goal_authority_races_replay_and_task_dag() {
             .unwrap(),
         0
     );
+    rpc(
+        &mut host,
+        "group.remove_member",
+        json!({"group_id":id,"bot_id":"alpha"}),
+    )
+    .await;
+    let cancelled = rpc(
+        &mut remote,
+        "group.task_cancel",
+        json!({"group_id":id,"task_id":t,"expected_revision":2,"request_id":request()}),
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+}
+
+async fn register_test_key(ws: &mut Client, server: &Server, key: &str) {
+    rpc(ws, "node.builtin_pi_providers_put", json!({
+        "target_node_id":server.node,"expected_revision":1,
+        "providers":[{"name":"acme","base_url":"https://api.acme.invalid/v1","api":"openai-completions","has_api_key":false,"models":["model-v1"]}],
+        "api_keys":{"acme":key}
+    })).await;
+}
+
+#[tokio::test]
+async fn p4_routine_dynamic_secret_blocks_execution_preserves_stop() {
+    let log = Recorder::default();
+    let a = node("alpha", &log).await;
+    let mut ws = a.connect().await;
+    let key = "fixture-key-later";
+    let create = json!({"bot":"alpha","name":"Check","prompt":key,"schedule_kind":"every","schedule_expr":"3600","request_id":request()});
+    let r = rpc(&mut ws, "bot.routine_create", create.clone()).await;
+    register_test_key(&mut ws, &a, key).await;
+    let command = || json!({"bot":"alpha","routine_id":r["routine_id"],"request_id":request()});
+    assert_eq!(
+        call(&mut ws, "bot.routine_run", command()).await["error"]["code"],
+        409
+    );
+    let get = rpc(
+        &mut ws,
+        "bot.routine_get",
+        json!({"bot":"alpha","routine_id":r["routine_id"]}),
+    )
+    .await;
+    assert_eq!(get["last_status"], "failed");
+    for reply in [
+        get,
+        rpc(&mut ws, "bot.routine_list", json!({"bot":"alpha"})).await,
+        rpc(&mut ws, "bot.routine_create", create).await,
+        rpc(&mut ws, "bot.routine_pause", command()).await,
+        rpc(&mut ws, "bot.routine_delete", command()).await,
+    ] {
+        assert!(!reply.to_string().contains(key));
+    }
+    assert!(log.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn p4_routine_rechecks_prompt_after_loading_home_environment() {
+    let log = Recorder::default();
+    let a = node("alpha", &log).await;
+    let mut ws = a.connect().await;
+    let r=rpc(&mut ws,"bot.routine_create",json!({"bot":"alpha","name":"Check","prompt":"fixture-env-value","schedule_kind":"every","schedule_expr":"3600","request_id":request()})).await;
+    let home = a.hub.storage.list_threads().unwrap().pop().unwrap();
+    let root = std::path::PathBuf::from(home.workspace_path.unwrap());
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".env"), "API_KEY=fixture-env-value\n").unwrap();
+    let reply = call(
+        &mut ws,
+        "bot.routine_run",
+        json!({"bot":"alpha","routine_id":r["routine_id"],"request_id":request()}),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], 409, "{reply}");
+    assert!(log.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn p4_routine_turn_id_avoids_fixed_secret_collision() {
+    let a = node("alpha", &Recorder::default()).await;
+    let mut ws = a.connect().await;
+    let r=rpc(&mut ws,"bot.routine_create",json!({"bot":"alpha","name":"Check","prompt":"hello","schedule_kind":"every","schedule_expr":"3600","request_id":request()})).await;
+    register_test_key(&mut ws, &a, "routine").await;
+    let reply = rpc(
+        &mut ws,
+        "bot.routine_run",
+        json!({"bot":"alpha","routine_id":r["routine_id"],"request_id":request()}),
+    )
+    .await;
+    assert!(reply["turn_id"].is_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1405,31 +1494,15 @@ async fn p4_routine_host_manual_replay_hold_quota() {
         rpc(&mut ws, "bot.routine_pause", command()).await["paused"],
         true
     );
+    let blocked = command();
     assert_eq!(
-        call(&mut ws, "bot.routine_run", command()).await["error"]["code"],
+        call(&mut ws, "bot.routine_run", blocked.clone()).await["error"]["code"],
         409
     );
     assert_eq!(
         cli_workspace::cli(&b, &["bot", "routines", "resume", "alpha", id]).await["paused"],
         false
     );
-    let db = rusqlite::Connection::open(a.dir.path().join("state.sqlite")).unwrap();
-    db.execute(
-        "INSERT INTO parent_wakeup_batches(parent_thread_id,batch_id,hold) VALUES(?,'',1)
-        ON CONFLICT(parent_thread_id,batch_id) DO UPDATE SET hold=1",
-        [first["thread_id"].as_str()],
-    )
-    .unwrap();
-    let blocked = command();
-    assert_eq!(
-        call(&mut ws, "bot.routine_run", blocked.clone()).await["error"]["code"],
-        409
-    );
-    db.execute(
-        "UPDATE parent_wakeup_batches SET hold=0 WHERE parent_thread_id=?",
-        [first["thread_id"].as_str()],
-    )
-    .unwrap();
     assert_eq!(
         call(&mut ws, "bot.routine_run", blocked).await["error"]["code"],
         409
@@ -1557,7 +1630,8 @@ async fn p4_task_feedback_is_a_projection_not_a_second_dispatch() {
     .unwrap();
     db.execute("INSERT INTO worker_deliveries(run_id,parent_thread_id,task_id,delivery)
         VALUES('r',?,'t',json_object('artifact',json_object('artifact_id','a'),'worktree_path_ref','private text'))",[parent["thread_id"].as_str()]).unwrap();
-    let t=rpc(&mut ws,"group.task_add",json!({"group_id":id,"title":"Review","linked_task_id":"t","linked_run_id":"r","expected_revision":0,"request_id":request()})).await;
+    let add = json!({"group_id":id,"title":"Review","linked_task_id":"t","linked_run_id":"r","expected_revision":0,"request_id":request()});
+    let t = rpc(&mut ws, "group.task_add", add.clone()).await;
     assert_eq!(t["status"], "dispatched");
     assert_eq!(t["artifact_id"], "a");
     assert_eq!(t["gate_pending"], true);
@@ -1569,10 +1643,17 @@ async fn p4_task_feedback_is_a_projection_not_a_second_dispatch() {
     .unwrap();
     let dependent=rpc(&mut ws,"group.task_add",json!({"group_id":id,"title":"Merge","deps":[t["task_id"]],"expected_revision":0,"request_id":request()})).await;
     assert_eq!(dependent["status"], "blocked");
+    db.execute(
+        "UPDATE orchestration_tasks SET run_id='retry',status='ready',attempt=2 WHERE run_id='r'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(rpc(&mut ws, "group.task_add", add).await, t);
     for _ in 0..2 {
-        db.execute("UPDATE orchestration_tasks SET status='succeeded',reason='private text' WHERE run_id='r'",[]).unwrap();
+        db.execute("UPDATE orchestration_tasks SET status='succeeded',reason='private text' WHERE run_id='retry'",[]).unwrap();
         let page = rpc(&mut ws, "group.task_list", json!({"group_id":id})).await;
-        assert_eq!(page[0]["revision"], 2);
+        assert_eq!(page[0]["revision"], 3);
+        assert_eq!(page[0]["linked_run_id"], "retry");
         assert_eq!(page[0]["status"], "succeeded");
         assert_eq!(page[1]["status"], "ready");
         assert_eq!(page[1]["revision"], 2);
