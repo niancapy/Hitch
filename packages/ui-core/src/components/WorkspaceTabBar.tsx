@@ -3,6 +3,7 @@ import {
   IconAdapterMark,
   IconChat,
   IconClose,
+  IconHandoff,
   IconLayoutSingle,
   IconLayoutSplitDown,
   IconLayoutSplitRight,
@@ -84,6 +85,7 @@ export type WorkspaceTabBarProps = WorkspaceCreateProps & {
   engines: WorkspaceEngineOption[];
   recentThreads: WorkspaceRecentThreadOption[];
   layout?: Layout;
+  onHandoff?: () => void;
   onLayout?: (layout: Layout) => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -99,6 +101,7 @@ export function WorkspaceTabBar({
   recentThreads,
   layout = "single",
   onLayout,
+  onHandoff,
   onSelectTab,
   onCloseTab,
   onTabContextMenu,
@@ -239,6 +242,9 @@ export function WorkspaceTabBar({
         </button>
       </nav>
 
+      {onHandoff && <Button className="ws-handoff" aria-label="交接" title="交接" onClick={onHandoff} disabled={busy}>
+        <IconHandoff size={15} /><span>交接</span>
+      </Button>}
       {onLayout && tabs.length > 1 && (
         <div className="ws-tabbar-layout" aria-label="分屏布局">
           {(

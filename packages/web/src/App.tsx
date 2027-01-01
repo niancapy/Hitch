@@ -6,7 +6,7 @@ import type {
 import {
   adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
   Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatControlShortcut, formatMenuShortcut, formatShortcut, IconChevronLeft, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
-  IconAdapterMark, IconHandoff, IconInbox, IconLayoutSingle, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
+  IconAdapterMark, IconCpu, IconHandoff, IconInbox, IconLayoutSingle, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, SidebarApprovalPanel, type ApprovalReceipt, ProjectWorkspaceManagerModal, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
   HandoffDialog, HandoffSummary, QuotaPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
   type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, type SidebarWorkspaceItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
@@ -15,6 +15,7 @@ import {
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
 import type { TerminalCanvasContextMenuEvent } from "@hitch/ui-terminal";
+import { handoffLink, handoffSource, matches, useHandoffLinks, type Endpoint, type Session } from "./handoff";
 import { threadStorageNodeId } from "./threadStorage";
 import { isWorkspaceThread, useGateway } from "./useGateway";
 import { useTheme } from "./theme";
@@ -1009,6 +1010,19 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [handoffTarget, setHandoffTarget] = useState<HandoffTargetState | null>(null);
   const handoffReqTokenRef = useRef(0);
   const [handoffs, setHandoffs] = useState<Record<string, ThreadHandoffResult>>({});
+  const [transfer, setTransfer] = useState<{
+    session: Session; title: string; targetId: string; controller: string; pending?: Endpoint;
+  }>();
+  const { links, remember } = useHandoffLinks(local?.node_id);
+  const transferRef = useRef(transfer);
+  transferRef.current = transfer;
+  const [deniedPeer, setDeniedPeer] = useState<Endpoint>();
+  useEffect(() => {
+    setDeniedPeer(undefined);
+    setTransfer(cur => cur?.controller === local?.node_id ? cur : undefined);
+  }, [local?.node_id, gateway.reconnectEpoch]);
+  const transferNode = useCreationNode(client, state === "connected" && transfer && onlineNodeIdsRef.current.has(transfer.targetId)
+    ? transfer.targetId : undefined);
   const [pendingHandoff, setPendingHandoff] = useState<ThreadHandoffResult>();
   const [shellMenu, setShellMenu] = useState<boolean | "drawer">(false);
   const [tuiTarget, setTuiTarget] = useState<{ wsId: string; nodeId: string; includeShell: boolean; error?: string }>();
@@ -2532,6 +2546,61 @@ export function App({ socketFactory, onBackgroundPermission }: {
     activateChatTab(chat, { mode: "switch" });
   }
 
+  function startTransfer(session: Session, title: string) {
+    if (local) setTransfer({ session, title, targetId: session.origin_node_id, controller: local.node_id });
+  }
+
+  async function openEndpoint(peer: Endpoint, epoch: number) {
+    const { origin_node_id } = peer;
+    const current = () => epoch === chatNavEpochRef.current && pageRef.current === page &&
+      approvalsOpenRef.current === approvalsOpen && activeWorkspaceIdRef.current === activeWorkspaceId &&
+      transferRef.current?.session === transfer?.session;
+    const online = () => stateRef.current === "connected" && onlineNodeIdsRef.current.has(origin_node_id);
+    if (!current()) return;
+    if (!online()) throw new Error("设备离线，请重新连接后打开。");
+    const next = peer.kind === "chat"
+      ? (await client.threadList()).find(t => matches(t, peer))
+      : (await client.ptyList({ target_node_id: origin_node_id })).find(t => matches(t, peer));
+    if (!current()) return;
+    if (!online()) throw new Error("设备离线，请重新连接后打开。");
+    if (!next || ("thread_id" in next
+      ? !isWorkspaceThread(next) || gateway.isThreadDeleted(next.thread_id, origin_node_id)
+      : gateway.isPtyRemoved(next))) {
+      const name = peer.kind === "chat" ? "对话" : "终端";
+      throw Object.assign(new Error(name + "已删除、无权访问或尚未同步。"), { code: 404 });
+    }
+    if ("thread_id" in next) {
+      if (transfer) {
+        gateway.recordCreatedThread(next);
+        threadsRef.current = gateway.getThreadsSnapshot();
+      }
+      if (!await selectThread(next, { forceColdSync: true })) return;
+    } else {
+      if (terminalsRef.current.some(t => t.pty_id === next.pty_id && t.origin_node_id !== origin_node_id)) {
+        throw new Error("终端所属设备不匹配。");
+      }
+      if (transfer) {
+        gateway.setTerminals(rows => {
+          terminalsRef.current = [next, ...rows.filter(t => !matches(t, peer))];
+          return terminalsRef.current;
+        });
+      }
+      activate(terminalKey(next));
+    }
+    if (transfer) setTransfer(undefined);
+  }
+
+  function followHandoff(peer: Endpoint) {
+    bumpChatNavEpoch();
+    const epoch = chatNavEpochRef.current;
+    void openEndpoint(peer, epoch).catch(cause => {
+      if (epoch !== chatNavEpochRef.current) return;
+      const { code, message } = cause as Error & { code?: number };
+      if (code === 403 || code === 404) setDeniedPeer(peer);
+      else setError(message);
+    });
+  }
+
   function openHandoffForThread(targetThread: ThreadSummary) {
     const token = ++handoffReqTokenRef.current;
     setError("");
@@ -2952,6 +3021,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }));
     }
     const key = sessionKey(session);
+    setTransfer(cur => cur && sessionKey(cur.session) === key ? undefined : cur);
     setReviews(rows => ownDelete(rows, key));
     setSent(current => current === key ? "" : current);
     setRemoval(cur => cur && sessionKey(cur.session) === key ? null : cur);
@@ -4739,6 +4809,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       entries.push(
         { type: "item", id: "rename", label: "更改终端标题…", icon: <IconPencil />,
           onSelect: () => setRenamingTerminal({ ptyId, value: label }) },
+        { type: "item", id: "handoff", label: "交接…", icon: <IconHandoff />, disabled: busy || !pty,
+          onSelect: () => pty && startTransfer(pty, label) },
         { type: "item", id: "copy", label: "复制终端 ID", icon: <IconCopy />,
           onSelect: () => copyTextToClipboard(ptyId, setError) },
       );
@@ -4752,8 +4824,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       entries.push(
         { type: "item", id: "diff", label: "查看变更", icon: <IconDiff />, disabled: busy || !t,
           onSelect: () => t && viewThreadDiff(t, wsId) },
-        { type: "item", id: "handoff", label: "换引擎接力…", icon: <IconHandoff />, disabled: busy || !t,
-          onSelect: () => t && openHandoffForThread(t) },
+        { type: "item", id: "handoff", label: "交接…", icon: <IconHandoff />, disabled: busy || !t,
+          onSelect: () => t && startTransfer(t, label) },
         { type: "item", id: "pin", label: pinned ? "取消置顶" : "置顶", icon: <IconPin />,
           onSelect: () => updateSidebarPrefs(cur => ({ ...cur, pinnedThreadIds: toggleStringId(cur.pinnedThreadIds, id) })) },
         { type: "item", id: "unread", label: unread ? "标记为已读" : "标记为未读", icon: <IconBell />,
@@ -5410,6 +5482,34 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const sessions = useMemo(() => new Map(Array.from(workspaceEntries, ([wsId, entries]) =>
     [wsId, entries.map(e => e.item)])), [workspaceEntries]);
   const workspaceTabItems = sessions.get(activeWorkspaceId) ?? [];
+  const activeEntry = workspaceTabEntries.find(e => e.tab.id === activeWsState.activeTabId);
+  const activeSession = activeEntry?.chat ?? activeEntry?.pty;
+
+  function handoffBanners(session: Session) {
+    const related = links.filter(({ from, to }) => matches(session, to) || matches(session, from));
+    if (!related.length) return null;
+    return <div className="handoff-links">{related.map(({ from, to, path, manual }) => {
+      const incoming = matches(session, to);
+      const peer = incoming ? from : to;
+      const node = peer.origin_node_id;
+      const row = peer.kind === "chat" ? threads.find(t => matches(t, peer)) : terminals.find(t => matches(t, peer));
+      const reason = state !== "connected" || !onlineNodeIdsRef.current.has(node) ? "设备离线"
+        : !row || deniedPeer === peer ? "已删除或无权访问" : undefined;
+      const ws = row && ("thread_id" in row ? resolveWorkspaceForThread(row, activeMounts) : resolveWorkspaceForTerminal(row, activeMounts));
+      const tab = ws && sessions.get(ws)?.find(item => item.id === sessionKey(peer));
+      const label = tab ? tab.label : row && "thread_id" in row ? title(row)
+        : row ? sidebarPrefs.terminalCustomTitles?.[row.pty_id]?.trim() || row.title : sessionKey(peer);
+      return <div className="handoff-banner" key={JSON.stringify([to.origin_node_id, sessionKey(to)])}>
+        <HandoffSummary direction={incoming ? "from" : "to"} peer={peer} device={deviceName(node)}
+          title={label} reason={reason} onOpen={() => followHandoff(peer)} />
+        {incoming && to.kind === "terminal" && (manual || path) && <div className="handoff-brief">
+          <span>{manual ? "请手动复制简报内容到 TUI" : "请在 TUI 中引用简报"}，路径相对目标设备的 Hitch 数据目录</span>
+          {path && <><code>{path}</code>
+            <Button onClick={() => copyTextToClipboard(path, setError)}>复制简报路径</Button></>}
+        </div>}
+      </div>;
+    })}</div>;
+  }
 
   function quickCreate(wsId: string, event: MouseEvent) {
     openMenuAt(event, [], "快速新建", wsId);
@@ -6067,6 +6167,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         recentThreads={workspaceRecentThreads}
         layout={layout}
         onLayout={setLayout}
+        onHandoff={activeSession && activeEntry ? () => startTransfer(activeSession, activeEntry.item.label) : undefined}
         onSelectTab={selectTabInActiveWorkspace}
         onCloseTab={closeTabInActiveWorkspace}
         onTabContextMenu={handleWorkspaceTabContextMenu}
@@ -6086,7 +6187,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     topbar={<>
       {!zen && <>
         {isWorkspaceView && thread && <Button className="titlebar-extra" aria-label="换引擎接力" title="换引擎接力" disabled={busy || !snapshot}
-          onClick={() => openHandoffForThread(thread)}><IconHandoff size={15} /></Button>}
+          onClick={() => openHandoffForThread(thread)}><IconCpu size={15} /></Button>}
         <Button className="titlebar-extra" aria-label="新建 Worker" title="新建 Worker" disabled={busy || !prefs || !snapshot}
           onClick={() => setLauncher(snapshot)}><IconPlus size={15} /></Button>
         {isWorkspaceView && <>
@@ -6153,6 +6254,34 @@ export function App({ socketFactory, onBackgroundPermission }: {
         </form>
       )}
     </Dialog>
+    {transfer && <HandoffDialog key={JSON.stringify([transfer.session.origin_node_id, sessionKey(transfer.session)])}
+      {...modelSources} connected={state === "connected" && gateway.getLocalNodeId() === transfer.controller}
+      onLoadCapabilities={gateway.loadNodeCapabilities}
+      source={handoffSource(transfer.session)} origin={transfer.session.origin_node_id} title={transfer.title}
+      nodes={nodes} targetId={transfer.targetId} preview={transferNode} sourceMount={transfer.session.mount_id}
+      mounts={activeMounts.filter(m => !transfer.session.project_id || m.project_id === transfer.session.project_id)}
+      onTarget={targetId => setTransfer({ ...transfer, targetId })}
+      onClose={() => setTransfer(undefined)}
+      onExcerpt={params => client.ptyExportExcerpt(params)}
+      onResume={transfer.pending && (() => {
+        bumpChatNavEpoch();
+        return openEndpoint(transfer.pending!, chatNavEpochRef.current);
+      })}
+      onTransfer={async params => {
+        const epoch = chatNavEpochRef.current;
+        const result = await client.workspaceHandoff(params);
+        const link = handoffLink(result, transfer.session, transfer.controller);
+        if (result.to_node_id !== transfer.targetId || result.target_kind !== params.target_kind ||
+          (result.handoff_id && result.handoff_id !== params.handoff_id)) {
+          throw new Error("交接回执与请求不匹配，请用原参数重试。");
+        }
+        remember(link);
+        setTransfer(current => current === transfer ? { ...transfer, pending: link.to } : current);
+        if (epoch !== chatNavEpochRef.current || transferRef.current !== transfer ||
+          gateway.getLocalNodeId() !== transfer.controller) return;
+        bumpChatNavEpoch();
+        await openEndpoint(link.to, chatNavEpochRef.current);
+      }} />}
     {handoffTarget && (handoffTarget.nodeSnapshot ?? snapshot) && <HandoffDialog
       {...modelSources} onLoadCapabilities={gateway.loadNodeCapabilities}
       key={`${handoffTarget.threadId}:${(handoffTarget.nodeSnapshot ?? snapshot)!.node_id}`}
@@ -6390,7 +6519,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         })} onLaunch={launch} />}
       {launcher && error}
     </Dialog>
-    {!launcher && !newProjectOpen && !shellMenu && !handoffTarget && !tuiTarget && !renamingProject && !renamingWorkspace && !managedProject && !removal && !reviewingInInspector && (
+    {!launcher && !newProjectOpen && !shellMenu && !transfer && !handoffTarget && !tuiTarget && !renamingProject && !renamingWorkspace && !managedProject && !removal && !reviewingInInspector && (
       <>
         {degradedNotice}
         {!approvalSheetOpen && workspaceError}
@@ -6532,6 +6661,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
                     {item.label}
                   </Button>
                 )}
+                {chat ? handoffBanners(chat) : pty && handoffBanners(pty)}
                 {wsTab.kind === "terminal" ? (
                   pty ? (
                     terminalPane(pty)

@@ -1263,15 +1263,352 @@ describe("sidebar session lifecycle", () => {
     return within(screen.getByRole("menu")).getAllByRole("menuitem").map(b => b.textContent);
   }
 
+  describe("workspace handoff", () => {
+    const project: ProjectSummary = { project_id: "repo", name: "Repo", conventions_path: null,
+      max_auto_cycles: 3, verify_commands: [], mount_count: 2, active_issue_count: 0, last_hlc_key: "1" };
+    const mount: ProjectMount = { mount_id: "here", project_id: "repo", node_id: "local", local_path: "/source",
+      role: "primary-dev", strategy_kind: "git_worktree", worktree_include: [], setup_commands: [],
+      verify_commands: [], last_hlc_key: "1", deleted: false };
+    const remote = { ...mount, mount_id: "there", node_id: "remote", local_path: "/dest" };
+    const hosts = { servers: [{ node_id: "remote", alias: "Lab", online: true },
+      { node_id: "away", alias: "Away", online: false }], ssh_targets: [] };
+    const remoteNode = makeSettings({ node_id: "remote", display_name: "Lab", agent_configs: [
+      { ...baseSlot, label: "Lab Codex" },
+      { ...baseSlot, adapter: { slot: "custom_acp", slot_id: "only" }, label: "ACP only" },
+      { ...baseSlot, adapter: { slot: "claude" }, enabled: false, label: "Disabled" },
+    ] });
+    const setup = {
+      projects: [project], threads: [chat], mounts: [mount, remote], terminals: [shell],
+      replies: {
+        "hosts.list": hosts, "pty.attach": { ...shell, snapshot_base64: "" },
+        "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "local" ? [shell] : [],
+        "node.settings_get": ({ target_node_id }: { target_node_id: string }) =>
+          target_node_id === "remote" ? remoteNode : makeSettings(),
+        "agent.capabilities_refresh": ({ node_id }: { node_id: string }) => ({
+          entries: [{ adapter_slot: "codex", models: [node_id + "-fast"], reasoning_efforts: ["high"],
+            authority: "live", stale_reason: null, probed_at_ms: 1 }], degraded_slots: [],
+        }),
+      },
+    };
+    const dialog = () => within(screen.getByRole("dialog", { name: "交接" }));
+    const change = (name: string, value: string) => act(async () => {
+      fireEvent.change(dialog().getByLabelText(name), { target: { value } });
+    });
+    const top = () => document.querySelector<HTMLButtonElement>(".ws-tabbar button[aria-label=交接]");
+    const submit = () => dialog().getByRole<HTMLButtonElement>("button", { name: "确认交接" });
+    const excerpt = "从终端摘录近期输出";
+
+    it("keeps drafts out and locks the origin for every opened and unopened sidebar session", async () => {
+      const { calls } = await mountApp(setup);
+      expect(top()?.disabled ?? true).toBe(true);
+      await click("新建 Agent 对话");
+      expect(top()?.disabled ?? true).toBe(true);
+      for (const [name, kind] of [["Codex · chat", "对话"], ["shell", "终端"]]) {
+        for (const prefix of ["打开会话 ", "切换到 "]) {
+          menu(prefix + name);
+          await choose("交接…");
+          expect(dialog().getByText(kind + " · MacBook-Pro · " + name)).toBeTruthy();
+          await click("取消");
+          if (prefix === "打开会话 ") await click(prefix + name);
+        }
+        expect(top()?.disabled).toBe(false);
+        expect(top()!.closest("nav")).toBeNull();
+        await click("交接");
+        expect(dialog().getByText(kind + " · MacBook-Pro · " + name)).toBeTruthy();
+        await click("取消");
+      }
+      expect(calls.some(c => c.method === "pty.export_excerpt")).toBe(false);
+    });
+
+    it.each([
+      ["chat", "chat", "local"], ["chat", "tui", "remote"],
+      ["terminal", "chat", "remote"], ["terminal", "tui", "local"],
+      ["chat", "chat", "remote"], ["chat", "tui", "local"],
+      ["terminal", "chat", "local"], ["terminal", "tui", "remote"],
+    ])("opens %s → %s on %s and follows both directions", async (kind, to, node) => {
+      const cross = node === "remote";
+      const dest = { origin_node_id: node, mount_id: cross ? "there" : "here", project_id: "repo" };
+      const targetChat = { ...chat, ...dest, thread_id: cross ? "chat_local_remote_b" : "target" };
+      const targetTui = { ...shell, ...dest, pty_id: "new", title: "Next TUI", session_kind: {
+        kind: "agent_tui_worker", adapter: { slot: "codex" }, model: null, effort: null, extra_args: [] } };
+      const source = kind === "chat" ? { kind, thread_id: "chat" } : { kind, pty_id: "p", origin_node_id: "local" };
+      const originTitle = kind === "chat" ? "Codex · chat" : "shell";
+      const peerTitle = to === "tui" ? "Next TUI" : cross ? "Codex · chat_loc" : "Codex · target";
+      let created = false;
+      const { calls, push, storage } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "thread.list": () => created && to === "chat" ? [chat, targetChat] : [chat],
+        "pty.list": ({ target_node_id }: { target_node_id: string }) =>
+          [...target_node_id === "local" ? [shell] : [], ...created && to === "tui" && target_node_id === node ? [targetTui] : []],
+        "pty.attach": ({ pty_id }: { pty_id: string }) => ({ ...pty_id === "p" ? shell : targetTui, snapshot_base64: "" }),
+        "workspace.handoff": ({ handoff_id }: { handoff_id: string }) => {
+          created = true;
+          return { handoff_id, source, from_node_id: "local", to_node_id: node, to_adapter: { slot: "codex" },
+            target_kind: to, handoff_context: { goal_summary: "private brief", source_label: "source",
+              completed_steps: [], touched_files: [] },
+            ...to === "chat" ? { to_thread_id: targetChat.thread_id } :
+              { to_pty_id: "new", requires_manual_copy: true, brief_path: "handoff-briefs/brief-test.md" } };
+        },
+      } });
+      await click("打开会话 " + originTitle);
+      await click("交接");
+      expect(dialog().getByRole<HTMLOptionElement>("option", { name: /Away.*离线/ }).disabled).toBe(true);
+      expect(dialog().getByLabelText<HTMLSelectElement>("目标设备").value).toBe("local");
+      if (cross) {
+        await change("目标设备", "remote");
+        expect(dialog().getByLabelText("目标引擎").textContent).toContain("ACP only");
+      }
+      if (to === "tui") await click("终端（TUI）");
+      if (cross && to === "tui") expect(dialog().getByLabelText("目标引擎").textContent).toBe("Lab Codex");
+      expect(dialog().getByLabelText<HTMLSelectElement>("目标挂载目录").value).toBe(dest.mount_id);
+      await change("模型", node + "-fast");
+      await change("推理档位", "high");
+      await change("交接简报", "private brief");
+      await click("确认交接");
+      expect(calls.find(c => c.method === "workspace.handoff")?.params).toEqual({
+        source, target_kind: to, target_node_id: node, target_mount_id: dest.mount_id,
+        target_adapter: { slot: "codex" }, model: node + "-fast", effort: "high", confirmed_brief: "private brief",
+        handoff_id: expect.stringMatching(/^[\w-]+$/),
+      });
+      expect(button(peerTitle).getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getByRole("region", { name: /标签页栏/ }).getAttribute("aria-label")).toContain(cross ? "dest" : "source");
+      if (to === "tui") {
+        expect(screen.getByText(/handoff-briefs\/brief-test.md/)).toBeTruthy();
+        expect(button("复制简报路径")).toBeTruthy();
+      }
+      expect([...storage.values()].join()).not.toContain("private brief");
+      const back = "交接自 MacBook-Pro · " + originTitle;
+      const forward = "已交接至 " + (cross ? "Lab" : "MacBook-Pro") + " · " + peerTitle;
+      await click(back);
+      expect(button(originTitle).getAttribute("aria-pressed")).toBe("true");
+      await click(forward);
+      expect(button(peerTitle).getAttribute("aria-pressed")).toBe("true");
+      await act(async () => kind === "chat"
+        ? push("event.thread_deleted", { origin_node_id: "local", thread_id: "chat" })
+        : push("event.pty_removed", { origin_node_id: "local", pty_id: "p" }));
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: /交接自.*已删除/ }).disabled).toBe(true);
+      expect(calls.some(c => c.method === "pty.kill" || c.method === "pty.write_input")).toBe(false);
+    });
+
+    it("only exports on demand, discards on cancel and retries the confirmed edit with the same ID", async () => {
+      const { calls, replies, storage } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "pty.export_excerpt": { origin_node_id: "local", pty_id: "p", excerpt: "private tail", truncated: true, touched_files: [] },
+        "workspace.handoff": new Error("timeout"),
+      } });
+      const open = async () => { menu("打开会话 shell"); await choose("交接…"); };
+      await open();
+      expect(submit().disabled).toBe(true);
+      expect(calls.some(c => c.method === "pty.export_excerpt")).toBe(false);
+      await click(excerpt);
+      expect(calls.at(-1)).toEqual({ method: "pty.export_excerpt", params: { target_node_id: "local", pty_id: "p" } });
+      expect(dialog().getByText(/已截断，仅含近期片段/)).toBeTruthy();
+      expect(dialog().getByDisplayValue("private tail")).toBeTruthy();
+      await click("取消");
+      await open();
+      expect(dialog().getByLabelText<HTMLTextAreaElement>("交接简报").value).toBe("");
+      expect([...storage.values()].join()).not.toContain("private tail");
+      await click(excerpt);
+      await change("交接简报", "approved");
+      await click("确认交接");
+      replies["workspace.handoff"] = Object.assign(new Error("Target mount is leased by another run"), { code: 409 });
+      await click("确认交接");
+      expect(dialog().getByRole("alert").textContent).toMatch(/占用|写锁/);
+      expect(dialog().getByDisplayValue("approved")).toBeTruthy();
+      await change("交接简报", "revised");
+      await click("确认交接");
+      await click("终端（TUI）");
+      await click("确认交接");
+      await click("取消");
+      await open();
+      await change("交接简报", "approved");
+      await click("确认交接");
+      const sent = calls.filter(c => c.method === "workspace.handoff").map(c => c.params as { handoff_id: string; confirmed_brief: string });
+      expect(sent.map(p => p.confirmed_brief)).toEqual(["approved", "approved", "revised", "revised", "approved"]);
+      expect(sent[0]?.handoff_id).toBeTruthy();
+      expect(sent[0]?.handoff_id).toBe(sent[1]?.handoff_id);
+      expect(new Set(sent.map(p => p.handoff_id)).size).toBe(4);
+      expect(calls.some(c => c.method === "pty.kill" || JSON.stringify(c.params).includes("private tail"))).toBe(false);
+    });
+
+    it.each([403, 408])("falls back to a manual brief after excerpt error %s", async code => {
+      const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "pty.export_excerpt": Object.assign(new Error("unavailable"), { code }),
+        "workspace.handoff": Object.assign(new Error("No access"), { code: 403 }),
+      } });
+      menu("打开会话 shell");
+      await choose("交接…");
+      await click(excerpt);
+      expect(dialog().getByText(code === 403 ? /重新连接.*手动/ : /手动填写/)).toBeTruthy();
+      await change("交接简报", "manual");
+      await click("确认交接");
+      expect(calls.at(-1)?.params).toMatchObject({ confirmed_brief: "manual" });
+      expect(dialog().getByRole("alert").textContent).toMatch(/权限/);
+      expect(dialog().getByDisplayValue("manual")).toBeTruthy();
+    });
+
+    it("restores only object keys, disables offline links and refuses a same-ID PTY from the wrong device", async () => {
+      const { storage, replies } = await mountApp(setup);
+      replies["workspace.handoff"] = { source: { kind: "chat", thread_id: "chat" }, from_node_id: "local",
+        to_node_id: "remote", target_kind: "tui", to_pty_id: "p", to_adapter: { slot: "codex" },
+        brief_path: "handoff-briefs/brief-test.md", handoff_context: { source_label: "private" } };
+      await click("打开会话 Codex · chat");
+      await click("交接");
+      await change("目标设备", "remote");
+      await click("终端（TUI）");
+      await click("确认交接");
+      expect(dialog().getByRole("alert").textContent).toMatch(/终端/);
+      expect(storage.get(WORKSPACE_TABS_STORAGE_KEY)).not.toContain("pty/p");
+      expect([...storage.values()].join()).not.toContain("private");
+      cleanup();
+      const next = await mountApp({ ...setup, initialStorage: Object.fromEntries(storage), replies: {
+        ...setup.replies, "hosts.list": { servers: [{ node_id: "remote", alias: "Lab", online: false }], ssh_targets: [] },
+      } });
+      const banner = screen.getByRole<HTMLButtonElement>("button", { name: /已交接至 Lab.*离线/ });
+      expect(banner.disabled).toBe(true);
+      fireEvent.click(banner);
+      expect(next.calls.some(c => c.method === "pty.attach")).toBe(false);
+    });
+
+    it("retains the confirmed model, effort and id through an actual socket disconnect", async () => {
+      const { socket, calls, replies } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "workspace.handoff": new Promise(() => {}),
+      } });
+      menu("打开会话 shell");
+      await choose("交接…");
+      await change("目标设备", "remote");
+      await change("交接简报", "edited");
+      await change("模型", "remote-fast");
+      await change("推理档位", "high");
+      await click("确认交接");
+      vi.useFakeTimers();
+      try {
+        await act(async () => socket.onclose!());
+        expect(submit().disabled).toBe(true);
+        await act(async () => vi.advanceTimersByTimeAsync(500));
+        await act(async () => socket.onopen!());
+      } finally {
+        vi.useRealTimers();
+      }
+      replies["workspace.handoff"] = Object.assign(new Error("Stop the active turn before opening a TUI"), { code: 409 });
+      await click("确认交接");
+      const sent = calls.filter(c => c.method === "workspace.handoff");
+      expect(sent[0]?.params).toMatchObject({ model: "remote-fast", effort: "high", confirmed_brief: "edited" });
+      expect(sent[1]?.params).toEqual(sent[0]?.params);
+      expect(dialog().getByRole("alert").textContent).toContain("活跃任务");
+    });
+
+    it("reopens the existing target without resubmitting and disables a revoked source after reload", async () => {
+      const target = { ...chat, thread_id: "new", mount_id: "here", project_id: "repo" };
+      const { calls, replies, storage } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "workspace.handoff": { source: { kind: "terminal", origin_node_id: "local", pty_id: "p" },
+          from_node_id: "local", target_kind: "chat", to_node_id: "local", to_thread_id: "new", to_adapter: { slot: "codex" } },
+      } });
+      menu("打开会话 shell");
+      await choose("交接…");
+      await change("交接简报", "keep this");
+      await click("确认交接");
+      expect(dialog().getByDisplayValue("keep this")).toBeTruthy();
+      replies["thread.list"] = [target, chat];
+      await click("打开已创建的会话");
+      expect(calls.filter(c => c.method === "workspace.handoff").map(c => c.params)).toEqual([
+        expect.objectContaining({ confirmed_brief: "keep this" }),
+      ]);
+      expect(button("Codex · new").getAttribute("aria-pressed")).toBe("true");
+      cleanup();
+      const next = await mountApp({ ...setup, threads: [target, chat], initialStorage: Object.fromEntries(storage) });
+      next.replies["pty.list"] = Object.assign(new Error("revoked"), { code: 403 });
+      await click("交接自 MacBook-Pro · shell");
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: /交接自.*无权访问/ }).disabled).toBe(true);
+      expect(next.calls.some(c => c.method === "pty.attach")).toBe(false);
+    });
+
+    it("ignores a late list response after removing the newly created terminal", async () => {
+      let finish!: (rows: PtySessionSummary[]) => void;
+      const { calls, replies, push } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "workspace.handoff": { source: { kind: "chat", thread_id: "chat" }, from_node_id: "local",
+          to_node_id: "local", target_kind: "tui", to_pty_id: "new", to_adapter: { slot: "codex" } },
+      } });
+      await click("打开会话 Codex · chat");
+      await click("交接");
+      await click("终端（TUI）");
+      replies["pty.list"] = new Promise(resolve => { finish = resolve; });
+      await click("确认交接");
+      await act(async () => {
+        push("event.pty_removed", { origin_node_id: "local", pty_id: "new" });
+        finish([{ ...shell, pty_id: "new", title: "deleted" }]);
+      });
+      expect(dialog().getByRole("alert").textContent).toContain("已删除");
+      await click("取消");
+      expect(button("Codex · chat").getAttribute("aria-pressed")).toBe("true");
+      expect(calls.some(c => c.method === "pty.attach")).toBe(false);
+    });
+
+    it("locks a remote TUI to its own project and accepts only its own export", async () => {
+      const tui: PtySessionSummary = { ...shell, origin_node_id: "remote", mount_id: "there", project_id: "repo",
+        title: "remote task", cwd: "/dest", session_kind: { kind: "agent_tui_worker", adapter: { slot: "codex" },
+          model: null, effort: null, extra_args: [] } };
+      const { calls } = await mountApp({ ...setup,
+        mounts: [{ ...mount, project_id: "different", mount_id: "other" }, mount, remote],
+        replies: { ...setup.replies,
+          "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote" ? [tui] : [],
+          "pty.export_excerpt": { origin_node_id: "local", pty_id: "p", excerpt: "wrong device", truncated: false },
+          "workspace.handoff": new Error("timeout"),
+        } });
+      menu("打开会话 remote task");
+      await choose("交接…");
+      expect(dialog().getByLabelText<HTMLSelectElement>("目标设备").value).toBe("remote");
+      expect(dialog().getByLabelText<HTMLSelectElement>("目标挂载目录").value).toBe("there");
+      await click(excerpt);
+      expect(calls.at(-1)?.params).toEqual({ target_node_id: "remote", pty_id: "p" });
+      expect(dialog().getByLabelText<HTMLTextAreaElement>("交接简报").value).toBe("");
+      await change("交接简报", "safe");
+      await change("目标设备", "local");
+      expect(Array.from(dialog().getByLabelText<HTMLSelectElement>("目标挂载目录").options, o => o.value)).toEqual(["here"]);
+      await click("确认交接");
+      expect(calls.at(-1)?.params).toMatchObject({ source: { kind: "terminal", origin_node_id: "remote", pty_id: "p" },
+        target_kind: "chat", target_mount_id: "here", target_adapter: { slot: "codex" }, confirmed_brief: "safe" });
+    });
+
+    it("accepts a local history receipt for a chat running on a remote executor", async () => {
+      const old = { ...chat, thread_id: "old", origin_node_id: "remote" };
+      const { replies } = await mountApp({ ...setup, threads: [old], replies: { ...setup.replies,
+        "workspace.handoff": { source: { kind: "chat", thread_id: "old" }, from_node_id: "local",
+          to_node_id: "local", target_kind: "chat", to_thread_id: "new", to_adapter: { slot: "codex" } },
+      } });
+      menu("打开会话 Codex · old");
+      await choose("交接…");
+      await change("目标设备", "local");
+      replies["thread.list"] = [old, { ...chat, thread_id: "new", project_id: "repo", mount_id: "here" }];
+      await click("确认交接");
+      expect(button("Codex · new").getAttribute("aria-pressed")).toBe("true");
+      await click("交接自 Lab · Codex · old");
+      expect(button("Codex · old").getAttribute("aria-pressed")).toBe("true");
+    });
+
+    it("blocks absent and read-only mounts, and retries a mismatched target snapshot", async () => {
+      const { replies } = await mountApp({ ...setup, mounts: [{ ...remote, role: "readonly-spec" }],
+        replies: { ...setup.replies, "node.settings_get": makeSettings() } });
+      menu("打开会话 Codex · chat");
+      await choose("交接…");
+      expect(dialog().getByText(/无可用挂载/)).toBeTruthy();
+      expect(submit().disabled).toBe(true);
+      await change("目标设备", "remote");
+      replies["node.settings_get"] = remoteNode;
+      await click("重试加载引擎");
+      expect(dialog().getByLabelText("目标引擎").textContent).toContain("Lab Codex");
+      expect(dialog().getByLabelText("目标挂载目录").textContent).toContain("只读");
+      expect(submit().disabled).toBe(true);
+    });
+  });
+
   it("opens an available chat, pins it, closes only its tab, then confirms idle deletion", async () => {
     const { calls, storage } = await mountApp({ threads: [chat], replies: {
       "thread.delete": { thread_id: "chat", deleted: true },
     } });
     const available = "打开会话 Codex · chat";
     const open = "切换到 Codex · chat";
-    expect(menu(available)).toEqual(["打开", "查看变更", "换引擎接力…", "置顶", "标记为未读", "复制会话 ID", "永久删除…"]);
+    expect(menu(available)).toEqual(["打开", "查看变更", "交接…", "置顶", "标记为未读", "复制会话 ID", "永久删除…"]);
     await choose("打开");
-    expect(menu(open)).toEqual(["查看变更", "换引擎接力…", "置顶", "标记为未读", "复制会话 ID", "关闭标签", "永久删除…"]);
+    expect(menu(open)).toEqual(["查看变更", "交接…", "置顶", "标记为未读", "复制会话 ID", "关闭标签", "永久删除…"]);
     await choose("置顶");
     expect(menu(open)).toContain("取消置顶");
     await choose("关闭标签");
@@ -1437,7 +1774,7 @@ describe("sidebar session lifecycle", () => {
       } }),
     }, replies: { "hosts.list": { servers: [{ node_id: "remote", alias: "Workstation", online: false }], ssh_targets: [] } } });
     expect(button("切换到 remote shell").textContent).not.toContain("已退出");
-    expect(menu("切换到 remote shell")).toEqual(["更改终端标题…", "复制终端 ID", "关闭标签"]);
+    expect(menu("切换到 remote shell")).toEqual(["更改终端标题…", "交接…", "复制终端 ID", "关闭标签"]);
   });
 
   it.each(["thread.subscribe", "thread.set_model"])("preserves unsent draft and settings when deleted during %s", async pending => {
@@ -1652,7 +1989,7 @@ describe("sidebar session lifecycle", () => {
 
   it("removes exited terminals without force and ignores a stale refresh, retaining failed rows", async () => {
     const { calls, replies } = await mountApp({ terminals: [exited], replies: { "pty.remove": new Error("设备不可达") } });
-    expect(menu("打开会话 shell")).toEqual(["打开", "更改终端标题…", "复制终端 ID", "彻底清除"]);
+    expect(menu("打开会话 shell")).toEqual(["打开", "更改终端标题…", "交接…", "复制终端 ID", "彻底清除"]);
     await choose("彻底清除");
     expect(screen.getByRole("alert").textContent).toContain("设备不可达");
     replies["pty.remove"] = { pty_id: "p", removed: true };
@@ -1674,7 +2011,7 @@ describe("sidebar session lifecycle", () => {
     } });
     menu("打开会话 shell");
     await choose("打开");
-    expect(menu("切换到 shell")).toEqual(["更改终端标题…", "复制终端 ID", "停止终端", "关闭标签", "彻底清除"]);
+    expect(menu("切换到 shell")).toEqual(["更改终端标题…", "交接…", "复制终端 ID", "停止终端", "关闭标签", "彻底清除"]);
     await choose("关闭标签");
     menu("打开会话 shell");
     await choose("彻底清除");

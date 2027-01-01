@@ -194,6 +194,14 @@
   cursor: not-allowed;
 }
 
+.btn.ws-handoff {
+  flex: none;
+  min-height: 26px;
+  padding: 0 7px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
 .ws-tabbar-layout {
   display: inline-flex;
   align-items: center;
@@ -332,6 +340,8 @@
 }
 
 @media (max-width: 800px) {
+  .btn.ws-handoff { width: 26px; padding: 0; }
+  .ws-handoff span { display: none; }
   .ws-tabbar-layout:has(:first-child[aria-pressed="true"]),
   .ws-tabbar-layout .ws-layout-btn:not(:first-child) { display: none; }
   .ws-tabbar-list .ws-tab { min-width: 72px; max-width: max(80%, 84px); }
