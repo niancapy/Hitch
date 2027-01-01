@@ -5908,7 +5908,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
         to_adapter: thread.adapter }} deviceName={deviceName} />}
       {thread ? <div className="chat-viewport">
         {parentHost && <SubtaskPanel key={JSON.stringify([local?.node_id, parentHost, thread.thread_id])}
-          client={client} parentId={thread.thread_id} host={parentHost} nodes={nodes} onOpenDevice={manage}
+          client={client} parentId={thread.thread_id} host={parentHost} remote={parentHost !== local?.node_id}
+          nodes={nodes} onOpenDevice={manage}
           ready={state === "connected" && gateway.getLocalNodeId() === local?.node_id && threadSubscribeState === "ready"}
           epoch={gateway.reconnectEpoch} />}
         <div className="history" ref={scroll} onScroll={e => {

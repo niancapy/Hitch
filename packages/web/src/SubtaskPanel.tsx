@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   HitchRpcClient, OrchestratorSnapshot, WorkerDelivery, WorkerGate, WorkerGateDecision,
 } from "@hitch/protocol";
@@ -78,10 +78,11 @@ function Delivery({ value, device }: { value: WorkerDelivery; device: string }) 
   </div>;
 }
 
-export function SubtaskPanel({ client, parentId, host, nodes, ready, epoch, onOpenDevice }: {
+export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epoch, onOpenDevice }: {
   client: HitchRpcClient;
   parentId: string;
   host: string;
+  remote: boolean;
   nodes: Device[];
   ready: boolean;
   epoch: number;
@@ -95,12 +96,19 @@ export function SubtaskPanel({ client, parentId, host, nodes, ready, epoch, onOp
   const [pending, setPending] = useState<string[]>([]);
   const sequence = useRef(0);
   const connection = useRef(0);
-  const online = ready && nodes.some(node => node.id === host && node.online);
+  const panel = useRef<HTMLElement>(null);
+  const retry = useRef<number>(undefined);
+  const hostOnline = nodes.some(node => node.id === host && node.online);
   const device = (id: string) => nodes.find(node => node.id === id)?.name ?? id;
 
-  const refresh = useCallback(async () => {
+  useLayoutEffect(() => {
+    if (panel.current && (!ready || readError || writeError)) panel.current.scrollTop = 0;
+  }, [ready, readError, writeError]);
+
+  const refresh = useCallback(async function reconcile(background = false) {
+    window.clearTimeout(retry.current);
     const request = ++sequence.current;
-    setSynced(false);
+    if (!background) setSynced(false);
     try {
       const data = await client.orchestratorTasksList({ parent_thread_id: parentId, target_node_id: host });
       if (request !== sequence.current) return;
@@ -113,13 +121,19 @@ export function SubtaskPanel({ client, parentId, host, nodes, ready, epoch, onOp
       setSynced(true);
     } catch (error) {
       if (request !== sequence.current) return;
-      if (error instanceof Error && "code" in error && error.code === 403) setSnapshot(undefined);
+      setSynced(false);
       setReadError(failure(error));
+      if (error instanceof Error && "code" in error && (error.code === 403 || error.code === -32601)) {
+        setSnapshot(undefined);
+        return;
+      }
     }
-  }, [client, host, parentId]);
+    // Mesh can lose the last hint without closing the local socket. Match remote chat replay's 15 s interval.
+    if (remote) retry.current = window.setTimeout(() => void reconcile(true), 15_000);
+  }, [client, host, parentId, remote]);
 
   useEffect(() => {
-    if (!online) {
+    if (!ready) {
       setSynced(false);
       return;
     }
@@ -129,17 +143,18 @@ export function SubtaskPanel({ client, parentId, host, nodes, ready, epoch, onOp
     void refresh();
     return () => {
       unsubscribe();
+      window.clearTimeout(retry.current);
       sequence.current++;
       connection.current++;
     };
-  }, [client, epoch, host, online, parentId, refresh]);
+  }, [client, epoch, host, hostOnline, parentId, ready, refresh]);
 
   const tasks = snapshot?.tasks ?? [];
   const hold = snapshot?.hold ?? false;
   if (!hold && !tasks.length && !readError && !writeError) return null;
 
   const scope = { parent_thread_id: parentId, target_node_id: host };
-  const locked = !online || !synced;
+  const locked = !ready || !synced;
   const waiting = tasks.filter(task => task.pending_gate).length;
   const runs = new Map(snapshot?.runs.map(run => [run.run_id, run]));
 
@@ -160,7 +175,7 @@ export function SubtaskPanel({ client, parentId, host, nodes, ready, epoch, onOp
     }
   }
 
-  return <section className="subtask-panel" aria-label="子任务">
+  return <section ref={panel} className="subtask-panel" aria-label="子任务">
     <div className="subtask-head row">
       <Button aria-expanded={!!expanded} onClick={() => setExpanded(!expanded)}>
         {expanded ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
@@ -173,10 +188,10 @@ export function SubtaskPanel({ client, parentId, host, nodes, ready, epoch, onOp
           return result.parent_thread_id === parentId && result.hold === !hold;
         })}>{hold ? "恢复" : "急停"}</Button>}
     </div>
-    {!online && <p role="status">宿主离线或正在重连，操作已锁定。</p>}
+    {!ready && <p role="status">宿主离线或正在重连，操作已锁定。</p>}
     {(writeError || readError) && <div role="alert">
       {writeError}{readError !== writeError && readError}
-      <Button disabled={!online} onClick={() => { setWriteError(""); void refresh(); }}>重新同步</Button>
+      <Button disabled={!ready} onClick={() => { setWriteError(""); void refresh(); }}>重新同步</Button>
     </div>}
     {expanded !== undefined && <div hidden={!expanded} className="subtask-list">
       {hold && <p>已急停 · 暂停自动派发和唤醒，仍可接收回执和取消任务。</p>}
@@ -186,8 +201,8 @@ export function SubtaskPanel({ client, parentId, host, nodes, ready, epoch, onOp
         const report = run?.report;
         const summary = task.summary || report?.summary;
         const executor = nodes.find(node => node.id === task.node_id);
-        const offline = executor?.online === false;
-        const disabled = locked || pending.includes(dispatch_id) || offline || reachability !== "reachable";
+        // hosts.list describes the controller's links. The parent owns cancellation and execution reachability.
+        const disabled = locked || pending.includes(dispatch_id) || reachability !== "reachable";
         const active = ["blocked", "ready", "dispatched"].includes(task.status) && !task.circuit_broken;
         return <article key={dispatch_id} aria-label={task_id} className="subtask-row">
           <div className="row flex-wrap">
@@ -200,7 +215,7 @@ export function SubtaskPanel({ client, parentId, host, nodes, ready, epoch, onOp
           <div>任务 {task.status}{task.circuit_broken && " · 已熔断 circuit_broken"} · Run {run?.status ?? "未上报"}
             {" · "}{reachability}</div>
           {reachability === "unverifiable" && <strong>无法核实 · 请等待原设备确认，禁止重派</strong>}
-          {(offline || reachability === "unreachable") && <strong>执行设备离线，无法取消或答复</strong>}
+          {reachability === "unreachable" && <strong>执行设备离线，无法取消或答复</strong>}
           {task.reason && <p>{task.reason}</p>}
           <div>依赖 · {task.deps.join("、") || "无"}</div>
           {gate && <DecisionGate key={JSON.stringify([gate.run_id, gate.request_id, gate.content_id])}

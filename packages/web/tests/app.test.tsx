@@ -3181,11 +3181,14 @@ it("isolates Ask drafts by content and submits an exact answer or a single permi
 it.each([[409, "过期"], [403, "权限"], [404, "离线"]] as const)("shows %i and reconciles a failed decision", async (code, message) => {
   const { calls, replies } = await mountParent(panelData({ ...task, pending_gate: gate }));
   expandPanel();
+  const panel = screen.getByRole("region", { name: "子任务" });
+  panel.scrollTop = 300;
   typeIn("答复", "待核实");
   replies["orchestrator.gate_resolve"] = Object.assign(new Error("rejected"), { code });
   replies["orchestrator.tasks_list"] = panelData({ ...task, pending_gate: { ...gate, content_id: "new", summary: "新问题" } });
   await click("提交答复");
   expect(screen.getByRole("alert").textContent).toContain(message);
+  expect(panel.scrollTop).toBe(0);
   expect(screen.getByText("新问题")).toBeTruthy();
   expect(screen.getByLabelText<HTMLTextAreaElement>("答复").value).toBe("");
   expect(calls.at(-1)).toEqual({ method: "orchestrator.tasks_list", params: parent });
@@ -3312,4 +3315,45 @@ it("keeps a focused draft while reconciling a notification and enforces the UTF-
   expect(document.activeElement).toBe(answer);
   typeIn("答复", "答".repeat(2730));
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "提交答复" }).disabled).toBe(false);
+});
+
+it("cancels unstarted work on Hold at the parent and trusts its latest execution link evidence", async () => {
+  const { calls, replies, push } = await mount(false, undefined, [], {
+    ...remoteReplies, "hosts.list": { ...hosts, servers: [{ ...server, online: false }] },
+    "thread.subscribe": [], "inbox.list": [],
+    "thread.list": [{ thread_id: "t", origin_node_id: "local", thread_kind: "direct", adapter: { slot: "codex" } }],
+    "orchestrator.tasks_list": { ...panelData({ ...task, status: "ready" }), hold: true },
+    "orchestrator.task_cancel": { cancelled: true },
+  });
+  await click("Codex · t");
+  expandPanel();
+  replies["orchestrator.tasks_list"] = panelData({ ...task, reachability: "unreachable", pending_gate: gate });
+  await click("取消 build");
+  expect(calls).toContainEqual({ method: "orchestrator.task_cancel", params: { ...parent, dispatch_id: "d1", run_id: "r1" } });
+  typeIn("答复", "确认");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "提交答复" }).disabled).toBe(true);
+  replies["orchestrator.tasks_list"] = panelData({ ...task, pending_gate: gate });
+  await act(async () => push("event.orchestrator_updated", update));
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "提交答复" }).disabled).toBe(false);
+});
+
+it("recovers missed Mesh updates for an empty remote panel without a WebSocket reconnect", async () => {
+  const thread_id = "chat_local_remote_mesh";
+  const empty = { ...panelData(), parent_thread_id: thread_id };
+  const { replies } = await mount(false, undefined, [], {
+    ...remoteReplies, "thread.subscribe": [], "inbox.list": [], "orchestrator.tasks_list": empty,
+    "thread.list": [{ thread_id, origin_node_id: "remote", thread_kind: "direct", adapter: { slot: "codex" } }],
+  });
+  vi.useFakeTimers();
+  await click("Codex · chat_loc");
+  expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
+  replies["orchestrator.tasks_list"] = { ...empty, hold: true };
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(screen.getByRole("button", { name: "恢复" })).toBeTruthy();
+  replies["orchestrator.tasks_list"] = Object.assign(new Error("offline"), { code: 404 });
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "恢复" }).disabled).toBe(true);
+  replies["orchestrator.tasks_list"] = empty;
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
 });
