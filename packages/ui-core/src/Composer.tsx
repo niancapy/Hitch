@@ -406,7 +406,44 @@ type ComposerProps = {
   onRemoveQueueItem?: (queueId: string) => Promise<boolean> | void;
 };
 
-export function Composer({
+type TextComposerProps = Pick<ComposerProps, "text" | "onTextChange" | "disabled"> & {
+  onSendText: (text: string) => void;
+};
+
+function MessageInput(props: React.ComponentProps<typeof Textarea>) {
+  return <Textarea rows={3} aria-label="消息" {...props} onKeyDown={event => {
+    props.onKeyDown?.(event);
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      event.currentTarget.form!.requestSubmit();
+    }
+  }} />;
+}
+
+function SendButton({ disabled }: { disabled: boolean }) {
+  return <Button type="submit" aria-label="发送" title="发送 (Enter)" className="primary" disabled={disabled}>
+    <IconSend size={16} />
+  </Button>;
+}
+
+export function Composer(props: ComposerProps | TextComposerProps) {
+  if (!("onSendText" in props)) return <WorkspaceComposer {...props} />;
+  const { text, onTextChange, onSendText, disabled } = props;
+  return <div className="composer-dock">
+    <form className="composer" onSubmit={event => {
+      event.preventDefault();
+      if (!disabled && text.trim()) onSendText(text.trim());
+    }}>
+      <MessageInput value={text} disabled={disabled} onChange={e => onTextChange(e.target.value)}
+        placeholder="输入消息…（Enter 发送，Shift+Enter 换行）" />
+      <div className="composer-toolbar justify-end">
+        <SendButton disabled={!!disabled || !text.trim()} />
+      </div>
+    </form>
+  </div>;
+}
+
+function WorkspaceComposer({
   nodes,
   snapshot,
   capabilities,
@@ -976,10 +1013,8 @@ export function Composer({
           </div>
         )}
 
-        <Textarea
+        <MessageInput
           ref={resolvedTextareaRef}
-          rows={3}
-          aria-label="消息"
           value={activeText}
           disabled={inputDisabled}
           onChange={e => {
@@ -1004,10 +1039,6 @@ export function Composer({
               e.preventDefault();
               cancelQueueEdit();
               return;
-            }
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              e.currentTarget.form!.requestSubmit();
             }
           }}
         />
@@ -1192,15 +1223,7 @@ export function Composer({
                       <span>加入队列</span>
                     </Button>
                   ) : (
-                    <Button
-                      type="submit"
-                      aria-label="发送"
-                      title="发送 (Enter)"
-                      className="primary"
-                      disabled={submitBlocked || !slot || !safeText.trim()}
-                    >
-                      <IconSend size={16} />
-                    </Button>
+                    <SendButton disabled={submitBlocked || !slot || !safeText.trim()} />
                   )}
                 </>
               )}

@@ -29,6 +29,7 @@ export function ProposalCard({ item, onResolve, busy }: Props) {
   const mounts = Array.isArray(plan?.mounts) ? plan.mounts : [];
   const options = item.kind === "decision_gate" ? strings(item.options) ?? [] : [];
   const memory = strings(draft?.memory_seed);
+  const visible = strings(draft?.visible_nodes);
   const [name, setName] = useState(text(draft?.name));
   const [soul, setSoul] = useState(text(draft?.soul_md));
   const [saving, setSaving] = useState(false);
@@ -37,7 +38,7 @@ export function ProposalCard({ item, onResolve, busy }: Props) {
   const disabled = busy || saving || !onResolve || !text(item.proposal_id).trim();
   const complete = item.kind === "bot_draft_confirm"
     ? text(draft?.name).trim() && text(draft?.soul_md).trim() && text(draft?.host_node_id).trim()
-      && text(draft?.default_profile).trim() && memory && bindings.length > 0
+      && text(draft?.default_profile).trim() && memory && visible && bindings.length > 0
       && bindings.every(row => text(row?.node_id).trim() && text(row?.local_path).trim())
     : item.kind === "takeover_confirm"
       ? text(plan?.project_id).trim() && text(item.bot_id).trim() && mounts.length > 0
@@ -76,10 +77,13 @@ export function ProposalCard({ item, onResolve, busy }: Props) {
       {complete && draft && <>
         <h2>创建 Bot · {name}</h2>
         <p className="meta">主机 {draft.host_node_id} · 项目 {text(draft.project_id) || text(draft.project_name) || name}</p>
+        {visible?.length ? <p>可见设备 · {visible.join("、")}</p> : null}
         {bindings.map(binding => <p key={JSON.stringify([binding.node_id, binding.local_path])}>
           {binding.node_id} · <code>{binding.local_path}</code> · {text(binding.workspace_strategy) || "git_worktree"}
         </p>)}
         <p>默认引擎 {draft.default_adapter ? text(adapterDisplayName(draft.default_adapter)) : draft.default_profile}</p>
+        {text(draft.default_model) && <p>模型 · {text(draft.default_model)}</p>}
+        {text(draft.default_effort) && <p>推理档位 · {text(draft.default_effort)}</p>}
         <p style={{ whiteSpace: "pre-wrap" }}>{soul.length > 240 ? soul.slice(0, 240) + "…" : soul}</p>
         <details>
           <summary>微调</summary>

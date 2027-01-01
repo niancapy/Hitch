@@ -211,6 +211,8 @@
 .workbench .rail .rail-theme { margin: auto 0 0; }
 .workbench .rail .rail-settings { order: 1; }
 .workbench .rail .count {
+  right: 0;
+  top: 0;
   border: 1px solid currentColor;
   background: var(--bg-canvas);
   color: var(--status-warn);
